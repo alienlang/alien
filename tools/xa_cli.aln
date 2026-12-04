@@ -632,11 +632,20 @@
 (def xac-abs-path-p ((p any)) -> bool
   (and (not (null p)) (fx> (len p) 0) (fx= (at p 0) 47)))
 
+;; Check via a single sys-stat that a path exists, is a regular file (S_IFREG), and has an execute bit.
+(def xac-regular-exec-p ((path str)) -> bool (!fs-ro !try)
+  (let ((st (xac-try-stat path)))
+    (and (not (null st))
+         (not (nth 3 st))
+         (let ((mode (nth 2 st)))
+           (and (fx= (fxand mode 61440) 32768)
+                (not (fx= (fxand mode 73) 0)))))))
+
 ;; Return the first absolute, regular, executable path from a candidate list.
 (def xac-probe-exec ((paths xac-StrList)) -> any (!fs-ro !try)
   (cond
     ((null paths) nil)
-    ((and (xac-abs-path-p (car paths)) (xac-regular-file-p (car paths)) (xac-executable-p (car paths)))
+    ((and (xac-abs-path-p (car paths)) (xac-regular-exec-p (car paths)))
      (car paths))
     (t (xac-probe-exec (cdr paths)))))
 
@@ -2636,9 +2645,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                          (not (null (get opts "caps")))
                          (not (null (get opts "check-contracts")))
                          (not (null (get opts "trace")))
-                         (get opts "shake")
-                         (get opts "no-shake")
-                         (get opts "o2")))
+                         (get opts "no-shake")))
            (in-flags (xac-input-flags opts))
            (gcsz-s (get opts "gc-size"))
            (tail0 (if (xac-pos-uint-str gcsz-s)
@@ -2668,6 +2675,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                    (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-to-elf-full-prof" "xa-compile-air-m4b-elf-full-prof"))
                            in-flags
                            (list "--args" (xac-air-full-prof-args opts))
+                           tail))
+                  ((get opts "o2")
+                   (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-to-elf-o2" "xa-compile-air-m4b-elf-o2"))
+                           in-flags
                            tail))
                   (t
                    (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-to-elf-packed" "xa-compile-air-m4b-elf-packed"))
@@ -4096,6 +4107,42 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   (fx= (fxand (bytes-u32-at s (fx+ p 2)) 3755991007) 1414680400)) ;; PORT
              (xac-find-import-case s (fx+ p 1) last lead)))))
 
+;; Advance past a double-quoted string literal body starting at i, returning the index after the closing quote or -1 on EOF.
+(def xac-skip-str-body ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 34) (fx+ i 1))
+        ((fx= c 92) (if (fx>= (fx+ i 1) n) -1 (xac-skip-str-body s (fx+ i 2) n)))
+        (t (xac-skip-str-body s (fx+ i 1) n))))))
+
+;; Zero-allocation scan outside strings and ';' comments for '|', '\', or case-insensitive "import".
+(def xac-scan-code-import-loop ((s str) (i i64) (n i64) (last i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 34)
+         (let ((nxt (xac-skip-str-body s (fx+ i 1) n)))
+           (if (fx< nxt 0) t (xac-scan-code-import-loop s nxt n last))))
+        ((fx= c 59)
+         (let ((nl (bytes-find-byte s (fx+ i 1) 10)))
+           (if (fx< nl 0) nil (xac-scan-code-import-loop s (fx+ nl 1) n last))))
+        ((or (fx= c 124) (fx= c 92)) t)
+        ((and (or (fx= c 105) (fx= c 73))
+              (fx<= i last)
+              (fx= (fxand (bytes-u32-at s i) 3755991007) 1330662729)
+              (fx= (fxand (bytes-u32-at s (fx+ i 2)) 3755991007) 1414680400))
+         t)
+        (t (xac-scan-code-import-loop s (fx+ i 1) n last))))))
+
+;; Return nil when no '|', '\', or case-insensitive "import" occurs outside strings and comments, skipping full AST parse.
+(def xac-src-may-have-import-code-p ((s str)) -> bool
+  (let* ((n (len s))
+         (st (xac-skip-shebang s n)))
+    (xac-scan-code-import-loop s st n (fx- n 6))))
+
 ;; Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse.
 (def xac-may-have-import-p ((s any)) -> bool
   (and (not (null s))
@@ -4505,7 +4552,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (if (not (null lib-err))
       (cons 'err lib-err)
       (let ((src (read-file entry-path)))
-        (if (not (xac-may-have-import-p src))
+        (if (or (not (xac-may-have-import-p src))
+                (not (xac-src-may-have-import-code-p src)))
           (cons 'direct (cons entry-path src))
           (xac-let-ok-with (e (cons 'err e))
             ((info (xac-scan-file-imports entry-path src)))

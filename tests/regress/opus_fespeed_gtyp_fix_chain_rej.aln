@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Frontend-speed worklist guard: in the cycle `head -> mid -> tail -> head` the round-1 postorder is (tail mid head),
+;; so `tail` and then `mid` are stale after `head` gains `(list str)` and both must be re-inferred in the next round.
+(def (ident a) ((x a)) -> a x)
+(def head (n) (let ((z (mid n))) (list "x" "y")))
+(def mid (n) (tail n))
+(def tail (n) (if (fx= n 0) nil (head (fx- n 1))))
+(def main () (+ 1 (car (mid 4))))

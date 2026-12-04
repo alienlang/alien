@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 451 fns, 0 structs | 169 effectful]
+// [Alien pure view (rust) | 455 fns, 0 structs | 170 effectful]
 // effects: sys-exec=58, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -908,14 +908,30 @@ pub fn xac_abs_path_p(p: Val) -> bool {
     ((!p.is_none()) && ((p.len() > 0) && (al_at(p, 0) == 47)))
 }
 
+/// Check via a single sys-stat that a path exists, is a regular file (S_IFREG), and has an execute bit.
+// !caps: (!fs-ro !try)
+pub fn xac_regular_exec_p(path: String) -> bool {
+    let st = xac_try_stat(path);
+    if (!st.is_none()) {
+        if (!(al_truthy(nth(3, st)))) {
+            {
+                let mode = nth(2, st);
+                (((mode & 61440) == 32768) && (!((mode & 73) == 0)))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Return the first absolute, regular, executable path from a candidate list.
 // !caps: (!fs-ro !try)
 pub fn xac_probe_exec(paths: XacStrList) -> Val {
     if paths.is_none() {
         None
-    } else if (al_truthy(xac_abs_path_p(head(paths))) &&
-        al_truthy(xac_regular_file_p(head(paths))) &&
-        al_truthy(xac_executable_p(head(paths)))) {
+    } else if (al_truthy(xac_abs_path_p(head(paths))) && al_truthy(xac_regular_exec_p(head(paths)))) {
         head(paths)
     } else {
         xac_probe_exec(tail(paths))
@@ -3582,11 +3598,7 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
                 if (!opts.get("check-contracts").is_none()) {
                     true
                 } else {
-                    if (!opts.get("trace").is_none()) {
-                        true
-                    } else {
-                        al_or(opts.get("shake"), || al_or(opts.get("no-shake"), || opts.get("o2")))
-                    }
+                    (if (!opts.get("trace").is_none()) { true } else { opts.get("no-shake") })
                 }
             }
         );
@@ -3616,6 +3628,14 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             in_flags,
             vec!["--args", xac_air_full_prof_args(opts)],
             tail_2
+        ) } else { (if al_truthy(opts.get("o2")) { append(
+            vec![
+                compiler,
+                "--call",
+                (if al_truthy(is_a64) { "xa-compile-air-a64-to-elf-o2" } else { "xa-compile-air-m4b-elf-o2" })
+            ],
+            in_flags,
+            tail_2
         ) } else { append(
             vec![
                 compiler,
@@ -3628,7 +3648,7 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             ],
             in_flags,
             tail_2
-        ) }) });
+        ) }) }) });
         sys_exec(cmd, "")
     }
 }
@@ -5701,6 +5721,66 @@ pub fn xac_find_import_case(s: String, i: i64, last: i64, lead: i64) -> bool {
     }
 }
 
+/// Advance past a double-quoted string literal body starting at i, returning the index after the closing quote or -1 on EOF.
+pub fn xac_skip_str_body(s: String, i: i64, n: i64) -> i64 {
+    if (i >= n) {
+        -1
+    } else {
+        let c = al_at(s, i);
+        if (c == 34) {
+            al_wrap((i + 1))
+        } else if (c == 92) {
+            if (al_wrap((i + 1)) >= n) {
+                -1
+            } else {
+                xac_skip_str_body(s, al_wrap((i + 2)), n)
+            }
+        } else {
+            xac_skip_str_body(s, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Zero-allocation scan outside strings and ';' comments for '|', '\', or case-insensitive "import".
+pub fn xac_scan_code_import_loop(s: String, i: i64, n: i64, last: i64) -> bool {
+    if (i >= n) {
+        None
+    } else {
+        let c = al_at(s, i);
+        if (c == 34) {
+            let nxt = xac_skip_str_body(s, al_wrap((i + 1)), n);
+            if (nxt < 0) {
+                true
+            } else {
+                xac_scan_code_import_loop(s, nxt, n, last)
+            }
+        } else if (c == 59) {
+            let nl = bytes_find_byte(s, al_wrap((i + 1)), 10);
+            if (nl < 0) {
+                None
+            } else {
+                xac_scan_code_import_loop(s, al_wrap((nl + 1)), n, last)
+            }
+        } else if ((c == 124) || (c == 92)) {
+            true
+        } else if (((c == 105) || (c == 73)) &&
+            (i <= last) &&
+            ((bytes_u32_at(s, i) & 3755991007) == 1330662729) &&
+            ((bytes_u32_at(s, al_wrap((i + 2))) & 3755991007) == 1414680400)) {
+            true
+        } else {
+            xac_scan_code_import_loop(s, al_wrap((i + 1)), n, last)
+        }
+    }
+}
+
+/// Return nil when no '|', '\', or case-insensitive "import" occurs outside strings and comments, skipping full AST parse.
+pub fn xac_src_may_have_import_code_p(s: String) -> bool {
+    let n = s.len();
+    let st = xac_skip_shebang(s, n);
+    xac_scan_code_import_loop(s, st, n, al_wrap((n - 6)))
+}
+
 /// Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse.
 pub fn xac_may_have_import_p(s: Val) -> bool {
     if (!s.is_none()) {
@@ -6309,7 +6389,7 @@ pub fn xac_resolve_entry_deps(opts: XacOpts, entry_path: String) -> XacTagged<Va
         cons(sym("err"), lib_err)
     } else {
         let src = read_file(entry_path);
-        if (!al_truthy(xac_may_have_import_p(src))) {
+        if ((!al_truthy(xac_may_have_import_p(src))) || (!al_truthy(xac_src_may_have_import_code_p(src)))) {
             cons(sym("direct"), cons(entry_path, src))
         } else {
             xac_let_ok_with(e(cons(sym("err"), e)), (info(xac_scan_file_imports(entry_path, src)))(), {

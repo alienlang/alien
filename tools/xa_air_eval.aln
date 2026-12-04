@@ -3056,7 +3056,7 @@
                  ((xaire-err-p b1) b1)
                  ((xaire-err-p b2) b2)
                  ((xaire-err-p cr) cr)
-                 (t (xaire-ok (list 'term op (list (cdr cnd) (cdr b1) (cdr b2))))))))))
+                 (t (xaire-ok (list (xaire-inst-tag (car form) op) op (list (cdr cnd) (cdr b1) (cdr b2))))))))))
         ((equal op "jump")
          (let ((raw (cdr form)))
            (if (null raw)
@@ -3076,7 +3076,7 @@
                (cond
                  ((xaire-err-p br1) br1)
                  ((xaire-err-p cr) cr)
-                 (t (xaire-ok (list 'term op (list (cdr br1)) (nth 2 (cdr cr))))))))))
+                 (t (xaire-ok (list (xaire-inst-tag (car form) op) op (list (cdr br1)) (nth 2 (cdr cr))))))))))
         ((equal op "switch")
          (let ((raw (cdr form)))
            (if (fx< (xaire-list-len raw) 2)
@@ -3094,7 +3094,7 @@
                        (cond
                          ((xaire-err-p ar) ar)
                          ((xaire-err-p dr) dr)
-                         (t (xaire-ok (list 'term op (cons (cdr vr) (xaire-append (cdr ar) (list (cdr dr)))))))))
+                         (t (xaire-ok (list (xaire-inst-tag (car form) op) op (cons (cdr vr) (xaire-append (cdr ar) (list (cdr dr)))))))))
                      (let ((sr (xaire-split-switch-flat rest nil)))
                        (if (xaire-err-p sr)
                          sr
@@ -3104,7 +3104,7 @@
                            (cond
                              ((xaire-err-p ar) ar)
                              ((xaire-err-p dr) dr)
-                             (t (xaire-ok (list 'term op (cons (cdr vr) (xaire-append (cdr ar) (list (cdr dr))))))))))))))))))
+                             (t (xaire-ok (list (xaire-inst-tag (car form) op) op (cons (cdr vr) (xaire-append (cdr ar) (list (cdr dr))))))))))))))))))
         (t
          (let* ((split (xaire-split-tail-clauses (reverse (cdr form)) nil))
                 (ar (xaire-parse-op-args op (car split)))
@@ -3112,7 +3112,7 @@
            (cond
              ((xaire-err-p ar) ar)
              ((xaire-err-p cr) cr)
-             (t (xaire-ok (list 'term op (cdr ar) (nth 2 (cdr cr))))))))))))
+             (t (xaire-ok (list (xaire-inst-tag (car form) op) op (cdr ar) (nth 2 (cdr cr))))))))))))
 
 ;; Parses a block's instruction sequence and final terminator, rejecting empty blocks without a terminator.
 (def xaire-parse-blk-body ((xs xaae-any-list) (acc xaae-any-list)) -> xaae-parse-res
@@ -3402,59 +3402,59 @@
 (type xaae-state (vec any))
 
 ;; Reads slot 0 of engine state: the currently executing function record.
-(def xaire-st-fn ((st xaae-state)) -> xaae-any-list (vec-ref st 0))
+(defmacro xaire-st-fn (st) `(vec-ref ,st 0))
 ;; Reads slot 1 of engine state: the currently executing basic block record.
-(def xaire-st-blk ((st xaae-state)) -> xaae-any-list (vec-ref st 1))
+(defmacro xaire-st-blk (st) `(vec-ref ,st 1))
 ;; Reads slot 2 of engine state: the instruction index within the current block.
-(def xaire-st-pc ((st xaae-state)) -> i64 (vec-ref st 2))
+(defmacro xaire-st-pc (st) `(vec-ref ,st 2))
 ;; Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables).
-(def xaire-st-env ((st xaae-state)) -> xaae-env-map (vec-ref st 3))
+(defmacro xaire-st-env (st) `(vec-ref ,st 3))
 ;; Reads slot 4 of engine state: the explicit call-return frame stack.
-(def xaire-st-cstk ((st xaae-state)) -> xaae-any-list (vec-ref st 4))
+(def- xaire-st-cstk ((st xaae-state)) -> xaae-any-list (vec-ref st 4))
 ;; Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack.
-(def xaire-st-kstk ((st xaae-state)) -> xaae-any-list (vec-ref st 5))
+(def- xaire-st-kstk ((st xaae-state)) -> xaae-any-list (vec-ref st 5))
 ;; Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs.
-(def xaire-st-astk ((st xaae-state)) -> xaae-arena-stack (vec-ref st 6))
+(defmacro xaire-st-astk (st) `(vec-ref ,st 6))
 ;; Reads slot 7 of engine state: the next monotonic arena generation counter.
-(def xaire-st-ngen ((st xaae-state)) -> i64 (vec-ref st 7))
+(defmacro xaire-st-ngen (st) `(vec-ref ,st 7))
 ;; Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection.
-(def xaire-st-dgen ((st xaae-state)) -> xaae-gen-set (vec-ref st 8))
+(defmacro xaire-st-dgen (st) `(vec-ref ,st 8))
 ;; Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations.
-(def xaire-st-agen ((st xaae-state)) -> xaae-int-map (vec-ref st 9))
+(def- xaire-st-agen ((st xaae-state)) -> xaae-int-map (vec-ref st 9))
 ;; Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words.
-(def xaire-st-mem ((st xaae-state)) -> xaae-mem-map (vec-ref st 10))
+(defmacro xaire-st-mem (st) `(vec-ref ,st 10))
 ;; Reads slot 11 of engine state: the virtual heap bump pointer.
-(def xaire-st-hp ((st xaae-state)) (vec-ref st 11))
+(def- xaire-st-hp ((st xaae-state)) (vec-ref st 11))
 ;; Reads slot 12 of engine state: the simulated Thread Context slot map.
-(def xaire-st-tc ((st xaae-state)) -> xaae-mem-map (vec-ref st 12))
+(defmacro xaire-st-tc (st) `(vec-ref ,st 12))
 ;; Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`.
-(def xaire-st-fuel ((st xaae-state)) (vec-ref st 13))
+(defmacro xaire-st-fuel (st) `(vec-ref ,st 13))
 ;; Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`.
-(def xaire-st-cyc ((st xaae-state)) (vec-ref st 14))
+(def- xaire-st-cyc ((st xaae-state)) (vec-ref st 14))
 ;; Reads slot 15 of engine state: the module `(data ...)` label-to-value map.
-(def xaire-st-data ((st xaae-state)) -> xaae-str-map (vec-ref st 15))
+(defmacro xaire-st-data (st) `(vec-ref ,st 15))
 ;; Reads slot 16 of engine state: the module function-name-to-record map.
-(def xaire-st-fmap ((st xaae-state)) -> xaae-str-map (vec-ref st 16))
+(defmacro xaire-st-fmap (st) `(vec-ref ,st 16))
 ;; Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle.
-(def xaire-st-chkf ((st xaae-state)) -> bool (vec-ref st 17))
+(defmacro xaire-st-chkf (st) `(vec-ref ,st 17))
 ;; Reads slot 18 of engine state: the next monotonic call frame id counter.
-(def xaire-st-nfid ((st xaae-state)) -> i64 (vec-ref st 18))
+(def- xaire-st-nfid ((st xaae-state)) -> i64 (vec-ref st 18))
 ;; Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO.
-(def xaire-st-cfid ((st xaae-state)) -> i64 (vec-ref st 19))
+(def- xaire-st-cfid ((st xaae-state)) -> i64 (vec-ref st 19))
 ;; Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation.
-(def xaire-st-asize ((st xaae-state)) -> xaae-int-map (vec-ref st 20))
+(def- xaire-st-asize ((st xaae-state)) -> xaae-int-map (vec-ref st 20))
 ;; Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`.
-(def xaire-st-cur-clo ((st xaae-state)) (vec-ref st 21))
+(def- xaire-st-cur-clo ((st xaae-state)) (vec-ref st 21))
 
 ;; Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
-(def xaire-st-with-pc ((st xaae-state) (fn xaae-any-list) (blk xaae-any-list) (pc i64) (env xaae-env-map)) -> xaae-state
+(def- xaire-st-with-pc ((st xaae-state) (fn xaae-any-list) (blk xaae-any-list) (pc i64) (env xaae-env-map)) -> xaae-state
   (vec fn blk pc env (vec-ref st 4) (vec-ref st 5) (vec-ref st 6) (vec-ref st 7)
         (vec-ref st 8) (vec-ref st 9) (vec-ref st 10) (vec-ref st 11) (vec-ref st 12)
         (- (vec-ref st 13) 1) (+ (vec-ref st 14) 1) (vec-ref st 15) (vec-ref st 16)
         (vec-ref st 17) (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21)))
 
 ;; Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost.
-(def xaire-st-with-mem ((st xaae-state) (pc i64) (env xaae-env-map) (agen xaae-int-map) (mem xaae-mem-map) (hp any) (tc xaae-mem-map) (fuel-cost any) (asize xaae-int-map)) -> xaae-state
+(def- xaire-st-with-mem ((st xaae-state) (pc i64) (env xaae-env-map) (agen xaae-int-map) (mem xaae-mem-map) (hp any) (tc xaae-mem-map) (fuel-cost any) (asize xaae-int-map)) -> xaae-state
   (vec (vec-ref st 0) (vec-ref st 1) pc env (vec-ref st 4) (vec-ref st 5) (vec-ref st 6) (vec-ref st 7)
         (vec-ref st 8) agen mem hp tc (- (vec-ref st 13) fuel-cost) (+ (vec-ref st 14) fuel-cost)
         (vec-ref st 15) (vec-ref st 16) (vec-ref st 17) (vec-ref st 18) (vec-ref st 19) asize (vec-ref st 21)))
@@ -3473,34 +3473,34 @@
       (values t x)
       (values nil (list 'trap "type" (cat op ": expected f64, got " (xaire-format-val v)))))))
 
-;; Evaluates a single parsed AIR operand (SSA var, immediate, or data label) in the current environment.
-(def xaire-eval-op ((op xaae-any-list) (env xaae-env-map) (mod-data xaae-str-map) (valtypes xaae-str-map))
-  (let ((tag (car op)))
-    (cond
-      ((eq tag 'var)
-       (let* ((nm (nth 1 op))
-              (v (get env nm)))
-         (if (or v (has env nm))
-           (values t v)
-           (values nil (list 'trap "user" (cat "undefined SSA variable: " nm))))))
-      ((eq tag 'imm-i)
-       (values t (xaire-mk-i64 (nth 1 op))))
-      ((eq tag 'imm-f)
-       (values t (xaire-mk-f64 (nth 1 op))))
-      ((eq tag 'imm-nil) (values t nil))
-      ((eq tag 'imm-t) (values t t))
-      ((eq tag 'imm-sym) (values t (sym (nth 1 op))))
-      ((eq tag 'imm-str) (values t (nth 1 op)))
-      ((eq tag 'imm-quote) (values t (nth 1 op)))
-      ((eq tag 'imm-data)
-       (let ((lbl (nth 1 op)))
-         (if (has mod-data lbl)
-           (values t (get mod-data lbl))
-           (values nil (list 'trap "user" (cat "unknown data label: " lbl))))))
-      (t (values nil (list 'trap "user" (cat "cannot evaluate operand " (format-sexp op))))))))
+;; Marks a failed environment lookup without confusing it with a bound AIR nil value.
+(def- xaire-missing-operand () nil)
+
+;; Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps.
+(def- xaire-eval-op ((op xaae-any-list) (env xaae-env-map) (mod-data xaae-str-map) (valtypes xaae-str-map))
+  (case (car op)
+    (var
+     (let* ((nm (cadr op))
+            (v (get-or env nm xaire-missing-operand)))
+       (if (eq v xaire-missing-operand)
+         (values nil (list 'trap "user" (cat "undefined SSA variable: " nm)))
+         (values t v))))
+    (imm-i (values t (xaire-mk-i64 (cadr op))))
+    (imm-f (values t (xaire-mk-f64 (cadr op))))
+    (imm-nil (values t nil))
+    (imm-t (values t t))
+    (imm-sym (values t (sym (cadr op))))
+    ((imm-str imm-quote) (values t (cadr op)))
+    (imm-data
+     (let* ((lbl (cadr op))
+            (v (get-or mod-data lbl xaire-missing-operand)))
+       (if (eq v xaire-missing-operand)
+         (values nil (list 'trap "user" (cat "unknown data label: " lbl)))
+         (values t v))))
+    (else (values nil (list 'trap "user" (cat "cannot evaluate operand " (format-sexp op)))))))
 
 ;; Collects long operand lists without growing the host stack, trapping at the first undefined operand.
-(def xaire-eval-ops-loop ((ops xaae-any-list) (env xaae-env-map) (mod-data xaae-str-map) (valtypes xaae-str-map) (acc xaae-any-list))
+(def- xaire-eval-ops-loop ((ops xaae-any-list) (env xaae-env-map) (mod-data xaae-str-map) (valtypes xaae-str-map) (acc xaae-any-list))
   (if (null ops)
     (values t (reverse acc))
     (bind (ok v) (xaire-eval-op (car ops) env mod-data valtypes)
@@ -3509,7 +3509,7 @@
         (xaire-eval-ops-loop (cdr ops) env mod-data valtypes (cons v acc))))))
 
 ;; Build the common zero-, one- and two-operand lists directly, preserving left-to-right traps.
-(def xaire-eval-ops ((ops xaae-any-list) (env xaae-env-map) (mod-data xaae-str-map) (valtypes xaae-str-map))
+(def- xaire-eval-ops ((ops xaae-any-list) (env xaae-env-map) (mod-data xaae-str-map) (valtypes xaae-str-map))
   (if (null ops)
     (values t nil)
     (bind (ok a) (xaire-eval-op (car ops) env mod-data valtypes)
@@ -3536,7 +3536,7 @@
       (t "val"))))
 
 ;; Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
-(def xaire-bind-params-env ((params xaae-any-list) (vals xaae-any-list) (env xaae-env-map) (ctx str))
+(def- xaire-bind-params-env ((params xaae-any-list) (vals xaae-any-list) (env xaae-env-map) (ctx str))
   (cond
     ((and (null params) (null vals)) (values t env))
     ((or (null params) (null vals))
@@ -3570,21 +3570,28 @@
          (if (null ok2) (values nil err) (values t nenv)))))))
 
 ;; Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
-(def xaire-bind-dsts-loop ((dsts xaae-any-list) (vals xaae-any-list) (env xaae-env-map) (facts xaae-any-list) (chk-facts bool) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
+(def- xaire-bind-dsts-loop ((dsts xaae-any-list) (vals xaae-any-list) (env xaae-env-map) (facts xaae-any-list) (chk-facts bool) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
   (cond
     ((null dsts) (values t env))
     ((null vals) (values nil (list 'trap "arity" (cat ctx ": missing return value"))))
     (t
      (let* ((d (car dsts))
-            (nm (nth 0 d))
+            (nm (car d))
             (v (car vals))
-            (env1 (put env nm v)))
-       (if (and chk-facts (not (null facts)))
-         (bind (ok err) (xaire-check-facts-list v facts env1 dead-gens mem (cat ctx " dst " nm))
-           (if (null ok)
-             (values nil err)
-             (xaire-bind-dsts-loop (cdr dsts) (cdr vals) env1 nil chk-facts dead-gens mem ctx)))
-         (xaire-bind-dsts-loop (cdr dsts) (cdr vals) env1 nil chk-facts dead-gens mem ctx))))))
+            (env1 (put env nm v))
+            (rest (cdr dsts)))
+       (cond
+         ((and chk-facts (not (null facts)))
+          (bind (ok err)
+            (xaire-check-facts-list v facts env1 dead-gens mem (cat ctx " dst " nm))
+            (cond
+              ((null ok) (values nil err))
+              ((null rest) (values t env1))
+              (t
+               (xaire-bind-dsts-loop rest (cdr vals) env1 nil chk-facts dead-gens mem ctx)))))
+         ((null rest) (values t env1))
+         (t
+          (xaire-bind-dsts-loop rest (cdr vals) env1 nil chk-facts dead-gens mem ctx)))))))
 
 ;; Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
 (def xaire-jump-to-blk ((st xaae-state) (fn xaae-any-list) (bname str) (edge-arg-ops xaae-any-list))
@@ -6904,7 +6911,7 @@
     (xaire-save-result-count env 'xaire-call-results (nth 0 (car dsts)) (xaire-list-len rvals))))
 
 ;; Returns engine state with its Thread Context slot map replaced, preserving all other fields.
-(def xaire-st-with-tc ((st xaae-state) (ntc xaae-mem-map)) -> xaae-state
+(def- xaire-st-with-tc ((st xaae-state) (ntc xaae-mem-map)) -> xaae-state
   (vec (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5) (vec-ref st 6) (vec-ref st 7)
         (vec-ref st 8) (vec-ref st 9) (vec-ref st 10) (vec-ref st 11) ntc (vec-ref st 13) (vec-ref st 14) (vec-ref st 15)
         (vec-ref st 16) (vec-ref st 17) (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21)))
@@ -7168,7 +7175,7 @@
     (t (xaire-flatten-apply-args (cdr args) dgen mem (cons (car args) acc)))))
 
 ;; Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
-(def xaire-exec-inst ((inst xaae-any-list) (st xaae-state)) (!io !try)
+(def- xaire-exec-inst ((inst xaae-any-list) (st xaae-state)) (!io !try)
   (let* ((dsts (nth 1 inst))
          (op (nth 2 inst))
          (args (nth 3 inst))
@@ -8319,7 +8326,7 @@
 
 ;; Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 ;; `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
-(def xaire-exec-term ((term xaae-any-list) (st xaae-state)) (!io !try)
+(def- xaire-exec-term ((term xaae-any-list) (st xaae-state)) (!io !try)
   (let* ((op (nth 1 term))
          (args (nth 2 term))
          (fn (xaire-st-fn st))
@@ -8330,8 +8337,8 @@
          (chkf (xaire-st-chkf st))
          (mdata (xaire-st-data st))
          (fmap (xaire-st-fmap st)))
-    (cond
-      ((equal op "jump")
+    (case (car term)
+      (jump
        (if (or (< (xaire-list-len args) 1) (not (eq (car (nth 0 args)) 'blk-ref)))
          (values nil (list 'trap "arity" "jump expects block ref"))
          (let* ((bref (nth 0 args))
@@ -8345,7 +8352,7 @@
                          (xaire-save-result-count env 'xaire-join-results bname count)))))
            (xaire-jump-to-blk nst fn bname bargs))))
 
-      ((equal op "br")
+      (br
        (if (< (xaire-list-len args) 3)
          (values nil (list 'trap "arity" "br expects cond and 2 targets"))
          (bind (ok cnd) (xaire-eval-op (nth 0 args) env mdata vt)
@@ -8354,7 +8361,7 @@
              (let ((bref (if (xaire-b1-true-p cnd) (nth 1 args) (nth 2 args))))
                (xaire-jump-to-blk st fn (nth 1 bref) (nth 2 bref)))))))
 
-      ((equal op "switch")
+      (switch
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "switch expects scrutinee"))
          (bind (ok v0) (xaire-eval-op (nth 0 args) env mdata vt)
@@ -8368,7 +8375,7 @@
                      (values nil (list 'trap "bounds" "switch: no default block"))
                      (xaire-jump-to-blk st fn (nth 1 bref) (nth 2 bref))))))))))
 
-      ((equal op "ret")
+      (ret
        (bind (ok vals) (xaire-eval-ops args env mdata vt)
          (if (null ok)
            (values nil vals)
@@ -8416,7 +8423,7 @@
                                       (- (vec-ref st 13) 1) (+ (vec-ref st 14) 1) mdata fmap chkf
                                       (vec-ref st 18) rfid (vec-ref st 20) rclo)))))))))))))))
 
-      ((or (equal op "tailcall") (equal op "tailcall.u"))
+      ((tailcall tailcall.u)
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))
          (values nil (list 'trap "arity" (cat op " expects callee")))
          (let* ((cname (nth 1 (nth 0 args)))
@@ -8427,7 +8434,7 @@
              (bind (ok vals) (xaire-eval-ops (cdr args) env mdata vt)
                (if (null ok) (values nil vals) (xaire-exec-call callee vals nil t (xaire-push-tail-rg rg st))))))))
 
-      ((equal op "tailcall.clo")
+      (tailcall.clo
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "tailcall.clo expects closure"))
          (let ((rg (xaire-term-retguard (nth 3 term))))
@@ -8436,7 +8443,7 @@
                (values nil vals)
                (xaire-exec-clo-call (car vals) (cdr vals) nil t (xaire-push-tail-rg rg st)))))))
 
-      ((equal op "tailcall.rt")
+      (tailcall.rt
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))
          (values nil (list 'trap "arity" "tailcall.rt expects runtime fn"))
          (let ((cfid (xaire-st-cfid st))
@@ -8472,7 +8479,7 @@
                     (bind (okr rvals) (xaire-call-rt rname vals st1)
                       (if (null okr) (values nil rvals) (xaire-return-rvals rvals nil t st1)))))))))))
 
-      ((equal op "h.catch-ret")
+      (h.catch-ret
        (if (null (xaire-st-kstk st))
          (values nil (list 'trap "user" "h.catch-ret with no active catch frame"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -8528,7 +8535,7 @@
                                      (- (vec-ref st 13) 1) (+ (vec-ref st 14) 1) mdata fmap chkf
                                      (vec-ref st 18) target-fid nasize sclo))))))))))))))
 
-      ((equal op "trap")
+      (trap
        (let ((kind (if (and (pairp args) (stringp (nth 1 (nth 0 args)))) (nth 1 (nth 0 args)) "user")))
          (bind (ok rvals)
            (if (pairp args) (xaire-eval-ops (cdr args) env mdata vt) (values t nil))
@@ -8541,7 +8548,7 @@
                   (values nil parts)
                   (values nil (list 'trap kind (xaire-join-sp parts))))))))))
 
-      ((equal op "h.case")
+      (h.case
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "h.case expects scrutinee"))
          (bind (ok v0) (xaire-eval-op (nth 0 args) env mdata vt)
@@ -8555,10 +8562,10 @@
                      (values nil (list 'trap "bounds" "h.case: no matching arm and no default"))
                      (xaire-jump-to-blk st fn (nth 1 bref) (nth 2 bref))))))))))
 
-      ((equal op "unreachable")
+      (unreachable
        (values nil (list 'trap "user" "reached unreachable")))
 
-      (t (values nil (list 'trap "user" (cat "unsupported terminator: " op)))))))
+      (else (values nil (list 'trap "user" (cat "unsupported terminator: " op)))))))
 
 ;; Unwinds the call stack down to the frame owning a `h.catch-ret` target handler, never crossing a `'try-frame`.
 (def xaire-unwind-cstk-to ((cstk xaae-any-list) (target-fid i64)) -> xaae-any-list
@@ -8584,7 +8591,7 @@
           (xaire-fmt-trap-vals (cdr vals) dgen mem (cons s acc)))))))
 
 ;; Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
-(def xaire-step-loop ((st xaae-state)) (!io !try)
+(def- xaire-step-loop ((st xaae-state)) (!io !try)
   (if (<= (xaire-st-fuel st) 0)
     (values (list 'trap "fuel" "fuel limit exhausted") (xaire-st-tc st))
     (let* ((blk (xaire-st-blk st))
@@ -8739,7 +8746,7 @@
     (t (cat "(fact-fail " (cat (format-sexp (nth 1 res)) ")")))))
 
 ;; Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
-(def xaire-st-check ((name str) (src str) (fn (? str)) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (acc xaae-st-list)) -> xaae-st-list (!io !try)
+(def- xaire-st-check ((name str) (src str) (fn (? str)) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (acc xaae-st-list)) -> xaae-st-list (!io !try)
   (bind ((res xaae-any-list) (_out str)) (xaire-run-src-io src fn args fuel chk)
     (let* ((tag (car res))
            (pass
@@ -8754,7 +8761,7 @@
       (cons (vec name pass (xaire-res-ok-str res) exp-val) acc))))
 
 ;; Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
-(def xaire-st-check-io ((name str) (src str) (fn (? str)) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (exp-out str) (acc xaae-st-list)) -> xaae-st-list (!io !try)
+(def- xaire-st-check-io ((name str) (src str) (fn (? str)) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (exp-out str) (acc xaae-st-list)) -> xaae-st-list (!io !try)
   (bind ((res xaae-any-list) (out str)) (xaire-run-src-io src fn args fuel chk)
     (let* ((tag (car res))
            (res-ok

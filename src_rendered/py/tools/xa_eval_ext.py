@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1037 fns, 0 structs | 142 effectful]
+# [Alien pure view (python) | 1043 fns, 0 structs | 142 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -344,8 +344,10 @@ def xae_futurep(v) -> bool:
         else None
     )
 
-# genv = (vec bindings node peers crashed is-child structs stash env-id depth ctr chk fcache barrier try-depth nest-try)
+# genv slots: bindings, node, peers, crashed, child, structs, stash, env-id, depth, contracts,
+# pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode.
 # Reads the global symbol-to-value binding map from evaluator state.
+# local
 def xae_genv_bindings(genv: list[Any]) -> XaeSymMap:
     return al_at(genv, 0)
 
@@ -369,10 +371,6 @@ def xae_genv_is_child(genv: list[Any]) -> bool:
 def xae_genv_structs(genv: list[Any]) -> XaeSymMap:
     return al_at(genv, 5)
 
-# Tests whether the current evaluator environment has registered any unboxed raw-i64 or raw-f64 struct type.
-def xae_genv_has_raw_p(genv: list[Any]) -> bool:
-    return al_bool((sym("__xae_has_raw_struct__") in xae_genv_structs(genv)))
-
 # Reads the selective-receive mailbox stash of unmatched actor messages.
 def xae_genv_stash(genv: list[Any]) -> list[Any]:
     return al_at(genv, 6)
@@ -387,6 +385,7 @@ def xae_genv_pure_p(genv: list[Any]) -> bool:
     return (pairp(gid) and al_eq(head(gid), sym("pure-env")))
 
 # Reads the current non-tail evaluation nesting depth for recursion-limit enforcement.
+# local
 def xae_genv_depth(genv: list[Any]) -> int:
     return al_at(genv, 8)
 
@@ -419,8 +418,14 @@ def xae_genv_arena_depth(genv: list[Any]) -> int:
     return al_at(genv, 15)
 
 # Returns non-zero once any hot pure builtin has been globally redefined, disabling direct fast paths.
+# local
 def xae_genv_hot_redef(genv: list[Any]) -> int:
     return al_at(genv, 16)
+
+# Only certified closed CLI programs may omit raw-wrapper reconciliation in native HAMT operations.
+# local
+def xae_genv_plain_maps_p(genv: list[Any]) -> bool:
+    return al_eq(al_at(genv, 17), sym("plain-maps"))
 
 # Returns updated evaluator state with a replaced global binding map.
 def xae_genv_with_bindings(genv: list[Any], nb: XaeSymMap) -> list[Any]:
@@ -501,6 +506,7 @@ def xae_unbound_sentinel():
     return None
 
 # Resolves lexical and global bindings before falling back to the unbound t/nil constants.
+# local
 def xae_env_lookup(sym_2: str, lenv: XaeLenv, genv: list[Any]):
     ent = xae_lenv_find(sym_2, lenv)
     if al_truthy(ent):
@@ -519,7 +525,7 @@ def xae_env_lookup(sym_2: str, lenv: XaeLenv, genv: list[Any]):
 # Returns t iff sym is one of the hot pure builtins eligible for unshadowed direct dispatch in xae-eval-special-d.
 def xae_hot_bi_p(sym_2: str) -> bool:
     __xar_case_k = sym_2
-    if al_equal(__xar_case_k, sym("=")) or al_equal(__xar_case_k, sym("-")) or al_equal(__xar_case_k, sym("+")) or al_equal(__xar_case_k, sym("*")) or al_equal(__xar_case_k, sym("<")) or al_equal(__xar_case_k, sym(">")) or al_equal(__xar_case_k, sym("<=")) or al_equal(__xar_case_k, sym(">=")) or al_equal(__xar_case_k, sym("cons")) or al_equal(__xar_case_k, sym("car")) or al_equal(__xar_case_k, sym("cdr")) or al_equal(__xar_case_k, sym("list")) or al_equal(__xar_case_k, sym("apply")) or al_equal(__xar_case_k, sym("funcall")) or al_equal(__xar_case_k, sym("null")) or al_equal(__xar_case_k, sym("not")) or al_equal(__xar_case_k, sym("eq")) or al_equal(__xar_case_k, sym("fx+")) or al_equal(__xar_case_k, sym("fx-")) or al_equal(__xar_case_k, sym("fx=")) or al_equal(__xar_case_k, sym("fx<")) or al_equal(__xar_case_k, sym("fx>")) or al_equal(__xar_case_k, sym("fx<=")) or al_equal(__xar_case_k, sym("fx>=")) or al_equal(__xar_case_k, sym("f64+")) or al_equal(__xar_case_k, sym("f64-")):
+    if al_equal(__xar_case_k, sym("=")) or al_equal(__xar_case_k, sym("-")) or al_equal(__xar_case_k, sym("+")) or al_equal(__xar_case_k, sym("*")) or al_equal(__xar_case_k, sym("<")) or al_equal(__xar_case_k, sym(">")) or al_equal(__xar_case_k, sym("<=")) or al_equal(__xar_case_k, sym(">=")) or al_equal(__xar_case_k, sym("cons")) or al_equal(__xar_case_k, sym("car")) or al_equal(__xar_case_k, sym("cdr")) or al_equal(__xar_case_k, sym("list")) or al_equal(__xar_case_k, sym("apply")) or al_equal(__xar_case_k, sym("funcall")) or al_equal(__xar_case_k, sym("null")) or al_equal(__xar_case_k, sym("not")) or al_equal(__xar_case_k, sym("eq")) or al_equal(__xar_case_k, sym("fx+")) or al_equal(__xar_case_k, sym("fx-")) or al_equal(__xar_case_k, sym("fx=")) or al_equal(__xar_case_k, sym("fx<")) or al_equal(__xar_case_k, sym("fx>")) or al_equal(__xar_case_k, sym("fx<=")) or al_equal(__xar_case_k, sym("fx>=")) or al_equal(__xar_case_k, sym("f64+")) or al_equal(__xar_case_k, sym("f64-")) or al_equal(__xar_case_k, sym("byte")):
         return True
     else:
         return None
@@ -1103,12 +1109,12 @@ def xae_scan_str(s: str, idx: int, n: int, seg_start: int, acc: XaeStrList, term
             return xae_scan_str(s, al_wrap((idx + 1)), n, seg_start, acc, term)
 
 # Token kinds: 1=LPAREN, 2=RPAREN, 3=QUOTE, 4=STR, 5=ATOM, 6=HASH_LPAREN, 7=QUASIQUOTE, 8=UNQUOTE, 9=UNQUOTE_SPLICING, 10=|SYMBOL|
-# Lexes complete input before parsing so a later lexical error still takes precedence over a structural error.
+# Lexes complete input in reverse order so lexical errors still take precedence over structural errors.
 # local
 def xae_tok_loop(s: str, start: int, n: int, acc: XaeTaggedList) -> XaeTaggedList:
     idx = bytes_skip_ws(s, start)
     if (idx >= n):
-        return reverse(acc)
+        return acc
     else:
         cc = al_at(s, idx)
         next = al_wrap((idx + 1))
@@ -1310,15 +1316,18 @@ def xae_close_frame(fkind: int, ritems: list[Any]):
         return xae_fix_dots(ritems, None)
 
 # Wraps a completed datum in any pending prefix quotes and appends it to the active parser frame.
+# local
 def xae_parse_attach(val, stk: list[list[Any]], kstk: list[int], qstk: list[list[int]], toks: XaeTaggedList) -> list[Any]:
     qs = head(qstk)
-    w = xae_wrap_quotes((xae_undot(val) if (not (qs is None)) else val), qs)
-    nstk = cons(cons(w, head(stk)), tail(stk))
-    nqstk = cons(None, tail(qstk))
-    return xae_parse_loop(toks, nstk, kstk, nqstk)
+    if (qs is None):
+        return xae_parse_loop(toks, cons(cons(val, head(stk)), tail(stk)), kstk, qstk)
+    else:
+        w = xae_wrap_quotes(xae_undot(val), qs)
+        return xae_parse_loop(toks, cons(cons(w, head(stk)), tail(stk)), kstk, cons(None, tail(qstk)))
 
 # kstk kinds: 0=TOP, 1=LIST, 2=VEC
 # Iterative shift-reduce S-expression parser enforcing balanced frames, quotes, and dotted-pair rules.
+# local
 def xae_parse_loop(toks: XaeTaggedList, stk: list[list[Any]], kstk: list[int], qstk: list[list[int]]) -> list[Any]:
     if (toks is None):
         if (pairp(tail(stk)) or (not (head(qstk) is None))):
@@ -1358,11 +1367,11 @@ def xae_parse_loop(toks: XaeTaggedList, stk: list[list[Any]], kstk: list[int], q
         else:
             return xae_parse_attach(xae_parse_atom(val), stk, kstk, qstk, rem)
 
-# The compiler merges identical string / BigInt literals into one constant, so
-# (eq "ab" "ab") is t in compiled code: intern literals per source text.
+# Interns string and BigInt literals for eq parity while restoring the reversed tokens to source order.
+# local
 def xae_intern_toks(toks: XaeTaggedList, m: dict[Any, Any], acc: XaeTaggedList) -> XaeTaggedList:
     if (toks is None):
-        return reverse(acc)
+        return acc
     else:
         tok = head(toks)
         kind = head(tok)
@@ -2029,6 +2038,7 @@ def xae_eval_nt_raw(expr, lenv, genv):
     return xae_eval_nt_raw_d(expr, lenv, genv, xae_genv_depth(genv))
 
 # Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
+# local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_nt_d(expr, lenv, genv, d: int):
     if symbolp(expr):
@@ -2105,6 +2115,7 @@ def xae_eval_args_loop_d(exprs, lenv, genv, d: int, acc):
         return xae_raise("Malformed argument list")
 
 # Builds short (0..3) call argument lists directly with unboxed depth `d`, preserving left-to-right effects and errors.
+# local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_args_d(exprs, lenv, genv, d: int):
     if (exprs is None):
@@ -2466,6 +2477,7 @@ def xae_bind_params_fast(params: XaeSymList, args: list[Any], lenv: XaeLenv, fn_
         return xae_bind_params_loop(params, args, lenv, fn_name, 0)
 
 # Dispatches the hottest pure builtins directly without syncing depth into genv, falling back to xae-dispatch-builtin.
+# local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_dispatch_builtin_d(bname: str, arg_vals, genv, d: int):
     __xar_case_k = bname
@@ -2541,6 +2553,7 @@ def xae_dispatch_builtin_d(bname: str, arg_vals, genv, d: int):
         return (v, xae_unsync_depth(genv, g_sync, ng))
 
 # Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
+# local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_apply_tail_d(fn, arg_vals, genv, d: int):
     if (not al_truthy(functionp(fn))):
@@ -5363,10 +5376,7 @@ def xae_eval_defstruct(args, genv):
         predsym = string_to_symbol((nstr + "-p"))
         _rm = xae_chk_reserved_name(mksym)
         _rp = xae_chk_reserved_name(predsym)
-        smap1 = (
-            lambda s0:
-                (s0 if (raw_kind is None) else map_put(s0, sym("__xae_has_raw_struct__"), True))
-        )(map_put(map_put(map_put(smap0, sname, cons(tag, nf)), string_to_symbol(("__raw_tag:" + str(tag))), raw_kind), string_to_symbol(("__stype:" + nstr)), True))
+        smap1 = map_put(map_put(map_put(smap0, sname, cons(tag, nf)), string_to_symbol(("__raw_tag:" + str(tag))), raw_kind), string_to_symbol(("__stype:" + nstr)), True)
         g1 = xae_genv_with_structs(genv, smap1)
         g2 = xae_env_define_global(mksym, (
             xae_make_clo_t(fields, [cons(sym("__xae_b_vec"), cons([sym("quote"), tag], fields))], None, g1, str(mksym), None, None, None, xae_opt_pts(cpts), None)
@@ -5796,6 +5806,7 @@ def xae_shielded_bi_alias_name(s: str):
         return None
 
 # Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
+# local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_call_slow(hd, args, lenv, genv, d: int):
     bn = xae_shielded_bi_alias_name(str(hd))
@@ -5811,14 +5822,29 @@ def xae_eval_call_slow(hd, args, lenv, genv, d: int):
         return xae_apply_tail_d(fn, arg_vals, ng1, d)
 
 # Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
+# local
 def xae_hot_unshadowed_p(hd: str, lenv: XaeLenv, genv: list[Any]) -> bool:
     return (al_bool(al_num_eq(xae_genv_hot_redef(genv), 0)) and al_bool((xae_lenv_find(hd, lenv) is None)))
 
 # Dispatches Alien special forms via O(1) `case` with explicit unboxed depth `d`, preserving Wave 1+2 typing and direct unshadowed hot-builtin fast paths.
+# local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_special_d(hd, args, lenv, genv, d: int):
     __xar_case_k = hd
-    if al_equal(__xar_case_k, sym("if")):
+    if al_equal(__xar_case_k, sym("byte")):
+        if (pairp(args) and
+            pairp(tail(args)) and
+            (tail(tail(args)) is None) and
+            al_truthy(xae_hot_unshadowed_p(sym("byte"), lenv, genv))):
+            a, ng1 = xae_eval_nt_d(head(args), lenv, genv, d)
+            b, ng2 = xae_eval_nt_d(head(tail(args)), lenv, ng1, d)
+            if (stringp(a) and numberp(b) and (b >= 0) and (b < al_len(a))):
+                return (al_at(a, b), ng2)
+            else:
+                return (xae_b_byte([a, b], ng2), ng2)
+        else:
+            return xae_eval_call_slow(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, sym("if")):
         if ((not pairp(args)) or
             (not pairp(tail(args))) or
             (pairp(tail(tail(args))) and (not (tail(tail(tail(args))) is None)))):
@@ -6687,6 +6713,7 @@ def xae_eval_thread_steps(steps, val, lenv, genv):
     return xae_eval_thread_steps_d(steps, val, lenv, genv, xae_genv_depth(genv))
 
 # Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
+# local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_raw_d(expr, lenv, genv, d: int):
     if symbolp(expr):
@@ -6975,6 +7002,7 @@ def xae_f32_vec_has_nan_p(v: list[float], i: int, n: int) -> bool:
         return xae_f32_vec_has_nan_p(v, al_wrap((i + 1)), n)
 
 # Iteratively tests whether a value graph contains any IEEE NaN (DAG-safe via an eq-identity table).
+# local
 def xae_has_nan_loop(stk: list[Any], seen: dict[Any, Any]) -> bool:
     if (stk is None):
         return None
@@ -7015,7 +7043,9 @@ def xae_has_nan_loop(stk: list[Any], seen: dict[Any, Any]) -> bool:
         else:
             return xae_has_nan_loop(rem, seen)
 
-# Fast-path check for whether a value contains any IEEE NaN (O(1) for non-float scalars, plain host maps, and nan-maps).
+# The root of the walk has no pending siblings. Peel unary spines without building an identity table;
+# a real fork still uses the DAG-aware worklist so repeated branches are not expanded exponentially.
+# local
 def xae_has_nan_p(v) -> bool:
     if ((v is None) or
         numberp(v) or
@@ -7031,6 +7061,12 @@ def xae_has_nan_p(v) -> bool:
         return None
     elif f64p(v):
         return al_bool((not al_num_eq(v, v)))
+    elif (pairp(v) and (tail(v) is None)):
+        return xae_has_nan_p(head(v))
+    elif (vecp(v) and al_num_eq(al_len(v), 1)):
+        return xae_has_nan_p(al_at(v, 0))
+    elif (vecp(v) and al_num_eq(al_len(v), 2) and numberp(al_at(v, 1))):
+        return xae_has_nan_p(al_at(v, 0))
     elif al_truthy(xae_nan_map_p(v)):
         return True
     else:
@@ -7046,10 +7082,12 @@ def xae_host_map_vals_have_nan_p(m: dict[Any, Any], ks: list[Any]) -> bool:
         return xae_host_map_vals_have_nan_p(m, tail(ks))
 
 # Looks up non-NaN key k in a host map m with raw-struct-vs-vec structural key parity, returning default on miss.
-def xae_host_map_get_eq(m: dict[Any, Any], k, default):
+def xae_host_map_get_eq(m: dict[Any, Any], k, default, plain: bool):
     hit = al_map_get_or(m, k, xae_unbound_sentinel)
     if (not al_eq(hit, xae_unbound_sentinel)):
         return hit
+    elif al_truthy(plain):
+        return default
     elif al_truthy(xae_raw_struct_p(k)):
         h2 = al_map_get_or(m, xae_raw_struct_inner(k), xae_unbound_sentinel)
         if (not al_eq(h2, xae_unbound_sentinel)):
@@ -7066,19 +7104,21 @@ def xae_host_map_get_eq(m: dict[Any, Any], k, default):
         return default
 
 # Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec and IEEE NaN key parity.
-def xae_map_get_eq(m, k, default):
+def xae_map_get_eq(m, k, default, plain: bool):
     if al_truthy(xae_has_nan_p(k)):
         return default
     else:
-        return xae_host_map_get_eq((xae_nan_map_base(m) if al_truthy(xae_nan_map_p(m)) else m), k, default)
+        return xae_host_map_get_eq((xae_nan_map_base(m) if al_truthy(xae_nan_map_p(m)) else m), k, default, plain)
 
 # Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs).
-def xae_map_has_eq(m, k) -> bool:
-    return al_bool((not al_eq(xae_map_get_eq(m, k, xae_unbound_sentinel), xae_unbound_sentinel)))
+def xae_map_has_eq(m, k, plain: bool) -> bool:
+    return al_bool((not al_eq(xae_map_get_eq(m, k, xae_unbound_sentinel, plain), xae_unbound_sentinel)))
 
 # Inserts non-NaN key k -> v into host map m while replacing any existing key structurally equal to k.
-def xae_host_map_put_eq(m: dict[Any, Any], k, v) -> dict[Any, Any]:
-    if (k in m):
+def xae_host_map_put_eq(m: dict[Any, Any], k, v, plain: bool) -> dict[Any, Any]:
+    if (al_truthy(plain) or (not (pairp(k) or vecp(k) or mapp(k)))):
+        return map_put(m, k, v)
+    elif (k in m):
         return map_put(m, k, v)
     elif al_truthy(xae_raw_struct_p(k)):
         iv = xae_raw_struct_inner(k)
@@ -7096,14 +7136,14 @@ def xae_host_map_put_eq(m: dict[Any, Any], k, v) -> dict[Any, Any]:
         return map_put(m, k, v)
 
 # Inserts k -> v into map m, maintaining the invariant that a map is a nan-map iff it contains any NaN key or value.
-def xae_map_put_eq(m, k, v):
+def xae_map_put_eq(m, k, v, plain: bool):
     if al_truthy(xae_has_nan_p(k)):
         if al_truthy(xae_nan_map_p(m)):
             return xae_make_nan_map(xae_nan_map_base(m), cons(cons(k, v), xae_nan_map_entries(m)))
         else:
             return xae_make_nan_map(m, [cons(k, v)])
     elif al_truthy(xae_nan_map_p(m)):
-        nbase = xae_host_map_put_eq(xae_nan_map_base(m), k, v)
+        nbase = xae_host_map_put_eq(xae_nan_map_base(m), k, v, plain)
         entries = xae_nan_map_entries(m)
         if ((not (entries is None)) or
             al_truthy(xae_has_nan_p(v)) or
@@ -7112,13 +7152,15 @@ def xae_map_put_eq(m, k, v):
         else:
             return nbase
     elif al_truthy(xae_has_nan_p(v)):
-        return xae_make_nan_map(xae_host_map_put_eq(m, k, v), None)
+        return xae_make_nan_map(xae_host_map_put_eq(m, k, v, plain), None)
     else:
-        return xae_host_map_put_eq(m, k, v)
+        return xae_host_map_put_eq(m, k, v, plain)
 
 # Removes any key structurally equal to non-NaN key k from host map m.
-def xae_host_map_del_eq(m: dict[Any, Any], k) -> dict[Any, Any]:
-    if (k in m):
+def xae_host_map_del_eq(m: dict[Any, Any], k, plain: bool) -> dict[Any, Any]:
+    if (al_truthy(plain) or (not (pairp(k) or vecp(k) or mapp(k)))):
+        return map_del(m, k)
+    elif (k in m):
         return map_del(m, k)
     elif al_truthy(xae_raw_struct_p(k)):
         iv = xae_raw_struct_inner(k)
@@ -7136,13 +7178,13 @@ def xae_host_map_del_eq(m: dict[Any, Any], k) -> dict[Any, Any]:
         return m
 
 # Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain.
-def xae_map_del_eq(m, k):
+def xae_map_del_eq(m, k, plain: bool):
     if al_truthy(xae_has_nan_p(k)):
         return m
     elif al_truthy(xae_nan_map_p(m)):
         base = xae_nan_map_base(m)
         entries = xae_nan_map_entries(m)
-        nbase = xae_host_map_del_eq(base, k)
+        nbase = xae_host_map_del_eq(base, k, plain)
         if al_eq(nbase, base):
             return m
         elif ((not (entries is None)) or al_truthy(xae_host_map_vals_have_nan_p(nbase, map_keys(nbase)))):
@@ -7150,19 +7192,23 @@ def xae_map_del_eq(m, k):
         else:
             return nbase
     else:
-        return xae_host_map_del_eq(m, k)
+        return xae_host_map_del_eq(m, k, plain)
 
 # Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key.
-def xae_push_eq_map(ma: dict[Any, Any], mb: dict[Any, Any], ks: list[Any], nd: int, stk: list[Any]):
+def xae_push_eq_map(ma: dict[Any, Any], mb: dict[Any, Any], ks: list[Any], nd: int, stk: list[Any], plain: bool):
     if (ks is None):
         return cons(True, stk)
     else:
         k = head(ks)
-        vb = xae_map_get_eq(mb, k, xae_unbound_sentinel)
+        vb = (
+            al_map_get_or(mb, k, xae_unbound_sentinel)
+            if al_truthy(plain)
+            else xae_map_get_eq(mb, k, xae_unbound_sentinel, None)
+        )
         if al_eq(vb, xae_unbound_sentinel):
             return None
         else:
-            return xae_push_eq_map(ma, mb, tail(ks), nd, cons(cons(nd, cons(ma.get(k), vb)), stk))
+            return xae_push_eq_map(ma, mb, tail(ks), nd, cons(cons(nd, cons(ma.get(k), vb)), stk), plain)
 
 # Checks pointer identity membership (eq) in a list without triggering structural hashing or equality.
 def xae_memq(x, xs: list[Any]) -> bool:
@@ -7175,7 +7221,7 @@ def xae_memq(x, xs: list[Any]) -> bool:
 
 # Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
 # IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
-def xae_equal_loop(stk: list[Any], ok_self: list[Any], ok_cnt: int) -> bool:
+def xae_equal_loop(stk: list[Any], ok_self: list[Any], ok_cnt: int, plain: bool) -> bool:
     if (stk is None):
         return True
     else:
@@ -7185,18 +7231,18 @@ def xae_equal_loop(stk: list[Any], ok_self: list[Any], ok_cnt: int) -> bool:
         p = tail(ent)
         if (d < 0):
             if (ok_cnt < 1024):
-                return xae_equal_loop(rem, cons(p, ok_self), al_wrap((ok_cnt + 1)))
+                return xae_equal_loop(rem, cons(p, ok_self), al_wrap((ok_cnt + 1)), plain)
             else:
-                return xae_equal_loop(rem, ok_self, ok_cnt)
+                return xae_equal_loop(rem, ok_self, ok_cnt, plain)
         elif (d > 512):
             return xae_raise("Maximum recursion depth exceeded")
         else:
             a = head(p)
             b = tail(p)
             if (al_eq(a, b) and ((a is None) or symbolp(a) or stringp(a) or (numberp(a) and (not f64p(a))))):
-                return xae_equal_loop(rem, ok_self, ok_cnt)
+                return xae_equal_loop(rem, ok_self, ok_cnt, plain)
             elif (al_eq(a, b) and al_truthy(xae_memq(a, ok_self))):
-                return xae_equal_loop(rem, ok_self, ok_cnt)
+                return xae_equal_loop(rem, ok_self, ok_cnt, plain)
             else:
                 aa = (xae_raw_struct_inner(a) if al_truthy(xae_raw_struct_p(a)) else a)
                 bb = (xae_raw_struct_inner(b) if al_truthy(xae_raw_struct_p(b)) else b)
@@ -7205,35 +7251,42 @@ def xae_equal_loop(stk: list[Any], ok_self: list[Any], ok_cnt: int) -> bool:
                     return None
                 elif (pairp(aa) and pairp(bb)):
                     nd = al_wrap((d + 1))
-                    return xae_equal_loop(cons(cons(nd, cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem2)), ok_self, ok_cnt)
+                    return xae_equal_loop(cons(cons(nd, cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem2)), ok_self, ok_cnt, plain)
                 elif (vecp(aa) and vecp(bb)):
                     if al_num_eq(al_len(aa), al_len(bb)):
-                        return xae_equal_loop(xae_push_eq_vec(aa, bb, al_wrap((al_len(aa) - 1)), al_wrap((d + 1)), rem2), ok_self, ok_cnt)
+                        return xae_equal_loop(xae_push_eq_vec(aa, bb, al_wrap((al_len(aa) - 1)), al_wrap((d + 1)), rem2), ok_self, ok_cnt, plain)
                     else:
                         return None
                 elif (mapp(aa) and mapp(bb)):
                     if al_num_eq(al_len(aa), al_len(bb)):
-                        pushed = xae_push_eq_map(aa, bb, map_keys(aa), al_wrap((d + 1)), rem2)
+                        pushed = xae_push_eq_map(aa, bb, map_keys(aa), al_wrap((d + 1)), rem2, plain)
                         if al_truthy(pushed):
-                            return xae_equal_loop(tail(pushed), ok_self, ok_cnt)
+                            return xae_equal_loop(tail(pushed), ok_self, ok_cnt, plain)
                         else:
                             return None
                     else:
                         return None
                 elif al_equal(aa, bb):
-                    return xae_equal_loop(rem, ok_self, ok_cnt)
+                    return xae_equal_loop(rem, ok_self, ok_cnt, plain)
                 else:
                     return None
 
-# Structural equality matching AOT semantics (512 recursion depth limit, DAG-safe NaN, raw-struct vs boxed-vec parity).
-# The root pair is depth 0 so a 512-link nested car/vec chain still compares and 513 raises, exactly as AOT does.
+# Avoids setting up an equality worklist for atoms, keeping the depth and NaN rules for compound values.
+# local
+def xae_equal_mode(a, b, plain: bool) -> bool:
+    if (pairp(a) or vecp(a) or mapp(a) or pairp(b) or vecp(b) or mapp(b)):
+        return xae_equal_loop([cons(0, cons(a, b))], None, 0, plain)
+    else:
+        return al_equal(a, b)
+
+# Structural equality uses the conservative raw-struct path when no program provenance is available.
 def xae_equal(a, b) -> bool:
-    return xae_equal_loop([cons(0, cons(a, b))], None, 0)
+    return xae_equal_mode(a, b, None)
 
 # Builtin handler for equal supporting raw structs, NaN maps, and DAG-safe 512-depth structural equality.
 def xae_b_equal(args, genv):
     xae_arity2(args, "equal")
-    return xae_equal(head(args), head(tail(args)))
+    return xae_equal_mode(head(args), head(tail(args)), xae_genv_plain_maps_p(genv))
 
 # Validates that all non-final arguments to append are proper lists.
 def xae_append_check_prefix(xs):
@@ -7694,20 +7747,35 @@ xae_def_b(xae_b_vecp, "vecp", xae_vecp, any)
 xae_def_b(xae_b_make_map, "make-map", map)
 
 # Builtin handler for map-get / get supporting raw-struct and boxed-vec key equivalence.
+# Raw values can cross an environment boundary even when the current program declares no raw type.
 def xae_b_map_get(args, genv):
     xae_arity2(args, "map-get")
     m = xae_expect_map(head(args), "map-get")
     k = head(tail(args))
-    if (al_truthy(xae_genv_has_raw_p(genv)) or al_truthy(xae_nan_map_p(m))):
-        return xae_map_get_eq(m, k, None)
+    if al_truthy(xae_nan_map_p(m)):
+        return xae_map_get_eq(m, k, None, xae_genv_plain_maps_p(genv))
+    elif (not al_truthy(xae_genv_plain_maps_p(genv))):
+        return xae_map_get_eq(m, k, None, None)
     else:
         return al_map_get_or(m, k, None)
 
-xae_def_b(xae_b_map_put, "map-put", xae_map_put_eq, map, any, any)
+# Preserves special key representation while allowing certified plain maps to use native HAMT updates.
+# local
+def xae_b_map_put(args, genv: list[Any]):
+    xae_arity3(args, "map-put")
+    return xae_map_put_eq(xae_expect_map(head(args), "map-put"), head(tail(args)), nth(2, args), xae_genv_plain_maps_p(genv))
 
-xae_def_b(xae_b_map_del, "map-del", xae_map_del_eq, map, any)
+# Deletes a key, retaining NaN-key behavior and raw-key equivalence when applicable.
+# local
+def xae_b_map_del(args, genv: list[Any]):
+    xae_arity2(args, "map-del")
+    return xae_map_del_eq(xae_expect_map(head(args), "map-del"), head(tail(args)), xae_genv_plain_maps_p(genv))
 
-xae_def_b(xae_b_map_has, "map-has", xae_map_has_eq, map, any)
+# Distinguishes a stored nil from a missing key in either map representation.
+# local
+def xae_b_map_has(args, genv: list[Any]) -> bool:
+    xae_arity2(args, "map-has")
+    return xae_map_has_eq(xae_expect_map(head(args), "map-has"), head(tail(args)), xae_genv_plain_maps_p(genv))
 
 xae_def_b(xae_b_map_len, "map-len", xae_map_len_val, map)
 
@@ -7854,7 +7922,7 @@ def xae_prepend_entry_keys(entries: list[Any], acc: list[Any]) -> list[Any]:
         return xae_prepend_entry_keys(tail(entries), cons(head(head(entries)), acc))
 
 # Returns map keys in canonical AOT order, handling nan-maps and sorting raw-struct keys by unwrapped vector form.
-def xae_map_keys(m) -> list[Any]:
+def xae_map_keys(m, plain: bool) -> list[Any]:
     if al_truthy(xae_nan_map_p(m)):
         ks = xae_prepend_entry_keys(xae_nan_map_entries(m), map_keys(xae_nan_map_base(m)))
         if ((ks is None) or (tail(ks) is None)):
@@ -7863,12 +7931,18 @@ def xae_map_keys(m) -> list[Any]:
             return xae_raw_ms_loop(xae_raw_singles(xae_deco_keys_loop(ks, None), None))
     else:
         ks = map_keys(m)
-        if ((ks is None) or (tail(ks) is None) or (not al_truthy(xae_val_has_raw_loop(ks, xae_eqt_new())))):
+        if (al_truthy(plain) or
+            (ks is None) or
+            (tail(ks) is None) or
+            (not al_truthy(xae_val_has_raw_loop(ks, xae_eqt_new())))):
             return ks
         else:
             return xae_raw_ms_loop(xae_raw_singles(xae_deco_keys_loop(ks, None), None))
 
-xae_def_b(xae_b_map_keys, "map-keys", xae_map_keys, map)
+# Returns native canonical keys directly if no raw wrapper can change their order.
+# local
+def xae_b_map_keys(args, genv: list[Any]) -> list[Any]:
+    return xae_map_keys(xae_expect_map(xae_arity1(args, "map-keys"), "map-keys"), xae_genv_plain_maps_p(genv))
 
 xae_def_b(xae_b_mapp, "mapp", xae_mapp, any)
 
@@ -15326,6 +15400,34 @@ def xae_smv_top(forms, tbl):
 def xae_smv_program(forms, smap):
     return xae_smv_top(forms, xae_smv_table(forms, smap))
 
+# A closed CLI program can only obtain a raw wrapper by constructing one, by receiving a wire value,
+# or by evaluating dynamically supplied code. Scan expanded code and its first-class builtin references;
+# any internal builtin alias is conservatively treated as a possible ingress.
+# local
+def xae_plain_map_program_p(stk: list[Any]) -> bool:
+    if (stk is None):
+        return True
+    else:
+        x = head(stk)
+        rest = tail(stk)
+        if pairp(x):
+            return xae_plain_map_program_p(cons(head(x), cons(tail(x), rest)))
+        elif vecp(x):
+            return xae_plain_map_program_p(xae_push_vec_work(x, al_wrap((al_len(x) - 1)), rest))
+        elif symbolp(x):
+            __xar_case_k = x
+            if al_equal(__xar_case_k, sym("struct")) or al_equal(__xar_case_k, sym("defstruct")) or al_equal(__xar_case_k, sym("recv")) or al_equal(__xar_case_k, sym("recv-timeout")) or al_equal(__xar_case_k, sym("recv-match")) or al_equal(__xar_case_k, sym("xa-jit-call")):
+                return None
+            else:
+                name = str(x)
+                return (
+                    xae_plain_map_program_p(rest)
+                    if (not ((al_len(name) >= 2) and al_num_eq(al_at(name, 0), 95) and al_num_eq(al_at(name, 1), 95)))
+                    else None
+                )
+        else:
+            return xae_plain_map_program_p(rest)
+
 # Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 # compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -15355,7 +15457,18 @@ def xae_eval_program(forms0, genv):
     _smv = xae_smv_program(expanded, smap1)
     _tchk = xae_validate_top_types(expanded, smap1)
     g1 = xae_genv_with_structs(genv, smap1)
-    return xae_eval_forms_loop(expanded, g1, None)
+    g2 = (
+        map_put(g1, 17, (
+            sym("plain-maps")
+            if ((not al_truthy(hasmac)) and
+                (not al_truthy(hasm)) and
+                al_truthy(xae_plain_map_program_p(expanded)))
+            else None
+        ))
+        if al_eq(al_at(genv, 17), sym("check-maps"))
+        else g1
+    )
+    return xae_eval_forms_loop(expanded, g2, None)
 
 # Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -15695,37 +15808,37 @@ def xae_check_alist(xs):
         return xae_raise("Expected pair")
 
 # Inserts key-value pairs from a validated alist into acc with raw-struct and NaN key equivalence (stopping on any non-pair tail).
-def xae_map_from_pairs_loop(ps, acc):
+def xae_map_from_pairs_loop(ps, acc, plain: bool):
     if (not pairp(ps)):
         return acc
     else:
         p = head(ps)
-        return xae_map_from_pairs_loop(tail(ps), xae_map_put_eq(acc, head(p), tail(p)))
+        return xae_map_from_pairs_loop(tail(ps), xae_map_put_eq(acc, head(p), tail(p), plain), plain)
 
 # Builtin handler for map-from-pairs returning an empty map for non-list inputs and validating alists otherwise.
 def xae_b_map_from_pairs(args, genv):
     ps = xae_arity1(args, "map-from-pairs")
     if ((ps is None) or pairp(ps)):
         xae_check_alist(ps)
-        return xae_map_from_pairs_loop(ps, {})
+        return xae_map_from_pairs_loop(ps, {}, xae_genv_plain_maps_p(genv))
     else:
         return {}
 
 # Merges entries of host map b over acc with raw-struct and NaN key equivalence.
-def xae_map_merge_loop(b: dict[Any, Any], ks: list[Any], acc):
+def xae_map_merge_loop(b: dict[Any, Any], ks: list[Any], acc, plain: bool):
     if (ks is None):
         return acc
     else:
         k = head(ks)
-        return xae_map_merge_loop(b, tail(ks), xae_map_put_eq(acc, k, b.get(k)))
+        return xae_map_merge_loop(b, tail(ks), xae_map_put_eq(acc, k, b.get(k), plain), plain)
 
 # Merges a list of (key . val) NaN-key entries into acc without host map get lookups.
-def xae_map_merge_entries(entries: list[Any], acc):
+def xae_map_merge_entries(entries: list[Any], acc, plain: bool):
     if (entries is None):
         return acc
     else:
         e = head(entries)
-        return xae_map_merge_entries(tail(entries), xae_map_put_eq(acc, head(e), tail(e)))
+        return xae_map_merge_entries(tail(entries), xae_map_put_eq(acc, head(e), tail(e), plain), plain)
 
 # Builtin handler for map-merge overlaying b's entries (including NaN-key entries) onto a.
 def xae_b_map_merge(args, genv):
@@ -15733,9 +15846,10 @@ def xae_b_map_merge(args, genv):
     a = xae_expect_map(head(args), "map-merge")
     b = xae_expect_map(head(tail(args)), "map-merge")
     bbase = (xae_nan_map_base(b) if al_truthy(xae_nan_map_p(b)) else b)
-    acc1 = xae_map_merge_loop(bbase, map_keys(bbase), a)
+    plain = xae_genv_plain_maps_p(genv)
+    acc1 = xae_map_merge_loop(bbase, map_keys(bbase), a, plain)
     if al_truthy(xae_nan_map_p(b)):
-        return xae_map_merge_entries(xae_nan_map_entries(b), acc1)
+        return xae_map_merge_entries(xae_nan_map_entries(b), acc1, plain)
     else:
         return acc1
 
@@ -16105,17 +16219,17 @@ def xae_b_xa_pvec_ref(args, genv):
     return xae_b_pvec_ref(args, genv)
 
 # Builds a persistent map from flat alternating key/value arguments, raising on odd argument counts.
-def xae_map_kv_loop(xs, acc):
+def xae_map_kv_loop(xs, acc, plain: bool):
     if (xs is None):
         return acc
     elif (tail(xs) is None):
         return xae_raise("map expects even number of key/value arguments")
     else:
-        return xae_map_kv_loop(tail(tail(xs)), xae_map_put_eq(acc, head(xs), head(tail(xs))))
+        return xae_map_kv_loop(tail(tail(xs)), xae_map_put_eq(acc, head(xs), head(tail(xs)), plain), plain)
 
 # Builtin handler for variadic (map k1 v1 ...) map construction.
 def xae_b_map(args, genv):
-    return xae_map_kv_loop(args, {})
+    return xae_map_kv_loop(args, {}, xae_genv_plain_maps_p(genv))
 
 # Builtin handler for polymorphic len across nil, strings, vecs, packed vecs, maps, slices, pvecs, and lists.
 def xae_b_len(args, genv):
@@ -16183,7 +16297,7 @@ def xae_b_put(args, genv):
     xae_arity3(args, "put")
     col = head(args)
     if al_truthy(xae_mapp(col)):
-        return xae_map_put_eq(col, head(tail(args)), nth(2, args))
+        return xae_map_put_eq(col, head(tail(args)), nth(2, args), xae_genv_plain_maps_p(genv))
     elif vecp(col):
         return xae_b_vec_set(args, genv)
     elif isinstance(col, list):
@@ -16259,7 +16373,7 @@ def xae_b_map_get_or(args, genv):
     if (not al_truthy(xae_mapp(m))):
         return xae_raise_nonl("map-get-or: expected map")
     else:
-        return xae_map_get_eq(m, k, default)
+        return xae_map_get_eq(m, k, default, xae_genv_plain_maps_p(genv))
 
 # Builtin handler for 3-arg vec-get-or supporting negative indices and returning default when out of bounds.
 def xae_b_vec_get_or(args, genv):
@@ -17157,7 +17271,8 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         0,
         0,
         0,
-        0
+        0,
+        None
     ]
 
 # Removes a list of keys from a map (used to strip impure builtins from macro environments).
@@ -19718,7 +19833,7 @@ def xae_cli_eval_file(path, call_fn, args_str, raw_flag, contracts: bool):
         return 1
     else:
         src = read_file(path)
-        env = (xae_make_env_ct() if al_truthy(contracts) else xae_make_env())
+        env = map_put((xae_make_env_ct() if al_truthy(contracts) else xae_make_env()), 17, sym("check-maps"))
         load_ok, load_val, env1 = xae_try_run_ex(src, env)
         if (not al_truthy(load_ok)):
             print("LispError:", load_val)
@@ -19754,7 +19869,7 @@ def xae_cli_eval_file(path, call_fn, args_str, raw_flag, contracts: bool):
 # Evaluates an inline --eval expression string (honoring --check-contracts and --raw) and returns a process exit code.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_cli_eval_expr(src, raw_flag, contracts: bool):
-    env = (xae_make_env_ct() if al_truthy(contracts) else xae_make_env())
+    env = map_put((xae_make_env_ct() if al_truthy(contracts) else xae_make_env()), 17, sym("check-maps"))
     r = xae_try_run(src, env)
     if al_truthy(head(r)):
         xae_print_result(tail(r), raw_flag)

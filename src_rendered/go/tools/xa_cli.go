@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 451 fns, 0 structs | 169 effectful]
+// [Alien pure view (go) | 455 fns, 0 structs | 170 effectful]
 // effects: sys-exec=58, io=3
 package alien
 
@@ -1049,14 +1049,32 @@ func xacAbsPathP(p any) bool {
 	return ((!(p == nil)) && (alLen(p) > 0) && (alAt(p, 0) == 47))
 }
 
+// Check via a single sys-stat that a path exists, is a regular file (S_IFREG), and has an execute bit.
+// !caps: (!fs-ro !try)
+func xacRegularExecP(path string) bool {
+	st := xacTryStat(path)
+	return alAnd(
+		(!(st == nil)),
+		func() any {
+			return alAnd(
+				(!(alTruthy(nth(3, st)))),
+				func() any {
+					return func() any {
+						mode := nth(2, st)
+						return (((mode & 61440) == 32768) && (!((mode & 73) == 0)))
+					}()
+				},
+			)
+		},
+	)
+}
+
 // Return the first absolute, regular, executable path from a candidate list.
 // !caps: (!fs-ro !try)
 func xacProbeExec(paths XacStrList) any {
 	if (paths == nil) {
 		return nil
-	} else if (alTruthy(xacAbsPathP(alHead(paths))) &&
-		alTruthy(xacRegularFileP(alHead(paths))) &&
-		alTruthy(xacExecutableP(alHead(paths)))) {
+	} else if (alTruthy(xacAbsPathP(alHead(paths))) && alTruthy(xacRegularExecP(alHead(paths)))) {
 		return alHead(paths)
 	} else {
 		return xacProbeExec(alTail(paths))
@@ -3826,17 +3844,7 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 						return alOr(
 							(!(alGet(opts, "check-contracts") == nil)),
 							func() any {
-								return alOr(
-									(!(alGet(opts, "trace") == nil)),
-									func() any {
-										return alOr(
-											alGet(opts, "shake"),
-											func() any {
-												return alOr(alGet(opts, "no-shake"), func() any { return alGet(opts, "o2") })
-											},
-										)
-									},
-								)
+								return alOr((!(alGet(opts, "trace") == nil)), func() any { return alGet(opts, "no-shake") })
 							},
 						)
 					},
@@ -3884,6 +3892,16 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 					},
 					inFlags,
 					[]any{"--args", xacAirFullProfArgs(opts)},
+					tail,
+				)
+			} else if alTruthy(alGet(opts, "o2")) {
+				return append(
+					[]any{
+						compiler,
+						"--call",
+						func() any { if alTruthy(isA64) { return "xa-compile-air-a64-to-elf-o2" }; return "xa-compile-air-m4b-elf-o2" }(),
+					},
+					inFlags,
 					tail,
 				)
 			} else {
@@ -6180,6 +6198,66 @@ func xacFindImportCase(s string, i int64, last int64, lead int64) bool {
 	)
 }
 
+// Advance past a double-quoted string literal body starting at i, returning the index after the closing quote or -1 on EOF.
+func xacSkipStrBody(s string, i int64, n int64) int64 {
+	if (i >= n) {
+		return -1
+	} else {
+		c := alAt(s, i)
+		if (c == 34) {
+			return alWrap((i + 1))
+		} else if (c == 92) {
+			if (alWrap((i + 1)) >= n) {
+				return -1
+			} else {
+				return xacSkipStrBody(s, alWrap((i + 2)), n)
+			}
+		} else {
+			return xacSkipStrBody(s, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Zero-allocation scan outside strings and ';' comments for '|', '\', or case-insensitive "import".
+func xacScanCodeImportLoop(s string, i int64, n int64, last int64) bool {
+	if (i >= n) {
+		return nil
+	} else {
+		c := alAt(s, i)
+		if (c == 34) {
+			nxt := xacSkipStrBody(s, alWrap((i + 1)), n)
+			if (nxt < 0) {
+				return true
+			} else {
+				return xacScanCodeImportLoop(s, nxt, n, last)
+			}
+		} else if (c == 59) {
+			nl := bytesFindByte(s, alWrap((i + 1)), 10)
+			if (nl < 0) {
+				return nil
+			} else {
+				return xacScanCodeImportLoop(s, alWrap((nl + 1)), n, last)
+			}
+		} else if ((c == 124) || (c == 92)) {
+			return true
+		} else if (((c == 105) || (c == 73)) &&
+			(i <= last) &&
+			((bytesU32At(s, i) & 3755991007) == 1330662729) &&
+			((bytesU32At(s, alWrap((i + 2))) & 3755991007) == 1414680400)) {
+			return true
+		} else {
+			return xacScanCodeImportLoop(s, alWrap((i + 1)), n, last)
+		}
+	}
+}
+
+// Return nil when no '|', '\', or case-insensitive "import" occurs outside strings and comments, skipping full AST parse.
+func xacSrcMayHaveImportCodeP(s string) bool {
+	n := alLen(s)
+	st := xacSkipShebang(s, n)
+	return xacScanCodeImportLoop(s, st, n, alWrap((n - 6)))
+}
+
 // Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse.
 func xacMayHaveImportP(s any) bool {
 	return alAnd(
@@ -6824,7 +6902,7 @@ func xacResolveEntryDeps(opts XacOpts, entryPath string) XacTagged[any] {
 		return alCons(alSym("err"), libErr)
 	} else {
 		src := readFile(entryPath)
-		if (!alTruthy(xacMayHaveImportP(src))) {
+		if ((!alTruthy(xacMayHaveImportP(src))) || (!alTruthy(xacSrcMayHaveImportCodeP(src)))) {
 			return alCons(alSym("direct"), alCons(entryPath, src))
 		} else {
 			return xacLetOkWith(

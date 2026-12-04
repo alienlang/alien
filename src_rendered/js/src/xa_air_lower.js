@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 828 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 825 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -13668,22 +13668,18 @@ function xaAirH2lInstKind(op, args, facts, kindMap, dataMap) {
     return "f64";
   } else if ((al_equal(op, "h.map.put") || al_equal(op, "h.map.put.reuse"))) {
     return "map";
-  } else if (((!(xaAirH2lFxBinLOp(op) === null)) ||
-    (!(xaAirH2lFxCmpLOp(op) === null)) ||
-    al_equal(op, "h.fx.mul") ||
-    al_equal(op, "h.fx.shl") ||
-    al_equal(op, "h.fx.shr") ||
-    al_equal(op, "h.fx.div") ||
-    al_equal(op, "h.fx.mod") ||
+  } else if (((al_truthy(stringEqAt(op, 0n, "h.fx.")) &&
+      ((!(xaAirH2lFxBinLOp(op) === null)) ||
+        al_equal(op, "h.fx.mul") ||
+        al_equal(op, "h.fx.shl") ||
+        al_equal(op, "h.fx.shr") ||
+        al_equal(op, "h.fx.div") ||
+        al_equal(op, "h.fx.mod"))) ||
     al_equal(op, "l.fix.word") ||
     al_equal(op, "h.vec.len") ||
     al_equal(op, "h.str.len") ||
     al_equal(op, "h.str.byte"))) {
-    if ((!(xaAirH2lFxCmpLOp(op) === null))) {
-      return null;
-    } else {
-      return "fix";
-    }
+    return "fix";
   } else if (al_equal(op, "call.rt")) {
     const rtn = (
       (pairp(args) && al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")))
@@ -13746,121 +13742,93 @@ function xaAirH2lInstKind(op, args, facts, kindMap, dataMap) {
   }
 }
 
-/**
- * Seed used-vals, used-blks, h.refine/h.check subst map, and kind-map.
- * Record block/function parameter names in `used-vals` and seed `kind-map` from any parameter type facts.
- */
-function xaAirH2lSeedParams(ps, uvals, kindMap) {
+/** Seed the kind map from function and block parameter facts, in lowering order. */
+// local
+function xaAirH2lSeedParams(ps, kindMap) {
   if ((ps === null)) {
-    return cons(uvals, kindMap);
+    return kindMap;
   } else {
     const p = head(ps);
-    const pnm = nth(0n, p);
     const pk = xaAirH2lExtractFactKind(nth(2n, p));
-    const nkm = ((pk === null) ? kindMap : mapPut(kindMap, pnm, pk));
-    return xaAirH2lSeedParams(tail(ps), mapPut(uvals, pnm, true), nkm);
+    return xaAirH2lSeedParams(tail(ps), ((pk === null) ? kindMap : mapPut(kindMap, head(p), pk)));
   }
 }
 
-/** Mark all destination SSA names of an instruction as occupied in `used-vals`. */
-function xaAirH2lSeedDsts(dsts, uvals) {
-  if ((dsts === null)) {
-    return uvals;
+/** Keep function-signature names reserved even in parsed AIR where only block parameters are indexed. */
+// local
+function xaAirH2lReserveParams(ps, used) {
+  if ((ps === null)) {
+    return used;
   } else {
-    return xaAirH2lSeedDsts(tail(dsts), mapPut(uvals, nth(0n, head(dsts)), true));
+    const name = head(head(ps));
+    return xaAirH2lReserveParams(tail(ps), (used.has(name) ? used : xaSbPut(name, true, used)));
   }
+}
+
+/** Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution. */
+// local
+function xaAirH2lF64SiteP(op, args) {
+  return (
+    al_equal(op, "h.f64.box")
+      ? true
+      : (
+        al_equal(op, "call.rt")
+          ? (
+            pairp(args)
+              ? (
+                al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
+                  ? (() => {
+                    const callee = String(xaAirVOpArg1(head(args)));
+                    return (al_equal(callee, "rt_b_at") ? true : stringEqAt(callee, 0n, "rt_b_f64"));
+                  })()
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+  );
 }
 
 /**
- * Pre-scan a block's instructions to populate `used-vals`, `h.refine`/`h.check` substitution aliases,
- * and inferred value kinds.
+ * Seed a block's aliases and kinds, and collect only potential box producers and raw unbox definitions.
+ * Candidate classification waits until edge kinds and vector-read substitutions are complete.
  */
-function xaAirH2lSeedInsts(insts, i, n, uvals, subst, kindMap, dataMap) {
+// local
+function xaAirH2lSeedInsts(insts, i, n, b, subst, kindMap, sites, localf, dataMap) {
   if ((i >= n)) {
-    return [uvals, subst, kindMap];
+    return [subst, kindMap, sites, localf];
   } else {
     const ins = al_vec_ref(insts, i);
     const dsts = xaAirInstDsts(ins);
-    if ((dsts === null)) {
-      return xaAirH2lSeedInsts(insts, al_wrap((i + 1n)), n, uvals, subst, kindMap, dataMap);
-    } else if ((tail(dsts) === null)) {
+    if (((dsts === null) || (!(tail(dsts) === null)))) {
+      return xaAirH2lSeedInsts(insts, al_wrap((i + 1n)), n, b, subst, kindMap, sites, localf, dataMap);
+    } else {
       const dnm = head(head(dsts));
       const op0 = xaAirInstOp(ins);
       const op = (stringp(op0) ? op0 : String(op0));
       const args = xaAirInstArgs(ins);
-      const facts = xaAirInstFacts(ins);
-      const nu = mapPut(uvals, dnm, true);
       const ns = ((al_equal(op, "h.refine") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var"))) ? mapPut(subst, dnm, xaAirVOpArg1(head(args))) : ((al_equal(op, "h.check") && pairp(tail(args)) && al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))) ? mapPut(subst, dnm, xaAirVOpArg1(nth(1n, args))) : subst));
-      const ik = xaAirH2lInstKind(op, args, facts, kindMap, dataMap);
+      const ik = xaAirH2lInstKind(op, args, xaAirInstFacts(ins), kindMap, dataMap);
       const nkm = ((ik === null) ? kindMap : mapPut(kindMap, dnm, ik));
-      return xaAirH2lSeedInsts(insts, al_wrap((i + 1n)), n, nu, ns, nkm, dataMap);
-    } else {
-      return xaAirH2lSeedInsts(insts, al_wrap((i + 1n)), n, xaAirH2lSeedDsts(dsts, uvals), subst, kindMap, dataMap);
+      const nl = (al_equal(op, "h.f64.unbox") ? mapPut(localf, dnm, b) : localf);
+      const nsites = (al_truthy(xaAirH2lF64SiteP(op, args)) ? cons(cons(b, ins), sites) : sites);
+      return xaAirH2lSeedInsts(insts, al_wrap((i + 1n)), n, b, ns, nkm, nsites, nl, dataMap);
     }
   }
 }
 
-/**
- * Pre-scan all blocks of a function to build `used-vals`, `used-blks`, `subst`, and initial `kind-map`
- * before H->L lowering.
- */
-function xaAirH2lSeedBlks(blocks, b, nb, uvals, ublks, subst, kindMap, dataMap) {
+/** Seed H-to-L metadata in block order, reusing the AIR function's existing name indices for fresh-name checks. */
+// local
+function xaAirH2lSeedBlks(blocks, b, nb, subst, kindMap, sites, localf, dataMap) {
   if ((b >= nb)) {
-    return [uvals, ublks, subst, kindMap];
+    return [subst, kindMap, sites, localf];
   } else {
     const blk = al_vec_ref(blocks, b);
-    const bname = xaAirBlkName(blk);
-    const bps = xaAirBlkParams(blk);
-    const pr = ((bps === null) ? cons(uvals, kindMap) : xaAirH2lSeedParams(bps, uvals, kindMap));
-    const u1 = head(pr);
-    const km1 = tail(pr);
-    const ub1 = mapPut(ublks, bname, true);
+    const km = xaAirH2lSeedParams(xaAirBlkParams(blk), kindMap);
     const insts = xaAirBlkInsts(blk);
-    const ir = xaAirH2lSeedInsts(insts, 0n, al_len(insts), u1, subst, km1, dataMap);
-    return xaAirH2lSeedBlks(blocks, al_wrap((b + 1n)), nb, nth(0n, ir), ub1, nth(1n, ir), nth(2n, ir), dataMap);
-  }
-}
-
-/**
- * Count incoming CFG predecessors per block from terminator `blk-ref`/`sw-arm` operands and record the
- * first predecessor's edge arguments.
- */
-function xaAirH2lRecTermPreds(ops, predB, pcnts, pinfo) {
-  if ((ops === null)) {
-    return cons(pcnts, pinfo);
-  } else {
-    const opnd = head(ops);
-    if (al_eq(xaAirVOpTag(opnd), sym("blk-ref"))) {
-      const tname = nth(1n, opnd);
-      const targs = nth(2n, opnd);
-      const ch = pcnts.get(tname);
-      const nc = ((ch === null) ? 1n : al_wrap((ch + 1n)));
-      return xaAirH2lRecTermPreds(tail(ops), predB, mapPut(pcnts, tname, nc), ((nc === 1n) ? mapPut(pinfo, tname, cons(predB, targs)) : pinfo));
-    } else if ((pairp(opnd) && al_eq(head(opnd), sym("sw-arm")))) {
-      const bref = nth(2n, opnd);
-      return xaAirH2lRecTermPreds(cons(bref, tail(ops)), predB, pcnts, pinfo);
-    } else {
-      return xaAirH2lRecTermPreds(tail(ops), predB, pcnts, pinfo);
-    }
-  }
-}
-
-/**
- * Scan all block terminators in a function to collect per-block predecessor counts and
- * single-predecessor edge arguments.
- */
-function xaAirH2lScanPreds(blocks, b, nb, pcnts, pinfo) {
-  if ((b >= nb)) {
-    return cons(pcnts, pinfo);
-  } else {
-    const blk = al_vec_ref(blocks, b);
-    const term = xaAirBlkTerm(blk);
-    const pr = (
-      (term === null)
-        ? cons(pcnts, pinfo)
-        : xaAirH2lRecTermPreds(xaAirTermArgs(term), b, pcnts, pinfo)
-    );
-    return xaAirH2lScanPreds(blocks, al_wrap((b + 1n)), nb, head(pr), tail(pr));
+    const r = xaAirH2lSeedInsts(insts, 0n, al_len(insts), b, subst, km, sites, localf, dataMap);
+    return xaAirH2lSeedBlks(blocks, al_wrap((b + 1n)), nb, head(r), nth(1n, r), nth(2n, r), nth(3n, r), dataMap);
   }
 }
 
@@ -13880,55 +13848,44 @@ function xaAirH2lPropParamKinds(params, args, kindMap) {
   }
 }
 
-/**
- * Propagate value kinds across non-handler single-predecessor forward edges (such as `entry -> body_0`
- * after parameter guards); blocks also named by an instruction operand (`irefs`: h.case arms, catch handlers)
- * have predecessors the terminator count misses and are skipped.
- */
-function xaAirH2lPropSinglePred(blocks, b, nb, pcnts, pinfo, irefs, kindMap) {
+/** Propagate kinds along a non-handler block's only forward edge. Instruction-level targets may have extra edges. */
+// local
+function xaAirH2lPropSinglePred(blocks, b, nb, emap, irefs, kindMap) {
   if ((b >= nb)) {
     return kindMap;
   } else {
     const blk = al_vec_ref(blocks, b);
-    const bname = xaAirBlkName(blk);
     const ps = xaAirBlkParams(blk);
-    const ch = xaSbGetVal(bname, pcnts);
-    const isHnd = xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler");
+    const bname = xaAirBlkName(blk);
+    const edges = (pairp(ps) ? emap.get(bname) : null);
+    const edge = ((pairp(edges) && (tail(edges) === null)) ? head(edges) : null);
     const nkm = (
-      ((!al_truthy(isHnd)) &&
-        pairp(ps) &&
-        (!(ch === null)) &&
-        (ch === 1n) &&
-        (xaSbGetVal(bname, irefs) === null))
-        ? (() => {
-          const ih = xaSbGetVal(bname, pinfo);
-          const predB = head(ih);
-          const eargs = tail(ih);
-          if (((predB < b) && (xaListLen(ps) === xaListLen(eargs)))) {
-            return xaAirH2lPropParamKinds(ps, eargs, kindMap);
-          } else {
-            return kindMap;
-          }
-        })()
+      (pairp(edge) &&
+        (head(edge) < b) &&
+        (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
+        (!irefs.has(bname)) &&
+        (xaListLen(ps) === xaListLen(tail(edge))))
+        ? xaAirH2lPropParamKinds(ps, tail(edge), kindMap)
         : kindMap
     );
-    return xaAirH2lPropSinglePred(blocks, al_wrap((b + 1n)), nb, pcnts, pinfo, irefs, nkm);
+    return xaAirH2lPropSinglePred(blocks, al_wrap((b + 1n)), nb, emap, irefs, nkm);
   }
 }
 
-/** Record every terminator edge into each block: target name -> list of edge argument lists (jump/br/switch arms). */
-function xaAirH2lRecEdgeArgs(ops, emap) {
+/** Record terminator edges as target -> list of (source index . arguments), including repeated switch targets. */
+// local
+function xaAirH2lRecEdgeArgs(ops, b, emap) {
   if ((ops === null)) {
     return emap;
   } else {
     const opnd = head(ops);
     if (al_eq(xaAirVOpTag(opnd), sym("blk-ref"))) {
       const tname = nth(1n, opnd);
-      return xaAirH2lRecEdgeArgs(tail(ops), xaSbPut(tname, cons(nth(2n, opnd), xaSbGetVal(tname, emap)), emap));
+      return xaAirH2lRecEdgeArgs(tail(ops), b, mapPut(emap, tname, cons(cons(b, nth(2n, opnd)), emap.get(tname))));
     } else if ((pairp(opnd) && al_eq(head(opnd), sym("sw-arm")))) {
-      return xaAirH2lRecEdgeArgs(cons(nth(2n, opnd), tail(ops)), emap);
+      return xaAirH2lRecEdgeArgs(cons(nth(2n, opnd), tail(ops)), b, emap);
     } else {
-      return xaAirH2lRecEdgeArgs(tail(ops), emap);
+      return xaAirH2lRecEdgeArgs(tail(ops), b, emap);
     }
   }
 }
@@ -13969,7 +13926,7 @@ function xaAirH2lScanEdges(blocks, b, nb, emap, irefs) {
     const blk = al_vec_ref(blocks, b);
     const term = xaAirBlkTerm(blk);
     const insts = xaAirBlkInsts(blk);
-    const nemap = ((term === null) ? emap : xaAirH2lRecEdgeArgs(xaAirTermArgs(term), emap));
+    const nemap = ((term === null) ? emap : xaAirH2lRecEdgeArgs(xaAirTermArgs(term), b, emap));
     const nirefs = xaAirH2lScanInstBlkrefs(insts, 0n, al_len(insts), irefs);
     return xaAirH2lScanEdges(blocks, al_wrap((b + 1n)), nb, nemap, nirefs);
   }
@@ -13979,7 +13936,7 @@ function xaAirH2lScanEdges(blocks, b, nb, emap, irefs) {
 function xaAirH2lMpEdgesArityP(edges, np) {
   if ((edges === null)) {
     return true;
-  } else if ((xaListLen(head(edges)) === np)) {
+  } else if ((xaListLen(tail(head(edges))) === np)) {
     return xaAirH2lMpEdgesArityP(tail(edges), np);
   } else {
     return null;
@@ -14147,7 +14104,7 @@ function xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, acc) {
   if (((edges === null) || al_eq(acc, sym("none")))) {
     return acc;
   } else {
-    return xaAirH2lMpEdgesMeet(tail(edges), j, kindMap, cset, pk, xaAirH2lMpMeet(acc, xaAirH2lMpArgKind(nth(j, head(edges)), kindMap, cset, pk)));
+    return xaAirH2lMpEdgesMeet(tail(edges), j, kindMap, cset, pk, xaAirH2lMpMeet(acc, xaAirH2lMpArgKind(nth(j, tail(head(edges))), kindMap, cset, pk)));
   }
 }
 
@@ -14241,36 +14198,89 @@ function xaAirH2lResolveVar(vn, subst, steps) {
 /** Rewrite SSA variable arguments inside a `blk-ref` operand through the substitution map. */
 function xaAirH2lSubstBlkref(opnd, subst) {
   if ((pairp(opnd) && al_eq(head(opnd), sym("blk-ref")))) {
-    return [sym("blk-ref"), nth(1n, opnd), xaAirH2lSubstOps(nth(2n, opnd), subst, null)];
+    const args = nth(2n, opnd);
+    const next = xaAirH2lSubstOps(args, subst);
+    if (al_eq(args, next)) {
+      return opnd;
+    } else {
+      return [sym("blk-ref"), nth(1n, opnd), next];
+    }
   } else {
     return opnd;
   }
 }
 
-/** Rewrite a single AIR operand (`var`, `blk-ref`, or `sw-arm`) through the `h.refine`/`h.check` substitution map. */
+/** Rewrite a single AIR operand, keeping the original record when an alias does not change it. */
 function xaAirH2lSubstOp(opnd, subst) {
   if ((!pairp(opnd))) {
     return opnd;
   } else {
     const tag = head(opnd);
     if (al_eq(tag, sym("var"))) {
-      return [sym("var"), xaAirH2lResolveVar(nth(1n, opnd), subst, 0n)];
+      const v = head(tail(opnd));
+      const root = xaAirH2lResolveVar(v, subst, 0n);
+      if (al_eq(v, root)) {
+        return opnd;
+      } else {
+        return [sym("var"), root];
+      }
     } else if (al_eq(tag, sym("blk-ref"))) {
       return xaAirH2lSubstBlkref(opnd, subst);
     } else if (al_eq(tag, sym("sw-arm"))) {
-      return [sym("sw-arm"), nth(1n, opnd), xaAirH2lSubstBlkref(nth(2n, opnd), subst)];
+      const ref = nth(2n, opnd);
+      const next = xaAirH2lSubstBlkref(ref, subst);
+      if (al_eq(ref, next)) {
+        return opnd;
+      } else {
+        return [sym("sw-arm"), nth(1n, opnd), next];
+      }
     } else {
       return opnd;
     }
   }
 }
 
-/** Apply `xa-air-h2l-subst-op` across a list of instruction or terminator operands. */
-function xaAirH2lSubstOps(ops, subst, acc) {
+/** Copy the checked prefix only after finding a changed operand. */
+// local
+function xaAirH2lSubstPrefix(ops, stop, acc) {
+  if (al_eq(ops, stop)) {
+    return acc;
+  } else {
+    return xaAirH2lSubstPrefix(tail(ops), stop, cons(head(ops), acc));
+  }
+}
+
+/** Rewrite the suffix once the first alias is found. */
+// local
+function xaAirH2lSubstTail(ops, subst, acc) {
   if ((ops === null)) {
     return reverse(acc);
   } else {
-    return xaAirH2lSubstOps(tail(ops), subst, cons(xaAirH2lSubstOp(head(ops), subst), acc));
+    return xaAirH2lSubstTail(tail(ops), subst, cons(xaAirH2lSubstOp(head(ops), subst), acc));
+  }
+}
+
+/** Find the first changed operand, returning the input list without allocation if nothing changes. */
+// local
+function xaAirH2lSubstScan(ops, orig, subst) {
+  if ((ops === null)) {
+    return orig;
+  } else {
+    const next = xaAirH2lSubstOp(head(ops), subst);
+    if (al_eq(next, head(ops))) {
+      return xaAirH2lSubstScan(tail(ops), orig, subst);
+    } else {
+      return xaAirH2lSubstTail(tail(ops), subst, cons(next, xaAirH2lSubstPrefix(orig, ops, null)));
+    }
+  }
+}
+
+/** Reuse the original operand list unless the refine/check map actually rewrites it. */
+function xaAirH2lSubstOps(ops, subst) {
+  if (((ops === null) || (al_len(subst) === 0n))) {
+    return ops;
+  } else {
+    return xaAirH2lSubstScan(ops, ops, subst);
   }
 }
 
@@ -15522,7 +15532,10 @@ function xaAirH2lArgKindP(j, ak, origArgs, args, kmap, kind) {
  * reads it lets join unboxed are exactly the ones lowered that way.
  */
 function xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl) {
-  if ((!((xaListLen(args) === 3n) &&
+  if ((!((al_equal(cname, "rt_b_at") ||
+      al_equal(cname, "rt_b_f64_vec_ref") ||
+      al_equal(cname, "rt_b_i64_vec_ref")) &&
+    (xaListLen(args) === 3n) &&
     pairp(dsts) &&
     (tail(dsts) === null) &&
     (!(nth(0n, head(dsts)) === null)) &&
@@ -15530,16 +15543,14 @@ function xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl) {
     al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
     al_equal(xaAirVOpType(nth(2n, args), valtbl), "val")))) {
     return null;
+  } else if (al_equal(cname, "rt_b_f64_vec_ref")) {
+    return sym("f64");
+  } else if (al_equal(cname, "rt_b_i64_vec_ref")) {
+    return sym("i64");
   } else {
     const ak1h = xaAirVGetAttr(attrs, "k1");
     const ak1 = ((ak1h === null) ? null : tail(ak1h));
-    if (al_equal(cname, "rt_b_f64_vec_ref")) {
-      return sym("f64");
-    } else if (al_equal(cname, "rt_b_i64_vec_ref")) {
-      return sym("i64");
-    } else if ((!(al_equal(cname, "rt_b_at")))) {
-      return null;
-    } else if (al_truthy(xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64-vec"))) {
+    if (al_truthy(xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64-vec"))) {
       return sym("f64");
     } else if (al_truthy(xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "i64-vec"))) {
       return sym("i64");
@@ -16744,7 +16755,7 @@ function xaAirH2lInst(ins, valtbl, blocks, st) {
   const dsts = xaAirInstDsts(ins);
   const subst = xaAirH2lStSubst(st);
   const origArgs = xaAirInstArgs(ins);
-  const args = ((al_len(subst) === 0n) ? origArgs : xaAirH2lSubstOps(origArgs, subst, null));
+  const args = ((al_len(subst) === 0n) ? origArgs : xaAirH2lSubstOps(origArgs, subst));
   const facts = xaAirInstFacts(ins);
   const src = xaAirInstSrc(ins);
   const attrs = xaAirInstAttrs(ins);
@@ -17026,8 +17037,9 @@ function xaAirH2lInstSlow(ins, op, dsts, origArgs, args, facts, src, attrs, valt
     pairp(args) &&
     al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")))) {
     const cname = String(xaAirVOpArg1(nth(0n, args)));
-    const blop = xaAirH2lF64BinLop(cname);
-    const cpred = xaAirH2lF64CmpPred(cname);
+    const f64Name = stringEqAt(cname, 0n, "rt_b_f64_");
+    const blop = (al_truthy(f64Name) ? xaAirH2lF64BinLop(cname) : null);
+    const cpred = (al_truthy(f64Name) ? xaAirH2lF64CmpPred(cname) : null);
     const tvk0 = xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl);
     const tvk = (
       ((tvk0 === null) &&
@@ -17404,39 +17416,42 @@ function xaAirH2lIsF64BoxCandP(op, args, origArgs, dsts, attrs, valtbl, blocks, 
   }
 }
 
-/** Record each single-dest instruction's defining block index and collect candidate f64-boxing SSA names. */
-function xaAirH2lScanF64DefsInsts(insts, i, n, b, valtbl, blocks, subst, kmap, defBlk, cands) {
-  if ((i >= n)) {
-    return cons(defBlk, cands);
-  } else {
-    const ins = al_vec_ref(insts, i);
-    const dsts = xaAirInstDsts(ins);
-    if ((pairp(dsts) && (tail(dsts) === null))) {
-      const dst = nth(0n, head(dsts));
-      const op = String(xaAirInstOp(ins));
-      const origArgs = xaAirInstArgs(ins);
-      const args = xaAirH2lSubstOps(origArgs, subst, null);
-      const ndb = xaSbPut(dst, b, defBlk);
-      const ncands = (
-        al_truthy(xaAirH2lIsF64BoxCandP(op, args, origArgs, dsts, xaAirInstAttrs(ins), valtbl, blocks, kmap))
-          ? cons(dst, cands)
-          : cands
-      );
-      return xaAirH2lScanF64DefsInsts(insts, al_wrap((i + 1n)), n, b, valtbl, blocks, subst, kmap, ndb, ncands);
+/** Boxes of raw f64 parameters may unbox from their dominating parameter in every block. */
+// local
+function xaAirH2lPboxAdd(op, dst, args, valtbl, pbox) {
+  if ((al_equal(op, "h.f64.box") &&
+    pairp(args) &&
+    (tail(args) === null) &&
+    al_eq(xaAirVOpTag(head(args)), sym("var")))) {
+    const name = xaAirVOpArg1(head(args));
+    const ve = xaAirVValEntry(name, valtbl);
+    if (((!(ve === null)) &&
+      al_equal(String(nth(1n, ve)), "f64") &&
+      al_equal(String(nth(5n, ve)), "param"))) {
+      return mapPut(pbox, dst, name);
     } else {
-      return xaAirH2lScanF64DefsInsts(insts, al_wrap((i + 1n)), n, b, valtbl, blocks, subst, kmap, defBlk, cands);
+      return pbox;
     }
+  } else {
+    return pbox;
   }
 }
 
-/** Scan all blocks of a function to map SSA definitions to block indices and gather f64 box-elision candidates. */
-function xaAirH2lScanF64DefsBlks(blocks, b, nb, valtbl, subst, kmap, defBlk, cands) {
-  if ((b >= nb)) {
-    return cons(defBlk, cands);
+/** Confirm post-propagation box-elision candidates and collect raw parameter boxes from the same shortlist. */
+// local
+function xaAirH2lF64Sites(sites, valtbl, blocks, subst, kmap, defBlk, cands, pbox) {
+  if ((sites === null)) {
+    return [defBlk, cands, pbox];
   } else {
-    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
-    const r = xaAirH2lScanF64DefsInsts(insts, 0n, al_len(insts), b, valtbl, blocks, subst, kmap, defBlk, cands);
-    return xaAirH2lScanF64DefsBlks(blocks, al_wrap((b + 1n)), nb, valtbl, subst, kmap, head(r), tail(r));
+    const site = head(sites);
+    const ins = tail(site);
+    const dsts = xaAirInstDsts(ins);
+    const dst = head(head(dsts));
+    const op = String(xaAirInstOp(ins));
+    const origArgs = xaAirInstArgs(ins);
+    const args = xaAirH2lSubstOps(origArgs, subst);
+    const cand = xaAirH2lIsF64BoxCandP(op, args, origArgs, dsts, xaAirInstAttrs(ins), valtbl, blocks, kmap);
+    return xaAirH2lF64Sites(tail(sites), valtbl, blocks, subst, kmap, (al_truthy(cand) ? mapPut(defBlk, dst, head(site)) : defBlk), (al_truthy(cand) ? cons(dst, cands) : cands), xaAirH2lPboxAdd(op, dst, origArgs, valtbl, pbox));
   }
 }
 
@@ -17511,7 +17526,7 @@ function xaAirH2lScanF64UsesInsts(insts, i, n, b, valtbl, subst, defBlk, kmap, p
     const op = String(xaAirInstOp(ins));
     const dsts = xaAirInstDsts(ins);
     const origArgs = xaAirInstArgs(ins);
-    const args = xaAirH2lSubstOps(origArgs, subst, null);
+    const args = xaAirH2lSubstOps(origArgs, subst);
     const ckind = xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl);
     const nmb = (al_eq(ckind, sym("unbox")) ? xaAirH2lMarkF64Arg(nth(0n, args), nth(0n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("sqrt")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-to-str")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("bin")) ? (() => {
       const mb1 = xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, nth(2n, args), nth(2n, origArgs), true, defBlk, kmap, pbox, mustBox);
@@ -17589,97 +17604,34 @@ function xaAirH2lBuildElideSet(cands, mustBox, acc) {
   }
 }
 
-/**
- * Compute the set of f64-producing SSA destinations used exclusively by same-block inline f64 consumers (and by
- * same-block edges into unboxed f64 parameters `conv`) so their heap boxing can be skipped.
- */
-/** @param {readonly unknown[]} blocks @param {bigint} nb @returns {XaAirLStrSet} */
-function xaAirH2lF64ElideSet(blocks, nb, valtbl, subst, kmap, conv, bpm, pbox) {
-  const dr = xaAirH2lScanF64DefsBlks(blocks, 0n, nb, valtbl, subst, kmap, new Map(), null);
-  const cands = tail(dr);
+/** For converted loop edges, preserve the same-block test even when substitution roots are not box candidates. */
+// local
+function xaAirH2lSingleDefBlocks(blocks, b, nb, insts, i, n, acc) {
+  if ((i < n)) {
+    const ds = xaAirInstDsts(al_vec_ref(insts, i));
+    return xaAirH2lSingleDefBlocks(blocks, b, nb, insts, al_wrap((i + 1n)), n, ((pairp(ds) && (tail(ds) === null)) ? mapPut(acc, head(head(ds)), al_wrap((b - 1n))) : acc));
+  } else if ((b >= nb)) {
+    return acc;
+  } else {
+    const v = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirH2lSingleDefBlocks(blocks, al_wrap((b + 1n)), nb, v, 0n, al_len(v), acc);
+  }
+}
+
+/** Compute the subset of box candidates whose uses can consume their unboxed representations. */
+// local
+function xaAirH2lF64ElideSet(blocks, nb, valtbl, subst, kmap, conv, bpm, info) {
+  const cands = nth(1n, info);
   if ((cands === null)) {
     return new Map();
   } else {
-    const mb = xaAirH2lScanF64UsesBlks(blocks, 0n, nb, valtbl, subst, head(dr), kmap, conv, bpm, pbox, new Map());
+    const defs = (
+      (al_len(conv) === 0n)
+        ? head(info)
+        : xaAirH2lSingleDefBlocks(blocks, 0n, nb, null, 0n, 0n, new Map())
+    );
+    const mb = xaAirH2lScanF64UsesBlks(blocks, 0n, nb, valtbl, subst, defs, kmap, conv, bpm, nth(2n, info), new Map());
     return xaAirH2lBuildElideSet(cands, mb, new Map());
-  }
-}
-
-/**
- * Boxes of raw `f64` block parameters: `box -> param` for each single-destination `h.f64.box` of an `f64`-typed block
- * parameter (the unboxed-f64 calling convention's `body_0` boxes). The parameter dominates every use of the box, so
- * each block may unbox the box from it.
- */
-function xaAirH2lPboxMap(blocks, b, nb, valtbl, acc) {
-  if ((b >= nb)) {
-    return acc;
-  } else {
-    return xaAirH2lPboxMap(blocks, al_wrap((b + 1n)), nb, valtbl, xaAirH2lPboxInsts(xaAirBlkInsts(al_vec_ref(blocks, b)), 0n, valtbl, acc));
-  }
-}
-
-/** Collect the parameter boxes of one block's instructions. */
-function xaAirH2lPboxInsts(insts, i, valtbl, acc) {
-  if ((i >= al_len(insts))) {
-    return acc;
-  } else {
-    const ins = al_vec_ref(insts, i);
-    const dsts = xaAirInstDsts(ins);
-    const args = xaAirInstArgs(ins);
-    return xaAirH2lPboxInsts(insts, al_wrap((i + 1n)), valtbl, (
-      (al_equal(String(xaAirInstOp(ins)), "h.f64.box") &&
-        pairp(dsts) &&
-        (tail(dsts) === null) &&
-        pairp(args) &&
-        (tail(args) === null) &&
-        al_eq(xaAirVOpTag(head(args)), sym("var")) &&
-        al_truthy((() => {
-          const ve = xaAirVValEntry(xaAirVOpArg1(head(args)), valtbl);
-          return (
-            al_bool((!(ve === null))) &&
-            (al_equal(String(nth(1n, ve)), "f64") && al_equal(String(nth(5n, ve)), "param"))
-          );
-        })()))
-        ? xaSbPut(head(head(dsts)), xaAirVOpArg1(head(args)), acc)
-        : acc
-    ));
-  }
-}
-
-/**
- * `h.f64.unbox` results used only in their defining block (`name -> block`), which lowering may rename to a live
- * raw register instead of copying.
- */
-function xaAirH2lLocalfSet(blocks, nb) {
-  const cands = xaAirH2lLocalfCands(blocks, 0n, nb, new Map());
-  if ((al_len(cands) === 0n)) {
-    return cands;
-  } else {
-    return xaAirH2lLocalfPrune(blocks, 0n, nb, cands);
-  }
-}
-
-/** Collect `h.f64.unbox` results with their block index. */
-function xaAirH2lLocalfCands(blocks, b, nb, acc) {
-  if ((b >= nb)) {
-    return acc;
-  } else {
-    return xaAirH2lLocalfCands(blocks, al_wrap((b + 1n)), nb, xaAirH2lLocalfCandsInsts(xaAirBlkInsts(al_vec_ref(blocks, b)), 0n, b, acc));
-  }
-}
-
-/** Collect one block's `h.f64.unbox` results. */
-function xaAirH2lLocalfCandsInsts(insts, i, b, acc) {
-  if ((i >= al_len(insts))) {
-    return acc;
-  } else {
-    const ins = al_vec_ref(insts, i);
-    const dsts = xaAirInstDsts(ins);
-    return xaAirH2lLocalfCandsInsts(insts, al_wrap((i + 1n)), b, (
-      (al_equal(String(xaAirInstOp(ins)), "h.f64.unbox") && pairp(dsts) && (tail(dsts) === null))
-        ? xaSbPut(head(head(dsts)), b, acc)
-        : acc
-    ));
   }
 }
 
@@ -17755,14 +17707,24 @@ function xaAirH2lFpAllVarsP(ops) {
   }
 }
 
-/** True when every recorded edge into a block passes exactly `nps` variable arguments. */
-function xaAirH2lFpEdgesOkP(edges, nps) {
+/** Unbox only arguments of unconditional jumps; a load on a conditional edge could execute on its untaken path. */
+// local
+function xaAirH2lFpEdgesOkP(edges, nps, blocks) {
   if ((edges === null)) {
     return true;
-  } else if (((xaListLen(head(edges)) === nps) && al_truthy(xaAirH2lFpAllVarsP(head(edges))))) {
-    return xaAirH2lFpEdgesOkP(tail(edges), nps);
   } else {
-    return null;
+    const edge = head(edges);
+    const args = tail(edge);
+    const term = xaAirBlkTerm(al_vec_ref(blocks, head(edge)));
+    return (
+      al_equal(String(xaAirTermOp(term)), "jump")
+        ? (
+          (xaListLen(args) === nps)
+            ? (al_truthy(xaAirH2lFpAllVarsP(args)) ? xaAirH2lFpEdgesOkP(tail(edges), nps, blocks) : null)
+            : null
+        )
+        : null
+    );
   }
 }
 
@@ -17781,27 +17743,11 @@ function xaAirH2lFpCandParams(ps, kmap, acc) {
 }
 
 /**
- * Set of blocks some conditional terminator (`br`, `switch`) targets: an edge argument unboxed for such a target would
- * be loaded before the branch, on the paths that do not take the edge too.
- */
-function xaAirH2lFpCondTgts(blocks, b, nb, acc) {
-  if ((b >= nb)) {
-    return acc;
-  } else {
-    const term = xaAirBlkTerm(al_vec_ref(blocks, b));
-    return xaAirH2lFpCondTgts(blocks, al_wrap((b + 1n)), nb, (
-      ((term === null) || al_equal(String(xaAirTermOp(term)), "jump"))
-        ? acc
-        : xaAirH2lMarkInstBlkrefs(xaAirTermArgs(term), acc)
-    ));
-  }
-}
-
-/**
  * Candidate parameters of non-entry, non-handler `loop-header` blocks that no instruction operand names, that only
  * unconditional `jump`s enter, and whose incoming edges all pass one variable per parameter.
  */
-function xaAirH2lFpCands(blocks, b, nb, emap, irefs, ctgts, kmap, acc) {
+// local
+function xaAirH2lFpCands(blocks, b, nb, emap, irefs, kmap, acc) {
   if ((b >= nb)) {
     return acc;
   } else {
@@ -17818,11 +17764,7 @@ function xaAirH2lFpCands(blocks, b, nb, emap, irefs, ctgts, kmap, acc) {
               al_truthy(xaAirVHasAttrP(attrs, "loop-header"))
                 ? (
                   (!(al_truthy(xaAirVHasAttrP(attrs, "handler"))))
-                    ? (
-                      (xaSbGetVal(bname, irefs) === null)
-                        ? ((xaSbGetVal(bname, ctgts) === null) ? xaAirH2lFpEdgesOkP(edges, xaListLen(ps)) : null)
-                        : null
-                    )
+                    ? ((xaSbGetVal(bname, irefs) === null) ? xaAirH2lFpEdgesOkP(edges, xaListLen(ps), blocks) : null)
                     : null
                 )
                 : null
@@ -17831,7 +17773,7 @@ function xaAirH2lFpCands(blocks, b, nb, emap, irefs, ctgts, kmap, acc) {
         )
         : null
     );
-    return xaAirH2lFpCands(blocks, al_wrap((b + 1n)), nb, emap, irefs, ctgts, kmap, (al_truthy(ok) ? xaAirH2lFpCandParams(ps, kmap, acc) : acc));
+    return xaAirH2lFpCands(blocks, al_wrap((b + 1n)), nb, emap, irefs, kmap, (al_truthy(ok) ? xaAirH2lFpCandParams(ps, kmap, acc) : acc));
   }
 }
 
@@ -17879,7 +17821,7 @@ function xaAirH2lFpScanInsts(insts, i, n, subst, valtbl, cands, kmap, bad) {
     const ins = al_vec_ref(insts, i);
     const op = String(xaAirInstOp(ins));
     const origArgs = xaAirInstArgs(ins);
-    const args = xaAirH2lSubstOps(origArgs, subst, null);
+    const args = xaAirH2lSubstOps(origArgs, subst);
     const ck = (
       al_equal(op, "h.refine")
         ? sym("skip")
@@ -17946,7 +17888,7 @@ function xaAirH2lFpScanBlks(blocks, b, nb, subst, valtbl, cands, kmap, bpm, bad,
     const insts = xaAirBlkInsts(blk);
     const bad1 = xaAirH2lFpScanInsts(insts, 0n, al_len(insts), subst, valtbl, cands, kmap, bad);
     const term = xaAirBlkTerm(blk);
-    const targs = ((term === null) ? null : xaAirH2lSubstOps(xaAirTermArgs(term), subst, null));
+    const targs = ((term === null) ? null : xaAirH2lSubstOps(xaAirTermArgs(term), subst));
     const top = ((term === null) ? "" : String(xaAirTermOp(term)));
     const ret1 = (
       al_equal(top, "ret") &&
@@ -18053,22 +17995,25 @@ function xaAirH2lFpOnlyKept(names, keep, acc) {
 }
 
 /**
- * The loop-carried f64 parameters to unbox in a function and the subset needing a memo, as `(conv . memo)` (empty
- * with regions or handlers, whose arena and unwind edges are not modeled here).
+ * The loop-carried f64 parameters to unbox and the subset needing a memo. Build the block-parameter index only
+ * when at least one candidate needs edge-use analysis.
  */
-function xaAirH2lFpSelect(blocks, nb, escan, kmap, subst, valtbl, bpm) {
-  const cands = xaAirH2lFpCands(blocks, 1n, nb, head(escan), tail(escan), xaAirH2lFpCondTgts(blocks, 0n, nb, null), kmap, new Map());
+// local
+function xaAirH2lFpSelect(blocks, nb, escan, kmap, subst, valtbl) {
+  const cands = xaAirH2lFpCands(blocks, 1n, nb, head(escan), tail(escan), kmap, new Map());
   if ((al_len(cands) === 0n)) {
-    return cons(cands, new Map());
+    return [cands, new Map(), null];
   } else {
+    const bpm = xaAirH2lFpBparams(blocks, 0n, nb, new Map());
     const r = xaAirH2lFpScanBlks(blocks, 0n, nb, subst, valtbl, cands, kmap, bpm, new Map(), new Map(), new Map());
     const deps = tail(head(r));
     const keep = xaAirH2lFpPruneFix(deps, xaAirH2lFpKeep(mapKeys(cands), head(head(r)), deps, new Map()));
     const names = mapKeys(keep);
-    return cons(
+    return [
       keep,
-      xaAirH2lFpMemoFix(names, deps, keep, xaAirH2lFpOnlyKept(mapKeys(tail(r)), keep, new Map()))
-    );
+      xaAirH2lFpMemoFix(names, deps, keep, xaAirH2lFpOnlyKept(mapKeys(tail(r)), keep, new Map())),
+      bpm
+    ];
   }
 }
 
@@ -18250,7 +18195,7 @@ function xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, fp, seed, insts, term, st1,
       ? null
       : xaAirMkTerm(
         xaAirTermOp(term),
-        xaAirH2lSubstOps(xaAirTermArgs(term), xaAirH2lStSubst(st2), null),
+        xaAirH2lSubstOps(xaAirTermArgs(term), xaAirH2lStSubst(st2)),
         xaAirTermSrc(term),
         xaAirTermAttrs(term)
       )
@@ -19112,8 +19057,8 @@ function xaAirH2lVsEnter(b, st) {
  * true target has no other predecessor (nor an instruction operand naming it), so the subtag the fused test loads
  * dominates that target (`xa-air-h2l-emit-is-br`).
  */
-function xaAirH2lFuseBlocks(blocks, nb, blkidx, pcnts, irefs) {
-  const cands = xaAirH2lFuseCands(blocks, 0n, nb, blkidx, pcnts, irefs, new Map());
+function xaAirH2lFuseBlocks(blocks, nb, blkidx, emap, irefs) {
+  const cands = xaAirH2lFuseCands(blocks, 0n, nb, blkidx, emap, irefs, new Map());
   if ((al_len(cands) === 0n)) {
     return cands;
   } else {
@@ -19124,17 +19069,17 @@ function xaAirH2lFuseBlocks(blocks, nb, blkidx, pcnts, irefs) {
 }
 
 /** Collect `xa-air-h2l-fuse-cand` entries of blocks `b..nb-1` into `acc`. */
-function xaAirH2lFuseCands(blocks, b, nb, blkidx, pcnts, irefs, acc) {
+function xaAirH2lFuseCands(blocks, b, nb, blkidx, emap, irefs, acc) {
   if ((b >= nb)) {
     return acc;
   } else {
-    const c = xaAirH2lFuseCand(al_vec_ref(blocks, b), blkidx, pcnts, irefs);
-    return xaAirH2lFuseCands(blocks, al_wrap((b + 1n)), nb, blkidx, pcnts, irefs, ((c === null) ? acc : xaSbPut(b, c, acc)));
+    const c = xaAirH2lFuseCand(al_vec_ref(blocks, b), blkidx, emap, irefs);
+    return xaAirH2lFuseCands(blocks, al_wrap((b + 1n)), nb, blkidx, emap, irefs, ((c === null) ? acc : xaSbPut(b, c, acc)));
   }
 }
 
 /** Fusion entry of one block (see `xa-air-h2l-fuse-blocks`; the single-use check comes later), else nil. */
-function xaAirH2lFuseCand(blk, blkidx, pcnts, irefs) {
+function xaAirH2lFuseCand(blk, blkidx, emap, irefs) {
   const term = xaAirBlkTerm(blk);
   const insts = xaAirBlkInsts(blk);
   const n = al_len(insts);
@@ -19169,7 +19114,10 @@ function xaAirH2lFuseCand(blk, blkidx, pcnts, irefs) {
       (!(kd === null)) &&
       al_truthy(xaAirH2lMpVecFamP(kd)) &&
       al_eq(xaAirVOpTag(nth(1n, iargs)), sym("var")) &&
-      al_equal(xaSbGetVal(nth(1n, tref), pcnts), 1n) &&
+      al_truthy((() => {
+        const edges = emap.get(nth(1n, tref));
+        return (pairp(edges) && al_bool((tail(edges) === null)));
+      })()) &&
       (xaSbGetVal(nth(1n, tref), irefs) === null) &&
       al_truthy(xaSbHasP(nth(1n, tref), blkidx)))) {
       return [
@@ -19259,7 +19207,7 @@ function xaAirH2lFuseKeep(ks, cands, uses, acc) {
  * test is: its first vector read reuses the subtag instead of reloading the header.
  */
 function xaAirH2lEmitIsBr(fz, st) {
-  const xOp = head(xaAirH2lSubstOps([nth(1n, fz)], xaAirH2lStSubst(st), null));
+  const xOp = xaAirH2lSubstOp(nth(1n, fz), xaAirH2lStSubst(st));
   const subtags = nth(2n, fz);
   const tblk = nth(3n, fz);
   const fblk = nth(4n, fz);
@@ -19342,44 +19290,41 @@ function xaAirH2lFnWithData(fn, dataMap) {
   const fparams = xaAirFnParams(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
-  const u0r = xaAirH2lSeedParams(fparams, new Map(), new Map());
-  const sr = xaAirH2lSeedBlks(blocks, 0n, nb, head(u0r), new Map(), new Map(), tail(u0r), dataMap);
-  const preds = xaAirH2lScanPreds(blocks, 0n, nb, new Map(), new Map());
-  const escan = xaAirH2lScanEdges(blocks, 0n, nb, new Map(), new Map());
-  const kmap1 = xaAirH2lPropMultiPred(blocks, nb, escan, xaAirH2lPropSinglePred(blocks, 1n, nb, head(preds), tail(preds), tail(escan), nth(3n, sr)));
   const valtbl = xaAirFnValtbl(fn);
+  const blkidx = xaAirFnBlkidx(fn);
+  const sr = xaAirH2lSeedBlks(blocks, 0n, nb, new Map(), xaAirH2lSeedParams(fparams, new Map()), null, new Map(), dataMap);
+  const escan = xaAirH2lScanEdges(blocks, 0n, nb, new Map(), new Map());
+  const kmap1 = xaAirH2lPropMultiPred(blocks, nb, escan, xaAirH2lPropSinglePred(blocks, 1n, nb, head(escan), tail(escan), nth(1n, sr)));
   const hasReg = xaAirH2lFnHasRegionP(blocks, 0n, nb);
   const vsr = (
     (al_truthy(hasReg) || (al_len(tail(escan)) > 0n))
       ? null
-      : xaAirH2lVsAnalyze(fn, nth(2n, sr), valtbl, dataMap)
+      : xaAirH2lVsAnalyze(fn, head(sr), valtbl, dataMap)
   );
-  const subst0 = (
-    (vsr === null)
-      ? nth(2n, sr)
-      : xaAirH2lVsMergeSubst(mapKeys(head(vsr)), head(vsr), nth(2n, sr))
-  );
-  const bpm = xaAirH2lFpBparams(blocks, 0n, nb, new Map());
+  const subst0 = ((vsr === null) ? head(sr) : xaAirH2lVsMergeSubst(mapKeys(head(vsr)), head(vsr), head(sr)));
   const fsel = (
     al_truthy(hasReg)
-      ? cons(new Map(), new Map())
-      : xaAirH2lFpSelect(blocks, nb, escan, kmap1, subst0, valtbl, bpm)
+      ? [new Map(), new Map(), null]
+      : xaAirH2lFpSelect(blocks, nb, escan, kmap1, subst0, valtbl)
   );
   const conv0 = head(fsel);
-  const pbox = xaAirH2lPboxMap(blocks, 0n, nb, valtbl, new Map());
-  const elideM = xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, pbox);
-  const st0a = xaAirH2lStSetElidebox(xaAirH2lStSetKinds(xaAirH2lMkSt(nth(0n, sr), nth(1n, sr), subst0), kmap1, dataMap), elideM);
-  const st0l = xaAirH2lStSetLocalf(st0a, xaAirH2lLocalfSet(blocks, nb));
+  const bpm = nth(2n, fsel);
+  const finfo = xaAirH2lF64Sites(reverse(nth(2n, sr)), valtbl, blocks, subst0, kmap1, new Map(), null, new Map());
+  const pbox = nth(2n, finfo);
+  const elideM = xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo);
+  const st0a = xaAirH2lStSetElidebox(xaAirH2lStSetKinds(xaAirH2lMkSt(xaAirH2lReserveParams(fparams, valtbl), blkidx, subst0), kmap1, dataMap), elideM);
+  const lc = nth(3n, sr);
+  const st0l = xaAirH2lStSetLocalf(st0a, ((al_len(lc) === 0n) ? lc : xaAirH2lLocalfPrune(blocks, 0n, nb, lc)));
   const st0v = (
     (vsr === null)
       ? st0l
-      : xaAirH2lStSetVs(st0l, xaAirH2lVsWith(tail(vsr), 7n, xaAirH2lFuseBlocks(blocks, nb, xaAirFnBlkidx(fn), head(preds), tail(escan))))
+      : xaAirH2lStSetVs(st0l, xaAirH2lVsWith(tail(vsr), 7n, xaAirH2lFuseBlocks(blocks, nb, blkidx, head(escan), tail(escan))))
   );
   const st0b = (al_truthy(hasReg) ? xaAirH2lStSetTraptype(st0v, sym("no-share")) : st0v);
   const fpn = (
     (al_len(conv0) === 0n)
       ? null
-      : xaAirH2lFpNames(mapKeys(conv0), tail(fsel), new Map(), new Map(), st0b)
+      : xaAirH2lFpNames(mapKeys(conv0), nth(1n, fsel), new Map(), new Map(), st0b)
   );
   const fp = ((fpn === null) ? null : [head(head(fpn)), tail(head(fpn)), bpm]);
   const st0 = ((fpn === null) ? st0b : tail(fpn));

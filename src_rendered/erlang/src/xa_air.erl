@@ -45,12 +45,60 @@ xa_air_err(Msg) ->
 xa_air_err_p(Res) ->
     al_null(al_car(Res)).
 
-%% Converts a Lisp list into a fixed-length vector, handling the empty-list case.
+%% Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+%% vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
 % -spec xa_air_list_to_vec(list()) -> list().
 xa_air_list_to_vec(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_vec([]);
-        false -> al_apply(vec, Xs)
+        false ->
+            T1 = al_cdr(Xs),
+            case (T1 =:= nil orelse T1 =:= []) of
+                true -> al_vec([al_car(Xs)]);
+                false ->
+                    T2 = al_cdr(T1),
+                    case (T2 =:= nil orelse T2 =:= []) of
+                        true -> al_vec([al_car(Xs), al_car(T1)]);
+                        false ->
+                            T3 = al_cdr(T2),
+                            case (T3 =:= nil orelse T3 =:= []) of
+                                true -> al_vec([al_car(Xs), al_car(T1), al_car(T2)]);
+                                false ->
+                                    T4 = al_cdr(T3),
+                                    case (T4 =:= nil orelse T4 =:= []) of
+                                        true -> al_vec([al_car(Xs), al_car(T1), al_car(T2), al_car(T3)]);
+                                        false ->
+                                            T5 = al_cdr(T4),
+                                            case (T5 =:= nil orelse T5 =:= []) of
+                                                true -> al_vec([al_car(Xs), al_car(T1), al_car(T2), al_car(T3), al_car(T4)]);
+                                                false ->
+                                                    T6 = al_cdr(T5),
+                                                    case (T6 =:= nil orelse T6 =:= []) of
+                                                        true -> al_vec([al_car(Xs), al_car(T1), al_car(T2), al_car(T3), al_car(T4), al_car(T5)]);
+                                                        false ->
+                                                            T7 = al_cdr(T6),
+                                                            case (T7 =:= nil orelse T7 =:= []) of
+                                                                true -> al_vec([al_car(Xs), al_car(T1), al_car(T2), al_car(T3), al_car(T4), al_car(T5), al_car(T6)]);
+                                                                false -> case al_null(al_cdr(T7)) of
+                                                                    true -> al_vec([
+                                                                        al_car(Xs),
+                                                                        al_car(T1),
+                                                                        al_car(T2),
+                                                                        al_car(T3),
+                                                                        al_car(T4),
+                                                                        al_car(T5),
+                                                                        al_car(T6),
+                                                                        al_car(T7)
+                                                                    ]);
+                                                                    false -> al_apply(vec, Xs)
+                                                                end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
     end.
 
 %% Tail-recursively maps a unary function over a list into an accumulator, preserving order.
@@ -182,7 +230,10 @@ xa_air_mod_funcs(M) ->
 
 %% Extracts the module-level attribute list from an air-mod record.
 xa_air_mod_attrs(M) ->
-    al_nth(4, M).
+    al_nth(3, case (is_list(M) andalso M =/= []) of
+    true -> al_cdr(M);
+    false -> nil
+end).
 
 %% Function: (list 'air-fn name params rets effects caps blocks valtbl valord blkidx attrs)
 xa_air_mk_fn(Name, Params, Rets, Effects, Caps, Blocks, Valtbl, Valord, Blkidx, Attrs) ->
@@ -202,31 +253,142 @@ xa_air_fn_rets(F) ->
 
 %% Extracts the declared effect bitmask from an air-fn record.
 xa_air_fn_effects(F) ->
-    al_nth(4, F).
+    al_nth(3, case (is_list(F) andalso F =/= []) of
+    true -> al_cdr(F);
+    false -> nil
+end).
 
 %% Extracts the declared capability bitmask from an air-fn record.
 xa_air_fn_caps(F) ->
-    al_nth(5, F).
+    T1 = case (is_list(F) andalso F =/= []) of
+        true -> al_cdr(F);
+        false -> nil
+    end,
+    T2 = case (is_list(T1) andalso T1 =/= []) of
+        true -> al_cdr(T1);
+        false -> nil
+    end,
+    al_nth(3, T2).
 
 %% Extracts the ordered list of air-blk basic blocks from an air-fn record.
 xa_air_fn_blocks(F) ->
-    al_nth(6, F).
+    T1 = case (is_list(F) andalso F =/= []) of
+        true -> al_cdr(F);
+        false -> nil
+    end,
+    T2 = case (is_list(T1) andalso T1 =/= []) of
+        true -> al_cdr(T1);
+        false -> nil
+    end,
+    T3 = case (is_list(T2) andalso T2 =/= []) of
+        true -> al_cdr(T2);
+        false -> nil
+    end,
+    al_nth(3, T3).
 
 %% Extracts the SSA value table mapping names to type and definition metadata.
 xa_air_fn_valtbl(F) ->
-    al_nth(7, F).
+    T1 = case (is_list(F) andalso F =/= []) of
+        true -> al_cdr(F);
+        false -> nil
+    end,
+    T2 = case (is_list(T1) andalso T1 =/= []) of
+        true -> al_cdr(T1);
+        false -> nil
+    end,
+    T3 = case (is_list(T2) andalso T2 =/= []) of
+        true -> al_cdr(T2);
+        false -> nil
+    end,
+    T4 = case (is_list(T3) andalso T3 =/= []) of
+        true -> al_cdr(T3);
+        false -> nil
+    end,
+    al_nth(3, T4).
 
 %% Extracts the canonical definition-order list of SSA value names in a function.
 xa_air_fn_valord(F) ->
-    al_nth(8, F).
+    T1 = case (is_list(F) andalso F =/= []) of
+        true -> al_cdr(F);
+        false -> nil
+    end,
+    T2 = case (is_list(T1) andalso T1 =/= []) of
+        true -> al_cdr(T1);
+        false -> nil
+    end,
+    T3 = case (is_list(T2) andalso T2 =/= []) of
+        true -> al_cdr(T2);
+        false -> nil
+    end,
+    T4 = case (is_list(T3) andalso T3 =/= []) of
+        true -> al_cdr(T3);
+        false -> nil
+    end,
+    T5 = case (is_list(T4) andalso T4 =/= []) of
+        true -> al_cdr(T4);
+        false -> nil
+    end,
+    al_nth(3, T5).
 
 %% Extracts the block-name-to-index map used for fast CFG target lookups.
 xa_air_fn_blkidx(F) ->
-    al_nth(9, F).
+    T1 = case (is_list(F) andalso F =/= []) of
+        true -> al_cdr(F);
+        false -> nil
+    end,
+    T2 = case (is_list(T1) andalso T1 =/= []) of
+        true -> al_cdr(T1);
+        false -> nil
+    end,
+    T3 = case (is_list(T2) andalso T2 =/= []) of
+        true -> al_cdr(T2);
+        false -> nil
+    end,
+    T4 = case (is_list(T3) andalso T3 =/= []) of
+        true -> al_cdr(T3);
+        false -> nil
+    end,
+    T5 = case (is_list(T4) andalso T4 =/= []) of
+        true -> al_cdr(T4);
+        false -> nil
+    end,
+    T6 = case (is_list(T5) andalso T5 =/= []) of
+        true -> al_cdr(T5);
+        false -> nil
+    end,
+    al_nth(3, T6).
 
 %% Extracts the function-level attribute list from an air-fn record.
 xa_air_fn_attrs(F) ->
-    al_nth(10, F).
+    T1 = case (is_list(F) andalso F =/= []) of
+        true -> al_cdr(F);
+        false -> nil
+    end,
+    T2 = case (is_list(T1) andalso T1 =/= []) of
+        true -> al_cdr(T1);
+        false -> nil
+    end,
+    T3 = case (is_list(T2) andalso T2 =/= []) of
+        true -> al_cdr(T2);
+        false -> nil
+    end,
+    T4 = case (is_list(T3) andalso T3 =/= []) of
+        true -> al_cdr(T3);
+        false -> nil
+    end,
+    T5 = case (is_list(T4) andalso T4 =/= []) of
+        true -> al_cdr(T4);
+        false -> nil
+    end,
+    T6 = case (is_list(T5) andalso T5 =/= []) of
+        true -> al_cdr(T5);
+        false -> nil
+    end,
+    T7 = case (is_list(T6) andalso T6 =/= []) of
+        true -> al_cdr(T6);
+        false -> nil
+    end,
+    al_nth(3, T7).
 
 %% Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail.
 xa_air_mk_blk(Id, Name, Params, Insts, Term, Attrs) ->
@@ -249,15 +411,38 @@ xa_air_blk_params(B) ->
 
 %% Extracts the sequential air-inst instruction list from an air-blk record.
 xa_air_blk_insts(B) ->
-    al_nth(4, B).
+    al_nth(3, case (is_list(B) andalso B =/= []) of
+    true -> al_cdr(B);
+    false -> nil
+end).
 
 %% Extracts the terminating air-term record that ends a basic block.
 xa_air_blk_term(B) ->
-    al_nth(5, B).
+    T1 = case (is_list(B) andalso B =/= []) of
+        true -> al_cdr(B);
+        false -> nil
+    end,
+    T2 = case (is_list(T1) andalso T1 =/= []) of
+        true -> al_cdr(T1);
+        false -> nil
+    end,
+    al_nth(3, T2).
 
 %% Extracts the block-level attribute list from an air-blk record.
 xa_air_blk_attrs(B) ->
-    al_nth(6, B).
+    T1 = case (is_list(B) andalso B =/= []) of
+        true -> al_cdr(B);
+        false -> nil
+    end,
+    T2 = case (is_list(T1) andalso T1 =/= []) of
+        true -> al_cdr(T1);
+        false -> nil
+    end,
+    T3 = case (is_list(T2) andalso T2 =/= []) of
+        true -> al_cdr(T2);
+        false -> nil
+    end,
+    al_nth(3, T3).
 
 %% Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails.
 xa_air_mk_inst(Dsts, Op, Args, Facts, Src, Attrs) ->
@@ -287,15 +472,38 @@ xa_air_inst_args(Ins) ->
 
 %% Extracts the refinement facts attached to an instruction's result.
 xa_air_inst_facts(Ins) ->
-    al_nth(4, Ins).
+    al_nth(3, case (is_list(Ins) andalso Ins =/= []) of
+    true -> al_cdr(Ins);
+    false -> nil
+end).
 
 %% Extracts the optional source-location span tag from an air-inst record.
 xa_air_inst_src(Ins) ->
-    al_nth(5, Ins).
+    T1 = case (is_list(Ins) andalso Ins =/= []) of
+        true -> al_cdr(Ins);
+        false -> nil
+    end,
+    T2 = case (is_list(T1) andalso T1 =/= []) of
+        true -> al_cdr(T1);
+        false -> nil
+    end,
+    al_nth(3, T2).
 
 %% Extracts the trailing (key value) attribute alist from an air-inst record.
 xa_air_inst_attrs(Ins) ->
-    al_nth(6, Ins).
+    T1 = case (is_list(Ins) andalso Ins =/= []) of
+        true -> al_cdr(Ins);
+        false -> nil
+    end,
+    T2 = case (is_list(T1) andalso T1 =/= []) of
+        true -> al_cdr(T1);
+        false -> nil
+    end,
+    T3 = case (is_list(T2) andalso T2 =/= []) of
+        true -> al_cdr(T2);
+        false -> nil
+    end,
+    al_nth(3, T3).
 
 %% Term: (list 'air-term op args src attrs). Reuse absent metadata tails.
 xa_air_mk_term(Op, Args, Src, Attrs) ->
@@ -322,7 +530,10 @@ xa_air_term_src(Tm) ->
 
 %% Extracts the trailing (key value) attribute alist from an air-term record.
 xa_air_term_attrs(Tm) ->
-    al_nth(4, Tm).
+    al_nth(3, case (is_list(Tm) andalso Tm =/= []) of
+    true -> al_cdr(Tm);
+    false -> nil
+end).
 
 %% Maximum object byte size (32 KiB) eligible for young-generation nursery allocation.
 % -spec xa_air_young_max() -> integer().
@@ -4558,17 +4769,26 @@ xa_air_v_ordered_vars(Fn) ->
             xa_air_v_collect_all_vars_blks(Blocks, 0, xa_air_v_nblks(Blocks), nil, nil)
     end.
 
-%% Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl.
+%% Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl (nil when absent or without a table).
 xa_air_v_val_entry(Vname, Valtbl) ->
-    xa_sb_get_val(Vname, Valtbl).
+    case (Valtbl =:= nil orelse Valtbl =:= []) of
+        true -> nil;
+        false -> maps:get(Vname, Valtbl, nil)
+    end.
 
 %% Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry.
 xa_air_v_val_type(Vname, Valtbl) ->
-    al_nth(1, xa_air_v_val_entry(Vname, Valtbl)).
+    al_nth(1, case (Valtbl =:= nil orelse Valtbl =:= []) of
+    true -> nil;
+    false -> maps:get(Vname, Valtbl, nil)
+end).
 
 %% Looks up an SSA variable's declared refinement facts from valtbl.
 xa_air_v_val_facts(Vname, Valtbl) ->
-    al_nth(2, xa_air_v_val_entry(Vname, Valtbl)).
+    al_nth(2, case (Valtbl =:= nil orelse Valtbl =:= []) of
+    true -> nil;
+    false -> maps:get(Vname, Valtbl, nil)
+end).
 
 %% Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags.
 xa_air_v_op_type(Op, Valtbl) ->
@@ -4833,25 +5053,37 @@ xa_air_v_term_vars(Term) ->
 
 %% Extracts the flags bitmask (field 5) from an xa-air-op-info descriptor.
 xa_air_v_op_flags(Info) ->
-    case ((is_list(Info) andalso Info =/= []) andalso
-        al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Info))))))) of
-        true -> al_nth(5, Info);
+    case (is_list(Info) andalso Info =/= []) of
+        true ->
+            T5 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Info))))),
+            case (is_list(T5) andalso T5 =/= []) of
+                true -> al_car(T5);
+                false -> 0
+            end;
         false -> 0
     end.
 
 %% Extracts the default effect bitmask (field 4) from an xa-air-op-info descriptor.
 xa_air_v_op_eff(Info) ->
-    case ((is_list(Info) andalso Info =/= []) andalso al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(Info)))))) of
-        true -> al_nth(4, Info);
+    case (is_list(Info) andalso Info =/= []) of
+        true ->
+            T4 = al_cdr(al_cdr(al_cdr(al_cdr(Info)))),
+            case (is_list(T4) andalso T4 =/= []) of
+                true -> al_car(T4);
+                false -> 0
+            end;
         false -> 0
     end.
 
 %% Extracts an optional extra capability tag (field 6) from an op descriptor if present.
 xa_air_v_op_extra_cap(Info) ->
-    case ((is_list(Info) andalso Info =/= []) andalso
-        al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Info)))))) andalso
-        al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Info)))))))) of
-        true -> al_nth(6, Info);
+    case (is_list(Info) andalso Info =/= []) of
+        true ->
+            T5 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Info))))),
+            case ((is_list(T5) andalso T5 =/= []) andalso al_pairp(al_cdr(T5))) of
+                true -> al_car(al_cdr(T5));
+                false -> nil
+            end;
         false -> nil
     end.
 
