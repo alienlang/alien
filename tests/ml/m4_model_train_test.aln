@@ -537,6 +537,8 @@
          (zmap (put (make-map) "w" z-rt))
          (_cneg (assert-err "clip-grad-norm rejects negative max-norm"
                             (xa-try (lambda () (opt/clip-grad-norm zmap -1.0)))))
+         (_cnan (assert-err "clip-grad-norm rejects NaN max-norm"
+                            (xa-try (lambda () (opt/clip-grad-norm zmap (num/f64-nan))))))
          (zclip (opt/clip-grad-norm zmap 1.0))
          (zc-real (car (assert-ok "clip zero realize" (xrt/ml-run! sess (list (get (car zclip) "w")) nil))))
          (zc-vals (assert-ok "clip zero dl" (xrt/ml-to-host-list! sess zc-real)))

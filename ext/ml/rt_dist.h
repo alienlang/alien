@@ -567,13 +567,10 @@ static bool dist_preflight_ring(RtDistGroup *pg, const DistPreflight *local,
 
 static bool dist_slot_to_host(RtState *st, const RtSlot *s, void *dst, size_t nbytes,
                               char *errcode, char *errbuf, size_t errsz) {
-    if (s->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
-        if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "cuStreamSynchronize failed before dist read");
-            return false;
-        }
-        st->cuda_syncs++;
+    if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
+        strcpy(errcode, "ERR_SESSION_POISONED");
+        snprintf(errbuf, errsz, "cuStreamSynchronize failed before dist read");
+        return false;
     }
     if (nbytes == 0) return true;
     if (s->is_cuda) {
@@ -1107,15 +1104,12 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
             snprintf(errbuf, errsz, "ncclAllReduce failed");
             return false;
         }
-        if (st && st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
-            if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
-                pg->aborted = true;
-                rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclAllReduce");
-                return false;
-            }
-            st->cuda_syncs++;
+        if (st->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
+            pg->aborted = true;
+            rt_free_slot_idx(st, out_slot);
+            strcpy(errcode, "ERR_SESSION_POISONED");
+            snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclAllReduce");
+            return false;
         }
         return true;
     }
@@ -1260,15 +1254,12 @@ static bool rt_dist_allgather(RtState *st, int pg_id, int64_t seq_num,
             snprintf(errbuf, errsz, "ncclAllGather failed");
             return false;
         }
-        if (st && st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
-            if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
-                pg->aborted = true;
-                rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclAllGather");
-                return false;
-            }
-            st->cuda_syncs++;
+        if (st->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
+            pg->aborted = true;
+            rt_free_slot_idx(st, out_slot);
+            strcpy(errcode, "ERR_SESSION_POISONED");
+            snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclAllGather");
+            return false;
         }
         return true;
     }
@@ -1406,15 +1397,12 @@ static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const
             snprintf(errbuf, errsz, "ncclReduceScatter failed");
             return false;
         }
-        if (st && st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
-            if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
-                pg->aborted = true;
-                rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclReduceScatter");
-                return false;
-            }
-            st->cuda_syncs++;
+        if (st->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
+            pg->aborted = true;
+            rt_free_slot_idx(st, out_slot);
+            strcpy(errcode, "ERR_SESSION_POISONED");
+            snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclReduceScatter");
+            return false;
         }
         return true;
     }
@@ -1533,15 +1521,12 @@ static bool rt_dist_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_r
             snprintf(errbuf, errsz, "ncclBroadcast failed");
             return false;
         }
-        if (st && st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
-            if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
-                pg->aborted = true;
-                rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclBroadcast");
-                return false;
-            }
-            st->cuda_syncs++;
+        if (st->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
+            pg->aborted = true;
+            rt_free_slot_idx(st, out_slot);
+            strcpy(errcode, "ERR_SESSION_POISONED");
+            snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclBroadcast");
+            return false;
         }
         return true;
     }
@@ -1627,9 +1612,7 @@ static bool rt_dist_barrier(RtState *st, int pg_id, int64_t seq_num,
                 snprintf(errbuf, errsz, "cuMemAlloc_v2 failed for NCCL barrier");
                 return false;
             }
-            CUresult zr = st->cu.cuMemsetD32_v2
-                              ? st->cu.cuMemsetD32_v2(dev_dummy, 0u, 1)
-                              : st->cu.cuMemcpyHtoD_v2(dev_dummy, &host_dummy, sizeof(int32_t));
+            CUresult zr = st->cu.cuMemsetD32Async(dev_dummy, 0u, 1, st->cu.stream);
             if (zr != CUDA_SUCCESS) {
                 (void)st->cu.cuMemFree_v2(dev_dummy);
                 pg->aborted = true;
@@ -1642,25 +1625,21 @@ static bool rt_dist_barrier(RtState *st, int pg_id, int64_t seq_num,
         ncclResult_t nr = g_nccl.ncclAllReduce(buf, buf, 1, ncclInt32, ncclSum, pg->nccl_comm,
                                                (st && st->is_cuda) ? st->cu.stream : NULL);
         CUresult cr = CUDA_SUCCESS;
-        if (nr == ncclSuccess && st && st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
-            cr = st->cu.cuStreamSynchronize(st->cu.stream);
-            if (cr == CUDA_SUCCESS) {
-                st->cuda_syncs++;
-            }
-        }
+        /* The memset is queued even if NCCL rejects the collective. */
+        if (dev_dummy) cr = rt_cuda_sync(st);
         if (dev_dummy && st && st->cu.cuMemFree_v2) {
             (void)st->cu.cuMemFree_v2(dev_dummy);
+        }
+        if (cr != CUDA_SUCCESS) {
+            pg->aborted = true;
+            strcpy(errcode, "ERR_SESSION_POISONED");
+            snprintf(errbuf, errsz, "cuStreamSynchronize failed after NCCL barrier");
+            return false;
         }
         if (nr != ncclSuccess) {
             pg->aborted = true;
             strcpy(errcode, "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclAllReduce barrier failed");
-            return false;
-        }
-        if (cr != CUDA_SUCCESS) {
-            pg->aborted = true;
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "cuStreamSynchronize failed after NCCL barrier");
             return false;
         }
         return true;
