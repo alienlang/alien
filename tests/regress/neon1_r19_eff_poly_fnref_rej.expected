@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in bad-poly: calling g requires effect !io not declared on bad-poly

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R24 LOW-1: an argument that fits only the other branch of a disjoint same-arity join is caught by the chosen
+;; function's runtime parameter guard (as for a different-arity join), not by an uncallable `never` slot.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def f-str ((s str)) -> i64 (len s))
+(def f-int ((n i64)) -> i64 (+ n 1))
+(def main () -> i64 (funcall (if t f-str f-int) 5))

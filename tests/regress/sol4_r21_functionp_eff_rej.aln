@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-3 R24 LOW-2: `functionp` narrowing keeps the effect of a different-arity join (`fn-eff`), so calling it inside
+;; a pure function is still rejected.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def dummy0 () -> i64 0)
+(def pure-bad ((fs (vec (fn (i64) i64 !io)))) -> i64
+  (let ((g (if t (at fs 0) dummy0)))
+    (if (functionp g) (g 41) 0)))
+(def main () -> i64 (if nil (pure-bad (vec)) 42))

@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R24 LOW-1: a same-arity branch join whose parameter types share no value (str/i64, (? i64)/(? str), a list
+;; against a non-list pair) stays callable like a different-arity join; the chosen function checks the argument.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def f-str ((s str)) -> i64 (len s))
+(def f-int ((n i64)) -> i64 (+ n 1))
+(def f-opt-i ((x (? i64))) -> i64 (if (null x) 7 (+ x 1)))
+(def f-opt-s ((x (? str))) -> i64 (if (null x) 7 (len x)))
+(def f-lst ((xs (list i64))) -> i64 (if (null xs) 0 (+ (car xs) 1)))
+(def f-pair ((p (pair str str))) -> i64 (len (car p)))
+(def f0 () -> i64 0)
+(def main () -> (list i64)
+  (list (funcall (if t f-str f-int) "hello")
+        (funcall (if t f-opt-i f-opt-s) nil)
+        (funcall (if t f-opt-i f-opt-s) 5)
+        (funcall (if t f-lst f-pair) (list 5 6))
+        (funcall (if t f-str f0) "hello")))

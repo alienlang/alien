@@ -5914,7 +5914,7 @@
     (list "at-f64v-oob" "(at (f64-vec-from-list (list 1)) 5)" "Index out of bounds")
     (list "i32vec-type" "(i32-vec-sum (hide 5))" "i32-vec operation expects an i32-vec, got integer")
     (list "i64-overflow" "(addi 1152921504606846975 (hide 1))" "i64 overflow: value is outside the 61-bit i64 range")
-    (list "jit-call" "(xa-jit-call \"(def f () 1)\" \"f\" nil)" "JIT compiler not available in binary")
+    (list "jit-call" "(xa-jit-call \"(def f () 1)\" \"f\" nil)" "JIT compiler is not available in this binary")
     (list "funcall-arity" "(funcall (hide sq) 1)" "Arity mismatch: sq expects 2 arguments, got 1")
     (list "apply-arity" "(apply (hide sq) (list 1 2 3))" "Arity mismatch: sq expects 2 arguments, got 3")
     (list "funcall-builtin-arity" "(funcall (hide car) 1 2)" "Arity mismatch: function expects 1 argument, got 2")

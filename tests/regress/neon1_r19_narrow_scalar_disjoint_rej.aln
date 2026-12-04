@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; A disjoint scalar predicate (stringp x on (vec i64)) must not narrow x to bottom __err__ and bypass return type checking.
+(def bad ((x (vec i64))) -> (vec str)
+  (if (stringp x) x (vec "ok")))
+(def main () -> (vec str) (bad (vec 1)))

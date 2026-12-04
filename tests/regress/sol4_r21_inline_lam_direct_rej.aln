@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-3 R24 LOW-2: a directly applied untyped lambda receiving an !io function value (also inside a vector) is
+;; re-checked with that argument type, so calling it inside a pure function is rejected.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def pure-bad ((fs (vec (fn (i64) i64 !io)))) -> i64
+  ((lambda (v k) ((at v 0) k)) fs 41))
+(def main () -> i64 (if nil (pure-bad (vec)) 42))

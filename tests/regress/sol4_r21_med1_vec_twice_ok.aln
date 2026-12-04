@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R24 MED-1: an effect-polymorphic function stored in a `(vec (fn ...))` argument fits the element type.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def inc ((x i64)) -> i64 (+ x 1))
+(def run ((gs (vec (fn ((fn (i64) i64) i64) i64)))) -> i64 ((at gs 0) inc 40))
+(def main () -> i64 (run (vec twice)))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; vec-len on a non-vector extracted from a typed container must be rejected at compile time.
+(def bad ((v (vec (list i64)))) -> i64
+  (vec-len (vec-ref v 0)))
+(def main () -> i64 (bad (vec (list 1 2 3))))

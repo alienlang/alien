@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Invoking an !io thunk via xa-try inside a !try-only function must be rejected.
+(def try-bad ((fs (vec (fn () i64 !io)))) -> (vec any) !try
+  (xa-try (at fs 0)))
+(def main () -> i64 !try (if nil (progn (try-bad (vec)) 0) 42))
