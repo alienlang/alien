@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 789 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 797 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5881,6 +5881,38 @@ pub fn xa_air_l_symcase_solve(syms: Val, cnt: Val, minlen: Val, maxlen: Val) -> 
     }
 }
 
+/// Bucket canonical symbol names by first byte and length. Reject skewed tables rather than growing a linear search.
+pub fn xa_air_l_symcase_prefix_slots(syms: Val, mask: Val, slots: Val) -> Val {
+    if syms.is_none() {
+        slots
+    } else {
+        let it = head(syms);
+        let s = head(it);
+        let k = (al_wrap((al_at(s, 0) + al_wrap((s.len() << 2)))) & mask);
+        let bucket = xa_sb_get_val(k, slots);
+        if (pairp(bucket) && pairp(tail(bucket)) && pairp(tail(tail(bucket)))) {
+            None
+        } else {
+            xa_air_l_symcase_prefix_slots(tail(syms), mask, xa_sb_put(k, cons(tail(it), bucket), slots))
+        }
+    }
+}
+
+/// Prefer a cheap bounded prefix dispatch on medium-sized, well-distributed cases; keep the PHF for skewed names.
+pub fn xa_air_l_symcase_prefix(syms: Val, cnt: Val) -> Val {
+    if ((cnt >= 12) && (cnt <= 64)) {
+        let n = xa_air_l_symcase_next_pow2(al_wrap((cnt * 2)), 32);
+        let slots = xa_air_l_symcase_prefix_slots(syms, al_wrap((n - 1)), HashMap::new());
+        if slots.is_none() {
+            None
+        } else {
+            vec![sym("prefix"), n, slots]
+        }
+    } else {
+        None
+    }
+}
+
 /// Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match.
 pub fn xa_air_l_case_scan_keys(keys: Val, arm_idx: Val, pst: Val, kept_p: Val) -> Val {
     if keys.is_none() {
@@ -6067,11 +6099,8 @@ pub fn xa_air_l_case_plan(cls: Val) -> Val {
         let fx_min = nth(2, fi);
         let fx_max = nth(3, fi);
         let all_items = reverse(nth(7, pst));
-        let sol = if ((phf_cnt >= 4) && (phf_cnt <= 256)) {
-            xa_air_l_symcase_solve(phf_syms, phf_cnt, phf_min, phf_max)
-        } else {
-            None
-        };
+        let prefix = xa_air_l_symcase_prefix(phf_syms, phf_cnt);
+        let sol = (if al_truthy(prefix) { prefix } else { (if ((phf_cnt >= 4) && (phf_cnt <= 256)) { xa_air_l_symcase_solve(phf_syms, phf_cnt, phf_min, phf_max) } else { None }) });
         let use_sym = (!sol.is_none());
         let use_fx = (fx_cnt >= 4);
         if ((!al_truthy(use_sym)) && (!al_truthy(use_fx))) {
@@ -6232,20 +6261,57 @@ pub fn xa_air_l_symcase_emit_nonphf(items: Val, subj: Val, ab_map: Val, def_b: V
     }
 }
 
-/// Emit the O(1) symbol PHF dispatch subgraph: optional `t` check, name/len load, range check, hash, dense switch, and slot checks.
+/// Build a dense switch with one exact-match chain per nonempty bucket; misses keep the non-PHF fallback.
+pub fn xa_air_l_symcase_prefix_arms(idx: Val, n: Val, slots: Val, miss_b: Val, margs: Val, arms: Val, checks: Val, st: Val) -> Val {
+    if (idx >= n) {
+        vec![reverse(arms), checks, st]
+    } else {
+        let bucket = xa_sb_get_val(idx, slots);
+        let b = (if bucket.is_none() { cons(miss_b, st) } else { xa_air_l_fresh_blk("csp_", st) });
+        xa_air_l_symcase_prefix_arms(al_wrap((idx + 1)), n, slots, miss_b, margs, cons(vec![sym("sw-arm"), idx, vec![sym("blk-ref"), head(b), margs]], arms), (if bucket.is_none() { checks } else { cons(cons(head(b), bucket), checks) }), tail(b))
+    }
+}
+
+/// Compare the interned symbol, not just the hash, so an unlisted name can never select a case body.
+pub fn xa_air_l_symcase_prefix_checks(checks: Val, subj: Val, ab_map: Val, miss_b: Val, st: Val) -> Val {
+    if checks.is_none() {
+        st
+    } else {
+        let entry = head(checks);
+        let __th_1 = st;
+        let __th_2 = xa_air_l_open_blk_mut(head(entry), None, None, __th_1);
+        let __th_3 = xa_air_l_symcase_emit_nonphf(reverse(tail(entry)), subj, ab_map, miss_b, __th_2);
+        xa_air_l_symcase_prefix_checks(tail(checks), subj, ab_map, miss_b, __th_3)
+    }
+}
+
+/// Dispatch on a canonical name's first byte and length. Even an empty name has a NUL byte at offset zero.
+pub fn xa_air_l_symcase_emit_prefix(nm: Val, ln: Val, subj: Val, sol: Val, ab_map: Val, miss_b: Val, st: Val) -> Val {
+    let n = nth(1, sol);
+    let br = xa_air_l_symcase_emit_byte(nm, ln, None, 0, st);
+    let lr = xa_air_l_emit1("cspl", "i64", "l.shl", vec![vec![sym("var"), ln], vec![sym("imm-i"), 2]], tail(br));
+    let kr = xa_air_l_emit1("cspk", "i64", "l.add", vec![vec![sym("var"), head(br)], vec![sym("var"), head(lr)]], tail(lr));
+    let sr = xa_air_l_emit1("csps", "i64", "l.and", vec![vec![sym("var"), head(kr)], vec![sym("imm-i"), al_wrap((n - 1))]], tail(kr));
+    let margs = xa_air_l_mut_blk_args(tail(sr));
+    let ar = xa_air_l_symcase_prefix_arms(0, n, nth(2, sol), miss_b, margs, None, None, tail(sr));
+    let sw = xa_air_mk_term(
+        "switch",
+        cons(
+            vec![sym("var"), head(sr)],
+            xa_append_fast(nth(0, ar), vec![vec![sym("blk-ref"), miss_b, margs]])
+        ),
+        None,
+        None
+    );
+    let st1 = xa_air_l_close_blk(sw, nth(2, ar));
+    xa_air_l_symcase_prefix_checks(nth(1, ar), subj, ab_map, miss_b, st1)
+}
+
+/// Emit the O(1) symbol dispatch subgraph and check its candidate names by identity.
 pub fn xa_air_l_symcase_emit(sym_b: Val, subj: Val, sym_spec: Val, ab_map: Val, def_b: Val, st: Val) -> Val {
     let sol = nth(0, sym_spec);
-    let minlen = nth(1, sym_spec);
-    let maxlen = nth(2, sym_spec);
     let t_arm = nth(3, sym_spec);
     let nonphf = nth(4, sym_spec);
-    let sel1 = nth(0, sol);
-    let sel2 = nth(1, sol);
-    let msz = nth(2, sol);
-    let mult = nth(3, sol);
-    let sh = nth(4, sol);
-    let smap = nth(5, sol);
-    let sel3 = nth(6, sol);
     let mr = (if nonphf.is_none() { cons(def_b, st) } else { xa_air_l_fresh_blk("csnp_", st) });
     let miss_b = head(mr);
     let st0 = xa_air_l_open_blk_mut(sym_b, None, None, tail(mr));
@@ -6267,14 +6333,38 @@ pub fn xa_air_l_symcase_emit(sym_b: Val, subj: Val, sym_spec: Val, ab_map: Val, 
     let nm = head(nmr);
     let lnr = xa_air_l_emit1("csln", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), nm], vec![sym("imm-i"), 6]], tail(nmr));
     let ln = head(lnr);
+    let st2 = if al_eq(head(sol), sym("prefix")) {
+        xa_air_l_symcase_emit_prefix(nm, ln, subj, sol, ab_map, miss_b, tail(lnr))
+    } else {
+        xa_air_l_symcase_emit_phf(nm, ln, subj, sym_spec, ab_map, miss_b, tail(lnr))
+    };
+    if nonphf.is_none() {
+        st2
+    } else {
+        xa_air_l_symcase_emit_nonphf(nonphf, subj, ab_map, def_b, xa_air_l_open_blk_mut(miss_b, None, None, st2))
+    }
+}
+
+/// Emit the multiplicative PHF when the bounded prefix buckets are unsuitable.
+pub fn xa_air_l_symcase_emit_phf(nm: Val, ln: Val, subj: Val, sym_spec: Val, ab_map: Val, miss_b: Val, st: Val) -> Val {
+    let sol = nth(0, sym_spec);
+    let minlen = nth(1, sym_spec);
+    let maxlen = nth(2, sym_spec);
+    let sel1 = nth(0, sol);
+    let sel2 = nth(1, sol);
+    let msz = nth(2, sol);
+    let mult = nth(3, sol);
+    let sh = nth(4, sol);
+    let smap = nth(5, sol);
+    let sel3 = nth(6, sol);
     let lres = if (minlen == maxlen) {
         {
-            let r = xa_air_l_emit1("cslk", "b1", "l.eq", vec![vec![sym("var"), ln], vec![sym("imm-i"), minlen]], tail(lnr));
+            let r = xa_air_l_emit1("cslk", "b1", "l.eq", vec![vec![sym("var"), ln], vec![sym("imm-i"), minlen]], st);
             vec![None, head(r), tail(r)]
         }
     } else {
         {
-            let dr = xa_air_l_emit1("csld", "i64", "l.sub", vec![vec![sym("var"), ln], vec![sym("imm-i"), minlen]], tail(lnr));
+            let dr = xa_air_l_emit1("csld", "i64", "l.sub", vec![vec![sym("var"), ln], vec![sym("imm-i"), minlen]], st);
             let r = xa_air_l_emit1("cslk", "b1", "l.ule", vec![vec![sym("var"), head(dr)], vec![sym("imm-i"), al_wrap((maxlen - minlen))]], tail(dr));
             vec![(if (minlen == 1) { head(dr) } else { None }), head(r), tail(r)]
         }
@@ -6320,12 +6410,7 @@ pub fn xa_air_l_symcase_emit(sym_b: Val, subj: Val, sym_spec: Val, ab_map: Val, 
         None
     );
     let st3 = xa_air_l_close_blk(sw_term, nth(2, slb));
-    let st4 = xa_air_l_symcase_emit_slot_blks(sblks, subj, miss_b, st3);
-    if nonphf.is_none() {
-        st4
-    } else {
-        xa_air_l_symcase_emit_nonphf(nonphf, subj, ab_map, def_b, xa_air_l_open_blk_mut(miss_b, None, None, st4))
-    }
+    xa_air_l_symcase_emit_slot_blks(sblks, subj, miss_b, st3)
 }
 
 /// Wrap each `(key . arm-idx)` pair into a singleton sorted run for bottom-up tail-recursive merge sort.
@@ -14388,6 +14473,61 @@ pub fn xa_air_h2l_emit_car_cdr(off: Val, x_op: Val, dst: Val, known_pair: Val, n
     }
 }
 
+/// For a proven pair-or-nil, branch on nil alone and retain the nil result without touching memory.
+pub fn xa_air_h2l_emit_list_field(off: Val, x_op: Val, dst: Val, st: Val) -> Val {
+    let src = xa_air_h2l_st_src(st);
+    let wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![x_op], st);
+    let nr = xa_air_h2l_emit_fresh("b1", "l.eq", vec![vec![sym("var"), head(wr)], vec![sym("imm-i"), 7]], tail(wr));
+    let p = xa_air_h2l_fresh_blk(tail(nr));
+    let n = xa_air_h2l_fresh_blk(tail(p));
+    let j = xa_air_h2l_fresh_blk(tail(n));
+    let ps = {
+        let __th_1 = tail(j);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(nr), head(n), None, head(p), None, src), __th_1);
+        xa_air_h2l_open_blk(head(p), None, None, __th_2)
+    };
+    let lr = xa_air_h2l_emit_fresh("val", "l.load", vec![vec![sym("imm-type"), "val"], x_op, vec![sym("imm-i"), off]], ps);
+    let ns = {
+        let __th_1 = tail(lr);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(j), vec![head(lr)], src), __th_1);
+        xa_air_h2l_open_blk(head(n), None, vec!["cold"], __th_2)
+    };
+    let nv = xa_air_h2l_emit_fresh("val", "h.const", vec![vec![sym("imm-nil")]], ns);
+    let __th_1 = tail(nv);
+    let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(j), vec![head(nv)], src), __th_1);
+    xa_air_h2l_open_blk(head(j), vec![vec![dst, "val", None]], None, __th_2)
+}
+
+/// Lower pair access without computing arithmetic metadata, selecting the weakest check needed by the operand facts.
+pub fn xa_air_h2l_lower_car_cdr(op: Val, dsts: Val, orig_args: Val, args: Val, attrs: Val, st: Val) -> Val {
+    let x = head(args);
+    let o = head(orig_args);
+    let kmap = xa_air_h2l_st_kmap(st);
+    let k = xa_air_v_get_attr(attrs, "k0");
+    let nn = (!(xa_air_v_get_attr(attrs, "non-nil")).is_none());
+    let dst = (if pairp(dsts) { head(head(dsts)) } else { None });
+    let off = (if (op == "h.car") { 7 } else { 15 });
+    let kp = if (tail(k) == "pair") {
+        true
+    } else {
+        al_or(xa_air_h2l_op_is_kind_p(o, kmap, "pair"), || xa_air_h2l_op_is_kind_p(x, kmap, "pair"))
+    };
+    let kl = if (!al_truthy(kp)) {
+        if (tail(k) == "list") {
+            true
+        } else {
+            al_or(xa_air_h2l_op_is_kind_p(o, kmap, "list"), || xa_air_h2l_op_is_kind_p(x, kmap, "list"))
+        }
+    } else {
+        None
+    };
+    if (al_truthy(kl) && (!al_truthy(nn))) {
+        xa_air_h2l_emit_list_field(off, x, dst, st)
+    } else {
+        xa_air_h2l_emit_car_cdr(off, x, dst, (if al_truthy(kp) { kp } else { (if al_truthy(kl) { nn } else { None }) }), nn, st)
+    }
+}
+
 /// Lower `(at x i)` of unknown kind: a plain vector (tag 5, subtag 104) with a fixnum 0 <= i < len loads inline; any
 /// other value or index takes a cold `rt_b_at` call, so results and errors are unchanged.
 pub fn xa_air_h2l_emit_at_fast(x_op: Val, i_op: Val, const_k: Val, known_fix: Val, dst: Val, st: Val) -> Val {
@@ -15923,6 +16063,8 @@ pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
             let swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(srr)]], tail(srr));
             xa_air_h2l_emit_dst(dst, "b1", "l.ne", vec![vec![sym("var"), head(swr)], vec![sym("imm-i"), 7]], attrs, tail(swr))
         }
+    } else if ((op == "h.car") || (op == "h.cdr")) {
+        xa_air_h2l_lower_car_cdr(op, dsts, orig_args, args, attrs, st0)
     } else if ((op == "h.vec.new") && (xa_list_len(args) <= 12)) {
         xa_air_h2l_emit_vec_new(args, (if pairp(dsts) { nth(0, head(dsts)) } else { None }), facts, attrs, st0)
     } else {
@@ -15935,7 +16077,6 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
     let kmap = xa_air_h2l_st_kmap(st0);
     let dst = (if pairp(dsts) { nth(0, head(dsts)) } else { None });
     let d0ty = (if pairp(dsts) { xa_air_v_dst_type(head(dsts)) } else { None });
-    let rtn = xa_air_h2l_rt_op_name(op, xa_list_len(args));
     let gai = xa_air_h2l_gen_arith_info(op);
     let gci = xa_air_h2l_gen_cmp_info(op);
     let has_a0 = pairp(args);
@@ -16002,31 +16143,6 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
         xa_air_h2l_emit_gen_cmp(gci, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
     } else if ((op == "h.div") || (op == "h.mod")) {
         xa_air_h2l_emit_gen_divmod((op == "h.div"), nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
-    } else if ((op == "h.car") || (op == "h.cdr")) {
-        let nn = (!(xa_air_v_get_attr(attrs, "non-nil")).is_none());
-        let kp = if (ak0 == "pair") {
-            true
-        } else {
-            al_or(
-                (if pairp(orig_args) { xa_air_h2l_op_is_kind_p(nth(0, orig_args), kmap, "pair") } else { None }),
-                || al_or(
-                    (if al_truthy(has_a0) { xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "pair") } else { None }),
-                    || if al_truthy(nn) {
-                        if (ak0 == "list") {
-                            true
-                        } else {
-                            al_or(
-                                (if pairp(orig_args) { xa_air_h2l_op_is_kind_p(nth(0, orig_args), kmap, "list") } else { None }),
-                                || (if al_truthy(has_a0) { xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "list") } else { None })
-                            )
-                        }
-                    } else {
-                        None
-                    }
-                )
-            )
-        };
-        xa_air_h2l_emit_car_cdr((if (op == "h.car") { 7 } else { 15 }), nth(0, args), dst, kp, nn, st0)
     } else if (op == "h.vec.len") {
         let kvn = xa_air_h2l_known_vec_new_p(nth(0, args), valtbl);
         let kv = if al_truthy(kvn) {
@@ -16404,14 +16520,17 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
         } else {
             xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
         }
-    } else if (!rtn.is_none()) {
-        let br = xa_air_h2l_box_i64_idx_op(op, args, valtbl, st0);
-        let rargs = head(br);
-        let st1 = tail(br);
-        let rattrs = xa_air_h2l_reuse_attrs(op, attrs);
-        xa_air_h2l_emit_facts(dsts, "call.rt", cons(vec![sym("imm-sym"), rtn], rargs), facts, rattrs, st1)
     } else {
-        xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
+        let rtn = xa_air_h2l_rt_op_name(op, xa_list_len(args));
+        if rtn.is_none() {
+            xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
+        } else {
+            let br = xa_air_h2l_box_i64_idx_op(op, args, valtbl, st0);
+            let rargs = head(br);
+            let st1 = tail(br);
+            let rattrs = xa_air_h2l_reuse_attrs(op, attrs);
+            xa_air_h2l_emit_facts(dsts, "call.rt", cons(vec![sym("imm-sym"), rtn], rargs), facts, rattrs, st1)
+        }
     }
 }
 

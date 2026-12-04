@@ -2673,20 +2673,22 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 			nfacts := func() any { if (pf == nil) { return facts0 }; return xaAirOptFactsAdd(facts0, pf) }()
 			er := xaAirOptHEnrichConsumer(opstr, args, attrs, fm)
 			nattrs := alHead(er)
-			refPairV := alTail(er)
+			postFact := alTail(er)
 			fchg := ((!(alEqual(nfacts, facts0))) || (!(alEqual(nattrs, attrs))))
 			nins := func() any { if alTruthy(fchg) { return xaAirMkInst(dsts, op, args, nfacts, src, nattrs) }; return ins0 }()
 			fm1 := func() any { if stringp(d0) { return xaAirOptFmapAddList(fm, d0, nfacts) }; return fm }()
 			fm1p := func() any {
-				if stringp(refPairV) {
-					return xaAirOptHAddCarcdrParents(
-						refPairV,
-						carcdrM,
-						xaAirOptFmapAdd(fm1, refPairV, []any{"kind", "pair"}),
-						0,
-					)
-				} else {
+				if (postFact == nil) {
 					return fm1
+				} else {
+					v := alHead(postFact)
+					k := alTail(postFact)
+					f := xaAirOptFmapAdd(fm1, v, []any{"kind", k})
+					if alEqual(k, "pair") {
+						return xaAirOptHAddCarcdrParents(v, carcdrM, f, 0)
+					} else {
+						return f
+					}
 				}
 			}()
 			nfm := func() any {
@@ -2814,7 +2816,8 @@ func xaAirOptHFix2OpP(opstr any) any {
 }
 
 // Attaches flow-sensitive operand-kind attributes (`k0`/`k1`/`k2`/`non-nil`) from `fm` onto H-level
-// consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . refined-pair-var)`.
+// consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . (var . kind))`,
+// with the optional kind fact valid only after the instruction completes normally.
 func xaAirOptHEnrichConsumer(opstr any, args any, attrs any, fm any) any {
 	if ((args == nil) || (alLen(opstr) < 3)) {
 		return alCons(attrs, nil)
@@ -2863,14 +2866,17 @@ func xaAirOptHEnrichConsumer(opstr any, args any, attrs any, fm any) any {
 			return alCons(attrs, nil)
 		} else if (c2 == 99) {
 			if (alEqual(opstr, "h.car") || alEqual(opstr, "h.cdr")) {
-				a0 := nth(0, args)
+				a0 := alHead(args)
 				f0 := xaAirOptHOpFacts(a0, fm)
+				v := func() any { if alEq(xaAirVOpTag(a0), alSym("var")) { return xaAirVOpArg1(a0) }; return nil }()
 				if alTruthy(xaAirOptHFactsSatisfyP(f0, "pair")) {
 					return alCons(xaAirOptAttrsSet(attrs, "k0", "pair"), nil)
 				} else if alTruthy(xaAirOptHFactsNonNilP(f0)) {
-					return alCons(xaAirOptAttrsSet(attrs, "non-nil", true), func() any { if alEq(xaAirVOpTag(a0), alSym("var")) { return xaAirVOpArg1(a0) }; return nil }())
+					return alCons(xaAirOptAttrsSet(attrs, "non-nil", true), func() any { if (v == nil) { return nil }; return alCons(v, "pair") }())
+				} else if alTruthy(xaAirOptHFactsSatisfyP(f0, "list")) {
+					return alCons(xaAirOptAttrsSet(attrs, "k0", "list"), nil)
 				} else {
-					return alCons(attrs, nil)
+					return alCons(attrs, func() any { if (v == nil) { return nil }; return alCons(v, "list") }())
 				}
 			} else {
 				return alCons(attrs, nil)
