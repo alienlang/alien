@@ -17,7 +17,7 @@ Modern ML engineering splits one problem across four incompatible worlds: Python
 | **PyTorch Developers** | `nn` / `ops` (`F`) / `AdamW`, pure functional `value-and-grad` & `grad(grad(f))` on arbitrary PyTrees, HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA, strict `.safetensors` interchange, Python views via `alien-render --lang py` | [Track 1: PyTorch Developers](#track-1-for-pytorch-developers) & [GPT-2, Llama-3 & LoRA](#huggingface-gpt-2-llama-3qwen-bpe-kv-cache-and-lora-m7c--m8-llama) |
 | **GPU Kernel Hackers** | Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying Triton-like `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, 32-bank SMEM analysis, C++20 views via `alien-render --lang cpp` | [Track 2: GPU Kernel Hackers](#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2-m7a--m7b) & [Certifying Tile GPU DSL](#certifying-triton-like-tile-gpu-dsl-expmltriton--deftile) |
 | **Distributed Systems Engineers** | Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2`, transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP & `2x2` DPxTP | [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers) |
-| **Verification & Performance Engineers** | 123 Lean 4 `0 sorry` theorems (1,066 VCs, 811 kernel certs), 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, TSan/ASan/UBSan/DST hardening, AVX-512F 233 GF/s benchmarks, and M9 inference/RLVR preview | [M8 Full-Stack Verifiability](#m8-full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks-perf-swarm-r1--recsysm7r2) & [M9 Preview](#preview-m9-full-stack-inference-and-closed-loop-rlvr) |
+| **Verification & Performance Engineers** | 123 Lean 4 `0 sorry` theorems (1,111 VCs, 856 kernel certs), 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, TSan/ASan/UBSan/DST hardening, AVX-512F 233 GF/s benchmarks, and M9 inference/RLVR preview | [M8 Full-Stack Verifiability](#m8-full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks-perf-swarm-r1--recsysm7r2) & [M9 Preview](#preview-m9-full-stack-inference-and-closed-loop-rlvr) |
 | **GPU Infrastructure / Ops** | Turnkey `sm_80+` silicon runbook, NCCL multi-GPU launch commands, runtime `INFO` telemetry, honest certification boundary | [Turnkey NVIDIA GPU Runbook](#turnkey-nvidia-gpu-runbook-sm_80) |
 
 ---
@@ -446,7 +446,7 @@ And here is the driver pipeline in `guide_03_custom_kernel.aln` rendered verbati
 Running `guide_03_custom_kernel.aln` produces:
 
 ```text
-"ptx_bytes=6208 out0=0.1648932844400406 GUIDE_03_OK"
+"ptx_bytes=5813 out0=0.1648932844400406 GUIDE_03_OK"
 ```
 
 Here are verbatim excerpts of the **real PTX 7.0 (`sm_80`)** emitted by `ptx/emit-ptx` for `swish-gate-row` (showing the frozen `(ptr, len)` launch ABI, `.shared` array, non-trapping OOB `red.global.or.b32`, explicit `fma.rn.f32`, `shfl.sync.down.b32`, `bar.sync 0`, `rsqrt.approx.f32`, and `ex2.approx.f32`):
@@ -930,16 +930,18 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
 - **Static Nested-PyTree Donation Verification (`lib/exp/ml/pytree_uniq.aln`)**:
   - Deterministic `pytree-flatten` / `pytree-unflatten` plus `plan-pytree-donation` and the staged `(with-donated-pytree ...)` macro statically and dynamically reject `ERR_DOUBLE_DONATE`, `ERR_ALIAS_LIVE_INPUT`, and `ERR_USE_AFTER_DONATE` before any buffer is overwritten.
 
-Here are verbatim C++20 functions from [`lib/exp/ml/flash_attn.aln`](../lib/exp/ml/flash_attn.aln) rendered via `./build/alien-render --lang cpp --file lib/exp/ml/flash_attn.aln` (the entire 1,335-line rendered file passes `g++ -std=c++20 -fsyntax-only` cleanly):
+Here are verbatim C++20 functions from [`lib/exp/ml/flash_attn.aln`](../lib/exp/ml/flash_attn.aln) rendered via `./build/alien-render --lang cpp --file lib/exp/ml/flash_attn.aln` (the entire 1,353-line rendered file passes `g++ -std=c++20 -fsyntax-only` cleanly):
 
 ```cpp
 // Rendered directly via: ./build/alien-render --lang cpp --file lib/exp/ml/flash_attn.aln
 // (C++20 runtime header preamble & full kernel bodies omitted; functions below are verbatim)
 
-/// Computes ceiling division ceil(a / b) for positive integers a, b.
+/// Computes ceiling division ceil(a / b) for positive integer b (at least 1 grid block).
 // local
 [[nodiscard]] int64_t ceil_div(int64_t a, int64_t b) {
-  if ((a <= 0)) {
+  if ((b <= 0)) {
+    throw std::runtime_error(al_str("flash_attn: tile block size must be positive"));
+  } else if ((a <= 0)) {
     return 1;
   } else {
     return ((a + (b - 1)) / b);
@@ -1181,7 +1183,7 @@ Milestone M8 elevates Alien-ML from unit-tested to **machine-checked end-to-end*
 | [`lib/exp/ml/verify_pytree.aln`](../lib/exp/ml/verify_pytree.aln) | `20` | Linear donation ownership, duplicate-donate rejection, live-input aliasing rejection, post-consume use rejection |
 | [`lib/exp/ml/verify_gpu.aln`](../lib/exp/ml/verify_gpu.aln) | `17` | Uniform barrier depth (`div-depth == 0`), `cp.async` commit/wait-group accounting, shared-memory bounds, exact 32-bank conflict degree |
 | [`lib/exp/ml/verify_fusion_laws.aln`](../lib/exp/ml/verify_fusion_laws.aln) | `25` | Algebraic fusion rewrite soundness laws certified both in Lean 4 and by `./build/alien-verify --equiv-orig` |
-| **Total** | **`123` (`0 sorry`)** | **`1,066` native VCs, `811` kernel certificates** |
+| **Total** | **`123` (`0 sorry`)** | **`1,111` native VCs, `856` kernel certificates** |
 
 ### 32-Bank Static Shared-Memory Analyzer (`gpu_bank_check.aln` & `verify_gpu.aln`)
 
@@ -1220,9 +1222,7 @@ Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib
       return wait_n;
     }
   }();
-  al_assert(((result >= 0) &&
-  (result <= committed) &&
-  (result <= wait_n)), "ensures");
+  al_assert(((result >= 0) && (result <= committed) && (result <= wait_n)), "ensures");
   return result;
 }
 
@@ -1287,7 +1287,7 @@ Across Perf Swarm Round 1 (`9e480be`), M7R2 (`aaebe95`), and the M9 RecSys stack
 | `gemm_f32_256` (batch `8x256x256`) | Median latency (Throughput) | **`1.328 ms`** (`202.14-233.0 GF/s`) | Beats 8-thread PyTorch MKL |
 | `minigpt_step_small` (fwd+bwd+AdamW) | Latency (Tokens/s) | **`10.3-15.9 ms/step`** (`~4,011 tok/s`) | Matches 8-thread PyTorch MKL at **~73x less RSS** |
 | `gpt2_kv_decode` (16-tok KV-cache) | Latency (Tokens/s) | **`1.64 ms/tok`** (`609.7 tok/s`) | Incremental KV-cache with `CONCAT2` |
-| `fused_rmsnorm_gelu_blk` | Median latency | **`0.268 ms`** | Vectorized C11 fused kernel |
+| `fused_rmsnorm_gelu_block` | Median latency | **`0.268 ms`** | Vectorized C11 fused kernel |
 
 Additional verified speedups and workloads landed in M7R2 and M9 RecSys:
 - **AVX2/F16C Mixed-Precision & Decode Kernels (`ext/ml/rt_ops.h`)**: `-88.3%` FP16 GEMM, `-74.3%` BF16 GEMM, `-76.6%` FP32 decode projection, and `-93.9%` scalar broadcast latency, while preserving exhaustive bit-exact `f16`/`bf16` parity.
@@ -1398,5 +1398,5 @@ Useful runtime environment knobs:
   - Numeric substrate & formal proofs: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`, `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`
   - Alien-S-GPU, Triton-like DSL & backends: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `gpu_bank_check.aln`, `defkernel.aln`, `air_ptx.aln`, `flash_attn.aln`, `triton.aln`, `triton_autotune.aln`, `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cuda_ops.aln`, `kernels.aln`
   - Runtime bridge: `runtime.aln`, `exec_rt.aln` + C11 daemon [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c)
-  - Tensors, AD, donation & fusion: `tensor.aln`, `ops.aln`, `autograd.aln`, `pytree_uniq.aln`, `graph.aln`, `fuse.aln`, `fuse_rt.aln`
-  - Models, mixed precision, RecSys, checkpoints & distributed: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `recsys.aln`, `ckpt.aln`, `dist.aln`
+  - Tensors, AD, donation & fusion: `tensor.aln`, `ops.aln`, `autograd.aln`, `pytree_keys.aln`, `pytree_uniq.aln`, `graph.aln`, `fuse.aln`, `fuse_rt.aln`
+  - Models, mixed precision, RecSys, inference primitives, checkpoints & distributed: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `recsys.aln`, `sampling.aln`, `spec_decode.aln`, `ckpt.aln`, `dist.aln`

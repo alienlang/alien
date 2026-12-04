@@ -509,11 +509,10 @@
              (list 'let (list (list 'sg_e dt (exp-expr dt x)))
                    '(/ sg_e (+ 1.0 sg_e)))))
       ((eq op 'silu)
-       (list '* x
-             (list 'if (list '>= x 0.0)
-                   (list '/ 1.0 (list '+ 1.0 (exp-expr dt (list 'neg x))))
-                   (list 'let (list (list 'sl_e dt (exp-expr dt x)))
-                         '(/ sl_e (+ 1.0 sl_e))))))
+       (list 'if (list '>= x 0.0)
+             (list '/ x (list '+ 1.0 (exp-expr dt (list 'neg x))))
+             (list 'let (list (list 'sl_e dt (exp-expr dt x)))
+                   (list 'if '(= sl_e 0.0) 0.0 (list '* x '(/ sl_e (+ 1.0 sl_e)))))))
       ((eq op 'tanh)
        (list 'if (list '>= x 0.0)
              (list 'let (list (list 'th_e dt (exp-expr dt (list '* -2.0 x))))
@@ -535,7 +534,7 @@
                    (list 'gl_erfc dt (list '* 'gl_p (exp-expr dt '(neg (* gl_az gl_az))))))
              (list 'if (list '>= x 0.0)
                    (list '* (list '* 0.5 x) '(- 2.0 gl_erfc))
-                   (list '* (list '* 0.5 x) 'gl_erfc))))
+                   (list 'if '(= gl_erfc 0.0) 0.0 (list '* (list '* 0.5 x) 'gl_erfc)))))
       (t (error (cat "cuda_ops: unsupported unary op: " (str op))))))
 
   ;; Builds an Alien-S-GPU expression computing pow(a, b) for f32 or f64 with the IEEE-754 / C99

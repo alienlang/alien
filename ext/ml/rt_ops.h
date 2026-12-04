@@ -279,9 +279,17 @@ static inline double rt_eval_unary_f64(RtUnaryOp uop, double x) {
         case UOP_TANH:    return tanh(x);
         case UOP_SIGMOID: return x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
         case UOP_RELU:    return isnan(x) ? x : (x > 0.0 ? x : 0.0);
-        case UOP_SILU:    return x * (x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x))));
-        case UOP_GELU:    return (x < -2.0) ? (0.5 * x * erfc(-x * INV_SQRT2))
-                                            : (0.5 * x * (1.0 + erf(x * INV_SQRT2)));
+        case UOP_SILU: {
+            double s = x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
+            return (x < 0.0 && s == 0.0) ? 0.0 : (x * s);
+        }
+        case UOP_GELU: {
+            if (x < -2.0) {
+                double e = erfc(-x * INV_SQRT2);
+                return (e == 0.0) ? 0.0 : (0.5 * x * e);
+            }
+            return 0.5 * x * (1.0 + erf(x * INV_SQRT2));
+        }
         case UOP_SIN:     return sin(x);
         case UOP_COS:     return cos(x);
     }
@@ -482,7 +490,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                         for (int64_t j = 0; j < 16; ++j) {
                             float x = ip[i + j];
                             float s = x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
-                            op_p[i + j] = x * s;
+                            op_p[i + j] = (x < 0.0f && s == 0.0f) ? 0.0f : (x * s);
                         }
                     }
                 }
@@ -490,7 +498,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                 for (; i < n; ++i) {
                     float x = ip[i];
                     float s = x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
-                    op_p[i] = x * s;
+                    op_p[i] = (x < 0.0f && s == 0.0f) ? 0.0f : (x * s);
                 }
                 break;
             }
@@ -530,16 +538,24 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                     } else {
                         for (int64_t j = 0; j < 16; ++j) {
                             float x = ip[i + j];
-                            op_p[i + j] = (x < -2.0f) ? (0.5f * x * erfcf(-x * INV_SQRT2_F))
-                                                      : (0.5f * x * (1.0f + erff(x * INV_SQRT2_F)));
+                            if (x < -2.0f) {
+                                float e = erfcf(-x * INV_SQRT2_F);
+                                op_p[i + j] = (e == 0.0f) ? 0.0f : (0.5f * x * e);
+                            } else {
+                                op_p[i + j] = 0.5f * x * (1.0f + erff(x * INV_SQRT2_F));
+                            }
                         }
                     }
                 }
 #endif
                 for (; i < n; ++i) {
                     float x = ip[i];
-                    op_p[i] = (x < -2.0f) ? (0.5f * x * erfcf(-x * INV_SQRT2_F))
-                                          : (0.5f * x * (1.0f + erff(x * INV_SQRT2_F)));
+                    if (x < -2.0f) {
+                        float e = erfcf(-x * INV_SQRT2_F);
+                        op_p[i] = (e == 0.0f) ? 0.0f : (0.5f * x * e);
+                    } else {
+                        op_p[i] = 0.5f * x * (1.0f + erff(x * INV_SQRT2_F));
+                    }
                 }
                 break;
             }

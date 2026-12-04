@@ -335,12 +335,17 @@
   (def- gpu-relu-expr ((x-e any)) -> any
     (list 'max x-e 0.0))
 
-  ;; Emits a GPU-FE expression for SiLU(x) = x / (1 + exp(-x)).
+  ;; Emits an overflow- and -Inf-safe GPU-FE expression for SiLU(x) = x * sigmoid(x).
   (def- gpu-silu-expr ((x-e any)) -> any
-    (list 'let (list (list '_sx 'f32 x-e))
-      (list '/ '_sx (list '+ 1.0 (gpu-exp-expr (list 'neg '_sx))))))
+    (list 'let*
+      (list (list '_sx 'f32 x-e)
+            (list '_se 'f32 (list 'exp2-approx (list '* (list 'neg (list 'abs '_sx)) 1.4426950408889634)))
+            '(_sinv f32 (/ 1.0 (+ 1.0 _se))))
+      (list 'if (list '< '_sx 0.0)
+            (list 'if '(= _se 0.0) 0.0 (list '* '_sx '(* _se _sinv)))
+            (list '* '_sx '_sinv))))
 
-  ;; Emits a numerically stable overflow-free tanh-GELU GPU-FE expression.
+  ;; Emits a numerically stable overflow- and -Inf-safe tanh-GELU GPU-FE expression.
   (def- gpu-gelu-expr ((x-e any)) -> any
     (list 'let*
       (list (list '_gx 'f32 x-e)
@@ -349,8 +354,11 @@
             (list '_gau 'f32 (list 'abs '_gu))
             (list '_ge 'f32 (list 'exp2-approx (list '* (list '* -2.0 '_gau) 1.4426950408889634)))
             (list '_gtpos 'f32 (list '/ (list '- 1.0 '_ge) (list '+ 1.0 '_ge)))
-            (list '_gt 'f32 (list 'if (list '>= '_gu 0.0) '_gtpos (list 'neg '_gtpos))))
-      (list '* 0.5 (list '* '_gx (list '+ 1.0 '_gt)))))
+            (list '_gt 'f32 (list 'if (list '>= '_gu 0.0) '_gtpos (list 'neg '_gtpos)))
+            '(_gfac f32 (+ 1.0 _gt)))
+      (list 'if (list '< '_gx 0.0)
+            (list 'if '(= _gfac 0.0) 0.0 (list '* 0.5 (list '* '_gx '_gfac)))
+            (list '* 0.5 (list '* '_gx '_gfac)))))
 
   ;; Generates a fresh indexed symbol name (e.g. "acc" 3 -> acc-3).
   (def- idx-sym ((prefix str) (i i64)) -> sym

@@ -66,12 +66,14 @@
               (log2e f32 1.4426950408889634))
          (if (< idx n64)
            (let ((v f32 (at x idx))
-                 (sig f32 zero))
+                 (res f32 zero))
              (if (>= v zero)
-               (set! sig (/ one (+ one (exp2-approx (* (neg v) log2e)))))
+               (set! res (/ v (+ one (exp2-approx (* (neg v) log2e)))))
                (let ((ex f32 (exp2-approx (* v log2e))))
-                 (set! sig (/ ex (+ one ex)))))
-             (put! out idx (* v sig)))))))
+                 (if (= ex zero)
+                   (set! res zero)
+                   (set! res (* v (/ ex (+ one ex)))))))
+             (put! out idx res))))))
 
   ;; Returns the quoted Alien-S-GPU AST for single-block strided f32 sum reduction using warp shuffles and SMEM.
   (def kernel-reduce-sum-f32 () -> any
