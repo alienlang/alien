@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; C2: non-syntactic dynamic closure passed to monomorphic pure () parameter must be rejected.
+(def need-pure ((f (fn (i64) i64 ()))) -> i64 (force (future (f 41))))
+(def main () -> i64
+  (let ((v (vec (lambda ((x i64)) -> i64 (+ x 1)))))
+    (need-pure (vec-ref v 0))))
