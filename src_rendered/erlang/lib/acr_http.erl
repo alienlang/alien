@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 125 fns, 5 structs | 61 effectful]
+% [Alien pure view (erlang) | 125 fns, 6 structs | 61 effectful]
 % effects: spawn=6
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1]).
--export_type([rdres/0, reqline/0, statusline/0, hdrstate/0]).
+-export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpreapermsg/0]).
 
 %% Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
 -record(httpssession, {conn, host, port, buf}).
@@ -31,6 +31,24 @@
 
 %% Replies from the per-stream TLS writer actor.
 %% -type tlsstreamans() :: {tlsstreamwriteres, pid(), boolean()} | {tlsstreamfinishres, pid(), boolean(), acr_tls:tlsconnection() | nil}.
+
+%% Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
+%% module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
+%% alias chain; no value of it is built or sent.
+%% -type httpconnmsg() :: {httpconnunmodelled}.
+
+%% Handles the HTTPS reaper tracks in its active map: per-connection actors and the per-stream TLS
+%% writers registered by 'track-writer, which it likewise only monitors and kills.
+%% -type httpstracked() :: httpconnmsg() | tlsstreamcmd().
+
+%% Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
+%% list commands (list 'accept fd), (list 'closed conn-pid) and (list 'stop reply-to). Typed senders
+%% build those commands with cons so the wire list keeps one closed-union element type.
+-type httpreapermsg() :: integer() | list(atom() | integer() | pid()).
+
+%% Messages accepted by the HTTPS connection reaper: (list 'accept-tls conn), (list 'track-writer wpid),
+%% (list 'closed conn-pid) and (list 'stop reply-to).
+%% -type httpsreapermsg() :: list(atom() | acr_tls:tlsconnection() | pid()).
 
 % module acr_http
 
@@ -2173,7 +2191,7 @@ conn_serve_loop(Fd, Buf, Handler, Cfg, RemReqs) ->
 conn_actor(Fd, Handler, Cfg, Reaper) ->
     conn_serve_loop(Fd, "", Handler, Cfg, maps:get(':max-keep-alive-requests', Cfg, nil)),
     acr_net:acr_tcp_close(Fd),
-    (Reaper ! [closed, self()]),
+    (Reaper ! [closed | [self()]]),
     ok.
 
 %% Close every active connection socket (when fd >= 0) and forcefully kill its actor during server shutdown.
@@ -2567,7 +2585,7 @@ https_conn_actor(Conn, Handler, Cfg, Reaper) ->
         true -> acr_tls:acr_tls_close(FinalConn);
         false -> nil
     end,
-    (Reaper ! [closed, self()]),
+    (Reaper ! [closed | [self()]]),
     ok.
 
 %% Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw.
@@ -2662,7 +2680,7 @@ https_reaper_loop(Handler, Cfg, ReaperSelf, Active) ->
 https_accept_loop_actor(Lfd, CertDer, PrivSeed, Reaper, HsTmo) ->
     Conn = acr_tls:acr_tls_accept(Lfd, CertDer, PrivSeed, HsTmo),
     case (not (Conn =:= nil orelse Conn =:= [])) of
-        true -> (Reaper ! ['accept-tls', Conn]);
+        true -> (Reaper ! ['accept-tls' | [Conn]]);
         false -> nil
     end,
     https_accept_loop_actor(Lfd, CertDer, PrivSeed, Reaper, HsTmo).

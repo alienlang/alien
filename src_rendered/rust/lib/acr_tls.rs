@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 327 fns, 7 structs | 54 effectful]
+// [Alien pure view (rust) | 327 fns, 8 structs | 54 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -5206,12 +5206,24 @@ pub mod acr_tls {
         65536
     }
 
+    /// Empty mailbox marker for an HTTPS worker actor monitored by https-reaper.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum HttpsWorkerMsg {
+        HttpsWorkerUnused,
+    }
+
+    /// Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid).
+    pub type TlsHttpsReaperMsg = AlienVal<(Symbol, Vec<AlienVal<(Symbol, i64, Pid<HttpsWorkerMsg>)>>)>;
+
     /// Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
     // local
     // !caps: (!io !fs-ro !actors !dyn)
-    fn https_conn_actor<R>(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, reaper: Pid) -> bool {
+    fn https_conn_actor<R>(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, reaper: Pid<TlsHttpsReaperMsg>) -> bool {
         acr_https_handle_conn(fd, cert_der, priv_seed, handler);
-        send(reaper, vec![sym("closed"), self_()]);
+        {
+            let me: Pid<HttpsWorkerMsg> = self_();
+            send(reaper, cons(sym("closed"), cons(me, None)));
+        }
         true
     }
 
@@ -5220,15 +5232,15 @@ pub mod acr_tls {
     /// After 'stop it exits once every worker has finished.
     // local
     // !caps: (!io !fs-ro !actors !dyn)
-    fn https_reaper<R>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, active: HashMap<Pid, i64>, stopping: bool) -> bool {
+    fn https_reaper<R>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, active: HashMap<Pid<HttpsWorkerMsg>, i64>, stopping: bool) -> bool {
         if (al_truthy(stopping) && (active.len() == 0)) {
             true
         } else {
             let msg = recv();
             if (pairp(msg) && al_eq(head(msg), sym("accept"))) {
                 let fd = nth(1, msg);
-                let me = self_();
-                let w = spawn(
+                let me: Pid<TlsHttpsReaperMsg> = self_();
+                let w: Pid<HttpsWorkerMsg> = spawn(
                     (|| {
                         https_conn_actor(fd, cert_der, priv_seed, handler, me)
                     }),
@@ -5256,10 +5268,10 @@ pub mod acr_tls {
     /// silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
     // local
     // !caps: (!io !actors)
-    fn acr_https_accept_loop(lfd: i64, reaper: Pid) -> bool {
+    fn acr_https_accept_loop(lfd: i64, reaper: Pid<TlsHttpsReaperMsg>) -> bool {
         let fd = acr_tcp_accept(lfd, -1);
         if (!fd.is_none()) {
-            send(reaper, vec![sym("accept"), fd]);
+            send(reaper, cons(sym("accept"), cons(fd, None)));
             acr_https_accept_loop(lfd, reaper)
         } else if (acr_tcp_read(lfd, 0, 0)).is_none() {
             send(reaper, sym("stop"));
