@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/act2_oom_check.aln -- Verify an OOM actor dies alone and its monitor receives (down pid error)
-;;; Usage: [BACKEND=elf|air-m4b|aarch64] ./tests/act2_oom_check.aln [--backend elf|air-m4b|aarch64] [work-dir]
+;;; Usage: [TARGET=x86-64|aarch64] ./tests/act2_oom_check.aln [--target x86-64|aarch64] [work-dir]
 
 (import exp.str :as s)
 (import exp.cli :as cli)
@@ -15,7 +15,7 @@
 ;; Return the CLI option specifications accepted by act2_oom_check.
 (def cli-specs ()
   (list
-    (list "backend" 'str nil nil "Target backend: elf, air-m4b, or aarch64")))
+    (list "target" 'str nil nil "Target: x86-64 or aarch64")))
 
 ;; Print at most the first n lines of text to stdout, matching `head -n`.
 (def print-first-lines (lines n) !io
@@ -40,7 +40,7 @@
        (s/ends-with out " error) 1000)")
        (not (s/contains out "\n"))))
 
-;; Execute the OOM check for a validated backend, optional qemu runner, compiler path, and work directory.
+;; Execute the OOM check for a validated target, optional qemu runner, compiler path, and work directory.
 (def run-oom-check (backend qemu comp work-dir) (!io !fs !exec)
   (if (not (sh/mkdir-p work-dir))
     (progn
@@ -86,18 +86,18 @@
           (progn
             (print (cli/format-usage "act2_oom_check.aln" "Verify an OOM actor dies alone and its monitor survives." specs))
             0)
-          (let* ((cli-be (get opts "backend"))
+          (let* ((cli-be (get opts "target"))
                  (backend (if (not (null cli-be))
                             cli-be
-                            (env-nonempty "BACKEND" "elf")))
+                            (env-nonempty "TARGET" "x86-64")))
                  (pos (get opts "_pos"))
-                 (w-def (if (equal backend "elf")
+                 (w-def (if (equal backend "x86-64")
                           "build/act2_oom_check"
                           (cat "build/act2_oom_check_" backend)))
                  (work-dir (if (pairp pos) (car pos) w-def))
                  (comp (env-nonempty "COMPILER" "build/alien-compiler")))
             (cond
-              ((or (equal backend "elf") (equal backend "air-m4b"))
+              ((equal backend "x86-64")
                (run-oom-check backend nil comp work-dir))
               ((equal backend "aarch64")
                (let ((qemu (sh/find-qemu-aarch64)))
@@ -107,5 +107,5 @@
                      0)
                    (run-oom-check backend qemu comp work-dir))))
               (t
-               (print-err (cat "ERROR: unknown BACKEND '" backend "' (expected elf, air-m4b, or aarch64)"))
+               (print-err (cat "ERROR: unknown TARGET '" backend "' (expected x86-64 or aarch64)"))
                2))))))))

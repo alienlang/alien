@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Opus-3 R2 (Lead #4): structural map-key hashing capped each vector at 32 slots and the depth at 16 but not the total
 ;; work, so a key that is a shared DAG of 32-way vectors ((dag 8 7): 8 distinct vectors, 32^8 paths) hung `get`/`put`
 ;; on every backend and in alien-eval. rt_val_hash now has a per-call work budget (both runtimes, TLS/TC slot 63416).

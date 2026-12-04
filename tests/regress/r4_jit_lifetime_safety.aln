@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b
+;; regress: modes=o1,o2,gc64k,noa64
 ;; R3-01 + JIT lifetime/unwind safety: unforced futures and par-let/pmap/pfold inside xa-jit-call run inline/sequentially,
 ;; spawn inside xa-jit-call fails closed with a catchable LispError, catch-return cannot escape xa-jit-call, and
 ;; top-level --jit-aln keeps its mapping alive until exit_group when multicore workers or actors are active.

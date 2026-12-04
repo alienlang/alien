@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,m4b
+;; regress: modes=o1,o2,gc64k
 ;; Regression for M4 pureclop bug (rejection side): an impure closure call in
 ;; a function WITHOUT `!dyn` must still be rejected by the capability checker,
 ;; even after the pureclop fix that trusts per-function declared caps.

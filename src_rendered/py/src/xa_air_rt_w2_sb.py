@@ -3797,22 +3797,25 @@ def xa_air_rt_w2s_sb_routines():
                     sym("if"),
                     [sym("=="), sym("n"), 5],
                     [
-                        sym("if"),
+                        sym("progn"),
                         [
-                            sym("and"),
-                            [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 0]], 102],
-                            [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 1]], 115],
-                            [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 2]], 45],
-                            [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 3]], 114]
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 0]], 102],
+                                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 1]], 115],
+                                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 2]], 45],
+                                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 3]], 114]
+                            ],
+                            [
+                                sym("let"),
+                                [[sym("c4"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 4]]]],
+                                [sym("if"), [sym("=="), sym("c4"), 111], [sym("ret"), 2]],
+                                [sym("if"), [sym("=="), sym("c4"), 119], [sym("ret"), 6]]
+                            ]
                         ],
-                        [
-                            sym("let"),
-                            [[sym("c4"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 4]]]],
-                            [sym("if"), [sym("=="), sym("c4"), 111], [sym("ret"), 2]],
-                            [sym("if"), [sym("=="), sym("c4"), 119], [sym("ret"), 6]]
-                        ]
-                    ],
-                    [sym("ret"), 0]
+                        [sym("ret"), 0]
+                    ]
                 ],
                 [
                     sym("if"),

@@ -1477,18 +1477,18 @@ cmd_eval_symbolic(Path) ->
 %% Exact 14 files from SPEC.md (ordered largest-first for optimal makespan).
 par_batch_files() ->
     [
-        "src/xa_rt_gc_io.aln",
-        "src/xa_rt_prims.aln",
-        "src/xa_rt_actors.aln",
-        "src/xa_comp_expr.aln",
-        "tools/xa_xao_linker.aln",
-        "src/xa_rt_num.aln",
-        "tools/xa_self_test.aln",
-        "tools/xa_eval_ext.aln",
-        "src/xa_ir_asm.aln",
         "src/xa_comp_analysis.aln",
+        "tools/xa_self_test.aln",
+        "src/xa_be_a64.aln",
+        "src/xa_be_x64.aln",
+        "src/xa_air_lower.aln",
+        "tools/xa_eval_ext.aln",
+        "tools/xa_xao_linker.aln",
         "src/xa_comp_mod.aln",
+        "src/xa_air_rt_w1_data.aln",
+        "src/xa_air.aln",
         "tools/xa_cli.aln",
+        "src/xa_ir_asm.aln",
         "src/xa_stdlib_embed.aln",
         "src/xa_stdlib.aln"
     ].

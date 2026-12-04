@@ -1523,14 +1523,14 @@ xaf_verify_adv_case(Cfg, Td, CaseId, Lp, Src) ->
             LpOpt = xaf_path_join(Td, (CaseId ++ "_opt.aln")),
             BpOpt = xaf_path_join(Td, (CaseId ++ "_opt_o2")),
             {values, OkC1, MC1} = xaf_run_cmd(
-                [Comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", Lp, "--out-elf", Bp1],
+                [Comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", Lp, "--out-elf", Bp1],
                 (CaseId ++ " compile -O1")
             ),
             case (OkC1 =:= nil orelse OkC1 =:= []) of
                 true -> MC1;
                 false ->
                     {values, OkC2, MC2} = xaf_run_cmd(
-                        [Comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", Lp, "--out-elf", Bp2],
+                        [Comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", Lp, "--out-elf", Bp2],
                         (CaseId ++ " compile -O2")
                     ),
                     case (OkC2 =:= nil orelse OkC2 =:= []) of
@@ -1565,7 +1565,7 @@ xaf_verify_adv_case(Cfg, Td, CaseId, Lp, Src) ->
                                                                             true -> Mo;
                                                                             false ->
                                                                                 {values, Okco, Mco} = xaf_run_cmd(
-                                                                                    [Comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", LpOpt, "--out-elf", BpOpt],
+                                                                                    [Comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", LpOpt, "--out-elf", BpOpt],
                                                                                     (CaseId ++ " compile opt-O2")
                                                                                 ),
                                                                                 case (Okco =:= nil orelse Okco =:= []) of
@@ -1620,12 +1620,12 @@ xaf_verify_pure_case(Cfg, Td, CaseId, Mode, Lp) ->
     EvalBin = maps:get("eval", Cfg, nil),
     OptBin = maps:get("opt", Cfg, nil),
     CO1 = case (Mode =:= 5) of
-        true -> "xa-compile-to-elf-contracts";
-        false -> "xa-compile-to-elf-packed"
+        true -> "xa-compile-air-m4b-elf-contracts";
+        false -> "xa-compile-air-m4b-elf-packed"
     end,
     CO2 = case (Mode =:= 5) of
-        true -> "xa-compile-to-elf-contracts-o2";
-        false -> "xa-compile-to-elf-o2"
+        true -> "xa-compile-air-m4b-elf-contracts-o2";
+        false -> "xa-compile-air-m4b-elf-o2"
     end,
     Bp1 = xaf_path_join(Td, (CaseId ++ "_o1")),
     Bp2 = xaf_path_join(Td, (CaseId ++ "_o2")),

@@ -62,13 +62,8 @@
   (let* ((cmd (string-join
                 (list "set -eu; root=$1; work=$2; cd \"$work\""
                       "mkdir src tests build 'compiler path'; cp \"$root/Makefile\" ."
-                      "cp \"$root/tests/alien_s_gen_lowered.sh\" tests/; : > tests/alien_s_selftest.aln"
                       "mods=$(sed -n 's/^COMPILER_MODULES := \\$(addprefix src\\/xa_,\\(.*\\))$/\\1/p' Makefile)"
                       "test -n \"$mods\"; for m in $mods; do printf '; stub\\n' > \"src/xa_$m\"; done"
-                      "printf '%s\\n' ';; ==== BEGIN GENERATED' sentinel ';; ==== END GENERATED' > src/xa_rt_prims.aln"
-                      "cp src/xa_rt_prims.aln expected"
-                      "if sh tests/alien_s_gen_lowered.sh --vm /bin/false; then echo 'failed VM accepted'; exit 1; fi"
-                      "cmp expected src/xa_rt_prims.aln"
                       "if ! command -v make >/dev/null; then echo '[SKIP] tooling Makefile checks: make not found'; exit 0; fi"
                       "mkdir tools; : > tools/xa_run.aln; : > 'compiler path/compiler'"
                       "env -u MAKEFLAGS -u MFLAGS make -n 'COMPILER=compiler path/compiler' build/alien-run > plan"

@@ -48780,7 +48780,7 @@ func xaAirRtW1dAddA64Arm(f any) any {
 }
 
 // Returns the register-resident SIMD kernels behind the f64/f32/i32/u8 vector primitives and byte scans. Each keeps the
-// exact lane grouping and reduction order of its portable caller (and of the legacy x86-64 runtime), so results are
+// exact lane grouping and reduction order of its portable caller, so results are
 // bit-identical; 256-bit (AVX2) regions end in a single vzeroupper. AArch64 mirrors the AVX2+FMA order
 // (rt_has_avx2_fma = 1): the `_avx` routines carry 128-bit NEON arms of the same order and the 16-byte SSE2 bodies
 // double as NEON arms (xa-air-rt-w1d-a64-shared). Only the x86-64 and aarch64 arms of the callers' `impl` forms reach

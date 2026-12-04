@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; R2-11: rt_b_i64_vec_make charges (+ (shr n 6) 1) Tier-1 sandbox fuel identically on legacy ELF, AIR-M4B, and AArch64.
 
 ;; Build an x86-64 JIT trampoline package invoking runtime helper fn-addr with arity args.

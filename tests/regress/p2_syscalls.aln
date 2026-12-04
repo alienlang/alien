@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Regression test for Phase 2 Linux kernel syscall builtins:
 ;; sys-lstat, sys-readlink, sys-getcwd, append-file
 ;; Validates parity across -O1, -O2, GC64K, alien-eval, air, air-m4b, and aarch64.

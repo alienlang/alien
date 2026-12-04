@@ -11858,11 +11858,11 @@ function xaoStE2eParity(laws, tmpDir) {
       writeFile(origSrcP, progTxt);
       writeFile(optSrcP, optTxt);
       const c1 = sysExec(
-        [comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", origSrcP, "--out-elf", origBinP],
+        [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", origSrcP, "--out-elf", origBinP],
         ""
       );
       const c2 = sysExec(
-        [comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", optSrcP, "--out-elf", optBinP],
+        [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", optSrcP, "--out-elf", optBinP],
         ""
       );
       const rc1 = nth(0n, c1);
@@ -16150,8 +16150,14 @@ function xaoStTestOptE2eLean(laws, tmpDir) {
       const ob = xaoPathJoin(tmpDir, "lean-e2e-opt.elf");
       const _w1 = writeFile(sp, src);
       const _w2 = writeFile(op, xaoFormatOut(oforms));
-      const c1 = sysExec([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", sp, "--out-elf", sb], "");
-      const c2 = sysExec([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", op, "--out-elf", ob], "");
+      const c1 = sysExec(
+        [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
+        ""
+      );
+      const c2 = sysExec(
+        [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
+        ""
+      );
       const r1 = ((head(c1) === 0n) ? sysExec([sb, "--call", "main"], "") : [1n, ""]);
       const r2 = ((head(c2) === 0n) ? sysExec([ob, "--call", "main"], "") : [1n, ""]);
       const par = (
@@ -16218,8 +16224,14 @@ function xaoStE2ePair(comp, tmpDir, tag, src, laws) {
     const ob = xaoPathJoin(tmpDir, (tag + "-opt.elf"));
     const _w1 = writeFile(sp, src);
     const _w2 = writeFile(op, xaoFormatOut(oforms));
-    const c1 = sysExec([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", sp, "--out-elf", sb], "");
-    const c2 = sysExec([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", op, "--out-elf", ob], "");
+    const c1 = sysExec(
+      [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
+      ""
+    );
+    const c2 = sysExec(
+      [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
+      ""
+    );
     if ((!(head(c1) === 0n))) {
       return cons(null, (tag + ": original failed to compile"));
     } else if ((!(head(c2) === 0n))) {

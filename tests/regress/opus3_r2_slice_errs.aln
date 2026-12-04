@@ -1,7 +1,7 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
-;; Opus-3 R2 (Lead #1): the legacy runtime (o1/o2/gc64k/air/air-o2) reported a non-slice argument to slice-len,
-;; slice-ref (also the inline -O1/-O2 slice-ref guard), slice-to-string and slice-to-symbol as "Index out of bounds";
-;; alien-eval and the portable runtime say "Expected slice". Real index errors keep "Index out of bounds".
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-3 R2 (Lead #1): a non-slice argument to slice-len, slice-ref (also the inline -O1/-O2 slice-ref guard),
+;; slice-to-string and slice-to-symbol must report "Expected slice", as alien-eval does, rather than "Index out of
+;; bounds". Real index errors keep "Index out of bounds".
 ;; Hides a value's static type so the runtime checks run.
 (def hide ((x any)) -> any x)
 ;; Returns the error message of a failed xa-try, or the value of a successful one.

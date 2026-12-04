@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/run_alien_s_selftest.aln -- Build and run the Alien-S, typed Alien-S, and migrated data-leaf self-tests
+;;; tests/run_alien_s_selftest.aln -- Build and run the typed Alien-S and portable data-leaf self-tests
 ;;; Usage: [COMPILER=build/alien-compiler] ./tests/run_alien_s_selftest.aln [work-dir]
 
 (import exp.str :as s)
@@ -263,22 +263,15 @@
              (st-bin (sh/path-join work-dir "alien_s_selftest"))
              (elf-path (sh/path-join work-dir "typed-s"))
              (joined (bytes-concat (list (read-file "src/xa_compiler_all.aln")
-                                         (read-file "tests/alien_s_selftest.aln")
                                          (read-file "tests/alien_s_typed_selftest.aln")
                                          (read-file "tests/alien_s_data_selftest.aln"))))
              (_w (write-file src-all joined))
-             (cres (tk/compile-aln comp "elf" nil src-all st-bin)))
+             (cres (tk/compile-aln comp "x86-64" nil src-all st-bin)))
         (if (not (fx= (at cres 0) 0))
           (progn
             (print (cat "FAIL: compile alien_s_selftest: " (at cres 2)))
             1)
-          (let* ((r1 (sh/exec-cmd (list st-bin "--call" "xa-sys-selftest") ""))
-                 (o1 (s/rstrip-nl (cat (at r1 1) (at r1 2)))))
-            (if (not (and (fx= (at r1 0) 0) (equal o1 "\"ok\"")))
-              (progn
-                (print (cat "FAIL: xa-sys-selftest: " o1))
-                1)
-              (let* ((r2 (sh/exec-cmd (list st-bin "--call" "xa-sys-t-typed-s-negative") ""))
+          (let* ((r2 (sh/exec-cmd (list st-bin "--call" "xa-sys-t-typed-s-negative") ""))
                      (o2 (s/rstrip-nl (at r2 1))))
                 (if (not (and (fx= (at r2 0) 0) (equal o2 "nil")))
                   (progn
@@ -313,7 +306,7 @@
                                   (print "[SKIP] typed Alien-S aarch64 execution: qemu-aarch64 not found")
                                   (print "alien-s selftest ok")
                                   0))
-                               (t 1)))))))))))))))))
+                               (t 1)))))))))))))))
 
 ;; Entry point preparing the work directory (cleaning up auto-created temp dirs) and executing the selftest.
 (def xa-cli-main () (!io !fs !exec !try)

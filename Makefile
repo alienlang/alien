@@ -16,7 +16,7 @@ XAO_WORKERS ?= 4
 NO_CACHE ?= 0
 NO_RENDER ?= 0
 RENDER_JOBS ?= 4
-COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln rt_gc_io.aln rt_num.aln rt_prims.aln rt_actors.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln air_rt.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln comp_analysis.aln comp_expr.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
+COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln air_rt.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln comp_analysis.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
 #  cache_mark DIR FRESH: atomically drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask,
@@ -62,7 +62,7 @@ else \
 fi
 endef
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-exp test-acr test-acr-a64 bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-exp test-acr test-acr-a64 bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -79,7 +79,7 @@ build:
 # Build Stage-2 self-hosted compiler (verifying exact Stage-2 == Stage-3 fixed point)
 compiler: build/alien-compiler
 
-# Incremental per-module .xao dev build of the 23-module compiler (cross-file macros + .xao cache)
+# Incremental per-module .xao dev build of the 29-module compiler (cross-file macros + .xao cache)
 compiler-fast: build/alien-compiler-fast
 
 build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
@@ -125,7 +125,7 @@ build/alien-compiler: src/xa_compiler_all.aln | build
 			cache_ok=1; cache_mark "$$cache_dir" "$$fresh"; \
 			src_sha=$$(sha256sum -- "$<" | cut -d' ' -f1); \
 			b_sha=$$(comp_sha "$(BOOTSTRAP_BIN)" "$$cache_dir"); \
-			ckey=$$(printf 'compiler-v1\n%s\n%s\n' "$$b_sha" "$$src_sha" | sha256sum | cut -d' ' -f1); \
+			ckey=$$(printf 'compiler-v2\n%s\n%s\n' "$$b_sha" "$$src_sha" | sha256sum | cut -d' ' -f1); \
 			cpath="$$cache_dir/compiler-$$ckey"; \
 			if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$uid" ]; then \
 				if cache_fetch "$$cpath" "$@" build/.cached.XXXXXX; then hit=1; fi; \
@@ -136,15 +136,15 @@ build/alien-compiler: src/xa_compiler_all.aln | build
 		echo "[CACHE HIT] build/alien-compiler from $$cache_dir (sha256-checked cache entry; fixed point was verified when it was cached; NOT re-verified now; use NO_CACHE=1 to re-verify) ($$(stat -c%s build/alien-compiler) B, sha256=$$(sha256sum build/alien-compiler | cut -c1-16))"; \
 	else \
 		stages=$$(mktemp -d build/.bootstrap.XXXXXX); \
-		"$(BOOTSTRAP_BIN)" --call xa-compile-to-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage1"; \
-		"$$stages/stage1" --call xa-compile-to-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage2"; \
-		"$$stages/stage2" --call xa-compile-to-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage3"; \
+		"$(BOOTSTRAP_BIN)" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage1"; \
+		"$$stages/stage1" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage2"; \
+		"$$stages/stage2" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage3"; \
 		cmp "$$stages/stage2" "$$stages/stage3"; \
 		if [ "$$cache_ok" = "1" ] && [ -n "$$cpath" ] && \
 		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
 		   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
 			if cache_store "$$stages/stage2" "$$cpath" && [ -f "$$cpath.sha256" ] && [ ! -L "$$cpath.sha256" ]; then \
-				ckey2=$$(printf 'compiler-v1\n%s\n%s\n' "$$(cat -- "$$cpath.sha256")" "$$src_sha" | sha256sum | cut -d' ' -f1); \
+				ckey2=$$(printf 'compiler-v2\n%s\n%s\n' "$$(cat -- "$$cpath.sha256")" "$$src_sha" | sha256sum | cut -d' ' -f1); \
 				cpath2="$$cache_dir/compiler-$$ckey2"; \
 				if [ "$$cpath2" != "$$cpath" ]; then \
 					cache_store "$$stages/stage2" "$$cpath2" || true; \
@@ -167,7 +167,7 @@ if [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; th
 	   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
 		cache_ok=1; cache_mark "$$cache_dir" "$$fresh"; \
 		c_sha=$$(comp_sha "$(COMPILER)" "$$cache_dir"); \
-		ckey=$$(printf 'tool-v1\n%s\n%s\n%s\n' "$$c_sha" "$(1)" "$$(sha256sum -- "$<" | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1); \
+		ckey=$$(printf 'tool-v2\n%s\n%s\n%s\n' "$$c_sha" "$(1)" "$$(sha256sum -- "$<" | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1); \
 		cpath="$$cache_dir/tool-$$ckey"; \
 		if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$uid" ]; then \
 			if cache_fetch "$$cpath" "$@" build/.toolc.XXXXXX; then hit=1; fi; \
@@ -190,43 +190,43 @@ endef
 tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner
 
 build/alien: tools/xa_cli.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-link: tools/xa_xao_linker.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-eval: tools/xa_eval_ext.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-eval)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-eval)
 
 build/alien-air-eval: tools/xa_air_eval.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-opt: tools/xa_opt.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-test: tools/xa_self_test.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-lean: tools/xa_lean.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-verify: tools/xa_verify.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-render: tools/xa_render.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-fuzz: tools/xa_fuzz.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-ir-verify: tools/xa_ir_verify.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-fmt: tools/xa_fmt.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-run: tools/xa_run.aln $(compiler-prereq) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 RUNNER_SRCS := tools/xa_run_tests.aln lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
 build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
@@ -243,7 +243,7 @@ build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
 			c_sha=$$(comp_sha "$(COMPILER)" "$$cache_dir"); \
 			a_sha=$$(comp_sha "build/alien" "$$cache_dir"); \
 			s_sha=$$(sha256sum -- $(RUNNER_SRCS) | sha256sum | cut -d' ' -f1); \
-			ckey=$$(printf 'tool-v1\n%s\n%s\nalien-runner\n%s\n' "$$c_sha" "$$a_sha" "$$s_sha" | sha256sum | cut -d' ' -f1); \
+			ckey=$$(printf 'tool-v2\n%s\n%s\nalien-runner\n%s\n' "$$c_sha" "$$a_sha" "$$s_sha" | sha256sum | cut -d' ' -f1); \
 			cpath="$$cache_dir/tool-$$ckey"; \
 			if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$uid" ]; then \
 				if cache_fetch "$$cpath" "$@" build/.toolc.XXXXXX; then hit=1; fi; \
@@ -281,34 +281,21 @@ src/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile
 
 assemble: src/xa_compiler_all.aln
 
-# Regenerate the pre-lowered Alien-S artifact (generated region at the end of src/xa_rt_prims.aln) from the registry with the
-# LIVE frontend, then re-assemble. Run it after any change to the Alien-S registry or frontend; tests/run_alien_s_selftest.aln
-# fails if the committed artifact is stale. Needs a working $(COMPILER) (the cold bootstrap does not: it reads the committed text).
-.PHONY: lowered
-lowered: | build
-	COMPILER="$(COMPILER)" sh tests/alien_s_gen_lowered.sh
-	$(MAKE) assemble
-
-# Same artifact generated by the cold C Stage-0 VM (no native compiler needed; ~0.5 s). `make lowered-check` requires
-# native == C VM == committed.
-.PHONY: lowered-vm lowered-check
-lowered-vm:
-	sh tests/alien_s_gen_lowered.sh --vm
-	$(MAKE) assemble
-
-lowered-check:
-	COMPILER="$(COMPILER)" sh tests/alien_s_gen_lowered.sh --check
-
-# Regenerate (or --check) the air-m4b x86-64 runtime templates in src/xa_air_rt_x64_tmpl.aln with the LIVE backend
+# Regenerate (or --check) the x86-64 runtime templates in src/xa_air_rt_x64_tmpl.aln with the LIVE backend
 # (tests/run_air_m4b_gen_templates.aln: strict BEGIN/END markers, everything outside the region kept). Run it after any
 # change to the portable runtime, the AIR pipeline or the x86-64 backend; tests/run_air_m4b_selftest.aln fails while stale.
-.PHONY: air-m4b-templates air-m4b-templates-check
-air-m4b-templates: assemble | build/alien-run
+# air-m4b-templates / air-m4b-templates-check are aliases.
+.PHONY: templates templates-check air-m4b-templates air-m4b-templates-check
+templates: assemble | build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" COMPILER="$(COMPILER)" ./tests/run_air_m4b_gen_templates.aln
 	@$(MAKE) assemble
 
-air-m4b-templates-check: assemble | build/alien-run
+templates-check: assemble | build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" COMPILER="$(COMPILER)" ./tests/run_air_m4b_gen_templates.aln --check
+
+air-m4b-templates: templates
+
+air-m4b-templates-check: templates-check
 
 # Dependency preflight: compiled programs and the compiler need only the Linux kernel; the dev tooling (XAO cache, test
 # runner) also assumes a POSIX sh + coreutils/findutils (sh, find, stat, mkdir, touch, mktemp, timeout, sha256sum, realpath,
@@ -348,14 +335,11 @@ air-m2-selftest: build/alien-compiler build/alien build/alien-air-eval build/ali
 air-m3-selftest: build/alien-compiler build/alien build/alien-air-eval build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m3_selftest.aln
 
-air-m4a-selftest: build/alien-compiler build/alien build/alien-air-eval build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4a_selftest.aln
-
 air-m4b-selftest: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_selftest.aln
 
-# x86-64 AIR W^X JIT gate: live air-m4b JIT/sandboxes/defmacro, CLI --jit-aln (air-m4b + aarch64 via qemu-aarch64),
-# PT_NOTE capability checks, and a legacy-JIT-poisoned air-m4b compiler self-hosting defmacro to a fixed point
+# x86-64 W^X JIT gate: live JIT/sandboxes/defmacro, CLI --jit-aln (x86-64 + aarch64 via qemu-aarch64), PT_NOTE
+# capability checks, and the compiler self-hosting defmacro to a fixed point
 air-m4b-jit-selftest: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_jit_selftest.aln
 
@@ -365,19 +349,13 @@ air-m5a-selftest: build/alien-compiler build/alien build/alien-run
 air-m5b-selftest: build/alien-compiler build/alien build/alien-link build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m5b_selftest.aln
 
-# Portable-runtime (legacy-free) feature parity: contracts/trace/profile/driver flags/AIR XAO7/stage0 entry
+# Feature checks: contracts/trace/profile/driver flags/XAO7/stage0 entry
 air-m6-selftest: build/alien-compiler build/alien build/alien-link build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_features_test.aln
 
-# Legacy-free air-m4b self-host: exact Stage-2 == Stage-3 plus Stage-2 manifest/daemon/profile/trace/contracts
+# Self-host: exact Stage-2 == Stage-3 plus Stage-2 manifest/daemon/profile/trace/contracts
 air-m6-selfhost: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_selfhost.aln
-
-# Static + live legacy-decoupling gate: zero references from air-m4b/aarch64/AIR XAO/portable-daemon/tool entrypoints
-# into src/xa_comp_expr.aln and src/xa_rt_*.aln, and the pruned post-deletion compiler builds and matches byte for byte
-.PHONY: legacy-callgraph-check
-legacy-callgraph-check: build/alien-compiler build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/legacy_callgraph_check.aln --live
 
 # Run the consolidated full verification gate (test + examples + verify, zero duplicate runs)
 check: all

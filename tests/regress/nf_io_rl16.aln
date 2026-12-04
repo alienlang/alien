@@ -1,5 +1,5 @@
-;; regress: modes=o1,gc64k,eval,m4b,a64
-;; (Runtime-level check: o1/gc64k/eval cover the legacy x86 reader, m4b/a64 the portable AIR reader; o2/air/air-o2 share them.)
+;; regress: modes=o1,gc64k,eval,a64
+;; (Runtime-level check: o1/gc64k cover the x86-64 runtime reader, a64 the AArch64 one, eval the evaluator; o2 shares o1.)
 ;; proc-read-line accepts a line of exactly 16 MiB (also with a stripped CR before the newline); one more content byte
 ;; raises the overflow error and poisons the handle so every later proc-read-line raises it again (no resync onto
 ;; the tail), while proc-wait still drains and reaps the child normally.

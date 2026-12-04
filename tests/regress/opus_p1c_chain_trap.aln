@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; A non-nil h.cdr/h.car result proves only its own source is a pair (opus p1c branch facts): the car of that source
 ;; is still unchecked, so `(car (car x))` on '(5 6) must keep its "Expected pair" trap after the non-nil test.
 (def p1c-trap-car (x)

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Sol-1 R5: pin the portable BigInt formatter's guarded 256-limb stack scratch and its >256-limb heap fallback
 ;; (31..33, 255..257, 512 and 1024 u32 limbs, both signs) against an independent base-10^9 renderer, formatting
 ;; at every depth across the 8 KiB stack-headroom guard under xa-try's clamped stack limit, and both paths inside

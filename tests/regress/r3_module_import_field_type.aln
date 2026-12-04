@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,m4b,eval
+;; regress: modes=o1,o2,gc64k,eval,noa64
 ;; A 1-field module struct referencing an imported type must not register a bogus 2nd field accessor.
 (module a
   (export Real)

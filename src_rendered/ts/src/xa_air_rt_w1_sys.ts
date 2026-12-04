@@ -103,8 +103,6 @@ export function xaAirRtW1sData(): unknown {
       [sym("data"), "rt_d_w1s_bad_call", "string", "Unknown exported function"],
       [sym("data"), "rt_d_w1s_dmn_pfx", "string", "xa-daemon-prefix"],
       [sym("data"), "rt_d_w1s_dmn_comp", "string", "xa-daemon-compile"],
-      [sym("data"), "rt_d_w1s_pfx_build", "string", "xa-rt-stream-prefix"],
-      [sym("data"), "rt_d_w1s_comp_pfx", "string", "xa-stream-compile-pfx"],
       [sym("data"), "rt_d_w1s_vcf_err", "string", "error: "],
       [sym("data"), "rt_d_w1s_vcf_unk", "string", "unknown option '"],
       [
@@ -1041,10 +1039,16 @@ export function xaAirRtW1sHofRoutines(): unknown {
       [sym("val")],
       [
         sym("let"),
-        [[sym("cur"), sym("val"), sym("lst")], [sym("acc"), sym("val"), sym("acc_in")]],
+        [
+          [sym("cur"), sym("val"), sym("lst")],
+          [sym("acc"), sym("val"), sym("acc_in")],
+          [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]
+        ],
+        [sym("if"), [sym("=="), sym("sb"), 2n], [sym("call-void"), "rt_sandbox_tick"]],
         [
           sym("while"),
           [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7n], 1n],
+          [sym("if"), [sym("=="), sym("sb"), 2n], [sym("call-void"), "rt_sandbox_tick"]],
           [
             sym("let"),
             [
@@ -17492,7 +17496,7 @@ export function xaAirRtW1sCliRoutines(): unknown {
         [
           [sym("etab"), sym("i64"), [sym("sym-addr"), "xa_exports_table"]],
           [
-            sym("npfx_clo"),
+            sym("pfx_clo"),
             sym("val"),
             [
               sym("call"),
@@ -17502,57 +17506,13 @@ export function xaAirRtW1sCliRoutines(): unknown {
             ]
           ],
           [
-            sym("ncomp_clo"),
+            sym("comp_clo"),
             sym("val"),
             [
               sym("call"),
               "rt_find_export",
               sym("etab"),
               [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w1s_dmn_comp"]], 2n], 16n]
-            ]
-          ],
-          [
-            sym("neutral"),
-            sym("i64"),
-            [
-              sym("if"),
-              [
-                sym("and"),
-                [sym("!="), [sym("val->i64"), sym("npfx_clo")], 0n],
-                [sym("!="), [sym("val->i64"), sym("ncomp_clo")], 0n]
-              ],
-              1n,
-              0n
-            ]
-          ],
-          [
-            sym("pfx_clo"),
-            sym("val"),
-            [
-              sym("if"),
-              [sym("!="), sym("neutral"), 0n],
-              sym("npfx_clo"),
-              [
-                sym("call"),
-                "rt_find_export",
-                sym("etab"),
-                [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w1s_pfx_build"]], 2n], 16n]
-              ]
-            ]
-          ],
-          [
-            sym("comp_clo"),
-            sym("val"),
-            [
-              sym("if"),
-              [sym("!="), sym("neutral"), 0n],
-              sym("ncomp_clo"),
-              [
-                sym("call"),
-                "rt_find_export",
-                sym("etab"),
-                [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w1s_comp_pfx"]], 2n], 16n]
-              ]
             ]
           ]
         ],

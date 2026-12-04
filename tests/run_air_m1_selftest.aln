@@ -50,7 +50,7 @@
          (elf (sh/path-join w (cat name ".elf")))
          (air (sh/path-join w (cat name ".air")))
          (_w (write-file aln (cat src "\n")))
-         (cres (tk/compile-aln comp "elf" nil aln elf)))
+         (cres (tk/compile-aln comp "x86-64" nil aln elf)))
     (if (not (fx= (at cres 0) 0))
       (progn
         (print (cat "FAIL: diff " name " compile (rc=" (str (at cres 0)) "): "
@@ -89,7 +89,7 @@
          (elf (sh/path-join w (cat name ".elf")))
          (air (sh/path-join w (cat name ".air")))
          (_w (write-file aln (cat src "\n")))
-         (cres (tk/compile-aln comp "elf" nil aln elf)))
+         (cres (tk/compile-aln comp "x86-64" nil aln elf)))
     (if (not (fx= (at cres 0) 0))
       (progn
         (print (cat "FAIL: diff_trap " name " compile (rc=" (str (at cres 0)) "): "
@@ -396,7 +396,7 @@
            (combined (cat (read-file "src/xa_compiler_all.aln")
                           (read-file "tests/air_m1_selftest.aln")))
            (_w (write-file m1-all combined))
-           (cres (tk/compile-aln comp "elf" nil m1-all m1-bin)))
+           (cres (tk/compile-aln comp "x86-64" nil m1-all m1-bin)))
       (if (not (fx= (at cres 0) 0))
         (progn
           (print (cat "FAIL: compile air_m1_bin (rc=" (str (at cres 0)) "): "

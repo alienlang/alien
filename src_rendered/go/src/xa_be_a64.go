@@ -8877,7 +8877,7 @@ func xaBeA64ParMergePacked(codeChunks any, dataForms any, bssSize any) any {
 }
 
 // Single-segment compatibility wrapper (for origin/arm64-style form lists)
-// Translate legacy/origin-style AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
+// Translate raw AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
 func xaBeA64NormRawForm(f any) any {
 	op := alHead(f)
 	__xar_case_k := op
@@ -8921,7 +8921,7 @@ func xaBeA64NormRawForm(f any) any {
 	}
 }
 
-// Normalize a list of legacy raw AArch64 assembly forms.
+// Normalize a list of raw AArch64 assembly forms.
 func xaBeA64NormRawForms(fs any, acc any) any {
 	if (fs == nil) {
 		return reverse(acc)
@@ -8954,7 +8954,7 @@ func xaBeA64EmitRawElfNfs(nfs any) any {
 
 // Test support for tests/run_air_m5a_selftest.aln: compile the privileged `(air-module ...)` form that heads `forms`
 // (full RA, or the fast RA after a leading `(fast-ra)` form) and emit a raw ELF of the remaining raw driver forms
-// (which define `_start`) followed by the compiled code, which skips the legacy raw-form normalization (its
+// (which define `_start`) followed by the compiled code, which skips the raw-form normalization (its
 // `movz`/`movk` operands are already internal). Raises on a parse or compile error.
 func xaBeA64EmitAirRawElf(forms any) any {
 	fastP := alEqual(alHead(forms), []any{alSym("fast-ra")})

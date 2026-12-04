@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Feature 5: parameterized (future T), (force f), and (futurep x) narrowing.
 (def make-fut-i64 ((n i64)) -> (future i64)
   (future (+ n 10)))

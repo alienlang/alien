@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Regression test for N-22: AIR multi-value (return-val (values ...)) unwind verification.
 
 ;; Return two values via non-local catch-return.

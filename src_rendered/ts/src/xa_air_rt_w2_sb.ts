@@ -3884,22 +3884,25 @@ export function xaAirRtW2sSbRoutines(): unknown {
           sym("if"),
           [sym("=="), sym("n"), 5n],
           [
-            sym("if"),
+            sym("progn"),
             [
-              sym("and"),
-              [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 0n]], 102n],
-              [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 1n]], 115n],
-              [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 2n]], 45n],
-              [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 3n]], 114n]
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 0n]], 102n],
+                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 1n]], 115n],
+                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 2n]], 45n],
+                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 3n]], 114n]
+              ],
+              [
+                sym("let"),
+                [[sym("c4"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 4n]]]],
+                [sym("if"), [sym("=="), sym("c4"), 111n], [sym("ret"), 2n]],
+                [sym("if"), [sym("=="), sym("c4"), 119n], [sym("ret"), 6n]]
+              ]
             ],
-            [
-              sym("let"),
-              [[sym("c4"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p"), 4n]]]],
-              [sym("if"), [sym("=="), sym("c4"), 111n], [sym("ret"), 2n]],
-              [sym("if"), [sym("=="), sym("c4"), 119n], [sym("ret"), 6n]]
-            ]
-          ],
-          [sym("ret"), 0n]
+            [sym("ret"), 0n]
+          ]
         ],
         [
           sym("if"),

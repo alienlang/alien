@@ -116,8 +116,6 @@ func xaAirRtW1sData() any {
 		[]any{alSym("data"), "rt_d_w1s_bad_call", "string", "Unknown exported function"},
 		[]any{alSym("data"), "rt_d_w1s_dmn_pfx", "string", "xa-daemon-prefix"},
 		[]any{alSym("data"), "rt_d_w1s_dmn_comp", "string", "xa-daemon-compile"},
-		[]any{alSym("data"), "rt_d_w1s_pfx_build", "string", "xa-rt-stream-prefix"},
-		[]any{alSym("data"), "rt_d_w1s_comp_pfx", "string", "xa-stream-compile-pfx"},
 		[]any{alSym("data"), "rt_d_w1s_vcf_err", "string", "error: "},
 		[]any{alSym("data"), "rt_d_w1s_vcf_unk", "string", "unknown option '"},
 		[]any{
@@ -1342,10 +1340,21 @@ func xaAirRtW1sHofRoutines() any {
 				[]any{
 					[]any{alSym("cur"), alSym("val"), alSym("lst")},
 					[]any{alSym("acc"), alSym("val"), alSym("acc_in")},
+					[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("sb"), 2},
+					[]any{alSym("call-void"), "rt_sandbox_tick"},
 				},
 				[]any{
 					alSym("while"),
 					[]any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("cur")}, 7}, 1},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("sb"), 2},
+						[]any{alSym("call-void"), "rt_sandbox_tick"},
+					},
 					[]any{
 						alSym("let"),
 						[]any{
@@ -24014,7 +24023,7 @@ func xaAirRtW1sCliRoutines() any {
 				[]any{
 					[]any{alSym("etab"), alSym("i64"), []any{alSym("sym-addr"), "xa_exports_table"}},
 					[]any{
-						alSym("npfx_clo"),
+						alSym("pfx_clo"),
 						alSym("val"),
 						[]any{
 							alSym("call"),
@@ -24028,7 +24037,7 @@ func xaAirRtW1sCliRoutines() any {
 						},
 					},
 					[]any{
-						alSym("ncomp_clo"),
+						alSym("comp_clo"),
 						alSym("val"),
 						[]any{
 							alSym("call"),
@@ -24038,58 +24047,6 @@ func xaAirRtW1sCliRoutines() any {
 								alSym("+"),
 								[]any{alSym("-"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w1s_dmn_comp"}}, 2},
 								16,
-							},
-						},
-					},
-					[]any{
-						alSym("neutral"),
-						alSym("i64"),
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("and"),
-								[]any{alSym("!="), []any{alSym("val->i64"), alSym("npfx_clo")}, 0},
-								[]any{alSym("!="), []any{alSym("val->i64"), alSym("ncomp_clo")}, 0},
-							},
-							1,
-							0,
-						},
-					},
-					[]any{
-						alSym("pfx_clo"),
-						alSym("val"),
-						[]any{
-							alSym("if"),
-							[]any{alSym("!="), alSym("neutral"), 0},
-							alSym("npfx_clo"),
-							[]any{
-								alSym("call"),
-								"rt_find_export",
-								alSym("etab"),
-								[]any{
-									alSym("+"),
-									[]any{alSym("-"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w1s_pfx_build"}}, 2},
-									16,
-								},
-							},
-						},
-					},
-					[]any{
-						alSym("comp_clo"),
-						alSym("val"),
-						[]any{
-							alSym("if"),
-							[]any{alSym("!="), alSym("neutral"), 0},
-							alSym("ncomp_clo"),
-							[]any{
-								alSym("call"),
-								"rt_find_export",
-								alSym("etab"),
-								[]any{
-									alSym("+"),
-									[]any{alSym("-"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w1s_comp_pfx"}}, 2},
-									16,
-								},
 							},
 						},
 					},

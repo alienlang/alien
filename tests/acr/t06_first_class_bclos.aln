@@ -1,5 +1,5 @@
 ;;; tests/acr/t06_first_class_bclos.aln -- First-class actor builtin closures via funcall and apply
-;;; Run: alien --backend air-m4b --file tests/acr/t06_first_class_bclos.aln --bin /tmp/t06 && /tmp/t06
+;;; Run: alien --file tests/acr/t06_first_class_bclos.aln --bin /tmp/t06 && /tmp/t06
 
 ;; Assert that cond-ok is truthy, raising a descriptive error on failure.
 (def- assert-ok ((label str) cond-ok)

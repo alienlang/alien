@@ -12,7 +12,7 @@
 #   - Every name below corresponds 1:1 to `<name>.aln` and `<name>.expected` in
 #     this directory, covering the same 34 named semantic categories tested by
 #     `tests/run_air_m5a_selftest.aln`.
-#   - Each case is compiled with both `--backend elf` (x86-64 native) and
+#   - Each case is compiled for both x86-64 (native) and
 #     `--target aarch64-linux` (executed live under `qemu-aarch64`) with
 #     `--gc-size 65536`, and must exit 0 with stdout matching both the x86-64
 #     oracle and `<name>.expected` byte-for-byte.
