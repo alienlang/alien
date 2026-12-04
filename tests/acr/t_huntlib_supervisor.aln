@@ -76,7 +76,7 @@
          (x0 (await-started 'x0 "p2-x0"))
          (_stopper (spawn (lambda ()
                             (let ((t0 (sys-time-ns)))
-                              (send s (list 'stop (self)))
+                              (send s (cons 'stop (cons (self) nil)))
                               (let* ((ok (recv-match
                                            ((list 'sup-stopped p) :when (equal p s) t)
                                            ((:after 1000) nil)))

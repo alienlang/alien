@@ -126,13 +126,17 @@
   ;; Classifies a failed lstat of entry name under canonical dir: 'missing when dir is listable and lacks the
   ;; name (ENOENT), otherwise an error string (EACCES, ENAMETOOLONG, unlistable parent, ...).
   (def- lstat-failure-kind ((dir str) (name str) (full str)) (!fs-ro !try)
-    (let ((ents (sys-readdir dir)))
-      (cond
-        ((null ents)
-         (let ((prob (empty-dir-problem dir)))
-           (if (null prob) 'missing prob)))
-        ((member name ents) (cat "cannot stat path component: " full))
-        (t 'missing))))
+    (cond
+      ((fx> (len name) 255) (cat "path component exceeds NAME_MAX: " full))
+      ((fx>= (len full) 4096) (cat "path exceeds PATH_MAX: " full))
+      (t
+       (let ((ents (sys-readdir dir)))
+         (cond
+           ((null ents)
+            (let ((prob (empty-dir-problem dir)))
+              (if (null prob) 'missing prob)))
+           ((member name ents) (cat "cannot stat path component: " full))
+           (t 'missing))))))
 
   ;; Classifies path full (entry seg of canonical dir top) as 'dir, 'file, 'other, 'missing, (link . target),
   ;; or (err . message); unverifiable components are errors rather than "not a symlink".
@@ -173,10 +177,11 @@
       (child-path (car stk) (string-join (reverse pend) "/"))))
 
   ;; Resolves segs from the canonical prefix stack stk (top = current directory, bottom = "/"), following at
-  ;; most 40 symlinks; pend holds missing trailing components (realpath -m), and want-dir enforces POSIX trailing-'/'
-  ;; ENOTDIR semantics on regular files/other entries (including via symlink targets). Returns (vec t stk pend kind)
-  ;; with kind in 'dir/'file/'other/'missing, or (vec nil message where nil).
-  (def- resolve-loop ((stk PathList) (pend PathList) (segs PathList) (hops i64) (kind sym) (want-dir bool) (memo MemoMap)) -> ResolveVec (!fs-ro !try)
+  ;; most 40 symlinks; pend holds missing trailing components (realpath -m), cur-len tracks the exact byte length of
+  ;; (stk-path stk pend) to enforce Linux PATH_MAX (< 4096) on every existing and missing component, and want-dir
+  ;; enforces POSIX trailing-'/' ENOTDIR semantics on regular files/other entries (including via symlink targets).
+  ;; Returns (vec t stk pend kind) with kind in 'dir/'file/'other/'missing, or (vec nil message where nil).
+  (def- resolve-loop ((stk PathList) (pend PathList) (cur-len i64) (segs PathList) (hops i64) (kind sym) (want-dir bool) (memo MemoMap)) -> ResolveVec (!fs-ro !try)
     (if (null segs)
       (if (and want-dir (or (eq kind 'file) (eq kind 'other)))
         (vec nil (cat "not a directory: " (stk-path stk pend)) nil nil)
@@ -184,45 +189,59 @@
       (let ((seg (car segs))
             (rem (cdr segs)))
         (cond
+          ((fx> (len seg) 255)
+           (vec nil (cat "path component exceeds NAME_MAX: " seg) nil nil))
           ((and (or (equal seg ".") (equal seg "..")) (null pend)
                 (null (try-lstat (child-path (car stk) "."))))
            ;; Neither dot component has a normal lstat below; verify traversal before collapsing it.
            (vec nil (cat "cannot search directory: " (car stk)) (car stk) nil))
           ((or (equal seg "") (equal seg "."))
-           (resolve-loop stk pend rem hops kind want-dir memo))
+           (resolve-loop stk pend cur-len rem hops kind want-dir memo))
           ((equal seg "..")
            (cond
              ((not (null pend))
-              (resolve-loop stk (cdr pend) rem hops (if (null (cdr pend)) 'dir 'missing) want-dir memo))
-             ((null (cdr stk)) (resolve-loop stk pend rem hops 'dir want-dir memo))
-             (t (resolve-loop (cdr stk) pend rem hops 'dir want-dir memo))))
+              (let* ((pend2 (cdr pend))
+                     (len2 (if (null pend2) (len (car stk)) (fx- cur-len (fx+ 1 (len (car pend)))))))
+                (resolve-loop stk pend2 len2 rem hops (if (null pend2) 'dir 'missing) want-dir memo)))
+             ((null (cdr stk)) (resolve-loop stk pend 1 rem hops 'dir want-dir memo))
+             (t
+              (let ((stk2 (cdr stk)))
+                (resolve-loop stk2 pend (len (car stk2)) rem hops 'dir want-dir memo)))))
           ((not (null pend))
-           (resolve-loop stk (cons seg pend) rem hops 'missing want-dir memo))
+           (let ((next-len (fx+ cur-len (fx+ 1 (len seg)))))
+             (if (fx>= next-len 4096)
+               (vec nil (cat "path exceeds PATH_MAX: " (stk-path stk (cons seg pend))) nil nil)
+               (resolve-loop stk (cons seg pend) next-len rem hops 'missing want-dir memo))))
           (t
            (let* ((top (car stk))
-                  (full (child-path top seg)))
-             (bind (cls (memo2 MemoMap)) (classify full top seg memo)
-               (cond
-                 ((eq cls 'dir) (resolve-loop (cons full stk) pend rem hops 'dir want-dir memo2))
-                 ((eq cls 'missing) (resolve-loop stk (list seg) rem hops 'missing want-dir memo2))
-                 ((or (eq cls 'file) (eq cls 'other))
-                  (if (and (null rem) (not want-dir))
-                    (resolve-loop (cons full stk) pend rem hops cls want-dir memo2)
-                    (vec nil (cat "not a directory: " full) nil nil)))
-                 ((and (pairp cls) (eq (car cls) 'link))
-                  (if (fx>= hops 40)
-                    (vec nil (cat "too many levels of symbolic links: " full) 'loop nil)
-                    (let* ((tgt (cdr cls))
-                           (next-want (if (null rem) (or want-dir (trailing-slash-p tgt)) want-dir)))
-                      (resolve-loop (if (abs-path-p tgt) (list "/") stk)
-                                    pend
-                                    (append (split-segments tgt) rem)
-                                    (fx+ hops 1)
-                                    'dir
-                                    next-want
-                                    memo2))))
-                 ((pairp cls) (vec nil (cdr cls) top nil))
-                 (t (vec nil (cat "cannot classify path component: " full) top nil))))))))))
+                  (full (child-path top seg))
+                  (flen (len full)))
+             (if (fx>= flen 4096)
+               (vec nil (cat "path exceeds PATH_MAX: " full) nil nil)
+               (bind (cls (memo2 MemoMap)) (classify full top seg memo)
+                 (cond
+                   ((eq cls 'dir) (resolve-loop (cons full stk) pend flen rem hops 'dir want-dir memo2))
+                   ((eq cls 'missing) (resolve-loop stk (list seg) flen rem hops 'missing want-dir memo2))
+                   ((or (eq cls 'file) (eq cls 'other))
+                    (if (and (null rem) (not want-dir))
+                      (resolve-loop (cons full stk) pend flen rem hops cls want-dir memo2)
+                      (vec nil (cat "not a directory: " full) nil nil)))
+                   ((and (pairp cls) (eq (car cls) 'link))
+                    (if (fx>= hops 40)
+                      (vec nil (cat "too many levels of symbolic links: " full) 'loop nil)
+                      (let* ((tgt (cdr cls))
+                             (next-want (if (null rem) (or want-dir (trailing-slash-p tgt)) want-dir))
+                             (stk2 (if (abs-path-p tgt) (list "/") stk)))
+                        (resolve-loop stk2
+                                      pend
+                                      (len (car stk2))
+                                      (append (split-segments tgt) rem)
+                                      (fx+ hops 1)
+                                      'dir
+                                      next-want
+                                      memo2))))
+                   ((pairp cls) (vec nil (cdr cls) top nil))
+                   (t (vec nil (cat "cannot classify path component: " full) top nil)))))))))))
 
   ;; Makes p absolute against the kernel cwd, failing closed when getcwd is not an absolute path
   ;; (an "(unreachable)/..." cwd outside the process root).
@@ -246,7 +265,7 @@
        (let ((a (absolutize p)))
          (if (null (car a))
            (vec nil (cdr a) nil nil)
-           (resolve-loop (list "/") nil (split-segments (cdr a)) 0 'dir (trailing-slash-p (cdr a)) (map)))))))
+           (resolve-loop (list "/") nil 1 (split-segments (cdr a)) 0 'dir (trailing-slash-p (cdr a)) (map)))))))
 
   ;; Validates inputs, canonicalizes workspace and the candidate path, and checks confinement, returning the
   ;; candidate's resolve-loop 4-tuple or (vec nil message nil nil) on any failure.
@@ -350,7 +369,8 @@
     (let ((tgt (sys-readlink full)))
       (if (or (null tgt) (fx= (len tgt) 0) (has-nul-p tgt))
         (vec (cat "cannot readlink: " full) acc)
-        (let ((r (resolve-loop (if (abs-path-p tgt) (list "/") stk) nil (split-segments tgt) 1 'dir (trailing-slash-p tgt) (map))))
+        (let* ((stk0 (if (abs-path-p tgt) (list "/") stk))
+               (r (resolve-loop stk0 nil (len (car stk0)) (split-segments tgt) 1 'dir (trailing-slash-p tgt) (map))))
           (cond
             ((at r 0)
              (let ((ct (stk-path (at r 1) (at r 2))))
@@ -374,9 +394,10 @@
           (let* ((full (child-path dir e))
                  (st (try-lstat full)))
             (if (null st)
-              (if (member e (sys-readdir dir))
-                (vec (cat "cannot stat directory entry: " full) acc)
-                (walk-entries rest dir stk root rootp acc))
+              (let ((k (lstat-failure-kind dir e full)))
+                (if (eq k 'missing)
+                  (walk-entries rest dir stk root rootp acc)
+                  (vec (if (stringp k) k (cat "cannot stat directory entry: " full)) acc)))
               (let ((fmt (st-fmt st)))
                 (cond
                   ((fx= fmt 32768) (walk-entries rest dir stk root rootp (cons full acc)))

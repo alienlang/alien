@@ -29,7 +29,7 @@
 
 ;; Typed actor message ADT carrying packed SIMD vectors, raw structs, and a typed tuple.
 (data T7Msg
-  (T7Work (reply-to pid) (wid i64) (iv i64-vec) (fv f64-vec) (rp RawI64Pair) (rf RawF64Vec2) (tup PointSummary))
+  (T7Work (reply-to (pid T7Msg)) (wid i64) (iv i64-vec) (fv f64-vec) (rp RawI64Pair) (rf RawF64Vec2) (tup PointSummary))
   (T7Reply (wid i64) (iv-sum i64) (fv-sum f64) (rp-sum i64) (rf-sum f64) (tup PointSummary)))
 
 ;; Assert that ok is true, aborting with label on failure.
@@ -104,7 +104,7 @@
        (error "t22: collect-t7-replies timed out")))))
 
 ;; Spawn 4 green-actor workers and send each a full Wave-T7 ADT payload.
-(def- spawn-and-send-t7 ((me pid) (wid i64) (n i64)) -> i64 !actors
+(def- spawn-and-send-t7 ((me (pid T7Msg)) (wid i64) (n i64)) -> i64 !actors
   (if (fx> wid n)
     n
     (let* ((w (spawn t7-worker-actor nil))
@@ -182,9 +182,12 @@
 ;; 4. Phase 3: acr_supervisor under --strict-types
 ;; ============================================================================
 
+;; Notices from the child to the test driver, independent of the supervisor's own notices.
+(type FlakyNotice (or sym (list (or sym (pid sym)))))
+
 ;; Supervised flaky worker that announces itself to parent and crashes on 'crash or replies on 'ping.
-(def- sup-flaky-worker ((parent pid)) -> sym !actors
-  (send parent (list 'flaky-up (self)))
+(def- sup-flaky-worker ((parent (pid FlakyNotice))) -> sym !actors
+  (send parent (cons 'flaky-up (cons (self) nil)))
   (let ((msg (recv)))
     (cond
       ((eq msg 'crash) (error "t22: intentional flaky crash"))
@@ -192,7 +195,7 @@
       (t 'done))))
 
 ;; Wait for a (list 'flaky-up pid) notification from the supervised worker.
-(def- await-flaky-pid () -> pid !actors
+(def- await-flaky-pid () -> (pid sym) !actors
   (recv-match
     ((list 'flaky-up p)
      (if (pidp p) p (error "t22: expected pid in flaky-up")))
@@ -239,7 +242,7 @@
 ;; ============================================================================
 
 ;; Echo one TCP message from an accepted connection using strict (? T) acr_net-opt APIs.
-(def- tcp-echo-once ((lfd i64) (parent pid)) -> sym (!io !actors)
+(def- tcp-echo-once ((lfd i64) (parent (pid sym))) -> sym (!io !actors)
   (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
     (if (null cfd)
       (progn (send parent 'tcp-srv-err) 'err)
@@ -272,7 +275,7 @@
             (bytes-byte 10) (bytes-byte 20) (bytes-byte 30) (bytes-byte 40)))))
 
 ;; Serve one UDP DNS A-record query on sfd and notify parent.
-(def- mock-dns-server-once ((sfd i64) (parent pid)) -> sym (!io !actors)
+(def- mock-dns-server-once ((sfd i64) (parent (pid sym))) -> sym (!io !actors)
   (let ((rec (net/acr-udp-recv-from-opt sfd 4096 5000)))
     (if (null rec)
       (progn (send parent 'dns-srv-err) 'err)

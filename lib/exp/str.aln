@@ -115,22 +115,48 @@
         (trim-left-idx s (fx+ j 1) n)
         j)))
 
-  ;; Finds a preceding run of ASCII whitespace; a four-byte match skips three scalar checks.
-  (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
-    (cond
-      ((fx<= hi lo) lo)
-      ((not (ws-byte-p (byte s (fx- hi 1)))) hi)
-      ((and (fx>= (fx- hi lo) 4) (ws-word-p (bytes-u32-at s (fx- hi 4))))
-       (trim-right-idx s lo (fx- hi 4)))
-      (t (trim-right-idx s lo (fx- hi 1)))))
+  ;; Scalar trailing-whitespace scan over s[lo..hi).
+  (def- trim-right-scalar ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-byte-p (byte s (fx- hi 1))))
+      (trim-right-scalar s lo (fx- hi 1))
+      hi))
 
-  ;; Tests four ASCII bytes in parallel. Adding 0x77 and 0x72 marks the 9..13 range at each lane's high bit;
-  ;; the space XOR plus 0x7f marks non-spaces. Low-seven-bit lane sums do not carry into their neighbors.
-  (def- ws-word-p ((w i64)) -> bool
-    (let* ((low (fxand w 2139062143))
-           (tabs (fxxor (fx+ low 2004318071) (fx+ low 1920103026)))
-           (non-spaces (fx+ (fxxor low 538976288) 2139062143)))
-      (fx= (fxand (fxor w (fxand non-spaces (fxxor tabs 2155905152))) 2155905152) 0)))
+  ;; Scans trailing ASCII whitespace 8 bytes per branch using two inlined 32-bit SWAR masks, then 4 bytes and scalar.
+  ;; Low-seven-bit lane sums stay <= 254, so carries never cross lanes.
+  (def- trim-right-words ((s str) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx>= (fx- hi lo) 8)
+       (let* ((w0 (bytes-u32-at s (fx- hi 8)))
+              (w1 (bytes-u32-at s (fx- hi 4)))
+              (low0 (fxand w0 2139062143))
+              (tabs0 (fxxor (fx+ low0 2004318071) (fx+ low0 1920103026)))
+              (ns0 (fx+ (fxxor low0 538976288) 2139062143))
+              (m0 (fxor w0 (fxand ns0 (fxxor tabs0 2155905152))))
+              (low1 (fxand w1 2139062143))
+              (tabs1 (fxxor (fx+ low1 2004318071) (fx+ low1 1920103026)))
+              (ns1 (fx+ (fxxor low1 538976288) 2139062143))
+              (m1 (fxor w1 (fxand ns1 (fxxor tabs1 2155905152)))))
+         (cond
+           ((fx= (fxand (fxor m0 m1) 2155905152) 0)
+            (trim-right-words s lo (fx- hi 8)))
+           ((fx= (fxand m1 2155905152) 0) (trim-right-scalar s lo (fx- hi 4)))
+           (t (trim-right-scalar s lo hi)))))
+      ((fx>= (fx- hi lo) 4)
+       (let* ((w (bytes-u32-at s (fx- hi 4)))
+              (low (fxand w 2139062143))
+              (tabs (fxxor (fx+ low 2004318071) (fx+ low 1920103026)))
+              (ns (fx+ (fxxor low 538976288) 2139062143))
+              (m (fxor w (fxand ns (fxxor tabs 2155905152)))))
+         (if (fx= (fxand m 2155905152) 0)
+           (trim-right-scalar s lo (fx- hi 4))
+           (trim-right-scalar s lo hi))))
+      (t (trim-right-scalar s lo hi))))
+
+  ;; Finds the end index before any trailing ASCII whitespace; exits in one byte check when already trimmed.
+  (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
+    (if (or (fx<= hi lo) (not (ws-byte-p (byte s (fx- hi 1)))))
+      hi
+      (trim-right-words s lo hi)))
 
   ;; Strips leading ASCII whitespace from s.
   (def trim-left ((s str)) -> str
@@ -174,22 +200,23 @@
       (reverse acc)
       (let ((nl (bytes-find-byte s pos 10)))
         (if (fx< nl 0)
-          (reverse (cons (sub s pos n) acc))
+          (reverse (cons (if (fx= pos 0) s (sub s pos n)) acc))
           (let ((end (if (and (fx> nl pos) (fx= (byte s (fx- nl 1)) 13))
                        (fx- nl 1)
                        nl)))
-            (split-lines-loop s (fx+ nl 1) n (cons (sub s pos end) acc)))))))
+            (split-lines-loop s (fx+ nl 1) n (cons (if (fx= end pos) "" (sub s pos end)) acc)))))))
 
   ;; Splits s into lines on LF or CRLF, returning nil for empty input and omitting a final trailing newline.
   (def split-lines ((s str)) -> StrList
     (split-lines-loop s 0 (len s) nil))
 
-  ;; Collects substrings separated by byte code b into a reversed accumulator.
+  ;; Collects substrings separated by byte code b into a reversed accumulator, skipping sub calls on empty/full fields.
   (def- split-char-loop ((s str) (pos i64) (n i64) (b i64) (acc StrList)) -> StrList
     (let ((hit (bytes-find-byte s pos b)))
       (if (fx< hit 0)
-        (reverse (cons (sub s pos n) acc))
-        (split-char-loop s (fx+ hit 1) n b (cons (sub s pos hit) acc)))))
+        (let ((tail (cond ((fx= pos n) "") ((fx= pos 0) s) (t (sub s pos n)))))
+          (if (null acc) (list tail) (reverse (cons tail acc))))
+        (split-char-loop s (fx+ hit 1) n b (cons (if (fx= hit pos) "" (sub s pos hit)) acc)))))
 
   ;; Splits s on a single-byte string or byte integer (0..255), keeping empty fields.
   (def split-char ((s str) ch) -> StrList
@@ -257,30 +284,43 @@
         s
         (replace-all-loop s 0 (len s) old nold (if (fx= nold 1) (byte old 0) -1) new (fx> (len new) 0) nil))))
 
+  ;; Copies an already-validated non-empty string prefix [cur..stop) in reverse onto acc.
+  (def- take-prefix-rev ((cur (list (? str))) (stop (list (? str))) (acc StrList)) -> StrList
+    (if (eq cur stop)
+      acc
+      (let ((x (car cur)))
+        (take-prefix-rev (cdr cur) stop (if (stringp x) (cons x acc) acc)))))
+
   ;; Filters out nil and empty strings from xs while preserving order, raising on any other non-string element
-  ;; (silently dropping a number or symbol would lose data).
-  (def- filter-nonempty ((xs (list (? str))) (acc StrList)) -> StrList
+  ;; (silently dropping a number or symbol would lose data), then joins the non-empty strings with sep.
+  (def- filter-and-join ((xs (list (? str))) (acc StrList) (sep str)) -> str
     (if (null xs)
-      (reverse acc)
+      (cond
+        ((null acc) "")
+        ((null (cdr acc)) (car acc))
+        (t (string-join (reverse acc) sep)))
       (let ((x (car xs)))
         (cond
-          ((null x) (filter-nonempty (cdr xs) acc))
+          ((null x) (filter-and-join (cdr xs) acc sep))
           ((not (stringp x)) (error "exp.str/join-nonempty: elements must be strings or nil"))
-          ((fx> (len x) 0) (filter-nonempty (cdr xs) (cons x acc)))
-          (t (filter-nonempty (cdr xs) acc))))))
+          ((fx> (len x) 0) (filter-and-join (cdr xs) (cons x acc) sep))
+          (t (filter-and-join (cdr xs) acc sep))))))
 
-  ;; Joins an already non-empty string list directly; only lists with holes need a filtered copy.
+  ;; Joins an already non-empty string list directly; only copies the validated prefix once a hole is encountered.
   (def- join-nonempty-scan ((xs (list (? str))) (rest (list (? str))) (sep str)) -> str
     (if (null rest)
       (string-join xs sep)
       (let ((x (car rest)))
-        (if (and (stringp x) (fx> (len x) 0))
-          (join-nonempty-scan xs (cdr rest) sep)
-          (string-join (filter-nonempty xs nil) sep)))))
+        (cond
+          ((and (stringp x) (fx> (len x) 0))
+           (join-nonempty-scan xs (cdr rest) sep))
+          ((or (null x) (stringp x))
+           (filter-and-join (cdr rest) (take-prefix-rev xs rest nil) sep))
+          (t (error "exp.str/join-nonempty: elements must be strings or nil"))))))
 
   ;; Joins the non-empty string elements of xs with separator sep (nil and "" are skipped; other values raise).
   (def join-nonempty ((xs (list any)) (sep str)) -> str
-    (join-nonempty-scan xs xs sep))
+    (if (null xs) "" (join-nonempty-scan xs xs sep)))
 
   ;; ---- Formatting ----
 

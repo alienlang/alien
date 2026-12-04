@@ -93,11 +93,13 @@
 
   ;; ---- Pure container Option lookups ----
 
-  ;; Safe map lookup returning Some even when the stored value is nil, or None if absent.
+  ;; Safe map lookup returning Some even when the stored value is nil, or None if absent;
+  ;; uses one HAMT lookup on the common non-nil hit path and re-probes only on nil.
   (def (map-get-opt k v) ((m (map k v)) (key k)) -> (Option v)
-    (if (map-has m key)
-      (Some (map-get m key))
-      (None)))
+    (let ((val (map-get m key)))
+      (if (or (not (null val)) (map-has m key))
+        (Some val)
+        (None))))
 
   ;; Checks a generic index without narrowing exact BigInts to fixnums at the function boundary.
   (def (vec-get-opt a index) ((v (vec a)) (i index)) -> (Option a)
