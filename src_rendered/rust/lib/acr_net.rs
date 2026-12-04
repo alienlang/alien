@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 71 fns, 0 structs | 31 effectful]
+// [Alien pure view (rust) | 81 fns, 0 structs | 41 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -8,13 +8,25 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_net {
-    // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-dns-query-server, acr-dns-resolve
+    // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve
+
+    /// Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
+    pub type FdPort = (i64, i64);
+
+    /// UDP datagram list carrying payload string, peer IP string, and peer port integer.
+    pub type UdpDatagram = (String, (String, Vec<i64>));
+
+    /// Numeric scanner result pairing next byte offset (or run start) with parsed value (or run length).
+    pub type ParsePosVal = (i64, i64);
+
+    /// Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
+    pub type DnsParsedResp = (Symbol, Vec<String>);
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_tcp_listen(port: Val) -> Val {
+    fn __acr_rt_tcp_listen(port: i64) -> Option<FdPort> {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
@@ -27,7 +39,7 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_tcp_accept(lfd: Val, timeout_ms: Val) -> Val {
+    fn __acr_rt_tcp_accept(lfd: i64, timeout_ms: i64) -> Option<i64> {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
@@ -42,7 +54,7 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_tcp_connect(host: Val, port: Val, timeout_ms: Val) -> Val {
+    fn __acr_rt_tcp_connect(host: String, port: i64, timeout_ms: i64) -> Option<i64> {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
@@ -57,7 +69,7 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_tcp_read(fd: Val, max_bytes: Val, timeout_ms: Val) -> Val {
+    fn __acr_rt_tcp_read(fd: i64, max_bytes: i64, timeout_ms: i64) -> Option<String> {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
@@ -72,7 +84,7 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_tcp_write(fd: Val, data: Val, timeout_ms: Val) -> Val {
+    fn __acr_rt_tcp_write(fd: i64, data: String, timeout_ms: i64) -> Option<i64> {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
@@ -87,7 +99,7 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_tcp_close(fd: Val) -> Val {
+    fn __acr_rt_tcp_close(fd: i64) -> bool {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
@@ -100,7 +112,7 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_tcp6_listen(port: Val) -> Val {
+    fn __acr_rt_tcp6_listen(port: i64) -> Option<FdPort> {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
@@ -113,7 +125,7 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_tcp6_connect(host: Val, port: Val, timeout_ms: Val) -> Val {
+    fn __acr_rt_tcp6_connect(host: String, port: i64, timeout_ms: i64) -> Option<i64> {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
@@ -128,7 +140,7 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_udp_bind(host: Val, port: Val) -> Val {
+    fn __acr_rt_udp_bind(host: String, port: i64) -> Option<FdPort> {
         let _t = sys_time_ns();
         if ((_t == 0) || (!stringp(host))) {
             None
@@ -141,7 +153,7 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_udp_send_to(fd: Val, host: Val, port: Val, data: Val, timeout_ms: Val) -> Val {
+    fn __acr_rt_udp_send_to(fd: i64, host: String, port: i64, data: String, timeout_ms: i64) -> Option<i64> {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
@@ -156,12 +168,12 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_udp_recv_from(fd: Val, max_bytes: Val, timeout_ms: Val) -> Val {
+    fn __acr_rt_udp_recv_from(fd: i64, max_bytes: i64, timeout_ms: i64) -> Option<UdpDatagram> {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
         } else if ((fd >= 0) && (max_bytes >= 0) && (timeout_ms >= -1)) {
-            vec!["", "", 0]
+            cons("", cons("", cons(0, None)))
         } else {
             None
         }
@@ -171,7 +183,7 @@ pub mod acr_net {
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
-    fn __acr_rt_udp_close(fd: Val) -> Val {
+    fn __acr_rt_udp_close(fd: i64) -> bool {
         let _t = sys_time_ns();
         if (_t == 0) {
             None
@@ -181,90 +193,170 @@ pub mod acr_net {
     }
 
     /// Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
+    /// Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+    // !caps: !io
+    pub fn acr_tcp_listen_opt(port: i64) -> Option<FdPort> {
+        __acr_rt_tcp_listen(port)
+    }
+
+    /// Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
+    /// Strict Wave-T7 nullable variant returning (? i64).
+    // !caps: !io
+    pub fn acr_tcp_accept_opt(lfd: i64, timeout_ms: i64) -> Option<i64> {
+        __acr_rt_tcp_accept(lfd, timeout_ms)
+    }
+
+    /// Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
+    /// Strict Wave-T7 nullable variant returning (? i64).
+    // !caps: !io
+    pub fn acr_tcp_connect_opt(host: String, port: i64, timeout_ms: i64) -> Option<i64> {
+        __acr_rt_tcp_connect(host, port, timeout_ms)
+    }
+
+    /// Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
+    /// Strict Wave-T7 nullable variant returning (? str) ("" on EOF, nil on timeout/error).
+    // !caps: !io
+    pub fn acr_tcp_read_opt(fd: i64, max_bytes: i64, timeout_ms: i64) -> Option<String> {
+        __acr_rt_tcp_read(fd, max_bytes, timeout_ms)
+    }
+
+    /// Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
+    /// Strict Wave-T7 nullable variant returning (? i64).
+    // !caps: !io
+    pub fn acr_tcp_write_opt(fd: i64, data: String, timeout_ms: i64) -> Option<i64> {
+        __acr_rt_tcp_write(fd, data, timeout_ms)
+    }
+
+    /// Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
+    /// Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+    // !caps: !io
+    pub fn acr_tcp6_listen_opt(port: i64) -> Option<FdPort> {
+        __acr_rt_tcp6_listen(port)
+    }
+
+    /// Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
+    /// Strict Wave-T7 nullable variant returning (? i64).
+    // !caps: !io
+    pub fn acr_tcp6_connect_opt(host: String, port: i64, timeout_ms: i64) -> Option<i64> {
+        __acr_rt_tcp6_connect(host, port, timeout_ms)
+    }
+
+    /// Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
+    /// Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+    // !caps: !io
+    pub fn acr_udp_bind_opt(host: String, port: i64) -> Option<FdPort> {
+        __acr_rt_udp_bind(host, port)
+    }
+
+    /// Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
+    /// Strict Wave-T7 nullable variant returning (? i64).
+    // !caps: !io
+    pub fn acr_udp_send_to_opt(fd: i64, host: String, port: i64, data: String, timeout_ms: i64) -> Option<i64> {
+        __acr_rt_udp_send_to(fd, host, port, data, timeout_ms)
+    }
+
+    /// Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
+    /// Strict Wave-T7 nullable variant returning (? (pair str (pair str (list i64)))).
+    // !caps: !io
+    pub fn acr_udp_recv_from_opt(fd: i64, max_bytes: i64, timeout_ms: i64) -> Option<UdpDatagram> {
+        __acr_rt_udp_recv_from(fd, max_bytes, timeout_ms)
+    }
+
+    /// Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
     /// Returns (cons listener-fd bound-port) on success, or nil on error.
     // !caps: !io
-    pub fn acr_tcp_listen(port: i64) -> Val {
-        __acr_rt_tcp_listen(port)
+    pub fn acr_tcp_listen<R>(port: i64) -> R {
+        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_listen(port) });
+        v
     }
 
     /// Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
     /// Returns client fd on success, or nil on timeout/error.
     // !caps: !io
-    pub fn acr_tcp_accept(lfd: i64, timeout_ms: i64) -> Val {
-        __acr_rt_tcp_accept(lfd, timeout_ms)
+    pub fn acr_tcp_accept<R>(lfd: i64, timeout_ms: i64) -> R {
+        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_accept(lfd, timeout_ms) });
+        v
     }
 
     /// Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
     /// Returns connected client fd on success, or nil on timeout/error.
     // !caps: !io
-    pub fn acr_tcp_connect(host: String, port: i64, timeout_ms: i64) -> Val {
-        __acr_rt_tcp_connect(host, port, timeout_ms)
+    pub fn acr_tcp_connect<R>(host: String, port: i64, timeout_ms: i64) -> R {
+        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_connect(host, port, timeout_ms) });
+        v
     }
 
     /// Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
     /// Returns a string ("" on EOF), or nil on timeout/error.
     // !caps: !io
-    pub fn acr_tcp_read(fd: i64, max_bytes: i64, timeout_ms: i64) -> Val {
-        __acr_rt_tcp_read(fd, max_bytes, timeout_ms)
+    pub fn acr_tcp_read<R>(fd: i64, max_bytes: i64, timeout_ms: i64) -> R {
+        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_read(fd, max_bytes, timeout_ms) });
+        v
     }
 
     /// Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
     /// Returns total bytes written on success, or nil on timeout/error.
     // !caps: !io
-    pub fn acr_tcp_write(fd: i64, data: String, timeout_ms: i64) -> Val {
-        __acr_rt_tcp_write(fd, data, timeout_ms)
+    pub fn acr_tcp_write<R>(fd: i64, data: String, timeout_ms: i64) -> R {
+        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_write(fd, data, timeout_ms) });
+        v
     }
 
     /// Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
     // !caps: !io
-    pub fn acr_tcp_close(fd: i64) -> Val {
+    pub fn acr_tcp_close(fd: i64) -> bool {
         __acr_rt_tcp_close(fd)
     }
 
     /// Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
     /// Returns (cons listener-fd bound-port) on success, or nil on error.
     // !caps: !io
-    pub fn acr_tcp6_listen(port: i64) -> Val {
-        __acr_rt_tcp6_listen(port)
+    pub fn acr_tcp6_listen<R>(port: i64) -> R {
+        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp6_listen(port) });
+        v
     }
 
     /// Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
     /// Returns connected client fd on success, or nil on timeout/error.
     // !caps: !io
-    pub fn acr_tcp6_connect(host: String, port: i64, timeout_ms: i64) -> Val {
-        __acr_rt_tcp6_connect(host, port, timeout_ms)
+    pub fn acr_tcp6_connect<R>(host: String, port: i64, timeout_ms: i64) -> R {
+        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp6_connect(host, port, timeout_ms) });
+        v
     }
 
     /// Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
     /// Returns (cons fd bound-port) on success, or nil on error.
     // !caps: !io
-    pub fn acr_udp_bind(host: String, port: i64) -> Val {
-        __acr_rt_udp_bind(host, port)
+    pub fn acr_udp_bind<R>(host: String, port: i64) -> R {
+        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_udp_bind(host, port) });
+        v
     }
 
     /// Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
     /// Returns bytes sent on success, or nil on timeout/error.
     // !caps: !io
-    pub fn acr_udp_send_to(fd: i64, host: String, port: i64, data: String, timeout_ms: i64) -> Val {
-        __acr_rt_udp_send_to(fd, host, port, data, timeout_ms)
+    pub fn acr_udp_send_to<R>(fd: i64, host: String, port: i64, data: String, timeout_ms: i64) -> R {
+        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_udp_send_to(fd, host, port, data, timeout_ms) });
+        v
     }
 
     /// Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
     /// Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
     // !caps: !io
-    pub fn acr_udp_recv_from(fd: i64, max_bytes: i64, timeout_ms: i64) -> Val {
-        __acr_rt_udp_recv_from(fd, max_bytes, timeout_ms)
+    pub fn acr_udp_recv_from<R>(fd: i64, max_bytes: i64, timeout_ms: i64) -> R {
+        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_udp_recv_from(fd, max_bytes, timeout_ms) });
+        v
     }
 
     /// Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
     // !caps: !io
-    pub fn acr_udp_close(fd: i64) -> Val {
+    pub fn acr_udp_close(fd: i64) -> bool {
         __acr_rt_udp_close(fd)
     }
 
     /// Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil.
     // local
-    fn ipv4_parse_oct(s: String, pos: i64, n: i64, acc: i64, nd: i64) -> Val {
+    fn ipv4_parse_oct(s: String, pos: i64, n: i64, acc: i64, nd: i64) -> Option<ParsePosVal> {
         if (pos >= n) {
             if (nd > 0) {
                 cons(pos, acc)
@@ -325,7 +417,7 @@ pub mod acr_net {
 
     /// Scan 1..4 hex digits starting at pos, returning (cons next-pos count) or nil if > 4 digits.
     // local
-    fn ipv6_scan_hex(s: String, pos: i64, n: i64, nd: i64) -> Val {
+    fn ipv6_scan_hex(s: String, pos: i64, n: i64, nd: i64) -> Option<ParsePosVal> {
         if (pos >= n) {
             if (nd > 0) {
                 cons(pos, nd)
@@ -438,7 +530,7 @@ pub mod acr_net {
     // !caps: (!fs-ro !try)
     fn dns_read_file_safe(path: String) -> String {
         let r = xa_try(
-            (|| {
+            (|| -> String {
                 read_file(path)
             })
         );
@@ -619,7 +711,7 @@ pub mod acr_net {
 
     /// Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks.
     // local
-    fn dns_encode_labels(s: String, pos: i64, n: i64, acc: Vec<String>) -> Val {
+    fn dns_encode_labels(s: String, pos: i64, n: i64, acc: Vec<String>) -> Option<String> {
         if (pos >= n) {
             bytes_concat(reverse(cons(bytes_byte(0), acc)))
         } else {
@@ -644,7 +736,7 @@ pub mod acr_net {
 
     /// Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname.
     // local
-    fn dns_encode_qname(host: String) -> Val {
+    fn dns_encode_qname(host: String) -> Option<String> {
         let n0 = host.len();
         let n = (if ((n0 > 0) && (al_at(host, al_wrap((n0 - 1))) == 46)) { al_wrap((n0 - 1)) } else { n0 });
         if ((n <= 0) || (n > 253)) {
@@ -656,7 +748,7 @@ pub mod acr_net {
 
     /// Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1).
     // local
-    fn dns_build_query(txid: i64, host: String, qtype: i64) -> Val {
+    fn dns_build_query(txid: i64, host: String, qtype: i64) -> Option<String> {
         let qname = dns_encode_qname(host);
         if qname.is_none() {
             None
@@ -788,7 +880,7 @@ pub mod acr_net {
 
     /// Find the longest zero-word run of length >= 2 in ws, returning (cons best-pos best-len).
     // local
-    fn dns_ipv6_best_run(ws: Vec<i64>, i: i64, cur_pos: i64, cur_len: i64, best_pos: i64, best_len: i64) -> Val {
+    fn dns_ipv6_best_run(ws: Vec<i64>, i: i64, cur_pos: i64, cur_len: i64, best_pos: i64, best_len: i64) -> ParsePosVal {
         if ws.is_none() {
             cons(best_pos, best_len)
         } else if (head(ws) == 0) {
@@ -865,7 +957,7 @@ pub mod acr_net {
 
     /// Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
     // local
-    fn dns_parse_response(pkt: String, expected_txid: i64, want_qtype: i64) -> Val {
+    fn dns_parse_response(pkt: String, expected_txid: i64, want_qtype: i64) -> Option<DnsParsedResp> {
         let plen = pkt.len();
         if (plen < 12) {
             None
@@ -915,39 +1007,59 @@ pub mod acr_net {
     // local
     fn dns_parse_ipv4_words(s: String, pos: i64, n: i64) -> Vec<i64> {
         let r0 = ipv4_parse_oct(s, pos, n, 0, 0);
-        let r1 = ipv4_parse_oct(s, al_wrap((head(r0) + 1)), n, 0, 0);
-        let r2 = ipv4_parse_oct(s, al_wrap((head(r1) + 1)), n, 0, 0);
-        let r3 = ipv4_parse_oct(s, al_wrap((head(r2) + 1)), n, 0, 0);
-        vec![(al_wrap((tail(r0) << 8)) | tail(r1)), (al_wrap((tail(r2) << 8)) | tail(r3))]
+        if r0.is_none() {
+            vec![0, 0]
+        } else {
+            let r1 = ipv4_parse_oct(s, al_wrap((head(r0) + 1)), n, 0, 0);
+            if r1.is_none() {
+                vec![0, 0]
+            } else {
+                let r2 = ipv4_parse_oct(s, al_wrap((head(r1) + 1)), n, 0, 0);
+                if r2.is_none() {
+                    vec![0, 0]
+                } else {
+                    let r3 = ipv4_parse_oct(s, al_wrap((head(r2) + 1)), n, 0, 0);
+                    if r3.is_none() {
+                        vec![0, 0]
+                    } else {
+                        vec![(al_wrap((tail(r0) << 8)) | tail(r1)), (al_wrap((tail(r2) << 8)) | tail(r3))]
+                    }
+                }
+            }
+        }
     }
 
     /// Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev).
     // local
-    fn dns_parse_ipv6_groups(s: String, pos: i64, n: i64, in_tail: bool, head_2: Vec<i64>, tail_2: Vec<i64>) -> Val {
+    fn dns_parse_ipv6_groups(s: String, pos: i64, n: i64, in_tail: bool, head_2: Vec<i64>, tail_2: Vec<i64>) -> (Vec<i64>, Vec<i64>) {
         if (pos >= n) {
             cons(head_2, tail_2)
         } else {
             let r = ipv6_scan_hex(s, pos, n, 0);
-            let npos = head(r);
-            if ((npos < n) && (al_at(s, npos) == 46)) {
-                let ws = dns_parse_ipv4_words(s, pos, n);
-                let w0 = nth(0, ws);
-                let w1 = nth(1, ws);
-                if al_truthy(in_tail) {
-                    cons(head_2, cons(w1, cons(w0, tail_2)))
-                } else {
-                    cons(cons(w1, cons(w0, head_2)), tail_2)
-                }
+            if r.is_none() {
+                cons(head_2, tail_2)
             } else {
-                let w = dns_parse_hex_val(s, pos, npos, 0);
-                let head1 = (if al_truthy(in_tail) { head_2 } else { cons(w, head_2) });
-                let tail1 = (if al_truthy(in_tail) { cons(w, tail_2) } else { tail_2 });
-                if (npos >= n) {
-                    cons(head1, tail1)
-                } else if ((al_wrap((npos + 1)) < n) && (al_at(s, al_wrap((npos + 1))) == 58)) {
-                    dns_parse_ipv6_groups(s, al_wrap((npos + 2)), n, true, head1, tail1)
+                let npos = head(r);
+                if ((npos < n) && (al_at(s, npos) == 46)) {
+                    let ws = dns_parse_ipv4_words(s, pos, n);
+                    let w0 = nth(0, ws);
+                    let w1 = nth(1, ws);
+                    if al_truthy(in_tail) {
+                        cons(head_2, cons(w1, cons(w0, tail_2)))
+                    } else {
+                        cons(cons(w1, cons(w0, head_2)), tail_2)
+                    }
                 } else {
-                    dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
+                    let w = dns_parse_hex_val(s, pos, npos, 0);
+                    let head1 = (if al_truthy(in_tail) { head_2 } else { cons(w, head_2) });
+                    let tail1 = (if al_truthy(in_tail) { cons(w, tail_2) } else { tail_2 });
+                    if (npos >= n) {
+                        cons(head1, tail1)
+                    } else if ((al_wrap((npos + 1)) < n) && (al_at(s, al_wrap((npos + 1))) == 58)) {
+                        dns_parse_ipv6_groups(s, al_wrap((npos + 2)), n, true, head1, tail1)
+                    } else {
+                        dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
+                    }
                 }
             }
         }
@@ -994,7 +1106,7 @@ pub mod acr_net {
         } else {
             let rem_ms0 = al_wrap(al_div(al_wrap((rem_ns + 999999)), 1000000));
             let rem_ms = (if (rem_ms0 < 1) { 1 } else { rem_ms0 });
-            let rec = acr_udp_recv_from(fd, 4096, rem_ms);
+            let rec = acr_udp_recv_from_opt(fd, 4096, rem_ms);
             if rec.is_none() {
                 None
             } else {
@@ -1028,12 +1140,12 @@ pub mod acr_net {
         } else {
             let canon_srv = dns_canonical_ip(server_ip);
             let bind_host = (if al_truthy(ipv6_literal_p(server_ip)) { "::" } else { "0.0.0.0" });
-            let bp = acr_udp_bind(bind_host, 0);
+            let bp = acr_udp_bind_opt(bind_host, 0);
             if bp.is_none() {
                 None
             } else {
                 let fd = head(bp);
-                let sent = acr_udp_send_to(fd, server_ip, server_port, pkt, tmo);
+                let sent = acr_udp_send_to_opt(fd, server_ip, server_port, pkt, tmo);
                 if sent.is_none() {
                     acr_udp_close(fd);
                     None

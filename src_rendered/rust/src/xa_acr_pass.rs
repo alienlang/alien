@@ -98,18 +98,12 @@ fn xa_acr_p_strip_b_pfx(nm: Val) -> Val {
 // local
 fn xa_acr_p_forbidden_rt_p(nm: Val) -> Val {
     (
-        (nm == "rt_b_node_listen") ||
+        (nm == "rt_b_xa_jit_call") ||
         (
-            (nm == "rt_b_node_connect") ||
+            (nm == "rt_b_xa_jit_sandbox") ||
             (
-                (nm == "rt_b_xa_jit_call") ||
-                (
-                    (nm == "rt_b_xa_jit_sandbox") ||
-                    (
-                        (nm == "rt_b_xa_jit_sandbox_stats") ||
-                        ((nm == "rt_b_xa_jit_sandbox_isolated") || (nm == "rt_b_mmap_file"))
-                    )
-                )
+                (nm == "rt_b_xa_jit_sandbox_stats") ||
+                ((nm == "rt_b_xa_jit_sandbox_isolated") || (nm == "rt_b_mmap_file"))
             )
         )
     )
@@ -119,18 +113,12 @@ fn xa_acr_p_forbidden_rt_p(nm: Val) -> Val {
 // local
 fn xa_acr_p_forbidden_clo_p(lbl: Val) -> Val {
     (
-        (lbl == "rt_clo_node_listen") ||
+        (lbl == "rt_clo_xa_jit_call") ||
         (
-            (lbl == "rt_clo_node_connect") ||
+            (lbl == "rt_clo_xa_jit_sandbox") ||
             (
-                (lbl == "rt_clo_xa_jit_call") ||
-                (
-                    (lbl == "rt_clo_xa_jit_sandbox") ||
-                    (
-                        (lbl == "rt_clo_xa_jit_sandbox_stats") ||
-                        ((lbl == "rt_clo_xa_jit_sandbox_isolated") || (lbl == "rt_clo_mmap_file"))
-                    )
-                )
+                (lbl == "rt_clo_xa_jit_sandbox_stats") ||
+                ((lbl == "rt_clo_xa_jit_sandbox_isolated") || (lbl == "rt_clo_mmap_file"))
             )
         )
     )
@@ -140,16 +128,10 @@ fn xa_acr_p_forbidden_clo_p(lbl: Val) -> Val {
 // local
 fn xa_acr_p_forbidden_bare_p(nm: Val) -> Val {
     (
-        (nm == "node-listen") ||
+        (nm == "xa-jit-call") ||
         (
-            (nm == "node-connect") ||
-            (
-                (nm == "xa-jit-call") ||
-                (
-                    (nm == "xa-jit-sandbox") ||
-                    ((nm == "xa-jit-sandbox-stats") || ((nm == "xa-jit-sandbox-isolated") || (nm == "mmap-file")))
-                )
-            )
+            (nm == "xa-jit-sandbox") ||
+            ((nm == "xa-jit-sandbox-stats") || ((nm == "xa-jit-sandbox-isolated") || (nm == "mmap-file")))
         )
     )
 }
@@ -245,6 +227,10 @@ fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
         "rt_acr_pfold"
     } else if (nm == "rt_b_par_run") {
         "rt_acr_par_run"
+    } else if (nm == "rt_b_node_listen") {
+        "rt_acr_node_listen"
+    } else if (nm == "rt_b_node_connect") {
+        "rt_acr_node_connect"
     } else {
         None
     }
@@ -415,6 +401,16 @@ fn xa_acr_p_rewrite_actor_clo(nm: Val) -> Val {
         (s == "rt_b_par_run") ||
         (s == "rt_clo_par_run")) {
         "__acr_b_par_run"
+    } else if ((s == "node-listen") ||
+        (s == "node_listen") ||
+        (s == "rt_b_node_listen") ||
+        (s == "rt_clo_node_listen")) {
+        "__acr_b_node_listen"
+    } else if ((s == "node-connect") ||
+        (s == "node_connect") ||
+        (s == "rt_b_node_connect") ||
+        (s == "rt_clo_node_connect")) {
+        "__acr_b_node_connect"
     } else {
         None
     }
@@ -495,7 +491,13 @@ fn xa_acr_p_actor_stock_clo_p(lbl: Val) -> Val {
                                                                                                                                                 (lbl == "rt_clo_force") ||
                                                                                                                                                 (
                                                                                                                                                     (lbl == "rt_clo_pmap") ||
-                                                                                                                                                    ((lbl == "rt_clo_pmap_vec") || ((lbl == "rt_clo_pfold") || (lbl == "rt_clo_par_run")))
+                                                                                                                                                    (
+                                                                                                                                                        (lbl == "rt_clo_pmap_vec") ||
+                                                                                                                                                        (
+                                                                                                                                                            (lbl == "rt_clo_pfold") ||
+                                                                                                                                                            ((lbl == "rt_clo_par_run") || ((lbl == "rt_clo_node_listen") || (lbl == "rt_clo_node_connect")))
+                                                                                                                                                        )
+                                                                                                                                                    )
                                                                                                                                                 )
                                                                                                                                             )
                                                                                                                                         )
@@ -1491,7 +1493,13 @@ fn xa_acr_st_add_acr_bclos(fm: Val) -> Val {
     let __th_11 = xa_sb_put("__acr_b_pmap", vec!["rt_acr_pmap", "rt_acr_clo_pmap", 2], __th_10);
     let __th_12 = xa_sb_put("__acr_b_pmap_vec", vec!["rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2], __th_11);
     let __th_13 = xa_sb_put("__acr_b_pfold", vec!["rt_acr_pfold", "rt_acr_clo_pfold", 4], __th_12);
-    xa_sb_put("__acr_b_par_run", vec!["rt_acr_par_run", "rt_acr_clo_par_run", 1], __th_13)
+    let __th_14 = xa_sb_put("__acr_b_par_run", vec!["rt_acr_par_run", "rt_acr_clo_par_run", 1], __th_13);
+    let __th_15 = xa_sb_put("__acr_b_node_listen", vec!["rt_acr_node_listen", "rt_acr_clo_node_listen", 2], __th_14);
+    xa_sb_put(
+        "__acr_b_node_connect",
+        vec!["rt_acr_node_connect", "rt_acr_clo_node_connect", 3],
+        __th_15
+    )
 }
 
 /// Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
@@ -1627,15 +1635,6 @@ fn xa_acr_st_no_stock_actor_bclos(refs: Val) -> Val {
 /// poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
 // !caps: (!jit !io !try)
 pub fn xa_acr_selftest_pass() -> Val {
-    xa_acr_st_expect_audit_err("node-listen", vec![
-        vec![
-            sym("def"),
-            sym("f"),
-            None,
-            vec![sym("!net"), sym("!actors")],
-            vec![sym("node-listen"), 1, 9000]
-        ]
-    ]);
     xa_acr_st_expect_audit_err("mmap-file", vec![vec![sym("def"), sym("f"), None, vec![sym("!fs-ro")], vec![sym("mmap-file"), "/tmp/x"]]]);
     xa_acr_st_expect_audit_err("xa-jit-call", vec![
         vec![
@@ -1660,6 +1659,24 @@ pub fn xa_acr_selftest_pass() -> Val {
             vec![sym("let"), vec![vec![sym("g"), sym("mmap-file")]], sym("g")]
         ]
     ]);
+    {
+        let nl_forms = vec![
+            vec![
+                sym("def"),
+                sym("f"),
+                None,
+                vec![sym("!net"), sym("!actors")],
+                vec![sym("node-listen"), 1, 9000]
+            ]
+        ];
+        let nl_s1 = xa_air_m4b_stage1_user(nl_forms, "all", true, None, None);
+        let nl_r = xa_try(
+            (|| {
+                xa_acr_audit_and_rewrite_mod(nth(4, nl_s1), nth(2, nl_s1), nth(6, nl_s1), true)
+            })
+        );
+        xa_acr_st_assert(al_eq(al_at(nl_r, 0), sym("ok")), "node-listen should be accepted by acr-pass now");
+    }
     {
         let s_ok = xa_air_m4b_stage1_user(
             vec![vec![sym("def"), sym("id"), vec![sym("x")], sym("x")]],

@@ -133,18 +133,12 @@ function xaAcrPStripBPfx(nm: unknown): unknown {
 // local
 function xaAcrPForbiddenRtP(nm: unknown): unknown {
   return (
-    al_equal(nm, "rt_b_node_listen") ||
+    al_equal(nm, "rt_b_xa_jit_call") ||
     (
-      al_equal(nm, "rt_b_node_connect") ||
+      al_equal(nm, "rt_b_xa_jit_sandbox") ||
       (
-        al_equal(nm, "rt_b_xa_jit_call") ||
-        (
-          al_equal(nm, "rt_b_xa_jit_sandbox") ||
-          (
-            al_equal(nm, "rt_b_xa_jit_sandbox_stats") ||
-            (al_equal(nm, "rt_b_xa_jit_sandbox_isolated") || al_equal(nm, "rt_b_mmap_file"))
-          )
-        )
+        al_equal(nm, "rt_b_xa_jit_sandbox_stats") ||
+        (al_equal(nm, "rt_b_xa_jit_sandbox_isolated") || al_equal(nm, "rt_b_mmap_file"))
       )
     )
   );
@@ -154,18 +148,12 @@ function xaAcrPForbiddenRtP(nm: unknown): unknown {
 // local
 function xaAcrPForbiddenCloP(lbl: unknown): unknown {
   return (
-    al_equal(lbl, "rt_clo_node_listen") ||
+    al_equal(lbl, "rt_clo_xa_jit_call") ||
     (
-      al_equal(lbl, "rt_clo_node_connect") ||
+      al_equal(lbl, "rt_clo_xa_jit_sandbox") ||
       (
-        al_equal(lbl, "rt_clo_xa_jit_call") ||
-        (
-          al_equal(lbl, "rt_clo_xa_jit_sandbox") ||
-          (
-            al_equal(lbl, "rt_clo_xa_jit_sandbox_stats") ||
-            (al_equal(lbl, "rt_clo_xa_jit_sandbox_isolated") || al_equal(lbl, "rt_clo_mmap_file"))
-          )
-        )
+        al_equal(lbl, "rt_clo_xa_jit_sandbox_stats") ||
+        (al_equal(lbl, "rt_clo_xa_jit_sandbox_isolated") || al_equal(lbl, "rt_clo_mmap_file"))
       )
     )
   );
@@ -175,18 +163,12 @@ function xaAcrPForbiddenCloP(lbl: unknown): unknown {
 // local
 function xaAcrPForbiddenBareP(nm: unknown): unknown {
   return (
-    al_equal(nm, "node-listen") ||
+    al_equal(nm, "xa-jit-call") ||
     (
-      al_equal(nm, "node-connect") ||
+      al_equal(nm, "xa-jit-sandbox") ||
       (
-        al_equal(nm, "xa-jit-call") ||
-        (
-          al_equal(nm, "xa-jit-sandbox") ||
-          (
-            al_equal(nm, "xa-jit-sandbox-stats") ||
-            (al_equal(nm, "xa-jit-sandbox-isolated") || al_equal(nm, "mmap-file"))
-          )
-        )
+        al_equal(nm, "xa-jit-sandbox-stats") ||
+        (al_equal(nm, "xa-jit-sandbox-isolated") || al_equal(nm, "mmap-file"))
       )
     )
   );
@@ -279,6 +261,10 @@ function xaAcrPRewriteActorRt(nm: unknown): unknown {
     return "rt_acr_pfold";
   } else if (al_equal(nm, "rt_b_par_run")) {
     return "rt_acr_par_run";
+  } else if (al_equal(nm, "rt_b_node_listen")) {
+    return "rt_acr_node_listen";
+  } else if (al_equal(nm, "rt_b_node_connect")) {
+    return "rt_acr_node_connect";
   } else {
     return null;
   }
@@ -461,6 +447,16 @@ function xaAcrPRewriteActorClo(nm: unknown): unknown {
     al_equal(s, "rt_b_par_run") ||
     al_equal(s, "rt_clo_par_run"))) {
     return "__acr_b_par_run";
+  } else if ((al_equal(s, "node-listen") ||
+    al_equal(s, "node_listen") ||
+    al_equal(s, "rt_b_node_listen") ||
+    al_equal(s, "rt_clo_node_listen"))) {
+    return "__acr_b_node_listen";
+  } else if ((al_equal(s, "node-connect") ||
+    al_equal(s, "node_connect") ||
+    al_equal(s, "rt_b_node_connect") ||
+    al_equal(s, "rt_clo_node_connect"))) {
+    return "__acr_b_node_connect";
   } else {
     return null;
   }
@@ -543,7 +539,13 @@ function xaAcrPActorStockCloP(lbl: unknown): unknown {
                                                                           al_equal(lbl, "rt_clo_pmap") ||
                                                                           (
                                                                             al_equal(lbl, "rt_clo_pmap_vec") ||
-                                                                            (al_equal(lbl, "rt_clo_pfold") || al_equal(lbl, "rt_clo_par_run"))
+                                                                            (
+                                                                              al_equal(lbl, "rt_clo_pfold") ||
+                                                                              (
+                                                                                al_equal(lbl, "rt_clo_par_run") ||
+                                                                                (al_equal(lbl, "rt_clo_node_listen") || al_equal(lbl, "rt_clo_node_connect"))
+                                                                              )
+                                                                            )
                                                                           )
                                                                         )
                                                                       )
@@ -1524,7 +1526,9 @@ function xaAcrStAddAcrBclos(fm: unknown): unknown {
   const __th_11 = xaSbPut("__acr_b_pmap", ["rt_acr_pmap", "rt_acr_clo_pmap", 2n], __th_10);
   const __th_12 = xaSbPut("__acr_b_pmap_vec", ["rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2n], __th_11);
   const __th_13 = xaSbPut("__acr_b_pfold", ["rt_acr_pfold", "rt_acr_clo_pfold", 4n], __th_12);
-  return xaSbPut("__acr_b_par_run", ["rt_acr_par_run", "rt_acr_clo_par_run", 1n], __th_13);
+  const __th_14 = xaSbPut("__acr_b_par_run", ["rt_acr_par_run", "rt_acr_clo_par_run", 1n], __th_13);
+  const __th_15 = xaSbPut("__acr_b_node_listen", ["rt_acr_node_listen", "rt_acr_clo_node_listen", 2n], __th_14);
+  return xaSbPut("__acr_b_node_connect", ["rt_acr_node_connect", "rt_acr_clo_node_connect", 3n], __th_15);
 }
 
 /** Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed. */
@@ -1662,7 +1666,6 @@ function xaAcrStNoStockActorBclos(refs: unknown): unknown {
  */
 /** @caps (!jit !io !try) */
 export function xaAcrSelftestPass(): unknown {
-  xaAcrStExpectAuditErr("node-listen", [[sym("def"), sym("f"), null, [sym("!net"), sym("!actors")], [sym("node-listen"), 1n, 9000n]]]);
   xaAcrStExpectAuditErr("mmap-file", [[sym("def"), sym("f"), null, [sym("!fs-ro")], [sym("mmap-file"), "/tmp/x"]]]);
   xaAcrStExpectAuditErr("xa-jit-call", [
     [
@@ -1687,6 +1690,16 @@ export function xaAcrSelftestPass(): unknown {
       [sym("let"), [[sym("g"), sym("mmap-file")]], sym("g")]
     ]
   ]);
+  {
+    const nlForms = [[sym("def"), sym("f"), null, [sym("!net"), sym("!actors")], [sym("node-listen"), 1n, 9000n]]];
+    const nlS1 = xaAirM4bStage1User(nlForms, "all", true, null, null);
+    const nlR = xaTry(
+      (() => {
+        return xaAcrAuditAndRewriteMod(nth(4n, nlS1), nth(2n, nlS1), nth(6n, nlS1), true);
+      })
+    );
+    xaAcrStAssert(al_eq(al_at(nlR, 0n), sym("ok")), "node-listen should be accepted by acr-pass now");
+  }
   {
     const sOk = xaAirM4bStage1User([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", true, null, null);
     const rBclo = xaTry(

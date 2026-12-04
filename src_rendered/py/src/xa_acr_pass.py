@@ -112,18 +112,12 @@ def xa_acr_p_strip_b_pfx(nm):
 # local
 def xa_acr_p_forbidden_rt_p(nm):
     return (
-        al_equal(nm, "rt_b_node_listen") or
+        al_equal(nm, "rt_b_xa_jit_call") or
         (
-            al_equal(nm, "rt_b_node_connect") or
+            al_equal(nm, "rt_b_xa_jit_sandbox") or
             (
-                al_equal(nm, "rt_b_xa_jit_call") or
-                (
-                    al_equal(nm, "rt_b_xa_jit_sandbox") or
-                    (
-                        al_equal(nm, "rt_b_xa_jit_sandbox_stats") or
-                        (al_equal(nm, "rt_b_xa_jit_sandbox_isolated") or al_equal(nm, "rt_b_mmap_file"))
-                    )
-                )
+                al_equal(nm, "rt_b_xa_jit_sandbox_stats") or
+                (al_equal(nm, "rt_b_xa_jit_sandbox_isolated") or al_equal(nm, "rt_b_mmap_file"))
             )
         )
     )
@@ -132,18 +126,12 @@ def xa_acr_p_forbidden_rt_p(nm):
 # local
 def xa_acr_p_forbidden_clo_p(lbl):
     return (
-        al_equal(lbl, "rt_clo_node_listen") or
+        al_equal(lbl, "rt_clo_xa_jit_call") or
         (
-            al_equal(lbl, "rt_clo_node_connect") or
+            al_equal(lbl, "rt_clo_xa_jit_sandbox") or
             (
-                al_equal(lbl, "rt_clo_xa_jit_call") or
-                (
-                    al_equal(lbl, "rt_clo_xa_jit_sandbox") or
-                    (
-                        al_equal(lbl, "rt_clo_xa_jit_sandbox_stats") or
-                        (al_equal(lbl, "rt_clo_xa_jit_sandbox_isolated") or al_equal(lbl, "rt_clo_mmap_file"))
-                    )
-                )
+                al_equal(lbl, "rt_clo_xa_jit_sandbox_stats") or
+                (al_equal(lbl, "rt_clo_xa_jit_sandbox_isolated") or al_equal(lbl, "rt_clo_mmap_file"))
             )
         )
     )
@@ -152,18 +140,12 @@ def xa_acr_p_forbidden_clo_p(lbl):
 # local
 def xa_acr_p_forbidden_bare_p(nm):
     return (
-        al_equal(nm, "node-listen") or
+        al_equal(nm, "xa-jit-call") or
         (
-            al_equal(nm, "node-connect") or
+            al_equal(nm, "xa-jit-sandbox") or
             (
-                al_equal(nm, "xa-jit-call") or
-                (
-                    al_equal(nm, "xa-jit-sandbox") or
-                    (
-                        al_equal(nm, "xa-jit-sandbox-stats") or
-                        (al_equal(nm, "xa-jit-sandbox-isolated") or al_equal(nm, "mmap-file"))
-                    )
-                )
+                al_equal(nm, "xa-jit-sandbox-stats") or
+                (al_equal(nm, "xa-jit-sandbox-isolated") or al_equal(nm, "mmap-file"))
             )
         )
     )
@@ -258,6 +240,10 @@ def xa_acr_p_rewrite_actor_rt(nm):
         return "rt_acr_pfold"
     elif al_equal(nm, "rt_b_par_run"):
         return "rt_acr_par_run"
+    elif al_equal(nm, "rt_b_node_listen"):
+        return "rt_acr_node_listen"
+    elif al_equal(nm, "rt_b_node_connect"):
+        return "rt_acr_node_connect"
     else:
         return None
 
@@ -438,6 +424,16 @@ def xa_acr_p_rewrite_actor_clo(nm):
         al_equal(s, "rt_b_par_run") or
         al_equal(s, "rt_clo_par_run")):
         return "__acr_b_par_run"
+    elif (al_equal(s, "node-listen") or
+        al_equal(s, "node_listen") or
+        al_equal(s, "rt_b_node_listen") or
+        al_equal(s, "rt_clo_node_listen")):
+        return "__acr_b_node_listen"
+    elif (al_equal(s, "node-connect") or
+        al_equal(s, "node_connect") or
+        al_equal(s, "rt_b_node_connect") or
+        al_equal(s, "rt_clo_node_connect")):
+        return "__acr_b_node_connect"
     else:
         return None
 
@@ -518,7 +514,13 @@ def xa_acr_p_actor_stock_clo_p(lbl):
                                                                                                                                                     al_equal(lbl, "rt_clo_pmap") or
                                                                                                                                                     (
                                                                                                                                                         al_equal(lbl, "rt_clo_pmap_vec") or
-                                                                                                                                                        (al_equal(lbl, "rt_clo_pfold") or al_equal(lbl, "rt_clo_par_run"))
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(lbl, "rt_clo_pfold") or
+                                                                                                                                                            (
+                                                                                                                                                                al_equal(lbl, "rt_clo_par_run") or
+                                                                                                                                                                (al_equal(lbl, "rt_clo_node_listen") or al_equal(lbl, "rt_clo_node_connect"))
+                                                                                                                                                            )
+                                                                                                                                                        )
                                                                                                                                                     )
                                                                                                                                                 )
                                                                                                                                             )
@@ -1385,7 +1387,9 @@ def xa_acr_st_add_acr_bclos(fm):
     __th_11 = xa_sb_put("__acr_b_pmap", ["rt_acr_pmap", "rt_acr_clo_pmap", 2], __th_10)
     __th_12 = xa_sb_put("__acr_b_pmap_vec", ["rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2], __th_11)
     __th_13 = xa_sb_put("__acr_b_pfold", ["rt_acr_pfold", "rt_acr_clo_pfold", 4], __th_12)
-    return xa_sb_put("__acr_b_par_run", ["rt_acr_par_run", "rt_acr_clo_par_run", 1], __th_13)
+    __th_14 = xa_sb_put("__acr_b_par_run", ["rt_acr_par_run", "rt_acr_clo_par_run", 1], __th_13)
+    __th_15 = xa_sb_put("__acr_b_node_listen", ["rt_acr_node_listen", "rt_acr_clo_node_listen", 2], __th_14)
+    return xa_sb_put("__acr_b_node_connect", ["rt_acr_node_connect", "rt_acr_clo_node_connect", 3], __th_15)
 
 # Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
 # local
@@ -1493,7 +1497,6 @@ def xa_acr_st_no_stock_actor_bclos(refs):
 # poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
 # !caps: (!jit !io !try)
 def xa_acr_selftest_pass():
-    xa_acr_st_expect_audit_err("node-listen", [[sym("def"), sym("f"), None, [sym("!net"), sym("!actors")], [sym("node-listen"), 1, 9000]]])
     xa_acr_st_expect_audit_err("mmap-file", [[sym("def"), sym("f"), None, [sym("!fs-ro")], [sym("mmap-file"), "/tmp/x"]]])
     xa_acr_st_expect_audit_err("xa-jit-call", [
         [
@@ -1518,6 +1521,10 @@ def xa_acr_selftest_pass():
             [sym("let"), [[sym("g"), sym("mmap-file")]], sym("g")]
         ]
     ])
+    nl_forms = [[sym("def"), sym("f"), None, [sym("!net"), sym("!actors")], [sym("node-listen"), 1, 9000]]]
+    nl_s1 = xa_air_m4b_stage1_user(nl_forms, "all", True, None, None)
+    nl_r = xa_try((lambda : xa_acr_audit_and_rewrite_mod(nth(4, nl_s1), nth(2, nl_s1), nth(6, nl_s1), True)))
+    xa_acr_st_assert(al_eq(al_at(nl_r, 0), sym("ok")), "node-listen should be accepted by acr-pass now")
     s_ok = xa_air_m4b_stage1_user([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", True, None, None)
     r_bclo = xa_try((lambda : xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), ["rt_clo_mmap_file"], True)))
     bad_lmod = xa_air_mk_mod(
