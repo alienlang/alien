@@ -5182,14 +5182,38 @@
   (if (fx>= b nb)
     m
     (let ((xs (xa-sb-get-val b m)))
-      (if (null xs)
+      (if (or (null xs) (null (cdr xs)))
         (xa-air-v-rev-map-lists (fx+ b 1) nb m)
         (xa-air-v-rev-map-lists (fx+ b 1) nb (xa-sb-put b (reverse xs) m))))))
 
 ;; Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks.
-;; Callers without a structural scan must always allow handler edges.
+;; A fresh build can prepend from the last block down; incremental callers retain the original accumulation order.
 (def xa-air-v-build-cfg-loop (blocks b nb blkidx edges-m succs-m preds-m in-edges-m htargets-m)
-  (xa-air-v-build-cfg-opts blocks b nb blkidx edges-m succs-m preds-m in-edges-m htargets-m t))
+  (if (and (fx= b 0) (mapp edges-m) (mapp succs-m) (mapp preds-m) (mapp in-edges-m) (mapp htargets-m)
+           (fx= (map-len edges-m) 0) (fx= (map-len succs-m) 0) (fx= (map-len preds-m) 0)
+           (fx= (map-len in-edges-m) 0) (fx= (map-len htargets-m) 0))
+    (xa-air-v-build-cfg-desc blocks (fx- nb 1) blkidx edges-m succs-m preds-m in-edges-m htargets-m t)
+    (xa-air-v-build-cfg-opts blocks b nb blkidx edges-m succs-m preds-m in-edges-m htargets-m t)))
+
+;; Build fresh predecessor and incoming-edge tables directly in canonical order. Reverse just a source's
+;; edges when it has more than one: duplicate-target switch arms and handler edges must keep their order.
+(def- xa-air-v-build-cfg-desc (blocks b blkidx edges-m succs-m preds-m in-edges-m htargets-m catch-p)
+  (if (fx< b 0)
+    (list edges-m succs-m preds-m in-edges-m htargets-m)
+    (let* ((blk (xa-air-v-blk-at blocks b))
+           (term (xa-air-blk-term blk))
+           (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
+           (cres (if catch-p
+                   (let ((insts (xa-air-blk-insts blk)))
+                     (xa-air-v-catch-edges-insts insts 0 (xa-air-v-ninsts insts) blkidx nil htargets-m))
+                   nil))
+           (alledges (if (null cres) tedges (xa-append-fast tedges (car cres))))
+           (succs (xa-air-v-edges-to-succs alledges nil))
+           (incoming (if (and (pairp alledges) (pairp (cdr alledges))) (reverse alledges) alledges)))
+      (xa-air-v-build-cfg-desc blocks (fx- b 1) blkidx
+        (xa-sb-put b alledges edges-m) (xa-sb-put b succs succs-m)
+        (xa-air-v-add-preds b succs preds-m) (xa-air-v-add-in-edges b incoming in-edges-m)
+        (if (null cres) htargets-m (cdr cres)) catch-p))))
 
 ;; Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function.
 (def xa-air-v-build-cfg-opts (blocks b nb blkidx edges-m succs-m preds-m in-edges-m htargets-m catch-p)
@@ -5218,17 +5242,24 @@
 (def xa-air-v-dfs-rpo-loop (stk visited post succs-m)
   (if (null stk)
     post
-    (let* ((top (car stk))
-           (b (car top))
-           (rem-s (cdr top)))
-      (if (null rem-s)
-        (xa-air-v-dfs-rpo-loop (cdr stk) visited (cons b post) succs-m)
-        (let* ((s (car rem-s))
-               (nstk (cons (cons b (cdr rem-s)) (cdr stk))))
-          (if (not (xa-sb-has-p s visited))
-            (let ((ss (xa-sb-get-val s succs-m)))
-              (xa-air-v-dfs-rpo-loop (cons (cons s ss) nstk) (xa-sb-put s t visited) post succs-m))
-            (xa-air-v-dfs-rpo-loop nstk visited post succs-m)))))))
+    (let ((top (car stk)))
+      (xa-air-v-dfs-rpo-cursor (car top) (cdr top) (cdr stk) visited post succs-m))))
+
+;; Keep the current DFS frame in arguments. Only descent saves a frame; already-visited edges
+;; advance their cursor without allocating, preserving the original successor and RPO order.
+(def- xa-air-v-dfs-rpo-cursor (b rem-s parents visited post succs-m)
+  (if (null rem-s)
+    (let ((next (cons b post)))
+      (if (null parents)
+        next
+        (let ((top (car parents)))
+          (xa-air-v-dfs-rpo-cursor (car top) (cdr top) (cdr parents) visited next succs-m))))
+    (let ((s (car rem-s))
+          (rest (cdr rem-s)))
+      (if (xa-sb-has-p s visited)
+        (xa-air-v-dfs-rpo-cursor b rest parents visited post succs-m)
+        (xa-air-v-dfs-rpo-cursor s (xa-sb-get-val s succs-m) (cons (cons b rest) parents)
+          (xa-sb-put s t visited) post succs-m)))))
 
 ;; Maps each reachable block ID to its 0-based RPO index for Cooper-Harvey-Kennedy dominator computation.
 (def xa-air-v-build-rpo-num (rpo idx m)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 498 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 500 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8147,7 +8147,7 @@ function xaAirVRevMapLists(b, nb, m) {
     return m;
   } else {
     const xs = xaSbGetVal(b, m);
-    if ((xs === null)) {
+    if (((xs === null) || (tail(xs) === null))) {
       return xaAirVRevMapLists(al_wrap((b + 1n)), nb, m);
     } else {
       return xaAirVRevMapLists(al_wrap((b + 1n)), nb, xaSbPut(b, reverse(xs), m));
@@ -8157,10 +8157,51 @@ function xaAirVRevMapLists(b, nb, m) {
 
 /**
  * Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks.
- * Callers without a structural scan must always allow handler edges.
+ * A fresh build can prepend from the last block down; incremental callers retain the original accumulation order.
  */
 function xaAirVBuildCfgLoop(blocks, b, nb, blkidx, edgesM, succsM, predsM, inEdgesM, htargetsM) {
-  return xaAirVBuildCfgOpts(blocks, b, nb, blkidx, edgesM, succsM, predsM, inEdgesM, htargetsM, true);
+  if (((b === 0n) &&
+    mapp(edgesM) &&
+    mapp(succsM) &&
+    mapp(predsM) &&
+    mapp(inEdgesM) &&
+    mapp(htargetsM) &&
+    (al_len(edgesM) === 0n) &&
+    (al_len(succsM) === 0n) &&
+    (al_len(predsM) === 0n) &&
+    (al_len(inEdgesM) === 0n) &&
+    (al_len(htargetsM) === 0n))) {
+    return xaAirVBuildCfgDesc(blocks, al_wrap((nb - 1n)), blkidx, edgesM, succsM, predsM, inEdgesM, htargetsM, true);
+  } else {
+    return xaAirVBuildCfgOpts(blocks, b, nb, blkidx, edgesM, succsM, predsM, inEdgesM, htargetsM, true);
+  }
+}
+
+/**
+ * Build fresh predecessor and incoming-edge tables directly in canonical order. Reverse just a source's
+ * edges when it has more than one: duplicate-target switch arms and handler edges must keep their order.
+ */
+// local
+function xaAirVBuildCfgDesc(blocks, b, blkidx, edgesM, succsM, predsM, inEdgesM, htargetsM, catchP) {
+  if ((b < 0n)) {
+    return [edgesM, succsM, predsM, inEdgesM, htargetsM];
+  } else {
+    const blk = xaAirVBlkAt(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const tedges = ((term === null) ? null : xaAirVTermEdgesLoop(xaAirTermArgs(term), blkidx, null));
+    const cres = (
+      al_truthy(catchP)
+        ? (() => {
+          const insts = xaAirBlkInsts(blk);
+          return xaAirVCatchEdgesInsts(insts, 0n, xaAirVNinsts(insts), blkidx, null, htargetsM);
+        })()
+        : null
+    );
+    const alledges = ((cres === null) ? tedges : xaAppendFast(tedges, head(cres)));
+    const succs = xaAirVEdgesToSuccs(alledges, null);
+    const incoming = ((pairp(alledges) && pairp(tail(alledges))) ? reverse(alledges) : alledges);
+    return xaAirVBuildCfgDesc(blocks, al_wrap((b - 1n)), blkidx, xaSbPut(b, alledges, edgesM), xaSbPut(b, succs, succsM), xaAirVAddPreds(b, succs, predsM), xaAirVAddInEdges(b, incoming, inEdgesM), ((cres === null) ? htargetsM : tail(cres)), catchP);
+  }
 }
 
 /** Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function. */
@@ -8191,19 +8232,31 @@ function xaAirVDfsRpoLoop(stk, visited, post, succsM) {
     return post;
   } else {
     const top = head(stk);
-    const b = head(top);
-    const remS = tail(top);
-    if ((remS === null)) {
-      return xaAirVDfsRpoLoop(tail(stk), visited, cons(b, post), succsM);
+    return xaAirVDfsRpoCursor(head(top), tail(top), tail(stk), visited, post, succsM);
+  }
+}
+
+/**
+ * Keep the current DFS frame in arguments. Only descent saves a frame; already-visited edges
+ * advance their cursor without allocating, preserving the original successor and RPO order.
+ */
+// local
+function xaAirVDfsRpoCursor(b, remS, parents, visited, post, succsM) {
+  if ((remS === null)) {
+    const next = cons(b, post);
+    if ((parents === null)) {
+      return next;
     } else {
-      const s = head(remS);
-      const nstk = cons(cons(b, tail(remS)), tail(stk));
-      if ((!(al_truthy(xaSbHasP(s, visited))))) {
-        const ss = xaSbGetVal(s, succsM);
-        return xaAirVDfsRpoLoop(cons(cons(s, ss), nstk), xaSbPut(s, true, visited), post, succsM);
-      } else {
-        return xaAirVDfsRpoLoop(nstk, visited, post, succsM);
-      }
+      const top = head(parents);
+      return xaAirVDfsRpoCursor(head(top), tail(top), tail(parents), visited, next, succsM);
+    }
+  } else {
+    const s = head(remS);
+    const rest = tail(remS);
+    if (al_truthy(xaSbHasP(s, visited))) {
+      return xaAirVDfsRpoCursor(b, rest, parents, visited, post, succsM);
+    } else {
+      return xaAirVDfsRpoCursor(s, xaSbGetVal(s, succsM), cons(cons(b, rest), parents), xaSbPut(s, true, visited), post, succsM);
     }
   }
 }

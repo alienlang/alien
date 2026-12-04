@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 498 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 500 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8588,7 +8588,7 @@ func xaAirVRevMapLists(b any, nb any, m any) any {
 		return m
 	} else {
 		xs := xaSbGetVal(b, m)
-		if (xs == nil) {
+		if ((xs == nil) || (alTail(xs) == nil)) {
 			return xaAirVRevMapLists(alWrap((b + 1)), nb, m)
 		} else {
 			return xaAirVRevMapLists(alWrap((b + 1)), nb, xaSbPut(b, reverse(xs), m))
@@ -8597,9 +8597,68 @@ func xaAirVRevMapLists(b any, nb any, m any) any {
 }
 
 // Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks.
-// Callers without a structural scan must always allow handler edges.
+// A fresh build can prepend from the last block down; incremental callers retain the original accumulation order.
 func xaAirVBuildCfgLoop(blocks any, b any, nb any, blkidx any, edgesM any, succsM any, predsM any, inEdgesM any, htargetsM any) any {
-	return xaAirVBuildCfgOpts(blocks, b, nb, blkidx, edgesM, succsM, predsM, inEdgesM, htargetsM, true)
+	if ((b == 0) &&
+		mapp(edgesM) &&
+		mapp(succsM) &&
+		mapp(predsM) &&
+		mapp(inEdgesM) &&
+		mapp(htargetsM) &&
+		(alLen(edgesM) == 0) &&
+		(alLen(succsM) == 0) &&
+		(alLen(predsM) == 0) &&
+		(alLen(inEdgesM) == 0) &&
+		(alLen(htargetsM) == 0)) {
+		return xaAirVBuildCfgDesc(
+			blocks,
+			alWrap((nb - 1)),
+			blkidx,
+			edgesM,
+			succsM,
+			predsM,
+			inEdgesM,
+			htargetsM,
+			true,
+		)
+	} else {
+		return xaAirVBuildCfgOpts(blocks, b, nb, blkidx, edgesM, succsM, predsM, inEdgesM, htargetsM, true)
+	}
+}
+
+// Build fresh predecessor and incoming-edge tables directly in canonical order. Reverse just a source's
+// edges when it has more than one: duplicate-target switch arms and handler edges must keep their order.
+// local
+func xaAirVBuildCfgDesc(blocks any, b any, blkidx any, edgesM any, succsM any, predsM any, inEdgesM any, htargetsM any, catchP any) any {
+	if (b < 0) {
+		return []any{edgesM, succsM, predsM, inEdgesM, htargetsM}
+	} else {
+		blk := xaAirVBlkAt(blocks, b)
+		term := xaAirBlkTerm(blk)
+		tedges := func() any { if (term == nil) { return nil }; return xaAirVTermEdgesLoop(xaAirTermArgs(term), blkidx, nil) }()
+		cres := func() any {
+			if alTruthy(catchP) {
+				insts := xaAirBlkInsts(blk)
+				return xaAirVCatchEdgesInsts(insts, 0, xaAirVNinsts(insts), blkidx, nil, htargetsM)
+			} else {
+				return nil
+			}
+		}()
+		alledges := func() any { if (cres == nil) { return tedges }; return xaAppendFast(tedges, alHead(cres)) }()
+		succs := xaAirVEdgesToSuccs(alledges, nil)
+		incoming := func() any { if (pairp(alledges) && pairp(alTail(alledges))) { return reverse(alledges) }; return alledges }()
+		return xaAirVBuildCfgDesc(
+			blocks,
+			alWrap((b - 1)),
+			blkidx,
+			xaSbPut(b, alledges, edgesM),
+			xaSbPut(b, succs, succsM),
+			xaAirVAddPreds(b, succs, predsM),
+			xaAirVAddInEdges(b, incoming, inEdgesM),
+			func() any { if (cres == nil) { return htargetsM }; return alTail(cres) }(),
+			catchP,
+		)
+	}
 }
 
 // Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function.
@@ -8647,19 +8706,36 @@ func xaAirVDfsRpoLoop(stk any, visited any, post any, succsM any) any {
 		return post
 	} else {
 		top := alHead(stk)
-		b := alHead(top)
-		remS := alTail(top)
-		if (remS == nil) {
-			return xaAirVDfsRpoLoop(alTail(stk), visited, alCons(b, post), succsM)
+		return xaAirVDfsRpoCursor(alHead(top), alTail(top), alTail(stk), visited, post, succsM)
+	}
+}
+
+// Keep the current DFS frame in arguments. Only descent saves a frame; already-visited edges
+// advance their cursor without allocating, preserving the original successor and RPO order.
+// local
+func xaAirVDfsRpoCursor(b any, remS any, parents any, visited any, post any, succsM any) any {
+	if (remS == nil) {
+		next := alCons(b, post)
+		if (parents == nil) {
+			return next
 		} else {
-			s := alHead(remS)
-			nstk := alCons(alCons(b, alTail(remS)), alTail(stk))
-			if (!(alTruthy(xaSbHasP(s, visited)))) {
-				ss := xaSbGetVal(s, succsM)
-				return xaAirVDfsRpoLoop(alCons(alCons(s, ss), nstk), xaSbPut(s, true, visited), post, succsM)
-			} else {
-				return xaAirVDfsRpoLoop(nstk, visited, post, succsM)
-			}
+			top := alHead(parents)
+			return xaAirVDfsRpoCursor(alHead(top), alTail(top), alTail(parents), visited, next, succsM)
+		}
+	} else {
+		s := alHead(remS)
+		rest := alTail(remS)
+		if alTruthy(xaSbHasP(s, visited)) {
+			return xaAirVDfsRpoCursor(b, rest, parents, visited, post, succsM)
+		} else {
+			return xaAirVDfsRpoCursor(
+				s,
+				xaSbGetVal(s, succsM),
+				alCons(alCons(b, rest), parents),
+				xaSbPut(s, true, visited),
+				post,
+				succsM,
+			)
 		}
 	}
 }

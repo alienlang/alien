@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 670 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 671 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2971,22 +2971,22 @@ export function xaAirRaLivBmPrecomputeLoop(blks: unknown, i: unknown, nblks: unk
   }
 }
 
-/** Evaluates `live-out(B)` via O(1) bitwise `andnot`/`or` operations over successor bitmasks. */
-export function xaAirRaLivBmComputeOut(succs: unknown, nblks: unknown, liveIn: unknown, paramVec: unknown, ecMap: unknown, acc: unknown): unknown {
+/** Evaluates `live-out(B)` from a shared block-id table of `(in-mask . out-mask)` states. */
+export function xaAirRaLivBmComputeOut(succs: unknown, nblks: unknown, states: unknown, paramVec: unknown, ecMap: unknown, acc: unknown): unknown {
   if ((succs === null)) {
     return acc;
   } else {
     const s = head(succs);
     if (((s >= 0n) && (s < nblks))) {
-      const sIn0 = liveIn.get(s);
-      const sIn = ((sIn0 === null) ? 0n : sIn0);
+      const st = states.get(s);
+      const sIn = ((st === null) ? 0n : head(st));
       const sParams = al_vec_ref(paramVec, s);
       const ec0 = (vecp(ecMap) ? null : xaAirRaAlistGetInt(s, ecMap));
       const ecSrcs = ((ec0 === null) ? 0n : ec0);
       const edgeLive = (xaAirRaBmAndnot(sIn, sParams) | ecSrcs);
-      return xaAirRaLivBmComputeOut(tail(succs), nblks, liveIn, paramVec, ecMap, (acc | edgeLive));
+      return xaAirRaLivBmComputeOut(tail(succs), nblks, states, paramVec, ecMap, (acc | edgeLive));
     } else {
-      return xaAirRaLivBmComputeOut(tail(succs), nblks, liveIn, paramVec, ecMap, acc);
+      return xaAirRaLivBmComputeOut(tail(succs), nblks, states, paramVec, ecMap, acc);
     }
   }
 }
@@ -3012,12 +3012,15 @@ export function xaAirRaLivBmQPush(bs: unknown, q: unknown, inWl: unknown, bmWlP:
   }
 }
 
-/** Backward FIFO worklist solving liveness fixpoints using 60-bit integer bitmasks and bounded iterations. */
-export function xaAirRaLivBmWlLoop(q: unknown, inWl: unknown, bmWlP: unknown, blks: unknown, nblks: unknown, useVec: unknown, defVec: unknown, paramVec: unknown, ecVec: unknown, predsVec: unknown, liveIn: unknown, liveOut: unknown, iters: unknown, maxIters: unknown): unknown {
+/**
+ * The 60-bit solver shares one `(in . out)` entry for each block: one lookup and at most
+ * one update per work item. The FIFO and its truncation/reenqueue rule are unchanged.
+ */
+export function xaAirRaLivBmWlLoop(q: unknown, inWl: unknown, bmWlP: unknown, blks: unknown, nblks: unknown, useVec: unknown, defVec: unknown, paramVec: unknown, ecVec: unknown, predsVec: unknown, states: unknown, iters: unknown, maxIters: unknown): unknown {
   if (al_truthy(xaAirRaQEmptyP(q))) {
-    return [liveIn, liveOut, iters, null];
+    return [states, iters, null];
   } else if (((maxIters > 0n) && (iters >= maxIters))) {
-    return [liveIn, liveOut, iters, true];
+    return [states, iters, true];
   } else {
     const pop = xaAirRaQPop(q);
     const bid = head(pop);
@@ -3026,29 +3029,33 @@ export function xaAirRaLivBmWlLoop(q: unknown, inWl: unknown, bmWlP: unknown, bl
     const blk = al_vec_ref(blks, bid);
     const succs = xaAirRaMblkSuccs(blk);
     const ecMap = al_vec_ref(ecVec, bid);
-    const newOut = xaAirRaLivBmComputeOut(succs, nblks, liveIn, paramVec, ecMap, 0n);
+    const newOut = xaAirRaLivBmComputeOut(succs, nblks, states, paramVec, ecMap, 0n);
     const newIn = (al_vec_ref(useVec, bid) | xaAirRaBmAndnot(newOut, al_vec_ref(defVec, bid)));
-    const oldIn0 = liveIn.get(bid);
-    const oldIn = ((oldIn0 === null) ? 0n : oldIn0);
-    const oldOut0 = liveOut.get(bid);
-    const oldOut = ((oldOut0 === null) ? 0n : oldOut0);
-    const liveOut1 = ((oldOut === newOut) ? liveOut : mapPut(liveOut, bid, newOut));
-    if ((oldIn === newIn)) {
-      return xaAirRaLivBmWlLoop(q1, inWl1, bmWlP, blks, nblks, useVec, defVec, paramVec, ecVec, predsVec, liveIn, liveOut1, al_wrap((iters + 1n)), maxIters);
+    const old = states.get(bid);
+    const sameIn = al_bool((newIn === ((old === null) ? 0n : head(old))));
+    const sameOut = al_bool((newOut === ((old === null) ? 0n : tail(old))));
+    const next = ((al_truthy(sameIn) && al_truthy(sameOut)) ? states : mapPut(states, bid, cons(newIn, newOut)));
+    if (al_truthy(sameIn)) {
+      return xaAirRaLivBmWlLoop(q1, inWl1, bmWlP, blks, nblks, useVec, defVec, paramVec, ecVec, predsVec, next, al_wrap((iters + 1n)), maxIters);
     } else {
-      const liveIn1 = mapPut(liveIn, bid, newIn);
       const pr = xaAirRaLivBmQPush(al_vec_ref(predsVec, bid), q1, inWl1, bmWlP);
-      return xaAirRaLivBmWlLoop(head(pr), tail(pr), bmWlP, blks, nblks, useVec, defVec, paramVec, ecVec, predsVec, liveIn1, liveOut1, al_wrap((iters + 1n)), maxIters);
+      return xaAirRaLivBmWlLoop(head(pr), tail(pr), bmWlP, blks, nblks, useVec, defVec, paramVec, ecVec, predsVec, next, al_wrap((iters + 1n)), maxIters);
     }
   }
 }
 
-/** Decodes each block's converged bitmask back into a canonical sorted integer-set list vector. */
-export function xaAirRaLivBmMapToVecLoop(i: unknown, n: unknown, m: unknown, acc: unknown): unknown {
+/** Decode both mask columns in block order, sharing one table lookup for each pair of sets. */
+// local
+function xaAirRaLivBmDecode(i: unknown, n: unknown, states: unknown, ins: unknown, outs: unknown): unknown {
   if ((i >= n)) {
-    return xaAirListToVec(reverse(acc));
+    return cons(xaAirListToVec(reverse(ins)), xaAirListToVec(reverse(outs)));
   } else {
-    return xaAirRaLivBmMapToVecLoop(al_wrap((i + 1n)), n, m, cons(xaAirRaBmToList(m.get(i)), acc));
+    const st = states.get(i);
+    if ((st === null)) {
+      return xaAirRaLivBmDecode(al_wrap((i + 1n)), n, states, cons(null, ins), cons(null, outs));
+    } else {
+      return xaAirRaLivBmDecode(al_wrap((i + 1n)), n, states, cons(xaAirRaBmToList(head(st)), ins), cons(xaAirRaBmToList(tail(st)), outs));
+    }
   }
 }
 
@@ -3631,14 +3638,9 @@ export function xaAirRaLiveness(mfn: unknown, order: unknown, maxIters: unknown)
       );
       const effBmWlP = (al_truthy(bmWlP) ? numberp(initInWl) : null);
       const effMax = ((numberp(maxIters) && (maxIters > 0n)) ? maxIters : al_wrap((nblks * 32n)));
-      const res = xaAirRaLivBmWlLoop(initQ, initInWl, effBmWlP, blks, nblks, useVec, defVec, paramVec, ecVec, predsVec, new Map(), new Map(), 0n, effMax);
-      return [
-        xaAirRaLivBmMapToVecLoop(0n, nblks, nth(0n, res), null),
-        xaAirRaLivBmMapToVecLoop(0n, nblks, nth(1n, res), null),
-        nth(2n, res),
-        nth(3n, res),
-        nth(5n, bmPre)
-      ];
+      const res = xaAirRaLivBmWlLoop(initQ, initInWl, effBmWlP, blks, nblks, useVec, defVec, paramVec, ecVec, predsVec, new Map(), 0n, effMax);
+      const sets = xaAirRaLivBmDecode(0n, nblks, head(res), null, null);
+      return [head(sets), tail(sets), nth(1n, res), nth(2n, res), nth(5n, bmPre)];
     }
   } else if (((nv <= 120n) && al_truthy(xaAirRaLivVregsLimOkP(vregs, 0n, nv, 120n)))) {
     const pre = xaAirRaLivBm2Precompute(blks, 0n, nblks, null, null, null, null, new Map(), null);
@@ -6478,14 +6480,22 @@ export function xaAirRaOccLive(occ: unknown, s: unknown, acc: unknown): unknown 
   }
 }
 
-/** Unexpired occupants whose live ranges meet `rs` (those a new interval starting at `s` conflicts with), reversed. */
-export function xaAirRaLxConflicts(occ: unknown, rs: unknown, s: unknown, acc: unknown): unknown {
+/**
+ * Returns nil for no conflict, the only conflicting occupancy record, or 'many. Eviction can never
+ * take a second conflicting occupant, so stop there instead of materializing and traversing a list.
+ */
+// local
+function xaAirRaLxConflict(occ: unknown, rs: unknown, s: unknown, first: unknown): unknown {
   if ((occ === null)) {
-    return acc;
+    return first;
   } else if (((head(head(occ)) >= s) && al_truthy(xaAirRaRangesMeetP(head(tail(head(occ))), rs)))) {
-    return xaAirRaLxConflicts(tail(occ), rs, s, cons(head(occ), acc));
+    if ((first === null)) {
+      return xaAirRaLxConflict(tail(occ), rs, s, head(occ));
+    } else {
+      return sym("many");
+    }
   } else {
-    return xaAirRaLxConflicts(tail(occ), rs, s, acc);
+    return xaAirRaLxConflict(tail(occ), rs, s, first);
   }
 }
 
@@ -6601,13 +6611,12 @@ export function xaAirRaLsSpillIv(iv: unknown, st: unknown): unknown {
 export function xaAirRaLxEvictAndTake(iv: unknown, rs: unknown, i: unknown, nm: unknown, st: unknown): unknown {
   const s = xaAirRaIvStart(iv);
   const occ = al_vec_ref(al_vec_ref(st, 1n), i);
-  const conf = xaAirRaLxConflicts(occ, rs, s, null);
-  if ((conf === null)) {
+  const ent = xaAirRaLxConflict(occ, rs, s, null);
+  if ((ent === null)) {
     return xaAirRaLxAssign(iv, rs, i, nm, st);
-  } else if ((!(tail(conf) === null))) {
+  } else if (al_eq(ent, sym("many"))) {
     return null;
   } else {
-    const ent = head(conf);
     const other = tail(tail(ent));
     if ((!(xaAirRaIvFixed(other) === null))) {
       return null;
@@ -6862,17 +6871,15 @@ export function xaAirRaLxAssign(iv: unknown, rs: unknown, i: unknown, nm: unknow
 }
 
 /**
- * Density of the single non-fixed occupant in conflict set `conf` when evicting it for an interval of end `e` and
- * density `iv-w` is worthwhile (`(oend > e && ow <= iv-w)` or `2 * ow < iv-w`), else -1.
+ * Density of the sole non-fixed conflict `ent` when spilling it is worthwhile, or -1 when
+ * `ent` is nil, 'many, fixed, or too valuable to evict.
  */
-export function xaAirRaEvictOneW(conf: unknown, e: unknown, ivW: unknown, weightM: unknown): unknown {
-  if (((conf === null) ||
-    (!(tail(conf) === null)) ||
-    (!(xaAirRaIvFixed(tail(tail(head(conf)))) === null)))) {
+export function xaAirRaEvictOneW(ent: unknown, e: unknown, ivW: unknown, weightM: unknown): unknown {
+  if (((!pairp(ent)) || (!(xaAirRaIvFixed(tail(tail(ent))) === null)))) {
     return -1n;
   } else {
-    const oend = head(head(conf));
-    const ow = xaAirRaIvDensity(tail(tail(head(conf))), weightM);
+    const oend = head(ent);
+    const ow = xaAirRaIvDensity(tail(tail(ent)), weightM);
     if ((((oend > e) && (ow <= ivW)) || (al_wrap((ow * 2n)) < ivW))) {
       return ow;
     } else {
@@ -6891,15 +6898,14 @@ export function xaAirRaLxFindEvict(cands: unknown, active: unknown, rs: unknown,
     return best;
   } else {
     const i = head(cands);
-    const conf = (
+    const ent = (
       ((cm & al_wrap((1n << (i & 63n)))) === 0n)
-        ? xaAirRaLxConflicts(al_vec_ref(active, i), rs, s, null)
+        ? xaAirRaLxConflict(al_vec_ref(active, i), rs, s, null)
         : null
     );
-    const ow = xaAirRaEvictOneW(conf, e, ivW, weightM);
-    if (((ow >= 0n) &&
-      ((best < 0n) || (ow < bestW) || ((ow === bestW) && (head(head(conf)) > bestEnd))))) {
-      return xaAirRaLxFindEvict(tail(cands), active, rs, s, cm, e, ivW, weightM, i, ow, head(head(conf)));
+    const ow = xaAirRaEvictOneW(ent, e, ivW, weightM);
+    if (((ow >= 0n) && ((best < 0n) || (ow < bestW) || ((ow === bestW) && (head(ent) > bestEnd))))) {
+      return xaAirRaLxFindEvict(tail(cands), active, rs, s, cm, e, ivW, weightM, i, ow, head(ent));
     } else {
       return xaAirRaLxFindEvict(tail(cands), active, rs, s, cm, e, ivW, weightM, best, bestW, bestEnd);
     }
@@ -7024,7 +7030,28 @@ export function xaAirRaLxPartner(iv: unknown, cmask: unknown, active: unknown, r
     if ((locs === null)) {
       return -1n;
     } else {
-      return xaAirRaLxPartnerBest(reverse(locs), locs, cmask, active, rs, s, cm, -1n, 0n);
+      const eligible = xaAirRaBmAndnot(cmask, cm);
+      if ((eligible === 0n)) {
+        return -1n;
+      } else if ((tail(locs) === null)) {
+        const i = head(locs);
+        if (((!((eligible & al_wrap((1n << (i & 63n)))) === 0n)) &&
+          al_truthy(xaAirRaLxFitsP(al_vec_ref(active, i), rs, s)))) {
+          return i;
+        } else {
+          return -1n;
+        }
+      } else {
+        const counts = (
+          (nth(8n, locs) === null)
+            ? locs
+            : (() => {
+              const a: bigint[] = new Array(al_idx(al_len(active))).fill(0n); // !unique
+              return xaAirRaLxPartnerHist(locs, a);
+            })()
+        );
+        return xaAirRaLxPartnerBest(reverse(locs), counts, eligible, active, rs, s, -1n, 0n);
+      }
     }
   }
 }
@@ -7040,7 +7067,7 @@ export function xaAirRaLxPartnerIdxs(ps: unknown, locMap: unknown, idxM: unknown
   }
 }
 
-/** Number of occurrences of register index `x` in `xs`. */
+/** Number of occurrences of register index `x` in a short partner list. */
 export function xaAirRaLxCountEq(x: unknown, xs: unknown, k: unknown): unknown {
   if ((xs === null)) {
     return k;
@@ -7051,23 +7078,39 @@ export function xaAirRaLxCountEq(x: unknown, xs: unknown, k: unknown): unknown {
   }
 }
 
-/**
- * Scans partner registers `ps` (first-listed first) for the candidate (mask `cmask`), unclobbered (mask `cm`), fitting
- * one with the highest partner count over `all`.
- */
-export function xaAirRaLxPartnerBest(ps: unknown, all: unknown, cmask: unknown, active: unknown, rs: unknown, s: unknown, cm: unknown, best: unknown, bestK: unknown): unknown {
+/** Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it. */
+// local
+/** @unique counts: !i64-vec, -> !i64-vec */
+function xaAirRaLxPartnerHist(ps: unknown, counts: bigint[]): bigint[] {
   if ((ps === null)) {
+    return counts;
+  } else {
+    const i = head(ps);
+    const n = al_vec_ref(counts, i);
+    return xaAirRaLxPartnerHist(tail(ps), i64VecSet(counts, i, al_wrap((n + 1n))));
+  }
+}
+
+/**
+ * Visit only the first occurrence of each eligible register. A strict count comparison preserves
+ * the original edge order as the tie breaker, including when some candidate registers do not fit.
+ */
+export function xaAirRaLxPartnerBest(ps: unknown, all: unknown, eligible: unknown, active: unknown, rs: unknown, s: unknown, best: unknown, bestK: unknown): unknown {
+  if (((ps === null) || (eligible === 0n))) {
     return best;
   } else {
     const i = head(ps);
-    const k = xaAirRaLxCountEq(i, all, 0n);
-    if (((k > bestK) &&
-      (!((cmask & al_wrap((1n << (i & 63n)))) === 0n)) &&
-      ((cm & al_wrap((1n << (i & 63n)))) === 0n) &&
-      al_truthy(xaAirRaLxFitsP(al_vec_ref(active, i), rs, s)))) {
-      return xaAirRaLxPartnerBest(tail(ps), all, cmask, active, rs, s, cm, i, k);
+    const bit = al_wrap((1n << (i & 63n)));
+    if (((eligible & bit) === 0n)) {
+      return xaAirRaLxPartnerBest(tail(ps), all, eligible, active, rs, s, best, bestK);
     } else {
-      return xaAirRaLxPartnerBest(tail(ps), all, cmask, active, rs, s, cm, best, bestK);
+      const k = (pairp(all) ? xaAirRaLxCountEq(i, all, 0n) : al_vec_ref(all, i));
+      const restMask = al_wrap((eligible - bit));
+      if (((k > bestK) && al_truthy(xaAirRaLxFitsP(al_vec_ref(active, i), rs, s)))) {
+        return xaAirRaLxPartnerBest(tail(ps), all, restMask, active, rs, s, i, k);
+      } else {
+        return xaAirRaLxPartnerBest(tail(ps), all, restMask, active, rs, s, best, bestK);
+      }
     }
   }
 }
@@ -7301,7 +7344,7 @@ export function xaAirRaLxStepLive(iv: unknown, s: unknown, cands: unknown, cmask
         const wm = xaAirRaLxWeights(st);
         const st1 = xaAirRaLxWithWeights(st, wm);
         const ivW = xaAirRaIvDensity(iv, wm);
-        const fconf = xaAirRaLxConflicts(al_vec_ref(active, fi), rs, s, null);
+        const fconf = xaAirRaLxConflict(al_vec_ref(active, fi), rs, s, null);
         const ev = (
           (xaAirRaEvictOneW(fconf, e, ivW, wm) >= 0n)
             ? fi

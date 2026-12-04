@@ -1193,18 +1193,21 @@
        (fx= (xar-ascii-tolower (at s (fx+ i 4))) 114)
        (fx= (xar-ascii-tolower (at s (fx+ i 5))) 116)))
 
-;; Conservative prescan for any potential import form or '|'/'\' escape that requires full parsing.
-(def xar-may-have-import-loop ((s str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) nil)
-    ((xar-import-at-p s i n) t)
-    ((fx= (at s i) 124) t)
-    ((fx= (at s i) 92) t)
-    (t (xar-may-have-import-loop s (fx+ i 1) n))))
+;; Probe only possible initial bytes of a mixed-case import token, skipping intervening bytes natively.
+(def- xar-find-import-loop ((s str) (i i64) (n i64) (initial i64)) -> bool
+  (let ((p (bytes-find-byte s i initial)))
+    (and (fx>= p 0) (fx<= (fx+ p 6) n)
+         (or (xar-import-at-p s p n)
+             (xar-find-import-loop s (fx+ p 1) n initial)))))
 
-;; Return true if source text could contain an (import ...) form and needs AST import scanning.
+;; Fall back to AST scanning on any case of `import` or a possible escaped symbol.
 (def xar-may-have-import-p ((s any)) -> bool
-  (if (null s) nil (xar-may-have-import-loop s 0 (len s))))
+  (and (not (null s))
+       (or (fx>= (bytes-find-byte s 0 124) 0)
+           (fx>= (bytes-find-byte s 0 92) 0)
+           (let ((n (len s)))
+             (or (xar-find-import-loop s 0 n 105)
+                 (xar-find-import-loop s 0 n 73))))))
 
 ;; Check whether a byte is a valid leading character of a module segment (letter or underscore).
 (def xar-mod-seg-start-p ((c i64)) -> bool

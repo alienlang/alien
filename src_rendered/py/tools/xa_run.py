@@ -1532,25 +1532,38 @@ def xar_import_at_p(s: str, i: int, n: int) -> bool:
         )
     )
 
-# Conservative prescan for any potential import form or '|'/'\' escape that requires full parsing.
-def xar_may_have_import_loop(s: str, i: int, n: int) -> bool:
-    if (i >= n):
-        return None
-    elif al_truthy(xar_import_at_p(s, i, n)):
-        return True
-    elif al_num_eq(al_at(s, i), 124):
-        return True
-    elif al_num_eq(al_at(s, i), 92):
-        return True
-    else:
-        return xar_may_have_import_loop(s, al_wrap((i + 1)), n)
+# Probe only possible initial bytes of a mixed-case import token, skipping intervening bytes natively.
+# local
+def xar_find_import_loop(s: str, i: int, n: int, initial: int) -> bool:
+    p = bytes_find_byte(s, i, initial)
+    return (
+        (
+            al_or(xar_import_at_p(s, p, n), lambda: xar_find_import_loop(s, al_wrap((p + 1)), n, initial))
+            if (al_wrap((p + 6)) <= n)
+            else None
+        )
+        if (p >= 0)
+        else None
+    )
 
-# Return true if source text could contain an (import ...) form and needs AST import scanning.
+# Fall back to AST scanning on any case of `import` or a possible escaped symbol.
 def xar_may_have_import_p(s: Any) -> bool:
-    if (s is None):
-        return None
-    else:
-        return xar_may_have_import_loop(s, 0, al_len(s))
+    return (
+        (
+            True
+            if (bytes_find_byte(s, 0, 124) >= 0)
+            else (
+                True
+                if (bytes_find_byte(s, 0, 92) >= 0)
+                else (
+                    lambda n:
+                        al_or(xar_find_import_loop(s, 0, n, 105), lambda: xar_find_import_loop(s, 0, n, 73))
+                )(al_len(s))
+            )
+        )
+        if (not (s is None))
+        else None
+    )
 
 # Check whether a byte is a valid leading character of a module segment (letter or underscore).
 def xar_mod_seg_start_p(c: int) -> bool:
