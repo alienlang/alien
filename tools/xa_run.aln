@@ -1478,7 +1478,9 @@
   (let* ((fast-fp (cat rp1 ":" (str (nth 0 st1)) ":" (str (nth 1 st1)) ":" (str (nth 2 st1)) "\n"
                        rp2 ":" (str (nth 0 st2)) ":" (str (nth 1 st2)) ":" (str (nth 2 st2))))
          (tier (if (get-or opts "o2" nil) "O2" "O1"))
-         (tc (if (get-or opts "no-typecheck" nil) "no-tc" "tc"))
+         (tc (cond ((get-or opts "no-typecheck" nil) "no-tc")
+                   ((get-or opts "strict-types" nil) "strict")
+                   (t "tc")))
          (caps (get-or opts "caps" nil))
          (caps-k (if (null caps) "-" (cat "=" caps)))
          (cc-k (if (get-or opts "check-contracts" nil) "1" "0"))
@@ -1500,7 +1502,9 @@
 ;; Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 (def xar-compute-cache-key ((opts xar-Opts) (tool-fp str) (src str) (mods (list xar-VecRes))) -> str
   (let* ((tier (if (get-or opts "o2" nil) "O2" "O1"))
-         (tc (if (get-or opts "no-typecheck" nil) "no-tc" "tc"))
+         (tc (cond ((get-or opts "no-typecheck" nil) "no-tc")
+                   ((get-or opts "strict-types" nil) "strict")
+                   (t "tc")))
          (caps (get-or opts "caps" nil))
          (caps-k (if (null caps) "-" (cat "=" caps)))
          (cc-k (if (get-or opts "check-contracts" nil) "1" "0"))
@@ -1704,7 +1708,10 @@
   (let* ((p0 (list cli "--compiler" compiler))
          (p1 (if (not (null lib-dir)) (append p0 (list "--lib-dir" lib-dir)) p0))
          (p2 (if (get-or opts "o2" nil) (append p1 (list "-O2")) p1))
-         (p3 (if (get-or opts "no-typecheck" nil) (append p2 (list "--no-typecheck")) p2))
+         (p3 (cond
+               ((get-or opts "no-typecheck" nil) (append p2 (list "--no-typecheck")))
+               ((get-or opts "strict-types" nil) (append p2 (list "--strict-types")))
+               (t p2)))
          (caps (get-or opts "caps" nil))
          (p4 (if (not (null caps)) (append p3 (list "--caps" caps)) p3))
          (p5 (if (get-or opts "check-contracts" nil) (append p4 (list "--check-contracts")) p4))
@@ -2114,9 +2121,10 @@
     (print "  --build-only          Compile/fetch cached ELF binary and print its path (do not execute)")
     (print "  --no-cache            Bypass binary cache and compile into a private temp dir (also via ALIEN_SCRIPT_NO_CACHE=1)")
     (print "  --no-typecheck        Skip offline static type checking for faster script launch")
+    (print "  --strict-types        Require explicit type annotations on all top-level defs and reject implicit any")
     (print "  -O2, --O2, --o2       Compile script with -O2 optimization")
     (print "  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap")
-    (print "  --self-test           Run built-in 20-check self-test suite")
+    (print "  --self-test           Run built-in 21-check self-test suite")
     (print "  -h, --help            Print usage and exit 0")
     0))
 
@@ -2161,6 +2169,8 @@
          (xar-parse-args-loop rest (put opts "no-cache" t)))
         ((equal a "--no-typecheck")
          (xar-parse-args-loop rest (put opts "no-typecheck" t)))
+        ((equal a "--strict-types")
+         (xar-parse-args-loop rest (put opts "strict-types" t)))
         ((or (equal a "-O2") (equal a "--o2") (equal a "--O2"))
          (xar-parse-args-loop rest (put opts "o2" t)))
         ((equal a "--check-contracts")
@@ -2276,9 +2286,9 @@
          (out (xar-trim (nth 1 ex))))
     (if (fx= (nth 0 ex) 0) out "")))
 
-;; Run self-test checks 15..20 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
+;; Run self-test checks 16..21 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
 (def xar-st-run-audit-checks ((self-exe str) (cli str) (compiler str) (base xar-StrList) (work str) (cache-dir str) (fast-script str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
-  (let* (;; Test 15 (#7): Mount hierarchy over-mount handling for noexec and non-POSIX-DAC filesystems
+  (let* (;; Test 16 (#7): Mount hierarchy over-mount handling for noexec and non-POSIX-DAC filesystems
          (mi1 (cat "100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n"
                    "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n"
                    "102 100 0:80 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n"))
@@ -2295,7 +2305,7 @@
                     (not (xar-mount-exec-ok-p mi3 "/a/parent/sub/comp"))
                     (not (xar-posix-dac-mount-p mi4 "/a/parent/sub/c"))
                     (not (xar-posix-dac-mount-p mi5 "/a/parent/sub/c"))))
-         (st15 (xar-st-record ok15 "15. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)"
+         (st15 (xar-st-record ok15 "16. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)"
                               (if ok15 "5 over-mount cases verified" "over-mount bypassed")
                               st0))
          ;; Test 16 (#8): Hardlink guard (nlink == 1) on fast cache path (sentinel, binary, sidecar)
@@ -2335,7 +2345,7 @@
                     (equal (vec-get-or r16-3 1 "") "hl-ok\n")
                     (not (equal sh3 sh4))
                     (xar-ends-with-p sh4 ":1")))
-         (st16 (xar-st-record ok16 "16. cache fast path enforces nlink == 1 on sentinel/binary/sidecar"
+         (st16 (xar-st-record ok16 "17. cache fast path enforces nlink == 1 on sentinel/binary/sidecar"
                               (if ok16 "hardlinks rejected & replaced" (cat in1 " -> " in2 " -> " in3 " / " sh3 " -> " sh4))
                               st15))
          ;; Test 17 (#21): xar-realpath trailing '/' on symlink targets
@@ -2361,7 +2371,7 @@
                     (not (null rp-dir-c))
                     (equal (xar-realpath rp-good) rp-dir-c)
                     (equal (xar-realpath rp-good-ch) rp-dir-c)))
-         (st17 (xar-st-record ok17 "17. xar-realpath preserves trailing '/' on symlink targets"
+         (st17 (xar-st-record ok17 "18. xar-realpath preserves trailing '/' on symlink targets"
                               (if ok17 "file/ -> nil, dir/ -> dir" "trailing-slash mismatch")
                               st16))
          ;; Test 18 (F3): Untrusted CWD ./build/ tool hijack & ./lib/ auto-detection blocked
@@ -2382,7 +2392,7 @@
                      "exit 0"))
          (r18 (xar-st-exec (list "/bin/sh" "-c" f3-sh "_" work self-exe cli compiler fast-script cache-dir)))
          (ok18 (fx= (vec-get-or r18 0 1) 0))
-         (st18 (xar-st-record ok18 "18. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)"
+         (st18 (xar-st-record ok18 "19. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)"
                               (if ok18 "CWD hijack & lib injection blocked" (cat "rc=" (str (vec-get-or r18 0 -1)) " " (vec-get-or r18 2 "")))
                               st17))
          ;; Test 19 (F4): Same-size same-mtime compiler swap invalidates cache (dev:ino:ctime fingerprint)
@@ -2398,7 +2408,7 @@
                      "exit 0"))
          (r19 (xar-st-exec (list "/bin/sh" "-c" f4-sh "_" work self-exe cli compiler)))
          (ok19 (fx= (vec-get-or r19 0 1) 0))
-         (st19 (xar-st-record ok19 "19. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)"
+         (st19 (xar-st-record ok19 "20. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)"
                               (if ok19 "same-size/mtime swap caused cache miss" (cat "rc=" (str (vec-get-or r19 0 -1))))
                               st18))
          ;; Test 20 (F11): Stale inherited ALIEN_SCRIPT_PATH is unset when script realpath cannot be resolved
@@ -2409,7 +2419,7 @@
                       "[ \"$out\" = \"UNSET\" ]"))
          (r20 (xar-st-exec (append (list "/bin/sh" "-c" f11-sh "_" work cache-dir) base)))
          (ok20 (fx= (vec-get-or r20 0 1) 0))
-         (st20 (xar-st-record ok20 "20. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)"
+         (st20 (xar-st-record ok20 "21. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)"
                               (if ok20 "ALIEN_SCRIPT_PATH=UNSET" (cat "rc=" (str (vec-get-or r20 0 -1)) " " (vec-get-or r20 2 "")))
                               st19))
          ;; Test 21: BASH_FUNC_* and SHELLOPTS=noexec cannot hijack mktemp-dir, cache 0700 enforcement, or [ -x ] checks
@@ -2781,7 +2791,35 @@
                                           "distinct cache keys"
                                           (cat "rc=" (str (vec-get-or r14a 0 -1)) "/" (str (vec-get-or r14b 0 -1)) "/" (str (vec-get-or r14c 0 -1))))
                                         st13))
-                   (st-final (xar-st-run-audit-checks self-exe cli-abs comp-abs base work cache-dir (xar-path-join work "fast_hello.aln") st14)))
+                   ;; Test 15: --strict-types flag parsing, conflict with --no-typecheck, and distinct cache key
+                   (strict-script (xar-path-join work "strict_ok.aln"))
+                   (_w15 (write-file strict-script "(def xa-cli-main () -> i64 !io (print \"strict-ok\") 0)\n"))
+                   (r15-cf (xar-st-exec (append base (list "--strict-types" "--no-typecheck" strict-script))))
+                   (r15-run (xar-st-exec (append base (list "--cache-dir" cache-dir "--strict-types" strict-script))))
+                   (b15d (xar-st-exec (append base (list "--cache-dir" cache-dir "--build-only" strict-script))))
+                   (b15n (xar-st-exec (append base (list "--cache-dir" cache-dir "--no-typecheck" "--build-only" strict-script))))
+                   (b15s (xar-st-exec (append base (list "--cache-dir" cache-dir "--strict-types" "--build-only" strict-script))))
+                   (bin15d (xar-strip-one-nl (vec-get-or b15d 1 "")))
+                   (bin15n (xar-strip-one-nl (vec-get-or b15n 1 "")))
+                   (bin15s (xar-strip-one-nl (vec-get-or b15s 1 "")))
+                   (ok15s (and (not (fx= (vec-get-or r15-cf 0 0) 0))
+                               (xar-str-contains-p (vec-get-or r15-cf 2 "") "--strict-types cannot be combined with --no-typecheck")
+                               (fx= (vec-get-or r15-run 0 1) 0)
+                               (equal (vec-get-or r15-run 1 "") "strict-ok\n")
+                               (fx= (vec-get-or b15d 0 1) 0)
+                               (fx= (vec-get-or b15n 0 1) 0)
+                               (fx= (vec-get-or b15s 0 1) 0)
+                               (xar-regular-file-p bin15d)
+                               (xar-regular-file-p bin15n)
+                               (xar-regular-file-p bin15s)
+                               (not (equal bin15s bin15d))
+                               (not (equal bin15s bin15n))))
+                   (st15s (xar-st-record ok15s "15. --strict-types flag parsing, --no-typecheck conflict, and distinct cache key"
+                                         (if ok15s
+                                           "3 distinct tc/no-tc/strict cache keys"
+                                           (cat "cf=" (str (vec-get-or r15-cf 0 -1)) " run=" (str (vec-get-or r15-run 0 -1))))
+                                         st14))
+                   (st-final (xar-st-run-audit-checks self-exe cli-abs comp-abs base work cache-dir (xar-path-join work "fast_hello.aln") st15s)))
               (xar-rm-temp-dir work)
               (print (cat "alien-run self-test: " (str (vec-get-or st-final 0 0)) " passed, " (str (vec-get-or st-final 1 1)) " failed"))
               (if (fx= (vec-get-or st-final 1 1) 0) 0 1))))))))
@@ -2806,6 +2844,8 @@
                   (self-dir (if (xar-abs-path-p self-exe) (xar-dirname self-exe) ""))
                   (mnts (xar-load-mountinfo)))
              (xar-run-self-test opts self-exe self-dir mnts)))
+          ((and (get-or opts "strict-types" nil) (get-or opts "no-typecheck" nil))
+           (xar-err "--strict-types cannot be combined with --no-typecheck" 2))
           ((and (get-or opts "build-only" nil) (get-or opts "no-cache" nil))
            (xar-err "--build-only cannot be combined with --no-cache" 2))
           ((null (get-or opts "script" nil))
