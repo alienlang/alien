@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 809 fns, 0 structs | 140 effectful]
+// [Alien pure view (go) | 813 fns, 0 structs | 140 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -5093,6 +5093,41 @@ func xaeDefstructFieldsLoop(nstr any, fields any, idx any, genv any, pts any, cp
 	}
 }
 
+// Mirrors the compiler's xa-mac-validate-fields with identical messages: every struct/variant field spec is a bare
+// symbol or a 2-element proper (field type) list with a symbol name, and field names are unique case-insensitively.
+func xaeValidateFields(fields any, pfx string, ctx string, seen XaeStrSet) bool {
+	if (fields == nil) {
+		return true
+	} else if (!pairp(fields)) {
+		return xaeRaise(alCat(pfx, ": malformed field list in ", ctx))
+	} else {
+		sp := alHead(fields)
+		if (!(symbolp(sp) ||
+			(pairp(sp) && symbolp(alHead(sp)) && pairp(alTail(sp)) && (alTail(alTail(sp)) == nil)))) {
+			return xaeRaise(alCat(pfx, ": invalid field specification in ", ctx))
+		} else {
+			fnm := stringDowncase(alStr(func() any { if pairp(sp) { return alHead(sp) }; return sp }()))
+			if alHas(seen, fnm) {
+				return xaeRaise(alCat(pfx, ": duplicate field name ", fnm, " in ", ctx))
+			} else {
+				return xaeValidateFields(alTail(fields), pfx, ctx, alPut(seen, fnm, true))
+			}
+		}
+	}
+}
+
+// Mirrors the compiler's struct header checks: a struct may reuse neither an evaluated data type's name nor an earlier
+// struct's (the `__typ_decl:` prescan entries exist for every declaration, so evaluation-only markers are used).
+func xaeChkStructRedecl(nstr string, smap any) bool {
+	if (!(alGet(smap, alSym(alCat("__dtype:", nstr))) == nil)) {
+		return xaeRaise(alCat("Struct error: type ", nstr, " conflicts with existing data type"))
+	} else if (!(alGet(smap, alSym(alCat("__stype:", nstr))) == nil)) {
+		return xaeRaise(alCat("Struct error: duplicate struct type ", nstr))
+	} else {
+		return true
+	}
+}
+
 // Evaluates (struct/defstruct ...), registering metadata and binding constructor, predicate, accessors, and updaters.
 func xaeEvalDefstruct(args any, genv any) (any, any) {
 	if (!pairp(args)) {
@@ -5100,6 +5135,8 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 	} else {
 		hinfo := xaeParseTypeHdr(alHead(args), "Struct error")
 		nstr := alAt(hinfo, 0)
+		_dchk := xaeChkStructRedecl(nstr, xaeGenvStructs(genv))
+		_pchk := func() any { if alTruthy(xaeProperListP(args)) { return true }; return xaeRaise("Struct error: malformed struct form") }()
 		ntparams := alAt(hinfo, 1)
 		tparams := alAt(hinfo, 2)
 		tpset := xaeTparamSet(tparams, map[any]any{})
@@ -5108,6 +5145,7 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 		smap0 := xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", nstr)), ntparams), tparams)
 		r2 := alTail(args)
 		rawFields := xaeDefstructRawFields(r2, tpset, smap0)
+		_fchk := xaeValidateFields(rawFields, "Struct error", nstr, map[any]any{})
 		fields := xaeStripParamTypes(rawFields, "defstruct", smap0, tpset)
 		nf := xaeProperListLenLoop(fields, 0)
 		pts := xaeFieldPts(rawFields, tpset, smap0)
@@ -5129,7 +5167,7 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 		predsym := alSym(alCat(nstr, "-p"))
 		_rm := xaeChkReservedName(mksym)
 		_rp := xaeChkReservedName(predsym)
-		smap1 := alPut(smap0, sname, alCons(tag, nf))
+		smap1 := alPut(alPut(smap0, sname, alCons(tag, nf)), alSym(alCat("__stype:", nstr)), true)
 		g1 := xaeGenvWithStructs(genv, smap1)
 		g2 := xaeEnvDefineGlobal(
 			mksym,
@@ -5236,6 +5274,36 @@ func xaeDataFieldsLoop(vlow any, fields any, idx any, nf any, vtag any, genv any
 			genv,
 		)
 		return xaeDataFieldsLoop(vlow, alTail(fields), alWrap((idx + 1)), nf, vtag, g1, alTail(pts), tpt)
+	}
+}
+
+// Mirrors the compiler's per-variant `data` checks in declaration order (malformed variant list, 64-variant cap, variant
+// spec shape, reserved nil/t/_ names, field specs) with identical messages, before duplicate-variant checks.
+func xaeDataPrecheckLoop(tstr string, variants any, k int64) bool {
+	if (variants == nil) {
+		return true
+	} else if (!pairp(variants)) {
+		return xaeRaise(alCat("Data error: malformed data declaration in ", tstr))
+	} else if (k >= 64) {
+		return xaeRaise(alCat("Data error: too many variants (max 64) in ", tstr))
+	} else {
+		v := alHead(variants)
+		if (!(symbolp(v) || (pairp(v) && alTruthy(xaeProperListP(v)) && symbolp(alHead(v))))) {
+			return xaeRaise(alCat("Data error: invalid variant spec in ", tstr))
+		} else {
+			vlow := stringDowncase(alStr(func() any { if symbolp(v) { return v }; return alHead(v) }()))
+			if (alEqual(vlow, "nil") || alEqual(vlow, "t") || alEqual(vlow, "_")) {
+				return xaeRaise(alCat("Data error: reserved variant name ", vlow))
+			} else {
+				xaeValidateFields(
+					func() any { if pairp(v) { return alTail(v) }; return nil }(),
+					"Data error",
+					alCat(tstr, "/", vlow),
+					map[any]any{},
+				)
+				return xaeDataPrecheckLoop(tstr, alTail(variants), alWrap((k + 1)))
+			}
+		}
 	}
 }
 
@@ -5357,9 +5425,11 @@ func xaeEvalData(args any, genv any) (any, any) {
 				return xaeRaise(alCat("Data error: tag hash collision for ", tlow))
 			}
 		} else {
+			_sclash := func() any { if (alGet(smap, alSym(alCat("__stype:", tlow))) == nil) { return true }; return xaeRaise(alCat("Data error: type ", tlow, " conflicts with existing struct type")) }()
 			tpredsym := alSym(alCat(tlow, "-p"))
 			_rtp := xaeChkReservedName(tpredsym)
 			smap0 := xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", tlow)), ntparams), alAt(hinfo, 2))
+			_vchk := xaeDataPrecheckLoop(tlow, alTail(args), 0)
 			vspecs := xaeDataValidateLoop(
 				tlow,
 				alTail(args),
@@ -7891,12 +7961,11 @@ func xaeModCheckNoSlashSym(sym any, what string) string {
 	}
 }
 
-// Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table.
+// Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table, stopping at
+// an improper tail so the expanded struct's field validator reports it (as the compiler does).
 func xaeModAddStructDefs(nstr string, fields any, defmap XaeStrSet) XaeStrSet {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return defmap
-	} else if (!pairp(fields)) {
-		return xaeRaise(alCat("Module error: invalid field list in struct ", nstr))
 	} else {
 		f0 := alHead(fields)
 		fsym := func() any { if pairp(f0) { return alHead(f0) }; return f0 }()
@@ -7907,12 +7976,11 @@ func xaeModAddStructDefs(nstr string, fields any, defmap XaeStrSet) XaeStrSet {
 	}
 }
 
-// Registers generated ADT variant field accessors (V-f) in a module's local def table.
+// Registers generated ADT variant field accessors (V-f) in a module's local def table, stopping at an improper tail
+// so the expanded `data` validator reports it (as the compiler does).
 func xaeModAddDataVarDefs(vname string, fspecs any, defmap XaeStrSet) XaeStrSet {
-	if (fspecs == nil) {
+	if (!pairp(fspecs)) {
 		return defmap
-	} else if (!pairp(fspecs)) {
-		return xaeRaise(alCat("Module error: invalid field list in variant ", vname))
 	} else {
 		f0 := alHead(fspecs)
 		fsym := func() any { if pairp(f0) { return alHead(f0) }; return f0 }()
@@ -7921,12 +7989,11 @@ func xaeModAddDataVarDefs(vname string, fspecs any, defmap XaeStrSet) XaeStrSet 
 	}
 }
 
-// Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl.
+// Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl (an
+// improper variant list or field list is left to the expanded `data` validator, matching the compiler).
 func xaeModAddDataVars(tname string, vars any, defmap XaeStrSet, adtset map[string]AlSym) struct{ Head XaeStrSet; Tail map[string]AlSym } {
-	if (vars == nil) {
+	if (!pairp(vars)) {
 		return alCons(defmap, adtset)
-	} else if (!pairp(vars)) {
-		return xaeRaise(alCat("Module error: invalid variant list in data type ", tname))
 	} else {
 		v := alHead(vars)
 		vsym := func() any {
@@ -7940,7 +8007,6 @@ func xaeModAddDataVars(tname string, vars any, defmap XaeStrSet, adtset map[stri
 		}()
 		vn := xaeModCheckNoSlashSym(vsym, alCat("variant of ", tname))
 		fspecs := func() any { if symbolp(v) { return nil }; return alTail(v) }()
-		_chk := func() any { if alTruthy(xaeProperListP(fspecs)) { return true }; return xaeRaise(alCat("Module error: invalid field list in variant ", vn, " of ", tname)) }()
 		d1 := alPut(alPut(defmap, vn, true), alCat(vn, "-p"), true)
 		d2 := xaeModAddDataVarDefs(vn, fspecs, d1)
 		a1 := alPut(adtset, vn, func() any { if (fspecs == nil) { return alSym("nullary") }; return alSym("ctor") }())
@@ -8305,16 +8371,16 @@ func xaeModScanBody(fieldTypes any, modExptyps any, body any, mname any, exps an
 			} else if alEqual(hn, "defvar") {
 				return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported")
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
-				if ((!pairp(alTail(f))) || (!alTruthy(xaeProperListP(f)))) {
+				if (!pairp(alTail(f))) {
 					return xaeRaise(alCat("Module error: invalid struct in module ", mname))
 				} else {
 					hinfo := xaeParseTypeHdr(alHead(alTail(f)), "Struct error")
 					sname := alAt(hinfo, 0)
 					ntparams := alAt(hinfo, 1)
 					_chk := func() any { if (stringFind(sname, "/", 0) >= 0) { return xaeRaise(alCat("Module error: struct name cannot contain '/': ", sname)) }; return true }()
+					_pchk := func() any { if alTruthy(xaeProperListP(f)) { return true }; return xaeRaise("Struct error: malformed struct form") }()
 					tpset := xaeTparamSet(alAt(hinfo, 2), map[any]any{})
 					fields := xaeModRawStructFields(alTail(alTail(f)), tpset, mapMerge(fieldTypes, typmap))
-					_fchk := func() any { if alTruthy(xaeProperListP(fields)) { return true }; return xaeRaise(alCat("Module error: invalid struct fields in module ", mname)) }()
 					d0 := alPut(alPut(alPut(defmap, sname, true), alCat("make-", sname), true), alCat(sname, "-p"), true)
 					d1 := xaeModAddStructDefs(sname, fields, d0)
 					return xaeModScanBody(
@@ -8329,7 +8395,7 @@ func xaeModScanBody(fieldTypes any, modExptyps any, body any, mname any, exps an
 					)
 				}
 			} else if alEqual(hn, "data") {
-				if ((!pairp(alTail(f))) || (!alTruthy(xaeProperListP(f)))) {
+				if (!pairp(alTail(f))) {
 					return xaeRaise(alCat("Module error: invalid data type in module ", mname))
 				} else {
 					hinfo := xaeParseTypeHdr(alHead(alTail(f)), "Data error")
@@ -8493,13 +8559,14 @@ func xaeModCollectLoop(outerTypes any, modExptyps any, forms any, modmap any, to
 			} else if alEqual(hn, "defvar") {
 				return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported")
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
-				if ((!pairp(alTail(f))) || (!alTruthy(xaeProperListP(f)))) {
+				if (!pairp(alTail(f))) {
 					return xaeRaise("Struct error: invalid struct form")
 				} else {
 					hinfo := xaeParseTypeHdr(alHead(alTail(f)), "Struct error")
 					sname := alAt(hinfo, 0)
 					ntparams := alAt(hinfo, 1)
 					_chk := func() any { if (stringFind(sname, "/", 0) >= 0) { return xaeRaise(alCat("Module error: identifier cannot contain '/': ", sname)) }; return true }()
+					_pchk := func() any { if alTruthy(xaeProperListP(f)) { return true }; return xaeRaise("Struct error: malformed struct form") }()
 					return xaeModCollectLoop(
 						outerTypes,
 						modExptyps,
@@ -8511,7 +8578,7 @@ func xaeModCollectLoop(outerTypes any, modExptyps any, forms any, modmap any, to
 					)
 				}
 			} else if alEqual(hn, "data") {
-				if ((!pairp(alTail(f))) || (!alTruthy(xaeProperListP(f)))) {
+				if (!pairp(alTail(f))) {
 					return xaeRaise("Data error: invalid data form")
 				} else {
 					hinfo := xaeParseTypeHdr(alHead(alTail(f)), "Data error")
@@ -10918,10 +10985,13 @@ func xaeModRwDefForm(f any, env any) any {
 	return alCons(alHead(f), alCons(nhdr, alCons(nparams, nrest)))
 }
 
-// Rewrites field type annotations inside a module struct or ADT variant declaration.
+// Rewrites field type annotations inside a module struct or ADT variant declaration, keeping extra spec elements and an
+// improper tail verbatim so the expanded declaration is still rejected exactly as it would be at top level.
 func xaeModRwStructFields(fields any, tpset any, env any, acc any) any {
 	if (fields == nil) {
 		return reverse(acc)
+	} else if (!pairp(fields)) {
+		return xaeRevOnto(acc, fields)
 	} else {
 		sp := alHead(fields)
 		if (pairp(sp) && pairp(alTail(sp))) {
@@ -10929,7 +10999,7 @@ func xaeModRwStructFields(fields any, tpset any, env any, acc any) any {
 				alTail(fields),
 				tpset,
 				env,
-				alCons([]any{alHead(sp), xaeModRwType(alHead(alTail(sp)), tpset, env)}, acc),
+				alCons(alCons(alHead(sp), alCons(xaeModRwType(alHead(alTail(sp)), tpset, env), alTail(alTail(sp)))), acc),
 			)
 		} else {
 			return xaeModRwStructFields(alTail(fields), tpset, env, alCons(sp, acc))
@@ -10937,21 +11007,35 @@ func xaeModRwStructFields(fields any, tpset any, env any, acc any) any {
 	}
 }
 
-// Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module.
+// Prepends the reversed accumulator onto tail (restoring source order before an improper tail).
+func xaeRevOnto(acc any, tail any) any {
+	if pairp(acc) {
+		return xaeRevOnto(alTail(acc), alCons(alHead(acc), tail))
+	} else {
+		return tail
+	}
+}
+
+// Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
+// malformed variants and an improper variant tail verbatim for the expanded `data` validator.
 func xaeModRwDataVars(vars any, curmod any, tpset any, env any, acc any) any {
 	if (vars == nil) {
 		return reverse(acc)
+	} else if (!pairp(vars)) {
+		return xaeRevOnto(acc, vars)
 	} else {
 		v := alHead(vars)
 		if symbolp(v) {
 			vn := stringDowncase(alStr(v))
 			nv := func() any { if (curmod == nil) { return v }; return alSym(alCat(curmod, "/", vn)) }()
 			return xaeModRwDataVars(alTail(vars), curmod, tpset, env, alCons(nv, acc))
-		} else {
+		} else if pairp(v) {
 			vn := stringDowncase(alStr(alHead(v)))
 			nv := func() any { if (curmod == nil) { return alHead(v) }; return alSym(alCat(curmod, "/", vn)) }()
 			rfs := xaeModRwStructFields(alTail(v), tpset, env, nil)
 			return xaeModRwDataVars(alTail(vars), curmod, tpset, env, alCons(alCons(nv, rfs), acc))
+		} else {
+			return xaeModRwDataVars(alTail(vars), curmod, tpset, env, alCons(v, acc))
 		}
 	}
 }
@@ -11077,9 +11161,12 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 				}
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				hinfo := xaeParseTypeHdr(alHead(alTail(f)), "Struct error")
+				_pchk := func() any { if alTruthy(xaeProperListP(f)) { return true }; return xaeRaise("Struct error: malformed struct form") }()
 				tpset := xaeTparamSet(alAt(hinfo, 2), map[any]any{})
 				typs := mapMerge(outerTypes, xaeModAllTypesMap(env))
 				fields := xaeModRawStructFields(alTail(alTail(f)), tpset, typs)
+				qname := func() any { if (curmod == nil) { return alAt(hinfo, 0) }; return alCat(curmod, "/", alAt(hinfo, 0)) }()
+				_fchk := xaeValidateFields(fields, "Struct error", qname, map[any]any{})
 				nhdr := xaeModRwTopHdr(alHead(alTail(f)), curmod)
 				nfs := xaeModRwStructFields(fields, tpset, env, nil)
 				return xaeModRwTopList(

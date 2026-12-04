@@ -4948,6 +4948,12 @@ func xaAirRtCoreData() any {
 		[]any{alSym("data"), "rt_d_msg_not_vec", "string", "Expected vector\n"},
 		[]any{alSym("data"), "rt_d_msg_div_zero", "string", "Division by zero\n"},
 		[]any{alSym("data"), "rt_d_msg_oob", "string", "Index out of bounds\n"},
+		[]any{
+			alSym("data"),
+			"rt_d_msg_str_big",
+			"string",
+			"String length limit exceeded (limit 67108864 bytes)\n",
+		},
 		[]any{alSym("data"), "rt_d_msg_arity", "string", "Arity mismatch\n"},
 		[]any{alSym("data"), "rt_d_msg_notfn", "string", "Not callable\n"},
 		[]any{
@@ -5731,6 +5737,25 @@ func xaAirRtCoreIoErrRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
 			[]any{alSym("call-void"), "rt_prim_oob"},
+			[]any{alSym("ret"), []any{nil}},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_err_str_big",
+			nil,
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_str_big"}},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_err_str_big_val",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_err_str_big"},
 			[]any{alSym("ret"), []any{nil}},
 		},
 		[]any{
@@ -8973,6 +8998,16 @@ func xaAirRtCoreListRoutines() any {
 				[]any{
 					[]any{alSym("cur"), alSym("val"), alSym("lst")},
 					[]any{alSym("out"), alSym("val"), alSym("acc")},
+					[]any{
+						alSym("sb"),
+						alSym("i64"),
+						[]any{alSym("if"), []any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2}, 1, 0},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), alSym("sb"), 0},
+					[]any{alSym("call-void"), "rt_sb_charge", 1},
 				},
 				[]any{
 					alSym("while"),
@@ -9003,6 +9038,11 @@ func xaAirRtCoreListRoutines() any {
 						},
 						[]any{alSym("set!"), alSym("out"), []any{alSym("call"), "rt_b_cons", alSym("hd"), alSym("out")}},
 						[]any{alSym("set!"), alSym("cur"), alSym("tl")},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("sb"), 0},
+						[]any{alSym("call-void"), "rt_sb_charge", 1},
 					},
 				},
 				[]any{alSym("ret"), alSym("out")},
@@ -11139,7 +11179,12 @@ func xaAirRtCoreStrRoutines() any {
 					alSym("if"),
 					[]any{alSym("=="), alSym("nbytes"), 0},
 					[]any{alSym("ret"), []any{alSym("data"), "rt_d_empty"}},
-					[]any{alSym("tailcall"), "rt_prim_oob_val"},
+					[]any{
+						alSym("if"),
+						[]any{alSym("<"), alSym("nbytes"), 0},
+						[]any{alSym("tailcall"), "rt_prim_oob_val"},
+						[]any{alSym("tailcall"), "rt_err_str_big_val"},
+					},
 				},
 			},
 			[]any{
@@ -11173,6 +11218,30 @@ func xaAirRtCoreStrRoutines() any {
 					[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("nxt")}, -8, 0},
 					[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 2}}},
 				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_str_alloc_any",
+			[]any{[]any{alSym("nbytes"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("u<="), alSym("nbytes"), 67108864},
+				[]any{alSym("tailcall"), "rt_str_alloc", alSym("nbytes")},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("u>"), alSym("nbytes"), 536870888},
+				[]any{alSym("tailcall"), "rt_prim_oob_val"},
+			},
+			[]any{
+				alSym("tailcall"),
+				"rt_str_alloc_slow",
+				alSym("nbytes"),
+				[]any{alSym("and"), []any{alSym("+"), alSym("nbytes"), 24}, -8},
 			},
 		},
 		[]any{
@@ -13926,7 +13995,7 @@ func xaAirRtCoreStrRoutines() any {
 						[]any{
 							alSym("let*"),
 							[]any{
-								[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc", alSym("sub_len")}},
+								[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc_any", alSym("sub_len")}},
 								[]any{alSym("oo"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}},
 								[]any{alSym("os"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}},
 							},
@@ -14099,7 +14168,7 @@ func xaAirRtCoreStrRoutines() any {
 					[]any{
 						alSym("let*"),
 						[]any{
-							[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc", alSym("slen")}},
+							[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc_any", alSym("slen")}},
 							[]any{
 								alSym("oo"),
 								alSym("i64"),

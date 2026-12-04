@@ -1,10 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os]   (default: all)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths]   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none) and their raising-path regressions
 ;;;   os    exp.sh/exp.bench/exp.testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
+;;;   fastpaths  cross-library fast-path regressions (tests/exp_lib_fastpaths_test.aln) plus its deleted-cwd
+;;;         exp.fs_safe contract, run from a removed directory (-O1, -O1 GC64K and air-m4b binaries)
 ;;; Every suite runs at -O1, -O2, GC64K (-O1/-O2; os: the -O1 binary) and air-m4b. [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -163,6 +165,42 @@
     (run-modes repo-dir alien "exp_script_pure --caps none" "tests/exp_script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
     (run-modes repo-dir alien "exp_script_raises" "tests/exp_script_raises_test.aln" nil "ALL_TESTS_PASSED" (all-modes))))
 
+;; /bin/sh harness: create dir $1, enter it, remove it, then exec $2 with the remaining arguments, so the program
+;; starts in a deleted current directory (getcwd fails with ENOENT).
+(def deleted-cwd-script ()
+  "PATH=/usr/bin:/bin; d=$1; b=$2; shift 2; mkdir -- \"$d\" && cd -- \"$d\" && rmdir -- \"$d\" && exec \"$b\" \"$@\"")
+
+;; Builds tests/exp_lib_fastpaths_test.aln for one backend flag set into bin, as a counted check.
+(def build-fastpaths (repo-dir alien label flags bin tally) (!io !exec)
+  (run-marker-check repo-dir
+    (cat "exp_lib_fastpaths build " label)
+    (append (cons alien flags) (list "--lib-dir" "lib" "--file" "tests/exp_lib_fastpaths_test.aln" "--bin" bin))
+    nil
+    nil
+    tally))
+
+;; Runs a built fast-path binary's deleted-cwd contract (exp.fs_safe must return a tagged failure, not raise) from a
+;; removed directory, with optional runtime flags; a binary whose build already failed is not run again.
+(def run-deleted-cwd (repo-dir tmp-dir tag label bin rt-flags tally) (!io !fs-ro !exec)
+  (if (not (sh/file-p bin))
+    tally
+    (run-marker-check repo-dir (cat "exp_lib_fastpaths deleted-cwd " label)
+      (append (list "/bin/sh" "-c" (deleted-cwd-script) "_" (sh/path-join tmp-dir (cat "gone_" tag)) bin)
+              (append rt-flags (list "--call" "deleted-cwd")))
+      nil "t" tally)))
+
+;; Section fastpaths: the cross-library fast-path regressions in every mode, plus their deleted-cwd contract.
+(def run-fastpaths (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let ((b1 (sh/path-join tmp-dir "fastpaths_o1"))
+        (b4 (sh/path-join tmp-dir "fastpaths_m4b")))
+    (->> tally
+      (run-modes repo-dir alien "exp_lib_fastpaths" "tests/exp_lib_fastpaths_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
+      (build-fastpaths repo-dir alien "-O1" (list "-O1") b1)
+      (build-fastpaths repo-dir alien "air-m4b" (list "--backend" "air-m4b") b4)
+      (run-deleted-cwd repo-dir tmp-dir "o1" "-O1" b1 nil)
+      (run-deleted-cwd repo-dir tmp-dir "o1gc" "-O1 GC64K" b1 (list "--gc-size" "65536"))
+      (run-deleted-cwd repo-dir tmp-dir "m4b" "air-m4b" b4 nil))))
+
 ;; Builds the exp_script_os suite for one backend flag set into bin, as a counted check.
 (def build-os (repo-dir alien label flags bin tally) (!io !exec)
   (run-marker-check repo-dir
@@ -204,14 +242,15 @@
          (t6 (if (sh/file-p b1) (run-os-bin repo-dir "-O1 GC64K" b1 (list "--gc-size" "65536") t5) t5)))
     (if (sh/file-p b4) (run-os-bin repo-dir "air-m4b" b4 nil t6) t6)))
 
-;; Runs the requested section (all, pkg, fs, pure or os), returning the (pass . fail) tally.
+;; Runs the requested section (all, pkg, fs, pure, os or fastpaths), returning the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs-ro !exec)
   (let* ((all-p (equal section "all"))
          (t0 (cons 0 0))
          (t1 (if (or all-p (equal section "pkg")) (run-pkg repo-dir alien tmp-dir t0) t0))
          (t2 (if (or all-p (equal section "fs")) (run-fs repo-dir alien t1) t1))
-         (t3 (if (or all-p (equal section "pure")) (run-pure repo-dir alien t2) t2)))
-    (if (or all-p (equal section "os")) (run-os repo-dir alien tmp-dir t3) t3)))
+         (t3 (if (or all-p (equal section "pure")) (run-pure repo-dir alien t2) t2))
+         (t4 (if (or all-p (equal section "os")) (run-os repo-dir alien tmp-dir t3) t3)))
+    (if (or all-p (equal section "fastpaths")) (run-fastpaths repo-dir alien tmp-dir t4) t4)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs-ro !exec)
@@ -219,9 +258,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
