@@ -273,15 +273,15 @@
 ;; Run static 32-bank conflict and bounds analyzer across flash_attn.aln and kernels.aln.
 (def test-gpu-bank-analyzer! () -> any !io
   (check-real-kernel-banks! "flash-attn-fwd(32,32,32,non-causal)"
-                            (fa/flash-attn-fwd-kernel 32 32 32 nil) 32)
+                            (fa/flash-attn-fwd-kernel 32 32 32 nil) 1)
   (check-real-kernel-banks! "flash-attn-fwd(32,32,32,causal)"
-                            (fa/flash-attn-fwd-kernel 32 32 32 t) 32)
+                            (fa/flash-attn-fwd-kernel 32 32 32 t) 1)
   (check-real-kernel-banks! "flash-attn-fwd-padded(32,32,33,conflict-free)"
                             (fa/flash-attn-fwd-kernel 32 32 33 nil) 1)
   (check-real-kernel-banks! "flash-attn-bwd(16,16,32,non-causal)"
-                            (fa/flash-attn-bwd-kernel 16 16 32 nil) 16)
+                            (fa/flash-attn-bwd-kernel 16 16 32 nil) 1)
   (check-real-kernel-banks! "flash-attn-bwd(16,16,32,causal)"
-                            (fa/flash-attn-bwd-kernel 16 16 32 t) 16)
+                            (fa/flash-attn-bwd-kernel 16 16 32 t) 1)
   (check-real-kernel-banks! "mma-bf16-gemm-16x8x16"
                             (fa/mma-bf16-gemm-kernel) 4)
   (check-real-kernel-banks! "kernel-reduce-sum-f32"
