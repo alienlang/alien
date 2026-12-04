@@ -339,7 +339,7 @@
       ((eq op 'rsqrt-approx)
        (if (eq ty 'f32) (cat "(1.0f / sqrtf(" va "))") (cat "(1.0 / sqrt(" va "))")))
       ((eq op 'exp2-approx)
-       (if (eq ty 'f32) (cat "alien_exp2f(" va ")") (cat "exp2(" va ")")))
+       (if (eq ty 'f32) (cat "alien_safe_exp2f(" va ")") (cat "exp2(" va ")")))
       ((eq op 'log2-approx)
        (if (eq ty 'f32) (cat "log2f(" va ")") (cat "log2(" va ")")))
       ((eq op 'f32-to-bf16-u32)
@@ -1379,6 +1379,20 @@
   (def- bf16-f16-c-helpers () -> str
     (string-join
       (list
+        "static inline float alien_safe_exp2f(float x) {"
+        "  if (!(x == x)) return x;"
+        "  if (x >= 128.0f) return alien_u32_to_f32(0x7F800000u);"
+        "  if (x <= -150.0f) return 0.0f;"
+        "  int32_t ki = (int32_t)(x + 150.5f) - 150;"
+        "  float f = x - (float)ki;"
+        "  float f2 = f * f;"
+        "  float p = (1.0f + 0.69314718f * f) + f2 * (0.24022651f + 0.05550411f * f) + (f2 * f2) * (0.00961813f + 0.00133336f * f);"
+        "  int32_t k1 = ki / 2;"
+        "  int32_t k2 = ki - k1;"
+        "  float s1 = alien_u32_to_f32((uint32_t)(k1 + 127) << 23u);"
+        "  float s2 = alien_u32_to_f32((uint32_t)(k2 + 127) << 23u);"
+        "  return (p * s1) * s2;"
+        "}"
         "static inline uint32_t alien_f32_to_bf16_u32(float x) {"
         "  uint32_t u = alien_f32_to_u32(x);"
         "  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return 0x7FC0u;"
@@ -1474,12 +1488,14 @@
         (t nil))))
 
   ;; Verifies an expression is pure/vectorizable for fast-pw and collects (sname . idx-spec) bounds.
-  (def- fast-pw-check-expr ((e any) (idx-var str) (bdim i64) (pcnames any) (bound any) (acc any)) -> any
+  (def- fast-pw-check-expr ((e any) (idx-var str) (bdim i64) (pcnames any) (scnames any) (bound any) (acc any)) -> any
     (let ((tag (ir/expr-tag e))
           (ty (ir/expr-ty e)))
       (cond
-        ((or (eq tag 'e-lit) (eq tag 'e-slice-len))
+        ((eq tag 'e-lit)
          (cons 'ok acc))
+        ((eq tag 'e-slice-len)
+         (if (map-has-p scnames (nth 2 e)) (cons 'ok acc) nil))
         ((eq tag 'e-var)
          (let ((name (nth 2 e)))
            (if (or (map-has-p bound name) (equal name idx-var) (map-has-p pcnames name))
@@ -1492,35 +1508,38 @@
              (cons 'ok acc)
              nil)))
         ((eq tag 'e-unop)
-         (fast-pw-check-expr (nth 3 e) idx-var bdim pcnames bound acc))
+         (fast-pw-check-expr (nth 3 e) idx-var bdim pcnames scnames bound acc))
         ((eq tag 'e-binop)
          (let ((op (nth 2 e)))
-           (if (and (or (eq op 'div) (eq op 'rem) (eq op 'div-ceil))
-                    (not (or (eq ty 'f32) (eq ty 'f64))))
+           (if (or (eq op 'rem)
+                   (eq op 'div-ceil)
+                   (and (eq op 'div) (not (or (eq ty 'f32) (eq ty 'f64)))))
              nil
-             (let ((ra (fast-pw-check-expr (nth 3 e) idx-var bdim pcnames bound acc)))
-               (if (null ra) nil (fast-pw-check-expr (nth 4 e) idx-var bdim pcnames bound (cdr ra)))))))
+             (let ((ra (fast-pw-check-expr (nth 3 e) idx-var bdim pcnames scnames bound acc)))
+               (if (null ra) nil (fast-pw-check-expr (nth 4 e) idx-var bdim pcnames scnames bound (cdr ra)))))))
         ((eq tag 'e-fma)
-         (let ((ra (fast-pw-check-expr (nth 2 e) idx-var bdim pcnames bound acc)))
+         (let ((ra (fast-pw-check-expr (nth 2 e) idx-var bdim pcnames scnames bound acc)))
            (if (null ra) nil
-             (let ((rb (fast-pw-check-expr (nth 3 e) idx-var bdim pcnames bound (cdr ra))))
-               (if (null rb) nil (fast-pw-check-expr (nth 4 e) idx-var bdim pcnames bound (cdr rb)))))))
+             (let ((rb (fast-pw-check-expr (nth 3 e) idx-var bdim pcnames scnames bound (cdr ra))))
+               (if (null rb) nil (fast-pw-check-expr (nth 4 e) idx-var bdim pcnames scnames bound (cdr rb)))))))
         ((eq tag 'e-cast)
          (if (and (ir/float-ty-p (nth 2 e)) (ir/int-ty-p ty))
            nil
-           (fast-pw-check-expr (nth 3 e) idx-var bdim pcnames bound acc)))
+           (fast-pw-check-expr (nth 3 e) idx-var bdim pcnames scnames bound acc)))
         ((eq tag 'e-select)
-         (let ((rc (fast-pw-check-expr (nth 2 e) idx-var bdim pcnames bound acc)))
+         (let ((rc (fast-pw-check-expr (nth 2 e) idx-var bdim pcnames scnames bound acc)))
            (if (null rc) nil
-             (let ((rt (fast-pw-check-expr (nth 3 e) idx-var bdim pcnames bound (cdr rc))))
-               (if (null rt) nil (fast-pw-check-expr (nth 4 e) idx-var bdim pcnames bound (cdr rt)))))))
+             (let ((rt (fast-pw-check-expr (nth 3 e) idx-var bdim pcnames scnames bound (cdr rc))))
+               (if (null rt) nil (fast-pw-check-expr (nth 4 e) idx-var bdim pcnames scnames bound (cdr rt)))))))
         ((eq tag 'e-load-global)
-         (let ((cls (fast-pw-classify-idx (nth 3 e) idx-var bdim)))
-           (if (null cls) nil (cons 'ok (cons (cons (nth 2 e) cls) acc)))))
+         (if (not (map-has-p scnames (nth 2 e)))
+           nil
+           (let ((cls (fast-pw-classify-idx (nth 3 e) idx-var bdim)))
+             (if (null cls) nil (cons 'ok (cons (cons (nth 2 e) cls) acc))))))
         (t nil))))
 
   ;; Verifies a statement list for fast-pw and collects (sname . idx-spec) bounds.
-  (def- fast-pw-check-stmts ((ss (list any)) (idx-var str) (bdim i64) (pcnames any) (bound any) (acc any)) -> any
+  (def- fast-pw-check-stmts ((ss (list any)) (idx-var str) (bdim i64) (pcnames any) (scnames any) (bound any) (acc any)) -> any
     (if (null ss)
       (cons 'ok acc)
       (let* ((s (car ss))
@@ -1529,20 +1548,22 @@
           ((eq tag 's-let)
            (if (equal (nth 1 s) idx-var)
              nil
-             (let ((r (fast-pw-check-expr (nth 3 s) idx-var bdim pcnames bound acc)))
+             (let ((r (fast-pw-check-expr (nth 3 s) idx-var bdim pcnames scnames bound acc)))
                (if (null r) nil
-                 (fast-pw-check-stmts (cdr ss) idx-var bdim pcnames (put bound (nth 1 s) t) (cdr r))))))
+                 (fast-pw-check-stmts (cdr ss) idx-var bdim pcnames scnames (put bound (nth 1 s) t) (cdr r))))))
           ((eq tag 's-set)
            (if (not (map-has-p bound (nth 1 s)))
              nil
-             (let ((r (fast-pw-check-expr (nth 3 s) idx-var bdim pcnames bound acc)))
-               (if (null r) nil (fast-pw-check-stmts (cdr ss) idx-var bdim pcnames bound (cdr r))))))
+             (let ((r (fast-pw-check-expr (nth 3 s) idx-var bdim pcnames scnames bound acc)))
+               (if (null r) nil (fast-pw-check-stmts (cdr ss) idx-var bdim pcnames scnames bound (cdr r))))))
           ((eq tag 's-store-global)
-           (let ((cls (fast-pw-classify-idx (nth 3 s) idx-var bdim)))
-             (if (null cls)
-               nil
-               (let ((r (fast-pw-check-expr (nth 4 s) idx-var bdim pcnames bound (cons (cons (nth 1 s) cls) acc))))
-                 (if (null r) nil (fast-pw-check-stmts (cdr ss) idx-var bdim pcnames bound (cdr r)))))))
+           (if (not (map-has-p scnames (nth 1 s)))
+             nil
+             (let ((cls (fast-pw-classify-idx (nth 3 s) idx-var bdim)))
+               (if (null cls)
+                 nil
+                 (let ((r (fast-pw-check-expr (nth 4 s) idx-var bdim pcnames scnames bound (cons (cons (nth 1 s) cls) acc))))
+                   (if (null r) nil (fast-pw-check-stmts (cdr ss) idx-var bdim pcnames scnames bound (cdr r))))))))
           (t nil)))))
 
   ;; Emits a scalar C expression inside the unchecked fast-pw _tid loop.
@@ -1689,7 +1710,7 @@
                                  (equal (nth 2 (nth 4 cond-e)) n-var))))
               (if (not (and idx-ok n-ok cond-ok))
                 st
-                (let ((chk (fast-pw-check-stmts then-ss idx-var bx (cstate-param-cnames st) (map) nil)))
+                (let ((chk (fast-pw-check-stmts then-ss idx-var bx (cstate-param-cnames st) (cstate-slice-cnames st) (map) nil)))
                   (if (null chk)
                     st
                     (let* ((n-param-c (get (cstate-param-cnames st) (nth 2 (nth 3 n-init))))
@@ -1793,7 +1814,7 @@
                                  (equal (nth 2 (nth 4 cond-e)) n-var))))
               (if (not (and idx-ok n-ok cond-ok))
                 st
-                (let ((chk (fast-pw-check-stmts then-ss idx-var bx (cstate-param-cnames st) (map) nil)))
+                (let ((chk (fast-pw-check-stmts then-ss idx-var bx (cstate-param-cnames st) (cstate-slice-cnames st) (map) nil)))
                   (if (null chk)
                     st
                     (let* ((pcnames (cstate-param-cnames st))

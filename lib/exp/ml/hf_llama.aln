@@ -462,6 +462,14 @@
   ;; Full-sequence Llama forward pass and cross-entropy loss
   ;; ---------------------------------------------------------------------------
 
+  ;; Computes RoPE in f32 for half-precision tensors so large rope-theta (e.g. 500k) never overflows f16
+  ;; and bf16 positions >= 256 do not lose unit precision.
+  (def- llama-apply-rope ((x ten/Tensor) (theta f64) (pos-offset i64)) -> ten/Tensor
+    (let ((dt (ten/tensor-dtype x)))
+      (if (or (eq dt 'f16) (eq dt 'bf16))
+        (ops/t-cast (ops/t-rope-offset (ops/t-cast x 'f32) theta pos-offset) dt)
+        (ops/t-rope-offset x theta pos-offset))))
+
   ;; Runs one Llama Transformer layer on x (B, T, D) at pos-offset 0; returns (next-x . (k-rot . v-h)).
   (def- llama-block-full ((cfg LlamaConfig) (params (map str ten/Tensor))
                           (li i64) (x ten/Tensor))
@@ -493,8 +501,8 @@
            (qh (ten/t-transpose (ten/t-reshape q-lin (list b tlen nh dh)) 1 2))
            (kh (ten/t-transpose (ten/t-reshape k-lin (list b tlen nkv dh)) 1 2))
            (vh (ten/t-contiguous (ten/t-transpose (ten/t-reshape v-lin (list b tlen nkv dh)) 1 2)))
-           (q-rot (ops/t-rope-offset qh theta 0))
-           (k-rot (ops/t-rope-offset kh theta 0))
+           (q-rot (llama-apply-rope qh theta 0))
+           (k-rot (llama-apply-rope kh theta 0))
            (k-rep (llama-repeat-kv k-rot n-rep))
            (v-rep (llama-repeat-kv vh n-rep))
            (attn (ops/t-causal-sdpa q-rot k-rep v-rep))
@@ -632,8 +640,8 @@
            (q-new (ten/t-transpose (ten/t-reshape q-lin (list batch-size 1 nh dh)) 1 2))
            (k-new (ten/t-transpose (ten/t-reshape k-lin (list batch-size 1 nkv dh)) 1 2))
            (v-new (ten/t-contiguous (ten/t-transpose (ten/t-reshape v-lin (list batch-size 1 nkv dh)) 1 2)))
-           (q-rot (ops/t-rope-offset q-new theta past-len))
-           (k-rot (ops/t-rope-offset k-new theta past-len))
+           (q-rot (llama-apply-rope q-new theta past-len))
+           (k-rot (llama-apply-rope k-new theta past-len))
            (k-upd (kv-step-update (kv-to-4d (car layer-kv) batch-size) k-rot past-len max-seq))
            (v-upd (kv-step-update (kv-to-4d (cdr layer-kv) batch-size) v-new past-len max-seq))
            (k-rep (llama-repeat-kv (car k-upd) n-rep))
