@@ -2363,12 +2363,12 @@
     (reverse acc)
     (xa-xao-mk-eta-params (+ idx 1) n (cons (sym (cat "__xa_ep" (str idx))) acc))))
 
-;; Returns a parallel boolean mask marking parameter slots typed as effect-polymorphic `(fn ... !e)`, or `nil` if none.
+;; Returns a parallel boolean mask marking parameter slots typed as effectful or effect-polymorphic `(fn ... !cap/!e)`, or `nil` if none.
 (def xa-xao-effpoly-param-mask (rawps anyp acc)
   (if (null rawps)
     (if anyp (reverse acc) nil)
     (let* ((ef (xa-fncap-rawt-fn-eff (car rawps)))
-           (isep (and (not (null ef)) (not (null (cdr ef))))))
+           (isep (and (not (null ef)) (or (> (nth 1 ef) 0) (not (null (nth 2 ef)))))))
       (xa-xao-effpoly-param-mask (cdr rawps) (or anyp isep) (cons isep acc)))))
 
 ;; Looks up a function's capability mask from XAO module `globs` (` ?xf ` local or ` ?xc ` extern).
@@ -2384,28 +2384,53 @@
 (def xa-xao-eff-fn-arity (arg shad funs globs)
   (if (or (null (symbolp arg)) (null arg) (eq arg t))
     -1
-    (let ((nm (str arg)))
-      (if (xa-sb-has-p nm shad)
+    (let* ((nm (str arg))
+           (low (string-downcase nm)))
+      (if (or (xa-sb-has-p nm shad) (xa-sb-has-p low shad))
         -1
-        (let ((frec (xa-sb-get-val nm funs)))
+        (let ((frec (let ((h (xa-sb-get-val nm funs))) (if (null h) (xa-sb-get-val low funs) h))))
           (cond
             ((or (null frec) (null (numberp (nth 1 frec))) (< (nth 1 frec) 0))
              -1)
             ((> (xa-xao-fn-cap-mask nm globs) 0) (nth 1 frec))
             (t -1)))))))
 
-;; Wraps any direct effectful function symbol in an effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`.
+;; Builds a local eta-lambda `(lambda (__xa_ep0 ...) (fn __xa_ep0 ...))` for an eligible effectful function symbol, else returns `arg`.
+(def xa-xao-eta-wrap-fn (arg shad funs globs)
+  (let ((ar (xa-xao-eff-fn-arity arg shad funs globs)))
+    (if (>= ar 0)
+      (let ((ps (xa-xao-mk-eta-params 0 ar nil)))
+        (list 'lambda ps (cons arg ps)))
+      arg)))
+
+;; Wraps any direct effectful function symbol in an effect-typed or effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`.
 (def xa-xao-eta-wrap-call-args (args epmask shad funs globs acc)
   (if (null args)
     (reverse acc)
     (let* ((a (car args))
            (isep (and (pairp epmask) (car epmask)))
-           (ar (if isep (xa-xao-eff-fn-arity a shad funs globs) -1))
-           (na (if (>= ar 0)
-                 (let ((ps (xa-xao-mk-eta-params 0 ar nil)))
-                   (list 'lambda ps (cons a ps)))
-                 a)))
+           (na (if isep (xa-xao-eta-wrap-fn a shad funs globs) a)))
       (xa-xao-eta-wrap-call-args (cdr args) (if (pairp epmask) (cdr epmask) nil) shad funs globs (cons na acc)))))
+
+;; Wraps only the leading `npos` positional arguments of an `apply` call (leaving the trailing list argument untouched).
+(def xa-xao-eta-wrap-apply-args (args npos epmask shad funs globs acc)
+  (if (or (null args) (<= npos 0))
+    (xa-rev-prepend acc args)
+    (let* ((a (car args))
+           (isep (and (pairp epmask) (car epmask)))
+           (na (if isep (xa-xao-eta-wrap-fn a shad funs globs) a)))
+      (xa-xao-eta-wrap-apply-args (cdr args) (- npos 1) (if (pairp epmask) (cdr epmask) nil) shad funs globs (cons na acc)))))
+
+;; Looks up the effect-parameter boolean mask for an unshadowed callee `cname` when `nargs` matches (or is <= arity for `apply`).
+(def xa-xao-callee-eff-mask (cname nargs is-apply shad stypes)
+  (let ((low (string-downcase cname)))
+    (if (or (xa-sb-has-p cname shad) (xa-sb-has-p low shad) (null stypes))
+      nil
+      (let ((gh (xa-sb-get-val (cat " ?gfn:" low) stypes)))
+        (if (and (not (null gh))
+                 (if is-apply (<= nargs (xa-list-len (car gh))) (equal nargs (xa-list-len (car gh)))))
+          (xa-xao-effpoly-param-mask (car gh) nil nil)
+          nil)))))
 
 ;; Explicit-stack AST rewriter eta-wrapping direct effectful function args passed to effect-polymorphic callees in XAO units.
 (def xa-xao-eta-eval (expr shad funs globs stypes kstk)
@@ -2474,15 +2499,38 @@
                (xa-xao-eta-eval (car args) shad funs globs stypes
                  (cons (list 6 hd shad (cdr args)) kstk))))
             (t
-             (let* ((epmask
-                      (if (or (xa-sb-has-p hn shad) (null stypes)
-                              (null (xa-sb-get-val (cat " ?fneffdecl:" hn) stypes)))
-                        nil
-                        (let ((gh (xa-sb-get-val (cat " ?gfn:" hn) stypes)))
-                          (if (and (not (null gh)) (equal (xa-list-len args) (xa-list-len (car gh))))
-                            (xa-xao-effpoly-param-mask (car gh) nil nil)
-                            nil))))
-                    (args1 (if (null epmask) args (xa-xao-eta-wrap-call-args args epmask shad funs globs nil))))
+             (let* ((lowhn (string-downcase hn))
+                    (args1
+                      (cond
+                        ((and (or (equal lowhn "funcall") (equal lowhn "__xa_b_funcall"))
+                              (null (xa-sb-has-p hn shad))
+                              (null (xa-sb-has-p lowhn shad))
+                              (pairp args)
+                              (symbolp (car args))
+                              (not (null (car args))))
+                         (let* ((callee (car args))
+                                (cargs (cdr args))
+                                (epmask (xa-xao-callee-eff-mask (str callee) (xa-list-len cargs) nil shad stypes))
+                                (wcallee (xa-xao-eta-wrap-fn callee shad funs globs))
+                                (wcargs (if (null epmask) cargs (xa-xao-eta-wrap-call-args cargs epmask shad funs globs nil))))
+                           (cons wcallee wcargs)))
+                        ((and (or (equal lowhn "apply") (equal lowhn "__xa_b_apply"))
+                              (null (xa-sb-has-p hn shad))
+                              (null (xa-sb-has-p lowhn shad))
+                              (pairp args)
+                              (pairp (cdr args))
+                              (symbolp (car args))
+                              (not (null (car args))))
+                         (let* ((callee (car args))
+                                (cargs (cdr args))
+                                (npos (- (xa-list-len cargs) 1))
+                                (epmask (if (> npos 0) (xa-xao-callee-eff-mask (str callee) npos t shad stypes) nil))
+                                (wcallee (xa-xao-eta-wrap-fn callee shad funs globs))
+                                (wcargs (if (null epmask) cargs (xa-xao-eta-wrap-apply-args cargs npos epmask shad funs globs nil))))
+                           (cons wcallee wcargs)))
+                        (t
+                         (let ((epmask (xa-xao-callee-eff-mask hn (xa-list-len args) nil shad stypes)))
+                           (if (null epmask) args (xa-xao-eta-wrap-call-args args epmask shad funs globs nil)))))))
                (if (null args1)
                  (xa-xao-eta-cont expr funs globs stypes kstk)
                  (xa-xao-eta-eval (car args1) shad funs globs stypes
@@ -2699,7 +2747,9 @@
                                 (and (equal mh "__xa_data_base")
                                      (xa-xao-dbase-pin-ok-p m))
                                 (and (equal mh "__xa_type_meta")
-                                     (xa-ta-valid-meta-p m)))))))
+                                     (xa-ta-valid-meta-p m))
+                                (and (equal mh "__xa_mod_meta")
+                                     (xa-mod-valid-meta-p m)))))))
             (xa-xao-chk-ifitems (cdr xs))
             (error "Malformed XAO interface meta item")))
          ((xa-xif-item-kind-p it "xif-sig")
@@ -2861,6 +2911,7 @@
 (def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
          (mforms (xa-expand-program-if forms0 ifm))
+         (privmap (if (xa-mod-has-forms-p forms0) (cdr (xa-mod-unit-iface forms0 ifm)) nil))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
@@ -2868,7 +2919,7 @@
          (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
-         (mod1a (xa-xif-scan-unit mforms objid ifitems ifm mod0e))
+         (mod1a (xa-xif-scan-unit mforms objid ifitems ifm privmap mod0e))
          (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
                  mod1a
                  (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a)))
@@ -3151,6 +3202,7 @@
 (def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
          (mforms (xa-expand-program-if forms0 ifm))
+         (privmap (if (xa-mod-has-forms-p forms0) (cdr (xa-mod-unit-iface forms0 ifm)) nil))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
@@ -3158,7 +3210,7 @@
          (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
-         (mod1a (xa-xif-scan-unit mforms objid ifitems ifm mod0e))
+         (mod1a (xa-xif-scan-unit mforms objid ifitems ifm privmap mod0e))
          (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
                  mod1a
                  (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a)))
@@ -3561,9 +3613,13 @@
   (if (null metas)
     acc
     (let ((m (car metas)))
-      (if (equal (car m) '__xa_data_meta)
-        (xa-xif-meta-triggers (cdr metas) (xa-xif-variant-names (nth 3 m) (cons (string-downcase (str (nth 1 m))) acc)))
-        (xa-xif-meta-triggers (cdr metas) (cons (string-downcase (str (nth 1 m))) acc))))))
+      (cond
+        ((or (equal (car m) '__xa_mod_meta) (equal (car m) '__xa_data_base))
+         (xa-xif-meta-triggers (cdr metas) acc))
+        ((equal (car m) '__xa_data_meta)
+         (xa-xif-meta-triggers (cdr metas) (xa-xif-variant-names (nth 3 m) (cons (string-downcase (str (nth 1 m))) acc))))
+        (t
+         (xa-xif-meta-triggers (cdr metas) (cons (string-downcase (str (nth 1 m))) acc)))))))
 
 ;; Collect generated function names (constructors, accessors, predicates) as XIF1 `T` trigger names.
 (def xa-xif-def-triggers (defs acc)
@@ -3662,6 +3718,28 @@
   (let ((_fe (xa-fe-scan-forms-opts forms0 nil)))
     (xa-expand-modules-if-opt (xa-xif-strip-forms forms0 nil) ifm partial)))
 
+;; Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set.
+(def xa-xif-collect-type-syms (stk acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x)
+         (xa-xif-collect-type-syms rem (if (null x) acc (xa-avl-put (string-downcase (str x)) t acc))))
+        ((pairp x)
+         (xa-xif-collect-type-syms (cons (car x) (cons (cdr x) rem)) acc))
+        (t (xa-xif-collect-type-syms rem acc))))))
+
+;; Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable.
+(def xa-xif-udefs-sig-types (defs acc)
+  (if (null defs)
+    acc
+    (let ((f (car defs)))
+      (if (xa-xif-def-shape-ok-p f)
+        (xa-xif-udefs-sig-types (cdr defs) (xa-xif-collect-type-syms (xa-xif-stub-raw-types f) acc))
+        (xa-xif-udefs-sig-types (cdr defs) acc)))))
+
 ;; Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 ;; and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 (def xa-xao-iface-core (forms0 ifm pins partial) !jit
@@ -3671,6 +3749,9 @@
                     (has-mac (xa-expand-program-if forms0 ifm))
                     (has-mod (xa-xif-expand-mod-forms forms0 ifm partial))
                     (t forms0)))
+         (uif (if (xa-mod-has-forms-p forms0) (xa-mod-unit-iface forms0 ifm) (cons nil nil)))
+         (mod-metas (car uif))
+         (privmap (cdr uif))
          (tares (xa-ta-xif-expand-if mforms0 ifm))
          (mforms (car tares))
          (tmetas (cdr tares))
@@ -3682,16 +3763,22 @@
          (stbl (xa-mac-collect-bodies sd (xa-mac-collect-hdrs sd seed alltp)))
          (exp (xa-mac-expand-top-loop sd stbl (cons 1 nil) nil))
          (sdmetas (xa-xif-pick exp (list "__xa_struct_meta" "__xa_data_meta") nil))
-         (metas (xa-append-fast tmetas sdmetas))
          (mod1 (xa-scan-pre-metas sdmetas (xa-cmod-new)))
          (tt (xa-cmod-typtbl mod1))
          (stypes (if (null tt) nil (car (cdr tt))))
-         (gdefs (xa-xif-pick exp (list "defun") nil))
-         (_rsv (xa-xao-chk-reserved-defs (xa-append-fast mforms gdefs)))
+         (gdefs0 (xa-xif-pick exp (list "defun") nil))
+         (_rsv (xa-xao-chk-reserved-defs (xa-append-fast mforms gdefs0)))
+         (gpub (xa-mod-filter-pub-defs gdefs0 privmap nil nil))
+         (gdefs (car gpub))
+         (gpub-set (cdr gpub))
+         (gpub-keys (if (null privmap) nil (xa-avl-keys-stk (list gpub-set) nil)))
          (udefs (xa-xif-pick mforms (list "def" "defun") nil))
+         (sig-types (if (null privmap) nil (xa-xif-udefs-sig-types udefs nil)))
+         (pub-metas (xa-mod-filter-pub-metas (xa-append-fast tmetas sdmetas) privmap gpub-set gpub-keys sig-types nil))
+         (metas (xa-append-fast mod-metas pub-metas))
          (r1 (xa-xif-sig-lines (reverse udefs) stypes nil nil nil))
          (r2 (xa-xif-sig-lines (reverse gdefs) stypes t (cdr r1) (car r1)))
-         (trigs0 (xa-xif-def-triggers gdefs (xa-xif-meta-triggers metas nil)))
+         (trigs0 (xa-xif-def-triggers gdefs (xa-xif-meta-triggers pub-metas nil)))
          (mtrig (xa-xif-mod-triggers forms0 nil trigs0))
          (trigs (xa-xif-slash-mod-triggers trigs0 (car mtrig) (cdr mtrig)))
          (tline (xa-join-rev (cons "\n" (xa-xif-join-names trigs (list "T")))))
@@ -3915,13 +4002,14 @@
       (t mod))))
 
 ;; Expand built-in macros (`struct`/`data`/type aliases) against sibling metas and the linker's ADT tag-base pins,
-;; enforce reserved stdlib names on expanded defs (unless compiling `std_`), resolve caller and sibling aliases for
-;; Wave-2 pre-marking, and scan.
-(def xa-xif-scan-unit (forms objid items ifm mod)
+;; localize module-private generated struct/data helpers, enforce reserved stdlib names on expanded defs (unless
+;; compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+(def xa-xif-scan-unit (forms objid items ifm privmap mod)
   (let* ((_pchk (xa-check-pure-syntax forms))
          (_nchk (xa-mod-chk-nested-modimp forms))
          (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules-if forms ifm) forms))
-         (xforms (xa-expand-macros-seeded mforms (xa-append-fast ifm (xa-xif-pick-dbase-pins items nil))))
+         (xforms0 (xa-expand-macros-seeded mforms (xa-append-fast ifm (xa-xif-pick-dbase-pins items nil))))
+         (xforms (xa-mod-localize-priv-defs xforms0 privmap nil))
          (_rsv (if (equal objid "std_") t (xa-xao-chk-reserved-defs xforms)))
          (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm))))
     (->> mod
@@ -6739,8 +6827,56 @@
     acc
     (xa-xao-prescan-types (cdr units) (xa-mod-prescan-types (car units) acc))))
 
+;; Convert a list of `(__xa_mod_meta mname exps typs nullaries macs)` records into prelude-safe tuples without internal symbols.
+(def xa-xao-mod-metas-to-entries (ms acc)
+  (if (null ms)
+    (reverse acc)
+    (let ((m (car ms)))
+      (xa-xao-mod-metas-to-entries (cdr ms) (cons (cdr m) acc)))))
+
+;; Merge one unit's extracted module interfaces into the manifest-wide `seed-mods` AVL map, rejecting duplicate module names.
+(def xa-xao-merge-unit-mods (ms seen acc)
+  (if (null ms)
+    (cons seen acc)
+    (let* ((m (car ms))
+           (mnm (string-downcase (nth 1 m))))
+      (if (not (null (xa-sb-has-p mnm seen)))
+        (error (cat "Module error: duplicate module " mnm))
+        (xa-xao-merge-unit-mods (cdr ms) (xa-avl-put mnm t seen) (cons m acc))))))
+
+;; Prescan every unit in a macro-prelude manifest to collect all `(module ...)` interfaces for cross-unit `(import ...)`.
+(def xa-xao-prescan-mods (units seen acc)
+  (if (null units)
+    (reverse acc)
+    (let ((u (car units)))
+      (if (xa-mod-has-forms-p u)
+        (let* ((uif (xa-mod-unit-iface u nil))
+               (mr (xa-xao-merge-unit-mods (car uif) seen acc)))
+          (xa-xao-prescan-mods (cdr units) (car mr) (cdr mr)))
+        (xa-xao-prescan-mods (cdr units) seen acc)))))
+
+;; Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+(def xa-xao-other-mods-for-unit (forms all-mods acc)
+  (if (null all-mods)
+    (xa-mod-ifm-mods (reverse acc) nil)
+    (let* ((m (car all-mods))
+           (mnm (string-downcase (nth 1 m))))
+      (if (xa-xao-unit-defines-mod-p forms mnm)
+        (xa-xao-other-mods-for-unit forms (cdr all-mods) acc)
+        (xa-xao-other-mods-for-unit forms (cdr all-mods) (cons m acc))))))
+
+;; Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
+(def xa-xao-unit-defines-mod-p (forms mnm)
+  (if (null forms)
+    nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module")
+               (pairp (cdr f)) (symbolp (nth 1 f)) (equal (string-downcase (str (nth 1 f))) mnm))
+        t
+        (xa-xao-unit-defines-mod-p (cdr forms) mnm)))))
+
 ;; Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
-(def xa-xao-pass1-units (units uid pub-rmap uinfo-acc outer-types) !jit
+(def xa-xao-pass1-units (units uid pub-rmap uinfo-acc outer-types outer-mods) !jit
   (if (null units)
     (cons pub-rmap (reverse uinfo-acc))
     (let* ((u0 (xa-norm-vec-lits (car units)))
@@ -6749,12 +6885,13 @@
            (_chk3 (xa-umac-chk-no-xam-pre-only u0))
            (hasm (xa-mod-has-forms-p u0))
            (mod-exps (if hasm (xa-xao-unit-mod-exports u0 nil) nil))
-           (um0 (if hasm (xa-mod-enforce-privs (xa-expand-modules-with-types u0 outer-types)) u0))
+           (seed-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mods-for-unit u0 outer-mods nil) nil))
+           (um0 (if hasm (xa-mod-enforce-privs (xa-expand-modules-with-mods-opt u0 outer-types seed-mods nil)) u0))
            (um (if hasm (xa-xao-expand-priv-mod-macs um0 mod-exps) um0))
            (priv-rmap (xa-xao-collect-priv-rmap um uid nil))
            (pub-rmap1 (xa-xao-collect-pub-rmap um uid pub-rmap)))
       (xa-xao-pass1-units (cdr units) (+ uid 1) pub-rmap1
-        (cons (list uid mod-exps um priv-rmap) uinfo-acc) outer-types))))
+        (cons (list uid mod-exps um priv-rmap) uinfo-acc) outer-types outer-mods))))
 
 ;; Pass 2 of XAO macro-prelude extraction: index all unit helpers and collect all alpha-renamed exported macros.
 (def xa-xao-pass2-units (uinfos pub-rmap mset macs-acc hmap tmap raw-pair rmaps-acc)
@@ -7119,17 +7256,21 @@
     (let ((key (car keys)))
       (xa-xao-pre-type-entries (cdr keys) types (cons (list key (cdr (xa-avl-get key types))) acc)))))
 
-;; Include the header lookup in the prelude so its consumer uses the same struct field syntax as prelude extraction.
+;; Include the outer type and module headers in the prelude so consumers use the same struct field syntax and cross-unit imports as prelude extraction.
 (def xa-xao-macro-prelude (units) !jit
   (let* ((outer-types (xa-xao-prescan-types units nil))
-         (items (xa-xao-macro-prelude-with-types units outer-types)))
-    (if (and items outer-types)
-      (cons (list 'xao-pre-types (xa-xao-pre-type-entries (xa-avl-keys-stk (list outer-types) nil) outer-types nil)) items)
-      items)))
+         (outer-mods (xa-xao-prescan-mods units nil nil))
+         (items0 (xa-xao-macro-prelude-with-types units outer-types outer-mods))
+         (items1 (if (and items0 outer-mods)
+                   (cons (list 'xao-pre-mods (xa-xao-mod-metas-to-entries outer-mods nil)) items0)
+                   items0)))
+    (if (and items1 outer-types)
+      (cons (list 'xao-pre-types (xa-xao-pre-type-entries (xa-avl-keys-stk (list outer-types) nil) outer-types nil)) items1)
+      items1)))
 
 ;; Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
-(def xa-xao-macro-prelude-with-types (units outer-types) !jit
-  (let* ((p1 (xa-xao-pass1-units units 0 nil nil outer-types))
+(def xa-xao-macro-prelude-with-types (units outer-types outer-mods) !jit
+  (let* ((p1 (xa-xao-pass1-units units 0 nil nil outer-types outer-mods))
          (pub-rmap (car p1))
          (uinfos (cdr p1))
          (p2 (xa-xao-pass2-units uinfos pub-rmap nil nil nil nil (cons nil nil) nil))
@@ -7303,6 +7444,17 @@
          (xa-xao-read-pre-types (cdr entries) (xa-avl-put (string-downcase (car e)) (nth 1 e) acc))
          (error "Malformed XAO macro prelude type header"))))))
 
+;; Decode validated `(mname exps typs nullaries macs)` entries from `xao-pre-mods` back into `__xa_mod_meta` records.
+(def xa-xao-read-pre-mods (entries acc)
+  (cond
+    ((null entries) (reverse acc))
+    ((not (pairp entries)) (error "Malformed XAO macro prelude module headers"))
+    (t
+     (let ((m (cons '__xa_mod_meta (car entries))))
+       (if (xa-mod-valid-meta-p m)
+         (xa-xao-read-pre-mods (cdr entries) (cons m acc))
+         (error "Malformed XAO macro prelude module header"))))))
+
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 (def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
   (let* ((uforms (xa-norm-vec-lits unit-forms))
@@ -7314,13 +7466,20 @@
                   (error "Malformed XAO macro prelude type headers")
                   t))
          (outer-types (if has-types (xa-xao-read-pre-types (nth 1 (car prelude)) nil) nil))
-         (pitems (if has-types (cdr prelude) prelude))
+         (pitems0 (if has-types (cdr prelude) prelude))
+         (has-mods (and (pairp pitems0) (pairp (car pitems0)) (equal (car (car pitems0)) 'xao-pre-mods)))
+         (_mhdr (if (and has-mods (not (and (pairp (cdr (car pitems0))) (null (cdr (cdr (car pitems0)))))))
+                  (error "Malformed XAO macro prelude module headers")
+                  t))
+         (outer-mods (if has-mods (xa-xao-read-pre-mods (nth 1 (car pitems0)) nil) nil))
+         (pitems (if has-mods (cdr pitems0) pitems0))
          (_chk3 (xa-umac-chk-no-xam-pre-only uforms))
          (_chk3b (xa-umac-chk-no-xam-defs uforms))
          (_chk3p (xa-umac-chk-no-xam-in pitems t))
          (_nchk (xa-mod-chk-nested-modimp uforms))
          (hasm (xa-mod-has-forms-p uforms))
-         (umforms (if hasm (xa-expand-modules-with-types uforms outer-types) uforms))
+         (seed-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mods-for-unit uforms outer-mods nil) nil))
+         (umforms (if hasm (xa-expand-modules-with-mods-opt uforms outer-types seed-mods nil) uforms))
          (umchk (if hasm (xa-mod-enforce-privs umforms) umforms))
          (ufn-names (xa-xao-unit-fn-names umchk nil))
          (other-p (xa-xao-extract-other-prelude pitems unit-idx-str ufn-names nil))

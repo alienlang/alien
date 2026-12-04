@@ -3030,13 +3030,14 @@ def xa_air_l_emit_tup_retguard(v, n, st):
     btr = xa_air_l_fresh_blk("tgtr_", tail(bok))
     st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr))
     st2 = xa_air_l_open_blk(head(bl), None, None, st1)
-    lnr = xa_air_l_emit1("tgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), 3]], st2)
+    vvr = xa_air_l_emit1("tgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2)
+    lnr = xa_air_l_emit1("tgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3]], tail(vvr))
     lck = xa_air_l_emit1("tglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), n]], tail(lnr))
     __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bok), head(btr)), tail(lck))
     __th_2 = xa_air_l_open_blk(head(btr), None, ["cold"], __th_1)
     __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), __th_2)
     __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3)
-    return cons(v, __th_4)
+    return cons(head(vvr), __th_4)
 
 # Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, or `tup`) on `v`.
 def xa_air_l_emit_one_retguard_nonopt(v, gk, st):
@@ -3095,6 +3096,9 @@ def xa_air_l_emit_one_retguard_nonopt(v, gk, st):
             )(xa_air_l_emit1("sgk", "b1", "h.is", [[sym("imm-kind"), kstr], [sym("var"), v]], tail(btr)))
         )
         st2 = xa_air_l_open_blk(head(bl), None, None, st1)
+        vvr = xa_air_l_emit1("sgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", kstr]]], st2)
+        rv = head(vvr)
+        st2b = tail(vvr)
         raw_p = al_bool((not al_eq(head(gk), sym("struct"))))
         lck = (
             (
@@ -3103,23 +3107,23 @@ def xa_air_l_emit_one_retguard_nonopt(v, gk, st):
                         lambda szr:
                             xa_air_l_emit1("sglk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8 * al_wrap((nf + 2))))]], tail(szr))
                     )(xa_air_l_emit1("sgsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8]], tail(hdr)))
-            )(xa_air_l_emit1("sghd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), -5]], st2))
+            )(xa_air_l_emit1("sghd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), rv], [sym("imm-i"), -5]], st2b))
             if al_truthy(raw_p)
             else (
                 lambda lnr:
                     xa_air_l_emit1("sglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), al_wrap((nf + 1))]], tail(lnr))
-            )(xa_air_l_emit1("sgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), 3]], st2))
+            )(xa_air_l_emit1("sgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), rv], [sym("imm-i"), 3]], st2b))
         )
         st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), head(btr)), tail(lck))
         st4 = xa_air_l_open_blk(head(bt), None, None, st3)
-        t0r = xa_air_l_emit1("sgt0", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), v], [sym("imm-i"), (3 if al_truthy(raw_p) else 11)]], st4)
+        t0r = xa_air_l_emit1("sgt0", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), rv], [sym("imm-i"), (3 if al_truthy(raw_p) else 11)]], st4)
         tgr = xa_air_l_quote_eval(string_to_symbol(tsym_str), tail(t0r))
         tck = xa_air_l_emit1("sgtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr))
         __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tck), head(bok), head(btr)), tail(tck))
         __th_2 = xa_air_l_open_blk(head(btr), None, ["cold"], __th_1)
         __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), __th_2)
         __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3)
-        return cons(v, __th_4)
+        return cons(rv, __th_4)
     elif (pairp(gk) and al_eq(head(gk), sym("pvec"))):
         return xa_air_l_emit_pvec_retguard(v, st)
     elif (pairp(gk) and al_eq(head(gk), sym("tup"))):
@@ -4989,93 +4993,84 @@ def xa_air_l_uniq_param_map(kst, env, acc):
             else acc
         ))
 
-# Lower constant-index `__xa_raw_{f64,i64}_ref`: check tag/subtag/size, load and box the raw field (with
-# overflow-to-bignum for i64), or fall back to `rt_b_vec_ref`.
+# Lower constant-index `__xa_raw_{f64,i64}_ref`: check tag/subtag via `h.is`, refine to the exact raw-struct kind
+# after the subtag check, verify header size, load and box the raw field (with overflow-to-bignum for i64), or
+# fall back to `rt_b_vec_ref`.
 def xa_air_l_emit_raw_checked_ref(sub, obj_v, ci, st):
     reqb = al_wrap((16 + al_wrap((ci * 8))))
     off = al_wrap((11 + al_wrap((al_wrap((ci - 1)) * 8))))
-    wr = xa_air_l_emit1("rw", "i64", "l.val.bits", [[sym("var"), obj_v]], st)
-    tgr = xa_air_l_emit1("rtg", "i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(wr))
-    is5 = xa_air_l_emit1("r5_", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 5]], tail(tgr))
-    bh = xa_air_l_fresh_blk("rsh_", tail(is5))
-    bl = xa_air_l_fresh_blk("rsl_", tail(bh))
+    kstr = ("raw-f64-struct" if al_num_eq(sub, 120) else "raw-i64-struct")
+    kr = xa_air_l_emit1("rsk", "b1", "h.is", [[sym("imm-kind"), kstr], [sym("var"), obj_v]], st)
+    bl = xa_air_l_fresh_blk("rsl_", tail(kr))
     bf = xa_air_l_fresh_blk("rsf_", tail(bl))
     bs = xa_air_l_fresh_blk("rss_", tail(bf))
     bj = xa_air_l_fresh_blk("rsj_", tail(bs))
     st1 = xa_air_l_close_blk(xa_air_mk_term(
         "br",
-        [[sym("var"), head(is5)], [sym("blk-ref"), head(bh), None], [sym("blk-ref"), head(bs), None]],
+        [[sym("var"), head(kr)], [sym("blk-ref"), head(bl), None], [sym("blk-ref"), head(bs), None]],
         None,
         None
     ), tail(bj))
-    st2 = xa_air_l_open_blk(head(bh), None, None, st1)
-    hdrr = xa_air_l_emit1("rhdr", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), obj_v], [sym("imm-i"), -5]], st2)
-    hdr = head(hdrr)
-    subr = xa_air_l_emit1("rsub", "i64", "l.and", [[sym("var"), hdr], [sym("imm-i"), 248]], tail(hdrr))
-    iss = xa_air_l_emit1("rsb", "b1", "l.eq", [[sym("var"), head(subr)], [sym("imm-i"), sub]], tail(subr))
-    st3 = xa_air_l_close_blk(xa_air_mk_term(
-        "br",
-        [[sym("var"), head(iss)], [sym("blk-ref"), head(bl), None], [sym("blk-ref"), head(bs), None]],
-        None,
-        None
-    ), tail(iss))
-    st4 = xa_air_l_open_blk(head(bl), None, None, st3)
-    szr = xa_air_l_emit1("rsz", "i64", "l.shr", [[sym("var"), hdr], [sym("imm-i"), 8]], st4)
+    st2 = xa_air_l_open_blk(head(bl), None, None, st1)
+    vrv = xa_air_l_emit1("rsr", "val", "h.refine", [[sym("var"), obj_v], [sym("imm-fact"), ["kind", kstr]]], st2)
+    rv = head(vrv)
+    hdrr = xa_air_l_emit1("rhdr", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), rv], [sym("imm-i"), -5]], tail(vrv))
+    szr = xa_air_l_emit1("rsz", "i64", "l.shr", [[sym("var"), head(hdrr)], [sym("imm-i"), 8]], tail(hdrr))
     szok = xa_air_l_emit1("rlen", "b1", "l.uge", [[sym("var"), head(szr)], [sym("imm-i"), reqb]], tail(szr))
-    st5 = xa_air_l_close_blk(xa_air_mk_term(
+    st3 = xa_air_l_close_blk(xa_air_mk_term(
         "br",
         [[sym("var"), head(szok)], [sym("blk-ref"), head(bf), None], [sym("blk-ref"), head(bs), None]],
         None,
         None
     ), tail(szok))
-    st6 = xa_air_l_open_blk(head(bf), None, None, st5)
-    st7 = (
+    st4 = xa_air_l_open_blk(head(bf), None, None, st3)
+    st5 = (
         (
             lambda fvr:
                 (
                     lambda bpr:
                         (
-                            lambda st6a:
+                            lambda st4a:
                                 (
                                     lambda bxr:
                                         xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(bxr)]]]], None, None), tail(bxr))
-                                )(xa_air_l_emit1("fbx", "val", "l.tag", [[sym("var"), head(bpr)], [sym("imm-i"), 5]], st6a))
+                                )(xa_air_l_emit1("fbx", "val", "l.tag", [[sym("var"), head(bpr)], [sym("imm-i"), 5]], st4a))
                         )(xa_air_l_emit_0("l.store", [[sym("imm-type"), "f64"], [sym("var"), head(bpr)], [sym("imm-i"), 8], [sym("var"), head(fvr)]], tail(bpr)))
                 )(xa_air_l_emit1("fbp", "ptr", "l.alloc", [[sym("imm-i"), 16], [sym("imm-i"), 4312]], tail(fvr)))
-        )(xa_air_l_emit1("rfv", "f64", "l.load", [[sym("imm-type"), "f64"], [sym("var"), obj_v], [sym("imm-i"), off]], st6))
+        )(xa_air_l_emit1("rfv", "f64", "l.load", [[sym("imm-type"), "f64"], [sym("var"), rv], [sym("imm-i"), off]], st4))
         if al_num_eq(sub, 120)
         else (
             lambda rvr:
                 (
-                    lambda rv:
+                    lambda iv:
                         (
                             lambda shr:
                                 (
                                     lambda ovfr:
                                         (
-                                            lambda st6a:
+                                            lambda st4a:
                                                 (
                                                     lambda bo:
                                                         (
                                                             lambda bv:
                                                                 (
-                                                                    lambda st6b:
+                                                                    lambda st4b:
                                                                         (
-                                                                            lambda st6c:
+                                                                            lambda st4c:
                                                                                 (
                                                                                     lambda fwr:
                                                                                         (
-                                                                                            lambda st6d:
+                                                                                            lambda st4d:
                                                                                                 (
-                                                                                                    lambda st6e:
+                                                                                                    lambda st4e:
                                                                                                         (
                                                                                                             lambda bvr:
                                                                                                                 xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(bvr)]]]], None, None), tail(bvr))
-                                                                                                        )(xa_air_l_emit1("rbg", "val", "call.rt", [[sym("imm-sym"), "rt_i64_to_val"], [sym("var"), rv]], st6e))
-                                                                                                )(xa_air_l_open_blk(head(bv), None, ["cold"], st6d))
+                                                                                                        )(xa_air_l_emit1("rbg", "val", "call.rt", [[sym("imm-sym"), "rt_i64_to_val"], [sym("var"), iv]], st4e))
+                                                                                                )(xa_air_l_open_blk(head(bv), None, ["cold"], st4d))
                                                                                         )(xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(fwr)]]]], None, None), tail(fwr)))
-                                                                                )(xa_air_l_emit1("rfx", "val", "l.fix.word", [[sym("var"), head(shr)]], st6c))
-                                                                        )(xa_air_l_open_blk(head(bo), None, None, st6b))
+                                                                                )(xa_air_l_emit1("rfx", "val", "l.fix.word", [[sym("var"), head(shr)]], st4c))
+                                                                        )(xa_air_l_open_blk(head(bo), None, None, st4b))
                                                                 )(xa_air_l_close_blk(xa_air_mk_term(
                                                                         "br",
                                                                         [[sym("var"), head(ovfr)], [sym("blk-ref"), head(bv), None], [sym("blk-ref"), head(bo), None]],
@@ -5083,11 +5078,11 @@ def xa_air_l_emit_raw_checked_ref(sub, obj_v, ci, st):
                                                                         None
                                                                     ), tail(bv)))
                                                         )(xa_air_l_fresh_blk("rsv_", tail(bo)))
-                                                )(xa_air_l_fresh_blk("rso_", st6a))
+                                                )(xa_air_l_fresh_blk("rso_", st4a))
                                         )(xa_air_l_emit_inst(xa_air_mk_inst(
                                                 [[head(shr), "i64"], [head(ovfr), "b1"]],
                                                 "l.mul.ovf",
-                                                [[sym("var"), rv], [sym("imm-i"), 8]],
+                                                [[sym("var"), iv], [sym("imm-i"), 8]],
                                                 None,
                                                 None,
                                                 None
@@ -5095,15 +5090,15 @@ def xa_air_l_emit_raw_checked_ref(sub, obj_v, ci, st):
                                 )(xa_air_l_fresh_val("rov_", tail(shr)))
                         )(xa_air_l_fresh_val("rsh_", tail(rvr)))
                 )(head(rvr))
-        )(xa_air_l_emit1("rrv", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), obj_v], [sym("imm-i"), off]], st6))
+        )(xa_air_l_emit1("rrv", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), rv], [sym("imm-i"), off]], st4))
     )
-    st8 = xa_air_l_open_blk(head(bs), None, ["cold"], st7)
-    cir = xa_air_l_emit_int(ci, st8)
+    st6 = xa_air_l_open_blk(head(bs), None, ["cold"], st5)
+    cir = xa_air_l_emit_int(ci, st6)
     svr = xa_air_l_emit1("rsv", "val", "call.rt", [[sym("imm-sym"), "rt_b_vec_ref"], [sym("var"), obj_v], [sym("var"), head(cir)]], tail(cir))
-    st9 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(svr)]]]], None, None), tail(svr))
-    resr = xa_air_l_fresh_val("rr_", st9)
-    st10 = xa_air_l_open_blk(head(bj), [[head(resr), "val", None]], None, tail(resr))
-    return cons(head(resr), st10)
+    st7 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(svr)]]]], None, None), tail(svr))
+    resr = xa_air_l_fresh_val("rr_", st7)
+    st8 = xa_air_l_open_blk(head(bj), [[head(resr), "val", None]], None, tail(resr))
+    return cons(head(resr), st8)
 
 # Return true when every byte of `s` from index `i` through `n - 1` is 7-bit ASCII (< 128).
 def xa_air_l_symcase_ascii_p(s, i, n):
@@ -5734,7 +5729,8 @@ def xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, st):
                 )(xa_air_l_emit_t(st0))
         )(xa_sb_get_val(t_arm, ab_map))
     )
-    nmr = xa_air_l_emit1("csnm", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), subj], [sym("imm-i"), 5]], st1)
+    subjr = xa_air_l_emit1("cssr", "val", "h.refine", [[sym("var"), subj], [sym("imm-fact"), ["kind", "symbol"]]], st1)
+    nmr = xa_air_l_emit1("csnm", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), head(subjr)], [sym("imm-i"), 5]], tail(subjr))
     nm = head(nmr)
     lnr = xa_air_l_emit1("csln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), nm], [sym("imm-i"), 6]], tail(nmr))
     ln = head(lnr)
@@ -7075,12 +7071,13 @@ def xa_air_l_emit_raw_struct_p(v, sub, nf, tag_sym, in_tail, want_mv, rem, st):
     bj = xa_air_l_fresh_blk("rsj_", tail(bf))
     st1 = xa_air_l_close_blk(xa_air_l_br_term(head(kr), head(bl), head(bf), tail(bj)), tail(bj))
     st2 = xa_air_l_open_blk_mut(head(bl), None, None, st1)
-    hdr = xa_air_l_emit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), -5]], st2)
+    vvr = xa_air_l_emit1("rsv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", kind_str]]], st2)
+    hdr = xa_air_l_emit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), -5]], tail(vvr))
     szr = xa_air_l_emit1("rsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8]], tail(hdr))
     lck = xa_air_l_emit1("rlk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8 * al_wrap((nf + 2))))]], tail(szr))
     st3 = xa_air_l_close_blk(xa_air_l_br_term(head(lck), head(bt), head(bf), tail(lck)), tail(lck))
     st4 = xa_air_l_open_blk_mut(head(bt), None, None, st3)
-    t0r = xa_air_l_emit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), v], [sym("imm-i"), 3]], st4)
+    t0r = xa_air_l_emit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), head(vvr)], [sym("imm-i"), 3]], st4)
     tgr = xa_air_l_quote_eval(tag_sym, tail(t0r))
     tck = xa_air_l_emit1("rtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr))
     st5 = xa_air_l_close_blk(xa_air_l_br_term(head(tck), head(bok), head(bf), tail(tck)), tail(tck))
@@ -7308,12 +7305,13 @@ def xa_air_l_cont(vres, kstk, st):
             bt = xa_air_l_fresh_blk("rst_", tail(bl))
             st1 = xa_air_l_close_blk(xa_air_l_br_term(head(kr), head(bl), fb, tail(bt)), tail(bt))
             st2 = xa_air_l_open_blk_mut(head(bl), None, None, st1)
-            hdr = xa_air_l_emit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), va], [sym("imm-i"), -5]], st2)
+            vvr = xa_air_l_emit1("rsv", "val", "h.refine", [[sym("var"), va], [sym("imm-fact"), ["kind", kind_str]]], st2)
+            hdr = xa_air_l_emit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), -5]], tail(vvr))
             szr = xa_air_l_emit1("rsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8]], tail(hdr))
             lck = xa_air_l_emit1("rlk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8 * al_wrap((nf + 2))))]], tail(szr))
             st3 = xa_air_l_close_blk(xa_air_l_br_term(head(lck), head(bt), fb, tail(lck)), tail(lck))
             st4 = xa_air_l_open_blk_mut(head(bt), None, None, st3)
-            t0r = xa_air_l_emit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), va], [sym("imm-i"), 3]], st4)
+            t0r = xa_air_l_emit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), head(vvr)], [sym("imm-i"), 3]], st4)
             tgr = xa_air_l_quote_eval(tag_sym, tail(t0r))
             tck = xa_air_l_emit1("rtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr))
             st5 = xa_air_l_close_blk(xa_air_l_br_term(head(tck), tb, fb, tail(tck)), tail(tck))
@@ -9151,11 +9149,7 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
             cspec = (None if ((chit is None) or (tail(chit) is None)) else tail(chit))
             dcaps0 = (None if (cspec is None) else head(cspec))
             need_io = (
-                (
-                    traced_p
-                    if al_truthy(traced_p)
-                    else (al_bool((al_len(fname) < 7)) or al_bool((not al_equal(al_sub(fname, 0, 7), "xa-std-"))))
-                )
+                (traced_p if al_truthy(traced_p) else al_bool((not al_truthy(xa_trace_std_helper_p(fname)))))
                 if (not (tfn is None))
                 else None
             )
@@ -10146,25 +10140,28 @@ def xa_air_l_cw_thread(steps, env, ks, vs, ctx):
         return xa_air_l_cw_run(ks, vs, ctx)
     else:
         step = head(steps)
-        hd = (head(step) if pairp(step) else step)
-        eargs = (tail(step) if pairp(step) else None)
-        argc = al_wrap((xa_list_len(eargs) + 1))
-        k1 = cons([sym("thread"), tail(steps), env], ks)
-        if ((hd is None) or (not symbolp(hd))):
-            return xa_air_l_cw_run(xa_air_l_cw_push_args(cons(hd, eargs), env, cons([sym("popn"), al_wrap((argc + 1)), sym("none")], k1)), vs, ctx)
+        if (pairp(step) and (not al_truthy(xa_air_proper_list_p(step)))):
+            return xa_air_l_cw_run(ks, cons(sym("none"), xa_air_l_cw_drop(vs, 1)), ctx)
         else:
-            hn = symbol_to_string(hd)
-            if al_truthy(xa_bi_alias_p(hn)):
-                return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("bit"), xa_bi_name(hn), argc], k1)), vs, ctx)
-            elif al_truthy(xa_sb_has_p(hn, head(env))):
-                return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("popn"), argc, sym("none")], k1)), vs, ctx)
-            elif al_truthy(xa_sb_has_p(hn, nth(1, ctx))):
-                if al_num_eq(argc, nth(0, xa_sb_get_val(hn, nth(1, ctx)))):
-                    return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("callt"), hn, argc], k1)), vs, ctx)
-                else:
-                    return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("popn"), argc, sym("none")], k1)), vs, xa_air_l_cw_escape(hn, ctx))
+            hd = (head(step) if pairp(step) else step)
+            eargs = (tail(step) if pairp(step) else None)
+            argc = al_wrap((xa_list_len(eargs) + 1))
+            k1 = cons([sym("thread"), tail(steps), env], ks)
+            if ((hd is None) or (not symbolp(hd))):
+                return xa_air_l_cw_run(xa_air_l_cw_push_args(cons(hd, eargs), env, cons([sym("popn"), al_wrap((argc + 1)), sym("none")], k1)), vs, ctx)
             else:
-                return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("bit"), hn, argc], k1)), vs, ctx)
+                hn = symbol_to_string(hd)
+                if al_truthy(xa_bi_alias_p(hn)):
+                    return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("bit"), xa_bi_name(hn), argc], k1)), vs, ctx)
+                elif al_truthy(xa_sb_has_p(hn, head(env))):
+                    return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("popn"), argc, sym("none")], k1)), vs, ctx)
+                elif al_truthy(xa_sb_has_p(hn, nth(1, ctx))):
+                    if al_num_eq(argc, nth(0, xa_sb_get_val(hn, nth(1, ctx)))):
+                        return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("callt"), hn, argc], k1)), vs, ctx)
+                    else:
+                        return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("popn"), argc, sym("none")], k1)), vs, xa_air_l_cw_escape(hn, ctx))
+                else:
+                    return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("bit"), hn, argc], k1)), vs, ctx)
 
 # Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 # function (a direct call site, or an escape on an arity mismatch), then builtin.
@@ -10214,7 +10211,7 @@ def xa_air_l_cw_ev_list(e, env, ks, vs, ctx):
         elif al_equal(hn, "quote"):
             return xa_air_l_cw_run(ks, cons((xa_air_l_cw_datum_kind(head(args)) if al_num_eq(argc, 1) else sym("none")), vs), ctx)
         elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_vec_lit")):
-            return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, [sym("s"), sym("tup"), argc]], ks)), vs, ctx)
+            return xa_air_l_cw_run(ks, cons([sym("s"), sym("tup"), argc], vs), ctx)
         elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_uniq")):
             if (argc >= 2):
                 return xa_air_l_cw_ev(nth(1, args), env, ks, vs, ctx)

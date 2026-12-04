@@ -1457,6 +1457,12 @@
              (p19 (fx+ p18 l-cc))
              (p20 (fx+ p19 l-bt)))
         (cond
+          ((not (fx= (fxand flags -32) 0))
+           (error "Malformed XAO7 flags"))
+          ((fx= l-id 0)
+           (error "Malformed XAO7 empty obj_id"))
+          ((and is-a64 (not (fx= (fxand l-tb 3) 0)))
+           (error "Malformed XAO7 AArch64 .text length (not a multiple of 4)"))
           ((or (not (fx= (fxand l-tr 7) 0)) (not (fx= (fxand l-cr 7) 0)))
            (error "Malformed XAO7 relocation table length"))
           ((not (fx= p20 n)) (error "Corrupted XAO7 payload length mismatch"))
@@ -1497,12 +1503,19 @@
                ute)
              nil)))))))
 
+;; Decode an XAO7 binary payload, converting decoder errors into `(values nil err)` instead of raising.
+(def xal-decode-xao2-safe ((raw str)) !try
+  (let ((r (xa-try (lambda () (bind (o e) (xal-decode-xao2 raw) (cons o e))))))
+    (if (eq (at r 0) 'ok)
+      (values (car (at r 1)) (cdr (at r 1)))
+      (values nil (str (at r 1))))))
+
 ;; Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO7 payload.
 (def xal-load-xao2-file ((key str) (path str)) (!fs-ro !try)
   (let ((raw (xal-read-authentic key path)))
     (if (null raw)
       (values nil (cat "Missing or unauthenticated XAO2 cache file: " path))
-      (xal-decode-xao2 raw))))
+      (xal-decode-xao2-safe raw))))
 
 ;;; XAO1 ASCII Serializer (canonical format matching xa_xao_builder)
 ;; Unpack length-prefixed external relocation symbol strings into a 2-level 256-way vector.
@@ -1781,6 +1794,7 @@
                               (n2 (xal-unesc-slice s b0 b1))
                               (n3 (xal-unesc-slice s c0 c1)))
                           (if (and ok
+                                (fx>= ar 0)
                                 (not (null n1))
                                 (not (null n2))
                                 (not (null n3)))
@@ -1886,7 +1900,25 @@
         (cat "Object " obj-id ": " kind " " sym " offset " (str off) " out of range")
         (xal-check-defs-bounds (cdr defs) sec-len disallow-empty kind obj-id)))))
 
-;; Validate section sizes, arch/reloc consistency, and def bounds, then build the packed XaoObject.
+;; Verify every parsed XAO1 text/cdata relocation offset lies within the section bounds (preventing 32-bit wraparound).
+(def xal-check-rels-bounds ((rels (list xal-IntStrPair)) (sec-len i64) (is-a64 bool) (is-cdata bool) (obj-id str))
+  (if (null rels)
+    nil
+    (let* ((r (car rels))
+           (raw (car r))
+           (kind (if (and is-a64 (not is-cdata)) (fxshr raw 29) 0))
+           (off (if (and is-a64 (not is-cdata)) (fxand raw 536870911) raw))
+           (need (cond (is-cdata 8) ((and is-a64 (fx= kind 3)) 8) (t 4)))
+           (tag
+             (cond
+               (is-cdata "CDATA_REL64")
+               (is-a64 "TEXT_REL_A64")
+               (t "TEXT_REL32"))))
+      (if (or (fx< off 0) (fx> (fx+ off need) sec-len))
+        (cat "Object " obj-id ": " tag " offset out of range")
+        (xal-check-rels-bounds (cdr rels) sec-len is-a64 is-cdata obj-id)))))
+
+;; Validate section sizes, arch/reloc consistency, and def/reloc bounds, then build the packed XaoObject.
 (def xal-xao1-finish ((st vec) (saw-end bool))
   (let* ((obj-id (at st 0))
          (init-sym (at st 1))
@@ -1902,9 +1934,11 @@
          (saw-a64-rel (at st 24))
          (saw-x64-rel (at st 25))
          (tdefs (reverse (at st 4)))
+         (trels (reverse (at st 5)))
          (gdefs (reverse (at st 8)))
          (mdefs (reverse (at st 11)))
          (cdefs (reverse (at st 14)))
+         (crels (reverse (at st 15)))
          (exps (reverse (at st 16)))
          (btbl (reverse (at st 27)))
          (ute (at st 28))
@@ -1926,7 +1960,13 @@
                               e4
                               (let* ((cmap (if (and (null exps) (null btbl)) (map) (xal-build-cdata-off-map cdefs (map))))
                                      (e5 (xal-check-exports-bounds exps cmap (len cb) obj-id)))
-                                (if e5 e5 (xal-check-btbl-bounds btbl cmap (len cb) obj-id)))))))))))))))
+                                (if e5
+                                  e5
+                                  (let ((e6 (xal-check-btbl-bounds btbl cmap (len cb) obj-id)))
+                                    (if e6
+                                      e6
+                                      (let ((e7 (xal-check-rels-bounds trels (len tb) is-a64 nil obj-id)))
+                                        (if e7 e7 (xal-check-rels-bounds crels (len cb) is-a64 t obj-id)))))))))))))))))))
     (cond
       ((null obj-id) (values nil "Missing XAO1 header"))
       ((null saw-end)
@@ -1958,10 +1998,10 @@
       (t
        (let* ((obj0 (xal-build-obj-full
                       obj-id init-sym nil
-                      tb tdefs (reverse (at st 5))
+                      tb tdefs trels
                       gb gdefs
                       mb mdefs
-                      cb cdefs (reverse (at st 15))
+                      cb cdefs crels
                       exps
                       is-a64
                       btbl
@@ -1999,7 +2039,7 @@
       (cond
         ((equal tag "TEXT_REL32")
          (bind (off sym ok) (xal-parse-rel-args text r0 l1)
-           (if ok
+           (if (and ok (fx>= off 0) (fx<= off 268435456))
              (values (put (put st 5 (cons (cons off sym) (at st 5))) 25 t) nil nil)
              (values nil nil (cat "Line " (str lineno) ": malformed TEXT_REL32")))))
         ((equal tag "TEXT_REL_A64_CALL26")
@@ -2037,7 +2077,7 @@
              (values nil nil (cat "Line " (str lineno) ": malformed CDATA_DEF")))))
         ((equal tag "CDATA_REL64")
          (bind (off sym ok) (xal-parse-rel-args text r0 l1)
-           (if ok
+           (if (and ok (fx>= off 0) (fx<= off 268435456))
              (values (put st 15 (cons (cons off sym) (at st 15))) nil nil)
              (values nil nil (cat "Line " (str lineno) ": malformed CDATA_REL64")))))
         ((equal tag "GDATA_DEF")
@@ -2106,9 +2146,12 @@
         ((equal tag "END")
          (values st t nil))
         ((equal tag "XAO1")
-         (if (fx>= r0 l1)
-           (values nil nil (cat "Line " (str lineno) ": XAO1 missing obj_id"))
-           (values (put st 0 (sub text r0 l1)) nil nil)))
+         (cond
+           ((not (null (at st 0)))
+            (values nil nil (cat "Line " (str lineno) ": Duplicate XAO1 directive")))
+           ((fx>= r0 l1)
+            (values nil nil (cat "Line " (str lineno) ": XAO1 missing obj_id")))
+           (t (values (put st 0 (sub text r0 l1)) nil nil))))
         ((equal tag "INIT")
          (let ((v (if (fx>= r0 l1) "" (sub text r0 l1))))
            (values (put st 1 (if (or (equal v "") (equal v "NONE")) nil v)) nil nil)))
@@ -5448,7 +5491,7 @@
                   (raws-map (get raws-map p))
                   (t nil))))
       (bind (obj err) (if raw
-                         (xal-decode-xao2 raw)
+                         (xal-decode-xao2-safe raw)
                          (xal-load-xao2-file key p))
         (if err
           (values nil err)
@@ -5563,18 +5606,19 @@
                  (and (fx< (string-find rel "/" 0) 0)
                       (not (xal-bad-rel-segs-p rel 0 (len rel) 0))))))))))
 
-;; Decode and validate each object path. Reuse the existence stat to estimate authentication work.
-;; The capped estimate changes only scheduling; the reader still authenticates the bytes it reads.
-(def- xal-dec-plan-paths ((buf str) (pos i64) (n i64) (rem i64) (cache-dir str) (acc xal-StrList) (bytes-left i64)) !fs-ro
+;; Decode and validate each object path, reporting a cache miss if any path lies outside cache-dir
+;; (e.g. after moving or copying a cache directory) or is absent/inaccessible. Reuses the stat size
+;; to estimate authentication work; the reader still authenticates the bytes it reads.
+(def- xal-dec-plan-paths ((buf str) (pos i64) (n i64) (rem i64) (cache-dir str) (acc xal-StrList) (bytes-left i64)) (!fs-ro !try)
   (cond
     ((fx<= rem 0)
-     (if (fx= pos n) (values (reverse acc) t (fx= bytes-left 0)) (error "Trailing bytes in _plan_v2.bin")))
-    ((fx>= pos n) (error "Truncated _plan_v2.bin"))
+     (if (fx= pos n) (values (reverse acc) t (fx= bytes-left 0)) (values nil nil nil)))
+    ((fx>= pos n) (values nil nil nil))
     (t
      (bind (p np) (xal-read-str-at buf pos)
        (if (not (xal-valid-plan-path-p p cache-dir))
-         (error (cat "Unsafe path in _plan_v2.bin: " p))
-         (let ((st (sys-stat p)))
+         (values nil nil nil)
+         (let ((st (xal-stat-quiet p)))
            (if (null st)
              (values nil nil nil)
              (let* ((size (car st))
@@ -5758,12 +5802,12 @@
     ((fx> (len (at (car sums) 6)) 0) t)
     (t (xal-any-imports-p (cdr sums)))))
 
-;; Index '<module>/<fn>' global definitions by module prefix for fast import extern expansion.
+;; Index '<module>/<fn>' global definitions by module prefix (supporting hierarchical modules a/b/fn) for fast import extern expansion.
 (def xal-build-mod-sig-map-loop ((keys xal-StrList) (gmap xal-IntMap) (umap xal-IntMap) (cmap xal-IntMap) (msm (map str (list xal-StrAnyPair)))) -> (map str (list xal-StrAnyPair))
   (if (null keys)
     msm
     (let* ((k (car keys))
-           (sl (string-find k "/" 0)))
+           (sl (xal-xif-last-slash k 0 (len k) -1)))
       (if (fx<= sl 0)
         (xal-build-mod-sig-map-loop (cdr keys) gmap umap cmap msm)
         (let* ((mname (sub k 0 sl))
@@ -5870,7 +5914,26 @@
 (def xal-xif-unesc-line ((s str) (a i64) (b i64))
   (if (fx>= a b) nil (xal-xif-unesc-line-loop s a b a nil)))
 
-;; Validate that an unescaped XIF1 'M' payload parses as one __xa_struct_meta, __xa_data_meta, or 5-elem __xa_type_meta form.
+;; Check that xs is a proper list of non-empty strings (for validating __xa_mod_meta export/nullary/macro lists).
+(def xal-xif-str-list-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (stringp (car xs)) (fx> (len (car xs)) 0))
+     (xal-xif-str-list-p (cdr xs)))
+    (t nil)))
+
+;; Check that xs is a proper list of (non-empty-string . non-neg-int) pairs (for validating __xa_mod_meta type lists).
+(def xal-xif-typ-list-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (let ((e (car xs)))
+       (if (and (pairp e) (stringp (car e)) (fx> (len (car e)) 0) (numberp (cdr e)) (fx>= (cdr e) 0))
+         (xal-xif-typ-list-p (cdr xs))
+         nil)))
+    (t nil)))
+
+;; Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
 (def xal-xif-valid-meta-p ((m str)) -> bool
   (let ((r (try-parse-lisp m)))
     (if (not (eq (at r 0) 'ok))
@@ -5878,16 +5941,36 @@
       (let ((fs (at r 1)))
         (and (pairp fs) (null (cdr fs))
              (let ((f (car fs)))
-               (and (pairp f) (symbolp (car f))
+               (and (pairp f) (xal-xif-proper-list-p f) (symbolp (car f))
                     (let ((h (string-downcase (str (car f)))))
                       (cond
-                        ((or (equal h "__xa_struct_meta") (equal h "__xa_data_meta")) t)
-                        ((equal h "__xa_type_meta")
-                         (and (pairp (cdr f)) (pairp (cdr (cdr f)))
-                              (pairp (cdr (cdr (cdr f)))) (pairp (cdr (cdr (cdr (cdr f)))))
-                              (null (cdr (cdr (cdr (cdr (cdr f))))))
+                        ((equal h "__xa_struct_meta")
+                         (and (fx>= (xal-list-len f) 4)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
-                              (numberp (nth 2 f)) (fx>= (nth 2 f) 0)))
+                              (numberp (nth 2 f)) (not (f64p (nth 2 f))) (>= (nth 2 f) 0)
+                              (xal-xif-proper-list-p (nth 3 f))))
+                        ((equal h "__xa_data_meta")
+                         (and (fx>= (xal-list-len f) 4)
+                              (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
+                              (numberp (nth 2 f)) (not (f64p (nth 2 f)))
+                              (xal-xif-proper-list-p (nth 3 f))))
+                        ((equal h "__xa_data_base")
+                         (and (fx= (xal-list-len f) 3)
+                              (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
+                              (numberp (nth 2 f)) (not (f64p (nth 2 f)))
+                              (>= (nth 2 f) 1000) (< (nth 2 f) 6401000)
+                              (fx= (fxmod (fx- (nth 2 f) 1000) 64) 0)))
+                        ((equal h "__xa_type_meta")
+                         (and (fx= (xal-list-len f) 5)
+                              (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
+                              (numberp (nth 2 f)) (not (f64p (nth 2 f))) (>= (nth 2 f) 0)))
+                        ((equal h "__xa_mod_meta")
+                         (and (fx= (xal-list-len f) 6)
+                              (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
+                              (xal-xif-str-list-p (nth 2 f))
+                              (xal-xif-typ-list-p (nth 3 f))
+                              (xal-xif-str-list-p (nth 4 f))
+                              (xal-xif-str-list-p (nth 5 f))))
                         (t nil))))))))))
 
 ;; Check that xs is a proper list of non-nil symbols (generic/effect-polymorphic def header params).
@@ -5905,8 +5988,8 @@
     ((pairp xs) (xal-xif-proper-list-p (cdr xs)))
     (t nil)))
 
-;; Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared signature name.
-(def xal-xif-valid-stub-p ((name str) (stub str)) -> bool
+;; Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name, with optional expected arity (`< 0` skips arity match).
+(def xal-xif-valid-stub-ar-p ((name str) (ar i64) (stub str)) -> bool
   (let ((r (try-parse-lisp stub)))
     (if (not (eq (at r 0) 'ok))
       nil
@@ -5917,6 +6000,8 @@
                     (let ((h (string-downcase (str (car f)))))
                       (or (equal h "def") (equal h "defun")))
                     (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f))))
+                    (xal-xif-proper-list-p (nth 2 f))
+                    (or (fx< ar 0) (fx= (xal-list-len (nth 2 f)) ar))
                     (let ((hdr (nth 1 f)))
                       (cond
                         ((and (symbolp hdr) (not (null hdr)))
@@ -5925,6 +6010,10 @@
                               (pairp (cdr hdr)) (xal-xif-sym-list-p (cdr hdr)))
                          (equal (string-downcase (str (car hdr))) (string-downcase name)))
                         (t nil))))))))))
+
+;; Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name with proper parameter list.
+(def xal-xif-valid-stub-p ((name str) (stub str)) -> bool
+  (xal-xif-valid-stub-ar-p name -1 stub))
 
 ;;; S line body "name arity stub": returns (vec name arity stub-text) or nil
 (def xal-xif-parse-sig ((body str))
@@ -5942,51 +6031,55 @@
              (if (or (null nm) (null stub))
                nil
                (bind (ar ok) (xal-parse-int-slice body (fx+ s1 1) s2)
-                 (if (and ok (fx>= ar 0) (xal-xif-valid-stub-p nm stub))
+                 (if (and ok (fx>= ar 0) (xal-xif-valid-stub-ar-p nm ar stub))
                    (vec nm ar stub)
                    nil))))))))))
 
 ;;; Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
-(def xal-xif-parse-loop ((text str) (pos i64) (n i64) (trigs xal-StrList) (metas xal-StrList) (sigs xal-VecList))
+(def xal-xif-parse-loop ((text str) (pos i64) (n i64) (seen-t bool) (trigs xal-StrList) (metas xal-StrList) (sigs xal-VecList))
   (if (fx>= pos n)
     (values (vec trigs (reverse metas) (reverse sigs)) nil)
     (let* ((e (xal-xif-line-end text pos n))
            (nxt (fx+ e 1)))
       (if (fx= e pos)
-        (xal-xif-parse-loop text nxt n trigs metas sigs)
+        (xal-xif-parse-loop text nxt n seen-t trigs metas sigs)
         (let ((c (at text pos)))
           (cond
             ((and (fx> (fx- e pos) 1) (fx= (at text (fx+ pos 1)) 32))
              (cond
                ((fx= c 84)
-                (bind (ts terr) (xal-xif-split-sp text (fx+ pos 2) e (fx+ pos 2) nil)
-                  (if terr
-                    (values nil terr)
-                    (xal-xif-parse-loop text nxt n ts metas sigs))))
+                (if seen-t
+                  (values nil "Duplicate interface trigger line")
+                  (bind (ts terr) (xal-xif-split-sp text (fx+ pos 2) e (fx+ pos 2) nil)
+                    (if terr
+                      (values nil terr)
+                      (xal-xif-parse-loop text nxt n t ts metas sigs)))))
                ((fx= c 77)
                 (let ((m (xal-xif-unesc-line text (fx+ pos 2) e)))
                   (if (and m (xal-xif-valid-meta-p m))
-                    (xal-xif-parse-loop text nxt n trigs (cons m metas) sigs)
+                    (xal-xif-parse-loop text nxt n seen-t trigs (cons m metas) sigs)
                     (values nil "Malformed interface metadata line"))))
                ((fx= c 83)
                 (let ((sg (xal-xif-parse-sig (sub text (fx+ pos 2) e))))
                   (if sg
-                    (xal-xif-parse-loop text nxt n trigs metas (cons sg sigs))
+                    (xal-xif-parse-loop text nxt n seen-t trigs metas (cons sg sigs))
                     (values nil "Malformed interface signature line"))))
                (t (values nil "Unknown interface line"))))
             ((and (fx= c 84) (fx= (fx- e pos) 1))
-             (xal-xif-parse-loop text nxt n nil metas sigs))
+             (if seen-t
+               (values nil "Duplicate interface trigger line")
+               (xal-xif-parse-loop text nxt n t nil metas sigs)))
             (t (values nil "Unknown interface line"))))))))
 
 ;; Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
 (def xal-xif-parse ((text str))
   (if (not (string-eq-at text 0 "XIF1\n"))
     (values nil "Invalid interface header")
-    (xal-xif-parse-loop text 5 (len text) nil nil nil)))
+    (xal-xif-parse-loop text 5 (len text) nil nil nil nil)))
 
 ;; Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
 (def xal-xif-path ((cache-dir str) (comp-key str) (h16 str)) -> str
-  (xal-path-join cache-dir (cat "xif_" (xal-hash16-multi (list comp-key "xif3" h16)) ".xif")))
+  (xal-path-join cache-dir (cat "xif_" (xal-hash16-multi (list comp-key "xif5" h16)) ".xif")))
 
 ;; Check whether a byte is a true parse-lisp delimiter (whitespace 9/10/13/32 or syntax delimiters).
 (def xal-prescan-delim-p ((c i64)) -> bool
@@ -6462,9 +6555,10 @@
         (xal-dbase-alloc (fxmod (fx+ h 1) 100000) (fx+ cnt 1) taken)
         base))))
 
-;; (name . base) of an XIF1 `__xa_data_meta` metadata text, or nil for any other meta.
+;; (name . base) of an XIF1 `__xa_data_meta` or private `__xa_data_base` metadata text, or nil for any other meta.
 (def xal-dbase-meta-nb ((m str))
-  (if (not (string-eq-at m 0 "(__xa_data_meta"))
+  (if (not (or (string-eq-at m 0 "(__xa_data_meta")
+               (string-eq-at m 0 "(__xa_data_base")))
     nil
     (let ((r (try-parse-lisp m)))
       (if (not (eq (at r 0) 'ok))
@@ -6522,78 +6616,104 @@
 
 ;; Plan one interface re-derivation round. Mode 'pin re-derives every pinned unit from its pins alone (its isolated
 ;; phase-1 interface with whole-program ADT tag bases, never sibling metas); mode 'rest re-derives every unit whose
-;; struct/data metas reference a sibling trigger with the sibling metas of `ictx`, plus its pins when pinned. Cached
-;; refined interfaces are keyed by the header key + items, else an 'iface job carries the items. Returns
-;; (values jobs plan), plan a list of (idx . ('hit . text)) / (idx . ('miss . path)).
-(def xal-xif-refine-plan (idx mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map jobs plan) (!fs-ro !try)
+;; struct/data metas reference a sibling trigger or that imports sibling modules and publishes an interface, skipping
+;; units whose effective item string is unchanged from `prev-items`. Returns (values jobs plan next-prev-items).
+(def xal-xif-refine-plan (idx mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items jobs plan) (!fs-ro !try)
   (if (null paths)
-    (values (reverse jobs) (reverse plan))
+    (values (reverse jobs) (reverse plan) prev-items)
     (let* ((rec (get imap idx))
            (sum (car sums))
            (pin (map-get-or pins idx ""))
-           (sib (if (and (not (eq mode 'pin)) rec (xal-xif-sd-needs-refine-p idx rec ictx))
+           (has-iface (and rec (or (not (null (at rec 1))) (not (null (at rec 2))))))
+           (needs-sib (and (not (eq mode 'pin))
+                           rec
+                           (or (xal-xif-sd-needs-refine-p idx rec ictx)
+                               (and has-iface (fx> (len (at sum 6)) 0)))))
+           (sib (if needs-sib
                   (xal-xif-meta-text-for idx (at sum 5) (at sum 10) (at sum 6) ictx)
                   ""))
            (items (cond
                     ((eq mode 'pin) (xal-xif-items-with-pins "" pin))
                     ((fx= (len sib) 0) "")
-                    (t (xal-xif-items-with-pins sib pin)))))
-      (if (fx= (len items) 0)
+                    (t (xal-xif-items-with-pins sib pin))))
+           (unchanged (and (not (eq mode 'pin))
+                           (fx> (len items) 0)
+                           (equal (map-get-or prev-items idx "") items))))
+      (if (or (fx= (len items) 0) unchanged)
         (xal-xif-refine-plan (fx+ idx 1) mode pins imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
-          comp-key cache-dir compiler-bin secret src-map jobs plan)
+          comp-key cache-dir compiler-bin secret src-map prev-items jobs plan)
         (let* ((p (car paths))
                (h16 (car hashes))
                (cached-src (if src-map (get src-map idx) nil))
-               (src (if cached-src cached-src (xal-read-matching-source p h16))))
+               (src (if cached-src cached-src (xal-read-matching-source p h16)))
+               (nprev (if (eq mode 'pin) prev-items (put prev-items idx items))))
           (bind (hkey _may) (xal-iface-header-key src h16)
-            (let* ((xp (xal-xif-path cache-dir comp-key (xal-hash16-multi (list "xifr1" hkey items))))
+            (let* ((xp (xal-xif-path cache-dir comp-key (xal-hash16-multi (list "xifr3" hkey items))))
                    (txt (xal-read-authentic secret xp)))
               (if txt
                 (xal-xif-refine-plan (fx+ idx 1) mode pins imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
-                  comp-key cache-dir compiler-bin secret src-map jobs (cons (cons idx (cons 'hit txt)) plan))
+                  comp-key cache-dir compiler-bin secret src-map nprev jobs (cons (cons idx (cons 'hit txt)) plan))
                 (xal-xif-refine-plan (fx+ idx 1) mode pins imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
-                  comp-key cache-dir compiler-bin secret src-map
+                  comp-key cache-dir compiler-bin secret src-map nprev
                   (cons (vec 'iface compiler-bin p items (vec cache-dir idx h16 (car orig-paths)) xp (car sizes) secret) jobs)
                   (cons (cons idx (cons 'miss xp)) plan))))))))))
 
-;; Parse every planned refined interface (authenticating misses just written) into the index->interface map.
-(def xal-xif-refine-load (plan imap secret) (!fs-ro !try)
+;; Parse every planned refined interface (authenticating misses just written) into the index->interface map,
+;; tracking whether any unit's parsed interface changed.
+(def xal-xif-refine-load (plan imap secret changed) (!fs-ro !try)
   (if (null plan)
-    (values imap nil)
+    (values imap nil changed)
     (let* ((idx (car (car plan)))
            (ent (cdr (car plan)))
            (txt (if (eq (car ent) 'hit) (cdr ent) (xal-read-authentic secret (cdr ent)))))
       (if (null txt)
-        (values nil (cat "Cannot read refined module interface: " (cdr ent)))
+        (values nil (cat "Cannot read refined module interface: " (cdr ent)) nil)
         (bind (rec perr) (xal-xif-parse txt)
           (if perr
-            (values nil (cat perr ": refined interface"))
-            (xal-xif-refine-load (cdr plan) (put imap idx rec) secret)))))))
+            (values nil (cat perr ": refined interface") nil)
+            (let ((old (get imap idx)))
+              (xal-xif-refine-load (cdr plan) (put imap idx rec) secret (or changed (not (equal old rec)))))))))))
 
 ;; Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
-(def xal-xif-refine-round (mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw) (!io !fs !exec !actors !try)
-  (bind (jobs plan) (xal-xif-refine-plan 0 mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nil nil)
+(def xal-xif-refine-round (mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nw) (!io !fs !exec !actors !try)
+  (bind (jobs plan nprev) (xal-xif-refine-plan 0 mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nil nil)
     (if (null plan)
-      (values imap nil)
+      (values imap nil nil nprev)
       (let ((jerr (xal-run-compile-jobs jobs nw)))
         (if jerr
-          (values nil jerr)
-          (xal-xif-refine-load plan imap secret))))))
+          (values nil jerr nil nprev)
+          (bind (imap2 lerr changed) (xal-xif-refine-load plan imap secret nil)
+            (values imap2 lerr changed nprev)))))))
 
-;; Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
-;; aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
-;; the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity. When some
-;; unit's isolated ADT tag bases are not the whole-program ones, a pins-only round first gives every unit its
-;; whole-program bases, so the sibling refinement round (and every object compile) never sees a colliding base.
+;; Fixed-point sibling-interface refinement loop converging multi-hop cross-unit imports and alias chains; fails closed if max-rounds is reached while still changing.
+(def xal-xif-refine-fp (round max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nw) (!io !fs !exec !actors !try)
+  (if (fx>= round max-rounds)
+    (values nil (cat "Link error: XIF1 interface refinement did not converge within " (str max-rounds) " rounds"))
+    (bind (imap1 err changed nprev) (xal-xif-refine-round 'rest pins imap ictx sums orig-paths paths hashes sizes
+                                      comp-key cache-dir compiler-bin secret src-map prev-items nw)
+      (cond
+        (err (values nil err))
+        ((not changed) (values imap1 nil))
+        (t
+         (xal-xif-refine-fp (fx+ round 1) max-rounds pins imap1 (xal-xif-context imap1 (xal-list-len paths) (map))
+           sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nprev nw))))))
+
+;; Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields and sibling imports without
+;; sibling `type` aliases, struct names, or module interfaces, while its compile sees them; re-derive such interfaces to
+;; a fixed point with exactly the sibling metas the unit's compile receives so dependents get the same raw-f64/raw-i64
+;; layout, single-field arity, and qualified imported types. When some unit's isolated ADT tag bases are not the
+;; whole-program ones, a pins-only round first gives every unit its whole-program bases, so refinement never collides.
 (def xal-xif-refine (imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw) (!io !fs !exec !actors !try)
-  (let ((pins (xal-dbase-pins imap (xal-list-len paths))))
+  (let* ((n (xal-list-len paths))
+         (max-rounds (if (fx< n 8) 12 (fx+ n 4)))
+         (pins (xal-dbase-pins imap n)))
     (if (fx= (len pins) 0)
-      (xal-xif-refine-round 'rest pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw)
-      (bind (imap1 perr) (xal-xif-refine-round 'pin pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw)
+      (xal-xif-refine-fp 0 max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (map) nw)
+      (bind (imap1 perr _ch _np) (xal-xif-refine-round 'pin pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (map) nw)
         (if perr
           (values nil perr)
-          (xal-xif-refine-round 'rest pins imap1 (xal-xif-context imap1 (xal-list-len paths) (map)) sums orig-paths paths hashes sizes
-            comp-key cache-dir compiler-bin secret src-map nw))))))
+          (xal-xif-refine-fp 0 max-rounds pins imap1 (xal-xif-context imap1 n (map)) sums orig-paths paths hashes sizes
+            comp-key cache-dir compiler-bin secret src-map (map) nw))))))
 
 ;;; Ensure every module's interface exists (compile misses in parallel) and load them: (values imap err)
 (def xal-ensure-ifaces ((orig-paths xal-StrList) (paths xal-StrList) (hashes xal-StrList) (sizes xal-IntList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (workers i64)) (!io !fs !exec !actors !try)
@@ -6635,21 +6755,24 @@
   (let ((q1 (string-find m "\"" 0)))
     (if (fx>= q1 0) (xal-xif-meta-name-loop m (fx+ q1 1) (len m) (fx+ q1 1) nil) nil)))
 
-;; Check one unit's struct/data metadata entries against previously seen type owners to reject cross-file type collisions.
+;; Check one unit's module and struct/data/type metadata entries against previously seen owners to reject cross-file module or type collisions.
 (def xal-xif-dup-metas ((ms xal-StrList) (idx i64) (paths xal-StrList) (seen xal-IntMap)) -> (pair any xal-IntMap)
   (if (null ms)
     (cons nil seen)
-    (let ((nm (xal-xif-meta-name (car ms))))
+    (let* ((m (car ms))
+           (nm (xal-xif-meta-name m)))
       (if (null nm)
         (xal-xif-dup-metas (cdr ms) idx paths seen)
-        (let ((prev (get seen nm)))
+        (let* ((is-mod (string-eq-at m 0 "(__xa_mod_meta"))
+               (key (cat (if is-mod "mod:" "typ:") nm))
+               (prev (get seen key)))
           (if (and (not (null prev)) (not (fx= prev idx)))
-            (cons (cat "Link error: duplicate struct/data type " nm " defined in both "
-                       (nth prev paths) " and " (nth idx paths))
+            (cons (cat (if is-mod "Link error: duplicate module " "Link error: duplicate struct/data type ")
+                       nm " defined in both " (nth prev paths) " and " (nth idx paths))
                   seen)
-            (xal-xif-dup-metas (cdr ms) idx paths (put seen nm idx))))))))
+            (xal-xif-dup-metas (cdr ms) idx paths (put seen key idx))))))))
 
-;; Enforce that every struct/data type name across the manifest is defined by at most one module.
+;; Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 (def xal-xif-dup-check ((i i64) (n i64) (imap xal-IdxVecMap) (paths xal-StrList) (seen xal-IntMap))
   (if (fx>= i n)
     nil
@@ -6664,13 +6787,13 @@
     tmap
     (xal-xif-index-trigs (cdr trigs) idx (put tmap (car trigs) (cons idx (map-get-or tmap (car trigs) nil))))))
 
-;; Index XIF1 typed/unique function signatures by full name and by module prefix.
+;; Index XIF1 typed/unique function signatures by full name and by module prefix (supporting hierarchical modules a/b/fn).
 (def xal-xif-index-sigs ((sigs xal-VecList) (idx i64) (smap xal-VecMap) (msmap (map str xal-StrList))) -> vec
   (if (null sigs)
     (vec smap msmap)
     (let* ((sg (car sigs))
            (nm (at sg 0))
-           (sl (string-find nm "/" 0))
+           (sl (xal-xif-last-slash nm 0 (len nm) -1))
            (nms (if (fx> sl 0) (put msmap (sub nm 0 sl) (cons nm (map-get-or msmap (sub nm 0 sl) nil))) msmap)))
       (xal-xif-index-sigs (cdr sigs) idx (put smap nm (vec idx (at sg 1) (at sg 2))) nms))))
 
@@ -6774,11 +6897,13 @@
     acc
     (xal-xif-meta-items (cdr idxs) imap (xal-xif-meta-items-one (at (get imap (car idxs)) 1) acc))))
 
-;; Wrap each raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form.
+;; Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base reservations.
 (def xal-xif-meta-items-one ((metas xal-StrList) (acc xal-StrList)) -> xal-StrList
-  (if (null metas)
-    acc
-    (xal-xif-meta-items-one (cdr metas) (cons (cat "(xif-meta " (car metas) ")\n") acc))))
+  (cond
+    ((null metas) acc)
+    ((string-eq-at (car metas) 0 "(__xa_data_base")
+     (xal-xif-meta-items-one (cdr metas) acc))
+    (t (xal-xif-meta-items-one (cdr metas) (cons (cat "(xif-meta " (car metas) ")\n") acc)))))
 
 ;; Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries with escaped string literals.
 (def xal-xif-sig-items ((names xal-StrList) (smap xal-VecMap) (acc xal-StrList)) -> xal-StrList
@@ -6875,11 +7000,13 @@
 
 ;; Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
 (def xal-xif-meta-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
-  (let ((mods (at (xal-xif-mods-for self cbin pbin ibin ictx) 0)))
-    (if (fx= (xal-list-len (map-keys mods)) 0)
+  (let* ((mods (at (xal-xif-mods-for self cbin pbin ibin ictx) 0))
+         (m-items (if (fx= (xal-list-len (map-keys mods)) 0)
+                    nil
+                    (xal-xif-meta-items (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil))))
+    (if (null m-items)
       ""
-      (bytes-concat
-        (cons "(" (append (reverse (xal-xif-meta-items (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil)) (list ")\n")))))))
+      (bytes-concat (cons "(" (append (reverse m-items) (list ")\n")))))))
 
 ;;; Interface item text for module `self` (or "" when it references no sibling interface names)
 (def xal-xif-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
@@ -6893,7 +7020,9 @@
              (m-items (xal-xif-meta-items midx (at ictx 0) nil))
              (s-items (xal-xif-sig-items snames (at ictx 2) nil))
              (u-items (xal-xif-ustd-items (xal-sort-str-list (map-keys ustd)) nil)))
-        (bytes-concat (cons "(" (append (reverse m-items) (append (reverse s-items) (append (reverse u-items) (list ")\n"))))))))))
+        (if (and (null m-items) (null s-items) (null u-items))
+          ""
+          (bytes-concat (cons "(" (append (reverse m-items) (append (reverse s-items) (append (reverse u-items) (list ")\n")))))))))))
 
 ;; Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.
 (def (xal-xif-drop-self v) ((exts (list (pair str v))) (self-names xal-StrSet) (acc (list (pair str v)))) -> (list (pair str v))
@@ -7284,8 +7413,8 @@
            (ext-bytes (cat (xal-format-externs exts)
                         (xal-xif-items-with-pins (xal-xif-text-for idx cbin pbin ibin ictx) (xal-xif-pin-for ictx idx))))
            (key-parts (if (fx= (len global-decls-h16) 0)
-                        (list compiler-key "xif3" obj-id src-h16 ext-bytes)
-                        (list compiler-key "xif3" obj-id src-h16 ext-bytes global-decls-h16)))
+                        (list compiler-key "xif5" obj-id src-h16 ext-bytes)
+                        (list compiler-key "xif5" obj-id src-h16 ext-bytes global-decls-h16)))
            (key16 (xal-hash16-multi key-parts))
            (raw-stem (xal-strip-ext (xal-path-basename orig-path)))
            (stem (xal-safe-stem raw-stem (cat "eng" (str idx))))
@@ -8283,7 +8412,7 @@
                                     (if include-stdlib
                                       (if (null std-raw)
                                         (values nil (cat "Missing or unauthenticated XAO2 cache file: " std-x2))
-                                        (xal-decode-xao2 std-raw))
+                                        (xal-decode-xao2-safe std-raw))
                                       (values nil nil))
                               (if serr
                                 (vec nil nil 0 0 serr nil)
@@ -8371,7 +8500,7 @@
 ;; Ensure a bit-for-bit verified content-addressed compiler snapshot exists in the private 0700 cache-dir (mode 0700).
 (def xal-ensure-cached-compiler-snap (cache-dir comp-key comp-bytes) (!io !fs !try)
   (let* ((snap (xal-path-join cache-dir (cat "_compiler_" comp-key ".bin")))
-         (st (sys-lstat snap)))
+         (st (xal-lstat-quiet snap)))
     (if (and st
              (fx= (fxand (nth 2 st) 61440) 32768)
              (fx= (car st) (len comp-bytes))
@@ -10043,6 +10172,25 @@
            ((not (null r-hl)) "cache entry self-test: hard-linked entry accepted")
            (t nil)))))))
 
+;; Verify an authenticated _plan_v2.bin saved under another cache directory (e.g. after moving a cache dir) misses cleanly
+;; instead of raising an uncaught LispError, while keeping its foreign path untouched.
+(def xal-st-moved-plan-check ((td str)) (!io !fs !try)
+  (let* ((d1 (xal-path-join td "plan_src"))
+         (d2 (xal-path-join td "plan_dst"))
+         (key "0123456789abcdef0123456789abcdef0123456789abcdef")
+         (mkey (xal-hash16 "moved-plan-manifest"))
+         (obj1 (xal-path-join d1 (cat "u_" (xal-hash16 "u") ".xao2")))
+         (pl2 (xal-path-join d2 (xal-plan-file-name))))
+    (sys-mkdir d1)
+    (sys-mkdir d2)
+    (xal-atomic-write-auth key "stub" obj1 384 "obj")
+    (xal-save-plan key pl2 mkey t (list obj1))
+    (let ((r (xa-try (lambda () (xal-try-load-plan key pl2 mkey d2)))))
+      (cond
+        ((not (eq (at r 0) 'ok)) (cat "moved-plan self-test: raised error instead of cache miss: " (str (at r 1))))
+        ((not (null (at r 1))) "moved-plan self-test: accepted plan referencing a foreign cache directory")
+        (t nil)))))
+
 ;; Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
 (def xal-st-cache-checks () (!io !fs !exec !actors !try)
   (let ((e1 (xal-st-cache-checks-1)))
@@ -10053,7 +10201,8 @@
           td-err
           (let* ((e2a (xal-st-cache-dir-checks td))
                  (e2c (if e2a e2a (xal-st-cache-entry-checks td)))
-                 (e2b (if e2c e2c (xal-st-refused-dir-check td)))
+                 (e2m (if e2c e2c (xal-st-moved-plan-check td)))
+                 (e2b (if e2m e2m (xal-st-refused-dir-check td)))
                  (e2 (if e2b e2b (xal-st-cache-alias-checks td))))
             (xal-rm-temp-dir td)
             e2))))))
@@ -10869,6 +11018,133 @@
         "(#(1480489 #(1480745 #(1480681))) #(1480553 #(1480617 #(1480552))) #(1480618 #(1480680 #(1480488))) #(1480744) other (g2 t) other (b2 t) (b3 t) other (i2 t) nil nil nil nil deep)"
         nil tgts qemu))))
 
+;; Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
+(def xal-st-r16-malformed () (!io !fs !exec !actors !try)
+  (bind (_o1 e1) (xal-parse-xao1 "XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 -1 foo\nEND\n")
+    (bind (_o2 e2) (xal-parse-xao1 "XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 4294967296 foo\nEND\n")
+      (bind (_o3 e3) (xal-parse-xao1 "XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 -4294967296 foo\nEND\n")
+        (bind (_o4 e4) (xal-parse-xao1 "XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 2 foo\nEND\n")
+          (bind (_o5 e5) (xal-parse-xao1 "XAO1 o1_\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nCDATA_REL64 4294967296 foo\nEND\n")
+            (bind (_o6 e6) (xal-parse-xao1 "XAO1 o1_\nXAO1 o2_\nEND\n")
+              (bind (_o7 e7) (xal-parse-xao1 "XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_ABS64 1 foo\nEND\n")
+                (bind (_o8 e8) (xal-parse-xao1 "XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n")
+                  (bind (_x1 ex1) (xal-decode-xao2-safe (cat "XAO7" (xal-zeros 88)))
+                    (bind (_x2 ex2) (xal-decode-xao2-safe (bytes-concat (list "XAO7" (bytes-u32 32) (bytes-u32 3) (xal-zeros 80) "o1_")))
+                      (bind (_x3 ex3) (xal-decode-xao2-safe (bytes-concat (list "XAO7" (bytes-u32 16) (bytes-u32 3) (bytes-u32 0) (bytes-u32 5) (xal-zeros 72) "o1_12345")))
+                        (bind (_i1 ei1) (xal-xif-parse "XIF1\nM (__xa_struct_meta)\n")
+                          (bind (_i2 ei2) (xal-xif-parse "XIF1\nM (__xa_data_meta)\n")
+                            (bind (_i3 ei3) (xal-xif-parse "XIF1\nM (__xa_mod_meta \"m\" (123) () () ())\n")
+                              (bind (_i4 ei4) (xal-xif-parse "XIF1\nS f 1 (def f (x . y) nil)\n")
+                                (bind (_i5 ei5) (xal-xif-parse "XIF1\nS f 99 (def f (x) nil)\n")
+                                  (bind (_i6 ei6) (xal-xif-parse "XIF1\nT a\nT b\n")
+                                    (bind (_i7 ei7) (xal-xif-parse "XIF1\nM (__xa_data_base \"m0/s\")\n")
+                                      (bind (_i8 ei8) (xal-xif-parse "XIF1\nM (__xa_data_base \"m0/s\" 1001)\n")
+                                        (bind (_i9 ei9) (xal-xif-parse "XIF1\nM (__xa_data_base \"\" 1000)\n")
+                                          (bind (_fp efp) (xal-xif-refine-fp 4 4 (map) (map) (vec) nil nil nil nil nil "" "" "" "" nil (map) 1)
+                                            (if (and e1 e2 e3 e4 e5 e6 e7 e8 ex1 ex2 ex3 ei1 ei2 ei3 ei4 ei5 ei6 ei7 ei8 ei9
+                                                     efp (fx>= (string-find efp "did not converge" 0) 0))
+                                              nil
+                                              "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded")))))))))))))))))))))))
+
+;; Build the `m0..m<hops-1>` module-alias chain units followed by `mw` (`(struct W (x T<hops-1>))`) and `main-src`.
+(def xal-st-r18-alias-chain-loop ((i i64) (hops i64) (main-src str) (acc xal-StrList)) -> xal-StrList
+  (if (fx>= i hops)
+    (let* ((last-i (str (fx- hops 1)))
+           (mw (bytes-concat (list "(module mw (export W make-w w-x w-p) (import m" last-i ") (struct W (x T" last-i ")))"))))
+      (reverse (cons main-src (cons mw acc))))
+    (let* ((si (str i))
+           (u (if (fx= i 0)
+                "(module m0 (export T0) (type T0 f64))"
+                (let ((sp (str (fx- i 1))))
+                  (bytes-concat (list "(module m" si " (export T" si ") (import m" sp ") (type T" si " T" sp "))"))))))
+      (xal-st-r18-alias-chain-loop (fx+ i 1) hops main-src (cons u acc)))))
+
+;; Construct a multi-unit manifest with a `hops`-long cross-unit module alias chain feeding `(struct W (x T<hops-1>))`.
+(def xal-st-r18-alias-chain ((hops i64) (main-src str)) -> xal-StrList
+  (xal-st-r18-alias-chain-loop 0 hops main-src nil))
+
+;; Round-16/18 cross-unit XAO/XIF1 self-tests on x86-64 AIR and aarch64-linux: cross-unit module imports (diamond, cyclic,
+;; 3/9/12-hop alias chains, ADT match, defmacro), duplicate module rejection, module privacy + opaque types + colliding
+;; private ADT tag-base allocation, and concrete effect-annotated fn params + funcall/apply eta-wrapping.
+(def xal-st-r16-xao-checks ((comp str) (qemu str)) (!io !fs !exec !actors !try)
+  (let ((tgts '("x86_64-linux" "aarch64-linux"))
+        (priv-u0 "(module m0 (export leak leak2) (data Secret S1 S2) (def leak () -> any (S2)) (def leak2 () -> any (S1))) (import m0) (def get-leak () (leak)) (def get-leak2 () (leak2))")
+        (priv-u0-ar "(module m0 (export leak leak2) (data Secret (S1 (a i64) (b i64)) (S2 (c i64))) (def leak () -> any (S2 99)) (def leak2 () -> any (S1 1 2))) (import m0) (def get-leak () (leak)) (def get-leak2 () (leak2))")
+        (nire-u1 "(data Nire Red Green)")
+        (cls-u2 "(def classify (c) (match c (Red 'red) (Green 'green) (_ 'other))) (def main () (list (classify (get-leak)) (classify (get-leak2)) (green-p (get-leak)) (nire-p (get-leak))))"))
+    (or
+      (xal-st-r16-malformed)
+      (xal-st-xif-build-on comp "r16 diamond cross-unit module import + raw-f64 struct"
+        (list "(module base (export Real Pt make-pt pt-x pt-y pt-p) (type Real f64) (struct Pt (x Real) (y Real)))"
+          "(module left (export add-x) (import base) (def add-x ((p Pt) (dx Real)) -> Real (f64+ (pt-x p) dx)))"
+          "(module right (export add-y) (import base) (def add-y ((p Pt) (dy Real)) -> Real (f64+ (pt-y p) dy)))"
+          "(import base) (import left) (import right)
+           (def main () (let ((p (make-pt 1.5 2.5)) (fake (vec '__struct_base/pt 1.5 2.5)))
+             (list (pt-p p) (pt-p fake) (add-x p 10.0) (add-y p 20.0) (match p ((Pt a b) (f64+ a b)) (_ -1.0)))))")
+        "(t nil 11.5 22.5 4.0)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 cyclic cross-unit module imports"
+        (list "(module m0 (export even-p) (import m1) (def even-p ((n i64)) -> bool (if (= n 0) t (odd-p (- n 1)))))"
+          "(module m1 (export odd-p) (import m0) (def odd-p ((n i64)) -> bool (if (= n 0) nil (even-p (- n 1)))))"
+          "(import m0) (def main () (list (even-p 10) (even-p 11)))")
+        "(t nil)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 3-hop module alias chain + 1-field raw-f64 struct"
+        (list "(module u0 (export Real) (type Real f64))"
+          "(module m1 (export MyR) (import u0) (type MyR Real))"
+          "(module m2 (export Wrap make-wrap wrap-x wrap-p) (import m1) (struct Wrap (x MyR)))"
+          "(import m2) (def main () (let ((w (make-wrap 3.5)) (fake (vec '__struct_m2/wrap 3.5))) (list (wrap-p w) (wrap-p fake) (wrap-x w))))")
+        "(t nil 3.5)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r18 9-hop module alias chain + 1-field raw-f64 struct"
+        (xal-st-r18-alias-chain 9
+          "(import mw) (def main () (let ((w (make-w 3.5)) (fake (vec '__struct_mw/w 3.5))) (list (w-p w) (w-p fake) (w-x w))))")
+        "(t nil 3.5)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r18 9-hop module alias chain rejects wrong 2-arg ctor call"
+        (xal-st-r18-alias-chain 9
+          "(import mw) (def main () (make-w 3.5 9.25))")
+        "expects 1" t tgts qemu)
+      (xal-st-xif-build-on comp "r18 9-hop module alias chain rejects wrong 2-field struct pattern"
+        (xal-st-r18-alias-chain 9
+          "(import mw) (def main () (match (make-w 3.5) ((W a b) (list a b)) (_ nil)))")
+        "match: wrong arity for struct" t tgts qemu)
+      (xal-st-xif-build-on comp "r18 12-hop module alias chain + 1-field raw-f64 struct"
+        (xal-st-r18-alias-chain 12
+          "(import mw) (def main () (let ((w (make-w 3.5)) (fake (vec '__struct_mw/w 3.5))) (list (w-p w) (w-p fake) (w-x w))))")
+        "(t nil 3.5)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 cross-unit imported ADT + defmacro"
+        (list "(module m0 (export Color Red Green Blue add2) (data Color Red Green Blue) (defmacro add2 (x) `(+ ,x 2)))"
+          "(import m0 :as c) (def main () (list (c/add2 40) (match (c/Red) (c/Red 1) (c/Green 2) (c/Blue 3))))")
+        "(42 1)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 duplicate module across units rejected"
+        (list "(module m (export f) (def f () 1))" "(module m (export g) (def g () 2))" "(def main () (+ (m/f) (m/g)))")
+        "duplicate module m" t tgts qemu)
+      (xal-st-xif-build-on comp "r16 module private struct ctor/accessor blocked"
+        (list "(module m0 (export pub-fn) (struct Secret (x i64)) (def pub-fn () (secret-x (make-secret 42))))"
+          "(def main () (m0/secret-x (m0/make-secret 99)))")
+        "Unbound variable" t tgts qemu)
+      (xal-st-xif-build-on comp "r16 module private opaque struct pass-through ok"
+        (list "(module m0 (export mk-op read-op) (struct Secret (x i64)) (def mk-op ((n i64)) -> Secret (make-secret n)) (def read-op ((s Secret)) -> i64 (secret-x s)))"
+          "(import m0) (def main () (read-op (mk-op 42)))")
+        "42" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 module private opaque struct external match blocked"
+        (list "(module m0 (export mk-op read-op) (struct Secret (x i64)) (def mk-op ((n i64)) -> Secret (make-secret n)) (def read-op ((s Secret)) -> i64 (secret-x s)))"
+          "(def main () (match (m0/mk-op 42) ((m0/Secret x) x) (_ -1)))")
+        "unknown pattern head" t tgts qemu)
+      (xal-st-xif-build-on comp "r18 colliding private module ADT vs public ADT (private first, hash 46197)"
+        (list priv-u0 nire-u1 cls-u2)
+        "(other other nil nil)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r18 colliding private module ADT vs public ADT (public first, private pinned)"
+        (list nire-u1 priv-u0 cls-u2)
+        "(other other nil nil)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r18 colliding private module ADT vs public ADT (differing variant arities)"
+        (list priv-u0-ar nire-u1 cls-u2)
+        "(other other nil nil)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 concrete effect fn param + alias + funcall/apply"
+        (list "(type IoFn (fn (i64) i64 !io))"
+          "(def run-io ((f IoFn) (x i64)) -> i64 !io (funcall f x))
+           (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))"
+          "(def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1))"
+          "(def main () -> (list i64) !io (list (run-io bump-io 41) (funcall apply1 bump-io 41) (apply apply1 bump-io (list 41)) (funcall run-io bump-io 41)))")
+        "(42 42 42 42)" nil tgts qemu))))
+
 ;; Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 (def xal-run-self-test-all ((comp str)) (!io !fs !exec !actors !try)
   (let ((rerr
@@ -10884,8 +11160,8 @@
                   (if (null rerr) "" (cat ": " rerr))))
       (let ((ierr (cond
                     (rerr rerr)
-                    ((and (not (equal comp "")) (null (sys-stat comp))) (cat "Compiler not found: " comp))
-                    ((or (not (equal comp "")) (sys-stat "build/alien-compiler"))
+                    ((and (not (equal comp "")) (null (xal-stat-quiet comp))) (cat "Compiler not found: " comp))
+                    ((or (not (equal comp "")) (xal-stat-quiet "build/alien-compiler"))
                      (let* ((c (if (equal comp "") "build/alien-compiler" comp))
                             (err (xal-st-xif-resolution c)))
                        (if err
@@ -10893,14 +11169,22 @@
                          (let* ((_p (print "[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)"))
                                 (qemu (xal-st-find-qemu))
                                 (aerr (xal-st-xif-adt-bases c qemu)))
-                           (cond
-                             (aerr aerr)
-                             ((equal qemu "")
-                              (progn
-                                (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)")
-                                (print "[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found")
-                                nil))
-                             (t (progn (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)") nil)))))))
+                           (if aerr
+                             aerr
+                             (let* ((_p2 (if (equal qemu "")
+                                           (progn
+                                             (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)")
+                                             (print "[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found"))
+                                           (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")))
+                                    (r16err (xal-st-r16-xao-checks c qemu)))
+                               (cond
+                                 (r16err r16err)
+                                 ((equal qemu "")
+                                  (progn
+                                    (print "[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR run, aarch64-linux built)")
+                                    (print "[SKIP] XIF/XAO cross-unit imports/privacy/effects (aarch64-linux run): qemu-aarch64 not found")
+                                    nil))
+                                 (t (progn (print "[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR + aarch64-linux)") nil)))))))))
                     (t (progn (print "[SKIP] XIF integration: build/alien-compiler not found; pass --compiler") nil)))))
         (if ierr
           (values nil ierr)

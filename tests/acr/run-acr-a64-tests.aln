@@ -135,6 +135,44 @@
         (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2)))))))
 
 ;; Compile and run one module-importing AArch64 ACR fixture (t12, t13) via build/alien --acr --target aarch64-linux --lib-dir lib.
+
+;; Return (fixture . expected-message) cases for forged or malformed __acr_rt_* hook stubs that acr-pass must reject
+;; for their own reason on AArch64 too (wrong arity, unboxed f64 ABI, missing capability, first-class use).
+(def- a64-hook-negative-cases () -> (list any)
+  (list (cons "t08_reject_hook_wrong_arity" "takes 1 parameter(s), expected 2")
+        (cons "t08_reject_hook_f64" "must return a single val")
+        (cons "t08_reject_hook_nocap" "must declare !io")
+        (cons "t08_reject_hook_first_class" "first-class value")))
+
+;; Compile one hook fixture to AArch64 with entry and return "" when it is rejected with needle and no ELF, else the
+;; failure detail.
+(def- a64-hook-negative-one ((acr-comp str) (work-dir str) (name str) (needle str) (entry str) (tier str)) -> str (!io !fs !exec)
+  (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
+         (out-elf (sh/path-join work-dir (cat name "_" tier "_a64_should_not_exist")))
+         (_rm (if (sh/exists-p out-elf) (sys-unlink out-elf) nil))
+         (res (sh/exec-timeout 120 nil (list acr-comp "--call" entry "--aln-file-arg" src "--out-elf" out-elf) ""))
+         (rc (at res 0))
+         (diag (cat (at res 1) "\n" (at res 2)))
+         (elf-exists (sh/exists-p out-elf)))
+    (if (and (not (fx= rc 0)) (fx< rc 128) (not elf-exists) (s/contains diag "acr-pass:") (s/contains diag needle))
+      ""
+      (cat tier ": rc=" (str rc) " elf_exists=" (if elf-exists "true" "false") " expected \"" needle "\" "
+           (short-diag (at res 1) (at res 2))))))
+
+;; Verify each forged hook stub fixture is rejected by the AArch64 ACR compile entries at -O1 and -O2.
+(def- run-a64-hook-negatives ((tly Tally) (acr-comp str) (work-dir str) cases) -> Tally (!io !fs !exec)
+  (if (null cases)
+    tly
+    (let* ((c (car cases))
+           (e1 (a64-hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-a64-elf-packed" "O1"))
+           (e2 (if (equal e1 "")
+                 (a64-hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-a64-elf-o2-packed" "O2")
+                 e1))
+           (tly2 (if (equal e2 "")
+                   (record-pass tly (cat "hook reject: " (car c) " [aarch64 O1+O2] (\"" (cdr c) "\", no ELF)"))
+                   (record-fail tly (cat "hook reject: " (car c) " [aarch64]") e2))))
+      (run-a64-hook-negatives tly2 acr-comp work-dir (cdr cases)))))
+
 (def- run-a64-lib-case ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)) -> Tally (!io !fs-ro !exec)
   (run-a64-lib-case-flags tly acr-comp alien-cli name workers tsecs verbose nil))
 
@@ -324,10 +362,17 @@
               (t51 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags t50 acr-comp alien-cli "t_hunt4c_x509_usage" "2" 120 verbose
                        (list "--strict-types"))
-                     t50)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t51 0))
-                     " FAIL=" (str (at t51 1)) " ==="))
-         (if (fx= (at t51 1) 0) 0 1))))))
+                     t50))
+              (t52 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t51 acr-comp alien-cli "t26_acr_dist_hook_audit" "4" 120 verbose)
+                     t51))
+              (t53 (run-a64-hook-negatives t52 acr-comp work-dir (a64-hook-negative-cases)))
+              (w1-64k (list (cons "ALIEN_ACR_WORKERS" "1") (cons "ALIEN_ACR_STACK_KB" "64")))
+              (t54 (run-a64-case t53 acr-comp qemu work-dir "t27_large_frame_stack_guard" "O1" o1 nil w1-64k 90 verbose))
+              (t55 (run-a64-case t54 acr-comp qemu work-dir "t27_large_frame_stack_guard" "O2" o2 nil w1-64k 90 verbose)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t55 0))
+                     " FAIL=" (str (at t55 1)) " ==="))
+         (if (fx= (at t55 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

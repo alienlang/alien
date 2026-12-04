@@ -261,6 +261,9 @@
                       "         (mmo (put (map) mi 'outer-val))"
                       "         (mfv (put (map) (f64-vec-from-list (list (/ 0.0 0.0) 1.0)) 'fv))"
                       "         (mf3 (put (map) (f32-vec-from-list (list (/ 0.0 0.0) 2.0)) 'f3))"
+                      "         (ma1 (with-arena (put (map) (cons (cons 1 2) 3) 'v)))"
+                      "         (ma2 (put (map) (cons (cons 1 2) 3) 'v))"
+                      "         (moa (put (map) (vec ma1 99) 'found))"
                       "         (k (car (map-keys m7))))"
                       "    (list (get m1 (cons (make-pt 1 2) 3)) (get m2 (vec (make-pt 1 2) (make-pt 3 4)))"
                       "          (get m3 '#(__struct_pt 5 6)) (has m3 (make-pt 5 6)) (len m4) (get m4 (make-fp 0.0 1.0))"
@@ -269,7 +272,8 @@
                       "          (equal (put (map) (make-pt 1 2) 'a) (put (map) '#(__struct_pt 1 2) 'a))"
                       "          (len mn) (fp-y (car (map-keys mn))) (get mn knan) (has mn knan) (str mn)"
                       "          (pt-y (car (car (map-keys mp)))) (len (map-merge mn mp)) (len (del mn knan))"
-                      "          (fp-y (car (map-keys (car (map-keys mmo))))) (str mmo) (str mfv) (str mf3))))")
+                      "          (fp-y (car (map-keys (car (map-keys mmo))))) (str mmo) (str mfv) (str mf3)"
+                      "          (get moa (vec ma2 99)) (has moa (vec ma2 99)))))")
                 "\n"))
          (_w (write-file src-path (cat src "\n")))
          (eh (sh/exec-cmd (list alien "--compiler" comp "--emit-air" "--file" src-path "--out" h-path) ""))
@@ -286,7 +290,8 @@
              (ev-h (s/rstrip-nl (at rh 1)))
              (ev-l (s/rstrip-nl (at rl 1)))
              (want (cat "(a b c t 1 nz 1 q 1 d (#(__struct_pt 9 9)) t 9 c (#(__struct_pt 2 2) #(__struct_pt 2 10) "
-                        "#(__struct_pt 3 0) #(__struct_pt 10 0)) t 2 1.0 nil nil \"#<map:2>\" 2 3 2)")))
+                        "#(__struct_pt 3 0) #(__struct_pt 10 0)) t 2 1.0 nil nil \"#<map:2>\" 2 3 2 "
+                        "3.0 \"#<map:1>\" \"#<map:1>\" \"#<map:1>\" found t)")))
         (if (and (fx= (at rn 0) 0) (fx= (at rh 0) 0) (fx= (at rl 0) 0)
                  (equal nat want) (equal ev-h want) (equal ev-l want))
           t

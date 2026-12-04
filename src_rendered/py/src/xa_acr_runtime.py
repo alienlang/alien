@@ -4626,7 +4626,7 @@ def xa_acr_rt_abi_routines():
                         ],
                         [
                             sym("if"),
-                            [sym("!="), sym("dst_node"), sym("my_node")],
+                            [sym("and"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("!="), sym("dst_node"), 0]],
                             [sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
                         ],
                         [
@@ -4974,7 +4974,7 @@ def xa_acr_rt_abi_routines():
                     ],
                     [
                         sym("if"),
-                        [sym("=="), sym("dst_node"), sym("my_node")],
+                        [sym("or"), [sym("=="), sym("dst_node"), sym("my_node")], [sym("=="), sym("dst_node"), 0]],
                         [
                             sym("progn"),
                             [

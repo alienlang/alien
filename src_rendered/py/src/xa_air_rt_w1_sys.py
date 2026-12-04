@@ -14415,20 +14415,11 @@ def xa_air_rt_w1s_unix_routines():
                                     sym("i64"),
                                     [sym("if"), [sym(">="), sym("tmo_ms"), 0], [sym("+"), sym("max_b"), 1], sym("max_b")]
                                 ],
-                                [sym("buf"), sym("i64"), [sym("call"), "rt_w1s_mmap_anon", sym("cap"), 0]]
+                                [sym("buf"), sym("i64"), 0],
+                                [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4096]]]
                             ],
-                            [
-                                sym("if"),
-                                [sym("<="), sym("buf"), 0],
-                                [
-                                    sym("progn"),
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65520]], 0, 0],
-                                    [sym("sys-void"), sym("close"), sym("fd")],
-                                    [sym("ret"), [None]]
-                                ]
-                            ],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88]], 0, sym("buf")],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312]], 0, sym("cap")],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88]], 0, 0],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312]], 0, 0],
                             [
                                 sym("let"),
                                 [
@@ -14535,69 +14526,105 @@ def xa_air_rt_w1s_unix_routines():
                                                     [sym("c_err"), sym("i64"), 0]
                                                 ],
                                                 [
-                                                    sym("while"),
-                                                    [sym("<"), sym("off"), sym("consume")],
+                                                    sym("if"),
+                                                    [sym("and"), [sym("=="), sym("buf"), 0], [sym(">"), [sym("+"), sym("n"), sym("consume")], 4096]],
                                                     [
                                                         sym("let"),
-                                                        [
-                                                            [
-                                                                sym("crc"),
-                                                                sym("i64"),
-                                                                [
-                                                                    sym("sys"),
-                                                                    sym("recvfrom"),
-                                                                    sym("fd"),
-                                                                    [sym("+"), [sym("+"), sym("buf"), sym("n")], sym("off")],
-                                                                    [sym("-"), sym("consume"), sym("off")],
-                                                                    sym("cflags"),
-                                                                    0,
-                                                                    0
-                                                                ]
-                                                            ]
-                                                        ],
+                                                        [[sym("mb"), sym("i64"), [sym("call"), "rt_w1s_mmap_anon", sym("cap"), 0]]],
                                                         [
                                                             sym("if"),
-                                                            [sym("=="), sym("crc"), -4],
+                                                            [sym("<="), sym("mb"), 0],
+                                                            [sym("progn"), [sym("set!"), sym("failed"), 1], [sym("break")]]
+                                                        ],
+                                                        [sym("set!"), sym("buf"), sym("mb")],
+                                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88]], 0, sym("buf")],
+                                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312]], 0, sym("cap")],
+                                                        [
+                                                            sym("let"),
+                                                            [[sym("ci"), sym("i64"), 0]],
                                                             [
-                                                                sym("progn"),
+                                                                sym("while"),
+                                                                [sym("<"), sym("ci"), sym("n")],
                                                                 [
-                                                                    sym("if"),
+                                                                    sym("store"),
+                                                                    sym("i8"),
+                                                                    [sym("i64->ptr"), sym("buf")],
+                                                                    sym("ci"),
+                                                                    [sym("load"), sym("i8"), [sym("i64->ptr"), sym("sbuf")], sym("ci")]
+                                                                ],
+                                                                [sym("set!"), sym("ci"), [sym("+"), sym("ci"), 1]]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [
+                                                    sym("let"),
+                                                    [[sym("dst"), sym("i64"), [sym("if"), [sym("!="), sym("buf"), 0], sym("buf"), sym("sbuf")]]],
+                                                    [
+                                                        sym("while"),
+                                                        [sym("<"), sym("off"), sym("consume")],
+                                                        [
+                                                            sym("let"),
+                                                            [
+                                                                [
+                                                                    sym("crc"),
+                                                                    sym("i64"),
                                                                     [
-                                                                        sym("and"),
-                                                                        [sym(">="), sym("deadline"), 0],
-                                                                        [sym("<="), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]], 0]
-                                                                    ],
-                                                                    [sym("progn"), [sym("set!"), sym("c_err"), 1], [sym("break")]]
-                                                                ],
-                                                                [sym("continue")]
-                                                            ]
-                                                        ],
-                                                        [
-                                                            sym("if"),
-                                                            [sym("and"), [sym(">="), sym("deadline"), 0], [sym("=="), sym("crc"), -11]],
+                                                                        sym("sys"),
+                                                                        sym("recvfrom"),
+                                                                        sym("fd"),
+                                                                        [sym("+"), [sym("+"), sym("dst"), sym("n")], sym("off")],
+                                                                        [sym("-"), sym("consume"), sym("off")],
+                                                                        sym("cflags"),
+                                                                        0,
+                                                                        0
+                                                                    ]
+                                                                ]
+                                                            ],
                                                             [
-                                                                sym("let"),
-                                                                [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                                                                sym("if"),
+                                                                [sym("=="), sym("crc"), -4],
                                                                 [
-                                                                    sym("if"),
-                                                                    [sym("<="), sym("left"), 0],
-                                                                    [sym("progn"), [sym("set!"), sym("c_err"), 1], [sym("break")]]
-                                                                ],
+                                                                    sym("progn"),
+                                                                    [
+                                                                        sym("if"),
+                                                                        [
+                                                                            sym("and"),
+                                                                            [sym(">="), sym("deadline"), 0],
+                                                                            [sym("<="), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]], 0]
+                                                                        ],
+                                                                        [sym("progn"), [sym("set!"), sym("c_err"), 1], [sym("break")]]
+                                                                    ],
+                                                                    [sym("continue")]
+                                                                ]
+                                                            ],
+                                                            [
+                                                                sym("if"),
+                                                                [sym("and"), [sym(">="), sym("deadline"), 0], [sym("=="), sym("crc"), -11]],
                                                                 [
                                                                     sym("let"),
-                                                                    [[sym("prc"), sym("i64"), [sym("call"), "rt_w1s_ppoll_fd", sym("fd"), 1, sym("left")]]],
-                                                                    [sym("if"), [sym("or"), [sym("=="), sym("prc"), -4], [sym(">"), sym("prc"), 0]], [sym("continue")]],
-                                                                    [sym("set!"), sym("c_err"), 1],
-                                                                    [sym("break")]
+                                                                    [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                                                                    [
+                                                                        sym("if"),
+                                                                        [sym("<="), sym("left"), 0],
+                                                                        [sym("progn"), [sym("set!"), sym("c_err"), 1], [sym("break")]]
+                                                                    ],
+                                                                    [
+                                                                        sym("let"),
+                                                                        [[sym("prc"), sym("i64"), [sym("call"), "rt_w1s_ppoll_fd", sym("fd"), 1, sym("left")]]],
+                                                                        [sym("if"), [sym("or"), [sym("=="), sym("prc"), -4], [sym(">"), sym("prc"), 0]], [sym("continue")]],
+                                                                        [sym("set!"), sym("c_err"), 1],
+                                                                        [sym("break")]
+                                                                    ]
                                                                 ]
-                                                            ]
-                                                        ],
-                                                        [
-                                                            sym("if"),
-                                                            [sym("<="), sym("crc"), 0],
-                                                            [sym("progn"), [sym("set!"), sym("c_err"), 1], [sym("break")]]
-                                                        ],
-                                                        [sym("set!"), sym("off"), [sym("+"), sym("off"), sym("crc")]]
+                                                            ],
+                                                            [
+                                                                sym("if"),
+                                                                [sym("<="), sym("crc"), 0],
+                                                                [sym("progn"), [sym("set!"), sym("c_err"), 1], [sym("break")]]
+                                                            ],
+                                                            [sym("set!"), sym("off"), [sym("+"), sym("off"), sym("crc")]]
+                                                        ]
                                                     ]
                                                 ],
                                                 [
@@ -14623,36 +14650,54 @@ def xa_air_rt_w1s_unix_routines():
                                     [sym("or"), [sym("!="), sym("failed"), 0], [sym("=="), sym("got"), 0]],
                                     [
                                         sym("progn"),
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88]], 0, 0],
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312]], 0, 0],
-                                        [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("buf"), 0],
+                                            [
+                                                sym("progn"),
+                                                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88]], 0, 0],
+                                                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312]], 0, 0],
+                                                [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")]
+                                            ]
+                                        ],
                                         [sym("ret"), [None]]
                                     ]
                                 ],
                                 [
-                                    sym("if"),
-                                    [
-                                        sym("and"),
-                                        [sym(">"), sym("n"), 0],
-                                        [
-                                            sym("=="),
-                                            [
-                                                sym("zext"),
-                                                sym("i64"),
-                                                [sym("load"), sym("i8"), [sym("i64->ptr"), sym("buf")], [sym("-"), sym("n"), 1]]
-                                            ],
-                                            13
-                                        ]
-                                    ],
-                                    [sym("set!"), sym("n"), [sym("-"), sym("n"), 1]]
-                                ],
-                                [
                                     sym("let"),
-                                    [[sym("s"), sym("val"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("n")]]],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88]], 0, 0],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312]], 0, 0],
-                                    [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")],
-                                    [sym("ret"), sym("s")]
+                                    [[sym("src"), sym("i64"), [sym("if"), [sym("!="), sym("buf"), 0], sym("buf"), sym("sbuf")]]],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("and"),
+                                            [sym(">"), sym("n"), 0],
+                                            [
+                                                sym("=="),
+                                                [
+                                                    sym("zext"),
+                                                    sym("i64"),
+                                                    [sym("load"), sym("i8"), [sym("i64->ptr"), sym("src")], [sym("-"), sym("n"), 1]]
+                                                ],
+                                                13
+                                            ]
+                                        ],
+                                        [sym("set!"), sym("n"), [sym("-"), sym("n"), 1]]
+                                    ],
+                                    [
+                                        sym("let"),
+                                        [[sym("s"), sym("val"), [sym("call"), "rt_w1s_str_from_buf", sym("src"), sym("n")]]],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("buf"), 0],
+                                            [
+                                                sym("progn"),
+                                                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88]], 0, 0],
+                                                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312]], 0, 0],
+                                                [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")]
+                                            ]
+                                        ],
+                                        [sym("ret"), sym("s")]
+                                    ]
                                 ]
                             ]
                         ]

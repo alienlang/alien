@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 734 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 738 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4284,6 +4284,40 @@ function xaBeX64EmitSbFuelLoop(framelessP, st) {
 }
 
 /**
+ * Emit the `gs:[504]` entry stack guard; frames larger than 4 KiB add `frame-bytes` to the limit
+ * with unsigned-wrap trapping so a large `sub rsp` cannot jump into or past a guard page.
+ */
+function xaBeX64EmitStackGuard(frameBytes, st) {
+  if ((frameBytes <= 4096n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([70n, 11n, 504n], __th_1);
+    const __th_3 = xaBeX64Emit([22n, 4n, 11n], __th_2);
+    return xaBeX64Emit([5n, "be", "rt_sb_stack_err"], __th_3);
+  } else if (al_truthy(xaBeX64I32Fits(frameBytes))) {
+    const lr = xaBeX64NewLbl(".Lsg_", st);
+    const lok = head(lr);
+    const __th_1 = tail(lr);
+    const __th_2 = xaBeX64Emit([70n, 11n, 504n], __th_1);
+    const __th_3 = xaBeX64Emit([28n, 11n, 11n], __th_2);
+    const __th_4 = xaBeX64Emit([5n, "e", lok], __th_3);
+    const __th_5 = xaBeX64Emit([11n, 11n, frameBytes], __th_4);
+    const __th_6 = xaBeX64Emit([5n, "b", "rt_sb_stack_err"], __th_5);
+    const __th_7 = xaBeX64Emit([22n, 4n, 11n], __th_6);
+    const __th_8 = xaBeX64Emit([5n, "be", "rt_sb_stack_err"], __th_7);
+    return xaBeX64Emit([0n, lok], __th_8);
+  } else {
+    const lr = xaBeX64NewLbl(".Lsg_", st);
+    const lok = head(lr);
+    const __th_1 = tail(lr);
+    const __th_2 = xaBeX64Emit([70n, 11n, 504n], __th_1);
+    const __th_3 = xaBeX64Emit([28n, 11n, 11n], __th_2);
+    const __th_4 = xaBeX64Emit([5n, "e", lok], __th_3);
+    const __th_5 = xaBeX64Emit([7n, "rt_sb_stack_err"], __th_4);
+    return xaBeX64Emit([0n, lok], __th_5);
+  }
+}
+
+/**
  * Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
  * fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
  */
@@ -4294,9 +4328,10 @@ function xaBeX64EmitPrologueOpts(fnLbl, aliases, noguardP, fr, st) {
   const savedRoots = xaBeX64FrSavedRoots(fr);
   const kRoots = xaListLen(savedRoots);
   const rawSub = xaBeX64FrRawSub(fr);
+  const totBytes = xaBeX64FrTotBytes(fr);
   const sbP = ((!al_truthy(noguardP)) ? xaCmodSandboxP(nth(2n, st)) : null);
   const _sbFchk = (
-    (al_truthy(sbP) && (xaBeX64FrTotBytes(fr) > 32768n))
+    (al_truthy(sbP) && (totBytes > 32768n))
       ? (() => { throw new Error("Sandbox frame size limit exceeded"); })()
       : true
   );
@@ -4304,12 +4339,7 @@ function xaBeX64EmitPrologueOpts(fnLbl, aliases, noguardP, fr, st) {
   const st1a = (
     al_truthy(noguardP)
       ? st0
-      : (() => {
-        const __th_1 = st0;
-        const __th_2 = xaBeX64Emit([70n, 11n, 504n], __th_1);
-        const __th_3 = xaBeX64Emit([22n, 4n, 11n], __th_2);
-        return xaBeX64Emit([5n, "be", "rt_sb_stack_err"], __th_3);
-      })()
+      : xaBeX64EmitStackGuard((al_truthy(framelessP) ? 0n : al_wrap((totBytes + 16n))), st0)
   );
   const st1 = (al_truthy(sbP) ? xaBeX64EmitSbFuel(st1a) : st1a);
   if (al_truthy(framelessP)) {
@@ -13956,40 +13986,128 @@ function xaBeX64IrUsesNegRbpP(ir) {
 }
 
 /**
+ * Check whether `xs` begins with a valid `gs:[504]` stack guard covering `min-frame` bytes (fast 3-inst guard
+ * only for frames <= 4096 B; frame-sized guard with verified size and matching skip target otherwise).
+ */
+function xaBeX64ChkGuardAtP(xs, minFrame) {
+  return (
+    pairp(xs)
+      ? (
+        pairp(tail(xs))
+          ? (
+            pairp(tail(tail(xs)))
+              ? (
+                al_equal(head(xs), [70n, 11n, 504n])
+                  ? (
+                    ((minFrame <= 4096n) &&
+                      al_equal(nth(1n, xs), [22n, 4n, 11n]) &&
+                      al_equal(nth(2n, xs), [5n, "be", "rt_sb_stack_err"]))
+                      ? true
+                      : (
+                        al_equal(nth(1n, xs), [28n, 11n, 11n])
+                          ? (
+                            pairp(nth(2n, xs))
+                              ? (
+                                (head(nth(2n, xs)) === 5n)
+                                  ? (
+                                    al_equal(nth(1n, nth(2n, xs)), "e")
+                                      ? (
+                                        pairp(tail(tail(tail(xs))))
+                                          ? (() => {
+                                            const lok = nth(2n, nth(2n, xs));
+                                            const r3 = tail(tail(tail(xs)));
+                                            return (
+                                              (al_equal(head(r3), [7n, "rt_sb_stack_err"]) &&
+                                                pairp(tail(r3)) &&
+                                                al_equal(nth(1n, r3), [0n, lok]))
+                                                ? true
+                                                : (
+                                                  pairp(tail(r3))
+                                                    ? (
+                                                      pairp(tail(tail(r3)))
+                                                        ? (
+                                                          pairp(tail(tail(tail(r3))))
+                                                            ? (
+                                                              pairp(tail(tail(tail(tail(r3)))))
+                                                                ? (
+                                                                  pairp(head(r3))
+                                                                    ? (
+                                                                      (head(head(r3)) === 11n)
+                                                                        ? (
+                                                                          al_equal(nth(1n, head(r3)), 11n)
+                                                                            ? (
+                                                                              al_truthy((() => {
+                                                                                const imm = nth(2n, head(r3));
+                                                                                return (
+                                                                                  numberp(imm) &&
+                                                                                  (al_bool((!f64p(imm))) && (al_bool((imm > 4096n)) && al_bool((imm >= minFrame))))
+                                                                                );
+                                                                              })())
+                                                                                ? (
+                                                                                  al_equal(nth(1n, r3), [5n, "b", "rt_sb_stack_err"]) &&
+                                                                                  (
+                                                                                    al_equal(nth(2n, r3), [22n, 4n, 11n]) &&
+                                                                                    (al_equal(nth(3n, r3), [5n, "be", "rt_sb_stack_err"]) && al_equal(nth(4n, r3), [0n, lok]))
+                                                                                  )
+                                                                                )
+                                                                                : null
+                                                                            )
+                                                                            : null
+                                                                        )
+                                                                        : null
+                                                                    )
+                                                                    : null
+                                                                )
+                                                                : null
+                                                            )
+                                                            : null
+                                                        )
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                            );
+                                          })()
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
  * Single-pass IR scanner verifying per-instruction syntax, stack guard presence, frame prologue,
  * push-i GC header, negative rbp usage, and local label definitions/references.
  */
-function xaBeX64ChkScanLoop(xs, idx, hasGuard, hasPushRbp, hasMovRbp, pushIVal, usesNegRbp, definedLbls, refLbls, errs) {
+function xaBeX64ChkScanLoop(xs, idx, hasGuard, hasPushRbp, hasMovRbp, pushIVal, usesNegRbp, definedLbls, refLbls, errs, minFrame) {
   if ((xs === null)) {
     return [hasGuard, hasPushRbp, hasMovRbp, pushIVal, definedLbls, refLbls, errs, usesNegRbp];
   } else {
     const ins = head(xs);
     const op = (pairp(ins) ? head(ins) : -1n);
     const e1 = xaBeX64ChkOneInst(ins, idx, errs);
-    const hg1 = (
-      al_truthy(hasGuard)
-        ? hasGuard
-        : (
-          pairp(tail(xs)) &&
-          (
-            pairp(tail(tail(xs))) &&
-            (
-              al_equal(ins, [70n, 11n, 504n]) &&
-              (
-                al_equal(head(tail(xs)), [22n, 4n, 11n]) &&
-                al_equal(head(tail(tail(xs))), [5n, "be", "rt_sb_stack_err"])
-              )
-            )
-          )
-        )
-    );
+    const hg1 = (al_truthy(hasGuard) ? hasGuard : xaBeX64ChkGuardAtP(xs, minFrame));
     const hpr = (al_truthy(hasPushRbp) ? hasPushRbp : al_equal(ins, [18n, 5n]));
     const hmr = (al_truthy(hasMovRbp) ? hasMovRbp : al_equal(ins, [1n, 5n, 4n]));
     const unr = (al_truthy(usesNegRbp) ? usesNegRbp : xaBeX64ChkNegRbpP(ins));
     const piv = (((pushIVal === null) && (op === 20n) && pairp(tail(ins))) ? nth(1n, ins) : pushIVal);
     const dl1 = ((op === 0n) ? mapPut(definedLbls, nth(1n, ins), true) : definedLbls);
     const rl1 = (((op === 7n) || (op === 8n)) ? cons(nth(1n, ins), refLbls) : (((op === 5n) || (op === 6n)) ? cons(nth(2n, ins), refLbls) : refLbls));
-    return xaBeX64ChkScanLoop(tail(xs), al_wrap((idx + 1n)), hg1, hpr, hmr, piv, unr, dl1, rl1, e1);
+    return xaBeX64ChkScanLoop(tail(xs), al_wrap((idx + 1n)), hg1, hpr, hmr, piv, unr, dl1, rl1, e1, minFrame);
   }
 }
 
@@ -14007,15 +14125,12 @@ function xaBeX64ChkLocalRefs(refs, definedLbls, errs) {
   }
 }
 
-/**
- * Run post-emission structural verification on a compiled x86-64 IR function (entry label,
- * stack guard, frameless safety, counted frame header >= n-gc-slots, and resolved local labels).
- */
-function xaBeX64CheckIrOpts(x86IrList, countedP, nGcSlots, noguardP) {
+/** Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size. */
+function xaBeX64CheckIrFull(x86IrList, countedP, nGcSlots, noguardP, minFrame) {
   if (((x86IrList === null) || (!pairp(head(x86IrList))) || (!(al_equal(head(head(x86IrList)), 0n))))) {
     return cons(null, ["x86-ir-list must start with (0 fn-lbl)"]);
   } else {
-    const sr = xaBeX64ChkScanLoop(x86IrList, 0n, null, null, null, null, null, new Map(), null, null);
+    const sr = xaBeX64ChkScanLoop(x86IrList, 0n, null, null, null, null, null, new Map(), null, null, minFrame);
     const hasGuard = nth(0n, sr);
     const hasPush = nth(1n, sr);
     const hasMov = nth(2n, sr);
@@ -14043,6 +14158,14 @@ function xaBeX64CheckIrOpts(x86IrList, countedP, nGcSlots, noguardP) {
     const finalErrs = reverse(e3);
     return cons(al_bool((finalErrs === null)), finalErrs);
   }
+}
+
+/**
+ * Run post-emission structural verification on a compiled x86-64 IR function (entry label,
+ * stack guard, frameless safety, counted frame header >= n-gc-slots, and resolved local labels).
+ */
+function xaBeX64CheckIrOpts(x86IrList, countedP, nGcSlots, noguardP) {
+  return xaBeX64CheckIrFull(x86IrList, countedP, nGcSlots, noguardP, 0n);
 }
 
 /**
@@ -24257,9 +24380,10 @@ function xaBeX64CompileFnRaSv(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, 
         ? xaListLen(xaBeX64FrSavedRoots(fr))
         : nGcSlots
     );
+    const minGuard = (al_truthy(xaBeX64FrFramelessP(fr)) ? 0n : al_wrap((totBytes + 16n)));
     const chk = (
       al_truthy(checkP)
-        ? xaBeX64CheckIrOpts(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP)
+        ? xaBeX64CheckIrFull(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard)
         : cons(true, null)
     );
     if ((head(chk) === null)) {
@@ -24664,26 +24788,21 @@ function xaBeX64JitInitProgramIr(cmod, topFn, fnLblMap) {
       ? (() => { throw new Error("Sandbox frame size limit exceeded"); })()
       : true
   );
-  const b0 = xaAsm(
-    null,
-    label("xa_init_program"),
-    movRgs(11n, 504n),
-    addRi(11n, al_wrap((8n * al_wrap((((nslots > 4096n) ? 4096n : nslots) + 4n))))),
-    cmpRr(4n, 11n),
-    jcc("be", "rt_sb_stack_err")
-  );
+  const sgSt = xaBeX64EmitStackGuard(al_wrap((8n * al_wrap((nslots + 4n)))), [[[0n, "xa_init_program"]], null, smod2]);
+  const b0 = nth(0n, sgSt);
+  const smod3 = nth(2n, sgSt);
   const b1 = (
     al_truthy(sbP)
       ? xaAsm(b0, movRgs(11n, 328n), subRi(11n, 1n), movGsr(328n, 11n), jcc("l", "rt_sandbox_fuel_err"))
       : b0
   );
   const b2 = xaRtProWith(nslots, 0n, b1);
-  const b3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, b2);
-  const b4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, b3);
+  const b3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod3)), objpfx, b2);
+  const b4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod3)), objpfx, b3);
   const b5 = xaRevPrepend(quocode, b4);
-  const b6 = ((xaCmodXcmtops(smod2) === null) ? b5 : xaAsm(b5, call(xaBeX64FnLbl(topFn, fnLblMap))));
+  const b6 = ((xaCmodXcmtops(smod3) === null) ? b5 : xaAsm(b5, call(xaBeX64FnLbl(topFn, fnLblMap))));
   const b7 = xaRtEpiOnto(b6);
-  return cons(smod2, xaPeepholeForMod(reverse(b7), smod2));
+  return cons(smod3, xaPeepholeForMod(reverse(b7), smod3));
 }
 
 /**
@@ -25725,6 +25844,118 @@ function xaBeX64AllPairsT(xs) {
     return null;
   } else {
     return xaBeX64AllPairsT(tail(xs));
+  }
+}
+
+/**
+ * Self-test the x86-64 >4 KiB frame-sized stack guard emission (plus <=4 KiB 3-inst fast guard preservation)
+ * and strict guard-checker enforcement of minimum frame size and skip-target matching.
+ */
+function xaBeX64GuardSelftest(cmod0) {
+  const pr = xaAirParseStr("(air-module x64_sg_mod (attrs privileged)\n                  (func bigf_alloca ((x i64)) -> (i64)\n                    (attrs (effects read write) (caps))\n                    (block entry ((x i64))\n                      (= (buf ptr) (l.alloca (i 8192)))\n                      (l.store (type i64) buf (i 0) x)\n                      (= (v i64) (l.load (type i64) buf (i 0)))\n                      (ret v)))\n                  (func smallf_alloca ((x i64)) -> (i64)\n                    (attrs (effects read write) (caps))\n                    (block entry ((x i64))\n                      (= (buf ptr) (l.alloca (i 64)))\n                      (l.store (type i64) buf (i 0) x)\n                      (= (v i64) (l.load (type i64) buf (i 0)))\n                      (ret v))))");
+  const m = (al_truthy(head(pr)) ? tail(pr) : null);
+  const fmap = mapPut(mapPut(new Map(), "bigf_alloca", ["xfn_bigf_alloca", "xclo_bigf_alloca", 1n]), "smallf_alloca", ["xfn_smallf_alloca", "xclo_smallf_alloca", 1n]);
+  const cr = ((m === null) ? xaAirErr("parse") : xaBeX64CompileModOpts(m, fmap, cmod0, null, true));
+  const irs = (al_truthy(xaAirErrP(cr)) ? null : nth(0n, tail(cr)));
+  const bigIr = (pairp(irs) ? nth(0n, irs) : null);
+  const smlIr = ((pairp(irs) && pairp(tail(irs))) ? nth(1n, irs) : null);
+  const badFast = xaBeX64CheckIrFull([[0n, "xfn_bf"], [70n, 11n, 504n], [22n, 4n, 11n], [5n, "be", "rt_sb_stack_err"], [21n]], null, 0n, null, 8208n);
+  const badSmall = xaBeX64CheckIrFull([
+    [0n, "xfn_bs"],
+    [70n, 11n, 504n],
+    [28n, 11n, 11n],
+    [5n, "e", ".Lsg_0"],
+    [11n, 11n, 4112n],
+    [5n, "b", "rt_sb_stack_err"],
+    [22n, 4n, 11n],
+    [5n, "be", "rt_sb_stack_err"],
+    [0n, ".Lsg_0"],
+    [21n]
+  ], null, 0n, null, 8208n);
+  const badSkip = xaBeX64CheckIrFull([
+    [0n, "xfn_bk"],
+    [70n, 11n, 504n],
+    [28n, 11n, 11n],
+    [5n, "e", ".Lwrong"],
+    [11n, 11n, 8208n],
+    [5n, "b", "rt_sb_stack_err"],
+    [22n, 4n, 11n],
+    [5n, "be", "rt_sb_stack_err"],
+    [0n, ".Lsg_0"],
+    [21n]
+  ], null, 0n, null, 8208n);
+  const okBig = xaBeX64CheckIrFull([
+    [0n, "xfn_ok"],
+    [70n, 11n, 504n],
+    [28n, 11n, 11n],
+    [5n, "e", ".Lsg_0"],
+    [11n, 11n, 8208n],
+    [5n, "b", "rt_sb_stack_err"],
+    [22n, 4n, 11n],
+    [5n, "be", "rt_sb_stack_err"],
+    [0n, ".Lsg_0"],
+    [21n]
+  ], null, 0n, null, 8208n);
+  const ok = (
+    (!al_truthy(xaAirErrP(cr)))
+      ? (
+        pairp(bigIr)
+          ? (
+            al_truthy(xaBeX64ChkGuardAtP(tail(bigIr), 8208n))
+              ? (
+                al_truthy(xaBeX64IrHasExactOpP(bigIr, [28n, 11n, 11n]))
+                  ? (
+                    al_truthy(xaBeX64IrHasExactOpP(bigIr, [5n, "b", "rt_sb_stack_err"]))
+                      ? (
+                        pairp(smlIr)
+                          ? (
+                            al_truthy(xaBeX64ChkGuardAtP(tail(smlIr), 0n))
+                              ? (
+                                (!(al_truthy(xaBeX64IrHasExactOpP(smlIr, [28n, 11n, 11n]))))
+                                  ? (
+                                    (!(al_truthy(xaBeX64IrHasExactOpP(smlIr, [5n, "b", "rt_sb_stack_err"]))))
+                                      ? (
+                                        (head(badFast) === null)
+                                          ? ((head(badSmall) === null) ? ((head(badSkip) === null) ? head(okBig) : null) : null)
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  if (al_truthy(ok)) {
+    return true;
+  } else {
+    return [
+      sym("cr"),
+      al_bool((!al_truthy(xaAirErrP(cr)))),
+      sym("big"),
+      (pairp(bigIr) ? xaBeX64ChkGuardAtP(tail(bigIr), 8208n) : null),
+      sym("sml"),
+      (pairp(smlIr) ? xaBeX64ChkGuardAtP(tail(smlIr), 0n) : null),
+      sym("bf"),
+      head(badFast),
+      sym("bs"),
+      head(badSmall),
+      sym("bk"),
+      head(badSkip),
+      sym("ok"),
+      head(okBig)
+    ];
   }
 }
 
@@ -27746,6 +27977,8 @@ function xaBeX64Selftest() {
   const jitOk = al_eq(jitRes, true);
   const simdSt = xaBeX64SimdSelftest();
   const simdOk = al_eq(simdSt, true);
+  const sgSt = xaBeX64GuardSelftest(cmod0);
+  const sgOk = al_eq(sgSt, true);
   const allOk = (
     al_truthy(abiOk)
       ? (
@@ -27792,7 +28025,11 @@ function xaBeX64Selftest() {
                                                                                         al_truthy(peep2Ok)
                                                                                           ? (
                                                                                             al_truthy(r2Ok)
-                                                                                              ? (al_truthy(cg3Ok) ? (al_truthy(rawOk) ? (al_truthy(jitOk) ? simdOk : null) : null) : null)
+                                                                                              ? (
+                                                                                                al_truthy(cg3Ok)
+                                                                                                  ? (al_truthy(rawOk) ? (al_truthy(jitOk) ? (al_truthy(simdOk) ? sgOk : null) : null) : null)
+                                                                                                  : null
+                                                                                              )
                                                                                               : null
                                                                                           )
                                                                                           : null
@@ -27890,6 +28127,8 @@ function xaBeX64Selftest() {
         jitOk,
         sym("simd"),
         simdOk,
+        sym("stack-guard"),
+        sgOk,
         sym("n-funcs"),
         (al_truthy(fullOk) ? xaListLen(nth(0n, tail(resFull))) : 0n)
       ]
@@ -28028,7 +28267,9 @@ function xaBeX64Selftest() {
         sym("jit"),
         jitRes,
         sym("simd"),
-        simdSt
+        simdSt,
+        sym("stack-guard"),
+        sgSt
       ]
     );
   }
