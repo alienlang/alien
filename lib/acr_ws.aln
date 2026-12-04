@@ -78,17 +78,11 @@
   ;; Internal Actor Protocol ADTs & Helper Types
   ;; ---------------------------------------------------------------------------
 
-  ;; Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
-  ;; (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
-  (type WsSupCmd (list (or sym (pid WsSupNotice))))
+  ;; Control messages accepted by a lib/acr_supervisor.aln supervisor handle.
+  (type WsSupCmd sup/SupCtl)
 
   ;; Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
-  (type WsSupNotice (list (or sym (pid WsSupOpaque))))
-
-  ;; Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
-  ;; here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
-  (data WsSupOpaque
-    (WsSupUnmodelled))
+  (type WsSupNotice sup/SupNotice)
 
   ;; Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
   (type WsConnReply (or WsWriterReply WsReaderReply))
@@ -1411,7 +1405,7 @@
                (poll-ms (wsopts-accept-poll-ms opts))
                (reaper (spawn (lambda () (ws-reaper-loop handler opts (self) (map))) nil))
                (specs (list (list 'ws-listener ws-accept-loop (list lfd reaper poll-ms))))
-               (sup-pid (sup/start-supervisor-opts 'one-for-one specs 100 60))
+               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-opts 'one-for-one specs 100 60))
                (_ready (recv-match
                          ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
                          ((:after 5000) 'timeout))))

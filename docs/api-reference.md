@@ -585,8 +585,8 @@ All 15 generic combinators and container lookups declare explicit function-level
 | [`vec-get-opt`](../lib/result.aln#L103) | `(def (vec-get-opt a index) ((v (vec a)) (i index)) -> (Option a))` | `pure` | Safe flat-vector lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-integer index. |
 | [`pvec-get-opt`](../lib/result.aln#L115) | `(def (pvec-get-opt a index) ((pv (pvec a)) (i index)) -> (Option a))` | `pure` | Safe `pvec` lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-`pvec` or non-integer index. |
 | [`list-head-opt`](../lib/result.aln#L126) | `(def (list-head-opt a) ((xs (list a))) -> (Option a))` | `pure` | Returns `(Some (car xs))` on pairs (preserving `nil` car), `(None)` on `nil`, errors on non-lists. |
-| [`from-try`](../lib/result.aln#L134) | `(from-try r) -> (Result any str)` | `pure` | Adapt a runtime `#(ok v)` / `#(err msg)` try-vector into `Result` (formats non-string error payloads via `format-sexp`; returns `(Err "from-try: invalid try result")` on malformed input). |
-| [`parse-lisp-result`](../lib/result.aln#L147) | `(parse-lisp-result (src str)) -> (Result any str)` | `pure` | Pure S-expression parser returning `(Ok forms)` or `(Err msg)` via `(from-try (try-parse-lisp src))` without requiring `!try`. |
+| [`from-try`](../lib/result.aln#L136) | `(from-try r) -> (Result any str)` | `pure` | Adapt a runtime `#(ok v)` / `#(err msg)` try-vector into `Result` (formats non-string error payloads via `format-sexp`; returns `(Err "from-try: invalid try result")` on malformed input). |
+| [`parse-lisp-result`](../lib/result.aln#L149) | `(parse-lisp-result (src str)) -> (Result any str)` | `pure` | Pure S-expression parser returning `(Ok forms)` or `(Err msg)` via `(from-try (try-parse-lisp src))` without requiring `!try`. |
 
 ### `result_io` ([`lib/result_io.aln`](../lib/result_io.aln): Effectful `!try` / `!fs` / `!exec` Macros)
 

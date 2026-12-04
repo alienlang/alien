@@ -45,23 +45,48 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_supervisor
 
-// export: link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts
+// export: link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts, suppid, supnotice, supctl
+
+/**
+ * Supervised child handle: the supervisor itself only ever sends the 'start gate symbol to a child
+ * (links, monitors, and exit signals carry no mailbox message), so children are (pid sym) handles.
+ */
+/** @typedef {Pid<string>} AcrSupervisor__SupPid */
+
+/**
+ * Child id as carried in specs, notices, and summaries: the symbol of the documented
+ * (list id fn args) child-spec convention (ids of other types still flow through the gradual lookup).
+ */
+/** @typedef {string} AcrSupervisor__ChildId */
 
 /** Running supervised child record carrying live pid, child id, entry function, and argument list. */
-/** @template E @typedef {[Pid, E, E, E]} AcrSupervisor__ChildEntry */
+/** @template E @typedef {[AcrSupervisor__SupPid, AcrSupervisor__ChildId, E, E]} AcrSupervisor__ChildEntry */
 
 /** Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices. */
-/** @template E @typedef {[E, readonly Pid[]]} AcrSupervisor__ChildSummaryItem */
+/** @typedef {[AcrSupervisor__ChildId, readonly AcrSupervisor__SupPid[]]} AcrSupervisor__ChildSummaryItem */
 
 /** Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries). */
 /** @template E @typedef {[readonly AcrSupervisor__ChildEntry<E>[], AcrSupervisor__ChildEntry<E>, readonly AcrSupervisor__ChildEntry<E>[]]} AcrSupervisor__ChildSplit */
+
+/**
+ * Parent notice protocol: the (list tag ...) notices a supervisor sends to the actor that started it
+ * (sup-ready, children, child-done, child-restarted, children-restarted, sup-max-restarts, sup-stopped),
+ * whose elements are tags and ids, pids, restart counts, and child summaries.
+ */
+/** @typedef {readonly (string | bigint | AcrSupervisor__SupPid | readonly AcrSupervisor__ChildSummaryItem[])[]} AcrSupervisor__SupNotice */
+
+/**
+ * Supervisor control protocol: bare 'stop or list-shaped requests ((list 'stop reply-to),
+ * (list 'which-children reply-to)) carrying a (pid SupNotice) reply handle.
+ */
+/** @typedef {(string | readonly (string | Pid<AcrSupervisor__SupNotice>)[])} AcrSupervisor__SupCtl */
 
 /**
  * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_link) p).
  * Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
  */
 // local
-/** @param {Pid} p @caps !actors @returns {boolean} */
+/** @template M @param {Pid<M>} p @caps !actors @returns {boolean} */
 function acr_supervisor____acr_rt_link(p) {
   const _s = self();
   return al_eq(p, _s);
@@ -69,7 +94,7 @@ function acr_supervisor____acr_rt_link(p) {
 
 /** Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_unlink) p). */
 // local
-/** @param {Pid} p @caps !actors @returns {boolean} */
+/** @template M @param {Pid<M>} p @caps !actors @returns {boolean} */
 function acr_supervisor____acr_rt_unlink(p) {
   const _s = self();
   return al_eq(p, _s);
@@ -89,7 +114,7 @@ function acr_supervisor____acr_rt_trap_exit(flag) {
 
 /** Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_exit_signal) p reason). */
 // local
-/** @template A @param {Pid} p @param {A} reason @caps !actors @returns {boolean} */
+/** @template M, A @param {Pid<M>} p @param {A} reason @caps !actors @returns {boolean} */
 function acr_supervisor____acr_rt_exit_signal(p, reason) {
   const _s = self();
   if (al_eq(p, _s)) {
@@ -99,14 +124,17 @@ function acr_supervisor____acr_rt_exit_signal(p, reason) {
   }
 }
 
-/** Establish a bidirectional supervision link between the current actor and target pid p. */
-/** @param {Pid} p @caps !actors @returns {boolean} */
+/**
+ * Establish a bidirectional supervision link between the current actor and target pid p,
+ * whose message protocol m stays opaque to the link.
+ */
+/** @template M @param {Pid<M>} p @caps !actors @returns {boolean} */
 function acr_supervisor__link(p) {
   return acr_supervisor____acr_rt_link(p);
 }
 
 /** Remove a bidirectional supervision link between the current actor and target pid p. */
-/** @param {Pid} p @caps !actors @returns {boolean} */
+/** @template M @param {Pid<M>} p @caps !actors @returns {boolean} */
 function acr_supervisor__unlink(p) {
   return acr_supervisor____acr_rt_unlink(p);
 }
@@ -117,15 +145,18 @@ function acr_supervisor__trapExit(flag) {
   return acr_supervisor____acr_rt_trap_exit(flag);
 }
 
-/** Send a supervision exit signal with reason to target pid p. */
-/** @template A @param {Pid} p @param {A} reason @caps !actors @returns {boolean} */
+/**
+ * Send a supervision exit signal with reason to target pid p (an exit signal is not a mailbox
+ * message, so p's own protocol m is unconstrained).
+ */
+/** @template M, A @param {Pid<M>} p @param {A} reason @caps !actors @returns {boolean} */
 function acr_supervisor__exitActor(p, reason) {
   return acr_supervisor____acr_rt_exit_signal(p, reason);
 }
 
 /** Gate the child until its link is installed, even if its body exits immediately. */
 // local
-/** @template F, A @param {F} fn @param {A} args @caps (!actors !dyn) @returns {Pid} */
+/** @template F, A @param {F} fn @param {A} args @caps (!actors !dyn) @returns {AcrSupervisor__SupPid} */
 function acr_supervisor__supSpawnChild(fn, args) {
   const p = spawn(
     (() => {
@@ -219,7 +250,7 @@ function acr_supervisor__supRespawnAll(entries, acc) {
 
 /** Collect (list id pid) pairs for all currently supervised children. */
 // local
-/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {readonly AcrSupervisor__ChildSummaryItem<E>[]} acc @returns {readonly AcrSupervisor__ChildSummaryItem<E>[]} */
+/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {readonly AcrSupervisor__ChildSummaryItem[]} acc @returns {readonly AcrSupervisor__ChildSummaryItem[]} */
 function acr_supervisor__supChildSummary(children, acc) {
   if ((children === null)) {
     return reverse(acc);
@@ -231,7 +262,7 @@ function acr_supervisor__supChildSummary(children, acc) {
 
 /** Look up a child entry by pid, or return nil. */
 // local
-/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {Pid} targetPid @returns {(AcrSupervisor__ChildEntry<E> | null)} */
+/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {AcrSupervisor__SupPid} targetPid @returns {(AcrSupervisor__ChildEntry<E> | null)} */
 function acr_supervisor__supFindChild(children, targetPid) {
   if ((children === null)) {
     return null;
@@ -244,7 +275,7 @@ function acr_supervisor__supFindChild(children, targetPid) {
 
 /** Remove the child entry matching dead-pid from children. */
 // local
-/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {Pid} deadPid @param {readonly AcrSupervisor__ChildEntry<E>[]} acc @returns {readonly AcrSupervisor__ChildEntry<E>[]} */
+/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {AcrSupervisor__SupPid} deadPid @param {readonly AcrSupervisor__ChildEntry<E>[]} acc @returns {readonly AcrSupervisor__ChildEntry<E>[]} */
 function acr_supervisor__supRemoveChild(children, deadPid, acc) {
   if ((children === null)) {
     return reverse(acc);
@@ -260,7 +291,7 @@ function acr_supervisor__supRemoveChild(children, deadPid, acc) {
 
 /** Replace the pid of the child entry matching dead-pid with new-pid. */
 // local
-/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {Pid} deadPid @param {Pid} newPid @param {readonly AcrSupervisor__ChildEntry<E>[]} acc @returns {readonly AcrSupervisor__ChildEntry<E>[]} */
+/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {AcrSupervisor__SupPid} deadPid @param {AcrSupervisor__SupPid} newPid @param {readonly AcrSupervisor__ChildEntry<E>[]} acc @returns {readonly AcrSupervisor__ChildEntry<E>[]} */
 function acr_supervisor__supReplaceChild(children, deadPid, newPid, acc) {
   if ((children === null)) {
     return reverse(acc);
@@ -291,7 +322,7 @@ function acr_supervisor__supSendKills(children) {
 
 /** Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates. */
 // local
-/** @param {Pid} cpid @caps !actors @returns {boolean} */
+/** @param {AcrSupervisor__SupPid} cpid @caps !actors @returns {boolean} */
 function acr_supervisor__supAwaitDown(cpid) {
   const done = (() => {
     const __xar_msg = recvTimeout(5000n); // recv-match
@@ -341,7 +372,7 @@ function acr_supervisor__supKillAll(children) {
 
 /** Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent. */
 // local
-/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {Pid} targetPid @param {readonly AcrSupervisor__ChildEntry<E>[]} prefixRev @returns {(AcrSupervisor__ChildSplit<E> | null)} */
+/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {AcrSupervisor__SupPid} targetPid @param {readonly AcrSupervisor__ChildEntry<E>[]} prefixRev @returns {(AcrSupervisor__ChildSplit<E> | null)} */
 function acr_supervisor__supSplitAt(children, targetPid, prefixRev) {
   if ((children === null)) {
     return null;
@@ -381,14 +412,17 @@ function acr_supervisor__supCheckStrategy(strategy) {
   }
 }
 
-/** Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity. */
+/**
+ * Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
+ * Parent notices are consed so every element checks against the typed SupNotice handle protocol.
+ */
 // local
-/** @template E @param {Pid} parent @param {string} strategy @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {readonly bigint[]} restartTs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {string} */
+/** @template E @param {Pid<AcrSupervisor__SupNotice>} parent @param {string} strategy @param {readonly AcrSupervisor__ChildEntry<E>[]} children @param {readonly bigint[]} restartTs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {string} */
 function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds) {
   const msg = recv();
   if (al_eq(msg, sym("stop"))) {
     acr_supervisor__supKillAll(reverse(children));
-    send(parent, [sym("sup-stopped"), self()]);
+    send(parent, cons(sym("sup-stopped"), cons(self(), null)));
     return sym("stopped");
   } else if ((pairp(msg) && al_eq(head(msg), sym("stop")) && pairp(tail(msg)))) {
     acr_supervisor__supKillAll(reverse(children));
@@ -397,7 +431,7 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
       if (al_truthy(pidp(replyTo))) {
         send(replyTo, [sym("sup-stopped"), self()]);
       } else {
-        send(parent, [sym("sup-stopped"), self()]);
+        send(parent, cons(sym("sup-stopped"), cons(self(), null)));
       }
     }
     return sym("stopped");
@@ -423,7 +457,7 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
     } else if (((entry === null) || (!al_truthy(pidp(deadPid))))) {
       return acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds);
     } else if (al_eq(reason, sym("normal"))) {
-      send(parent, [sym("child-done"), al_at(entry, 1n), deadPid]);
+      send(parent, cons(sym("child-done"), cons(al_at(entry, 1n), cons(deadPid, null))));
       return acr_supervisor__supLoop(parent, strategy, acr_supervisor__supRemoveChild(children, deadPid, null), restartTs, maxRestarts, maxSeconds);
     } else {
       const now = sysTimeNs();
@@ -435,7 +469,10 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
       const cid = al_at(entry, 1n);
       if ((recentCount > maxRestarts)) {
         acr_supervisor__supKillAll(reverse(acr_supervisor__supRemoveChild(children, deadPid, null)));
-        send(parent, [sym("sup-max-restarts"), cid, deadPid, al_wrap((recentCount - 1n))]);
+        send(
+          parent,
+          cons(sym("sup-max-restarts"), cons(cid, cons(deadPid, cons(al_wrap((recentCount - 1n)), null))))
+        );
         return sym("max-restarts");
       } else if (al_eq(strategy, sym("one-for-all"))) {
         const others = acr_supervisor__supRemoveChild(children, deadPid, null);
@@ -443,14 +480,16 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
         const nextChildren = acr_supervisor__supRespawnAll(children, null);
         send(
           parent,
-          [
+          cons(
             sym("children-restarted"),
-            strategy,
-            cid,
-            deadPid,
-            acr_supervisor__supChildSummary(nextChildren, null),
-            recentCount
-          ]
+            cons(
+              strategy,
+              cons(
+                cid,
+                cons(deadPid, cons(acr_supervisor__supChildSummary(nextChildren, null), cons(recentCount, null)))
+              )
+            )
+          )
         );
         return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds);
       } else if (al_eq(strategy, sym("rest-for-one"))) {
@@ -466,14 +505,16 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
           const nextChildren = append(prefix, restarted);
           send(
             parent,
-            [
+            cons(
               sym("children-restarted"),
-              strategy,
-              cid,
-              deadPid,
-              acr_supervisor__supChildSummary(nextChildren, null),
-              recentCount
-            ]
+              cons(
+                strategy,
+                cons(
+                  cid,
+                  cons(deadPid, cons(acr_supervisor__supChildSummary(nextChildren, null), cons(recentCount, null)))
+                )
+              )
+            )
           );
           return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds);
         }
@@ -482,7 +523,10 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
         const cargs = al_at(entry, 3n);
         const newPid = acr_supervisor__supSpawnChild(cfn, cargs);
         const nextChildren = acr_supervisor__supReplaceChild(children, deadPid, newPid, null);
-        send(parent, [sym("child-restarted"), cid, deadPid, newPid, recentCount]);
+        send(
+          parent,
+          cons(sym("child-restarted"), cons(cid, cons(deadPid, cons(newPid, cons(recentCount, null)))))
+        );
         return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds);
       }
     }
@@ -493,17 +537,20 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
 
 /** Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops. */
 // local
-/** @template E @param {Pid} parent @param {string} strategy @param {readonly E[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {string} */
+/** @template E @param {Pid<AcrSupervisor__SupNotice>} parent @param {string} strategy @param {readonly E[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {string} */
 function acr_supervisor__supEntry(parent, strategy, childSpecs, maxRestarts, maxSeconds) {
   acr_supervisor__trapExit(true);
   const children = acr_supervisor__supSpawnAll(childSpecs, null);
-  send(parent, [sym("sup-ready"), self(), acr_supervisor__supChildSummary(children, null)]);
+  send(
+    parent,
+    cons(sym("sup-ready"), cons(self(), cons(acr_supervisor__supChildSummary(children, null), null)))
+  );
   return acr_supervisor__supLoop(parent, strategy, children, null, maxRestarts, maxSeconds);
 }
 
 /** Validate the complete child list in the caller, then spawn with the requested notification parent. */
 // local
-/** @template E @param {Pid} parent @param {string} strategy @param {readonly E[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {Pid} */
+/** @template E @param {Pid<AcrSupervisor__SupNotice>} parent @param {string} strategy @param {readonly E[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {Pid<AcrSupervisor__SupCtl>} */
 function acr_supervisor__supStart(parent, strategy, childSpecs, maxRestarts, maxSeconds) {
   acr_supervisor__supCheckChildSpecs(childSpecs);
   return spawn(
@@ -518,7 +565,7 @@ function acr_supervisor__supStart(parent, strategy, childSpecs, maxRestarts, max
  * Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
  * child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
  */
-/** @template E @param {string} strategy @param {readonly E[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {Pid} */
+/** @template E @param {string} strategy @param {readonly E[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {Pid<AcrSupervisor__SupCtl>} */
 function acr_supervisor__startSupervisorOpts(strategy, childSpecs, maxRestarts, maxSeconds) {
   return acr_supervisor__supStart(self(), acr_supervisor__supCheckStrategy(strategy), childSpecs, maxRestarts, maxSeconds);
 }
@@ -527,13 +574,13 @@ function acr_supervisor__startSupervisorOpts(strategy, childSpecs, maxRestarts, 
  * Start a supervisor actor with a default 60-second sliding restart-intensity window.
  * Accepts (strategy specs max-restarts) or legacy (parent-pid specs max-restarts) as one-for-one.
  */
-/** @template S, E @param {S} strategyOrParent @param {readonly E[]} childSpecs @param {bigint} maxRestarts @caps (!io !actors !dyn) @returns {Pid} */
+/** @template S, E @param {S} strategyOrParent @param {readonly E[]} childSpecs @param {bigint} maxRestarts @caps (!io !actors !dyn) @returns {Pid<AcrSupervisor__SupCtl>} */
 function acr_supervisor__startSupervisor(strategyOrParent, childSpecs, maxRestarts) {
   if (al_truthy(pidp(strategyOrParent))) {
     const parent = nth(0n, [strategyOrParent, sym("pid")]);
     return acr_supervisor__supStart(parent, sym("one-for-one"), childSpecs, maxRestarts, 60n);
   } else if (symbolp(strategyOrParent)) {
-    return acr_supervisor__startSupervisorOpts(stringToSymbol(String(strategyOrParent)), childSpecs, maxRestarts, 60n);
+    return acr_supervisor__supStart(self(), acr_supervisor__supCheckStrategy(stringToSymbol(String(strategyOrParent))), childSpecs, maxRestarts, 60n);
   } else {
     throw new Error(("supervisor: expected strategy symbol or parent pid, got: " + String(strategyOrParent)));
   }

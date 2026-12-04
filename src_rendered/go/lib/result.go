@@ -342,25 +342,27 @@ func listHeadOpt[A any](xs []A) Option[A] {
 }
 
 // Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs.
-func fromTry(r any) Result[any, string] {
+// The input stays an unconstrained type parameter so any runtime value still reaches the Err path
+// instead of a parameter type guard, and the Ok payload type b is chosen by the caller's context.
+func fromTry[A any, B any](r A) Result[B, string] {
 	if (vecp(r) && (alLen(r) == 2)) {
 		tag := alVecRef(r, 0)
 		if alEq(tag, alSym("ok")) {
-			return Ok[any, string]{Val: alVecRef(r, 1)}
+			return Ok[B, string]{Val: alVecRef(r, 1)}
 		} else if alEq(tag, alSym("err")) {
 			payload := alVecRef(r, 1)
-			return Err[any, string]{Err: func() any { if stringp(payload) { return payload }; return formatSexp(payload) }()}
+			return Err[B, string]{Err: func() any { if stringp(payload) { return payload }; return formatSexp(payload) }()}
 		} else {
-			return Err[any, string]{Err: "from-try: invalid try result"}
+			return Err[B, string]{Err: "from-try: invalid try result"}
 		}
 	} else {
-		return Err[any, string]{Err: "from-try: invalid try result"}
+		return Err[B, string]{Err: "from-try: invalid try result"}
 	}
 }
 
 // Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
-// private reader core so a user try-parse-lisp override cannot hijack it.
-func parseLispResult(src string) Result[any, string] {
+// private reader core so a user try-parse-lisp override cannot hijack it. The form payload stays generic.
+func parseLispResult[A any](src string) Result[A, string] {
 	return fromTry(xaStdParseLispTry(src))
 }
 
