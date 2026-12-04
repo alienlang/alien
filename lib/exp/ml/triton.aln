@@ -6,11 +6,14 @@
 ;;;   - 5 pure automatic GPU optimization passes:
 ;;;       Pass 1: Coalesced lane mapping & masked load/store lowering
 ;;;       Pass 2: Automatic shared-memory bank-conflict elimination (swizzle / +1-padding)
-;;;       Pass 3: Automatic cp.async 2-stage double-buffered software pipelining
+;;;       Pass 3: Automatic cp.async 2-stage double-buffered loads (gpu_verify forbids shared
+;;;               memory access while a cp.async is pending, so copies do not overlap compute)
 ;;;       Pass 4: Automatic Tensor Core mma.sync.aligned.m16n8k16 & warp shfl.sync lowering
 ;;;       Pass 5: Automatic register epilogue fusion (bias, GELU, SiLU, ReLU, residual, etc.)
 ;;;   - 4 built-in high-level tile kernels written in ~15-30 lines of tile DSL
-;;;   - Built-in pure translation validation (verify-tile-opt-equiv)
+;;;   - Strict recognizers: a tile program lowers only when it matches a supported canonical form
+;;;     (matmul epilogue chains are checked by data flow); anything else fails closed with an error
+;;;   - Built-in pure translation validation (verify-tile-opt-equiv) over every mutable slice
 
 (module exp.ml.triton
   (import exp.ml.num :as num)
@@ -131,7 +134,8 @@
       (if (fx< a 0) (fx- 0 a) a)
       (gcd-i64 b (fxmod a b))))
 
-  ;; Computes ceiling division ceil(a / b) for positive b.
+  ;; Computes ceiling division ceil(a / b) for positive a and b, returning 1 when a <= 0 or b <= 0
+  ;; so grid helpers never divide by zero or return non-positive grid dimensions for invalid configs.
   (def- ceil-div ((a i64) (b i64)) -> i64
     (cond
       ((or (fx<= a 0) (fx<= b 0)) 1)
@@ -218,13 +222,14 @@
       ((fx<= (smem-bank-conflict-degree (fx+ stride cand) elem-ty) min-gcd) cand)
       (t (find-conflict-free-pad stride elem-ty (fx+ cand 1) limit min-gcd))))
 
-  ;; Computes the swizzle/+1 padding applied to a shared-memory row stride.
+  ;; Computes the swizzle/+1 padding applied to a shared-memory row stride: the smallest pad >= requested-pad
+  ;; (searched over a 32-word window above the request) that reaches the minimal bank-conflict degree.
   (def smem-optimal-pad ((stride i64) (elem-ty sym) (requested-pad i64)) -> i64
     (let ((min-gcd (smem-min-bank-degree elem-ty)))
       (cond
         ((fx<= requested-pad 0) 0)
         ((fx<= (smem-bank-conflict-degree stride elem-ty) min-gcd) 0)
-        (t (find-conflict-free-pad stride elem-ty requested-pad 32 min-gcd)))))
+        (t (find-conflict-free-pad stride elem-ty requested-pad (fx+ requested-pad 32) min-gcd)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Tile AST normalization, scanning, and classification
@@ -250,14 +255,6 @@
        (fx+ 1 (count-tag-in-ast (cdr x) tag)))
       (t (fx+ (count-tag-in-ast (car x) tag)
               (count-tag-in-ast (cdr x) tag)))))
-
-  ;; Returns t iff symbol s appears anywhere inside tree x.
-  (def- ast-contains-sym-p ((x any) (s sym)) -> bool
-    (cond
-      ((eq x s) t)
-      ((pairp x) (or (ast-contains-sym-p (car x) s)
-                     (ast-contains-sym-p (cdr x) s)))
-      (t nil)))
 
   ;; Returns t iff symbol s appears in list xs.
   (def- sym-member-p ((s sym) (xs (list sym))) -> bool
@@ -297,13 +294,6 @@
   ;; Counts total tl-load calls inside AST x.
   (def- count-loads ((x any)) -> i64
     (count-tag-in-ast x 'tl-load))
-
-  ;; Looks up a keyword option value in a flat option tail list.
-  (def- kw-get ((xs any) (key sym) (default any)) -> any
-    (cond
-      ((or (not (pairp xs)) (not (pairp (cdr xs)))) default)
-      ((eq (car xs) key) (cadr xs))
-      (t (kw-get (cdr xs) key default))))
 
   ;; Classifies a Tile IR body into its lowered tile family.
   (def- classify-tile-body ((name str) (params (list any)) (body (list any))) -> sym
@@ -390,35 +380,6 @@
       ((and (pairp (car params)) (eq (car (car params)) pname)) t)
       (t (has-param-p (cdr params) pname))))
 
-  ;; Finds the first slice parameter with matching mutability flag, returning its symbol name or nil.
-  (def- find-slice-param-by-mut ((params (list any)) (want-mut bool)) -> any
-    (if (null params)
-      nil
-      (let* ((p (car params))
-             (nm (car p))
-             (ty (cadr p))
-             (is-slice (and (pairp ty) (eq (car ty) 'slice)))
-             (is-mut (and is-slice (fx= (length ty) 4) (eq (nth 3 ty) 'mut))))
-        (if (and is-slice (eq is-mut want-mut))
-          nm
-          (find-slice-param-by-mut (cdr params) want-mut)))))
-
-  ;; Collects ordered matmul epilogue ops preserving duplicates (e.g. relu(bias(relu(x)))).
-  (def- collect-matmul-epilogue-ops ((x any) (acc (list sym))) -> (list sym)
-    (cond
-      ((not (pairp x)) acc)
-      ((and (symbolp (car x))
-            (or (eq (car x) 'tl-bias-add) (eq (car x) 'tl-gelu)
-                (eq (car x) 'tl-silu) (eq (car x) 'tl-relu)
-                (eq (car x) 'tl-residual-add)))
-       (let ((a1 (collect-matmul-epilogue-ops (cdr x) acc)))
-         (append a1 (list (car x)))))
-      (t (collect-matmul-epilogue-ops (cdr x) (collect-matmul-epilogue-ops (car x) acc)))))
-
-  ;; Extracts the ordered list of epilogue transform tags applied after tl-dot in a matmul body.
-  (def- extract-matmul-epilogue-chain ((body (list any))) -> (list sym)
-    (collect-matmul-epilogue-ops body nil))
-
   ;; Applies a single matmul epilogue op to register expression cur-e at (g-row, g-col).
   (def- apply-matmul-epilogue-op ((op sym) (cur-e any) (g-row-e any) (g-col-e any)
                                   (n-sym sym) (bias-sym any) (res-sym any)) -> any
@@ -443,6 +404,354 @@
         (cdr ops)
         (apply-matmul-epilogue-op (car ops) cur-e g-row-e g-col-e n-sym bias-sym res-sym)
         g-row-e g-col-e n-sym bias-sym res-sym)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Strict tile-program recognizers (fail closed instead of silently miscompiling)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff x is a numeric literal (integer or f64).
+  (def- num-lit-p ((x any)) -> bool
+    (or (numberp x) (f64p x)))
+
+  ;; Returns the leading name byte of a pattern-variable candidate, or -1 for nil, t, or non-symbols.
+  (def- pat-lead-byte ((p any)) -> i64
+    (if (and (symbolp p) (not (null p)) (not (eq p t)))
+      (let ((nm (str p)))
+        (if (fx> (len nm) 1) (byte nm 0) -1))
+      -1))
+
+  ;; Binds local pattern variable key ($name) to a fresh symbol; params, metas, and earlier binders are reserved.
+  (def- pat-bind-local ((env any) (key str) (form any)) -> any
+    (cond
+      ((has env key) (if (eq (get env key) form) env nil))
+      ((or (not (symbolp form)) (null form) (eq form t)) nil)
+      ((has env (cat "=" (str form))) nil)
+      (t (put (put env key form) (cat "=" (str form)) t))))
+
+  ;; Binds meta pattern variable key (%name) injectively to a declared meta-parameter symbol.
+  (def- pat-bind-meta ((env any) (key str) (form any) (metas (list sym))) -> any
+    (cond
+      ((has env key) (if (eq (get env key) form) env nil))
+      ((or (not (symbolp form)) (null form) (not (sym-member-p form metas))) nil)
+      ((has env (cat "%=" (str form))) nil)
+      (t (put (put env key form) (cat "%=" (str form)) t))))
+
+  ;; Matches pattern pat against form, threading binding map env (nil on any mismatch). Symbols $x bind
+  ;; fresh locals, %X bind declared metas, &x bind any subform, and numeric literals compare numerically.
+  (def- pat-match ((pat any) (form any) (env any) (metas (list sym))) -> any
+    (let ((lead (pat-lead-byte pat)))
+      (cond
+        ((null env) nil)
+        ((pairp pat)
+         (if (pairp form)
+           (pat-match (cdr pat) (cdr form) (pat-match (car pat) (car form) env metas) metas)
+           nil))
+        ((num-lit-p pat)
+         (if (and (num-lit-p form) (f64= (f64 pat) (f64 form))) env nil))
+        ((fx= lead 36) (pat-bind-local env (str pat) form))
+        ((fx= lead 37) (pat-bind-meta env (str pat) form metas))
+        ((fx= lead 38)
+         (cond
+           ((not (has env (str pat))) (put env (str pat) form))
+           ((equal (get env (str pat)) form) env)
+           (t nil)))
+        ((eq pat form) env)
+        (t nil))))
+
+  ;; Collects the declared parameter name symbols of a tile parameter list.
+  (def- param-names ((params any)) -> (list any)
+    (cond
+      ((not (pairp params)) nil)
+      ((pairp (car params)) (cons (car (car params)) (param-names (cdr params))))
+      (t (param-names (cdr params)))))
+
+  ;; Reserves names in a matcher environment so local binders can never shadow them.
+  (def- pat-reserve-names ((names (list any)) (env any)) -> any
+    (if (null names)
+      env
+      (pat-reserve-names (cdr names)
+                         (if (symbolp (car names)) (put env (cat "=" (str (car names))) t) env))))
+
+  ;; Builds the initial matcher environment for spec with every parameter and meta name reserved.
+  (def- pat-init-env ((spec TileSpec)) -> any
+    (pat-reserve-names (append (param-names (tilespec-params spec)) (tilespec-meta-names spec)) (map)))
+
+  ;; Returns the declared type form of parameter pname, or nil when params does not declare it.
+  (def- param-type-of ((params any) (pname any)) -> any
+    (cond
+      ((not (pairp params)) nil)
+      ((and (pairp (car params)) (eq (car (car params)) pname) (pairp (cdr (car params))))
+       (cadr (car params)))
+      (t (param-type-of (cdr params) pname))))
+
+  ;; Returns t iff parameter pname is declared with kind 'slice-f32 (RO or mut), 'mut-f32, 'i32, or 'f32.
+  (def- param-has-kind-p ((params any) (pname any) (kind sym)) -> bool
+    (let ((ty (param-type-of params pname)))
+      (cond
+        ((null ty) nil)
+        ((eq kind 'i32) (eq ty 'i32))
+        ((eq kind 'f32) (eq ty 'f32))
+        ((not (and (pairp ty) (eq (car ty) 'slice) (pairp (cdr ty)) (eq (cadr ty) 'f32))) nil)
+        ((eq kind 'slice-f32) t)
+        ((eq kind 'mut-f32) (and (fx= (length ty) 4) (eq (nth 3 ty) 'mut)))
+        (t nil))))
+
+  ;; Renders a parameter kind requirement for recognizer error messages.
+  (def- param-kind-desc ((kind sym)) -> str
+    (cond
+      ((eq kind 'mut-f32) "(slice f32 global mut)")
+      ((eq kind 'slice-f32) "(slice f32 global)")
+      (t (str kind))))
+
+  ;; Returns nil when every (name . kind) requirement holds for params, else a message for the first failure.
+  (def- param-reqs-error ((params any) (reqs (list any))) -> any
+    (cond
+      ((null reqs) nil)
+      ((param-has-kind-p params (car (car reqs)) (cdr (car reqs)))
+       (param-reqs-error params (cdr reqs)))
+      (t (cat "parameter " (str (car (car reqs))) " must be declared as "
+              (param-kind-desc (cdr (car reqs)))))))
+
+  ;; Formats a recognizer rejection so unsupported tile programs fail closed with an explanation.
+  (def- unsupported-tile ((spec TileSpec) (detail str)) -> (pair sym any)
+    (err (cat "triton: " (tilespec-name spec) " (" (str (tilespec-kind spec))
+              ") is not a supported tile program: " detail)))
+
+  ;; Canonical tiled-GEMM prologue and K loop; &dot-opts binds tl-dot options and &epi the epilogue statements.
+  (def- matmul-body-pattern () -> any
+    '((tl-let (($pid-m (tl-program-id 0))
+               ($pid-n (tl-program-id 1))
+               ($offs-m (tl-add (tl-mul $pid-m %bm) (tl-arange 0 %bm)))
+               ($offs-n (tl-add (tl-mul $pid-n %bn) (tl-arange 0 %bn)))
+               ($offs-k (tl-arange 0 %bk))
+               ($acc (tl-zeros %bm %bn f32)))
+        (tl-for ($kt 0 k %bk)
+          (tl-let (($a-tile (tl-load a ($offs-m (+ $kt $offs-k))
+                                     :mask (and (< $offs-m m) (< (+ $kt $offs-k) k)) :other 0.0))
+                   ($b-tile (tl-load b ((+ $kt $offs-k) $offs-n)
+                                     :mask (and (< (+ $kt $offs-k) k) (< $offs-n n)) :other 0.0)))
+            (tl-set! $acc (tl-dot $a-tile $b-tile :acc $acc . &dot-opts))))
+        . &epi)))
+
+  ;; Classifies an epilogue tl-load as a bias-vector (bias P) or residual-tile (res P) read of an f32 slice.
+  (def- classify-epi-load ((e any) (env any) (params any)) -> any
+    (let ((eb (pat-match '(tl-load &bias-p ($offs-n) :mask (< $offs-n n) :other 0.0) e env nil))
+          (er (pat-match '(tl-load &res-p ($offs-m $offs-n) :mask (and (< $offs-m m) (< $offs-n n)) :other 0.0)
+                         e env nil)))
+      (cond
+        ((and (not (null eb)) (param-has-kind-p params (get eb "&bias-p") 'slice-f32))
+         (list 'bias (get eb "&bias-p")))
+        ((and (not (null er)) (param-has-kind-p params (get er "&res-p") 'slice-f32))
+         (list 'res (get er "&res-p")))
+        (t nil))))
+
+  ;; Classifies a matmul epilogue value by data flow as (chain ops bias res), (bias P), (res P), or nil.
+  ;; Only bias-add, residual-add, ReLU, GELU, and SiLU applied to the accumulator chain are supported.
+  (def- classify-epi-expr ((e any) (env any) (lets any) (params any)) -> any
+    (cond
+      ((symbolp e)
+       (cond
+         ((and (not (null e)) (has lets (str e))) (get lets (str e)))
+         ((eq e (get env "$acc")) (list 'chain nil nil nil))
+         (t nil)))
+      ((not (pairp e)) nil)
+      ((eq (car e) 'tl-load) (classify-epi-load e env params))
+      ((and (or (eq (car e) 'tl-relu) (eq (car e) 'tl-gelu) (eq (car e) 'tl-silu))
+            (pairp (cdr e)) (null (cddr e)))
+       (let ((x (classify-epi-expr (cadr e) env lets params)))
+         (if (and (pairp x) (eq (car x) 'chain))
+           (list 'chain (append (nth 1 x) (list (car e))) (nth 2 x) (nth 3 x))
+           nil)))
+      ((and (or (eq (car e) 'tl-bias-add) (eq (car e) 'tl-residual-add))
+            (pairp (cdr e)) (pairp (cddr e)) (null (cdr (cddr e))))
+       (let* ((want (if (eq (car e) 'tl-bias-add) 'bias 'res))
+              (x (classify-epi-expr (cadr e) env lets params))
+              (y (classify-epi-expr (car (cddr e)) env lets params)))
+         (if (and (pairp x) (eq (car x) 'chain) (pairp y) (eq (car y) want))
+           (let ((cur (if (eq want 'bias) (nth 2 x) (nth 3 x)))
+                 (p (nth 1 y)))
+             (if (and (not (null cur)) (not (eq cur p)))
+               nil
+               (list 'chain (append (nth 1 x) (list (car e)))
+                     (if (eq want 'bias) p (nth 2 x))
+                     (if (eq want 'res) p (nth 3 x)))))
+           nil)))
+      (t nil)))
+
+  ;; Walks matmul epilogue tl-let bindings in order, classifying each value and rejecting any shadowing.
+  (def- epi-walk-binds ((bs any) (env any) (params any) (lets any)) -> (pair sym any)
+    (cond
+      ((null bs) (ok (list env lets)))
+      ((not (and (pairp bs) (pairp (car bs)) (pairp (cdr (car bs))) (null (cddr (car bs)))))
+       (err "malformed matmul epilogue binding"))
+      (t
+       (let* ((nm (car (car bs)))
+              (cls (classify-epi-expr (cadr (car bs)) env lets params))
+              (env2 (pat-bind-local env (cat "$epi:" (str nm)) nm)))
+         (cond
+           ((null env2)
+            (err (cat "epilogue binding " (str nm) " shadows a parameter, meta, or earlier binding")))
+           ((null cls)
+            (err (cat "unsupported matmul epilogue expression for " (str nm) ": " (format-sexp (cadr (car bs))))))
+           (t (epi-walk-binds (cdr bs) env2 params (put lets (str nm) cls))))))))
+
+  ;; Classifies the final matmul tl-store into (ok (list out-sym bias-sym res-sym epi-ops)) or err.
+  (def- recognize-matmul-store ((stmt any) (env any) (lets any) (params any)) -> (pair sym any)
+    (let ((es (pat-match '(tl-store &out ($offs-m $offs-n) &val :mask (and (< $offs-m m) (< $offs-n n)))
+                         stmt env nil)))
+      (if (null es)
+        (err "epilogue must end with (tl-store OUT (offs-m offs-n) VALUE :mask (and (< offs-m m) (< offs-n n)))")
+        (let ((out (get es "&out"))
+              (cls (classify-epi-expr (get es "&val") env lets params)))
+          (cond
+            ((not (param-has-kind-p params out 'mut-f32))
+             (err "tl-store target must be a mutable f32 slice parameter"))
+            ((not (and (pairp cls) (eq (car cls) 'chain)))
+             (err (cat "unsupported matmul epilogue value: " (format-sexp (get es "&val")))))
+            ((or (eq out 'a) (eq out 'b) (eq out (nth 2 cls)))
+             (err "tl-store target must not alias the A, B, or bias inputs"))
+            (t (ok (list out (nth 2 cls) (nth 3 cls) (nth 1 cls)))))))))
+
+  ;; Recognizes the canonical tiled-GEMM + epilogue body, returning (ok (list out-sym bias-sym res-sym epi-ops)).
+  (def- recognize-matmul ((spec TileSpec)) -> (pair sym any)
+    (let* ((params (tilespec-params spec))
+           (env (pat-match (matmul-body-pattern) (tilespec-body spec) (pat-init-env spec)
+                           (tilespec-meta-names spec)))
+           (pe (param-reqs-error params (list (cons 'a 'slice-f32) (cons 'b 'slice-f32)
+                                              (cons 'm 'i32) (cons 'n 'i32) (cons 'k 'i32)))))
+      (cond
+        ((null env)
+         (unsupported-tile spec "prologue/K loop must match the canonical tiled tl-dot GEMM over params a, b, m, n, k"))
+        ((not (null pe)) (unsupported-tile spec pe))
+        ((not (let ((o (get env "&dot-opts")))
+                (or (null o) (equal o '(:mma t)) (equal o '(:mma nil)))))
+         (unsupported-tile spec (cat "unsupported tl-dot options " (format-sexp (get env "&dot-opts")))))
+        ((let ((epi (get env "&epi"))) (or (not (pairp epi)) (not (null (cdr epi)))))
+         (unsupported-tile spec "expected exactly one epilogue statement after the K loop"))
+        (t
+         (let* ((stmt (car (get env "&epi")))
+                (r (if (and (pairp stmt) (eq (car stmt) 'tl-let) (pairp (cdr stmt)))
+                     (let ((wl (epi-walk-binds (cadr stmt) env params (map))))
+                       (cond
+                         ((not (ok-p wl)) wl)
+                         ((or (not (pairp (cddr stmt))) (not (null (cdr (cddr stmt)))))
+                          (err "epilogue tl-let must contain exactly one tl-store"))
+                         (t (recognize-matmul-store (car (cddr stmt)) (nth 0 (cdr wl)) (nth 1 (cdr wl)) params))))
+                     (recognize-matmul-store stmt env (map) params))))
+           (if (ok-p r) r (unsupported-tile spec (cdr r))))))))
+
+  ;; Builds the canonical RMSNorm tile body pattern for one gate/SiLU variant.
+  (def- rmsnorm-body-pattern ((has-gate bool) (silu bool)) -> any
+    (let* ((loads (append '(($row (tl-program-id 0))
+                            ($offs (tl-arange 0 %bn))
+                            ($x-tile (tl-load x ($row $offs) :mask (< $offs cols) :other 0.0))
+                            ($w-tile (tl-load w ($offs) :mask (< $offs cols) :other 0.0)))
+                          (if has-gate
+                            '(($g-tile (tl-load gate ($row $offs) :mask (< $offs cols) :other 0.0)))
+                            nil)))
+           (core '(($sq (tl-mul $x-tile $x-tile))
+                   ($sum-sq (tl-sum $sq :axis 0))
+                   ($mean-sq (tl-div $sum-sq cols))
+                   ($inv-rms (tl-rsqrt (tl-add $mean-sq eps)))
+                   ($normed (tl-mul (tl-mul $x-tile $inv-rms) $w-tile))))
+           (act-e (if silu '(tl-silu $normed) '$normed))
+           (final-e (if has-gate (list 'tl-mul act-e '$g-tile) act-e))
+           (tail (if (eq final-e '$normed) nil (list (list '$result final-e))))
+           (store-v (if (null tail) '$normed '$result)))
+      (list (list 'tl-let (append loads (append core tail))
+                  (list 'tl-store 'out '($row $offs) store-v ':mask '(< $offs cols))))))
+
+  ;; Recognizes the canonical RMSNorm (+ optional SiLU, + optional gate) body, returning (ok (list has-gate silu)).
+  (def- recognize-rmsnorm ((spec TileSpec)) -> (pair sym any)
+    (let* ((env0 (pat-init-env spec))
+           (metas (tilespec-meta-names spec))
+           (body (tilespec-body spec))
+           (hit (cond
+                  ((not (null (pat-match (rmsnorm-body-pattern t t) body env0 metas))) (list t t))
+                  ((not (null (pat-match (rmsnorm-body-pattern t nil) body env0 metas))) (list t nil))
+                  ((not (null (pat-match (rmsnorm-body-pattern nil t) body env0 metas))) (list nil t))
+                  ((not (null (pat-match (rmsnorm-body-pattern nil nil) body env0 metas))) (list nil nil))
+                  (t nil))))
+      (if (null hit)
+        (unsupported-tile spec "body must match the canonical RMSNorm form x * rsqrt(mean(x*x) + eps) * w, then optional silu and optional * gate")
+        (let ((pe (param-reqs-error (tilespec-params spec)
+                                    (append (list (cons 'x 'slice-f32) (cons 'w 'slice-f32) (cons 'out 'mut-f32)
+                                                  (cons 'rows 'i32) (cons 'cols 'i32) (cons 'eps 'f32))
+                                            (if (car hit) (list (cons 'gate 'slice-f32)) nil)))))
+          (if (null pe) (ok hit) (unsupported-tile spec pe))))))
+
+  ;; Canonical numerically stable softmax row body (max-shift, exp, sum, divide).
+  (def- softmax-body-pattern () -> any
+    '((tl-let (($row (tl-program-id 0))
+               ($offs (tl-arange 0 %bn))
+               ($x-tile (tl-load x ($row $offs) :mask (< $offs cols) :other -3.4028234663852886e38))
+               ($row-max (tl-max $x-tile :axis 0))
+               ($shifted (tl-sub $x-tile $row-max))
+               ($exps (tl-exp $shifted))
+               ($denom (tl-sum $exps :axis 0))
+               ($probs (tl-div $exps $denom)))
+        (tl-store out ($row $offs) $probs :mask (< $offs cols)))))
+
+  ;; Recognizes the canonical online-softmax row body, returning (ok nil) or err.
+  (def- recognize-softmax ((spec TileSpec)) -> (pair sym any)
+    (let ((env (pat-match (softmax-body-pattern) (tilespec-body spec) (pat-init-env spec)
+                          (tilespec-meta-names spec)))
+          (pe (param-reqs-error (tilespec-params spec)
+                                (list (cons 'x 'slice-f32) (cons 'out 'mut-f32) (cons 'rows 'i32) (cons 'cols 'i32)))))
+      (cond
+        ((null env) (unsupported-tile spec "body must match the canonical softmax form exp(x - max(x)) / sum(exp(x - max(x)))"))
+        ((not (null pe)) (unsupported-tile spec pe))
+        (t (ok nil)))))
+
+  ;; Builds the canonical FlashAttention-2 forward body pattern (causal-p wraps the scores in tl-causal-mask).
+  (def- flash-body-pattern ((causal-p bool)) -> any
+    (let ((qk (if causal-p
+                '(tl-causal-mask (tl-mul (tl-dot $q-tile $k-tile :transpose-b t) scale))
+                '(tl-mul (tl-dot $q-tile $k-tile :transpose-b t) scale))))
+      (list
+        (list 'tl-let
+              '(($pid-q (tl-program-id 0))
+                ($pid-bh (tl-program-id 1))
+                ($offs-m (tl-add (tl-mul $pid-q %bm) (tl-arange 0 %bm)))
+                ($offs-d (tl-arange 0 %hd))
+                ($q-tile (tl-load q ($pid-bh $offs-m $offs-d) :mask (< $offs-m seq-len) :other 0.0))
+                ($acc (tl-zeros %bm %hd f32))
+                ($m-i (tl-full %bm -3.4028234663852886e38 f32))
+                ($l-i (tl-zeros %bm f32)))
+              (list 'tl-for '($kv-start 0 seq-len %bn)
+                    (list 'tl-let
+                          (list '($offs-n (tl-add $kv-start (tl-arange 0 %bn)))
+                                '($k-tile (tl-load k ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                                '($v-tile (tl-load v ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                                (list '$qk qk)
+                                '($m-ij (tl-max $qk :axis 1))
+                                '($m-new (tl-max $m-i $m-ij))
+                                '($alpha (tl-exp (tl-sub $m-i $m-new)))
+                                '($p (tl-exp (tl-sub $qk $m-new)))
+                                '($l-new (tl-add (tl-mul $l-i $alpha) (tl-sum $p :axis 1))))
+                          '(tl-set! $acc (tl-add (tl-mul $acc $alpha) (tl-dot $p $v-tile)))
+                          '(tl-set! $m-i $m-new)
+                          '(tl-set! $l-i $l-new)))
+              '(tl-store out ($pid-bh $offs-m $offs-d) (tl-div $acc $l-i) :mask (< $offs-m seq-len))
+              '(tl-store lse ($pid-bh $offs-m) (tl-add $m-i (tl-log $l-i)) :mask (< $offs-m seq-len))))))
+
+  ;; Recognizes the canonical (optionally causal) FlashAttention-2 forward body, returning (ok causal-p) or err.
+  (def- recognize-flash ((spec TileSpec)) -> (pair sym any)
+    (let* ((env0 (pat-init-env spec))
+           (metas (tilespec-meta-names spec))
+           (body (tilespec-body spec))
+           (hit (cond
+                  ((not (null (pat-match (flash-body-pattern nil) body env0 metas))) (list nil))
+                  ((not (null (pat-match (flash-body-pattern t) body env0 metas))) (list t))
+                  (t nil)))
+           (pe (param-reqs-error (tilespec-params spec)
+                                 (list (cons 'q 'slice-f32) (cons 'k 'slice-f32) (cons 'v 'slice-f32)
+                                       (cons 'out 'mut-f32) (cons 'lse 'mut-f32)
+                                       (cons 'seq-len 'i32) (cons 'scale 'f32)))))
+      (cond
+        ((null hit) (unsupported-tile spec "body must match the canonical FlashAttention-2 forward form"))
+        ((not (null pe)) (unsupported-tile spec pe))
+        (t (ok (car hit))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Lowering 1: Tiled 2D GEMM + Fused Epilogue (FMA or Tensor Core MMA, 1/2-stage)
@@ -687,8 +996,14 @@
                             (cons (list (idx-sym "_md0" sl) 'f32 0.0) acc))))))))
 
   ;; Lowers a matmul-epilogue TileSpec through all 5 optimization passes to (def-kernel AST + TileOptReport).
+  ;; The body must first pass recognize-matmul; an in-place residual (residual param == output param) is
+  ;; always lowered fused because the unfused re-read pass would observe the overwritten residual.
   (def- lower-matmul-epilogue ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
-    (let* ((bm (tileoptconfig-block-m cfg))
+    (let* ((rec (recognize-matmul spec))
+           (in-place-res (and (ok-p rec)
+                              (not (null (nth 2 (cdr rec))))
+                              (eq (nth 2 (cdr rec)) (nth 0 (cdr rec)))))
+           (bm (tileoptconfig-block-m cfg))
            (bn (tileoptconfig-block-n cfg))
            (bk (tileoptconfig-block-k cfg))
            (raw-warps (tileoptconfig-num-warps cfg))
@@ -699,8 +1014,9 @@
            (use-cp-async (fx>= stages 2))
            (use-mma (tileoptconfig-use-mma cfg))
            (req-pad (tileoptconfig-swizzle-pad cfg))
-           (fuse-epi (tileoptconfig-fuse-epilogue cfg)))
+           (fuse-epi (or (tileoptconfig-fuse-epilogue cfg) in-place-res)))
       (cond
+        ((not (ok-p rec)) rec)
         ((or (fx<= bm 0) (fx<= bn 0) (fx<= bk 0))
          (err "tile-matmul requires positive block-m, block-n, block-k"))
         ((or (fx<= raw-warps 0) (fx> raw-warps 32))
@@ -733,10 +1049,10 @@
            (if (fx> total-smem-bytes 49152)
              (err (cat "tile-matmul shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
              (let* ((params (tilespec-params spec))
-                    (bias-sym (if (has-param-p params 'bias) 'bias nil))
-                    (res-sym (if (has-param-p params 'residual) 'residual nil))
-                    (out-sym (let ((s (find-slice-param-by-mut params t))) (if (null s) 'out s)))
-                    (all-epi-ops (extract-matmul-epilogue-chain (tilespec-body spec)))
+                    (out-sym (nth 0 (cdr rec)))
+                    (bias-sym (nth 1 (cdr rec)))
+                    (res-sym (nth 2 (cdr rec)))
+                    (all-epi-ops (nth 3 (cdr rec)))
                     (fused-epi-ops (if fuse-epi all-epi-ops nil))
                     ;; Prepare compute & store AST segments for FMA vs Tensor Core MMA.
                     (total-cells (fx* bm bn))
@@ -905,13 +1221,14 @@
     (let ((raw-warps (tileoptconfig-num-warps cfg)))
       (if (or (fx<= raw-warps 0) (fx> raw-warps 32))
         (err "tile-rmsnorm-silu requires num-warps in [1, 32]")
-        (let* ((num-warps raw-warps)
+        (let* ((rec (recognize-rmsnorm spec))
+               (num-warps raw-warps)
            (block-threads (fx* num-warps 32))
-           (has-gate (has-param-p (tilespec-params spec) 'gate))
+           (has-gate (and (ok-p rec) (nth 0 (cdr rec))))
            (smem-decl (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
            (red-stmts (build-block-reduce 'p-sum 'row-sum 'add num-warps 'sred))
            (norm-e (list '* (list '* 'xv 'inv-rms) (list 'at 'w 'ci64)))
-           (act-e (if (ast-contains-sym-p (tilespec-body spec) 'tl-silu)
+           (act-e (if (and (ok-p rec) (nth 1 (cdr rec)))
                     (gpu-silu-expr norm-e)
                     norm-e))
            (final-e (if has-gate
@@ -931,12 +1248,13 @@
                                 '(row-off i64 (* (cast i64 row) (cast i64 cols)))
                                 '(p-sum f32 0.0)
                                 '(row-sum f32 0.0)
-                                '(c i32 tid))
+                                '(cols64 i64 (cast i64 cols))
+                                '(c i64 (cast i64 tid)))
                           (append
                             (list
                               (list 'if '(< row rows)
-                                (list 'while '(< c cols)
-                                  '(let ((xv f32 (at x (+ row-off (cast i64 c)))))
+                                (list 'while '(< c cols64)
+                                  '(let ((xv f32 (at x (+ row-off c))))
                                      (set! p-sum (fma xv xv p-sum)))
                                   (list 'set! 'c (list '+ 'c block-threads)))))
                             (append
@@ -946,10 +1264,10 @@
                                   (list 'let*
                                     (list '(mean-sq f32 (/ row-sum (cast f32 cols)))
                                           '(inv-rms f32 (rsqrt-approx (+ mean-sq eps)))
-                                          '(c2 i32 tid))
-                                    (list 'while '(< c2 cols)
+                                          '(c2 i64 (cast i64 tid)))
+                                    (list 'while '(< c2 cols64)
                                       (list 'let*
-                                        (list '(ci64 i64 (cast i64 c2))
+                                        (list '(ci64 i64 c2)
                                               '(gidx i64 (+ row-off ci64))
                                               '(xv f32 (at x gidx)))
                                         (list 'put! 'out 'gidx final-e))
@@ -975,7 +1293,7 @@
               (list "pass1:coalesced-lane-mapping"
                     "pass4:warp-shfl-tree-reduction"
                     "pass5:register-epilogue-fusion"))))
-          (ok (list ast report))))))
+          (if (ok-p rec) (ok (list ast report)) rec)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Lowering 3: Online Softmax Row Kernel (tl-max + tl-sum warp shfl.sync)
@@ -986,7 +1304,8 @@
     (let ((raw-warps (tileoptconfig-num-warps cfg)))
       (if (or (fx<= raw-warps 0) (fx> raw-warps 32))
         (err "tile-softmax-online requires num-warps in [1, 32]")
-        (let* ((num-warps raw-warps)
+        (let* ((rec (recognize-softmax spec))
+               (num-warps raw-warps)
            (block-threads (fx* num-warps 32))
            (smem-decl (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
            (max-stmts (build-block-reduce 'p-max 'row-max 'max num-warps 'sred))
@@ -1009,22 +1328,23 @@
                                 '(row-max f32 neg-max)
                                 '(p-sum f32 0.0)
                                 '(row-sum f32 0.0)
-                                '(c i32 tid))
+                                '(cols64 i64 (cast i64 cols))
+                                '(c i64 (cast i64 tid)))
                           (append
                             (list
                               (list 'if '(< row rows)
-                                (list 'while '(< c cols)
-                                  '(let ((xv f32 (at x (+ row-off (cast i64 c)))))
+                                (list 'while '(< c cols64)
+                                  '(let ((xv f32 (at x (+ row-off c))))
                                      (set! p-max (max p-max xv)))
                                   (list 'set! 'c (list '+ 'c block-threads)))))
                             (append
                               max-stmts
                               (append
                                 (list
-                                  '(set! c tid)
+                                  '(set! c (cast i64 tid))
                                   (list 'if '(< row rows)
-                                    (list 'while '(< c cols)
-                                      '(let* ((xv f32 (at x (+ row-off (cast i64 c))))
+                                    (list 'while '(< c cols64)
+                                      '(let* ((xv f32 (at x (+ row-off c)))
                                               (ev f32 (exp2-approx (* (- xv row-max) log2e))))
                                          (set! p-sum (+ p-sum ev)))
                                       (list 'set! 'c (list '+ 'c block-threads)))))
@@ -1033,9 +1353,9 @@
                                   (list
                                     (list 'if '(< row rows)
                                       (list 'let '((inv-sum f32 (/ 1.0 row-sum))
-                                                   (c2 i32 tid))
-                                        (list 'while '(< c2 cols)
-                                          '(let* ((gidx i64 (+ row-off (cast i64 c2)))
+                                                   (c2 i64 (cast i64 tid)))
+                                        (list 'while '(< c2 cols64)
+                                          '(let* ((gidx i64 (+ row-off c2))
                                                   (xv f32 (at x gidx))
                                                   (ev f32 (exp2-approx (* (- xv row-max) log2e))))
                                              (put! out gidx (* ev inv-sum)))
@@ -1061,7 +1381,7 @@
               (list "pass1:coalesced-lane-mapping"
                     "pass4:warp-shfl-tree-reduction"
                     "pass5:register-epilogue-fusion"))))
-          (ok (list ast report))))))
+          (if (ok-p rec) (ok (list ast report)) rec)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Lowering 4: Block-Tiled FlashAttention-2 Forward (swizzle-pad + cp.async!)
@@ -1118,15 +1438,17 @@
 
   ;; Lowers a block-tiled FlashAttention-2 forward TileSpec through Passes 1, 2, 3, and 5.
   (def- lower-flash-attn-fwd ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
-    (let* ((br (tileoptconfig-block-m cfg))
+    (let* ((rec (recognize-flash spec))
+           (br (tileoptconfig-block-m cfg))
            (bc (tileoptconfig-block-n cfg))
            (head-dim (tileoptconfig-block-k cfg))
            (raw-stages (tileoptconfig-num-stages cfg))
            (stages (if (fx>= raw-stages 2) 2 1))
            (use-cp-async (fx>= stages 2))
            (req-pad (tileoptconfig-swizzle-pad cfg))
-           (causal-p (ast-contains-sym-p (tilespec-body spec) 'tl-causal-mask)))
+           (causal-p (and (ok-p rec) (cdr rec))))
       (cond
+        ((not (ok-p rec)) rec)
         ((or (fx<= br 0) (fx<= bc 0) (fx<= head-dim 0))
          (err "tile-flash-attn-fwd requires positive block-m (Br), block-n (Bc), and block-k (head-dim)"))
         ((fx> br 1024)
@@ -1301,114 +1623,207 @@
   ;; Lowering 5: Generic 1D Fused Tile Kernel Lowerer (arbitrary user deftile!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Lowers a Tile IR expression in a generic 1D fused tile body into a GPU-FE expression.
-  (def- lower-generic-expr ((expr any) (env any) (idx-sym-v sym) (n-sym sym)) -> any
+  ;; Parses a flat keyword option tail into a map; returns nil on odd length, duplicates, or disallowed keys.
+  (def- parse-kw-tail ((xs any) (allowed (list sym)) (acc any)) -> any
     (cond
-      ((f64p expr) expr)
-      ((numberp expr) (f64 expr))
-      ((symbolp expr)
-       (if (has env (str expr))
-         (get env (str expr))
-         expr))
-      ((not (pairp expr)) expr)
-      (t
-       (let ((op (car expr))
-             (args (cdr expr)))
+      ((null xs) acc)
+      ((or (not (pairp xs)) (not (pairp (cdr xs)))) nil)
+      ((not (sym-member-p (car xs) allowed)) nil)
+      ((has acc (str (car xs))) nil)
+      (t (parse-kw-tail (cddr xs) allowed (put acc (str (car xs)) (cadr xs))))))
+
+  ;; Returns t iff s names a block-offset (offs) index binding in the generic lowering environment.
+  (def- gen-offs-var-p ((s any) (env any)) -> bool
+    (and (symbolp s) (not (null s)) (equal (map-get-or env (str s) nil) (list 'offs))))
+
+  ;; Returns the i32 bound parameter N iff mask is (< O N) for a block offset O and an i32 parameter N.
+  (def- gen-mask-bound ((mask any) (env any) (params any)) -> any
+    (if (and (pairp mask) (eq (car mask) '<) (pairp (cdr mask)) (pairp (cddr mask)) (null (cdr (cddr mask)))
+             (gen-offs-var-p (cadr mask) env)
+             (param-has-kind-p params (car (cddr mask)) 'i32))
+      (car (cddr mask))
+      nil))
+
+  ;; Returns the meta symbol M iff rhs is the canonical block offset (tl-add (tl-mul PID M) (tl-arange 0 M)).
+  (def- gen-offs-meta ((rhs any) (env any) (metas (list sym))) -> any
+    (let ((e (pat-match '(tl-add (tl-mul &pid %blk) (tl-arange 0 %blk)) rhs (map) metas)))
+      (if (and (not (null e))
+               (symbolp (get e "&pid"))
+               (equal (map-get-or env (str (get e "&pid")) nil) (list 'pid)))
+        (get e "%blk")
+        nil)))
+
+  ;; Collects the distinct size operands of every (tl-arange START SIZE) form in a tile AST.
+  (def- collect-arange-sizes ((x any) (acc (list any))) -> (list any)
+    (cond
+      ((not (pairp x)) acc)
+      ((and (eq (car x) 'tl-arange) (pairp (cdr x)) (pairp (cddr x)))
+       (if (sym-member-p (car (cddr x)) acc) acc (cons (car (cddr x)) acc)))
+      (t (collect-arange-sizes (cdr x) (collect-arange-sizes (car x) acc)))))
+
+  ;; Maps a supported generic binary tile op to its GPU-FE operator, or nil when unsupported.
+  (def- gen-binop ((op any)) -> any
+    (cond
+      ((or (eq op 'tl-add) (eq op 'tl-bias-add) (eq op 'tl-residual-add)) '+)
+      ((eq op 'tl-sub) '-)
+      ((eq op 'tl-mul) '*)
+      ((eq op 'tl-div) '/)
+      (t nil)))
+
+  ;; Returns t iff op is a supported generic unary tile op.
+  (def- gen-unop-p ((op any)) -> bool
+    (or (eq op 'tl-exp) (eq op 'tl-sqrt) (eq op 'tl-rsqrt)
+        (eq op 'tl-relu) (eq op 'tl-silu) (eq op 'tl-gelu)))
+
+  ;; Applies a supported generic unary tile op to an already-lowered GPU-FE operand.
+  (def- gen-unop-expr ((op any) (x any)) -> any
+    (cond
+      ((eq op 'tl-exp) (gpu-exp-expr x))
+      ((eq op 'tl-sqrt) (list 'sqrt x))
+      ((eq op 'tl-rsqrt) (list 'rsqrt-approx x))
+      ((eq op 'tl-relu) (gpu-relu-expr x))
+      ((eq op 'tl-silu) (gpu-silu-expr x))
+      (t (gpu-gelu-expr x))))
+
+  ;; Returns t iff a parameter name would collide with generated temporaries (leading _ or tid).
+  (def- gen-reserved-name-p ((s any)) -> bool
+    (let ((nm (str s)))
+      (or (equal nm "tid") (and (fx> (len nm) 0) (fx= (byte nm 0) 95)))))
+
+  ;; Returns the first parameter symbol colliding with generated generic-tile temporaries, or nil.
+  (def- gen-first-reserved-param ((names (list any))) -> any
+    (cond
+      ((null names) nil)
+      ((gen-reserved-name-p (car names)) (car names))
+      (t (gen-first-reserved-param (cdr names)))))
+
+  ;; Lowers a generic tl-load of an f32 slice at the block offset under its own mask, as (ok expr) or err.
+  (def- gen-lower-load ((e any) (env any) (params any)) -> (pair sym any)
+    (let* ((shape-p (and (pairp (cdr e)) (pairp (cddr e))))
+           (ptr (if shape-p (cadr e) nil))
+           (offs (if shape-p (car (cddr e)) nil))
+           (kws (if shape-p (parse-kw-tail (cdr (cddr e)) (list ':mask ':other) (map)) nil))
+           (bound (if (null kws) nil (gen-mask-bound (map-get-or kws ":mask" nil) env params)))
+           (other (if (null kws) nil (map-get-or kws ":other" 0.0))))
+      (cond
+        ((not (param-has-kind-p params ptr 'slice-f32))
+         (err (cat "tl-load source must be an f32 slice parameter: " (format-sexp e))))
+        ((not (and (pairp offs) (null (cdr offs)) (gen-offs-var-p (car offs) env)))
+         (err (cat "tl-load offsets must be exactly the block offset: " (format-sexp e))))
+        ((null kws) (err (cat "malformed tl-load options: " (format-sexp e))))
+        ((null bound) (err (cat "tl-load needs :mask (< offs N) with N an i32 parameter: " (format-sexp e))))
+        ((not (num-lit-p other)) (err (cat "tl-load :other must be a numeric literal: " (format-sexp e))))
+        (t (ok (list 'if (list '< '_gid (list 'cast 'i64 bound))
+                     (list 'at ptr '_gid)
+                     (f64 other)))))))
+
+  ;; Lowers one generic 1D tile value expression to GPU-FE, returning (ok expr) or err for unsupported forms.
+  (def- gen-lower-expr ((e any) (env any) (params any)) -> (pair sym any)
+    (cond
+      ((num-lit-p e) (ok (f64 e)))
+      ((and (symbolp e) (not (null e)) (has env (str e)))
+       (let ((cls (get env (str e))))
+         (if (and (pairp cls) (eq (car cls) 'val))
+           (ok (cadr cls))
+           (err (cat "index binding " (str e) " cannot be used as a tile value")))))
+      ((and (symbolp e) (param-has-kind-p params e 'f32) (not (gen-reserved-name-p e))) (ok e))
+      ((not (pairp e)) (err (cat "unsupported operand in generic tile expression: " (format-sexp e))))
+      ((eq (car e) 'tl-load) (gen-lower-load e env params))
+      ((and (not (null (gen-binop (car e)))) (pairp (cdr e)) (pairp (cddr e)) (null (cdr (cddr e))))
+       (let ((l (gen-lower-expr (cadr e) env params)))
+         (if (not (ok-p l))
+           l
+           (let ((r (gen-lower-expr (car (cddr e)) env params)))
+             (if (not (ok-p r))
+               r
+               (ok (list (gen-binop (car e)) (cdr l) (cdr r))))))))
+      ((and (gen-unop-p (car e)) (pairp (cdr e)) (null (cddr e)))
+       (let ((x (gen-lower-expr (cadr e) env params)))
+         (if (ok-p x) (ok (gen-unop-expr (car e) (cdr x))) x)))
+      (t (err (cat "unsupported generic tile op: " (format-sexp e))))))
+
+  ;; Lowers a generic tl-store to a mutable f32 slice at the block offset under its own mask.
+  (def- gen-lower-store ((s any) (env any) (params any)) -> (pair sym any)
+    (let* ((shape-p (and (pairp (cdr s)) (pairp (cddr s)) (pairp (cdr (cddr s)))))
+           (ptr (if shape-p (cadr s) nil))
+           (offs (if shape-p (car (cddr s)) nil))
+           (kws (if shape-p (parse-kw-tail (cddr (cddr s)) (list ':mask) (map)) nil))
+           (bound (if (null kws) nil (gen-mask-bound (map-get-or kws ":mask" nil) env params))))
+      (cond
+        ((not shape-p) (err (cat "malformed tl-store: " (format-sexp s))))
+        ((not (param-has-kind-p params ptr 'mut-f32))
+         (err (cat "tl-store target must be a mutable f32 slice parameter: " (format-sexp s))))
+        ((not (and (pairp offs) (null (cdr offs)) (gen-offs-var-p (car offs) env)))
+         (err (cat "tl-store offsets must be exactly the block offset: " (format-sexp s))))
+        ((null bound) (err (cat "tl-store needs :mask (< offs N) with N an i32 parameter: " (format-sexp s))))
+        (t
+         (let ((v (gen-lower-expr (car (cdr (cddr s))) env params)))
+           (if (not (ok-p v))
+             v
+             (ok (list (list 'if (list '< '_gid (list 'cast 'i64 bound))
+                             (list 'put! ptr '_gid (cdr v)))))))))))
+
+  ;; Lowers generic tl-let bindings (program id, block offset, or renamed f32 value) and then its body.
+  (def- gen-lower-let ((bs any) (body any) (env any) (params any) (metas (list sym))
+                       (vbinds (list any))) -> (pair sym any)
+    (cond
+      ((null bs)
+       (let ((rb (gen-lower-stmts body env params metas nil)))
          (cond
-           ((eq op 'tl-load)
-            (let* ((ptr (car args))
-                   (other (kw-get (cddr args) ':other 0.0)))
-              (list 'if (list '< idx-sym-v n-sym)
-                (list 'at ptr (list 'cast 'i64 idx-sym-v))
-                other)))
-           ((eq op 'tl-add)
-            (list '+ (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
-                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-sub)
-            (list '- (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
-                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-mul)
-            (list '* (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
-                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-div)
-            (list '/ (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
-                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-exp)
-            (gpu-exp-expr (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-sqrt)
-            (list 'sqrt (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-rsqrt)
-            (list 'rsqrt-approx (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-relu)
-            (gpu-relu-expr (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-silu)
-            (gpu-silu-expr (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-gelu)
-            (gpu-gelu-expr (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-bias-add)
-            (list '+ (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
-                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
-           ((eq op 'tl-residual-add)
-            (list '+ (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
-                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
-           (t expr))))))
+           ((not (ok-p rb)) rb)
+           ((null vbinds) rb)
+           (t (ok (list (cons 'let* (cons (reverse vbinds) (cdr rb)))))))))
+      ((not (and (pairp bs) (pairp (car bs)) (symbolp (car (car bs))) (not (null (car (car bs))))
+                 (pairp (cdr (car bs))) (null (cddr (car bs)))))
+       (err (cat "malformed generic tl-let binding: " (format-sexp (car bs)))))
+      (t
+       (let* ((nm (car (car bs)))
+              (rhs (cadr (car bs)))
+              (key (str nm)))
+         (cond
+           ((or (eq nm t) (has env key) (has-param-p params nm) (sym-member-p nm metas))
+            (err (cat "generic tile binding " key " shadows a parameter, meta, or earlier binding")))
+           ((and (pairp rhs) (eq (car rhs) 'tl-program-id))
+            (if (equal rhs '(tl-program-id 0))
+              (gen-lower-let (cdr bs) body (put env key (list 'pid)) params metas vbinds)
+              (err (cat "generic 1D tiles only support (tl-program-id 0): " (format-sexp rhs)))))
+           ((not (null (gen-offs-meta rhs env metas)))
+            (gen-lower-let (cdr bs) body (put env key (list 'offs)) params metas vbinds))
+           (t
+            (let ((le (gen-lower-expr rhs env params)))
+              (if (not (ok-p le))
+                le
+                (let* ((ctr (map-get-or env "#ctr" 0))
+                       (gs (idx-sym "_tv" ctr))
+                       (env2 (put (put env key (list 'val gs)) "#ctr" (fx+ ctr 1))))
+                  (gen-lower-let (cdr bs) body env2 params metas
+                                 (cons (list gs 'f32 (cdr le)) vbinds)))))))))))
 
-  ;; Lowers a sequence of tl-let bindings in a generic 1D tile kernel.
-  (def- lower-generic-let-binds ((bs (list any)) (e1 any) (rev-lets (list any))
-                                 (inner (list any)) (rest-stmts (list any))
-                                 (outer-env any) (idx-sym-v sym) (n-sym sym)
-                                 (acc (list any))) -> (list any)
-    (if (null bs)
-      (let ((sub (lower-generic-stmts inner e1 idx-sym-v n-sym nil)))
-        (if (null rev-lets)
-          (lower-generic-stmts rest-stmts outer-env idx-sym-v n-sym (append (reverse sub) acc))
-          (let ((let-form (cons 'let* (cons (reverse rev-lets) sub))))
-            (lower-generic-stmts rest-stmts outer-env idx-sym-v n-sym (cons let-form acc)))))
-      (let* ((b (car bs))
-             (vname (car b))
-             (rhs (cadr b)))
-        (if (and (pairp rhs)
-                 (or (eq (car rhs) 'tl-program-id)
-                     (eq (car rhs) 'tl-arange)
-                     (and (or (eq (car rhs) 'tl-add) (eq (car rhs) 'tl-mul))
-                          (or (ast-contains-sym-p rhs 'tl-program-id)
-                              (ast-contains-sym-p rhs 'tl-arange)))))
-          (lower-generic-let-binds (cdr bs) e1 rev-lets inner rest-stmts outer-env idx-sym-v n-sym acc)
-          (let ((le (lower-generic-expr rhs e1 idx-sym-v n-sym)))
-            (lower-generic-let-binds (cdr bs) (put e1 (str vname) vname)
-                                     (cons (list vname 'f32 le) rev-lets)
-                                     inner rest-stmts outer-env idx-sym-v n-sym acc))))))
+  ;; Lowers generic 1D tile statements (only tl-let and tl-store are allowed), returning (ok stmts) or err.
+  (def- gen-lower-stmts ((stmts any) (env any) (params any) (metas (list sym)) (acc (list any))) -> (pair sym any)
+    (cond
+      ((null stmts) (ok (reverse acc)))
+      ((not (pairp stmts)) (err "malformed generic tile body"))
+      (t
+       (let* ((s (car stmts))
+              (r (cond
+                   ((and (pairp s) (eq (car s) 'tl-let) (pairp (cdr s)))
+                    (gen-lower-let (cadr s) (cddr s) env params metas nil))
+                   ((and (pairp s) (eq (car s) 'tl-store)) (gen-lower-store s env params))
+                   (t (err (cat "unsupported statement in generic 1D tile body: " (format-sexp s)))))))
+         (if (ok-p r)
+           (gen-lower-stmts (cdr stmts) env params metas (append (reverse (cdr r)) acc))
+           r)))))
 
-  ;; Walks tl-let / tl-store statements in a generic 1D tile body, returning lowered GPU-FE statements.
-  (def- lower-generic-stmts ((stmts (list any)) (env any) (idx-sym-v sym) (n-sym sym) (acc (list any))) -> (list any)
-    (if (null stmts)
-      (reverse acc)
-      (let ((s (car stmts)))
-        (cond
-          ((and (pairp s) (eq (car s) 'tl-let))
-           (lower-generic-let-binds (cadr s) env nil (cddr s) (cdr stmts) env idx-sym-v n-sym acc))
-          ((and (pairp s) (eq (car s) 'tl-store))
-           (let* ((ptr (nth 1 s))
-                  (val-e (lower-generic-expr (nth 3 s) env idx-sym-v n-sym))
-                  (st-stmt (list 'if (list '< idx-sym-v n-sym)
-                             (list 'put! ptr (list 'cast 'i64 idx-sym-v) val-e))))
-             (lower-generic-stmts (cdr stmts) env idx-sym-v n-sym (cons st-stmt acc))))
-          (t (lower-generic-stmts (cdr stmts) env idx-sym-v n-sym acc))))))
-
-  ;; Finds the first i32 scalar parameter name in params (fallback 'n).
-  (def- find-i32-param ((params (list any))) -> sym
-    (if (null params)
-      'n
-      (let ((p (car params)))
-        (if (and (pairp p) (eq (cadr p) 'i32))
-          (car p)
-          (find-i32-param (cdr params))))))
-
-  ;; Lowers an arbitrary generic 1D fused tile kernel written with deftile.
+  ;; Lowers a generic 1D fused tile kernel written with deftile. Every load/store must use the canonical
+  ;; block offset with its own (< offs N) mask; any unsupported construct is rejected instead of dropped.
   (def- lower-generic-tile ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
     (let ((raw-bn (tileoptconfig-block-n cfg))
-          (raw-warps (tileoptconfig-num-warps cfg)))
+          (raw-warps (tileoptconfig-num-warps cfg))
+          (bad-param (gen-first-reserved-param (param-names (tilespec-params spec)))))
       (cond
+        ((not (null bad-param))
+         (unsupported-tile spec (cat "parameter " (str bad-param) " collides with generated kernel temporary")))
         ((fx<= raw-bn 0)
          (err "tile-generic requires positive block-n"))
         ((or (fx<= raw-warps 0) (fx> raw-warps 32))
@@ -1416,44 +1831,50 @@
         (t
          (let* ((bn raw-bn)
                 (num-warps raw-warps)
-           (block-threads (fx* num-warps 32))
-           (n-sym (find-i32-param (tilespec-params spec)))
-           (inner-stmts (lower-generic-stmts (tilespec-body spec) (map) '_gid n-sym nil))
-           (epi-ops (collect-epilogue-ops (tilespec-body spec) nil))
-           (kname-sym (sym (tilespec-name spec)))
-           (ast
-            (list 'def-kernel kname-sym (tilespec-params spec)
-              (list ':block (list block-threads 1 1))
-              (list 'let*
-                (list (list '_base 'i32 (list '* '(bid-x) bn))
-                      '(tid i32 (tid-x))
-                      '(_off i32 tid))
-                (list 'while (list '< '_off bn)
-                  (cons 'let
-                        (cons (list (list '_gid 'i32 (list '+ '_base '_off)))
-                              inner-stmts))
-                  (list 'set! '_off (list '+ '_off block-threads))))))
-           (report
-            (make-tileoptreport
-              (tilespec-name spec)
-              (count-loads (tilespec-body spec))
-              (count-masked-ops (tilespec-body spec))
-              0
-              1
-              1
-              0
-              1
-              nil
-              0
-              nil
-              0
-              (not (null epi-ops))
-              epi-ops
-              (length epi-ops)
-              (if (null epi-ops)
-                (list "pass1:coalesced-lane-mapping")
-                (list "pass1:coalesced-lane-mapping" "pass5:register-epilogue-fusion")))))
-           (ok (list ast report)))))))
+                (block-threads (fx* num-warps 32))
+                (body (tilespec-body spec))
+                (lr (gen-lower-stmts body (map) (tilespec-params spec) (tilespec-meta-names spec) nil))
+                (epi-ops (collect-epilogue-ops body nil))
+                (kname-sym (sym (tilespec-name spec))))
+           (cond
+             ((not (ok-p lr)) (unsupported-tile spec (cdr lr)))
+             ((fx< (count-tag-in-ast body 'tl-store) 1) (unsupported-tile spec "generic tile body has no tl-store"))
+             ((fx> (length (collect-arange-sizes body nil)) 1)
+              (unsupported-tile spec "every tl-arange block offset must use the same BLOCK meta-parameter"))
+             (t
+              (let* ((ast
+                      (list 'def-kernel kname-sym (tilespec-params spec)
+                            (list ':block (list block-threads 1 1))
+                            (list 'let*
+                                  (list (list '_base 'i64 (list '* '(cast i64 (bid-x)) (list 'cast 'i64 bn)))
+                                        '(tid i32 (tid-x))
+                                        '(_off i32 tid))
+                                  (list 'while (list '< '_off bn)
+                                        (cons 'let
+                                              (cons (list (list '_gid 'i64 (list '+ '_base '(cast i64 _off))))
+                                                    (cdr lr)))
+                                        (list 'set! '_off (list '+ '_off block-threads))))))
+                     (report
+                      (make-tileoptreport
+                        (tilespec-name spec)
+                        (count-loads body)
+                        (count-masked-ops body)
+                        0
+                        1
+                        1
+                        0
+                        1
+                        nil
+                        0
+                        nil
+                        0
+                        (not (null epi-ops))
+                        epi-ops
+                        (length epi-ops)
+                        (if (null epi-ops)
+                          (list "pass1:coalesced-lane-mapping")
+                          (list "pass1:coalesced-lane-mapping" "pass5:register-epilogue-fusion")))))
+                (ok (list ast report))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Lowerings 5-7: Word-Packed Q8 GEMV, Word-Packed Q4 GEMV, PagedAttn Decode
@@ -1898,19 +2319,54 @@
   ;; Top-level Pure Auto-Optimizing Tile Compiler Entrypoint
   ;; ---------------------------------------------------------------------------
 
+  ;; Returns nil when cfg is a valid TileOptConfig for every lowering, else a description of the invalid field.
+  ;; Invalid tuning knobs are rejected instead of being silently clamped to a different kernel.
+  (def- tile-config-error ((cfg TileOptConfig)) -> any
+    (let ((bm (tileoptconfig-block-m cfg))
+          (bn (tileoptconfig-block-n cfg))
+          (bk (tileoptconfig-block-k cfg))
+          (nw (tileoptconfig-num-warps cfg)))
+      (cond
+        ((or (fx<= bm 0) (fx<= bn 0) (fx<= bk 0))
+         (cat "block-m, block-n, and block-k must be positive, got ("
+              (str bm) ", " (str bn) ", " (str bk) ")"))
+        ((or (fx< nw 1) (fx> nw 32)) (cat "num-warps must be in [1, 32], got " (str nw)))
+        ((fx< (tileoptconfig-num-stages cfg) 1)
+         (cat "num-stages must be >= 1, got " (str (tileoptconfig-num-stages cfg))))
+        ((fx< (tileoptconfig-swizzle-pad cfg) 0)
+         (cat "swizzle-pad must be >= 0, got " (str (tileoptconfig-swizzle-pad cfg))))
+        ((fx< (tileoptconfig-vectorize cfg) 1)
+         (cat "vectorize must be >= 1, got " (str (tileoptconfig-vectorize cfg))))
+        (t nil))))
+
+  ;; Returns nil when meta-parameter names are distinct symbols disjoint from pnames, else a description.
+  (def- meta-names-error ((ms any) (pnames (list any)) (seen (list any))) -> any
+    (cond
+      ((null ms) nil)
+      ((not (pairp ms)) "meta-parameter list must be a proper list")
+      ((or (not (symbolp (car ms))) (null (car ms)) (eq (car ms) t))
+       (cat "meta-parameter " (format-sexp (car ms)) " must be a symbol"))
+      ((sym-member-p (car ms) seen) (cat "duplicate meta-parameter " (str (car ms))))
+      ((sym-member-p (car ms) pnames) (cat "meta-parameter " (str (car ms)) " collides with a kernel parameter"))
+      (t (meta-names-error (cdr ms) pnames (cons (car ms) seen)))))
+
   ;; Compiles a TileSpec with TileOptConfig through all 5 optimization passes,
   ;; gpu_fe parsing, and gpu_verify static verification, returning (ok (list GirKernel TileOptReport)).
   (def compile-tile-kernel ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
-    (let ((lowered
-           (cond
-             ((eq (tilespec-kind spec) 'matmul-epilogue) (lower-matmul-epilogue spec cfg))
-             ((eq (tilespec-kind spec) 'rmsnorm-silu) (lower-rmsnorm-silu spec cfg))
-             ((eq (tilespec-kind spec) 'softmax-online) (lower-softmax-online spec cfg))
-             ((eq (tilespec-kind spec) 'flash-attn-fwd) (lower-flash-attn-fwd spec cfg))
-             ((eq (tilespec-kind spec) 'q8-gemv) (lower-q8-gemv spec cfg))
-             ((eq (tilespec-kind spec) 'q4-gemv) (lower-q4-gemv spec cfg))
-             ((eq (tilespec-kind spec) 'paged-attn-decode) (lower-paged-attn-decode spec cfg))
-             (t (lower-generic-tile spec cfg)))))
+    (let* ((cfg-err (tile-config-error cfg))
+           (spec-err (meta-names-error (tilespec-meta-names spec) (param-names (tilespec-params spec)) nil))
+           (lowered
+            (cond
+              ((not (null cfg-err)) (err (cat "triton: invalid TileOptConfig for " (tilespec-name spec) ": " cfg-err)))
+              ((not (null spec-err)) (err (cat "triton: invalid tile spec " (tilespec-name spec) ": " spec-err)))
+              ((eq (tilespec-kind spec) 'matmul-epilogue) (lower-matmul-epilogue spec cfg))
+              ((eq (tilespec-kind spec) 'rmsnorm-silu) (lower-rmsnorm-silu spec cfg))
+              ((eq (tilespec-kind spec) 'softmax-online) (lower-softmax-online spec cfg))
+              ((eq (tilespec-kind spec) 'flash-attn-fwd) (lower-flash-attn-fwd spec cfg))
+              ((eq (tilespec-kind spec) 'q8-gemv) (lower-q8-gemv spec cfg))
+              ((eq (tilespec-kind spec) 'q4-gemv) (lower-q4-gemv spec cfg))
+              ((eq (tilespec-kind spec) 'paged-attn-decode) (lower-paged-attn-decode spec cfg))
+              (t (lower-generic-tile spec cfg)))))
       (if (not (ok-p lowered))
         lowered
         (let* ((ast (car (cdr lowered)))
@@ -2179,51 +2635,157 @@
   ;; Built-in Pure Translation Validation (verify-tile-opt-equiv)
   ;; ---------------------------------------------------------------------------
 
-  ;; Compares two f32 lists, returning (list max-diff bit-exact-p).
-  (def- compare-f32-lists-loop ((xs (list any)) (ys (list any)) (max-d f64) (exact-p bool)) -> (pair sym any)
+  ;; Compares two f32 output lists, returning (ok (list max-diff bit-exact-p strict-p)). Bit-identical pairs
+  ;; and NaN/NaN pairs have distance 0 (strict-p holds); any other pairing with a non-finite value is +inf.
+  (def- compare-f32-lists-loop ((xs (list any)) (ys (list any)) (max-d f64) (exact-p bool) (strict-p bool))
+    -> (pair sym any)
     (cond
-      ((and (null xs) (null ys)) (ok (list max-d exact-p)))
+      ((and (null xs) (null ys)) (ok (list max-d exact-p strict-p)))
       ((or (null xs) (null ys)) (err "output buffer length mismatch during translation validation"))
       (t
        (let* ((a (car xs))
               (b (car ys))
-              (ba (bc/f32-to-bits a))
-              (bb (bc/f32-to-bits b))
-              (eq-b (fx= ba bb))
-              (d (abs-f64 (f64- a b))))
-         (if (not (num/f64-finite-p d))
-           (err (cat "non-finite diff during translation validation: " (str a) " vs " (str b)))
-           (compare-f32-lists-loop (cdr xs) (cdr ys)
-                                   (if (f64> d max-d) d max-d)
-                                   (and exact-p eq-b)))))))
+              (same-bits (fx= (bc/f32-to-bits a) (bc/f32-to-bits b)))
+              (both-nan (and (num/f64-nan-p a) (num/f64-nan-p b)))
+              (d (cond
+                   ((or same-bits both-nan) 0.0)
+                   ((or (not (num/f64-finite-p a)) (not (num/f64-finite-p b))) (num/f64-inf))
+                   (t (abs-f64 (f64- a b))))))
+         (compare-f32-lists-loop (cdr xs) (cdr ys)
+                                 (if (f64> d max-d) d max-d)
+                                 (and exact-p same-bits)
+                                 (and strict-p (or same-bits both-nan)))))))
 
-  ;; Compares all named output buffers across two launch output maps against tol.
-  (def- compare-out-maps-loop ((names (list str)) (m1 any) (m2 any) (tol f64)
+  ;; Compares two launch buffers of element type ty: f32 NaN-aware and numerically, other types exactly.
+  (def- compare-buffer ((ty sym) (b1 any) (b2 any)) -> (pair sym any)
+    (cond
+      ((eq ty 'f32) (compare-f32-lists-loop (sim/buf-f32-to-list b1) (sim/buf-f32-to-list b2) 0.0 t t))
+      ((equal (sim/buf-f32-to-list b1) (sim/buf-f32-to-list b2)) (ok (list 0.0 t t)))
+      (t (ok (list (num/f64-inf) nil nil)))))
+
+  ;; Compares every (name . elem-ty) buffer across two launch output maps. tol <= 0 demands bit-identical
+  ;; values (NaN payloads excepted); tol > 0 bounds the max absolute difference (non-finite mismatches fail).
+  (def- compare-out-maps-loop ((bufs (list any)) (m1 any) (m2 any) (tol f64)
                                (max-d f64) (exact-p bool) (tag str)) -> (pair sym any)
-    (if (null names)
+    (if (null bufs)
       (ok (list max-d exact-p))
-      (let* ((nm (car names))
+      (let* ((nm (car (car bufs)))
              (b1 (map-get-or m1 nm nil))
-             (b2 (map-get-or m2 nm nil)))
+             (b2 (map-get-or m2 nm nil))
+             (cr (if (or (null b1) (null b2)) nil (compare-buffer (cdr (car bufs)) b1 b2))))
         (cond
-          ((or (null b1) (null b2))
-           (err (cat tag ": missing output buffer " nm)))
-          (t
-           (let ((cr (compare-f32-lists-loop (sim/buf-f32-to-list b1) (sim/buf-f32-to-list b2) max-d exact-p)))
-             (if (not (ok-p cr))
-               cr
-               (let ((md (nth 0 (cdr cr)))
-                     (ep (nth 1 (cdr cr))))
-                 (cond
-                   ((and (not (f64> tol 0.0)) (not ep))
-                    (err (cat tag " on " nm ": expected bit-exact match, got max-diff=" (str md))))
-                   ((f64> md tol)
-                    (err (cat tag " on " nm ": max-diff " (str md) " exceeds tol " (str tol))))
-                   (t (compare-out-maps-loop (cdr names) m1 m2 tol md ep tag)))))))))))
+          ((null cr) (err (cat tag ": missing output buffer " nm)))
+          ((not (ok-p cr)) (err (cat tag " on " nm ": " (str (cdr cr)))))
+          ((and (not (f64> tol 0.0)) (not (nth 2 (cdr cr))))
+           (err (cat tag " on " nm ": expected bit-exact match, got max-diff=" (str (nth 0 (cdr cr))))))
+          ((and (f64> tol 0.0)
+                (or (not (num/f64-finite-p (nth 0 (cdr cr)))) (f64> (nth 0 (cdr cr)) tol)))
+           (err (cat tag " on " nm ": max-diff " (str (nth 0 (cdr cr))) " exceeds tol " (str tol))))
+          (t (compare-out-maps-loop (cdr bufs) m1 m2 tol
+                                    (if (f64> (nth 0 (cdr cr)) max-d) (nth 0 (cdr cr)) max-d)
+                                    (and exact-p (nth 1 (cdr cr))) tag))))))
 
-  ;; Compiles both unoptimized reference (num-stages=1, swizzle-pad=0, use-mma=nil) and
-  ;; auto-optimized opt-cfg, verifies both with gpu_verify, runs simt_sim on both, runs
-  ;; ptx_emit -> ptx_parse -> ptx_interp on opt, and certifies exact numerical equivalence.
+  ;; Returns t iff string s is equal to some element of xs.
+  (def- str-member-p ((s any) (xs (list any))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal s (car xs)) t)
+      (t (str-member-p s (cdr xs)))))
+
+  ;; Collects (name . elem-ty) for every mutable slice parameter plus any read-only slice named in extra,
+  ;; so translation validation always compares every buffer a kernel can write.
+  (def- tv-compare-bufs ((ps (list any)) (extra (list any)) (acc (list any))) -> (list any)
+    (if (null ps)
+      (reverse acc)
+      (let* ((p (car ps))
+             (kind (ir/girparam-kind p))
+             (want (or (eq kind 'slice-mut)
+                       (and (eq kind 'slice-ro) (str-member-p (ir/girparam-name p) extra)))))
+        (tv-compare-bufs (cdr ps) extra
+                         (if want (cons (cons (ir/girparam-name p) (ir/girparam-elem-ty p)) acc) acc)))))
+
+  ;; Returns t iff nm names a slice (non-scalar) parameter in a GirParam list.
+  (def- slice-param-name-p ((nm any) (ps (list any))) -> bool
+    (cond
+      ((null ps) nil)
+      ((and (not (eq (ir/girparam-kind (car ps)) 'scalar)) (equal nm (ir/girparam-name (car ps)))) t)
+      (t (slice-param-name-p nm (cdr ps)))))
+
+  ;; Returns the first requested output name that is not a slice parameter of the kernel, or nil.
+  (def- tv-unknown-out-name ((names (list any)) (ps (list any))) -> any
+    (cond
+      ((null names) nil)
+      ((not (slice-param-name-p (car names) ps)) (car names))
+      (t (tv-unknown-out-name (cdr names) ps))))
+
+  ;; Returns the (name kind elem-ty) signature of every kernel parameter for ref/opt signature equality.
+  (def- kernel-param-sig ((ps (list any)) (acc (list any))) -> (list any)
+    (if (null ps)
+      (reverse acc)
+      (kernel-param-sig (cdr ps)
+                        (cons (list (ir/girparam-name (car ps)) (ir/girparam-kind (car ps))
+                                    (ir/girparam-elem-ty (car ps)))
+                              acc))))
+
+  ;; Returns the SimBuf carried by a raw launch argument ((sim-slice ty buf) or a bare SimBuf), or nil.
+  (def- tv-arg-buf ((raw any)) -> any
+    (cond
+      ((and (pairp raw) (eq (car raw) 'sim-slice) (pairp (cdr raw)) (pairp (cddr raw))) (nth 2 raw))
+      ((sim/simbuf-p raw) raw)
+      (t nil)))
+
+  ;; Collects (list param-name kind SimBuf) for every slice parameter from positional or map launch args.
+  (def- tv-slice-arg-bufs ((ps (list any)) (args any) (pos any) (acc (list any))) -> (list any)
+    (if (null ps)
+      (reverse acc)
+      (let* ((p (car ps))
+             (raw (cond
+                    ((mapp args) (map-get-or args (ir/girparam-name p) nil))
+                    ((pairp pos) (car pos))
+                    (t nil)))
+             (buf (tv-arg-buf raw)))
+        (tv-slice-arg-bufs (cdr ps) args (if (pairp pos) (cdr pos) nil)
+                           (if (and (not (eq (ir/girparam-kind p) 'scalar)) (sim/simbuf-p buf))
+                             (cons (list (ir/girparam-name p) (ir/girparam-kind p) buf) acc)
+                             acc)))))
+
+  ;; Returns t iff two SimBufs denote one device buffer (equal non-negative ids or the same non-empty data).
+  (def- tv-same-buf-p ((b1 any) (b2 any)) -> bool
+    (or (and (fx>= (sim/simbuf-id b1) 0) (fx= (sim/simbuf-id b1) (sim/simbuf-id b2)))
+        (and (eq (sim/simbuf-data b1) (sim/simbuf-data b2))
+             (fx> (pvec-len (sim/simbuf-data b1)) 0))))
+
+  ;; Returns t iff the kernel declares params n1 and n2 as an :alias pair (in either order).
+  (def- tv-alias-declared-p ((n1 str) (n2 str) (aliases (list any))) -> bool
+    (cond
+      ((null aliases) nil)
+      ((or (and (equal (car (car aliases)) n1) (equal (cdr (car aliases)) n2))
+           (and (equal (car (car aliases)) n2) (equal (cdr (car aliases)) n1)))
+       t)
+      (t (tv-alias-declared-p n1 n2 (cdr aliases)))))
+
+  ;; Returns "P and Q" when entry shares its buffer with a later entry, at least one of them mutable,
+  ;; without an :alias declaration (read-only/read-only sharing is harmless and allowed).
+  (def- tv-alias-with ((entry any) (rest (list any)) (aliases (list any))) -> any
+    (cond
+      ((null rest) nil)
+      ((and (or (eq (nth 1 entry) 'slice-mut) (eq (nth 1 (car rest)) 'slice-mut))
+            (tv-same-buf-p (nth 2 entry) (nth 2 (car rest)))
+            (not (tv-alias-declared-p (nth 0 entry) (nth 0 (car rest)) aliases)))
+       (cat (nth 0 entry) " and " (nth 0 (car rest))))
+      (t (tv-alias-with entry (cdr rest) aliases))))
+
+  ;; Returns a description of the first undeclared buffer aliasing among slice launch args, or nil.
+  ;; Lowerings assume distinct slice parameters never alias, so TV refuses to certify such launches.
+  (def- tv-first-alias ((bufs (list any)) (aliases (list any))) -> any
+    (if (null bufs)
+      nil
+      (let ((hit (tv-alias-with (car bufs) (cdr bufs) aliases)))
+        (if (null hit) (tv-first-alias (cdr bufs) aliases) hit))))
+
+  ;; Compiles the unoptimized reference (num-stages=1, swizzle-pad=0, use-mma=nil) and opt-cfg, verifies
+  ;; both, runs simt_sim on both and ptx_interp on opt, and certifies equivalence on every mutable slice
+  ;; (out-names may add read-only slices; an unknown name or a kernel with nothing to compare is an error).
   (def verify-tile-opt-equiv ((spec TileSpec) (opt-cfg TileOptConfig) (grid (list i64))
                               (args (list any)) (out-names (list str))
                               (ref-opt-tol f64) (arch sym) (max-steps i64)) -> (pair sym any)
@@ -2243,6 +2805,21 @@
            (cond
              ((not (ok-p v-ref)) (err (cat "verify-tile-opt-equiv ref gpu_verify failed: " (str (cdr v-ref)))))
              ((not (ok-p v-opt)) (err (cat "verify-tile-opt-equiv opt gpu_verify failed: " (str (cdr v-opt)))))
+             ((not (equal (kernel-param-sig (ir/girkernel-params k-ref) nil)
+                          (kernel-param-sig (ir/girkernel-params k-opt) nil)))
+              (err "verify-tile-opt-equiv: ref and opt kernels have different parameter signatures"))
+             ((not (null (tv-unknown-out-name out-names (ir/girkernel-params k-ref))))
+              (err (cat "verify-tile-opt-equiv: "
+                        (str (tv-unknown-out-name out-names (ir/girkernel-params k-ref)))
+                        " is not a slice parameter")))
+             ((null (tv-compare-bufs (ir/girkernel-params k-ref) out-names nil))
+              (err "verify-tile-opt-equiv: kernel has no output buffers to compare"))
+             ((not (null (tv-first-alias (tv-slice-arg-bufs (ir/girkernel-params k-ref) args args nil)
+                                         (ir/girkernel-aliases k-ref))))
+              (err (cat "verify-tile-opt-equiv: launch args bind one buffer to slice params "
+                        (tv-first-alias (tv-slice-arg-bufs (ir/girkernel-params k-ref) args args nil)
+                                        (ir/girkernel-aliases k-ref))
+                        " without an :alias declaration")))
              (t
               (let ((ep (pe/emit-ptx k-opt arch)))
                 (if (not (ok-p ep))
@@ -2265,8 +2842,9 @@
                            (let* ((m-ref (cadr (cdr r-ref)))
                                   (m-opt (cadr (cdr r-opt)))
                                   (m-ptx (cadr (cdr r-ptx)))
-                                  (cmp-ro (compare-out-maps-loop out-names m-ref m-opt ref-opt-tol 0.0 t "sim(ref) vs sim(opt)"))
-                                  (cmp-sp (compare-out-maps-loop out-names m-opt m-ptx 0.0 0.0 t "sim(opt) vs ptx_interp(opt)")))
+                                  (bufs (tv-compare-bufs (ir/girkernel-params k-ref) out-names nil))
+                                  (cmp-ro (compare-out-maps-loop bufs m-ref m-opt ref-opt-tol 0.0 t "sim(ref) vs sim(opt)"))
+                                  (cmp-sp (compare-out-maps-loop bufs m-opt m-ptx 0.0 0.0 t "sim(opt) vs ptx_interp(opt)")))
                              (cond
                                ((not (ok-p cmp-ro)) cmp-ro)
                                ((not (ok-p cmp-sp)) cmp-sp)

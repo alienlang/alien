@@ -65,6 +65,232 @@
              (y (tl-relu (tl-bias-add acc b-vec))))
       (tl-store out (offs-m offs-n) y :mask (and (< offs-m m) (< offs-n n))))))
 
+;; R18: 1D copy whose load mask uses m while the store mask uses n (each mask must be honored).
+(tr/deftile r18-mask-m
+  (((x (slice f32 global))
+    (out (slice f32 global mut))
+    (n i32)
+    (m i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load x (offs) :mask (< offs m) :other 0.0)))
+    (tl-store out (offs) xv :mask (< offs n))))
+
+;; R18: shifted load x[offs + 1] (unsupported offsets must be rejected, not lowered as x[offs]).
+(tr/deftile r18-shift-load
+  (((x (slice f32 global))
+    (out (slice f32 global mut))
+    (n i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load x ((tl-add offs 1)) :mask (< (tl-add offs 1) n) :other 0.0)))
+    (tl-store out (offs) xv :mask (< offs n))))
+
+;; R18: strided store out[2 * offs] (unsupported offsets must be rejected).
+(tr/deftile r18-strided-store
+  (((x (slice f32 global))
+    (out (slice f32 global mut))
+    (n i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load x (offs) :mask (< offs n) :other 0.0)))
+    (tl-store out ((tl-mul offs 2)) xv :mask (< offs n))))
+
+;; R18: a second side effect (atomic add) that the generic lowering must not silently drop.
+(tr/deftile r18-two-effects
+  (((x (slice f32 global))
+    (out (slice f32 global mut))
+    (out2 (slice f32 global mut))
+    (n i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load x (offs) :mask (< offs n) :other 0.0)))
+    (tl-store out (offs) xv :mask (< offs n))
+    (tl-atomic-add out2 (offs) xv :mask (< offs n))))
+
+;; R22 (HIGH-1): generic 1D tile with i32 mask bound named tid (collides with generated tid temporary).
+(tr/deftile r18-shadow-tid
+  (((x (slice f32 global))
+    (out (slice f32 global mut))
+    (tid i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load x (offs) :mask (< offs tid) :other 0.0)))
+    (tl-store out (offs) xv :mask (< offs tid))))
+
+;; R22 (HIGH-1): generic 1D tile with i32 mask bound named _off (collides with generated _off temporary).
+(tr/deftile r18-shadow-off
+  (((x (slice f32 global))
+    (out (slice f32 global mut))
+    (_off i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load x (offs) :mask (< offs _off) :other 0.0)))
+    (tl-store out (offs) xv :mask (< offs _off))))
+
+;; R22 (HIGH-1): generic 1D tile with slice parameter named _base (collides with generated _base temporary).
+(tr/deftile r18-shadow-slice
+  (((_base (slice f32 global))
+    (out (slice f32 global mut))
+    (n i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load _base (offs) :mask (< offs n) :other 0.0)))
+    (tl-store out (offs) xv :mask (< offs n))))
+
+;; R18: LayerNorm (mean-centered) must not be compiled as the RMSNorm template.
+(tr/deftile r18-layernorm
+  (((x (slice f32 global))
+    (w (slice f32 global))
+    (out (slice f32 global mut))
+    (rows i32)
+    (cols i32)
+    (eps f32))
+   :meta (BLOCK_N))
+  (tl-let ((row (tl-program-id 0))
+           (offs (tl-arange 0 BLOCK_N))
+           (x-tile (tl-load x (row offs) :mask (< offs cols) :other 0.0))
+           (w-tile (tl-load w (offs) :mask (< offs cols) :other 0.0))
+           (mean (tl-div (tl-sum x-tile :axis 0) cols))
+           (xc (tl-sub x-tile mean))
+           (var (tl-div (tl-sum (tl-mul xc xc) :axis 0) cols))
+           (inv (tl-rsqrt (tl-add var eps)))
+           (y (tl-mul (tl-mul xc inv) w-tile)))
+    (tl-store out (row offs) y :mask (< offs cols))))
+
+;; R18: softmax(2 * x) must not be compiled as the plain softmax template.
+(tr/deftile r18-softmax-temp
+  (((x (slice f32 global))
+    (out (slice f32 global mut))
+    (rows i32)
+    (cols i32))
+   :meta (BLOCK_N))
+  (tl-let ((row (tl-program-id 0))
+           (offs (tl-arange 0 BLOCK_N))
+           (x-tile (tl-load x (row offs) :mask (< offs cols) :other -3.4028234663852886e38))
+           (xs (tl-mul x-tile 2.0))
+           (row-max (tl-max xs :axis 0))
+           (exps (tl-exp (tl-sub xs row-max)))
+           (denom (tl-sum exps :axis 0))
+           (probs (tl-div exps denom)))
+    (tl-store out (row offs) probs :mask (< offs cols))))
+
+;; R18: C = 2 * (A @ B); the alpha scaling must not be dropped by the GEMM template.
+(tr/deftile r18-mm-alpha
+  (((a (slice f32 global))
+    (b (slice f32 global))
+    (out (slice f32 global mut))
+    (m i32)
+    (n i32)
+    (k i32))
+   :meta (BLOCK_M BLOCK_N BLOCK_K))
+  (tl-let ((pid-m (tl-program-id 0))
+           (pid-n (tl-program-id 1))
+           (offs-m (tl-add (tl-mul pid-m BLOCK_M) (tl-arange 0 BLOCK_M)))
+           (offs-n (tl-add (tl-mul pid-n BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (offs-k (tl-arange 0 BLOCK_K))
+           (acc (tl-zeros BLOCK_M BLOCK_N f32)))
+    (tl-for (kt 0 k BLOCK_K)
+      (tl-let ((a-tile (tl-load a (offs-m (+ kt offs-k))
+                                :mask (and (< offs-m m) (< (+ kt offs-k) k)) :other 0.0))
+               (b-tile (tl-load b ((+ kt offs-k) offs-n)
+                                :mask (and (< (+ kt offs-k) k) (< offs-n n)) :other 0.0)))
+        (tl-set! acc (tl-dot a-tile b-tile :acc acc))))
+    (tl-store out (offs-m offs-n) (tl-mul acc 2.0) :mask (and (< offs-m m) (< offs-n n)))))
+
+;; R18: B @ A written by swapping the tl-dot operand sources (must be rejected, not lowered as A @ B).
+(tr/deftile r18-mm-swapped
+  (((a (slice f32 global))
+    (b (slice f32 global))
+    (out (slice f32 global mut))
+    (m i32)
+    (n i32)
+    (k i32))
+   :meta (BLOCK_M BLOCK_N BLOCK_K))
+  (tl-let ((pid-m (tl-program-id 0))
+           (pid-n (tl-program-id 1))
+           (offs-m (tl-add (tl-mul pid-m BLOCK_M) (tl-arange 0 BLOCK_M)))
+           (offs-n (tl-add (tl-mul pid-n BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (offs-k (tl-arange 0 BLOCK_K))
+           (acc (tl-zeros BLOCK_M BLOCK_N f32)))
+    (tl-for (kt 0 k BLOCK_K)
+      (tl-let ((a-tile (tl-load b (offs-m (+ kt offs-k))
+                                :mask (and (< offs-m m) (< (+ kt offs-k) k)) :other 0.0))
+               (b-tile (tl-load a ((+ kt offs-k) offs-n)
+                                :mask (and (< (+ kt offs-k) k) (< offs-n n)) :other 0.0)))
+        (tl-set! acc (tl-dot a-tile b-tile :acc acc))))
+    (tl-store out (offs-m offs-n) acc :mask (and (< offs-m m) (< offs-n n)))))
+
+;; R18: C = A @ B + bv with the bias parameter named bv (the bias must be applied, not dropped).
+(tr/deftile r18-mm-bias-renamed
+  (((a (slice f32 global))
+    (b (slice f32 global))
+    (bv (slice f32 global))
+    (out (slice f32 global mut))
+    (m i32)
+    (n i32)
+    (k i32))
+   :meta (BLOCK_M BLOCK_N BLOCK_K))
+  (tl-let ((pid-m (tl-program-id 0))
+           (pid-n (tl-program-id 1))
+           (offs-m (tl-add (tl-mul pid-m BLOCK_M) (tl-arange 0 BLOCK_M)))
+           (offs-n (tl-add (tl-mul pid-n BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (offs-k (tl-arange 0 BLOCK_K))
+           (acc (tl-zeros BLOCK_M BLOCK_N f32)))
+    (tl-for (kt 0 k BLOCK_K)
+      (tl-let ((a-tile (tl-load a (offs-m (+ kt offs-k))
+                                :mask (and (< offs-m m) (< (+ kt offs-k) k)) :other 0.0))
+               (b-tile (tl-load b ((+ kt offs-k) offs-n)
+                                :mask (and (< (+ kt offs-k) k) (< offs-n n)) :other 0.0)))
+        (tl-set! acc (tl-dot a-tile b-tile :acc acc))))
+    (tl-let ((b-vec (tl-load bv (offs-n) :mask (< offs-n n) :other 0.0))
+             (y (tl-bias-add acc b-vec)))
+      (tl-store out (offs-m offs-n) y :mask (and (< offs-m m) (< offs-n n))))))
+
+;; R18: meta-parameter BLOCK_N colliding with an i32 parameter block_n (the reader folds case).
+(tr/deftile r18-meta-collide
+  (((x (slice f32 global))
+    (out (slice f32 global mut))
+    (n i32)
+    (block_n i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load x (offs) :mask (< offs block_n) :other 0.0)))
+    (tl-store out (offs) xv :mask (< offs n))))
+
+;; R18: in-place C += A @ B (residual parameter == output parameter), correct in every epilogue mode.
+(tr/deftile r18-mm-inplace-res
+  (((a (slice f32 global))
+    (b (slice f32 global))
+    (residual (slice f32 global mut))
+    (m i32)
+    (n i32)
+    (k i32))
+   :meta (BLOCK_M BLOCK_N BLOCK_K))
+  (tl-let ((pid-m (tl-program-id 0))
+           (pid-n (tl-program-id 1))
+           (offs-m (tl-add (tl-mul pid-m BLOCK_M) (tl-arange 0 BLOCK_M)))
+           (offs-n (tl-add (tl-mul pid-n BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (offs-k (tl-arange 0 BLOCK_K))
+           (acc (tl-zeros BLOCK_M BLOCK_N f32)))
+    (tl-for (kt 0 k BLOCK_K)
+      (tl-let ((a-tile (tl-load a (offs-m (+ kt offs-k))
+                                :mask (and (< offs-m m) (< (+ kt offs-k) k)) :other 0.0))
+               (b-tile (tl-load b ((+ kt offs-k) offs-n)
+                                :mask (and (< (+ kt offs-k) k) (< offs-n n)) :other 0.0)))
+        (tl-set! acc (tl-dot a-tile b-tile :acc acc))))
+    (tl-let ((r-tile (tl-load residual (offs-m offs-n) :mask (and (< offs-m m) (< offs-n n)) :other 0.0))
+             (y (tl-residual-add acc r-tile)))
+      (tl-store residual (offs-m offs-n) y :mask (and (< offs-m m) (< offs-n n))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Assertion, math, and buffer helpers
 ;; ---------------------------------------------------------------------------
@@ -726,13 +952,13 @@
 (def upload-f32 ((sess rt/RtSession) (xs (list f64))) -> (pair sym any) (!io !fs !net !try)
   (rt/rt-upload-f32 sess (list->f32-vec xs)))
 
-;; Build read-only slice kernel argument descriptor.
+;; Build read-only slice kernel argument descriptor (rt-kernel-launch takes (kind dtype val) triples).
 (def arg-ro ((dtype sym) (handle i64)) -> (list any)
-  (list 'slice dtype handle nil))
+  (list 'ro dtype handle))
 
 ;; Build mutable slice kernel argument descriptor.
 (def arg-mut ((dtype sym) (handle i64)) -> (list any)
-  (list 'slice dtype handle t))
+  (list 'mut dtype handle))
 
 ;; Build scalar kernel argument descriptor.
 (def arg-scalar ((dtype sym) (val any)) -> (list any)
@@ -795,78 +1021,81 @@
                       (kid-rms (assert-ok "load rms" (rt/rt-kernel-load sess k-rms)))
                       (kid-sm (assert-ok "load sm" (rt/rt-kernel-load sess k-sm)))
                       (kid-fa (assert-ok "load fa" (rt/rt-kernel-load sess k-fa))))
-                  (rt/with-ml-epoch sess
-                    (lambda ()
-                      ;; 1. Matmul epilogue FMA
-                      (let* ((ha (assert-ok "up a" (upload-f32 sess mm-a)))
-                             (hb (assert-ok "up b" (upload-f32 sess mm-b)))
-                             (hbi (assert-ok "up bias" (upload-f32 sess mm-bias)))
-                             (hr (assert-ok "up res" (upload-f32 sess mm-res)))
-                             (ho (assert-ok "alloc out" (rt/rt-fill sess "f32" (fx* mm-m mm-n) 0.0)))
-                             (ef1 (assert-ok "launch mm-fma"
-                                    (rt/rt-kernel-launch sess kid-mm-fma '(1 1 1) '(64 1 1) nil
-                                      (list (arg-ro 'f32 ha) (arg-ro 'f32 hb) (arg-ro 'f32 hbi)
-                                            (arg-ro 'f32 hr) (arg-mut 'f32 ho)
-                                            (arg-scalar 'i32 mm-m) (arg-scalar 'i32 mm-n) (arg-scalar 'i32 mm-k)))))
-                             (cpu-mm-fma (vec-to-list (assert-ok "dl mm-fma" (rt/rt-download-f32 sess ho))))
-                             ;; 2. Matmul epilogue MMA
-                             (ham (assert-ok "up am" (upload-f32 sess mm-am)))
-                             (hbm (assert-ok "up bm" (upload-f32 sess mm-bm)))
-                             (hbim (assert-ok "up biasm" (upload-f32 sess mm-biasm)))
-                             (hrm (assert-ok "up resm" (upload-f32 sess mm-resm)))
-                             (hom (assert-ok "alloc outm" (rt/rt-fill sess "f32" (fx* mm-m mm-n) 0.0)))
-                             (ef2 (assert-ok "launch mm-mma"
-                                    (rt/rt-kernel-launch sess kid-mm-mma '(1 1 1) '(64 1 1) nil
-                                      (list (arg-ro 'f32 ham) (arg-ro 'f32 hbm) (arg-ro 'f32 hbim)
-                                            (arg-ro 'f32 hrm) (arg-mut 'f32 hom)
-                                            (arg-scalar 'i32 mm-m) (arg-scalar 'i32 mm-n) (arg-scalar 'i32 mm-k)))))
-                             (cpu-mm-mma (vec-to-list (assert-ok "dl mm-mma" (rt/rt-download-f32 sess hom))))
-                             ;; 3. RMSNorm + SiLU
-                             (hrx (assert-ok "up rms x" (upload-f32 sess rms-x)))
-                             (hrw (assert-ok "up rms w" (upload-f32 sess rms-w)))
-                             (hrg (assert-ok "up rms g" (upload-f32 sess rms-g)))
-                             (hro (assert-ok "alloc rms o" (rt/rt-fill sess "f32" (fx* rms-rows rms-cols) 0.0)))
-                             (ef3 (assert-ok "launch rms"
-                                    (rt/rt-kernel-launch sess kid-rms (list rms-rows 1 1) '(64 1 1) nil
-                                      (list (arg-ro 'f32 hrx) (arg-ro 'f32 hrw) (arg-ro 'f32 hrg)
-                                            (arg-mut 'f32 hro)
-                                            (arg-scalar 'i32 rms-rows) (arg-scalar 'i32 rms-cols)
-                                            (arg-scalar 'f32 (num/f32-round rms-eps))))))
-                             (cpu-rms (vec-to-list (assert-ok "dl rms" (rt/rt-download-f32 sess hro))))
-                             ;; 4. Softmax online
-                             (hsx (assert-ok "up sm x" (upload-f32 sess sm-x)))
-                             (hso (assert-ok "alloc sm o" (rt/rt-fill sess "f32" (fx* sm-rows sm-cols) 0.0)))
-                             (ef4 (assert-ok "launch sm"
-                                    (rt/rt-kernel-launch sess kid-sm (list sm-rows 1 1) '(64 1 1) nil
-                                      (list (arg-ro 'f32 hsx) (arg-mut 'f32 hso)
-                                            (arg-scalar 'i32 sm-rows) (arg-scalar 'i32 sm-cols)))))
-                             (cpu-sm (vec-to-list (assert-ok "dl sm" (rt/rt-download-f32 sess hso))))
-                             ;; 5. FlashAttention-2 fwd
-                             (hfq (assert-ok "up fa q" (upload-f32 sess fa-q)))
-                             (hfk (assert-ok "up fa k" (upload-f32 sess fa-k)))
-                             (hfv (assert-ok "up fa v" (upload-f32 sess fa-v)))
-                             (hfo (assert-ok "alloc fa o" (rt/rt-fill sess "f32" (fx* (fx* fa-bh fa-seq) fa-d) 0.0)))
-                             (hfl (assert-ok "alloc fa l" (rt/rt-fill sess "f32" (fx* fa-bh fa-seq) 0.0)))
-                             (ef5 (assert-ok "launch fa"
-                                    (rt/rt-kernel-launch sess kid-fa (list 2 fa-bh 1) (list fa-br 1 1) nil
-                                      (list (arg-ro 'f32 hfq) (arg-ro 'f32 hfk) (arg-ro 'f32 hfv)
-                                            (arg-mut 'f32 hfo) (arg-mut 'f32 hfl)
-                                            (arg-scalar 'i32 fa-seq) (arg-scalar 'f32 (num/f32-round fa-scale))))))
-                             (cpu-fa-out (vec-to-list (assert-ok "dl fa o" (rt/rt-download-f32 sess hfo))))
-                             (cpu-fa-lse (vec-to-list (assert-ok "dl fa l" (rt/rt-download-f32 sess hfl)))))
-                        (assert-eq "cpu mm-fma ef" 0 ef1)
-                        (assert-eq "cpu mm-mma ef" 0 ef2)
-                        (assert-eq "cpu rms ef" 0 ef3)
-                        (assert-eq "cpu sm ef" 0 ef4)
-                        (assert-eq "cpu fa ef" 0 ef5)
-                        (assert-f32-close "cpu mm-fma == simt" sim-mm-fma cpu-mm-fma 1.0e-5)
-                        (assert-f32-close "cpu mm-mma == simt" sim-mm-mma cpu-mm-mma 1.0e-5)
-                        (assert-f32-close "cpu rms == simt" sim-rms cpu-rms 1.0e-5)
-                        (assert-f32-close "cpu sm == simt" sim-sm cpu-sm 1.0e-5)
-                        (assert-f32-close "cpu fa out == simt" sim-fa-out cpu-fa-out 1.0e-5)
-                        (assert-f32-close "cpu fa lse == simt" sim-fa-lse cpu-fa-lse 1.0e-5)
-                        t))
-                    nil)
+                  ;; with-ml-epoch traps failures into an (err . msg) result: assert it so a failed
+                  ;; launch or parity mismatch can never be reported as a pass.
+                  (assert-ok "cpu_emit parity epoch"
+                    (rt/with-ml-epoch sess
+                      (lambda ()
+                        ;; 1. Matmul epilogue FMA
+                        (let* ((ha (assert-ok "up a" (upload-f32 sess mm-a)))
+                               (hb (assert-ok "up b" (upload-f32 sess mm-b)))
+                               (hbi (assert-ok "up bias" (upload-f32 sess mm-bias)))
+                               (hr (assert-ok "up res" (upload-f32 sess mm-res)))
+                               (ho (assert-ok "alloc out" (rt/rt-fill sess "f32" (fx* mm-m mm-n) 0.0)))
+                               (ef1 (assert-ok "launch mm-fma"
+                                      (rt/rt-kernel-launch sess kid-mm-fma '(1 1 1) '(64 1 1) nil
+                                        (list (arg-ro 'f32 ha) (arg-ro 'f32 hb) (arg-ro 'f32 hbi)
+                                              (arg-ro 'f32 hr) (arg-mut 'f32 ho)
+                                              (arg-scalar 'i32 mm-m) (arg-scalar 'i32 mm-n) (arg-scalar 'i32 mm-k)))))
+                               (cpu-mm-fma (vec-to-list (assert-ok "dl mm-fma" (rt/rt-download-f32 sess ho))))
+                               ;; 2. Matmul epilogue MMA
+                               (ham (assert-ok "up am" (upload-f32 sess mm-am)))
+                               (hbm (assert-ok "up bm" (upload-f32 sess mm-bm)))
+                               (hbim (assert-ok "up biasm" (upload-f32 sess mm-biasm)))
+                               (hrm (assert-ok "up resm" (upload-f32 sess mm-resm)))
+                               (hom (assert-ok "alloc outm" (rt/rt-fill sess "f32" (fx* mm-m mm-n) 0.0)))
+                               (ef2 (assert-ok "launch mm-mma"
+                                      (rt/rt-kernel-launch sess kid-mm-mma '(1 1 1) '(64 1 1) nil
+                                        (list (arg-ro 'f32 ham) (arg-ro 'f32 hbm) (arg-ro 'f32 hbim)
+                                              (arg-ro 'f32 hrm) (arg-mut 'f32 hom)
+                                              (arg-scalar 'i32 mm-m) (arg-scalar 'i32 mm-n) (arg-scalar 'i32 mm-k)))))
+                               (cpu-mm-mma (vec-to-list (assert-ok "dl mm-mma" (rt/rt-download-f32 sess hom))))
+                               ;; 3. RMSNorm + SiLU
+                               (hrx (assert-ok "up rms x" (upload-f32 sess rms-x)))
+                               (hrw (assert-ok "up rms w" (upload-f32 sess rms-w)))
+                               (hrg (assert-ok "up rms g" (upload-f32 sess rms-g)))
+                               (hro (assert-ok "alloc rms o" (rt/rt-fill sess "f32" (fx* rms-rows rms-cols) 0.0)))
+                               (ef3 (assert-ok "launch rms"
+                                      (rt/rt-kernel-launch sess kid-rms (list rms-rows 1 1) '(64 1 1) nil
+                                        (list (arg-ro 'f32 hrx) (arg-ro 'f32 hrw) (arg-ro 'f32 hrg)
+                                              (arg-mut 'f32 hro)
+                                              (arg-scalar 'i32 rms-rows) (arg-scalar 'i32 rms-cols)
+                                              (arg-scalar 'f32 (num/f32-round rms-eps))))))
+                               (cpu-rms (vec-to-list (assert-ok "dl rms" (rt/rt-download-f32 sess hro))))
+                               ;; 4. Softmax online
+                               (hsx (assert-ok "up sm x" (upload-f32 sess sm-x)))
+                               (hso (assert-ok "alloc sm o" (rt/rt-fill sess "f32" (fx* sm-rows sm-cols) 0.0)))
+                               (ef4 (assert-ok "launch sm"
+                                      (rt/rt-kernel-launch sess kid-sm (list sm-rows 1 1) '(64 1 1) nil
+                                        (list (arg-ro 'f32 hsx) (arg-mut 'f32 hso)
+                                              (arg-scalar 'i32 sm-rows) (arg-scalar 'i32 sm-cols)))))
+                               (cpu-sm (vec-to-list (assert-ok "dl sm" (rt/rt-download-f32 sess hso))))
+                               ;; 5. FlashAttention-2 fwd
+                               (hfq (assert-ok "up fa q" (upload-f32 sess fa-q)))
+                               (hfk (assert-ok "up fa k" (upload-f32 sess fa-k)))
+                               (hfv (assert-ok "up fa v" (upload-f32 sess fa-v)))
+                               (hfo (assert-ok "alloc fa o" (rt/rt-fill sess "f32" (fx* (fx* fa-bh fa-seq) fa-d) 0.0)))
+                               (hfl (assert-ok "alloc fa l" (rt/rt-fill sess "f32" (fx* fa-bh fa-seq) 0.0)))
+                               (ef5 (assert-ok "launch fa"
+                                      (rt/rt-kernel-launch sess kid-fa (list 2 fa-bh 1) (list fa-br 1 1) nil
+                                        (list (arg-ro 'f32 hfq) (arg-ro 'f32 hfk) (arg-ro 'f32 hfv)
+                                              (arg-mut 'f32 hfo) (arg-mut 'f32 hfl)
+                                              (arg-scalar 'i32 fa-seq) (arg-scalar 'f32 (num/f32-round fa-scale))))))
+                               (cpu-fa-out (vec-to-list (assert-ok "dl fa o" (rt/rt-download-f32 sess hfo))))
+                               (cpu-fa-lse (vec-to-list (assert-ok "dl fa l" (rt/rt-download-f32 sess hfl)))))
+                          (assert-eq "cpu mm-fma ef" 0 ef1)
+                          (assert-eq "cpu mm-mma ef" 0 ef2)
+                          (assert-eq "cpu rms ef" 0 ef3)
+                          (assert-eq "cpu sm ef" 0 ef4)
+                          (assert-eq "cpu fa ef" 0 ef5)
+                          (assert-f32-close "cpu mm-fma == simt" sim-mm-fma cpu-mm-fma 1.0e-5)
+                          (assert-f32-close "cpu mm-mma == simt" sim-mm-mma cpu-mm-mma 1.0e-5)
+                          (assert-f32-close "cpu rms == simt" sim-rms cpu-rms 1.0e-5)
+                          (assert-f32-close "cpu sm == simt" sim-sm cpu-sm 1.0e-5)
+                          (assert-f32-close "cpu fa out == simt" sim-fa-out cpu-fa-out 1.0e-5)
+                          (assert-f32-close "cpu fa lse == simt" sim-fa-lse cpu-fa-lse 1.0e-5)
+                          t))
+                      nil))
                   t))))
            (stop-res (rt/rt-stop sess)))
       (assert-ok "rt-stop cpu" stop-res)
@@ -905,9 +1134,11 @@
   (let ((ptxas-probe (ta/resolve-cuda-tool "ptxas"))
         (nvdisasm-probe (ta/resolve-cuda-tool "nvdisasm")))
     (if (null ptxas-probe)
-      (progn
-        (print "  [SKIP] M8-5: ptxas not found")
-        t)
+      (if (fx> (len (sh/getenv-or "ALIEN_ML_PTXAS" "")) 0)
+        (error "M8-5: ALIEN_ML_PTXAS is set but does not name an executable ptxas")
+        (progn
+          (print "  [SKIP] M8-5: ptxas not found")
+          t))
       (let* ((has-nvdisasm (not (null nvdisasm-probe)))
              (spec (tr/tile-fused-matmul-epilogue))
              (grid (ta/default-matmul-autotune-grid))
@@ -1049,6 +1280,296 @@
   t)
 
 ;; ---------------------------------------------------------------------------
+;; Test 7-9: Round 18 soundness regressions (TV, strict lowering, configs, auto-tuner)
+;; ---------------------------------------------------------------------------
+
+;; Assert res is (err . msg) with msg containing needle.
+(def assert-err-contains ((name str) (res any) (needle str)) -> bool
+  (if (and (pairp res) (eq (car res) 'err) (stringp (cdr res)) (strx/contains (cdr res) needle))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected err containing \"" needle "\", got " (format-sexp res)))))
+
+;; Compile result cr must be ok; run its kernel on simt_sim and return output buffer oname as a list.
+(def- r18-sim-out ((name str) (cr any) (grid (list i64)) (args (list any)) (oname str)) -> (list any)
+  (let* ((k (nth 0 (assert-ok (cat name " compile") cr)))
+         (r (assert-ok (cat name " sim") (sim/sim-launch k grid args 400000))))
+    (assert-eq (cat name " sim err-flag") 0 (car r))
+    (sim/buf-f32-to-list (get-out-buf name (cadr r) oname))))
+
+;; Builds 2x2x2 GEMM launch args (A=[[1 2][3 4]], B=[[5 6][7 8]]) with extra slices before the output.
+(def- r18-mm-args ((extra (list any)) (out-buf any)) -> (list any)
+  (append (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list 1.0 2.0 3.0 4.0)))
+                (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list 5.0 6.0 7.0 8.0))))
+          (append extra
+                  (list (sim/sim-arg-slice 'f32 out-buf)
+                        (sim/sim-arg-scalar 'i32 2)
+                        (sim/sim-arg-scalar 'i32 2)
+                        (sim/sim-arg-scalar 'i32 2)))))
+
+;; Builds tile-fused-matmul-epilogue launch args with explicit residual and output buffers.
+(def- r18-epi-args ((m i64) (n i64) (k i64) (res-buf any) (out-buf any)) -> (list any)
+  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (gen-f32-list (fx* m k) 701 0.8)))
+        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (gen-f32-list (fx* k n) 702 0.8)))
+        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (gen-f32-list n 703 0.5)))
+        (sim/sim-arg-slice 'f32 res-buf)
+        (sim/sim-arg-slice 'f32 out-buf)
+        (sim/sim-arg-scalar 'i32 m)
+        (sim/sim-arg-scalar 'i32 n)
+        (sim/sim-arg-scalar 'i32 k)))
+
+;; Verify TV compares every mutable slice, handles identical NaNs, and rejects undeclared aliasing.
+(def test-r18-tv-soundness () -> bool !io
+  ;; 7a. bf16 MMA vs f32 FMA differ: TV must fail whatever out-names says (nil, an input, or unknown).
+  (let* ((spec (tr/tile-fused-matmul-epilogue))
+         (m 16) (n 16) (k 32)
+         (cfg-mma (tr/make-tileoptconfig 16 16 16 2 2 1 t t 1))
+         (grid (tr/tile-matmul-grid m n cfg-mma))
+         (args (r18-epi-args m n k (sim/buf-f32-from-list (gen-f32-list (fx* m n) 704 0.5))
+                             (sim/buf-f32-make (fx* m n) 0.0))))
+    (assert-err-contains "R18 TV out-names=nil still compares out"
+                         (tr/verify-tile-opt-equiv spec cfg-mma grid args nil 0.0 'sm_80 2500000) "on out")
+    (assert-err-contains "R18 TV out-names=(a) still compares out"
+                         (tr/verify-tile-opt-equiv spec cfg-mma grid args (list "a") 0.0 'sm_80 2500000) "on out")
+    (assert-err-contains "R18 TV unknown out-name"
+                         (tr/verify-tile-opt-equiv spec cfg-mma grid args (list "nope") 0.0 'sm_80 2500000)
+                         "not a slice parameter")
+    ;; 7b. One buffer bound to both residual and out (no :alias declaration) cannot be certified.
+    (let ((shared (sim/buf-f32-make (fx* m n) 0.5)))
+      (assert-err-contains "R18 TV rejects aliased residual/out"
+                           (tr/verify-tile-opt-equiv spec (tr/make-tileoptconfig 16 16 16 2 2 1 nil nil 1) grid
+                                                     (r18-epi-args m n k shared shared) (list "out") 0.0 'sm_80 2500000)
+                           "without an :alias declaration")))
+  ;; 7c. NaN-aware compare: softmax rows with +inf and all -inf give bit-identical NaNs in ref and opt.
+  (let* ((rows 3) (cols 5)
+         (ninf (f64/ -1.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (x (list 1.0 2.0 3.0 4.0 5.0 ninf ninf ninf ninf ninf 1.0 pinf 2.0 0.0 -1.0))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list x))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* rows cols) 0.0))
+                     (sim/sim-arg-scalar 'i32 rows)
+                     (sim/sim-arg-scalar 'i32 cols)))
+         (cfg (tr/make-tileoptconfig 1 64 1 2 1 0 nil t 1))
+         (grid (tr/tile-row-grid rows))
+         (eqv (assert-ok "R18 TV softmax with inf rows"
+                         (tr/verify-tile-opt-equiv (tr/tile-softmax-online) cfg grid args (list "out") 0.0 'sm_80 1500000)))
+         (r (assert-ok "R18 softmax inf sim" (sim/sim-launch (tr/tileequivresult-k-opt eqv) grid args 1500000)))
+         (out (sim/buf-f32-to-list (get-out-buf "R18 softmax inf" (cadr r) "out"))))
+    (assert-true "R18 softmax inf rows bit-exact ref==opt" (tr/tileequivresult-bit-exact-ref-opt eqv))
+    (assert-true "R18 softmax inf rows bit-exact sim==ptx" (tr/tileequivresult-bit-exact-sim-ptx eqv))
+    (assert-true "R18 softmax finite row intact" (f64< (abs-diff (nth 4 out) 0.6364086) 1.0e-5))
+    (assert-true "R18 softmax all -inf row is NaN" (num/f64-nan-p (nth 5 out))))
+  (print "  [OK] M8-7: R18 TV soundness (every mutable slice compared, NaN-aware compare, undeclared aliasing rejected)")
+  t)
+
+;; Verify strict tile-program recognition: unsupported programs fail closed, supported variants lower exactly.
+(def test-r18-strict-lowering () -> bool !io
+  (let* ((cfg1 (tr/make-tileoptconfig 1 32 1 1 1 0 nil t 1))
+         (n 6)
+         (xs (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+    ;; 8a. Generic 1D: unsupported offsets and statements are rejected instead of miscompiled or dropped.
+    (assert-err-contains "R18 shifted load rejected" (r18-shift-load cfg1) "offsets must be exactly the block offset")
+    (assert-err-contains "R18 strided store rejected" (r18-strided-store cfg1) "offsets must be exactly the block offset")
+    (assert-err-contains "R18 atomic statement rejected" (r18-two-effects cfg1) "unsupported statement")
+    (assert-err-contains "R18 meta/param collision rejected" (r18-meta-collide cfg1) "collides with a kernel parameter")
+    (assert-err-contains "R22 reserved param tid rejected" (r18-shadow-tid cfg1) "collides with generated kernel temporary")
+    (assert-err-contains "R22 reserved param _off rejected" (r18-shadow-off cfg1) "collides with generated kernel temporary")
+    (assert-err-contains "R22 reserved slice param _base rejected" (r18-shadow-slice cfg1) "collides with generated kernel temporary")
+    ;; 8b. Each load/store honors its own mask bound (load mask m=3, store mask n=6).
+    (assert-f32-bits-eq "R18 mask-m honors the load mask" (list 1.0 2.0 3.0 0.0 0.0 0.0)
+                        (r18-sim-out "R18 mask-m" (r18-mask-m cfg1) (tr/tile-1d-grid n cfg1)
+                                     (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list xs))
+                                           (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                                           (sim/sim-arg-scalar 'i32 n)
+                                           (sim/sim-arg-scalar 'i32 3))
+                                     "out")))
+  ;; 8c. LayerNorm and softmax(2x) are rejected instead of compiled as the RMSNorm / softmax templates.
+  (let ((cfg-row (tr/make-tileoptconfig 1 32 1 1 1 0 nil t 1)))
+    (assert-err-contains "R18 layernorm rejected" (r18-layernorm cfg-row) "canonical RMSNorm")
+    (assert-err-contains "R18 softmax(2x) rejected" (r18-softmax-temp cfg-row) "canonical softmax"))
+  ;; 8d. GEMM: dropped alpha and swapped operands are rejected; renamed bias and in-place residual are exact.
+  (let* ((cfg-mm (tr/make-tileoptconfig 16 16 16 1 2 1 nil t 1))
+         (cfg-mm-unfused (tr/make-tileoptconfig 16 16 16 1 2 1 nil nil 1))
+         (grid (tr/tile-matmul-grid 2 2 cfg-mm))
+         (bias-arg (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list 100.0 200.0))))))
+    (assert-err-contains "R18 mm alpha rejected" (r18-mm-alpha cfg-mm) "unsupported matmul epilogue value")
+    (assert-err-contains "R18 mm swapped rejected" (r18-mm-swapped cfg-mm) "canonical tiled tl-dot GEMM")
+    (assert-f32-bits-eq "R18 renamed bias applied" (list 119.0 222.0 143.0 250.0)
+                        (r18-sim-out "R18 bias-renamed" (r18-mm-bias-renamed cfg-mm) grid
+                                     (r18-mm-args bias-arg (sim/buf-f32-make 4 0.0)) "out"))
+    (assert-f32-bits-eq "R18 in-place residual (unfused cfg)" (list 119.0 222.0 343.0 450.0)
+                        (r18-sim-out "R18 inplace unfused" (r18-mm-inplace-res cfg-mm-unfused) grid
+                                     (r18-mm-args nil (sim/buf-f32-from-list (list 100.0 200.0 300.0 400.0)))
+                                     "residual"))
+    (assert-ok "R18 in-place residual TV (unfused cfg)"
+               (tr/verify-tile-opt-equiv (r18-mm-inplace-res nil) cfg-mm-unfused grid
+                                         (r18-mm-args nil (sim/buf-f32-from-list (list 100.0 200.0 300.0 400.0)))
+                                         (list "residual") 0.0 'sm_80 400000))
+    (assert-ok "R18 in-place residual TV (fused cfg)"
+               (tr/verify-tile-opt-equiv (r18-mm-inplace-res nil) cfg-mm grid
+                                         (r18-mm-args nil (sim/buf-f32-from-list (list 100.0 200.0 300.0 400.0)))
+                                         (list "residual") 0.0 'sm_80 400000)))
+  ;; 8e. Invalid TileOptConfigs are rejected instead of silently clamped; grid helpers never divide by zero.
+  (let ((spec (tr/tile-fused-matmul-epilogue)))
+    (assert-err-contains "R18 num-warps 0" (tr/compile-tile-kernel spec (tr/make-tileoptconfig 16 16 16 0 1 1 nil t 1)) "num-warps")
+    (assert-err-contains "R18 num-warps -7" (tr/compile-tile-kernel spec (tr/make-tileoptconfig 16 16 16 -7 1 1 nil t 1)) "num-warps")
+    (assert-err-contains "R18 num-warps 33" (tr/compile-tile-kernel spec (tr/make-tileoptconfig 16 16 16 33 1 1 nil t 1)) "num-warps")
+    (assert-err-contains "R18 num-stages 0" (tr/compile-tile-kernel spec (tr/make-tileoptconfig 16 16 16 2 0 1 nil t 1)) "num-stages")
+    (assert-err-contains "R18 swizzle-pad -1" (tr/compile-tile-kernel spec (tr/make-tileoptconfig 16 16 16 2 2 -1 nil t 1)) "swizzle-pad")
+    (assert-err-contains "R18 vectorize 0" (tr/compile-tile-kernel spec (tr/make-tileoptconfig 16 16 16 2 2 1 nil t 0)) "vectorize")
+    (assert-err-contains "R18 softmax block-n 0"
+                         (tr/compile-tile-kernel (tr/tile-softmax-online) (tr/make-tileoptconfig 1 0 1 1 1 0 nil t 1))
+                         "block-m, block-n, and block-k")
+    (assert-eq "R18 tile-1d-grid block-n 0" (list 1 1 1) (tr/tile-1d-grid 10 (tr/make-tileoptconfig 1 0 1 1 1 0 nil t 1)))
+    (assert-eq "R18 tile-matmul-grid block-m -4" (list 1 1 1)
+               (tr/tile-matmul-grid 10 10 (tr/make-tileoptconfig -4 16 1 1 1 0 nil t 1)))
+    ;; 8f. A requested pad beyond 32 still yields a conflict-free padded stride.
+    (let ((rep (nth 1 (assert-ok "R18 pad 40 compile" (tr/compile-tile-kernel spec (tr/make-tileoptconfig 16 16 16 2 2 40 nil t 1))))))
+      (assert-eq "R18 pad 40 -> 1x bank conflicts" 1 (tr/tileoptreport-pass2-bank-conflicts-after rep))))
+  (print "  [OK] M8-8: R18 strict lowering (bad offsets/stmts/kernels rejected, masks + renamed bias + in-place residual exact, configs validated)")
+  t)
+
+;; Runs the generic 1D kernels (i64 block offsets, per-op masks) natively via cpu_emit on alien-ml-rt and
+;; asserts parity with simt_sim (1e-5 for exp2-approx swiglu, bit-exact for mask-m) at prime length 37.
+(def test-r18-cpu-emit-generic ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((n 37)
+         (cfg (tr/make-tileoptconfig 1 32 1 1 1 0 nil t 1))
+         (grid (tr/tile-1d-grid n cfg))
+         (xs (gen-f32-list n 801 1.5))
+         (gs (gen-f32-list n 802 1.5))
+         (bs (gen-f32-list n 803 0.5))
+         (k-sw (nth 0 (assert-ok "R18 swiglu compile" (custom-fused-swiglu-1d cfg))))
+         (k-mm (nth 0 (assert-ok "R18 mask-m compile" (r18-mask-m cfg))))
+         (sw-args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list xs))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list gs))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list bs))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                        (sim/sim-arg-scalar 'i32 n)))
+         (mm-args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list xs))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                        (sim/sim-arg-scalar 'i32 n)
+                        (sim/sim-arg-scalar 'i32 20)))
+         (sim-sw (sim/buf-f32-to-list (get-out-buf "R18 sim swiglu" (cadr (assert-ok "R18 sim swiglu" (sim/sim-launch k-sw grid sw-args 400000))) "out")))
+         (sim-mm (sim/buf-f32-to-list (get-out-buf "R18 sim mask-m" (cadr (assert-ok "R18 sim mask-m" (sim/sim-launch k-mm grid mm-args 400000))) "out")))
+         (rt-bin (ensure-rt-bin tmpdir))
+         (sess (assert-ok "R18 rt-start cpu" (rt/rt-start rt-bin "cpu")))
+         (tr-res
+          (xa-try
+            (lambda ()
+              (let ((kid-sw (assert-ok "R18 load swiglu" (rt/rt-kernel-load sess k-sw)))
+                    (kid-mm (assert-ok "R18 load mask-m" (rt/rt-kernel-load sess k-mm))))
+                (assert-ok "R18 cpu_emit generic epoch"
+                  (rt/with-ml-epoch sess
+                    (lambda ()
+                      (let* ((hx (assert-ok "R18 up x" (upload-f32 sess xs)))
+                             (hg (assert-ok "R18 up g" (upload-f32 sess gs)))
+                             (hb (assert-ok "R18 up b" (upload-f32 sess bs)))
+                             (ho1 (assert-ok "R18 alloc o1" (rt/rt-fill sess "f32" n 0.0)))
+                             (ho2 (assert-ok "R18 alloc o2" (rt/rt-fill sess "f32" n 0.0)))
+                             (ef1 (assert-ok "R18 launch swiglu"
+                                    (rt/rt-kernel-launch sess kid-sw grid '(32 1 1) nil
+                                      (list (arg-ro 'f32 hx) (arg-ro 'f32 hg) (arg-ro 'f32 hb)
+                                            (arg-mut 'f32 ho1) (arg-scalar 'i32 n)))))
+                             (ef2 (assert-ok "R18 launch mask-m"
+                                    (rt/rt-kernel-launch sess kid-mm grid '(32 1 1) nil
+                                      (list (arg-ro 'f32 hx) (arg-mut 'f32 ho2)
+                                            (arg-scalar 'i32 n) (arg-scalar 'i32 20))))))
+                        (assert-eq "R18 cpu swiglu ef" 0 ef1)
+                        (assert-eq "R18 cpu mask-m ef" 0 ef2)
+                        (assert-f32-close "R18 cpu swiglu == simt" sim-sw
+                                          (vec-to-list (assert-ok "R18 dl o1" (rt/rt-download-f32 sess ho1)))
+                                          1.0e-5)
+                        (assert-f32-bits-eq "R18 cpu mask-m == simt" sim-mm
+                                            (vec-to-list (assert-ok "R18 dl o2" (rt/rt-download-f32 sess ho2))))
+                        t))
+                    nil))
+                t))))
+         (stop-res (rt/rt-stop sess)))
+    (assert-ok "R18 rt-stop cpu" stop-res)
+    (assert-eq "R18 mask-m zeroes beyond the load bound" 0.0 (nth 25 sim-mm))
+    (if (and (vecp tr-res) (eq (at tr-res 0) 'ok))
+      (progn
+        (print "  [OK] M8-10: R18 cpu_emit generic 1D parity (i64 offsets, per-op masks, n=37) verified vs simt_sim")
+        t)
+      (error (cat "R18 cpu_emit generic parity failed: " (format-sexp tr-res))))))
+
+;; Returns t iff the candidate labeled label in xs was rejected with a reason containing needle.
+(def- r18-has-reject ((xs (list any)) (label str) (needle str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((and (equal (ta/autotunecandidate-label (car xs)) label)
+          (not (ta/autotunecandidate-valid-p (car xs)))
+          (strx/contains (ta/autotunecandidate-reject-reason (car xs)) needle))
+     t)
+    (t (r18-has-reject (cdr xs) label needle))))
+
+;; Verify auto-tuner hardening: strict ptxas report parsing, arch validation, live-bench failures, overrides.
+(def test-r18-autotuner ((tmpdir str)) -> bool (!io !fs !fs-ro !exec)
+  ;; 9a. Spill bytes are summed over every function; incomplete reports are detected.
+  (let* ((log2 (cat "ptxas info    : Function properties for helper\n"
+                    "    8 bytes stack frame, 16 bytes spill stores, 12 bytes spill loads\n"
+                    "ptxas info    : Compiling entry function 'k' for 'sm_80'\n"
+                    "ptxas info    : Function properties for k\n"
+                    "    0 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads\n"
+                    "ptxas info    : Used 40 registers, used 1 barriers, 2176 bytes smem, 400 bytes cmem[0]\n"))
+         (ps (ta/parse-ptxas-verbose log2)))
+    (assert-eq "R18 spill stores summed" 20 (ta/ptxasstats-spill-stores ps))
+    (assert-eq "R18 spill loads summed" 16 (ta/ptxasstats-spill-loads ps))
+    (assert-eq "R18 regs" 40 (ta/ptxasstats-regs ps))
+    (assert-eq "R18 smem" 2176 (ta/ptxasstats-smem-bytes ps))
+    (assert-eq "R18 stack max" 8 (ta/ptxasstats-stack-bytes ps))
+    (assert-true "R18 complete report" (ta/ptxas-report-complete-p log2))
+    (assert-true "R18 empty report incomplete" (not (ta/ptxas-report-complete-p "")))
+    (assert-true "R18 warning-only report incomplete" (not (ta/ptxas-report-complete-p "ptxas warning : x\n"))))
+  ;; 9a'. Occupancy counts the 1 KB per-block reserved shared memory and the per-block smem limit.
+  (let ((occ-res (ta/compute-sm-occupancy 'sm_80 128 32 41984))
+        (occ-big (ta/compute-sm-occupancy 'sm_80 128 32 200000))
+        (occ-h100 (ta/compute-sm-occupancy 'sm_90 128 32 232448)))
+    (assert-eq "R18 sm_80 41 KB smem -> 3 blocks (1 KB reserve)" 3 (ta/occupancyinfo-active-blocks occ-res))
+    (assert-eq "R18 sm_80 > 163 KB smem -> 0 blocks" 0 (ta/occupancyinfo-active-blocks occ-big))
+    (assert-eq "R18 sm_90 227 KB smem -> 1 block" 1 (ta/occupancyinfo-active-blocks occ-h100)))
+  ;; 9b. Unsupported arch is rejected before any file is written; a tool exiting 0 without a resource
+  ;;     report is an error rather than a zero-register, zero-spill success.
+  (let* ((k1d (nth 0 (assert-ok "R18 swiglu compile" (custom-fused-swiglu-1d (tr/make-tileoptconfig 1 32 1 1 1 0 nil t 1)))))
+         (ptx (assert-ok "R18 swiglu ptx" (pe/emit-ptx k1d 'sm_80))))
+    (assert-err-contains "R18 bad arch" (ta/compile-and-measure-ptxas "/bin/true" nil tmpdir 'sm_75 "r18" ptx) "unsupported arch")
+    (assert-true "R18 bad arch wrote no file" (not (sh/file-p (sh/path-join tmpdir "r18_sm_75.ptx"))))
+    (if (exe-path-p "/bin/true")
+      (assert-err-contains "R18 silent tool rejected"
+                           (ta/compile-and-measure-ptxas "/bin/true" nil tmpdir 'sm_80 "r18" ptx) "resource report missing")
+      (print "  [SKIP] M8-9 silent-tool check: /bin/true not found")))
+  ;; 9c. A failed live timing rejects the candidate instead of mixing heuristic and measured scores.
+  (if (null (ta/resolve-cuda-tool "ptxas"))
+    (print "  [SKIP] M8-9 live-bench check: ptxas not found")
+    (let* ((spec (tr/tile-fused-matmul-epilogue))
+           (grid (list (cons "fma_2s" (tr/make-tileoptconfig 16 16 16 2 2 1 nil t 1))
+                       (cons "mma_2s" (tr/make-tileoptconfig 16 16 16 2 2 1 t t 1))))
+           (res (assert-ok "R18 live autotune"
+                           (ta/autotune-tile-kernel-live spec grid 'sm_80 tmpdir
+                             (lambda (_k cfg) (if (tr/tileoptconfig-use-mma cfg) 0.0 20.0))))))
+      (assert-err-contains "R18 malformed grid entry rejected"
+                           (ta/autotune-tile-kernel spec (list (cons 'not-a-label (tr/default-tile-config))) 'sm_80 tmpdir)
+                           "candidate-grid entries")
+      (assert-err-contains "R18 missing tmpdir rejected"
+                           (ta/autotune-tile-kernel spec grid 'sm_80 (sh/path-join tmpdir "no-such-dir"))
+                           "tmpdir is not a directory")
+      (assert-eq "R18 timed candidate wins" "fma_2s" (ta/autotunecandidate-label (ta/autotuneresult-winner res)))
+      (assert-true "R18 failed timing rejected" (r18-has-reject (ta/autotuneresult-candidates res) "mma_2s" "live_bench_failed"))))
+  ;; 9d. An invalid ALIEN_ML_PTXAS override resolves to nil (checked in a child process), never another ptxas.
+  (if (not (exe-path-p "build/alien"))
+    (print "  [SKIP] M8-9 override check: build/alien not found")
+    (let* ((child (sh/path-join tmpdir "r18_override_probe.aln"))
+           (_w (write-file child (cat "(import exp.ml.triton_autotune :as ta)\n"
+                                      ";; Prints how ptxas resolves under the inherited environment.\n"
+                                      "(def main () (!io !fs-ro !exec)\n"
+                                      "  (print (cat \"RESOLVE=\" (format-sexp (ta/resolve-cuda-tool \"ptxas\"))))\n"
+                                      "  0)\n")))
+           (res (sh/exec-in-dir "." (list (cons "ALIEN_ML_PTXAS" "/nonexistent/alien-r18/ptxas"))
+                                (list "build/alien" "-O1" "--lib-dir" "lib" "--file" child "--run" "main") "")))
+      (assert-contains "R18 invalid ALIEN_ML_PTXAS resolves to nil" (at res 1) "RESOLVE=nil")))
+  (print "  [OK] M8-9: R18 auto-tuner hardening (strict ptxas report parse, arch check, live-bench failures, ALIEN_ML_PTXAS)")
+  t)
+
+;; ---------------------------------------------------------------------------
 ;; Main entry point
 ;; ---------------------------------------------------------------------------
 
@@ -1074,6 +1595,14 @@
                 (test-real-ptxas-nvdisasm-autotuner tmpdir (nth 1 rms-info))
                 (print "M8-6: Review Regressions (unfused epilogue, 4-subp occupancy, f64 pad, flash-attn validation)...")
                 (test-review-regressions)
+                (print "M8-7: R18 translation-validation soundness...")
+                (test-r18-tv-soundness)
+                (print "M8-8: R18 strict tile-program recognition & config validation...")
+                (test-r18-strict-lowering)
+                (print "M8-9: R18 auto-tuner hardening...")
+                (test-r18-autotuner tmpdir)
+                (print "M8-10: R18 cpu_emit generic 1D parity on alien-ml-rt...")
+                (test-r18-cpu-emit-generic tmpdir)
                 0)))))
     (sh/rm-rf tmpdir)
     (if (and (vecp run-res) (eq (at run-res 0) 'ok))
