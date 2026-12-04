@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in k: dynamic closure call requires !dyn

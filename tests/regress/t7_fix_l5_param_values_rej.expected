@@ -1,0 +1,1 @@
+COMPILE-ERROR: (values ...) is only allowed as a return type

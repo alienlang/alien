@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; L-2 (review): an unknown (any) value written at a non-constant tuple index never fits a typed slot, so the result
+;; widens to (vec any) (mirroring struct field writes) instead of keeping (tuple i64 str).
+(def mutate ((t0 (tuple i64 str)) (i i64) (v any)) -> (tuple i64 str) (put t0 i v))
+(def main () (mutate (vec 1 "a") 0 5))

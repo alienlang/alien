@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; H-1: no function declares !io, yet the effectful lambda would escape through holder.
+(def (holder !e) ((f (fn (i64) i64 !e))) -> (list fn) !dyn (list f))
+(def main () -> i64 !dyn
+  (let ((l (holder (lambda ((x i64)) -> i64 (progn (print "IO-SIDE-EFFECT-ESCAPED") (+ x 1))))))
+    ((car l) 41)))

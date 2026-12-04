@@ -6509,7 +6509,8 @@ def xa_umac_allow(stk, rset):
     else:
         return b
 
-# Run macro-expansion batches inside `--caps none` `xa-jit-sandbox-stats`, halving batch size on OOM and accounting fuel.
+# Run macro-expansion batches inside capability-free (`xa-macro-scratch-caps`) `xa-jit-sandbox-stats`, halving batch
+# size on OOM and accounting fuel.
 # !caps: !jit
 def xa_umac_exec_batches(bundle, work, cur_id, cur_tot, amap, first_p, bsize, left, rset, seed_mgs):
     if ((work is None) and (first_p is None)):
@@ -6525,7 +6526,7 @@ def xa_umac_exec_batches(bundle, work, cur_id, cur_tot, amap, first_p, bsize, le
         res = (
             [sym("err"), "Macro expansion step budget exceeded", 0, 0]
             if (cap <= 0)
-            else xa_jit_sandbox_stats(bundle, "__xam_expand_batch", [chunk, cur_id, cur_tot, seed_mgs], "none", 67108864, cap)
+            else xa_jit_sandbox_stats(bundle, "__xam_expand_batch", [chunk, cur_id, cur_tot, seed_mgs], xa_macro_scratch_caps(), 67108864, cap)
         )
         used = (al_at(res, 2) if (vecp(res) and (al_len(res) > 2) and numberp(al_at(res, 2))) else 0)
         left2 = (avail - used)

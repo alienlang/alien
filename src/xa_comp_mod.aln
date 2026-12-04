@@ -5110,7 +5110,8 @@
          (b (* (xa-umac-pair-fuel) (cdr cp))))
     (if (< a b) a b)))
 
-;; Run macro-expansion batches inside `--caps none` `xa-jit-sandbox-stats`, halving batch size on OOM and accounting fuel.
+;; Run macro-expansion batches inside capability-free (`xa-macro-scratch-caps`) `xa-jit-sandbox-stats`, halving batch
+;; size on OOM and accounting fuel.
 (def xa-umac-exec-batches (bundle work cur-id cur-tot amap first-p bsize left rset seed-mgs) !jit
   (if (and (null work) (null first-p))
     (cons t (list amap cur-id cur-tot left))
@@ -5123,7 +5124,7 @@
            (cap (if (< avail blim) avail blim))
            (res (if (<= cap 0)
                   (vec 'err "Macro expansion step budget exceeded" 0 0)
-                  (xa-jit-sandbox-stats bundle "__xam_expand_batch" (list chunk cur-id cur-tot seed-mgs) "none" 67108864 cap)))
+                  (xa-jit-sandbox-stats bundle "__xam_expand_batch" (list chunk cur-id cur-tot seed-mgs) (xa-macro-scratch-caps) 67108864 cap)))
            (used (if (and (vecp res) (> (len res) 2) (numberp (at res 2))) (at res 2) 0))
            (left2 (- avail used)))
       (if (not (equal (at res 0) 'ok))
