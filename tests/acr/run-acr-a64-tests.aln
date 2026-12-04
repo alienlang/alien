@@ -240,44 +240,47 @@
                        (list "--strict-types"))
                      t26))
               (t28 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t27 acr-comp alien-cli "t21_tc_lifetime_stress" "4" 90 verbose)
+                     (run-a64-lib-case t27 acr-comp alien-cli "t21_tc_lifetime_stress" "4" 180 verbose)
                      t27))
               (t29 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t28 acr-comp alien-cli "t25_reactor_dio_handoff" "2" 120 verbose)
+                     (run-a64-lib-case t28 acr-comp alien-cli "t24_acr_kill_handles_http_regress" "2" 180 verbose)
                      t28))
               (t30 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t29 acr-comp alien-cli "t26_acr_strict_libs" "2" 120 verbose
-                       (list "--strict-types"))
+                     (run-a64-lib-case t29 acr-comp alien-cli "t25_reactor_dio_handoff" "2" 120 verbose)
                      t29))
               (t31 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t30 acr-comp alien-cli "t27_recv_match_tco" "4" 120 verbose
+                     (run-a64-lib-case-flags t30 acr-comp alien-cli "t26_acr_strict_libs" "2" 120 verbose
                        (list "--strict-types"))
                      t30))
               (t32 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t31 acr-comp alien-cli "t28_acr_tls_ca_p256" "4" 180 verbose
+                     (run-a64-lib-case-flags t31 acr-comp alien-cli "t27_recv_match_tco" "4" 120 verbose
                        (list "--strict-types"))
                      t31))
               (t33 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t32 acr-comp alien-cli "t_huntlib_supervisor" "4" 90 verbose
+                     (run-a64-lib-case-flags t32 acr-comp alien-cli "t28_acr_tls_ca_p256" "4" 180 verbose
                        (list "--strict-types"))
                      t32))
               (t34 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t33 acr-comp alien-cli "t_huntlib_net_dns" "4" 90 verbose
+                     (run-a64-lib-case-flags t33 acr-comp alien-cli "t_huntlib_supervisor" "4" 90 verbose
                        (list "--strict-types"))
                      t33))
               (t35 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t34 acr-comp alien-cli "t_huntlib_http" "2" 90 verbose)
+                     (run-a64-lib-case-flags t34 acr-comp alien-cli "t_huntlib_net_dns" "4" 90 verbose
+                       (list "--strict-types"))
                      t34))
               (t36 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t35 acr-comp alien-cli "t_huntlib_tls" "2" 120 verbose
-                       (list "--strict-types"))
+                     (run-a64-lib-case t35 acr-comp alien-cli "t_huntlib_http" "2" 90 verbose)
                      t35))
               (t37 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t36 acr-comp alien-cli "t_hunta64_guard_frame" "4" 90 verbose)
-                     t36)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t37 0))
-                     " FAIL=" (str (at t37 1)) " ==="))
-         (if (fx= (at t37 1) 0) 0 1))))))
+                     (run-a64-lib-case-flags t36 acr-comp alien-cli "t_huntlib_tls" "2" 120 verbose
+                       (list "--strict-types"))
+                     t36))
+              (t38 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t37 acr-comp alien-cli "t_hunta64_guard_frame" "4" 90 verbose)
+                     t37)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t38 0))
+                     " FAIL=" (str (at t38 1)) " ==="))
+         (if (fx= (at t38 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

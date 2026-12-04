@@ -314,61 +314,68 @@ sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds) ->
                         true -> sup_find_child(Children, DeadPid);
                         false -> nil
                     end,
-                    case ((Entry =:= nil orelse Entry =:= []) orelse (not is_pid(DeadPid))) of
-                        true -> sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds);
-                        false -> case (Reason =:= normal) of
-                            true -> (Parent ! ['child-done', al_at(Entry, 1), DeadPid]),
-                            sup_loop(
-                                Parent,
-                                Strategy,
-                                sup_remove_child(Children, DeadPid, nil),
-                                RestartTs,
-                                MaxRestarts,
-                                MaxSeconds
-                            );
-                            false -> Now = sys_time_ns(),
-                            WinSec = case (MaxSeconds < 1) of
-                                true -> 1;
-                                false -> case (MaxSeconds > 1000000000) of
-                                    true -> 1000000000;
-                                    false -> MaxSeconds
-                                end
-                            end,
-                            WindowNs = (WinSec * 1000000000),
-                            Cutoff = (Now - WindowNs),
-                            Recent = al_cons(Now, sup_prune_ts(RestartTs, Cutoff, nil)),
-                            RecentCount = al_len(Recent),
-                            Cid = al_at(Entry, 1),
-                            case (RecentCount > MaxRestarts) of
-                                true -> sup_kill_all(lists:reverse(sup_remove_child(Children, DeadPid, nil))),
-                                (Parent ! ['sup-max-restarts', Cid, DeadPid, al_wrap((RecentCount - 1))]),
-                                'max-restarts';
-                                false -> case (Strategy =:= 'one-for-all') of
-                                    true -> Others = sup_remove_child(Children, DeadPid, nil),
-                                    _Kill = sup_kill_all(lists:reverse(Others)),
-                                    NextChildren = sup_respawn_all(Children, nil),
-                                    (Parent ! ['children-restarted', Strategy, Cid, DeadPid, sup_child_summary(NextChildren, nil), RecentCount]),
-                                    sup_loop(Parent, Strategy, NextChildren, Recent, MaxRestarts, MaxSeconds);
-                                    false -> case (Strategy =:= 'rest-for-one') of
-                                        true -> Sp = sup_split_at(Children, DeadPid, nil),
-                                        case (Sp =:= nil orelse Sp =:= []) of
-                                            true -> sup_loop(Parent, Strategy, Children, Recent, MaxRestarts, MaxSeconds);
-                                            false ->
-                                                Prefix = al_at(Sp, 0),
-                                                Crashed = al_at(Sp, 1),
-                                                Suffix = al_at(Sp, 2),
-                                                _Kill_1 = sup_kill_all(lists:reverse(Suffix)),
-                                                Restarted = sup_respawn_all(al_cons(Crashed, Suffix), nil),
-                                                NextChildren_1 = (Prefix ++ Restarted),
-                                                (Parent ! ['children-restarted', Strategy, Cid, DeadPid, sup_child_summary(NextChildren_1, nil), RecentCount]),
-                                                sup_loop(Parent, Strategy, NextChildren_1, Recent, MaxRestarts, MaxSeconds)
-                                        end;
-                                        false -> Cfn = al_at(Entry, 2),
-                                        Cargs = al_at(Entry, 3),
-                                        NewPid = sup_spawn_child(Cfn, Cargs),
-                                        NextChildren_2 = sup_replace_child(Children, DeadPid, NewPid, nil),
-                                        (Parent ! ['child-restarted', Cid, DeadPid, NewPid, RecentCount]),
-                                        sup_loop(Parent, Strategy, NextChildren_2, Recent, MaxRestarts, MaxSeconds)
+                    case (is_pid(DeadPid) andalso (DeadPid =:= Parent)) of
+                        true -> sup_kill_all(lists:reverse(Children)),
+                        case (Reason =:= normal) of
+                            true -> 'parent-exit';
+                            false -> error(("supervisor: parent exited: " ++ al_str(Reason)))
+                        end;
+                        false -> case ((Entry =:= nil orelse Entry =:= []) orelse (not is_pid(DeadPid))) of
+                            true -> sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds);
+                            false -> case (Reason =:= normal) of
+                                true -> (Parent ! ['child-done', al_at(Entry, 1), DeadPid]),
+                                sup_loop(
+                                    Parent,
+                                    Strategy,
+                                    sup_remove_child(Children, DeadPid, nil),
+                                    RestartTs,
+                                    MaxRestarts,
+                                    MaxSeconds
+                                );
+                                false -> Now = sys_time_ns(),
+                                WinSec = case (MaxSeconds < 1) of
+                                    true -> 1;
+                                    false -> case (MaxSeconds > 1000000000) of
+                                        true -> 1000000000;
+                                        false -> MaxSeconds
+                                    end
+                                end,
+                                WindowNs = (WinSec * 1000000000),
+                                Cutoff = (Now - WindowNs),
+                                Recent = al_cons(Now, sup_prune_ts(RestartTs, Cutoff, nil)),
+                                RecentCount = al_len(Recent),
+                                Cid = al_at(Entry, 1),
+                                case (RecentCount > MaxRestarts) of
+                                    true -> sup_kill_all(lists:reverse(sup_remove_child(Children, DeadPid, nil))),
+                                    (Parent ! ['sup-max-restarts', Cid, DeadPid, al_wrap((RecentCount - 1))]),
+                                    'max-restarts';
+                                    false -> case (Strategy =:= 'one-for-all') of
+                                        true -> Others = sup_remove_child(Children, DeadPid, nil),
+                                        _Kill = sup_kill_all(lists:reverse(Others)),
+                                        NextChildren = sup_respawn_all(Children, nil),
+                                        (Parent ! ['children-restarted', Strategy, Cid, DeadPid, sup_child_summary(NextChildren, nil), RecentCount]),
+                                        sup_loop(Parent, Strategy, NextChildren, Recent, MaxRestarts, MaxSeconds);
+                                        false -> case (Strategy =:= 'rest-for-one') of
+                                            true -> Sp = sup_split_at(Children, DeadPid, nil),
+                                            case (Sp =:= nil orelse Sp =:= []) of
+                                                true -> sup_loop(Parent, Strategy, Children, Recent, MaxRestarts, MaxSeconds);
+                                                false ->
+                                                    Prefix = al_at(Sp, 0),
+                                                    Crashed = al_at(Sp, 1),
+                                                    Suffix = al_at(Sp, 2),
+                                                    _Kill_1 = sup_kill_all(lists:reverse(Suffix)),
+                                                    Restarted = sup_respawn_all(al_cons(Crashed, Suffix), nil),
+                                                    NextChildren_1 = (Prefix ++ Restarted),
+                                                    (Parent ! ['children-restarted', Strategy, Cid, DeadPid, sup_child_summary(NextChildren_1, nil), RecentCount]),
+                                                    sup_loop(Parent, Strategy, NextChildren_1, Recent, MaxRestarts, MaxSeconds)
+                                            end;
+                                            false -> Cfn = al_at(Entry, 2),
+                                            Cargs = al_at(Entry, 3),
+                                            NewPid = sup_spawn_child(Cfn, Cargs),
+                                            NextChildren_2 = sup_replace_child(Children, DeadPid, NewPid, nil),
+                                            (Parent ! ['child-restarted', Cid, DeadPid, NewPid, RecentCount]),
+                                            sup_loop(Parent, Strategy, NextChildren_2, Recent, MaxRestarts, MaxSeconds)
+                                        end
                                     end
                                 end
                             end

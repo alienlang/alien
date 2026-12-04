@@ -15332,7 +15332,9 @@ def xa_be_x64_lv_call_use_mask(tgt, call_arity_m):
         return 14326
 
 # Compute the 17-bit liveness mask (bits 0..15 = GPRs, bit 16 = RFLAGS) immediately BEFORE `ins` given `live` after.
-# Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176.
+# Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
+# reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
+# dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
 def xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
     op = head(ins)
     __xar_case_k = op
@@ -15364,9 +15366,9 @@ def xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
         if al_equal(tgt, "rt_tail_guard_chk"):
             return 65535
         else:
-            return ((live & 61496) | xa_be_x64_lv_call_use_mask(tgt, call_arity_m))
+            return ((live & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m)))
     elif al_equal(__xar_case_k, 59):
-        return ((live & 61496) | (14326 | al_wrap((1 << (nth(1, ins) & 63)))))
+        return ((live & 61496) | (63486 | al_wrap((1 << (nth(1, ins) & 63)))))
     elif al_equal(__xar_case_k, 1):
         return ((live & (131071 ^ al_wrap((1 << (nth(1, ins) & 63))))) | al_wrap((1 << (nth(2, ins) & 63))))
     elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143):
@@ -15454,7 +15456,8 @@ def xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
         return 131071
 
 # Summarize a straight-line basic-block body (reversed, excluding trailing terminator) in one O(|blk|) pass,
-# returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration.
+# returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration (calls read
+# the GC root registers exactly as in xa-be-x64-lv-step).
 def xa_be_x64_lv_body_ud(rev_body, u, k, call_arity_m):
     if (rev_body is None):
         return (u | al_wrap((k << 17)))
@@ -15470,9 +15473,9 @@ def xa_be_x64_lv_body_ud(rev_body, u, k, call_arity_m):
             if al_equal(tgt, "rt_tail_guard_chk"):
                 return xa_be_x64_lv_body_ud(rem, 65535, (k | 65536), call_arity_m)
             else:
-                return xa_be_x64_lv_body_ud(rem, ((u & 61496) | xa_be_x64_lv_call_use_mask(tgt, call_arity_m)), (k | 69575), call_arity_m)
+                return xa_be_x64_lv_body_ud(rem, ((u & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m))), (k | 69575), call_arity_m)
         elif al_equal(__xar_case_k, 59):
-            return xa_be_x64_lv_body_ud(rem, ((u & 61496) | (14326 | al_wrap((1 << (nth(1, ins) & 63))))), (k | 69575), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & 61496) | (63486 | al_wrap((1 << (nth(1, ins) & 63))))), (k | 69575), call_arity_m)
         elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 143):
             db = al_wrap((1 << (nth(1, ins) & 63)))
             return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(2, ins) & 63)))), (k | db), call_arity_m)

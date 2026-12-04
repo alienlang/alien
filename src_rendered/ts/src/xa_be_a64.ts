@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 843 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 847 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9002,8 +9002,90 @@ export function xaBeA64PeepBwdFoldAddMem(ins: unknown, ins1: unknown, dDead1: un
   }
 }
 
-/** Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`. */
-export function xaBeA64PeepBwdFuse2(ins: unknown, ins1: unknown, dDead1: unknown): unknown {
+/**
+ * True when condition `cc` ignores the carry flag (every code except cs/cc/hi/ls), so its outcome is the same after
+ * `cmp x, #0` (C=1, V=0) and after `tst`/`ands` (C=0, V=0) of operands with equal N and Z.
+ */
+export function xaBeA64PeepCFreeCcP(cc: unknown): unknown {
+  const code = xaBeA64CcCode(cc);
+  return al_bool((!((code === 2n) || (code === 3n) || (code === 8n) || (code === 9n))));
+}
+
+/**
+ * Scan up to `fuel` instructions after a `cmp x, #0` that would become `tst`, proving every NZCV reader before the
+ * next flag sink uses a carry-free condition and no control transfer carries the flags to an unknown reader
+ * (local targets must be in `flag-m`; falling off the block end needs `ft-fdead`). nil when unsure.
+ */
+export function xaBeA64PeepCFreeReadersP(rest: unknown, flagM: unknown, ftFdead: unknown, fuel: unknown): unknown {
+  if ((rest === null)) {
+    return ftFdead;
+  } else if ((fuel <= 0n)) {
+    return null;
+  } else {
+    const ins = head(rest);
+    const op = head(ins);
+    if (al_truthy(xaBeA64PeepFlagSinkP(op))) {
+      return true;
+    } else if ((al_eq(op, sym("bcond")) || al_eq(op, sym("bcond-far")))) {
+      if ((al_truthy(xaBeA64PeepCFreeCcP(nth(1n, ins))) &&
+        ((!(al_truthy(xaBeA64PeepLocalLblP(nth(2n, ins))))) ||
+          ((!(flagM === null)) && flagM.has(nth(2n, ins)))))) {
+        return xaBeA64PeepCFreeReadersP(tail(rest), flagM, ftFdead, al_wrap((fuel - 1n)));
+      } else {
+        return null;
+      }
+    } else if (al_eq(op, sym("cset"))) {
+      if (al_truthy(xaBeA64PeepCFreeCcP(nth(2n, ins)))) {
+        return xaBeA64PeepCFreeReadersP(tail(rest), flagM, ftFdead, al_wrap((fuel - 1n)));
+      } else {
+        return null;
+      }
+    } else if ((al_eq(op, sym("csel")) ||
+      al_eq(op, sym("csinc")) ||
+      al_eq(op, sym("csinv")) ||
+      al_eq(op, sym("csneg")))) {
+      if (al_truthy(xaBeA64PeepCFreeCcP(nth(4n, ins)))) {
+        return xaBeA64PeepCFreeReadersP(tail(rest), flagM, ftFdead, al_wrap((fuel - 1n)));
+      } else {
+        return null;
+      }
+    } else if (al_truthy(xaBeA64PeepFlagReaderP(op))) {
+      return null;
+    } else if (al_eq(op, sym("b"))) {
+      return (al_bool((!(flagM === null))) && al_bool(flagM.has(nth(1n, ins))));
+    } else if ((al_eq(op, sym("cbz")) ||
+      al_eq(op, sym("cbnz")) ||
+      al_eq(op, sym("cbz-far")) ||
+      al_eq(op, sym("cbnz-far")))) {
+      if (((!(flagM === null)) &&
+        ((!(al_truthy(xaBeA64PeepLocalLblP(nth(2n, ins))))) || flagM.has(nth(2n, ins))))) {
+        return xaBeA64PeepCFreeReadersP(tail(rest), flagM, ftFdead, al_wrap((fuel - 1n)));
+      } else {
+        return null;
+      }
+    } else if ((al_eq(op, sym("tbz")) ||
+      al_eq(op, sym("tbnz")) ||
+      al_eq(op, sym("tbz-far")) ||
+      al_eq(op, sym("tbnz-far")))) {
+      if (((!(flagM === null)) &&
+        ((!(al_truthy(xaBeA64PeepLocalLblP(nth(3n, ins))))) || flagM.has(nth(3n, ins))))) {
+        return xaBeA64PeepCFreeReadersP(tail(rest), flagM, ftFdead, al_wrap((fuel - 1n)));
+      } else {
+        return null;
+      }
+    } else if ((al_eq(op, sym("b-far")) || al_eq(op, sym("br")) || al_eq(op, sym("lbl")))) {
+      return null;
+    } else {
+      return xaBeA64PeepCFreeReadersP(tail(rest), flagM, ftFdead, al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/**
+ * Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`; `rest`
+ * (the instructions after `ins1`), `flag-m` and `ft-fdead` let flag-changing folds prove the readers unaffected.
+ */
+export function xaBeA64PeepBwdFuse2(ins: unknown, ins1: unknown, dDead1: unknown, rest: unknown, flagM: unknown, ftFdead: unknown): unknown {
   const op = head(ins);
   const op1 = head(ins1);
   const d = nth(1n, ins);
@@ -9457,7 +9539,10 @@ export function xaBeA64PeepBwdFuse2(ins: unknown, ins1: unknown, dDead1: unknown
           }
           case sym("cmp-i"):
           {
-            if ((al_truthy(dDead1) && al_equal(nth(1n, ins1), d) && al_equal(nth(2n, ins1), 0n))) {
+            if ((al_truthy(dDead1) &&
+              al_equal(nth(1n, ins1), d) &&
+              al_equal(nth(2n, ins1), 0n) &&
+              al_truthy(xaBeA64PeepCFreeReadersP(rest, flagM, ftFdead, 16n)))) {
               return [(al_eq(op, sym("and-bm")) ? sym("tst-bm") : sym("tst-bm0")), rn, immr, imms];
             } else {
               return null;
@@ -9848,7 +9933,7 @@ export function xaBeA64PeepBwdFoldAddrMiddle(ins: unknown, mid: unknown, mem: un
     ((!(xaBeA64PeepLoadWk(op) === null)) || (!(al_equal(nth(3n, mid), d)))) &&
     pairp(tail(tail(mem))) &&
     al_equal(nth(2n, mem), d))) {
-    return xaBeA64PeepBwdFuse2(ins, mem, al_bool(((laft & xaBeA64PeepGbit(d)) === 0n)));
+    return xaBeA64PeepBwdFuse2(ins, mem, al_bool(((laft & xaBeA64PeepGbit(d)) === 0n)), null, null, null);
   } else {
     return null;
   }
@@ -10057,7 +10142,7 @@ export function xaBeA64PeepBwdBlk(revInsns: unknown, live: unknown, out: unknown
               })()) &&
               (nth(1n, ins) >= 0n) &&
               (nth(1n, ins) <= 25n))
-              ? xaBeA64PeepBwdFuse2(ins, head(out), al_bool(((head(lout) & xaBeA64PeepGbit(nth(1n, ins))) === 0n)))
+              ? xaBeA64PeepBwdFuse2(ins, head(out), al_bool(((head(lout) & xaBeA64PeepGbit(nth(1n, ins))) === 0n)), tail(out), flagM, ftFdead)
               : null
           );
           if ((!(f2 === null))) {
@@ -28004,6 +28089,7 @@ export function xaBeA64RtDataStrs(): unknown {
       xaBeA64RtCstrData("a64_msg_dot", "."),
       xaBeA64RtCstrData("a64_msg_nl", "\n"),
       xaBeA64RtCstrData("a64_msg_bad_call", "Unknown --call function\n"),
+      xaBeA64RtCstrData("a64_msg_init_oom", "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n"),
       xaBeA64RtCstrData("a64_msg_bad_cli", "Invalid CLI option\n")
     ], null)
   );
@@ -29267,6 +29353,9 @@ export function xaBeA64TrampStartIr(): unknown {
     [sym("movz"), 8n, 94n, 0n],
     [sym("svc"), 0n],
     [sym("lbl"), ".La_m4a_oom"],
+    [sym("movz"), 0n, 2n, 0n],
+    [sym("adr-lbl"), 1n, "a64_msg_init_oom"],
+    [sym("bl"), "a64_write_cstr_raw"],
     [sym("movz"), 0n, 1n, 0n],
     [sym("movz"), 8n, 94n, 0n],
     [sym("svc"), 0n]
@@ -33983,6 +34072,47 @@ export function xaBeA64R5LocalPeepSelftest(): unknown {
   );
 }
 
+/** Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit). */
+export function xaBeA64Cmp0TstCase(tail_2: unknown): unknown {
+  return xaBeA64Peephole(append([[sym("lbl"), "cmp0_fn"], [sym("and-bm"), 9n, 10n, 0n, 0n], [sym("cmp-i"), 9n, 0n]], tail_2));
+}
+
+/**
+ * Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
+ * carry-dependent reader (b.hi/b.ls/b.hs/b.lo, cset/csel) or a branch whose local target reads the flags.
+ */
+export function xaBeA64Cmp0TstSelftest(): unknown {
+  const exitTail = [
+    [sym("movz"), 0n, 1n, 0n],
+    [sym("ret")],
+    [sym("lbl"), ".Lc0"],
+    [sym("movz"), 0n, 2n, 0n],
+    [sym("ret")]
+  ];
+  const rHi = xaBeA64Cmp0TstCase(cons([sym("bcond"), "hi", ".Lc0"], exitTail));
+  const rLs = xaBeA64Cmp0TstCase(cons([sym("bcond"), "ls", ".Lc0"], exitTail));
+  const rHs = xaBeA64Cmp0TstCase(cons([sym("bcond"), "hs", ".Lc0"], exitTail));
+  const rLo = xaBeA64Cmp0TstCase(cons([sym("bcond"), "lo", ".Lc0"], exitTail));
+  const rCset = xaBeA64Cmp0TstCase([[sym("cset"), 0n, "hs"], [sym("ret")]]);
+  const rCsel = xaBeA64Cmp0TstCase([[sym("csel"), 0n, 1n, 2n, "hi"], [sym("ret")]]);
+  const rTgt = xaBeA64Cmp0TstCase([
+    [sym("bcond"), "gt", ".Lc1"],
+    [sym("movz"), 0n, 1n, 0n],
+    [sym("ret")],
+    [sym("lbl"), ".Lc1"],
+    [sym("cset"), 0n, "hi"],
+    [sym("ret")]
+  ]);
+  const rGt = xaBeA64Cmp0TstCase(cons([sym("bcond"), "gt", ".Lc0"], exitTail));
+  const rCsNe = xaBeA64Cmp0TstCase([[sym("cset"), 0n, "ne"], [sym("ret")]]);
+  const bad = (al_truthy(xaBeA64IrHasOpP(rHi, sym("tst-bm"))) ? sym("hi") : (al_truthy(xaBeA64IrHasOpP(rLs, sym("tst-bm"))) ? sym("ls") : (al_truthy(xaBeA64IrHasOpP(rHs, sym("tst-bm"))) ? sym("hs") : (al_truthy(xaBeA64IrHasOpP(rLo, sym("tst-bm"))) ? sym("lo") : (al_truthy(xaBeA64IrHasOpP(rCset, sym("tst-bm"))) ? sym("cset-hs") : (al_truthy(xaBeA64IrHasOpP(rCsel, sym("tst-bm"))) ? sym("csel-hi") : (al_truthy(xaBeA64IrHasOpP(rTgt, sym("tst-bm"))) ? sym("target-hi") : ((!(al_truthy(xaBeA64IrHasExactOpP(rGt, [sym("tst-bm"), 10n, 0n, 0n])))) ? sym("gt-fold") : ((!(al_truthy(xaBeA64IrHasExactOpP(rCsNe, [sym("tst-bm"), 10n, 0n, 0n])))) ? sym("cset-ne-fold") : null)))))))));
+  if ((bad === null)) {
+    return true;
+  } else {
+    throw new Error(("a64 cmp0->tst carry selftest failed: " + formatSexp([bad, rHi, rLs, rHs, rLo, rCset, rCsel, rTgt, rGt, rCsNe])));
+  }
+}
+
 /**
  * Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
  * full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
@@ -33994,6 +34124,7 @@ export function xaBeA64Selftest(): unknown {
       ? true
       : (() => { throw new Error("a64 R5 local peephole selftest failed"); })()
   );
+  const _cmp0TstCheck = xaBeA64Cmp0TstSelftest();
   const wRet = xaBeA64InstWord([sym("ret")], 4194480n, null);
   const wSvc = xaBeA64InstWord([sym("svc"), 0n], 4194480n, null);
   const wCmpAsr63 = xaBeA64InstWord([sym("cmp-r-asr63"), 16n, 0n], 4194480n, null);
@@ -35552,6 +35683,7 @@ export function xaBeA64Selftest(): unknown {
     al_truthy(xaBeA64P4CodegenSelftest()) &&
     al_truthy(xaBeA64R2CodegenSelftest()) &&
     al_truthy(xaBeA64R3CodegenSelftest()) &&
+    al_truthy(xaBeA64Cmp0TstSelftest()) &&
     (head(badChk) === null) &&
     (head(badBig) === null) &&
     (head(badStl) === null) &&

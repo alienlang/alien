@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 509 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 529 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2153,8 +2153,9 @@ pub fn xa_air_opt_h_inter_preds_meta(rpreds: Val, exit_meta_m: Val, cur: Val) ->
     }
 }
 
-/// Intra-block AIR-H fact propagation: elides redundant h.check, folds h.is/h.null?, proves shr1+small-const
-/// fixnum ops, tracks h.car/h.cdr provenance, and snapshots pre-h.catch.enter facts.
+/// Intra-block AIR-H fact propagation: elides redundant h.check, folds h.is/h.null? (recording each folded test as
+/// ('k truth) in cond-m, so the block loop can tell which branch edges are dead), proves shr1+small-const fixnum ops,
+/// tracks h.car/h.cdr provenance, and snapshots pre-h.catch.enter facts.
 pub fn xa_air_opt_h_facts_insts(insts: Val, i: Val, n: Val, fm: Val, chk_m: Val, cond_m: Val, carcdr_m: Val, cint_m: Val, shr1_m: Val, subst: Val, pre_fm: Val, pre_chk: Val, has_ce: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         vec![
@@ -2242,10 +2243,10 @@ pub fn xa_air_opt_h_facts_insts(insts: Val, i: Val, n: Val, fm: Val, chk_m: Val,
             let xf = xa_air_opt_h_op_facts(x_op, fm);
             if al_truthy(xa_air_opt_h_facts_satisfy_p(xf, kind)) {
                 let nins = xa_air_opt_h_b1_fold_inst(dsts, src, attrs, true);
-                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), true)
+                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, vec![sym("k"), true]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), true)
             } else if al_truthy(xa_air_opt_h_facts_disjoint_p(xf, kind)) {
                 let nins = xa_air_opt_h_b1_fold_inst(dsts, src, attrs, None);
-                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), true)
+                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, vec![sym("k"), None]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), true)
             } else {
                 let ncond = if al_eq(xa_air_v_op_tag(x_op), sym("var")) {
                     map_put(cond_m, d0, vec![sym("is"), kind, xa_air_v_op_arg1(x_op)])
@@ -2259,10 +2260,10 @@ pub fn xa_air_opt_h_facts_insts(insts: Val, i: Val, n: Val, fm: Val, chk_m: Val,
             let xf = xa_air_opt_h_op_facts(x_op, fm);
             if al_truthy(xa_air_opt_h_facts_is_nil_p(xf)) {
                 let nins = xa_air_opt_h_b1_fold_inst(dsts, src, attrs, true);
-                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), true)
+                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, vec![sym("k"), true]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), true)
             } else if al_truthy(xa_air_opt_h_facts_non_nil_p(xf)) {
                 let nins = xa_air_opt_h_b1_fold_inst(dsts, src, attrs, None);
-                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), true)
+                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, vec![sym("k"), None]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), true)
             } else {
                 let ncond = if al_eq(xa_air_v_op_tag(x_op), sym("var")) {
                     map_put(cond_m, d0, vec![sym("null"), xa_air_v_op_arg1(x_op)])
@@ -2894,9 +2895,73 @@ pub fn xa_air_opt_h_has_handler_in_edge_p(in_edges: Val) -> Val {
     }
 }
 
+/// Tests whether the edge from processed predecessor `p` into block `bname` can be taken: `live-m` maps a block whose
+/// `br` condition this fact pass folded to its only live successor's name, and a block entered only over dead edges to
+/// 'none (all its out-edges are dead).
+pub fn xa_air_opt_h_edge_live_p(p: Val, live_m: Val, bname: Val) -> Val {
+    let lv = live_m.get(p);
+    (lv.is_none() || (stringp(lv) && (lv == bname)))
+}
+
+/// Keeps the predecessors in `ps` whose edge into block `bname` can still be taken (xa-air-opt-h-edge-live-p).
+pub fn xa_air_opt_h_live_preds(ps: Val, live_m: Val, bname: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_opt_h_live_preds(tail(ps), live_m, bname, if al_truthy(xa_air_opt_h_edge_live_p(head(ps), live_m, bname)) {
+            cons(head(ps), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Keeps the incoming edges `(pred args handler-p)` of block `bname` that can still be taken.
+pub fn xa_air_opt_h_live_in_edges(eds: Val, live_m: Val, bname: Val, acc: Val) -> Val {
+    if eds.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_opt_h_live_in_edges(tail(eds), live_m, bname, if al_truthy(xa_air_opt_h_edge_live_p(head(head(eds)), live_m, bname)) {
+            cons(head(eds), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Name of the only successor a two-way `br` can take once the fact pass folded its condition (('k truth) in
+/// cond-m), or nil while both edges stay live.
+pub fn xa_air_opt_h_decided_succ(term: Val, cond_m: Val) -> Val {
+    if ((!term.is_none()) && (xa_air_term_op(term).to_string() == "br")) {
+        let targs = xa_air_term_args(term);
+        let c_op = nth(0, targs);
+        let t_ref = nth(1, targs);
+        let f_ref = nth(2, targs);
+        if (al_eq(xa_air_v_op_tag(c_op), sym("var")) &&
+            al_eq(xa_air_v_op_tag(t_ref), sym("blk-ref")) &&
+            al_eq(xa_air_v_op_tag(f_ref), sym("blk-ref")) &&
+            (!(xa_air_v_op_arg1(t_ref) == xa_air_v_op_arg1(f_ref)))) {
+            let ci = cond_m.get(xa_air_v_op_arg1(c_op));
+            if (!(pairp(ci) && al_eq(head(ci), sym("k")))) {
+                None
+            } else if al_truthy(nth(1, ci)) {
+                xa_air_v_op_arg1(t_ref)
+            } else {
+                xa_air_v_op_arg1(f_ref)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Drives AIR-H forward fact propagation in RPO order, joining predecessors, isolating catch handlers,
-/// and falling back to pre-catch immediate-dominator facts at loop headers.
-pub fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Val, preds_m: Val, in_edges_m: Val, rpo_num: Val, idom: Val, lh_pfacts: Val, exit_m: Val, exit_chk_m: Val, exit_meta_m: Val, pre_m: Val, pre_chk_m: Val, cond_m: Val, carcdr_m: Val, subst: Val, blks_m: Val) -> Val {
+/// and falling back to pre-catch immediate-dominator facts at loop headers. Value, parameter and fixnum facts join
+/// only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
+/// reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
+pub fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Val, preds_m: Val, in_edges_m: Val, rpo_num: Val, idom: Val, lh_pfacts: Val, exit_m: Val, exit_chk_m: Val, exit_meta_m: Val, pre_m: Val, pre_chk_m: Val, cond_m: Val, carcdr_m: Val, subst: Val, blks_m: Val, live_m: Val) -> Val {
     if rpo.is_none() {
         vec![subst, blks_m]
     } else {
@@ -2913,9 +2978,9 @@ pub fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Val, preds_m: Val, in_edges
         let bparams = head(ap);
         let pchg = tail(ap);
         let insts = xa_air_blk_insts(blk);
-        let in_edges = in_edges_m.get(b);
+        let in_edges0 = in_edges_m.get(b);
         let is_handler = al_or(
-            xa_air_opt_h_has_handler_in_edge_p(in_edges),
+            xa_air_opt_h_has_handler_in_edge_p(in_edges0),
             || xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")
         );
         let rpreds = if ((b == 0) || al_truthy(is_handler)) {
@@ -2924,29 +2989,45 @@ pub fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Val, preds_m: Val, in_edges
             xa_air_opt_h_filter_rpreds(preds_m.get(b), rpo_num, None)
         };
         let all_done = (if rpreds.is_none() { None } else { xa_air_opt_h_all_done_p(rpreds, exit_m) });
-        let in_meta = (if ((b == 0) || al_truthy(is_handler)) { cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()) } else { (if (pairp(rpreds) && tail(rpreds).is_none() && al_truthy(all_done)) { {
-            let pm = exit_meta_m.get(head(rpreds));
+        let lpreds = if (al_truthy(all_done) && (live_m.len() > 0)) {
+            xa_air_opt_h_live_preds(rpreds, live_m, bname, None)
+        } else {
+            rpreds
+        };
+        let dead_p = (if al_truthy(all_done) { lpreds.is_none() } else { None });
+        let fpreds = (if (al_truthy(dead_p) || al_eq(lpreds, rpreds)) { rpreds } else { (if (xa_list_len(lpreds) == xa_list_len(rpreds)) { rpreds } else { lpreds }) });
+        let in_edges = if al_eq(fpreds, rpreds) {
+            in_edges0
+        } else {
+            xa_air_opt_h_live_in_edges(in_edges0, live_m, bname, None)
+        };
+        let in_meta = (if ((b == 0) || al_truthy(is_handler)) { cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()) } else { (if (pairp(fpreds) && tail(fpreds).is_none() && al_truthy(all_done)) { {
+            let pm = exit_meta_m.get(head(fpreds));
             if pm.is_none() {
                 cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty())
             } else {
                 pm
             }
-        } } else { (if (pairp(rpreds) && al_truthy(all_done)) { {
-            let pm0 = exit_meta_m.get(head(rpreds));
+        } } else { (if (pairp(fpreds) && al_truthy(all_done)) { {
+            let pm0 = exit_meta_m.get(head(fpreds));
             if pm0.is_none() {
                 cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty())
             } else {
-                xa_air_opt_h_inter_preds_meta(tail(rpreds), exit_meta_m, pm0)
+                xa_air_opt_h_inter_preds_meta(tail(fpreds), exit_meta_m, pm0)
             }
         } } else { cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()) }) }) });
         let in_res = (if (b == 0) { cons(xa_air_opt_h_seed_params(bparams, xa_air_opt_fmap_empty()), xa_air_opt_fmap_empty()) } else { (if al_truthy(is_handler) { {
             let epf = xa_air_opt_h_collect_in_param_facts(in_edges, bparams, exit_m, HashMap::new(), None);
             let pfm = xa_air_opt_h_apply_edge_pfacts(bparams, epf, xa_air_opt_fmap_empty());
             cons(xa_air_opt_h_seed_params(bparams, pfm), xa_air_opt_fmap_empty())
-        } } else { (if (pairp(rpreds) && tail(rpreds).is_none() && al_truthy(all_done)) { {
-            let p = head(rpreds);
+        } } else { (if (pairp(fpreds) && tail(fpreds).is_none() && al_truthy(all_done)) { {
+            let p = head(fpreds);
             let pfm = exit_m.get(p);
-            let pchk = exit_chk_m.get(p);
+            let pchk = if tail(rpreds).is_none() {
+                exit_chk_m.get(p)
+            } else {
+                xa_air_opt_h_inter_preds_chk(tail(rpreds), exit_chk_m, exit_chk_m.get(head(rpreds)))
+            };
             let pfm1 = xa_air_opt_h_branch_edge_fact(al_vec_ref(blocks, p), bname, cond_m, carcdr_m, pfm);
             let epf = if bparams.is_none() {
                 HashMap::new()
@@ -2955,12 +3036,11 @@ pub fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Val, preds_m: Val, in_edges
             };
             let pfm2 = (if bparams.is_none() { pfm1 } else { xa_air_opt_h_apply_edge_pfacts(bparams, epf, pfm1) });
             cons((if bparams.is_none() { pfm2 } else { xa_air_opt_h_seed_params(bparams, pfm2) }), pchk)
-        } } else { (if (pairp(rpreds) && al_truthy(all_done)) { {
-            let p0 = head(rpreds);
+        } } else { (if (pairp(fpreds) && al_truthy(all_done)) { {
+            let p0 = head(fpreds);
             let fm0 = exit_m.get(p0);
-            let ck0 = exit_chk_m.get(p0);
-            let fm1 = xa_air_opt_h_inter_preds_fm(tail(rpreds), exit_m, fm0);
-            let ck1 = xa_air_opt_h_inter_preds_chk(tail(rpreds), exit_chk_m, ck0);
+            let fm1 = xa_air_opt_h_inter_preds_fm(tail(fpreds), exit_m, fm0);
+            let ck1 = xa_air_opt_h_inter_preds_chk(tail(rpreds), exit_chk_m, exit_chk_m.get(head(rpreds)));
             let epf = if bparams.is_none() {
                 HashMap::new()
             } else {
@@ -3004,7 +3084,19 @@ pub fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Val, preds_m: Val, in_edges
         } else {
             blks_m
         };
-        xa_air_opt_h_facts_rpo_loop(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, map_put(exit_m, b, efm), map_put(exit_chk_m, b, echk), map_put(exit_meta_m, b, cons(ecint, eshr1)), npre_m, npre_chk_m, ncond, ncarcdr, nsubst, nblks_m)
+        let nlive = if al_truthy(dead_p) {
+            map_put(live_m, b, sym("none"))
+        } else {
+            {
+                let ls = xa_air_opt_h_decided_succ(nterm, ncond);
+                if ls.is_none() {
+                    live_m
+                } else {
+                    map_put(live_m, b, ls)
+                }
+            }
+        };
+        xa_air_opt_h_facts_rpo_loop(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, map_put(exit_m, b, efm), map_put(exit_chk_m, b, echk), map_put(exit_meta_m, b, cons(ecint, eshr1)), npre_m, npre_chk_m, ncond, ncarcdr, nsubst, nblks_m, nlive)
     }
 }
 
@@ -3091,7 +3183,7 @@ pub fn xa_air_opt_h_facts_with_rpo(blocks: Val, blkidx: Val) -> Val {
         };
         let rpo_pair = cons(rpo, rpo_num);
         let rr = if (nb == 1) {
-            xa_air_opt_h_facts_rpo_loop(vec![0], blocks, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
+            xa_air_opt_h_facts_rpo_loop(vec![0], blocks, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
         } else {
             {
                 let preds_m = nth(1, hcfg);
@@ -3112,7 +3204,7 @@ pub fn xa_air_opt_h_facts_with_rpo(blocks: Val, blkidx: Val) -> Val {
                 } else {
                     xa_air_opt_h_lh_fixpoint(lhs, rpo, blocks, preds_m, in_edges_m, rpo_num, idom, HashMap::new(), 3)
                 };
-                xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
+                xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
             }
         };
         let subst = nth(0, rr);
@@ -4756,7 +4848,8 @@ pub fn xa_air_opt_h_pre_blkidx(blocks: Val, i: Val, nb: Val, blkidx: Val) -> Val
 }
 
 /// Runs the full AIR-H optimization pipeline on a single function (passthrough cleanup, fact narrowing,
-/// GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, and DCE).
+/// GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, DCE, and iterative
+/// refolding over any CFG whose joins lost predecessors until no further branch folds).
 pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
     let blocks0 = xa_air_fn_blocks(fn_);
     let blkidx0 = xa_air_fn_blkidx(fn_);
@@ -4783,7 +4876,18 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
     let cr = xa_air_opt_h_cfold_with_rpo(pre_blks, blkidx1, (if gv_rr.is_none() { None } else { head(gv_rr) }));
     let pr = xa_air_opt_prune_unreachable_with_rpo(head(cr), blkidx1, (if (al_truthy(pre_chg) || al_truthy(tail(cr))) { None } else { gv_rr }));
     let dr = xa_air_opt_dce_with_rpo(nth(0, pr), nth(1, pr), nth(3, pr));
-    if (al_truthy(tail(pt)) ||
+    let rf = if (al_truthy(tail(pt)) ||
+            al_truthy(nth(2, gv)) ||
+            al_truthy(pre_chg) ||
+            al_truthy(tail(cr)) ||
+            al_truthy(nth(2, pr))) {
+        xa_air_opt_h_refold(head(dr), nth(1, pr))
+    } else {
+        None
+    };
+    if (pairp(rf) && al_truthy(tail(rf))) {
+        xa_air_opt_rebuild_fn(fn_, head(rf))
+    } else if (al_truthy(tail(pt)) ||
         al_truthy(nth(1, fr)) ||
         al_truthy(nth(1, gv)) ||
         al_truthy(pre_chg) ||
@@ -4793,6 +4897,50 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
         xa_air_opt_rebuild_fn(fn_, head(dr))
     } else {
         fn_
+    }
+}
+
+/// Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
+/// gives its parameters the facts of the remaining edge arguments, so type tests that only now became decidable fold,
+/// and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
+/// kind the AIR verifier rejects). Returns (blocks . changed).
+pub fn xa_air_opt_h_refold(blocks: Val, blkidx: Val) -> Val {
+    xa_air_opt_h_refold_loop(blocks, blkidx, al_wrap((blocks.len() + 2)), None)
+}
+
+/// One refold round (facts, cfold, pruning, DCE), repeated while its cfold turns a `br` into a `jump` (pruning only
+/// follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
+/// Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
+/// Returns (blocks . changed), `chg` saying an earlier round changed them.
+pub fn xa_air_opt_h_refold_loop(blocks: Val, blkidx: Val, fuel: i64, chg: Val) -> Val {
+    let fr = xa_air_opt_h_facts_with_rpo(blocks, blkidx);
+    let rr = nth(2, fr);
+    if (nth(1, fr)).is_none() {
+        cons(blocks, chg)
+    } else {
+        let fb = nth(0, fr);
+        let cr = xa_air_opt_h_cfold_with_rpo(fb, blkidx, (if rr.is_none() { None } else { head(rr) }));
+        let pr = xa_air_opt_prune_unreachable_with_rpo(head(cr), blkidx, (if al_truthy(tail(cr)) { None } else { rr }));
+        let dr = xa_air_opt_dce_with_rpo(nth(0, pr), nth(1, pr), nth(3, pr));
+        if ((fuel > 0) &&
+            (al_truthy(nth(2, pr)) ||
+                (al_truthy(tail(cr)) && al_truthy(xa_air_opt_h_term_folded_p(fb, head(cr), 0, fb.len()))))) {
+            xa_air_opt_h_refold_loop(head(dr), nth(1, pr), al_wrap((fuel - 1)), true)
+        } else {
+            cons(head(dr), true)
+        }
+    }
+}
+
+/// Tests whether AIR-H constant folding turned a terminator of blocks `b`..`nb`-1 into a jump: cfold keeps every
+/// terminator it does not fold `eq` to the one it read, so an identity change marks a removed CFG edge.
+pub fn xa_air_opt_h_term_folded_p(old: Val, new: Val, b: i64, nb: i64) -> Val {
+    if (b >= nb) {
+        None
+    } else if (!(al_eq(xa_air_blk_term(al_vec_ref(old, b)), xa_air_blk_term(al_vec_ref(new, b))))) {
+        true
+    } else {
+        xa_air_opt_h_term_folded_p(old, new, al_wrap((b + 1)), nb)
     }
 }
 
@@ -8933,7 +9081,7 @@ pub fn xa_air_opt_jt_min_rpo(decs: Val, rpo_num: Val, m: i64) -> Val {
     }
 }
 
-/// Tests whether some decided edge bypasses a join whose names are used outside it (dominators are then needed).
+/// Tests whether some decided edge bypasses a join whose names are used outside it (a dominance check is then needed).
 pub fn xa_air_opt_jt_need_dom_p(decs: Val, uses_m: Val) -> Val {
     if decs.is_none() {
         None
@@ -9068,12 +9216,16 @@ pub fn xa_air_opt_jt_dom_ok_p(b: Val, o: Val, s: Val, us: Val, dm: Val) -> Val {
     let ops = (if o.is_none() { None } else { tail(dm).get(o) });
     let fuel = al_wrap((idom.len() + 2));
     if (!o.is_none()) {
-        if (!s.is_none()) {
-            if pairp(ops) {
-                if tail(ops).is_none() {
-                    if (head(ops) == b) {
-                        if (!(al_truthy(xa_air_opt_jt_dom_p(o, s, idom, fuel)))) {
-                            xa_air_opt_jt_all_dom_p(us, o, idom, fuel)
+        if (!(o == 0)) {
+            if (!s.is_none()) {
+                if pairp(ops) {
+                    if tail(ops).is_none() {
+                        if (head(ops) == b) {
+                            if (!(al_truthy(xa_air_opt_jt_dom_p(o, s, idom, fuel)))) {
+                                xa_air_opt_jt_all_dom_p(us, o, idom, fuel)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -11216,6 +11368,267 @@ pub fn xa_air_opt_st_jt_narrow_p() -> Val {
     )
 }
 
+/// Builds the test-chain blocks of the wide-join self-test: block t<i> compares x with i and on a match jumps to the
+/// join with y, else falls through to t<i+1>; the last block passes nil, the only edge the join's null test decides.
+pub fn xa_air_opt_st_wide_blks(i: i64, n: i64, acc: Val) -> Val {
+    if (i > n) {
+        acc
+    } else {
+        let si = i.to_string();
+        let line = if (i == n) {
+            concat("    (block t", si, " ()\n      (= (nv val) (h.const nil))\n      (jump (j nv)))\n")
+        } else {
+            concat("    (block t", si, " ()\n      (= (k", si, " val) (h.const (i ", si, ")))\n      (= (c", si, " b1) (h.eq x k", si, "))\n      (br c", si, " (j y) t", (al_wrap((i + 1))).to_string(), "))\n")
+        };
+        xa_air_opt_st_wide_blks(al_wrap((i + 1)), n, concat(acc, line))
+    }
+}
+
+/// Self-test helper running the jump-threading dominance check for bypassing join `bn` toward `sn` (other successor
+/// `on`, names used in block `un`) over a parsed function's own CFG; returns (ok . fuel-left).
+pub fn xa_air_opt_st_jt_dom(fn_: Val, bn: Val, on: Val, sn: Val, un: Val, fuel: i64) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let blkidx = xa_air_fn_blkidx(fn_);
+    let rr = xa_air_opt_blks_rpo_opt(blocks, blkidx, None);
+    let pm = xa_air_opt_gvn_preds_opt(head(rr), blocks, blkidx, HashMap::new(), true);
+    let idom = xa_air_opt_jt_idom(head(rr), pm, tail(rr), HashMap::new(), 6);
+    cons(
+        if (!idom.is_none()) {
+            xa_air_opt_jt_dom_ok_p(blkidx.get(bn), blkidx.get(on), blkidx.get(sn), vec![blkidx.get(un)], cons(idom, pm))
+        } else {
+            None
+        },
+        fuel
+    )
+}
+
+/// Self-test: a join fed by a 600-deep test chain threads its decided nil edge (the unused entry test only makes the
+/// function big enough for GVN), and the dominance check behind that bypass walks only the other successor's own region
+/// (no fuel spent) instead of the whole dominator chain.
+pub fn xa_air_opt_st_jt_wide_join_p() -> Val {
+    let n = 600;
+    let src = concat("(air-module jt_wide\n  (func w ((x val) (y val)) -> (val)\n    (attrs (effects trap))\n", "    (block entry ((x val) (y val))\n      (= (q b1) (h.is (kind fix) x))\n      (jump t0))\n", xa_air_opt_st_wide_blks(0, n, ""), "    (block j ((v val))\n      (= (z b1) (h.null? v))\n      (br z none some))\n", "    (block none ()\n      (= (e val) (h.const (i 0)))\n      (ret e))\n", "    (block some () (ret v))))\n");
+    let pr = xa_air_parse_str(src);
+    let fn0 = (if al_truthy(xa_air_err_p(pr)) { None } else { xa_air_opt_st_find_fn(tail(pr), "w") });
+    let dr = (if fn0.is_none() { None } else { xa_air_opt_st_jt_dom(fn0, "j", "some", "none", "some", 100) });
+    let or1 = (if al_truthy(xa_air_err_p(pr)) { pr } else { xa_air_opt_h_mod(tail(pr)) });
+    let fn_ = (if al_truthy(xa_air_err_p(or1)) { None } else { xa_air_opt_st_find_fn(tail(or1), "w") });
+    (
+        pairp(dr) &&
+        (
+            al_eq(head(dr), true) &&
+            (
+                (tail(dr) == 100) &&
+                ((!fn_.is_none()) && (xa_air_opt_st_jump_target(fn_, concat("t", n.to_string())) == "none"))
+            )
+        )
+    )
+}
+
+/// Self-test: a decided edge is not threaded past a join whose parameter is used where the other successor's path
+/// merges with the taken one, and a use behind a diamond inside the other successor's region still threads.
+pub fn xa_air_opt_st_jt_merge_use_p() -> Val {
+    let src = concat("(air-module jt_merge\n", "  (func m ((x val) (y val)) -> (val)\n", "    (attrs (effects read trap))\n", "    (block entry ((x val) (y val))\n", "      (= (c0 b1) (h.is (kind pair) x))\n", "      (br c0 isp notp))\n", "    (block isp ()\n      (= (hd val) (h.car x))\n      (jump (join hd)))\n", "    (block notp ()\n      (= (nv val) (h.const nil))\n      (jump (join nv)))\n", "    (block join ((v val))\n      (= (z b1) (h.null? v))\n      (br z empty full))\n", "    (block empty () (= (e0 val) (h.const (i 1))) (jump (tail e0)))\n", "    (block full () (= (e1 val) (h.const (i 2))) (jump (tail e1)))\n", "    (block tail ((k val)) (ret v)))\n", "  (func d ((x val) (y val)) -> (val)\n", "    (attrs (effects read trap))\n", "    (block entry ((x val) (y val))\n", "      (= (c0 b1) (h.is (kind pair) x))\n", "      (br c0 isp notp))\n", "    (block isp ()\n      (= (hd val) (h.car x))\n      (jump (join hd)))\n", "    (block notp ()\n      (= (nv val) (h.const nil))\n      (jump (join nv)))\n", "    (block join ((v val))\n      (= (z b1) (h.null? v))\n      (br z empty full))\n", "    (block empty ()\n      (= (e val) (h.const (i 0)))\n      (ret e))\n", "    (block full ()\n      (= (c1 b1) (h.is (kind fix) y))\n      (br c1 fa fb))\n", "    (block fa () (= (a0 val) (h.const (i 1))) (jump (fj a0)))\n", "    (block fb () (= (b0 val) (h.const (i 2))) (jump (fj b0)))\n", "    (block fj ((k val)) (ret v))))\n");
+    let pr = xa_air_parse_str(src);
+    let m0 = (if al_truthy(xa_air_err_p(pr)) { None } else { xa_air_opt_st_find_fn(tail(pr), "m") });
+    let d0 = (if al_truthy(xa_air_err_p(pr)) { None } else { xa_air_opt_st_find_fn(tail(pr), "d") });
+    let mr = if m0.is_none() {
+        None
+    } else {
+        xa_air_opt_st_jt_dom(m0, "join", "full", "empty", "tail", 100)
+    };
+    let dr = (if d0.is_none() { None } else { xa_air_opt_st_jt_dom(d0, "join", "full", "empty", "fj", 100) });
+    let or1 = (if al_truthy(xa_air_err_p(pr)) { pr } else { xa_air_opt_h_mod(tail(pr)) });
+    let vr = (if al_truthy(xa_air_err_p(or1)) { vec![None, None] } else { xa_air_verify_mod(tail(or1)) });
+    let m1 = (if al_truthy(xa_air_err_p(or1)) { None } else { xa_air_opt_st_find_fn(tail(or1), "m") });
+    let d1 = (if al_truthy(xa_air_err_p(or1)) { None } else { xa_air_opt_st_find_fn(tail(or1), "d") });
+    (
+        pairp(mr) &&
+        (
+            head(mr).is_none() &&
+            (
+                pairp(dr) &&
+                (
+                    al_eq(head(dr), true) &&
+                    (
+                        (!head(vr).is_none()) &&
+                        (
+                            (!m1.is_none()) &&
+                            (
+                                (!d1.is_none()) &&
+                                (
+                                    (xa_air_opt_st_jump_target(m1, "notp") == "join") &&
+                                    (xa_air_opt_st_jump_target(d1, "notp") == "empty")
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Self-test: after jump threading leaves a join with one predecessor, the second fact round folds the type tests on
+/// its parameter, so AIR-L carries no header load on the now statically known pair for the verifier to reject.
+pub fn xa_air_opt_st_refold_e2e_p() -> Val {
+    let h0 = xa_air_lower_str(
+        "opt_refold",
+        concat("(def rf (x) (let ((v (if x nil (cons x x)))) (if (null v) 0 (list (i64-vecp v) (mapp v) (pairp v)))))", " (rf 1)")
+    );
+    let h1 = (if al_truthy(xa_air_err_p(h0)) { h0 } else { xa_air_opt_h_mod(tail(h0)) });
+    let hv = (if al_truthy(xa_air_err_p(h1)) { vec![None, None] } else { xa_air_verify_mod(tail(h1)) });
+    let l0 = (if al_truthy(xa_air_err_p(h1)) { h1 } else { xa_air_h2l_mod(tail(h1)) });
+    let l1 = (if al_truthy(xa_air_err_p(l0)) { l0 } else { xa_air_opt_l_mod(tail(l0)) });
+    let lv = (if al_truthy(xa_air_err_p(l1)) { vec![None, None] } else { xa_air_verify_mod(tail(l1)) });
+    let fn_ = (if al_truthy(xa_air_err_p(h1)) { None } else { xa_air_opt_st_find_fn(tail(h1), "rf") });
+    (
+        (!head(hv).is_none()) &&
+        ((!head(lv).is_none()) && ((!fn_.is_none()) && (xa_air_opt_st_count_op(fn_, "h.is") == 0)))
+    )
+}
+
+/// Self-test helper: lowers `src` to AIR-H, optimizes it, and reports whether AIR-H and the optimized AIR-L both
+/// verify and function `fname` keeps no h.is type test.
+pub fn xa_air_opt_st_src_folds_p(mod_name: Val, src: Val, fname: Val) -> Val {
+    let h0 = xa_air_lower_str(mod_name, src);
+    let h1 = (if al_truthy(xa_air_err_p(h0)) { h0 } else { xa_air_opt_h_mod(tail(h0)) });
+    let hv = (if al_truthy(xa_air_err_p(h1)) { vec![None, None] } else { xa_air_verify_mod(tail(h1)) });
+    let l0 = (if al_truthy(xa_air_err_p(h1)) { h1 } else { xa_air_h2l_mod(tail(h1)) });
+    let l1 = (if al_truthy(xa_air_err_p(l0)) { l0 } else { xa_air_opt_l_mod(tail(l0)) });
+    let lv = (if al_truthy(xa_air_err_p(l1)) { vec![None, None] } else { xa_air_verify_mod(tail(l1)) });
+    let fn_ = (if al_truthy(xa_air_err_p(h1)) { None } else { xa_air_opt_st_find_fn(tail(h1), fname) });
+    (
+        (!head(hv).is_none()) &&
+        ((!head(lv).is_none()) && ((!fn_.is_none()) && (xa_air_opt_st_count_op(fn_, "h.is") == 0)))
+    )
+}
+
+/// Builds stages `i`..`n` of a refold cascade: stage i joins y with (cons v<i-1> z) on (i64-vecp v<i-1>), so its join
+/// keeps a single live predecessor only once the previous stage's test folds.
+pub fn xa_air_opt_st_cascade_lets(i: i64, n: i64, acc: Val) -> Val {
+    if (i > n) {
+        acc
+    } else {
+        let pv = concat("v", (al_wrap((i - 1))).to_string());
+        xa_air_opt_st_cascade_lets(al_wrap((i + 1)), n, concat(acc, " (let ((v", i.to_string(), " (if (i64-vecp ", pv, ") y (cons ", pv, " z))))"))
+    }
+}
+
+/// Appends `k` copies of `s` to `acc` (the closing parentheses of a generated cascade).
+pub fn xa_air_opt_st_repeat_str(s: Val, k: i64, acc: Val) -> Val {
+    if (k <= 0) {
+        acc
+    } else {
+        xa_air_opt_st_repeat_str(s, al_wrap((k - 1)), concat(acc, s))
+    }
+}
+
+/// Source of an `n`-stage refold cascade function `casc` (threading the nil edge of v0 starts it).
+pub fn xa_air_opt_st_cascade_src(n: i64) -> Val {
+    let vn = concat("v", n.to_string());
+    concat("(def casc (x y z) (let ((v0 (if x nil (cons x x)))) (if (null v0) 0", xa_air_opt_st_cascade_lets(1, n, ""), " (if (i64-vecp ", vn, ") 1 (if (pairp ", vn, ") (car ", vn, ") 3))", xa_air_opt_st_repeat_str(")", n, ""), "))) (casc nil 1 2)")
+}
+
+/// Self-test (rev-2 R21 HIGH-1): joins left with one predecessor in a cascade (the second only once the first one's
+/// type test folds and its dead arm goes) fold every type test, for the two-stage reproducer and a 24-stage chain, so
+/// AIR-L verifies instead of rejecting a header load on a statically known pair.
+pub fn xa_air_opt_st_refold_cascade_p() -> Val {
+    if al_truthy(xa_air_opt_st_src_folds_p("opt_refold2", concat("(def worker (x y z) (let ((v1 (if x nil (cons x x)))) (if (null v1) 0", " (let ((v2 (if (i64-vecp v1) y (cons v1 z)))) (if (i64-vecp v2) 1 (if (pairp v2) (car v2) 3))))))", " (worker nil 1 2)"), "worker")) {
+        xa_air_opt_st_src_folds_p("opt_refold24", xa_air_opt_st_cascade_src(24), "casc")
+    } else {
+        None
+    }
+}
+
+/// Self-test: one fact pass folds a type test that only a dead edge kept open. Entry's test on the pair `p` folds
+/// false, so join `j` takes `v` only from `b` and folds its own test in the same pass, the two-block dead arm `a`/`a2`
+/// included; `j`'s check on `z` is elided to `z` itself, not to b's check result (which does not dominate `j` while
+/// `a2` still enters it), so the pass output verifies. In `g` the first test stays open and nothing folds.
+pub fn xa_air_opt_st_facts_dead_edge_p() -> Val {
+    let src = concat("(air-module dedge\n", "  (func f ((x val) (y val) (z val)) -> (val)\n", "    (attrs (effects read alloc move hp trap))\n", "    (block entry ((x val) (y val) (z val))\n", "      (= (p val) (h.cons x y))\n", "      (= (c1 b1) (h.is (kind i64-vec) p))\n", "      (br c1 a b))\n", "    (block a () (jump a2))\n", "    (block a2 () (jump (j y)))\n", "    (block b ()\n", "      (= (k val) (h.check (kind pair) z))\n", "      (= (q val) (h.cons p k))\n", "      (jump (j q)))\n", "    (block j ((v val))\n", "      (= (k2 val) (h.check (kind pair) z))\n", "      (= (c2 b1) (h.is (kind i64-vec) v))\n", "      (br c2 t2 f2))\n", "    (block t2 () (ret k2))\n", "    (block f2 () (ret v)))\n", "  (func g ((x val) (y val) (z val)) -> (val)\n", "    (attrs (effects read alloc move hp trap))\n", "    (block entry ((x val) (y val) (z val))\n", "      (= (c1 b1) (h.is (kind i64-vec) x))\n", "      (br c1 a b))\n", "    (block a () (jump (j y)))\n", "    (block b ()\n", "      (= (q val) (h.cons x z))\n", "      (jump (j q)))\n", "    (block j ((v val))\n", "      (= (c2 b1) (h.is (kind i64-vec) v))\n", "      (br c2 t2 f2))\n", "    (block t2 () (ret y))\n", "    (block f2 () (ret v))))\n");
+    let pr = xa_air_parse_str(src);
+    let m0 = (if al_truthy(xa_air_err_p(pr)) { None } else { tail(pr) });
+    let f0 = (if m0.is_none() { None } else { xa_air_opt_st_find_fn(m0, "f") });
+    let g0 = (if m0.is_none() { None } else { xa_air_opt_st_find_fn(m0, "g") });
+    let f1 = (if f0.is_none() { None } else { xa_air_opt_h_facts(f0) });
+    let g1 = (if g0.is_none() { None } else { xa_air_opt_h_facts(g0) });
+    let vr = if (f1.is_none() || g1.is_none()) {
+        vec![None, None]
+    } else {
+        xa_air_verify_mod(xa_air_mk_mod(xa_air_mod_name(m0), xa_air_mod_data(m0), vec![f1, g1], xa_air_mod_attrs(m0)))
+    };
+    (
+        (!head(vr).is_none()) &&
+        (
+            (xa_air_opt_st_count_op(f1, "h.is") == 0) &&
+            ((xa_air_opt_st_count_op(f1, "h.check") == 1) && (xa_air_opt_st_count_op(g1, "h.is") == 2))
+        )
+    )
+}
+
+/// Self-test: refold repeats its round while one folds a branch. The entry branch on `(h.eq k1 k2)` of two distinct
+/// constants is left to cfold (the fact pass only folds `cp`), and only the round after that fold sees join `j` with
+/// one predecessor and folds its test on the pair `p`; a single round left that h.is for the AIR-L verifier.
+pub fn xa_air_opt_st_refold_repeat_p() -> Val {
+    let src = concat("(air-module rrep\n", "  (func g ((x val) (y val)) -> (val)\n", "    (attrs (effects read alloc move hp trap))\n", "    (block entry ((x val) (y val))\n", "      (= (p val) (h.cons x y))\n", "      (= (cp b1) (h.is (kind pair) p))\n", "      (= (k1 val) (h.const (i 1)))\n", "      (= (k2 val) (h.const (i 2)))\n", "      (= (c b1) (h.eq k1 k2))\n", "      (br c a b))\n", "    (block a () (jump (j y)))\n", "    (block b () (jump (j p)))\n", "    (block j ((v val))\n", "      (= (c2 b1) (h.is (kind i64-vec) v))\n", "      (br c2 t2 f2))\n", "    (block t2 () (ret y))\n", "    (block f2 () (ret v))))\n");
+    let pr = xa_air_parse_str(src);
+    let m0 = (if al_truthy(xa_air_err_p(pr)) { None } else { tail(pr) });
+    let f0 = (if m0.is_none() { None } else { xa_air_opt_st_find_fn(m0, "g") });
+    let rf = if f0.is_none() {
+        None
+    } else {
+        xa_air_opt_h_refold(xa_air_fn_blocks(f0), xa_air_fn_blkidx(f0))
+    };
+    let f1 = (if pairp(rf) { xa_air_opt_rebuild_fn(f0, head(rf)) } else { None });
+    let vr = if f1.is_none() {
+        vec![None, None]
+    } else {
+        xa_air_verify_mod(xa_air_mk_mod(xa_air_mod_name(m0), xa_air_mod_data(m0), vec![f1], xa_air_mod_attrs(m0)))
+    };
+    (
+        pairp(rf) &&
+        (
+            al_eq(tail(rf), true) &&
+            (
+                (!head(vr).is_none()) &&
+                ((xa_air_opt_st_count_op(f1, "h.is") == 0) && xa_air_fn_blkidx(f1).get("a").is_none())
+            )
+        )
+    )
+}
+
+/// Self-test (rev-2 R21 CRIT-1): a decided edge is not threaded past a join whose other successor is the entry block,
+/// here the target of a self-TCO jump from the join. The call enters it with no CFG edge, so it dominates the taken
+/// successor and every use, and threading `notp` to `s` would leave u's use of `v` undominated.
+pub fn xa_air_opt_st_jt_entry_other_p() -> Val {
+    let src = concat("(air-module ce1\n", "  (func bad_entry ((x val) (y val)) -> (val)\n", "    (attrs (effects read trap div))\n", "    (block entry ((x val) (y val)) (= (c0 b1) (h.is (kind pair) x)) (br c0 isp notp))\n", "    (block isp () (= (hd val) (h.car x)) (jump (join hd)))\n", "    (block notp () (= (nv val) (h.const nil)) (jump (join nv)))\n", "    (block join ((v val)) (= (k val) (h.car v)) (= (z b1) (h.null? v)) (br z s (entry v y)))\n", "    (block s () (= (t0 val) (h.const (i 1))) (jump u))\n", "    (block u () (ret k))))\n");
+    let pr = xa_air_parse_str(src);
+    let v0 = (if al_truthy(xa_air_err_p(pr)) { vec![None, None] } else { xa_air_verify_mod(tail(pr)) });
+    let f0 = (if al_truthy(xa_air_err_p(pr)) { None } else { xa_air_opt_st_find_fn(tail(pr), "bad_entry") });
+    let dr = (if f0.is_none() { None } else { xa_air_opt_st_jt_dom(f0, "join", "entry", "s", "u", 100) });
+    let or1 = (if al_truthy(xa_air_err_p(pr)) { pr } else { xa_air_opt_h_mod(tail(pr)) });
+    let v1 = (if al_truthy(xa_air_err_p(or1)) { vec![None, None] } else { xa_air_verify_mod(tail(or1)) });
+    let f1 = if al_truthy(xa_air_err_p(or1)) {
+        None
+    } else {
+        xa_air_opt_st_find_fn(tail(or1), "bad_entry")
+    };
+    (
+        (!head(v0).is_none()) &&
+        (
+            pairp(dr) &&
+            (
+                head(dr).is_none() &&
+                (
+                    (!head(v1).is_none()) &&
+                    ((!f1.is_none()) && (xa_air_opt_st_jump_target(f1, "notp") == "join"))
+                )
+            )
+        )
+    )
+}
+
 /// Converts a self-test boolean assertion into nil on pass or the check's name string on failure.
 pub fn xa_air_opt_st_check(ok: Val, name: Val) -> Val {
     if al_truthy(ok) {
@@ -11897,6 +12310,13 @@ pub fn xa_air_opt_selftest() -> Val {
         xa_air_opt_st_check(xa_air_opt_st_jt_bigint_p(), "jt-bigint-words"),
         xa_air_opt_st_check(xa_air_opt_st_jt_fix_word_p(), "jt-fix-word-masks"),
         xa_air_opt_st_check(xa_air_opt_st_jt_narrow_p(), "jt-narrow-int-no-fold"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_wide_join_p(), "jt-wide-join-region-walk"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_merge_use_p(), "jt-merge-use-not-threaded"),
+        xa_air_opt_st_check(xa_air_opt_st_refold_e2e_p(), "h-refold-single-pred-kind"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_entry_other_p(), "jt-entry-other-not-threaded"),
+        xa_air_opt_st_check(xa_air_opt_st_refold_cascade_p(), "h-refold-cascade-fixpoint"),
+        xa_air_opt_st_check(xa_air_opt_st_refold_repeat_p(), "h-refold-repeat-after-cfold"),
+        xa_air_opt_st_check(xa_air_opt_st_facts_dead_edge_p(), "h-facts-dead-edge-joins"),
         xa_air_opt_st_check(if al_truthy(fn_zb) {
             ((xa_air_opt_st_count_op(fn_zb, "l.zext") == 0) && (xa_air_opt_st_count_op(fn_zb, "l.eq") == 0))
         } else {

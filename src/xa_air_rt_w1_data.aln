@@ -3752,13 +3752,18 @@
     (cons (xa-air-rt-w1d-cmp-bytes-routine)
     (cons (xa-air-rt-w1d-eq-bytes-raw-routine)
     '(
+    ;; Canonical key order of two strings. Inside a Tier-1 sandbox the comparison also costs 1 fuel per 64 bytes of the
+    ;; shorter string (rt_w1d_key_cmp charges 1 per step), so sorting long shared-prefix keys is never free.
     (routine "rt_w1d_cmp_str" ((a val) (b val)) -> (i64)
       (attrs noguard)
-      (let ((oa i64 (- (val->i64 a) 2))
-            (ob i64 (- (val->i64 b) 2)))
-        (tailcall "rt_w1d_cmp_bytes"
-          (+ oa 16) (load i64 (i64->ptr oa) 8)
-          (+ ob 16) (load i64 (i64->ptr ob) 8))))
+      (let* ((oa i64 (- (val->i64 a) 2))
+             (ob i64 (- (val->i64 b) 2))
+             (la i64 (load i64 (i64->ptr oa) 8))
+             (lb i64 (load i64 (i64->ptr ob) 8))
+             (m i64 (if (< la lb) la lb)))
+        (if (and (== (tc-load sandbox) 2) (>= m 64))
+          (call-void "rt_w1d_sb_charge" (shr m 6)))
+        (tailcall "rt_w1d_cmp_bytes" (+ oa 16) la (+ ob 16) lb)))
 
     ;; An index of zero compares the values themselves. Positive indices
     ;; resume a vector comparison at its next element.
@@ -4131,7 +4136,36 @@
                     (set! right (call "rt_b_vec_ref" right idx))))))))
         (ret 0)))
 
+    ;; Tier-1 sandbox fuel for one rt_w1d_key_cmp_atom comparison of rank `ra`: 1 per 64 payload bytes of the shorter
+    ;; slice (8), or of two BigInts (0) or packed vectors (9, 11..14) whose lengths match (otherwise O(1) decides).
+    (routine "rt_w1d_key_cmp_charge" ((a val) (b val) (ra i64)) -> ()
+      (attrs noguard)
+      (let ((wa i64 (val->i64 a))
+            (wb i64 (val->i64 b))
+            (sh i64 -1)
+            (m i64 0))
+        (if (and (== ra 0) (== (and wa 7) 6) (== (and wb 7) 6))
+          (let ((na i64 (load i64 (i64->ptr (- wa 6)) 16)))
+            (if (== na (load i64 (i64->ptr (- wb 6)) 16))
+              (set! m (shl na 2)))))
+        (if (== ra 8)
+          (let ((la i64 (load i64 (i64->ptr (- wa 5)) 24))
+                (lb i64 (load i64 (i64->ptr (- wb 5)) 24)))
+            (set! m (if (< la lb) la lb))))
+        (if (or (== ra 9) (== ra 11)) (set! sh 3))
+        (if (or (== ra 12) (== ra 13)) (set! sh 2))
+        (if (== ra 14) (set! sh 0))
+        (if (>= sh 0)
+          (let ((na i64 (load i64 (i64->ptr (- wa 5)) 8)))
+            (if (== na (load i64 (i64->ptr (- wb 5)) 8))
+              (set! m (shl na sh)))))
+        (if (>= m 64)
+          (call-void "rt_w1d_sb_charge" (shr m 6)))
+        (ret)))
+
     (routine "rt_w1d_key_cmp_atom" ((a val) (b val) (ra i64)) -> (i64)
+      (if (and (== (tc-load sandbox) 2) (or (== ra 0) (>= ra 8)))
+        (call-void "rt_w1d_key_cmp_charge" a b ra))
       (if (== ra 0) (tailcall "rt_w1d_cmp_num" a b))
       (if (== ra 1)
         (let ((fa f64 (load f64 (i64->ptr (- (val->i64 a) 5)) 8))

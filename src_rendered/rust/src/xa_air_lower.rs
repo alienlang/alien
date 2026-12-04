@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 826 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 828 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2527,7 +2527,7 @@ pub fn xa_air_l_parse_def(form: Val) -> Val {
                 if al_truthy(xa_air_err_p(cr)) {
                     cr
                 } else if (xa_list_len(params) > 1030) {
-                    xa_air_err(concat("air-lower: Too many call arguments (max 1030) in ", fname))
+                    xa_air_err(concat("air-lower: Too many function parameters (max 1030) in ", fname))
                 } else if body.is_none() {
                     xa_air_err(concat("air-lower: empty body in ", fname))
                 } else {
@@ -5282,7 +5282,7 @@ pub fn xa_air_l_lower_lambda(pforms: Val, body0: Val, env: Val, st: Val) -> Val 
             let lam_ret_gk = head(lret);
             let body = xa_air_l_strip_contracts(tail(lret));
             if (xa_list_len(params) > 1030) {
-                cons(xa_air_err("air-lower: Too many call arguments (max 1030)"), st)
+                cons(xa_air_err("air-lower: Too many function parameters (max 1030)"), st)
             } else if body.is_none() {
                 cons(xa_air_err("air-lower: empty lambda body"), st)
             } else {
@@ -6878,6 +6878,12 @@ pub fn xa_air_l_special_c0_p(c0: Val) -> Val {
     )
 }
 
+/// Rewrite a closure call with more than 1030 arguments (past the register + 1024-qword call ABI) into
+/// `(apply f (list a...))`, spelled with the shadow-proof `__xa_b_` builtin aliases.
+pub fn xa_air_l_wide_call_form(fexpr: Val, args: Val) -> Val {
+    vec![string_to_symbol("__xa_b_apply"), fexpr, cons(string_to_symbol("__xa_b_list"), args)]
+}
+
 /// Lower list expressions by dispatching all special forms (`quote`, `lambda`, bindings,
 /// control flow, regions, raw structs, `while`/`setq`) and function/builtin/tail-apply calls.
 pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
@@ -6888,7 +6894,7 @@ pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
         let args = tail(expr);
         if (!symbolp(hd)) {
             if (xa_list_len(args) > 1030) {
-                xa_air_l_cont(vec![sym("err"), "air-lower: Too many call arguments (max 1030)"], kstk, st)
+                xa_air_l_eval(xa_air_l_wide_call_form(hd, args), env, in_tail, want_mv, kstk, st)
             } else {
                 xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), vec![in_tail, want_mv], kstk, st)
             }
@@ -7138,11 +7144,7 @@ pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
                         let nv = xa_list_len(vars);
                         let prod = nth(1, args);
                         let body = tail(tail(args));
-                        if (nv > 8) {
-                            xa_air_l_cont(vec![sym("err"), "air-lower: mv-let/bind exceeds max 8 values"], kstk, st)
-                        } else {
-                            xa_air_l_eval(prod, env, None, (if (nv > 0) { nv } else { 1 }), cons(vec![sym("mvlet-prod"), vars, nv, body, env, in_tail, want_mv], kstk), st)
-                        }
+                        xa_air_l_eval(prod, env, None, (if (nv > 8) { 8 } else { (if (nv > 0) { nv } else { 1 }) }), cons(vec![sym("mvlet-prod"), vars, nv, body, env, in_tail, want_mv], kstk), st)
                     }
                 }
             } else if (hn == "with-arena") {
@@ -7211,123 +7213,131 @@ pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
 
 /// Plan and lower a non-special-form symbol-headed call (direct function, builtin, FBIP, or closure).
 pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: Val, fn_sigs: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
-    let pr = xa_air_l_plan_call_opts(hn, argc, args, env, fn_sigs, in_tail, want_mv, xa_air_l_pure_clo_ok_p(st));
-    if al_truthy(xa_air_err_p(pr)) {
-        xa_air_l_cont(vec![sym("err"), tail(pr)], kstk, st)
+    if ((argc > 1030) && (!al_truthy(xa_bi_alias_p(hn))) && al_truthy(xa_sb_has_p(hn, env))) {
+        xa_air_l_eval(xa_air_l_wide_call_form(hd, args), env, in_tail, want_mv, kstk, st)
+    } else if ((argc > 1031) &&
+        ((hn == "__xa_b_funcall") ||
+            ((hn == "funcall") && (xa_sb_has_p(hn, env)).is_none() && (xa_sb_has_p(hn, fn_sigs)).is_none()))) {
+        xa_air_l_eval(xa_air_l_wide_call_form(head(args), tail(args)), env, in_tail, want_mv, kstk, st)
     } else {
-        let plan = tail(pr);
-        let tag = nth(0, plan);
-        let data = nth(1, plan);
-        if al_eq(tag, sym("call-clo-sym")) {
-            xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), data, kstk, st)
-        } else if (al_eq(tag, sym("prim-call-rt")) &&
-            (nth(0, data) == "rt_b_funcall") &&
-            pairp(args) &&
-            symbolp(head(args)) &&
-            (!head(args).is_none()) &&
-            (!(al_eq(head(args), true))) &&
-            al_truthy({
+        let pr = xa_air_l_plan_call_opts(hn, argc, args, env, fn_sigs, in_tail, want_mv, xa_air_l_pure_clo_ok_p(st));
+        if al_truthy(xa_air_err_p(pr)) {
+            xa_air_l_cont(vec![sym("err"), tail(pr)], kstk, st)
+        } else {
+            let plan = tail(pr);
+            let tag = nth(0, plan);
+            let data = nth(1, plan);
+            if al_eq(tag, sym("call-clo-sym")) {
+                xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), data, kstk, st)
+            } else if (al_eq(tag, sym("prim-call-rt")) &&
+                (nth(0, data) == "rt_b_funcall") &&
+                pairp(args) &&
+                symbolp(head(args)) &&
+                (!head(args).is_none()) &&
+                (!(al_eq(head(args), true))) &&
+                al_truthy({
+                    let fnm = symbol_to_string(head(args));
+                    let sig = if (al_truthy(xa_bi_alias_p(fnm)) || al_truthy(xa_sb_has_p(fnm, env))) {
+                        None
+                    } else {
+                        xa_sb_get_val(fnm, fn_sigs)
+                    };
+                    ((!sig.is_none()) && (xa_list_len(tail(args)) == nth(0, sig)))
+                })) {
                 let fnm = symbol_to_string(head(args));
-                let sig = if (al_truthy(xa_bi_alias_p(fnm)) || al_truthy(xa_sb_has_p(fnm, env))) {
-                    None
-                } else {
-                    xa_sb_get_val(fnm, fn_sigs)
-                };
-                ((!sig.is_none()) && (xa_list_len(tail(args)) == nth(0, sig)))
-            })) {
-            let fnm = symbol_to_string(head(args));
-            let sig = xa_sb_get_val(fnm, fn_sigs);
-            xa_air_l_eval_args(tail(args), env, sym("call-fn"), vec![fnm, nth(1, sig), nth(2, sig), in_tail, want_mv, nth(3, sig), nth(4, sig)], kstk, st)
-        } else if (al_eq(tag, sym("prim-call-rt")) &&
-            (nth(0, data) == "rt_b_apply") &&
-            al_truthy(in_tail) &&
-            al_truthy(xa_air_l_apply_spread_p(args, env, fn_sigs))) {
-            xa_air_l_eval(cons(string_to_symbol("__xa_b_funcall"), xa_air_l_apply_spread_args(args, None)), env, in_tail, want_mv, kstk, st)
-        } else if (al_eq(tag, sym("prim-call-rt")) &&
-            (hn == "apply") &&
-            al_truthy(in_tail) &&
-            pairp(args) &&
-            pairp(tail(args)) &&
-            al_truthy(xa_air_proper_list_p(args)) &&
-            (xa_list_len(args) <= 7) &&
-            (xa_air_l_st_adepth(st) == 0) &&
-            xa_air_l_st_cstack(st).is_none() &&
-            (al_truthy(xa_air_l_pure_clo_ok_p(st)) ||
-                (!(nth(1, data)).is_none()) ||
-                al_truthy(xa_air_l_direct_callee_sym_p(head(args), env, fn_sigs))) &&
-            al_truthy({
-                let tg = xa_air_l_tail_retguard_kind(st);
-                (tg.is_none() || stringp(tg))
-            })) {
-            xa_air_l_eval(xa_air_l_apply_dispatch(args, env, fn_sigs), env, in_tail, want_mv, kstk, st)
-        } else if (al_eq(tag, sym("prim-call-rt")) &&
-            (nth(0, data) == "rt_b_f64") &&
-            (argc == 1) &&
-            al_truthy({
+                let sig = xa_sb_get_val(fnm, fn_sigs);
+                xa_air_l_eval_args(tail(args), env, sym("call-fn"), vec![fnm, nth(1, sig), nth(2, sig), in_tail, want_mv, nth(3, sig), nth(4, sig)], kstk, st)
+            } else if (al_eq(tag, sym("prim-call-rt")) &&
+                (nth(0, data) == "rt_b_apply") &&
+                al_truthy(in_tail) &&
+                al_truthy(xa_air_l_apply_spread_p(args, env, fn_sigs))) {
+                xa_air_l_eval(cons(string_to_symbol("__xa_b_funcall"), xa_air_l_apply_spread_args(args, None)), env, in_tail, want_mv, kstk, st)
+            } else if (al_eq(tag, sym("prim-call-rt")) &&
+                (hn == "apply") &&
+                al_truthy(in_tail) &&
+                pairp(args) &&
+                pairp(tail(args)) &&
+                al_truthy(xa_air_proper_list_p(args)) &&
+                (xa_list_len(args) <= 7) &&
+                (xa_air_l_st_adepth(st) == 0) &&
+                xa_air_l_st_cstack(st).is_none() &&
+                (al_truthy(xa_air_l_pure_clo_ok_p(st)) ||
+                    (!(nth(1, data)).is_none()) ||
+                    al_truthy(xa_air_l_direct_callee_sym_p(head(args), env, fn_sigs))) &&
+                al_truthy({
+                    let tg = xa_air_l_tail_retguard_kind(st);
+                    (tg.is_none() || stringp(tg))
+                })) {
+                xa_air_l_eval(xa_air_l_apply_dispatch(args, env, fn_sigs), env, in_tail, want_mv, kstk, st)
+            } else if (al_eq(tag, sym("prim-call-rt")) &&
+                (nth(0, data) == "rt_b_f64") &&
+                (argc == 1) &&
+                al_truthy({
+                    let a0 = head(args);
+                    (if f64p(a0) { true } else { (if numberp(a0) { xa_air_l_fixnum_fits(a0) } else { None }) })
+                })) {
                 let a0 = head(args);
-                (if f64p(a0) { true } else { (if numberp(a0) { xa_air_l_fixnum_fits(a0) } else { None }) })
-            })) {
-            let a0 = head(args);
-            let r = xa_air_l_emit_f64((if f64p(a0) { a0 } else { f64(a0) }), st);
-            xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-        } else if (al_eq(tag, sym("prim-h")) &&
-            ((nth(0, data) == "h.fx.shl") || (nth(0, data) == "h.fx.shr")) &&
-            (argc == 2) &&
-            numberp(nth(1, args)) &&
-            (!(f64p(nth(1, args)))) &&
-            (!(nth(1, args) == al_mod(nth(1, args), 64)))) {
-            xa_air_l_eval_args(vec![head(args), al_mod(nth(1, args), 64)], env, tag, data, kstk, st)
-        } else if (al_eq(tag, sym("prim-call-rt")) &&
-            (nth(0, data) == "rt_b_reverse") &&
-            (argc == 1) &&
-            al_truthy(xa_air_l_fbip_var_p(0, head(args), env, st))) {
-            xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec!["rt_fbip_reverse", None, in_tail, want_mv], kstk, st)
-        } else if (al_eq(tag, sym("prim-h")) &&
-            (nth(0, data) == "h.map.put") &&
-            (argc == 3) &&
-            al_truthy(xa_air_l_fbip_var_p(1, head(args), env, st))) {
-            xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec!["rt_fbip_map_put", None, in_tail, want_mv], kstk, st)
-        } else if ((argc == 1) &&
-            ((al_eq(tag, sym("prim-h")) && (nth(0, data) == "h.vec.len")) ||
-                (al_eq(tag, sym("prim-call-rt")) && (nth(0, data) == "rt_b_len"))) &&
-            numberp(xa_air_l_known_raw_struct_nf(104, head(args), env, st))) {
-            let r = xa_air_l_emit_int(xa_air_l_known_raw_struct_nf(104, head(args), env, st), st);
-            xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-        } else if ((argc == 2) &&
-            ((al_eq(tag, sym("prim-h")) && (nth(0, data) == "h.vec.ref")) ||
-                (al_eq(tag, sym("prim-call-rt")) && (nth(0, data) == "rt_b_at"))) &&
-            numberp(nth(1, args)) &&
-            (!(f64p(nth(1, args)))) &&
-            al_truthy({
+                let r = xa_air_l_emit_f64((if f64p(a0) { a0 } else { f64(a0) }), st);
+                xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            } else if (al_eq(tag, sym("prim-h")) &&
+                ((nth(0, data) == "h.fx.shl") || (nth(0, data) == "h.fx.shr")) &&
+                (argc == 2) &&
+                numberp(nth(1, args)) &&
+                (!(f64p(nth(1, args)))) &&
+                (!(nth(1, args) == al_mod(nth(1, args), 64)))) {
+                xa_air_l_eval_args(vec![head(args), al_mod(nth(1, args), 64)], env, tag, data, kstk, st)
+            } else if (al_eq(tag, sym("prim-call-rt")) &&
+                (nth(0, data) == "rt_b_reverse") &&
+                (argc == 1) &&
+                al_truthy(xa_air_l_fbip_var_p(0, head(args), env, st))) {
+                xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec!["rt_fbip_reverse", None, in_tail, want_mv], kstk, st)
+            } else if (al_eq(tag, sym("prim-h")) &&
+                (nth(0, data) == "h.map.put") &&
+                (argc == 3) &&
+                al_truthy(xa_air_l_fbip_var_p(1, head(args), env, st))) {
+                xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec!["rt_fbip_map_put", None, in_tail, want_mv], kstk, st)
+            } else if ((argc == 1) &&
+                ((al_eq(tag, sym("prim-h")) && (nth(0, data) == "h.vec.len")) ||
+                    (al_eq(tag, sym("prim-call-rt")) && (nth(0, data) == "rt_b_len"))) &&
+                numberp(xa_air_l_known_raw_struct_nf(104, head(args), env, st))) {
+                let r = xa_air_l_emit_int(xa_air_l_known_raw_struct_nf(104, head(args), env, st), st);
+                xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            } else if ((argc == 2) &&
+                ((al_eq(tag, sym("prim-h")) && (nth(0, data) == "h.vec.ref")) ||
+                    (al_eq(tag, sym("prim-call-rt")) && (nth(0, data) == "rt_b_at"))) &&
+                numberp(nth(1, args)) &&
+                (!(f64p(nth(1, args)))) &&
+                al_truthy({
+                    let kn = xa_air_l_known_raw_struct_nf(104, head(args), env, st);
+                    let idx = nth(1, args);
+                    let is_at = al_eq(tag, sym("prim-call-rt"));
+                    if numberp(kn) {
+                        if ((idx >= 0) && (idx < kn)) {
+                            true
+                        } else {
+                            (if al_truthy(is_at) { ((idx < 0) && ((kn + idx) >= 0)) } else { None })
+                        }
+                    } else {
+                        None
+                    }
+                })) {
                 let kn = xa_air_l_known_raw_struct_nf(104, head(args), env, st);
                 let idx = nth(1, args);
-                let is_at = al_eq(tag, sym("prim-call-rt"));
-                if numberp(kn) {
-                    if ((idx >= 0) && (idx < kn)) {
-                        true
-                    } else {
-                        (if al_truthy(is_at) { ((idx < 0) && ((kn + idx) >= 0)) } else { None })
-                    }
-                } else {
-                    None
-                }
-            })) {
-            let kn = xa_air_l_known_raw_struct_nf(104, head(args), env, st);
-            let idx = nth(1, args);
-            let slot = (if (idx < 0) { al_wrap((kn + idx)) } else { idx });
-            let vn = xa_sb_get_val(symbol_to_string(head(args)), env);
-            let r = xa_air_l_emit1("tv", "val", "l.load", vec![
-                vec![sym("imm-type"), "val"],
-                vec![sym("var"), vn],
-                vec![sym("imm-i"), al_wrap((11 + al_wrap((8 * slot))))]
-            ], st);
-            xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-        } else if ((al_eq(tag, sym("prim-h")) || al_eq(tag, sym("prim-call-rt"))) &&
-            (argc == 3) &&
-            (!(xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none())) {
-            xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec![xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
-        } else {
-            xa_air_l_eval_args(args, env, tag, data, kstk, st)
+                let slot = (if (idx < 0) { al_wrap((kn + idx)) } else { idx });
+                let vn = xa_sb_get_val(symbol_to_string(head(args)), env);
+                let r = xa_air_l_emit1("tv", "val", "l.load", vec![
+                    vec![sym("imm-type"), "val"],
+                    vec![sym("var"), vn],
+                    vec![sym("imm-i"), al_wrap((11 + al_wrap((8 * slot))))]
+                ], st);
+                xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            } else if ((al_eq(tag, sym("prim-h")) || al_eq(tag, sym("prim-call-rt"))) &&
+                (argc == 3) &&
+                (!(xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none())) {
+                xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec![xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+            } else {
+                xa_air_l_eval_args(args, env, tag, data, kstk, st)
+            }
         }
     }
 }
@@ -7423,7 +7433,7 @@ pub fn xa_air_l_uniq_sym_base(e: Val, env: Val, st: Val) -> Val {
     }
 }
 
-/// Builtins always allocating a fresh container (as `xa-cg-fresh-prod-base`), mapped to its kind, else nil.
+/// Builtins always allocating a fresh container, mapped to its kind, else nil.
 pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
     if (bn == "vec") {
         "vec"
@@ -7447,7 +7457,7 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
     }
 }
 
-/// Argument index of the container an ownership-preserving update builtin returns (as `xa-cg-chain-upd-idx`), else -1.
+/// Argument index of the container an ownership-preserving update builtin returns, else -1.
 pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
     if ((argc == 3) && (bn == "f64-vec-axpy")) {
         2
@@ -7466,7 +7476,7 @@ pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
     }
 }
 
-/// Container kind of a uniquely owned value an expression yields (as `xa-cg-unique-expr-base`): an owning variable,
+/// Container kind of a uniquely owned value an expression yields: an owning variable,
 /// a `__xa_uniq` initializer, a fresh-container builtin, or an update chain on one; else nil.
 pub fn xa_air_l_uniq_expr_base(e: Val, env: Val, st: Val) -> Val {
     if symbolp(e) {
@@ -7501,8 +7511,7 @@ pub fn xa_air_l_uniq_expr_base(e: Val, env: Val, st: Val) -> Val {
     }
 }
 
-/// In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container (as `xa-cg-poly-put`
-/// and `xa-cg-fbip-3arg-lbl`), else nil.
+/// In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container, else nil.
 pub fn xa_air_l_fbip_upd_lbl(hn: Val, args: Val, env: Val, st: Val) -> Val {
     let bn = xa_bi_name(hn);
     if (bn == "put") {
@@ -9113,7 +9122,7 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
     let fbip_pnames = (if (xa_list_len(def_item) > 10) { nth(10, def_item) } else { None });
     let kst = (if (xa_list_len(def_item) > 11) { nth(11, def_item) } else { None });
     if (xa_list_len(params) > 1030) {
-        cons(xa_air_err(concat("air-lower: Too many call arguments (max 1030) in ", fname)), st)
+        cons(xa_air_err(concat("air-lower: Too many function parameters (max 1030) in ", fname)), st)
     } else if (retcnt > 8) {
         cons(xa_air_err("values: more than 8 return values not supported"), st)
     } else {
@@ -10269,7 +10278,7 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
         if al_truthy(xa_air_err_p(pr)) {
             pr
         } else if (xa_list_len(use_params) > 1030) {
-            xa_air_err(concat("air-lower: Too many call arguments (max 1030) in ", fname))
+            xa_air_err(concat("air-lower: Too many function parameters (max 1030) in ", fname))
         } else if body.is_none() {
             xa_air_err(concat("air-lower: empty body in ", fname))
         } else {
@@ -18613,6 +18622,13 @@ pub fn xa_air_h2l_vs_vne_get(root: Val, k: Val, vne: Val) -> Val {
 /// Walk one block's instructions with the reads available (`avail`: key -> result), length bounds (`ml`),
 /// proven plain-vector (`subtag 104`) set (`plain`), and intra-block `h.vec.new` elements (`vne`).
 /// `acc` is `(vec cse inb lenof cmpk plain-insts)`. Returns `((list avail ml plain) . acc)`.
+/// True when element read `tag` on `root` may stand in for a dominated identical read: never for `at` ("A": each read
+/// of a packed float or wide i64 element boxes afresh), and for `h.vec.ref` ("R") only on a vector this function built
+/// with `h.vec.new` (marked `P|root` in `ml`: its slots hold values, whereas a raw f64 struct field boxes afresh).
+pub fn xa_air_h2l_vs_reuse_p(tag: Val, root: Val, ml: Val) -> Val {
+    ((tag == "R") && (!(xa_sb_get_val(concat("P|", root), ml)).is_none()))
+}
+
 pub fn xa_air_h2l_vs_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val, blocks: Val, data_map: Val, cse_ok: Val, avail: Val, ml: Val, plain: Val, vne: Val, acc: Val) -> Val {
     if (i >= n) {
         cons(vec![avail, ml, plain], acc)
@@ -18691,7 +18707,10 @@ pub fn xa_air_h2l_vs_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val, 
             } else {
                 None
             };
-            let prev = (if (!fwd.is_none()) { fwd } else { (if ((!al_truthy(cse_ok)) || (tag == "V")) { None } else { xa_sb_get_val(key, avail) }) });
+            let prev = (if (!fwd.is_none()) { fwd } else { (if ((!al_truthy(cse_ok)) ||
+                (tag == "V") ||
+                (tag == "A") ||
+                ((tag == "R") && (!(al_truthy(xa_air_h2l_vs_reuse_p(tag, root, ml)))))) { None } else { xa_sb_get_val(key, avail) }) });
             let lenof = (if ((tag == "L") || (tag == "N")) { xa_sb_put(dst, root, acc[2]) } else { acc[2] });
             let pi = if ((!(tag == "V")) && al_truthy(xa_sb_has_p(root, plain))) {
                 xa_sb_put(dst, true, acc[4])
@@ -18706,7 +18725,7 @@ pub fn xa_air_h2l_vs_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val, 
                     None
                 };
                 let nvne = (if ev.is_none() { vne } else { xa_sb_put(root, ev, vne) });
-                xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, xa_air_h2l_vs_raise(root, k, ml), xa_sb_put(root, true, plain), nvne, acc)
+                xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, xa_sb_put(concat("P|", root), 1, xa_air_h2l_vs_raise(root, k, ml)), xa_sb_put(root, true, plain), nvne, acc)
             } else if (!prev.is_none()) {
                 xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, vec![xa_sb_put(dst, prev, acc[0]), acc[1], lenof, acc[3], pi])
             } else if ((tag == "L") || (tag == "N")) {
@@ -18717,7 +18736,11 @@ pub fn xa_air_h2l_vs_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val, 
                 let h1 = xa_sb_get_val(akey, ml);
                 let have = (if h1.is_none() { h0 } else { (if h0.is_none() { h1 } else { (if (h1 > h0) { h1 } else { h0 }) }) });
                 let inb = (if ((!have.is_none()) && (have > k)) { xa_sb_put(dst, true, acc[1]) } else { acc[1] });
-                xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, (if al_truthy(cse_ok) { xa_sb_put(key, dst, avail) } else { avail }), xa_air_h2l_vs_raise((if (tag == "A") { akey } else { root }), al_wrap((k + 1)), ml), plain, vne, vec![acc[0], inb, lenof, acc[3], pi])
+                xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, if (al_truthy(cse_ok) && al_truthy(xa_air_h2l_vs_reuse_p(tag, root, ml))) {
+                    xa_sb_put(key, dst, avail)
+                } else {
+                    avail
+                }, xa_air_h2l_vs_raise((if (tag == "A") { akey } else { root }), al_wrap((k + 1)), ml), plain, vne, vec![acc[0], inb, lenof, acc[3], pi])
             }
         }
     }

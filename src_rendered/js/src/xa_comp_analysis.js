@@ -2653,7 +2653,7 @@ function xaTypCompatCoreP(t1, t2) {
 
 /**
  * Coarse gradual type compatibility predicate for the legacy mono pass: enforces `"nil"` vs non-nullable
- * types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod`.
+ * types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod-lim`.
  */
 function xaTypCompatP(t1, t2) {
   if ((al_equal(t1, 0n) || al_equal(t2, 0n))) {
@@ -15950,7 +15950,7 @@ function xaTaOwnMetas(forms, ifm) {
 }
 
 /**
- * `xa-ta-xif-expand` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
+ * `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
  * take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
  */
 function xaTaXifExpandIf(forms, ifm) {
@@ -17424,14 +17424,14 @@ function xaPrepFormsOpts(forms0, embed, allowStash) {
   }
 }
 
-/** Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib. */
+/** Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding the stdlib. */
 function xaPrepFormsWith(forms0, embed) {
   return xaPrepFormsOpts(forms0, embed, null);
 }
 
 /**
  * Explicit-stack scan testing whether a raw type expression tree contains any parameterized container
- * constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod`.
+ * constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod-lim`.
  */
 function xaRawTypeHasParamLoop(stk) {
   if ((stk === null)) {
@@ -17517,7 +17517,7 @@ function xaScanPreDefunHasParamP(f, stypes) {
   }
 }
 
-/** Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod`. */
+/** Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod-lim`. */
 function xaScanPreMarkGen(mod) {
   const tt = xaCmodTyptbl(mod);
   const ft = ((tt === null) ? null : head(tt));
@@ -17808,7 +17808,7 @@ function xaScanPreDefunHo(f) {
   }
 }
 
-/** Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod`. */
+/** Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod-lim`. */
 function xaScanPreMarkHo(mod) {
   const tt = xaCmodTyptbl(mod);
   const ft = ((tt === null) ? null : head(tt));
@@ -18025,8 +18025,8 @@ function xaScanTopLoop(forms, mod) {
 }
 
 /**
- * Fast entry when FORMS is already the exact output of xa-prep-forms /
- * xa-prep-forms-with / xa-prep-forms-sandbox (pure-syntax, nested-modimp,
+ * Fast entry when FORMS is already the exact output of xa-prep-forms-opts /
+ * xa-prep-forms-with (pure-syntax, nested-modimp,
  * module expansion, and macro expansion have already run).
  */
 function xaScanTopLoopPre(forms, mod) {
@@ -21836,8 +21836,8 @@ function xaTypChkPushAll0(exprs, env, stk) {
 }
 
 /**
- * Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod` when `?has_gen` is set,
- * because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod` rather than the legacy mono pass.
+ * Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod-lim` when `?has_gen` is set,
+ * because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod-lim` rather than the legacy mono pass.
  */
 function xaTypOptDeferP(ta, exp, stypes) {
   return (
@@ -22023,7 +22023,7 @@ function xaTypChkBiArgs(hn, argc, args, idx, env, state) {
 
 /**
  * Verifies an expression's inferred gradual type is compatible with its expected return type `exp`
- * (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod`).
+ * (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod-lim`).
  */
 function xaTypChkRet(expr, env, exp, state) {
   if (al_equal(exp, 0n)) {
@@ -43450,7 +43450,7 @@ function xaFncapStPmaplam(st, nbnd, lbody) {
 
 /**
  * Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
- * `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod` and post-typecheck stripping.
+ * `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
  */
 function xaFncapStUniqBit(st, bit) {
   const old = nth(10n, st);

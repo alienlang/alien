@@ -3828,8 +3828,56 @@
                   (t nil)))
               nil)))))))
 
-;; Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`.
-(def xa-be-a64-peep-bwd-fuse2 (ins ins1 d-dead1)
+;; True when condition `cc` ignores the carry flag (every code except cs/cc/hi/ls), so its outcome is the same after
+;; `cmp x, #0` (C=1, V=0) and after `tst`/`ands` (C=0, V=0) of operands with equal N and Z.
+(def xa-be-a64-peep-c-free-cc-p (cc)
+  (let ((code (xa-be-a64-cc-code cc)))
+    (not (or (fx= code 2) (fx= code 3) (fx= code 8) (fx= code 9)))))
+
+;; Scan up to `fuel` instructions after a `cmp x, #0` that would become `tst`, proving every NZCV reader before the
+;; next flag sink uses a carry-free condition and no control transfer carries the flags to an unknown reader
+;; (local targets must be in `flag-m`; falling off the block end needs `ft-fdead`). nil when unsure.
+(def xa-be-a64-peep-c-free-readers-p (rest flag-m ft-fdead fuel)
+  (cond
+    ((null rest) ft-fdead)
+    ((fx<= fuel 0) nil)
+    (t
+     (let* ((ins (car rest))
+            (op (car ins)))
+       (cond
+         ((xa-be-a64-peep-flag-sink-p op) t)
+         ((or (eq op 'bcond) (eq op 'bcond-far))
+          (if (and (xa-be-a64-peep-c-free-cc-p (nth 1 ins))
+                   (or (not (xa-be-a64-peep-local-lbl-p (nth 2 ins)))
+                       (and (not (null flag-m)) (has flag-m (nth 2 ins)))))
+            (xa-be-a64-peep-c-free-readers-p (cdr rest) flag-m ft-fdead (fx- fuel 1))
+            nil))
+         ((eq op 'cset)
+          (if (xa-be-a64-peep-c-free-cc-p (nth 2 ins))
+            (xa-be-a64-peep-c-free-readers-p (cdr rest) flag-m ft-fdead (fx- fuel 1))
+            nil))
+         ((or (eq op 'csel) (eq op 'csinc) (eq op 'csinv) (eq op 'csneg))
+          (if (xa-be-a64-peep-c-free-cc-p (nth 4 ins))
+            (xa-be-a64-peep-c-free-readers-p (cdr rest) flag-m ft-fdead (fx- fuel 1))
+            nil))
+         ((xa-be-a64-peep-flag-reader-p op) nil)
+         ((eq op 'b) (and (not (null flag-m)) (has flag-m (nth 1 ins))))
+         ((or (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far))
+          (if (and (not (null flag-m))
+                   (or (not (xa-be-a64-peep-local-lbl-p (nth 2 ins))) (has flag-m (nth 2 ins))))
+            (xa-be-a64-peep-c-free-readers-p (cdr rest) flag-m ft-fdead (fx- fuel 1))
+            nil))
+         ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far))
+          (if (and (not (null flag-m))
+                   (or (not (xa-be-a64-peep-local-lbl-p (nth 3 ins))) (has flag-m (nth 3 ins))))
+            (xa-be-a64-peep-c-free-readers-p (cdr rest) flag-m ft-fdead (fx- fuel 1))
+            nil))
+         ((or (eq op 'b-far) (eq op 'br) (eq op 'lbl)) nil)
+         (t (xa-be-a64-peep-c-free-readers-p (cdr rest) flag-m ft-fdead (fx- fuel 1))))))))
+
+;; Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`; `rest`
+;; (the instructions after `ins1`), `flag-m` and `ft-fdead` let flag-changing folds prove the readers unaffected.
+(def xa-be-a64-peep-bwd-fuse2 (ins ins1 d-dead1 rest flag-m ft-fdead)
   (let* ((op (car ins))
          (op1 (car ins1))
          (d (nth 1 ins)))
@@ -4036,7 +4084,9 @@
                 (list (if (eq op1 'cbz) 'tbz 'tbnz) rn (fxand (fx- 64 immr) 63) (nth 2 ins1))
                 nil))
              (cmp-i
-              (if (and d-dead1 (equal (nth 1 ins1) d) (equal (nth 2 ins1) 0))
+              ;; `cmp d, #0` sets C=1 but `tst` clears it: fold only when no reader depends on the carry.
+              (if (and d-dead1 (equal (nth 1 ins1) d) (equal (nth 2 ins1) 0)
+                       (xa-be-a64-peep-c-free-readers-p rest flag-m ft-fdead 16))
                 (list (if (eq op 'and-bm) 'tst-bm 'tst-bm0) rn immr imms)
                 nil))
              (ubfm
@@ -4213,7 +4263,7 @@
              (not (equal (nth 1 mid) d)) (not (equal (nth 2 mid) d))
              (or (not (null (xa-be-a64-peep-load-wk op))) (not (equal (nth 3 mid) d)))
              (pairp (cdr (cdr mem))) (equal (nth 2 mem) d))
-      (xa-be-a64-peep-bwd-fuse2 ins mem (fx= (fxand laft (xa-be-a64-peep-gbit d)) 0))
+      (xa-be-a64-peep-bwd-fuse2 ins mem (fx= (fxand laft (xa-be-a64-peep-gbit d)) 0) nil nil nil)
       nil)))
 
 ;; Fold 3-instruction backward patterns, returning `(kind ins-a ins-b tail-out tail-lout laft)` or nil.
@@ -4322,7 +4372,8 @@
                                       (else nil))
                                     (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 25))
                              (xa-be-a64-peep-bwd-fuse2 ins (car out)
-                               (fx= (fxand (car lout) (xa-be-a64-peep-gbit (nth 1 ins))) 0))
+                               (fx= (fxand (car lout) (xa-be-a64-peep-gbit (nth 1 ins))) 0)
+                               (cdr out) flag-m ft-fdead)
                              nil)))
                    (if (not (null f2))
                      (let ((laft (car lout)))
@@ -15584,6 +15635,7 @@
         (xa-be-a64-rt-cstr-data "a64_msg_dot" ".")
         (xa-be-a64-rt-cstr-data "a64_msg_nl" "\n")
         (xa-be-a64-rt-cstr-data "a64_msg_bad_call" "Unknown --call function\n")
+        (xa-be-a64-rt-cstr-data "a64_msg_init_oom" "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n")
         (xa-be-a64-rt-cstr-data "a64_msg_bad_cli" "Invalid CLI option\n"))
       nil)))
 
@@ -16790,7 +16842,11 @@
     (list 'movz 0 2 0)
     (list 'movz 8 94 0)
     (list 'svc 0)
+    ;; Startup TC/heap mapping failed (e.g. --gc-size above RLIMIT_AS): report it on stderr, then exit 1.
     (list 'lbl ".La_m4a_oom")
+    (list 'movz 0 2 0)
+    (list 'adr-lbl 1 "a64_msg_init_oom")
+    (list 'bl "a64_write_cstr_raw")
     (list 'movz 0 1 0)
     (list 'movz 8 94 0)
     (list 'svc 0)))
@@ -20449,11 +20505,49 @@
                        (stp-q-off 31 31 29 -5) (stur-x 16 29 -88)))
          (equal wide-edge '((v-dup-gpr d2 31 16) (stp-q-off 31 31 29 -62) (stp-q-off 31 31 29 -64))))))
 
+;; Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit).
+(def xa-be-a64-cmp0-tst-case (tail)
+  (xa-be-a64-peephole
+    (append (list (list 'lbl "cmp0_fn") (list 'and-bm 9 10 0 0) (list 'cmp-i 9 0))
+            tail)))
+
+;; Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
+;; carry-dependent reader (b.hi/b.ls/b.hs/b.lo, cset/csel) or a branch whose local target reads the flags.
+(def xa-be-a64-cmp0-tst-selftest ()
+  (let* ((exit-tail (list (list 'movz 0 1 0) (list 'ret) (list 'lbl ".Lc0") (list 'movz 0 2 0) (list 'ret)))
+         (r-hi (xa-be-a64-cmp0-tst-case (cons (list 'bcond "hi" ".Lc0") exit-tail)))
+         (r-ls (xa-be-a64-cmp0-tst-case (cons (list 'bcond "ls" ".Lc0") exit-tail)))
+         (r-hs (xa-be-a64-cmp0-tst-case (cons (list 'bcond "hs" ".Lc0") exit-tail)))
+         (r-lo (xa-be-a64-cmp0-tst-case (cons (list 'bcond "lo" ".Lc0") exit-tail)))
+         (r-cset (xa-be-a64-cmp0-tst-case (list (list 'cset 0 "hs") (list 'ret))))
+         (r-csel (xa-be-a64-cmp0-tst-case (list (list 'csel 0 1 2 "hi") (list 'ret))))
+         (r-tgt (xa-be-a64-cmp0-tst-case
+                  (list (list 'bcond "gt" ".Lc1") (list 'movz 0 1 0) (list 'ret)
+                        (list 'lbl ".Lc1") (list 'cset 0 "hi") (list 'ret))))
+         (r-gt (xa-be-a64-cmp0-tst-case (cons (list 'bcond "gt" ".Lc0") exit-tail)))
+         (r-cs-ne (xa-be-a64-cmp0-tst-case (list (list 'cset 0 "ne") (list 'ret))))
+         (bad (cond
+                ((xa-be-a64-ir-has-op-p r-hi 'tst-bm) 'hi)
+                ((xa-be-a64-ir-has-op-p r-ls 'tst-bm) 'ls)
+                ((xa-be-a64-ir-has-op-p r-hs 'tst-bm) 'hs)
+                ((xa-be-a64-ir-has-op-p r-lo 'tst-bm) 'lo)
+                ((xa-be-a64-ir-has-op-p r-cset 'tst-bm) 'cset-hs)
+                ((xa-be-a64-ir-has-op-p r-csel 'tst-bm) 'csel-hi)
+                ((xa-be-a64-ir-has-op-p r-tgt 'tst-bm) 'target-hi)
+                ((not (xa-be-a64-ir-has-exact-op-p r-gt (list 'tst-bm 10 0 0))) 'gt-fold)
+                ((not (xa-be-a64-ir-has-exact-op-p r-cs-ne (list 'tst-bm 10 0 0))) 'cset-ne-fold)
+                (t nil))))
+    (if (null bad)
+      t
+      (error (cat "a64 cmp0->tst carry selftest failed: "
+               (format-sexp (list bad r-hi r-ls r-hs r-lo r-cset r-csel r-tgt r-gt r-cs-ne)))))))
+
 ;; Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 ;; full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 (def xa-be-a64-selftest ()
   (let* ((_tail-frame-check (xa-be-x64-tail-frame-selftest t))
          (_local-peep-check (if (xa-be-a64-r5-local-peep-selftest) t (error "a64 R5 local peephole selftest failed")))
+         (_cmp0-tst-check (xa-be-a64-cmp0-tst-selftest))
          ;; 1. Encoder bit-pattern spot checks
          (w-ret (xa-be-a64-inst-word (list 'ret) 4194480 nil))
          (w-svc (xa-be-a64-inst-word (list 'svc 0) 4194480 nil))
@@ -21212,7 +21306,7 @@
          (adv-ok (and (not (xa-air-err-p bj-cr))
                       (xa-be-a64-ir-has-op-p bj-ir 'cset)
                       (xa-be-a64-ir-has-exact-op-p fl-peep (list 'cmp-i 0 0)))))
-    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok

@@ -691,7 +691,7 @@
     ((fx= op 15)
      (let ((r (nth 1 ins))
            (lbl (nth 2 ins)))
-       (if (xa-acr-p-starts-with-p lbl "xjtbl_") (list 'lea r lbl) nil)))
+       (if (and (stringp lbl) (xa-acr-p-starts-with-p lbl "xjtbl_")) (list 'lea r lbl) nil)))
     ;; (44 dst base idx): mov-rx64 loading target address from [base + idx*8].
     ((fx= op 44)
      (let ((dst (nth 1 ins))
