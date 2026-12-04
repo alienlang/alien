@@ -1,0 +1,152 @@
+;;; tests/acr/t20_acr_dist_nodes.aln -- Multi-process distributed ACR actor test
+;;; Verifies real cross-process node-listen / node-connect with ALIEN_NODE_COOKIE HMAC-SHA256
+;;; mutual authentication, bidirectional remote-PID message exchange, bad-cookie rejection with
+;;; listener resilience, and W=1 non-blocking progress during node-connect / remote send.
+
+;; Parse a non-negative decimal integer string into an i64.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Parse decimal string s into i64.
+(def- parse-dec ((s str)) -> i64
+  (parse-dec-loop s 0 (len s) 0))
+
+;; Build argv prefix to re-exec this binary (wrapping with qemu-aarch64 when running an AArch64 ELF on x86-64).
+(def- self-exec-prefix ((exe str)) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
+                      (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183))))
+    (if is-a64
+      (list "/usr/local/bin/qemu-aarch64" exe)
+      (list exe))))
+
+;; Background ticker actor verifying W=1 green-actor scheduling stays responsive during node RPC.
+(def- ticker-loop (parent (n i64)) (!io !actors)
+  (recv-match
+    ('stop (send parent (list 'ticks n)))
+    ((:after 25) (ticker-loop parent (fx+ n 1)))))
+
+;; Client child mode: listens on node 2, connects to node 1, sends message + remote PID, waits for reply.
+(def- run-client ((p1 i64) (p2 i64)) (!io !net !actors)
+  (node-listen 2 p2)
+  (node-connect 1 "127.0.0.1" p1)
+  (let ((parent-pid (make-pid 1 1)))
+    (send parent-pid (list 'hello-from-node2 (self) p2 (map 'tag "dist-acr" 'val 42)))
+    (recv-match
+      ((list 'reply-from-node1 code)
+       (if (fx= code 1337)
+         (progn (print "CHILD_OK") 0)
+         (progn (print "CHILD_BAD_CODE") 2)))
+      ((:after 10000)
+       (print "CHILD_TIMEOUT")
+       3))))
+
+;; Second valid-cookie client confirming listener stays healthy after bad-cookie rejection.
+(def- run-ping2 ((p1 i64)) (!io !net !actors)
+  (node-connect 1 "127.0.0.1" p1)
+  (send (make-pid 1 1) (list 'ping2-ok 99))
+  (recv-timeout 100)
+  (print "PING2_OK")
+  0)
+
+;; Bad-cookie client: must fail authentication against node 1 cleanly.
+(def- run-bad-client ((p1 i64)) (!io !net !actors !try)
+  (let ((r (xa-try (lambda () (node-connect 1 "127.0.0.1" p1)))))
+    (if (and (vecp r) (eq (at r 0) 'err))
+      (progn (print "BAD_COOKIE_REJECTED") 0)
+      (progn (print "BAD_COOKIE_UNEXPECTED_OK") 4))))
+
+;; Read remaining stdout lines from a child process handle until EOF.
+(def- drain-proc-loop (h acc) (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (if (null ln)
+      acc
+      (drain-proc-loop h (cat acc ln "\n")))))
+
+;; Parent orchestrator: runs node 1, spawns valid + bad-cookie + second-valid children across OS processes.
+(def- run-parent ((exe str)) (!io !fs-ro !net !exec !actors !try)
+  (let* ((base (fx+ 29100 (fxand (fxshr (sys-time-ns) 8) 2047)))
+         (p1 base)
+         (p2 (fx+ base 1))
+         (pfx (self-exec-prefix exe))
+         (cookie "acr_t20_dist_cookie_0123456789abcdef")
+         (bad-cookie "acr_t20_WRONG_cookie_9876543210fedcba"))
+    (node-listen 1 p1)
+    (let* ((me (self))
+           (ticker (spawn (lambda () (ticker-loop me 0)) nil))
+           ;; 1. Spawn valid-cookie child (Node 2) exchanging bidirectional messages & remote PID reply
+           (c1-cmd (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" cookie) "ALIEN_ACR_WORKERS=2")
+                     (append pfx (list "--client" (str p1) (str p2)))))
+           (h1 (proc-spawn c1-cmd))
+           (got1 (recv-match
+                   ((list 'hello-from-node2 cpid cp2 payload)
+                    (if (and (fx= cp2 p2) (equal (get payload 'tag) "dist-acr") (fx= (get payload 'val) 42))
+                      (progn
+                        (node-connect 2 "127.0.0.1" cp2)
+                        (send cpid (list 'reply-from-node1 1337))
+                        'ok)
+                      'bad-payload))
+                   ((:after 10000) 'timeout)))
+           (out1 (drain-proc-loop h1 ""))
+           (rc1 (proc-wait h1)))
+      (if (or (not (eq got1 'ok)) (not (fx= rc1 0)))
+        (error (cat "t20 FAIL client1: got=" (str got1) " rc=" (str rc1) " out=" out1)))
+      ;; 2. Spawn bad-cookie child and verify rejection does not disrupt node 1 listener
+      (let* ((c2-cmd (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" bad-cookie) "ALIEN_ACR_WORKERS=1")
+                       (append pfx (list "--bad-client" (str p1)))))
+             (h2 (proc-spawn c2-cmd))
+             (out2 (drain-proc-loop h2 ""))
+             (rc2 (proc-wait h2)))
+        (if (not (fx= rc2 0))
+          (error (cat "t20 FAIL bad-cookie child: rc=" (str rc2) " out=" out2)))
+        ;; 3. Spawn second valid-cookie child proving listener remained healthy
+        (let* ((c3-cmd (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" cookie) "ALIEN_ACR_WORKERS=1")
+                         (append pfx (list "--ping2" (str p1)))))
+               (h3 (proc-spawn c3-cmd))
+               (got3 (recv-match
+                       ((list 'ping2-ok v) (fx= v 99))
+                       ((:after 10000) nil)))
+               (out3 (drain-proc-loop h3 ""))
+               (rc3 (proc-wait h3)))
+          (if (or (not got3) (not (fx= rc3 0)))
+            (error (cat "t20 FAIL ping2: got=" (str got3) " rc=" (str rc3) " out=" out3)))
+          ;; 4. Stop ticker and verify concurrent local green-actor progress during RPC
+          (send ticker 'stop)
+          (let ((ticks (recv-match
+                         ((list 'ticks n) n)
+                         ((:after 5000) -1))))
+            (if (fx<= ticks 0)
+              (error (cat "t20 FAIL W=1 ticker starved: ticks=" (str ticks))))
+            (print (cat "PASS t20_acr_dist_nodes: bidir=ok bad_cookie=rejected health2=ok ticks=" (str ticks)))
+            0))))))
+
+;; Entry point dispatching parent vs child roles via CLI arguments.
+;; When launched without flags (e.g. from make test-acr / make test-acr-a64), bootstraps --parent
+;; with ALIEN_NODE_COOKIE set via /usr/bin/env so the test is 100% self-contained.
+(def xa-cli-main () (!io !fs-ro !net !exec !actors !try)
+  (let* ((argv (sys-argv))
+         (exe (nth 0 argv))
+         (mode (if (fx> (len argv) 1) (nth 1 argv) "")))
+    (cond
+      ((equal mode "--client")
+       (run-client (parse-dec (nth 2 argv)) (parse-dec (nth 3 argv))))
+      ((equal mode "--bad-client")
+       (run-bad-client (parse-dec (nth 2 argv))))
+      ((equal mode "--ping2")
+       (run-ping2 (parse-dec (nth 2 argv))))
+      ((equal mode "--parent")
+       (run-parent exe))
+      (t
+       (let* ((pfx (self-exec-prefix exe))
+              (cmd (append (list "/usr/bin/env" "ALIEN_NODE_COOKIE=acr_t20_dist_cookie_0123456789abcdef")
+                     (append pfx (list "--parent"))))
+              (h (proc-spawn cmd))
+              (out (drain-proc-loop h ""))
+              (rc (proc-wait h)))
+         (if (fx> (len out) 0) (print out))
+         rc)))))
