@@ -507,7 +507,6 @@
                    (em (emit-op st line)))
               (cons 'ok em)))))))
 
-  ;; Copies disjoint concat regions and selects values without adding positive zeros to them.
   ;; Pairs adjacent (ref . cols) items with CONCAT2 for one balanced binary-tree level.
   (def- concat2-tree-pass ((items (list (pair str i64))) (rows i64)
                            (st LowerState) (acc (list (pair str i64)))) -> (pair (list (pair str i64)) LowerState)
@@ -540,6 +539,7 @@
                            (rows i64) (inner i64) (st LowerState)) -> (pair str LowerState)
     (concat2-tree-reduce (concat2-collect-items ins in-refs ax inner) rows st))
 
+  ;; Copies disjoint concat regions and selects values without adding positive zeros to them.
   (def- lower-concat-loop ((ins (list ten/Tensor))
                            (refs (list str))
                            (ax i64)
@@ -725,7 +725,10 @@
                 (b (car osh))
                 (ml (car attrs))
                 (d (list-nth-i64 vsh 1))
-                (pv-f (format-fill-scalar dt (car (cdr attrs)))))
+                (pv-raw (car (cdr attrs)))
+                ;; Integer dtypes take the truncated pad (as ml-eval-pure does); the daemon rejects "-1.0" for i64.
+                (pv (if (or (eq dt 'i32) (eq dt 'i64)) (int (to-f64 pv-raw)) pv-raw))
+                (pv-f (format-fill-scalar dt pv)))
            (if (eq (car pv-f) 'err)
              (cons 'err (cons (cdr pv-f) st))
              (cons 'ok (emit-op st (cat "JAGGED_TO_PADDED " dt-s " " (car in-refs) " " (car (cdr in-refs)) " "

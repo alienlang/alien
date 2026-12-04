@@ -401,7 +401,9 @@ xa_be_x64_rt_nogc_p(RtName) ->
                     (RtName =:= "rt_b_string_eq_at") orelse
                     (RtName =:= "rt_b_string_find") orelse
                     (RtName =:= "rt_b_slice_ref") orelse
-                    (RtName =:= "rt_b_slice_eq"));
+                    (RtName =:= "rt_b_slice_eq") orelse
+                    (RtName =:= "rt_b_shm_ring_attach") orelse
+                    (RtName =:= "rt_b_shm_ring_close"));
                 117 -> ((RtName =:= "rt_b_u8_vecp") orelse
                     (RtName =:= "rt_b_u8_vec_len") orelse
                     (RtName =:= "rt_b_u8_vec_ref") orelse
@@ -676,7 +678,9 @@ xa_be_x64_rt_fixed_arity_b(RtName) ->
             (RtName =:= "rt_b_sys_unlink") orelse
             (RtName =:= "rt_b_sys_readdir") orelse
             (RtName =:= "rt_b_slice_to_string") orelse
-            (RtName =:= "rt_b_slice_to_symbol")) of
+            (RtName =:= "rt_b_slice_to_symbol") orelse
+            (RtName =:= "rt_b_shm_ring_attach") orelse
+            (RtName =:= "rt_b_shm_ring_close")) of
             true -> 1;
             false -> case ((RtName =:= "rt_b_string_ref") orelse
                 (RtName =:= "rt_b_string_join") orelse
@@ -690,7 +694,8 @@ xa_be_x64_rt_fixed_arity_b(RtName) ->
                 false -> case ((RtName =:= "rt_b_substring") orelse
                     (RtName =:= "rt_b_string_eq_at") orelse
                     (RtName =:= "rt_b_string_find") orelse
-                    (RtName =:= "rt_b_slice")) of
+                    (RtName =:= "rt_b_slice") orelse
+                    (RtName =:= "rt_b_shm_ring_call")) of
                     true -> 3;
                     false -> case ((RtName =:= "rt_b_sys_argv") orelse
                         (RtName =:= "rt_b_sys_time_ns") orelse

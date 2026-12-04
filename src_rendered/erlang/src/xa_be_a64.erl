@@ -8317,9 +8317,11 @@ xa_be_a64_peep_aligned8_lbl_p(Lbl) ->
                                         _ -> nil
                                     end;
                                     115 -> case N of
+                                        10 -> (Lbl =:= "rt_shm_tab");
                                         11 -> (Lbl =:= "rt_sym_lock");
                                         12 -> ((Lbl =:= "rt_semi_size") orelse (Lbl =:= "rt_str_empty"));
                                         14 -> (Lbl =:= "rt_sym_buckets");
+                                        17 -> (Lbl =:= "rt_shm_generation");
                                         19 -> (Lbl =:= "rt_static_roots_end");
                                         21 -> (Lbl =:= "rt_static_roots_start");
                                         _ -> nil
@@ -12117,12 +12119,13 @@ xa_be_a64_rt_nogc_p(RtName) ->
             (RtName =:= "rt_b_bytes_skip_ws") orelse
             (RtName =:= "rt_arena_unwind_to") orelse
             (RtName =:= "rt_b_recv_deadline"));
-        19 -> (RtName =:= "rt_b_recv_stash_put");
+        19 -> ((RtName =:= "rt_b_recv_stash_put") orelse (RtName =:= "rt_b_shm_ring_close"));
         20 -> ((RtName =:= "rt_map_get_str_range") orelse
             (RtName =:= "rt_b_map_get_sym_raw") orelse
             (RtName =:= "rt_b_map_has_sym_raw") orelse
             (RtName =:= "rt_b_bytes_find_byte") orelse
-            (RtName =:= "rt_b_recv_stash_take"));
+            (RtName =:= "rt_b_recv_stash_take") orelse
+            (RtName =:= "rt_b_shm_ring_attach"));
         22 -> (RtName =:= "rt_sha256_blocks_shani");
         24 -> (RtName =:= "rt_arena_unwind_to_depth");
         _ -> nil
@@ -12444,13 +12447,17 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                 (RtName =:= "rt_b_f64_vec_scale") orelse
                 (RtName =:= "rt_b_write_elf_raw")) of
                 true -> 2;
-                false -> -1
+                false -> case (RtName =:= "rt_b_shm_ring_call") of
+                    true -> 3;
+                    false -> -1
+                end
             end
         end;
         19 -> case ((RtName =:= "rt_b_format_program") orelse
             (RtName =:= "rt_b_map_from_pairs") orelse
             (RtName =:= "rt_b_proc_read_line") orelse
             (RtName =:= "rt_b_recv_stash_put") orelse
+            (RtName =:= "rt_b_shm_ring_close") orelse
             (RtName =:= "rt_b_unix_read_line")) of
             true -> 1;
             false -> case ((RtName =:= "rt_str_range_to_str") orelse (RtName =:= "rt_str_range_to_sym")) of
@@ -12463,7 +12470,8 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
         end;
         20 -> case (RtName =:= "rt_b_recv_stash_take") of
             true -> 0;
-            false -> case ((RtName =:= "rt_b_slice_to_string") orelse
+            false -> case ((RtName =:= "rt_b_shm_ring_attach") orelse
+                (RtName =:= "rt_b_slice_to_string") orelse
                 (RtName =:= "rt_b_slice_to_symbol") orelse
                 (RtName =:= "rt_b_string_downcase")) of
                 true -> 1;
@@ -33323,6 +33331,10 @@ xa_be_a64_rt_data_globals_base() ->
         [u64, 0],
         [lbl, "rt_unix_fd_tab"],
         [zeros, 32768],
+        [lbl, "rt_shm_generation"],
+        [u64, 0],
+        [lbl, "rt_shm_tab"],
+        [zeros, 2048],
         [lbl, "rt_proc_lock"],
         [u64, 0],
         [lbl, "rt_proc_generation"],

@@ -25454,7 +25454,7 @@
       (cond
         ((or (null (pairp expr)) (xa-o2-cse-any-shad-p watched shad))
          (xa-o2-cse-occurs-loop rem rhs watched))
-        ((equal expr rhs) t)
+        ((xa-ast-equal-p expr rhs) t)
         (t
          (let* ((hd (car expr))
                 (args (cdr expr)))
@@ -25518,7 +25518,7 @@
   (cond
     ((or (null (pairp expr)) (xa-o2-cse-any-shad-p watched shad))
      (xa-o2-cse-rw-cont expr kstk rhs repl watched))
-    ((equal expr rhs) (xa-o2-cse-rw-cont repl kstk rhs repl watched))
+    ((xa-ast-equal-p expr rhs) (xa-o2-cse-rw-cont repl kstk rhs repl watched))
     (t
      (let* ((hd (car expr))
             (args (cdr expr)))
@@ -27051,7 +27051,7 @@
   (let* ((nshad (xa-o2-bshad-loop body pseed))
          (nbody (xa-o2-rw-list body nshad tenv0 sfenv0 nil nil mset globs ctxinfo)))
     (cond
-      ((equal nbody body) (cons nbody chg))
+      ((xa-ast-equal-p nbody body) (cons nbody chg))
       ((>= iter 4) (cons nbody t))
       (t
        (xa-o2-rw-fixpt-pseed nbody pseed funs mset globs ctxinfo tenv0 sfenv0 (+ iter 1) t)))))
@@ -30618,6 +30618,57 @@
     (xa-ast-depth-loop (list (cons x 0)) lim)
     nil))
 
+;; Pushes element pairs of two equal-length vectors onto the AST equality worklist.
+(def xa-ast-equal-push-vec (a b i stk)
+  (if (fx< i 0)
+    stk
+    (xa-ast-equal-push-vec a b (fx- i 1) (cons (cons (vec-ref a i) (vec-ref b i)) stk))))
+
+;; Explicit-stack structural equality step for arbitrarily deep ASTs, avoiding runtime `equal`'s 512-level cap.
+(def xa-ast-equal-step (a b stk)
+  (cond
+    ((eq a b)
+     (cond
+       ((f64p a)
+        (if (equal a b)
+          (if (null stk) t (xa-ast-equal-step (car (car stk)) (cdr (car stk)) (cdr stk)))
+          nil))
+       ((null stk) t)
+       (t (xa-ast-equal-step (car (car stk)) (cdr (car stk)) (cdr stk)))))
+    ((and (pairp a) (pairp b))
+     (let ((ha (car a))
+           (hb (car b))
+           (ta (cdr a))
+           (tb (cdr b)))
+       (cond
+         ((eq ha hb)
+          (if (f64p ha)
+            (if (equal ha hb) (xa-ast-equal-step ta tb stk) nil)
+            (xa-ast-equal-step ta tb stk)))
+         ((or (and (pairp ha) (pairp hb)) (and (vecp ha) (vecp hb)))
+          (if (and (null ta) (null tb))
+            (xa-ast-equal-step ha hb stk)
+            (xa-ast-equal-step ha hb (cons (cons ta tb) stk))))
+         ((or (pairp ha) (pairp hb) (vecp ha) (vecp hb)) nil)
+         ((equal ha hb) (xa-ast-equal-step ta tb stk))
+         (t nil))))
+    ((and (vecp a) (vecp b))
+     (let ((na (vec-len a)))
+       (if (not (fx= na (vec-len b)))
+         nil
+         (let ((nstk (xa-ast-equal-push-vec a b (fx- na 1) stk)))
+           (if (null nstk)
+             t
+             (xa-ast-equal-step (car (car nstk)) (cdr (car nstk)) (cdr nstk)))))))
+    ((or (pairp a) (pairp b) (vecp a) (vecp b)) nil)
+    ((equal a b)
+     (if (null stk) t (xa-ast-equal-step (car (car stk)) (cdr (car stk)) (cdr stk))))
+    (t nil)))
+
+;; Structural equality for AST expressions and bodies of arbitrary depth without hitting `equal`'s 512-level cap.
+(def xa-ast-equal-p (a b)
+  (xa-ast-equal-step a b nil))
+
 ;; Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
 ;; so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
 (def xa-o2-rw-keep-frec-p (frec)
@@ -31280,13 +31331,75 @@
               (null (nth 1 arg)))))
          (t (equal at pt)))))))
 
+;; Pushes a list of subexpressions onto the `$f64` ABI check worklist without native recursion.
+(def xa-o2-f64abi-push-exprs (xs stk)
+  (if (null xs)
+    stk
+    (xa-o2-f64abi-push-exprs (cdr xs) (cons (car xs) stk))))
+
+;; Explicit-stack verifier confirming every queued expression evaluates to an unboxed `f64` under `$f64` ABI rules.
+(def xa-o2-f64abi-all-f64-loop (stk kenv tenv ftypes stypes funs fn curset)
+  (if (null stk)
+    t
+    (let ((expr (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp expr)
+         (if (eq (cdr (xa-avl-get (str expr) kenv)) 'f64)
+           (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset)
+           nil))
+        ((or (null (pairp expr)) (null (symbolp (car expr)))) nil)
+        (t
+         (let* ((hn (str (car expr)))
+                (args (cdr expr))
+                (argc (xa-list-len args)))
+           (cond
+             ((not (null (xa-sb-has-p hn kenv))) nil)
+             ((or (equal hn "progn")
+                (equal hn "let")
+                (equal hn "let*")
+                (equal hn "cond"))
+              (if (equal (xa-o2-f64abi-expr-typ expr tenv ftypes stypes funs fn) "f64")
+                (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset)
+                nil))
+             ((and (equal hn "if") (equal argc 3))
+              (xa-o2-f64abi-all-f64-loop (xa-o2-f64abi-push-exprs (cdr args) rem) kenv tenv ftypes stypes funs fn curset))
+             (t
+              (let ((frec (xa-sb-get-val hn funs)))
+                (cond
+                  ((not (null frec))
+                   (if (and (equal argc (nth 1 frec))
+                         (or (xa-sb-has-p hn curset)
+                           (not (null (xa-o2-f64abi-raw-acc-fn-info hn funs ftypes stypes)))))
+                     (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset)
+                     nil))
+                  ((and (>= argc 2)
+                     (or (equal hn "+")
+                       (equal hn "-")
+                       (equal hn "*")
+                       (equal hn "/")))
+                   (xa-o2-f64abi-all-f64-loop (xa-o2-f64abi-push-exprs args rem) kenv tenv ftypes stypes funs fn curset))
+                  ((or
+                     (and (equal argc 1) (or (equal hn "f64") (equal hn "f64sqrt")))
+                     (and (equal argc 2)
+                       (or (equal hn "f64+")
+                         (equal hn "f64-")
+                         (equal hn "f64*")
+                         (equal hn "f64/")))
+                     (and (equal argc 2)
+                       (equal hn "__xa_raw_f64_ref")
+                       (numberp (nth 1 args))
+                       (>= (nth 1 args) 1)
+                       (<= (nth 1 args)
+                           (xa-o2-f64abi-st-raw-f64-nf (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) stypes)))
+                     (and (equal argc 2) (or (equal hn "f64-vec-ref") (equal hn "at"))
+                          (equal (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) "f64-vec")))
+                   (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset))
+                  (t nil)))))))))))
+
 ;; Verifies every expression in an argument list evaluates to an unboxed `f64` under `$f64` ABI rules.
 (def xa-o2-f64abi-all-f64-p (args kenv tenv ftypes stypes funs fn curset)
-  (cond
-    ((null args) t)
-    ((xa-o2-f64abi-is-f64-expr-p (car args) kenv tenv ftypes stypes funs fn curset)
-     (xa-o2-f64abi-all-f64-p (cdr args) kenv tenv ftypes stypes funs fn curset))
-    (t nil)))
+  (xa-o2-f64abi-all-f64-loop args kenv tenv ftypes stypes funs fn curset))
 
 ;; Verifies a vector or struct type is boxed (not a raw-f64/raw-i64 struct) so `vec-ref`/`at` stays
 ;; allocation-free in `$f64` bodies.
@@ -31311,49 +31424,7 @@
 
 ;; Decides whether an expression produces an unboxed `f64` (`xmm`) value under the `$f64` ABI rules.
 (def xa-o2-f64abi-is-f64-expr-p (expr kenv tenv ftypes stypes funs fn curset)
-  (cond
-    ((symbolp expr) (eq (cdr (xa-avl-get (str expr) kenv)) 'f64))
-    ((or (null (pairp expr)) (null (symbolp (car expr)))) nil)
-    (t
-     (let* ((hn (str (car expr)))
-            (args (cdr expr))
-            (argc (xa-list-len args)))
-       (cond
-         ((not (null (xa-sb-has-p hn kenv))) nil)
-         ((or (equal hn "progn")
-            (equal hn "let")
-            (equal hn "let*")
-            (equal hn "cond"))
-          (equal (xa-o2-f64abi-expr-typ expr tenv ftypes stypes funs fn) "f64"))
-         ((and (equal hn "if") (equal argc 3))
-          (xa-o2-f64abi-all-f64-p (cdr args) kenv tenv ftypes stypes funs fn curset))
-         (t
-          (let ((frec (xa-sb-get-val hn funs)))
-            (if (not (null frec))
-              (and (equal argc (nth 1 frec))
-                   (or (xa-sb-has-p hn curset)
-                       (not (null (xa-o2-f64abi-raw-acc-fn-info hn funs ftypes stypes)))))
-              (or
-                (and (equal argc 1) (or (equal hn "f64") (equal hn "f64sqrt")))
-                (and (equal argc 2)
-                  (or (equal hn "f64+")
-                    (equal hn "f64-")
-                    (equal hn "f64*")
-                    (equal hn "f64/")))
-                (and (equal argc 2)
-                  (equal hn "__xa_raw_f64_ref")
-                  (numberp (nth 1 args))
-                  (>= (nth 1 args) 1)
-                  (<= (nth 1 args)
-                      (xa-o2-f64abi-st-raw-f64-nf (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) stypes)))
-                (and (equal argc 2) (or (equal hn "f64-vec-ref") (equal hn "at"))
-                     (equal (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) "f64-vec"))
-                (and (>= argc 2)
-                  (or (equal hn "+")
-                    (equal hn "-")
-                    (equal hn "*")
-                    (equal hn "/"))
-                  (xa-o2-f64abi-all-f64-p args kenv tenv ftypes stypes funs fn curset)))))))))))
+  (xa-o2-f64abi-all-f64-loop (list expr) kenv tenv ftypes stypes funs fn curset))
 
 ;; Builtins that execute strictly in GPRs without boxing or clobbering `$f64` dual-entry invariants.
 (def xa-o2-f64abi-gpr-bi-p (hn args argc kenv tenv ftypes stypes funs fn hasraw)

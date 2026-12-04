@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2134 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2139 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1321,7 +1321,7 @@ pub fn xa_builtin_info_sl(name: Val) -> Val {
     }
 }
 
-/// Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `sub`, `spawn`, `self`, `send`).
+/// Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `shm-ring-*`, `sub`, `spawn`, `self`, `send`).
 pub fn xa_builtin_info_s(name: Val) -> Val {
     if (name.len() < 2) {
         None
@@ -1333,6 +1333,12 @@ pub fn xa_builtin_info_s(name: Val) -> Val {
             104 => {
                 if (name == "sha256") {
                     vec![1, "rt_b_sha256", "rt_clo_sha256"]
+                } else if (name == "shm-ring-attach") {
+                    vec![1, "rt_b_shm_ring_attach", "rt_clo_shm_ring_attach"]
+                } else if (name == "shm-ring-call") {
+                    vec![3, "rt_b_shm_ring_call", "rt_clo_shm_ring_call"]
+                } else if (name == "shm-ring-close") {
+                    vec![1, "rt_b_shm_ring_close", "rt_clo_shm_ring_close"]
                 } else {
                     None
                 }
@@ -3046,7 +3052,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
 /// Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 pub fn xa_typ_builtin_ret_bool(hname: Val, argc: Val) -> Val {
     if (argc == 1) {
-        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?")) {
+        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")) {
             "bool"
         } else {
             0
@@ -20049,6 +20055,8 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     "exec"
                 } else if ((nm == "spawn") || (nm == "self") || (nm == "send")) {
                     "actors"
+                } else if ((nm == "shm-ring-attach") || (nm == "shm-ring-call") || (nm == "shm-ring-close")) {
+                    "net"
                 } else {
                     None
                 }
@@ -35957,7 +35965,7 @@ pub fn xa_o2_cse_occurs_loop(stk: Val, rhs: Val, watched: Val) -> Val {
         let shad = tail(top);
         if (pairp(expr).is_none() || al_truthy(xa_o2_cse_any_shad_p(watched, shad))) {
             xa_o2_cse_occurs_loop(rem, rhs, watched)
-        } else if (expr == rhs) {
+        } else if al_truthy(xa_ast_equal_p(expr, rhs)) {
             true
         } else {
             let hd = head(expr);
@@ -36049,7 +36057,7 @@ pub fn xa_o2_cse_rw_letstar(bnds: Val, body: Val, shad: Val, kstk: Val, rhs: Val
 pub fn xa_o2_cse_rw_eval(expr: Val, shad: Val, kstk: Val, rhs: Val, repl: Val, watched: Val) -> Val {
     if (pairp(expr).is_none() || al_truthy(xa_o2_cse_any_shad_p(watched, shad))) {
         xa_o2_cse_rw_cont(expr, kstk, rhs, repl, watched)
-    } else if (expr == rhs) {
+    } else if al_truthy(xa_ast_equal_p(expr, rhs)) {
         xa_o2_cse_rw_cont(repl, kstk, rhs, repl, watched)
     } else {
         let hd = head(expr);
@@ -38348,7 +38356,7 @@ pub fn xa_o2_try_expand_ctor_call(hn: Val, args: Val, shad: Val, ctxinfo: Val, t
 pub fn xa_o2_rw_fixpt_pseed(body: Val, pseed: Val, funs: Val, mset: Val, globs: Val, ctxinfo: Val, tenv0: Val, sfenv0: Val, iter: Val, chg: Val) -> Val {
     let nshad = xa_o2_bshad_loop(body, pseed);
     let nbody = xa_o2_rw_list(body, nshad, tenv0, sfenv0, None, None, mset, globs, ctxinfo);
-    if (nbody == body) {
+    if al_truthy(xa_ast_equal_p(nbody, body)) {
         cons(nbody, chg)
     } else if (iter >= 4) {
         cons(nbody, true)
@@ -43320,6 +43328,91 @@ pub fn xa_ast_exceeds_depth_p(x: Val, lim: Val) -> Val {
     }
 }
 
+/// Pushes element pairs of two equal-length vectors onto the AST equality worklist.
+pub fn xa_ast_equal_push_vec(a: Val, b: Val, i: Val, stk: Val) -> Val {
+    if (i < 0) {
+        stk
+    } else {
+        xa_ast_equal_push_vec(a, b, al_wrap((i - 1)), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), stk))
+    }
+}
+
+/// Explicit-stack structural equality step for arbitrarily deep ASTs, avoiding runtime `equal`'s 512-level cap.
+pub fn xa_ast_equal_step(a: Val, b: Val, stk: Val) -> Val {
+    if al_eq(a, b) {
+        if f64p(a) {
+            if (a == b) {
+                if stk.is_none() {
+                    true
+                } else {
+                    xa_ast_equal_step(head(head(stk)), tail(head(stk)), tail(stk))
+                }
+            } else {
+                None
+            }
+        } else if stk.is_none() {
+            true
+        } else {
+            xa_ast_equal_step(head(head(stk)), tail(head(stk)), tail(stk))
+        }
+    } else if (pairp(a) && pairp(b)) {
+        let ha = head(a);
+        let hb = head(b);
+        let ta = tail(a);
+        let tb = tail(b);
+        if al_eq(ha, hb) {
+            if f64p(ha) {
+                if (ha == hb) {
+                    xa_ast_equal_step(ta, tb, stk)
+                } else {
+                    None
+                }
+            } else {
+                xa_ast_equal_step(ta, tb, stk)
+            }
+        } else if ((pairp(ha) && pairp(hb)) || (vecp(ha) && vecp(hb))) {
+            if (ta.is_none() && tb.is_none()) {
+                xa_ast_equal_step(ha, hb, stk)
+            } else {
+                xa_ast_equal_step(ha, hb, cons(cons(ta, tb), stk))
+            }
+        } else if (pairp(ha) || pairp(hb) || vecp(ha) || vecp(hb)) {
+            None
+        } else if (ha == hb) {
+            xa_ast_equal_step(ta, tb, stk)
+        } else {
+            None
+        }
+    } else if (vecp(a) && vecp(b)) {
+        let na = a.len();
+        if (!(na == b.len())) {
+            None
+        } else {
+            let nstk = xa_ast_equal_push_vec(a, b, al_wrap((na - 1)), stk);
+            if nstk.is_none() {
+                true
+            } else {
+                xa_ast_equal_step(head(head(nstk)), tail(head(nstk)), tail(nstk))
+            }
+        }
+    } else if (pairp(a) || pairp(b) || vecp(a) || vecp(b)) {
+        None
+    } else if (a == b) {
+        if stk.is_none() {
+            true
+        } else {
+            xa_ast_equal_step(head(head(stk)), tail(head(stk)), tail(stk))
+        }
+    } else {
+        None
+    }
+}
+
+/// Structural equality for AST expressions and bodies of arbitrary depth without hitting `equal`'s 512-level cap.
+pub fn xa_ast_equal_p(a: Val, b: Val) -> Val {
+    xa_ast_equal_step(a, b, None)
+}
+
 /// Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
 /// so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
 pub fn xa_o2_rw_keep_frec_p(frec: Val) -> Val {
@@ -44265,15 +44358,78 @@ pub fn xa_o2_f64abi_gpr_arg_ok_p(arg: Val, pt: Val, kenv: Val, tenv: Val, ftypes
     }
 }
 
+/// Pushes a list of subexpressions onto the `$f64` ABI check worklist without native recursion.
+pub fn xa_o2_f64abi_push_exprs(xs: Val, stk: Val) -> Val {
+    if xs.is_none() {
+        stk
+    } else {
+        xa_o2_f64abi_push_exprs(tail(xs), cons(head(xs), stk))
+    }
+}
+
+/// Explicit-stack verifier confirming every queued expression evaluates to an unboxed `f64` under `$f64` ABI rules.
+pub fn xa_o2_f64abi_all_f64_loop(stk: Val, kenv: Val, tenv: Val, ftypes: Val, stypes: Val, funs: Val, fn_: Val, curset: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let expr = head(stk);
+        let rem = tail(stk);
+        if symbolp(expr) {
+            if al_eq(tail(xa_avl_get(expr.to_string(), kenv)), sym("f64")) {
+                xa_o2_f64abi_all_f64_loop(rem, kenv, tenv, ftypes, stypes, funs, fn_, curset)
+            } else {
+                None
+            }
+        } else if (pairp(expr).is_none() || symbolp(head(expr)).is_none()) {
+            None
+        } else {
+            let hn = head(expr).to_string();
+            let args = tail(expr);
+            let argc = xa_list_len(args);
+            if (!(xa_sb_has_p(hn, kenv)).is_none()) {
+                None
+            } else if ((hn == "progn") || (hn == "let") || (hn == "let*") || (hn == "cond")) {
+                if (xa_o2_f64abi_expr_typ(expr, tenv, ftypes, stypes, funs, fn_) == "f64") {
+                    xa_o2_f64abi_all_f64_loop(rem, kenv, tenv, ftypes, stypes, funs, fn_, curset)
+                } else {
+                    None
+                }
+            } else if ((hn == "if") && (argc == 3)) {
+                xa_o2_f64abi_all_f64_loop(xa_o2_f64abi_push_exprs(tail(args), rem), kenv, tenv, ftypes, stypes, funs, fn_, curset)
+            } else {
+                let frec = xa_sb_get_val(hn, funs);
+                if (!frec.is_none()) {
+                    if ((argc == nth(1, frec)) &&
+                        (al_truthy(xa_sb_has_p(hn, curset)) ||
+                            (!(xa_o2_f64abi_raw_acc_fn_info(hn, funs, ftypes, stypes)).is_none()))) {
+                        xa_o2_f64abi_all_f64_loop(rem, kenv, tenv, ftypes, stypes, funs, fn_, curset)
+                    } else {
+                        None
+                    }
+                } else if ((argc >= 2) && ((hn == "+") || (hn == "-") || (hn == "*") || (hn == "/"))) {
+                    xa_o2_f64abi_all_f64_loop(xa_o2_f64abi_push_exprs(args, rem), kenv, tenv, ftypes, stypes, funs, fn_, curset)
+                } else if (((argc == 1) && ((hn == "f64") || (hn == "f64sqrt"))) ||
+                    ((argc == 2) && ((hn == "f64+") || (hn == "f64-") || (hn == "f64*") || (hn == "f64/"))) ||
+                    ((argc == 2) &&
+                        (hn == "__xa_raw_f64_ref") &&
+                        numberp(nth(1, args)) &&
+                        (nth(1, args) >= 1) &&
+                        (nth(1, args) <= xa_o2_f64abi_st_raw_f64_nf(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_), stypes))) ||
+                    ((argc == 2) &&
+                        ((hn == "f64-vec-ref") || (hn == "at")) &&
+                        (xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_) == "f64-vec"))) {
+                    xa_o2_f64abi_all_f64_loop(rem, kenv, tenv, ftypes, stypes, funs, fn_, curset)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// Verifies every expression in an argument list evaluates to an unboxed `f64` under `$f64` ABI rules.
 pub fn xa_o2_f64abi_all_f64_p(args: Val, kenv: Val, tenv: Val, ftypes: Val, stypes: Val, funs: Val, fn_: Val, curset: Val) -> Val {
-    if args.is_none() {
-        true
-    } else if al_truthy(xa_o2_f64abi_is_f64_expr_p(head(args), kenv, tenv, ftypes, stypes, funs, fn_, curset)) {
-        xa_o2_f64abi_all_f64_p(tail(args), kenv, tenv, ftypes, stypes, funs, fn_, curset)
-    } else {
-        None
-    }
+    xa_o2_f64abi_all_f64_loop(args, kenv, tenv, ftypes, stypes, funs, fn_, curset)
 }
 
 /// Verifies a vector or struct type is boxed (not a raw-f64/raw-i64 struct) so `vec-ref`/`at` stays
@@ -44306,66 +44462,7 @@ pub fn xa_o2_f64abi_nonraw_vec_p(at: Val, stypes: Val, hasraw: Val) -> Val {
 
 /// Decides whether an expression produces an unboxed `f64` (`xmm`) value under the `$f64` ABI rules.
 pub fn xa_o2_f64abi_is_f64_expr_p(expr: Val, kenv: Val, tenv: Val, ftypes: Val, stypes: Val, funs: Val, fn_: Val, curset: Val) -> Val {
-    if symbolp(expr) {
-        al_eq(tail(xa_avl_get(expr.to_string(), kenv)), sym("f64"))
-    } else if (pairp(expr).is_none() || symbolp(head(expr)).is_none()) {
-        None
-    } else {
-        let hn = head(expr).to_string();
-        let args = tail(expr);
-        let argc = xa_list_len(args);
-        if (!(xa_sb_has_p(hn, kenv)).is_none()) {
-            None
-        } else if ((hn == "progn") || (hn == "let") || (hn == "let*") || (hn == "cond")) {
-            (xa_o2_f64abi_expr_typ(expr, tenv, ftypes, stypes, funs, fn_) == "f64")
-        } else if ((hn == "if") && (argc == 3)) {
-            xa_o2_f64abi_all_f64_p(tail(args), kenv, tenv, ftypes, stypes, funs, fn_, curset)
-        } else {
-            let frec = xa_sb_get_val(hn, funs);
-            if (!frec.is_none()) {
-                if (argc == nth(1, frec)) {
-                    al_or(
-                        xa_sb_has_p(hn, curset),
-                        || (!(xa_o2_f64abi_raw_acc_fn_info(hn, funs, ftypes, stypes)).is_none())
-                    )
-                } else {
-                    None
-                }
-            } else {
-                if ((argc == 1) && ((hn == "f64") || (hn == "f64sqrt"))) {
-                    true
-                } else {
-                    if ((argc == 2) && ((hn == "f64+") || (hn == "f64-") || (hn == "f64*") || (hn == "f64/"))) {
-                        true
-                    } else {
-                        if ((argc == 2) &&
-                                (hn == "__xa_raw_f64_ref") &&
-                                numberp(nth(1, args)) &&
-                                (nth(1, args) >= 1) &&
-                                (nth(1, args) <= xa_o2_f64abi_st_raw_f64_nf(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_), stypes))) {
-                            true
-                        } else {
-                            if ((argc == 2) &&
-                                    ((hn == "f64-vec-ref") || (hn == "at")) &&
-                                    (xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_) == "f64-vec")) {
-                                true
-                            } else {
-                                if (argc >= 2) {
-                                    if ((hn == "+") || (hn == "-") || (hn == "*") || (hn == "/")) {
-                                        xa_o2_f64abi_all_f64_p(args, kenv, tenv, ftypes, stypes, funs, fn_, curset)
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    xa_o2_f64abi_all_f64_loop(vec![expr], kenv, tenv, ftypes, stypes, funs, fn_, curset)
 }
 
 /// Builtins that execute strictly in GPRs without boxing or clobbering `$f64` dual-entry invariants.

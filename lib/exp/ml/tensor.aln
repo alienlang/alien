@@ -901,16 +901,27 @@
           (scatter-add-loop idx-pv src-pv rows cols dt (fx+ i 1) n
                             (scatter-add-row src-pv (fx* i cols) (fx* r cols) dt 0 cols dst))))))
 
+  ;; Rounds each of the first n accumulator elements of pv to dtype dt, narrowing f32 scatter-add sums to f16/bf16.
+  (def- round-pvec-loop ((dt sym) (pv any) (i i64) (n i64) (dst any)) -> any
+    (if (fx>= i n)
+      dst
+      (round-pvec-loop dt pv (fx+ i 1) n (pvec-push dst (round-float-dtype dt (to-f64 (pvec-ref pv i)))))))
+
   ;; Evaluates scatter-add(idx, src) into an output of shape (rows, cols).
+  ;; f16/bf16 sources accumulate in f32 and round once per element, exactly like the runtime SCATTER_ADD.
   (def- eval-scatter-add ((idx Tensor) (src Tensor) (rows i64)) -> any
     (let* ((idx-pv (ensure-pure-contiguous-vec idx))
            (src-pv (ensure-pure-contiguous-vec src))
            (dt (tensor-dtype src))
+           (half-p (or (eq dt 'f16) (eq dt 'bf16)))
            (n (tensor-numel idx))
            (cols (sh/shape-numel (list-drop-i64 (tensor-shape src) (tensor-rank idx))))
            (zero (if (float-dtype-p dt) 0.0 0))
-           (init (fill-pvec-loop (fx* rows cols) zero (pvec-empty))))
-      (scatter-add-loop idx-pv src-pv rows cols dt 0 n init)))
+           (init (fill-pvec-loop (fx* rows cols) zero (pvec-empty)))
+           (acc (scatter-add-loop idx-pv src-pv rows cols (if half-p 'f32 dt) 0 n init)))
+      (if half-p
+        (round-pvec-loop dt acc 0 (fx* rows cols) (pvec-empty))
+        acc)))
 
   ;; Copies count contiguous elements from src-pv starting at off into dst.
   (def- copy-chunk-loop ((src-pv any) (off i64) (i i64) (count i64) (dst any)) -> any
@@ -1008,7 +1019,7 @@
           (let* ((dst1 (eval-eb-bag-loop tpv vpv wpv v d b s0 s1 dt dst))
                  (cnt (fx- s1 s0))
                  (dst2 (if (and (fx= mode 1) (fx> cnt 1))
-                         (eval-scale-row (fx* b d) (f64/ 1.0 (f64 cnt)) dt 0 d dst1)
+                         (eval-scale-row (fx* b d) (eval-cast-flt dt (f64/ 1.0 (f64 cnt))) dt 0 d dst1)
                          dst1)))
             (eval-eb-bags-loop tpv vpv opv wpv v (fx+ b 1) bsz d mode dt dst2))))))
 
@@ -1049,7 +1060,7 @@
         (if (or (fx< s0 0) (fx< s1 s0) (fx> s1 l))
           (error "ml-eval-pure: embedding-bag-bwd offset out of bounds")
           (let* ((cnt (fx- s1 s0))
-                 (msc (if (and (fx= mode 1) (fx> cnt 0)) (f64/ 1.0 (f64 cnt)) 1.0))
+                 (msc (if (and (fx= mode 1) (fx> cnt 0)) (eval-cast-flt dt (f64/ 1.0 (f64 cnt))) 1.0))
                  (dst1 (eval-eb-bwd-bag-loop gpv vpv wpv v d b s0 s1 msc dt dst)))
             (eval-eb-bwd-bags-loop gpv vpv opv wpv v (fx+ b 1) bsz d mode dt dst1))))))
 
@@ -1074,7 +1085,8 @@
       acc
       (let* ((g (to-f64 (pvec-ref gpv (fx+ off j))))
              (w (to-f64 (pvec-ref wpv (fx+ off j))))
-             (ge (if (f64= wd 0.0) g (eval-cast-flt dt (f64+ g (eval-cast-flt dt (f64* wd w))))))
+             (wdd (eval-cast-flt dt wd))
+             (ge (if (f64= wdd 0.0) g (eval-cast-flt dt (f64+ g (eval-cast-flt dt (f64* wdd w))))))
              (sq (eval-cast-flt dt (f64* ge ge))))
         (eval-rwa-row-sq wpv gpv off (fx+ j 1) d wd dt (eval-cast-flt dt (f64+ acc sq))))))
 
@@ -1087,23 +1099,27 @@
              (ns (if (f64= sq 0.0) s0 (eval-cast-flt dt (f64+ s0 (eval-cast-flt dt (f64/ sq (f64 d))))))))
         (eval-rwa-state-loop wpv gpv spv (fx+ v 1) vs d wd dt (pvec-push dst ns)))))
 
-  ;; Evaluates one row of fused RowWiseAdagrad parameter update purely.
-  (def- eval-rwa-param-row ((wpv any) (gpv any) (off i64) (j i64) (d i64) (sc f64) (wd f64) (dt sym) (dst any)) -> any
+  ;; Evaluates one row of fused RowWiseAdagrad parameter update purely without lr/denom overflow.
+  (def- eval-rwa-param-row ((wpv any) (gpv any) (off i64) (j i64) (d i64) (lr-d f64) (denom f64) (wd-d f64) (dt sym) (dst any)) -> any
     (if (fx>= j d)
       dst
       (let* ((w (to-f64 (pvec-ref wpv (fx+ off j))))
              (g (to-f64 (pvec-ref gpv (fx+ off j))))
-             (ge (if (f64= wd 0.0) g (eval-cast-flt dt (f64+ g (eval-cast-flt dt (f64* wd w))))))
-             (nw (eval-cast-flt dt (f64- w (eval-cast-flt dt (f64* ge sc))))))
-        (eval-rwa-param-row wpv gpv off (fx+ j 1) d sc wd dt (pvec-push dst nw)))))
+             (ge (if (f64= wd-d 0.0) g (eval-cast-flt dt (f64+ g (eval-cast-flt dt (f64* wd-d w))))))
+             (delta (eval-cast-flt dt (f64* lr-d (eval-cast-flt dt (f64/ ge denom)))))
+             (nw (eval-cast-flt dt (f64- w delta))))
+        (eval-rwa-param-row wpv gpv off (fx+ j 1) d lr-d denom wd-d dt (pvec-push dst nw)))))
 
   ;; Evaluates fused RowWiseAdagrad parameter update purely.
   (def- eval-rwa-param-loop ((wpv any) (gpv any) (spv any) (v i64) (vs i64) (d i64) (lr f64) (wd f64) (eps f64) (dt sym) (dst any)) -> any
     (if (fx>= v vs)
       dst
       (let* ((s (to-f64 (pvec-ref spv v)))
-             (sc (eval-cast-flt dt (f64/ lr (eval-cast-flt dt (f64+ (eval-cast-flt dt (f64sqrt s)) eps)))))
-             (dst1 (eval-rwa-param-row wpv gpv (fx* v d) 0 d sc wd dt dst)))
+             (lr-d (eval-cast-flt dt lr))
+             (wd-d (eval-cast-flt dt wd))
+             (eps-d (eval-cast-flt dt eps))
+             (denom (eval-cast-flt dt (f64+ (eval-cast-flt dt (f64sqrt s)) eps-d)))
+             (dst1 (eval-rwa-param-row wpv gpv (fx* v d) 0 d lr-d denom wd-d dt dst)))
         (eval-rwa-param-loop wpv gpv spv (fx+ v 1) vs d lr wd eps dt dst1))))
 
   ;; Copies n-elems from src[src-off..] into dst[dst-off..] using pvec-set.
@@ -1185,6 +1201,7 @@
          (eval-argsort-loop pv o outer (fx+ inr 1) inner alen dt desc-p dst1)))))
 
   ;; Binary search bucket index for one scalar x against sorted boundaries bpv.
+  ;; Floats use torch's negated compares (go right iff not (b > x) / not (b >= x)) so NaN boundaries match torch.bucketize.
   (def- eval-bsearch ((x any) (bpv any) (lo i64) (hi i64) (dt sym) (right-p bool)) -> i64
     (if (fx>= lo hi)
       lo
@@ -1193,7 +1210,7 @@
              (go-right (if (or (eq dt 'i32) (eq dt 'i64))
                          (if right-p (fx<= bv x) (fx< bv x))
                          (let ((fx (to-f64 x)) (fb (to-f64 bv)))
-                           (if right-p (or (f64< fb fx) (f64= fb fx)) (f64< fb fx))))))
+                           (if right-p (not (f64> fb fx)) (not (or (f64> fb fx) (f64= fb fx))))))))
         (if go-right
           (eval-bsearch x bpv (fx+ mid 1) hi dt right-p)
           (eval-bsearch x bpv lo mid dt right-p)))))

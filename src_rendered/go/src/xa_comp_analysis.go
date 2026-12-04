@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2134 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2139 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -1476,7 +1476,7 @@ func xaBuiltinInfoSl(name any) any {
 	}
 }
 
-// Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `sub`, `spawn`, `self`, `send`).
+// Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `shm-ring-*`, `sub`, `spawn`, `self`, `send`).
 func xaBuiltinInfoS(name any) any {
 	if (alLen(name) < 2) {
 		return nil
@@ -1488,6 +1488,12 @@ func xaBuiltinInfoS(name any) any {
 		case 104:
 			if alEqual(name, "sha256") {
 				return []any{1, "rt_b_sha256", "rt_clo_sha256"}
+			} else if alEqual(name, "shm-ring-attach") {
+				return []any{1, "rt_b_shm_ring_attach", "rt_clo_shm_ring_attach"}
+			} else if alEqual(name, "shm-ring-call") {
+				return []any{3, "rt_b_shm_ring_call", "rt_clo_shm_ring_call"}
+			} else if alEqual(name, "shm-ring-close") {
+				return []any{1, "rt_b_shm_ring_close", "rt_clo_shm_ring_close"}
 			} else {
 				return nil
 			}
@@ -3398,6 +3404,7 @@ func xaTypBuiltinRetBool(hname any, argc any) any {
 			"futurep",
 			"unix-close",
 			"ffi-ptr-null?",
+			"shm-ring-close",
 		)) {
 			return "bool"
 		} else {
@@ -21820,6 +21827,10 @@ func xaOpRequiredCap(hname0 any) any {
 				return "exec"
 			} else if (alEqual(nm, "spawn") || alEqual(nm, "self") || alEqual(nm, "send")) {
 				return "actors"
+			} else if (alEqual(nm, "shm-ring-attach") ||
+				alEqual(nm, "shm-ring-call") ||
+				alEqual(nm, "shm-ring-close")) {
+				return "net"
 			} else {
 				return nil
 			}
@@ -40122,7 +40133,7 @@ func xaO2CseOccursLoop(stk any, rhs any, watched any) any {
 		shad := alTail(top)
 		if ((pairp(expr) == nil) || alTruthy(xaO2CseAnyShadP(watched, shad))) {
 			return xaO2CseOccursLoop(rem, rhs, watched)
-		} else if alEqual(expr, rhs) {
+		} else if alTruthy(xaAstEqualP(expr, rhs)) {
 			return true
 		} else {
 			hd := alHead(expr)
@@ -40235,7 +40246,7 @@ func xaO2CseRwLetstar(bnds any, body any, shad any, kstk any, rhs any, repl any,
 func xaO2CseRwEval(expr any, shad any, kstk any, rhs any, repl any, watched any) any {
 	if ((pairp(expr) == nil) || alTruthy(xaO2CseAnyShadP(watched, shad))) {
 		return xaO2CseRwCont(expr, kstk, rhs, repl, watched)
-	} else if alEqual(expr, rhs) {
+	} else if alTruthy(xaAstEqualP(expr, rhs)) {
 		return xaO2CseRwCont(repl, kstk, rhs, repl, watched)
 	} else {
 		hd := alHead(expr)
@@ -43273,7 +43284,7 @@ func xaO2TryExpandCtorCall(hn any, args any, shad any, ctxinfo any, tenv any, cv
 func xaO2RwFixptPseed(body any, pseed any, funs any, mset any, globs any, ctxinfo any, tenv0 any, sfenv0 any, iter any, chg any) any {
 	nshad := xaO2BshadLoop(body, pseed)
 	nbody := xaO2RwList(body, nshad, tenv0, sfenv0, nil, nil, mset, globs, ctxinfo)
-	if alEqual(nbody, body) {
+	if alTruthy(xaAstEqualP(nbody, body)) {
 		return alCons(nbody, chg)
 	} else if (iter >= 4) {
 		return alCons(nbody, true)
@@ -49310,6 +49321,91 @@ func xaAstExceedsDepthP(x any, lim any) any {
 	}
 }
 
+// Pushes element pairs of two equal-length vectors onto the AST equality worklist.
+func xaAstEqualPushVec(a any, b any, i any, stk any) any {
+	if (i < 0) {
+		return stk
+	} else {
+		return xaAstEqualPushVec(a, b, alWrap((i - 1)), alCons(alCons(alVecRef(a, i), alVecRef(b, i)), stk))
+	}
+}
+
+// Explicit-stack structural equality step for arbitrarily deep ASTs, avoiding runtime `equal`'s 512-level cap.
+func xaAstEqualStep(a any, b any, stk any) any {
+	if alEq(a, b) {
+		if f64p(a) {
+			if alEqual(a, b) {
+				if (stk == nil) {
+					return true
+				} else {
+					return xaAstEqualStep(alHead(alHead(stk)), alTail(alHead(stk)), alTail(stk))
+				}
+			} else {
+				return nil
+			}
+		} else if (stk == nil) {
+			return true
+		} else {
+			return xaAstEqualStep(alHead(alHead(stk)), alTail(alHead(stk)), alTail(stk))
+		}
+	} else if (pairp(a) && pairp(b)) {
+		ha := alHead(a)
+		hb := alHead(b)
+		ta := alTail(a)
+		tb := alTail(b)
+		if alEq(ha, hb) {
+			if f64p(ha) {
+				if alEqual(ha, hb) {
+					return xaAstEqualStep(ta, tb, stk)
+				} else {
+					return nil
+				}
+			} else {
+				return xaAstEqualStep(ta, tb, stk)
+			}
+		} else if ((pairp(ha) && pairp(hb)) || (vecp(ha) && vecp(hb))) {
+			if ((ta == nil) && (tb == nil)) {
+				return xaAstEqualStep(ha, hb, stk)
+			} else {
+				return xaAstEqualStep(ha, hb, alCons(alCons(ta, tb), stk))
+			}
+		} else if (pairp(ha) || pairp(hb) || vecp(ha) || vecp(hb)) {
+			return nil
+		} else if alEqual(ha, hb) {
+			return xaAstEqualStep(ta, tb, stk)
+		} else {
+			return nil
+		}
+	} else if (vecp(a) && vecp(b)) {
+		na := alLen(a)
+		if (!(na == alLen(b))) {
+			return nil
+		} else {
+			nstk := xaAstEqualPushVec(a, b, alWrap((na - 1)), stk)
+			if (nstk == nil) {
+				return true
+			} else {
+				return xaAstEqualStep(alHead(alHead(nstk)), alTail(alHead(nstk)), alTail(nstk))
+			}
+		}
+	} else if (pairp(a) || pairp(b) || vecp(a) || vecp(b)) {
+		return nil
+	} else if alEqual(a, b) {
+		if (stk == nil) {
+			return true
+		} else {
+			return xaAstEqualStep(alHead(alHead(stk)), alTail(alHead(stk)), alTail(stk))
+		}
+	} else {
+		return nil
+	}
+}
+
+// Structural equality for AST expressions and bodies of arbitrary depth without hitting `equal`'s 512-level cap.
+func xaAstEqualP(a any, b any) any {
+	return xaAstEqualStep(a, b, nil)
+}
+
 // Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
 // so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
 func xaO2RwKeepFrecP(frec any) any {
@@ -50415,15 +50511,96 @@ func xaO2F64abiGprArgOkP(arg any, pt any, kenv any, tenv any, ftypes any, stypes
 	}
 }
 
+// Pushes a list of subexpressions onto the `$f64` ABI check worklist without native recursion.
+func xaO2F64abiPushExprs(xs any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else {
+		return xaO2F64abiPushExprs(alTail(xs), alCons(alHead(xs), stk))
+	}
+}
+
+// Explicit-stack verifier confirming every queued expression evaluates to an unboxed `f64` under `$f64` ABI rules.
+func xaO2F64abiAllF64Loop(stk any, kenv any, tenv any, ftypes any, stypes any, funs any, fn any, curset any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		expr := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(expr) {
+			if alEq(alTail(xaAvlGet(alStr(expr), kenv)), alSym("f64")) {
+				return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset)
+			} else {
+				return nil
+			}
+		} else if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
+			return nil
+		} else {
+			hn := alStr(alHead(expr))
+			args := alTail(expr)
+			argc := xaListLen(args)
+			if (!(xaSbHasP(hn, kenv) == nil)) {
+				return nil
+			} else if (alEqual(hn, "progn") || alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "cond")) {
+				if alEqual(xaO2F64abiExprTyp(expr, tenv, ftypes, stypes, funs, fn), "f64") {
+					return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset)
+				} else {
+					return nil
+				}
+			} else if (alEqual(hn, "if") && alEqual(argc, 3)) {
+				return xaO2F64abiAllF64Loop(
+					xaO2F64abiPushExprs(alTail(args), rem),
+					kenv,
+					tenv,
+					ftypes,
+					stypes,
+					funs,
+					fn,
+					curset,
+				)
+			} else {
+				frec := xaSbGetVal(hn, funs)
+				if (!(frec == nil)) {
+					if (alEqual(argc, nth(1, frec)) &&
+						(alTruthy(xaSbHasP(hn, curset)) || (!(xaO2F64abiRawAccFnInfo(hn, funs, ftypes, stypes) == nil)))) {
+						return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset)
+					} else {
+						return nil
+					}
+				} else if ((argc >= 2) && (alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*") || alEqual(hn, "/"))) {
+					return xaO2F64abiAllF64Loop(
+						xaO2F64abiPushExprs(args, rem),
+						kenv,
+						tenv,
+						ftypes,
+						stypes,
+						funs,
+						fn,
+						curset,
+					)
+				} else if ((alEqual(argc, 1) && (alEqual(hn, "f64") || alEqual(hn, "f64sqrt"))) ||
+					(alEqual(argc, 2) &&
+						(alEqual(hn, "f64+") || alEqual(hn, "f64-") || alEqual(hn, "f64*") || alEqual(hn, "f64/"))) ||
+					(alEqual(argc, 2) &&
+						alEqual(hn, "__xa_raw_f64_ref") &&
+						numberp(nth(1, args)) &&
+						(nth(1, args) >= 1) &&
+						(nth(1, args) <= xaO2F64abiStRawF64Nf(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), stypes))) ||
+					(alEqual(argc, 2) &&
+						(alEqual(hn, "f64-vec-ref") || alEqual(hn, "at")) &&
+						alEqual(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), "f64-vec"))) {
+					return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset)
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
 // Verifies every expression in an argument list evaluates to an unboxed `f64` under `$f64` ABI rules.
 func xaO2F64abiAllF64P(args any, kenv any, tenv any, ftypes any, stypes any, funs any, fn any, curset any) any {
-	if (args == nil) {
-		return true
-	} else if alTruthy(xaO2F64abiIsF64ExprP(alHead(args), kenv, tenv, ftypes, stypes, funs, fn, curset)) {
-		return xaO2F64abiAllF64P(alTail(args), kenv, tenv, ftypes, stypes, funs, fn, curset)
-	} else {
-		return nil
-	}
+	return xaO2F64abiAllF64Loop(args, kenv, tenv, ftypes, stypes, funs, fn, curset)
 }
 
 // Verifies a vector or struct type is boxed (not a raw-f64/raw-i64 struct) so `vec-ref`/`at` stays
@@ -50456,76 +50633,7 @@ func xaO2F64abiNonrawVecP(at any, stypes any, hasraw any) any {
 
 // Decides whether an expression produces an unboxed `f64` (`xmm`) value under the `$f64` ABI rules.
 func xaO2F64abiIsF64ExprP(expr any, kenv any, tenv any, ftypes any, stypes any, funs any, fn any, curset any) any {
-	if symbolp(expr) {
-		return alEq(alTail(xaAvlGet(alStr(expr), kenv)), alSym("f64"))
-	} else if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
-		return nil
-	} else {
-		hn := alStr(alHead(expr))
-		args := alTail(expr)
-		argc := xaListLen(args)
-		if (!(xaSbHasP(hn, kenv) == nil)) {
-			return nil
-		} else if (alEqual(hn, "progn") || alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "cond")) {
-			return alEqual(xaO2F64abiExprTyp(expr, tenv, ftypes, stypes, funs, fn), "f64")
-		} else if (alEqual(hn, "if") && alEqual(argc, 3)) {
-			return xaO2F64abiAllF64P(alTail(args), kenv, tenv, ftypes, stypes, funs, fn, curset)
-		} else {
-			frec := xaSbGetVal(hn, funs)
-			if (!(frec == nil)) {
-				return alAnd(
-					alEqual(argc, nth(1, frec)),
-					func() any {
-						return alOr(
-							xaSbHasP(hn, curset),
-							func() any {
-								return (!(xaO2F64abiRawAccFnInfo(hn, funs, ftypes, stypes) == nil))
-							},
-						)
-					},
-				)
-			} else {
-				return alOr(
-					(alEqual(argc, 1) && (alEqual(hn, "f64") || alEqual(hn, "f64sqrt"))),
-					func() any {
-						return alOr(
-							(alEqual(argc, 2) &&
-								(alEqual(hn, "f64+") || alEqual(hn, "f64-") || alEqual(hn, "f64*") || alEqual(hn, "f64/"))),
-							func() any {
-								return alOr(
-									(alEqual(argc, 2) &&
-										alEqual(hn, "__xa_raw_f64_ref") &&
-										numberp(nth(1, args)) &&
-										(nth(1, args) >= 1) &&
-										(nth(1, args) <= xaO2F64abiStRawF64Nf(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), stypes))),
-									func() any {
-										return alOr(
-											(alEqual(argc, 2) &&
-												(alEqual(hn, "f64-vec-ref") || alEqual(hn, "at")) &&
-												alEqual(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), "f64-vec")),
-											func() any {
-												return alAnd(
-													(argc >= 2),
-													func() any {
-														return alAnd(
-															(alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*") || alEqual(hn, "/")),
-															func() any {
-																return xaO2F64abiAllF64P(args, kenv, tenv, ftypes, stypes, funs, fn, curset)
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			}
-		}
-	}
+	return xaO2F64abiAllF64Loop([]any{expr}, kenv, tenv, ftypes, stypes, funs, fn, curset)
 }
 
 // Builtins that execute strictly in GPRs without boxing or clobbering `$f64` dual-entry invariants.

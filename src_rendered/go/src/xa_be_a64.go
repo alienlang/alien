@@ -8702,12 +8702,16 @@ func xaBeA64PeepAligned8LblP(lbl any) any {
 					case 115:
 						__xar_case_k_3 := n
 						switch __xar_case_k_3 {
+						case 10:
+							return alEqual(lbl, "rt_shm_tab")
 						case 11:
 							return alEqual(lbl, "rt_sym_lock")
 						case 12:
 							return (alEqual(lbl, "rt_semi_size") || alEqual(lbl, "rt_str_empty"))
 						case 14:
 							return alEqual(lbl, "rt_sym_buckets")
+						case 17:
+							return alEqual(lbl, "rt_shm_generation")
 						case 19:
 							return alEqual(lbl, "rt_static_roots_end")
 						case 21:
@@ -12613,13 +12617,14 @@ func xaBeA64RtNogcP(rtName string) bool {
 			alEqual(rtName, "rt_arena_unwind_to") ||
 			alEqual(rtName, "rt_b_recv_deadline"))
 	case 19:
-		return alEqual(rtName, "rt_b_recv_stash_put")
+		return (alEqual(rtName, "rt_b_recv_stash_put") || alEqual(rtName, "rt_b_shm_ring_close"))
 	case 20:
 		return (alEqual(rtName, "rt_map_get_str_range") ||
 			alEqual(rtName, "rt_b_map_get_sym_raw") ||
 			alEqual(rtName, "rt_b_map_has_sym_raw") ||
 			alEqual(rtName, "rt_b_bytes_find_byte") ||
-			alEqual(rtName, "rt_b_recv_stash_take"))
+			alEqual(rtName, "rt_b_recv_stash_take") ||
+			alEqual(rtName, "rt_b_shm_ring_attach"))
 	case 22:
 		return alEqual(rtName, "rt_sha256_blocks_shani")
 	case 24:
@@ -12945,6 +12950,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 			alEqual(rtName, "rt_b_f64_vec_scale") ||
 			alEqual(rtName, "rt_b_write_elf_raw")) {
 			return 2
+		} else if alEqual(rtName, "rt_b_shm_ring_call") {
+			return 3
 		} else {
 			return -1
 		}
@@ -12953,6 +12960,7 @@ func xaBeA64RtFixedArity1(rtName any) any {
 			alEqual(rtName, "rt_b_map_from_pairs") ||
 			alEqual(rtName, "rt_b_proc_read_line") ||
 			alEqual(rtName, "rt_b_recv_stash_put") ||
+			alEqual(rtName, "rt_b_shm_ring_close") ||
 			alEqual(rtName, "rt_b_unix_read_line")) {
 			return 1
 		} else if (alEqual(rtName, "rt_str_range_to_str") || alEqual(rtName, "rt_str_range_to_sym")) {
@@ -12965,7 +12973,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 	case 20:
 		if alEqual(rtName, "rt_b_recv_stash_take") {
 			return 0
-		} else if (alEqual(rtName, "rt_b_slice_to_string") ||
+		} else if (alEqual(rtName, "rt_b_shm_ring_attach") ||
+			alEqual(rtName, "rt_b_slice_to_string") ||
 			alEqual(rtName, "rt_b_slice_to_symbol") ||
 			alEqual(rtName, "rt_b_string_downcase")) {
 			return 1
@@ -32387,6 +32396,10 @@ func xaBeA64RtDataGlobalsBase() any {
 		[]any{alSym("u64"), 0},
 		[]any{alSym("lbl"), "rt_unix_fd_tab"},
 		[]any{alSym("zeros"), 32768},
+		[]any{alSym("lbl"), "rt_shm_generation"},
+		[]any{alSym("u64"), 0},
+		[]any{alSym("lbl"), "rt_shm_tab"},
+		[]any{alSym("zeros"), 2048},
 		[]any{alSym("lbl"), "rt_proc_lock"},
 		[]any{alSym("u64"), 0},
 		[]any{alSym("lbl"), "rt_proc_generation"},
