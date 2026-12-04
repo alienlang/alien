@@ -1,0 +1,82 @@
+#!/usr/bin/env alien-run
+;;; Regression coverage for the formatter, renderer and runner hot paths.
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Print a named regression result without losing subsequent checks on failure.
+(def- tp-check ((ok bool) (name str)) -> bool !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
+
+;; Exercise actual emission so a bug in CST trivia attachment cannot hide behind unchanged source.
+(def- tp-fmt ((fmt str) (dir str)) -> bool (!fs !exec)
+  (let* ((path (sh/path-join dir "quotes.aln"))
+         (src (cat "#!/usr/bin/env alien-run\n(def pack ()\n  (let ((a 1))\n"
+                "    (let ((b (list ' ; first\n                    ` ; second\n"
+                "                    #(x ; nested\n                      '(y . z)) ; after\n"
+                "                    \"string; not a comment\"\n                    |a;b|)))\n"
+                "      (list a b))))\n"))
+         (expected (cat "#!/usr/bin/env alien-run\n(def pack ()\n  (let* ((a 1)\n"
+                     "         (b (list ' ; first\n                   ` ; second\n"
+                     "                   #(x ; nested\n                     '(y . z)) ; after\n"
+                     "                   \"string; not a comment\"\n                   |a;b|)))\n"
+                     "    (list a b)))\n"))
+         (_written (write-file path src))
+         (r (sh/exec-cmd (list fmt path) "")))
+    (and (fx= (at r 0) 0) (equal (at r 1) expected) (equal (at r 2) ""))))
+
+;; Check two rewritten siblings, a quoted match and dotted datum, and casing after escaped strings.
+(def- tp-render ((render str) (dir str)) -> bool (!fs !exec)
+  (let* ((path (sh/path-join dir "matches.aln"))
+         (src (cat "(def sample ((x i64))\n  (vec (match x (0 \"αa\\\"b\") (else \"βb\"))\n"
+                "    (match x (1 \"γc\") (else \"δd\"))\n"
+                "    '(match datum (else keep))\n    '(left . right)))\n\n"
+                ";; Widget docs.\n(data Widget (Ready) (Payload (value i64)))\n"))
+         (_written (write-file path src))
+         (r (sh/exec-cmd (list render "--lang" "js" path) ""))
+         (out (at r 1)))
+    (and (fx= (at r 0) 0) (equal (at r 2) "")
+         (s/contains out "return \"αa\\\"b\";\n      }\n      return \"βb\";")
+         (s/contains out "return \"γc\";\n      }\n      return \"δd\";")
+         (s/contains out "[sym(\"match\"), sym(\"datum\"), [sym(\"else\"), sym(\"keep\")]],\n    cons(sym(\"left\"), sym(\"right\"))")
+         (s/contains out "/** Widget docs. */\n/** @typedef {{ tag: \"Ready\" } | { tag: \"Payload\", value: bigint }} Widget */"))))
+
+;; Verify import discovery keys a cached script on module content even through alternate spellings.
+(def- tp-import ((run str) (dir str)) -> bool (!fs !exec)
+  (let* ((lib (sh/path-join dir "mod"))
+         (cache (sh/path-join dir "cache"))
+         (path (sh/path-join dir "entry.aln"))
+         (dep (sh/path-join lib "answer.aln"))
+         (cmd (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_NO_CACHE" run "--lib-dir" lib "--cache-dir" cache path))
+         (body "(def xa-cli-main () !io (print (answer-value)) 0)\n")
+         (_made (sys-mkdir lib))
+         (_dep1 (write-file dep "(module answer (export answer-value) (def answer-value () 7))\n"))
+         (_upper (write-file path (cat "(ImPoRt answer)\n" body)))
+         (r1 (sh/exec-cmd cmd ""))
+         (_dep2 (write-file dep "(module answer (export answer-value) (def answer-value () 9))\n"))
+         (r2 (sh/exec-cmd cmd ""))
+         (_bar (write-file path (cat "(|im\\port| answer)\n" body)))
+         (r3 (sh/exec-cmd cmd ""))
+         (_dep3 (write-file dep "(module answer (export answer-value) (def answer-value () 11))\n"))
+         (r4 (sh/exec-cmd cmd "")))
+    (and (fx= (at r1 0) 0) (equal (at r1 1) "7\n")
+         (fx= (at r2 0) 0) (equal (at r2 1) "9\n")
+         (fx= (at r3 0) 0) (equal (at r3 1) "9\n")
+         (fx= (at r4 0) 0) (equal (at r4 1) "11\n"))))
+
+;; Run the regressions with the native binaries from the repository build, in private scratch.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((build (sh/abs-path "build"))
+         (fmt (sh/path-join build "alien-fmt"))
+         (render (sh/path-join build "alien-render"))
+         (run (sh/path-join build "alien-run")))
+    (if (not (and (sh/exec-p fmt) (sh/exec-p render) (sh/exec-p run)))
+      (progn (print-err "[FAIL] build alien-fmt, alien-render and alien-run before running this test") 1)
+      (let ((dir (sh/mktemp-dir "alien-tool-perf")))
+        (if (null dir)
+          (progn (print-err "[FAIL] could not create scratch directory") 1)
+          (let* ((f (tp-check (tp-fmt fmt dir) "formatter preserves quote and dotted-tail trivia while rewriting"))
+                 (v (tp-check (tp-render render dir) "renderer preserves live matches, quoted data, casing and UTF-8"))
+                 (r (tp-check (tp-import run dir) "runner invalidates transitive cache for mixed-case and escaped import"))
+                 (clean (sh/rm-rf dir)))
+            (if (and f v r clean) 0 1)))))))

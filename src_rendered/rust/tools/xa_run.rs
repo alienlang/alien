@@ -1791,27 +1791,38 @@ pub fn xar_import_at_p(s: String, i: i64, n: i64) -> bool {
     )
 }
 
-/// Conservative prescan for any potential import form or '|'/'\' escape that requires full parsing.
-pub fn xar_may_have_import_loop(s: String, i: i64, n: i64) -> bool {
-    if (i >= n) {
-        None
-    } else if al_truthy(xar_import_at_p(s, i, n)) {
-        true
-    } else if (al_at(s, i) == 124) {
-        true
-    } else if (al_at(s, i) == 92) {
-        true
+/// Probe only possible initial bytes of a mixed-case import token, skipping intervening bytes natively.
+// local
+fn xar_find_import_loop(s: String, i: i64, n: i64, initial: i64) -> bool {
+    let p = bytes_find_byte(s, i, initial);
+    if (p >= 0) {
+        if (al_wrap((p + 6)) <= n) {
+            al_or(xar_import_at_p(s, p, n), || xar_find_import_loop(s, al_wrap((p + 1)), n, initial))
+        } else {
+            None
+        }
     } else {
-        xar_may_have_import_loop(s, al_wrap((i + 1)), n)
+        None
     }
 }
 
-/// Return true if source text could contain an (import ...) form and needs AST import scanning.
+/// Fall back to AST scanning on any case of `import` or a possible escaped symbol.
 pub fn xar_may_have_import_p(s: Val) -> bool {
-    if s.is_none() {
-        None
+    if (!s.is_none()) {
+        if (bytes_find_byte(s, 0, 124) >= 0) {
+            true
+        } else {
+            if (bytes_find_byte(s, 0, 92) >= 0) {
+                true
+            } else {
+                {
+                    let n = s.len();
+                    al_or(xar_find_import_loop(s, 0, n, 105), || xar_find_import_loop(s, 0, n, 73))
+                }
+            }
+        }
     } else {
-        xar_may_have_import_loop(s, 0, s.len())
+        None
     }
 }
 
