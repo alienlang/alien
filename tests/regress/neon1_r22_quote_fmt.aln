@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verify format-sexp quote shorthand parity across native, eval, AIR-H, and AIR-L.
+
+;; Format proper 2-element quotes, nested quotes, and non-shorthand quote forms.
+(def main ()
+  (list (format-sexp '(quote a))
+        (format-sexp '''a)
+        (format-sexp '(quote))
+        (format-sexp '(quote a b))
+        (format-sexp '(quote . a))))

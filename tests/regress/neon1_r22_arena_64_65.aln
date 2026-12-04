@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verify 64-deep with-arena nesting succeeds and 65-deep traps across native, eval, AIR-H, and AIR-L.
+
+;; Recursively enter n nested with-arena regions.
+(def nest-arena ((n i64)) -> i64
+  (if (<= n 0)
+    1
+    (with-arena (nest-arena (- n 1)))))
+
+;; Confirm depth 64 succeeds with ok and depth 65 traps with err.
+(def main () !try
+  (list (at (xa-try (lambda () (nest-arena 64))) 0)
+        (at (xa-try (lambda () (nest-arena 65))) 0)))

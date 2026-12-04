@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verify pmap, pmap-vec, and pfold parity across native, eval, AIR-H, and AIR-L.
+
+;; Exercise pmap, pmap-vec, and pfold over lists, vectors, packed i64-vecs, and empty collections.
+(def main () !actors
+  (let ((a (pmap (lambda (x) (+ x 1)) '(1 2 3 4)))
+        (b (pmap (lambda (x) x) nil))
+        (c (pmap-vec (lambda (x) (* x 2)) #(3 4 5)))
+        (d (pmap-vec (lambda (x) x) #()))
+        (e (pfold (lambda (x) (* x x)) (lambda (u v) (+ u v)) 0 '(1 2 3 4)))
+        (f (pfold (lambda (x) (+ x 10)) (lambda (u v) (+ u v)) 0 #(1 2 3)))
+        (g (pfold (lambda (x) x) (lambda (u v) (+ u v)) 0 (i64-vec-from-list '(5 6 7))))
+        (h (pfold (lambda (x) x) (lambda (u v) (+ u v)) 99 nil)))
+    (list a b c d e f g h)))

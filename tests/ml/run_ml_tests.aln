@@ -130,15 +130,19 @@
 (def ml-modes ()
   (list 'o1 'o2 'o1gc))
 
-;; Run file's main in every mode of modes with optional extra flags, requiring marker.
-(def run-modes (repo-dir alien label file extra marker modes tally) (!io !exec)
+;; Run the named entry point in every requested mode, requiring its success marker.
+(def- run-entry-modes (repo-dir alien label file entry extra marker modes tally) (!io !exec)
   (if (null modes)
     tally
     (let* ((m (car modes))
            (argv (append (cons alien (mode-flags m))
-                         (append extra (list "--lib-dir" "lib" "--file" file "--run" "main")))))
-      (run-modes repo-dir alien label file extra marker (cdr modes)
-                 (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
+                         (append extra (list "--lib-dir" "lib" "--file" file "--run" entry)))))
+      (run-entry-modes repo-dir alien label file entry extra marker (cdr modes)
+                       (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
+
+;; Run a regular test's main in every requested mode, requiring its success marker.
+(def run-modes (repo-dir alien label file extra marker modes tally) (!io !exec)
+  (run-entry-modes repo-dir alien label file "main" extra marker modes tally))
 
 ;; Build a temporary pure probe source verifying all 4 M0 modules compile and run under --caps none.
 (def m0-pure-probe-src ()
@@ -611,10 +615,11 @@
         nil
         "M8_RT_HARDENING_ALL_PASSED"
         (ml-modes))
-      (run-modes repo-dir
+      (run-entry-modes repo-dir
         alien
         "m8_llama_test"
         "tests/ml/m8_llama_test.aln"
+        "xa-cli-main"
         nil
         "M8_LLAMA_ALL_PASSED"
         (ml-modes))
