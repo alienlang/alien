@@ -429,7 +429,7 @@ This example serves one SSE event over loopback and decodes the chunked response
 (import acr_http :as http)
 
 ;; Write one SSE event and finish the chunked response.
-(def- events ((request map)) -> map !io
+(def- events ((request map)) -> map (!io !actors)
   (let ((stream (http/acr-http-stream-start request 200
                   (map "content-type" "text/event-stream"))))
     (if (http/acr-http-stream-chunk stream "data: ready\n\n")

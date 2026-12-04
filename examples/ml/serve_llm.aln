@@ -1,9 +1,8 @@
-;;; examples/ml/serve_llm.aln -- Supervised green-actor HTTP/1.1 + SSE LLM server
-;;; with OpenAI-subset endpoints, real Coordinator Actor protocol, bounded queue
-;;; returning HTTP 429, streaming SSE with client disconnect cancel, and
-;;; byte-matching deterministic generation via a compact tokenizer + generator.
+;;; examples/ml/serve_llm.aln -- OpenAI-subset HTTP/1.1 and SSE self-test under ACR.
+;;; Starts an ephemeral listener and checks the endpoints with a deterministic toy generator.
+;;; It does not load a model or exercise the live inference scheduler or KV cache.
 ;;;
-;;; Compile: build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main
+;;; Run: build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main
 
 (import acr_http :as http)
 (import exp.str :as strx)
@@ -245,15 +244,15 @@
                 "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"n\":2}")))
       (assert-st "n:2 400" (and (mapp r7) (fx= (get r7 ':status) 400)))
       (print "  [OK] hostile 400 (unsupported n: 2)"))
-    ;; Verify /health reports active_reqs == 0 and zero leaked KV blocks
+    ;; Health counters are a fixed fixture, not measurements from an inference engine.
     (let ((rh (http/acr-http-get "127.0.0.1" port "/health")))
       (assert-st "post-test health 200" (fx= (get rh ':status) 200))
       (let* ((hbody (get rh ':body))
              (hdec (j/decode hbody))
              (hobj (cdr hdec))
              (hactive (get hobj "active_requests")))
-        (assert-st "active_reqs == 0" (fx= hactive 0))
-        (print "  [OK] /health reports active_reqs == 0, zero leaked KV blocks")))
+        (assert-st "fixture active_requests == 0" (fx= hactive 0))
+        (print "  [OK] /health returns the expected fixture counters")))
     ;; Stop HTTP server
     (http/acr-http-stop srv)
     (print "SERVE_LLM_SELF_TEST_PASSED")

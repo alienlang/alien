@@ -497,6 +497,7 @@ build/alien --file your_app.aln --render compact --render-out app_compact.aln  #
 
 # Standalone alien-render
 build/alien-render --file app.aln --lang rust --annotate --out app_review.rs --stats
+build/alien-render --file examples/hello_pure.aln --lang cpp --out hello_pure.cpp
 ```
 
 ### Supported Targets & Options
@@ -508,9 +509,10 @@ build/alien-render --file app.aln --lang rust --annotate --out app_review.rs --s
   - `rust` (`rs`): Rust-style view
   - `go` (`golang`): `gofmt`-clean Go with sealed-interface ADTs, generics, and multi-value returns
   - `erl` (`erlang`): Idiomatic Erlang with `-module`/`-export`/`-record`, tagged-tuple ADTs, single-assignment scoping, and native `spawn`/`!`/`receive ... after` actors
+  - `cpp` (`c++`, `cxx`): C++20 via standalone `alien-render --lang` only. Review views of modules with imports or unsupported forms are not guaranteed to compile as standalone translation units.
   - `compact` (`alien`): Canonical 1-token Alien (`--render compact` only canonicalizes provably identical aliases)
-- **Docblock preservation**: All six human targets automatically preserve contiguous Alien `;;` docblock comments directly above top-level and module-level declarations as native doc comments (`#` in Python, `/** ... */` in JS/TS, `///` in Rust, `//` in Go, `%%` in Erlang), while ignoring file banners and `;;; ====` section dividers.
-- **Options**: `--annotate` emits original Alien signature comments (`# Alien:` / `// Alien:` / `% Alien:` / `; Alien:`) above top-level definitions; `--stats` prints renderer statistics; `--self-test` runs Python `ast.parse`, Node `--check`, `gofmt -e`, `erlc` (when present), structural Erlang, docblock, and compact round-trip checks (skipping missing optional tools with `[SKIP]`).
+- **Docblock preservation**: The renderer carries contiguous Alien `;;` docblocks directly above top-level and module-level declarations into the review views, while ignoring file banners and `;;; ====` section dividers.
+- **Options**: `--annotate` emits original Alien signature comments (`# Alien:` / `// Alien:` / `% Alien:` / `; Alien:`) above top-level definitions; `--stats` prints renderer statistics; `--self-test` runs Python `ast.parse`, Node `--check`, `gofmt -e`, `erlc`, and C++20 `g++` checks when present, plus structural Erlang, docblock, and compact round-trip checks (skipping missing optional tools with `[SKIP]`).
 
 ### Semantics-Preserving Review Helpers
 
@@ -623,7 +625,7 @@ All 14 native tools are written in pure-by-default Alien, compile to zero-libc s
 | `alien-opt` | [`tools/xa_opt.aln`](../tools/xa_opt.aln) | Proof-carrying parallel E-Graph AST optimizer: `--file <in.aln>`, `--out <out.aln>`, `--lib-dir <dir>` (repeatable), `--emit-lean-proof <out.lean>`, `--laws <laws.aln>`, `--iters <N>` (default `4`), `--node-cap <N>` (default `250`), `--stats`, `--list-builtin-laws`, `--list-builtin-law-definitions`, `--self-test`. |
 | `alien-lean` | [`tools/xa_lean.aln`](../tools/xa_lean.aln) | Mechanized pure Alien -> Lean 4 extractor: `--file <in.aln>`, `--out <out.lean>`, `--module <Name>` (default `AlienExtracted`), `--lean <path>`, `--jobs <1..16>` (default `6`), `--stats`, `--self-test`. |
 | `alien-verify` | [`tools/xa_verify.aln`](../tools/xa_verify.aln) | Zero-dependency native certifying formal verifier (0 Lean, 0 Python, 0 libc): `--file <path>`, `--equiv-orig <orig.aln>`, `--json`, `--stats`, `--self-test` (16 checks). |
-| `alien-render` | [`tools/xa_render.aln`](../tools/xa_render.aln) | Code-review & compact Alien renderer (with `;;` docblock preservation): `--file <in.aln>` (or positional), `--lang py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|go\|golang\|erl\|erlang\|compact\|alien`, `--out <file>`, `--annotate`, `--stats`, `--self-test`. |
+| `alien-render` | [`tools/xa_render.aln`](../tools/xa_render.aln) | Code-review & compact Alien renderer (with `;;` docblock preservation): `--file <in.aln>` (or positional), `--lang py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|go\|golang\|erl\|erlang\|cpp\|c++\|cxx\|compact\|alien`, `--out <file>`, `--annotate`, `--stats`, `--self-test`. |
 | `alien-fmt` | [`tools/xa_fmt.aln`](../tools/xa_fmt.aln) | Comment-preserving formatter, macro folder & discoverer: `-i`/`--in-place`, `--check`, `--no-letstar`, `--no-thread`, `--no-cond`, `--no-and`, `--fold-macros`, `--fold-discovered`, `--discover-macros`, `--discover-higher-order`, `--discover-prefix <pfx>`, `--discover-min-gain <n>`, `--discover-max <n>`, `--self-test` (177 cases), `--` before filenames that start with a dash. |
 | `alien-eval` | [`tools/xa_eval_ext.aln`](../tools/xa_eval_ext.aln) | Self-hosted reference evaluator/interpreter (full parity with all 6 pure stdlib helpers, nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), parameterized containers, explicit fn type/effect params, `(? T)`/`opt:*`, `(tuple ...)`/`tup:N`, `(future T)`, `(values ...)` + typed `bind`/`lambda` runtime guards, effect-polymorphic defs, and `(type ...)` aliases, with the compiler's static `match`/`recv-match` validation run on the whole program, dead code included, before evaluation): `--eval-file <path>` (`--call <fn>`, `--args <sexp>`) or `--eval <expr>`; both accept `--raw` and `--check-contracts`. Use `--self-test` for the built-in suite. Modules must be defined in the same input; `alien-eval` does not resolve imports from `lib/`. |
 | `alien-ir-verify` | [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln) | AIR-H/AIR-L/MIR CFG verifier and exhaustive x86-64 encoder cross-checker: `--file <aln>` checks both optimization tiers; `--air-file <dump>` checks an existing AIR module or AIR/MIR dump. Other flags: `--check-encoder`, `--jobs <1..16>` (default `8`), `--compiler <path>`, `--verbose`/`-v`, `--self-test`. |

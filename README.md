@@ -446,8 +446,8 @@ On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/
 make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3) + all 14 native tools
 make examples     # Compile & run the core examples (Alien-ML runs separately)
 make test         # Run all 24 test phases + tool self-tests (zero Python)
-make test-acr     # Run the strict x86-64 ACR actor suite (119 checks)
-make test-acr-a64 # Run 29 AArch64 ACR checks under QEMU (`/usr/local/bin/qemu-aarch64`)
+make test-acr      # Run the strict x86-64 ACR actor suite
+make test-acr-a64  # Run the AArch64 ACR suite under QEMU
 make check        # Full gate: test + examples + verify (Lean 4 proofs)
 ```
 

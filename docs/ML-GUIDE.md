@@ -17,7 +17,7 @@ Modern ML engineering splits one problem across four incompatible worlds: Python
 | **PyTorch Developers** | `nn` / `ops` (`F`) / `AdamW`, pure functional `value-and-grad` & `grad(grad(f))` on arbitrary PyTrees, HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA, strict `.safetensors` interchange, Python views via `alien-render --lang py` | [Track 1: PyTorch Developers](#track-1-for-pytorch-developers) & [GPT-2, Llama-3 & LoRA](#huggingface-gpt-2-llama-3qwen-bpe-kv-cache-and-lora-m7c--m8-llama) |
 | **GPU Kernel Hackers** | Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying Triton-like `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, 32-bank SMEM analysis, C++20 views via `alien-render --lang cpp` | [Track 2: GPU Kernel Hackers](#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2-m7a--m7b) & [Certifying Tile GPU DSL](#certifying-triton-like-tile-gpu-dsl-expmltriton--deftile) |
 | **Distributed Systems Engineers** | Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2`, transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP & `2x2` DPxTP | [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers) |
-| **Verification & Performance Engineers** | 123 Lean 4 `0 sorry` theorems (1,066 VCs, 811 kernel certs), 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, TSan/ASan/UBSan/DST hardening, AVX-512F 233 GF/s benchmarks, and M9 inference/RLVR preview | [M8 Full-Stack Verifiability](#m8-full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks-perf-swarm-r1--recsysm7r2) & [M9 Preview](#preview-m9-full-stack-inference-and-closed-loop-rlvr) |
+| **Verification & Performance Engineers** | 123 Lean 4 `0 sorry` theorems (1,066 VCs, 811 kernel certs), 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, TSan/ASan/UBSan/DST hardening, AVX-512F 233 GF/s benchmarks, and M9 inference/RLVR preview | [M8 Full-Stack Verifiability](#m8-full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks-perf-swarm-r1--recsysm7r2) & [M9 Verification](#inference-and-recsys-verification-m9) |
 | **GPU Infrastructure / Ops** | Turnkey `sm_80+` silicon runbook, NCCL multi-GPU launch commands, runtime `INFO` telemetry, honest certification boundary | [Turnkey NVIDIA GPU Runbook](#turnkey-nvidia-gpu-runbook-sm_80) |
 
 ---
@@ -43,7 +43,7 @@ The examples in this guide come from six runnable scripts in [`examples/ml/guide
 ./build/alien-render --lang cpp --file lib/exp/ml/flash_attn.aln
 ```
 
-`auto` keeps this quickstart usable on a CPU-only host. In the example outputs below, the compiler's build line and the native runner's printed return value (`0` for the daemon-backed scripts) are omitted.
+`auto` keeps the CUDA guide example usable on a CPU-only host. In the example outputs below, the compiler's build line and the native runner's printed return value (`0` for the daemon-backed scripts) are omitted. Numeric output can vary by backend. Rendered snippets are illustrative excerpts; use the commands to see the current renderer output.
 
 Pure modules (autograd, layers, optimizer math, kernel parser/verifier, SIMT simulator, PTX emitter) compile with zero capabilities (`--caps none`):
 
@@ -225,11 +225,11 @@ def main() -> int:
 #### Real Observed Output (`guide_01_minigpt.aln`)
 
 ```text
-step 1/20 loss=3.2805025577545166
-step 5/20 loss=0.965681254863739
-step 10/20 loss=0.26751136779785156
-step 15/20 loss=0.0385507307946682
-step 20/20 loss=0.014188561588525772
+step 1/20 loss=3.2805023193359375
+step 5/20 loss=0.9656803607940674
+step 10/20 loss=0.2675437927246094
+step 15/20 loss=0.038554832339286804
+step 20/20 loss=0.014190285466611385
 GUIDE_01_OK
 ```
 
@@ -446,7 +446,7 @@ And here is the driver pipeline in `guide_03_custom_kernel.aln` rendered verbati
 Running `guide_03_custom_kernel.aln` produces:
 
 ```text
-"ptx_bytes=6208 out0=0.1648932844400406 GUIDE_03_OK"
+"ptx_bytes=5813 out0=0.1648932844400406 GUIDE_03_OK"
 ```
 
 Here are verbatim excerpts of the **real PTX 7.0 (`sm_80`)** emitted by `ptx/emit-ptx` for `swish-gate-row` (showing the frozen `(ptr, len)` launch ABI, `.shared` array, non-trapping OOB `red.global.or.b32`, explicit `fma.rn.f32`, `shfl.sync.down.b32`, `bar.sync 0`, `rsqrt.approx.f32`, and `ex2.approx.f32`):
@@ -930,7 +930,7 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
 - **Static Nested-PyTree Donation Verification (`lib/exp/ml/pytree_uniq.aln`)**:
   - Deterministic `pytree-flatten` / `pytree-unflatten` plus `plan-pytree-donation` and the staged `(with-donated-pytree ...)` macro statically and dynamically reject `ERR_DOUBLE_DONATE`, `ERR_ALIAS_LIVE_INPUT`, and `ERR_USE_AFTER_DONATE` before any buffer is overwritten.
 
-Here are verbatim C++20 functions from [`lib/exp/ml/flash_attn.aln`](../lib/exp/ml/flash_attn.aln) rendered via `./build/alien-render --lang cpp --file lib/exp/ml/flash_attn.aln` (the entire 1,335-line rendered file passes `g++ -std=c++20 -fsyntax-only` cleanly):
+Example C++20 renderings from [`lib/exp/ml/flash_attn.aln`](../lib/exp/ml/flash_attn.aln) are shown below. The complete current output of `./build/alien-render --lang cpp --file lib/exp/ml/flash_attn.aln` can be checked with `g++ -std=c++20 -fsyntax-only`:
 
 ```cpp
 // Rendered directly via: ./build/alien-render --lang cpp --file lib/exp/ml/flash_attn.aln
@@ -1302,14 +1302,18 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 
 ---
 
-## Preview: M9 Full-Stack Inference and Closed-Loop RLVR
+## Inference and RecSys Verification (M9)
 
-The approved **M9 (`exp.ml.infer`)** architecture extends Alien-ML into a unified, formally verified LLM serving and post-training binary with zero Python and zero serialization between training and serving. Full specification and design details live in [`docs/EXP-ML-INFER.md`](EXP-ML-INFER.md):
+Run from the repository root with the Alien toolchain built:
 
-- **Zero-Serialization Shared-Slot Live Train <-> Serve**: Trainer (`autograd`/`optim`/`lora`) and inference engine (`infer_engine`) share root-epoch-pinned (`EPOCH_KEEP`) tensor handles via generation-stamped `WeightSnapshot` and `AdapterSnapshot` descriptors, eliminating `.safetensors` disk round-trips and mid-stream weight tearing.
-- **Formally Verified PagedAttention & Quantized Decode**: Pure `--caps none` 2-phase block table + leaf-only LRU radix prefix cache (`kv_pager.aln`), `q8_0` / `q8_vnni` (`vpdpbusd`) / `q4_g32/64/128` quantized GEMM, ragged `PAGED_ATTN`, and certified `deftile` PTX kernels (`tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`).
-- **Multi-Tenant Zero-Copy LoRA Hot-Swapping & Closed-Loop Online RLVR/GRPO**: Single-binary prefill-once + `pager-fork-seq` copy-on-write rollouts, bounded `--caps none` deterministic grading, GRPO with Schulman `k3` KL against the frozen base policy, and live adapter publishing over `lib/acr_http.aln` OpenAI-compatible SSE endpoints.
-- **34 Planned Lean 4 `0 sorry` Serving Theorems**: `verify_paged_kv.aln` (18 theorems covering block/slot bounds, GQA mapping, CoW exclusivity, conservation, and fork/truncation deltas) and `verify_infer.aln` (16 theorems covering Q8/Q4 packing bounds, VNNI chunk overflow safety, speculative cursor conservation, and grammar/sampling invariants).
+```bash
+PATH="$PWD/build:$PATH" ./tests/ml/run_ml_tests.aln m9
+./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main
+```
+
+`m9` runs the RecSys, formal paging, quantization, sampling/speculative decoding, Round 4 regression, and serving suites at `-O1`, `-O2`, and `-O1` with a 64 KiB heap. The formal suite needs Lean 4 and verifies 35 theorems (18 in `verify_paged_kv.aln` and 17 in `verify_infer.aln`). The daemon-backed tests need a C11 compiler, and the quantization suite requires the sanitizer compiler and CUDA `ptxas` at the paths specified in [`m9_quant_paged_test.aln`](../tests/ml/m9_quant_paged_test.aln). These checks do not require physical CUDA hardware.
+
+`serve_llm.aln` is a local HTTP/SSE self-test with a deterministic toy generator, not a model server. The live engine is tested separately in [`m9_serve_e2e_test.aln`](../tests/ml/m9_serve_e2e_test.aln). Closed-loop RLVR and the expanded JSON proof certificate remain part of the [inference design](EXP-ML-INFER.md).
 
 ---
 
@@ -1340,7 +1344,8 @@ command -v ptxas && ptxas --version
 # 2. Build Alien toolchain (if not already built)
 make all
 
-# 3. Run the CUDA/GPU ML test suite, full ML suite, or turnkey M8 proof certificate
+# 3. Put the native script runner on PATH, then choose a test target
+export PATH="$PWD/build:$PATH"
 ./tests/ml/run_ml_tests.aln cuda
 ./tests/ml/run_ml_tests.aln all
 ./tests/ml/run_ml_tests.aln verify --cert /tmp/ml_verify_cert.json
