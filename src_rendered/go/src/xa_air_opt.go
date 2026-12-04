@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 374 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 375 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2017,9 +2017,29 @@ func xaAirOptHApplyEdgePfacts(bparams any, pm any, fm any) any {
 	}
 }
 
+// Propagates (kind pair) up the h.car/h.cdr provenance chain once a child value is proven non-nil.
+func xaAirOptHAddCarcdrParents(v any, carcdrM any, fm any, steps any) any {
+	if ((steps >= 16) || (alLen(carcdrM) == 0)) {
+		return fm
+	} else {
+		p := alGet(carcdrM, v)
+		if (p == nil) {
+			return fm
+		} else {
+			return xaAirOptHAddCarcdrParents(
+				p,
+				carcdrM,
+				xaAirOptFmapAdd(fm, p, []any{"kind", "pair"}),
+				alWrap((steps + 1)),
+			)
+		}
+	}
+}
+
 // Refines a single-predecessor block's entry fact-map along the true edge of an h.is or h.null? branch,
-// and records internal `non-nil` along the false edge of an h.null? branch.
-func xaAirOptHBranchEdgeFact(predBlk any, curBname any, condM any, fm any) any {
+// records internal `non-nil` along the false edge of an h.null? branch, and propagates (kind pair)
+// up any h.car/h.cdr provenance chain when a value is proven non-nil.
+func xaAirOptHBranchEdgeFact(predBlk any, curBname any, condM any, carcdrM any, fm any) any {
 	term := xaAirBlkTerm(predBlk)
 	if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "br")) {
 		targs := xaAirTermArgs(term)
@@ -2035,10 +2055,16 @@ func xaAirOptHBranchEdgeFact(predBlk any, curBname any, condM any, fm any) any {
 			} else if alEqual(curBname, tName) {
 				if alEq(alHead(ci), alSym("is")) {
 					kf := xaAirOptHKindToFact(nth(1, ci))
+					vn := nth(2, ci)
 					if (kf == nil) {
 						return fm
 					} else {
-						return xaAirOptFmapAdd(fm, nth(2, ci), kf)
+						fm1 := xaAirOptFmapAdd(fm, vn, kf)
+						if alTruthy(xaAirOptHFactsNonNilP([]any{kf})) {
+							return xaAirOptHAddCarcdrParents(vn, carcdrM, fm1, 0)
+						} else {
+							return fm1
+						}
 					}
 				} else if alEq(alHead(ci), alSym("null")) {
 					return xaAirOptFmapAdd(fm, nth(1, ci), []any{"tag", 7})
@@ -2046,7 +2072,9 @@ func xaAirOptHBranchEdgeFact(predBlk any, curBname any, condM any, fm any) any {
 					return fm
 				}
 			} else if (alEqual(curBname, fName) && alEq(alHead(ci), alSym("null"))) {
-				return xaAirOptFmapAdd(fm, nth(1, ci), "non-nil")
+				vn := nth(1, ci)
+				fm1 := xaAirOptFmapAdd(fm, vn, "non-nil")
+				return xaAirOptHAddCarcdrParents(vn, carcdrM, fm1, 0)
 			} else {
 				return fm
 			}
@@ -2311,8 +2339,8 @@ func xaAirOptHInterPredsMeta(rpreds any, exitMetaM any, cur any) any {
 }
 
 // Intra-block AIR-H fact propagation: elides redundant h.check, folds h.is/h.null?, proves shr1+small-const
-// fixnum ops, and snapshots pre-h.catch.enter facts so post-catch checks never leak into handlers.
-func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, cintM any, shr1M any, subst any, preFm any, preChk any, hasCe any, acc any, chg any) any {
+// fixnum ops, tracks h.car/h.cdr provenance, and snapshots pre-h.catch.enter facts.
+func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, carcdrM any, cintM any, shr1M any, subst any, preFm any, preChk any, hasCe any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{
 			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(),
@@ -2326,6 +2354,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 			preFm,
 			preChk,
 			hasCe,
+			carcdrM,
 		}
 	} else {
 		orig := alVecRef(insts, i)
@@ -2366,6 +2395,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 						fm,
 						chkM,
 						condM,
+						carcdrM,
 						cintM,
 						shr1M,
 						nsubst,
@@ -2387,6 +2417,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 						nfm,
 						chkM,
 						condM,
+						carcdrM,
 						cintM,
 						shr1M,
 						subst,
@@ -2404,7 +2435,18 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 				nins := func() any { if alTruthy(fchg) { return xaAirMkInst(dsts, op, args, nfacts, src, attrs) }; return ins0 }()
 				fm1 := xaAirOptFmapAddList(fm, d0, nfacts)
 				xvar := func() any { if alEq(xaAirVOpTag(xOp), alSym("var")) { return xaAirVOpArg1(xOp) }; return nil }()
-				fm2 := func() any { if (stringp(xvar) && (!(kf == nil))) { return xaAirOptFmapAdd(fm1, xvar, kf) }; return fm1 }()
+				fm2 := func() any {
+					if (stringp(xvar) && (!(kf == nil))) {
+						fm2a := xaAirOptFmapAdd(fm1, xvar, kf)
+						if alTruthy(xaAirOptHFactsNonNilP([]any{kf})) {
+							return xaAirOptHAddCarcdrParents(xvar, carcdrM, fm2a, 0)
+						} else {
+							return fm2a
+						}
+					} else {
+						return fm1
+					}
+				}()
 				nchk := func() any { if stringp(xvar) { return xaAirOptFmapPutOnce(chkM, xaAirOptHChkKey(xvar, kind), []any{d0}) }; return chkM }()
 				return xaAirOptHFactsInsts(
 					insts,
@@ -2413,6 +2455,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					fm2,
 					nchk,
 					condM,
+					carcdrM,
 					cintM,
 					shr1M,
 					subst,
@@ -2436,6 +2479,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					fm,
 					chkM,
 					condM,
+					carcdrM,
 					cintM,
 					shr1M,
 					subst,
@@ -2454,6 +2498,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					fm,
 					chkM,
 					condM,
+					carcdrM,
 					cintM,
 					shr1M,
 					subst,
@@ -2472,6 +2517,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					fm,
 					chkM,
 					ncond,
+					carcdrM,
 					cintM,
 					shr1M,
 					subst,
@@ -2494,6 +2540,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					fm,
 					chkM,
 					condM,
+					carcdrM,
 					cintM,
 					shr1M,
 					subst,
@@ -2512,6 +2559,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					fm,
 					chkM,
 					condM,
+					carcdrM,
 					cintM,
 					shr1M,
 					subst,
@@ -2530,6 +2578,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					fm,
 					chkM,
 					ncond,
+					carcdrM,
 					cintM,
 					shr1M,
 					subst,
@@ -2568,7 +2617,18 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 			fchg := ((!(alEqual(nfacts, facts0))) || (!(alEqual(nattrs, attrs))))
 			nins := func() any { if alTruthy(fchg) { return xaAirMkInst(dsts, op, args, nfacts, src, nattrs) }; return ins0 }()
 			fm1 := func() any { if stringp(d0) { return xaAirOptFmapAddList(fm, d0, nfacts) }; return fm }()
-			fm1p := func() any { if stringp(refPairV) { return xaAirOptFmapAdd(fm1, refPairV, []any{"kind", "pair"}) }; return fm1 }()
+			fm1p := func() any {
+				if stringp(refPairV) {
+					return xaAirOptHAddCarcdrParents(
+						refPairV,
+						carcdrM,
+						xaAirOptFmapAdd(fm1, refPairV, []any{"kind", "pair"}),
+						0,
+					)
+				} else {
+					return fm1
+				}
+			}()
 			nfm := func() any {
 				if (alEqual(opstr, "h.refine") &&
 					stringp(d0) &&
@@ -2577,6 +2637,28 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					return xaAirOptFmapAddList(fm1p, d0, xaAirOptFmapGet(fm1p, xaAirVOpArg1(alHead(args))))
 				} else {
 					return fm1p
+				}
+			}()
+			ncarcdr := func() any {
+				if (alTruthy(singleDst) &&
+					stringp(d0) &&
+					(alEqual(opstr, "h.car") || alEqual(opstr, "h.cdr")) &&
+					pairp(args) &&
+					alEq(xaAirVOpTag(nth(0, args)), alSym("var"))) {
+					return alPut(carcdrM, d0, xaAirVOpArg1(nth(0, args)))
+				} else if (alTruthy(singleDst) &&
+					stringp(d0) &&
+					alEqual(opstr, "h.refine") &&
+					pairp(args) &&
+					alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+					p := alGet(carcdrM, xaAirVOpArg1(alHead(args)))
+					if (p == nil) {
+						return carcdrM
+					} else {
+						return alPut(carcdrM, d0, p)
+					}
+				} else {
+					return carcdrM
 				}
 			}()
 			ncint := func() any {
@@ -2615,6 +2697,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 				nfm,
 				chkM,
 				condM,
+				ncarcdr,
 				ncint,
 				nshr1,
 				subst,
@@ -2867,9 +2950,9 @@ func xaAirOptHFindLhBparams(rpo any, blocks any, predsM any, inEdgesM any, rpoNu
 }
 
 // Fast fact-only instruction scan (no IR mutation) used inside the loop-header parameter fact fixpoint.
-func xaAirOptHLhScanInsts(insts any, i any, n any, fm any, condM any, preFm any, hasCe any) any {
+func xaAirOptHLhScanInsts(insts any, i any, n any, fm any, condM any, carcdrM any, preFm any, hasCe any) any {
 	if (i >= n) {
-		return []any{fm, condM, preFm, hasCe}
+		return []any{fm, condM, preFm, hasCe, carcdrM}
 	} else {
 		ins := alVecRef(insts, i)
 		op := xaAirInstOp(ins)
@@ -2886,16 +2969,28 @@ func xaAirOptHLhScanInsts(insts any, i any, n any, fm any, condM any, preFm any,
 			nf := func() any { if (kf == nil) { return facts0 }; return xaAirOptFactsAdd(facts0, kf) }()
 			fm1 := xaAirOptFmapAddList(fm, d0, nf)
 			xop := nth(1, args)
-			fm2 := func() any { if (alEq(xaAirVOpTag(xop), alSym("var")) && (!(kf == nil))) { return xaAirOptFmapAdd(fm1, xaAirVOpArg1(xop), kf) }; return fm1 }()
-			return xaAirOptHLhScanInsts(insts, alWrap((i + 1)), n, fm2, condM, npre, nce)
+			fm2 := func() any {
+				if (alEq(xaAirVOpTag(xop), alSym("var")) && (!(kf == nil))) {
+					xv := xaAirVOpArg1(xop)
+					fm2a := xaAirOptFmapAdd(fm1, xv, kf)
+					if alTruthy(xaAirOptHFactsNonNilP([]any{kf})) {
+						return xaAirOptHAddCarcdrParents(xv, carcdrM, fm2a, 0)
+					} else {
+						return fm2a
+					}
+				} else {
+					return fm1
+				}
+			}()
+			return xaAirOptHLhScanInsts(insts, alWrap((i + 1)), n, fm2, condM, carcdrM, npre, nce)
 		} else if (alEqual(opstr, "h.is") && pairp(dsts) && pairp(args) && pairp(alTail(args))) {
 			xop := nth(1, args)
 			nc := func() any { if alEq(xaAirVOpTag(xop), alSym("var")) { return alPut(condM, d0, []any{alSym("is"), xaAirVOpArg1(nth(0, args)), xaAirVOpArg1(xop)}) }; return condM }()
-			return xaAirOptHLhScanInsts(insts, alWrap((i + 1)), n, fm, nc, npre, nce)
+			return xaAirOptHLhScanInsts(insts, alWrap((i + 1)), n, fm, nc, carcdrM, npre, nce)
 		} else if (alEqual(opstr, "h.null?") && pairp(dsts) && pairp(args)) {
 			xop := nth(0, args)
 			nc := func() any { if alEq(xaAirVOpTag(xop), alSym("var")) { return alPut(condM, d0, []any{alSym("null"), xaAirVOpArg1(xop)}) }; return condM }()
-			return xaAirOptHLhScanInsts(insts, alWrap((i + 1)), n, fm, nc, npre, nce)
+			return xaAirOptHLhScanInsts(insts, alWrap((i + 1)), n, fm, nc, carcdrM, npre, nce)
 		} else {
 			singleDst := (pairp(dsts) && (alTail(dsts) == nil))
 			pf := func() any { if alTruthy(singleDst) { return xaAirOptHDefProvenFact(opstr, args) }; return nil }()
@@ -2916,18 +3011,41 @@ func xaAirOptHLhScanInsts(insts any, i any, n any, fm any, condM any, preFm any,
 					pairp(args) &&
 					alEq(xaAirVOpTag(nth(0, args)), alSym("var")) &&
 					alTruthy(xaAirOptHFactsNonNilP(xaAirOptHOpFacts(nth(0, args), fm2)))) {
-					return xaAirOptFmapAdd(fm2, xaAirVOpArg1(nth(0, args)), []any{"kind", "pair"})
+					xv := xaAirVOpArg1(nth(0, args))
+					return xaAirOptHAddCarcdrParents(xv, carcdrM, xaAirOptFmapAdd(fm2, xv, []any{"kind", "pair"}), 0)
 				} else {
 					return fm2
 				}
 			}()
-			return xaAirOptHLhScanInsts(insts, alWrap((i + 1)), n, fm3, condM, npre, nce)
+			ncarcdr := func() any {
+				if (alTruthy(singleDst) &&
+					stringp(d0) &&
+					(alEqual(opstr, "h.car") || alEqual(opstr, "h.cdr")) &&
+					pairp(args) &&
+					alEq(xaAirVOpTag(nth(0, args)), alSym("var"))) {
+					return alPut(carcdrM, d0, xaAirVOpArg1(nth(0, args)))
+				} else if (alTruthy(singleDst) &&
+					stringp(d0) &&
+					alEqual(opstr, "h.refine") &&
+					pairp(args) &&
+					alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+					p := alGet(carcdrM, xaAirVOpArg1(alHead(args)))
+					if (p == nil) {
+						return carcdrM
+					} else {
+						return alPut(carcdrM, d0, p)
+					}
+				} else {
+					return carcdrM
+				}
+			}()
+			return xaAirOptHLhScanInsts(insts, alWrap((i + 1)), n, fm3, condM, ncarcdr, npre, nce)
 		}
 	}
 }
 
 // Single RPO pass of the loop-header fact-only fixpoint computing block exit fact maps.
-func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, preM any, condM any) any {
+func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, preM any, condM any, carcdrM any) any {
 	if (rpo == nil) {
 		return exitM
 	} else {
@@ -2955,7 +3073,7 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 			} else if (pairp(rpreds) && (alTail(rpreds) == nil) && alTruthy(allDone)) {
 				p := alHead(rpreds)
 				pfm := alGet(exitM, p)
-				pfm1 := xaAirOptHBranchEdgeFact(alVecRef(blocks, p), bname, condM, pfm)
+				pfm1 := xaAirOptHBranchEdgeFact(alVecRef(blocks, p), bname, condM, carcdrM, pfm)
 				epf := func() any { if (bparams == nil) { return map[any]any{} }; return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil) }()
 				pfm2 := func() any { if (bparams == nil) { return pfm1 }; return xaAirOptHApplyEdgePfacts(bparams, epf, pfm1) }()
 				if (bparams == nil) {
@@ -2998,9 +3116,10 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 				}
 			}
 		}()
-		sr := xaAirOptHLhScanInsts(insts, 0, alLen(insts), inFm, condM, nil, nil)
+		sr := xaAirOptHLhScanInsts(insts, 0, alLen(insts), inFm, condM, carcdrM, nil, nil)
 		efm := nth(0, sr)
 		ncond := nth(1, sr)
+		ncarcdr := nth(4, sr)
 		npre := func() any { if alTruthy(nth(3, sr)) { return alPut(preM, b, nth(2, sr)) }; return preM }()
 		return xaAirOptHLhScanRpo(
 			alTail(rpo),
@@ -3013,6 +3132,7 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 			alPut(exitM, b, efm),
 			npre,
 			ncond,
+			ncarcdr,
 		)
 	}
 }
@@ -3072,6 +3192,7 @@ func xaAirOptHLhFixpoint(lhs any, rpo any, blocks any, predsM any, inEdgesM any,
 			map[any]any{},
 			map[any]any{},
 			map[any]any{},
+			map[any]any{},
 		)
 		ur := xaAirOptHLhUpdateAll(lhs, blocks, inEdgesM, exitM, curM, map[any]any{}, nil)
 		if (alTail(ur) == nil) {
@@ -3105,7 +3226,7 @@ func xaAirOptHHasHandlerInEdgeP(inEdges any) any {
 
 // Drives AIR-H forward fact propagation in RPO order, joining predecessors, isolating catch handlers,
 // and falling back to pre-catch immediate-dominator facts at loop headers.
-func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, exitChkM any, exitMetaM any, preM any, preChkM any, condM any, subst any, blksM any) any {
+func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, exitChkM any, exitMetaM any, preM any, preChkM any, condM any, carcdrM any, subst any, blksM any) any {
 	if (rpo == nil) {
 		return []any{subst, blksM}
 	} else {
@@ -3159,7 +3280,7 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 				p := alHead(rpreds)
 				pfm := alGet(exitM, p)
 				pchk := alGet(exitChkM, p)
-				pfm1 := xaAirOptHBranchEdgeFact(alVecRef(blocks, p), bname, condM, pfm)
+				pfm1 := xaAirOptHBranchEdgeFact(alVecRef(blocks, p), bname, condM, carcdrM, pfm)
 				epf := func() any { if (bparams == nil) { return map[any]any{} }; return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil) }()
 				pfm2 := func() any { if (bparams == nil) { return pfm1 }; return xaAirOptHApplyEdgePfacts(bparams, epf, pfm1) }()
 				return alCons(func() any { if (bparams == nil) { return pfm2 }; return xaAirOptHSeedParams(bparams, pfm2) }(), pchk)
@@ -3191,6 +3312,7 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 			alHead(inRes),
 			alTail(inRes),
 			condM,
+			carcdrM,
 			alHead(inMeta),
 			alTail(inMeta),
 			subst,
@@ -3209,6 +3331,7 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 		nsubst := nth(6, ir)
 		ichg := nth(7, ir)
 		hasCe := nth(10, ir)
+		ncarcdr := nth(11, ir)
 		npreM := func() any { if alTruthy(hasCe) { return alPut(preM, b, nth(8, ir)) }; return preM }()
 		npreChkM := func() any { if alTruthy(hasCe) { return alPut(preChkM, b, nth(9, ir)) }; return preChkM }()
 		term0 := xaAirBlkTerm(blk)
@@ -3229,6 +3352,7 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 			npreM,
 			npreChkM,
 			ncond,
+			ncarcdr,
 			nsubst,
 			nblksM,
 		)
@@ -3333,6 +3457,7 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 					map[any]any{},
 					map[any]any{},
 					map[any]any{},
+					map[any]any{},
 				)
 			} else {
 				predsM := nth(1, hcfg)
@@ -3349,6 +3474,7 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 					rpoNum,
 					idom,
 					lhPfacts,
+					map[any]any{},
 					map[any]any{},
 					map[any]any{},
 					map[any]any{},
