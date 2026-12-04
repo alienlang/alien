@@ -376,6 +376,17 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
  * Wire Protocol Helpers
  * ------------------------------------------------------------------------- */
 
+/* Session whose CUDA stream poisoning the response helpers enforce. A failed
+ * rt_cuda_sync can poison the session in the middle of an otherwise ordinary
+ * request (pool-drain allocation, pool-full frees, checked launches), so no
+ * response sent after that point may claim success or a recoverable
+ * ERR_OOM/ERR_CUDA: the client must stop reusing the session. */
+static const RtState *g_wire_st = NULL;
+
+static bool rt_wire_poisoned(void) {
+    return g_wire_st && g_wire_st->poisoned;
+}
+
 static bool send_all(int fd, const char *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -390,15 +401,41 @@ static bool send_all(int fd, const char *buf, size_t len) {
     return true;
 }
 
-static void send_ok(int fd, uint64_t req_id, const char *payload) {
+/* Appends src at buf[*pos] (stopping before cap), mapping control bytes to '?'
+ * so an embedded CR/LF can never split one response into two protocol lines. */
+static void rt_wire_append_clean(char *buf, size_t cap, size_t *pos, const char *src) {
+    for (const unsigned char *p = (const unsigned char *)src; *p && *pos + 1 < cap; ++p) {
+        buf[(*pos)++] = (*p < 0x20 || *p == 0x7f) ? '?' : (char)*p;
+    }
+}
+
+/* Sends one OK line; only SHUTDOWN calls this directly, since a poisoned
+ * session must still be able to acknowledge its own shutdown. */
+static void send_ok_raw(int fd, uint64_t req_id, const char *payload) {
     char hdr[64];
     if (payload && payload[0] != '\0') {
         int n = snprintf(hdr, sizeof(hdr), "OK %" PRIu64 " ", req_id);
         if (n > 0 && (size_t)n < sizeof(hdr)) {
-            if (send_all(fd, hdr, (size_t)n) &&
-                send_all(fd, payload, strlen(payload))) {
-                (void)send_all(fd, "\n", 1);
+            size_t plen = strlen(payload);
+            bool clean = true;
+            for (size_t i = 0; i < plen && clean; ++i) {
+                unsigned char c = (unsigned char)payload[i];
+                clean = c >= 0x20 && c != 0x7f;
             }
+            if (clean) {
+                if (send_all(fd, hdr, (size_t)n) && send_all(fd, payload, plen)) {
+                    (void)send_all(fd, "\n", 1);
+                }
+                return;
+            }
+            /* Environment-derived paths (INFO) may carry control bytes. */
+            char *line = (char *)malloc(plen + 2);
+            if (!line) return;
+            size_t pos = 0;
+            rt_wire_append_clean(line, plen + 1, &pos, payload);
+            line[pos++] = '\n';
+            if (send_all(fd, hdr, (size_t)n)) (void)send_all(fd, line, pos);
+            free(line);
         }
     } else {
         int n = snprintf(hdr, sizeof(hdr), "OK %" PRIu64 "\n", req_id);
@@ -410,9 +447,27 @@ static void send_ok(int fd, uint64_t req_id, const char *payload) {
 
 static void send_err(int fd, uint64_t req_id, int op_idx, const char *code, const char *msg) {
     char buf[1024];
-    int n = snprintf(buf, sizeof(buf), "ERR %" PRIu64 " %d %s %s\n",
-                     req_id, op_idx, code ? code : "ERR_INTERNAL", msg ? msg : "error");
-    if (n > 0) send_all(fd, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1);
+    if (rt_wire_poisoned()) code = "ERR_SESSION_POISONED";
+    int n = snprintf(buf, sizeof(buf), "ERR %" PRIu64 " %d ", req_id, op_idx);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return;
+    /* Reserve the final byte for the newline so truncation keeps framing. */
+    size_t cap = sizeof(buf) - 1;
+    size_t pos = (size_t)n;
+    rt_wire_append_clean(buf, cap, &pos, code ? code : "ERR_INTERNAL");
+    if (pos + 1 < cap) buf[pos++] = ' ';
+    rt_wire_append_clean(buf, cap, &pos, msg ? msg : "error");
+    buf[pos++] = '\n';
+    (void)send_all(fd, buf, pos);
+}
+
+/* Sends an OK line unless this request poisoned the session, in which case the
+ * caller must learn the session is unusable rather than see a success. */
+static void send_ok(int fd, uint64_t req_id, const char *payload) {
+    if (rt_wire_poisoned()) {
+        send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "CUDA stream synchronization failed; session poisoned");
+        return;
+    }
+    send_ok_raw(fd, req_id, payload);
 }
 
 static int split_ws(char *s, char **toks, int max_toks) {
@@ -1214,8 +1269,11 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
                     strcpy(errcode, "ERR_PARSE");
                     snprintf(errbuf, sizeof(errbuf), "bad KERNEL_LAUNCH args");
                 } else {
+                    /* Zeroed so a kernel can never observe stale stack bytes as arguments. */
                     AlienArg kargs[48];
                     int kslots[48];
+                    memset(kargs, 0, sizeof(kargs));
+                    memset(kslots, 0, sizeof(kslots));
                     bool args_ok = true;
                     bool writes_ext = false;
                     for (int a = 0; a < (int)nargs; ++a) {
@@ -1305,10 +1363,13 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     for (uint64_t d = 0; d < nd; ++d) {
         rt_free_slot_idx(st, rt_handle_slot(donate_h[d]));
     }
+    /* A pool-full donate free synchronizes the stream; if that poisoned the
+     * session, release the outputs and report it instead of handing back
+     * handles the client can no longer use. */
     if (st->poisoned) {
         failed_at = (int)k;
+        strcpy(errcode, "ERR_SESSION_POISONED");
         strcpy(errbuf, "cuStreamSynchronize failed freeing donated handles");
-
         goto batch_failed;
     }
 
@@ -1480,7 +1541,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
     if (strcmp(verb, "SHUTDOWN") == 0) {
-        send_ok(fd, req_id, "BYE");
+        send_ok_raw(fd, req_id, "BYE");
         return false;
     }
     if (strcmp(verb, "BLOB_ALLOC") == 0) {
@@ -1719,8 +1780,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad KERNEL_LAUNCH header");
             return true;
         }
+        /* Zeroed so a kernel can never observe stale stack bytes as arguments. */
         AlienArg kargs[RT_MAX_KERNEL_ARGS];
         int kslots[RT_MAX_KERNEL_ARGS];
+        memset(kargs, 0, sizeof(kargs));
+        memset(kslots, 0, sizeof(kslots));
         char errcode[64] = {0}, errbuf[256] = {0};
         for (int i = 0; i < (int)nargs; ++i) {
             if (!parse_kernel_arg(st, toks[12 + i], false, NULL, 0, &kargs[i], &kslots[i],
@@ -2052,6 +2116,7 @@ int main(int argc, char **argv) {
     printf("READY %s %s %s\n", st->sock_path, st->session_dir, st->is_cuda ? "cuda" : "cpu");
     fflush(stdout);
 
+    g_wire_st = st;
     int cli_fd = -1;
     while (!g_stop) {
         cli_fd = accept4(srv_fd, NULL, NULL, SOCK_CLOEXEC);
@@ -2109,6 +2174,7 @@ int main(int argc, char **argv) {
     }
 
     rt_cleanup_all(st, srv_fd, cli_fd);
+    g_wire_st = NULL;
     free(st);
     return 0;
 }

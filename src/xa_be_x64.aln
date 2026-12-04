@@ -10890,7 +10890,9 @@
     (t 14326)))
 
 ;; Compute the 17-bit liveness mask (bits 0..15 = GPRs, bit 16 = RFLAGS) immediately BEFORE `ins` given `live` after.
-;; Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176.
+;; Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
+;; reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
+;; dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
 (def xa-be-x64-lv-step (ins live lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((op (car ins)))
     (case op
@@ -10916,9 +10918,9 @@
        (let ((tgt (nth 1 ins)))
          (if (equal tgt "rt_tail_guard_chk")
            65535
-           (fxor (fxand live 61496) (xa-be-x64-lv-call-use-mask tgt call-arity-m)))))
+           (fxor (fxand live 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m))))))
       (59
-       (fxor (fxand live 61496) (fxor 14326 (fxshl 1 (nth 1 ins)))))
+       (fxor (fxand live 61496) (fxor 63486 (fxshl 1 (nth 1 ins)))))
       (1
        (fxor (fxand live (fxxor 131071 (fxshl 1 (nth 1 ins)))) (fxshl 1 (nth 2 ins))))
       ((2 14 38 135 143)
@@ -10988,7 +10990,8 @@
       (else 131071))))
 
 ;; Summarize a straight-line basic-block body (reversed, excluding trailing terminator) in one O(|blk|) pass,
-;; returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration.
+;; returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration (calls read
+;; the GC root registers exactly as in xa-be-x64-lv-step).
 (def xa-be-x64-lv-body-ud (rev-body u k call-arity-m)
   (if (null rev-body)
     (fxor u (fxshl k 17))
@@ -11005,12 +11008,12 @@
            (if (equal tgt "rt_tail_guard_chk")
              (xa-be-x64-lv-body-ud rem 65535 (fxor k 65536) call-arity-m)
              (xa-be-x64-lv-body-ud rem
-               (fxor (fxand u 61496) (xa-be-x64-lv-call-use-mask tgt call-arity-m))
+               (fxor (fxand u 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
                (fxor k 69575)
                call-arity-m))))
         (59
          (xa-be-x64-lv-body-ud rem
-           (fxor (fxand u 61496) (fxor 14326 (fxshl 1 (nth 1 ins))))
+           (fxor (fxand u 61496) (fxor 63486 (fxshl 1 (nth 1 ins))))
            (fxor k 69575)
            call-arity-m))
         ((1 2 14 38 56 77 78 135 139 143)

@@ -364,7 +364,14 @@ export namespace acr_supervisor {
       const deadPid = nth(1n, msg);
       const reason = nth(2n, msg);
       const entry = (al_truthy(pidp(deadPid)) ? supFindChild(children, deadPid) : null);
-      if (((entry === null) || (!al_truthy(pidp(deadPid))))) {
+      if ((al_truthy(pidp(deadPid)) && al_equal(deadPid, parent))) {
+        supKillAll(reverse(children));
+        if (al_eq(reason, sym("normal"))) {
+          return sym("parent-exit");
+        } else {
+          throw new Error(("supervisor: parent exited: " + String(reason)));
+        }
+      } else if (((entry === null) || (!al_truthy(pidp(deadPid))))) {
         return supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds);
       } else if (al_eq(reason, sym("normal"))) {
         send(parent, [sym("child-done"), al_at(entry, 1n), deadPid]);

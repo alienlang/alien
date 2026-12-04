@@ -3166,9 +3166,6 @@
              (if (pairp args)
                (progn
                  (xae-parse-lambda-bind-params (car args) hn smap tpset effset)
-                 (if (fx> (xae-proper-list-len-loop (car args) 0) 8)
-                   (xae-raise "air-lower: mv-let/bind exceeds max 8 values")
-                   t)
                  (xae-validate-exprs-types (cdr args) smap tpset effset))
                t))
             ;; Compiled code supports at most 8 values (rejected at compile time, even in unused code)

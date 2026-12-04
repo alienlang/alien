@@ -39,7 +39,7 @@ xa_acr_links_routines() ->
             "rt_acr_otp_link_remove_locked",
             [[act, i64], [peer, i64]],
             '->',
-            nil,
+            [i64],
             [attrs, noguard],
             [
                 'let',
@@ -63,13 +63,14 @@ xa_acr_links_routines() ->
                                 ],
                                 ['call-void', "rt_w2p_mon_free", cur],
                                 ['call-void', "rt_acr_desc_release", peer],
-                                [ret]
+                                [ret, 1]
                             ]
                         ],
                         ['set!', prev, cur],
                         ['set!', cur, nxt]
                     ]
-                ]
+                ],
+                [ret, 0]
             ]
         ],
         [
@@ -89,7 +90,7 @@ xa_acr_links_routines() ->
                     ['if', ['==', warr, 0], [ret]],
                     [
                         'let',
-                        [[mlk, i64, ['+', target, 64]], [w, i64, 0], [need_wake, i64, 0]],
+                        [[mlk, i64, ['+', target, 64]], [w, i64, 0], [need_wake, i64, 0], [marked, i64, 0]],
                         ['call-void', "rt_spin_lock", mlk],
                         [
                             'if',
@@ -97,6 +98,7 @@ xa_acr_links_routines() ->
                             [
                                 progn,
                                 ['store-rel', i64, ['i64->ptr', target], 192, 2],
+                                ['set!', marked, 1],
                                 ['set!', widx, ['load-acq', i64, ['i64->ptr', target], 8]],
                                 [
                                     'if',
@@ -136,7 +138,8 @@ xa_acr_links_routines() ->
                             ]
                         ],
                         ['call-void', "rt_spin_unlock", mlk],
-                        ['if', ['!=', need_wake, 0], ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0]]
+                        ['if', ['!=', need_wake, 0], ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0]],
+                        ['if', ['!=', marked, 0], ['call-void', "rt_acr_reactor_cancel_actor", target]]
                     ]
                 ]
             ]
@@ -381,10 +384,15 @@ xa_acr_links_routines() ->
                                     ],
                                     ['call-void', "rt_spin_lock", lo_lk],
                                     ['call-void', "rt_spin_lock", hi_lk],
-                                    ['call-void', "rt_acr_otp_link_remove_locked", self_act, target],
-                                    ['call-void', "rt_acr_otp_link_remove_locked", target, self_act],
-                                    ['call-void', "rt_spin_unlock", hi_lk],
-                                    ['call-void', "rt_spin_unlock", lo_lk]
+                                    [
+                                        'let',
+                                        [
+                                            ['_r1', i64, [call, "rt_acr_otp_link_remove_locked", self_act, target]],
+                                            ['_r2', i64, [call, "rt_acr_otp_link_remove_locked", target, self_act]]
+                                        ],
+                                        ['call-void', "rt_spin_unlock", hi_lk],
+                                        ['call-void', "rt_spin_unlock", lo_lk]
+                                    ]
                                 ]
                             ],
                             ['if', ['!=', target, 0], ['call-void', "rt_acr_desc_release", target]]
@@ -421,7 +429,7 @@ xa_acr_links_routines() ->
             [[target_pid_val, val], [reason_val, val]],
             '->',
             [val],
-            ['call-void', "rt_w1s_chk_cap", 64],
+            ['call-void', "rt_w1s_chk_cap", 32],
             [
                 'let',
                 [[wp, i64, ['val->i64', target_pid_val]]],
@@ -530,11 +538,32 @@ xa_acr_links_routines() ->
                                             ['!=', dst, 0],
                                             [
                                                 progn,
-                                                ['set!', delivered, [call, "rt_acr_deliver_msg", dst, enc, 0]],
+                                                [
+                                                    'if',
+                                                    ['!=', ['load-acq', i64, ['i64->ptr', dst], 184], 0],
+                                                    ['set!', delivered, [call, "rt_acr_deliver_msg", dst, enc, 0]],
+                                                    [
+                                                        'if',
+                                                        ['==', is_norm, 0],
+                                                        [
+                                                            'if',
+                                                            ['and', ['==', dst, self_act], ['>=', ['load-acq', i64, ['i64->ptr', dst], 8], 0]],
+                                                            [
+                                                                progn,
+                                                                ['call-void', "rt_w2p_msg_free", enc],
+                                                                ['set!', enc, 0],
+                                                                ['call-void', "rt_acr_desc_release", dst],
+                                                                ['call-void', "rt_fatal_str", [data, "acr_d_msg_killed"]],
+                                                                [ret, [true]]
+                                                            ],
+                                                            ['call-void', "rt_acr_otp_force_exit", dst]
+                                                        ]
+                                                    ]
+                                                ],
                                                 ['call-void', "rt_acr_desc_release", dst]
                                             ]
                                         ],
-                                        ['if', ['<=', delivered, 0], ['call-void', "rt_w2p_msg_free", enc]]
+                                        ['if', ['and', ['!=', enc, 0], ['<=', delivered, 0]], ['call-void', "rt_w2p_msg_free", enc]]
                                     ]
                                 ],
                                 [ret, [true]]
@@ -579,15 +608,15 @@ xa_acr_links_routines() ->
                                 ['and', ['!=', peer, 0], ['!=', peer, dying_act]],
                                 [
                                     'let',
-                                    [[plk, i64, ['+', peer, 64]], [palive, i64, 0], [ptrap, i64, 0]],
+                                    [[plk, i64, ['+', peer, 64]], [removed, i64, 0], [palive, i64, 0], [ptrap, i64, 0]],
                                     ['call-void', "rt_spin_lock", plk],
-                                    ['call-void', "rt_acr_otp_link_remove_locked", peer, dying_act],
+                                    ['set!', removed, [call, "rt_acr_otp_link_remove_locked", peer, dying_act]],
                                     ['set!', palive, ['load-acq', i64, ['i64->ptr', peer], 88]],
                                     ['set!', ptrap, ['load-acq', i64, ['i64->ptr', peer], 184]],
                                     ['call-void', "rt_spin_unlock", plk],
                                     [
                                         'if',
-                                        ['!=', palive, 0],
+                                        ['and', ['!=', removed, 0], ['!=', palive, 0]],
                                         [
                                             'if',
                                             ['!=', ptrap, 0],
@@ -610,7 +639,7 @@ xa_acr_links_routines() ->
 xa_acr_links_expected_sigs() ->
     [
         ["rt_acr_otp_link_has_locked", ["i64", "i64"], ["i64"]],
-        ["rt_acr_otp_link_remove_locked", ["i64", "i64"], nil],
+        ["rt_acr_otp_link_remove_locked", ["i64", "i64"], ["i64"]],
         ["rt_acr_otp_force_exit", ["i64"], nil],
         ["rt_acr_otp_deliver_exit_sym", ["i64", "i64", "i64"], nil],
         ["rt_acr_link", ["val"], ["val"]],

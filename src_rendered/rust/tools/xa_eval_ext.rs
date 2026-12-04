@@ -4803,11 +4803,6 @@ pub fn xae_validate_expr_types(expr: Val, smap: Val, tpset: Val, effset: Val) ->
             } else if ((hn == "mv-let") || (hn == "bind")) {
                 if pairp(args) {
                     xae_parse_lambda_bind_params(head(args), hn, smap, tpset, effset);
-                    if (xae_proper_list_len_loop(head(args), 0) > 8) {
-                        xae_raise("air-lower: mv-let/bind exceeds max 8 values");
-                    } else {
-                        true;
-                    }
                     xae_validate_exprs_types(tail(args), smap, tpset, effset)
                 } else {
                     true

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 826 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 828 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2243,7 +2243,7 @@ def xa_air_l_parse_def(form):
                 if al_truthy(xa_air_err_p(cr)):
                     return cr
                 elif (xa_list_len(params) > 1030):
-                    return xa_air_err(("air-lower: Too many call arguments (max 1030) in " + fname))
+                    return xa_air_err(("air-lower: Too many function parameters (max 1030) in " + fname))
                 elif (body is None):
                     return xa_air_err(("air-lower: empty body in " + fname))
                 else:
@@ -4676,7 +4676,7 @@ def xa_air_l_lower_lambda(pforms, body0, env, st):
             lam_ret_gk = head(lret)
             body = xa_air_l_strip_contracts(tail(lret))
             if (xa_list_len(params) > 1030):
-                return cons(xa_air_err("air-lower: Too many call arguments (max 1030)"), st)
+                return cons(xa_air_err("air-lower: Too many function parameters (max 1030)"), st)
             elif (body is None):
                 return cons(xa_air_err("air-lower: empty lambda body"), st)
             else:
@@ -6078,6 +6078,11 @@ def xa_air_l_special_c0_p(c0):
         )
     )
 
+# Rewrite a closure call with more than 1030 arguments (past the register + 1024-qword call ABI) into
+# `(apply f (list a...))`, spelled with the shadow-proof `__xa_b_` builtin aliases.
+def xa_air_l_wide_call_form(fexpr, args):
+    return [string_to_symbol("__xa_b_apply"), fexpr, cons(string_to_symbol("__xa_b_list"), args)]
+
 # Lower list expressions by dispatching all special forms (`quote`, `lambda`, bindings,
 # control flow, regions, raw structs, `while`/`setq`) and function/builtin/tail-apply calls.
 def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
@@ -6088,7 +6093,7 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
         args = tail(expr)
         if (not symbolp(hd)):
             if (xa_list_len(args) > 1030):
-                return xa_air_l_cont([sym("err"), "air-lower: Too many call arguments (max 1030)"], kstk, st)
+                return xa_air_l_eval(xa_air_l_wide_call_form(hd, args), env, in_tail, want_mv, kstk, st)
             else:
                 return xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), [in_tail, want_mv], kstk, st)
         else:
@@ -6309,10 +6314,7 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
                         nv = xa_list_len(vars)
                         prod = nth(1, args)
                         body = tail(tail(args))
-                        if (nv > 8):
-                            return xa_air_l_cont([sym("err"), "air-lower: mv-let/bind exceeds max 8 values"], kstk, st)
-                        else:
-                            return xa_air_l_eval(prod, env, None, (nv if (nv > 0) else 1), cons([sym("mvlet-prod"), vars, nv, body, env, in_tail, want_mv], kstk), st)
+                        return xa_air_l_eval(prod, env, None, (8 if (nv > 8) else (nv if (nv > 0) else 1)), cons([sym("mvlet-prod"), vars, nv, body, env, in_tail, want_mv], kstk), st)
             elif al_equal(hn, "with-arena"):
                 if (args is None):
                     nr = xa_air_l_emit_nil(st)
@@ -6367,116 +6369,125 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
 
 # Plan and lower a non-special-form symbol-headed call (direct function, builtin, FBIP, or closure).
 def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st):
-    pr = xa_air_l_plan_call_opts(hn, argc, args, env, fn_sigs, in_tail, want_mv, xa_air_l_pure_clo_ok_p(st))
-    if al_truthy(xa_air_err_p(pr)):
-        return xa_air_l_cont([sym("err"), tail(pr)], kstk, st)
+    if ((argc > 1030) and (not al_truthy(xa_bi_alias_p(hn))) and al_truthy(xa_sb_has_p(hn, env))):
+        return xa_air_l_eval(xa_air_l_wide_call_form(hd, args), env, in_tail, want_mv, kstk, st)
+    elif ((argc > 1031) and
+        (al_equal(hn, "__xa_b_funcall") or
+            (al_equal(hn, "funcall") and
+                (xa_sb_has_p(hn, env) is None) and
+                (xa_sb_has_p(hn, fn_sigs) is None)))):
+        return xa_air_l_eval(xa_air_l_wide_call_form(head(args), tail(args)), env, in_tail, want_mv, kstk, st)
     else:
-        plan = tail(pr)
-        tag = nth(0, plan)
-        data = nth(1, plan)
-        if al_eq(tag, sym("call-clo-sym")):
-            return xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), data, kstk, st)
-        elif (al_eq(tag, sym("prim-call-rt")) and
-            al_equal(nth(0, data), "rt_b_funcall") and
-            pairp(args) and
-            symbolp(head(args)) and
-            (not (head(args) is None)) and
-            (not al_eq(head(args), True)) and
-            al_truthy((
-                lambda fnm:
-                    (
-                        lambda sig:
-                            (al_bool((not (sig is None))) and al_bool(al_num_eq(xa_list_len(tail(args)), nth(0, sig))))
-                    )((
-                            None
-                            if (al_truthy(xa_bi_alias_p(fnm)) or al_truthy(xa_sb_has_p(fnm, env)))
-                            else xa_sb_get_val(fnm, fn_sigs)
-                        ))
-            )(symbol_to_string(head(args))))):
-            fnm = symbol_to_string(head(args))
-            sig = xa_sb_get_val(fnm, fn_sigs)
-            return xa_air_l_eval_args(tail(args), env, sym("call-fn"), [fnm, nth(1, sig), nth(2, sig), in_tail, want_mv, nth(3, sig), nth(4, sig)], kstk, st)
-        elif (al_eq(tag, sym("prim-call-rt")) and
-            al_equal(nth(0, data), "rt_b_apply") and
-            al_truthy(in_tail) and
-            al_truthy(xa_air_l_apply_spread_p(args, env, fn_sigs))):
-            return xa_air_l_eval(cons(string_to_symbol("__xa_b_funcall"), xa_air_l_apply_spread_args(args, None)), env, in_tail, want_mv, kstk, st)
-        elif (al_eq(tag, sym("prim-call-rt")) and
-            al_equal(hn, "apply") and
-            al_truthy(in_tail) and
-            pairp(args) and
-            pairp(tail(args)) and
-            al_truthy(xa_air_proper_list_p(args)) and
-            (xa_list_len(args) <= 7) and
-            al_num_eq(xa_air_l_st_adepth(st), 0) and
-            (xa_air_l_st_cstack(st) is None) and
-            (al_truthy(xa_air_l_pure_clo_ok_p(st)) or
-                (not (nth(1, data) is None)) or
-                al_truthy(xa_air_l_direct_callee_sym_p(head(args), env, fn_sigs))) and
-            al_truthy((lambda tg: (al_bool((tg is None)) or stringp(tg)))(xa_air_l_tail_retguard_kind(st)))):
-            return xa_air_l_eval(xa_air_l_apply_dispatch(args, env, fn_sigs), env, in_tail, want_mv, kstk, st)
-        elif (al_eq(tag, sym("prim-call-rt")) and
-            al_equal(nth(0, data), "rt_b_f64") and
-            al_num_eq(argc, 1) and
-            al_truthy((
-                lambda a0:
-                    (True if f64p(a0) else (xa_air_l_fixnum_fits(a0) if numberp(a0) else None))
-            )(head(args)))):
-            a0 = head(args)
-            r = xa_air_l_emit_f64((a0 if f64p(a0) else f64(a0)), st)
-            return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-        elif (al_eq(tag, sym("prim-h")) and
-            (al_equal(nth(0, data), "h.fx.shl") or al_equal(nth(0, data), "h.fx.shr")) and
-            al_num_eq(argc, 2) and
-            numberp(nth(1, args)) and
-            (not f64p(nth(1, args))) and
-            (not al_equal(nth(1, args), (nth(1, args) % 64)))):
-            return xa_air_l_eval_args([head(args), (nth(1, args) % 64)], env, tag, data, kstk, st)
-        elif (al_eq(tag, sym("prim-call-rt")) and
-            al_equal(nth(0, data), "rt_b_reverse") and
-            al_num_eq(argc, 1) and
-            al_truthy(xa_air_l_fbip_var_p(0, head(args), env, st))):
-            return xa_air_l_eval_args(args, env, sym("prim-call-rt"), ["rt_fbip_reverse", None, in_tail, want_mv], kstk, st)
-        elif (al_eq(tag, sym("prim-h")) and
-            al_equal(nth(0, data), "h.map.put") and
-            al_num_eq(argc, 3) and
-            al_truthy(xa_air_l_fbip_var_p(1, head(args), env, st))):
-            return xa_air_l_eval_args(args, env, sym("prim-call-rt"), ["rt_fbip_map_put", None, in_tail, want_mv], kstk, st)
-        elif (al_num_eq(argc, 1) and
-            ((al_eq(tag, sym("prim-h")) and al_equal(nth(0, data), "h.vec.len")) or
-                (al_eq(tag, sym("prim-call-rt")) and al_equal(nth(0, data), "rt_b_len"))) and
-            numberp(xa_air_l_known_raw_struct_nf(104, head(args), env, st))):
-            r = xa_air_l_emit_int(xa_air_l_known_raw_struct_nf(104, head(args), env, st), st)
-            return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-        elif (al_num_eq(argc, 2) and
-            ((al_eq(tag, sym("prim-h")) and al_equal(nth(0, data), "h.vec.ref")) or
-                (al_eq(tag, sym("prim-call-rt")) and al_equal(nth(0, data), "rt_b_at"))) and
-            numberp(nth(1, args)) and
-            (not f64p(nth(1, args))) and
-            al_truthy((
-                lambda kn, idx, is_at:
-                    (
-                        (
-                            True
-                            if ((idx >= 0) and (idx < kn))
-                            else ((al_bool((idx < 0)) and al_bool(((kn + idx) >= 0))) if al_truthy(is_at) else None)
-                        )
-                        if numberp(kn)
-                        else None
-                    )
-            )(xa_air_l_known_raw_struct_nf(104, head(args), env, st), nth(1, args), al_eq(tag, sym("prim-call-rt"))))):
-            kn = xa_air_l_known_raw_struct_nf(104, head(args), env, st)
-            idx = nth(1, args)
-            slot = (al_wrap((kn + idx)) if (idx < 0) else idx)
-            vn = xa_sb_get_val(symbol_to_string(head(args)), env)
-            r = xa_air_l_emit1("tv", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), vn], [sym("imm-i"), al_wrap((11 + al_wrap((8 * slot))))]], st)
-            return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-        elif ((al_eq(tag, sym("prim-h")) or al_eq(tag, sym("prim-call-rt"))) and
-            al_num_eq(argc, 3) and
-            (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
-            return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+        pr = xa_air_l_plan_call_opts(hn, argc, args, env, fn_sigs, in_tail, want_mv, xa_air_l_pure_clo_ok_p(st))
+        if al_truthy(xa_air_err_p(pr)):
+            return xa_air_l_cont([sym("err"), tail(pr)], kstk, st)
         else:
-            return xa_air_l_eval_args(args, env, tag, data, kstk, st)
+            plan = tail(pr)
+            tag = nth(0, plan)
+            data = nth(1, plan)
+            if al_eq(tag, sym("call-clo-sym")):
+                return xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), data, kstk, st)
+            elif (al_eq(tag, sym("prim-call-rt")) and
+                al_equal(nth(0, data), "rt_b_funcall") and
+                pairp(args) and
+                symbolp(head(args)) and
+                (not (head(args) is None)) and
+                (not al_eq(head(args), True)) and
+                al_truthy((
+                    lambda fnm:
+                        (
+                            lambda sig:
+                                (al_bool((not (sig is None))) and al_bool(al_num_eq(xa_list_len(tail(args)), nth(0, sig))))
+                        )((
+                                None
+                                if (al_truthy(xa_bi_alias_p(fnm)) or al_truthy(xa_sb_has_p(fnm, env)))
+                                else xa_sb_get_val(fnm, fn_sigs)
+                            ))
+                )(symbol_to_string(head(args))))):
+                fnm = symbol_to_string(head(args))
+                sig = xa_sb_get_val(fnm, fn_sigs)
+                return xa_air_l_eval_args(tail(args), env, sym("call-fn"), [fnm, nth(1, sig), nth(2, sig), in_tail, want_mv, nth(3, sig), nth(4, sig)], kstk, st)
+            elif (al_eq(tag, sym("prim-call-rt")) and
+                al_equal(nth(0, data), "rt_b_apply") and
+                al_truthy(in_tail) and
+                al_truthy(xa_air_l_apply_spread_p(args, env, fn_sigs))):
+                return xa_air_l_eval(cons(string_to_symbol("__xa_b_funcall"), xa_air_l_apply_spread_args(args, None)), env, in_tail, want_mv, kstk, st)
+            elif (al_eq(tag, sym("prim-call-rt")) and
+                al_equal(hn, "apply") and
+                al_truthy(in_tail) and
+                pairp(args) and
+                pairp(tail(args)) and
+                al_truthy(xa_air_proper_list_p(args)) and
+                (xa_list_len(args) <= 7) and
+                al_num_eq(xa_air_l_st_adepth(st), 0) and
+                (xa_air_l_st_cstack(st) is None) and
+                (al_truthy(xa_air_l_pure_clo_ok_p(st)) or
+                    (not (nth(1, data) is None)) or
+                    al_truthy(xa_air_l_direct_callee_sym_p(head(args), env, fn_sigs))) and
+                al_truthy((lambda tg: (al_bool((tg is None)) or stringp(tg)))(xa_air_l_tail_retguard_kind(st)))):
+                return xa_air_l_eval(xa_air_l_apply_dispatch(args, env, fn_sigs), env, in_tail, want_mv, kstk, st)
+            elif (al_eq(tag, sym("prim-call-rt")) and
+                al_equal(nth(0, data), "rt_b_f64") and
+                al_num_eq(argc, 1) and
+                al_truthy((
+                    lambda a0:
+                        (True if f64p(a0) else (xa_air_l_fixnum_fits(a0) if numberp(a0) else None))
+                )(head(args)))):
+                a0 = head(args)
+                r = xa_air_l_emit_f64((a0 if f64p(a0) else f64(a0)), st)
+                return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            elif (al_eq(tag, sym("prim-h")) and
+                (al_equal(nth(0, data), "h.fx.shl") or al_equal(nth(0, data), "h.fx.shr")) and
+                al_num_eq(argc, 2) and
+                numberp(nth(1, args)) and
+                (not f64p(nth(1, args))) and
+                (not al_equal(nth(1, args), (nth(1, args) % 64)))):
+                return xa_air_l_eval_args([head(args), (nth(1, args) % 64)], env, tag, data, kstk, st)
+            elif (al_eq(tag, sym("prim-call-rt")) and
+                al_equal(nth(0, data), "rt_b_reverse") and
+                al_num_eq(argc, 1) and
+                al_truthy(xa_air_l_fbip_var_p(0, head(args), env, st))):
+                return xa_air_l_eval_args(args, env, sym("prim-call-rt"), ["rt_fbip_reverse", None, in_tail, want_mv], kstk, st)
+            elif (al_eq(tag, sym("prim-h")) and
+                al_equal(nth(0, data), "h.map.put") and
+                al_num_eq(argc, 3) and
+                al_truthy(xa_air_l_fbip_var_p(1, head(args), env, st))):
+                return xa_air_l_eval_args(args, env, sym("prim-call-rt"), ["rt_fbip_map_put", None, in_tail, want_mv], kstk, st)
+            elif (al_num_eq(argc, 1) and
+                ((al_eq(tag, sym("prim-h")) and al_equal(nth(0, data), "h.vec.len")) or
+                    (al_eq(tag, sym("prim-call-rt")) and al_equal(nth(0, data), "rt_b_len"))) and
+                numberp(xa_air_l_known_raw_struct_nf(104, head(args), env, st))):
+                r = xa_air_l_emit_int(xa_air_l_known_raw_struct_nf(104, head(args), env, st), st)
+                return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            elif (al_num_eq(argc, 2) and
+                ((al_eq(tag, sym("prim-h")) and al_equal(nth(0, data), "h.vec.ref")) or
+                    (al_eq(tag, sym("prim-call-rt")) and al_equal(nth(0, data), "rt_b_at"))) and
+                numberp(nth(1, args)) and
+                (not f64p(nth(1, args))) and
+                al_truthy((
+                    lambda kn, idx, is_at:
+                        (
+                            (
+                                True
+                                if ((idx >= 0) and (idx < kn))
+                                else ((al_bool((idx < 0)) and al_bool(((kn + idx) >= 0))) if al_truthy(is_at) else None)
+                            )
+                            if numberp(kn)
+                            else None
+                        )
+                )(xa_air_l_known_raw_struct_nf(104, head(args), env, st), nth(1, args), al_eq(tag, sym("prim-call-rt"))))):
+                kn = xa_air_l_known_raw_struct_nf(104, head(args), env, st)
+                idx = nth(1, args)
+                slot = (al_wrap((kn + idx)) if (idx < 0) else idx)
+                vn = xa_sb_get_val(symbol_to_string(head(args)), env)
+                r = xa_air_l_emit1("tv", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), vn], [sym("imm-i"), al_wrap((11 + al_wrap((8 * slot))))]], st)
+                return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            elif ((al_eq(tag, sym("prim-h")) or al_eq(tag, sym("prim-call-rt"))) and
+                al_num_eq(argc, 3) and
+                (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
+                return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+            else:
+                return xa_air_l_eval_args(args, env, tag, data, kstk, st)
 
 # Test whether symbol expression `arg-expr` resolves in `env` to an unshadowed FBIP linear-ownership parameter
 # in slot `kind-idx` (0=rlin, 1=mlin) of the current function's FBIP table.
@@ -6552,7 +6563,7 @@ def xa_air_l_uniq_sym_base(e, env, st):
         else:
             return None
 
-# Builtins always allocating a fresh container (as `xa-cg-fresh-prod-base`), mapped to its kind, else nil.
+# Builtins always allocating a fresh container, mapped to its kind, else nil.
 def xa_air_l_uniq_fresh_base(bn, argc):
     if al_equal(bn, "vec"):
         return "vec"
@@ -6578,7 +6589,7 @@ def xa_air_l_uniq_fresh_base(bn, argc):
     else:
         return None
 
-# Argument index of the container an ownership-preserving update builtin returns (as `xa-cg-chain-upd-idx`), else -1.
+# Argument index of the container an ownership-preserving update builtin returns, else -1.
 def xa_air_l_uniq_upd_idx(bn, argc):
     if (al_num_eq(argc, 3) and al_equal(bn, "f64-vec-axpy")):
         return 2
@@ -6595,7 +6606,7 @@ def xa_air_l_uniq_upd_idx(bn, argc):
     else:
         return -1
 
-# Container kind of a uniquely owned value an expression yields (as `xa-cg-unique-expr-base`): an owning variable,
+# Container kind of a uniquely owned value an expression yields: an owning variable,
 # a `__xa_uniq` initializer, a fresh-container builtin, or an update chain on one; else nil.
 def xa_air_l_uniq_expr_base(e, env, st):
     if symbolp(e):
@@ -6625,8 +6636,7 @@ def xa_air_l_uniq_expr_base(e, env, st):
             else:
                 return None
 
-# In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container (as `xa-cg-poly-put`
-# and `xa-cg-fbip-3arg-lbl`), else nil.
+# In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container, else nil.
 def xa_air_l_fbip_upd_lbl(hn, args, env, st):
     bn = xa_bi_name(hn)
     if al_equal(bn, "put"):
@@ -8111,7 +8121,7 @@ def xa_air_l_lower_def(def_item, st):
     fbip_pnames = (nth(10, def_item) if (xa_list_len(def_item) > 10) else None)
     kst = (nth(11, def_item) if (xa_list_len(def_item) > 11) else None)
     if (xa_list_len(params) > 1030):
-        return cons(xa_air_err(("air-lower: Too many call arguments (max 1030) in " + fname)), st)
+        return cons(xa_air_err(("air-lower: Too many function parameters (max 1030) in " + fname)), st)
     elif (retcnt > 8):
         return cons(xa_air_err("values: more than 8 return values not supported"), st)
     else:
@@ -9133,7 +9143,7 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
         if al_truthy(xa_air_err_p(pr)):
             return pr
         elif (xa_list_len(use_params) > 1030):
-            return xa_air_err(("air-lower: Too many call arguments (max 1030) in " + fname))
+            return xa_air_err(("air-lower: Too many function parameters (max 1030) in " + fname))
         elif (body is None):
             return xa_air_err(("air-lower: empty body in " + fname))
         else:
@@ -16812,6 +16822,12 @@ def xa_air_h2l_vs_vne_get(root, k, vne):
 # Walk one block's instructions with the reads available (`avail`: key -> result), length bounds (`ml`),
 # proven plain-vector (`subtag 104`) set (`plain`), and intra-block `h.vec.new` elements (`vne`).
 # `acc` is `(vec cse inb lenof cmpk plain-insts)`. Returns `((list avail ml plain) . acc)`.
+# True when element read `tag` on `root` may stand in for a dominated identical read: never for `at` ("A": each read
+# of a packed float or wide i64 element boxes afresh), and for `h.vec.ref` ("R") only on a vector this function built
+# with `h.vec.new` (marked `P|root` in `ml`: its slots hold values, whereas a raw f64 struct field boxes afresh).
+def xa_air_h2l_vs_reuse_p(tag, root, ml):
+    return (al_equal(tag, "R") and al_bool((not (xa_sb_get_val(("P|" + root), ml) is None))))
+
 def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, acc):
     if (i >= n):
         return cons([avail, ml, plain], acc)
@@ -16875,7 +16891,10 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                 if (al_truthy(cse_ok) and (al_equal(tag, "R") or al_equal(tag, "A")))
                 else None
             )
-            prev = (fwd if (not (fwd is None)) else (None if ((not al_truthy(cse_ok)) or al_equal(tag, "V")) else xa_sb_get_val(key, avail)))
+            prev = (fwd if (not (fwd is None)) else (None if ((not al_truthy(cse_ok)) or
+                al_equal(tag, "V") or
+                al_equal(tag, "A") or
+                (al_equal(tag, "R") and (not al_truthy(xa_air_h2l_vs_reuse_p(tag, root, ml))))) else xa_sb_get_val(key, avail)))
             lenof = (xa_sb_put(dst, root, acc[2]) if (al_equal(tag, "L") or al_equal(tag, "N")) else acc[2])
             pi = (
                 xa_sb_put(dst, True, acc[4])
@@ -16890,7 +16909,7 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                     else None
                 )
                 nvne = (vne if (ev is None) else xa_sb_put(root, ev, vne))
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, xa_air_h2l_vs_raise(root, k, ml), xa_sb_put(root, True, plain), nvne, acc)
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, xa_sb_put(("P|" + root), 1, xa_air_h2l_vs_raise(root, k, ml)), xa_sb_put(root, True, plain), nvne, acc)
             elif (not (prev is None)):
                 return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [xa_sb_put(dst, prev, acc[0]), acc[1], lenof, acc[3], pi])
             elif (al_equal(tag, "L") or al_equal(tag, "N")):
@@ -16901,7 +16920,11 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                 h1 = xa_sb_get_val(akey, ml)
                 have = (h0 if (h1 is None) else (h1 if (h0 is None) else (h1 if (h1 > h0) else h0)))
                 inb = (xa_sb_put(dst, True, acc[1]) if ((not (have is None)) and (have > k)) else acc[1])
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, (xa_sb_put(key, dst, avail) if al_truthy(cse_ok) else avail), xa_air_h2l_vs_raise((akey if al_equal(tag, "A") else root), al_wrap((k + 1)), ml), plain, vne, [acc[0], inb, lenof, acc[3], pi])
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, (
+                    xa_sb_put(key, dst, avail)
+                    if (al_truthy(cse_ok) and al_truthy(xa_air_h2l_vs_reuse_p(tag, root, ml)))
+                    else avail
+                ), xa_air_h2l_vs_raise((akey if al_equal(tag, "A") else root), al_wrap((k + 1)), ml), plain, vne, [acc[0], inb, lenof, acc[3], pi])
 
 # Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 # plus its single-predecessor edge facts (the entry block starts empty). Returns `acc`.

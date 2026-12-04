@@ -402,6 +402,15 @@ CUresult cuStreamSynchronize(CUstream hStream) {
     if (!hStream || hStream != g_stream || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC")) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    /* ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER=N lets the first N synchronizations
+     * succeed and fails every later one (e.g. a batch commit that succeeds
+     * followed by a pool-full free that does not). */
+    static long syncs_ok = 0;
+    const char *after = getenv("ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER");
+    if (after && after[0] != '\0' && syncs_ok >= strtol(after, NULL, 10)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    syncs_ok++;
     return CUDA_SUCCESS;
 }
 

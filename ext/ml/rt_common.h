@@ -249,6 +249,14 @@ typedef struct {
     AlienKernelFn cpu_fn;
     CUmodule cu_mod;
     CUfunction cu_fn;
+    /* Launch ABI arity, or -1 when unknown: the C11 kernel's exported
+     * alien_kernel_nparams (one AlienArg per parameter), or the number of
+     * .param entries of the PTX .entry (two per slice, plus the checked-mode
+     * error flag). Launches with a different count are refused, since the
+     * kernel (or the driver) would otherwise read arguments that were never
+     * supplied. */
+    int cpu_nargs;
+    int ptx_nparams;
 } RtKernel;
 
 typedef struct {
@@ -364,6 +372,8 @@ static inline bool rt_parse_u64(const char *s, uint64_t *out) {
     return true;
 }
 
+/* Strict decimal i64: an optional '-' then digits. strtoll alone would also
+ * accept leading whitespace (\v, \f) and '+', unlike rt_parse_u64. */
 static inline bool rt_parse_i64(const char *s, int64_t *out) {
     if (!s) return false;
     const char *d = (s[0] == '-') ? s + 1 : s;

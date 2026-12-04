@@ -2221,7 +2221,7 @@ def xa_typ_compat_core_p(t1, t2):
         )
 
 # Coarse gradual type compatibility predicate for the legacy mono pass: enforces `"nil"` vs non-nullable
-# types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod`.
+# types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod-lim`.
 def xa_typ_compat_p(t1, t2):
     if (al_equal(t1, 0) or al_equal(t2, 0)):
         return True
@@ -13537,7 +13537,7 @@ def xa_ta_own_metas(forms, ifm):
         dst0 = xa_ta_put_decls(xa_avl_keys_stk([sdmap], None), sdmap, None, None)
         return xa_ta_validate_all(tail(col), sdmap, dst0, tamap, None, xa_ta_type_lim(0), xa_ta_total_lim(0), None)
 
-# `xa-ta-xif-expand` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
+# `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
 # take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
 def xa_ta_xif_expand_if(forms, ifm):
     if (xa_ta_has_alias_p(forms, ifm) is None):
@@ -14664,12 +14664,12 @@ def xa_prep_forms_opts(forms0, embed, allow_stash):
     else:
         return xa_prep_check_reserved_std(expanded)
 
-# Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
+# Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding the stdlib.
 def xa_prep_forms_with(forms0, embed):
     return xa_prep_forms_opts(forms0, embed, None)
 
 # Explicit-stack scan testing whether a raw type expression tree contains any parameterized container
-# constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod`.
+# constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod-lim`.
 def xa_raw_type_has_param_loop(stk):
     if (stk is None):
         return None
@@ -14739,7 +14739,7 @@ def xa_scan_pre_defun_has_param_p(f, stypes):
         else:
             return None
 
-# Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod`.
+# Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod-lim`.
 def xa_scan_pre_mark_gen(mod):
     tt = xa_cmod_typtbl(mod)
     ft = (None if (tt is None) else head(tt))
@@ -14971,7 +14971,7 @@ def xa_scan_pre_defun_ho(f):
         lex0 = xa_scan_pre_add_syms(nth(2, f), None)
         return xa_scan_pre_ho_loop(xa_scan_pre_push_lex(nth(4, sig), lex0, None), 0)
 
-# Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod`.
+# Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod-lim`.
 def xa_scan_pre_mark_ho(mod):
     tt = xa_cmod_typtbl(mod)
     ft = (None if (tt is None) else head(tt))
@@ -15163,8 +15163,8 @@ def xa_scan_top_loop_if(forms, mod, ifm):
 def xa_scan_top_loop(forms, mod):
     return xa_scan_top_loop_if(forms, mod, None)
 
-# Fast entry when FORMS is already the exact output of xa-prep-forms /
-# xa-prep-forms-with / xa-prep-forms-sandbox (pure-syntax, nested-modimp,
+# Fast entry when FORMS is already the exact output of xa-prep-forms-opts /
+# xa-prep-forms-with (pure-syntax, nested-modimp,
 # module expansion, and macro expansion have already run).
 def xa_scan_top_loop_pre(forms, mod):
     return xa_scan_top_raw(forms, xa_scan_pre_metas(forms, mod))
@@ -18343,8 +18343,8 @@ def xa_typ_chk_push_all0(exprs, env, stk):
     else:
         return xa_typ_chk_push_all0(tail(exprs), env, cons([head(exprs), env, 0], stk))
 
-# Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod` when `?has_gen` is set,
-# because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod` rather than the legacy mono pass.
+# Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod-lim` when `?has_gen` is set,
+# because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod-lim` rather than the legacy mono pass.
 def xa_typ_opt_defer_p(ta, exp, stypes):
     return (
         (
@@ -18511,7 +18511,7 @@ def xa_typ_chk_bi_args(hn, argc, args, idx, env, state):
             return xa_typ_chk_bi_args(hn, argc, tail(args), (idx + 1), env, state)
 
 # Verifies an expression's inferred gradual type is compatible with its expected return type `exp`
-# (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod`).
+# (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod-lim`).
 def xa_typ_chk_ret(expr, env, exp, state):
     if al_equal(exp, 0):
         return True
@@ -36862,7 +36862,7 @@ def xa_fncap_st_pmaplam(st, nbnd, lbody):
     ]
 
 # Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
-# `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod` and post-typecheck stripping.
+# `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
 def xa_fncap_st_uniq_bit(st, bit):
     old = nth(10, st)
     if (not al_equal((old & bit), 0)):

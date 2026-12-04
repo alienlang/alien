@@ -1455,6 +1455,9 @@
                  (if (eq (car rb) 'err)
                    rb
                    (let* ((st11 (ensure-loop-closed (cdr rb)))
-                          (st12 (emit-line (pop-indent st11) "}")))
-                     (cons 'ok (cat (bf16-f16-c-helpers) "\n"
+                          (st12 (emit-line (pop-indent st11) "}"))
+                          ;; Exported arity: alien-ml-rt refuses launches whose argument count differs.
+                          (arity-line (cat "const int32_t alien_kernel_nparams = "
+                                           (str (len (ir/girkernel-params k))) ";\n")))
+                     (cons 'ok (cat (bf16-f16-c-helpers) "\n" arity-line
                                     (string-join (reverse (cstate-lines st12)) "\n") "\n")))))))))))))

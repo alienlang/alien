@@ -4829,10 +4829,6 @@ xae_validate_expr_types(Expr, Smap, Tpset, Effset) ->
                                         true -> case (is_list(Args) andalso Args =/= []) of
                                             true ->
                                                 xae_parse_lambda_bind_params(al_car(Args), Hn, Smap, Tpset, Effset),
-                                                case (xae_proper_list_len_loop(al_car(Args), 0) > 8) of
-                                                    true -> xae_raise("air-lower: mv-let/bind exceeds max 8 values");
-                                                    false -> true
-                                                end,
                                                 xae_validate_exprs_types(al_cdr(Args), Smap, Tpset, Effset);
                                             false -> true
                                         end;

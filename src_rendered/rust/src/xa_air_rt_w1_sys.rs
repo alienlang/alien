@@ -15100,11 +15100,7 @@ pub fn xa_air_rt_w1s_unix_routines() -> Val {
                                             vec![sym("=="), sym("rc"), 0],
                                             vec![
                                                 sym("progn"),
-                                                vec![
-                                                    sym("if"),
-                                                    vec![sym("and"), vec![sym(">="), sym("deadline"), 0], vec![sym("=="), sym("got"), 0]],
-                                                    vec![sym("set!"), sym("failed"), 1]
-                                                ],
+                                                vec![sym("if"), vec![sym(">="), sym("deadline"), 0], vec![sym("set!"), sym("failed"), 1]],
                                                 vec![sym("break")]
                                             ]
                                         ],

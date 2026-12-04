@@ -1485,8 +1485,9 @@
           (cons (xa-air-opt-pmap-inter (car cur) (car pm))
                 (xa-air-opt-pmap-inter (cdr cur) (cdr pm))))))))
 
-;; Intra-block AIR-H fact propagation: elides redundant h.check, folds h.is/h.null?, proves shr1+small-const
-;; fixnum ops, tracks h.car/h.cdr provenance, and snapshots pre-h.catch.enter facts.
+;; Intra-block AIR-H fact propagation: elides redundant h.check, folds h.is/h.null? (recording each folded test as
+;; ('k truth) in cond-m, so the block loop can tell which branch edges are dead), proves shr1+small-const fixnum ops,
+;; tracks h.car/h.cdr provenance, and snapshots pre-h.catch.enter facts.
 (def xa-air-opt-h-facts-insts (insts i n fm chk-m cond-m carcdr-m cint-m shr1-m subst pre-fm pre-chk has-ce acc chg)
   (if (fx>= i n)
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) fm chk-m cond-m cint-m shr1-m subst chg pre-fm pre-chk has-ce carcdr-m)
@@ -1548,10 +1549,12 @@
            (cond
              ((xa-air-opt-h-facts-satisfy-p xf kind)
               (let ((nins (xa-air-opt-h-b1-fold-inst dsts src attrs t)))
-                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m cond-m carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce (cons nins acc) t)))
+                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m (put cond-m d0 (list 'k t)) carcdr-m cint-m shr1-m subst
+                  npre-fm npre-chk nhas-ce (cons nins acc) t)))
              ((xa-air-opt-h-facts-disjoint-p xf kind)
               (let ((nins (xa-air-opt-h-b1-fold-inst dsts src attrs nil)))
-                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m cond-m carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce (cons nins acc) t)))
+                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m (put cond-m d0 (list 'k nil)) carcdr-m cint-m shr1-m subst
+                  npre-fm npre-chk nhas-ce (cons nins acc) t)))
              (t
               (let ((ncond (if (eq (xa-air-v-op-tag x-op) 'var)
                              (put cond-m d0 (list 'is kind (xa-air-v-op-arg1 x-op)))
@@ -1564,10 +1567,12 @@
            (cond
              ((xa-air-opt-h-facts-is-nil-p xf)
               (let ((nins (xa-air-opt-h-b1-fold-inst dsts src attrs t)))
-                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m cond-m carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce (cons nins acc) t)))
+                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m (put cond-m d0 (list 'k t)) carcdr-m cint-m shr1-m subst
+                  npre-fm npre-chk nhas-ce (cons nins acc) t)))
              ((xa-air-opt-h-facts-non-nil-p xf)
               (let ((nins (xa-air-opt-h-b1-fold-inst dsts src attrs nil)))
-                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m cond-m carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce (cons nins acc) t)))
+                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m (put cond-m d0 (list 'k nil)) carcdr-m cint-m shr1-m subst
+                  npre-fm npre-chk nhas-ce (cons nins acc) t)))
              (t
               (let ((ncond (if (eq (xa-air-v-op-tag x-op) 'var)
                              (put cond-m d0 (list 'null (xa-air-v-op-arg1 x-op)))
@@ -1996,9 +2001,52 @@
     ((nth 2 (car in-edges)) t)
     (t (xa-air-opt-h-has-handler-in-edge-p (cdr in-edges)))))
 
+;; Tests whether the edge from processed predecessor `p` into block `bname` can be taken: `live-m` maps a block whose
+;; `br` condition this fact pass folded to its only live successor's name, and a block entered only over dead edges to
+;; 'none (all its out-edges are dead).
+(def xa-air-opt-h-edge-live-p (p live-m bname)
+  (let ((lv (get live-m p)))
+    (or (null lv) (and (stringp lv) (equal lv bname)))))
+
+;; Keeps the predecessors in `ps` whose edge into block `bname` can still be taken (xa-air-opt-h-edge-live-p).
+(def xa-air-opt-h-live-preds (ps live-m bname acc)
+  (if (null ps)
+    (reverse acc)
+    (xa-air-opt-h-live-preds (cdr ps) live-m bname
+      (if (xa-air-opt-h-edge-live-p (car ps) live-m bname) (cons (car ps) acc) acc))))
+
+;; Keeps the incoming edges `(pred args handler-p)` of block `bname` that can still be taken.
+(def xa-air-opt-h-live-in-edges (eds live-m bname acc)
+  (if (null eds)
+    (reverse acc)
+    (xa-air-opt-h-live-in-edges (cdr eds) live-m bname
+      (if (xa-air-opt-h-edge-live-p (car (car eds)) live-m bname) (cons (car eds) acc) acc))))
+
+;; Name of the only successor a two-way `br` can take once the fact pass folded its condition (('k truth) in
+;; cond-m), or nil while both edges stay live.
+(def xa-air-opt-h-decided-succ (term cond-m)
+  (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br"))
+    (let* ((targs (xa-air-term-args term))
+           (c-op (nth 0 targs))
+           (t-ref (nth 1 targs))
+           (f-ref (nth 2 targs)))
+      (if (and (eq (xa-air-v-op-tag c-op) 'var)
+               (eq (xa-air-v-op-tag t-ref) 'blk-ref)
+               (eq (xa-air-v-op-tag f-ref) 'blk-ref)
+               (not (equal (xa-air-v-op-arg1 t-ref) (xa-air-v-op-arg1 f-ref))))
+        (let ((ci (get cond-m (xa-air-v-op-arg1 c-op))))
+          (cond
+            ((not (and (pairp ci) (eq (car ci) 'k))) nil)
+            ((nth 1 ci) (xa-air-v-op-arg1 t-ref))
+            (t (xa-air-v-op-arg1 f-ref))))
+        nil))
+    nil))
+
 ;; Drives AIR-H forward fact propagation in RPO order, joining predecessors, isolating catch handlers,
-;; and falling back to pre-catch immediate-dominator facts at loop headers.
-(def xa-air-opt-h-facts-rpo-loop (rpo blocks preds-m in-edges-m rpo-num idom lh-pfacts exit-m exit-chk-m exit-meta-m pre-m pre-chk-m cond-m carcdr-m subst blks-m)
+;; and falling back to pre-catch immediate-dominator facts at loop headers. Value, parameter and fixnum facts join
+;; only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
+;; reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
+(def xa-air-opt-h-facts-rpo-loop (rpo blocks preds-m in-edges-m rpo-num idom lh-pfacts exit-m exit-chk-m exit-meta-m pre-m pre-chk-m cond-m carcdr-m subst blks-m live-m)
   (if (null rpo)
     (list subst blks-m)
     (let* ((b (car rpo))
@@ -2012,24 +2060,31 @@
            (bparams (car ap))
            (pchg (cdr ap))
            (insts (xa-air-blk-insts blk))
-           (in-edges (get in-edges-m b))
-           (is-handler (or (xa-air-opt-h-has-handler-in-edge-p in-edges)
+           (in-edges0 (get in-edges-m b))
+           (is-handler (or (xa-air-opt-h-has-handler-in-edge-p in-edges0)
                            (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler")))
            (rpreds (if (or (fx= b 0) is-handler)
                      nil
                      (xa-air-opt-h-filter-rpreds (get preds-m b) rpo-num nil)))
            (all-done (if (null rpreds) nil (xa-air-opt-h-all-done-p rpreds exit-m)))
+           (lpreds (if (and all-done (fx> (map-len live-m) 0)) (xa-air-opt-h-live-preds rpreds live-m bname nil) rpreds))
+           (dead-p (and all-done (null lpreds)))
+           (fpreds (cond
+                     ((or dead-p (eq lpreds rpreds)) rpreds)
+                     ((fx= (xa-list-len lpreds) (xa-list-len rpreds)) rpreds)
+                     (t lpreds)))
+           (in-edges (if (eq fpreds rpreds) in-edges0 (xa-air-opt-h-live-in-edges in-edges0 live-m bname nil)))
            (in-meta
              (cond
                ((or (fx= b 0) is-handler) (cons (xa-air-opt-pmap-empty) (xa-air-opt-pmap-empty)))
-               ((and (pairp rpreds) (null (cdr rpreds)) all-done)
-                (let ((pm (get exit-meta-m (car rpreds))))
+               ((and (pairp fpreds) (null (cdr fpreds)) all-done)
+                (let ((pm (get exit-meta-m (car fpreds))))
                   (if (null pm) (cons (xa-air-opt-pmap-empty) (xa-air-opt-pmap-empty)) pm)))
-               ((and (pairp rpreds) all-done)
-                (let ((pm0 (get exit-meta-m (car rpreds))))
+               ((and (pairp fpreds) all-done)
+                (let ((pm0 (get exit-meta-m (car fpreds))))
                   (if (null pm0)
                     (cons (xa-air-opt-pmap-empty) (xa-air-opt-pmap-empty))
-                    (xa-air-opt-h-inter-preds-meta (cdr rpreds) exit-meta-m pm0))))
+                    (xa-air-opt-h-inter-preds-meta (cdr fpreds) exit-meta-m pm0))))
                (t (cons (xa-air-opt-pmap-empty) (xa-air-opt-pmap-empty)))))
            (in-res
              (cond
@@ -2041,22 +2096,23 @@
                        (pfm (xa-air-opt-h-apply-edge-pfacts bparams epf (xa-air-opt-fmap-empty))))
                   (cons (xa-air-opt-h-seed-params bparams pfm)
                         (xa-air-opt-fmap-empty))))
-               ((and (pairp rpreds) (null (cdr rpreds)) all-done)
-                (let* ((p (car rpreds))
+               ((and (pairp fpreds) (null (cdr fpreds)) all-done)
+                (let* ((p (car fpreds))
                        (pfm (get exit-m p))
-                       (pchk (get exit-chk-m p))
+                       (pchk (if (null (cdr rpreds))
+                               (get exit-chk-m p)
+                               (xa-air-opt-h-inter-preds-chk (cdr rpreds) exit-chk-m (get exit-chk-m (car rpreds)))))
                        (pfm1 (xa-air-opt-h-branch-edge-fact (vec-ref blocks p) bname cond-m carcdr-m pfm))
                        (epf (if (null bparams)
                               (map)
                               (xa-air-opt-h-collect-in-param-facts in-edges bparams exit-m (map) nil)))
                        (pfm2 (if (null bparams) pfm1 (xa-air-opt-h-apply-edge-pfacts bparams epf pfm1))))
                   (cons (if (null bparams) pfm2 (xa-air-opt-h-seed-params bparams pfm2)) pchk)))
-               ((and (pairp rpreds) all-done)
-                (let* ((p0 (car rpreds))
+               ((and (pairp fpreds) all-done)
+                (let* ((p0 (car fpreds))
                        (fm0 (get exit-m p0))
-                       (ck0 (get exit-chk-m p0))
-                       (fm1 (xa-air-opt-h-inter-preds-fm (cdr rpreds) exit-m fm0))
-                       (ck1 (xa-air-opt-h-inter-preds-chk (cdr rpreds) exit-chk-m ck0))
+                       (fm1 (xa-air-opt-h-inter-preds-fm (cdr fpreds) exit-m fm0))
+                       (ck1 (xa-air-opt-h-inter-preds-chk (cdr rpreds) exit-chk-m (get exit-chk-m (car rpreds))))
                        (epf (if (null bparams)
                               (map)
                               (xa-air-opt-h-collect-in-param-facts in-edges bparams exit-m (map) nil)))
@@ -2092,11 +2148,15 @@
            (nblks-m (if bchg
                       (put blks-m b
                         (xa-air-mk-blk b bname bparams ninsts nterm (xa-air-blk-attrs blk)))
-                      blks-m)))
+                      blks-m))
+           (nlive (if dead-p
+                    (put live-m b 'none)
+                    (let ((ls (xa-air-opt-h-decided-succ nterm ncond)))
+                      (if (null ls) live-m (put live-m b ls))))))
       (xa-air-opt-h-facts-rpo-loop (cdr rpo) blocks preds-m in-edges-m rpo-num idom lh-pfacts
         (put exit-m b efm) (put exit-chk-m b echk)
         (put exit-meta-m b (cons ecint eshr1))
-        npre-m npre-chk-m ncond ncarcdr nsubst nblks-m))))
+        npre-m npre-chk-m ncond ncarcdr nsubst nblks-m nlive))))
 
 ;; Overlays a sparse map of modified blocks onto the original block vector to build the updated vector.
 (def xa-air-opt-h-merge-blks (blocks b nb blks-m acc)
@@ -2150,7 +2210,7 @@
              (rr
                (if (fx= nb 1)
                  (xa-air-opt-h-facts-rpo-loop (list 0) blocks (map) (map) (map) (map) nil
-                   (map) (map) (map) (map) (map) (map) (map) (map) (map))
+                   (map) (map) (map) (map) (map) (map) (map) (map) (map) (map))
                  (let* ((preds-m (nth 1 hcfg))
                         (in-edges-m (nth 2 hcfg))
                         (has-loop (xa-air-opt-h-any-backedge-p rpo preds-m rpo-num))
@@ -2164,7 +2224,7 @@
                                      nil
                                      (xa-air-opt-h-lh-fixpoint lhs rpo blocks preds-m in-edges-m rpo-num idom (map) 3))))
                    (xa-air-opt-h-facts-rpo-loop rpo blocks preds-m in-edges-m rpo-num idom lh-pfacts
-                     (map) (map) (map) (map) (map) (map) (map) (map) (map)))))
+                     (map) (map) (map) (map) (map) (map) (map) (map) (map) (map)))))
              (subst (nth 0 rr))
              (blks-m (nth 1 rr)))
         (if (and (fx= (map-len blks-m) 0) (fx= (map-len subst) 0))
@@ -3337,7 +3397,8 @@
     (xa-air-opt-h-pre-blkidx blocks (fx+ i 1) nb (put blkidx (xa-air-blk-name (vec-ref blocks i)) i))))
 
 ;; Runs the full AIR-H optimization pipeline on a single function (passthrough cleanup, fact narrowing,
-;; GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, and DCE).
+;; GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, DCE, and iterative
+;; refolding over any CFG whose joins lost predecessors until no further branch folds).
 (def xa-air-opt-h-fn (fn)
   (let* ((blocks0 (xa-air-fn-blocks fn))
          (blkidx0 (xa-air-fn-blkidx fn))
@@ -3359,10 +3420,48 @@
          (gv-rr (if pre-chg nil (nth 3 gv)))
          (cr (xa-air-opt-h-cfold-with-rpo pre-blks blkidx1 (if (null gv-rr) nil (car gv-rr))))
          (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx1 (if (or pre-chg (cdr cr)) nil gv-rr)))
-         (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr))))
-    (if (or (cdr pt) (nth 1 fr) (nth 1 gv) pre-chg (cdr cr) (nth 2 pr) (cdr dr))
-      (xa-air-opt-rebuild-fn fn (car dr))
-      fn)))
+         (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr)))
+         (rf (if (or (cdr pt) (nth 2 gv) pre-chg (cdr cr) (nth 2 pr))
+               (xa-air-opt-h-refold (car dr) (nth 1 pr))
+               nil)))
+    (cond
+      ((and (pairp rf) (cdr rf)) (xa-air-opt-rebuild-fn fn (car rf)))
+      ((or (cdr pt) (nth 1 fr) (nth 1 gv) pre-chg (cdr cr) (nth 2 pr) (cdr dr))
+       (xa-air-opt-rebuild-fn fn (car dr)))
+      (t fn))))
+
+;; Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
+;; gives its parameters the facts of the remaining edge arguments, so type tests that only now became decidable fold,
+;; and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
+;; kind the AIR verifier rejects). Returns (blocks . changed).
+(def xa-air-opt-h-refold (blocks blkidx)
+  (xa-air-opt-h-refold-loop blocks blkidx (fx+ (vec-len blocks) 2) nil))
+
+;; One refold round (facts, cfold, pruning, DCE), repeated while its cfold turns a `br` into a `jump` (pruning only
+;; follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
+;; Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
+;; Returns (blocks . changed), `chg` saying an earlier round changed them.
+(def xa-air-opt-h-refold-loop (blocks blkidx (fuel i64) chg)
+  (let* ((fr (xa-air-opt-h-facts-with-rpo blocks blkidx))
+         (rr (nth 2 fr)))
+    (if (null (nth 1 fr))
+      (cons blocks chg)
+      (let* ((fb (nth 0 fr))
+             (cr (xa-air-opt-h-cfold-with-rpo fb blkidx (if (null rr) nil (car rr))))
+             (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx (if (cdr cr) nil rr)))
+             (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr))))
+        (if (and (fx> fuel 0)
+                 (or (nth 2 pr) (and (cdr cr) (xa-air-opt-h-term-folded-p fb (car cr) 0 (vec-len fb)))))
+          (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx- fuel 1) t)
+          (cons (car dr) t))))))
+
+;; Tests whether AIR-H constant folding turned a terminator of blocks `b`..`nb`-1 into a jump: cfold keeps every
+;; terminator it does not fold `eq` to the one it read, so an identity change marks a removed CFG edge.
+(def xa-air-opt-h-term-folded-p (old new (b i64) (nb i64))
+  (cond
+    ((fx>= b nb) nil)
+    ((not (eq (xa-air-blk-term (vec-ref old b)) (xa-air-blk-term (vec-ref new b)))) t)
+    (t (xa-air-opt-h-term-folded-p old new (fx+ b 1) nb))))
 
 ;; Applies the per-function AIR-H optimization pipeline across a module's function list.
 (def xa-air-opt-h-fns-loop (fns acc)
@@ -6222,7 +6321,7 @@
     (let ((r (get rpo-num (nth 1 (car decs)))))
       (xa-air-opt-jt-min-rpo (cdr decs) rpo-num (if (and (not (null r)) (fx< r m)) r m)))))
 
-;; Tests whether some decided edge bypasses a join whose names are used outside it (dominators are then needed).
+;; Tests whether some decided edge bypasses a join whose names are used outside it (a dominance check is then needed).
 (def xa-air-opt-jt-need-dom-p (decs uses-m)
   (cond
     ((null decs) nil)
@@ -6308,7 +6407,7 @@
   (let* ((idom (car dm))
          (ops (if (null o) nil (get (cdr dm) o)))
          (fuel (fx+ (map-len idom) 2)))
-    (and (not (null o)) (not (null s))
+    (and (not (null o)) (not (fx= o 0)) (not (null s))
          (pairp ops) (null (cdr ops)) (fx= (car ops) b)
          (not (xa-air-opt-jt-dom-p o s idom fuel))
          (xa-air-opt-jt-all-dom-p us o idom fuel))))
@@ -7705,6 +7804,267 @@
          (equal (xa-air-opt-jt-eval-op "l.lt" cmp nil cst "b1" "i64") (cons 'b 0))
          (null (xa-air-opt-jt-eval-op "l.eq" cmp nil cst "b1" "i8")))))
 
+;; Builds the test-chain blocks of the wide-join self-test: block t<i> compares x with i and on a match jumps to the
+;; join with y, else falls through to t<i+1>; the last block passes nil, the only edge the join's null test decides.
+(def xa-air-opt-st-wide-blks ((i i64) (n i64) acc)
+  (if (fx> i n)
+    acc
+    (let* ((si (str i))
+           (line (if (fx= i n)
+                   (cat "    (block t" si " ()\n      (= (nv val) (h.const nil))\n      (jump (j nv)))\n")
+                   (cat "    (block t" si " ()\n      (= (k" si " val) (h.const (i " si ")))\n      (= (c" si " b1) (h.eq x k" si
+                     "))\n      (br c" si " (j y) t" (str (fx+ i 1)) "))\n"))))
+      (xa-air-opt-st-wide-blks (fx+ i 1) n (cat acc line)))))
+
+;; Self-test helper running the jump-threading dominance check for bypassing join `bn` toward `sn` (other successor
+;; `on`, names used in block `un`) over a parsed function's own CFG; returns (ok . fuel-left).
+(def xa-air-opt-st-jt-dom (fn bn on sn un (fuel i64))
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (blkidx (xa-air-fn-blkidx fn))
+         (rr (xa-air-opt-blks-rpo-opt blocks blkidx nil))
+         (pm (xa-air-opt-gvn-preds-opt (car rr) blocks blkidx (map) t))
+         (idom (xa-air-opt-jt-idom (car rr) pm (cdr rr) (map) 6)))
+    (cons (and (not (null idom))
+               (xa-air-opt-jt-dom-ok-p (get blkidx bn) (get blkidx on) (get blkidx sn) (list (get blkidx un))
+                 (cons idom pm)))
+          fuel)))
+
+;; Self-test: a join fed by a 600-deep test chain threads its decided nil edge (the unused entry test only makes the
+;; function big enough for GVN), and the dominance check behind that bypass walks only the other successor's own region
+;; (no fuel spent) instead of the whole dominator chain.
+(def xa-air-opt-st-jt-wide-join-p ()
+  (let* ((n 600)
+         (src (cat "(air-module jt_wide\n  (func w ((x val) (y val)) -> (val)\n    (attrs (effects trap))\n"
+                   "    (block entry ((x val) (y val))\n      (= (q b1) (h.is (kind fix) x))\n      (jump t0))\n"
+                   (xa-air-opt-st-wide-blks 0 n "")
+                   "    (block j ((v val))\n      (= (z b1) (h.null? v))\n      (br z none some))\n"
+                   "    (block none ()\n      (= (e val) (h.const (i 0)))\n      (ret e))\n"
+                   "    (block some () (ret v))))\n"))
+         (pr (xa-air-parse-str src))
+         (fn0 (if (xa-air-err-p pr) nil (xa-air-opt-st-find-fn (cdr pr) "w")))
+         (dr (if (null fn0) nil (xa-air-opt-st-jt-dom fn0 "j" "some" "none" "some" 100)))
+         (or1 (if (xa-air-err-p pr) pr (xa-air-opt-h-mod (cdr pr))))
+         (fn (if (xa-air-err-p or1) nil (xa-air-opt-st-find-fn (cdr or1) "w"))))
+    (and (pairp dr) (eq (car dr) t) (fx= (cdr dr) 100)
+         (not (null fn)) (equal (xa-air-opt-st-jump-target fn (cat "t" (str n))) "none"))))
+
+;; Self-test: a decided edge is not threaded past a join whose parameter is used where the other successor's path
+;; merges with the taken one, and a use behind a diamond inside the other successor's region still threads.
+(def xa-air-opt-st-jt-merge-use-p ()
+  (let* ((src (cat
+                "(air-module jt_merge\n"
+                "  (func m ((x val) (y val)) -> (val)\n"
+                "    (attrs (effects read trap))\n"
+                "    (block entry ((x val) (y val))\n"
+                "      (= (c0 b1) (h.is (kind pair) x))\n"
+                "      (br c0 isp notp))\n"
+                "    (block isp ()\n      (= (hd val) (h.car x))\n      (jump (join hd)))\n"
+                "    (block notp ()\n      (= (nv val) (h.const nil))\n      (jump (join nv)))\n"
+                "    (block join ((v val))\n      (= (z b1) (h.null? v))\n      (br z empty full))\n"
+                "    (block empty () (= (e0 val) (h.const (i 1))) (jump (tail e0)))\n"
+                "    (block full () (= (e1 val) (h.const (i 2))) (jump (tail e1)))\n"
+                "    (block tail ((k val)) (ret v)))\n"
+                "  (func d ((x val) (y val)) -> (val)\n"
+                "    (attrs (effects read trap))\n"
+                "    (block entry ((x val) (y val))\n"
+                "      (= (c0 b1) (h.is (kind pair) x))\n"
+                "      (br c0 isp notp))\n"
+                "    (block isp ()\n      (= (hd val) (h.car x))\n      (jump (join hd)))\n"
+                "    (block notp ()\n      (= (nv val) (h.const nil))\n      (jump (join nv)))\n"
+                "    (block join ((v val))\n      (= (z b1) (h.null? v))\n      (br z empty full))\n"
+                "    (block empty ()\n      (= (e val) (h.const (i 0)))\n      (ret e))\n"
+                "    (block full ()\n      (= (c1 b1) (h.is (kind fix) y))\n      (br c1 fa fb))\n"
+                "    (block fa () (= (a0 val) (h.const (i 1))) (jump (fj a0)))\n"
+                "    (block fb () (= (b0 val) (h.const (i 2))) (jump (fj b0)))\n"
+                "    (block fj ((k val)) (ret v))))\n"))
+         (pr (xa-air-parse-str src))
+         (m0 (if (xa-air-err-p pr) nil (xa-air-opt-st-find-fn (cdr pr) "m")))
+         (d0 (if (xa-air-err-p pr) nil (xa-air-opt-st-find-fn (cdr pr) "d")))
+         (mr (if (null m0) nil (xa-air-opt-st-jt-dom m0 "join" "full" "empty" "tail" 100)))
+         (dr (if (null d0) nil (xa-air-opt-st-jt-dom d0 "join" "full" "empty" "fj" 100)))
+         (or1 (if (xa-air-err-p pr) pr (xa-air-opt-h-mod (cdr pr))))
+         (vr (if (xa-air-err-p or1) (list nil nil) (xa-air-verify-mod (cdr or1))))
+         (m1 (if (xa-air-err-p or1) nil (xa-air-opt-st-find-fn (cdr or1) "m")))
+         (d1 (if (xa-air-err-p or1) nil (xa-air-opt-st-find-fn (cdr or1) "d"))))
+    (and (pairp mr) (null (car mr)) (pairp dr) (eq (car dr) t)
+         (not (null (car vr))) (not (null m1)) (not (null d1))
+         (equal (xa-air-opt-st-jump-target m1 "notp") "join")
+         (equal (xa-air-opt-st-jump-target d1 "notp") "empty"))))
+
+;; Self-test: after jump threading leaves a join with one predecessor, the second fact round folds the type tests on
+;; its parameter, so AIR-L carries no header load on the now statically known pair for the verifier to reject.
+(def xa-air-opt-st-refold-e2e-p ()
+  (let* ((h0 (xa-air-lower-str "opt_refold"
+               (cat "(def rf (x) (let ((v (if x nil (cons x x)))) (if (null v) 0 (list (i64-vecp v) (mapp v) (pairp v)))))"
+                    " (rf 1)")))
+         (h1 (if (xa-air-err-p h0) h0 (xa-air-opt-h-mod (cdr h0))))
+         (hv (if (xa-air-err-p h1) (list nil nil) (xa-air-verify-mod (cdr h1))))
+         (l0 (if (xa-air-err-p h1) h1 (xa-air-h2l-mod (cdr h1))))
+         (l1 (if (xa-air-err-p l0) l0 (xa-air-opt-l-mod (cdr l0))))
+         (lv (if (xa-air-err-p l1) (list nil nil) (xa-air-verify-mod (cdr l1))))
+         (fn (if (xa-air-err-p h1) nil (xa-air-opt-st-find-fn (cdr h1) "rf"))))
+    (and (not (null (car hv))) (not (null (car lv))) (not (null fn))
+         (fx= (xa-air-opt-st-count-op fn "h.is") 0))))
+
+;; Self-test helper: lowers `src` to AIR-H, optimizes it, and reports whether AIR-H and the optimized AIR-L both
+;; verify and function `fname` keeps no h.is type test.
+(def xa-air-opt-st-src-folds-p (mod-name src fname)
+  (let* ((h0 (xa-air-lower-str mod-name src))
+         (h1 (if (xa-air-err-p h0) h0 (xa-air-opt-h-mod (cdr h0))))
+         (hv (if (xa-air-err-p h1) (list nil nil) (xa-air-verify-mod (cdr h1))))
+         (l0 (if (xa-air-err-p h1) h1 (xa-air-h2l-mod (cdr h1))))
+         (l1 (if (xa-air-err-p l0) l0 (xa-air-opt-l-mod (cdr l0))))
+         (lv (if (xa-air-err-p l1) (list nil nil) (xa-air-verify-mod (cdr l1))))
+         (fn (if (xa-air-err-p h1) nil (xa-air-opt-st-find-fn (cdr h1) fname))))
+    (and (not (null (car hv))) (not (null (car lv))) (not (null fn))
+         (fx= (xa-air-opt-st-count-op fn "h.is") 0))))
+
+;; Builds stages `i`..`n` of a refold cascade: stage i joins y with (cons v<i-1> z) on (i64-vecp v<i-1>), so its join
+;; keeps a single live predecessor only once the previous stage's test folds.
+(def xa-air-opt-st-cascade-lets ((i i64) (n i64) acc)
+  (if (fx> i n)
+    acc
+    (let ((pv (cat "v" (str (fx- i 1)))))
+      (xa-air-opt-st-cascade-lets (fx+ i 1) n
+        (cat acc " (let ((v" (str i) " (if (i64-vecp " pv ") y (cons " pv " z))))")))))
+
+;; Appends `k` copies of `s` to `acc` (the closing parentheses of a generated cascade).
+(def xa-air-opt-st-repeat-str (s (k i64) acc)
+  (if (fx<= k 0) acc (xa-air-opt-st-repeat-str s (fx- k 1) (cat acc s))))
+
+;; Source of an `n`-stage refold cascade function `casc` (threading the nil edge of v0 starts it).
+(def xa-air-opt-st-cascade-src ((n i64))
+  (let ((vn (cat "v" (str n))))
+    (cat "(def casc (x y z) (let ((v0 (if x nil (cons x x)))) (if (null v0) 0"
+         (xa-air-opt-st-cascade-lets 1 n "")
+         " (if (i64-vecp " vn ") 1 (if (pairp " vn ") (car " vn ") 3))"
+         (xa-air-opt-st-repeat-str ")" n "") "))) (casc nil 1 2)")))
+
+;; Self-test (rev-2 R21 HIGH-1): joins left with one predecessor in a cascade (the second only once the first one's
+;; type test folds and its dead arm goes) fold every type test, for the two-stage reproducer and a 24-stage chain, so
+;; AIR-L verifies instead of rejecting a header load on a statically known pair.
+(def xa-air-opt-st-refold-cascade-p ()
+  (and (xa-air-opt-st-src-folds-p "opt_refold2"
+         (cat "(def worker (x y z) (let ((v1 (if x nil (cons x x)))) (if (null v1) 0"
+              " (let ((v2 (if (i64-vecp v1) y (cons v1 z)))) (if (i64-vecp v2) 1 (if (pairp v2) (car v2) 3))))))"
+              " (worker nil 1 2)")
+         "worker")
+       (xa-air-opt-st-src-folds-p "opt_refold24" (xa-air-opt-st-cascade-src 24) "casc")))
+
+;; Self-test: one fact pass folds a type test that only a dead edge kept open. Entry's test on the pair `p` folds
+;; false, so join `j` takes `v` only from `b` and folds its own test in the same pass, the two-block dead arm `a`/`a2`
+;; included; `j`'s check on `z` is elided to `z` itself, not to b's check result (which does not dominate `j` while
+;; `a2` still enters it), so the pass output verifies. In `g` the first test stays open and nothing folds.
+(def xa-air-opt-st-facts-dead-edge-p ()
+  (let* ((src (cat
+                "(air-module dedge\n"
+                "  (func f ((x val) (y val) (z val)) -> (val)\n"
+                "    (attrs (effects read alloc move hp trap))\n"
+                "    (block entry ((x val) (y val) (z val))\n"
+                "      (= (p val) (h.cons x y))\n"
+                "      (= (c1 b1) (h.is (kind i64-vec) p))\n"
+                "      (br c1 a b))\n"
+                "    (block a () (jump a2))\n"
+                "    (block a2 () (jump (j y)))\n"
+                "    (block b ()\n"
+                "      (= (k val) (h.check (kind pair) z))\n"
+                "      (= (q val) (h.cons p k))\n"
+                "      (jump (j q)))\n"
+                "    (block j ((v val))\n"
+                "      (= (k2 val) (h.check (kind pair) z))\n"
+                "      (= (c2 b1) (h.is (kind i64-vec) v))\n"
+                "      (br c2 t2 f2))\n"
+                "    (block t2 () (ret k2))\n"
+                "    (block f2 () (ret v)))\n"
+                "  (func g ((x val) (y val) (z val)) -> (val)\n"
+                "    (attrs (effects read alloc move hp trap))\n"
+                "    (block entry ((x val) (y val) (z val))\n"
+                "      (= (c1 b1) (h.is (kind i64-vec) x))\n"
+                "      (br c1 a b))\n"
+                "    (block a () (jump (j y)))\n"
+                "    (block b ()\n"
+                "      (= (q val) (h.cons x z))\n"
+                "      (jump (j q)))\n"
+                "    (block j ((v val))\n"
+                "      (= (c2 b1) (h.is (kind i64-vec) v))\n"
+                "      (br c2 t2 f2))\n"
+                "    (block t2 () (ret y))\n"
+                "    (block f2 () (ret v))))\n"))
+         (pr (xa-air-parse-str src))
+         (m0 (if (xa-air-err-p pr) nil (cdr pr)))
+         (f0 (if (null m0) nil (xa-air-opt-st-find-fn m0 "f")))
+         (g0 (if (null m0) nil (xa-air-opt-st-find-fn m0 "g")))
+         (f1 (if (null f0) nil (xa-air-opt-h-facts f0)))
+         (g1 (if (null g0) nil (xa-air-opt-h-facts g0)))
+         (vr (if (or (null f1) (null g1))
+               (list nil nil)
+               (xa-air-verify-mod (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1 g1)
+                                    (xa-air-mod-attrs m0))))))
+    (and (not (null (car vr)))
+         (fx= (xa-air-opt-st-count-op f1 "h.is") 0)
+         (fx= (xa-air-opt-st-count-op f1 "h.check") 1)
+         (fx= (xa-air-opt-st-count-op g1 "h.is") 2))))
+
+;; Self-test: refold repeats its round while one folds a branch. The entry branch on `(h.eq k1 k2)` of two distinct
+;; constants is left to cfold (the fact pass only folds `cp`), and only the round after that fold sees join `j` with
+;; one predecessor and folds its test on the pair `p`; a single round left that h.is for the AIR-L verifier.
+(def xa-air-opt-st-refold-repeat-p ()
+  (let* ((src (cat
+                "(air-module rrep\n"
+                "  (func g ((x val) (y val)) -> (val)\n"
+                "    (attrs (effects read alloc move hp trap))\n"
+                "    (block entry ((x val) (y val))\n"
+                "      (= (p val) (h.cons x y))\n"
+                "      (= (cp b1) (h.is (kind pair) p))\n"
+                "      (= (k1 val) (h.const (i 1)))\n"
+                "      (= (k2 val) (h.const (i 2)))\n"
+                "      (= (c b1) (h.eq k1 k2))\n"
+                "      (br c a b))\n"
+                "    (block a () (jump (j y)))\n"
+                "    (block b () (jump (j p)))\n"
+                "    (block j ((v val))\n"
+                "      (= (c2 b1) (h.is (kind i64-vec) v))\n"
+                "      (br c2 t2 f2))\n"
+                "    (block t2 () (ret y))\n"
+                "    (block f2 () (ret v))))\n"))
+         (pr (xa-air-parse-str src))
+         (m0 (if (xa-air-err-p pr) nil (cdr pr)))
+         (f0 (if (null m0) nil (xa-air-opt-st-find-fn m0 "g")))
+         (rf (if (null f0) nil (xa-air-opt-h-refold (xa-air-fn-blocks f0) (xa-air-fn-blkidx f0))))
+         (f1 (if (pairp rf) (xa-air-opt-rebuild-fn f0 (car rf)) nil))
+         (vr (if (null f1)
+               (list nil nil)
+               (xa-air-verify-mod (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1)
+                                    (xa-air-mod-attrs m0))))))
+    (and (pairp rf) (eq (cdr rf) t) (not (null (car vr)))
+         (fx= (xa-air-opt-st-count-op f1 "h.is") 0)
+         (null (get (xa-air-fn-blkidx f1) "a")))))
+
+;; Self-test (rev-2 R21 CRIT-1): a decided edge is not threaded past a join whose other successor is the entry block,
+;; here the target of a self-TCO jump from the join. The call enters it with no CFG edge, so it dominates the taken
+;; successor and every use, and threading `notp` to `s` would leave u's use of `v` undominated.
+(def xa-air-opt-st-jt-entry-other-p ()
+  (let* ((src (cat
+                "(air-module ce1\n"
+                "  (func bad_entry ((x val) (y val)) -> (val)\n"
+                "    (attrs (effects read trap div))\n"
+                "    (block entry ((x val) (y val)) (= (c0 b1) (h.is (kind pair) x)) (br c0 isp notp))\n"
+                "    (block isp () (= (hd val) (h.car x)) (jump (join hd)))\n"
+                "    (block notp () (= (nv val) (h.const nil)) (jump (join nv)))\n"
+                "    (block join ((v val)) (= (k val) (h.car v)) (= (z b1) (h.null? v)) (br z s (entry v y)))\n"
+                "    (block s () (= (t0 val) (h.const (i 1))) (jump u))\n"
+                "    (block u () (ret k))))\n"))
+         (pr (xa-air-parse-str src))
+         (v0 (if (xa-air-err-p pr) (list nil nil) (xa-air-verify-mod (cdr pr))))
+         (f0 (if (xa-air-err-p pr) nil (xa-air-opt-st-find-fn (cdr pr) "bad_entry")))
+         (dr (if (null f0) nil (xa-air-opt-st-jt-dom f0 "join" "entry" "s" "u" 100)))
+         (or1 (if (xa-air-err-p pr) pr (xa-air-opt-h-mod (cdr pr))))
+         (v1 (if (xa-air-err-p or1) (list nil nil) (xa-air-verify-mod (cdr or1))))
+         (f1 (if (xa-air-err-p or1) nil (xa-air-opt-st-find-fn (cdr or1) "bad_entry"))))
+    (and (not (null (car v0))) (pairp dr) (null (car dr))
+         (not (null (car v1))) (not (null f1))
+         (equal (xa-air-opt-st-jump-target f1 "notp") "join"))))
+
 ;; Converts a self-test boolean assertion into nil on pass or the check's name string on failure.
 (def xa-air-opt-st-check (ok name)
   (if ok nil name))
@@ -8685,6 +9045,13 @@
              (xa-air-opt-st-check (xa-air-opt-st-jt-bigint-p) "jt-bigint-words")
              (xa-air-opt-st-check (xa-air-opt-st-jt-fix-word-p) "jt-fix-word-masks")
              (xa-air-opt-st-check (xa-air-opt-st-jt-narrow-p) "jt-narrow-int-no-fold")
+             (xa-air-opt-st-check (xa-air-opt-st-jt-wide-join-p) "jt-wide-join-region-walk")
+             (xa-air-opt-st-check (xa-air-opt-st-jt-merge-use-p) "jt-merge-use-not-threaded")
+             (xa-air-opt-st-check (xa-air-opt-st-refold-e2e-p) "h-refold-single-pred-kind")
+             (xa-air-opt-st-check (xa-air-opt-st-jt-entry-other-p) "jt-entry-other-not-threaded")
+             (xa-air-opt-st-check (xa-air-opt-st-refold-cascade-p) "h-refold-cascade-fixpoint")
+             (xa-air-opt-st-check (xa-air-opt-st-refold-repeat-p) "h-refold-repeat-after-cfold")
+             (xa-air-opt-st-check (xa-air-opt-st-facts-dead-edge-p) "h-facts-dead-edge-joins")
              (xa-air-opt-st-check (and fn-zb (fx= (xa-air-opt-st-count-op fn-zb "l.zext") 0)
                                        (fx= (xa-air-opt-st-count-op fn-zb "l.eq") 0)) "l-zext-b1-cmp")
              (xa-air-opt-st-check (and fn-invp

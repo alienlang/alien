@@ -1156,7 +1156,7 @@ xa_acr_cfg_step_jtbl(Op, Ins, Jst) ->
     case (Op =:= 15) of
         true -> R = al_nth(1, Ins),
         Lbl = al_nth(2, Ins),
-        case al_truthy(xa_acr_p_starts_with_p(Lbl, "xjtbl_")) of
+        case (is_list(Lbl) andalso al_truthy(xa_acr_p_starts_with_p(Lbl, "xjtbl_"))) of
             true -> [lea, R, Lbl];
             false -> nil
         end;

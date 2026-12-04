@@ -16169,7 +16169,9 @@ export function xaBeX64LvCallUseMask(tgt: unknown, callArityM: unknown): unknown
 
 /**
  * Compute the 17-bit liveness mask (bits 0..15 = GPRs, bit 16 = RFLAGS) immediately BEFORE `ins` given `live` after.
- * Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176.
+ * Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
+ * reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
+ * dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
  */
 export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, liveInM: unknown, callArityM: unknown, retMask: unknown): unknown {
   const op = head(ins);
@@ -16219,12 +16221,12 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
       if (al_equal(tgt, "rt_tail_guard_chk")) {
         return 65535n;
       } else {
-        return ((live & 61496n) | xaBeX64LvCallUseMask(tgt, callArityM));
+        return ((live & 61496n) | (49160n | xaBeX64LvCallUseMask(tgt, callArityM)));
       }
     }
     case 59n:
     {
-      return ((live & 61496n) | (14326n | al_wrap((1n << (nth(1n, ins) & 63n)))));
+      return ((live & 61496n) | (63486n | al_wrap((1n << (nth(1n, ins) & 63n)))));
     }
     case 1n:
     {
@@ -16512,7 +16514,8 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
 
 /**
  * Summarize a straight-line basic-block body (reversed, excluding trailing terminator) in one O(|blk|) pass,
- * returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration.
+ * returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration (calls read
+ * the GC root registers exactly as in xa-be-x64-lv-step).
  */
 export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callArityM: unknown): unknown {
   if ((revBody === null)) {
@@ -16588,12 +16591,12 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
         if (al_equal(tgt, "rt_tail_guard_chk")) {
           return xaBeX64LvBodyUd(rem, 65535n, (k | 65536n), callArityM);
         } else {
-          return xaBeX64LvBodyUd(rem, ((u & 61496n) | xaBeX64LvCallUseMask(tgt, callArityM)), (k | 69575n), callArityM);
+          return xaBeX64LvBodyUd(rem, ((u & 61496n) | (49160n | xaBeX64LvCallUseMask(tgt, callArityM))), (k | 69575n), callArityM);
         }
       }
       case 59n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & 61496n) | (14326n | al_wrap((1n << (nth(1n, ins) & 63n))))), (k | 69575n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & 61496n) | (63486n | al_wrap((1n << (nth(1n, ins) & 63n))))), (k | 69575n), callArityM);
       }
       case 1n:
       case 2n:

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 509 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 529 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1894,8 +1894,9 @@ def xa_air_opt_h_inter_preds_meta(rpreds, exit_meta_m, cur):
         else:
             return xa_air_opt_h_inter_preds_meta(tail(rpreds), exit_meta_m, cons(xa_air_opt_pmap_inter(head(cur), head(pm)), xa_air_opt_pmap_inter(tail(cur), tail(pm))))
 
-# Intra-block AIR-H fact propagation: elides redundant h.check, folds h.is/h.null?, proves shr1+small-const
-# fixnum ops, tracks h.car/h.cdr provenance, and snapshots pre-h.catch.enter facts.
+# Intra-block AIR-H fact propagation: elides redundant h.check, folds h.is/h.null? (recording each folded test as
+# ('k truth) in cond-m, so the block loop can tell which branch edges are dead), proves shr1+small-const fixnum ops,
+# tracks h.car/h.cdr provenance, and snapshots pre-h.catch.enter facts.
 def xa_air_opt_h_facts_insts(insts, i, n, fm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, pre_fm, pre_chk, has_ce, acc, chg):
     if (i >= n):
         return [
@@ -1981,10 +1982,10 @@ def xa_air_opt_h_facts_insts(insts, i, n, fm, chk_m, cond_m, carcdr_m, cint_m, s
             xf = xa_air_opt_h_op_facts(x_op, fm)
             if al_truthy(xa_air_opt_h_facts_satisfy_p(xf, kind)):
                 nins = xa_air_opt_h_b1_fold_inst(dsts, src, attrs, True)
-                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), True)
+                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, [sym("k"), True]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), True)
             elif al_truthy(xa_air_opt_h_facts_disjoint_p(xf, kind)):
                 nins = xa_air_opt_h_b1_fold_inst(dsts, src, attrs, None)
-                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), True)
+                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, [sym("k"), None]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), True)
             else:
                 ncond = (
                     map_put(cond_m, d0, [sym("is"), kind, xa_air_v_op_arg1(x_op)])
@@ -1997,10 +1998,10 @@ def xa_air_opt_h_facts_insts(insts, i, n, fm, chk_m, cond_m, carcdr_m, cint_m, s
             xf = xa_air_opt_h_op_facts(x_op, fm)
             if al_truthy(xa_air_opt_h_facts_is_nil_p(xf)):
                 nins = xa_air_opt_h_b1_fold_inst(dsts, src, attrs, True)
-                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), True)
+                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, [sym("k"), True]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), True)
             elif al_truthy(xa_air_opt_h_facts_non_nil_p(xf)):
                 nins = xa_air_opt_h_b1_fold_inst(dsts, src, attrs, None)
-                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), True)
+                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, [sym("k"), None]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), True)
             else:
                 ncond = (
                     map_put(cond_m, d0, [sym("null"), xa_air_v_op_arg1(x_op)])
@@ -2592,9 +2593,60 @@ def xa_air_opt_h_has_handler_in_edge_p(in_edges):
     else:
         return xa_air_opt_h_has_handler_in_edge_p(tail(in_edges))
 
+# Tests whether the edge from processed predecessor `p` into block `bname` can be taken: `live-m` maps a block whose
+# `br` condition this fact pass folded to its only live successor's name, and a block entered only over dead edges to
+# 'none (all its out-edges are dead).
+def xa_air_opt_h_edge_live_p(p, live_m, bname):
+    lv = live_m.get(p)
+    return (al_bool((lv is None)) or (stringp(lv) and al_equal(lv, bname)))
+
+# Keeps the predecessors in `ps` whose edge into block `bname` can still be taken (xa-air-opt-h-edge-live-p).
+def xa_air_opt_h_live_preds(ps, live_m, bname, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        return xa_air_opt_h_live_preds(tail(ps), live_m, bname, (cons(head(ps), acc) if al_truthy(xa_air_opt_h_edge_live_p(head(ps), live_m, bname)) else acc))
+
+# Keeps the incoming edges `(pred args handler-p)` of block `bname` that can still be taken.
+def xa_air_opt_h_live_in_edges(eds, live_m, bname, acc):
+    if (eds is None):
+        return reverse(acc)
+    else:
+        return xa_air_opt_h_live_in_edges(tail(eds), live_m, bname, (
+            cons(head(eds), acc)
+            if al_truthy(xa_air_opt_h_edge_live_p(head(head(eds)), live_m, bname))
+            else acc
+        ))
+
+# Name of the only successor a two-way `br` can take once the fact pass folded its condition (('k truth) in
+# cond-m), or nil while both edges stay live.
+def xa_air_opt_h_decided_succ(term, cond_m):
+    if ((not (term is None)) and al_equal(str(xa_air_term_op(term)), "br")):
+        targs = xa_air_term_args(term)
+        c_op = nth(0, targs)
+        t_ref = nth(1, targs)
+        f_ref = nth(2, targs)
+        if (al_eq(xa_air_v_op_tag(c_op), sym("var")) and
+            al_eq(xa_air_v_op_tag(t_ref), sym("blk-ref")) and
+            al_eq(xa_air_v_op_tag(f_ref), sym("blk-ref")) and
+            (not al_equal(xa_air_v_op_arg1(t_ref), xa_air_v_op_arg1(f_ref)))):
+            ci = cond_m.get(xa_air_v_op_arg1(c_op))
+            if (not (pairp(ci) and al_eq(head(ci), sym("k")))):
+                return None
+            elif al_truthy(nth(1, ci)):
+                return xa_air_v_op_arg1(t_ref)
+            else:
+                return xa_air_v_op_arg1(f_ref)
+        else:
+            return None
+    else:
+        return None
+
 # Drives AIR-H forward fact propagation in RPO order, joining predecessors, isolating catch handlers,
-# and falling back to pre-catch immediate-dominator facts at loop headers.
-def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, exit_m, exit_chk_m, exit_meta_m, pre_m, pre_chk_m, cond_m, carcdr_m, subst, blks_m):
+# and falling back to pre-catch immediate-dominator facts at loop headers. Value, parameter and fixnum facts join
+# only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
+# reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
+def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, exit_m, exit_chk_m, exit_meta_m, pre_m, pre_chk_m, cond_m, carcdr_m, subst, blks_m, live_m):
     if (rpo is None):
         return [subst, blks_m]
     else:
@@ -2611,9 +2663,9 @@ def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom,
         bparams = head(ap)
         pchg = tail(ap)
         insts = xa_air_blk_insts(blk)
-        in_edges = in_edges_m.get(b)
+        in_edges0 = in_edges_m.get(b)
         is_handler = al_or(
-            xa_air_opt_h_has_handler_in_edge_p(in_edges),
+            xa_air_opt_h_has_handler_in_edge_p(in_edges0),
             lambda: xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")
         )
         rpreds = (
@@ -2622,17 +2674,29 @@ def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom,
             else xa_air_opt_h_filter_rpreds(preds_m.get(b), rpo_num, None)
         )
         all_done = (None if (rpreds is None) else xa_air_opt_h_all_done_p(rpreds, exit_m))
+        lpreds = (
+            xa_air_opt_h_live_preds(rpreds, live_m, bname, None)
+            if (al_truthy(all_done) and (al_len(live_m) > 0))
+            else rpreds
+        )
+        dead_p = (al_bool((lpreds is None)) if al_truthy(all_done) else None)
+        fpreds = (rpreds if (al_truthy(dead_p) or al_eq(lpreds, rpreds)) else (rpreds if al_num_eq(xa_list_len(lpreds), xa_list_len(rpreds)) else lpreds))
+        in_edges = (
+            in_edges0
+            if al_eq(fpreds, rpreds)
+            else xa_air_opt_h_live_in_edges(in_edges0, live_m, bname, None)
+        )
         in_meta = (cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()) if (al_num_eq(b, 0) or al_truthy(is_handler)) else ((
             lambda pm:
                 (cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()) if (pm is None) else pm)
-        )(exit_meta_m.get(head(rpreds))) if (pairp(rpreds) and (tail(rpreds) is None) and al_truthy(all_done)) else ((
+        )(exit_meta_m.get(head(fpreds))) if (pairp(fpreds) and (tail(fpreds) is None) and al_truthy(all_done)) else ((
             lambda pm0:
                 (
                     cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty())
                     if (pm0 is None)
-                    else xa_air_opt_h_inter_preds_meta(tail(rpreds), exit_meta_m, pm0)
+                    else xa_air_opt_h_inter_preds_meta(tail(fpreds), exit_meta_m, pm0)
                 )
-        )(exit_meta_m.get(head(rpreds))) if (pairp(rpreds) and al_truthy(all_done)) else cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()))))
+        )(exit_meta_m.get(head(fpreds))) if (pairp(fpreds) and al_truthy(all_done)) else cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()))))
         in_res = (cons(xa_air_opt_h_seed_params(bparams, xa_air_opt_fmap_empty()), xa_air_opt_fmap_empty()) if al_num_eq(b, 0) else ((
             lambda epf:
                 (
@@ -2659,34 +2723,35 @@ def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom,
                                                 else xa_air_opt_h_collect_in_param_facts(in_edges, bparams, exit_m, {}, None)
                                             ))
                                 )(xa_air_opt_h_branch_edge_fact(al_vec_ref(blocks, p), bname, cond_m, carcdr_m, pfm))
-                        )(exit_chk_m.get(p))
+                        )((
+                                exit_chk_m.get(p)
+                                if (tail(rpreds) is None)
+                                else xa_air_opt_h_inter_preds_chk(tail(rpreds), exit_chk_m, exit_chk_m.get(head(rpreds)))
+                            ))
                 )(exit_m.get(p))
-        )(head(rpreds)) if (pairp(rpreds) and (tail(rpreds) is None) and al_truthy(all_done)) else ((
+        )(head(fpreds)) if (pairp(fpreds) and (tail(fpreds) is None) and al_truthy(all_done)) else ((
             lambda p0:
                 (
                     lambda fm0:
                         (
-                            lambda ck0:
+                            lambda fm1:
                                 (
-                                    lambda fm1:
+                                    lambda ck1:
                                         (
-                                            lambda ck1:
+                                            lambda epf:
                                                 (
-                                                    lambda epf:
-                                                        (
-                                                            lambda fm2:
-                                                                cons((fm2 if (bparams is None) else xa_air_opt_h_seed_params(bparams, fm2)), ck1)
-                                                        )((fm1 if (bparams is None) else xa_air_opt_h_apply_edge_pfacts(bparams, epf, fm1)))
-                                                )((
-                                                        {}
-                                                        if (bparams is None)
-                                                        else xa_air_opt_h_collect_in_param_facts(in_edges, bparams, exit_m, {}, None)
-                                                    ))
-                                        )(xa_air_opt_h_inter_preds_chk(tail(rpreds), exit_chk_m, ck0))
-                                )(xa_air_opt_h_inter_preds_fm(tail(rpreds), exit_m, fm0))
-                        )(exit_chk_m.get(p0))
+                                                    lambda fm2:
+                                                        cons((fm2 if (bparams is None) else xa_air_opt_h_seed_params(bparams, fm2)), ck1)
+                                                )((fm1 if (bparams is None) else xa_air_opt_h_apply_edge_pfacts(bparams, epf, fm1)))
+                                        )((
+                                                {}
+                                                if (bparams is None)
+                                                else xa_air_opt_h_collect_in_param_facts(in_edges, bparams, exit_m, {}, None)
+                                            ))
+                                )(xa_air_opt_h_inter_preds_chk(tail(rpreds), exit_chk_m, exit_chk_m.get(head(rpreds))))
+                        )(xa_air_opt_h_inter_preds_fm(tail(fpreds), exit_m, fm0))
                 )(exit_m.get(p0))
-        )(head(rpreds)) if (pairp(rpreds) and al_truthy(all_done)) else (
+        )(head(fpreds)) if (pairp(fpreds) and al_truthy(all_done)) else (
             lambda dh:
                 (
                     lambda dom:
@@ -2732,7 +2797,15 @@ def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom,
             if al_truthy(bchg)
             else blks_m
         )
-        return xa_air_opt_h_facts_rpo_loop(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, map_put(exit_m, b, efm), map_put(exit_chk_m, b, echk), map_put(exit_meta_m, b, cons(ecint, eshr1)), npre_m, npre_chk_m, ncond, ncarcdr, nsubst, nblks_m)
+        nlive = (
+            map_put(live_m, b, sym("none"))
+            if al_truthy(dead_p)
+            else (
+                lambda ls:
+                    (live_m if (ls is None) else map_put(live_m, b, ls))
+            )(xa_air_opt_h_decided_succ(nterm, ncond))
+        )
+        return xa_air_opt_h_facts_rpo_loop(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, map_put(exit_m, b, efm), map_put(exit_chk_m, b, echk), map_put(exit_meta_m, b, cons(ecint, eshr1)), npre_m, npre_chk_m, ncond, ncarcdr, nsubst, nblks_m, nlive)
 
 # Overlays a sparse map of modified blocks onto the original block vector to build the updated vector.
 def xa_air_opt_h_merge_blks(blocks, b, nb, blks_m, acc):
@@ -2799,7 +2872,7 @@ def xa_air_opt_h_facts_with_rpo(blocks, blkidx):
         rpo_num = (map_put({}, 0, 0) if al_num_eq(nb, 1) else xa_air_opt_build_rpo_num(rpo, 0, {}))
         rpo_pair = cons(rpo, rpo_num)
         rr = (
-            xa_air_opt_h_facts_rpo_loop([0], blocks, {}, {}, {}, {}, None, {}, {}, {}, {}, {}, {}, {}, {}, {})
+            xa_air_opt_h_facts_rpo_loop([0], blocks, {}, {}, {}, {}, None, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
             if al_num_eq(nb, 1)
             else (
                 lambda preds_m:
@@ -2813,7 +2886,7 @@ def xa_air_opt_h_facts_with_rpo(blocks, blkidx):
                                                 lambda lhs:
                                                     (
                                                         lambda lh_pfacts:
-                                                            xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, {}, {}, {}, {}, {}, {}, {}, {}, {})
+                                                            xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
                                                     )((
                                                             None
                                                             if (lhs is None)
@@ -4231,7 +4304,8 @@ def xa_air_opt_h_pre_blkidx(blocks, i, nb, blkidx):
         return xa_air_opt_h_pre_blkidx(blocks, al_wrap((i + 1)), nb, map_put(blkidx, xa_air_blk_name(al_vec_ref(blocks, i)), i))
 
 # Runs the full AIR-H optimization pipeline on a single function (passthrough cleanup, fact narrowing,
-# GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, and DCE).
+# GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, DCE, and iterative
+# refolding over any CFG whose joins lost predecessors until no further branch folds).
 def xa_air_opt_h_fn(fn):
     blocks0 = xa_air_fn_blocks(fn)
     blkidx0 = xa_air_fn_blkidx(fn)
@@ -4258,7 +4332,18 @@ def xa_air_opt_h_fn(fn):
     cr = xa_air_opt_h_cfold_with_rpo(pre_blks, blkidx1, (None if (gv_rr is None) else head(gv_rr)))
     pr = xa_air_opt_prune_unreachable_with_rpo(head(cr), blkidx1, (None if (al_truthy(pre_chg) or al_truthy(tail(cr))) else gv_rr))
     dr = xa_air_opt_dce_with_rpo(nth(0, pr), nth(1, pr), nth(3, pr))
-    if (al_truthy(tail(pt)) or
+    rf = (
+        xa_air_opt_h_refold(head(dr), nth(1, pr))
+        if (al_truthy(tail(pt)) or
+            al_truthy(nth(2, gv)) or
+            al_truthy(pre_chg) or
+            al_truthy(tail(cr)) or
+            al_truthy(nth(2, pr)))
+        else None
+    )
+    if (pairp(rf) and al_truthy(tail(rf))):
+        return xa_air_opt_rebuild_fn(fn, head(rf))
+    elif (al_truthy(tail(pt)) or
         al_truthy(nth(1, fr)) or
         al_truthy(nth(1, gv)) or
         al_truthy(pre_chg) or
@@ -4268,6 +4353,44 @@ def xa_air_opt_h_fn(fn):
         return xa_air_opt_rebuild_fn(fn, head(dr))
     else:
         return fn
+
+# Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
+# gives its parameters the facts of the remaining edge arguments, so type tests that only now became decidable fold,
+# and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
+# kind the AIR verifier rejects). Returns (blocks . changed).
+def xa_air_opt_h_refold(blocks, blkidx):
+    return xa_air_opt_h_refold_loop(blocks, blkidx, al_wrap((al_len(blocks) + 2)), None)
+
+# One refold round (facts, cfold, pruning, DCE), repeated while its cfold turns a `br` into a `jump` (pruning only
+# follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
+# Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
+# Returns (blocks . changed), `chg` saying an earlier round changed them.
+def xa_air_opt_h_refold_loop(blocks, blkidx, fuel: int, chg):
+    fr = xa_air_opt_h_facts_with_rpo(blocks, blkidx)
+    rr = nth(2, fr)
+    if (nth(1, fr) is None):
+        return cons(blocks, chg)
+    else:
+        fb = nth(0, fr)
+        cr = xa_air_opt_h_cfold_with_rpo(fb, blkidx, (None if (rr is None) else head(rr)))
+        pr = xa_air_opt_prune_unreachable_with_rpo(head(cr), blkidx, (None if al_truthy(tail(cr)) else rr))
+        dr = xa_air_opt_dce_with_rpo(nth(0, pr), nth(1, pr), nth(3, pr))
+        if ((fuel > 0) and
+            (al_truthy(nth(2, pr)) or
+                (al_truthy(tail(cr)) and al_truthy(xa_air_opt_h_term_folded_p(fb, head(cr), 0, al_len(fb)))))):
+            return xa_air_opt_h_refold_loop(head(dr), nth(1, pr), al_wrap((fuel - 1)), True)
+        else:
+            return cons(head(dr), True)
+
+# Tests whether AIR-H constant folding turned a terminator of blocks `b`..`nb`-1 into a jump: cfold keeps every
+# terminator it does not fold `eq` to the one it read, so an identity change marks a removed CFG edge.
+def xa_air_opt_h_term_folded_p(old, new, b: int, nb: int):
+    if (b >= nb):
+        return None
+    elif (not al_eq(xa_air_blk_term(al_vec_ref(old, b)), xa_air_blk_term(al_vec_ref(new, b)))):
+        return True
+    else:
+        return xa_air_opt_h_term_folded_p(old, new, al_wrap((b + 1)), nb)
 
 # Applies the per-function AIR-H optimization pipeline across a module's function list.
 def xa_air_opt_h_fns_loop(fns, acc):
@@ -7935,7 +8058,7 @@ def xa_air_opt_jt_min_rpo(decs, rpo_num, m: int):
         r = rpo_num.get(nth(1, head(decs)))
         return xa_air_opt_jt_min_rpo(tail(decs), rpo_num, (r if ((not (r is None)) and (r < m)) else m))
 
-# Tests whether some decided edge bypasses a join whose names are used outside it (dominators are then needed).
+# Tests whether some decided edge bypasses a join whose names are used outside it (a dominance check is then needed).
 def xa_air_opt_jt_need_dom_p(decs, uses_m):
     if (decs is None):
         return None
@@ -8053,20 +8176,24 @@ def xa_air_opt_jt_dom_ok_p(b, o, s, us, dm):
                 (
                     (
                         (
-                            xa_air_opt_jt_all_dom_p(us, o, idom, fuel)
-                            if (not al_truthy(xa_air_opt_jt_dom_p(o, s, idom, fuel)))
+                            (
+                                xa_air_opt_jt_all_dom_p(us, o, idom, fuel)
+                                if (not al_truthy(xa_air_opt_jt_dom_p(o, s, idom, fuel)))
+                                else None
+                            )
+                            if al_num_eq(head(ops), b)
                             else None
                         )
-                        if al_num_eq(head(ops), b)
+                        if (tail(ops) is None)
                         else None
                     )
-                    if (tail(ops) is None)
+                    if pairp(ops)
                     else None
                 )
-                if pairp(ops)
+                if (not (s is None))
                 else None
             )
-            if (not (s is None))
+            if (not al_num_eq(o, 0))
             else None
         )
         if (not (o is None))
@@ -9903,6 +10030,254 @@ def xa_air_opt_st_jt_narrow_p():
         )
     )
 
+# Builds the test-chain blocks of the wide-join self-test: block t<i> compares x with i and on a match jumps to the
+# join with y, else falls through to t<i+1>; the last block passes nil, the only edge the join's null test decides.
+def xa_air_opt_st_wide_blks(i: int, n: int, acc):
+    if (i > n):
+        return acc
+    else:
+        si = str(i)
+        line = (
+            ("    (block t" + si + " ()\n      (= (nv val) (h.const nil))\n      (jump (j nv)))\n")
+            if al_num_eq(i, n)
+            else ("    (block t" + si + " ()\n      (= (k" + si + " val) (h.const (i " + si + ")))\n      (= (c" + si + " b1) (h.eq x k" + si + "))\n      (br c" + si + " (j y) t" + str(al_wrap((i + 1))) + "))\n")
+        )
+        return xa_air_opt_st_wide_blks(al_wrap((i + 1)), n, (acc + line))
+
+# Self-test helper running the jump-threading dominance check for bypassing join `bn` toward `sn` (other successor
+# `on`, names used in block `un`) over a parsed function's own CFG; returns (ok . fuel-left).
+def xa_air_opt_st_jt_dom(fn, bn, on, sn, un, fuel: int):
+    blocks = xa_air_fn_blocks(fn)
+    blkidx = xa_air_fn_blkidx(fn)
+    rr = xa_air_opt_blks_rpo_opt(blocks, blkidx, None)
+    pm = xa_air_opt_gvn_preds_opt(head(rr), blocks, blkidx, {}, True)
+    idom = xa_air_opt_jt_idom(head(rr), pm, tail(rr), {}, 6)
+    return cons(
+        (
+            xa_air_opt_jt_dom_ok_p(blkidx.get(bn), blkidx.get(on), blkidx.get(sn), [blkidx.get(un)], cons(idom, pm))
+            if (not (idom is None))
+            else None
+        ),
+        fuel
+    )
+
+# Self-test: a join fed by a 600-deep test chain threads its decided nil edge (the unused entry test only makes the
+# function big enough for GVN), and the dominance check behind that bypass walks only the other successor's own region
+# (no fuel spent) instead of the whole dominator chain.
+def xa_air_opt_st_jt_wide_join_p():
+    n = 600
+    src = ("(air-module jt_wide\n  (func w ((x val) (y val)) -> (val)\n    (attrs (effects trap))\n" + "    (block entry ((x val) (y val))\n      (= (q b1) (h.is (kind fix) x))\n      (jump t0))\n" + xa_air_opt_st_wide_blks(0, n, "") + "    (block j ((v val))\n      (= (z b1) (h.null? v))\n      (br z none some))\n" + "    (block none ()\n      (= (e val) (h.const (i 0)))\n      (ret e))\n" + "    (block some () (ret v))))\n")
+    pr = xa_air_parse_str(src)
+    fn0 = (None if al_truthy(xa_air_err_p(pr)) else xa_air_opt_st_find_fn(tail(pr), "w"))
+    dr = (None if (fn0 is None) else xa_air_opt_st_jt_dom(fn0, "j", "some", "none", "some", 100))
+    or1 = (pr if al_truthy(xa_air_err_p(pr)) else xa_air_opt_h_mod(tail(pr)))
+    fn = (None if al_truthy(xa_air_err_p(or1)) else xa_air_opt_st_find_fn(tail(or1), "w"))
+    return (
+        pairp(dr) and
+        (
+            al_eq(head(dr), True) and
+            (
+                al_bool(al_num_eq(tail(dr), 100)) and
+                (
+                    al_bool((not (fn is None))) and
+                    al_equal(xa_air_opt_st_jump_target(fn, ("t" + str(n))), "none")
+                )
+            )
+        )
+    )
+
+# Self-test: a decided edge is not threaded past a join whose parameter is used where the other successor's path
+# merges with the taken one, and a use behind a diamond inside the other successor's region still threads.
+def xa_air_opt_st_jt_merge_use_p():
+    src = ("(air-module jt_merge\n" + "  (func m ((x val) (y val)) -> (val)\n" + "    (attrs (effects read trap))\n" + "    (block entry ((x val) (y val))\n" + "      (= (c0 b1) (h.is (kind pair) x))\n" + "      (br c0 isp notp))\n" + "    (block isp ()\n      (= (hd val) (h.car x))\n      (jump (join hd)))\n" + "    (block notp ()\n      (= (nv val) (h.const nil))\n      (jump (join nv)))\n" + "    (block join ((v val))\n      (= (z b1) (h.null? v))\n      (br z empty full))\n" + "    (block empty () (= (e0 val) (h.const (i 1))) (jump (tail e0)))\n" + "    (block full () (= (e1 val) (h.const (i 2))) (jump (tail e1)))\n" + "    (block tail ((k val)) (ret v)))\n" + "  (func d ((x val) (y val)) -> (val)\n" + "    (attrs (effects read trap))\n" + "    (block entry ((x val) (y val))\n" + "      (= (c0 b1) (h.is (kind pair) x))\n" + "      (br c0 isp notp))\n" + "    (block isp ()\n      (= (hd val) (h.car x))\n      (jump (join hd)))\n" + "    (block notp ()\n      (= (nv val) (h.const nil))\n      (jump (join nv)))\n" + "    (block join ((v val))\n      (= (z b1) (h.null? v))\n      (br z empty full))\n" + "    (block empty ()\n      (= (e val) (h.const (i 0)))\n      (ret e))\n" + "    (block full ()\n      (= (c1 b1) (h.is (kind fix) y))\n      (br c1 fa fb))\n" + "    (block fa () (= (a0 val) (h.const (i 1))) (jump (fj a0)))\n" + "    (block fb () (= (b0 val) (h.const (i 2))) (jump (fj b0)))\n" + "    (block fj ((k val)) (ret v))))\n")
+    pr = xa_air_parse_str(src)
+    m0 = (None if al_truthy(xa_air_err_p(pr)) else xa_air_opt_st_find_fn(tail(pr), "m"))
+    d0 = (None if al_truthy(xa_air_err_p(pr)) else xa_air_opt_st_find_fn(tail(pr), "d"))
+    mr = (None if (m0 is None) else xa_air_opt_st_jt_dom(m0, "join", "full", "empty", "tail", 100))
+    dr = (None if (d0 is None) else xa_air_opt_st_jt_dom(d0, "join", "full", "empty", "fj", 100))
+    or1 = (pr if al_truthy(xa_air_err_p(pr)) else xa_air_opt_h_mod(tail(pr)))
+    vr = ([None, None] if al_truthy(xa_air_err_p(or1)) else xa_air_verify_mod(tail(or1)))
+    m1 = (None if al_truthy(xa_air_err_p(or1)) else xa_air_opt_st_find_fn(tail(or1), "m"))
+    d1 = (None if al_truthy(xa_air_err_p(or1)) else xa_air_opt_st_find_fn(tail(or1), "d"))
+    return (
+        pairp(mr) and
+        (
+            al_bool((head(mr) is None)) and
+            (
+                pairp(dr) and
+                (
+                    al_eq(head(dr), True) and
+                    (
+                        al_bool((not (head(vr) is None))) and
+                        (
+                            al_bool((not (m1 is None))) and
+                            (
+                                al_bool((not (d1 is None))) and
+                                (
+                                    al_equal(xa_air_opt_st_jump_target(m1, "notp"), "join") and
+                                    al_equal(xa_air_opt_st_jump_target(d1, "notp"), "empty")
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Self-test: after jump threading leaves a join with one predecessor, the second fact round folds the type tests on
+# its parameter, so AIR-L carries no header load on the now statically known pair for the verifier to reject.
+def xa_air_opt_st_refold_e2e_p():
+    h0 = xa_air_lower_str(
+        "opt_refold",
+        ("(def rf (x) (let ((v (if x nil (cons x x)))) (if (null v) 0 (list (i64-vecp v) (mapp v) (pairp v)))))" + " (rf 1)")
+    )
+    h1 = (h0 if al_truthy(xa_air_err_p(h0)) else xa_air_opt_h_mod(tail(h0)))
+    hv = ([None, None] if al_truthy(xa_air_err_p(h1)) else xa_air_verify_mod(tail(h1)))
+    l0 = (h1 if al_truthy(xa_air_err_p(h1)) else xa_air_h2l_mod(tail(h1)))
+    l1 = (l0 if al_truthy(xa_air_err_p(l0)) else xa_air_opt_l_mod(tail(l0)))
+    lv = ([None, None] if al_truthy(xa_air_err_p(l1)) else xa_air_verify_mod(tail(l1)))
+    fn = (None if al_truthy(xa_air_err_p(h1)) else xa_air_opt_st_find_fn(tail(h1), "rf"))
+    return (
+        al_bool((not (head(hv) is None))) and
+        (
+            al_bool((not (head(lv) is None))) and
+            (al_bool((not (fn is None))) and al_bool(al_num_eq(xa_air_opt_st_count_op(fn, "h.is"), 0)))
+        )
+    )
+
+# Self-test helper: lowers `src` to AIR-H, optimizes it, and reports whether AIR-H and the optimized AIR-L both
+# verify and function `fname` keeps no h.is type test.
+def xa_air_opt_st_src_folds_p(mod_name, src, fname):
+    h0 = xa_air_lower_str(mod_name, src)
+    h1 = (h0 if al_truthy(xa_air_err_p(h0)) else xa_air_opt_h_mod(tail(h0)))
+    hv = ([None, None] if al_truthy(xa_air_err_p(h1)) else xa_air_verify_mod(tail(h1)))
+    l0 = (h1 if al_truthy(xa_air_err_p(h1)) else xa_air_h2l_mod(tail(h1)))
+    l1 = (l0 if al_truthy(xa_air_err_p(l0)) else xa_air_opt_l_mod(tail(l0)))
+    lv = ([None, None] if al_truthy(xa_air_err_p(l1)) else xa_air_verify_mod(tail(l1)))
+    fn = (None if al_truthy(xa_air_err_p(h1)) else xa_air_opt_st_find_fn(tail(h1), fname))
+    return (
+        al_bool((not (head(hv) is None))) and
+        (
+            al_bool((not (head(lv) is None))) and
+            (al_bool((not (fn is None))) and al_bool(al_num_eq(xa_air_opt_st_count_op(fn, "h.is"), 0)))
+        )
+    )
+
+# Builds stages `i`..`n` of a refold cascade: stage i joins y with (cons v<i-1> z) on (i64-vecp v<i-1>), so its join
+# keeps a single live predecessor only once the previous stage's test folds.
+def xa_air_opt_st_cascade_lets(i: int, n: int, acc):
+    if (i > n):
+        return acc
+    else:
+        pv = ("v" + str(al_wrap((i - 1))))
+        return xa_air_opt_st_cascade_lets(al_wrap((i + 1)), n, (acc + " (let ((v" + str(i) + " (if (i64-vecp " + pv + ") y (cons " + pv + " z))))"))
+
+# Appends `k` copies of `s` to `acc` (the closing parentheses of a generated cascade).
+def xa_air_opt_st_repeat_str(s, k: int, acc):
+    if (k <= 0):
+        return acc
+    else:
+        return xa_air_opt_st_repeat_str(s, al_wrap((k - 1)), (acc + s))
+
+# Source of an `n`-stage refold cascade function `casc` (threading the nil edge of v0 starts it).
+def xa_air_opt_st_cascade_src(n: int):
+    vn = ("v" + str(n))
+    return ("(def casc (x y z) (let ((v0 (if x nil (cons x x)))) (if (null v0) 0" + xa_air_opt_st_cascade_lets(1, n, "") + " (if (i64-vecp " + vn + ") 1 (if (pairp " + vn + ") (car " + vn + ") 3))" + xa_air_opt_st_repeat_str(")", n, "") + "))) (casc nil 1 2)")
+
+# Self-test (rev-2 R21 HIGH-1): joins left with one predecessor in a cascade (the second only once the first one's
+# type test folds and its dead arm goes) fold every type test, for the two-stage reproducer and a 24-stage chain, so
+# AIR-L verifies instead of rejecting a header load on a statically known pair.
+def xa_air_opt_st_refold_cascade_p():
+    return (
+        xa_air_opt_st_src_folds_p("opt_refold24", xa_air_opt_st_cascade_src(24), "casc")
+        if al_truthy(xa_air_opt_st_src_folds_p("opt_refold2", ("(def worker (x y z) (let ((v1 (if x nil (cons x x)))) (if (null v1) 0" + " (let ((v2 (if (i64-vecp v1) y (cons v1 z)))) (if (i64-vecp v2) 1 (if (pairp v2) (car v2) 3))))))" + " (worker nil 1 2)"), "worker"))
+        else None
+    )
+
+# Self-test: one fact pass folds a type test that only a dead edge kept open. Entry's test on the pair `p` folds
+# false, so join `j` takes `v` only from `b` and folds its own test in the same pass, the two-block dead arm `a`/`a2`
+# included; `j`'s check on `z` is elided to `z` itself, not to b's check result (which does not dominate `j` while
+# `a2` still enters it), so the pass output verifies. In `g` the first test stays open and nothing folds.
+def xa_air_opt_st_facts_dead_edge_p():
+    src = ("(air-module dedge\n" + "  (func f ((x val) (y val) (z val)) -> (val)\n" + "    (attrs (effects read alloc move hp trap))\n" + "    (block entry ((x val) (y val) (z val))\n" + "      (= (p val) (h.cons x y))\n" + "      (= (c1 b1) (h.is (kind i64-vec) p))\n" + "      (br c1 a b))\n" + "    (block a () (jump a2))\n" + "    (block a2 () (jump (j y)))\n" + "    (block b ()\n" + "      (= (k val) (h.check (kind pair) z))\n" + "      (= (q val) (h.cons p k))\n" + "      (jump (j q)))\n" + "    (block j ((v val))\n" + "      (= (k2 val) (h.check (kind pair) z))\n" + "      (= (c2 b1) (h.is (kind i64-vec) v))\n" + "      (br c2 t2 f2))\n" + "    (block t2 () (ret k2))\n" + "    (block f2 () (ret v)))\n" + "  (func g ((x val) (y val) (z val)) -> (val)\n" + "    (attrs (effects read alloc move hp trap))\n" + "    (block entry ((x val) (y val) (z val))\n" + "      (= (c1 b1) (h.is (kind i64-vec) x))\n" + "      (br c1 a b))\n" + "    (block a () (jump (j y)))\n" + "    (block b ()\n" + "      (= (q val) (h.cons x z))\n" + "      (jump (j q)))\n" + "    (block j ((v val))\n" + "      (= (c2 b1) (h.is (kind i64-vec) v))\n" + "      (br c2 t2 f2))\n" + "    (block t2 () (ret y))\n" + "    (block f2 () (ret v))))\n")
+    pr = xa_air_parse_str(src)
+    m0 = (None if al_truthy(xa_air_err_p(pr)) else tail(pr))
+    f0 = (None if (m0 is None) else xa_air_opt_st_find_fn(m0, "f"))
+    g0 = (None if (m0 is None) else xa_air_opt_st_find_fn(m0, "g"))
+    f1 = (None if (f0 is None) else xa_air_opt_h_facts(f0))
+    g1 = (None if (g0 is None) else xa_air_opt_h_facts(g0))
+    vr = (
+        [None, None]
+        if ((f1 is None) or (g1 is None))
+        else xa_air_verify_mod(xa_air_mk_mod(xa_air_mod_name(m0), xa_air_mod_data(m0), [f1, g1], xa_air_mod_attrs(m0)))
+    )
+    return (
+        al_bool((not (head(vr) is None))) and
+        (
+            al_bool(al_num_eq(xa_air_opt_st_count_op(f1, "h.is"), 0)) and
+            (
+                al_bool(al_num_eq(xa_air_opt_st_count_op(f1, "h.check"), 1)) and
+                al_bool(al_num_eq(xa_air_opt_st_count_op(g1, "h.is"), 2))
+            )
+        )
+    )
+
+# Self-test: refold repeats its round while one folds a branch. The entry branch on `(h.eq k1 k2)` of two distinct
+# constants is left to cfold (the fact pass only folds `cp`), and only the round after that fold sees join `j` with
+# one predecessor and folds its test on the pair `p`; a single round left that h.is for the AIR-L verifier.
+def xa_air_opt_st_refold_repeat_p():
+    src = ("(air-module rrep\n" + "  (func g ((x val) (y val)) -> (val)\n" + "    (attrs (effects read alloc move hp trap))\n" + "    (block entry ((x val) (y val))\n" + "      (= (p val) (h.cons x y))\n" + "      (= (cp b1) (h.is (kind pair) p))\n" + "      (= (k1 val) (h.const (i 1)))\n" + "      (= (k2 val) (h.const (i 2)))\n" + "      (= (c b1) (h.eq k1 k2))\n" + "      (br c a b))\n" + "    (block a () (jump (j y)))\n" + "    (block b () (jump (j p)))\n" + "    (block j ((v val))\n" + "      (= (c2 b1) (h.is (kind i64-vec) v))\n" + "      (br c2 t2 f2))\n" + "    (block t2 () (ret y))\n" + "    (block f2 () (ret v))))\n")
+    pr = xa_air_parse_str(src)
+    m0 = (None if al_truthy(xa_air_err_p(pr)) else tail(pr))
+    f0 = (None if (m0 is None) else xa_air_opt_st_find_fn(m0, "g"))
+    rf = (None if (f0 is None) else xa_air_opt_h_refold(xa_air_fn_blocks(f0), xa_air_fn_blkidx(f0)))
+    f1 = (xa_air_opt_rebuild_fn(f0, head(rf)) if pairp(rf) else None)
+    vr = (
+        [None, None]
+        if (f1 is None)
+        else xa_air_verify_mod(xa_air_mk_mod(xa_air_mod_name(m0), xa_air_mod_data(m0), [f1], xa_air_mod_attrs(m0)))
+    )
+    return (
+        pairp(rf) and
+        (
+            al_eq(tail(rf), True) and
+            (
+                al_bool((not (head(vr) is None))) and
+                (
+                    al_bool(al_num_eq(xa_air_opt_st_count_op(f1, "h.is"), 0)) and
+                    al_bool((xa_air_fn_blkidx(f1).get("a") is None))
+                )
+            )
+        )
+    )
+
+# Self-test (rev-2 R21 CRIT-1): a decided edge is not threaded past a join whose other successor is the entry block,
+# here the target of a self-TCO jump from the join. The call enters it with no CFG edge, so it dominates the taken
+# successor and every use, and threading `notp` to `s` would leave u's use of `v` undominated.
+def xa_air_opt_st_jt_entry_other_p():
+    src = ("(air-module ce1\n" + "  (func bad_entry ((x val) (y val)) -> (val)\n" + "    (attrs (effects read trap div))\n" + "    (block entry ((x val) (y val)) (= (c0 b1) (h.is (kind pair) x)) (br c0 isp notp))\n" + "    (block isp () (= (hd val) (h.car x)) (jump (join hd)))\n" + "    (block notp () (= (nv val) (h.const nil)) (jump (join nv)))\n" + "    (block join ((v val)) (= (k val) (h.car v)) (= (z b1) (h.null? v)) (br z s (entry v y)))\n" + "    (block s () (= (t0 val) (h.const (i 1))) (jump u))\n" + "    (block u () (ret k))))\n")
+    pr = xa_air_parse_str(src)
+    v0 = ([None, None] if al_truthy(xa_air_err_p(pr)) else xa_air_verify_mod(tail(pr)))
+    f0 = (None if al_truthy(xa_air_err_p(pr)) else xa_air_opt_st_find_fn(tail(pr), "bad_entry"))
+    dr = (None if (f0 is None) else xa_air_opt_st_jt_dom(f0, "join", "entry", "s", "u", 100))
+    or1 = (pr if al_truthy(xa_air_err_p(pr)) else xa_air_opt_h_mod(tail(pr)))
+    v1 = ([None, None] if al_truthy(xa_air_err_p(or1)) else xa_air_verify_mod(tail(or1)))
+    f1 = (None if al_truthy(xa_air_err_p(or1)) else xa_air_opt_st_find_fn(tail(or1), "bad_entry"))
+    return (
+        al_bool((not (head(v0) is None))) and
+        (
+            pairp(dr) and
+            (
+                al_bool((head(dr) is None)) and
+                (
+                    al_bool((not (head(v1) is None))) and
+                    (al_bool((not (f1 is None))) and al_equal(xa_air_opt_st_jump_target(f1, "notp"), "join"))
+                )
+            )
+        )
+    )
+
 # Converts a self-test boolean assertion into nil on pass or the check's name string on failure.
 def xa_air_opt_st_check(ok, name):
     if al_truthy(ok):
@@ -10610,6 +10985,13 @@ def xa_air_opt_selftest():
         xa_air_opt_st_check(xa_air_opt_st_jt_bigint_p(), "jt-bigint-words"),
         xa_air_opt_st_check(xa_air_opt_st_jt_fix_word_p(), "jt-fix-word-masks"),
         xa_air_opt_st_check(xa_air_opt_st_jt_narrow_p(), "jt-narrow-int-no-fold"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_wide_join_p(), "jt-wide-join-region-walk"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_merge_use_p(), "jt-merge-use-not-threaded"),
+        xa_air_opt_st_check(xa_air_opt_st_refold_e2e_p(), "h-refold-single-pred-kind"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_entry_other_p(), "jt-entry-other-not-threaded"),
+        xa_air_opt_st_check(xa_air_opt_st_refold_cascade_p(), "h-refold-cascade-fixpoint"),
+        xa_air_opt_st_check(xa_air_opt_st_refold_repeat_p(), "h-refold-repeat-after-cfold"),
+        xa_air_opt_st_check(xa_air_opt_st_facts_dead_edge_p(), "h-facts-dead-edge-joins"),
         xa_air_opt_st_check((
             (
                 al_bool(al_num_eq(xa_air_opt_st_count_op(fn_zb, "l.zext"), 0)) and

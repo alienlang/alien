@@ -466,6 +466,7 @@
                                  "t20_acr_dist_nodes"
                                  "t21_acr_tls_https"
                                  "t21_tc_lifetime_stress"
+                                 "t24_acr_kill_handles_http_regress"
                                  "t25_reactor_dio_handoff"
                                  "t_huntlib_http"
                                  "t_hunta64_guard_frame"))

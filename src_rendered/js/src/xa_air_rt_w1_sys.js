@@ -13675,11 +13675,7 @@ function xaAirRtW1sUnixRoutines() {
                       [sym("=="), sym("rc"), 0n],
                       [
                         sym("progn"),
-                        [
-                          sym("if"),
-                          [sym("and"), [sym(">="), sym("deadline"), 0n], [sym("=="), sym("got"), 0n]],
-                          [sym("set!"), sym("failed"), 1n]
-                        ],
+                        [sym("if"), [sym(">="), sym("deadline"), 0n], [sym("set!"), sym("failed"), 1n]],
                         [sym("break")]
                       ]
                     ],

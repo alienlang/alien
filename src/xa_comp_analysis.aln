@@ -1677,7 +1677,7 @@
      (or (and (equal t1 "list") (equal t2 "pair")) (and (equal t1 "pair") (equal t2 "list"))))))
 
 ;; Coarse gradual type compatibility predicate for the legacy mono pass: enforces `"nil"` vs non-nullable
-;; types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod`.
+;; types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod-lim`.
 (def xa-typ-compat-p (t1 t2)
   (cond
     ((or (equal t1 0) (equal t2 0)) t)
@@ -10790,7 +10790,7 @@
            (dst0 (xa-ta-put-decls (xa-avl-keys-stk (list sdmap) nil) sdmap nil nil)))
       (xa-ta-validate-all (cdr col) sdmap dst0 tamap nil (xa-ta-type-lim 0) (xa-ta-total-lim 0) nil))))
 
-;; `xa-ta-xif-expand` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
+;; `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
 ;; take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
 (def xa-ta-xif-expand-if (forms ifm)
   (if (null (xa-ta-has-alias-p forms ifm))
@@ -11730,12 +11730,12 @@
              (t modded))))
     (if embed (xa-prep-embed-std expanded) (xa-prep-check-reserved-std expanded))))
 
-;; Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
+;; Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding the stdlib.
 (def xa-prep-forms-with (forms0 embed)
   (xa-prep-forms-opts forms0 embed nil))
 
 ;; Explicit-stack scan testing whether a raw type expression tree contains any parameterized container
-;; constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod`.
+;; constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod-lim`.
 (def xa-raw-type-has-param-loop (stk)
   (if (null stk)
     nil
@@ -11796,7 +11796,7 @@
            (xa-raw-type-has-param-p (car retsp)))
          nil)))))
 
-;; Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod`.
+;; Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod-lim`.
 (def xa-scan-pre-mark-gen (mod)
   (let* ((tt (xa-cmod-typtbl mod))
          (ft (if (null tt) nil (car tt)))
@@ -12007,7 +12007,7 @@
            (lex0 (xa-scan-pre-add-syms (nth 2 f) nil)))
       (xa-scan-pre-ho-loop (xa-scan-pre-push-lex (nth 4 sig) lex0 nil) 0))))
 
-;; Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod`.
+;; Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod-lim`.
 (def xa-scan-pre-mark-ho (mod)
   (let* ((tt (xa-cmod-typtbl mod))
          (ft (if (null tt) nil (car tt)))
@@ -12166,8 +12166,8 @@
 (def xa-scan-top-loop (forms mod)
   (xa-scan-top-loop-if forms mod nil))
 
-;; Fast entry when FORMS is already the exact output of xa-prep-forms /
-;; xa-prep-forms-with / xa-prep-forms-sandbox (pure-syntax, nested-modimp,
+;; Fast entry when FORMS is already the exact output of xa-prep-forms-opts /
+;; xa-prep-forms-with (pure-syntax, nested-modimp,
 ;; module expansion, and macro expansion have already run).
 (def xa-scan-top-loop-pre (forms mod)
   (xa-scan-top-raw forms (xa-scan-pre-metas forms mod)))
@@ -14734,8 +14734,8 @@
     stk
     (xa-typ-chk-push-all0 (cdr exprs) env (cons (list (car exprs) env 0) stk))))
 
-;; Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod` when `?has_gen` is set,
-;; because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod` rather than the legacy mono pass.
+;; Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod-lim` when `?has_gen` is set,
+;; because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod-lim` rather than the legacy mono pass.
 (def xa-typ-opt-defer-p (ta exp stypes)
   (and (xa-typ-is-opt-p ta)
     (or (xa-typ-is-opt-p exp) (equal exp "nil") (equal exp "bool") (equal exp "list"))
@@ -14890,7 +14890,7 @@
          (xa-typ-chk-bi-args hn argc (cdr args) (+ idx 1) env state))))))
 
 ;; Verifies an expression's inferred gradual type is compatible with its expected return type `exp`
-;; (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod`).
+;; (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod-lim`).
 (def xa-typ-chk-ret (expr env exp state)
   (if (equal exp 0)
     t
@@ -28801,7 +28801,7 @@
       (let ((hit (xa-sb-get-val fname rtbl)))
         (if (null hit) nil (xa-o2-str-in-list-p pname hit))))))
 
-;; --- Fast O(AST) Single-Pass Validation Matching -O1 Rejections (xa-o2-precheck-mod) ---
+;; --- Fast O(AST) Single-Pass Validation Matching -O1 Rejections (xa-o2-precheck-mod-with) ---
 
 ;; Enforces static `--caps` permission for a builtin during `-O2` precheck to match `-O1` codegen rejections.
 (def xa-o2-pre-cap-guard (hname cspec)
@@ -30040,7 +30040,7 @@
   (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) (cons (list nbnd lbody) (nth 8 st)) (nth 9 st) (nth 10 st) (nth 11 st) (nth 12 st)))
 
 ;; Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
-;; `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod` and post-typecheck stripping.
+;; `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
 (def xa-fncap-st-uniq-bit (st bit)
   (let ((old (nth 10 st)))
     (if (not (equal (fxand old bit) 0))

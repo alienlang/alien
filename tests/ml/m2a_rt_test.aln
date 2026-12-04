@@ -278,7 +278,7 @@
 
 ;; Run one vec_add golden case on alien-ml-rt and assert golden + simt_sim parity.
 (def run-rt-vec-add-case (sess k kid golden key) (!io !fs !fs-ro !net !exec !try !dyn)
-  (rt/with-ml-epoch sess
+  (assert-ok (cat key " epoch") (rt/with-ml-epoch sess
     (lambda ()
       (let* ((tc (sjson/jget-map golden key nil))
              (n (sjson/jget-int tc "n" 0))
@@ -309,11 +309,11 @@
         (assert-allclose (cat key " vs golden") exp-out act-out 1.0e-6 1.0e-7)
         (assert-allclose (cat key " vs sim") sim-out act-out 1.0e-6 1.0e-7)
         nil))
-    (lambda (_r) nil)))
+    (lambda (_r) nil))))
 
 ;; Run one axpy golden case on alien-ml-rt and assert golden + simt_sim parity.
 (def run-rt-axpy-case (sess k kid golden key) (!io !fs !fs-ro !net !exec !try !dyn)
-  (rt/with-ml-epoch sess
+  (assert-ok (cat key " epoch") (rt/with-ml-epoch sess
     (lambda ()
       (let* ((tc (sjson/jget-map golden key nil))
              (n (sjson/jget-int tc "n" 0))
@@ -347,11 +347,11 @@
         (assert-allclose (cat key " vs golden") exp-out act-out 1.0e-6 1.0e-7)
         (assert-allclose (cat key " vs sim") sim-out act-out 1.0e-6 1.0e-7)
         nil))
-    (lambda (_r) nil)))
+    (lambda (_r) nil))))
 
 ;; Run one unary elementwise golden case (relu or silu) on alien-ml-rt and assert golden + simt_sim parity.
 (def run-rt-unary-case (sess k kid golden key rtol atol) (!io !fs !fs-ro !net !exec !try !dyn)
-  (rt/with-ml-epoch sess
+  (assert-ok (cat key " epoch") (rt/with-ml-epoch sess
     (lambda ()
       (let* ((tc (sjson/jget-map golden key nil))
              (n (sjson/jget-int tc "n" 0))
@@ -378,11 +378,11 @@
         (assert-allclose (cat key " vs golden") exp-out act-out rtol atol)
         (assert-allclose (cat key " vs sim") sim-out act-out rtol atol)
         nil))
-    (lambda (_r) nil)))
+    (lambda (_r) nil))))
 
 ;; Run one reduce_sum golden case on alien-ml-rt and assert golden + simt_sim parity.
 (def run-rt-reduce-sum-case (sess k kid golden key) (!io !fs !fs-ro !net !exec !try !dyn)
-  (rt/with-ml-epoch sess
+  (assert-ok (cat key " epoch") (rt/with-ml-epoch sess
     (lambda ()
       (let* ((tc (sjson/jget-map golden key nil))
              (n (sjson/jget-int tc "n" 0))
@@ -410,11 +410,11 @@
         (assert-allclose (cat key " vs golden") exp-out act-out rtol 1.0e-5)
         (assert-allclose (cat key " vs sim") sim-out act-out rtol 1.0e-5)
         nil))
-    (lambda (_r) nil)))
+    (lambda (_r) nil))))
 
 ;; Run one row-wise softmax golden case on alien-ml-rt and assert golden + simt_sim parity.
 (def run-rt-softmax-case (sess k kid golden key) (!io !fs !fs-ro !net !exec !try !dyn)
-  (rt/with-ml-epoch sess
+  (assert-ok (cat key " epoch") (rt/with-ml-epoch sess
     (lambda ()
       (let* ((tc (sjson/jget-map golden key nil))
              (rows (sjson/jget-int tc "rows" 0))
@@ -445,11 +445,11 @@
         (assert-allclose (cat key " vs golden") exp-out act-out rtol 1.0e-5)
         (assert-allclose (cat key " vs sim") sim-out act-out rtol 1.0e-5)
         nil))
-    (lambda (_r) nil)))
+    (lambda (_r) nil))))
 
 ;; Run one tiled_matmul golden case on alien-ml-rt and assert golden + simt_sim parity.
 (def run-rt-matmul-case (sess k kid golden key) (!io !fs !fs-ro !net !exec !try !dyn)
-  (rt/with-ml-epoch sess
+  (assert-ok (cat key " epoch") (rt/with-ml-epoch sess
     (lambda ()
       (let* ((tc (sjson/jget-map golden key nil))
              (m (sjson/jget-int tc "m" 0))
@@ -487,11 +487,11 @@
         (assert-allclose (cat key " vs golden") exp-out act-out rtol 1.0e-5)
         (assert-allclose (cat key " vs sim") sim-out act-out rtol 1.0e-5)
         nil))
-    (lambda (_r) nil)))
+    (lambda (_r) nil))))
 
 ;; Test multi-block f32 atomic-add CAS loop, OOB global load fault flag, and valid :alias RMW on CPU.
 (def test-rt-atomic-oob-alias (sess) (!io !fs !fs-ro !net !exec !try !dyn)
-  (rt/with-ml-epoch sess
+  (assert-ok "atomic/oob/alias epoch" (rt/with-ml-epoch sess
     (lambda ()
       ;; 1. Multi-block f32 atomic-add (4 blocks x 32 threads x 1.5 = 192.0)
       (let* ((k-atom (parse-and-verify "rt-atomic-add-f32"
@@ -550,7 +550,7 @@
         (assert-eq "alias-rmw err-flag" 0 ef-rmw)
         (assert-allclose "alias-rmw out" (list 11.0 21.0 31.0 41.0) out-rmw 0.0 0.0))
       nil)
-    (lambda (_r) nil)))
+    (lambda (_r) nil))))
 
 ;; Compile all 7 reference kernels via cpu_emit and execute all 21 golden cases natively on alien-ml-rt.
 (def test-golden-kernels-rt (sess golden) (!io !fs !fs-ro !net !exec !try !dyn)
@@ -615,7 +615,7 @@
 
 ;; Smoke-test all 12 runtime compute primitives plus f64/i32/i64 upload/download helpers.
 (def test-compute-primitives (sess) (!io !fs !fs-ro !net !exec !try !dyn)
-  (rt/with-ml-epoch sess
+  (assert-ok "compute primitives epoch" (rt/with-ml-epoch sess
     (lambda ()
       ;; 1. rt-fill & rt-arange
       (let* ((h-fill (assert-ok "rt-fill" (rt/rt-fill sess "f32" 4 3.5)))
@@ -693,7 +693,7 @@
         (assert-allclose "gather out" (list 30.0 31.0 10.0 11.0 40.0 41.0) dg 1.0e-6 1.0e-6)
         (assert-allclose "scatter-add out" (list 6.0 8.0 0.0 0.0 3.0 4.0) dsc 1.0e-6 1.0e-6))
       nil)
-    (lambda (_r) nil)))
+    (lambda (_r) nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 4: Security, Lifecycle, Protocol Fuzzing, Transactional BATCH_RUN, SIGKILL
@@ -798,7 +798,8 @@
     (let ((msg (assert-raw-err "binary bytes are not valid batch text"
                  (rt/rt-raw-rpc sess (cat "V1 9011 BATCH_RUN " (nth 2 parts))))))
       (assert-true "malformed batch rejected during parsing" (strx/contains msg "ERR_PARSE"))))
-  ;; Reject negative COPY_STRIDED shape dim after a zero dim, strict i64 parsing, and verify CPU FILL u8 parity.
+  ;; Strict wire integers ('+' and control whitespace rejected), negative COPY_STRIDED dims after a
+  ;; zero dim, control-byte sanitization in error text, and CPU FILL u8 parity.
   (let* ((h-cs (assert-ok "fill for copy_strided neg-dim" (rt/rt-fill sess "f32" 4 1.0)))
          (cs-msg (assert-raw-err "COPY_STRIDED rejects negative dim after 0"
                    (rt/rt-raw-rpc sess (cat "V1 9012 COPY_STRIDED " (str h-cs) " 2 0 0,-5 1,1 0 0 1,1"))))
@@ -807,7 +808,11 @@
          (plus-msg (assert-raw-err "rt_parse_i64 rejects leading plus"
                      (rt/rt-raw-rpc sess "V1 9014 FILL f32 +4 0")))
          (h-u8 (assert-ok "CPU FILL u8 parity" (rt/rt-fill sess "u8" 4 7)))
-         (u8-raw (assert-ok "download CPU FILL u8" (rt/rt-download-bytes sess h-u8))))
+         (u8-raw (assert-ok "download CPU FILL u8" (rt/rt-download-bytes sess h-u8)))
+         (pg-msg (assert-raw-err "DIST_DESTROY rejects a leading plus"
+                   (rt/rt-raw-rpc sess "V1 9015 DIST_DESTROY +0")))
+         (esc-msg (assert-raw-err "control byte in echoed error text"
+                    (rt/rt-raw-rpc sess (cat "V1 9016 DIST_INIT 0 0 1 x" (bytes-byte 27) "y 127.0.0.1 1 tok 100")))))
     (assert-true "COPY_STRIDED neg-dim returns BAD_ARG" (strx/contains cs-msg "BAD_ARG"))
     (assert-true "vertical tab int returns ERR_PARSE" (strx/contains ws-msg "ERR_PARSE"))
     (assert-true "leading plus int returns ERR_PARSE" (strx/contains plus-msg "ERR_PARSE"))
@@ -815,6 +820,8 @@
     (assert-eq "CPU FILL u8 byte 0" 7 (byte u8-raw 0))
     (assert-eq "CPU FILL u8 byte 3" 7 (byte u8-raw 3))
     (assert-ok "free h-u8" (rt/rt-free sess h-u8))
+    (assert-true "DIST_DESTROY +0 returns ERR_PARSE" (strx/contains pg-msg "ERR_PARSE"))
+    (assert-true "echoed control byte is replaced" (strx/contains esc-msg "unknown dist backend: x?y"))
     (assert-ok "free h-cs" (rt/rt-free sess h-cs)))
   (assert-ok "ping after protocol fuzz" (rt/rt-ping sess))
   ;; 3. Stale handle and freed handle rejection (ERR_STALE_HANDLE)
@@ -952,7 +959,7 @@
 ;; Run targeted regression tests covering audit findings across cpu_emit, runtime, and daemon.
 (def test-audit-regressions (sess kid-vec-add) (!io !fs !fs-ro !net !exec !try !dyn)
   ;; 1. BATCH_RUN containing KERNEL_LAUNCH with read-only (r:f32:h:...) and mutable (w:f32:r:...) slice args
-  (rt/with-ml-epoch sess
+  (assert-ok "audit batch kernel-launch epoch" (rt/with-ml-epoch sess
     (lambda ()
       (let* ((ha (assert-ok "batch-kl upload a" (upload-f32 sess (list 1.0 2.0 3.0 4.0))))
              (hb (assert-ok "batch-kl upload b" (upload-f32 sess (list 10.0 20.0 30.0 40.0))))
@@ -966,20 +973,20 @@
              (dc (assert-ok "batch-kl dl c" (rt/rt-download-f32 sess hc))))
         (assert-allclose "batch-kl c == a+b" (list 11.0 22.0 33.0 44.0) dc 1.0e-6 1.0e-6))
       nil)
-    (lambda (_r) nil))
+    (lambda (_r) nil)))
   ;; 2. Protocol injection rejection without desyncing daemon
   (assert-err "protocol injection rejected" (rt/rt-fill sess 'i32 4 "0\nV1 9999 SHUTDOWN"))
   (assert-ok "ping after protocol injection" (rt/rt-ping sess))
   ;; 3. 8-digit decimal float scalar 10000000.0 via rt-fill (0x hex-bit disambiguation)
-  (rt/with-ml-epoch sess
+  (assert-ok "audit 8-digit float fill epoch" (rt/with-ml-epoch sess
     (lambda ()
       (let* ((h8 (assert-ok "fill 10000000.0" (rt/rt-fill sess "f32" 2 10000000.0)))
              (d8 (assert-ok "dl 10000000.0" (rt/rt-download-f32 sess h8))))
         (assert-allclose "fill 8-digit float" (list 10000000.0 10000000.0) d8 1.0e-5 1.0))
       nil)
-    (lambda (_r) nil))
+    (lambda (_r) nil)))
   ;; 4. cpu_emit divergent s-return on lane 0 followed by uniform s-while loop
-  (rt/with-ml-epoch sess
+  (assert-ok "audit divergent return epoch" (rt/with-ml-epoch sess
     (lambda ()
       (let* ((k-div (parse-and-verify "div-ret-uniform-while"
                       '(def-kernel test-div-ret-uniform-while
@@ -1003,9 +1010,9 @@
         (assert-eq "div-ret err-flag" 0 ef)
         (assert-allclose "div-ret lanes 1..31 == 4.0" exp dout 1.0e-6 1.0e-6))
       nil)
-    (lambda (_r) nil))
+    (lambda (_r) nil)))
   ;; 5. cpu_emit warp-shfl-xor + div/rem by 0 & INT_MIN / -1 + float->int NaN/overflow saturation
-  (rt/with-ml-epoch sess
+  (assert-ok "audit shfl/div/f2i epoch" (rt/with-ml-epoch sess
     (lambda ()
       ;; 5a. warp-shfl-xor
       (let* ((k-xor (parse-and-verify "shfl-xor"
@@ -1080,12 +1087,13 @@
                    (rt/rt-kernel-launch sess kid-f2i (list 1 1 1) (list 4 1 1) t
                                         (list (arg-ro 'f32 hx) (arg-mut 'i32 ho)))))
              (dout (to-int-list (assert-ok "dl f2i out" (rt/rt-download-i32 sess ho)))))
-        (assert-eq "f2i-sat err-flag" 0 ef)
+        ;; NaN/out-of-range casts saturate and raise the fault flag, as simt_sim does.
+        (assert-eq "f2i-sat err-flag" 1 ef)
         (assert-eq "f2i-sat vals" (list 0 2147483647 -2147483648 42) dout))
       nil)
-    (lambda (_r) nil))
+    (lambda (_r) nil)))
   ;; 6. rt-gemm with trans-a = t / trans-b = t and rt-reduce-axis with inner > 1
-  (rt/with-ml-epoch sess
+  (assert-ok "audit gemm-tt/reduce epoch" (rt/with-ml-epoch sess
     (lambda ()
       (let* ((ha (assert-ok "gemm-tt a" (upload-f32 sess (list 1.0 2.0 3.0 4.0 5.0 6.0))))
              (hb (assert-ok "gemm-tt b" (upload-f32 sess (list 7.0 8.0 9.0 10.0 11.0 12.0))))
@@ -1100,7 +1108,7 @@
         (assert-allclose "reduce max inner=3" (list 4.0 5.0 6.0)
                          (assert-ok "dl rmax inner=3" (rt/rt-download-f32 sess hmax)) 1.0e-5 1.0e-5))
       nil)
-    (lambda (_r) nil))
+    (lambda (_r) nil)))
   ;; 7. with-ml-epoch cleanup on body-fn error AND stale export-handles-fn (epoch_depth balanced)
   (let* ((d0 (info-get-int "epoch_depth before" (assert-ok "info d0" (rt/rt-info sess)) "epoch_depth"))
          (err-res (rt/with-ml-epoch sess
@@ -1119,15 +1127,15 @@
     (let ((d2 (info-get-int "epoch_depth after stale export" (assert-ok "info d2" (rt/rt-info sess)) "epoch_depth")))
       (assert-eq "epoch_depth balanced after stale export" d0 d2)))
   ;; 8. Zero-length tensor upload/download (numel = 0)
-  (rt/with-ml-epoch sess
+  (assert-ok "audit zero-length epoch" (rt/with-ml-epoch sess
     (lambda ()
       (let* ((hz (assert-ok "upload empty f32" (upload-f32 sess nil)))
              (dz (assert-ok "download empty f32" (rt/rt-download-f32 sess hz))))
         (assert-eq "empty f32 len == 0" 0 (len dz)))
       nil)
-    (lambda (_r) nil))
+    (lambda (_r) nil)))
   ;; 9. Mutable-mutable alias launch rejection even when :alias ((a b)) is declared
-  (rt/with-ml-epoch sess
+  (assert-ok "audit mut-mut alias epoch" (rt/with-ml-epoch sess
     (lambda ()
       (let* ((k-mm (parse-and-verify "rt-alias-mut-mut"
                      '(def-kernel test-rt-alias-mut-mut
@@ -1145,6 +1153,30 @@
           "ERR_ALIAS_VIOLATION"))
       nil)
     (lambda (_r) nil)))
+  ;; 10. Launch ABI arity: cpu_emit exports alien_kernel_nparams, so a launch with a missing or extra
+  ;;     argument is refused instead of letting the kernel read AlienArgs that were never supplied.
+  (assert-ok "audit launch arity epoch" (rt/with-ml-epoch sess
+    (lambda ()
+      (let* ((ha (assert-ok "arity upload a" (upload-f32 sess (list 1.0 2.0))))
+             (hb (assert-ok "arity upload b" (upload-f32 sess (list 3.0 4.0))))
+             (hc (assert-ok "arity fill c" (rt/rt-fill sess "f32" 2 0.0))))
+        (assert-err-substr "C11 launch missing an argument"
+          (rt/rt-kernel-launch sess kid-vec-add (list 1 1 1) (list 32 1 1) t
+                               (list (arg-ro 'f32 ha) (arg-ro 'f32 hb) (arg-mut 'f32 hc)))
+          "takes 4 args, launch supplied 3")
+        (assert-err-substr "C11 launch with an extra argument"
+          (rt/rt-kernel-launch sess kid-vec-add (list 1 1 1) (list 32 1 1) t
+                               (list (arg-ro 'f32 ha) (arg-ro 'f32 hb) (arg-mut 'f32 hc)
+                                     (arg-scalar 'i32 2) (arg-scalar 'i32 2)))
+          "takes 4 args, launch supplied 5")
+        (assert-eq "arity-matched launch still runs" 0
+          (assert-ok "arity-matched launch"
+            (rt/rt-kernel-launch sess kid-vec-add (list 1 1 1) (list 32 1 1) t
+                                 (list (arg-ro 'f32 ha) (arg-ro 'f32 hb) (arg-mut 'f32 hc) (arg-scalar 'i32 2)))))
+        (assert-allclose "arity-matched launch result" (list 4.0 6.0)
+          (assert-ok "download arity result" (rt/rt-download-f32 sess hc)) 1.0e-6 1.0e-6))
+      nil)
+    (lambda (_r) nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 5: Mock libcuda.so ABI & Caching Pool Reuse Gate
@@ -1274,7 +1306,7 @@
          (k-vec-add (parse-and-verify "asan-vec-add" (kern/kernel-vec-add-f32)))
          (kid (assert-ok "asan kernel load" (rt/rt-kernel-load sess k-vec-add))))
     ;; Upload, kernel launch, download, free
-    (rt/with-ml-epoch sess
+    (assert-ok "asan functional epoch" (rt/with-ml-epoch sess
       (lambda ()
         (let* ((ha (assert-ok "asan upload a" (upload-f32 sess (list 1.0 2.0 3.0 4.0))))
                (hb (assert-ok "asan upload b" (upload-f32 sess (list 10.0 20.0 30.0 40.0))))
@@ -1289,7 +1321,7 @@
           (assert-eq "asan err-flag" 0 ef)
           (assert-allclose "asan vec-add" (list 11.0 22.0 33.0 44.0) dc 1.0e-6 1.0e-6)
           nil))
-      (lambda (_r) nil))
+      (lambda (_r) nil)))
     ;; Compute primitives + transactional BATCH_RUN + donate under ASan/UBSan
     (test-compute-primitives sess)
     (test-asan-concat2 sess)

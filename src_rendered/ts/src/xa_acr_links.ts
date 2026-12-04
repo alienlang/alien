@@ -48,7 +48,7 @@ export function xaAcrLinksRoutines(): unknown {
       "rt_acr_otp_link_remove_locked",
       [[sym("act"), sym("i64")], [sym("peer"), sym("i64")]],
       sym("->"),
-      null,
+      [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
@@ -75,13 +75,14 @@ export function xaAcrLinksRoutines(): unknown {
                 ],
                 [sym("call-void"), "rt_w2p_mon_free", sym("cur")],
                 [sym("call-void"), "rt_acr_desc_release", sym("peer")],
-                [sym("ret")]
+                [sym("ret"), 1n]
               ]
             ],
             [sym("set!"), sym("prev"), sym("cur")],
             [sym("set!"), sym("cur"), sym("nxt")]
           ]
-        ]
+        ],
+        [sym("ret"), 0n]
       ]
     ],
     [
@@ -110,7 +111,8 @@ export function xaAcrLinksRoutines(): unknown {
             [
               [sym("mlk"), sym("i64"), [sym("+"), sym("target"), 64n]],
               [sym("w"), sym("i64"), 0n],
-              [sym("need_wake"), sym("i64"), 0n]
+              [sym("need_wake"), sym("i64"), 0n],
+              [sym("marked"), sym("i64"), 0n]
             ],
             [sym("call-void"), "rt_spin_lock", sym("mlk")],
             [
@@ -119,6 +121,7 @@ export function xaAcrLinksRoutines(): unknown {
               [
                 sym("progn"),
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("target")], 192n, 2n],
+                [sym("set!"), sym("marked"), 1n],
                 [sym("set!"), sym("widx"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 8n]],
                 [
                   sym("if"),
@@ -167,6 +170,11 @@ export function xaAcrLinksRoutines(): unknown {
               sym("if"),
               [sym("!="), sym("need_wake"), 0n],
               [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32n], 129n, 1n, 0n, 0n, 0n]
+            ],
+            [
+              sym("if"),
+              [sym("!="), sym("marked"), 0n],
+              [sym("call-void"), "rt_acr_reactor_cancel_actor", sym("target")]
             ]
           ]
         ]
@@ -500,10 +508,23 @@ export function xaAcrLinksRoutines(): unknown {
                   ],
                   [sym("call-void"), "rt_spin_lock", sym("lo_lk")],
                   [sym("call-void"), "rt_spin_lock", sym("hi_lk")],
-                  [sym("call-void"), "rt_acr_otp_link_remove_locked", sym("self_act"), sym("target")],
-                  [sym("call-void"), "rt_acr_otp_link_remove_locked", sym("target"), sym("self_act")],
-                  [sym("call-void"), "rt_spin_unlock", sym("hi_lk")],
-                  [sym("call-void"), "rt_spin_unlock", sym("lo_lk")]
+                  [
+                    sym("let"),
+                    [
+                      [
+                        sym("_r1"),
+                        sym("i64"),
+                        [sym("call"), "rt_acr_otp_link_remove_locked", sym("self_act"), sym("target")]
+                      ],
+                      [
+                        sym("_r2"),
+                        sym("i64"),
+                        [sym("call"), "rt_acr_otp_link_remove_locked", sym("target"), sym("self_act")]
+                      ]
+                    ],
+                    [sym("call-void"), "rt_spin_unlock", sym("hi_lk")],
+                    [sym("call-void"), "rt_spin_unlock", sym("lo_lk")]
+                  ]
                 ]
               ],
               [
@@ -544,7 +565,7 @@ export function xaAcrLinksRoutines(): unknown {
       [[sym("target_pid_val"), sym("val")], [sym("reason_val"), sym("val")]],
       sym("->"),
       [sym("val")],
-      [sym("call-void"), "rt_w1s_chk_cap", 64n],
+      [sym("call-void"), "rt_w1s_chk_cap", 32n],
       [
         sym("let"),
         [[sym("wp"), sym("i64"), [sym("val->i64"), sym("target_pid_val")]]],
@@ -710,11 +731,40 @@ export function xaAcrLinksRoutines(): unknown {
                       [sym("!="), sym("dst"), 0n],
                       [
                         sym("progn"),
-                        [sym("set!"), sym("delivered"), [sym("call"), "rt_acr_deliver_msg", sym("dst"), sym("enc"), 0n]],
+                        [
+                          sym("if"),
+                          [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("dst")], 184n], 0n],
+                          [sym("set!"), sym("delivered"), [sym("call"), "rt_acr_deliver_msg", sym("dst"), sym("enc"), 0n]],
+                          [
+                            sym("if"),
+                            [sym("=="), sym("is_norm"), 0n],
+                            [
+                              sym("if"),
+                              [
+                                sym("and"),
+                                [sym("=="), sym("dst"), sym("self_act")],
+                                [sym(">="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("dst")], 8n], 0n]
+                              ],
+                              [
+                                sym("progn"),
+                                [sym("call-void"), "rt_w2p_msg_free", sym("enc")],
+                                [sym("set!"), sym("enc"), 0n],
+                                [sym("call-void"), "rt_acr_desc_release", sym("dst")],
+                                [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_killed"]],
+                                [sym("ret"), [sym("true")]]
+                              ],
+                              [sym("call-void"), "rt_acr_otp_force_exit", sym("dst")]
+                            ]
+                          ]
+                        ],
                         [sym("call-void"), "rt_acr_desc_release", sym("dst")]
                       ]
                     ],
-                    [sym("if"), [sym("<="), sym("delivered"), 0n], [sym("call-void"), "rt_w2p_msg_free", sym("enc")]]
+                    [
+                      sym("if"),
+                      [sym("and"), [sym("!="), sym("enc"), 0n], [sym("<="), sym("delivered"), 0n]],
+                      [sym("call-void"), "rt_w2p_msg_free", sym("enc")]
+                    ]
                   ]
                 ],
                 [sym("ret"), [sym("true")]]
@@ -772,17 +822,22 @@ export function xaAcrLinksRoutines(): unknown {
                   sym("let"),
                   [
                     [sym("plk"), sym("i64"), [sym("+"), sym("peer"), 64n]],
+                    [sym("removed"), sym("i64"), 0n],
                     [sym("palive"), sym("i64"), 0n],
                     [sym("ptrap"), sym("i64"), 0n]
                   ],
                   [sym("call-void"), "rt_spin_lock", sym("plk")],
-                  [sym("call-void"), "rt_acr_otp_link_remove_locked", sym("peer"), sym("dying_act")],
+                  [
+                    sym("set!"),
+                    sym("removed"),
+                    [sym("call"), "rt_acr_otp_link_remove_locked", sym("peer"), sym("dying_act")]
+                  ],
                   [sym("set!"), sym("palive"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 88n]],
                   [sym("set!"), sym("ptrap"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 184n]],
                   [sym("call-void"), "rt_spin_unlock", sym("plk")],
                   [
                     sym("if"),
-                    [sym("!="), sym("palive"), 0n],
+                    [sym("and"), [sym("!="), sym("removed"), 0n], [sym("!="), sym("palive"), 0n]],
                     [
                       sym("if"),
                       [sym("!="), sym("ptrap"), 0n],
@@ -816,7 +871,7 @@ export function xaAcrLinksRoutines(): unknown {
 export function xaAcrLinksExpectedSigs(): unknown {
   return [
     ["rt_acr_otp_link_has_locked", ["i64", "i64"], ["i64"]],
-    ["rt_acr_otp_link_remove_locked", ["i64", "i64"], null],
+    ["rt_acr_otp_link_remove_locked", ["i64", "i64"], ["i64"]],
     ["rt_acr_otp_force_exit", ["i64"], null],
     ["rt_acr_otp_deliver_exit_sym", ["i64", "i64", "i64"], null],
     ["rt_acr_link", ["val"], ["val"]],

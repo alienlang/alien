@@ -2762,7 +2762,7 @@ xa_typ_compat_core_p(T1, T2) ->
     end.
 
 %% Coarse gradual type compatibility predicate for the legacy mono pass: enforces `"nil"` vs non-nullable
-%% types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod`.
+%% types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod-lim`.
 xa_typ_compat_p(T1, T2) ->
     case ((T1 =:= 0) orelse (T2 =:= 0)) of
         true -> true;
@@ -17191,7 +17191,7 @@ xa_ta_own_metas(Forms, Ifm) ->
             xa_ta_validate_all(al_cdr(Col), Sdmap, Dst0, Tamap, nil, xa_ta_type_lim(0), xa_ta_total_lim(0), nil)
     end.
 
-%% `xa-ta-xif-expand` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
+%% `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
 %% take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
 xa_ta_xif_expand_if(Forms, Ifm) ->
     case al_null(xa_ta_has_alias_p(Forms, Ifm)) of
@@ -18624,12 +18624,12 @@ xa_prep_forms_opts(Forms0, Embed, AllowStash) ->
         false -> xa_prep_check_reserved_std(Expanded)
     end.
 
-%% Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
+%% Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding the stdlib.
 xa_prep_forms_with(Forms0, Embed) ->
     xa_prep_forms_opts(Forms0, Embed, nil).
 
 %% Explicit-stack scan testing whether a raw type expression tree contains any parameterized container
-%% constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod`.
+%% constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod-lim`.
 xa_raw_type_has_param_loop(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -18709,7 +18709,7 @@ xa_scan_pre_defun_has_param_p(F, Stypes) ->
         end
     end.
 
-%% Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod`.
+%% Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod-lim`.
 xa_scan_pre_mark_gen(Mod) ->
     Tt = xa_cmod_typtbl(Mod),
     Ft = case (Tt =:= nil orelse Tt =:= []) of
@@ -19123,7 +19123,7 @@ xa_scan_pre_defun_ho(F) ->
             xa_scan_pre_ho_loop(xa_scan_pre_push_lex(al_nth(4, Sig), Lex0, nil), 0)
     end.
 
-%% Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod`.
+%% Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod-lim`.
 xa_scan_pre_mark_ho(Mod) ->
     Tt = xa_cmod_typtbl(Mod),
     Ft = case (Tt =:= nil orelse Tt =:= []) of
@@ -19442,8 +19442,8 @@ xa_scan_top_loop_if(Forms, Mod, Ifm) ->
 xa_scan_top_loop(Forms, Mod) ->
     xa_scan_top_loop_if(Forms, Mod, nil).
 
-%% Fast entry when FORMS is already the exact output of xa-prep-forms /
-%% xa-prep-forms-with / xa-prep-forms-sandbox (pure-syntax, nested-modimp,
+%% Fast entry when FORMS is already the exact output of xa-prep-forms-opts /
+%% xa-prep-forms-with (pure-syntax, nested-modimp,
 %% module expansion, and macro expansion have already run).
 xa_scan_top_loop_pre(Forms, Mod) ->
     xa_scan_top_raw(Forms, xa_scan_pre_metas(Forms, Mod)).
@@ -23569,8 +23569,8 @@ xa_typ_chk_push_all0(Exprs, Env, Stk) ->
         false -> xa_typ_chk_push_all0(al_cdr(Exprs), Env, al_cons([al_car(Exprs), Env, 0], Stk))
     end.
 
-%% Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod` when `?has_gen` is set,
-%% because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod` rather than the legacy mono pass.
+%% Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod-lim` when `?has_gen` is set,
+%% because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod-lim` rather than the legacy mono pass.
 xa_typ_opt_defer_p(Ta, Exp, Stypes) ->
     case al_truthy(xa_typ_is_opt_p(Ta)) of
         true ->
@@ -23756,7 +23756,7 @@ xa_typ_chk_bi_args(Hn, Argc, Args, Idx, Env, State) ->
     end.
 
 %% Verifies an expression's inferred gradual type is compatible with its expected return type `exp`
-%% (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod`).
+%% (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod-lim`).
 xa_typ_chk_ret(Expr, Env, Exp, State) ->
     case (Exp =:= 0) of
         true -> true;
@@ -50142,7 +50142,7 @@ xa_fncap_st_pmaplam(St, Nbnd, Lbody) ->
     ].
 
 %% Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
-%% `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod` and post-typecheck stripping.
+%% `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
 xa_fncap_st_uniq_bit(St, Bit) ->
     Old = al_nth(10, St),
     case (not ((Old band Bit) =:= 0)) of
