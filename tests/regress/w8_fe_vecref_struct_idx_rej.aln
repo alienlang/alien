@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; vec-ref on a struct must reject a nullable (? i64) index.
+(struct Pt (x i64) (y i64))
+(def bad ((p Pt) (i (? i64))) -> i64 (vec-ref p i))
+(def main () -> i64 (bad (make-pt 1 2) nil))
