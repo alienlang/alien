@@ -37,6 +37,7 @@
           rt-epoch-keep! rt-quant-pack-w! rt-quant-pack-s! rt-qgemm!
           rt-kv-pool-alloc! rt-kv-pool-apply! rt-paged-attn!
           rt-embedding-bag rt-embedding-bag-bwd
+          rt-tbe-fwd rt-tbe-bwd-adagrad rt-tbe-quant-pack rt-tbe-quant-fwd
           rt-jagged-to-padded rt-padded-to-jagged
           rt-argsort rt-bucketize rt-unique-consecutive
           rt-hstu-attn-fwd rt-hstu-attn-bwd)
@@ -1853,4 +1854,103 @@
                          (str bt-h) " " (str qlens-h) " " (str seqlens-h) " "
                          (str batch) " " (str n-heads) " " (str n-kv-heads) " "
                          (str max-blocks) " " (bool-flag causal-p) " " (cdr rs))
-                    "rt-paged-attn!")))))
+                    "rt-paged-attn!"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Multi-table batched embeddings (TBE) and row-wise INT8/INT4 quantized TBE
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sends an RPC returning two space-separated handles and returns (ok . (cons h1 h2)).
+  (def- rt-rpc-pair-i64 ((sess RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
+    (let ((r (parse-batch-handles (rt-rpc-checked sess cmd))))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (fx= (length (cdr r)) 2))
+         (cons 'err (cat ctx ": expected 2 handles in response")))
+        (t
+         (cons 'ok (cons (car (cdr r)) (car (cdr (cdr r)))))))))
+
+  ;; Runs fused multi-table batched embedding forward (T tables x B bags -> [B, T, D] f32).
+  (def rt-tbe-fwd ((sess RtSession)
+                   (weights-h i64)
+                   (row-offs-h i64)
+                   (indices-h i64)
+                   (bag-offs-h i64)
+                   (psw-opt (? i64))
+                   (batch i64)
+                   (num-tables i64)
+                   (dim i64)
+                   (mode i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "TBE_FWD " (str weights-h) " " (str row-offs-h) " "
+                     (str indices-h) " " (str bag-offs-h) " "
+                     (if (null psw-opt) "none" (str psw-opt)) " "
+                     (str batch) " " (str num-tables) " " (str dim) " " (str mode))
+                "rt-tbe-fwd"))
+
+  ;; Runs sparse O(nnz) TBE backward + exact RowWiseAdagrad update, returning (ok . (cons w-h acc-h)).
+  (def rt-tbe-bwd-adagrad ((sess RtSession)
+                           (weights-h i64)
+                           (row-acc-h i64)
+                           (dout-h i64)
+                           (row-offs-h i64)
+                           (indices-h i64)
+                           (bag-offs-h i64)
+                           (psw-opt (? i64))
+                           (batch i64)
+                           (num-tables i64)
+                           (dim i64)
+                           (lr f64)
+                           (eps f64)
+                           (wd f64)
+                           (mode i64)
+                           (in-place-p bool)) -> (pair sym any) (!io !net !try)
+    (let* ((rlr (format-scalar-val "f64" lr))
+           (reps (format-scalar-val "f64" eps))
+           (rwd (format-scalar-val "f64" wd)))
+      (cond
+        ((eq (car rlr) 'err) rlr)
+        ((eq (car reps) 'err) reps)
+        ((eq (car rwd) 'err) rwd)
+        (t
+         (rt-rpc-pair-i64 sess
+                          (cat "TBE_BWD_ADAGRAD "
+                               (str weights-h) " " (str row-acc-h) " " (str dout-h) " "
+                               (str row-offs-h) " " (str indices-h) " " (str bag-offs-h) " "
+                               (if (null psw-opt) "none" (str psw-opt)) " "
+                               (str batch) " " (str num-tables) " " (str dim) " "
+                               (cdr rlr) " " (cdr reps) " " (cdr rwd) " "
+                               (str mode) " " (bool-flag in-place-p))
+                          "rt-tbe-bwd-adagrad")))))
+
+  ;; Quantizes f32 [rows, D] table into row-wise affine INT8/INT4, returning (ok . (cons q-data-h q-params-h)).
+  (def rt-tbe-quant-pack ((sess RtSession)
+                          (weights-h i64)
+                          (rows i64)
+                          (dim i64)
+                          (bits i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-pair-i64 sess
+                     (cat "TBE_QUANT_PACK " (str weights-h) " "
+                          (str rows) " " (str dim) " " (str bits))
+                     "rt-tbe-quant-pack"))
+
+  ;; Runs fused in-register INT8/INT4 dequantization + multi-table embedding bag forward -> [B, T, D] f32.
+  (def rt-tbe-quant-fwd ((sess RtSession)
+                         (q-data-h i64)
+                         (q-params-h i64)
+                         (row-offs-h i64)
+                         (indices-h i64)
+                         (bag-offs-h i64)
+                         (psw-opt (? i64))
+                         (batch i64)
+                         (num-tables i64)
+                         (dim i64)
+                         (bits i64)
+                         (mode i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "TBE_QUANT_FWD " (str q-data-h) " " (str q-params-h) " "
+                     (str row-offs-h) " " (str indices-h) " " (str bag-offs-h) " "
+                     (if (null psw-opt) "none" (str psw-opt)) " "
+                     (str batch) " " (str num-tables) " " (str dim) " "
+                     (str bits) " " (str mode))
+                "rt-tbe-quant-fwd")))
