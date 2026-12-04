@@ -1,5 +1,5 @@
-;;; lib/acr_http.aln -- Green-actor HTTP/1.1 + Streaming/SSE Server & Client Library
-;;; Built directly on lib/acr_net.aln (epoll reactor) and lib/acr_supervisor.aln.
+;;; lib/acr_http.aln -- Green-actor HTTP/1.1 + HTTPS (TLS 1.3) + Streaming/SSE Server & Client Library
+;;; Built directly on lib/acr_net.aln (epoll reactor), lib/acr_supervisor.aln, and lib/acr_tls.aln.
 ;;; Usage:
 ;;;   (import acr_http :as http)
 ;;;   Compile with: build/alien --acr --lib-dir lib --file app.aln ...
@@ -19,9 +19,19 @@
           acr-http-router
           acr-http-request
           acr-http-get
-          acr-http-post)
+          acr-http-post
+          HttpsSession
+          acr-https-serve
+          acr-https-serve-opts
+          acr-https-serve-routes
+          acr-https-serve-routes-opts
+          acr-https-fetch-pinned
+          acr-https-connect-pinned
+          acr-https-session-request
+          acr-https-session-close)
   (import acr_net :as net)
   (import acr_supervisor :as sup)
+  (import acr_tls :as tls)
 
   ;; Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
   ;; detail), and rest the bytes already buffered past them.
@@ -35,6 +45,41 @@
 
   ;; Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host).
   (type HdrState (tuple (list str) bool bool bool bool))
+
+  ;; Result of reading an HTTP header block over TLS 1.3 (threading latest TLSConnection).
+  (data TlsHdrRes
+    (TlsHdrOk (conn tls/TLSConnection) (block str) (rest str))
+    (TlsHdrErr (conn tls/TLSConnection) (tag sym) (detail str)))
+
+  ;; Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection).
+  (data TlsBufRes
+    (TlsBufOk (conn tls/TLSConnection) (data str) (rest str))
+    (TlsBufTooLarge (conn tls/TLSConnection) (detail str))
+    (TlsBufErr (conn tls/TLSConnection) (detail str)))
+
+  ;; Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
+  (data TlsStreamCmd
+    (TlsStreamWrite (reply-to pid) (wire str))
+    (TlsStreamFinish (reply-to pid) (wire str))
+    (TlsStreamFinishAck)
+    (TlsStreamCancel))
+
+  ;; Replies from the per-stream TLS writer actor.
+  (data TlsStreamAns
+    (TlsStreamWriteRes (from pid) (ok bool))
+    (TlsStreamFinishRes (from pid) (ok bool) (conn (? tls/TLSConnection))))
+
+  ;; Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
+  (struct HttpsSession
+    (conn tls/TLSConnection)
+    (host str)
+    (port i64)
+    (buf str))
+
+  ;; Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls.
+  (def- tls-conn-fd ((conn tls/TLSConnection)) -> i64
+    (match conn
+      ((tls/TLSConnection fd _ _ _ _ _ _ _) fd)))
 
   ;; Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
   ;; --strict-types their value type is a type parameter: a record is built as a mixed literal, then
@@ -199,10 +244,6 @@
     (if (fx<= n 0)
       "0"
       (int-to-hex-loop n nil)))
-
-  ;; Returns t if lowercase needle appears inside haystack (case-insensitive).
-  (def- str-contains-ci ((haystack str) (needle-lower str)) -> bool
-    (fx>= (string-find (ascii-lower haystack) needle-lower 0) 0))
 
   ;; Returns t if string s begins with prefix.
   (def- starts-with-p ((s str) (prefix str)) -> bool
@@ -415,6 +456,22 @@
                          (put dups k (cons v (if (has dups k) (get dups k) nil)))
                          (fx+ ndups 1) strict)
                        (parse-headers-loop raw next-pos n (put acc k v) dups ndups strict))))))))))))
+
+  ;; Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
+  ;; field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+  (def- parse-common-request-headers ((raw str) (pos i64) (n i64)) -> (? (map str str))
+    (let ((host-eol (string-find raw "\r\n" pos)))
+      (if (or (fx< host-eol (fx+ pos 6))
+              (not (string-eq-at raw pos "Host: ")))
+        nil
+        (let* ((conn-pos (fx+ host-eol 2))
+               (conn-len 22))
+          (if (and (fx= n (fx+ conn-pos conn-len))
+                   (string-eq-at raw conn-pos "Connection: keep-alive")
+                   (no-ctl-loop raw (fx+ pos 6) host-eol))
+            (map "host" (sub raw (fx+ pos 6) host-eol)
+                 "connection" "keep-alive")
+            nil)))))
 
   ;; Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
   (def- intern-method ((raw str) (lo i64) (hi i64)) -> str
@@ -654,7 +711,157 @@
           (t (read-until-eof-loop fd max-body timeout-ms (fx+ total (len chunk)) (cons chunk chunks)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Response Builders, Wire Serialization & Chunked/SSE Streaming
+  ;; Buffered TLS 1.3 Framing Readers (!io, threading latest TLSConnection)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where "" means EOF.
+  (def- tls-read-chunk ((conn tls/TLSConnection) (timeout-ms i64)) -> (? (pair tls/TLSConnection str)) !io
+    (let ((rd (tls/acr-tls-read conn timeout-ms)))
+      (cond
+        ((null rd) nil)
+        ((eq (cdr rd) 'eof) (cons (car rd) ""))
+        ((stringp (cdr rd)) (cons (car rd) (cdr rd)))
+        (t nil))))
+
+  ;; Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
+  (def- tls-read-header-block ((conn tls/TLSConnection) (buf str) (max-bytes i64)
+                               (timeout-ms i64) (scan-from i64)) -> TlsHdrRes !io
+    (let ((blen (len buf)))
+      (if (fx= blen 0)
+        (let ((rd (tls-read-chunk conn timeout-ms)))
+          (cond
+            ((null rd) (TlsHdrErr conn 'timeout "header read timeout"))
+            ((fx= (len (cdr rd)) 0) (TlsHdrErr (car rd) 'eof "clean eof"))
+            (t (tls-read-header-block (car rd) (cdr rd) max-bytes timeout-ms 0))))
+        (let ((idx (string-find buf "\r\n\r\n" scan-from)))
+          (cond
+            ((fx>= idx 0)
+             (if (fx> idx max-bytes)
+               (TlsHdrErr conn 'too-large "header too large")
+               (let ((after (fx+ idx 4)))
+                 (TlsHdrOk conn (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
+            ((fx>= blen (fx+ max-bytes 4))
+             (TlsHdrErr conn 'too-large "header too large"))
+            (t
+             (let ((rd (tls-read-chunk conn timeout-ms)))
+               (cond
+                 ((null rd) (TlsHdrErr conn 'timeout "header read timeout"))
+                 ((fx= (len (cdr rd)) 0) (TlsHdrErr (car rd) 'eof-partial "unexpected eof in headers"))
+                 (t
+                  (let ((next-buf (cat buf (cdr rd)))
+                        (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
+                    (tls-read-header-block (car rd) next-buf max-bytes timeout-ms next-scan)))))))))))
+
+  ;; Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected.
+  (def- tls-read-exact-loop ((conn tls/TLSConnection) (want i64) (got i64)
+                             (timeout-ms i64) (chunks (list str))) -> TlsBufRes !io
+    (if (fx>= got want)
+      (let* ((joined (bytes-concat (reverse chunks)))
+             (jlen (len joined)))
+        (TlsBufOk conn (sub joined 0 want) (if (fx= jlen want) "" (sub joined want jlen))))
+      (let ((rd (tls-read-chunk conn timeout-ms)))
+        (cond
+          ((null rd) (TlsBufErr conn "unexpected eof or timeout reading body"))
+          ((fx= (len (cdr rd)) 0) (TlsBufErr (car rd) "unexpected eof reading body"))
+          (t (tls-read-exact-loop (car rd) want (fx+ got (len (cdr rd))) timeout-ms (cons (cdr rd) chunks)))))))
+
+  ;; Reads exactly want bytes starting from buf then TLS connection conn, preserving excess bytes.
+  (def- tls-read-exact-body ((conn tls/TLSConnection) (buf str) (want i64) (timeout-ms i64)) -> TlsBufRes !io
+    (let ((blen (len buf)))
+      (cond
+        ((fx<= want 0) (TlsBufOk conn "" buf))
+        ((fx>= blen want)
+         (TlsBufOk conn (sub buf 0 want) (sub buf want blen)))
+        ((fx= blen 0)
+         (tls-read-exact-loop conn want 0 timeout-ms nil))
+        (t
+         (tls-read-exact-loop conn want blen timeout-ms (list buf))))))
+
+  ;; Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
+  (def- tls-read-line-crlf ((conn tls/TLSConnection) (buf str) (max-line i64)
+                            (timeout-ms i64) (scan-from i64)) -> TlsBufRes !io
+    (let ((idx (string-find buf "\r\n" scan-from)))
+      (if (fx>= idx 0)
+        (if (fx> idx max-line)
+          (TlsBufErr conn "line too long")
+          (TlsBufOk conn (sub buf 0 idx) (sub buf (fx+ idx 2) (len buf))))
+        (let ((blen (len buf)))
+          (if (fx>= blen (fx+ max-line 2))
+            (TlsBufErr conn "line too long")
+            (let ((rd (tls-read-chunk conn timeout-ms)))
+              (cond
+                ((null rd) (TlsBufErr conn "unexpected eof or timeout reading line"))
+                ((fx= (len (cdr rd)) 0) (TlsBufErr (car rd) "unexpected eof reading line"))
+                (t
+                 (let ((next-buf (if (fx= blen 0) (cdr rd) (cat buf (cdr rd))))
+                       (next-scan (if (fx> blen 1) (fx- blen 1) 0)))
+                   (tls-read-line-crlf (car rd) next-buf max-line timeout-ms next-scan))))))))))
+
+  ;; Consumes trailing chunked headers over TLS until an empty CRLF line.
+  (def- tls-consume-trailers ((conn tls/TLSConnection) (buf str) (timeout-ms i64) (max-lines i64)) -> TlsBufRes !io
+    (if (fx<= max-lines 0)
+      (TlsBufErr conn "too many trailer lines")
+      (match (tls-read-line-crlf conn buf 8192 timeout-ms 0)
+        ((TlsBufErr c1 msg) (TlsBufErr c1 msg))
+        ((TlsBufTooLarge c1 msg) (TlsBufTooLarge c1 msg))
+        ((TlsBufOk c1 line rest)
+         (cond
+           ((fx= (len line) 0) (TlsBufOk c1 "" rest))
+           ((not (no-ctl-loop line 0 (len line))) (TlsBufErr c1 "invalid trailer line"))
+           (t (tls-consume-trailers c1 rest timeout-ms (fx- max-lines 1))))))))
+
+  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+  ;; Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+  (def- tls-read-chunked-loop ((conn tls/TLSConnection) (buf str) (max-body i64)
+                               (timeout-ms i64) (total i64) (parts (list str))) -> TlsBufRes !io
+    (match (tls-read-line-crlf conn buf 1024 timeout-ms 0)
+      ((TlsBufErr c1 msg) (TlsBufErr c1 msg))
+      ((TlsBufTooLarge c1 msg) (TlsBufTooLarge c1 msg))
+      ((TlsBufOk c1 sz-line buf1)
+       (let ((sz (parse-hex-int sz-line)))
+         (cond
+           ((fx< sz 0) (TlsBufErr c1 "invalid chunk size"))
+           ((fx= sz 0)
+            (match (tls-consume-trailers c1 buf1 timeout-ms 64)
+              ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
+              ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
+              ((TlsBufOk c2 _ rest) (TlsBufOk c2 (bytes-concat (reverse parts)) rest))))
+           ((fx> sz (fx- 1152921504606846975 total))
+            (TlsBufErr c1 "chunk size overflow"))
+           ((fx> sz (fx- max-body total))
+            (TlsBufTooLarge c1 "chunked body too large"))
+           (t
+            (match (tls-read-exact-body c1 buf1 sz timeout-ms)
+              ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
+              ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
+              ((TlsBufOk c2 chunk-data buf2)
+               (match (tls-read-exact-body c2 buf2 2 timeout-ms)
+                 ((TlsBufErr c3 msg) (TlsBufErr c3 msg))
+                 ((TlsBufTooLarge c3 msg) (TlsBufTooLarge c3 msg))
+                 ((TlsBufOk c3 crlf buf3)
+                  (if (not (equal crlf "\r\n"))
+                    (TlsBufErr c3 "missing chunk CRLF")
+                    (tls-read-chunked-loop c3 buf3 max-body timeout-ms
+                      (fx+ total sz) (cons chunk-data parts)))))))))))))
+
+  ;; Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body.
+  (def- tls-read-until-eof-loop ((conn tls/TLSConnection) (max-body i64) (timeout-ms i64)
+                                 (total i64) (chunks (list str))) -> TlsBufRes !io
+    (if (fx>= total max-body)
+      (TlsBufTooLarge conn "body too large")
+      (let ((rd (tls-read-chunk conn timeout-ms)))
+        (cond
+          ((null rd) (TlsBufErr conn "timeout reading body"))
+          ((fx= (len (cdr rd)) 0) (TlsBufOk (car rd) (bytes-concat (reverse chunks)) ""))
+          (t
+           (let ((c1 (car rd))
+                 (d1 (cdr rd)))
+             (if (fx> (fx+ total (len d1)) max-body)
+               (TlsBufTooLarge c1 "body too large")
+               (tls-read-until-eof-loop c1 max-body timeout-ms (fx+ total (len d1)) (cons d1 chunks)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Response Builders, Wire Serialization & Unified HTTP/HTTPS Chunked/SSE Streaming
   ;; ---------------------------------------------------------------------------
 
   ;; Builds an HTTP response map with :status, :headers, and :body fields.
@@ -755,14 +962,19 @@
   (def- (resp-closes-conn-p v) ((resp0 (map sym v))) -> bool
     (let ((resp (if (fx= 0 1) 'resp resp0)))
       (if (and (has resp ':headers) (mapp (get resp ':headers)))
-        (headers-closes-conn-p (get resp ':headers))
+        (let ((hdrs (get resp ':headers)))
+          ;; Empty and canonical one-content-type response maps cannot carry Connection: close.
+          (if (or (fx= (len hdrs) 0)
+                  (and (fx= (len hdrs) 1) (has hdrs "content-type")))
+            nil
+            (headers-closes-conn-p hdrs)))
         nil)))
 
-  ;; Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
+  ;; Serializes a complete non-chunked HTTP/1.1 response map into a single wire string. For HEAD
   ;; requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
   ;; carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
   ;; response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
-  (def- (write-http-response v) ((fd i64) (resp0 (map sym v)) (keep-alive bool) (timeout-ms i64) (head-p bool)) -> bool !io
+  (def- (format-http-response-wire v) ((resp0 (map sym v)) (keep-alive bool) (head-p bool)) -> str
     (let* ((resp (if (fx= 0 1) 'resp resp0))
            (status (if (has resp ':status) (get resp ':status) 200))
            (hdrs (if (and (has resp ':headers) (mapp (get resp ':headers)))
@@ -776,37 +988,106 @@
            (cl-line (if no-body "" (cat "content-length: " (str (len body0)) "\r\n")))
            (status-line (format-status-line status))
            (hlen (len hdrs))
-           (conn-hdr (if keep-alive "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n"))
-           (wire
-             (cond
-               ((fx= hlen 0)
-                (cat status-line cl-line conn-hdr body))
-               ((and (fx= hlen 1) (has hdrs "content-type"))
-                (cat status-line "content-type: " (sanitize-hdr-str (str (get hdrs "content-type")))
-                     "\r\n" cl-line conn-hdr body))
-               (t
-                (let* ((keep-cl (or head-p (and (numberp status) (not (f64p status)) (fx= status 304))))
-                       (ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil
-                             (not keep-cl) t))
-                       (h1 (at ft 0))
-                       (has-cl (at ft 1))
-                       (has-conn (at ft 2))
-                       (has-te (at ft 3))
-                       (h2 (if (or no-body has-cl has-te) h1 (cons cl-line h1)))
-                       (h3 (if has-conn
-                             h2
-                             (cons (if keep-alive "connection: keep-alive\r\n" "connection: close\r\n") h2)))
-                       (parts (if (fx> (len body) 0)
-                                (cons body (cons "\r\n" h3))
-                                (cons "\r\n" h3))))
-                  (bytes-concat (reverse parts))))))
+           (conn-hdr (if keep-alive "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n")))
+      (cond
+        ((fx= hlen 0)
+         (cat status-line cl-line conn-hdr body))
+        ((and (fx= hlen 1) (has hdrs "content-type"))
+         (let ((ct (str (get hdrs "content-type"))))
+           (if (equal ct "application/json; charset=utf-8")
+             (cat status-line "content-type: application/json; charset=utf-8\r\n"
+                  cl-line conn-hdr body)
+             (cat status-line "content-type: " (sanitize-hdr-str ct)
+                  "\r\n" cl-line conn-hdr body))))
+        (t
+         (let* ((keep-cl (or head-p (and (numberp status) (not (f64p status)) (fx= status 304))))
+                (ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil
+                      (not keep-cl) t))
+                (h1 (at ft 0))
+                (has-cl (at ft 1))
+                (has-conn (at ft 2))
+                (has-te (at ft 3))
+                (h2 (if (or no-body has-cl has-te) h1 (cons cl-line h1)))
+                (h3 (if has-conn
+                      h2
+                      (cons (if keep-alive "connection: keep-alive\r\n" "connection: close\r\n") h2)))
+                (parts (if (fx> (len body) 0)
+                         (cons body (cons "\r\n" h3))
+                         (cons "\r\n" h3))))
+           (bytes-concat (reverse parts)))))))
+
+  ;; Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
+  (def- (write-http-response v) ((fd i64) (resp0 (map sym v)) (keep-alive bool) (timeout-ms i64) (head-p bool)) -> bool !io
+    (let* ((wire (format-http-response-wire resp0 keep-alive head-p))
            (nw (net/acr-tcp-write-opt fd wire timeout-ms)))
       (and (not (null nw)) (fx= nw (len wire)))))
 
-  ;; Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately
-  ;; (handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps the
-  ;; connection alive). Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
-  (def (acr-http-stream-start a k u v) ((req-or-fd a) (status i64) (headers (? (map k u)))) -> (map sym v) !io
+  ;; Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3, returning updated TLSConnection or nil.
+  (def- (tls-write-http-response v) ((conn tls/TLSConnection) (resp0 (map sym v))
+                                     (keep-alive bool) (head-p bool)) -> (? tls/TLSConnection) !io
+    (let ((wire (format-http-response-wire resp0 keep-alive head-p)))
+      (tls/acr-tls-write conn wire)))
+
+  ;; Close a TLSConnection's underlying TCP fd directly without emitting a TLS record.
+  (def- tls-close-raw-fd ((conn (? tls/TLSConnection))) -> bool !io
+    (if (not (null conn))
+      (net/acr-tcp-close (tls-conn-fd conn))
+      t))
+
+  ;; Per-stream TLS writer actor advancing TLSConnection sequence numbers across chunked/SSE writes.
+  ;; Monitors owner and honors TlsStreamCancel so timeouts or orphaned streams never leak an open TLS socket.
+  ;; When reaper-owned is nil, closes the raw fd on any owner exit (normal or crash); when reaper-owned is t,
+  ;; closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
+  (def- tls-stream-writer-loop ((conn (? tls/TLSConnection)) (owner pid) (reaper-owned bool)) -> sym (!io !actors)
+    (let ((wself (self)))
+      (recv-match
+        ((list 'down p reason) :when (equal p owner)
+         (if (or (not reaper-owned) (eq reason 'normal))
+           (tls-close-raw-fd conn)
+           nil)
+         'owner-down)
+        ((TlsStreamCancel)
+         (tls-close-raw-fd conn)
+         'cancelled)
+        ((TlsStreamWrite reply-to wire)
+         (if (null conn)
+           (progn
+             (send reply-to (TlsStreamWriteRes wself nil))
+             (tls-stream-writer-loop nil owner reaper-owned))
+           (let ((c2 (tls/acr-tls-write conn wire)))
+             (send reply-to (TlsStreamWriteRes wself (not (null c2))))
+             (tls-stream-writer-loop c2 owner reaper-owned))))
+        ((TlsStreamFinish reply-to wire)
+         (if (or (null conn) (fx= (len wire) 0))
+           (progn
+             (tls-close-raw-fd conn)
+             (send reply-to (TlsStreamFinishRes wself nil nil))
+             'done)
+           (let ((c2 (tls/acr-tls-write conn wire)))
+             (if (null c2)
+               (progn
+                 (send reply-to (TlsStreamFinishRes wself nil nil))
+                 'done)
+               (progn
+                 (send reply-to (TlsStreamFinishRes wself t c2))
+                 (recv-match
+                   ((TlsStreamFinishAck)
+                    'done)
+                   ((TlsStreamCancel)
+                    (tls-close-raw-fd c2)
+                    'cancelled)
+                   ((list 'down p reason) :when (equal p owner)
+                    (if (or (not reaper-owned) (eq reason 'normal))
+                      (tls-close-raw-fd c2)
+                      nil)
+                    'owner-down)))))))
+        (_
+         (tls-stream-writer-loop conn owner reaper-owned)))))
+
+  ;; Starts a chunked HTTP/1.1 or SSE response stream on req (plain HTTP or HTTPS) or raw socket fd.
+  ;; Handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps
+  ;; the connection alive. Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+  (def (acr-http-stream-start a k u v) ((req-or-fd a) (status i64) (headers (? (map k u)))) -> (map sym v) (!io !actors)
     (let* ((rq (if (fx= 0 1) 'req req-or-fd))
            (is-req (mapp rq))
            (fd (if is-req (get rq ':fd) rq))
@@ -822,36 +1103,97 @@
            (h3 (if has-conn
                  h2
                  (cons (if ka-eff "connection: keep-alive\r\n" "connection: close\r\n") h2)))
-           (wire (bytes-concat (reverse (cons "\r\n" h3))))
-           (nw (net/acr-tcp-write-opt fd wire tmo))
-           (ok (and (not (null nw)) (fx= nw (len wire)))))
-      (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok))))
+           (wire (bytes-concat (reverse (cons "\r\n" h3)))))
+      (if (and is-req (has rq ':tls-conn))
+        (let* ((me (self))
+               (tls-conn (get rq ':tls-conn))
+               (reaper-opt (if (and (has rq ':tls-reaper) (pidp (get rq ':tls-reaper)))
+                             (get rq ':tls-reaper)
+                             nil))
+               (reaper-owned (not (null reaper-opt)))
+               (wait-ms (if (fx> tmo 0) tmo 15000))
+               (wpid (spawn (lambda () (monitor me) (tls-stream-writer-loop tls-conn me reaper-owned)) nil))
+               (_reg (if reaper-owned (send reaper-opt (list 'track-writer wpid)) nil))
+               (_m (monitor wpid))
+               (_s (send wpid (TlsStreamWrite me wire)))
+               (ok (recv-match
+                     ((TlsStreamWriteRes from wok) :when (equal from wpid)
+                      (if wok t (progn (send wpid (TlsStreamCancel)) nil)))
+                     ((list 'down p _) :when (equal p wpid) nil)
+                     ((:after wait-ms)
+                      (send wpid (TlsStreamCancel))
+                      nil))))
+          (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':tls-writer wpid)))
+        (let* ((nw (net/acr-tcp-write-opt fd wire tmo))
+               (ok (and (not (null nw)) (fx= nw (len wire)))))
+          (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok))))))
 
-  ;; Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st, returning t on success or nil on error.
-  (def (acr-http-stream-chunk v) ((st0 (map sym v)) (data str)) -> bool !io
+  ;; Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
+  (def (acr-http-stream-chunk v) ((st0 (map sym v)) (data str)) -> bool (!io !actors)
     (let ((st (if (fx= 0 1) 'stream st0)))
       (if (not (get st ':ok))
         nil
         (let ((n (len data)))
           (if (fx= n 0)
             t
-            (let* ((fd (get st ':fd))
-                   (tmo (get st ':timeout-ms))
-                   (frame (cat (int-to-hex n) "\r\n" data "\r\n"))
-                   (nw (net/acr-tcp-write-opt fd frame tmo)))
-              (and (not (null nw)) (fx= nw (len frame)))))))))
+            (let ((tmo (get st ':timeout-ms))
+                  (frame (cat (int-to-hex n) "\r\n" data "\r\n")))
+              (if (has st ':tls-writer)
+                (let ((me (self))
+                      (wpid (get st ':tls-writer))
+                      (wait-ms (if (fx> tmo 0) tmo 15000)))
+                  (monitor wpid)
+                  (send wpid (TlsStreamWrite me frame))
+                  (recv-match
+                    ((TlsStreamWriteRes from wok) :when (equal from wpid)
+                     (if wok t (progn (send wpid (TlsStreamCancel)) nil)))
+                    ((list 'down p _) :when (equal p wpid) nil)
+                    ((:after wait-ms)
+                     (send wpid (TlsStreamCancel))
+                     nil)))
+                (let* ((fd (get st ':fd))
+                       (nw (net/acr-tcp-write-opt fd frame tmo)))
+                  (and (not (null nw)) (fx= nw (len frame)))))))))))
 
-  ;; Finalizes a chunked HTTP/1.1 stream by writing the terminating "0\r\n\r\n" chunk.
+  ;; Finalizes a chunked HTTP/1.1 or HTTPS stream by writing the terminating "0\r\n\r\n" chunk.
   ;; Returns a streamed completion marker map so handlers can return it directly.
-  (def (acr-http-stream-end u v) ((st0 (map sym u))) -> (map sym v) !io
+  (def (acr-http-stream-end u v) ((st0 (map sym u))) -> (map sym v) (!io !actors)
     (let ((st (if (fx= 0 1) 'stream st0)))
-      (if (not (get st ':ok))
-        (hrec (map ':streamed t ':keep-alive nil ':ok nil))
-        (let* ((fd (get st ':fd))
-               (tmo (get st ':timeout-ms))
-               (nw (net/acr-tcp-write-opt fd "0\r\n\r\n" tmo))
-               (ok (and (not (null nw)) (fx= nw 5))))
-          (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive)) ':ok ok))))))
+      (cond
+        ((has st ':tls-writer)
+         (let ((me (self))
+               (wpid (get st ':tls-writer))
+               (tmo (get st ':timeout-ms)))
+           (if (not (get st ':ok))
+             (progn
+               (send wpid (TlsStreamCancel))
+               (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
+             (let ((wait-ms (if (fx> tmo 0) tmo 15000)))
+               (monitor wpid)
+               (send wpid (TlsStreamFinish me "0\r\n\r\n"))
+               (recv-match
+                 ((TlsStreamFinishRes from ok final-conn) :when (equal from wpid)
+                  (if (not (null final-conn))
+                    (send wpid (TlsStreamFinishAck))
+                    nil)
+                  (recv-match
+                    ((list 'down p _) :when (equal p wpid) t)
+                    ((:after 200) nil))
+                  (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive))
+                             ':ok ok ':tls-conn final-conn)))
+                 ((list 'down p _) :when (equal p wpid)
+                  (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
+                 ((:after wait-ms)
+                  (send wpid (TlsStreamCancel))
+                  (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil))))))))
+        ((not (get st ':ok))
+         (hrec (map ':streamed t ':keep-alive nil ':ok nil)))
+        (t
+         (let* ((fd (get st ':fd))
+                (tmo (get st ':timeout-ms))
+                (nw (net/acr-tcp-write-opt fd "0\r\n\r\n" tmo))
+                (ok (and (not (null nw)) (fx= nw 5))))
+           (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive)) ':ok ok)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Route Dispatcher (Exact & Prefix Matching)
@@ -920,11 +1262,17 @@
                (first-crlf (string-find hdr-block "\r\n" 0))
                (rline-end (if (fx>= first-crlf 0) first-crlf hblen))
                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
-               (rl (if (head-framing-ok-p hdr-block)
+               ;; The exact common shape proves CRLF framing for its header lines; its dynamic Host
+               ;; value is control-checked by parse-common-request-headers. Other shapes take the full
+               ;; RFC 9112 framing and generic header parser path unchanged.
+               (common-headers (parse-common-request-headers hdr-block hdr-start hblen))
+               (rl (if (or (not (null common-headers)) (head-framing-ok-p hdr-block))
                      (parse-request-line-range hdr-block rline-end)
                      (vec 'err "invalid header framing" "" "" "")))
                (headers (if (eq (at rl 0) 'ok)
-                          (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 t)
+                          (if (null common-headers)
+                            (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 t)
+                            common-headers)
                           nil)))
           (cond
             ((not (eq (at rl 0) 'ok))
@@ -1032,6 +1380,42 @@
     (send reaper (list 'closed (self)))
     'ok)
 
+  ;; Close every active connection socket (when fd >= 0) and forcefully kill its actor during server shutdown.
+  (def- reaper-kill-all ((active (map pid i64)) (pids (list pid))) -> bool (!io !actors)
+    (if (null pids)
+      t
+      (let* ((cpid (car pids))
+             (cfd (get active cpid)))
+        (if (fx>= cfd 0) (net/acr-tcp-close cfd) nil)
+        (sup/exit-actor cpid 'kill)
+        (reaper-kill-all active (cdr pids)))))
+
+  ;; Wait for 'down from every killed plain-HTTP connection actor (or deadline), closing any late accepted sockets.
+  (def- reaper-await-downs ((active (map pid i64)) (deadline-ns i64)) -> bool (!io !actors)
+    (if (fx= (len active) 0)
+      t
+      (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          nil
+          (let ((got (recv-timeout rem-ms)))
+            (if (null got)
+              nil
+              (let ((msg (cdr got)))
+                (cond
+                  ((and (pairp msg) (eq (car msg) 'down))
+                   (let ((cpid (nth 1 msg)))
+                     (reaper-await-downs
+                       (if (and (pidp cpid) (has active cpid)) (del active cpid) active)
+                       deadline-ns)))
+                  ((and (numberp msg) (not (f64p msg)))
+                   (net/acr-tcp-close msg)
+                   (reaper-await-downs active deadline-ns))
+                  ((and (pairp msg) (eq (car msg) 'accept))
+                   (net/acr-tcp-close (nth 1 msg))
+                   (reaper-await-downs active deadline-ns))
+                  (t
+                   (reaper-await-downs active deadline-ns))))))))))
+
   ;; Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
   ;; and immediately closes any client fd whose connection actor crashed before normal cleanup.
   (def- (conn-reaper-loop v w) ((handler (fn ((map sym v)) (map sym w))) (cfg (map sym i64)) (reaper-self pid)
@@ -1063,6 +1447,8 @@
                (conn-reaper-loop handler cfg reaper-self (del active cpid)))
              (conn-reaper-loop handler cfg reaper-self active))))
         ((and (pairp msg) (eq (car msg) 'stop))
+         (reaper-kill-all active (map-keys active))
+         (reaper-await-downs active (+ (sys-time-ns) 2000000000))
          (send (nth 1 msg) (list 'reaper-stopped reaper-self))
          'stopped)
         (t
@@ -1137,31 +1523,290 @@
       t))
 
   ;; ---------------------------------------------------------------------------
-  ;; Green-Actor HTTP/1.1 Client (Content-Length + Transfer-Encoding: chunked)
+  ;; Unified HTTPS (TLS 1.3) Server (Reusing Routing, Sanitization, Keep-Alive & SSE)
   ;; ---------------------------------------------------------------------------
 
-  ;; Reads a final response body from buf then fd: none for HEAD/101/204/304, else chunked, Content-Length,
-  ;; or until EOF. Returns #(ok body rest) or #(err msg "").
-  (def- read-response-body ((fd i64) (method str) (status i64) (headers (map str str)) (buf str)
-                            (timeout-ms i64)) -> (tuple sym str str) !io
-    (let ((te (if (has headers "transfer-encoding") (get headers "transfer-encoding") "")))
-      (cond
-        ((or (equal method "HEAD") (fx= status 101) (fx= status 204) (fx= status 304))
-         (vec 'ok "" buf))
-        ((and (fx> (len te) 0) (str-contains-ci te "chunked"))
-         (read-chunked-loop fd buf 16777216 timeout-ms 0 nil))
-        ((has headers "content-length")
-         (let ((cl (parse-nonneg-int (get headers "content-length"))))
-           (if (or (fx< cl 0) (fx> cl 16777216))
-             (vec 'err "invalid content-length" "")
-             (read-exact-body fd buf cl timeout-ms))))
-        ((fx> (len buf) 0)
-         (read-until-eof-loop fd 16777216 timeout-ms (len buf) (list buf)))
-        (t (read-until-eof-loop fd 16777216 timeout-ms 0 nil)))))
+  ;; Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
+  ;; or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
+  (def- (tls-read-http-request v) ((conn tls/TLSConnection) (buf str) (cfg (map sym i64)))
+                                  -> (tuple sym str (? (map sym v)) str tls/TLSConnection) !io
+    (let ((max-hdr (get cfg ':max-header-bytes))
+          (max-body (get cfg ':max-body-bytes))
+          (rd-tmo (get cfg ':read-timeout-ms))
+          (wr-tmo (get cfg ':write-timeout-ms)))
+      (match (tls-read-header-block conn buf max-hdr rd-tmo 0)
+        ((TlsHdrErr c1 tag detail) (vec tag detail nil "" c1))
+        ((TlsHdrOk c1 hdr-block rest0)
+         (let* ((hblen (len hdr-block))
+                (first-crlf (string-find hdr-block "\r\n" 0))
+                (rline-end (if (fx>= first-crlf 0) first-crlf hblen))
+                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
+                (rl (if (head-framing-ok-p hdr-block)
+                      (parse-request-line-range hdr-block rline-end)
+                      (vec 'err "invalid header framing" "" "" "")))
+                (headers (if (eq (at rl 0) 'ok)
+                           (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 t)
+                           nil)))
+           (cond
+             ((not (eq (at rl 0) 'ok))
+              (vec 'bad-request (at rl 1) nil "" c1))
+             ((null headers)
+              (vec 'bad-request "invalid header field" nil "" c1))
+             (t
+              (let* ((method (at rl 1))
+                     (path (at rl 2))
+                     (query (at rl 3))
+                     (version (at rl 4))
+                     (ka (should-keep-alive-p version headers))
+                     (has-te (has headers "transfer-encoding"))
+                     (te (if has-te (get headers "transfer-encoding") ""))
+                     (has-cl (has headers "content-length")))
+                (cond
+                  ((and has-te has-cl)
+                   (vec 'bad-request "conflicting transfer-encoding and content-length" nil "" c1))
+                  (has-te
+                   (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
+                     (vec 'bad-request "unsupported transfer-encoding" nil "" c1)
+                     (match (tls-read-chunked-loop c1 rest0 max-body rd-tmo 0 nil)
+                       ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
+                       ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
+                       ((TlsBufOk c2 body rest1)
+                        (vec 'ok ""
+                             (hrec (map ':method method ':path path ':query query ':version version
+                                        ':headers headers ':body body ':fd -1 ':tls-conn c2
+                                        ':keep-alive ka ':write-timeout-ms wr-tmo))
+                             rest1 c2)))))
+                  (has-cl
+                   (let ((cl (parse-nonneg-int (get headers "content-length"))))
+                     (cond
+                       ((fx< cl 0) (vec 'bad-request "invalid content-length" nil "" c1))
+                       ((fx> cl max-body) (vec 'body-too-large "body too large" nil "" c1))
+                       (t
+                        (match (tls-read-exact-body c1 rest0 cl rd-tmo)
+                          ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
+                          ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
+                          ((TlsBufOk c2 body rest1)
+                           (vec 'ok ""
+                                (hrec (map ':method method ':path path ':query query ':version version
+                                           ':headers headers ':body body ':fd -1 ':tls-conn c2
+                                           ':keep-alive ka ':write-timeout-ms wr-tmo))
+                                rest1 c2)))))))
+                  (t
+                   (vec 'ok ""
+                        (hrec (map ':method method ':path path ':query query ':version version
+                                   ':headers headers ':body "" ':fd -1 ':tls-conn c1
+                                   ':keep-alive ka ':write-timeout-ms wr-tmo))
+                        rest0 c1)))))))))))
 
-  ;; Reads the final HTTP/1.1 response from buf then fd, skipping up to remaining 1xx interim responses (100,
-  ;; 103, ...) and keeping the bytes after each; 101 is final with no body. Returns the response map or nil.
-  (def- (read-http-response v) ((fd i64) (method str) (timeout-ms i64) (buf str) (remaining i64)) -> (? (map sym v)) !io
+  ;; Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
+  ;; Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
+  (def- (https-conn-serve-loop v w) ((conn tls/TLSConnection) (buf str)
+                                     (handler (fn ((map sym v)) (map sym w)))
+                                     (cfg (map sym i64)) (rem-reqs i64) (reaper pid))
+                                    -> (? tls/TLSConnection) (!io !actors !dyn)
+    (if (fx<= rem-reqs 0)
+      conn
+      (let* ((rr (tls-read-http-request conn buf cfg))
+             (req0 (at rr 2))
+             (c1 (at rr 4)))
+        (if (or (not (eq (at rr 0) 'ok)) (null req0))
+          (let ((tag (at rr 0)))
+            (cond
+              ((eq tag 'too-large)
+               (tls-write-http-response c1 (acr-http-text 431 "Request Header Fields Too Large") nil nil))
+              ((eq tag 'body-too-large)
+               (tls-write-http-response c1 (acr-http-text 413 "Content Too Large") nil nil))
+              ((eq tag 'bad-request)
+               (tls-write-http-response c1 (acr-http-text 400 "Bad Request") nil nil))
+              (t c1)))
+          (let* ((req1 (if (fx= 0 1) 'req req0))
+                 (next-buf (at rr 3))
+                 (ka (and (get req1 ':keep-alive) (fx> rem-reqs 1)))
+                 (req2 (if (eq (get req1 ':keep-alive) ka) req1 (put req1 ':keep-alive ka)))
+                 (req (put req2 ':tls-reaper reaper))
+                 (head-p (equal (get req ':method) "HEAD"))
+                 (resp (if (fx= 0 1) 'resp (handler req))))
+            (cond
+              ((and (mapp resp) (get resp ':streamed))
+               (let ((c2 (if (has resp ':tls-conn) (get resp ':tls-conn) nil)))
+                 (if (and ka (get resp ':keep-alive) (not (null c2)))
+                   (https-conn-serve-loop c2 next-buf handler cfg (fx- rem-reqs 1) reaper)
+                   c2)))
+              ((mapp resp)
+               (let* ((ka2 (and ka (not (resp-closes-conn-p resp))))
+                      (c2 (tls-write-http-response c1 resp ka2 head-p)))
+                 (cond
+                   ((null c2) nil)
+                   (ka2 (https-conn-serve-loop c2 next-buf handler cfg (fx- rem-reqs 1) reaper))
+                   (t c2))))
+              (t
+               (tls-write-http-response c1 (acr-http-text 500 "Invalid Handler Response") nil nil))))))))
+
+  ;; Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
+  (def- (https-conn-actor v w) ((conn tls/TLSConnection) (handler (fn ((map sym v)) (map sym w)))
+                                (cfg (map sym i64)) (reaper pid)) -> sym (!io !actors !dyn)
+    (let ((final-conn (https-conn-serve-loop conn "" handler cfg (get cfg ':max-keep-alive-requests) reaper)))
+      (if (not (null final-conn))
+        (tls/acr-tls-close final-conn)
+        nil)
+      (send reaper (list 'closed (self)))
+      'ok))
+
+  ;; Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw.
+  (def- https-reaper-await-downs ((active (map pid i64)) (deadline-ns i64)) -> bool (!io !actors)
+    (if (fx= (len active) 0)
+      t
+      (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          nil
+          (let ((got (recv-timeout rem-ms)))
+            (if (null got)
+              nil
+              (let ((msg (cdr got)))
+                (cond
+                  ((and (pairp msg) (eq (car msg) 'down))
+                   (let ((cpid (nth 1 msg)))
+                     (https-reaper-await-downs
+                       (if (and (pidp cpid) (has active cpid)) (del active cpid) active)
+                       deadline-ns)))
+                  ((and (pairp msg) (eq (car msg) 'accept-tls))
+                   (net/acr-tcp-close (tls-conn-fd (nth 1 msg)))
+                   (https-reaper-await-downs active deadline-ns))
+                  (t
+                   (https-reaper-await-downs active deadline-ns))))))))))
+
+  ;; Connection spawner & crash-cleanup reaper for HTTPS connections.
+  ;; Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
+  (def- (https-reaper-loop v w) ((handler (fn ((map sym v)) (map sym w))) (cfg (map sym i64))
+                                (reaper-self pid) (active (map pid i64))) -> sym (!io !actors !dyn)
+    (let ((msg (recv)))
+      (cond
+        ((and (pairp msg) (eq (car msg) 'accept-tls))
+         (let* ((conn (nth 1 msg))
+                (cfd (tls-conn-fd conn))
+                (cpid (spawn (lambda () (https-conn-actor conn handler cfg reaper-self)) nil)))
+           (monitor cpid)
+           (https-reaper-loop handler cfg reaper-self (put active cpid cfd))))
+        ((and (pairp msg) (eq (car msg) 'track-writer))
+         (let ((wpid (nth 1 msg)))
+           (monitor wpid)
+           (https-reaper-loop handler cfg reaper-self (put active wpid -1))))
+        ((and (pairp msg) (eq (car msg) 'closed))
+         (let* ((cpid (nth 1 msg))
+                (next-active (if (has active cpid) (del active cpid) active)))
+           (https-reaper-loop handler cfg reaper-self next-active)))
+        ((and (pairp msg) (eq (car msg) 'down))
+         (let ((cpid (nth 1 msg))
+               (reason (nth 2 msg)))
+           (if (has active cpid)
+             (let ((cfd (get active cpid)))
+               (if (and (not (eq reason 'normal)) (fx>= cfd 0))
+                 (net/acr-tcp-close cfd)
+                 nil)
+               (https-reaper-loop handler cfg reaper-self (del active cpid)))
+             (https-reaper-loop handler cfg reaper-self active))))
+        ((and (pairp msg) (eq (car msg) 'stop))
+         (reaper-kill-all active (map-keys active))
+         (https-reaper-await-downs active (+ (sys-time-ns) 2000000000))
+         (send (nth 1 msg) (list 'reaper-stopped reaper-self))
+         'stopped)
+        (t
+         (https-reaper-loop handler cfg reaper-self active)))))
+
+  ;; Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper.
+  (def- https-accept-loop-actor ((lfd i64) (cert-der str) (priv-seed str) (reaper pid) (hs-tmo i64))
+                                -> sym (!io !fs-ro !actors)
+    (let ((conn (tls/acr-tls-accept lfd cert-der priv-seed hs-tmo)))
+      (if (not (null conn))
+        (send reaper (list 'accept-tls conn))
+        nil)
+      (https-accept-loop-actor lfd cert-der priv-seed reaper hs-tmo)))
+
+  ;; Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
+  (def- (https-start-impl u v w x) ((port i64) (handler (fn ((map sym v)) (map sym w)))
+                                    (cert-der str) (priv-seed str) (opts (? (map sym u))))
+                                   -> (? (map sym x)) (!io !fs-ro !actors !dyn)
+    (let ((lp (net/acr-tcp-listen-opt port)))
+      (if (null lp)
+        nil
+        (let* ((lfd (car lp))
+               (bound-port (cdr lp))
+               (rd-tmo (opt-i64 opts ':read-timeout-ms 15000))
+               (cfg (map ':read-timeout-ms rd-tmo
+                         ':write-timeout-ms (opt-i64 opts ':write-timeout-ms 15000)
+                         ':max-header-bytes (opt-i64 opts ':max-header-bytes 65536)
+                         ':max-body-bytes (opt-i64 opts ':max-body-bytes 16777216)
+                         ':max-keep-alive-requests (opt-i64 opts ':max-keep-alive-requests 1000)))
+               (hs-tmo (opt-i64 opts ':handshake-timeout-ms rd-tmo))
+               (reaper (spawn (lambda () (https-reaper-loop handler cfg (self) (map))) nil))
+               (specs (list (list 'https-listener https-accept-loop-actor
+                                  (list lfd cert-der priv-seed reaper hs-tmo))))
+               (sup-pid (sup/start-supervisor-opts 'one-for-one specs 100 60))
+               (_ready (recv-match
+                         ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
+                         ((:after 5000) 'timeout))))
+          (hrec (map ':lfd lfd ':port bound-port ':sup sup-pid ':reaper reaper))))))
+
+  ;; Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
+  ;; Returned server handle works with acr-http-port and acr-http-stop.
+  (def (acr-https-serve-opts u v w r) ((port i64) (handler (fn ((map sym v)) (map sym w)))
+                                       (cert-der str) (priv-seed str) (opts (? (map sym u)))) -> r
+                                      (!io !fs-ro !actors !dyn)
+    (let ((srv (if (fx= 0 1) 'server (https-start-impl port handler cert-der priv-seed opts))))
+      srv))
+
+  ;; Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
+  (def (acr-https-serve v w r) ((port i64) (handler (fn ((map sym v)) (map sym w)))
+                                (cert-der str) (priv-seed str)) -> r (!io !fs-ro !actors !dyn)
+    (acr-https-serve-opts port handler cert-der priv-seed (map)))
+
+  ;; Starts a supervised HTTPS server dispatching routes via acr-http-router with custom options.
+  (def (acr-https-serve-routes-opts e u r) ((port i64) (routes (list e)) (cert-der str)
+                                            (priv-seed str) (opts (? (map sym u)))) -> r (!io !fs-ro !actors !dyn)
+    (acr-https-serve-opts port (acr-http-router routes) cert-der priv-seed opts))
+
+  ;; Starts a supervised HTTPS server dispatching routes via acr-http-router with default options.
+  (def (acr-https-serve-routes e r) ((port i64) (routes (list e)) (cert-der str) (priv-seed str)) -> r
+                                    (!io !fs-ro !actors !dyn)
+    (acr-https-serve-opts port (acr-http-router routes) cert-der priv-seed (map)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared Request Wire Builder & Green-Actor HTTP/1.1 + Pinned HTTPS Clients
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
+  ;; Suppresses Content-Length when Transfer-Encoding is already supplied.
+  (def- (format-http-request-wire k u) ((host str) (port i64) (method str) (req-path str)
+                                        (headers (? (map k u))) (body str) (keep-alive bool)) -> str
+    (let* ((hdrs (if (mapp headers) headers (map)))
+           (req-body (if (stringp body) body ""))
+           (req-line (cat method " " req-path " HTTP/1.1\r\n"))
+           (ft (format-headers-tracked hdrs (map-keys hdrs) (list req-line) nil nil nil nil t nil))
+           (h1 (at ft 0))
+           (has-cl (at ft 1))
+           (has-conn (at ft 2))
+           (has-te (at ft 3))
+           (has-host (at ft 4))
+           (h2 (if has-host
+                 h1
+                 (cons (cat "Host: " host ":" (str port) "\r\n") h1)))
+           (h3 (if has-conn
+                 h2
+                 (cons (if keep-alive "Connection: keep-alive\r\n" "Connection: close\r\n") h2)))
+           (h4 (if (or has-cl
+                       has-te
+                       (and (fx= (len req-body) 0)
+                            (or (equal method "GET") (equal method "HEAD"))))
+                 h3
+                 (cons (cat "Content-Length: " (str (len req-body)) "\r\n") h3)))
+           (parts (if (fx> (len req-body) 0)
+                    (cons req-body (cons "\r\n" h4))
+                    (cons "\r\n" h4))))
+      (bytes-concat (reverse parts))))
+
+  ;; Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+  ;; responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
+  (def- (read-http-response-loop v) ((fd i64) (buf str) (method str) (timeout-ms i64) (rem-1xx i64)) -> (? (map sym v)) !io
     (let ((hr (read-header-block fd buf 65536 timeout-ms 0)))
       (if (not (eq (at hr 0) 'ok))
         nil
@@ -1172,21 +1817,55 @@
                (sline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
                (sl (parse-status-line sline)))
-          (cond
-            ((not (eq (at sl 0) 'ok)) nil)
-            ((and (fx< (at sl 2) 200) (not (fx= (at sl 2) 101)))
-             (if (fx> remaining 0)
-               (read-http-response fd method timeout-ms rest0 (fx- remaining 1))
-               nil))
-            (t
-             (let* ((status (at sl 2))
-                    (headers0 (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 nil))
-                    (headers (if (null headers0) (map) headers0))
-                    (br (read-response-body fd method status headers rest0 timeout-ms)))
-               (if (eq (at br 0) 'ok)
-                 (hrec (map ':status status ':reason (at sl 3) ':version (at sl 1)
-                            ':headers headers ':body (at br 1)))
-                 nil))))))))
+          (if (not (eq (at sl 0) 'ok))
+            nil
+            (let* ((version (at sl 1))
+                   (status (at sl 2))
+                   (reason (at sl 3))
+                   (headers0 (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 nil))
+                   (headers (if (null headers0) (map) headers0))
+                   (has-te (has headers "transfer-encoding"))
+                   (te (if has-te (get headers "transfer-encoding") ""))
+                   (has-cl (has headers "content-length"))
+                   (is-interim (and (fx>= status 100) (fx< status 200) (not (fx= status 101))))
+                   (no-body (or (equal method "HEAD") (fx= status 101) (fx= status 204) (fx= status 304))))
+              (cond
+                (is-interim
+                 (if (fx<= rem-1xx 0)
+                   nil
+                   (read-http-response-loop fd rest0 method timeout-ms (fx- rem-1xx 1))))
+                (no-body
+                 (hrec (map ':status status ':reason reason ':version version ':headers headers ':body "")))
+                ((and has-te has-cl) nil)
+                (has-te
+                 (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
+                   nil
+                   (let ((br (read-chunked-loop fd rest0 16777216 timeout-ms 0 nil)))
+                     (if (not (eq (at br 0) 'ok))
+                       nil
+                       (hrec (map ':status status ':reason reason ':version version
+                                  ':headers headers ':body (at br 1)))))))
+                (has-cl
+                 (let ((cl (parse-nonneg-int (get headers "content-length"))))
+                   (if (or (fx< cl 0) (fx> cl 16777216))
+                     nil
+                     (let ((br (read-exact-body fd rest0 cl timeout-ms)))
+                       (if (not (eq (at br 0) 'ok))
+                         nil
+                         (hrec (map ':status status ':reason reason ':version version
+                                    ':headers headers ':body (at br 1))))))))
+                (t
+                 (let ((br (if (fx> (len rest0) 0)
+                             (read-until-eof-loop fd 16777216 timeout-ms (len rest0) (list rest0))
+                             (read-until-eof-loop fd 16777216 timeout-ms 0 nil))))
+                   (if (not (eq (at br 0) 'ok))
+                     nil
+                     (hrec (map ':status status ':reason reason ':version version
+                                ':headers headers ':body (at br 1)))))))))))))
+
+  ;; Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+  (def- (read-http-response v) ((fd i64) (method str) (timeout-ms i64)) -> (? (map sym v)) !io
+    (read-http-response-loop fd "" method timeout-ms 16))
 
   ;; Validates the request target and performs the request for acr-http-request, returning the response or nil.
   (def- (http-request-impl k u v) ((host str) (port i64) (method str) (path str) (headers (? (map k u))) (body str)
@@ -1215,37 +1894,13 @@
     (let ((fd (net/acr-tcp-connect-opt host port timeout-ms)))
       (if (null fd)
         nil
-        (let* ((hdrs (if (mapp headers) headers (map)))
-               (req-body (if (stringp body) body ""))
-               (req-line (cat method " " req-path " HTTP/1.1\r\n"))
-               (ft (format-headers-tracked hdrs (map-keys hdrs) (list req-line) nil nil nil nil t nil))
-               (h1 (at ft 0))
-               (has-cl (at ft 1))
-               (has-conn (at ft 2))
-               (has-te (at ft 3))
-               (has-host (at ft 4))
-               (h2 (if has-host
-                     h1
-                     (cons (cat "Host: " host ":" (str port) "\r\n") h1)))
-               (h3 (if has-conn
-                     h2
-                     (cons "Connection: close\r\n" h2)))
-               (h4 (if (or has-cl
-                           has-te
-                           (and (fx= (len req-body) 0)
-                                (or (equal method "GET") (equal method "HEAD"))))
-                     h3
-                     (cons (cat "Content-Length: " (str (len req-body)) "\r\n") h3)))
-               (parts (if (fx> (len req-body) 0)
-                        (cons req-body (cons "\r\n" h4))
-                        (cons "\r\n" h4)))
-               (wire (bytes-concat (reverse parts)))
+        (let* ((wire (format-http-request-wire host port method req-path headers body nil))
                (nw (net/acr-tcp-write-opt fd wire timeout-ms)))
           (if (or (null nw) (not (fx= nw (len wire))))
             (progn
               (net/acr-tcp-close fd)
               nil)
-            (let ((resp (read-http-response fd method timeout-ms "" 16)))
+            (let ((resp (read-http-response fd method timeout-ms)))
               (net/acr-tcp-close fd)
               resp))))))
 
@@ -1255,4 +1910,152 @@
 
   ;; Convenience HTTP/1.1 POST client returning response map or nil on error.
   (def (acr-http-post k u r) ((host str) (port i64) (path str) (headers (? (map k u))) (body str)) -> r !io
-    (acr-http-request host port "POST" path headers body 10000)))
+    (acr-http-request host port "POST" path headers body 10000))
+
+  ;; Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
+  ;; (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+  ;; or #('err nil "" conn1).
+  (def- (tls-read-http-response-loop v) ((conn tls/TLSConnection) (buf str) (method str) (timeout-ms i64) (rem-1xx i64))
+                                        -> (tuple sym (? (map sym v)) str tls/TLSConnection) !io
+    (match (tls-read-header-block conn buf 65536 timeout-ms 0)
+      ((TlsHdrErr c1 _ _) (vec 'err nil "" c1))
+      ((TlsHdrOk c1 hdr-block rest0)
+       (let* ((hblen (len hdr-block))
+              (first-crlf (string-find hdr-block "\r\n" 0))
+              (sline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
+              (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
+              (sl (parse-status-line sline)))
+         (if (not (eq (at sl 0) 'ok))
+           (vec 'err nil "" c1)
+           (let* ((version (at sl 1))
+                  (status (at sl 2))
+                  (reason (at sl 3))
+                  (headers0 (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 nil))
+                  (headers (if (null headers0) (map) headers0))
+                  (has-te (has headers "transfer-encoding"))
+                  (te (if has-te (get headers "transfer-encoding") ""))
+                  (has-cl (has headers "content-length"))
+                  (is-interim (and (fx>= status 100) (fx< status 200) (not (fx= status 101))))
+                  (no-body (or (equal method "HEAD") (fx= status 101) (fx= status 204) (fx= status 304))))
+             (cond
+               (is-interim
+                (if (fx<= rem-1xx 0)
+                  (vec 'err nil "" c1)
+                  (tls-read-http-response-loop c1 rest0 method timeout-ms (fx- rem-1xx 1))))
+               (no-body
+                (vec 'ok
+                     (hrec (map ':status status ':reason reason ':version version ':headers headers ':body ""))
+                     rest0 c1))
+               ((and has-te has-cl) (vec 'err nil "" c1))
+               (has-te
+                (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
+                  (vec 'err nil "" c1)
+                  (match (tls-read-chunked-loop c1 rest0 16777216 timeout-ms 0 nil)
+                    ((TlsBufErr c2 _) (vec 'err nil "" c2))
+                    ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
+                    ((TlsBufOk c2 body rest1)
+                     (vec 'ok
+                          (hrec (map ':status status ':reason reason ':version version ':headers headers ':body body))
+                          rest1 c2)))))
+               (has-cl
+                (let ((cl (parse-nonneg-int (get headers "content-length"))))
+                  (if (or (fx< cl 0) (fx> cl 16777216))
+                    (vec 'err nil "" c1)
+                    (match (tls-read-exact-body c1 rest0 cl timeout-ms)
+                      ((TlsBufErr c2 _) (vec 'err nil "" c2))
+                      ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
+                      ((TlsBufOk c2 body rest1)
+                       (vec 'ok
+                            (hrec (map ':status status ':reason reason ':version version ':headers headers ':body body))
+                            rest1 c2))))))
+               (t
+                (let ((br (if (fx> (len rest0) 0)
+                            (tls-read-until-eof-loop c1 16777216 timeout-ms (len rest0) (list rest0))
+                            (tls-read-until-eof-loop c1 16777216 timeout-ms 0 nil))))
+                  (match br
+                    ((TlsBufErr c2 _) (vec 'err nil "" c2))
+                    ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
+                    ((TlsBufOk c2 body rest1)
+                     (vec 'ok
+                          (hrec (map ':status status ':reason reason ':version version ':headers headers ':body body))
+                          rest1 c2))))))))))))
+
+  ;; Internal implementation of acr-https-fetch-pinned returning (? (map sym v)).
+  (def- (https-fetch-pinned-impl k u v) ((host str) (port i64) (method str) (path str)
+                                         (headers (? (map k u))) (body str) (expected-pub str) (timeout-ms i64))
+                                        -> (? (map sym v)) (!io !fs-ro)
+    (let ((req-path (if (and (stringp path) (fx> (len path) 0)) path "/")))
+      (if (not (and (stringp method)
+                    (token-range-p method 0 (len method))
+                    (wire-atom-p req-path)
+                    (wire-atom-p host)
+                    (fx= (len expected-pub) 32)))
+        nil
+        (let ((conn (tls/acr-tls-connect-pinned host port expected-pub timeout-ms)))
+          (if (null conn)
+            nil
+            (let* ((wire (format-http-request-wire host port method req-path headers body nil))
+                   (c2 (tls/acr-tls-write conn wire)))
+              (if (null c2)
+                nil
+                (let ((rr (tls-read-http-response-loop c2 "" method timeout-ms 16)))
+                  (tls/acr-tls-close (at rr 3))
+                  (if (eq (at rr 0) 'ok) (at rr 1) nil)))))))))
+
+  ;; Performs a one-shot pinned HTTPS/1.1 request returning the full HTTP response map or nil.
+  ;; Pins server identity to the 32-byte Ed25519 public key expected-pub and validates request inputs.
+  (def (acr-https-fetch-pinned k u r) ((host str) (port i64) (method str) (path str)
+                                       (headers (? (map k u))) (body str) (expected-pub str) (timeout-ms i64))
+                                      -> r (!io !fs-ro)
+    (let ((resp (if (fx= 0 1) 'resp
+                  (https-fetch-pinned-impl host port method path headers body expected-pub timeout-ms))))
+      resp))
+
+  ;; Opens a persistent pinned TLS 1.3 HTTPS keep-alive session to host:port.
+  (def acr-https-connect-pinned ((host str) (port i64) (expected-pub str) (timeout-ms i64))
+                                -> (? HttpsSession) (!io !fs-ro)
+    (if (not (and (wire-atom-p host) (fx= (len expected-pub) 32)))
+      nil
+      (let ((conn (tls/acr-tls-connect-pinned host port expected-pub timeout-ms)))
+        (if (null conn)
+          nil
+          (make-httpssession conn host port "")))))
+
+  ;; Internal implementation of acr-https-session-request returning (? (pair HttpsSession (map sym v))).
+  ;; Always closes the session TLS connection on invalid inputs or framing/read error before returning nil.
+  (def- (https-session-request-impl k u v) ((sess HttpsSession) (method str) (path str)
+                                            (headers (? (map k u))) (body str) (timeout-ms i64))
+                                           -> (? (pair HttpsSession (map sym v))) !io
+    (let ((req-path (if (and (stringp path) (fx> (len path) 0)) path "/")))
+      (if (not (and (stringp method)
+                    (token-range-p method 0 (len method))
+                    (wire-atom-p req-path)))
+        (progn
+          (tls/acr-tls-close (httpssession-conn sess))
+          nil)
+        (let* ((conn (httpssession-conn sess))
+               (host (httpssession-host sess))
+               (port (httpssession-port sess))
+               (buf (httpssession-buf sess))
+               (wire (format-http-request-wire host port method req-path headers body t))
+               (c2 (tls/acr-tls-write conn wire)))
+          (if (null c2)
+            nil
+            (let* ((rr (tls-read-http-response-loop c2 buf method timeout-ms 16))
+                   (resp (at rr 1)))
+              (if (and (eq (at rr 0) 'ok) (not (null resp)))
+                (cons (make-httpssession (at rr 3) host port (at rr 2)) resp)
+                (progn
+                  (tls/acr-tls-close (at rr 3))
+                  nil))))))))
+
+  ;; Sends one HTTP/1.1 keep-alive request on an open pinned HttpsSession.
+  ;; Returns (cons updated-session response-map) on success, or nil on error (closing the session socket).
+  (def (acr-https-session-request k u r) ((sess HttpsSession) (method str) (path str)
+                                          (headers (? (map k u))) (body str) (timeout-ms i64)) -> r !io
+    (let ((res (if (fx= 0 1) 'res (https-session-request-impl sess method path headers body timeout-ms))))
+      res))
+
+  ;; Cleanly closes a persistent pinned HttpsSession with authenticated TLS 1.3 close_notify.
+  (def acr-https-session-close ((sess HttpsSession)) -> bool !io
+    (tls/acr-tls-close (httpssession-conn sess))))
