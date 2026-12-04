@@ -1,10 +1,12 @@
 ;;; lib/acr_tls.aln -- Pure-Alien TLS 1.3 library (TLS_CHACHA20_POLY1305_SHA256)
 ;;; Zero external dependencies: X25519, ChaCha20-Poly1305, HKDF-SHA256, Ed25519,
-;;; self-signed X.509v3 certs, full TLS 1.3 handshake, record layer, and HTTPS API.
+;;; self-signed X.509v3 certificates, the TLS 1.3 certificate handshake, records and HTTPS.
+;;; This is a pinned-key profile, not a PKI implementation. Ed25519 signing is variable-time.
 ;;; Built on lib/acr_net.aln (epoll reactor) and lib/acr_supervisor.aln.
 
 (module acr_tls
   (export
+    TLSConnection acr-tls-self-check
     x25519-scalarmult x25519-base
     chacha20-block chacha20-encrypt poly1305-mac aead-encrypt aead-decrypt
     hkdf-extract hkdf-expand hkdf-expand-label derive-secret
@@ -29,178 +31,270 @@
         nil
         (bytes-ct-eq-loop a b 0 na 0))))
 
-  ;; Convert integer to decimal string.
-  (def- number-to-string (n)
-    (str n))
+  ;; Format a decimal length or HTTP status on the wire.
+  (def- number-to-string ((n i64)) -> str (str n))
 
-  ;; Tail-recursive binary exponentiation helper (BigInt-safe).
-  (def- expt-loop (b e acc)
-    (if (= e 0)
-      acc
-      (expt-loop (* b b) (/ e 2) (if (= (mod e 2) 1) (* acc b) acc))))
+  ;; Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
+  (def- random-uuid () -> str !fs-ro
+    (let ((u (read-file "/proc/sys/kernel/random/uuid")))
+      (if (fx= (len u) 37) u (error "Could not read kernel random UUID"))))
 
-  ;; Compute integer power b^e (BigInt-safe).
-  (def- expt (b e)
-    (expt-loop b e 1))
+  ;; Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
+  (def- random32 () -> str !fs-ro
+    (sha256 (cat (random-uuid) (random-uuid) (random-uuid))))
 
-  ;; Tail-recursive helper converting a list of byte ints into single-byte strings.
-  (def- bytes-from-list-loop (lst acc)
-    (if (null lst)
-      (bytes-concat (reverse acc))
-      (bytes-from-list-loop (cdr lst) (cons (bytes-byte (car lst)) acc))))
+  ;; XOR equal-length byte strings from end to front to produce a forward byte list.
+  (def- bytes-xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (bytes-xor-loop a b (fx- i 1) (cons (bytes-byte (fxxor (byte a i) (byte b i))) acc))))
 
-  ;; Build a byte string from a list of byte integers.
-  (def- bytes-from-list (lst)
-    (bytes-from-list-loop lst nil))
-
-  ;; Tail-recursive helper gathering random bytes from kernel CSPRNG.
-  (def- random-bytes-loop ((n i64) (ctr i64) (acc str)) !fs-ro
-    (if (fx>= (len acc) n)
-      (sub acc 0 n)
-      (let* ((u (read-file "/proc/sys/kernel/random/uuid"))
-             (chunk (sha256 (cat u ":" (str ctr)))))
-        (random-bytes-loop n (fx+ ctr 1) (cat acc chunk)))))
-
-  ;; Return n bytes of cryptographic randomness using kernel CSPRNG with zero forks.
-  (def- random-bytes ((n i64)) !fs-ro
-    (random-bytes-loop n 0 ""))
-
-  ;; XOR two equal-length byte strings.
-  (def- bytes-xor ((a str) (b str))
-    (let* ((n (len a)))
-      (bytes-from-list
-        (let ((__nl (lambda (__nl i acc) (if (fx>= i n) (reverse acc)
-            (funcall __nl __nl (fx+ i 1) (cons (fxxor (byte a i) (byte b i)) acc))))))
-  (funcall __nl __nl 0 nil)))))
+  ;; XOR equal-length byte strings for the per-record nonce.
+  (def- bytes-xor ((a str) (b str)) -> str (bytes-xor-loop a b (fx- (len a) 1) nil))
 
   ;; Encode 16-bit big-endian.
-  (def- bytes-u16-be ((v i64))
+  (def- bytes-u16-be ((v i64)) -> str
     (cat (bytes-byte (fxand (fxshr v 8) 255))
          (bytes-byte (fxand v 255))))
 
   ;; Encode 24-bit big-endian.
-  (def- bytes-u24-be ((v i64))
+  (def- bytes-u24-be ((v i64)) -> str
     (cat (bytes-byte (fxand (fxshr v 16) 255))
          (bytes-byte (fxand (fxshr v 8) 255))
          (bytes-byte (fxand v 255))))
 
-  ;; Encode 64-bit big-endian.
-  (def- bytes-u64-be ((v i64))
-    (cat (bytes-byte (fxand (fxshr v 56) 255))
-         (bytes-byte (fxand (fxshr v 48) 255))
-         (bytes-byte (fxand (fxshr v 40) 255))
-         (bytes-byte (fxand (fxshr v 32) 255))
-         (bytes-byte (fxand (fxshr v 24) 255))
-         (bytes-byte (fxand (fxshr v 16) 255))
-         (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand v 255))))
+  ;; Serialize an unsigned 32-bit word without shifting BigInts.
+  (def- bytes-u32-be ((v i64)) -> str
+    (cat (bytes-byte (fxshr v 24)) (bytes-byte (fxshr v 16))
+         (bytes-byte (fxshr v 8)) (bytes-byte v)))
+
+  ;; Represent an unsigned 64-bit word as two independent fixnum lanes.
+  (struct Word64 (hi i64) (lo i64))
+
+  ;; Serialize the two lanes most-significant first, including values beyond the fixnum range.
+  (def- word64-be ((v Word64)) -> str
+    (cat (bytes-u32-be (word64-hi v)) (bytes-u32-be (word64-lo v))))
 
   ;; Read 16-bit big-endian from string.
-  (def- u16-be-at ((s str) (i i64))
+  (def- u16-be-at ((s str) (i i64)) -> i64
     (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
 
   ;; Read 24-bit big-endian from string.
-  (def- u24-be-at ((s str) (i i64))
+  (def- u24-be-at ((s str) (i i64)) -> i64
     (fxor (fxshl (byte s i) 16) (fxor (fxshl (byte s (fx+ i 1)) 8) (byte s (fx+ i 2)))))
 
-  ;; Encode BigInt as 32-byte little-endian string.
-  (def- bigint-to-bytes32 (n)
-    (bytes-from-list
-      (let ((__nl (lambda (__nl i v acc) (if (fx>= i 32) (reverse acc)
-          (funcall __nl __nl (fx+ i 1) (/ v 256) (cons (int (mod v 256)) acc))))))
-  (funcall __nl __nl 0 n nil))))
+  ;; Ed25519 scalar reduction uses exact local arithmetic and crosses function boundaries as bytes.
+  ;; Each macro evaluates its input once; field arithmetic itself uses bounded fixnums.
+  (defmacro exact-to-bytes32 (value)
+    `(let* ((number# ,value) (radix# 18446744073709551616)
+            (hi# (/ number# radix#)) (hi2# (/ hi# radix#)))
+       (cat (bytes-u64 (mod number# radix#)) (bytes-u64 (mod hi# radix#))
+            (bytes-u64 (mod hi2# radix#)) (bytes-u64 (/ hi2# radix#)))))
 
-  ;; Decode 32-byte little-endian string to BigInt.
-  (def- bytes32-to-bigint ((s str))
-    (let ((__nl (lambda (__nl i acc) (if (fx< i 0) acc
-        (funcall __nl __nl (fx- i 1) (+ (* acc 256) (byte s i)))))))
-  (funcall __nl __nl 31 0)))
+  ;; Load four exact little-endian words, without introducing a fixnum guard on the result.
+  (defmacro bytes32-to-exact (value)
+    `(let ((input# ,value) (radix# 18446744073709551616))
+       (+ (bytes-u64-at input# 0)
+          (* radix# (+ (bytes-u64-at input# 8)
+                      (* radix# (+ (bytes-u64-at input# 16) (* radix# (bytes-u64-at input# 24)))))))))
 
-  ;; Mask to 32 bits.
-  (def- u32 (x) (fxand x 4294967295))
+  ;; Mask a fixnum to the low 32 bits.
+  (def- u32 ((x i64)) -> i64 (fxand x 4294967295))
 
-  ;; Wrapping 32-bit add.
-  (def- u32+ (a b) (u32 (fx+ a b)))
+  ;; Add words modulo 2^32 while staying in the fixnum range.
+  (def- u32+ ((a i64) (b i64)) -> i64 (u32 (fx+ a b)))
 
-  ;; 32-bit left rotate.
-  (def- u32-rotl ((v i64) (n i64))
-    (u32 (fxor (fxshl v n) (fxshr (fxand v 4294967295) (fx- 32 n)))))
+  ;; Rotate the 32-bit ChaCha word within the fixnum range.
+  (def- u32-rotl ((v i64) (n i64)) -> i64
+    (u32 (fxor (fxshl v n) (fxshr v (fx- 32 n)))))
 
-  ;; Make n zero bytes.
-  (def- zero-bytes ((n i64))
-    (bytes-from-list
-      (let ((__nl (lambda (__nl i acc) (if (fx>= i n) (reverse acc) (funcall __nl __nl (fx+ i 1) (cons 0 acc))))))
-  (funcall __nl __nl 0 nil))))
+  ;; Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
+  (def- zero-bytes ((n i64)) -> str
+    (if (fx<= n 8) (sub (bytes-u64 0) 0 n)
+      (cat (bytes-u64 0) (zero-bytes (fx- n 8)))))
 
   ;; ============================================================
   ;; 1. RFC 7748 X25519
   ;; ============================================================
 
-  ;; Curve25519 prime p = 2^255 - 19.
-  (def- x25519-p () 57896044618658097711785492504343953926634992332820282019728792003956564819949)
+  ;; Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
+  (type Field i64-vec)
 
-  ;; Montgomery ladder constant a24 = 121665.
-  (def- x25519-a24 () 121665)
+  ;; Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
+  (def- fp-carry ((v !i64-vec) (i i64) (c i64)) -> !i64-vec
+    (if (fx= i 15) (put v 0 (fx+ (i64-vec-ref v 0) (fx* c 19)))
+      (let* ((x (fx+ (i64-vec-ref v i) c)) ((v !i64-vec) (put v i (fxand x 131071))))
+        (fp-carry v (fx+ i 1) (fxshr x 17)))))
 
-  ;; Modular add mod p.
-  (def- fp-add (a b) (mod (+ a b) (x25519-p)))
+  ;; Normalize a convolution without any secret-dependent carry termination.
+  (def- fp-normalize ((v !i64-vec)) -> i64-vec
+    (let* (((v !i64-vec) (fp-carry v 0 0)) ((v !i64-vec) (fp-carry v 0 0)))
+      (fp-carry v 0 0)))
 
-  ;; Modular sub mod p.
-  (def- fp-sub (a b) (mod (+ (- a b) (x25519-p)) (x25519-p)))
+  ;; Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
+  (def- fp-addsub ((a Field) (b Field) (sign i64) (v !i64-vec) (i i64)) -> Field
+    (if (fx= i 15) (fp-normalize v)
+      (let* ((x (fx+ (i64-vec-ref a i) (fx* sign (i64-vec-ref b i))))
+             ((v !i64-vec) (put v i x)))
+        (fp-addsub a b sign v (fx+ i 1)))))
 
-  ;; Modular mul mod p.
-  (def- fp-mul (a b) (mod (* a b) (x25519-p)))
+  ;; Add two field elements modulo p.
+  (def- fp-add ((a Field) (b Field)) -> Field (fp-addsub a b 1 (i64-vec-make 15 0) 0))
 
-  ;; Modular exponentiation (square-and-multiply).
-  (def- fp-pow (base exp-val)
-    (let ((__nl (lambda (__nl b e acc) (if (= e 0) acc
-        (funcall __nl __nl (fp-mul b b) (/ e 2)
-              (if (= (mod e 2) 1) (fp-mul acc b) acc))))))
-  (funcall __nl __nl (mod base (x25519-p)) exp-val 1)))
+  ;; Subtract two field elements modulo p.
+  (def- fp-sub ((a Field) (b Field)) -> Field (fp-addsub a b -1 (i64-vec-make 15 0) 0))
 
-  ;; Modular inverse via Fermat (z^(p-2) mod p).
-  (def- fp-inv (z) (fp-pow z (- (x25519-p) 2)))
+  ;; Reduced schoolbook product. In coefficient k, terms with i+j=k+15 contribute 19*a[i]*b[j].
+  ;; Each coefficient is below 15*19*2^34 < 2^43, well within signed fixnums.
+  (def- fp-mul ((a Field) (b Field)) -> Field
+    (let* ((a0 (i64-vec-ref a 0)) (a1 (i64-vec-ref a 1)) (a2 (i64-vec-ref a 2))
+           (a3 (i64-vec-ref a 3)) (a4 (i64-vec-ref a 4)) (a5 (i64-vec-ref a 5))
+           (a6 (i64-vec-ref a 6)) (a7 (i64-vec-ref a 7)) (a8 (i64-vec-ref a 8))
+           (a9 (i64-vec-ref a 9)) (a10 (i64-vec-ref a 10)) (a11 (i64-vec-ref a 11))
+           (a12 (i64-vec-ref a 12)) (a13 (i64-vec-ref a 13)) (a14 (i64-vec-ref a 14))
+           (b0 (i64-vec-ref b 0)) (b1 (i64-vec-ref b 1)) (b2 (i64-vec-ref b 2))
+           (b3 (i64-vec-ref b 3)) (b4 (i64-vec-ref b 4)) (b5 (i64-vec-ref b 5))
+           (b6 (i64-vec-ref b 6)) (b7 (i64-vec-ref b 7)) (b8 (i64-vec-ref b 8))
+           (b9 (i64-vec-ref b 9)) (b10 (i64-vec-ref b 10)) (b11 (i64-vec-ref b 11))
+           (b12 (i64-vec-ref b 12)) (b13 (i64-vec-ref b 13)) (b14 (i64-vec-ref b 14))
+           ((v !i64-vec) (i64-vec-from-list (list
+             (fx+ (fx* a0 b0)
+                      (fx* 19 (fx+ (fx+ (fx+ (fx* a1 b14) (fx+ (fx* a2 b13) (fx* a3 b12))) (fx+ (fx+ (fx* a4 b11) (fx* a5 b10)) (fx+ (fx* a6 b9) (fx* a7 b8)))) (fx+ (fx+ (fx* a8 b7) (fx+ (fx* a9 b6) (fx* a10 b5))) (fx+ (fx+ (fx* a11 b4) (fx* a12 b3)) (fx+ (fx* a13 b2) (fx* a14 b1)))))))
+             (fx+ (fx+ (fx* a0 b1) (fx* a1 b0))
+                      (fx* 19 (fx+ (fx+ (fx+ (fx* a2 b14) (fx+ (fx* a3 b13) (fx* a4 b12))) (fx+ (fx* a5 b11) (fx+ (fx* a6 b10) (fx* a7 b9)))) (fx+ (fx+ (fx* a8 b8) (fx+ (fx* a9 b7) (fx* a10 b6))) (fx+ (fx+ (fx* a11 b5) (fx* a12 b4)) (fx+ (fx* a13 b3) (fx* a14 b2)))))))
+             (fx+ (fx+ (fx* a0 b2) (fx+ (fx* a1 b1) (fx* a2 b0)))
+                      (fx* 19 (fx+ (fx+ (fx+ (fx* a3 b14) (fx+ (fx* a4 b13) (fx* a5 b12))) (fx+ (fx* a6 b11) (fx+ (fx* a7 b10) (fx* a8 b9)))) (fx+ (fx+ (fx* a9 b8) (fx+ (fx* a10 b7) (fx* a11 b6))) (fx+ (fx* a12 b5) (fx+ (fx* a13 b4) (fx* a14 b3)))))))
+             (fx+ (fx+ (fx+ (fx* a0 b3) (fx* a1 b2)) (fx+ (fx* a2 b1) (fx* a3 b0)))
+                      (fx* 19 (fx+ (fx+ (fx+ (fx* a4 b14) (fx* a5 b13)) (fx+ (fx* a6 b12) (fx+ (fx* a7 b11) (fx* a8 b10)))) (fx+ (fx+ (fx* a9 b9) (fx+ (fx* a10 b8) (fx* a11 b7))) (fx+ (fx* a12 b6) (fx+ (fx* a13 b5) (fx* a14 b4)))))))
+             (fx+ (fx+ (fx+ (fx* a0 b4) (fx* a1 b3)) (fx+ (fx* a2 b2) (fx+ (fx* a3 b1) (fx* a4 b0))))
+                      (fx* 19 (fx+ (fx+ (fx+ (fx* a5 b14) (fx* a6 b13)) (fx+ (fx* a7 b12) (fx+ (fx* a8 b11) (fx* a9 b10)))) (fx+ (fx+ (fx* a10 b9) (fx* a11 b8)) (fx+ (fx* a12 b7) (fx+ (fx* a13 b6) (fx* a14 b5)))))))
+             (fx+ (fx+ (fx+ (fx* a0 b5) (fx+ (fx* a1 b4) (fx* a2 b3))) (fx+ (fx* a3 b2) (fx+ (fx* a4 b1) (fx* a5 b0))))
+                      (fx* 19 (fx+ (fx+ (fx+ (fx* a6 b14) (fx* a7 b13)) (fx+ (fx* a8 b12) (fx* a9 b11))) (fx+ (fx+ (fx* a10 b10) (fx* a11 b9)) (fx+ (fx* a12 b8) (fx+ (fx* a13 b7) (fx* a14 b6)))))))
+             (fx+ (fx+ (fx+ (fx* a0 b6) (fx+ (fx* a1 b5) (fx* a2 b4))) (fx+ (fx+ (fx* a3 b3) (fx* a4 b2)) (fx+ (fx* a5 b1) (fx* a6 b0))))
+                      (fx* 19 (fx+ (fx+ (fx+ (fx* a7 b14) (fx* a8 b13)) (fx+ (fx* a9 b12) (fx* a10 b11))) (fx+ (fx+ (fx* a11 b10) (fx* a12 b9)) (fx+ (fx* a13 b8) (fx* a14 b7))))))
+             (fx+ (fx+ (fx+ (fx+ (fx* a0 b7) (fx* a1 b6)) (fx+ (fx* a2 b5) (fx* a3 b4))) (fx+ (fx+ (fx* a4 b3) (fx* a5 b2)) (fx+ (fx* a6 b1) (fx* a7 b0))))
+                      (fx* 19 (fx+ (fx+ (fx* a8 b14) (fx+ (fx* a9 b13) (fx* a10 b12))) (fx+ (fx+ (fx* a11 b11) (fx* a12 b10)) (fx+ (fx* a13 b9) (fx* a14 b8))))))
+             (fx+ (fx+ (fx+ (fx+ (fx* a0 b8) (fx* a1 b7)) (fx+ (fx* a2 b6) (fx* a3 b5))) (fx+ (fx+ (fx* a4 b4) (fx* a5 b3)) (fx+ (fx* a6 b2) (fx+ (fx* a7 b1) (fx* a8 b0)))))
+                      (fx* 19 (fx+ (fx+ (fx* a9 b14) (fx+ (fx* a10 b13) (fx* a11 b12))) (fx+ (fx* a12 b11) (fx+ (fx* a13 b10) (fx* a14 b9))))))
+             (fx+ (fx+ (fx+ (fx+ (fx* a0 b9) (fx* a1 b8)) (fx+ (fx* a2 b7) (fx+ (fx* a3 b6) (fx* a4 b5)))) (fx+ (fx+ (fx* a5 b4) (fx* a6 b3)) (fx+ (fx* a7 b2) (fx+ (fx* a8 b1) (fx* a9 b0)))))
+                      (fx* 19 (fx+ (fx+ (fx* a10 b14) (fx* a11 b13)) (fx+ (fx* a12 b12) (fx+ (fx* a13 b11) (fx* a14 b10))))))
+             (fx+ (fx+ (fx+ (fx+ (fx* a0 b10) (fx* a1 b9)) (fx+ (fx* a2 b8) (fx+ (fx* a3 b7) (fx* a4 b6)))) (fx+ (fx+ (fx* a5 b5) (fx+ (fx* a6 b4) (fx* a7 b3))) (fx+ (fx* a8 b2) (fx+ (fx* a9 b1) (fx* a10 b0)))))
+                      (fx* 19 (fx+ (fx+ (fx* a11 b14) (fx* a12 b13)) (fx+ (fx* a13 b12) (fx* a14 b11)))))
+             (fx+ (fx+ (fx+ (fx+ (fx* a0 b11) (fx+ (fx* a1 b10) (fx* a2 b9))) (fx+ (fx* a3 b8) (fx+ (fx* a4 b7) (fx* a5 b6)))) (fx+ (fx+ (fx* a6 b5) (fx+ (fx* a7 b4) (fx* a8 b3))) (fx+ (fx* a9 b2) (fx+ (fx* a10 b1) (fx* a11 b0)))))
+                      (fx* 19 (fx+ (fx* a12 b14) (fx+ (fx* a13 b13) (fx* a14 b12)))))
+             (fx+ (fx+ (fx+ (fx+ (fx* a0 b12) (fx+ (fx* a1 b11) (fx* a2 b10))) (fx+ (fx* a3 b9) (fx+ (fx* a4 b8) (fx* a5 b7)))) (fx+ (fx+ (fx* a6 b6) (fx+ (fx* a7 b5) (fx* a8 b4))) (fx+ (fx+ (fx* a9 b3) (fx* a10 b2)) (fx+ (fx* a11 b1) (fx* a12 b0)))))
+                      (fx* 19 (fx+ (fx* a13 b14) (fx* a14 b13))))
+             (fx+ (fx+ (fx+ (fx+ (fx* a0 b13) (fx+ (fx* a1 b12) (fx* a2 b11))) (fx+ (fx+ (fx* a3 b10) (fx* a4 b9)) (fx+ (fx* a5 b8) (fx* a6 b7)))) (fx+ (fx+ (fx* a7 b6) (fx+ (fx* a8 b5) (fx* a9 b4))) (fx+ (fx+ (fx* a10 b3) (fx* a11 b2)) (fx+ (fx* a12 b1) (fx* a13 b0)))))
+                      (fx* 19 (fx* a14 b14)))
+             (fx+ (fx+ (fx+ (fx* a0 b14) (fx+ (fx* a1 b13) (fx* a2 b12))) (fx+ (fx+ (fx* a3 b11) (fx* a4 b10)) (fx+ (fx* a5 b9) (fx* a6 b8)))) (fx+ (fx+ (fx+ (fx* a7 b7) (fx* a8 b6)) (fx+ (fx* a9 b5) (fx* a10 b4))) (fx+ (fx+ (fx* a11 b3) (fx* a12 b2)) (fx+ (fx* a13 b1) (fx* a14 b0)))))))))
+      (fp-normalize v)))
 
-  ;; Clamp X25519 scalar per RFC 7748.
-  (def- x25519-clamp-scalar ((k str))
-    (let* ((b0 (fxand (byte k 0) 248))
-           (b31 (fxor (fxand (byte k 31) 127) 64))
-           (clamped (cat (bytes-byte b0) (sub k 1 31) (bytes-byte b31))))
-      (bytes32-to-bigint clamped)))
+  ;; Multiply by the public Montgomery coefficient without a full convolution.
+  (def- fp-scale-loop ((a Field) (k i64) (v !i64-vec) (i i64)) -> Field
+    (if (fx= i 15) (fp-normalize v)
+      (let (((v !i64-vec) (put v i (fx* k (i64-vec-ref a i)))))
+        (fp-scale-loop a k v (fx+ i 1)))))
 
-  ;; X25519 Montgomery ladder scalar multiplication returning 32 bytes (RFC 7748 §5 masks bit 255 of u).
-  (def x25519-scalarmult ((k str) (u str))
-    (let* ((scalar (x25519-clamp-scalar k))
-           (u-masked (cat (sub u 0 31) (bytes-byte (fxand (byte u 31) 127))))
-           (u-val (mod (bytes32-to-bigint u-masked) (x25519-p)))
-           (__nl (lambda (__nl i x2 z2 x3 z3 swap) (if (fx< i 0)
-         (let* ((rx2 (if (= swap 1) x3 x2))
-                (rz2 (if (= swap 1) z3 z2)))
-           (bigint-to-bytes32 (fp-mul rx2 (fp-inv rz2))))
-         (let* ((bit (int (mod (/ scalar (expt 2 i)) 2)))
-                (s (fxxor swap bit))
-                (nx2 (if (= s 1) x3 x2))
-                (nz2 (if (= s 1) z3 z2))
-                (nx3 (if (= s 1) x2 x3))
-                (nz3 (if (= s 1) z2 z3))
-                (a (fp-add nx2 nz2))
-                (aa (fp-mul a a))
-                (b (fp-sub nx2 nz2))
-                (bb (fp-mul b b))
-                (e (fp-sub aa bb))
-                (c (fp-add nx3 nz3))
-                (d (fp-sub nx3 nz3))
-                (da (fp-mul d a))
-                (cb (fp-mul c b))
-                (rx3 (fp-mul (fp-add da cb) (fp-add da cb)))
-                (rz3 (fp-mul u-val (fp-mul (fp-sub da cb) (fp-sub da cb))))
-                (rx2 (fp-mul aa bb))
-                (rz2 (fp-mul e (fp-add aa (fp-mul (x25519-a24) e)))))
-           (funcall __nl __nl (fx- i 1) rx2 rz2 rx3 rz3 bit))))))
-      (funcall __nl __nl 254 1 0 u-val 1 0)))
+  ;; Build the public field constants smaller than one limb.
+  (def- fp-small ((x i64)) -> Field (put (i64-vec-make 15 0) 0 x))
+
+  ;; Load successive 17-bit little-endian digits, ignoring bit 255.
+  (def- fp-load ((s str) (i i64) (v !i64-vec)) -> Field
+    (if (fx= i 15) v
+      (let* ((bit (fx* i 17)) (off (fxshr bit 3))
+             (x (fxor (byte s off) (fxor (fxshl (byte s (fx+ off 1)) 8) (fxshl (byte s (fx+ off 2)) 16))))
+             ((v !i64-vec) (put v i (fxand (fxshr x (fxand bit 7)) 131071))))
+        (fp-load s (fx+ i 1) v))))
+
+  ;; Evaluate whether every limb above limb zero is all ones, without early exits.
+  (def- fp-high-difference ((v Field) (i i64) (d i64)) -> i64
+    (if (fx= i 15) d (fp-high-difference v (fx+ i 1) (fxor d (fxxor (i64-vec-ref v i) 131071)))))
+
+  ;; Serialize the field value one byte at a time; the subtraction mask selects v or v-p.
+  (def- fp-store ((v Field) (low i64) (high-mask i64) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (let* ((bit (fx* i 8)) (j (fx/ bit 17)) (shift (fxmod bit 17))
+             (a (if (fx= j 0) low (fxand high-mask (i64-vec-ref v j))))
+             (b (if (fx= j 14) 0 (fxand high-mask (i64-vec-ref v (fx+ j 1)))))
+             (x (fxor a (fxshl b 17))))
+        (fp-store v low high-mask (fx- i 1) (cons (bytes-byte (fxshr x shift)) acc)))))
+
+  ;; Canonicalize [0, 2^255) by subtracting p precisely when all high limbs are full and low >= p mod 2^17.
+  (def- fp-to-bytes ((v Field)) -> str
+    (let* ((lo (i64-vec-ref v 0))
+           (sub-mask (fxand (fxshr (fx- (fp-high-difference v 1 0) 1) 17) (fx- (fxshr (fx+ lo 19) 17))))
+           (low (fx- lo (fxand sub-mask 131053))))
+      (fp-store v low (fxxor sub-mask -1) 31 nil)))
+
+  ;; Public curve-point validation compares canonical field encodings.
+  (def- fp-eq ((a Field) (b Field)) -> bool (equal (fp-to-bytes a) (fp-to-bytes b)))
+
+  ;; Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
+  (def- fp-select-loop ((a Field) (b Field) (mask i64) (v !i64-vec) (i i64)) -> Field
+    (if (fx= i 15) v
+      (let* ((x (i64-vec-ref a i)) (y (i64-vec-ref b i))
+             ((v !i64-vec) (put v i (fxxor x (fxand mask (fxxor x y))))))
+        (fp-select-loop a b mask v (fx+ i 1)))))
+
+  ;; Keep the first coordinate for bit zero or the second for bit one.
+  (def- fp-select ((a Field) (b Field) (bit i64)) -> Field
+    (fp-select-loop a b (fx- bit) (i64-vec-make 15 0) 0))
+
+  ;; Repeated squares over a fixed field exponent or addition-chain segment.
+  (def- fp-squares ((a Field) (count i64)) -> Field
+    (if (fx= count 0) a (fp-squares (fp-mul a a) (fx- count 1))))
+
+  ;; Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
+  (def- fp-chain250 ((z Field)) -> (pair Field Field)
+    (let* ((z2 (fp-mul z z)) (z8 (fp-squares z2 2))
+           (z9 (fp-mul z z8)) (z11 (fp-mul z2 z9))
+           (p5 (fp-mul (fp-mul z11 z11) z9))
+           (p10 (fp-mul (fp-squares p5 5) p5))
+           (p20 (fp-mul (fp-squares p10 10) p10))
+           (p40 (fp-mul (fp-squares p20 20) p20))
+           (p50 (fp-mul (fp-squares p40 10) p10))
+           (p100 (fp-mul (fp-squares p50 50) p50))
+           (p200 (fp-mul (fp-squares p100 100) p100))
+           (p250 (fp-mul (fp-squares p200 50) p50)))
+      (cons p250 z11)))
+
+  ;; Invert with the fixed exponent p-2. Zero maps to zero for the X25519 ladder.
+  (def- fp-inv ((z Field)) -> Field
+    (let ((chain (fp-chain250 z))) (fp-mul (fp-squares (car chain) 5) (cdr chain))))
+
+  ;; Read a scalar bit directly from a byte rather than repeatedly dividing a BigInt.
+  (def- scalar-bit ((s str) (i i64)) -> i64
+    (fxand (fxshr (byte s (fxshr i 3)) (fxand i 7)) 1))
+
+  ;; Clear the low three bits and top bit, then set bit 254 (RFC 7748).
+  (def- x25519-clamp-scalar ((k str)) -> str
+    (cat (bytes-byte (fxand (byte k 0) 248)) (sub k 1 31)
+         (bytes-byte (fxor (fxand (byte k 31) 127) 64))))
+
+  ;; Advance the RFC 7748 Montgomery ladder in projective coordinates.
+  ;; The ladder uses fixed-width field operations and masked swaps on every scalar bit.
+  (def- x25519-ladder ((scalar str) (u Field) (i i64) (x2 Field) (z2 Field) (x3 Field) (z3 Field) (swap i64)) -> str
+    (if (fx< i 0)
+      (let ((x (fp-select x2 x3 swap)) (z (fp-select z2 z3 swap)))
+        (fp-to-bytes (fp-mul x (fp-inv z))))
+      (let* ((bit (scalar-bit scalar i)) (s (fxxor swap bit))
+             (nx2 (fp-select x2 x3 s)) (nz2 (fp-select z2 z3 s))
+             (nx3 (fp-select x3 x2 s)) (nz3 (fp-select z3 z2 s))
+             (a (fp-add nx2 nz2)) (aa (fp-mul a a)) (b (fp-sub nx2 nz2)) (bb (fp-mul b b))
+             (e (fp-sub aa bb)) (c (fp-add nx3 nz3)) (d (fp-sub nx3 nz3))
+             (da (fp-mul d a)) (cb (fp-mul c b)) (sum (fp-add da cb)) (diff (fp-sub da cb)))
+        (x25519-ladder scalar u (fx- i 1) (fp-mul aa bb)
+          (fp-mul e (fp-add aa (fp-scale-loop e 121665 (i64-vec-make 15 0) 0))) (fp-mul sum sum)
+          (fp-mul u (fp-mul diff diff)) bit))))
+
+  ;; Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
+  (def x25519-scalarmult ((k str) (u str)) -> str
+    (if (or (not (fx= (len k) 32)) (not (fx= (len u) 32)))
+      (error "X25519 requires 32-byte inputs")
+      (let ((coord (fp-load u 0 (i64-vec-make 15 0))))
+        (x25519-ladder (x25519-clamp-scalar k) coord 254 (fp-small 1) (fp-small 0) coord (fp-small 1) 0))))
 
   ;; X25519 base-point multiplication (u = 9).
-  (def x25519-base ((k str))
+  (def x25519-base ((k str)) -> str
     (let ((base9 (cat (bytes-byte 9) (zero-bytes 31))))
       (x25519-scalarmult k base9)))
 
@@ -208,116 +302,147 @@
   ;; 2. RFC 8439 ChaCha20-Poly1305 AEAD
   ;; ============================================================
 
-  ;; ChaCha20 quarter-round on 4 state words.
-  (def- qr ((a i64) (b i64) (c i64) (d i64))
-    (let* ((a (u32+ a b)) (d (u32-rotl (fxxor d a) 16))
-           (c (u32+ c d)) (b (u32-rotl (fxxor b c) 12))
-           (a (u32+ a b)) (d (u32-rotl (fxxor d a) 8))
-           (c (u32+ c d)) (b (u32-rotl (fxxor b c) 7)))
-      (list a b c d)))
+  ;; Update one ChaCha20 quarter-round in a uniquely owned, packed state.
+  (def- qr-state ((s !i64-vec) (a i64) (b i64) (c i64) (d i64)) -> !i64-vec
+    (let* ((x (i64-vec-ref s a)) (y (i64-vec-ref s b)) (z (i64-vec-ref s c)) (w (i64-vec-ref s d))
+           (x (u32+ x y)) (w (u32-rotl (fxxor w x) 16))
+           (z (u32+ z w)) (y (u32-rotl (fxxor y z) 12))
+           (x (u32+ x y)) (w (u32-rotl (fxxor w x) 8))
+           (z (u32+ z w)) (y (u32-rotl (fxxor y z) 7)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set s a x) b y) c z) d w)))
 
-  ;; Initialize ChaCha20 state from key(32), nonce(12), counter.
-  (def- chacha20-init-state ((key str) (counter i64) (nonce str))
-    (vec 1634760805 857760878 2036477234 1797285236
-         (bytes-u32-at key 0) (bytes-u32-at key 4)
-         (bytes-u32-at key 8) (bytes-u32-at key 12)
-         (bytes-u32-at key 16) (bytes-u32-at key 20)
-         (bytes-u32-at key 24) (bytes-u32-at key 28)
-         counter
-         (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8)))
+  ;; Pack constants, key, counter and nonce into the RFC 8439 layout.
+  (def- chacha20-init-state ((key str) (counter i64) (nonce str)) -> !i64-vec
+    (i64-vec-from-list
+      (list 1634760805 857760878 2036477234 1797285236
+            (bytes-u32-at key 0) (bytes-u32-at key 4) (bytes-u32-at key 8) (bytes-u32-at key 12)
+            (bytes-u32-at key 16) (bytes-u32-at key 20) (bytes-u32-at key 24) (bytes-u32-at key 28)
+            counter (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8))))
 
-  ;; Apply a quarter-round to 4 positions in a 16-word state vec.
-  (def- qr-state ((s vec) (a i64) (b i64) (c i64) (d i64))
-    (let ((q (qr (at s a) (at s b) (at s c) (at s d))))
-      (put (put (put (put s a (nth 0 q)) b (nth 1 q)) c (nth 2 q)) d (nth 3 q))))
+  ;; Apply ten column/diagonal double rounds without allocating intermediate states.
+  (def- chacha20-rounds ((r i64) (s !i64-vec)) -> !i64-vec
+    (if (fx= r 10) s
+      (let* (((s !i64-vec) (qr-state s 0 4 8 12)) ((s !i64-vec) (qr-state s 1 5 9 13))
+             ((s !i64-vec) (qr-state s 2 6 10 14)) ((s !i64-vec) (qr-state s 3 7 11 15))
+             ((s !i64-vec) (qr-state s 0 5 10 15)) ((s !i64-vec) (qr-state s 1 6 11 12))
+             ((s !i64-vec) (qr-state s 2 7 8 13)) ((s !i64-vec) (qr-state s 3 4 9 14)))
+        (chacha20-rounds (fx+ r 1) s))))
 
-  ;; Apply 20 rounds (10 double-rounds) of ChaCha20.
-  (def- chacha20-rounds ((st vec))
-    (let ((__nl (lambda (__nl r s) (if (fx>= r 10) s
-        (let* ((s (qr-state s 0 4 8 12))
-               (s (qr-state s 1 5 9 13))
-               (s (qr-state s 2 6 10 14))
-               (s (qr-state s 3 7 11 15))
-               (s (qr-state s 0 5 10 15))
-               (s (qr-state s 1 6 11 12))
-               (s (qr-state s 2 7 8 13))
-               (s (qr-state s 3 4 9 14)))
-          (funcall __nl __nl (fx+ r 1) s))))))
-  (funcall __nl __nl 0 st)))
+  ;; Add the initial state back into the mixed state and serialize little-endian.
+  (def- chacha20-serialize ((init i64-vec) (mixed i64-vec) (i i64) (acc (list str))) -> str
+    (if (fx= i 16) (bytes-concat (reverse acc))
+      (chacha20-serialize init mixed (fx+ i 1)
+        (cons (bytes-u32 (u32+ (i64-vec-ref init i) (i64-vec-ref mixed i))) acc))))
 
-  ;; Produce 64-byte ChaCha20 block.
-  (def chacha20-block ((key str) (counter i64) (nonce str))
-    (let* ((init (chacha20-init-state key counter nonce))
-           (mixed (chacha20-rounds init)))
-      (bytes-concat
-        (let ((__nl (lambda (__nl i acc) (if (fx>= i 16) (reverse acc)
-            (funcall __nl __nl (fx+ i 1) (cons (bytes-u32 (u32+ (at init i) (at mixed i))) acc))))))
-  (funcall __nl __nl 0 nil)))))
+  ;; Produce a block after the caller has checked key, nonce and counter bounds.
+  (def- chacha20-block-core ((key str) (counter i64) (nonce str)) -> str
+    (chacha20-serialize (chacha20-init-state key counter nonce)
+      (chacha20-rounds 0 (chacha20-init-state key counter nonce)) 0 nil))
 
-  ;; Encrypt/decrypt with ChaCha20 stream cipher.
-  (def chacha20-encrypt ((key str) (counter i64) (nonce str) (plaintext str))
-    (let* ((n (len plaintext))
-           (__nl (lambda (__nl i ctr acc) (if (fx>= i n) (bytes-concat (reverse acc))
-         (let* ((block (chacha20-block key ctr nonce))
-                (remaining (fx- n i))
-                (chunk-len (if (fx> remaining 64) 64 remaining))
-                (pt-chunk (sub plaintext i (fx+ i chunk-len)))
-                (ks-chunk (sub block 0 chunk-len))
-                (ct-chunk (bytes-xor pt-chunk ks-chunk)))
-           (funcall __nl __nl (fx+ i 64) (fx+ ctr 1) (cons ct-chunk acc)))))))
-      (funcall __nl __nl 0 counter nil)))
+  ;; Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
+  (def- chacha20-inputs-ok ((key str) (ctr i64) (nonce str) (n i64)) -> bool
+    (and (fx= (len key) 32) (fx= (len nonce) 12) (>= ctr 0) (<= ctr 4294967295)
+         (<= n (* (- 4294967296 ctr) 64))))
 
-  ;; Poly1305 prime p = 2^130 - 5.
-  (def- poly1305-p () 1361129467683753853853498429727072845819)
+  ;; Produce one 64-byte ChaCha20 block; reject invalid inputs before doing word arithmetic.
+  (def chacha20-block ((key str) (counter i64) (nonce str)) -> str
+    (if (chacha20-inputs-ok key counter nonce 64) (chacha20-block-core key counter nonce)
+      (error "Invalid ChaCha20 key, nonce or counter")))
 
-  ;; Clamp Poly1305 r value per RFC 8439.
-  (def- poly1305-clamp ((r-bytes str))
-    (let* ((b0 (byte r-bytes 0)) (b1 (byte r-bytes 1)) (b2 (byte r-bytes 2))
-           (b3 (fxand (byte r-bytes 3) 15))
-           (b4 (fxand (byte r-bytes 4) 252))
-           (b5 (byte r-bytes 5)) (b6 (byte r-bytes 6))
-           (b7 (fxand (byte r-bytes 7) 15))
-           (b8 (fxand (byte r-bytes 8) 252))
-           (b9 (byte r-bytes 9)) (b10 (byte r-bytes 10))
-           (b11 (fxand (byte r-bytes 11) 15))
-           (b12 (fxand (byte r-bytes 12) 252))
-           (b13 (byte r-bytes 13)) (b14 (byte r-bytes 14))
-           (b15 (fxand (byte r-bytes 15) 15))
-           (clamped (cat (bytes-byte b0) (bytes-byte b1) (bytes-byte b2) (bytes-byte b3)
-                        (bytes-byte b4) (bytes-byte b5) (bytes-byte b6) (bytes-byte b7)
-                        (bytes-byte b8) (bytes-byte b9) (bytes-byte b10) (bytes-byte b11)
-                        (bytes-byte b12) (bytes-byte b13) (bytes-byte b14) (bytes-byte b15))))
-      (bytes32-to-bigint (cat clamped (zero-bytes 16)))))
+  ;; XOR four stream bytes at a time, using byte-sized work only for the final short word.
+  (def- chacha20-xor-block ((data str) (block str) (off i64) (i i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) acc)
+      ((fx<= (fx+ i 4) n)
+       (chacha20-xor-block data block (fx+ off 4) (fx+ i 4) n
+         (cons (bytes-u32 (fxxor (bytes-u32-at data off) (bytes-u32-at block i))) acc)))
+      (t (chacha20-xor-block data block (fx+ off 1) (fx+ i 1) n
+           (cons (bytes-byte (fxxor (byte data off) (byte block i))) acc)))))
 
-  ;; Compute Poly1305 MAC (16 bytes) over msg with one-time key (32 bytes).
-  (def poly1305-mac ((key str) (msg str))
-    (let* ((r (poly1305-clamp (sub key 0 16)))
-           (s (bytes32-to-bigint (cat (sub key 16 32) (zero-bytes 16))))
-           (n (len msg))
-           (__nl (lambda (__nl i acc) (if (fx>= i n)
-         (let ((final (mod (+ acc s) (expt 2 128))))
-           (sub (bigint-to-bytes32 final) 0 16))
-         (let* ((remaining (fx- n i))
-                (chunk-len (if (fx> remaining 16) 16 remaining))
-                (chunk (sub msg i (fx+ i chunk-len)))
-                (block-bytes (cat chunk (bytes-byte 1)))
-                (block-val (bytes32-to-bigint (cat block-bytes (zero-bytes (fx- 31 chunk-len)))))
-                (acc (mod (* (+ acc block-val) r) (poly1305-p))))
-           (funcall __nl __nl (fx+ i 16) acc))))))
-      (funcall __nl __nl 0 0)))
+  ;; Encrypt/decrypt without slicing or copying each input block.
+  (def- chacha20-stream ((key str) (ctr i64) (nonce str) (data str) (off i64) (acc (list str))) -> str
+    (let ((rem (fx- (len data) off)))
+      (if (fx<= rem 0) (bytes-concat (reverse acc))
+        (chacha20-stream key (fx+ ctr 1) nonce data (fx+ off 64)
+          (chacha20-xor-block data (chacha20-block-core key ctr nonce) off 0
+            (if (fx< rem 64) rem 64) acc)))))
+
+  ;; Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
+  (def chacha20-encrypt ((key str) (counter i64) (nonce str) (plaintext str)) -> str
+    (if (chacha20-inputs-ok key counter nonce (len plaintext))
+      (chacha20-stream key counter nonce plaintext 0 nil)
+      (error "Invalid ChaCha20 key, nonce or counter range")))
+
+  ;; Finish Poly1305 by fully carrying, selecting h or h-p without a branch, and adding s.
+  (def- poly1305-finish ((key str) (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> str
+    (let* ((mask 67108863)
+           (h2 (fx+ h2 (fxshr h1 26))) (h1 (fxand h1 mask))
+           (h3 (fx+ h3 (fxshr h2 26))) (h2 (fxand h2 mask))
+           (h4 (fx+ h4 (fxshr h3 26))) (h3 (fxand h3 mask))
+           (h0 (fx+ h0 (fx* (fxshr h4 26) 5))) (h4 (fxand h4 mask))
+           (h1 (fx+ h1 (fxshr h0 26))) (h0 (fxand h0 mask))
+           (g0 (fx+ h0 5)) (g1 (fx+ h1 (fxshr g0 26))) (g2 (fx+ h2 (fxshr g1 26)))
+           (g3 (fx+ h3 (fxshr g2 26))) (g4 (fx- (fx+ h4 (fxshr g3 26)) 67108864))
+           (keep (fxshr g4 26)) (reduce (fxxor keep -1))
+           (h0 (fxor (fxand h0 keep) (fxand (fxand g0 mask) reduce)))
+           (h1 (fxor (fxand h1 keep) (fxand (fxand g1 mask) reduce)))
+           (h2 (fxor (fxand h2 keep) (fxand (fxand g2 mask) reduce)))
+           (h3 (fxor (fxand h3 keep) (fxand (fxand g3 mask) reduce)))
+           (h4 (fxor (fxand h4 keep) (fxand g4 reduce)))
+           (f0 (fx+ (u32 (fxor h0 (fxshl h1 26))) (bytes-u32-at key 16)))
+           (f1 (fx+ (fx+ (u32 (fxor (fxshr h1 6) (fxshl h2 20))) (bytes-u32-at key 20)) (fxshr f0 32)))
+           (f2 (fx+ (fx+ (u32 (fxor (fxshr h2 12) (fxshl h3 14))) (bytes-u32-at key 24)) (fxshr f1 32)))
+           (f3 (fx+ (fx+ (u32 (fxor (fxshr h3 18) (fxshl h4 8))) (bytes-u32-at key 28)) (fxshr f2 32))))
+      (cat (bytes-u32 f0) (bytes-u32 f1) (bytes-u32 f2) (bytes-u32 f3))))
+
+  ;; Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58.
+  (def- poly1305-loop ((key str) (msg str) (i i64) (r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)
+                       (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> str
+    (let ((remaining (fx- (len msg) i)))
+      (if (fx<= remaining 0) (poly1305-finish key h0 h1 h2 h3 h4)
+        (let* ((mask 67108863) (full (fx>= remaining 16))
+               (block (if full msg (cat (sub msg i (len msg)) (bytes-u64 1) (bytes-u64 0))))
+               (off (if full i 0)) (hibit (if full 16777216 0))
+               (h0 (fx+ h0 (fxand (bytes-u32-at block off) mask)))
+               (h1 (fx+ h1 (fxand (fxshr (bytes-u32-at block (fx+ off 3)) 2) mask)))
+               (h2 (fx+ h2 (fxand (fxshr (bytes-u32-at block (fx+ off 6)) 4) mask)))
+               (h3 (fx+ h3 (fxand (fxshr (bytes-u32-at block (fx+ off 9)) 6) mask)))
+               (h4 (fx+ h4 (fx+ (fxshr (bytes-u32-at block (fx+ off 12)) 8) hibit)))
+               (s1 (fx* r1 5)) (s2 (fx* r2 5)) (s3 (fx* r3 5)) (s4 (fx* r4 5))
+               (d0 (fx+ (fx+ (fx* h0 r0) (fx* h1 s4)) (fx+ (fx* h2 s3) (fx+ (fx* h3 s2) (fx* h4 s1)))))
+               (d1 (fx+ (fx+ (fx* h0 r1) (fx* h1 r0)) (fx+ (fx* h2 s4) (fx+ (fx* h3 s3) (fx* h4 s2)))))
+               (d2 (fx+ (fx+ (fx* h0 r2) (fx* h1 r1)) (fx+ (fx* h2 r0) (fx+ (fx* h3 s4) (fx* h4 s3)))))
+               (d3 (fx+ (fx+ (fx* h0 r3) (fx* h1 r2)) (fx+ (fx* h2 r1) (fx+ (fx* h3 r0) (fx* h4 s4)))))
+               (d4 (fx+ (fx+ (fx* h0 r4) (fx* h1 r3)) (fx+ (fx* h2 r2) (fx+ (fx* h3 r1) (fx* h4 r0)))))
+               (d1 (fx+ d1 (fxshr d0 26))) (d2 (fx+ d2 (fxshr d1 26)))
+               (d3 (fx+ d3 (fxshr d2 26))) (d4 (fx+ d4 (fxshr d3 26)))
+               (a0 (fx+ (fxand d0 mask) (fx* (fxshr d4 26) 5))))
+          (poly1305-loop key msg (fx+ i 16) r0 r1 r2 r3 r4
+            (fxand a0 mask) (fx+ (fxand d1 mask) (fxshr a0 26))
+            (fxand d2 mask) (fxand d3 mask) (fxand d4 mask))))))
+
+  ;; Clamp r as five limbs and authenticate msg with a 32-byte one-time key.
+  (def poly1305-mac ((key str) (msg str)) -> str
+    (if (not (fx= (len key) 32)) (error "Poly1305 requires a 32-byte key")
+      (poly1305-loop key msg 0
+        (fxand (bytes-u32-at key 0) 67108863)
+        (fxand (fxshr (bytes-u32-at key 3) 2) 67108611)
+        (fxand (fxshr (bytes-u32-at key 6) 4) 67092735)
+        (fxand (fxshr (bytes-u32-at key 9) 6) 66076671)
+        (fxand (fxshr (bytes-u32-at key 12) 8) 1048575) 0 0 0 0 0)))
 
   ;; Pad to 16-byte boundary.
-  (def- aead-pad16 ((data str))
+  (def- aead-pad16 ((data str)) -> str
     (let ((rem (mod (len data) 16)))
       (if (= rem 0) "" (zero-bytes (fx- 16 (int rem))))))
 
   ;; Build AEAD construction: pad(aad) || pad(ct) || len(aad) || len(ct).
-  (def- aead-construct ((aad str) (ct str))
+  (def- aead-construct ((aad str) (ct str)) -> str
     (cat aad (aead-pad16 aad) ct (aead-pad16 ct)
          (bytes-u64 (len aad)) (bytes-u64 (len ct))))
 
   ;; AEAD ChaCha20-Poly1305 encrypt: returns ciphertext || 16-byte tag.
-  (def aead-encrypt ((key str) (nonce str) (aad str) (plaintext str))
+  (def aead-encrypt ((key str) (nonce str) (aad str) (plaintext str)) -> str
     (let* ((poly-key (sub (chacha20-block key 0 nonce) 0 32))
            (ct (chacha20-encrypt key 1 nonce plaintext)))
       (->> ct
@@ -326,9 +451,9 @@
         (cat ct))))
 
   ;; AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch.
-  (def aead-decrypt ((key str) (nonce str) (aad str) (ciphertext-tag str))
+  (def aead-decrypt ((key str) (nonce str) (aad str) (ciphertext-tag str)) -> (? str)
     (let* ((total (len ciphertext-tag)))
-      (if (fx< total 16) nil
+      (if (or (fx< total 16) (not (chacha20-inputs-ok key 1 nonce (fx- total 16)))) nil
         (let* ((ct-len (fx- total 16))
                (ct (sub ciphertext-tag 0 ct-len))
                (tag (sub ciphertext-tag ct-len total))
@@ -344,35 +469,37 @@
   ;; ============================================================
 
   ;; HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
-  (def hkdf-extract ((salt str) (ikm str))
+  (def hkdf-extract ((salt str) (ikm str)) -> str
     (hmac-sha256 salt ikm))
 
-  ;; HKDF-Expand(prk, info, length).
-  (def hkdf-expand ((prk str) (info str) (length i64))
-    (let ((__nl (lambda (__nl i prev acc) (if (fx>= (len acc) length) (sub acc 0 length)
-        (let ((block (hmac-sha256 prk (cat prev info (bytes-byte i)))))
-          (funcall __nl __nl (fx+ i 1) block (cat acc block)))))))
-  (funcall __nl __nl 1 "" "")))
+  ;; Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
+  (def- hkdf-expand-loop ((prk str) (info str) (n i64) (i i64) (prev str) (acc str)) -> str
+    (if (fx>= (len acc) n) (sub acc 0 n)
+      (let ((block (hmac-sha256 prk (cat prev info (bytes-byte i)))))
+        (hkdf-expand-loop prk info n (fx+ i 1) block (cat acc block)))))
 
-  ;; TLS 1.3 HKDF-Expand-Label.
-  (def hkdf-expand-label ((secret str) (label str) (context str) (length i64))
-    (let* ((tls-label (cat "tls13 " label))
-           (hkdf-label (cat (bytes-u16-be length)
-                            (bytes-byte (len tls-label))
-                            tls-label
-                            (bytes-byte (len context))
-                            context)))
-      (hkdf-expand secret hkdf-label length)))
+  ;; Expand up to 255 SHA-256 blocks as required by RFC 5869.
+  (def hkdf-expand ((prk str) (info str) (length i64)) -> str
+    (if (or (< length 0) (> length 8160)) (error "Invalid HKDF output length")
+      (hkdf-expand-loop prk info length 1 "" "")))
+
+  ;; Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding.
+  (def hkdf-expand-label ((secret str) (label str) (context str) (length i64)) -> str
+    (let ((tls-label (cat "tls13 " label)))
+      (if (or (equal label "") (fx> (len tls-label) 255) (fx> (len context) 255)
+              (< length 0) (> length 8160)) (error "Invalid TLS HKDF label or length")
+        (hkdf-expand secret (cat (bytes-u16-be length) (bytes-byte (len tls-label))
+                                 tls-label (bytes-byte (len context)) context) length))))
 
   ;; Derive-Secret for TLS 1.3 key schedule.
-  (def derive-secret ((secret str) (label str) (messages str))
+  (def derive-secret ((secret str) (label str) (messages str)) -> str
     (hkdf-expand-label secret label (sha256 messages) 32))
 
   ;; 32 zero bytes for HKDF inputs.
-  (def- zero-key () (zero-bytes 32))
+  (def- zero-key () -> str (zero-bytes 32))
 
   ;; Derive TLS 1.3 handshake secrets from shared secret and hello transcript hash.
-  (def- tls13-derive-hs-secrets ((shared-secret str) (hello-hash str))
+  (def- tls13-derive-hs-secrets ((shared-secret str) (hello-hash str)) -> (map sym str)
     (let* ((early-secret (hkdf-extract (zero-key) (zero-key)))
            (derived (derive-secret early-secret "derived" ""))
            (hs-secret (hkdf-extract derived shared-secret))
@@ -388,7 +515,7 @@
            's-key s-key 's-iv s-iv)))
 
   ;; Derive TLS 1.3 application secrets.
-  (def- tls13-derive-app-secrets ((hs-secret str) (full-hash str))
+  (def- tls13-derive-app-secrets ((hs-secret str) (full-hash str)) -> (map sym str)
     (let* ((derived (derive-secret hs-secret "derived" ""))
            (master (hkdf-extract derived (zero-key)))
            (c-ap (hkdf-expand-label master "c ap traffic" full-hash 32))
@@ -401,7 +528,7 @@
            'c-ap c-ap 's-ap s-ap)))
 
   ;; Compute finished verify data.
-  (def- tls13-finished-verify ((base-key str) (th str))
+  (def- tls13-finished-verify ((base-key str) (th str)) -> str
     (let ((fk (hkdf-expand-label base-key "finished" "" 32)))
       (hmac-sha256 fk th)))
 
@@ -409,113 +536,98 @@
   ;; 4. Pure-Alien SHA-512 & Ed25519
   ;; ============================================================
 
-  ;; XOR two BigInts as 64-bit values.
-  (def- big-xor64 (a b)
-    (let* ((a (mod a (expt 2 64)))
-           (b (mod b (expt 2 64)))
-           (__nl (lambda (__nl i acc) (if (fx>= i 64) acc
-         (let* ((ba (int (mod (/ a (expt 2 i)) 2)))
-                (bb (int (mod (/ b (expt 2 i)) 2)))
-                (bx (fxxor ba bb)))
-           (funcall __nl __nl (fx+ i 1) (if (= bx 1) (+ acc (expt 2 i)) acc)))))))
-      (funcall __nl __nl 0 0)))
+  ;; Add two SHA-512 words, propagating the low-lane carry before truncating.
+  (def- word64-add ((a Word64) (b Word64)) -> Word64
+    (let ((lo (fx+ (word64-lo a) (word64-lo b))))
+      (make-word64 (u32 (fx+ (fx+ (word64-hi a) (word64-hi b)) (fxshr lo 32))) (u32 lo))))
 
-  ;; BigInt right-rotate for 64-bit values.
-  (def- big-rotr64 (v n)
-    (+ (/ (mod v (expt 2 64)) (expt 2 n))
-       (* (mod v (expt 2 n)) (expt 2 (- 64 n)))))
+  ;; Rotate right across the two lanes; SHA-512 never requests a multiple of 32.
+  (def- word64-rotr ((v Word64) (n i64)) -> Word64
+    (let* ((lo (word64-lo v)) (hi (word64-hi v))
+           (a (if (fx< n 32) hi lo)) (b (if (fx< n 32) lo hi)) (k (fxand n 31)))
+      (make-word64 (u32 (fxor (fxshr a k) (fxshl b (fx- 32 k))))
+                   (u32 (fxor (fxshr b k) (fxshl a (fx- 32 k)))))))
 
-  ;; BigInt right-shift for 64-bit values.
-  (def- big-shr64 (v n)
-    (/ (mod v (expt 2 64)) (expt 2 n)))
+  ;; Shift by the public schedule count, which is always strictly between zero and 32.
+  (def- word64-shr ((v Word64) (n i64)) -> Word64
+    (make-word64 (fxshr (word64-hi v) n)
+      (u32 (fxor (fxshr (word64-lo v) n) (fxshl (word64-hi v) (fx- 32 n))))))
 
-  ;; BigInt 64-bit mask.
-  (def- big-mask64 (v) (mod v (expt 2 64)))
+  ;; XOR the three outputs of a SHA-512 sigma function without extra intermediate words.
+  (def- word64-xor3 ((a Word64) (b Word64) (c Word64)) -> Word64
+    (make-word64 (fxxor (fxxor (word64-hi a) (word64-hi b)) (word64-hi c))
+                 (fxxor (fxxor (word64-lo a) (word64-lo b)) (word64-lo c))))
 
-  ;; XOR three 64-bit BigInts.
-  (def- xor3-64 (a b c) (big-xor64 (big-xor64 a b) c))
+  ;; Select y or z bitwise with x as the per-lane mask.
+  (def- choose32 ((x i64) (y i64) (z i64)) -> i64 (fxxor z (fxand x (fxxor y z))))
 
-  ;; SHA-512 Ch(x,y,z) bitwise.
-  (def- sha512-ch (x y z)
-    (let* ((x (mod x (expt 2 64)))
-           (y (mod y (expt 2 64)))
-           (z (mod z (expt 2 64)))
-           (__nl (lambda (__nl i acc) (if (fx>= i 64) acc
-         (let* ((bx (int (mod (/ x (expt 2 i)) 2)))
-                (by (int (mod (/ y (expt 2 i)) 2)))
-                (bz (int (mod (/ z (expt 2 i)) 2)))
-                (bit (fxxor (fxand bx by) (fxand (fxxor bx 1) bz))))
-           (funcall __nl __nl (fx+ i 1) (if (= bit 1) (+ acc (expt 2 i)) acc)))))))
-      (funcall __nl __nl 0 0)))
+  ;; Apply SHA-512's choose operation independently to the two lanes.
+  (def- sha512-ch ((x Word64) (y Word64) (z Word64)) -> Word64
+    (make-word64 (choose32 (word64-hi x) (word64-hi y) (word64-hi z))
+                 (choose32 (word64-lo x) (word64-lo y) (word64-lo z))))
 
-  ;; SHA-512 Maj(x,y,z) bitwise.
-  (def- sha512-maj (x y z)
-    (let* ((x (mod x (expt 2 64)))
-           (y (mod y (expt 2 64)))
-           (z (mod z (expt 2 64)))
-           (__nl (lambda (__nl i acc) (if (fx>= i 64) acc
-         (let* ((bx (int (mod (/ x (expt 2 i)) 2)))
-                (by (int (mod (/ y (expt 2 i)) 2)))
-                (bz (int (mod (/ z (expt 2 i)) 2)))
-                (bit (fxxor (fxxor (fxand bx by) (fxand bx bz)) (fxand by bz))))
-           (funcall __nl __nl (fx+ i 1) (if (= bit 1) (+ acc (expt 2 i)) acc)))))))
-      (funcall __nl __nl 0 0)))
+  ;; Take the majority of three bits in parallel across a lane.
+  (def- majority32 ((x i64) (y i64) (z i64)) -> i64 (fxor (fxand x y) (fxand (fxor x y) z)))
 
-  ;; SHA-512 lowercase sigma0.
-  (def- sha512-s0 (x) (xor3-64 (big-rotr64 x 1) (big-rotr64 x 8) (big-shr64 x 7)))
+  ;; Apply SHA-512's majority operation independently to the two lanes.
+  (def- sha512-maj ((x Word64) (y Word64) (z Word64)) -> Word64
+    (make-word64 (majority32 (word64-hi x) (word64-hi y) (word64-hi z))
+                 (majority32 (word64-lo x) (word64-lo y) (word64-lo z))))
 
-  ;; SHA-512 lowercase sigma1.
-  (def- sha512-s1 (x) (xor3-64 (big-rotr64 x 19) (big-rotr64 x 61) (big-shr64 x 6)))
+  ;; SHA-512 lowercase sigma0 combines shifts used by the message schedule.
+  (def- sha512-s0 ((x Word64)) -> Word64
+    (word64-xor3 (word64-rotr x 1) (word64-rotr x 8) (word64-shr x 7)))
 
-  ;; SHA-512 uppercase Sigma0.
-  (def- sha512-cap-s0 (x) (xor3-64 (big-rotr64 x 28) (big-rotr64 x 34) (big-rotr64 x 39)))
+  ;; SHA-512 lowercase sigma1 combines shifts used by the message schedule.
+  (def- sha512-s1 ((x Word64)) -> Word64
+    (word64-xor3 (word64-rotr x 19) (word64-rotr x 61) (word64-shr x 6)))
 
-  ;; SHA-512 uppercase Sigma1.
-  (def- sha512-cap-s1 (x) (xor3-64 (big-rotr64 x 14) (big-rotr64 x 18) (big-rotr64 x 41)))
+  ;; SHA-512 uppercase Sigma0 mixes the a lane of the compressor.
+  (def- sha512-cap-s0 ((x Word64)) -> Word64
+    (word64-xor3 (word64-rotr x 28) (word64-rotr x 34) (word64-rotr x 39)))
 
-  ;; Read 64-bit big-endian from byte string.
-  (def- get-u64-be ((s str) (i i64))
-    (let ((__nl (lambda (__nl j acc) (if (fx>= j 8) acc
-        (funcall __nl __nl (fx+ j 1) (+ (* acc 256) (byte s (fx+ i j))))))))
-  (funcall __nl __nl 0 0)))
+  ;; SHA-512 uppercase Sigma1 mixes the e lane of the compressor.
+  (def- sha512-cap-s1 ((x Word64)) -> Word64
+    (word64-xor3 (word64-rotr x 14) (word64-rotr x 18) (word64-rotr x 41)))
 
-  ;; Encode 64-bit BigInt as 8 big-endian bytes.
-  (def- put-u64-be (v)
-    (bytes-from-list
-      (let ((__nl (lambda (__nl i acc) (if (fx>= i 8) acc
-          (funcall __nl __nl (fx+ i 1) (cons (int (mod (/ v (expt 2 (fx* i 8))) 256)) acc))))))
-  (funcall __nl __nl 0 nil))))
+  ;; Read a 32-bit word in SHA-512's big-endian wire order.
+  (def- u32-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (u16-be-at s i) 16) (u16-be-at s (fx+ i 2))))
+
+  ;; Read a full packed word without needing an unsigned integer type.
+  (def- get-u64-be ((s str) (i i64)) -> Word64
+    (make-word64 (u32-be-at s i) (u32-be-at s (fx+ i 4))))
 
   ;; SHA-512 round constants.
-  (def- sha512-k () (vec
-    4794697086780616226 8158064640168781261 13096744586834688815 16840607885511220156
-    4131703408338449720 6480981068601479193 10538285296894168987 12329834152419229976
-    15566598209576043074 1334009975649890238 2608012711638119052 6128411473006802146
-    8268148722764581231 9286055187155687089 11230858885718282805 13951009754708518548
-    16472876342353939154 17275323862435702243 1135362057144423861 2597628984639134821
-    3308224258029322869 5365058923640841347 6679025012923562964 8573033837759648693
-    10970295158949994411 12119686244451234320 12683024718118986047 13788192230050041572
-    14330467153632333762 15395433587784984357 489312712824947311 1452737877330783856
-    2861767655752347644 3322285676063803686 5560940570517711597 5996557281743188959
-    7280758554555802590 8532644243296465576 9350256976987008742 10552545826968843579
-    11727347734174303076 12113106623233404929 14000437183269869457 14369950271660146224
-    15101387698204529176 15463397548674623760 17586052441742319658 1182934255886127544
-    1847814050463011016 2177327727835720531 2830643537854262169 3796741975233480872
-    4115178125766777443 5681478168544905931 6601373596472566643 7507060721942968483
-    8399075790359081724 8693463985226723168 9568029438360202098 10144078919501101548
-    10430055236837252648 11840083180663258601 13761210420658862357 14299343276471374635
-    14566680578165727644 15097957966210449927 16922976911328602910 17689382322260857208
-    500013540394364858 748580250866718886 1242879168328830382 1977374033974150939
-    2944078676154940804 3659926193048069267 4368137639120453308 4836135668995329356
-    5532061633213252278 6448918945643986474 6902733635092675308 7801388544844847127))
+  (def- sha512-k () -> (vec Word64) (vec
+    (make-word64 1116352408 3609767458) (make-word64 1899447441 602891725) (make-word64 3049323471 3964484399) (make-word64 3921009573 2173295548)
+    (make-word64 961987163 4081628472) (make-word64 1508970993 3053834265) (make-word64 2453635748 2937671579) (make-word64 2870763221 3664609560)
+    (make-word64 3624381080 2734883394) (make-word64 310598401 1164996542) (make-word64 607225278 1323610764) (make-word64 1426881987 3590304994)
+    (make-word64 1925078388 4068182383) (make-word64 2162078206 991336113) (make-word64 2614888103 633803317) (make-word64 3248222580 3479774868)
+    (make-word64 3835390401 2666613458) (make-word64 4022224774 944711139) (make-word64 264347078 2341262773) (make-word64 604807628 2007800933)
+    (make-word64 770255983 1495990901) (make-word64 1249150122 1856431235) (make-word64 1555081692 3175218132) (make-word64 1996064986 2198950837)
+    (make-word64 2554220882 3999719339) (make-word64 2821834349 766784016) (make-word64 2952996808 2566594879) (make-word64 3210313671 3203337956)
+    (make-word64 3336571891 1034457026) (make-word64 3584528711 2466948901) (make-word64 113926993 3758326383) (make-word64 338241895 168717936)
+    (make-word64 666307205 1188179964) (make-word64 773529912 1546045734) (make-word64 1294757372 1522805485) (make-word64 1396182291 2643833823)
+    (make-word64 1695183700 2343527390) (make-word64 1986661051 1014477480) (make-word64 2177026350 1206759142) (make-word64 2456956037 344077627)
+    (make-word64 2730485921 1290863460) (make-word64 2820302411 3158454273) (make-word64 3259730800 3505952657) (make-word64 3345764771 106217008)
+    (make-word64 3516065817 3606008344) (make-word64 3600352804 1432725776) (make-word64 4094571909 1467031594) (make-word64 275423344 851169720)
+    (make-word64 430227734 3100823752) (make-word64 506948616 1363258195) (make-word64 659060556 3750685593) (make-word64 883997877 3785050280)
+    (make-word64 958139571 3318307427) (make-word64 1322822218 3812723403) (make-word64 1537002063 2003034995) (make-word64 1747873779 3602036899)
+    (make-word64 1955562222 1575990012) (make-word64 2024104815 1125592928) (make-word64 2227730452 2716904306) (make-word64 2361852424 442776044)
+    (make-word64 2428436474 593698344) (make-word64 2756734187 3733110249) (make-word64 3204031479 2999351573) (make-word64 3329325298 3815920427)
+    (make-word64 3391569614 3928383900) (make-word64 3515267271 566280711) (make-word64 3940187606 3454069534) (make-word64 4118630271 4000239992)
+    (make-word64 116418474 1914138554) (make-word64 174292421 2731055270) (make-word64 289380356 3203993006) (make-word64 460393269 320620315)
+    (make-word64 685471733 587496836) (make-word64 852142971 1086792851) (make-word64 1017036298 365543100) (make-word64 1126000580 2618297676)
+    (make-word64 1288033470 3409855158) (make-word64 1501505948 4234509866) (make-word64 1607167915 987167468) (make-word64 1816402316 1246189591)))
 
   ;; SHA-512 initial hash values.
-  (def- sha512-h0 () (vec
-    7640891576956012808 13503953896175478587 4354685564936845355 11912009170470909681
-    5840696475078001361 11170449401992604703 2270897969802886507 6620516959819538809))
+  (def- sha512-h0 () -> (vec Word64) (vec
+    (make-word64 1779033703 4089235720) (make-word64 3144134277 2227873595) (make-word64 1013904242 4271175723) (make-word64 2773480762 1595750129)
+    (make-word64 1359893119 2917565137) (make-word64 2600822924 725511199) (make-word64 528734635 4215389547) (make-word64 1541459225 327033209)))
 
   ;; Pad message for SHA-512.
-  (def- sha512-pad ((msg str))
+  (def- sha512-pad ((msg str)) -> str
     (let* ((ml (len msg))
            (ml-bits (* ml 8))
            (padded (cat msg (bytes-byte 128)))
@@ -523,92 +635,82 @@
            (rem (mod pl 128))
            (zeros-needed (if (fx> (int rem) 112) (fx- 240 (int rem)) (fx- 112 (int rem))))
            (padded (cat padded (zero-bytes zeros-needed)))
-           (padded (cat padded (put-u64-be 0) (put-u64-be ml-bits))))
+           (padded (cat padded (bytes-u64 0) (bytes-u32-be (/ ml-bits 4294967296)) (bytes-u32-be (mod ml-bits 4294967296)))))
       padded))
 
-  ;; Process one SHA-512 block (128 bytes).
-  (def- sha512-block ((blk str) (h vec))
-    (let* ((k (sha512-k))
-           (w
-             (let ((__nl
-                     (lambda (__nl i wv)
-                       (cond
-                         ((fx>= i 80) wv)
-                         ((fx< i 16)
-                          (funcall __nl __nl (fx+ i 1) (put wv i (get-u64-be blk (fx* i 8)))))
-                         (t
-                          (let* ((w2 (at wv (fx- i 2)))
-                                 (w7 (at wv (fx- i 7)))
-                                 (w15 (at wv (fx- i 15)))
-                                 (w16 (at wv (fx- i 16)))
-                                 (val (big-mask64 (+ (sha512-s1 w2) (+ w7 (+ (sha512-s0 w15) w16))))))
-                            (funcall __nl __nl (fx+ i 1) (put wv i val))))))))
-               (funcall __nl __nl 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))))
-           (__nl (lambda (__nl i a b c d e f g hh) (if (fx>= i 80)
-         (vec (big-mask64 (+ (at h 0) a)) (big-mask64 (+ (at h 1) b))
-              (big-mask64 (+ (at h 2) c)) (big-mask64 (+ (at h 3) d))
-              (big-mask64 (+ (at h 4) e)) (big-mask64 (+ (at h 5) f))
-              (big-mask64 (+ (at h 6) g)) (big-mask64 (+ (at h 7) hh)))
-         (let* ((t1 (big-mask64 (+ hh (+ (sha512-cap-s1 e) (+ (sha512-ch e f g) (+ (at k i) (at w i)))))))
-                (t2 (big-mask64 (+ (sha512-cap-s0 a) (sha512-maj a b c)))))
-           (funcall __nl __nl (fx+ i 1) (big-mask64 (+ t1 t2)) a b c
-                 (big-mask64 (+ d t1)) e f g))))))
-      (funcall __nl __nl 0 (at h 0) (at h 1) (at h 2) (at h 3) (at h 4) (at h 5) (at h 6) (at h 7))))
+  ;; Fill the 80-word message schedule, with the first 16 words loaded from the block.
+  (def- sha512-schedule ((msg str) (off i64) (i i64) (w (vec Word64))) -> (vec Word64)
+    (if (fx= i 80) w
+      (let ((x (if (fx< i 16) (get-u64-be msg (fx+ off (fx* i 8)))
+                 (word64-add (word64-add (sha512-s1 (at w (fx- i 2))) (at w (fx- i 7)))
+                             (word64-add (sha512-s0 (at w (fx- i 15))) (at w (fx- i 16)))))))
+        (sha512-schedule msg off (fx+ i 1) (put w i x)))))
 
-  ;; Compute SHA-512 hash (64-byte raw digest).
-  (def sha512 ((msg str))
-    (let* ((padded (sha512-pad msg))
-           (nblocks (/ (len padded) 128))
-           (__nl (lambda (__nl i h) (if (fx>= i nblocks)
-         (bytes-concat
-           (let ((__nl (lambda (__nl j acc) (if (fx>= j 8) (reverse acc)
-               (funcall __nl __nl (fx+ j 1) (cons (put-u64-be (at h j)) acc))))))
- (funcall __nl __nl 0 nil)))
-         (funcall __nl __nl (fx+ i 1) (sha512-block (sub padded (fx* i 128) (fx* (fx+ i 1) 128)) h))))))
-      (funcall __nl __nl 0 (sha512-h0))))
+  ;; Compress 80 rounds, then add the chaining state modulo 2^64.
+  (def- sha512-rounds ((k (vec Word64)) (w (vec Word64)) (h (vec Word64)) (i i64)
+                       (a Word64) (b Word64) (c Word64) (d Word64) (e Word64) (f Word64) (g Word64) (hh Word64)) -> (vec Word64)
+    (if (fx= i 80)
+      (vec (word64-add (at h 0) a) (word64-add (at h 1) b) (word64-add (at h 2) c) (word64-add (at h 3) d)
+           (word64-add (at h 4) e) (word64-add (at h 5) f) (word64-add (at h 6) g) (word64-add (at h 7) hh))
+      (let* ((t1 (word64-add (word64-add (word64-add hh (sha512-cap-s1 e)) (sha512-ch e f g))
+                            (word64-add (at k i) (at w i))))
+             (t2 (word64-add (sha512-cap-s0 a) (sha512-maj a b c))))
+        (sha512-rounds k w h (fx+ i 1) (word64-add t1 t2) a b c (word64-add d t1) e f g))))
 
-  ;; Ed25519 prime (same as X25519).
-  (def- ed-p () (x25519-p))
+  ;; Walk SHA-512 blocks without copying a block or rebuilding round constants.
+  (def- sha512-loop ((msg str) (off i64) (k (vec Word64)) (h (vec Word64))) -> str
+    (if (fx>= off (len msg))
+      (cat (word64-be (at h 0)) (word64-be (at h 1)) (word64-be (at h 2)) (word64-be (at h 3))
+           (word64-be (at h 4)) (word64-be (at h 5)) (word64-be (at h 6)) (word64-be (at h 7)))
+      (let* ((z (make-word64 0 0))
+             (w (sha512-schedule msg off 0 (vec z z z z z z z z z z z z z z z z z z z z
+                      z z z z z z z z z z z z z z z z z z z z
+                      z z z z z z z z z z z z z z z z z z z z
+                      z z z z z z z z z z z z z z z z z z z z))))
+        (sha512-loop msg (fx+ off 128) k
+          (sha512-rounds k w h 0 (at h 0) (at h 1) (at h 2) (at h 3) (at h 4) (at h 5) (at h 6) (at h 7))))))
+
+  ;; Compute the raw, 64-byte SHA-512 digest.
+  (def sha512 ((msg str)) -> str
+    (sha512-loop (sha512-pad msg) 0 (sha512-k) (sha512-h0)))
+
+  ;; Twice the Edwards constant, used in the extended-coordinate addition formula.
+  (def- ed-d2 () -> Field (i64-vec-from-list (list 61785 4953 108261 56698 15125 54292 98386 24577 62417 31095 25504 105699 93695 52962 36891)))
 
   ;; Ed25519 curve constant d = -121665 / 121666 mod p.
-  (def- ed-d () 37095705934669439343138083508754565189542113879843219016388785533085940283555)
+  (def- ed-d () -> Field (i64-vec-from-list (list 96419 68012 54130 93885 7562 27146 114729 77824 96744 15547 78288 118385 46847 92017 83981)))
 
   ;; Ed25519 group order L.
-  (def- ed-L () 7237005577332262213973186563042994240857116359379907606001950938285454250989)
+  (defmacro ed-L () 7237005577332262213973186563042994240857116359379907606001950938285454250989)
 
   ;; Ed25519 base point y coordinate (4/5 mod p).
-  (def- ed-By () 46316835694926478169428394003475163141307993866256225615783033603165251855960)
+  (def- ed-By () -> Field (i64-vec-from-list (list 26200 78643 104857 52428 26214 78643 104857 52428 26214 78643 104857 52428 26214 78643 104857)))
 
-  ;; Recover x from y for Ed25519.
-  (def- ed-recover-x (y)
-    (let* ((y2 (fp-mul y y))
-           (num (fp-sub y2 1))
-           (den (fp-add (fp-mul (ed-d) y2) 1))
-           (x2 (fp-mul num (fp-inv den)))
-           (x (fp-pow x2 (/ (+ (ed-p) 3) 8)))
-           (x (if (not (= (fp-mul x x) x2))
-                (fp-mul x (fp-pow 2 (/ (- (ed-p) 1) 4)))
-                x))
-           (x (if (= (mod x 2) 1) (fp-sub (ed-p) x) x)))
-      x))
+  ;; RFC 8032 square root of -1, used when the first root candidate has the opposite square.
+  (def- ed-sqrt-minus-one () -> Field
+    (i64-vec-from-list (list 41136 107783 100041 71837 65095 13673 68704 85598 130007 19614 54080 123237 64541 74754 44556)))
+
+  ;; Compute v^((p-5)/8) using 251 squares and 11 general products.
+  (def- ed-pow22523 ((v Field)) -> Field
+    (fp-mul (fp-squares (car (fp-chain250 v)) 2) v))
 
   ;; Ed25519 base point x coordinate.
-  (def- ed-Bx () 15112221349535400772501151409588531511454012693041857206046113283949847762202)
+  (def- ed-Bx () -> Field (i64-vec-from-list (list 120090 18322 101208 22826 23163 66729 45853 47314 120540 71934 10552 32728 55013 112286 34212)))
 
   ;; Ed25519 base point in extended coordinates (x, y, z, t).
-  (def- ed-B () (list (ed-Bx) (ed-By) 1 (fp-mul (ed-Bx) (ed-By))))
+  (def- ed-B () -> (list Field) (list (ed-Bx) (ed-By) (fp-small 1) (fp-mul (ed-Bx) (ed-By))))
 
   ;; Ed25519 identity point.
-  (def- ed-identity () (list 0 1 1 0))
+  (def- ed-identity () -> (list Field) (list (fp-small 0) (fp-small 1) (fp-small 1) (fp-small 0)))
 
   ;; Ed25519 extended point addition.
-  (def- ed-point-add (p1 p2)
+  (def- ed-point-add ((p1 (list Field)) (p2 (list Field))) -> (list Field)
     (let* ((x1 (nth 0 p1)) (y1 (nth 1 p1)) (z1 (nth 2 p1)) (t1 (nth 3 p1))
            (x2 (nth 0 p2)) (y2 (nth 1 p2)) (z2 (nth 2 p2)) (t2 (nth 3 p2))
            (a (fp-mul (fp-sub y1 x1) (fp-sub y2 x2)))
            (b (fp-mul (fp-add y1 x1) (fp-add y2 x2)))
-           (c (fp-mul (fp-mul 2 (fp-mul (ed-d) t1)) t2))
-           (dd (fp-mul 2 (fp-mul z1 z2)))
+           (c (fp-mul (ed-d2) (fp-mul t1 t2)))
+           (zz (fp-mul z1 z2)) (dd (fp-add zz zz))
            (e (fp-sub b a))
            (f (fp-sub dd c))
            (g (fp-add dd c))
@@ -619,73 +721,77 @@
            (z3 (fp-mul f g)))
       (list x3 y3 z3 t3)))
 
-  ;; Ed25519 scalar multiplication via double-and-add.
-  (def- ed-scalarmult (scalar point)
-    (let ((__nl (lambda (__nl i acc) (if (fx< i 0) acc
-        (let* ((acc2 (ed-point-add acc acc))
-               (bit (int (mod (/ scalar (expt 2 i)) 2)))
-               (acc2 (if (= bit 1) (ed-point-add acc2 point) acc2)))
-          (funcall __nl __nl (fx- i 1) acc2))))))
-  (funcall __nl __nl 255 (ed-identity))))
+  ;; Double and add using direct byte indexing; secret scalars are still variable-time.
+  (def- ed-scalarmult-loop ((scalar str) (point (list Field)) (i i64) (acc (list Field))) -> (list Field)
+    (if (fx< i 0) acc
+      (let* ((acc2 (ed-point-add acc acc))
+             (next (if (fx= (scalar-bit scalar i) 1) (ed-point-add acc2 point) acc2)))
+        (ed-scalarmult-loop scalar point (fx- i 1) next))))
+
+  ;; Multiply an extended point by an exact scalar without per-bit BigInt division.
+  (def- ed-scalarmult ((scalar str) (point (list Field))) -> (list Field)
+    (ed-scalarmult-loop scalar point 255 (ed-identity)))
 
   ;; Encode Ed25519 point to 32 bytes.
-  (def- ed-encode-point (pt)
+  (def- ed-encode-point ((pt (list Field))) -> str
     (let* ((x (nth 0 pt)) (y (nth 1 pt)) (z (nth 2 pt))
            (zi (fp-inv z))
-           (xn (fp-mul x zi))
+           (xn (fp-to-bytes (fp-mul x zi)))
            (yn (fp-mul y zi))
-           (enc (bigint-to-bytes32 yn)))
-      (if (= (mod xn 2) 1)
+           (enc (fp-to-bytes yn)))
+      (if (fx= (fxand (byte xn 0) 1) 1)
         (cat (sub enc 0 31) (bytes-byte (fxor (byte enc 31) 128)))
         enc)))
 
   ;; Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.
-  (def- ed-decode-point ((s str))
-    (let* ((y (bytes32-to-bigint (cat (sub s 0 31) (bytes-byte (fxand (byte s 31) 127)))))
-           (x-sign (fxand (byte s 31) 128)))
-      (if (>= y (ed-p))
+  (def- ed-decode-point ((s str)) -> (? (list Field))
+    (let* ((raw-y (cat (sub s 0 31) (bytes-byte (fxand (byte s 31) 127))))
+           (y (fp-load raw-y 0 (i64-vec-make 15 0))) (x-sign (fxand (byte s 31) 128)))
+      (if (not (equal raw-y (fp-to-bytes y)))
         nil
         (let* ((y2 (fp-mul y y))
-               (num (fp-sub y2 1))
-               (den (fp-add (fp-mul (ed-d) y2) 1))
-               (x2 (fp-mul num (fp-inv den)))
-               (x (fp-pow x2 (/ (+ (ed-p) 3) 8)))
-               (x (if (not (= (fp-mul x x) x2))
-                    (fp-mul x (fp-pow 2 (/ (- (ed-p) 1) 4)))
-                    x)))
+               (num (fp-sub y2 (fp-small 1)))
+               (den (fp-add (fp-mul (ed-d) y2) (fp-small 1)))
+               (v2 (fp-mul den den)) (v3 (fp-mul v2 den)) (v7 (fp-mul (fp-mul v3 v3) den))
+               (x (fp-mul (fp-mul num v3) (ed-pow22523 (fp-mul num v7))))
+               (check (fp-mul den (fp-mul x x)))
+               (x (cond ((fp-eq check num) x)
+                        ((fp-eq check (fp-sub (fp-small 0) num)) (fp-mul x (ed-sqrt-minus-one)))
+                        (t nil))))
           (cond
-            ((not (= (fp-mul x x) x2)) nil)
-            ((and (= x 0) (not (= x-sign 0))) nil)
+            ((null x) nil)
+            ((and (fp-eq x (fp-small 0)) (not (= x-sign 0))) nil)
             (t
              (let ((x (cond
-                        ((and (= (mod x 2) 0) (not (= x-sign 0))) (fp-sub (ed-p) x))
-                        ((and (= (mod x 2) 1) (= x-sign 0)) (fp-sub (ed-p) x))
+                        ((and (fx= (fxand (byte (fp-to-bytes x) 0) 1) 0) (not (= x-sign 0))) (fp-sub (fp-small 0) x))
+                        ((and (fx= (fxand (byte (fp-to-bytes x) 0) 1) 1) (= x-sign 0)) (fp-sub (fp-small 0) x))
                         (t x))))
-               (list x y 1 (fp-mul x y)))))))))
+               (list x y (fp-small 1) (fp-mul x y)))))))))
 
   ;; Expand Ed25519 secret: returns (cons scalar prefix).
-  (def- ed-expand-secret ((seed str))
+  (def- ed-expand-secret ((seed str)) -> (pair str str)
     (let* ((h (sha512 seed))
            (a-bytes (sub h 0 32))
            (b0 (fxand (byte a-bytes 0) 248))
            (b31 (fxor (fxand (byte a-bytes 31) 63) 64))
-           (a (bytes32-to-bigint (cat (bytes-byte b0) (sub a-bytes 1 31) (bytes-byte b31)))))
+           (a (cat (bytes-byte b0) (sub a-bytes 1 31) (bytes-byte b31))))
       (cons a (sub h 32 64))))
 
   ;; Compute Ed25519 public key from seed.
-  (def- ed25519-pubkey ((seed str))
+  (def- ed25519-pubkey ((seed str)) -> str
     (let* ((expanded (ed-expand-secret seed))
            (a (car expanded)))
       (ed-encode-point (ed-scalarmult a (ed-B)))))
 
-  ;; Reduce 64-byte hash mod L.
-  (def- ed-hash-to-scalar ((h str))
-    (let ((__nl (lambda (__nl i acc) (if (fx< i 0) (mod acc (ed-L))
-        (funcall __nl __nl (fx- i 1) (+ (* acc 256) (byte h i)))))))
-  (funcall __nl __nl 63 0)))
+  ;; Reduce the 64-byte little-endian hash modulo the group order.
+  (def- ed-hash-to-scalar ((h str)) -> str
+    (exact-to-bytes32 (mod (+ (bytes32-to-exact (sub h 0 32))
+            (* 115792089237316195423570985008687907853269984665640564039457584007913129639936
+               (bytes32-to-exact (sub h 32 64)))) (ed-L))))
 
   ;; Sign a message with Ed25519 (returns 64-byte signature).
-  (def ed25519-sign ((seed str) (msg str))
+  (def ed25519-sign ((seed str) (msg str)) -> str
+    (if (not (fx= (len seed) 32)) (error "Ed25519 requires a 32-byte seed")
     (let* ((expanded (ed-expand-secret seed))
            (a (car expanded))
            (prefix (cdr expanded))
@@ -695,62 +801,60 @@
            (r-enc (ed-encode-point (ed-scalarmult r-sc (ed-B))))
            (k-hash (sha512 (cat r-enc pub msg)))
            (k (ed-hash-to-scalar k-hash))
-           (sv (mod (+ r-sc (* k a)) (ed-L))))
-      (cat r-enc (bigint-to-bytes32 sv))))
+           (sv (exact-to-bytes32 (mod (+ (bytes32-to-exact r-sc)
+                         (* (bytes32-to-exact k) (bytes32-to-exact a))) (ed-L)))))
+      (cat r-enc sv))))
 
-  ;; Verify Ed25519 signature with strict validation.
-  (def ed25519-verify ((pub str) (msg str) (sig str))
-    (if (or (not (fx= (len pub) 32)) (not (fx= (len sig) 64)))
-      nil
-      (let* ((R-bytes (sub sig 0 32))
-             (sv (bytes32-to-bigint (sub sig 32 64))))
-        (if (or (< sv 0) (>= sv (ed-L)))
-          nil
-          (let* ((R-pt (ed-decode-point R-bytes))
-                 (A-pt (ed-decode-point pub)))
-            (cond
-              ((or (null R-pt) (null A-pt)) nil)
-              ((and (= (nth 0 A-pt) 0) (= (nth 1 A-pt) 1)) nil)
-              (t
-               (let ((cofactor-enc (ed-encode-point (ed-scalarmult 8 A-pt))))
-                 (if (equal cofactor-enc (ed-encode-point (ed-identity))) nil
-                   (let* ((k-hash (sha512 (cat R-bytes pub msg)))
-                          (k (ed-hash-to-scalar k-hash))
-                          (sB (ed-scalarmult sv (ed-B)))
-                          (kA (ed-scalarmult k A-pt))
-                          (RkA (ed-point-add R-pt kA))
-                          (lhs (ed-encode-point sB))
-                          (rhs (ed-encode-point RkA)))
-                     (equal lhs rhs)))))))))))
+  ;; Three doublings detect pure torsion without a 256-step multiplication or affine encoding.
+  (def- ed-small-order ((p (list Field))) -> bool
+    (let* ((q (ed-point-add p p)) (q (ed-point-add q q)) (q (ed-point-add q q)))
+      (and (fp-eq (nth 0 q) (fp-small 0)) (fp-eq (nth 1 q) (nth 2 q)))))
+
+  ;; Compare two extended points projectively without computing two field inverses.
+  (def- ed-point-eq ((a (list Field)) (b (list Field))) -> bool
+    (let ((az (nth 2 a)) (bz (nth 2 b)))
+      (and (fp-eq (fp-mul (nth 0 a) bz) (fp-mul (nth 0 b) az))
+           (fp-eq (fp-mul (nth 1 a) bz) (fp-mul (nth 1 b) az)))))
+
+  ;; Verify the exact (uncofactored) RFC 8032 equation using canonical inputs and rejecting torsion-only points.
+  (def ed25519-verify ((pub str) (msg str) (sig str)) -> bool
+    (if (or (not (fx= (len pub) 32)) (not (fx= (len sig) 64))) nil
+      (let ((sv (sub sig 32 64)))
+        (if (>= (bytes32-to-exact sv) (ed-L)) nil
+          (let* ((r-bytes (sub sig 0 32)) (r (ed-decode-point r-bytes)) (a (ed-decode-point pub)))
+            (if (or (null r) (null a) (ed-small-order r) (ed-small-order a)) nil
+              (let* ((k (ed-hash-to-scalar (sha512 (cat r-bytes pub msg))))
+                     (sb (ed-scalarmult sv (ed-B))) (ka (ed-scalarmult k a)))
+                (ed-point-eq sb (ed-point-add r ka)))))))))
 
   ;; ============================================================
   ;; 5. Self-Signed X.509v3 Ed25519 Certificate
   ;; ============================================================
 
   ;; DER encode length.
-  (def- der-length ((n i64))
+  (def- der-length ((n i64)) -> str
     (cond
       ((fx< n 128) (bytes-byte n))
       ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
       (t (cat (bytes-byte 130) (bytes-u16-be n)))))
 
   ;; DER wrap content with tag.
-  (def- der-wrap ((tag i64) (content str))
+  (def- der-wrap ((tag i64) (content str)) -> str
     (cat (bytes-byte tag) (der-length (len content)) content))
 
   ;; DER SEQUENCE.
-  (def- der-seq (content) (der-wrap 48 content))
+  (def- der-seq ((content str)) -> str (der-wrap 48 content))
 
   ;; DER BIT STRING with 0 unused bits.
-  (def- der-bitstring ((content str))
+  (def- der-bitstring ((content str)) -> str
     (der-wrap 3 (cat (bytes-byte 0) content)))
 
   ;; Ed25519 OID: 1.3.101.112.
-  (def- ed25519-oid () (cat (bytes-byte 6) (bytes-byte 3) (bytes-byte 43) (bytes-byte 101) (bytes-byte 112)))
+  (def- ed25519-oid () -> str (cat (bytes-byte 6) (bytes-byte 3) (bytes-byte 43) (bytes-byte 101) (bytes-byte 112)))
 
   ;; Build self-signed Ed25519 X.509v3 cert. Returns (cons cert-der priv-seed).
-  (def acr-tls-self-signed-cert () !fs-ro
-    (let* ((seed (random-bytes 32))
+  (def acr-tls-self-signed-cert () -> (pair str str) !fs-ro
+    (let* ((seed (random32))
            (pub (ed25519-pubkey seed))
            (version (der-wrap 160 (der-wrap 2 (bytes-byte 2))))
            (serial (der-wrap 2 (bytes-byte 1)))
@@ -768,61 +872,151 @@
   ;; 6. TLS 1.3 Record Layer & Handshake
   ;; ============================================================
 
-  ;; Write a TLS plaintext record to fd.
-  (def- tls-write-record ((fd i64) (ct i64) (body str)) !io
-    (let ((hdr (cat (bytes-byte ct) (bytes-byte 3) (bytes-byte 3) (bytes-u16-be (len body)))))
-      (acr-tcp-write fd (cat hdr body) 10000)))
+  ;; Record tuple preserves the exact transmitted header for AEAD additional data.
+  (type TLSRecord (tuple i64 str str))
 
-  ;; Build nonce by XORing IV with sequence number.
-  (def- tls-nonce ((iv str) (seq i64))
-    (let ((seq-bytes (cat (zero-bytes 4) (bytes-u64-be seq))))
-      (bytes-xor iv seq-bytes)))
+  ;; Opaque application traffic state; use only the latest returned state for each socket.
+  (struct TLSConnection
+    (fd i64) (client bool) (c-key str) (c-iv str) (s-key str) (s-iv str) (c-seq Word64) (s-seq Word64))
 
-  ;; Write an encrypted TLS 1.3 record.
-  (def- tls-write-enc ((fd i64) (key str) (iv str) (seq i64) (ct i64) (body str)) !io
-    (let* ((inner (cat body (bytes-byte ct)))
-           (nonce (tls-nonce iv seq))
-           (enc-len (fx+ (len inner) 16))
-           (aad (cat (bytes-byte 23) (bytes-byte 3) (bytes-byte 3) (bytes-u16-be enc-len)))
-           (encrypted (aead-encrypt key nonce aad inner)))
-      (acr-tcp-write fd (cat aad encrypted) 10000)))
+  ;; One reassembled handshake message, unconsumed data, and the next record sequence number.
+  (type TLSHandshake (tuple str str Word64))
 
-  ;; Tail-recursive helper reading exact remaining bytes from fd.
-  (def- tcp-read-exact-loop ((fd i64) (remaining i64) (timeout-ms i64) (acc str)) !io
-    (if (fx<= remaining 0)
-      acc
+  ;; Build one record header, shared by framing and AEAD.
+  (def- tls-header ((ct i64) (n i64)) -> str
+    (cat (bytes-byte ct) (bytes-byte 3) (bytes-byte 3) (bytes-u16-be n)))
+
+  ;; Write a bounded nonempty TLSPlaintext record.
+  (def- tls-write-record ((fd i64) (ct i64) (body str)) -> (? i64) !io
+    (if (or (fx= (len body) 0) (fx> (len body) 16384)) nil
+      (acr-tcp-write fd (cat (tls-header ct (len body)) body) 10000)))
+
+  ;; Leave the final sequence number unused; this implementation does not negotiate a key update.
+  (def- tls-seq-ok ((seq Word64)) -> bool
+    (not (and (fx= (word64-hi seq) 4294967295) (fx= (word64-lo seq) 4294967295))))
+
+  ;; Advance one record after checking the sequence is not exhausted.
+  (def- tls-seq-next ((seq Word64)) -> Word64
+    (word64-add seq (make-word64 0 1)))
+
+  ;; The first record at each encryption level uses the all-zero sequence number.
+  (def- tls-seq-zero () -> Word64 (make-word64 0 0))
+
+  ;; XOR the 96-bit IV with four zero bytes followed by the network-order sequence number.
+  (def- tls-nonce ((iv str) (seq Word64)) -> str
+    (bytes-xor iv (cat (bytes-u32 0) (word64-be seq))))
+
+  ;; Encrypt a bounded TLSInnerPlaintext and authenticate the exact outer header.
+  (def- tls-write-enc ((fd i64) (key str) (iv str) (seq Word64) (ct i64) (body str)) -> (? i64) !io
+    (if (or (not (tls-seq-ok seq)) (fx> (len body) 16384)) nil
+      (let* ((inner (cat body (bytes-byte ct)))
+             (aad (tls-header 23 (fx+ (len inner) 16)))
+             (encrypted (aead-encrypt key (tls-nonce iv seq) aad inner)))
+        (acr-tcp-write fd (cat aad encrypted) 10000))))
+
+  ;; Collect exact bytes without repeatedly copying partial reads.
+  (def- tcp-read-exact-loop ((fd i64) (remaining i64) (timeout-ms i64) (acc (list str))) -> (? str) !io
+    (if (fx<= remaining 0) (bytes-concat (reverse acc))
       (let ((chunk (acr-tcp-read fd remaining timeout-ms)))
-        (if (or (null chunk) (equal chunk ""))
-          nil
-          (tcp-read-exact-loop fd (fx- remaining (len chunk)) timeout-ms (cat acc chunk))))))
+        (if (or (null chunk) (equal chunk "")) nil
+          (tcp-read-exact-loop fd (fx- remaining (len chunk)) timeout-ms (cons chunk acc))))))
 
-  ;; Read exactly n bytes from fd.
-  (def- tcp-read-exact ((fd i64) (n i64) (timeout-ms i64)) !io
-    (tcp-read-exact-loop fd n timeout-ms ""))
+  ;; Check the framing bounds before allocating or reading an untrusted record body.
+  (def- tls-record-header-ok ((hdr str)) -> bool
+    (if (not (fx= (len hdr) 5)) nil
+      (let ((ct (byte hdr 0)) (n (u16-be-at hdr 3)))
+        (cond
+          ((fx= ct 20) (fx= n 1))
+          ((fx= ct 21) (fx= n 2))
+          ((fx= ct 22) (and (fx> n 0) (fx<= n 16384)))
+          ((fx= ct 23) (and (fx= (u16-be-at hdr 1) 771) (fx>= n 17) (fx<= n 16640)))
+          (t nil)))))
 
-  ;; Read one TLS record. Returns (cons content-type body) or nil.
-  (def- tls-read-record ((fd i64) (timeout-ms i64)) !io
-    (let ((hdr (tcp-read-exact fd 5 timeout-ms)))
-      (if (null hdr) nil
-        (let* ((ct (byte hdr 0))
-               (rec-len (u16-be-at hdr 3))
-               (body (tcp-read-exact fd rec-len timeout-ms)))
-          (if (null body) nil (cons ct body))))))
+  ;; Read exactly one bounded record, retaining the original five header bytes.
+  (def- tls-read-record ((fd i64) (timeout-ms i64)) -> (? TLSRecord) !io
+    (let ((hdr (tcp-read-exact-loop fd 5 timeout-ms nil)))
+      (if (or (null hdr) (not (tls-record-header-ok hdr))) nil
+        (let ((body (tcp-read-exact-loop fd (u16-be-at hdr 3) timeout-ms nil)))
+          (if (null body) nil (vec (byte hdr 0) hdr body))))))
 
-  ;; Decrypt a TLS 1.3 encrypted record. Returns (cons inner-ct plaintext) or nil.
-  (def- tls-decrypt-record ((body str) (key str) (iv str) (seq i64))
-    (let* ((nonce (tls-nonce iv seq))
-           (aad (cat (bytes-byte 23) (bytes-byte 3) (bytes-byte 3) (bytes-u16-be (len body))))
-           (inner (aead-decrypt key nonce aad body)))
-      (if (null inner) nil
-        (let ((__nl (lambda (__nl i) (if (fx< i 0) nil
-            (let ((b (byte inner i)))
-              (if (= b 0) (funcall __nl __nl (fx- i 1))
-                (cons b (sub inner 0 i))))))))
-  (funcall __nl __nl (fx- (len inner) 1))))))
+  ;; Search only the padding suffix for the nonzero inner type; all-zero inner records are invalid.
+  (def- tls-strip-inner ((inner str) (i i64)) -> (? (pair i64 str))
+    (if (fx< i 0) nil
+      (let ((ct (byte inner i)))
+        (cond
+          ((fx= ct 0) (tls-strip-inner inner (fx- i 1)))
+          ((or (fx> i 16384) (and (not (fx= ct 23)) (fx= i 0))) nil)
+          ((or (fx= ct 21) (fx= ct 22) (fx= ct 23)) (cons ct (sub inner 0 i)))
+          (t nil)))))
+
+  ;; Authenticate and decode one encrypted record, including its exact wire header.
+  (def- tls-decrypt-record ((rec TLSRecord) (key str) (iv str) (seq Word64)) -> (? (pair i64 str))
+    (if (or (not (fx= (at rec 0) 23)) (not (tls-seq-ok seq))) nil
+      (let ((inner (aead-decrypt key (tls-nonce iv seq) (at rec 1) (at rec 2))))
+        (if (or (null inner) (fx> (len inner) 16385)) nil
+          (tls-strip-inner inner (fx- (len inner) 1))))))
+
+  ;; Drop exactly the compatibility-mode CCS defined by RFC 8446, during the handshake only.
+  (def- tls-dummy-ccs ((rec TLSRecord)) -> bool
+    (and (fx= (at rec 0) 20) (fx= (byte (at rec 2) 0) 1)))
+
+  ;; Read one handshake fragment under the current traffic keys (empty key means plaintext).
+  (def- tls-read-hs-fragment ((fd i64) (timeout-ms i64) (key str) (iv str)
+                              (seq Word64) (allow-ccs bool)) -> (? (pair Word64 str)) !io
+    (let ((rec (tls-read-record fd timeout-ms)))
+      (cond
+        ((null rec) nil)
+        ((and allow-ccs (tls-dummy-ccs rec)) (tls-read-hs-fragment fd timeout-ms key iv seq allow-ccs))
+        ((equal key "") (if (fx= (at rec 0) 22) (cons seq (at rec 2)) nil))
+        (t
+         (let ((dec (tls-decrypt-record rec key iv seq)))
+           (if (and (not (null dec)) (fx= (car dec) 22)) (cons (tls-seq-next seq) (cdr dec)) nil))))))
+
+  ;; Gather a known-length handshake body, copying all fragments only once at completion.
+  (def- tls-gather-hs ((fd i64) (timeout-ms i64) (key str) (iv str) (seq Word64)
+                       (want i64) (acc (list str)) (allow-ccs bool)) -> (? TLSHandshake) !io
+    (let ((part (tls-read-hs-fragment fd timeout-ms key iv seq allow-ccs)))
+      (if (null part) nil
+        (let* ((seq (car part)) (body (cdr part)) (n (len body)))
+          (if (fx< n want)
+            (tls-gather-hs fd timeout-ms key iv seq (fx- want n) (cons body acc) allow-ccs)
+            (vec (bytes-concat (reverse (cons (sub body 0 want) acc))) (sub body want n) seq))))))
+
+  ;; Reassemble one expected message across record boundaries, with a 256 KiB message cap.
+  (def- tls-read-hs ((fd i64) (timeout-ms i64) (key str) (iv str) (seq Word64) (buf str)
+                     (expected-type i64) (allow-ccs bool)) -> (? TLSHandshake) !io
+    (let ((n (len buf)))
+      (cond
+        ((and (fx> n 0) (not (fx= (byte buf 0) expected-type))) nil)
+        ((fx< n 4)
+         (let ((part (tls-read-hs-fragment fd timeout-ms key iv seq allow-ccs)))
+           (if (null part) nil
+             (tls-read-hs fd timeout-ms key iv (car part) (cat buf (cdr part)) expected-type allow-ccs))))
+        (t
+         (let ((end (fx+ 4 (u24-be-at buf 1))))
+           (cond
+             ((fx> end 262144) nil)
+             ((fx>= n end) (vec (sub buf 0 end) (sub buf end n) seq))
+             (t (tls-gather-hs fd timeout-ms key iv seq (fx- end n) (list buf) allow-ccs))))))))
+
+  ;; Bound an outgoing record to at most 16 KiB of source bytes.
+  (def- tls-chunk-end ((data str) (off i64)) -> i64
+    (let ((end (fx+ off 16384))) (if (fx< end (len data)) end (len data))))
+
+  ;; Send a handshake message in one or more encrypted TLS records, returning the next sequence.
+  (def- tls-write-hs ((fd i64) (key str) (iv str) (seq Word64) (msg str) (off i64)) -> (? Word64) !io
+    (if (fx= off (len msg)) seq
+      (let ((end (tls-chunk-end msg off)))
+        (if (null (tls-write-enc fd key iv seq 22 (sub msg off end))) nil
+          (tls-write-hs fd key iv (tls-seq-next seq) msg end)))))
+
+  ;; Close an unsuccessful handshake exactly once and return failure to its owner.
+  (def- (tls-abort r) ((fd i64)) -> (? r) !io
+    (acr-tcp-close fd)
+    nil)
 
   ;; Build ClientHello handshake message.
-  (def- tls-build-client-hello ((random str) (pub-key str))
+  (def- tls-build-client-hello ((random str) (pub-key str)) -> str
     (let* ((ciphers (cat (bytes-u16-be 2) (bytes-byte 19) (bytes-byte 3)))
            (comp (cat (bytes-byte 1) (bytes-byte 0)))
            (ext-ver (cat (bytes-u16-be 43) (bytes-u16-be 3) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))
@@ -840,7 +1034,7 @@
       (cat (bytes-byte 1) (bytes-u24-be (len ch-body)) ch-body)))
 
   ;; Build ServerHello handshake message.
-  (def- tls-build-server-hello ((random str) (pub-key str) (session-id str))
+  (def- tls-build-server-hello ((random str) (pub-key str) (session-id str)) -> str
     (let* ((ext-ver (cat (bytes-u16-be 43) (bytes-u16-be 2) (bytes-byte 3) (bytes-byte 4)))
            (ext-ks (cat (bytes-u16-be 51) (bytes-u16-be 36) (bytes-u16-be 29) (bytes-u16-be 32) pub-key))
            (exts (cat ext-ver ext-ks))
@@ -850,184 +1044,148 @@
                          (bytes-u16-be (len exts)) exts)))
       (cat (bytes-byte 2) (bytes-u24-be (len sh-body)) sh-body)))
 
-  ;; Parse ServerHello to extract X25519 public key (fully bounds-checked).
-  (def- tls-parse-server-hello ((sh str))
-    (let ((slen (len sh)))
-      (if (or (fx< slen 4) (not (= (byte sh 0) 2)))
-        nil
-        (let ((blen (u24-be-at sh 1)))
-          (if (fx> (fx+ 4 blen) slen)
-            nil
-            (let* ((b (sub sh 4 (fx+ 4 blen)))
-                   (bn (len b)))
-              (if (fx< bn 40)
-                nil
-                (let* ((sid-len (byte b 34))
-                       (off (fx+ 38 sid-len)))
-                  (if (fx> (fx+ off 2) bn)
-                    nil
-                    (let* ((ext-len (u16-be-at b off))
-                           (estart (fx+ off 2))
-                           (eend (fx+ estart ext-len)))
-                      (if (fx> eend bn)
-                        nil
-                        (let ((__nl
-                                (lambda (__nl i)
-                                  (cond
-                                    ((fx>= i eend) nil)
-                                    ((fx> (fx+ i 4) eend) nil)
-                                    (t
-                                     (let* ((etype (u16-be-at b i))
-                                            (elen (u16-be-at b (fx+ i 2)))
-                                            (eoff (fx+ i 4)))
-                                       (cond
-                                         ((fx> (fx+ eoff elen) eend) nil)
-                                         ((= etype 51)
-                                          (if (fx< elen 4) nil
-                                            (let ((klen (u16-be-at b (fx+ eoff 2))))
-                                              (if (fx> (fx+ (fx+ eoff 4) klen) (fx+ eoff elen)) nil
-                                                (sub b (fx+ eoff 4) (fx+ (fx+ eoff 4) klen))))))
-                                         (t
-                                          (funcall __nl __nl (fx+ eoff elen))))))))))
-                          (funcall __nl __nl estart)))))))))))))
+  ;; Parse a vector of TLS extensions into a duplicate-free map of its raw contents.
+  (def- tls-extensions ((s str) (off i64) (end i64) (out (map i64 str))) -> (? (map i64 str))
+    (cond
+      ((fx= off end) out)
+      ((fx> (fx+ off 4) end) nil)
+      (t
+       (let* ((tag (u16-be-at s off)) (start (fx+ off 4)) (next (fx+ start (u16-be-at s (fx+ off 2)))))
+         (if (or (fx> next end) (has out tag)) nil
+           (tls-extensions s next end (put out tag (sub s start next))))))))
 
-  ;; Parse ClientHello to extract X25519 public key (bounds-checked).
-  (def- tls-parse-client-hello ((ch str))
-    (let ((clen (len ch)))
-      (if (or (fx< clen 4) (not (= (byte ch 0) 1)))
-        nil
-        (let* ((blen (u24-be-at ch 1)))
-          (if (fx> (fx+ 4 blen) clen)
-            nil
-            (let* ((b (sub ch 4 (fx+ 4 blen)))
-                   (bn (len b)))
-              (if (fx< bn 38)
-                nil
-                (let* ((sid-len (byte b 34))
-                       (off (fx+ 35 sid-len)))
-                  (if (fx> (fx+ off 2) bn)
-                    nil
-                    (let* ((cs-len (u16-be-at b off))
-                           (off (fx+ (fx+ off 2) cs-len)))
-                      (if (fx> (fx+ off 1) bn)
-                        nil
-                        (let* ((cm-len (byte b off))
-                               (off (fx+ (fx+ off 1) cm-len)))
-                          (if (fx> (fx+ off 2) bn)
-                            nil
-                            (let* ((ext-len (u16-be-at b off))
-                                   (estart (fx+ off 2))
-                                   (eend (fx+ estart ext-len)))
-                              (if (fx> eend bn)
-                                nil
-                                (let ((__nl
-                                        (lambda (__nl i)
-                                          (cond
-                                            ((fx>= i eend) nil)
-                                            ((fx> (fx+ i 4) eend) nil)
-                                            (t
-                                             (let* ((etype (u16-be-at b i))
-                                                    (elen (u16-be-at b (fx+ i 2)))
-                                                    (eoff (fx+ i 4)))
-                                               (cond
-                                                 ((fx> (fx+ eoff elen) eend)
-                                                  nil)
-                                                 ((= etype 51)
-                                                  (let* ((si (fx+ eoff 2))
-                                                         (__nl
-                                                           (lambda (__nl j)
-                                                             (cond
-                                                               ((fx>= j (fx+ eoff elen))
-                                                                nil)
-                                                               ((fx> (fx+ j 4) eend)
-                                                                nil)
-                                                               (t
-                                                                (let* ((grp (u16-be-at b j))
-                                                                       (klen (u16-be-at b (fx+ j 2))))
-                                                                  (cond
-                                                                    ((fx> (fx+ (fx+ j 4) klen) eend)
-                                                                     nil)
-                                                                    ((= grp 29)
-                                                                     (sub b (fx+ j 4) (fx+ (fx+ j 4) klen)))
-                                                                    (t
-                                                                     (funcall __nl __nl (fx+ (fx+ j 4) klen))))))))))
-                                                    (funcall __nl __nl si)))
-                                                 (t
-                                                  (funcall __nl __nl (fx+ eoff elen))))))))))
-                                  (funcall __nl __nl estart)))))))))))))))))
+  ;; Read the extension vector only when it consumes the remainder of the enclosing message.
+  (def- tls-ext-at ((s str) (off i64)) -> (? (map i64 str))
+    (let ((start (fx+ off 2)))
+      (if (or (fx> start (len s)) (not (fx= (u16-be-at s off) (fx- (len s) start)))) nil
+        (tls-extensions s start (len s) (map)))))
 
-  ;; Extract session ID from ClientHello (bounds-checked).
-  (def- tls-parse-ch-session-id ((ch str))
-    (if (fx< (len ch) 39)
-      ""
-      (let* ((b (sub ch 4 (len ch)))
-             (sid-len (byte b 34)))
-        (if (or (= sid-len 0) (fx> (fx+ 35 sid-len) (len b)))
-          ""
-          (sub b 35 (fx+ 35 sid-len))))))
+  ;; Scan aligned big-endian identifiers in a vector that has already been bounds checked.
+  (def- tls-u16-member ((s str) (off i64) (end i64) (code i64)) -> bool
+    (and (fx< off end)
+         (or (fx= (u16-be-at s off) code) (tls-u16-member s (fx+ off 2) end code))))
+
+  ;; Validate a one- or two-byte length prefixed vector of identifiers and check membership.
+  (def- tls-id-offered ((wire str) (prefix i64) (id i64)) -> bool
+    (let ((n (len wire)))
+      (and (fx>= n (fx+ prefix 2)) (fx= (fxand (fx- n prefix) 1) 0)
+           (fx= (if (fx= prefix 1) (byte wire 0) (u16-be-at wire 0)) (fx- n prefix))
+           (tls-u16-member wire prefix n id))))
+
+  ;; Select a correctly sized X25519 share only after validating the entire key_share vector.
+  (def- tls-ch-share ((s str) (off i64) (pub str) (seen (map i64 bool))) -> (? str)
+    (let ((end (len s)) (start (fx+ off 4)))
+      (cond
+        ((fx= off end) (if (equal pub "") nil pub))
+        ((fx> start end) nil)
+        (t
+         (let* ((group (u16-be-at s off)) (n (u16-be-at s (fx+ off 2))) (next (fx+ start n)))
+           (if (or (fx> next end) (fx= n 0) (has seen group) (and (fx= group 29) (not (fx= n 32)))) nil
+             (tls-ch-share s next (if (fx= group 29) (sub s start next) pub) (put seen group t))))))))
+
+  ;; Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID.
+  (def- tls-parse-client-hello ((ch str)) -> (? (pair str str))
+    (if (or (fx< (len ch) 45) (not (fx= (u16-be-at ch 4) 771))) nil
+      (let* ((sid-len (byte ch 38)) (off (fx+ 39 sid-len)) (cs-start (fx+ off 2)))
+        (if (or (fx> sid-len 32) (fx> cs-start (len ch))) nil
+          (let* ((cs-len (u16-be-at ch off)) (cm (fx+ cs-start cs-len)))
+            (if (or (fx< cs-len 2) (fx= (fxand cs-len 1) 1) (fx> (fx+ cm 4) (len ch))
+                    (not (tls-u16-member ch cs-start cm 4867)) (not (fx= (u16-be-at ch cm) 256))) nil
+              (let ((ext (tls-ext-at ch (fx+ cm 2))))
+                (if (or (null ext) (not (tls-id-offered (get-or ext 43 "") 1 772))
+                        (not (tls-id-offered (get-or ext 10 "") 2 29))
+                        (not (tls-id-offered (get-or ext 13 "") 2 2055))) nil
+                  (let* ((shares (get-or ext 51 ""))
+                         (pub (if (and (fx>= (len shares) 2) (fx= (u16-be-at shares 0) (fx- (len shares) 2)))
+                                (tls-ch-share shares 2 "" (map)) nil)))
+                    (if (null pub) nil (cons pub (sub ch 39 off))))))))))))
+
+  ;; Require the offered TLS version, cipher and group; this client sent an empty legacy session ID.
+  (def- tls-parse-server-hello ((sh str)) -> (? str)
+    (if (or (fx< (len sh) 44) (not (fx= (u16-be-at sh 4) 771)) (not (fx= (byte sh 38) 0))
+            (not (fx= (u16-be-at sh 39) 4867)) (not (fx= (byte sh 41) 0))) nil
+      (let ((ext (tls-ext-at sh 42)))
+        (if (or (null ext) (not (fx= (len ext) 2)) (not (equal (get-or ext 43 "") (bytes-u16-be 772)))) nil
+          (let ((share (get-or ext 51 "")))
+            (if (and (fx= (len share) 36) (fx= (u16-be-at share 0) 29) (fx= (u16-be-at share 2) 32))
+              (sub share 4 36) nil))))))
+
+  ;; Derive the TLS shared secret only from a nonzero X25519 result, checked over all 32 bytes.
+  (def- tls-shared-secret ((priv str) (peer str)) -> (? str)
+    (let ((shared (x25519-scalarmult priv peer)))
+      (if (bytes-ct-eq shared (zero-key)) nil shared)))
+
+  ;; Check profile invariants without sockets, random inputs, or unreproducible sequence counts.
+  (def acr-tls-self-check () -> bool
+    (let* ((last (make-word64 4294967295 4294967294))
+           (spent (tls-seq-next last))
+           (carry (tls-seq-next (make-word64 0 4294967295)))
+           (pad (cat (bytes-byte 0) "abc" (bytes-byte 23) (zero-bytes 5)))
+           (inner (tls-strip-inner pad (fx- (len pad) 1)))
+           (priv (cat "abcd" (zero-bytes 28))))
+      (and (tls-record-header-ok (tls-header 22 16384)) (not (tls-record-header-ok (tls-header 22 16385)))
+           (tls-record-header-ok (tls-header 23 16640)) (not (tls-record-header-ok (tls-header 23 16641)))
+           (not (tls-record-header-ok (tls-header 23 16)))
+           (tls-seq-ok last) (not (tls-seq-ok spent))
+           (equal (word64-be carry) (cat (bytes-u32-be 1) (bytes-u32-be 0)))
+           (not (null inner)) (fx= (car inner) 23) (equal (cdr inner) (cat (bytes-byte 0) "abc"))
+           (null (tls-strip-inner (zero-bytes 16) 15)) (null (tls-strip-inner (bytes-byte 20) 0))
+           (null (tls-shared-secret priv (zero-key))) (null (tls-shared-secret priv (cat (bytes-byte 1) (zero-bytes 31)))))))
 
   ;; Build EncryptedExtensions (empty).
-  (def- tls-build-ee ()
+  (def- tls-build-ee () -> str
     (let ((body (bytes-u16-be 0)))
       (cat (bytes-byte 8) (bytes-u24-be (len body)) body)))
 
   ;; Build Certificate message.
-  (def- tls-build-cert ((cert-der str))
+  (def- tls-build-cert ((cert-der str)) -> str
     (let* ((entry (cat (bytes-u24-be (len cert-der)) cert-der (bytes-u16-be 0)))
            (clist (cat (bytes-byte 0) (bytes-u24-be (len entry)) entry)))
       (cat (bytes-byte 11) (bytes-u24-be (len clist)) clist)))
 
   ;; Build CertificateVerify message.
-  (def- tls-build-cv ((seed str) (th str))
-    (let* ((ctx (cat (bytes-from-list
-                       (let ((__nl (lambda (__nl i acc) (if (fx>= i 64) (reverse acc) (funcall __nl __nl (fx+ i 1) (cons 32 acc))))))
-  (funcall __nl __nl 0 nil)))
-                     "TLS 1.3, server CertificateVerify" (bytes-byte 0) th))
+  (def- tls-build-cv ((seed str) (th str)) -> str
+    (let* ((ctx (tls-cv-context th))
            (sig (ed25519-sign seed ctx))
            (body (cat (bytes-byte 8) (bytes-byte 7) (bytes-u16-be (len sig)) sig)))
       (cat (bytes-byte 15) (bytes-u24-be (len body)) body)))
 
   ;; Build Finished message.
-  (def- tls-build-finished ((base-key str) (th str))
+  (def- tls-build-finished ((base-key str) (th str)) -> str
     (let ((verify (tls13-finished-verify base-key th)))
       (cat (bytes-byte 20) (bytes-u24-be (len verify)) verify)))
 
   ;; ---- TLS 1.3 Client ----
 
-  ;; Internal TLS 1.3 client connector with optional 32-byte pinned Ed25519 public key ("" disables pin).
-  (def- tls-connect-impl ((host str) (port i64) (pin-pub str) (timeout-ms i64)) (!io !fs-ro)
+  ;; Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
+  (def- tls-connect-impl ((host str) (port i64) (pin-pub str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
     (let ((fd (acr-tcp-connect host port timeout-ms)))
       (if (null fd) nil
-        (let* ((priv (random-bytes 32))
-               (pub (x25519-base priv))
-               (cr (random-bytes 32))
-               (ch (tls-build-client-hello cr pub))
+        (let* ((priv (random32)) (pub (x25519-base priv))
+               (ch (tls-build-client-hello (random32) pub))
                (wr (tls-write-record fd 22 ch))
-               (rec (tls-read-record fd timeout-ms)))
-          (if (null rec) (let ((_ (acr-tcp-close fd))) nil)
-            (let* ((sh (cdr rec))
-                   (spub (tls-parse-server-hello sh)))
-              (if (or (null spub) (not (fx= (len spub) 32))) (let ((_ (acr-tcp-close fd))) nil)
-                (let* ((shared (x25519-scalarmult priv spub)))
-                  (if (bytes-ct-eq shared (zero-bytes 32)) (let ((_ (acr-tcp-close fd))) nil)
-                    (let* ((hh (sha256 (cat ch sh)))
-                           (hk (tls13-derive-hs-secrets shared hh)))
-                      (tls-client-process-hs fd hk ch sh pin-pub timeout-ms)))))))))))
+               (rec (if (null wr) nil (tls-read-hs fd timeout-ms "" "" (tls-seq-zero) "" 2 t))))
+          (if (or (null rec) (not (equal (at rec 1) ""))) (tls-abort fd)
+            (let* ((sh (at rec 0)) (spub (tls-parse-server-hello sh))
+                   (shared (if (null spub) nil (tls-shared-secret priv spub))))
+              (if (null shared) (tls-abort fd)
+                (let* ((tr (cat ch sh)) (hk (tls13-derive-hs-secrets shared (sha256 tr))))
+                  (tls-client-process-hs fd hk tr pin-pub timeout-ms)))))))))
 
   ;; Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
   ;; Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
-  (def acr-tls-connect-pinned ((host str) (port i64) (expected-pub str) (timeout-ms i64)) (!io !fs-ro)
+  (def acr-tls-connect-pinned ((host str) (port i64) (expected-pub str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
     (if (not (fx= (len expected-pub) 32))
       nil
       (tls-connect-impl host port expected-pub timeout-ms)))
 
   ;; Establish TLS 1.3 connection verifying CertificateVerify + Finished without a PKI root pin.
   ;; Use acr-tls-connect-pinned when authenticating a specific server identity.
-  (def acr-tls-connect ((host str) (port i64) (timeout-ms i64)) (!io !fs-ro)
+  (def acr-tls-connect ((host str) (port i64) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
     (tls-connect-impl host port "" timeout-ms))
 
   ;; Parse one ASN.1 DER TLV at buf[off..end), returning (list tag val-start val-end next-off) or nil.
-  (def- der-read-tlv ((buf str) (off i64) (end i64))
+  (def- der-read-tlv ((buf str) (off i64) (end i64)) -> (? (list i64))
     (if (fx> (fx+ off 2) end)
       nil
       (let ((tag (byte buf off))
@@ -1059,10 +1217,10 @@
         (if (null tlv) -1 (der-skip-n buf (nth 3 tlv) end (fx- n 1))))))
 
   ;; Extract Ed25519 32-byte public key structurally from X.509 Certificate -> TBSCertificate -> SubjectPublicKeyInfo.
-  (def- tls-extract-cert-ed25519-pub ((cert-der str))
+  (def- tls-extract-cert-ed25519-pub ((cert-der str)) -> (? str)
     (let* ((n (len cert-der))
            (c-tlv (der-read-tlv cert-der 0 n)))
-      (if (or (null c-tlv) (not (fx= (nth 0 c-tlv) 48)))
+      (if (or (null c-tlv) (not (fx= (nth 0 c-tlv) 48)) (not (fx= (nth 3 c-tlv) n)))
         nil
         (let ((tbs (der-read-tlv cert-der (nth 1 c-tlv) (nth 2 c-tlv))))
           (if (or (null tbs) (not (fx= (nth 0 tbs) 48)))
@@ -1089,6 +1247,8 @@
                                    (bs-start (nth 1 bs))
                                    (bs-end (nth 2 bs)))
                               (if (or (null oid-tlv) (not (fx= (nth 0 oid-tlv) 6))
+                                      (not (fx= (nth 3 oid-tlv) (nth 2 alg)))
+                                      (not (fx= (nth 3 bs) (nth 2 spki)))
                                       (not (equal (sub cert-der (nth 1 oid-tlv) (nth 2 oid-tlv))
                                              (bytes-concat (list (bytes-byte 43) (bytes-byte 101) (bytes-byte 112)))))
                                       (not (fx= (fx- bs-end bs-start) 33))
@@ -1097,26 +1257,35 @@
                                 (sub cert-der (fx+ bs-start 1) bs-end))))))))))))))))
 
   ;; Public helper returning the 32-byte Ed25519 SPKI public key from an X.509 DER certificate (or nil).
-  (def acr-tls-cert-pubkey ((cert-der str))
+  (def acr-tls-cert-pubkey ((cert-der str)) -> (? str)
     (tls-extract-cert-ed25519-pub cert-der))
 
-  ;; Extract leaf certificate DER bytes from a TLS Certificate handshake message.
-  (def- tls-extract-leaf-cert ((msg str))
-    (let ((n (len msg)))
-      (if (fx< n 11) nil
-        (let* ((cert-len (u24-be-at msg 8)))
-          (if (fx> (fx+ 11 cert-len) n) nil
-            (sub msg 11 (fx+ 11 cert-len)))))))
+  ;; Check each CertificateEntry length and extension vector without treating the chain as PKI trust.
+  (def- tls-cert-entries-ok ((msg str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx= i end) t)
+      ((fx> (fx+ i 5) end) nil)
+      (t
+       (let* ((n (u24-be-at msg i)) (ext (fx+ (fx+ i 3) n)) (off (fx+ ext 2)))
+         (and (fx> n 0) (fx<= off end)
+              (let ((next (fx+ off (u16-be-at msg ext))))
+                (and (fx<= next end) (not (null (tls-extensions msg off next (map))))
+                     (tls-cert-entries-ok msg next end))))))))
 
-  ;; Build CertificateVerify context bytes for signature verification.
-  (def- tls-cv-context ((th-hash str))
-    (cat (bytes-from-list
-           (let ((__nl (lambda (__nl i acc) (if (fx>= i 64) (reverse acc) (funcall __nl __nl (fx+ i 1) (cons 32 acc))))))
-  (funcall __nl __nl 0 nil)))
+  ;; Extract leaf DER only from a well-framed server Certificate with an empty request context.
+  (def- tls-extract-leaf-cert ((msg str)) -> (? str)
+    (let ((n (len msg)))
+      (if (and (fx>= n 14) (fx= (byte msg 4) 0) (fx= (u24-be-at msg 5) (fx- n 8))
+               (tls-cert-entries-ok msg 8 n))
+        (sub msg 11 (fx+ 11 (u24-be-at msg 8))) nil)))
+
+  ;; Bind the Ed25519 signature to the RFC 8446 server context and handshake hash.
+  (def- tls-cv-context ((th-hash str)) -> str
+    (cat "                                                                "
          "TLS 1.3, server CertificateVerify" (bytes-byte 0) th-hash))
 
   ;; Parse and verify CertificateVerify message; returns t if valid, nil otherwise.
-  (def- tls-verify-cv ((msg str) (cert-pub str) (transcript str))
+  (def- tls-verify-cv ((msg str) (cert-pub str) (transcript str)) -> bool
     (if (fx< (len msg) 8)
       nil
       (let* ((scheme-hi (byte msg 4))
@@ -1125,255 +1294,183 @@
         (cond
           ((or (not (= scheme-hi 8)) (not (= scheme-lo 7))) nil)
           ((not (= sig-len 64)) nil)
-          ((fx< (len msg) (fx+ 8 sig-len)) nil)
+          ((not (fx= (len msg) (fx+ 8 sig-len))) nil)
           (t
            (let* ((sig (sub msg 8 (fx+ 8 sig-len)))
                   (ctx (tls-cv-context (sha256 transcript))))
              (ed25519-verify cert-pub ctx sig)))))))
 
-  ;; Parse handshake messages, authenticating Certificate (plus optional pubkey pin), CertificateVerify, and Finished.
-  ;; Returns (list 'done full-tr) | (list 'more tr remaining seen-cert seen-cv cert-pub) | 'err.
-  (def- tls-client-consume-hs ((buf str) (off i64) (tr str) (s-hs str) (pin-pub str) (seen-cert bool) (seen-cv bool) (cert-pub str))
-    (let ((n (len buf)))
-      (cond
-        ((fx>= off n) (list 'more tr "" seen-cert seen-cv cert-pub))
-        ((fx> (fx+ off 4) n)
-         (list 'more tr (sub buf off n) seen-cert seen-cv cert-pub))
-        (t
-         (let* ((ht (byte buf off))
-                (mlen (fx+ (fxshl (byte buf (fx+ off 1)) 16)
-                           (fx+ (fxshl (byte buf (fx+ off 2)) 8)
-                                (byte buf (fx+ off 3)))))
-                (end (fx+ (fx+ off 4) mlen)))
-           (if (fx> end n)
-             (list 'more tr (sub buf off n) seen-cert seen-cv cert-pub)
-             (let ((msg (sub buf off end)))
-               (cond
-                 ((= ht 11)
-                  (let* ((leaf (tls-extract-leaf-cert msg))
-                         (pub (if (null leaf) nil (tls-extract-cert-ed25519-pub leaf))))
-                    (if (or (null pub) (and (fx> (len pin-pub) 0) (not (bytes-ct-eq pub pin-pub))))
-                      'err
-                      (tls-client-consume-hs buf end (cat tr msg) s-hs pin-pub t seen-cv pub))))
-                 ((= ht 15)
-                  (cond
-                    ((not seen-cert) 'err)
-                    ((not (tls-verify-cv msg cert-pub tr)) 'err)
-                    (t
-                     (tls-client-consume-hs buf end (cat tr msg) s-hs pin-pub seen-cert t cert-pub))))
-                 ((= ht 20)
-                  (if (or (not seen-cert) (not seen-cv)) 'err
-                    (let* ((expected (tls13-finished-verify s-hs (sha256 tr)))
-                           (got (sub msg 4 (len msg))))
-                      (if (bytes-ct-eq got expected)
-                        (list 'done (cat tr msg))
-                        'err))))
-                 (t (tls-client-consume-hs buf end (cat tr msg) s-hs pin-pub seen-cert seen-cv cert-pub))))))))))
-
-  ;; Tail-recursive client handshake record reader with server authentication state.
-  (def- tls-client-hs-loop ((fd i64) (hk map) (sk str) (siv str) (s-hs str) (pin-pub str) (seq i64) (tr str) (hs-buf str) (timeout-ms i64) (seen-cert bool) (seen-cv bool) (cert-pub str)) !io
-    (let ((rec (tls-read-record fd timeout-ms)))
-      (if (null rec)
-        (let ((_ (acr-tcp-close fd))) nil)
-        (let* ((ct (car rec)) (body (cdr rec)))
+  ;; Read EncryptedExtensions, Certificate, CertificateVerify and Finished in exactly that order.
+  ;; Each complete message is hashed once, regardless of where records split or coalesce it.
+  (def- tls-client-flight ((fd i64) (hk (map sym str)) (tr str) (pin str) (timeout-ms i64)
+                               (expected i64) (seq Word64) (buf str) (pub str)) -> (? TLSConnection) !io
+    (let ((part (tls-read-hs fd timeout-ms (get hk 's-key) (get hk 's-iv) seq buf expected t)))
+      (if (null part) (tls-abort fd)
+        (let ((msg (at part 0)) (rest (at part 1)) (next (at part 2)))
           (cond
-            ((= ct 20) (tls-client-hs-loop fd hk sk siv s-hs pin-pub seq tr hs-buf timeout-ms seen-cert seen-cv cert-pub))
-            ((= ct 23)
-             (let ((dec (tls-decrypt-record body sk siv seq)))
-               (if (null dec)
-                 (let ((_ (acr-tcp-close fd))) nil)
-                 (let* ((ict (car dec)) (ibody (cdr dec)))
-                   (if (not (= ict 22))
-                     (tls-client-hs-loop fd hk sk siv s-hs pin-pub (fx+ seq 1) tr hs-buf timeout-ms seen-cert seen-cv cert-pub)
-                     (let* ((combined (cat hs-buf ibody))
-                            (st (tls-client-consume-hs combined 0 tr s-hs pin-pub seen-cert seen-cv cert-pub)))
-                       (cond
-                         ((eq st 'err) (let ((_ (acr-tcp-close fd))) nil))
-                         ((eq (car st) 'done)
-                          (tls-client-send-finished fd hk (nth 1 st) timeout-ms))
-                         (t
-                          (tls-client-hs-loop fd hk sk siv s-hs pin-pub (fx+ seq 1)
-                            (nth 1 st) (nth 2 st) timeout-ms
-                            (nth 3 st) (nth 4 st) (nth 5 st))))))))))
-            (t (let ((_ (acr-tcp-close fd))) nil)))))))
+            ((fx= expected 8)
+             (let ((ext (tls-ext-at msg 4)))
+               (if (or (null ext) (not (tls-ee-valid ext))) (tls-abort fd)
+                 (tls-client-flight fd hk (cat tr msg) pin timeout-ms 11 next rest ""))))
+            ((fx= expected 11)
+             (let* ((der (tls-extract-leaf-cert msg)) (key (if (null der) nil (tls-extract-cert-ed25519-pub der))))
+               (if (or (null key) (and (not (equal pin "")) (not (bytes-ct-eq key pin)))) (tls-abort fd)
+                 (tls-client-flight fd hk (cat tr msg) pin timeout-ms 15 next rest key))))
+            ((fx= expected 15) (if (tls-verify-cv msg pub tr)
+                                 (tls-client-flight fd hk (cat tr msg) pin timeout-ms 20 next rest pub) (tls-abort fd)))
+            ((fx= expected 20) (if (and (equal rest "") (tls-finished-ok msg (get hk 's-hs) (sha256 tr)))
+                                 (tls-client-send-finished fd hk (sha256 (cat tr msg))) (tls-abort fd)))
+            (t (tls-abort fd)))))))
 
-  ;; Process server handshake (EncryptedExtensions, Certificate, CertVerify, Finished).
-  (def- tls-client-process-hs ((fd i64) (hk map) (ch str) (sh str) (pin-pub str) (timeout-ms i64)) !io
-    (let* ((sk (get hk 's-key))
-           (siv (get hk 's-iv))
-           (s-hs (get hk 's-hs)))
-      (tls-client-hs-loop fd hk sk siv s-hs pin-pub 0 (cat ch sh) "" timeout-ms nil nil "")))
+  ;; This ClientHello requests only the optional SNI acknowledgement or supported group hint in EE.
+  (def- tls-ee-valid ((ext (map i64 str))) -> bool
+    (let ((sni (has ext 0)) (groups (has ext 10)))
+      (and (fx= (len ext) (fx+ (if sni 1 0) (if groups 1 0)))
+           (or (not sni) (equal (get ext 0) ""))
+           (or (not groups)
+               (let* ((ids (get ext 10)) (n (len ids)))
+                 (and (fx>= n 4) (fx= (fxand n 1) 0) (fx= (u16-be-at ids 0) (fx- n 2))))))))
 
-  ;; Send client Finished and derive app keys (RFC 8446 §7.1: app hash is up to server Finished).
-  (def- tls-client-send-finished ((fd i64) (hk map) (transcript str) (timeout-ms i64)) !io
-    (let* ((c-hs (get hk 'c-hs))
-           (c-key (get hk 'c-key))
-           (c-iv (get hk 'c-iv))
-           (hs-secret (get hk 'hs-secret))
-           (wr1 (tls-write-record fd 20 (bytes-byte 1)))
-           (fh (sha256 transcript))
-           (c-fin (tls-build-finished c-hs fh))
-           (wr2 (tls-write-enc fd c-key c-iv 0 22 c-fin))
-           (ak (tls13-derive-app-secrets hs-secret fh)))
-      (map 'fd fd
-           'c-key (get ak 'c-key) 'c-iv (get ak 'c-iv)
-           's-key (get ak 's-key) 's-iv (get ak 's-iv)
-           'c-seq 0 's-seq 0 'role 'client)))
+  ;; Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes.
+  (def- tls-finished-ok ((msg str) (key str) (th str)) -> bool
+    (and (fx= (len msg) 36) (bytes-ct-eq (sub msg 4 36) (tls13-finished-verify key th))))
 
-  ;; ---- TLS 1.3 Server ----
+  ;; Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
+  (def- tls-client-process-hs ((fd i64) (hk (map sym str)) (tr str) (pin str) (timeout-ms i64)) -> (? TLSConnection) !io
+    (tls-client-flight fd hk tr pin timeout-ms 8 (tls-seq-zero) "" ""))
 
-  ;; Accept TLS 1.3 connection as server. Returns conn map or nil.
-  (def acr-tls-accept ((lfd i64) (cert-der str) (priv-seed str) (timeout-ms i64)) (!io !fs-ro)
+  ;; Install application traffic keys only after the expected Finished is verified.
+  (def- tls-app-connection ((fd i64) (ak (map sym str)) (client bool)) -> TLSConnection
+    (make-tlsconnection fd client (get ak 'c-key) (get ak 'c-iv) (get ak 's-key) (get ak 's-iv) (tls-seq-zero) (tls-seq-zero)))
+
+  ;; Send the client Finished before installing application keys.
+  (def- tls-client-send-finished ((fd i64) (hk (map sym str)) (fh str)) -> (? TLSConnection) !io
+    (let ((msg (tls-build-finished (get hk 'c-hs) fh)))
+      (if (null (tls-write-enc fd (get hk 'c-key) (get hk 'c-iv) (tls-seq-zero) 22 msg))
+        (tls-abort fd)
+        (tls-app-connection fd (tls13-derive-app-secrets (get hk 'hs-secret) fh) t))))
+
+  ;; Accept one TLS 1.3 connection as server; handshake failure closes the accepted socket.
+  (def acr-tls-accept ((lfd i64) (cert-der str) (priv-seed str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
     (let ((fd (acr-tcp-accept lfd timeout-ms)))
-      (if (null fd) nil
-        (tls-server-hs fd cert-der priv-seed timeout-ms))))
+      (if (null fd) nil (tls-server-hs fd cert-der priv-seed timeout-ms))))
 
-  ;; Perform server-side TLS 1.3 handshake on accepted fd.
-  (def- tls-server-hs ((fd i64) (cert-der str) (priv-seed str) (timeout-ms i64)) (!io !fs-ro)
-    (let ((rec (tls-read-record fd timeout-ms)))
-      (if (null rec) (let ((_ (acr-tcp-close fd))) nil)
-        (let* ((ch (cdr rec))
-               (cpub (tls-parse-client-hello ch)))
-          (if (or (null cpub) (not (fx= (len cpub) 32))) (let ((_ (acr-tcp-close fd))) nil)
-            (let* ((sid (tls-parse-ch-session-id ch))
-                   (priv (random-bytes 32))
-                   (pub (x25519-base priv))
-                   (sr (random-bytes 32))
-                   (sh (tls-build-server-hello sr pub sid))
-                   (wr1 (tls-write-record fd 22 sh))
-                   (wr2 (tls-write-record fd 20 (bytes-byte 1)))
-                   (shared (x25519-scalarmult priv cpub)))
-              (if (bytes-ct-eq shared (zero-bytes 32)) (let ((_ (acr-tcp-close fd))) nil)
-                (let* ((hh (sha256 (cat ch sh)))
-                       (hk (tls13-derive-hs-secrets shared hh))
-                   (sk (get hk 's-key)) (siv (get hk 's-iv))
-                   (s-hs (get hk 's-hs)) (c-hs (get hk 'c-hs))
-                   (ck (get hk 'c-key)) (civ (get hk 'c-iv))
-                   (hs-secret (get hk 'hs-secret))
-                   (tr (cat ch sh))
-                   (ee (tls-build-ee))
-                   (wr3 (tls-write-enc fd sk siv 0 22 ee))
-                   (tr (cat tr ee))
-                   (cert-msg (tls-build-cert cert-der))
-                   (wr4 (tls-write-enc fd sk siv 1 22 cert-msg))
-                   (tr (cat tr cert-msg))
-                   (cv (tls-build-cv priv-seed (sha256 tr)))
-                   (wr5 (tls-write-enc fd sk siv 2 22 cv))
-                   (tr (cat tr cv))
-                   (fh (sha256 tr))
-                   (s-fin (tls-build-finished s-hs fh))
-                   (wr6 (tls-write-enc fd sk siv 3 22 s-fin))
-                   (tr (cat tr s-fin)))
-              (tls-server-read-fin fd ck civ c-hs hs-secret tr timeout-ms)))))))))
+  ;; Reassemble and validate ClientHello before deriving keys or writing the server flight.
+  (def- tls-server-hs ((fd i64) (cert-der str) (seed str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
+    (let ((rec (tls-read-hs fd timeout-ms "" "" (tls-seq-zero) "" 1 nil)))
+      (if (or (null rec) (not (equal (at rec 1) "")) (fx> (len cert-der) 262131)
+              (not (fx= (len seed) 32))) (tls-abort fd)
+        (let* ((ch (at rec 0)) (hello (tls-parse-client-hello ch)))
+          (if (null hello) (tls-abort fd)
+            (let* ((priv (random32)) (shared (tls-shared-secret priv (car hello))))
+              (if (null shared) (tls-abort fd)
+                (let* ((sh (tls-build-server-hello (random32) (x25519-base priv) (cdr hello)))
+                       (tr (cat ch sh)) (hk (tls13-derive-hs-secrets shared (sha256 tr))))
+                  (if (or (null (tls-write-record fd 22 sh))
+                          (and (not (equal (cdr hello) "")) (null (tls-write-record fd 20 (bytes-byte 1)))))
+                    (tls-abort fd)
+                    (tls-server-send-flight fd hk tr cert-der seed timeout-ms))))))))))
 
-  ;; Tail-recursive helper reading client Finished record.
-  (def- tls-server-read-fin-loop ((fd i64) (ck str) (civ str) (c-hs str) (hs-secret str) (tr str) (timeout-ms i64) (seq i64)) !io
-    (let ((rec (tls-read-record fd timeout-ms)))
-      (if (null rec)
-        (let ((_ (acr-tcp-close fd))) nil)
-        (let* ((ct (car rec)) (body (cdr rec)))
-          (cond
-            ((= ct 20) (tls-server-read-fin-loop fd ck civ c-hs hs-secret tr timeout-ms seq))
-            ((= ct 23)
-             (let ((dec (tls-decrypt-record body ck civ seq)))
-               (if (null dec)
-                 (let ((_ (acr-tcp-close fd))) nil)
-                 (let* ((ict (car dec)) (ibody (cdr dec)))
-                   (if (and (= ict 22) (= (byte ibody 0) 20))
-                     (let* ((fh (sha256 tr))
-                            (expected (tls13-finished-verify c-hs fh))
-                            (got (sub ibody 4 (len ibody))))
-                       (if (bytes-ct-eq got expected)
-                         (let ((ak (tls13-derive-app-secrets hs-secret fh)))
-                           (map 'fd fd
-                                'c-key (get ak 'c-key) 'c-iv (get ak 'c-iv)
-                                's-key (get ak 's-key) 's-iv (get ak 's-iv)
-                                'c-seq 0 's-seq 0 'role 'server))
-                         (let ((_ (acr-tcp-close fd))) nil)))
-                     (tls-server-read-fin-loop fd ck civ c-hs hs-secret tr timeout-ms (fx+ seq 1)))))))
-            (t (let ((_ (acr-tcp-close fd))) nil)))))))
+  ;; Write server flight messages, splitting large messages without resetting their sequence number.
+  (def- tls-server-send-flight ((fd i64) (hk (map sym str)) (tr str) (der str) (seed str)
+                                     (timeout-ms i64)) -> (? TLSConnection) !io
+    (let* ((sk (get hk 's-key)) (iv (get hk 's-iv))
+           (ee (tls-build-ee)) (cert (tls-build-cert der))
+           (tr (cat tr ee cert)) (cv (tls-build-cv seed (sha256 tr)))
+           (tr (cat tr cv)) (fin (tls-build-finished (get hk 's-hs) (sha256 tr)))
+           (seq (tls-write-hs fd sk iv (tls-seq-zero) ee 0))
+           (seq (if (null seq) nil (tls-write-hs fd sk iv seq cert 0)))
+           (seq (if (null seq) nil (tls-write-hs fd sk iv seq cv 0)))
+           (seq (if (null seq) nil (tls-write-hs fd sk iv seq fin 0))))
+      (if (null seq) (tls-abort fd)
+        (tls-server-read-fin fd hk (sha256 (cat tr fin)) timeout-ms))))
 
-  ;; Read client Finished and derive app keys (RFC 8446 §7.1: app hash is up to server Finished).
-  (def- tls-server-read-fin ((fd i64) (ck str) (civ str) (c-hs str) (hs-secret str) (tr str) (timeout-ms i64)) !io
-    (tls-server-read-fin-loop fd ck civ c-hs hs-secret tr timeout-ms 0))
+  ;; Verify the reassembled client Finished, then derive application keys up to server Finished.
+  (def- tls-server-read-fin ((fd i64) (hk (map sym str)) (fh str) (timeout-ms i64)) -> (? TLSConnection) !io
+    (let ((fin (tls-read-hs fd timeout-ms (get hk 'c-key) (get hk 'c-iv) (tls-seq-zero) "" 20 t)))
+      (if (and (not (null fin)) (equal (at fin 1) "") (tls-finished-ok (at fin 0) (get hk 'c-hs) fh))
+        (tls-app-connection fd (tls13-derive-app-secrets (get hk 'hs-secret) fh) nil)
+        (tls-abort fd))))
 
   ;; ---- Application Data API ----
 
-  ;; Tail-recursive chunked TLS record writer (seq capped at 2^50; closes fd on error to prevent AEAD nonce reuse).
-  (def- tls-write-loop ((fd i64) (role sym) (key str) (iv str) (data str) (off i64) (s i64) (conn map)) !io
-    (cond
-      ((fx>= off (len data))
-       (if (eq role 'client) (put conn 'c-seq s) (put conn 's-seq s)))
-      ((fx>= s 1125899906842624)
-       (acr-tcp-close fd)
-       nil)
-      (t
-       (let* ((rem (fx- (len data) off))
-              (chunk-len (if (fx> rem 16384) 16384 rem))
-              (chunk (sub data off (fx+ off chunk-len)))
-              (wr (tls-write-enc fd key iv s 23 chunk)))
-         (if (null wr)
-           (progn (acr-tcp-close fd) nil)
-           (tls-write-loop fd role key iv data (fx+ off chunk-len) (fx+ s 1) conn))))))
+  ;; Copy the state with one current direction's record sequence advanced.
+  (def- tls-update-seq ((conn TLSConnection) (client-direction bool) (seq Word64)) -> TLSConnection
+    (make-tlsconnection (tlsconnection-fd conn) (tlsconnection-client conn)
+      (tlsconnection-c-key conn) (tlsconnection-c-iv conn) (tlsconnection-s-key conn) (tlsconnection-s-iv conn)
+      (if client-direction seq (tlsconnection-c-seq conn)) (if client-direction (tlsconnection-s-seq conn) seq)))
 
-  ;; Write application data over TLS.
-  (def acr-tls-write ((conn map) (data str)) !io
-    (let* ((role (get conn 'role))
-           (key (if (eq role 'client) (get conn 'c-key) (get conn 's-key)))
-           (iv (if (eq role 'client) (get conn 'c-iv) (get conn 's-iv)))
-           (seq (if (eq role 'client) (get conn 'c-seq) (get conn 's-seq)))
-           (fd (get conn 'fd)))
-      (tls-write-loop fd role key iv data 0 seq conn)))
+  ;; Write application records without wrapping or resetting the current key's sequence.
+  (def- tls-write-loop ((conn TLSConnection) (key str) (iv str) (data str) (off i64) (seq Word64)) -> (? TLSConnection) !io
+    (if (fx>= off (len data)) (tls-update-seq conn (tlsconnection-client conn) seq)
+      (let* ((fd (tlsconnection-fd conn)) (end (tls-chunk-end data off))
+             (wr (tls-write-enc fd key iv seq 23 (sub data off end))))
+        (if (null wr) (tls-abort fd)
+          (tls-write-loop conn key iv data end (tls-seq-next seq))))))
 
-  ;; Tail-recursive TLS application record reader.
-  (def- tls-read-loop ((fd i64) (role sym) (key str) (iv str) (conn map) (timeout-ms i64) (s i64)) !io
-    (let ((rec (tls-read-record fd timeout-ms)))
-      (if (null rec)
-        nil
-        (let* ((ct (car rec)) (body (cdr rec)))
-          (cond
-            ((= ct 20) (tls-read-loop fd role key iv conn timeout-ms s))
-            ((= ct 23)
-             (let ((dec (tls-decrypt-record body key iv s)))
-               (if (null dec)
-                 nil
-                 (let* ((ict (car dec)) (ibody (cdr dec)))
-                   (cond
-                     ((= ict 23)
-                      (let ((c (if (eq role 'client)
-                                 (put conn 's-seq (fx+ s 1))
-                                 (put conn 'c-seq (fx+ s 1)))))
-                        (cons c ibody)))
-                     ((= ict 22) (tls-read-loop fd role key iv conn timeout-ms (fx+ s 1)))
-                     ((= ict 21)
-                      ;; Distinguish authenticated close_notify alert (desc==0) from error alerts.
-                      (if (and (fx>= (len ibody) 2) (fx= (byte ibody 1) 0))
-                        (let ((c (if (eq role 'client)
-                                   (put conn 's-seq (fx+ s 1))
-                                   (put conn 'c-seq (fx+ s 1)))))
-                          (cons c 'eof))
-                        nil))
-                     (t (tls-read-loop fd role key iv conn timeout-ms (fx+ s 1))))))))
-            (t nil))))))
+  ;; Write application data. Use only the returned state; nil is terminal and already closes the socket.
+  (def acr-tls-write ((conn TLSConnection) (data str)) -> (? TLSConnection) !io
+    (let* ((client (tlsconnection-client conn))
+           (seq (if client (tlsconnection-c-seq conn) (tlsconnection-s-seq conn))))
+      (if (not (tls-seq-ok seq)) (tls-abort (tlsconnection-fd conn))
+        (tls-write-loop conn (if client (tlsconnection-c-key conn) (tlsconnection-s-key conn))
+          (if client (tlsconnection-c-iv conn) (tlsconnection-s-iv conn)) data 0 seq))))
 
-  ;; Read application data from TLS. Returns (cons updated-conn str), (cons updated-conn 'eof) on
-  ;; authenticated close_notify, or nil on transport/timeout/AEAD error.
-  (def acr-tls-read ((conn map) (timeout-ms i64)) !io
-    (let* ((role (get conn 'role))
-           (key (if (eq role 'client) (get conn 's-key) (get conn 'c-key)))
-           (iv (if (eq role 'client) (get conn 's-iv) (get conn 'c-iv)))
-           (seq (if (eq role 'client) (get conn 's-seq) (get conn 'c-seq)))
-           (fd (get conn 'fd)))
-      (tls-read-loop fd role key iv conn timeout-ms seq)))
+  ;; Validate one NewSessionTicket's vectors. This profile intentionally discards tickets.
+  (def- tls-ticket-ok ((msg str)) -> bool
+    (let ((n (len msg)))
+      (and (fx>= n 17)
+           (let ((ticket (fx+ 13 (byte msg 12))))
+             (and (fx<= (fx+ ticket 2) n)
+                  (let ((size (u16-be-at msg ticket)))
+                    (and (fx> size 0) (not (null (tls-ext-at msg (fx+ (fx+ ticket 2) size)))))))))))
 
-  ;; Close TLS connection with close_notify.
-  (def acr-tls-close ((conn map)) !io
-    (let* ((fd (get conn 'fd))
-           (role (get conn 'role))
-           (key (if (eq role 'client) (get conn 'c-key) (get conn 's-key)))
-           (iv (if (eq role 'client) (get conn 'c-iv) (get conn 's-iv)))
-           (seq (if (eq role 'client) (get conn 'c-seq) (get conn 's-seq))))
-      (tls-write-enc fd key iv seq 21 (cat (bytes-byte 1) (bytes-byte 0)))
+  ;; Consume complete tickets and retain at most one partial ticket for the next record.
+  (def- tls-consume-tickets ((buf str) (off i64)) -> (? str)
+    (let ((n (len buf)))
+      (cond
+        ((fx= off n) "")
+        ((not (fx= (byte buf off) 4)) nil)
+        ((fx> (fx+ off 4) n) (sub buf off n))
+        (t
+         (let ((end (fx+ (fx+ off 4) (u24-be-at buf (fx+ off 1)))))
+           (cond
+             ((fx> (fx- end off) 131850) nil)
+             ((fx> end n) (sub buf off n))
+             ((not (tls-ticket-ok (sub buf off end))) nil)
+             (t (tls-consume-tickets buf end))))))))
+
+  ;; Consume application records or authenticated close_notify; reject other alerts and key transitions.
+  (def- (tls-read-loop r) ((conn TLSConnection) (key str) (iv str) (timeout-ms i64) (seq Word64) (pending str))
+                          -> (? (pair TLSConnection r)) !io
+    (if (not (tls-seq-ok seq)) nil
+      (let* ((rec (tls-read-record (tlsconnection-fd conn) timeout-ms))
+             (dec (if (null rec) nil (tls-decrypt-record rec key iv seq))))
+        (if (null dec) nil
+          (let ((ct (car dec)) (body (cdr dec)) (next (tls-seq-next seq)) (client (tlsconnection-client conn)))
+            (cond
+              ((and (fx= ct 22) client)
+               (let ((rest (tls-consume-tickets (cat pending body) 0)))
+                 (if (null rest) nil (tls-read-loop conn key iv timeout-ms next rest))))
+              ((not (equal pending "")) nil)
+              ((or (fx= ct 23) (and (fx= ct 21) (fx= (len body) 2) (fx= (byte body 1) 0)))
+               (cons (tls-update-seq conn (not client) next) (if (fx= ct 23) body 'eof)))
+              (t nil)))))))
+
+  ;; Read application data or authenticated close_notify ('eof).
+  ;; nil is terminal, including timeout. The caller still owns and must close the socket.
+  (def (acr-tls-read r) ((conn TLSConnection) (timeout-ms i64)) -> (? (pair TLSConnection r)) !io
+    (let ((client (tlsconnection-client conn)))
+      (tls-read-loop conn (if client (tlsconnection-s-key conn) (tlsconnection-c-key conn))
+        (if client (tlsconnection-s-iv conn) (tlsconnection-c-iv conn)) timeout-ms
+        (if client (tlsconnection-s-seq conn) (tlsconnection-c-seq conn)) "")))
+
+  ;; Send close_notify when the write sequence is still usable, then release the socket once.
+  (def acr-tls-close ((conn TLSConnection)) -> bool !io
+    (let ((fd (tlsconnection-fd conn)) (client (tlsconnection-client conn)))
+      (tls-write-enc fd (if client (tlsconnection-c-key conn) (tlsconnection-s-key conn))
+        (if client (tlsconnection-c-iv conn) (tlsconnection-s-iv conn))
+        (if client (tlsconnection-c-seq conn) (tlsconnection-s-seq conn)) 21 (bytes-u16-be 256))
       (acr-tcp-close fd)))
 
   ;; ============================================================
@@ -1381,7 +1478,7 @@
   ;; ============================================================
 
   ;; Tail-recursive HTTPS accept loop.
-  (def- acr-https-accept-loop ((lfd i64) (cert-der str) (priv-seed str) handler) (!io !fs-ro !actors !dyn)
+  (def- (acr-https-accept-loop r) ((lfd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))) -> bool (!io !fs-ro !actors !dyn)
     (let ((fd (acr-tcp-accept lfd 60000)))
       (if (not (null fd))
         (progn
@@ -1391,8 +1488,9 @@
           (acr-https-accept-loop lfd cert-der priv-seed handler))
         nil)))
 
-  ;; Start HTTPS server. Returns handle map.
-  (def acr-https-start ((port i64) handler (cert-der str) (priv-seed str)) (!io !fs-ro !actors !dyn)
+  ;; Start HTTPS with a handler receiving :method, :path, :query and :body strings.
+  ;; The returned listener handle supplies the bound port and supports stop.
+  (def (acr-https-start r) ((port i64) (handler (fn ((map sym str)) (map sym r))) (cert-der str) (priv-seed str)) -> (map sym i64) (!io !fs-ro !actors !dyn)
     (let* ((lr (acr-tcp-listen port))
            (lfd (car lr))
            (actual-port (cdr lr))
@@ -1401,20 +1499,20 @@
                      (send parent (list 'ready actual-port))
                      (acr-https-accept-loop lfd cert-der priv-seed handler))
                    nil)))
-      (recv-match ((list 'ready p) (map 'lfd lfd 'port p 'pid srv-pid))
+      (recv-match ((list 'ready p) (map 'lfd lfd 'port p))
                   ((:after 5000) (error "acr-https-start timeout")))))
 
   ;; Get HTTPS server port.
-  (def acr-https-port ((handle map)) -> i64
+  (def acr-https-port ((handle (map sym i64))) -> i64
     (get handle 'port))
 
   ;; Stop HTTPS server.
-  (def acr-https-stop ((handle map)) (!io !actors)
+  (def acr-https-stop ((handle (map sym i64))) -> bool (!io !actors)
     (acr-tcp-close (get handle 'lfd))
     t)
 
   ;; Read complete HTTP request (headers + declared Content-Length body) over TLS before dispatch.
-  (def- acr-https-read-req-loop ((conn map) (timeout-ms i64) (acc str) (max-len i64)) !io
+  (def- acr-https-read-req-loop ((conn TLSConnection) (timeout-ms i64) (acc str) (max-len i64)) -> (? (pair TLSConnection str)) !io
     (if (fx>= (len acc) max-len)
       nil
       (let ((bs (find-http-body-start acc 0)))
@@ -1435,113 +1533,78 @@
               (acr-https-read-req-loop (car rd) timeout-ms (cat acc (cdr rd)) max-len)))))))
 
   ;; Handle one HTTPS connection (reads complete HTTP request before dispatch; never reuses AEAD nonces).
-  (def- acr-https-handle-conn ((fd i64) (cert-der str) (priv-seed str) handler) (!io !fs-ro !actors !dyn)
+  (def- (acr-https-handle-conn r) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))) -> bool (!io !fs-ro !actors !dyn)
     (let ((conn (tls-server-hs fd cert-der priv-seed 10000)))
       (if (null conn)
-        (acr-tcp-close fd)
+        nil
         (let ((rd (acr-https-read-req-loop conn 10000 "" 4194304)))
           (if (null rd)
-            (acr-tcp-close (get conn 'fd))
+            (acr-tcp-close (tlsconnection-fd conn))
             (let* ((conn2 (car rd))
-                   (resp-wire (build-http-resp (funcall handler (parse-http-req (cdr rd)))))
+                   (resp-wire (build-http-resp (call-http-handler handler (cdr rd))))
                    (conn3 (acr-tls-write conn2 resp-wire)))
               (if (null conn3)
                 nil
                 (acr-tls-close conn3))))))))
 
-  ;; Parse simple HTTP request.
-  (def- parse-http-req ((data str))
-    (let* ((nl
-             (let ((__nl
-                     (lambda (__nl i)
-                       (cond
-                         ((fx>= i (len data)) (len data))
-                         ((and (= (byte data i) 13) (fx< (fx+ i 1) (len data)) (= (byte data (fx+ i 1)) 10))
-                          i)
-                         (t (funcall __nl __nl (fx+ i 1)))))))
-               (funcall __nl __nl 0)))
-           (rl (sub data 0 nl))
-           (sp1
-             (let ((__nl
-                     (lambda (__nl i)
-                       (cond
-                         ((fx>= i (len rl)) 0)
-                         ((= (byte rl i) 32) i)
-                         (t (funcall __nl __nl (fx+ i 1)))))))
-               (funcall __nl __nl 0)))
-           (method (sub rl 0 sp1))
-           (rest (sub rl (fx+ sp1 1) (len rl)))
-           (sp2
-             (let ((__nl
-                     (lambda (__nl i)
-                       (cond
-                         ((fx>= i (len rest)) (len rest))
-                         ((= (byte rest i) 32) i)
-                         (t (funcall __nl __nl (fx+ i 1)))))))
-               (funcall __nl __nl 0)))
-           (fpath (sub rest 0 sp2))
-           (qpos
-             (let ((__nl
-                     (lambda (__nl i)
-                       (cond
-                         ((fx>= i (len fpath)) (len fpath))
-                         ((= (byte fpath i) 63) i)
-                         (t (funcall __nl __nl (fx+ i 1)))))))
-               (funcall __nl __nl 0)))
-           (path (sub fpath 0 qpos))
-           (query (if (fx< qpos (len fpath)) (sub fpath (fx+ qpos 1) (len fpath)) ""))
-           (bstart
-             (let ((__nl
-                     (lambda (__nl i)
-                       (cond
-                         ((fx>= (fx+ i 3) (len data)) (len data))
-                         ((and (= (byte data i) 13) (= (byte data (fx+ i 1)) 10)
-                               (= (byte data (fx+ i 2)) 13) (= (byte data (fx+ i 3)) 10))
-                          (fx+ i 4))
-                         (t (funcall __nl __nl (fx+ i 1)))))))
-               (funcall __nl __nl 0)))
-           (body (if (fx< bstart (len data)) (sub data bstart (len data)) "")))
-      (map ':method method ':path path ':query query ':body body ':headers (map))))
+  ;; Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
+  (def- (call-http-handler r) ((handler (fn ((map sym str)) (map sym r))) (data str)) -> (map sym r) !dyn
+    (let* ((nl (string-find data "\r\n" 0))
+           (line (if (fx< nl 0) "" (sub data 0 nl)))
+           (sp1 (bytes-find-byte line 0 32))
+           (sp2 (if (fx< sp1 0) -1 (bytes-find-byte line (fx+ sp1 1) 32)))
+           (method (if (fx< sp1 0) "" (sub line 0 sp1)))
+           (fpath (if (fx< sp2 0) "" (sub line (fx+ sp1 1) sp2)))
+           (qpos (bytes-find-byte fpath 0 63))
+           (path (if (fx< qpos 0) fpath (sub fpath 0 qpos)))
+           (query (if (fx< qpos 0) "" (sub fpath (fx+ qpos 1) (len fpath))))
+           (start (find-http-body-start data 0))
+           (body (if (fx< start 0) "" (sub data start (len data)))))
+      (funcall handler (map ':method method ':path path ':query query ':body body))))
 
   ;; Build simple HTTP response.
-  (def- build-http-resp ((resp map))
+  (def- (build-http-resp v) ((resp (map sym v))) -> str
     (let* ((status (if (has resp ':status) (get resp ':status) 200))
            (body (if (has resp ':body) (get resp ':body) ""))
            (ct (if (has resp ':content-type) (get resp ':content-type) "text/plain")))
-      (cat "HTTP/1.1 " (number-to-string status) " OK\r\n"
+      (cat "HTTP/1.1 " (str status) " OK\r\n"
            "Content-Type: " ct "\r\n"
            "Content-Length: " (number-to-string (len body)) "\r\n"
            "Connection: close\r\n\r\n" body)))
 
   ;; Make HTTPS GET request (unpinned).
-  (def acr-https-get ((host str) (port i64) (path str)) (!io !fs-ro)
+  (def acr-https-get ((host str) (port i64) (path str)) -> (? str) (!io !fs-ro)
     (acr-https-request host port "GET" path "" 10000))
 
   ;; Make HTTPS GET request pinned to an expected 32-byte Ed25519 server public key (rejects non-32B pins).
-  (def acr-https-get-pinned ((host str) (port i64) (path str) (expected-pub str)) (!io !fs-ro)
+  (def acr-https-get-pinned ((host str) (port i64) (path str) (expected-pub str)) -> (? str) (!io !fs-ro)
     (if (not (fx= (len expected-pub) 32))
       nil
       (acr-https-request-impl host port "GET" path "" expected-pub 10000)))
 
-  ;; Find the byte offset right after "\r\n\r\n" in an HTTP response (or -1 if incomplete).
+  ;; Find the offset after the HTTP header terminator, or -1 when incomplete.
   (def- find-http-body-start ((resp str) (i i64)) -> i64
-    (cond
-      ((fx>= (fx+ i 3) (len resp)) -1)
-      ((and (= (byte resp i) 13) (= (byte resp (fx+ i 1)) 10)
-            (= (byte resp (fx+ i 2)) 13) (= (byte resp (fx+ i 3)) 10))
-       (fx+ i 4))
-      (t (find-http-body-start resp (fx+ i 1)))))
+    (let ((end (string-find resp "\r\n\r\n" i)))
+      (if (fx< end 0) -1 (fx+ end 4))))
 
-  ;; Parse decimal digits starting at s[i..end) after optional spaces/tabs, returning -1 on invalid.
-  (def- parse-cl-digits ((s str) (i i64) (end i64) (acc i64) (nd i64)) -> i64
-    (if (fx>= i end)
-      (if (fx> nd 0) acc -1)
+  ;; Accept only trailing spaces/tabs after the decimal header value.
+  (def- http-ows-only ((s str) (i i64) (end i64)) -> bool
+    (or (fx= i end)
+        (let ((c (byte s i)))
+          (and (or (fx= c 32) (fx= c 9)) (http-ows-only s (fx+ i 1) end)))))
+
+  ;; Parse a bounded decimal Content-Length with optional whitespace on either side.
+  (def- parse-cl-digits ((s str) (i i64) (end i64) (acc i64) (seen bool)) -> i64
+    (if (fx>= i end) (if seen acc -1)
       (let ((c (byte s i)))
         (cond
-          ((and (fx= nd 0) (or (fx= c 32) (fx= c 9))) (parse-cl-digits s (fx+ i 1) end acc 0))
           ((and (fx>= c 48) (fx<= c 57))
-           (parse-cl-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)) (fx+ nd 1)))
-          ((or (fx= c 13) (fx= c 10) (fx= c 32) (fx= c 9)) (if (fx> nd 0) acc -1))
+           (if (fx> acc 419430) -1
+             (let ((v (fx+ (fx* acc 10) (fx- c 48))))
+               (if (fx> v 4194304) -1 (parse-cl-digits s (fx+ i 1) end v t)))))
+          ((or (fx= c 32) (fx= c 9))
+           (if seen (if (http-ows-only s (fx+ i 1) end) acc -1)
+             (parse-cl-digits s (fx+ i 1) end acc nil)))
           (t -1)))))
 
   ;; Case-insensitive prefix check for "content-length:" at s[i..end).
@@ -1568,13 +1631,14 @@
           ((is-cl-header-at hdrs i end "content-length:" 0)
            (if (not (fx= found -2))
              -1
-             (let ((v (parse-cl-digits hdrs (fx+ i 15) end 0 0)))
+             (let ((v (if (or (fx< nl0 (fx+ i 16)) (not (fx= (byte hdrs (fx- nl0 1)) 13))) -1
+                        (parse-cl-digits hdrs (fx+ i 15) (fx- nl0 1) 0 nil))))
                (if (fx< v 0) -1 (parse-http-content-length hdrs next-i end v)))))
           (t
            (parse-http-content-length hdrs next-i end found))))))
 
   ;; Read HTTPS response records until authenticated close_notify ('eof), rejecting truncated/error reads.
-  (def- acr-https-read-loop ((conn map) (timeout-ms i64) (acc str) (max-len i64)) !io
+  (def- acr-https-read-loop ((conn TLSConnection) (timeout-ms i64) (acc str) (max-len i64)) -> (? (pair TLSConnection str)) !io
     (if (fx>= (len acc) max-len)
       nil
       (let ((rd (acr-tls-read conn timeout-ms)))
@@ -1596,7 +1660,7 @@
                (acr-https-read-loop conn2 timeout-ms acc2 max-len))))))))
 
   ;; Internal HTTPS request implementation with optional Ed25519 pubkey pinning.
-  (def- acr-https-request-impl ((host str) (port i64) (method str) (path str) (body str) (pin-pub str) (timeout-ms i64)) (!io !fs-ro)
+  (def- acr-https-request-impl ((host str) (port i64) (method str) (path str) (body str) (pin-pub str) (timeout-ms i64)) -> (? str) (!io !fs-ro)
     (let ((conn (if (fx> (len pin-pub) 0)
                   (acr-tls-connect-pinned host port pin-pub timeout-ms)
                   (acr-tls-connect host port timeout-ms))))
@@ -1611,7 +1675,7 @@
             nil
             (let ((rd-result (acr-https-read-loop conn2 timeout-ms "" 4194304)))
               (if (null rd-result)
-                (let ((_ (acr-tcp-close (get conn2 'fd)))) nil)
+                (let ((_ (acr-tcp-close (tlsconnection-fd conn2)))) nil)
                 (let* ((conn3 (car rd-result))
                        (resp (cdr rd-result)))
                   (acr-tls-close conn3)
@@ -1626,11 +1690,11 @@
                           (t got-body)))))))))))))
 
   ;; Make HTTPS request (unpinned). Returns verified response body or nil.
-  (def acr-https-request ((host str) (port i64) (method str) (path str) (body str) (timeout-ms i64)) (!io !fs-ro)
+  (def acr-https-request ((host str) (port i64) (method str) (path str) (body str) (timeout-ms i64)) -> (? str) (!io !fs-ro)
     (acr-https-request-impl host port method path body "" timeout-ms))
 
   ;; Make HTTPS request pinned to an expected 32-byte Ed25519 server public key (rejects non-32B pins).
-  (def acr-https-request-pinned ((host str) (port i64) (method str) (path str) (body str) (expected-pub str) (timeout-ms i64)) (!io !fs-ro)
+  (def acr-https-request-pinned ((host str) (port i64) (method str) (path str) (body str) (expected-pub str) (timeout-ms i64)) -> (? str) (!io !fs-ro)
     (if (not (fx= (len expected-pub) 32))
       nil
       (acr-https-request-impl host port method path body expected-pub timeout-ms)))) ;; end module

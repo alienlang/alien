@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 150 fns, 0 structs | 34 effectful]
+// [Alien pure view (rust) | 195 fns, 2 structs | 39 effectful]
 // effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10,7 +10,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls {
-    // export: x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-accept, acr-tls-read, acr-tls-write, acr-tls-close, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-request, acr-https-request-pinned
+    // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-accept, acr-tls-read, acr-tls-write, acr-tls-close, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-request, acr-https-request-pinned
 
     use acr_net::*;
 
@@ -36,289 +36,445 @@ pub mod acr_tls {
         }
     }
 
-    /// Convert integer to decimal string.
+    /// Format a decimal length or HTTP status on the wire.
     // local
-    fn number_to_string(n: Val) -> Val {
+    fn number_to_string(n: i64) -> String {
         n.to_string()
     }
 
-    /// Tail-recursive binary exponentiation helper (BigInt-safe).
-    // local
-    fn expt_loop(b: Val, e: Val, acc: Val) -> Val {
-        if (e == 0) {
-            acc
-        } else {
-            expt_loop((b * b), al_div(e, 2), (if (al_mod(e, 2) == 1) { (acc * b) } else { acc }))
-        }
-    }
-
-    /// Compute integer power b^e (BigInt-safe).
-    // local
-    fn expt(b: Val, e: Val) -> Val {
-        expt_loop(b, e, 1)
-    }
-
-    /// Tail-recursive helper converting a list of byte ints into single-byte strings.
-    // local
-    fn bytes_from_list_loop(lst: Val, acc: Val) -> Val {
-        if lst.is_none() {
-            bytes_concat(reverse(acc))
-        } else {
-            bytes_from_list_loop(tail(lst), cons(bytes_byte(head(lst)), acc))
-        }
-    }
-
-    /// Build a byte string from a list of byte integers.
-    // local
-    fn bytes_from_list(lst: Val) -> Val {
-        bytes_from_list_loop(lst, None)
-    }
-
-    /// Tail-recursive helper gathering random bytes from kernel CSPRNG.
+    /// Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
     // local
     // !caps: !fs-ro
-    fn random_bytes_loop(n: i64, ctr: i64, acc: String) -> Val {
-        if (acc.len() >= n) {
-            (&acc[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    fn random_uuid() -> String {
+        let u = read_file("/proc/sys/kernel/random/uuid");
+        if (u.len() == 37) {
+            u
         } else {
-            let u = read_file("/proc/sys/kernel/random/uuid");
-            let chunk = sha256(concat(u, ":", ctr.to_string()));
-            random_bytes_loop(n, al_wrap((ctr + 1)), concat(acc, chunk))
+            panic!("{}", "Could not read kernel random UUID");
         }
     }
 
-    /// Return n bytes of cryptographic randomness using kernel CSPRNG with zero forks.
+    /// Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
     // local
     // !caps: !fs-ro
-    fn random_bytes(n: i64) -> Val {
-        random_bytes_loop(n, 0, "")
+    fn random32() -> String {
+        sha256(concat(random_uuid(), random_uuid(), random_uuid()))
     }
 
-    /// XOR two equal-length byte strings.
+    /// XOR equal-length byte strings from end to front to produce a forward byte list.
     // local
-    fn bytes_xor(a: String, b: String) -> Val {
-        let n = a.len();
-        bytes_from_list({
-            let __nl = (|__nl, i, acc| {
-                if (i >= n) {
-                    reverse(acc)
-                } else {
-                    __nl(__nl, al_wrap((i + 1)), cons((al_at(a, i) ^ al_at(b, i)), acc))
-                }
-            });
-            __nl(__nl, 0, None)
-        })
+    fn bytes_xor_loop(a: String, b: String, i: i64, acc: Vec<String>) -> String {
+        if (i < 0) {
+            bytes_concat(acc)
+        } else {
+            bytes_xor_loop(a, b, al_wrap((i - 1)), cons(bytes_byte((al_at(a, i) ^ al_at(b, i))), acc))
+        }
+    }
+
+    /// XOR equal-length byte strings for the per-record nonce.
+    // local
+    fn bytes_xor(a: String, b: String) -> String {
+        bytes_xor_loop(a, b, al_wrap((a.len() - 1)), None)
     }
 
     /// Encode 16-bit big-endian.
     // local
-    fn bytes_u16_be(v: i64) -> Val {
+    fn bytes_u16_be(v: i64) -> String {
         concat(bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255)))
     }
 
     /// Encode 24-bit big-endian.
     // local
-    fn bytes_u24_be(v: i64) -> Val {
+    fn bytes_u24_be(v: i64) -> String {
         concat(bytes_byte(((v >> 16) & 255)), bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255)))
     }
 
-    /// Encode 64-bit big-endian.
+    /// Serialize an unsigned 32-bit word without shifting BigInts.
     // local
-    fn bytes_u64_be(v: i64) -> Val {
-        concat(bytes_byte(((v >> 56) & 255)), bytes_byte(((v >> 48) & 255)), bytes_byte(((v >> 40) & 255)), bytes_byte(((v >> 32) & 255)), bytes_byte(((v >> 24) & 255)), bytes_byte(((v >> 16) & 255)), bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255)))
+    fn bytes_u32_be(v: i64) -> String {
+        concat(bytes_byte((v >> 24)), bytes_byte((v >> 16)), bytes_byte((v >> 8)), bytes_byte(v))
+    }
+
+    /// Represent an unsigned 64-bit word as two independent fixnum lanes.
+    pub struct Word64 {
+        pub hi: i64,
+        pub lo: i64,
+    }
+
+    /// Serialize the two lanes most-significant first, including values beyond the fixnum range.
+    // local
+    fn word64_be(v: Word64) -> String {
+        concat(bytes_u32_be(word64_hi(v)), bytes_u32_be(word64_lo(v)))
     }
 
     /// Read 16-bit big-endian from string.
     // local
-    fn u16_be_at(s: String, i: i64) -> Val {
+    fn u16_be_at(s: String, i: i64) -> i64 {
         (al_wrap((al_at(s, i) << 8)) | al_at(s, al_wrap((i + 1))))
     }
 
     /// Read 24-bit big-endian from string.
     // local
-    fn u24_be_at(s: String, i: i64) -> Val {
+    fn u24_be_at(s: String, i: i64) -> i64 {
         (al_wrap((al_at(s, i) << 16)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 8)) | al_at(s, al_wrap((i + 2)))))
     }
 
-    /// Encode BigInt as 32-byte little-endian string.
-    // local
-    fn bigint_to_bytes32(n: Val) -> Val {
-        bytes_from_list({
-            let __nl = (|__nl, i, v, acc| {
-                if (i >= 32) {
-                    reverse(acc)
-                } else {
-                    __nl(__nl, al_wrap((i + 1)), al_div(v, 256), cons(((al_mod(v, 256)) as i64), acc))
-                }
-            });
-            __nl(__nl, 0, n, None)
-        })
+    /// Ed25519 scalar reduction uses exact local arithmetic and crosses function boundaries as bytes.
+    /// Each macro evaluates its input once; field arithmetic itself uses bounded fixnums.
+    // macro
+    pub fn exact_to_bytes32(value: Val) -> Val {
+        vec![sym("let*"), vec![vec![sym("number#"), value], vec![sym("radix#"), bigint("18446744073709551616")], vec![sym("hi#"), vec![sym("/"), sym("number#"), sym("radix#")]], vec![sym("hi2#"), vec![sym("/"), sym("hi#"), sym("radix#")]]], vec![sym("cat"), vec![sym("bytes-u64"), vec![sym("mod"), sym("number#"), sym("radix#")]], vec![sym("bytes-u64"), vec![sym("mod"), sym("hi#"), sym("radix#")]], vec![sym("bytes-u64"), vec![sym("mod"), sym("hi2#"), sym("radix#")]], vec![sym("bytes-u64"), vec![sym("/"), sym("hi2#"), sym("radix#")]]]]
     }
 
-    /// Decode 32-byte little-endian string to BigInt.
-    // local
-    fn bytes32_to_bigint(s: String) -> Val {
-        let __nl = (|__nl, i, acc| {
-            if (i < 0) {
-                acc
-            } else {
-                __nl(__nl, al_wrap((i - 1)), ((acc * 256) + al_at(s, i)))
-            }
-        });
-        __nl(__nl, 31, 0)
+    /// Load four exact little-endian words, without introducing a fixnum guard on the result.
+    // macro
+    pub fn bytes32_to_exact(value: Val) -> Val {
+        vec![sym("let"), vec![vec![sym("input#"), value], vec![sym("radix#"), bigint("18446744073709551616")]], vec![sym("+"), vec![sym("bytes-u64-at"), sym("input#"), 0], vec![sym("*"), sym("radix#"), vec![sym("+"), vec![sym("bytes-u64-at"), sym("input#"), 8], vec![sym("*"), sym("radix#"), vec![sym("+"), vec![sym("bytes-u64-at"), sym("input#"), 16], vec![sym("*"), sym("radix#"), vec![sym("bytes-u64-at"), sym("input#"), 24]]]]]]]]
     }
 
-    /// Mask to 32 bits.
+    /// Mask a fixnum to the low 32 bits.
     // local
-    fn u32(x: Val) -> Val {
+    fn u32(x: i64) -> i64 {
         (x & 4294967295)
     }
 
-    /// Wrapping 32-bit add.
+    /// Add words modulo 2^32 while staying in the fixnum range.
     // local
-    fn u32_plus_(a: Val, b: Val) -> Val {
+    fn u32_plus_(a: i64, b: i64) -> i64 {
         u32(al_wrap((a + b)))
     }
 
-    /// 32-bit left rotate.
+    /// Rotate the 32-bit ChaCha word within the fixnum range.
     // local
-    fn u32_rotl(v: i64, n: i64) -> Val {
-        u32((al_wrap((v << (n & 63))) | ((v & 4294967295) >> (al_wrap((32 - n)) & 63))))
+    fn u32_rotl(v: i64, n: i64) -> i64 {
+        u32((al_wrap((v << (n & 63))) | (v >> (al_wrap((32 - n)) & 63))))
     }
 
-    /// Make n zero bytes.
+    /// Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
     // local
-    fn zero_bytes(n: i64) -> Val {
-        bytes_from_list({
-            let __nl = (|__nl, i, acc| {
-                if (i >= n) {
-                    reverse(acc)
-                } else {
-                    __nl(__nl, al_wrap((i + 1)), cons(0, acc))
-                }
-            });
-            __nl(__nl, 0, None)
-        })
+    fn zero_bytes(n: i64) -> String {
+        if (n <= 8) {
+            (&bytes_u64(0)[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            concat(bytes_u64(0), zero_bytes(al_wrap((n - 8))))
+        }
     }
 
-    /// Curve25519 prime p = 2^255 - 19.
+    /// Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
+    pub type Field = Vec<i64>;
+
+    /// Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
     // local
-    fn x25519_p() -> Val {
-        bigint("57896044618658097711785492504343953926634992332820282019728792003956564819949")
+    // !unique: v: !i64-vec, -> !i64-vec
+    fn fp_carry(v: Vec<i64>, i: i64, c: i64) -> Vec<i64> {
+        if (i == 15) {
+            map_put(v, 0, al_wrap((v[0] + al_wrap((c * 19)))))
+        } else {
+            let x = al_wrap((al_vec_ref(v, i) + c));
+            let v_2: Vec<i64> = map_put(v, i, (x & 131071)); // !unique
+            fp_carry(v_2, al_wrap((i + 1)), (x >> 17))
+        }
     }
 
-    /// Montgomery ladder constant a24 = 121665.
+    /// Normalize a convolution without any secret-dependent carry termination.
     // local
-    fn x25519_a24() -> Val {
-        121665
+    // !unique: v: !i64-vec
+    fn fp_normalize(v: Vec<i64>) -> Vec<i64> {
+        let v_2: Vec<i64> = fp_carry(v, 0, 0); // !unique
+        let v_3: Vec<i64> = fp_carry(v_2, 0, 0); // !unique
+        fp_carry(v_3, 0, 0)
     }
 
-    /// Modular add mod p.
+    /// Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
     // local
-    fn fp_add(a: Val, b: Val) -> Val {
-        al_mod((a + b), x25519_p())
+    // !unique: v: !i64-vec
+    fn fp_addsub(a: Field, b: Field, sign: i64, v: Vec<i64>, i: i64) -> Field {
+        if (i == 15) {
+            fp_normalize(v)
+        } else {
+            let x = al_wrap((al_vec_ref(a, i) + al_wrap((sign * al_vec_ref(b, i)))));
+            let v_2: Vec<i64> = map_put(v, i, x); // !unique
+            fp_addsub(a, b, sign, v_2, al_wrap((i + 1)))
+        }
     }
 
-    /// Modular sub mod p.
+    /// Add two field elements modulo p.
     // local
-    fn fp_sub(a: Val, b: Val) -> Val {
-        al_mod(((a - b) + x25519_p()), x25519_p())
+    fn fp_add(a: Field, b: Field) -> Field {
+        fp_addsub(a, b, 1, vec![0; (15) as usize], 0)
     }
 
-    /// Modular mul mod p.
+    /// Subtract two field elements modulo p.
     // local
-    fn fp_mul(a: Val, b: Val) -> Val {
-        al_mod((a * b), x25519_p())
+    fn fp_sub(a: Field, b: Field) -> Field {
+        fp_addsub(a, b, -1, vec![0; (15) as usize], 0)
     }
 
-    /// Modular exponentiation (square-and-multiply).
+    /// Reduced schoolbook product. In coefficient k, terms with i+j=k+15 contribute 19*a[i]*b[j].
+    /// Each coefficient is below 15*19*2^34 < 2^43, well within signed fixnums.
     // local
-    fn fp_pow(base: Val, exp_val: Val) -> Val {
-        let __nl = (|__nl, b, e, acc| {
-            if (e == 0) {
-                acc
-            } else {
-                __nl(__nl, fp_mul(b, b), al_div(e, 2), (if (al_mod(e, 2) == 1) { fp_mul(acc, b) } else { acc }))
-            }
-        });
-        __nl(__nl, al_mod(base, x25519_p()), exp_val, 1)
+    fn fp_mul(a: Field, b: Field) -> Field {
+        let a0 = a[0];
+        let a1 = a[1];
+        let a2 = a[2];
+        let a3 = a[3];
+        let a4 = a[4];
+        let a5 = a[5];
+        let a6 = a[6];
+        let a7 = a[7];
+        let a8 = a[8];
+        let a9 = a[9];
+        let a10 = a[10];
+        let a11 = a[11];
+        let a12 = a[12];
+        let a13 = a[13];
+        let a14 = a[14];
+        let b0 = b[0];
+        let b1 = b[1];
+        let b2 = b[2];
+        let b3 = b[3];
+        let b4 = b[4];
+        let b5 = b[5];
+        let b6 = b[6];
+        let b7 = b[7];
+        let b8 = b[8];
+        let b9 = b[9];
+        let b10 = b[10];
+        let b11 = b[11];
+        let b12 = b[12];
+        let b13 = b[13];
+        let b14 = b[14];
+        let v: Vec<i64> = (vec![
+            al_wrap((al_wrap((a0 * b0)) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a1 * b14)) + al_wrap((al_wrap((a2 * b13)) + al_wrap((a3 * b12)))))) + al_wrap((al_wrap((al_wrap((a4 * b11)) + al_wrap((a5 * b10)))) + al_wrap((al_wrap((a6 * b9)) + al_wrap((a7 * b8)))))))) + al_wrap((al_wrap((al_wrap((a8 * b7)) + al_wrap((al_wrap((a9 * b6)) + al_wrap((a10 * b5)))))) + al_wrap((al_wrap((al_wrap((a11 * b4)) + al_wrap((a12 * b3)))) + al_wrap((al_wrap((a13 * b2)) + al_wrap((a14 * b1)))))))))))))),
+            al_wrap((al_wrap((al_wrap((a0 * b1)) + al_wrap((a1 * b0)))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a2 * b14)) + al_wrap((al_wrap((a3 * b13)) + al_wrap((a4 * b12)))))) + al_wrap((al_wrap((a5 * b11)) + al_wrap((al_wrap((a6 * b10)) + al_wrap((a7 * b9)))))))) + al_wrap((al_wrap((al_wrap((a8 * b8)) + al_wrap((al_wrap((a9 * b7)) + al_wrap((a10 * b6)))))) + al_wrap((al_wrap((al_wrap((a11 * b5)) + al_wrap((a12 * b4)))) + al_wrap((al_wrap((a13 * b3)) + al_wrap((a14 * b2)))))))))))))),
+            al_wrap((al_wrap((al_wrap((a0 * b2)) + al_wrap((al_wrap((a1 * b1)) + al_wrap((a2 * b0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a3 * b14)) + al_wrap((al_wrap((a4 * b13)) + al_wrap((a5 * b12)))))) + al_wrap((al_wrap((a6 * b11)) + al_wrap((al_wrap((a7 * b10)) + al_wrap((a8 * b9)))))))) + al_wrap((al_wrap((al_wrap((a9 * b8)) + al_wrap((al_wrap((a10 * b7)) + al_wrap((a11 * b6)))))) + al_wrap((al_wrap((a12 * b5)) + al_wrap((al_wrap((a13 * b4)) + al_wrap((a14 * b3)))))))))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((a0 * b3)) + al_wrap((a1 * b2)))) + al_wrap((al_wrap((a2 * b1)) + al_wrap((a3 * b0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a4 * b14)) + al_wrap((a5 * b13)))) + al_wrap((al_wrap((a6 * b12)) + al_wrap((al_wrap((a7 * b11)) + al_wrap((a8 * b10)))))))) + al_wrap((al_wrap((al_wrap((a9 * b9)) + al_wrap((al_wrap((a10 * b8)) + al_wrap((a11 * b7)))))) + al_wrap((al_wrap((a12 * b6)) + al_wrap((al_wrap((a13 * b5)) + al_wrap((a14 * b4)))))))))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((a0 * b4)) + al_wrap((a1 * b3)))) + al_wrap((al_wrap((a2 * b2)) + al_wrap((al_wrap((a3 * b1)) + al_wrap((a4 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a5 * b14)) + al_wrap((a6 * b13)))) + al_wrap((al_wrap((a7 * b12)) + al_wrap((al_wrap((a8 * b11)) + al_wrap((a9 * b10)))))))) + al_wrap((al_wrap((al_wrap((a10 * b9)) + al_wrap((a11 * b8)))) + al_wrap((al_wrap((a12 * b7)) + al_wrap((al_wrap((a13 * b6)) + al_wrap((a14 * b5)))))))))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((a0 * b5)) + al_wrap((al_wrap((a1 * b4)) + al_wrap((a2 * b3)))))) + al_wrap((al_wrap((a3 * b2)) + al_wrap((al_wrap((a4 * b1)) + al_wrap((a5 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a6 * b14)) + al_wrap((a7 * b13)))) + al_wrap((al_wrap((a8 * b12)) + al_wrap((a9 * b11)))))) + al_wrap((al_wrap((al_wrap((a10 * b10)) + al_wrap((a11 * b9)))) + al_wrap((al_wrap((a12 * b8)) + al_wrap((al_wrap((a13 * b7)) + al_wrap((a14 * b6)))))))))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((a0 * b6)) + al_wrap((al_wrap((a1 * b5)) + al_wrap((a2 * b4)))))) + al_wrap((al_wrap((al_wrap((a3 * b3)) + al_wrap((a4 * b2)))) + al_wrap((al_wrap((a5 * b1)) + al_wrap((a6 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a7 * b14)) + al_wrap((a8 * b13)))) + al_wrap((al_wrap((a9 * b12)) + al_wrap((a10 * b11)))))) + al_wrap((al_wrap((al_wrap((a11 * b10)) + al_wrap((a12 * b9)))) + al_wrap((al_wrap((a13 * b8)) + al_wrap((a14 * b7)))))))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b7)) + al_wrap((a1 * b6)))) + al_wrap((al_wrap((a2 * b5)) + al_wrap((a3 * b4)))))) + al_wrap((al_wrap((al_wrap((a4 * b3)) + al_wrap((a5 * b2)))) + al_wrap((al_wrap((a6 * b1)) + al_wrap((a7 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a8 * b14)) + al_wrap((al_wrap((a9 * b13)) + al_wrap((a10 * b12)))))) + al_wrap((al_wrap((al_wrap((a11 * b11)) + al_wrap((a12 * b10)))) + al_wrap((al_wrap((a13 * b9)) + al_wrap((a14 * b8)))))))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b8)) + al_wrap((a1 * b7)))) + al_wrap((al_wrap((a2 * b6)) + al_wrap((a3 * b5)))))) + al_wrap((al_wrap((al_wrap((a4 * b4)) + al_wrap((a5 * b3)))) + al_wrap((al_wrap((a6 * b2)) + al_wrap((al_wrap((a7 * b1)) + al_wrap((a8 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a9 * b14)) + al_wrap((al_wrap((a10 * b13)) + al_wrap((a11 * b12)))))) + al_wrap((al_wrap((a12 * b11)) + al_wrap((al_wrap((a13 * b10)) + al_wrap((a14 * b9)))))))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b9)) + al_wrap((a1 * b8)))) + al_wrap((al_wrap((a2 * b7)) + al_wrap((al_wrap((a3 * b6)) + al_wrap((a4 * b5)))))))) + al_wrap((al_wrap((al_wrap((a5 * b4)) + al_wrap((a6 * b3)))) + al_wrap((al_wrap((a7 * b2)) + al_wrap((al_wrap((a8 * b1)) + al_wrap((a9 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a10 * b14)) + al_wrap((a11 * b13)))) + al_wrap((al_wrap((a12 * b12)) + al_wrap((al_wrap((a13 * b11)) + al_wrap((a14 * b10)))))))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b10)) + al_wrap((a1 * b9)))) + al_wrap((al_wrap((a2 * b8)) + al_wrap((al_wrap((a3 * b7)) + al_wrap((a4 * b6)))))))) + al_wrap((al_wrap((al_wrap((a5 * b5)) + al_wrap((al_wrap((a6 * b4)) + al_wrap((a7 * b3)))))) + al_wrap((al_wrap((a8 * b2)) + al_wrap((al_wrap((a9 * b1)) + al_wrap((a10 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a11 * b14)) + al_wrap((a12 * b13)))) + al_wrap((al_wrap((a13 * b12)) + al_wrap((a14 * b11)))))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b11)) + al_wrap((al_wrap((a1 * b10)) + al_wrap((a2 * b9)))))) + al_wrap((al_wrap((a3 * b8)) + al_wrap((al_wrap((a4 * b7)) + al_wrap((a5 * b6)))))))) + al_wrap((al_wrap((al_wrap((a6 * b5)) + al_wrap((al_wrap((a7 * b4)) + al_wrap((a8 * b3)))))) + al_wrap((al_wrap((a9 * b2)) + al_wrap((al_wrap((a10 * b1)) + al_wrap((a11 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((a12 * b14)) + al_wrap((al_wrap((a13 * b13)) + al_wrap((a14 * b12)))))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b12)) + al_wrap((al_wrap((a1 * b11)) + al_wrap((a2 * b10)))))) + al_wrap((al_wrap((a3 * b9)) + al_wrap((al_wrap((a4 * b8)) + al_wrap((a5 * b7)))))))) + al_wrap((al_wrap((al_wrap((a6 * b6)) + al_wrap((al_wrap((a7 * b5)) + al_wrap((a8 * b4)))))) + al_wrap((al_wrap((al_wrap((a9 * b3)) + al_wrap((a10 * b2)))) + al_wrap((al_wrap((a11 * b1)) + al_wrap((a12 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((a13 * b14)) + al_wrap((a14 * b13)))))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b13)) + al_wrap((al_wrap((a1 * b12)) + al_wrap((a2 * b11)))))) + al_wrap((al_wrap((al_wrap((a3 * b10)) + al_wrap((a4 * b9)))) + al_wrap((al_wrap((a5 * b8)) + al_wrap((a6 * b7)))))))) + al_wrap((al_wrap((al_wrap((a7 * b6)) + al_wrap((al_wrap((a8 * b5)) + al_wrap((a9 * b4)))))) + al_wrap((al_wrap((al_wrap((a10 * b3)) + al_wrap((a11 * b2)))) + al_wrap((al_wrap((a12 * b1)) + al_wrap((a13 * b0)))))))))) + al_wrap((19 * al_wrap((a14 * b14)))))),
+            al_wrap((al_wrap((al_wrap((al_wrap((a0 * b14)) + al_wrap((al_wrap((a1 * b13)) + al_wrap((a2 * b12)))))) + al_wrap((al_wrap((al_wrap((a3 * b11)) + al_wrap((a4 * b10)))) + al_wrap((al_wrap((a5 * b9)) + al_wrap((a6 * b8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((a7 * b7)) + al_wrap((a8 * b6)))) + al_wrap((al_wrap((a9 * b5)) + al_wrap((a10 * b4)))))) + al_wrap((al_wrap((al_wrap((a11 * b3)) + al_wrap((a12 * b2)))) + al_wrap((al_wrap((a13 * b1)) + al_wrap((a14 * b0))))))))))
+        ]).clone(); // !unique
+        fp_normalize(v)
     }
 
-    /// Modular inverse via Fermat (z^(p-2) mod p).
+    /// Multiply by the public Montgomery coefficient without a full convolution.
     // local
-    fn fp_inv(z: Val) -> Val {
-        fp_pow(z, (x25519_p() - 2))
+    // !unique: v: !i64-vec
+    fn fp_scale_loop(a: Field, k: i64, v: Vec<i64>, i: i64) -> Field {
+        if (i == 15) {
+            fp_normalize(v)
+        } else {
+            let v_2: Vec<i64> = map_put(v, i, al_wrap((k * al_vec_ref(a, i)))); // !unique
+            fp_scale_loop(a, k, v_2, al_wrap((i + 1)))
+        }
     }
 
-    /// Clamp X25519 scalar per RFC 7748.
+    /// Build the public field constants smaller than one limb.
     // local
-    fn x25519_clamp_scalar(k: String) -> Val {
-        let b0 = (al_at(k, 0) & 248);
-        let b31 = ((al_at(k, 31) & 127) | 64);
-        let clamped = concat(bytes_byte(b0), (&k[1..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte(b31));
-        bytes32_to_bigint(clamped)
+    fn fp_small(x: i64) -> Field {
+        map_put(vec![0; (15) as usize], 0, x)
     }
 
-    /// X25519 Montgomery ladder scalar multiplication returning 32 bytes (RFC 7748 §5 masks bit 255 of u).
-    pub fn x25519_scalarmult(k: String, u: String) -> Val {
-        let scalar = x25519_clamp_scalar(k);
-        let u_masked = concat((&u[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(u, 31) & 127)));
-        let u_val = al_mod(bytes32_to_bigint(u_masked), x25519_p());
-        let __nl = (|__nl, i, x2, z2, x3, z3, swap| {
-            if (i < 0) {
-                let rx2 = (if (swap == 1) { x3 } else { x2 });
-                let rz2 = (if (swap == 1) { z3 } else { z2 });
-                bigint_to_bytes32(fp_mul(rx2, fp_inv(rz2)))
-            } else {
-                let bit = ((al_mod(al_div(scalar, expt(2, i)), 2)) as i64);
-                let s = (swap ^ bit);
-                let nx2 = (if (s == 1) { x3 } else { x2 });
-                let nz2 = (if (s == 1) { z3 } else { z2 });
-                let nx3 = (if (s == 1) { x2 } else { x3 });
-                let nz3 = (if (s == 1) { z2 } else { z3 });
-                let a = fp_add(nx2, nz2);
-                let aa = fp_mul(a, a);
-                let b = fp_sub(nx2, nz2);
-                let bb = fp_mul(b, b);
-                let e = fp_sub(aa, bb);
-                let c = fp_add(nx3, nz3);
-                let d = fp_sub(nx3, nz3);
-                let da = fp_mul(d, a);
-                let cb = fp_mul(c, b);
-                let rx3 = fp_mul(fp_add(da, cb), fp_add(da, cb));
-                let rz3 = fp_mul(u_val, fp_mul(fp_sub(da, cb), fp_sub(da, cb)));
-                let rx2 = fp_mul(aa, bb);
-                let rz2 = fp_mul(e, fp_add(aa, fp_mul(x25519_a24(), e)));
-                __nl(__nl, al_wrap((i - 1)), rx2, rz2, rx3, rz3, bit)
-            }
-        });
-        __nl(__nl, 254, 1, 0, u_val, 1, 0)
+    /// Load successive 17-bit little-endian digits, ignoring bit 255.
+    // local
+    // !unique: v: !i64-vec
+    fn fp_load(s: String, i: i64, v: Vec<i64>) -> Field {
+        if (i == 15) {
+            v
+        } else {
+            let bit = al_wrap((i * 17));
+            let off = (bit >> 3);
+            let x = (al_at(s, off) | (al_wrap((al_at(s, al_wrap((off + 1))) << 8)) | al_wrap((al_at(s, al_wrap((off + 2))) << 16))));
+            let v_2: Vec<i64> = map_put(v, i, ((x >> ((bit & 7) & 63)) & 131071)); // !unique
+            fp_load(s, al_wrap((i + 1)), v_2)
+        }
+    }
+
+    /// Evaluate whether every limb above limb zero is all ones, without early exits.
+    // local
+    fn fp_high_difference(v: Field, i: i64, d: i64) -> i64 {
+        if (i == 15) {
+            d
+        } else {
+            fp_high_difference(v, al_wrap((i + 1)), (d | (al_vec_ref(v, i) ^ 131071)))
+        }
+    }
+
+    /// Serialize the field value one byte at a time; the subtraction mask selects v or v-p.
+    // local
+    fn fp_store(v: Field, low: i64, high_mask: i64, i: i64, acc: Vec<String>) -> String {
+        if (i < 0) {
+            bytes_concat(acc)
+        } else {
+            let bit = al_wrap((i * 8));
+            let j = al_wrap(al_div(bit, 17));
+            let shift = al_mod(bit, 17);
+            let a = (if (j == 0) { low } else { (high_mask & al_vec_ref(v, j)) });
+            let b = (if (j == 14) { 0 } else { (high_mask & al_vec_ref(v, al_wrap((j + 1)))) });
+            let x = (a | al_wrap((b << 17)));
+            fp_store(v, low, high_mask, al_wrap((i - 1)), cons(bytes_byte((x >> (shift & 63))), acc))
+        }
+    }
+
+    /// Canonicalize [0, 2^255) by subtracting p precisely when all high limbs are full and low >= p mod 2^17.
+    // local
+    fn fp_to_bytes(v: Field) -> String {
+        let lo = v[0];
+        let sub_mask = ((al_wrap((fp_high_difference(v, 1, 0) - 1)) >> 17) & al_wrap((-(al_wrap((lo + 19)) >> 17))));
+        let low = al_wrap((lo - (sub_mask & 131053)));
+        fp_store(v, low, (sub_mask ^ -1), 31, None)
+    }
+
+    /// Public curve-point validation compares canonical field encodings.
+    // local
+    fn fp_eq(a: Field, b: Field) -> bool {
+        (fp_to_bytes(a) == fp_to_bytes(b))
+    }
+
+    /// Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
+    // local
+    // !unique: v: !i64-vec
+    fn fp_select_loop(a: Field, b: Field, mask: i64, v: Vec<i64>, i: i64) -> Field {
+        if (i == 15) {
+            v
+        } else {
+            let x = al_vec_ref(a, i);
+            let y = al_vec_ref(b, i);
+            let v_2: Vec<i64> = map_put(v, i, (x ^ (mask & (x ^ y)))); // !unique
+            fp_select_loop(a, b, mask, v_2, al_wrap((i + 1)))
+        }
+    }
+
+    /// Keep the first coordinate for bit zero or the second for bit one.
+    // local
+    fn fp_select(a: Field, b: Field, bit: i64) -> Field {
+        fp_select_loop(a, b, al_wrap((-bit)), vec![0; (15) as usize], 0)
+    }
+
+    /// Repeated squares over a fixed field exponent or addition-chain segment.
+    // local
+    fn fp_squares(a: Field, count: i64) -> Field {
+        if (count == 0) {
+            a
+        } else {
+            fp_squares(fp_mul(a, a), al_wrap((count - 1)))
+        }
+    }
+
+    /// Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
+    // local
+    fn fp_chain250(z: Field) -> (Field, Field) {
+        let z2 = fp_mul(z, z);
+        let z8 = fp_squares(z2, 2);
+        let z9 = fp_mul(z, z8);
+        let z11 = fp_mul(z2, z9);
+        let p5 = fp_mul(fp_mul(z11, z11), z9);
+        let p10 = fp_mul(fp_squares(p5, 5), p5);
+        let p20 = fp_mul(fp_squares(p10, 10), p10);
+        let p40 = fp_mul(fp_squares(p20, 20), p20);
+        let p50 = fp_mul(fp_squares(p40, 10), p10);
+        let p100 = fp_mul(fp_squares(p50, 50), p50);
+        let p200 = fp_mul(fp_squares(p100, 100), p100);
+        let p250 = fp_mul(fp_squares(p200, 50), p50);
+        cons(p250, z11)
+    }
+
+    /// Invert with the fixed exponent p-2. Zero maps to zero for the X25519 ladder.
+    // local
+    fn fp_inv(z: Field) -> Field {
+        let chain = fp_chain250(z);
+        fp_mul(fp_squares(head(chain), 5), tail(chain))
+    }
+
+    /// Read a scalar bit directly from a byte rather than repeatedly dividing a BigInt.
+    // local
+    fn scalar_bit(s: String, i: i64) -> i64 {
+        ((al_at(s, (i >> 3)) >> ((i & 7) & 63)) & 1)
+    }
+
+    /// Clear the low three bits and top bit, then set bit 254 (RFC 7748).
+    // local
+    fn x25519_clamp_scalar(k: String) -> String {
+        concat(bytes_byte((al_at(k, 0) & 248)), (&k[1..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte(((al_at(k, 31) & 127) | 64)))
+    }
+
+    /// Advance the RFC 7748 Montgomery ladder in projective coordinates.
+    /// The ladder uses fixed-width field operations and masked swaps on every scalar bit.
+    // local
+    fn x25519_ladder(scalar: String, u: Field, i: i64, x2: Field, z2: Field, x3: Field, z3: Field, swap: i64) -> String {
+        if (i < 0) {
+            let x = fp_select(x2, x3, swap);
+            let z = fp_select(z2, z3, swap);
+            fp_to_bytes(fp_mul(x, fp_inv(z)))
+        } else {
+            let bit = scalar_bit(scalar, i);
+            let s = (swap ^ bit);
+            let nx2 = fp_select(x2, x3, s);
+            let nz2 = fp_select(z2, z3, s);
+            let nx3 = fp_select(x3, x2, s);
+            let nz3 = fp_select(z3, z2, s);
+            let a = fp_add(nx2, nz2);
+            let aa = fp_mul(a, a);
+            let b = fp_sub(nx2, nz2);
+            let bb = fp_mul(b, b);
+            let e = fp_sub(aa, bb);
+            let c = fp_add(nx3, nz3);
+            let d = fp_sub(nx3, nz3);
+            let da = fp_mul(d, a);
+            let cb = fp_mul(c, b);
+            let sum_2 = fp_add(da, cb);
+            let diff = fp_sub(da, cb);
+            x25519_ladder(scalar, u, al_wrap((i - 1)), fp_mul(aa, bb), fp_mul(e, fp_add(aa, fp_scale_loop(e, 121665, vec![0; (15) as usize], 0))), fp_mul(sum_2, sum_2), fp_mul(u, fp_mul(diff, diff)), bit)
+        }
+    }
+
+    /// Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
+    pub fn x25519_scalarmult(k: String, u: String) -> String {
+        if ((!(k.len() == 32)) || (!(u.len() == 32))) {
+            panic!("{}", "X25519 requires 32-byte inputs");
+        } else {
+            let coord = fp_load(u, 0, vec![0; (15) as usize]);
+            x25519_ladder(x25519_clamp_scalar(k), coord, 254, fp_small(1), fp_small(0), coord, fp_small(1), 0)
+        }
     }
 
     /// X25519 base-point multiplication (u = 9).
-    pub fn x25519_base(k: String) -> Val {
+    pub fn x25519_base(k: String) -> String {
         let base9 = concat(bytes_byte(9), zero_bytes(31));
         x25519_scalarmult(k, base9)
     }
 
-    /// ChaCha20 quarter-round on 4 state words.
+    /// Update one ChaCha20 quarter-round in a uniquely owned, packed state.
     // local
-    fn qr(a: i64, b: i64, c: i64, d: i64) -> Val {
-        let a_2 = u32_plus_(a, b);
-        let d_2 = u32_rotl((d ^ a_2), 16);
-        let c_2 = u32_plus_(c, d_2);
-        let b_2 = u32_rotl((b ^ c_2), 12);
-        let a_3 = u32_plus_(a_2, b_2);
-        let d_3 = u32_rotl((d_2 ^ a_3), 8);
-        let c_3 = u32_plus_(c_2, d_3);
-        let b_3 = u32_rotl((b_2 ^ c_3), 7);
-        vec![a_3, b_3, c_3, d_3]
+    // !unique: s: !i64-vec, -> !i64-vec
+    fn qr_state(s: Vec<i64>, a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
+        let x = al_vec_ref(s, a);
+        let y = al_vec_ref(s, b);
+        let z = al_vec_ref(s, c);
+        let w = al_vec_ref(s, d);
+        let x_2 = u32_plus_(x, y);
+        let w_2 = u32_rotl((w ^ x_2), 16);
+        let z_2 = u32_plus_(z, w_2);
+        let y_2 = u32_rotl((y ^ z_2), 12);
+        let x_3 = u32_plus_(x_2, y_2);
+        let w_3 = u32_rotl((w_2 ^ x_3), 8);
+        let z_3 = u32_plus_(z_2, w_3);
+        let y_3 = u32_rotl((y_2 ^ z_3), 7);
+        i64_vec_set(i64_vec_set(i64_vec_set(i64_vec_set(s, a, x_3), b, y_3), c, z_3), d, w_3)
     }
 
-    /// Initialize ChaCha20 state from key(32), nonce(12), counter.
+    /// Pack constants, key, counter and nonce into the RFC 8439 layout.
     // local
-    fn chacha20_init_state(key: String, counter: i64, nonce: String) -> Val {
-        vec![
+    // !unique: -> !i64-vec
+    fn chacha20_init_state(key: String, counter: i64, nonce: String) -> Vec<i64> {
+        (vec![
             1634760805,
             857760878,
             2036477234,
@@ -335,128 +491,181 @@ pub mod acr_tls {
             bytes_u32_at(nonce, 0),
             bytes_u32_at(nonce, 4),
             bytes_u32_at(nonce, 8)
-        ]
+        ]).clone()
     }
 
-    /// Apply a quarter-round to 4 positions in a 16-word state vec.
+    /// Apply ten column/diagonal double rounds without allocating intermediate states.
     // local
-    fn qr_state(s: Vec<Val>, a: i64, b: i64, c: i64, d: i64) -> Val {
-        let q = qr(al_at(s, a), al_at(s, b), al_at(s, c), al_at(s, d));
-        map_put(map_put(map_put(map_put(s, a, nth(0, q)), b, nth(1, q)), c, nth(2, q)), d, nth(3, q))
+    // !unique: s: !i64-vec, -> !i64-vec
+    fn chacha20_rounds(r: i64, s: Vec<i64>) -> Vec<i64> {
+        if (r == 10) {
+            s
+        } else {
+            let s_2: Vec<i64> = qr_state(s, 0, 4, 8, 12); // !unique
+            let s_3: Vec<i64> = qr_state(s_2, 1, 5, 9, 13); // !unique
+            let s_4: Vec<i64> = qr_state(s_3, 2, 6, 10, 14); // !unique
+            let s_5: Vec<i64> = qr_state(s_4, 3, 7, 11, 15); // !unique
+            let s_6: Vec<i64> = qr_state(s_5, 0, 5, 10, 15); // !unique
+            let s_7: Vec<i64> = qr_state(s_6, 1, 6, 11, 12); // !unique
+            let s_8: Vec<i64> = qr_state(s_7, 2, 7, 8, 13); // !unique
+            let s_9: Vec<i64> = qr_state(s_8, 3, 4, 9, 14); // !unique
+            chacha20_rounds(al_wrap((r + 1)), s_9)
+        }
     }
 
-    /// Apply 20 rounds (10 double-rounds) of ChaCha20.
+    /// Add the initial state back into the mixed state and serialize little-endian.
     // local
-    fn chacha20_rounds(st: Vec<Val>) -> Val {
-        let __nl = (|__nl, r, s| {
-            if (r >= 10) {
-                s
-            } else {
-                let s_2 = qr_state(s, 0, 4, 8, 12);
-                let s_3 = qr_state(s_2, 1, 5, 9, 13);
-                let s_4 = qr_state(s_3, 2, 6, 10, 14);
-                let s_5 = qr_state(s_4, 3, 7, 11, 15);
-                let s_6 = qr_state(s_5, 0, 5, 10, 15);
-                let s_7 = qr_state(s_6, 1, 6, 11, 12);
-                let s_8 = qr_state(s_7, 2, 7, 8, 13);
-                let s_9 = qr_state(s_8, 3, 4, 9, 14);
-                __nl(__nl, al_wrap((r + 1)), s_9)
-            }
-        });
-        __nl(__nl, 0, st)
+    fn chacha20_serialize(init: Vec<i64>, mixed: Vec<i64>, i: i64, acc: Vec<String>) -> String {
+        if (i == 16) {
+            bytes_concat(reverse(acc))
+        } else {
+            chacha20_serialize(init, mixed, al_wrap((i + 1)), cons(bytes_u32(u32_plus_(al_vec_ref(init, i), al_vec_ref(mixed, i))), acc))
+        }
     }
 
-    /// Produce 64-byte ChaCha20 block.
-    pub fn chacha20_block(key: String, counter: i64, nonce: String) -> Val {
-        let init = chacha20_init_state(key, counter, nonce);
-        let mixed = chacha20_rounds(init);
-        bytes_concat(
-            {
-                let __nl = (|__nl, i, acc| {
-                    if (i >= 16) {
-                        reverse(acc)
-                    } else {
-                        __nl(__nl, al_wrap((i + 1)), cons(bytes_u32(u32_plus_(al_at(init, i), al_at(mixed, i))), acc))
-                    }
-                });
-                __nl(__nl, 0, None)
-            }
+    /// Produce a block after the caller has checked key, nonce and counter bounds.
+    // local
+    fn chacha20_block_core(key: String, counter: i64, nonce: String) -> String {
+        chacha20_serialize(chacha20_init_state(key, counter, nonce), chacha20_rounds(0, chacha20_init_state(key, counter, nonce)), 0, None)
+    }
+
+    /// Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
+    // local
+    fn chacha20_inputs_ok(key: String, ctr: i64, nonce: String, n: i64) -> bool {
+        (
+            (key.len() == 32) &&
+            (
+                (nonce.len() == 12) &&
+                ((ctr >= 0) && ((ctr <= 4294967295) && (n <= ((4294967296 - ctr) * 64))))
+            )
         )
     }
 
-    /// Encrypt/decrypt with ChaCha20 stream cipher.
-    pub fn chacha20_encrypt(key: String, counter: i64, nonce: String, plaintext: String) -> Val {
-        let n = plaintext.len();
-        let __nl = (|__nl, i, ctr, acc| {
-            if (i >= n) {
-                bytes_concat(reverse(acc))
-            } else {
-                let block = chacha20_block(key, ctr, nonce);
-                let remaining = al_wrap((n - i));
-                let chunk_len = (if (remaining > 64) { 64 } else { remaining });
-                let pt_chunk = (&plaintext[i..al_wrap((i + chunk_len))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let ks_chunk = (&block[0..chunk_len] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let ct_chunk = bytes_xor(pt_chunk, ks_chunk);
-                __nl(__nl, al_wrap((i + 64)), al_wrap((ctr + 1)), cons(ct_chunk, acc))
-            }
-        });
-        __nl(__nl, 0, counter, None)
+    /// Produce one 64-byte ChaCha20 block; reject invalid inputs before doing word arithmetic.
+    pub fn chacha20_block(key: String, counter: i64, nonce: String) -> String {
+        if al_truthy(chacha20_inputs_ok(key, counter, nonce, 64)) {
+            chacha20_block_core(key, counter, nonce)
+        } else {
+            panic!("{}", "Invalid ChaCha20 key, nonce or counter");
+        }
     }
 
-    /// Poly1305 prime p = 2^130 - 5.
+    /// XOR four stream bytes at a time, using byte-sized work only for the final short word.
     // local
-    fn poly1305_p() -> Val {
-        bigint("1361129467683753853853498429727072845819")
+    fn chacha20_xor_block(data: String, block: String, off: i64, i: i64, n: i64, acc: Vec<String>) -> Vec<String> {
+        if (i >= n) {
+            acc
+        } else if (al_wrap((i + 4)) <= n) {
+            chacha20_xor_block(data, block, al_wrap((off + 4)), al_wrap((i + 4)), n, cons(bytes_u32((bytes_u32_at(data, off) ^ bytes_u32_at(block, i))), acc))
+        } else {
+            chacha20_xor_block(data, block, al_wrap((off + 1)), al_wrap((i + 1)), n, cons(bytes_byte((al_at(data, off) ^ al_at(block, i))), acc))
+        }
     }
 
-    /// Clamp Poly1305 r value per RFC 8439.
+    /// Encrypt/decrypt without slicing or copying each input block.
     // local
-    fn poly1305_clamp(r_bytes: String) -> Val {
-        let b0 = al_at(r_bytes, 0);
-        let b1 = al_at(r_bytes, 1);
-        let b2 = al_at(r_bytes, 2);
-        let b3 = (al_at(r_bytes, 3) & 15);
-        let b4 = (al_at(r_bytes, 4) & 252);
-        let b5 = al_at(r_bytes, 5);
-        let b6 = al_at(r_bytes, 6);
-        let b7 = (al_at(r_bytes, 7) & 15);
-        let b8 = (al_at(r_bytes, 8) & 252);
-        let b9 = al_at(r_bytes, 9);
-        let b10 = al_at(r_bytes, 10);
-        let b11 = (al_at(r_bytes, 11) & 15);
-        let b12 = (al_at(r_bytes, 12) & 252);
-        let b13 = al_at(r_bytes, 13);
-        let b14 = al_at(r_bytes, 14);
-        let b15 = (al_at(r_bytes, 15) & 15);
-        let clamped = concat(bytes_byte(b0), bytes_byte(b1), bytes_byte(b2), bytes_byte(b3), bytes_byte(b4), bytes_byte(b5), bytes_byte(b6), bytes_byte(b7), bytes_byte(b8), bytes_byte(b9), bytes_byte(b10), bytes_byte(b11), bytes_byte(b12), bytes_byte(b13), bytes_byte(b14), bytes_byte(b15));
-        bytes32_to_bigint(concat(clamped, zero_bytes(16)))
+    fn chacha20_stream(key: String, ctr: i64, nonce: String, data: String, off: i64, acc: Vec<String>) -> String {
+        let rem = al_wrap((data.len() - off));
+        if (rem <= 0) {
+            bytes_concat(reverse(acc))
+        } else {
+            chacha20_stream(key, al_wrap((ctr + 1)), nonce, data, al_wrap((off + 64)), chacha20_xor_block(data, chacha20_block_core(key, ctr, nonce), off, 0, (if (rem < 64) { rem } else { 64 }), acc))
+        }
     }
 
-    /// Compute Poly1305 MAC (16 bytes) over msg with one-time key (32 bytes).
-    pub fn poly1305_mac(key: String, msg: String) -> Val {
-        let r = poly1305_clamp((&key[0..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-        let s = bytes32_to_bigint(concat((&key[16..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */), zero_bytes(16)));
-        let n = msg.len();
-        let __nl = (|__nl, i, acc| {
-            if (i >= n) {
-                let final_ = al_mod((acc + s), expt(2, 128));
-                (&bigint_to_bytes32(final_)[0..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    /// Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
+    pub fn chacha20_encrypt(key: String, counter: i64, nonce: String, plaintext: String) -> String {
+        if al_truthy(chacha20_inputs_ok(key, counter, nonce, plaintext.len())) {
+            chacha20_stream(key, counter, nonce, plaintext, 0, None)
+        } else {
+            panic!("{}", "Invalid ChaCha20 key, nonce or counter range");
+        }
+    }
+
+    /// Finish Poly1305 by fully carrying, selecting h or h-p without a branch, and adding s.
+    // local
+    fn poly1305_finish(key: String, h0: i64, h1: i64, h2: i64, h3: i64, h4: i64) -> String {
+        let mask = 67108863;
+        let h2_2 = al_wrap((h2 + (h1 >> 26)));
+        let h1_2 = (h1 & mask);
+        let h3_2 = al_wrap((h3 + (h2_2 >> 26)));
+        let h2_3 = (h2_2 & mask);
+        let h4_2 = al_wrap((h4 + (h3_2 >> 26)));
+        let h3_3 = (h3_2 & mask);
+        let h0_2 = al_wrap((h0 + al_wrap(((h4_2 >> 26) * 5))));
+        let h4_3 = (h4_2 & mask);
+        let h1_3 = al_wrap((h1_2 + (h0_2 >> 26)));
+        let h0_3 = (h0_2 & mask);
+        let g0 = al_wrap((h0_3 + 5));
+        let g1 = al_wrap((h1_3 + (g0 >> 26)));
+        let g2 = al_wrap((h2_3 + (g1 >> 26)));
+        let g3 = al_wrap((h3_3 + (g2 >> 26)));
+        let g4 = al_wrap((al_wrap((h4_3 + (g3 >> 26))) - 67108864));
+        let keep = (g4 >> 26);
+        let reduce = (keep ^ -1);
+        let h0_4 = ((h0_3 & keep) | ((g0 & mask) & reduce));
+        let h1_4 = ((h1_3 & keep) | ((g1 & mask) & reduce));
+        let h2_4 = ((h2_3 & keep) | ((g2 & mask) & reduce));
+        let h3_4 = ((h3_3 & keep) | ((g3 & mask) & reduce));
+        let h4_4 = ((h4_3 & keep) | (g4 & reduce));
+        let f0 = al_wrap((u32((h0_4 | al_wrap((h1_4 << 26)))) + bytes_u32_at(key, 16)));
+        let f1 = al_wrap((al_wrap((u32(((h1_4 >> 6) | al_wrap((h2_4 << 20)))) + bytes_u32_at(key, 20))) + (f0 >> 32)));
+        let f2 = al_wrap((al_wrap((u32(((h2_4 >> 12) | al_wrap((h3_4 << 14)))) + bytes_u32_at(key, 24))) + (f1 >> 32)));
+        let f3 = al_wrap((al_wrap((u32(((h3_4 >> 18) | al_wrap((h4_4 << 8)))) + bytes_u32_at(key, 28))) + (f2 >> 32)));
+        concat(bytes_u32(f0), bytes_u32(f1), bytes_u32(f2), bytes_u32(f3))
+    }
+
+    /// Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58.
+    // local
+    fn poly1305_loop(key: String, msg: String, i: i64, r0: i64, r1: i64, r2: i64, r3: i64, r4: i64, h0: i64, h1: i64, h2: i64, h3: i64, h4: i64) -> String {
+        let remaining = al_wrap((msg.len() - i));
+        if (remaining <= 0) {
+            poly1305_finish(key, h0, h1, h2, h3, h4)
+        } else {
+            let mask = 67108863;
+            let full = (remaining >= 16);
+            let block = if al_truthy(full) {
+                msg
             } else {
-                let remaining = al_wrap((n - i));
-                let chunk_len = (if (remaining > 16) { 16 } else { remaining });
-                let chunk = (&msg[i..al_wrap((i + chunk_len))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let block_bytes = concat(chunk, bytes_byte(1));
-                let block_val = bytes32_to_bigint(concat(block_bytes, zero_bytes(al_wrap((31 - chunk_len)))));
-                let acc_2 = al_mod(((acc + block_val) * r), poly1305_p());
-                __nl(__nl, al_wrap((i + 16)), acc_2)
-            }
-        });
-        __nl(__nl, 0, 0)
+                concat((&msg[i..msg.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_u64(1), bytes_u64(0))
+            };
+            let off = (if al_truthy(full) { i } else { 0 });
+            let hibit = (if al_truthy(full) { 16777216 } else { 0 });
+            let h0_2 = al_wrap((h0 + (bytes_u32_at(block, off) & mask)));
+            let h1_2 = al_wrap((h1 + ((bytes_u32_at(block, al_wrap((off + 3))) >> 2) & mask)));
+            let h2_2 = al_wrap((h2 + ((bytes_u32_at(block, al_wrap((off + 6))) >> 4) & mask)));
+            let h3_2 = al_wrap((h3 + ((bytes_u32_at(block, al_wrap((off + 9))) >> 6) & mask)));
+            let h4_2 = al_wrap((h4 + al_wrap(((bytes_u32_at(block, al_wrap((off + 12))) >> 8) + hibit))));
+            let s1 = al_wrap((r1 * 5));
+            let s2 = al_wrap((r2 * 5));
+            let s3 = al_wrap((r3 * 5));
+            let s4 = al_wrap((r4 * 5));
+            let d0 = al_wrap((al_wrap((al_wrap((h0_2 * r0)) + al_wrap((h1_2 * s4)))) + al_wrap((al_wrap((h2_2 * s3)) + al_wrap((al_wrap((h3_2 * s2)) + al_wrap((h4_2 * s1))))))));
+            let d1 = al_wrap((al_wrap((al_wrap((h0_2 * r1)) + al_wrap((h1_2 * r0)))) + al_wrap((al_wrap((h2_2 * s4)) + al_wrap((al_wrap((h3_2 * s3)) + al_wrap((h4_2 * s2))))))));
+            let d2 = al_wrap((al_wrap((al_wrap((h0_2 * r2)) + al_wrap((h1_2 * r1)))) + al_wrap((al_wrap((h2_2 * r0)) + al_wrap((al_wrap((h3_2 * s4)) + al_wrap((h4_2 * s3))))))));
+            let d3 = al_wrap((al_wrap((al_wrap((h0_2 * r3)) + al_wrap((h1_2 * r2)))) + al_wrap((al_wrap((h2_2 * r1)) + al_wrap((al_wrap((h3_2 * r0)) + al_wrap((h4_2 * s4))))))));
+            let d4 = al_wrap((al_wrap((al_wrap((h0_2 * r4)) + al_wrap((h1_2 * r3)))) + al_wrap((al_wrap((h2_2 * r2)) + al_wrap((al_wrap((h3_2 * r1)) + al_wrap((h4_2 * r0))))))));
+            let d1_2 = al_wrap((d1 + (d0 >> 26)));
+            let d2_2 = al_wrap((d2 + (d1_2 >> 26)));
+            let d3_2 = al_wrap((d3 + (d2_2 >> 26)));
+            let d4_2 = al_wrap((d4 + (d3_2 >> 26)));
+            let a0 = al_wrap(((d0 & mask) + al_wrap(((d4_2 >> 26) * 5))));
+            poly1305_loop(key, msg, al_wrap((i + 16)), r0, r1, r2, r3, r4, (a0 & mask), al_wrap(((d1_2 & mask) + (a0 >> 26))), (d2_2 & mask), (d3_2 & mask), (d4_2 & mask))
+        }
+    }
+
+    /// Clamp r as five limbs and authenticate msg with a 32-byte one-time key.
+    pub fn poly1305_mac(key: String, msg: String) -> String {
+        if (!(key.len() == 32)) {
+            panic!("{}", "Poly1305 requires a 32-byte key");
+        } else {
+            poly1305_loop(key, msg, 0, (bytes_u32_at(key, 0) & 67108863), ((bytes_u32_at(key, 3) >> 2) & 67108611), ((bytes_u32_at(key, 6) >> 4) & 67092735), ((bytes_u32_at(key, 9) >> 6) & 66076671), ((bytes_u32_at(key, 12) >> 8) & 1048575), 0, 0, 0, 0, 0)
+        }
     }
 
     /// Pad to 16-byte boundary.
     // local
-    fn aead_pad16(data: String) -> Val {
+    fn aead_pad16(data: String) -> String {
         let rem = al_mod(data.len(), 16);
         if (rem == 0) {
             ""
@@ -467,12 +676,12 @@ pub mod acr_tls {
 
     /// Build AEAD construction: pad(aad) || pad(ct) || len(aad) || len(ct).
     // local
-    fn aead_construct(aad: String, ct: String) -> Val {
+    fn aead_construct(aad: String, ct: String) -> String {
         concat(aad, aead_pad16(aad), ct, aead_pad16(ct), bytes_u64(aad.len()), bytes_u64(ct.len()))
     }
 
     /// AEAD ChaCha20-Poly1305 encrypt: returns ciphertext || 16-byte tag.
-    pub fn aead_encrypt(key: String, nonce: String, aad: String, plaintext: String) -> Val {
+    pub fn aead_encrypt(key: String, nonce: String, aad: String, plaintext: String) -> String {
         let poly_key = (&(chacha20_block(key, 0, nonce))[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         let ct = chacha20_encrypt(key, 1, nonce, plaintext);
         let __th_1 = ct;
@@ -482,9 +691,9 @@ pub mod acr_tls {
     }
 
     /// AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch.
-    pub fn aead_decrypt(key: String, nonce: String, aad: String, ciphertext_tag: String) -> Val {
+    pub fn aead_decrypt(key: String, nonce: String, aad: String, ciphertext_tag: String) -> Option<String> {
         let total = ciphertext_tag.len();
-        if (total < 16) {
+        if ((total < 16) || (!(al_truthy(chacha20_inputs_ok(key, 1, nonce, al_wrap((total - 16))))))) {
             None
         } else {
             let ct_len = al_wrap((total - 16));
@@ -502,44 +711,58 @@ pub mod acr_tls {
     }
 
     /// HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
-    pub fn hkdf_extract(salt: String, ikm: String) -> Val {
+    pub fn hkdf_extract(salt: String, ikm: String) -> String {
         hmac_sha256(salt, ikm)
     }
 
-    /// HKDF-Expand(prk, info, length).
-    pub fn hkdf_expand(prk: String, info: String, length: i64) -> Val {
-        let __nl = (|__nl, i, prev, acc| {
-            if (acc.len() >= length) {
-                (&acc[0..length] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-            } else {
-                let block = hmac_sha256(prk, concat(prev, info, bytes_byte(i)));
-                __nl(__nl, al_wrap((i + 1)), block, concat(acc, block))
-            }
-        });
-        __nl(__nl, 1, "", "")
+    /// Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
+    // local
+    fn hkdf_expand_loop(prk: String, info: String, n: i64, i: i64, prev: String, acc: String) -> String {
+        if (acc.len() >= n) {
+            (&acc[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            let block = hmac_sha256(prk, concat(prev, info, bytes_byte(i)));
+            hkdf_expand_loop(prk, info, n, al_wrap((i + 1)), block, concat(acc, block))
+        }
     }
 
-    /// TLS 1.3 HKDF-Expand-Label.
-    pub fn hkdf_expand_label(secret: String, label: String, context: String, length: i64) -> Val {
+    /// Expand up to 255 SHA-256 blocks as required by RFC 5869.
+    pub fn hkdf_expand(prk: String, info: String, length: i64) -> String {
+        if ((length < 0) || (length > 8160)) {
+            panic!("{}", "Invalid HKDF output length");
+        } else {
+            hkdf_expand_loop(prk, info, length, 1, "", "")
+        }
+    }
+
+    /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding.
+    pub fn hkdf_expand_label(secret: String, label: String, context: String, length: i64) -> String {
         let tls_label = concat("tls13 ", label);
-        let hkdf_label = concat(bytes_u16_be(length), bytes_byte(tls_label.len()), tls_label, bytes_byte(context.len()), context);
-        hkdf_expand(secret, hkdf_label, length)
+        if ((label == "") ||
+            (tls_label.len() > 255) ||
+            (context.len() > 255) ||
+            (length < 0) ||
+            (length > 8160)) {
+            panic!("{}", "Invalid TLS HKDF label or length");
+        } else {
+            hkdf_expand(secret, concat(bytes_u16_be(length), bytes_byte(tls_label.len()), tls_label, bytes_byte(context.len()), context), length)
+        }
     }
 
     /// Derive-Secret for TLS 1.3 key schedule.
-    pub fn derive_secret(secret: String, label: String, messages: String) -> Val {
+    pub fn derive_secret(secret: String, label: String, messages: String) -> String {
         hkdf_expand_label(secret, label, sha256(messages), 32)
     }
 
     /// 32 zero bytes for HKDF inputs.
     // local
-    fn zero_key() -> Val {
+    fn zero_key() -> String {
         zero_bytes(32)
     }
 
     /// Derive TLS 1.3 handshake secrets from shared secret and hello transcript hash.
     // local
-    fn tls13_derive_hs_secrets(shared_secret: String, hello_hash: String) -> Val {
+    fn tls13_derive_hs_secrets(shared_secret: String, hello_hash: String) -> HashMap<Symbol, String> {
         let early_secret = hkdf_extract(zero_key(), zero_key());
         let derived = derive_secret(early_secret, "derived", "");
         let hs_secret = hkdf_extract(derived, shared_secret);
@@ -562,7 +785,7 @@ pub mod acr_tls {
 
     /// Derive TLS 1.3 application secrets.
     // local
-    fn tls13_derive_app_secrets(hs_secret: String, full_hash: String) -> Val {
+    fn tls13_derive_app_secrets(hs_secret: String, full_hash: String) -> HashMap<Symbol, String> {
         let derived = derive_secret(hs_secret, "derived", "");
         let master = hkdf_extract(derived, zero_key());
         let c_ap = hkdf_expand_label(master, "c ap traffic", full_hash, 32);
@@ -583,250 +806,221 @@ pub mod acr_tls {
 
     /// Compute finished verify data.
     // local
-    fn tls13_finished_verify(base_key: String, th: String) -> Val {
+    fn tls13_finished_verify(base_key: String, th: String) -> String {
         let fk = hkdf_expand_label(base_key, "finished", "", 32);
         hmac_sha256(fk, th)
     }
 
-    /// XOR two BigInts as 64-bit values.
+    /// Add two SHA-512 words, propagating the low-lane carry before truncating.
     // local
-    fn big_xor64(a: Val, b: Val) -> Val {
-        let a_2 = al_mod(a, expt(2, 64));
-        let b_2 = al_mod(b, expt(2, 64));
-        let __nl = (|__nl, i, acc| {
-            if (i >= 64) {
-                acc
-            } else {
-                let ba = ((al_mod(al_div(a_2, expt(2, i)), 2)) as i64);
-                let bb = ((al_mod(al_div(b_2, expt(2, i)), 2)) as i64);
-                let bx = (ba ^ bb);
-                __nl(__nl, al_wrap((i + 1)), (if (bx == 1) { (acc + expt(2, i)) } else { acc }))
-            }
-        });
-        __nl(__nl, 0, 0)
+    fn word64_add(a: Word64, b: Word64) -> Word64 {
+        let lo = al_wrap((word64_lo(a) + word64_lo(b)));
+        make_word64(u32(al_wrap((al_wrap((word64_hi(a) + word64_hi(b))) + (lo >> 32)))), u32(lo))
     }
 
-    /// BigInt right-rotate for 64-bit values.
+    /// Rotate right across the two lanes; SHA-512 never requests a multiple of 32.
     // local
-    fn big_rotr64(v: Val, n: Val) -> Val {
-        (al_div(al_mod(v, expt(2, 64)), expt(2, n)) + (al_mod(v, expt(2, n)) * expt(2, (64 - n))))
+    fn word64_rotr(v: Word64, n: i64) -> Word64 {
+        let lo = word64_lo(v);
+        let hi = word64_hi(v);
+        let a = (if (n < 32) { hi } else { lo });
+        let b = (if (n < 32) { lo } else { hi });
+        let k = (n & 31);
+        make_word64(
+            u32(((a >> (k & 63)) | al_wrap((b << (al_wrap((32 - k)) & 63))))),
+            u32(((b >> (k & 63)) | al_wrap((a << (al_wrap((32 - k)) & 63)))))
+        )
     }
 
-    /// BigInt right-shift for 64-bit values.
+    /// Shift by the public schedule count, which is always strictly between zero and 32.
     // local
-    fn big_shr64(v: Val, n: Val) -> Val {
-        al_div(al_mod(v, expt(2, 64)), expt(2, n))
+    fn word64_shr(v: Word64, n: i64) -> Word64 {
+        make_word64(
+            (word64_hi(v) >> (n & 63)),
+            u32(((word64_lo(v) >> (n & 63)) | al_wrap((word64_hi(v) << (al_wrap((32 - n)) & 63)))))
+        )
     }
 
-    /// BigInt 64-bit mask.
+    /// XOR the three outputs of a SHA-512 sigma function without extra intermediate words.
     // local
-    fn big_mask64(v: Val) -> Val {
-        al_mod(v, expt(2, 64))
+    fn word64_xor3(a: Word64, b: Word64, c: Word64) -> Word64 {
+        make_word64(
+            ((word64_hi(a) ^ word64_hi(b)) ^ word64_hi(c)),
+            ((word64_lo(a) ^ word64_lo(b)) ^ word64_lo(c))
+        )
     }
 
-    /// XOR three 64-bit BigInts.
+    /// Select y or z bitwise with x as the per-lane mask.
     // local
-    fn xor3_64(a: Val, b: Val, c: Val) -> Val {
-        big_xor64(big_xor64(a, b), c)
+    fn choose32(x: i64, y: i64, z: i64) -> i64 {
+        (z ^ (x & (y ^ z)))
     }
 
-    /// SHA-512 Ch(x,y,z) bitwise.
+    /// Apply SHA-512's choose operation independently to the two lanes.
     // local
-    fn sha512_ch(x: Val, y: Val, z: Val) -> Val {
-        let x_2 = al_mod(x, expt(2, 64));
-        let y_2 = al_mod(y, expt(2, 64));
-        let z_2 = al_mod(z, expt(2, 64));
-        let __nl = (|__nl, i, acc| {
-            if (i >= 64) {
-                acc
-            } else {
-                let bx = ((al_mod(al_div(x_2, expt(2, i)), 2)) as i64);
-                let by = ((al_mod(al_div(y_2, expt(2, i)), 2)) as i64);
-                let bz = ((al_mod(al_div(z_2, expt(2, i)), 2)) as i64);
-                let bit = ((bx & by) ^ ((bx ^ 1) & bz));
-                __nl(__nl, al_wrap((i + 1)), (if (bit == 1) { (acc + expt(2, i)) } else { acc }))
-            }
-        });
-        __nl(__nl, 0, 0)
+    fn sha512_ch(x: Word64, y: Word64, z: Word64) -> Word64 {
+        make_word64(
+            choose32(word64_hi(x), word64_hi(y), word64_hi(z)),
+            choose32(word64_lo(x), word64_lo(y), word64_lo(z))
+        )
     }
 
-    /// SHA-512 Maj(x,y,z) bitwise.
+    /// Take the majority of three bits in parallel across a lane.
     // local
-    fn sha512_maj(x: Val, y: Val, z: Val) -> Val {
-        let x_2 = al_mod(x, expt(2, 64));
-        let y_2 = al_mod(y, expt(2, 64));
-        let z_2 = al_mod(z, expt(2, 64));
-        let __nl = (|__nl, i, acc| {
-            if (i >= 64) {
-                acc
-            } else {
-                let bx = ((al_mod(al_div(x_2, expt(2, i)), 2)) as i64);
-                let by = ((al_mod(al_div(y_2, expt(2, i)), 2)) as i64);
-                let bz = ((al_mod(al_div(z_2, expt(2, i)), 2)) as i64);
-                let bit = (((bx & by) ^ (bx & bz)) ^ (by & bz));
-                __nl(__nl, al_wrap((i + 1)), (if (bit == 1) { (acc + expt(2, i)) } else { acc }))
-            }
-        });
-        __nl(__nl, 0, 0)
+    fn majority32(x: i64, y: i64, z: i64) -> i64 {
+        ((x & y) | ((x | y) & z))
     }
 
-    /// SHA-512 lowercase sigma0.
+    /// Apply SHA-512's majority operation independently to the two lanes.
     // local
-    fn sha512_s0(x: Val) -> Val {
-        xor3_64(big_rotr64(x, 1), big_rotr64(x, 8), big_shr64(x, 7))
+    fn sha512_maj(x: Word64, y: Word64, z: Word64) -> Word64 {
+        make_word64(
+            majority32(word64_hi(x), word64_hi(y), word64_hi(z)),
+            majority32(word64_lo(x), word64_lo(y), word64_lo(z))
+        )
     }
 
-    /// SHA-512 lowercase sigma1.
+    /// SHA-512 lowercase sigma0 combines shifts used by the message schedule.
     // local
-    fn sha512_s1(x: Val) -> Val {
-        xor3_64(big_rotr64(x, 19), big_rotr64(x, 61), big_shr64(x, 6))
+    fn sha512_s0(x: Word64) -> Word64 {
+        word64_xor3(word64_rotr(x, 1), word64_rotr(x, 8), word64_shr(x, 7))
     }
 
-    /// SHA-512 uppercase Sigma0.
+    /// SHA-512 lowercase sigma1 combines shifts used by the message schedule.
     // local
-    fn sha512_cap_s0(x: Val) -> Val {
-        xor3_64(big_rotr64(x, 28), big_rotr64(x, 34), big_rotr64(x, 39))
+    fn sha512_s1(x: Word64) -> Word64 {
+        word64_xor3(word64_rotr(x, 19), word64_rotr(x, 61), word64_shr(x, 6))
     }
 
-    /// SHA-512 uppercase Sigma1.
+    /// SHA-512 uppercase Sigma0 mixes the a lane of the compressor.
     // local
-    fn sha512_cap_s1(x: Val) -> Val {
-        xor3_64(big_rotr64(x, 14), big_rotr64(x, 18), big_rotr64(x, 41))
+    fn sha512_cap_s0(x: Word64) -> Word64 {
+        word64_xor3(word64_rotr(x, 28), word64_rotr(x, 34), word64_rotr(x, 39))
     }
 
-    /// Read 64-bit big-endian from byte string.
+    /// SHA-512 uppercase Sigma1 mixes the e lane of the compressor.
     // local
-    fn get_u64_be(s: String, i: i64) -> Val {
-        let __nl = (|__nl, j, acc| {
-            if (j >= 8) {
-                acc
-            } else {
-                __nl(__nl, al_wrap((j + 1)), ((acc * 256) + al_at(s, al_wrap((i + j)))))
-            }
-        });
-        __nl(__nl, 0, 0)
+    fn sha512_cap_s1(x: Word64) -> Word64 {
+        word64_xor3(word64_rotr(x, 14), word64_rotr(x, 18), word64_rotr(x, 41))
     }
 
-    /// Encode 64-bit BigInt as 8 big-endian bytes.
+    /// Read a 32-bit word in SHA-512's big-endian wire order.
     // local
-    fn put_u64_be(v: Val) -> Val {
-        bytes_from_list({
-            let __nl = (|__nl, i, acc| {
-                if (i >= 8) {
-                    acc
-                } else {
-                    __nl(__nl, al_wrap((i + 1)), cons(((al_mod(al_div(v, expt(2, al_wrap((i * 8)))), 256)) as i64), acc))
-                }
-            });
-            __nl(__nl, 0, None)
-        })
+    fn u32_be_at(s: String, i: i64) -> i64 {
+        (al_wrap((u16_be_at(s, i) << 16)) | u16_be_at(s, al_wrap((i + 2))))
+    }
+
+    /// Read a full packed word without needing an unsigned integer type.
+    // local
+    fn get_u64_be(s: String, i: i64) -> Word64 {
+        make_word64(u32_be_at(s, i), u32_be_at(s, al_wrap((i + 4))))
     }
 
     /// SHA-512 round constants.
     // local
-    fn sha512_k() -> Val {
+    fn sha512_k() -> Vec<Word64> {
         vec![
-            4794697086780616226,
-            8158064640168781261,
-            bigint("13096744586834688815"),
-            bigint("16840607885511220156"),
-            4131703408338449720,
-            6480981068601479193,
-            bigint("10538285296894168987"),
-            bigint("12329834152419229976"),
-            bigint("15566598209576043074"),
-            1334009975649890238,
-            2608012711638119052,
-            6128411473006802146,
-            8268148722764581231,
-            bigint("9286055187155687089"),
-            bigint("11230858885718282805"),
-            bigint("13951009754708518548"),
-            bigint("16472876342353939154"),
-            bigint("17275323862435702243"),
-            1135362057144423861,
-            2597628984639134821,
-            3308224258029322869,
-            5365058923640841347,
-            6679025012923562964,
-            8573033837759648693,
-            bigint("10970295158949994411"),
-            bigint("12119686244451234320"),
-            bigint("12683024718118986047"),
-            bigint("13788192230050041572"),
-            bigint("14330467153632333762"),
-            bigint("15395433587784984357"),
-            489312712824947311,
-            1452737877330783856,
-            2861767655752347644,
-            3322285676063803686,
-            5560940570517711597,
-            5996557281743188959,
-            7280758554555802590,
-            8532644243296465576,
-            bigint("9350256976987008742"),
-            bigint("10552545826968843579"),
-            bigint("11727347734174303076"),
-            bigint("12113106623233404929"),
-            bigint("14000437183269869457"),
-            bigint("14369950271660146224"),
-            bigint("15101387698204529176"),
-            bigint("15463397548674623760"),
-            bigint("17586052441742319658"),
-            1182934255886127544,
-            1847814050463011016,
-            2177327727835720531,
-            2830643537854262169,
-            3796741975233480872,
-            4115178125766777443,
-            5681478168544905931,
-            6601373596472566643,
-            7507060721942968483,
-            8399075790359081724,
-            8693463985226723168,
-            bigint("9568029438360202098"),
-            bigint("10144078919501101548"),
-            bigint("10430055236837252648"),
-            bigint("11840083180663258601"),
-            bigint("13761210420658862357"),
-            bigint("14299343276471374635"),
-            bigint("14566680578165727644"),
-            bigint("15097957966210449927"),
-            bigint("16922976911328602910"),
-            bigint("17689382322260857208"),
-            500013540394364858,
-            748580250866718886,
-            1242879168328830382,
-            1977374033974150939,
-            2944078676154940804,
-            3659926193048069267,
-            4368137639120453308,
-            4836135668995329356,
-            5532061633213252278,
-            6448918945643986474,
-            6902733635092675308,
-            7801388544844847127
+            make_word64(1116352408, 3609767458),
+            make_word64(1899447441, 602891725),
+            make_word64(3049323471, 3964484399),
+            make_word64(3921009573, 2173295548),
+            make_word64(961987163, 4081628472),
+            make_word64(1508970993, 3053834265),
+            make_word64(2453635748, 2937671579),
+            make_word64(2870763221, 3664609560),
+            make_word64(3624381080, 2734883394),
+            make_word64(310598401, 1164996542),
+            make_word64(607225278, 1323610764),
+            make_word64(1426881987, 3590304994),
+            make_word64(1925078388, 4068182383),
+            make_word64(2162078206, 991336113),
+            make_word64(2614888103, 633803317),
+            make_word64(3248222580, 3479774868),
+            make_word64(3835390401, 2666613458),
+            make_word64(4022224774, 944711139),
+            make_word64(264347078, 2341262773),
+            make_word64(604807628, 2007800933),
+            make_word64(770255983, 1495990901),
+            make_word64(1249150122, 1856431235),
+            make_word64(1555081692, 3175218132),
+            make_word64(1996064986, 2198950837),
+            make_word64(2554220882, 3999719339),
+            make_word64(2821834349, 766784016),
+            make_word64(2952996808, 2566594879),
+            make_word64(3210313671, 3203337956),
+            make_word64(3336571891, 1034457026),
+            make_word64(3584528711, 2466948901),
+            make_word64(113926993, 3758326383),
+            make_word64(338241895, 168717936),
+            make_word64(666307205, 1188179964),
+            make_word64(773529912, 1546045734),
+            make_word64(1294757372, 1522805485),
+            make_word64(1396182291, 2643833823),
+            make_word64(1695183700, 2343527390),
+            make_word64(1986661051, 1014477480),
+            make_word64(2177026350, 1206759142),
+            make_word64(2456956037, 344077627),
+            make_word64(2730485921, 1290863460),
+            make_word64(2820302411, 3158454273),
+            make_word64(3259730800, 3505952657),
+            make_word64(3345764771, 106217008),
+            make_word64(3516065817, 3606008344),
+            make_word64(3600352804, 1432725776),
+            make_word64(4094571909, 1467031594),
+            make_word64(275423344, 851169720),
+            make_word64(430227734, 3100823752),
+            make_word64(506948616, 1363258195),
+            make_word64(659060556, 3750685593),
+            make_word64(883997877, 3785050280),
+            make_word64(958139571, 3318307427),
+            make_word64(1322822218, 3812723403),
+            make_word64(1537002063, 2003034995),
+            make_word64(1747873779, 3602036899),
+            make_word64(1955562222, 1575990012),
+            make_word64(2024104815, 1125592928),
+            make_word64(2227730452, 2716904306),
+            make_word64(2361852424, 442776044),
+            make_word64(2428436474, 593698344),
+            make_word64(2756734187, 3733110249),
+            make_word64(3204031479, 2999351573),
+            make_word64(3329325298, 3815920427),
+            make_word64(3391569614, 3928383900),
+            make_word64(3515267271, 566280711),
+            make_word64(3940187606, 3454069534),
+            make_word64(4118630271, 4000239992),
+            make_word64(116418474, 1914138554),
+            make_word64(174292421, 2731055270),
+            make_word64(289380356, 3203993006),
+            make_word64(460393269, 320620315),
+            make_word64(685471733, 587496836),
+            make_word64(852142971, 1086792851),
+            make_word64(1017036298, 365543100),
+            make_word64(1126000580, 2618297676),
+            make_word64(1288033470, 3409855158),
+            make_word64(1501505948, 4234509866),
+            make_word64(1607167915, 987167468),
+            make_word64(1816402316, 1246189591)
         ]
     }
 
     /// SHA-512 initial hash values.
     // local
-    fn sha512_h0() -> Val {
+    fn sha512_h0() -> Vec<Word64> {
         vec![
-            7640891576956012808,
-            bigint("13503953896175478587"),
-            4354685564936845355,
-            bigint("11912009170470909681"),
-            5840696475078001361,
-            bigint("11170449401992604703"),
-            2270897969802886507,
-            6620516959819538809
+            make_word64(1779033703, 4089235720),
+            make_word64(3144134277, 2227873595),
+            make_word64(1013904242, 4271175723),
+            make_word64(2773480762, 1595750129),
+            make_word64(1359893119, 2917565137),
+            make_word64(2600822924, 725511199),
+            make_word64(528734635, 4215389547),
+            make_word64(1541459225, 327033209)
         ]
     }
 
     /// Pad message for SHA-512.
     // local
-    fn sha512_pad(msg: String) -> Val {
+    fn sha512_pad(msg: String) -> String {
         let ml = msg.len();
         let ml_bits = (ml * 8);
         let padded = concat(msg, bytes_byte(128));
@@ -838,216 +1032,281 @@ pub mod acr_tls {
             al_wrap((112 - (rem as i64)))
         };
         let padded_2 = concat(padded, zero_bytes(zeros_needed));
-        let padded_3 = concat(padded_2, put_u64_be(0), put_u64_be(ml_bits));
+        let padded_3 = concat(padded_2, bytes_u64(0), bytes_u32_be(al_div(ml_bits, 4294967296)), bytes_u32_be(al_mod(ml_bits, 4294967296)));
         padded_3
     }
 
-    /// Process one SHA-512 block (128 bytes).
+    /// Fill the 80-word message schedule, with the first 16 words loaded from the block.
     // local
-    fn sha512_block(blk: String, h: Vec<Val>) -> Val {
-        let k = sha512_k();
-        let w = {
-            let __nl = (|__nl, i, wv| {
-                if (i >= 80) {
-                    wv
-                } else if (i < 16) {
-                    __nl(__nl, al_wrap((i + 1)), map_put(wv, i, get_u64_be(blk, al_wrap((i * 8)))))
-                } else {
-                    let w2 = al_at(wv, al_wrap((i - 2)));
-                    let w7 = al_at(wv, al_wrap((i - 7)));
-                    let w15 = al_at(wv, al_wrap((i - 15)));
-                    let w16 = al_at(wv, al_wrap((i - 16)));
-                    let val = big_mask64((sha512_s1(w2) + (w7 + (sha512_s0(w15) + w16))));
-                    __nl(__nl, al_wrap((i + 1)), map_put(wv, i, val))
-                }
-            });
-            __nl(__nl, 0, vec![
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0
-            ])
-        };
-        let __nl = (|__nl, i, a, b, c, d, e, f, g, hh| {
-            if (i >= 80) {
-                vec![
-                    big_mask64((al_at(h, 0) + a)),
-                    big_mask64((al_at(h, 1) + b)),
-                    big_mask64((al_at(h, 2) + c)),
-                    big_mask64((al_at(h, 3) + d)),
-                    big_mask64((al_at(h, 4) + e)),
-                    big_mask64((al_at(h, 5) + f)),
-                    big_mask64((al_at(h, 6) + g)),
-                    big_mask64((al_at(h, 7) + hh))
-                ]
+    fn sha512_schedule(msg: String, off: i64, i: i64, w: Vec<Word64>) -> Vec<Word64> {
+        if (i == 80) {
+            w
+        } else {
+            let x = if (i < 16) {
+                get_u64_be(msg, al_wrap((off + al_wrap((i * 8)))))
             } else {
-                let t1 = big_mask64((hh + (sha512_cap_s1(e) + (sha512_ch(e, f, g) + (al_at(k, i) + al_at(w, i))))));
-                let t2 = big_mask64((sha512_cap_s0(a) + sha512_maj(a, b, c)));
-                __nl(__nl, al_wrap((i + 1)), big_mask64((t1 + t2)), a, b, c, big_mask64((d + t1)), e, f, g)
-            }
-        });
-        __nl(__nl, 0, al_at(h, 0), al_at(h, 1), al_at(h, 2), al_at(h, 3), al_at(h, 4), al_at(h, 5), al_at(h, 6), al_at(h, 7))
+                word64_add(word64_add(sha512_s1(al_at(w, al_wrap((i - 2)))), al_at(w, al_wrap((i - 7)))), word64_add(sha512_s0(al_at(w, al_wrap((i - 15)))), al_at(w, al_wrap((i - 16)))))
+            };
+            sha512_schedule(msg, off, al_wrap((i + 1)), map_put(w, i, x))
+        }
     }
 
-    /// Compute SHA-512 hash (64-byte raw digest).
-    pub fn sha512(msg: String) -> Val {
-        let padded = sha512_pad(msg);
-        let nblocks = al_div(padded.len(), 128);
-        let __nl = (|__nl, i, h| {
-            if (i >= nblocks) {
-                bytes_concat(
-                    {
-                        let __nl_2 = (|__nl_2, j, acc| {
-                            if (j >= 8) {
-                                reverse(acc)
-                            } else {
-                                __nl_2(__nl_2, al_wrap((j + 1)), cons(put_u64_be(al_at(h, j)), acc))
-                            }
-                        });
-                        __nl_2(__nl_2, 0, None)
-                    }
-                )
-            } else {
-                __nl(__nl, al_wrap((i + 1)), sha512_block((&padded[al_wrap((i * 128))..al_wrap((al_wrap((i + 1)) * 128))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), h))
-            }
-        });
-        __nl(__nl, 0, sha512_h0())
+    /// Compress 80 rounds, then add the chaining state modulo 2^64.
+    // local
+    fn sha512_rounds(k: Vec<Word64>, w: Vec<Word64>, h: Vec<Word64>, i: i64, a: Word64, b: Word64, c: Word64, d: Word64, e: Word64, f: Word64, g: Word64, hh: Word64) -> Vec<Word64> {
+        if (i == 80) {
+            vec![
+                word64_add(al_at(h, 0), a),
+                word64_add(al_at(h, 1), b),
+                word64_add(al_at(h, 2), c),
+                word64_add(al_at(h, 3), d),
+                word64_add(al_at(h, 4), e),
+                word64_add(al_at(h, 5), f),
+                word64_add(al_at(h, 6), g),
+                word64_add(al_at(h, 7), hh)
+            ]
+        } else {
+            let t1 = word64_add(word64_add(word64_add(hh, sha512_cap_s1(e)), sha512_ch(e, f, g)), word64_add(al_at(k, i), al_at(w, i)));
+            let t2 = word64_add(sha512_cap_s0(a), sha512_maj(a, b, c));
+            sha512_rounds(k, w, h, al_wrap((i + 1)), word64_add(t1, t2), a, b, c, word64_add(d, t1), e, f, g)
+        }
     }
 
-    /// Ed25519 prime (same as X25519).
+    /// Walk SHA-512 blocks without copying a block or rebuilding round constants.
     // local
-    fn ed_p() -> Val {
-        x25519_p()
+    fn sha512_loop(msg: String, off: i64, k: Vec<Word64>, h: Vec<Word64>) -> String {
+        if (off >= msg.len()) {
+            concat(word64_be(al_at(h, 0)), word64_be(al_at(h, 1)), word64_be(al_at(h, 2)), word64_be(al_at(h, 3)), word64_be(al_at(h, 4)), word64_be(al_at(h, 5)), word64_be(al_at(h, 6)), word64_be(al_at(h, 7)))
+        } else {
+            let z = make_word64(0, 0);
+            let w = sha512_schedule(msg, off, 0, vec![
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z,
+                z
+            ]);
+            sha512_loop(msg, al_wrap((off + 128)), k, sha512_rounds(k, w, h, 0, al_at(h, 0), al_at(h, 1), al_at(h, 2), al_at(h, 3), al_at(h, 4), al_at(h, 5), al_at(h, 6), al_at(h, 7)))
+        }
+    }
+
+    /// Compute the raw, 64-byte SHA-512 digest.
+    pub fn sha512(msg: String) -> String {
+        sha512_loop(sha512_pad(msg), 0, sha512_k(), sha512_h0())
+    }
+
+    /// Twice the Edwards constant, used in the extended-coordinate addition formula.
+    // local
+    fn ed_d2() -> Field {
+        (vec![
+            61785,
+            4953,
+            108261,
+            56698,
+            15125,
+            54292,
+            98386,
+            24577,
+            62417,
+            31095,
+            25504,
+            105699,
+            93695,
+            52962,
+            36891
+        ]).clone()
     }
 
     /// Ed25519 curve constant d = -121665 / 121666 mod p.
     // local
-    fn ed_d() -> Val {
-        bigint("37095705934669439343138083508754565189542113879843219016388785533085940283555")
+    fn ed_d() -> Field {
+        (vec![
+            96419,
+            68012,
+            54130,
+            93885,
+            7562,
+            27146,
+            114729,
+            77824,
+            96744,
+            15547,
+            78288,
+            118385,
+            46847,
+            92017,
+            83981
+        ]).clone()
     }
 
     /// Ed25519 group order L.
-    // local
-    fn ed_l() -> Val {
+    // macro
+    pub fn ed_l() -> Val {
         bigint("7237005577332262213973186563042994240857116359379907606001950938285454250989")
     }
 
     /// Ed25519 base point y coordinate (4/5 mod p).
     // local
-    fn ed_by() -> Val {
-        bigint("46316835694926478169428394003475163141307993866256225615783033603165251855960")
+    fn ed_by() -> Field {
+        (vec![
+            26200,
+            78643,
+            104857,
+            52428,
+            26214,
+            78643,
+            104857,
+            52428,
+            26214,
+            78643,
+            104857,
+            52428,
+            26214,
+            78643,
+            104857
+        ]).clone()
     }
 
-    /// Recover x from y for Ed25519.
+    /// RFC 8032 square root of -1, used when the first root candidate has the opposite square.
     // local
-    fn ed_recover_x(y: Val) -> Val {
-        let y2 = fp_mul(y, y);
-        let num = fp_sub(y2, 1);
-        let den = fp_add(fp_mul(ed_d(), y2), 1);
-        let x2 = fp_mul(num, fp_inv(den));
-        let x = fp_pow(x2, al_div((ed_p() + 3), 8));
-        let x_2 = (if (!(fp_mul(x, x) == x2)) { fp_mul(x, fp_pow(2, al_div((ed_p() - 1), 4))) } else { x });
-        let x_3 = (if (al_mod(x_2, 2) == 1) { fp_sub(ed_p(), x_2) } else { x_2 });
-        x_3
+    fn ed_sqrt_minus_one() -> Field {
+        (vec![
+            41136,
+            107783,
+            100041,
+            71837,
+            65095,
+            13673,
+            68704,
+            85598,
+            130007,
+            19614,
+            54080,
+            123237,
+            64541,
+            74754,
+            44556
+        ]).clone()
+    }
+
+    /// Compute v^((p-5)/8) using 251 squares and 11 general products.
+    // local
+    fn ed_pow22523(v: Field) -> Field {
+        fp_mul(fp_squares(head(fp_chain250(v)), 2), v)
     }
 
     /// Ed25519 base point x coordinate.
     // local
-    fn ed_bx() -> Val {
-        bigint("15112221349535400772501151409588531511454012693041857206046113283949847762202")
+    fn ed_bx() -> Field {
+        (vec![
+            120090,
+            18322,
+            101208,
+            22826,
+            23163,
+            66729,
+            45853,
+            47314,
+            120540,
+            71934,
+            10552,
+            32728,
+            55013,
+            112286,
+            34212
+        ]).clone()
     }
 
     /// Ed25519 base point in extended coordinates (x, y, z, t).
     // local
-    fn ed_b() -> Val {
-        vec![ed_bx(), ed_by(), 1, fp_mul(ed_bx(), ed_by())]
+    fn ed_b() -> Vec<Field> {
+        vec![ed_bx(), ed_by(), fp_small(1), fp_mul(ed_bx(), ed_by())]
     }
 
     /// Ed25519 identity point.
     // local
-    fn ed_identity() -> Val {
-        vec![0, 1, 1, 0]
+    fn ed_identity() -> Vec<Field> {
+        vec![fp_small(0), fp_small(1), fp_small(1), fp_small(0)]
     }
 
     /// Ed25519 extended point addition.
     // local
-    fn ed_point_add(p1: Val, p2: Val) -> Val {
+    fn ed_point_add(p1: Vec<Field>, p2: Vec<Field>) -> Vec<Field> {
         let x1 = nth(0, p1);
         let y1 = nth(1, p1);
         let z1 = nth(2, p1);
@@ -1058,8 +1317,9 @@ pub mod acr_tls {
         let t2 = nth(3, p2);
         let a = fp_mul(fp_sub(y1, x1), fp_sub(y2, x2));
         let b = fp_mul(fp_add(y1, x1), fp_add(y2, x2));
-        let c = fp_mul(fp_mul(2, fp_mul(ed_d(), t1)), t2);
-        let dd = fp_mul(2, fp_mul(z1, z2));
+        let c = fp_mul(ed_d2(), fp_mul(t1, t2));
+        let zz = fp_mul(z1, z2);
+        let dd = fp_add(zz, zz);
         let e = fp_sub(b, a);
         let f = fp_sub(dd, c);
         let g = fp_add(dd, c);
@@ -1071,33 +1331,35 @@ pub mod acr_tls {
         vec![x3, y3, z3, t3]
     }
 
-    /// Ed25519 scalar multiplication via double-and-add.
+    /// Double and add using direct byte indexing; secret scalars are still variable-time.
     // local
-    fn ed_scalarmult(scalar: Val, point: Val) -> Val {
-        let __nl = (|__nl, i, acc| {
-            if (i < 0) {
-                acc
-            } else {
-                let acc2 = ed_point_add(acc, acc);
-                let bit = ((al_mod(al_div(scalar, expt(2, i)), 2)) as i64);
-                let acc2_2 = (if (bit == 1) { ed_point_add(acc2, point) } else { acc2 });
-                __nl(__nl, al_wrap((i - 1)), acc2_2)
-            }
-        });
-        __nl(__nl, 255, ed_identity())
+    fn ed_scalarmult_loop(scalar: String, point: Vec<Field>, i: i64, acc: Vec<Field>) -> Vec<Field> {
+        if (i < 0) {
+            acc
+        } else {
+            let acc2 = ed_point_add(acc, acc);
+            let next = (if (scalar_bit(scalar, i) == 1) { ed_point_add(acc2, point) } else { acc2 });
+            ed_scalarmult_loop(scalar, point, al_wrap((i - 1)), next)
+        }
+    }
+
+    /// Multiply an extended point by an exact scalar without per-bit BigInt division.
+    // local
+    fn ed_scalarmult(scalar: String, point: Vec<Field>) -> Vec<Field> {
+        ed_scalarmult_loop(scalar, point, 255, ed_identity())
     }
 
     /// Encode Ed25519 point to 32 bytes.
     // local
-    fn ed_encode_point(pt: Val) -> Val {
+    fn ed_encode_point(pt: Vec<Field>) -> String {
         let x = nth(0, pt);
         let y = nth(1, pt);
         let z = nth(2, pt);
         let zi = fp_inv(z);
-        let xn = fp_mul(x, zi);
+        let xn = fp_to_bytes(fp_mul(x, zi));
         let yn = fp_mul(y, zi);
-        let enc = bigint_to_bytes32(yn);
-        if (al_mod(xn, 2) == 1) {
+        let enc = fp_to_bytes(yn);
+        if ((al_at(xn, 0) & 1) == 1) {
             concat((&enc[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(enc, 31) | 128)))
         } else {
             enc
@@ -1106,106 +1368,121 @@ pub mod acr_tls {
 
     /// Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.
     // local
-    fn ed_decode_point(s: String) -> Val {
-        let y = bytes32_to_bigint(concat((&s[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(s, 31) & 127))));
+    fn ed_decode_point(s: String) -> Option<Vec<Field>> {
+        let raw_y = concat((&s[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(s, 31) & 127)));
+        let y = fp_load(raw_y, 0, vec![0; (15) as usize]);
         let x_sign = (al_at(s, 31) & 128);
-        if (y >= ed_p()) {
+        if (!(raw_y == fp_to_bytes(y))) {
             None
         } else {
             let y2 = fp_mul(y, y);
-            let num = fp_sub(y2, 1);
-            let den = fp_add(fp_mul(ed_d(), y2), 1);
-            let x2 = fp_mul(num, fp_inv(den));
-            let x = fp_pow(x2, al_div((ed_p() + 3), 8));
-            let x_2 = (if (!(fp_mul(x, x) == x2)) { fp_mul(x, fp_pow(2, al_div((ed_p() - 1), 4))) } else { x });
-            if (!(fp_mul(x_2, x_2) == x2)) {
+            let num = fp_sub(y2, fp_small(1));
+            let den = fp_add(fp_mul(ed_d(), y2), fp_small(1));
+            let v2 = fp_mul(den, den);
+            let v3 = fp_mul(v2, den);
+            let v7 = fp_mul(fp_mul(v3, v3), den);
+            let x = fp_mul(fp_mul(num, v3), ed_pow22523(fp_mul(num, v7)));
+            let check = fp_mul(den, fp_mul(x, x));
+            let x_2 = (if al_truthy(fp_eq(check, num)) { x } else { (if al_truthy(fp_eq(check, fp_sub(fp_small(0), num))) { fp_mul(x, ed_sqrt_minus_one()) } else { None }) });
+            if x_2.is_none() {
                 None
-            } else if ((x_2 == 0) && (!(x_sign == 0))) {
+            } else if (al_truthy(fp_eq(x_2, fp_small(0))) && (!(x_sign == 0))) {
                 None
             } else {
-                let x_3 = (if ((al_mod(x_2, 2) == 0) && (!(x_sign == 0))) { fp_sub(ed_p(), x_2) } else { (if ((al_mod(x_2, 2) == 1) && (x_sign == 0)) { fp_sub(ed_p(), x_2) } else { x_2 }) });
-                vec![x_3, y, 1, fp_mul(x_3, y)]
+                let x_3 = (if (((al_at(fp_to_bytes(x_2), 0) & 1) == 0) && (!(x_sign == 0))) { fp_sub(fp_small(0), x_2) } else { (if (((al_at(fp_to_bytes(x_2), 0) & 1) == 1) && (x_sign == 0)) { fp_sub(fp_small(0), x_2) } else { x_2 }) });
+                vec![x_3, y, fp_small(1), fp_mul(x_3, y)]
             }
         }
     }
 
     /// Expand Ed25519 secret: returns (cons scalar prefix).
     // local
-    fn ed_expand_secret(seed: String) -> Val {
+    fn ed_expand_secret(seed: String) -> (String, String) {
         let h = sha512(seed);
         let a_bytes = (&h[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         let b0 = (al_at(a_bytes, 0) & 248);
         let b31 = ((al_at(a_bytes, 31) & 63) | 64);
-        let a = bytes32_to_bigint(concat(bytes_byte(b0), (&a_bytes[1..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte(b31)));
+        let a = concat(bytes_byte(b0), (&a_bytes[1..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte(b31));
         cons(a, (&h[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     }
 
     /// Compute Ed25519 public key from seed.
     // local
-    fn ed25519_pubkey(seed: String) -> Val {
+    fn ed25519_pubkey(seed: String) -> String {
         let expanded = ed_expand_secret(seed);
         let a = head(expanded);
         ed_encode_point(ed_scalarmult(a, ed_b()))
     }
 
-    /// Reduce 64-byte hash mod L.
+    /// Reduce the 64-byte little-endian hash modulo the group order.
     // local
-    fn ed_hash_to_scalar(h: String) -> Val {
-        let __nl = (|__nl, i, acc| {
-            if (i < 0) {
-                al_mod(acc, ed_l())
-            } else {
-                __nl(__nl, al_wrap((i - 1)), ((acc * 256) + al_at(h, i)))
-            }
-        });
-        __nl(__nl, 63, 0)
+    fn ed_hash_to_scalar(h: String) -> String {
+        exact_to_bytes32(al_mod((bytes32_to_exact((&h[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) + (bigint("115792089237316195423570985008687907853269984665640564039457584007913129639936") * bytes32_to_exact((&h[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))), ed_l()))
     }
 
     /// Sign a message with Ed25519 (returns 64-byte signature).
-    pub fn ed25519_sign(seed: String, msg: String) -> Val {
-        let expanded = ed_expand_secret(seed);
-        let a = head(expanded);
-        let prefix = tail(expanded);
-        let pub_ = ed_encode_point(ed_scalarmult(a, ed_b()));
-        let r_hash = sha512(concat(prefix, msg));
-        let r_sc = ed_hash_to_scalar(r_hash);
-        let r_enc = ed_encode_point(ed_scalarmult(r_sc, ed_b()));
-        let k_hash = sha512(concat(r_enc, pub_, msg));
-        let k = ed_hash_to_scalar(k_hash);
-        let sv = al_mod((r_sc + (k * a)), ed_l());
-        concat(r_enc, bigint_to_bytes32(sv))
+    pub fn ed25519_sign(seed: String, msg: String) -> String {
+        if (!(seed.len() == 32)) {
+            panic!("{}", "Ed25519 requires a 32-byte seed");
+        } else {
+            let expanded = ed_expand_secret(seed);
+            let a = head(expanded);
+            let prefix = tail(expanded);
+            let pub_ = ed_encode_point(ed_scalarmult(a, ed_b()));
+            let r_hash = sha512(concat(prefix, msg));
+            let r_sc = ed_hash_to_scalar(r_hash);
+            let r_enc = ed_encode_point(ed_scalarmult(r_sc, ed_b()));
+            let k_hash = sha512(concat(r_enc, pub_, msg));
+            let k = ed_hash_to_scalar(k_hash);
+            let sv = exact_to_bytes32(al_mod((bytes32_to_exact(r_sc) + (bytes32_to_exact(k) * bytes32_to_exact(a))), ed_l()));
+            concat(r_enc, sv)
+        }
     }
 
-    /// Verify Ed25519 signature with strict validation.
-    pub fn ed25519_verify(pub_: String, msg: String, sig: String) -> Val {
+    /// Three doublings detect pure torsion without a 256-step multiplication or affine encoding.
+    // local
+    fn ed_small_order(p: Vec<Field>) -> bool {
+        let q = ed_point_add(p, p);
+        let q_2 = ed_point_add(q, q);
+        let q_3 = ed_point_add(q_2, q_2);
+        if al_truthy(fp_eq(nth(0, q_3), fp_small(0))) {
+            fp_eq(nth(1, q_3), nth(2, q_3))
+        } else {
+            None
+        }
+    }
+
+    /// Compare two extended points projectively without computing two field inverses.
+    // local
+    fn ed_point_eq(a: Vec<Field>, b: Vec<Field>) -> bool {
+        let az = nth(2, a);
+        let bz = nth(2, b);
+        if al_truthy(fp_eq(fp_mul(nth(0, a), bz), fp_mul(nth(0, b), az))) {
+            fp_eq(fp_mul(nth(1, a), bz), fp_mul(nth(1, b), az))
+        } else {
+            None
+        }
+    }
+
+    /// Verify the exact (uncofactored) RFC 8032 equation using canonical inputs and rejecting torsion-only points.
+    pub fn ed25519_verify(pub_: String, msg: String, sig: String) -> bool {
         if ((!(pub_.len() == 32)) || (!(sig.len() == 64))) {
             None
         } else {
-            let r_bytes = (&sig[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let sv = bytes32_to_bigint((&sig[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-            if ((sv < 0) || (sv >= ed_l())) {
+            let sv = (&sig[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            if (bytes32_to_exact(sv) >= ed_l()) {
                 None
             } else {
-                let r_pt = ed_decode_point(r_bytes);
-                let a_pt = ed_decode_point(pub_);
-                if (r_pt.is_none() || a_pt.is_none()) {
-                    None
-                } else if ((nth(0, a_pt) == 0) && (nth(1, a_pt) == 1)) {
+                let r_bytes = (&sig[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let r = ed_decode_point(r_bytes);
+                let a = ed_decode_point(pub_);
+                if (r.is_none() || a.is_none() || al_truthy(ed_small_order(r)) || al_truthy(ed_small_order(a))) {
                     None
                 } else {
-                    let cofactor_enc = ed_encode_point(ed_scalarmult(8, a_pt));
-                    if (cofactor_enc == ed_encode_point(ed_identity())) {
-                        None
-                    } else {
-                        let k_hash = sha512(concat(r_bytes, pub_, msg));
-                        let k = ed_hash_to_scalar(k_hash);
-                        let sb = ed_scalarmult(sv, ed_b());
-                        let ka = ed_scalarmult(k, a_pt);
-                        let rka = ed_point_add(r_pt, ka);
-                        let lhs = ed_encode_point(sb);
-                        let rhs = ed_encode_point(rka);
-                        (lhs == rhs)
-                    }
+                    let k = ed_hash_to_scalar(sha512(concat(r_bytes, pub_, msg)));
+                    let sb = ed_scalarmult(sv, ed_b());
+                    let ka = ed_scalarmult(k, a);
+                    ed_point_eq(sb, ed_point_add(r, ka))
                 }
             }
         }
@@ -1213,7 +1490,7 @@ pub mod acr_tls {
 
     /// DER encode length.
     // local
-    fn der_length(n: i64) -> Val {
+    fn der_length(n: i64) -> String {
         if (n < 128) {
             bytes_byte(n)
         } else if (n < 256) {
@@ -1225,32 +1502,32 @@ pub mod acr_tls {
 
     /// DER wrap content with tag.
     // local
-    fn der_wrap(tag: i64, content: String) -> Val {
+    fn der_wrap(tag: i64, content: String) -> String {
         concat(bytes_byte(tag), der_length(content.len()), content)
     }
 
     /// DER SEQUENCE.
     // local
-    fn der_seq(content: Val) -> Val {
+    fn der_seq(content: String) -> String {
         der_wrap(48, content)
     }
 
     /// DER BIT STRING with 0 unused bits.
     // local
-    fn der_bitstring(content: String) -> Val {
+    fn der_bitstring(content: String) -> String {
         der_wrap(3, concat(bytes_byte(0), content))
     }
 
     /// Ed25519 OID: 1.3.101.112.
     // local
-    fn ed25519_oid() -> Val {
+    fn ed25519_oid() -> String {
         concat(bytes_byte(6), bytes_byte(3), bytes_byte(43), bytes_byte(101), bytes_byte(112))
     }
 
     /// Build self-signed Ed25519 X.509v3 cert. Returns (cons cert-der priv-seed).
     // !caps: !fs-ro
-    pub fn acr_tls_self_signed_cert() -> Val {
-        let seed = random_bytes(32);
+    pub fn acr_tls_self_signed_cert() -> (String, String) {
+        let seed = random32();
         let pub_ = ed25519_pubkey(seed);
         let version = der_wrap(160, der_wrap(2, bytes_byte(2)));
         let serial = der_wrap(2, bytes_byte(1));
@@ -1265,103 +1542,290 @@ pub mod acr_tls {
         cons(cert, seed)
     }
 
-    /// Write a TLS plaintext record to fd.
-    // local
-    // !caps: !io
-    fn tls_write_record(fd: i64, ct: i64, body: String) -> Val {
-        let hdr = concat(bytes_byte(ct), bytes_byte(3), bytes_byte(3), bytes_u16_be(body.len()));
-        acr_tcp_write(fd, concat(hdr, body), 10000)
+    /// Record tuple preserves the exact transmitted header for AEAD additional data.
+    pub type TLSRecord = (i64, String, String);
+
+    /// Opaque application traffic state; use only the latest returned state for each socket.
+    pub struct TLSConnection {
+        pub fd: i64,
+        pub client: bool,
+        pub c_key: String,
+        pub c_iv: String,
+        pub s_key: String,
+        pub s_iv: String,
+        pub c_seq: Word64,
+        pub s_seq: Word64,
     }
 
-    /// Build nonce by XORing IV with sequence number.
+    /// One reassembled handshake message, unconsumed data, and the next record sequence number.
+    pub type TLSHandshake = (String, String, Word64);
+
+    /// Build one record header, shared by framing and AEAD.
     // local
-    fn tls_nonce(iv: String, seq: i64) -> Val {
-        let seq_bytes = concat(zero_bytes(4), bytes_u64_be(seq));
-        bytes_xor(iv, seq_bytes)
+    fn tls_header(ct: i64, n: i64) -> String {
+        concat(bytes_byte(ct), bytes_byte(3), bytes_byte(3), bytes_u16_be(n))
     }
 
-    /// Write an encrypted TLS 1.3 record.
+    /// Write a bounded nonempty TLSPlaintext record.
     // local
     // !caps: !io
-    fn tls_write_enc(fd: i64, key: String, iv: String, seq: i64, ct: i64, body: String) -> Val {
-        let inner = concat(body, bytes_byte(ct));
-        let nonce = tls_nonce(iv, seq);
-        let enc_len = al_wrap((inner.len() + 16));
-        let aad = concat(bytes_byte(23), bytes_byte(3), bytes_byte(3), bytes_u16_be(enc_len));
-        let encrypted = aead_encrypt(key, nonce, aad, inner);
-        acr_tcp_write(fd, concat(aad, encrypted), 10000)
+    fn tls_write_record(fd: i64, ct: i64, body: String) -> Option<i64> {
+        if ((body.len() == 0) || (body.len() > 16384)) {
+            None
+        } else {
+            acr_tcp_write(fd, concat(tls_header(ct, body.len()), body), 10000)
+        }
     }
 
-    /// Tail-recursive helper reading exact remaining bytes from fd.
+    /// Leave the final sequence number unused; this implementation does not negotiate a key update.
+    // local
+    fn tls_seq_ok(seq: Word64) -> bool {
+        (!((word64_hi(seq) == 4294967295) && (word64_lo(seq) == 4294967295)))
+    }
+
+    /// Advance one record after checking the sequence is not exhausted.
+    // local
+    fn tls_seq_next(seq: Word64) -> Word64 {
+        word64_add(seq, make_word64(0, 1))
+    }
+
+    /// The first record at each encryption level uses the all-zero sequence number.
+    // local
+    fn tls_seq_zero() -> Word64 {
+        make_word64(0, 0)
+    }
+
+    /// XOR the 96-bit IV with four zero bytes followed by the network-order sequence number.
+    // local
+    fn tls_nonce(iv: String, seq: Word64) -> String {
+        bytes_xor(iv, concat(bytes_u32(0), word64_be(seq)))
+    }
+
+    /// Encrypt a bounded TLSInnerPlaintext and authenticate the exact outer header.
     // local
     // !caps: !io
-    fn tcp_read_exact_loop(fd: i64, remaining: i64, timeout_ms: i64, acc: String) -> Val {
+    fn tls_write_enc(fd: i64, key: String, iv: String, seq: Word64, ct: i64, body: String) -> Option<i64> {
+        if ((!al_truthy(tls_seq_ok(seq))) || (body.len() > 16384)) {
+            None
+        } else {
+            let inner = concat(body, bytes_byte(ct));
+            let aad = tls_header(23, al_wrap((inner.len() + 16)));
+            let encrypted = aead_encrypt(key, tls_nonce(iv, seq), aad, inner);
+            acr_tcp_write(fd, concat(aad, encrypted), 10000)
+        }
+    }
+
+    /// Collect exact bytes without repeatedly copying partial reads.
+    // local
+    // !caps: !io
+    fn tcp_read_exact_loop(fd: i64, remaining: i64, timeout_ms: i64, acc: Vec<String>) -> Option<String> {
         if (remaining <= 0) {
-            acc
+            bytes_concat(reverse(acc))
         } else {
             let chunk = acr_tcp_read(fd, remaining, timeout_ms);
             if (chunk.is_none() || (chunk == "")) {
                 None
             } else {
-                tcp_read_exact_loop(fd, al_wrap((remaining - chunk.len())), timeout_ms, concat(acc, chunk))
+                tcp_read_exact_loop(fd, al_wrap((remaining - chunk.len())), timeout_ms, cons(chunk, acc))
             }
         }
     }
 
-    /// Read exactly n bytes from fd.
+    /// Check the framing bounds before allocating or reading an untrusted record body.
     // local
-    // !caps: !io
-    fn tcp_read_exact(fd: i64, n: i64, timeout_ms: i64) -> Val {
-        tcp_read_exact_loop(fd, n, timeout_ms, "")
-    }
-
-    /// Read one TLS record. Returns (cons content-type body) or nil.
-    // local
-    // !caps: !io
-    fn tls_read_record(fd: i64, timeout_ms: i64) -> Val {
-        let hdr = tcp_read_exact(fd, 5, timeout_ms);
-        if hdr.is_none() {
+    fn tls_record_header_ok(hdr: String) -> bool {
+        if (!(hdr.len() == 5)) {
             None
         } else {
             let ct = al_at(hdr, 0);
-            let rec_len = u16_be_at(hdr, 3);
-            let body = tcp_read_exact(fd, rec_len, timeout_ms);
-            if body.is_none() {
-                None
+            let n = u16_be_at(hdr, 3);
+            if (ct == 20) {
+                (n == 1)
+            } else if (ct == 21) {
+                (n == 2)
+            } else if (ct == 22) {
+                ((n > 0) && (n <= 16384))
+            } else if (ct == 23) {
+                ((u16_be_at(hdr, 1) == 771) && ((n >= 17) && (n <= 16640)))
             } else {
-                cons(ct, body)
+                None
             }
         }
     }
 
-    /// Decrypt a TLS 1.3 encrypted record. Returns (cons inner-ct plaintext) or nil.
+    /// Read exactly one bounded record, retaining the original five header bytes.
     // local
-    fn tls_decrypt_record(body: String, key: String, iv: String, seq: i64) -> Val {
-        let nonce = tls_nonce(iv, seq);
-        let aad = concat(bytes_byte(23), bytes_byte(3), bytes_byte(3), bytes_u16_be(body.len()));
-        let inner = aead_decrypt(key, nonce, aad, body);
-        if inner.is_none() {
+    // !caps: !io
+    fn tls_read_record(fd: i64, timeout_ms: i64) -> Option<TLSRecord> {
+        let hdr = tcp_read_exact_loop(fd, 5, timeout_ms, None);
+        if (hdr.is_none() || (!al_truthy(tls_record_header_ok(hdr)))) {
             None
         } else {
-            let __nl = (|__nl, i| {
-                if (i < 0) {
-                    None
-                } else {
-                    let b = al_at(inner, i);
-                    if (b == 0) {
-                        __nl(__nl, al_wrap((i - 1)))
-                    } else {
-                        cons(b, (&inner[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-                    }
-                }
-            });
-            __nl(__nl, al_wrap((inner.len() - 1)))
+            let body = tcp_read_exact_loop(fd, u16_be_at(hdr, 3), timeout_ms, None);
+            if body.is_none() {
+                None
+            } else {
+                vec![al_at(hdr, 0), hdr, body]
+            }
         }
+    }
+
+    /// Search only the padding suffix for the nonzero inner type; all-zero inner records are invalid.
+    // local
+    fn tls_strip_inner(inner: String, i: i64) -> Option<(i64, String)> {
+        if (i < 0) {
+            None
+        } else {
+            let ct = al_at(inner, i);
+            if (ct == 0) {
+                tls_strip_inner(inner, al_wrap((i - 1)))
+            } else if ((i > 16384) || ((!(ct == 23)) && (i == 0))) {
+                None
+            } else if ((ct == 21) || (ct == 22) || (ct == 23)) {
+                cons(ct, (&inner[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Authenticate and decode one encrypted record, including its exact wire header.
+    // local
+    fn tls_decrypt_record(rec: TLSRecord, key: String, iv: String, seq: Word64) -> Option<(i64, String)> {
+        if ((!(al_at(rec, 0) == 23)) || (!al_truthy(tls_seq_ok(seq)))) {
+            None
+        } else {
+            let inner = aead_decrypt(key, tls_nonce(iv, seq), al_at(rec, 1), al_at(rec, 2));
+            if (inner.is_none() || (inner.len() > 16385)) {
+                None
+            } else {
+                tls_strip_inner(inner, al_wrap((inner.len() - 1)))
+            }
+        }
+    }
+
+    /// Drop exactly the compatibility-mode CCS defined by RFC 8446, during the handshake only.
+    // local
+    fn tls_dummy_ccs(rec: TLSRecord) -> bool {
+        ((al_at(rec, 0) == 20) && (al_at(al_at(rec, 2), 0) == 1))
+    }
+
+    /// Read one handshake fragment under the current traffic keys (empty key means plaintext).
+    // local
+    // !caps: !io
+    fn tls_read_hs_fragment(fd: i64, timeout_ms: i64, key: String, iv: String, seq: Word64, allow_ccs: bool) -> Option<(Word64, String)> {
+        let rec = tls_read_record(fd, timeout_ms);
+        if rec.is_none() {
+            None
+        } else if (al_truthy(allow_ccs) && al_truthy(tls_dummy_ccs(rec))) {
+            tls_read_hs_fragment(fd, timeout_ms, key, iv, seq, allow_ccs)
+        } else if (key == "") {
+            if (al_at(rec, 0) == 22) {
+                cons(seq, al_at(rec, 2))
+            } else {
+                None
+            }
+        } else {
+            let dec = tls_decrypt_record(rec, key, iv, seq);
+            if ((!dec.is_none()) && (head(dec) == 22)) {
+                cons(tls_seq_next(seq), tail(dec))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Gather a known-length handshake body, copying all fragments only once at completion.
+    // local
+    // !caps: !io
+    fn tls_gather_hs(fd: i64, timeout_ms: i64, key: String, iv: String, seq: Word64, want: i64, acc: Vec<String>, allow_ccs: bool) -> Option<TLSHandshake> {
+        let part = tls_read_hs_fragment(fd, timeout_ms, key, iv, seq, allow_ccs);
+        if part.is_none() {
+            None
+        } else {
+            let seq_2 = head(part);
+            let body = tail(part);
+            let n = body.len();
+            if (n < want) {
+                tls_gather_hs(fd, timeout_ms, key, iv, seq_2, al_wrap((want - n)), cons(body, acc), allow_ccs)
+            } else {
+                vec![
+                    bytes_concat(reverse(cons((&body[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))),
+                    (&body[want..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    seq_2
+                ]
+            }
+        }
+    }
+
+    /// Reassemble one expected message across record boundaries, with a 256 KiB message cap.
+    // local
+    // !caps: !io
+    fn tls_read_hs(fd: i64, timeout_ms: i64, key: String, iv: String, seq: Word64, buf: String, expected_type: i64, allow_ccs: bool) -> Option<TLSHandshake> {
+        let n = buf.len();
+        if ((n > 0) && (!(al_at(buf, 0) == expected_type))) {
+            None
+        } else if (n < 4) {
+            let part = tls_read_hs_fragment(fd, timeout_ms, key, iv, seq, allow_ccs);
+            if part.is_none() {
+                None
+            } else {
+                tls_read_hs(fd, timeout_ms, key, iv, head(part), concat(buf, tail(part)), expected_type, allow_ccs)
+            }
+        } else {
+            let end = al_wrap((4 + u24_be_at(buf, 1)));
+            if (end > 262144) {
+                None
+            } else if (n >= end) {
+                vec![
+                    (&buf[0..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    (&buf[end..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    seq
+                ]
+            } else {
+                tls_gather_hs(fd, timeout_ms, key, iv, seq, al_wrap((end - n)), vec![buf], allow_ccs)
+            }
+        }
+    }
+
+    /// Bound an outgoing record to at most 16 KiB of source bytes.
+    // local
+    fn tls_chunk_end(data: String, off: i64) -> i64 {
+        let end = al_wrap((off + 16384));
+        if (end < data.len()) {
+            end
+        } else {
+            data.len()
+        }
+    }
+
+    /// Send a handshake message in one or more encrypted TLS records, returning the next sequence.
+    // local
+    // !caps: !io
+    fn tls_write_hs(fd: i64, key: String, iv: String, seq: Word64, msg: String, off: i64) -> Option<Word64> {
+        if (off == msg.len()) {
+            seq
+        } else {
+            let end = tls_chunk_end(msg, off);
+            if (tls_write_enc(fd, key, iv, seq, 22, (&msg[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))).is_none() {
+                None
+            } else {
+                tls_write_hs(fd, key, iv, tls_seq_next(seq), msg, end)
+            }
+        }
+    }
+
+    /// Close an unsuccessful handshake exactly once and return failure to its owner.
+    // local
+    // !caps: !io
+    fn tls_abort<R>(fd: i64) -> Option<R> {
+        acr_tcp_close(fd);
+        None
     }
 
     /// Build ClientHello handshake message.
     // local
-    fn tls_build_client_hello(random: String, pub_key: String) -> Val {
+    fn tls_build_client_hello(random: String, pub_key: String) -> String {
         let ciphers = concat(bytes_u16_be(2), bytes_byte(19), bytes_byte(3));
         let comp = concat(bytes_byte(1), bytes_byte(0));
         let ext_ver = concat(bytes_u16_be(43), bytes_u16_be(3), bytes_byte(2), bytes_byte(3), bytes_byte(4));
@@ -1379,7 +1843,7 @@ pub mod acr_tls {
 
     /// Build ServerHello handshake message.
     // local
-    fn tls_build_server_hello(random: String, pub_key: String, session_id: String) -> Val {
+    fn tls_build_server_hello(random: String, pub_key: String, session_id: String) -> String {
         let ext_ver = concat(bytes_u16_be(43), bytes_u16_be(2), bytes_byte(3), bytes_byte(4));
         let ext_ks = concat(bytes_u16_be(51), bytes_u16_be(36), bytes_u16_be(29), bytes_u16_be(32), pub_key);
         let exts = concat(ext_ver, ext_ks);
@@ -1387,61 +1851,136 @@ pub mod acr_tls {
         concat(bytes_byte(2), bytes_u24_be(sh_body.len()), sh_body)
     }
 
-    /// Parse ServerHello to extract X25519 public key (fully bounds-checked).
+    /// Parse a vector of TLS extensions into a duplicate-free map of its raw contents.
     // local
-    fn tls_parse_server_hello(sh: String) -> Val {
-        let slen = sh.len();
-        if ((slen < 4) || (!(al_at(sh, 0) == 2))) {
+    fn tls_extensions(s: String, off: i64, end: i64, out: HashMap<i64, String>) -> Option<HashMap<i64, String>> {
+        if (off == end) {
+            out
+        } else if (al_wrap((off + 4)) > end) {
             None
         } else {
-            let blen = u24_be_at(sh, 1);
-            if (al_wrap((4 + blen)) > slen) {
+            let tag = u16_be_at(s, off);
+            let start = al_wrap((off + 4));
+            let next = al_wrap((start + u16_be_at(s, al_wrap((off + 2)))));
+            if ((next > end) || out.contains_key(tag)) {
                 None
             } else {
-                let b = (&sh[4..al_wrap((4 + blen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let bn = b.len();
-                if (bn < 40) {
+                tls_extensions(s, next, end, map_put(out, tag, (&s[start..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+            }
+        }
+    }
+
+    /// Read the extension vector only when it consumes the remainder of the enclosing message.
+    // local
+    fn tls_ext_at(s: String, off: i64) -> Option<HashMap<i64, String>> {
+        let start = al_wrap((off + 2));
+        if ((start > s.len()) || (!(u16_be_at(s, off) == al_wrap((s.len() - start))))) {
+            None
+        } else {
+            tls_extensions(s, start, s.len(), HashMap::new())
+        }
+    }
+
+    /// Scan aligned big-endian identifiers in a vector that has already been bounds checked.
+    // local
+    fn tls_u16_member(s: String, off: i64, end: i64, code: i64) -> bool {
+        if (off < end) {
+            if (u16_be_at(s, off) == code) {
+                true
+            } else {
+                tls_u16_member(s, al_wrap((off + 2)), end, code)
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Validate a one- or two-byte length prefixed vector of identifiers and check membership.
+    // local
+    fn tls_id_offered(wire: String, prefix: i64, id: i64) -> bool {
+        let n = wire.len();
+        if (n >= al_wrap((prefix + 2))) {
+            if ((al_wrap((n - prefix)) & 1) == 0) {
+                if ((if (prefix == 1) { al_at(wire, 0) } else { u16_be_at(wire, 0) }) == al_wrap((n - prefix))) {
+                    tls_u16_member(wire, prefix, n, id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Select a correctly sized X25519 share only after validating the entire key_share vector.
+    // local
+    fn tls_ch_share(s: String, off: i64, pub_: String, seen: HashMap<i64, bool>) -> Option<String> {
+        let end = s.len();
+        let start = al_wrap((off + 4));
+        if (off == end) {
+            if (pub_ == "") {
+                None
+            } else {
+                pub_
+            }
+        } else if (start > end) {
+            None
+        } else {
+            let group = u16_be_at(s, off);
+            let n = u16_be_at(s, al_wrap((off + 2)));
+            let next = al_wrap((start + n));
+            if ((next > end) || (n == 0) || seen.contains_key(group) || ((group == 29) && (!(n == 32)))) {
+                None
+            } else {
+                tls_ch_share(s, next, if (group == 29) {
+                    (&s[start..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                } else {
+                    pub_
+                }, map_put(seen, group, true))
+            }
+        }
+    }
+
+    /// Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID.
+    // local
+    fn tls_parse_client_hello(ch: String) -> Option<(String, String)> {
+        if ((ch.len() < 45) || (!(u16_be_at(ch, 4) == 771))) {
+            None
+        } else {
+            let sid_len = al_at(ch, 38);
+            let off = al_wrap((39 + sid_len));
+            let cs_start = al_wrap((off + 2));
+            if ((sid_len > 32) || (cs_start > ch.len())) {
+                None
+            } else {
+                let cs_len = u16_be_at(ch, off);
+                let cm = al_wrap((cs_start + cs_len));
+                if ((cs_len < 2) ||
+                    ((cs_len & 1) == 1) ||
+                    (al_wrap((cm + 4)) > ch.len()) ||
+                    (!(al_truthy(tls_u16_member(ch, cs_start, cm, 4867)))) ||
+                    (!(u16_be_at(ch, cm) == 256))) {
                     None
                 } else {
-                    let sid_len = al_at(b, 34);
-                    let off = al_wrap((38 + sid_len));
-                    if (al_wrap((off + 2)) > bn) {
+                    let ext = tls_ext_at(ch, al_wrap((cm + 2)));
+                    if (ext.is_none() ||
+                        (!(al_truthy(tls_id_offered(al_map_get_or(ext, 43, ""), 1, 772)))) ||
+                        (!(al_truthy(tls_id_offered(al_map_get_or(ext, 10, ""), 2, 29)))) ||
+                        (!(al_truthy(tls_id_offered(al_map_get_or(ext, 13, ""), 2, 2055))))) {
                         None
                     } else {
-                        let ext_len = u16_be_at(b, off);
-                        let estart = al_wrap((off + 2));
-                        let eend = al_wrap((estart + ext_len));
-                        if (eend > bn) {
+                        let shares = al_map_get_or(ext, 51, "");
+                        let pub_ = if ((shares.len() >= 2) && (u16_be_at(shares, 0) == al_wrap((shares.len() - 2)))) {
+                            tls_ch_share(shares, 2, "", HashMap::new())
+                        } else {
+                            None
+                        };
+                        if pub_.is_none() {
                             None
                         } else {
-                            let __nl = (|__nl, i| {
-                                if (i >= eend) {
-                                    None
-                                } else if (al_wrap((i + 4)) > eend) {
-                                    None
-                                } else {
-                                    let etype = u16_be_at(b, i);
-                                    let elen = u16_be_at(b, al_wrap((i + 2)));
-                                    let eoff = al_wrap((i + 4));
-                                    if (al_wrap((eoff + elen)) > eend) {
-                                        None
-                                    } else if (etype == 51) {
-                                        if (elen < 4) {
-                                            None
-                                        } else {
-                                            let klen = u16_be_at(b, al_wrap((eoff + 2)));
-                                            if (al_wrap((al_wrap((eoff + 4)) + klen)) > al_wrap((eoff + elen))) {
-                                                None
-                                            } else {
-                                                (&b[al_wrap((eoff + 4))..al_wrap((al_wrap((eoff + 4)) + klen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                                            }
-                                        }
-                                    } else {
-                                        __nl(__nl, al_wrap((eoff + elen)))
-                                    }
-                                }
-                            });
-                            __nl(__nl, estart)
+                            cons(pub_, (&ch[39..off] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
                         }
                     }
                 }
@@ -1449,115 +1988,110 @@ pub mod acr_tls {
         }
     }
 
-    /// Parse ClientHello to extract X25519 public key (bounds-checked).
+    /// Require the offered TLS version, cipher and group; this client sent an empty legacy session ID.
     // local
-    fn tls_parse_client_hello(ch: String) -> Val {
-        let clen = ch.len();
-        if ((clen < 4) || (!(al_at(ch, 0) == 1))) {
+    fn tls_parse_server_hello(sh: String) -> Option<String> {
+        if ((sh.len() < 44) ||
+            (!(u16_be_at(sh, 4) == 771)) ||
+            (!(al_at(sh, 38) == 0)) ||
+            (!(u16_be_at(sh, 39) == 4867)) ||
+            (!(al_at(sh, 41) == 0))) {
             None
         } else {
-            let blen = u24_be_at(ch, 1);
-            if (al_wrap((4 + blen)) > clen) {
+            let ext = tls_ext_at(sh, 42);
+            if (ext.is_none() || (!(ext.len() == 2)) || (!(al_map_get_or(ext, 43, "") == bytes_u16_be(772)))) {
                 None
             } else {
-                let b = (&ch[4..al_wrap((4 + blen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let bn = b.len();
-                if (bn < 38) {
-                    None
+                let share = al_map_get_or(ext, 51, "");
+                if ((share.len() == 36) && (u16_be_at(share, 0) == 29) && (u16_be_at(share, 2) == 32)) {
+                    (&share[4..36] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 } else {
-                    let sid_len = al_at(b, 34);
-                    let off = al_wrap((35 + sid_len));
-                    if (al_wrap((off + 2)) > bn) {
-                        None
-                    } else {
-                        let cs_len = u16_be_at(b, off);
-                        let off_2 = al_wrap((al_wrap((off + 2)) + cs_len));
-                        if (al_wrap((off_2 + 1)) > bn) {
-                            None
-                        } else {
-                            let cm_len = al_at(b, off_2);
-                            let off_3 = al_wrap((al_wrap((off_2 + 1)) + cm_len));
-                            if (al_wrap((off_3 + 2)) > bn) {
-                                None
+                    None
+                }
+            }
+        }
+    }
+
+    /// Derive the TLS shared secret only from a nonzero X25519 result, checked over all 32 bytes.
+    // local
+    fn tls_shared_secret(priv_: String, peer: String) -> Option<String> {
+        let shared = x25519_scalarmult(priv_, peer);
+        if al_truthy(bytes_ct_eq(shared, zero_key())) {
+            None
+        } else {
+            shared
+        }
+    }
+
+    /// Check profile invariants without sockets, random inputs, or unreproducible sequence counts.
+    pub fn acr_tls_self_check() -> bool {
+        let last = make_word64(4294967295, 4294967294);
+        let spent = tls_seq_next(last);
+        let carry = tls_seq_next(make_word64(0, 4294967295));
+        let pad = concat(bytes_byte(0), "abc", bytes_byte(23), zero_bytes(5));
+        let inner = tls_strip_inner(pad, al_wrap((pad.len() - 1)));
+        let priv_ = concat("abcd", zero_bytes(28));
+        if al_truthy(tls_record_header_ok(tls_header(22, 16384))) {
+            if (!(al_truthy(tls_record_header_ok(tls_header(22, 16385))))) {
+                if al_truthy(tls_record_header_ok(tls_header(23, 16640))) {
+                    if (!(al_truthy(tls_record_header_ok(tls_header(23, 16641))))) {
+                        if (!(al_truthy(tls_record_header_ok(tls_header(23, 16))))) {
+                            if al_truthy(tls_seq_ok(last)) {
+                                (
+                                    (!al_truthy(tls_seq_ok(spent))) &&
+                                    (
+                                        (word64_be(carry) == concat(bytes_u32_be(1), bytes_u32_be(0))) &&
+                                        (
+                                            (!inner.is_none()) &&
+                                            (
+                                                (head(inner) == 23) &&
+                                                (
+                                                    (tail(inner) == concat(bytes_byte(0), "abc")) &&
+                                                    (
+                                                        (tls_strip_inner(zero_bytes(16), 15)).is_none() &&
+                                                        (
+                                                            (tls_strip_inner(bytes_byte(20), 0)).is_none() &&
+                                                            (
+                                                                (tls_shared_secret(priv_, zero_key())).is_none() &&
+                                                                (tls_shared_secret(priv_, concat(bytes_byte(1), zero_bytes(31)))).is_none()
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             } else {
-                                let ext_len = u16_be_at(b, off_3);
-                                let estart = al_wrap((off_3 + 2));
-                                let eend = al_wrap((estart + ext_len));
-                                if (eend > bn) {
-                                    None
-                                } else {
-                                    let __nl = (|__nl, i| {
-                                        if (i >= eend) {
-                                            None
-                                        } else if (al_wrap((i + 4)) > eend) {
-                                            None
-                                        } else {
-                                            let etype = u16_be_at(b, i);
-                                            let elen = u16_be_at(b, al_wrap((i + 2)));
-                                            let eoff = al_wrap((i + 4));
-                                            if (al_wrap((eoff + elen)) > eend) {
-                                                None
-                                            } else if (etype == 51) {
-                                                let si = al_wrap((eoff + 2));
-                                                let __nl_2 = (|__nl_2, j| {
-                                                    if (j >= al_wrap((eoff + elen))) {
-                                                        None
-                                                    } else if (al_wrap((j + 4)) > eend) {
-                                                        None
-                                                    } else {
-                                                        let grp = u16_be_at(b, j);
-                                                        let klen = u16_be_at(b, al_wrap((j + 2)));
-                                                        if (al_wrap((al_wrap((j + 4)) + klen)) > eend) {
-                                                            None
-                                                        } else if (grp == 29) {
-                                                            (&b[al_wrap((j + 4))..al_wrap((al_wrap((j + 4)) + klen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                                                        } else {
-                                                            __nl_2(__nl_2, al_wrap((al_wrap((j + 4)) + klen)))
-                                                        }
-                                                    }
-                                                });
-                                                __nl_2(__nl_2, si)
-                                            } else {
-                                                __nl(__nl, al_wrap((eoff + elen)))
-                                            }
-                                        }
-                                    });
-                                    __nl(__nl, estart)
-                                }
+                                None
                             }
+                        } else {
+                            None
                         }
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 }
-            }
-        }
-    }
-
-    /// Extract session ID from ClientHello (bounds-checked).
-    // local
-    fn tls_parse_ch_session_id(ch: String) -> Val {
-        if (ch.len() < 39) {
-            ""
-        } else {
-            let b = (&ch[4..ch.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let sid_len = al_at(b, 34);
-            if ((sid_len == 0) || (al_wrap((35 + sid_len)) > b.len())) {
-                ""
             } else {
-                (&b[35..al_wrap((35 + sid_len))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                None
             }
+        } else {
+            None
         }
     }
 
     /// Build EncryptedExtensions (empty).
     // local
-    fn tls_build_ee() -> Val {
+    fn tls_build_ee() -> String {
         let body = bytes_u16_be(0);
         concat(bytes_byte(8), bytes_u24_be(body.len()), body)
     }
 
     /// Build Certificate message.
     // local
-    fn tls_build_cert(cert_der: String) -> Val {
+    fn tls_build_cert(cert_der: String) -> String {
         let entry = concat(bytes_u24_be(cert_der.len()), cert_der, bytes_u16_be(0));
         let clist = concat(bytes_byte(0), bytes_u24_be(entry.len()), entry);
         concat(bytes_byte(11), bytes_u24_be(clist.len()), clist)
@@ -1565,17 +2099,8 @@ pub mod acr_tls {
 
     /// Build CertificateVerify message.
     // local
-    fn tls_build_cv(seed: String, th: String) -> Val {
-        let ctx = concat(bytes_from_list({
-            let __nl = (|__nl, i, acc| {
-                if (i >= 64) {
-                    reverse(acc)
-                } else {
-                    __nl(__nl, al_wrap((i + 1)), cons(32, acc))
-                }
-            });
-            __nl(__nl, 0, None)
-        }), "TLS 1.3, server CertificateVerify", bytes_byte(0), th);
+    fn tls_build_cv(seed: String, th: String) -> String {
+        let ctx = tls_cv_context(th);
         let sig = ed25519_sign(seed, ctx);
         let body = concat(bytes_byte(8), bytes_byte(7), bytes_u16_be(sig.len()), sig);
         concat(bytes_byte(15), bytes_u24_be(body.len()), body)
@@ -1583,44 +2108,40 @@ pub mod acr_tls {
 
     /// Build Finished message.
     // local
-    fn tls_build_finished(base_key: String, th: String) -> Val {
+    fn tls_build_finished(base_key: String, th: String) -> String {
         let verify = tls13_finished_verify(base_key, th);
         concat(bytes_byte(20), bytes_u24_be(verify.len()), verify)
     }
 
-    /// Internal TLS 1.3 client connector with optional 32-byte pinned Ed25519 public key ("" disables pin).
+    /// Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
     // local
     // !caps: (!io !fs-ro)
-    fn tls_connect_impl(host: String, port: i64, pin_pub: String, timeout_ms: i64) -> Val {
+    fn tls_connect_impl(host: String, port: i64, pin_pub: String, timeout_ms: i64) -> Option<TLSConnection> {
         let fd = acr_tcp_connect(host, port, timeout_ms);
         if fd.is_none() {
             None
         } else {
-            let priv_ = random_bytes(32);
+            let priv_ = random32();
             let pub_ = x25519_base(priv_);
-            let cr = random_bytes(32);
-            let ch = tls_build_client_hello(cr, pub_);
+            let ch = tls_build_client_hello(random32(), pub_);
             let wr = tls_write_record(fd, 22, ch);
-            let rec = tls_read_record(fd, timeout_ms);
-            if rec.is_none() {
-                let _ = acr_tcp_close(fd);
+            let rec = if wr.is_none() {
                 None
             } else {
-                let sh = tail(rec);
+                tls_read_hs(fd, timeout_ms, "", "", tls_seq_zero(), "", 2, true)
+            };
+            if (rec.is_none() || (!(al_at(rec, 1) == ""))) {
+                tls_abort(fd)
+            } else {
+                let sh = al_at(rec, 0);
                 let spub = tls_parse_server_hello(sh);
-                if (spub.is_none() || (!(spub.len() == 32))) {
-                    let _ = acr_tcp_close(fd);
-                    None
+                let shared = (if spub.is_none() { None } else { tls_shared_secret(priv_, spub) });
+                if shared.is_none() {
+                    tls_abort(fd)
                 } else {
-                    let shared = x25519_scalarmult(priv_, spub);
-                    if al_truthy(bytes_ct_eq(shared, zero_bytes(32))) {
-                        let _ = acr_tcp_close(fd);
-                        None
-                    } else {
-                        let hh = sha256(concat(ch, sh));
-                        let hk = tls13_derive_hs_secrets(shared, hh);
-                        tls_client_process_hs(fd, hk, ch, sh, pin_pub, timeout_ms)
-                    }
+                    let tr = concat(ch, sh);
+                    let hk = tls13_derive_hs_secrets(shared, sha256(tr));
+                    tls_client_process_hs(fd, hk, tr, pin_pub, timeout_ms)
                 }
             }
         }
@@ -1629,7 +2150,7 @@ pub mod acr_tls {
     /// Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
     /// Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
     // !caps: (!io !fs-ro)
-    pub fn acr_tls_connect_pinned(host: String, port: i64, expected_pub: String, timeout_ms: i64) -> Val {
+    pub fn acr_tls_connect_pinned(host: String, port: i64, expected_pub: String, timeout_ms: i64) -> Option<TLSConnection> {
         if (!(expected_pub.len() == 32)) {
             None
         } else {
@@ -1640,13 +2161,13 @@ pub mod acr_tls {
     /// Establish TLS 1.3 connection verifying CertificateVerify + Finished without a PKI root pin.
     /// Use acr-tls-connect-pinned when authenticating a specific server identity.
     // !caps: (!io !fs-ro)
-    pub fn acr_tls_connect(host: String, port: i64, timeout_ms: i64) -> Val {
+    pub fn acr_tls_connect(host: String, port: i64, timeout_ms: i64) -> Option<TLSConnection> {
         tls_connect_impl(host, port, "", timeout_ms)
     }
 
     /// Parse one ASN.1 DER TLV at buf[off..end), returning (list tag val-start val-end next-off) or nil.
     // local
-    fn der_read_tlv(buf: String, off: i64, end: i64) -> Val {
+    fn der_read_tlv(buf: String, off: i64, end: i64) -> Option<Vec<i64>> {
         if (al_wrap((off + 2)) > end) {
             None
         } else {
@@ -1709,10 +2230,10 @@ pub mod acr_tls {
 
     /// Extract Ed25519 32-byte public key structurally from X.509 Certificate -> TBSCertificate -> SubjectPublicKeyInfo.
     // local
-    fn tls_extract_cert_ed25519_pub(cert_der: String) -> Val {
+    fn tls_extract_cert_ed25519_pub(cert_der: String) -> Option<String> {
         let n = cert_der.len();
         let c_tlv = der_read_tlv(cert_der, 0, n);
-        if (c_tlv.is_none() || (!(nth(0, c_tlv) == 48))) {
+        if (c_tlv.is_none() || (!(nth(0, c_tlv) == 48)) || (!(nth(3, c_tlv) == n))) {
             None
         } else {
             let tbs = der_read_tlv(cert_der, nth(1, c_tlv), nth(2, c_tlv));
@@ -1744,6 +2265,8 @@ pub mod acr_tls {
                                 let bs_end = nth(2, bs);
                                 if (oid_tlv.is_none() ||
                                     (!(nth(0, oid_tlv) == 6)) ||
+                                    (!(nth(3, oid_tlv) == nth(2, alg))) ||
+                                    (!(nth(3, bs) == nth(2, spki))) ||
                                     (!((&cert_der[nth(1, oid_tlv)..nth(2, oid_tlv)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == bytes_concat(vec![bytes_byte(43), bytes_byte(101), bytes_byte(112)]))) ||
                                     (!(al_wrap((bs_end - bs_start)) == 33)) ||
                                     (!(al_at(cert_der, bs_start) == 0))) {
@@ -1760,44 +2283,67 @@ pub mod acr_tls {
     }
 
     /// Public helper returning the 32-byte Ed25519 SPKI public key from an X.509 DER certificate (or nil).
-    pub fn acr_tls_cert_pubkey(cert_der: String) -> Val {
+    pub fn acr_tls_cert_pubkey(cert_der: String) -> Option<String> {
         tls_extract_cert_ed25519_pub(cert_der)
     }
 
-    /// Extract leaf certificate DER bytes from a TLS Certificate handshake message.
+    /// Check each CertificateEntry length and extension vector without treating the chain as PKI trust.
     // local
-    fn tls_extract_leaf_cert(msg: String) -> Val {
-        let n = msg.len();
-        if (n < 11) {
+    fn tls_cert_entries_ok(msg: String, i: i64, end: i64) -> bool {
+        if (i == end) {
+            true
+        } else if (al_wrap((i + 5)) > end) {
             None
         } else {
-            let cert_len = u24_be_at(msg, 8);
-            if (al_wrap((11 + cert_len)) > n) {
-                None
+            let n = u24_be_at(msg, i);
+            let ext = al_wrap((al_wrap((i + 3)) + n));
+            let off = al_wrap((ext + 2));
+            if (n > 0) {
+                if (off <= end) {
+                    {
+                        let next = al_wrap((off + u16_be_at(msg, ext)));
+                        if (next <= end) {
+                            if (!(tls_extensions(msg, off, next, HashMap::new())).is_none()) {
+                                tls_cert_entries_ok(msg, next, end)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
             } else {
-                (&msg[11..al_wrap((11 + cert_len))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                None
             }
         }
     }
 
-    /// Build CertificateVerify context bytes for signature verification.
+    /// Extract leaf DER only from a well-framed server Certificate with an empty request context.
     // local
-    fn tls_cv_context(th_hash: String) -> Val {
-        concat(bytes_from_list({
-            let __nl = (|__nl, i, acc| {
-                if (i >= 64) {
-                    reverse(acc)
-                } else {
-                    __nl(__nl, al_wrap((i + 1)), cons(32, acc))
-                }
-            });
-            __nl(__nl, 0, None)
-        }), "TLS 1.3, server CertificateVerify", bytes_byte(0), th_hash)
+    fn tls_extract_leaf_cert(msg: String) -> Option<String> {
+        let n = msg.len();
+        if ((n >= 14) &&
+            (al_at(msg, 4) == 0) &&
+            (u24_be_at(msg, 5) == al_wrap((n - 8))) &&
+            al_truthy(tls_cert_entries_ok(msg, 8, n))) {
+            (&msg[11..al_wrap((11 + u24_be_at(msg, 8)))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            None
+        }
+    }
+
+    /// Bind the Ed25519 signature to the RFC 8446 server context and handshake hash.
+    // local
+    fn tls_cv_context(th_hash: String) -> String {
+        concat("                                                                ", "TLS 1.3, server CertificateVerify", bytes_byte(0), th_hash)
     }
 
     /// Parse and verify CertificateVerify message; returns t if valid, nil otherwise.
     // local
-    fn tls_verify_cv(msg: String, cert_pub: String, transcript: String) -> Val {
+    fn tls_verify_cv(msg: String, cert_pub: String, transcript: String) -> bool {
         if (msg.len() < 8) {
             None
         } else {
@@ -1808,7 +2354,7 @@ pub mod acr_tls {
                 None
             } else if (!(sig_len == 64)) {
                 None
-            } else if (msg.len() < al_wrap((8 + sig_len))) {
+            } else if (!(msg.len() == al_wrap((8 + sig_len)))) {
                 None
             } else {
                 let sig = (&msg[8..al_wrap((8 + sig_len))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
@@ -1818,153 +2364,122 @@ pub mod acr_tls {
         }
     }
 
-    /// Parse handshake messages, authenticating Certificate (plus optional pubkey pin), CertificateVerify, and Finished.
-    /// Returns (list 'done full-tr) | (list 'more tr remaining seen-cert seen-cv cert-pub) | 'err.
+    /// Read EncryptedExtensions, Certificate, CertificateVerify and Finished in exactly that order.
+    /// Each complete message is hashed once, regardless of where records split or coalesce it.
     // local
-    fn tls_client_consume_hs(buf: String, off: i64, tr: String, s_hs: String, pin_pub: String, seen_cert: bool, seen_cv: bool, cert_pub: String) -> Val {
-        let n = buf.len();
-        if (off >= n) {
-            vec![sym("more"), tr, "", seen_cert, seen_cv, cert_pub]
-        } else if (al_wrap((off + 4)) > n) {
-            vec![
-                sym("more"),
-                tr,
-                (&buf[off..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                seen_cert,
-                seen_cv,
-                cert_pub
-            ]
+    // !caps: !io
+    fn tls_client_flight(fd: i64, hk: HashMap<Symbol, String>, tr: String, pin: String, timeout_ms: i64, expected: i64, seq: Word64, buf: String, pub_: String) -> Option<TLSConnection> {
+        let part = tls_read_hs(fd, timeout_ms, hk.get(sym("s-key")), hk.get(sym("s-iv")), seq, buf, expected, true);
+        if part.is_none() {
+            tls_abort(fd)
         } else {
-            let ht = al_at(buf, off);
-            let mlen = al_wrap((al_wrap((al_at(buf, al_wrap((off + 1))) << 16)) + al_wrap((al_wrap((al_at(buf, al_wrap((off + 2))) << 8)) + al_at(buf, al_wrap((off + 3)))))));
-            let end = al_wrap((al_wrap((off + 4)) + mlen));
-            if (end > n) {
-                vec![
-                    sym("more"),
-                    tr,
-                    (&buf[off..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    seen_cert,
-                    seen_cv,
-                    cert_pub
-                ]
-            } else {
-                let msg = (&buf[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                if (ht == 11) {
-                    let leaf = tls_extract_leaf_cert(msg);
-                    let pub_ = (if leaf.is_none() { None } else { tls_extract_cert_ed25519_pub(leaf) });
-                    if (pub_.is_none() || ((pin_pub.len() > 0) && (!(al_truthy(bytes_ct_eq(pub_, pin_pub)))))) {
-                        sym("err")
-                    } else {
-                        tls_client_consume_hs(buf, end, concat(tr, msg), s_hs, pin_pub, true, seen_cv, pub_)
-                    }
-                } else if (ht == 15) {
-                    if (!al_truthy(seen_cert)) {
-                        sym("err")
-                    } else if (!(al_truthy(tls_verify_cv(msg, cert_pub, tr)))) {
-                        sym("err")
-                    } else {
-                        tls_client_consume_hs(buf, end, concat(tr, msg), s_hs, pin_pub, seen_cert, true, cert_pub)
-                    }
-                } else if (ht == 20) {
-                    if ((!al_truthy(seen_cert)) || (!al_truthy(seen_cv))) {
-                        sym("err")
-                    } else {
-                        let expected = tls13_finished_verify(s_hs, sha256(tr));
-                        let got = (&msg[4..msg.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                        if al_truthy(bytes_ct_eq(got, expected)) {
-                            vec![sym("done"), concat(tr, msg)]
-                        } else {
-                            sym("err")
-                        }
-                    }
+            let msg = al_at(part, 0);
+            let rest = al_at(part, 1);
+            let next = al_at(part, 2);
+            if (expected == 8) {
+                let ext = tls_ext_at(msg, 4);
+                if (ext.is_none() || (!al_truthy(tls_ee_valid(ext)))) {
+                    tls_abort(fd)
                 } else {
-                    tls_client_consume_hs(buf, end, concat(tr, msg), s_hs, pin_pub, seen_cert, seen_cv, cert_pub)
+                    tls_client_flight(fd, hk, concat(tr, msg), pin, timeout_ms, 11, next, rest, "")
                 }
+            } else if (expected == 11) {
+                let der = tls_extract_leaf_cert(msg);
+                let key = (if der.is_none() { None } else { tls_extract_cert_ed25519_pub(der) });
+                if (key.is_none() || ((!(pin == "")) && (!(al_truthy(bytes_ct_eq(key, pin)))))) {
+                    tls_abort(fd)
+                } else {
+                    tls_client_flight(fd, hk, concat(tr, msg), pin, timeout_ms, 15, next, rest, key)
+                }
+            } else if (expected == 15) {
+                if al_truthy(tls_verify_cv(msg, pub_, tr)) {
+                    tls_client_flight(fd, hk, concat(tr, msg), pin, timeout_ms, 20, next, rest, pub_)
+                } else {
+                    tls_abort(fd)
+                }
+            } else if (expected == 20) {
+                if ((rest == "") && al_truthy(tls_finished_ok(msg, hk.get(sym("s-hs")), sha256(tr)))) {
+                    tls_client_send_finished(fd, hk, sha256(concat(tr, msg)))
+                } else {
+                    tls_abort(fd)
+                }
+            } else {
+                tls_abort(fd)
             }
         }
     }
 
-    /// Tail-recursive client handshake record reader with server authentication state.
+    /// This ClientHello requests only the optional SNI acknowledgement or supported group hint in EE.
     // local
-    // !caps: !io
-    fn tls_client_hs_loop(fd: i64, hk: HashMap<Val, Val>, sk: String, siv: String, s_hs: String, pin_pub: String, seq: i64, tr: String, hs_buf: String, timeout_ms: i64, seen_cert: bool, seen_cv: bool, cert_pub: String) -> Val {
-        let rec = tls_read_record(fd, timeout_ms);
-        if rec.is_none() {
-            let _ = acr_tcp_close(fd);
-            None
-        } else {
-            let ct = head(rec);
-            let body = tail(rec);
-            if (ct == 20) {
-                tls_client_hs_loop(fd, hk, sk, siv, s_hs, pin_pub, seq, tr, hs_buf, timeout_ms, seen_cert, seen_cv, cert_pub)
-            } else if (ct == 23) {
-                let dec = tls_decrypt_record(body, sk, siv, seq);
-                if dec.is_none() {
-                    let _ = acr_tcp_close(fd);
-                    None
+    fn tls_ee_valid(ext: HashMap<i64, String>) -> bool {
+        let sni = ext.contains_key(0);
+        let groups = ext.contains_key(10);
+        if (ext.len() == al_wrap(((if al_truthy(sni) { 1 } else { 0 }) + (if al_truthy(groups) { 1 } else { 0 })))) {
+            if ((!al_truthy(sni)) || (ext.get(0) == "")) {
+                if (!al_truthy(groups)) {
+                    true
                 } else {
-                    let ict = head(dec);
-                    let ibody = tail(dec);
-                    if (!(ict == 22)) {
-                        tls_client_hs_loop(fd, hk, sk, siv, s_hs, pin_pub, al_wrap((seq + 1)), tr, hs_buf, timeout_ms, seen_cert, seen_cv, cert_pub)
-                    } else {
-                        let combined = concat(hs_buf, ibody);
-                        let st = tls_client_consume_hs(combined, 0, tr, s_hs, pin_pub, seen_cert, seen_cv, cert_pub);
-                        if al_eq(st, sym("err")) {
-                            let _ = acr_tcp_close(fd);
-                            None
-                        } else if al_eq(head(st), sym("done")) {
-                            tls_client_send_finished(fd, hk, nth(1, st), timeout_ms)
-                        } else {
-                            tls_client_hs_loop(fd, hk, sk, siv, s_hs, pin_pub, al_wrap((seq + 1)), nth(1, st), nth(2, st), timeout_ms, nth(3, st), nth(4, st), nth(5, st))
-                        }
+                    {
+                        let ids = ext.get(10);
+                        let n = ids.len();
+                        ((n >= 4) && (((n & 1) == 0) && (u16_be_at(ids, 0) == al_wrap((n - 2)))))
                     }
                 }
             } else {
-                let _ = acr_tcp_close(fd);
                 None
             }
+        } else {
+            None
         }
     }
 
-    /// Process server handshake (EncryptedExtensions, Certificate, CertVerify, Finished).
+    /// Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes.
     // local
-    // !caps: !io
-    fn tls_client_process_hs(fd: i64, hk: HashMap<Val, Val>, ch: String, sh: String, pin_pub: String, timeout_ms: i64) -> Val {
-        let sk = hk.get(sym("s-key"));
-        let siv = hk.get(sym("s-iv"));
-        let s_hs = hk.get(sym("s-hs"));
-        tls_client_hs_loop(fd, hk, sk, siv, s_hs, pin_pub, 0, concat(ch, sh), "", timeout_ms, None, None, "")
+    fn tls_finished_ok(msg: String, key: String, th: String) -> bool {
+        if (msg.len() == 36) {
+            bytes_ct_eq((&msg[4..36] /* approximate: byte-string sub, panics off a UTF-8 boundary */), tls13_finished_verify(key, th))
+        } else {
+            None
+        }
     }
 
-    /// Send client Finished and derive app keys (RFC 8446 §7.1: app hash is up to server Finished).
+    /// Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
     // local
     // !caps: !io
-    fn tls_client_send_finished(fd: i64, hk: HashMap<Val, Val>, transcript: String, timeout_ms: i64) -> Val {
-        let c_hs = hk.get(sym("c-hs"));
-        let c_key = hk.get(sym("c-key"));
-        let c_iv = hk.get(sym("c-iv"));
-        let hs_secret = hk.get(sym("hs-secret"));
-        let wr1 = tls_write_record(fd, 20, bytes_byte(1));
-        let fh = sha256(transcript);
-        let c_fin = tls_build_finished(c_hs, fh);
-        let wr2 = tls_write_enc(fd, c_key, c_iv, 0, 22, c_fin);
-        let ak = tls13_derive_app_secrets(hs_secret, fh);
-        HashMap::from([
-            (sym("fd"), fd),
-            (sym("c-key"), ak.get(sym("c-key"))),
-            (sym("c-iv"), ak.get(sym("c-iv"))),
-            (sym("s-key"), ak.get(sym("s-key"))),
-            (sym("s-iv"), ak.get(sym("s-iv"))),
-            (sym("c-seq"), 0),
-            (sym("s-seq"), 0),
-            (sym("role"), sym("client"))
-        ])
+    fn tls_client_process_hs(fd: i64, hk: HashMap<Symbol, String>, tr: String, pin: String, timeout_ms: i64) -> Option<TLSConnection> {
+        tls_client_flight(fd, hk, tr, pin, timeout_ms, 8, tls_seq_zero(), "", "")
     }
 
-    /// Accept TLS 1.3 connection as server. Returns conn map or nil.
+    /// Install application traffic keys only after the expected Finished is verified.
+    // local
+    fn tls_app_connection(fd: i64, ak: HashMap<Symbol, String>, client: bool) -> TLSConnection {
+        make_tlsconnection(
+            fd,
+            client,
+            ak.get(sym("c-key")),
+            ak.get(sym("c-iv")),
+            ak.get(sym("s-key")),
+            ak.get(sym("s-iv")),
+            tls_seq_zero(),
+            tls_seq_zero()
+        )
+    }
+
+    /// Send the client Finished before installing application keys.
+    // local
+    // !caps: !io
+    fn tls_client_send_finished(fd: i64, hk: HashMap<Symbol, String>, fh: String) -> Option<TLSConnection> {
+        let msg = tls_build_finished(hk.get(sym("c-hs")), fh);
+        if (tls_write_enc(fd, hk.get(sym("c-key")), hk.get(sym("c-iv")), tls_seq_zero(), 22, msg)).is_none() {
+            tls_abort(fd)
+        } else {
+            tls_app_connection(fd, tls13_derive_app_secrets(hk.get(sym("hs-secret")), fh), true)
+        }
+    }
+
+    /// Accept one TLS 1.3 connection as server; handshake failure closes the accepted socket.
     // !caps: (!io !fs-ro)
-    pub fn acr_tls_accept(lfd: i64, cert_der: String, priv_seed: String, timeout_ms: i64) -> Val {
+    pub fn acr_tls_accept(lfd: i64, cert_der: String, priv_seed: String, timeout_ms: i64) -> Option<TLSConnection> {
         let fd = acr_tcp_accept(lfd, timeout_ms);
         if fd.is_none() {
             None
@@ -1973,236 +2488,223 @@ pub mod acr_tls {
         }
     }
 
-    /// Perform server-side TLS 1.3 handshake on accepted fd.
+    /// Reassemble and validate ClientHello before deriving keys or writing the server flight.
     // local
     // !caps: (!io !fs-ro)
-    fn tls_server_hs(fd: i64, cert_der: String, priv_seed: String, timeout_ms: i64) -> Val {
-        let rec = tls_read_record(fd, timeout_ms);
-        if rec.is_none() {
-            let _ = acr_tcp_close(fd);
-            None
+    fn tls_server_hs(fd: i64, cert_der: String, seed: String, timeout_ms: i64) -> Option<TLSConnection> {
+        let rec = tls_read_hs(fd, timeout_ms, "", "", tls_seq_zero(), "", 1, None);
+        if (rec.is_none() ||
+            (!(al_at(rec, 1) == "")) ||
+            (cert_der.len() > 262131) ||
+            (!(seed.len() == 32))) {
+            tls_abort(fd)
         } else {
-            let ch = tail(rec);
-            let cpub = tls_parse_client_hello(ch);
-            if (cpub.is_none() || (!(cpub.len() == 32))) {
-                let _ = acr_tcp_close(fd);
-                None
+            let ch = al_at(rec, 0);
+            let hello = tls_parse_client_hello(ch);
+            if hello.is_none() {
+                tls_abort(fd)
             } else {
-                let sid = tls_parse_ch_session_id(ch);
-                let priv_ = random_bytes(32);
-                let pub_ = x25519_base(priv_);
-                let sr = random_bytes(32);
-                let sh = tls_build_server_hello(sr, pub_, sid);
-                let wr1 = tls_write_record(fd, 22, sh);
-                let wr2 = tls_write_record(fd, 20, bytes_byte(1));
-                let shared = x25519_scalarmult(priv_, cpub);
-                if al_truthy(bytes_ct_eq(shared, zero_bytes(32))) {
-                    let _ = acr_tcp_close(fd);
-                    None
+                let priv_ = random32();
+                let shared = tls_shared_secret(priv_, head(hello));
+                if shared.is_none() {
+                    tls_abort(fd)
                 } else {
-                    let hh = sha256(concat(ch, sh));
-                    let hk = tls13_derive_hs_secrets(shared, hh);
-                    let sk = hk.get(sym("s-key"));
-                    let siv = hk.get(sym("s-iv"));
-                    let s_hs = hk.get(sym("s-hs"));
-                    let c_hs = hk.get(sym("c-hs"));
-                    let ck = hk.get(sym("c-key"));
-                    let civ = hk.get(sym("c-iv"));
-                    let hs_secret = hk.get(sym("hs-secret"));
+                    let sh = tls_build_server_hello(random32(), x25519_base(priv_), tail(hello));
                     let tr = concat(ch, sh);
-                    let ee = tls_build_ee();
-                    let wr3 = tls_write_enc(fd, sk, siv, 0, 22, ee);
-                    let tr_2 = concat(tr, ee);
-                    let cert_msg = tls_build_cert(cert_der);
-                    let wr4 = tls_write_enc(fd, sk, siv, 1, 22, cert_msg);
-                    let tr_3 = concat(tr_2, cert_msg);
-                    let cv = tls_build_cv(priv_seed, sha256(tr_3));
-                    let wr5 = tls_write_enc(fd, sk, siv, 2, 22, cv);
-                    let tr_4 = concat(tr_3, cv);
-                    let fh = sha256(tr_4);
-                    let s_fin = tls_build_finished(s_hs, fh);
-                    let wr6 = tls_write_enc(fd, sk, siv, 3, 22, s_fin);
-                    let tr_5 = concat(tr_4, s_fin);
-                    tls_server_read_fin(fd, ck, civ, c_hs, hs_secret, tr_5, timeout_ms)
-                }
-            }
-        }
-    }
-
-    /// Tail-recursive helper reading client Finished record.
-    // local
-    // !caps: !io
-    fn tls_server_read_fin_loop(fd: i64, ck: String, civ: String, c_hs: String, hs_secret: String, tr: String, timeout_ms: i64, seq: i64) -> Val {
-        let rec = tls_read_record(fd, timeout_ms);
-        if rec.is_none() {
-            let _ = acr_tcp_close(fd);
-            None
-        } else {
-            let ct = head(rec);
-            let body = tail(rec);
-            if (ct == 20) {
-                tls_server_read_fin_loop(fd, ck, civ, c_hs, hs_secret, tr, timeout_ms, seq)
-            } else if (ct == 23) {
-                let dec = tls_decrypt_record(body, ck, civ, seq);
-                if dec.is_none() {
-                    let _ = acr_tcp_close(fd);
-                    None
-                } else {
-                    let ict = head(dec);
-                    let ibody = tail(dec);
-                    if ((ict == 22) && (al_at(ibody, 0) == 20)) {
-                        let fh = sha256(tr);
-                        let expected = tls13_finished_verify(c_hs, fh);
-                        let got = (&ibody[4..ibody.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                        if al_truthy(bytes_ct_eq(got, expected)) {
-                            let ak = tls13_derive_app_secrets(hs_secret, fh);
-                            HashMap::from([
-                                (sym("fd"), fd),
-                                (sym("c-key"), ak.get(sym("c-key"))),
-                                (sym("c-iv"), ak.get(sym("c-iv"))),
-                                (sym("s-key"), ak.get(sym("s-key"))),
-                                (sym("s-iv"), ak.get(sym("s-iv"))),
-                                (sym("c-seq"), 0),
-                                (sym("s-seq"), 0),
-                                (sym("role"), sym("server"))
-                            ])
-                        } else {
-                            let _ = acr_tcp_close(fd);
-                            None
-                        }
+                    let hk = tls13_derive_hs_secrets(shared, sha256(tr));
+                    if ((tls_write_record(fd, 22, sh)).is_none() ||
+                        ((!(tail(hello) == "")) && (tls_write_record(fd, 20, bytes_byte(1))).is_none())) {
+                        tls_abort(fd)
                     } else {
-                        tls_server_read_fin_loop(fd, ck, civ, c_hs, hs_secret, tr, timeout_ms, al_wrap((seq + 1)))
+                        tls_server_send_flight(fd, hk, tr, cert_der, seed, timeout_ms)
                     }
                 }
-            } else {
-                let _ = acr_tcp_close(fd);
-                None
             }
         }
     }
 
-    /// Read client Finished and derive app keys (RFC 8446 §7.1: app hash is up to server Finished).
+    /// Write server flight messages, splitting large messages without resetting their sequence number.
     // local
     // !caps: !io
-    fn tls_server_read_fin(fd: i64, ck: String, civ: String, c_hs: String, hs_secret: String, tr: String, timeout_ms: i64) -> Val {
-        tls_server_read_fin_loop(fd, ck, civ, c_hs, hs_secret, tr, timeout_ms, 0)
+    fn tls_server_send_flight(fd: i64, hk: HashMap<Symbol, String>, tr: String, der: String, seed: String, timeout_ms: i64) -> Option<TLSConnection> {
+        let sk = hk.get(sym("s-key"));
+        let iv = hk.get(sym("s-iv"));
+        let ee = tls_build_ee();
+        let cert = tls_build_cert(der);
+        let tr_2 = concat(tr, ee, cert);
+        let cv = tls_build_cv(seed, sha256(tr_2));
+        let tr_3 = concat(tr_2, cv);
+        let fin = tls_build_finished(hk.get(sym("s-hs")), sha256(tr_3));
+        let seq = tls_write_hs(fd, sk, iv, tls_seq_zero(), ee, 0);
+        let seq_2 = (if seq.is_none() { None } else { tls_write_hs(fd, sk, iv, seq, cert, 0) });
+        let seq_3 = (if seq_2.is_none() { None } else { tls_write_hs(fd, sk, iv, seq_2, cv, 0) });
+        let seq_4 = (if seq_3.is_none() { None } else { tls_write_hs(fd, sk, iv, seq_3, fin, 0) });
+        if seq_4.is_none() {
+            tls_abort(fd)
+        } else {
+            tls_server_read_fin(fd, hk, sha256(concat(tr_3, fin)), timeout_ms)
+        }
     }
 
-    /// Tail-recursive chunked TLS record writer (seq capped at 2^50; closes fd on error to prevent AEAD nonce reuse).
+    /// Verify the reassembled client Finished, then derive application keys up to server Finished.
     // local
     // !caps: !io
-    fn tls_write_loop(fd: i64, role: Symbol, key: String, iv: String, data: String, off: i64, s: i64, conn: HashMap<Val, Val>) -> Val {
+    fn tls_server_read_fin(fd: i64, hk: HashMap<Symbol, String>, fh: String, timeout_ms: i64) -> Option<TLSConnection> {
+        let fin = tls_read_hs(fd, timeout_ms, hk.get(sym("c-key")), hk.get(sym("c-iv")), tls_seq_zero(), "", 20, true);
+        if ((!fin.is_none()) &&
+            (al_at(fin, 1) == "") &&
+            al_truthy(tls_finished_ok(al_at(fin, 0), hk.get(sym("c-hs")), fh))) {
+            tls_app_connection(fd, tls13_derive_app_secrets(hk.get(sym("hs-secret")), fh), None)
+        } else {
+            tls_abort(fd)
+        }
+    }
+
+    /// Copy the state with one current direction's record sequence advanced.
+    // local
+    fn tls_update_seq(conn: TLSConnection, client_direction: bool, seq: Word64) -> TLSConnection {
+        make_tlsconnection(
+            tlsconnection_fd(conn),
+            tlsconnection_client(conn),
+            tlsconnection_c_key(conn),
+            tlsconnection_c_iv(conn),
+            tlsconnection_s_key(conn),
+            tlsconnection_s_iv(conn),
+            (if al_truthy(client_direction) { seq } else { tlsconnection_c_seq(conn) }),
+            (if al_truthy(client_direction) { tlsconnection_s_seq(conn) } else { seq })
+        )
+    }
+
+    /// Write application records without wrapping or resetting the current key's sequence.
+    // local
+    // !caps: !io
+    fn tls_write_loop(conn: TLSConnection, key: String, iv: String, data: String, off: i64, seq: Word64) -> Option<TLSConnection> {
         if (off >= data.len()) {
-            if al_eq(role, sym("client")) {
-                map_put(conn, sym("c-seq"), s)
-            } else {
-                map_put(conn, sym("s-seq"), s)
-            }
-        } else if (s >= 1125899906842624) {
-            acr_tcp_close(fd);
-            None
+            tls_update_seq(conn, tlsconnection_client(conn), seq)
         } else {
-            let rem = al_wrap((data.len() - off));
-            let chunk_len = (if (rem > 16384) { 16384 } else { rem });
-            let chunk = (&data[off..al_wrap((off + chunk_len))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let wr = tls_write_enc(fd, key, iv, s, 23, chunk);
+            let fd = tlsconnection_fd(conn);
+            let end = tls_chunk_end(data, off);
+            let wr = tls_write_enc(fd, key, iv, seq, 23, (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
             if wr.is_none() {
-                acr_tcp_close(fd);
-                None
+                tls_abort(fd)
             } else {
-                tls_write_loop(fd, role, key, iv, data, al_wrap((off + chunk_len)), al_wrap((s + 1)), conn)
+                tls_write_loop(conn, key, iv, data, end, tls_seq_next(seq))
             }
         }
     }
 
-    /// Write application data over TLS.
+    /// Write application data. Use only the returned state; nil is terminal and already closes the socket.
     // !caps: !io
-    pub fn acr_tls_write(conn: HashMap<Val, Val>, data: String) -> Val {
-        let role = conn.get(sym("role"));
-        let key = (if al_eq(role, sym("client")) { conn.get(sym("c-key")) } else { conn.get(sym("s-key")) });
-        let iv = (if al_eq(role, sym("client")) { conn.get(sym("c-iv")) } else { conn.get(sym("s-iv")) });
-        let seq = (if al_eq(role, sym("client")) { conn.get(sym("c-seq")) } else { conn.get(sym("s-seq")) });
-        let fd = conn.get(sym("fd"));
-        tls_write_loop(fd, role, key, iv, data, 0, seq, conn)
+    pub fn acr_tls_write(conn: TLSConnection, data: String) -> Option<TLSConnection> {
+        let client = tlsconnection_client(conn);
+        let seq = (if al_truthy(client) { tlsconnection_c_seq(conn) } else { tlsconnection_s_seq(conn) });
+        if (!al_truthy(tls_seq_ok(seq))) {
+            tls_abort(tlsconnection_fd(conn))
+        } else {
+            tls_write_loop(conn, (if al_truthy(client) { tlsconnection_c_key(conn) } else { tlsconnection_s_key(conn) }), (if al_truthy(client) { tlsconnection_c_iv(conn) } else { tlsconnection_s_iv(conn) }), data, 0, seq)
+        }
     }
 
-    /// Tail-recursive TLS application record reader.
+    /// Validate one NewSessionTicket's vectors. This profile intentionally discards tickets.
+    // local
+    fn tls_ticket_ok(msg: String) -> bool {
+        let n = msg.len();
+        if (n >= 17) {
+            {
+                let ticket = al_wrap((13 + al_at(msg, 12)));
+                if (al_wrap((ticket + 2)) <= n) {
+                    {
+                        let size = u16_be_at(msg, ticket);
+                        ((size > 0) && (!(tls_ext_at(msg, al_wrap((al_wrap((ticket + 2)) + size)))).is_none()))
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Consume complete tickets and retain at most one partial ticket for the next record.
+    // local
+    fn tls_consume_tickets(buf: String, off: i64) -> Option<String> {
+        let n = buf.len();
+        if (off == n) {
+            ""
+        } else if (!(al_at(buf, off) == 4)) {
+            None
+        } else if (al_wrap((off + 4)) > n) {
+            (&buf[off..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            let end = al_wrap((al_wrap((off + 4)) + u24_be_at(buf, al_wrap((off + 1)))));
+            if (al_wrap((end - off)) > 131850) {
+                None
+            } else if (end > n) {
+                (&buf[off..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            } else if (!(al_truthy(tls_ticket_ok((&buf[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))) {
+                None
+            } else {
+                tls_consume_tickets(buf, end)
+            }
+        }
+    }
+
+    /// Consume application records or authenticated close_notify; reject other alerts and key transitions.
     // local
     // !caps: !io
-    fn tls_read_loop(fd: i64, role: Symbol, key: String, iv: String, conn: HashMap<Val, Val>, timeout_ms: i64, s: i64) -> Val {
-        let rec = tls_read_record(fd, timeout_ms);
-        if rec.is_none() {
+    fn tls_read_loop<R>(conn: TLSConnection, key: String, iv: String, timeout_ms: i64, seq: Word64, pending: String) -> Option<(TLSConnection, R)> {
+        if (!al_truthy(tls_seq_ok(seq))) {
             None
         } else {
-            let ct = head(rec);
-            let body = tail(rec);
-            if (ct == 20) {
-                tls_read_loop(fd, role, key, iv, conn, timeout_ms, s)
-            } else if (ct == 23) {
-                let dec = tls_decrypt_record(body, key, iv, s);
-                if dec.is_none() {
-                    None
-                } else {
-                    let ict = head(dec);
-                    let ibody = tail(dec);
-                    if (ict == 23) {
-                        let c = if al_eq(role, sym("client")) {
-                            map_put(conn, sym("s-seq"), al_wrap((s + 1)))
-                        } else {
-                            map_put(conn, sym("c-seq"), al_wrap((s + 1)))
-                        };
-                        cons(c, ibody)
-                    } else if (ict == 22) {
-                        tls_read_loop(fd, role, key, iv, conn, timeout_ms, al_wrap((s + 1)))
-                    } else if (ict == 21) {
-                        if ((ibody.len() >= 2) && (al_at(ibody, 1) == 0)) {
-                            let c = if al_eq(role, sym("client")) {
-                                map_put(conn, sym("s-seq"), al_wrap((s + 1)))
-                            } else {
-                                map_put(conn, sym("c-seq"), al_wrap((s + 1)))
-                            };
-                            cons(c, sym("eof"))
-                        } else {
-                            None
-                        }
-                    } else {
-                        tls_read_loop(fd, role, key, iv, conn, timeout_ms, al_wrap((s + 1)))
-                    }
-                }
-            } else {
+            let rec = tls_read_record(tlsconnection_fd(conn), timeout_ms);
+            let dec = (if rec.is_none() { None } else { tls_decrypt_record(rec, key, iv, seq) });
+            if dec.is_none() {
                 None
+            } else {
+                let ct = head(dec);
+                let body = tail(dec);
+                let next = tls_seq_next(seq);
+                let client = tlsconnection_client(conn);
+                if ((ct == 22) && al_truthy(client)) {
+                    let rest = tls_consume_tickets(concat(pending, body), 0);
+                    if rest.is_none() {
+                        None
+                    } else {
+                        tls_read_loop(conn, key, iv, timeout_ms, next, rest)
+                    }
+                } else if (!(pending == "")) {
+                    None
+                } else if ((ct == 23) || ((ct == 21) && (body.len() == 2) && (al_at(body, 1) == 0))) {
+                    cons(tls_update_seq(conn, (!al_truthy(client)), next), (if (ct == 23) { body } else { sym("eof") }))
+                } else {
+                    None
+                }
             }
         }
     }
 
-    /// Read application data from TLS. Returns (cons updated-conn str), (cons updated-conn 'eof) on
-    /// authenticated close_notify, or nil on transport/timeout/AEAD error.
+    /// Read application data or authenticated close_notify ('eof).
+    /// nil is terminal, including timeout. The caller still owns and must close the socket.
     // !caps: !io
-    pub fn acr_tls_read(conn: HashMap<Val, Val>, timeout_ms: i64) -> Val {
-        let role = conn.get(sym("role"));
-        let key = (if al_eq(role, sym("client")) { conn.get(sym("s-key")) } else { conn.get(sym("c-key")) });
-        let iv = (if al_eq(role, sym("client")) { conn.get(sym("s-iv")) } else { conn.get(sym("c-iv")) });
-        let seq = (if al_eq(role, sym("client")) { conn.get(sym("s-seq")) } else { conn.get(sym("c-seq")) });
-        let fd = conn.get(sym("fd"));
-        tls_read_loop(fd, role, key, iv, conn, timeout_ms, seq)
+    pub fn acr_tls_read<R>(conn: TLSConnection, timeout_ms: i64) -> Option<(TLSConnection, R)> {
+        let client = tlsconnection_client(conn);
+        tls_read_loop(conn, (if al_truthy(client) { tlsconnection_s_key(conn) } else { tlsconnection_c_key(conn) }), (if al_truthy(client) { tlsconnection_s_iv(conn) } else { tlsconnection_c_iv(conn) }), timeout_ms, (if al_truthy(client) { tlsconnection_s_seq(conn) } else { tlsconnection_c_seq(conn) }), "")
     }
 
-    /// Close TLS connection with close_notify.
+    /// Send close_notify when the write sequence is still usable, then release the socket once.
     // !caps: !io
-    pub fn acr_tls_close(conn: HashMap<Val, Val>) -> Val {
-        let fd = conn.get(sym("fd"));
-        let role = conn.get(sym("role"));
-        let key = (if al_eq(role, sym("client")) { conn.get(sym("c-key")) } else { conn.get(sym("s-key")) });
-        let iv = (if al_eq(role, sym("client")) { conn.get(sym("c-iv")) } else { conn.get(sym("s-iv")) });
-        let seq = (if al_eq(role, sym("client")) { conn.get(sym("c-seq")) } else { conn.get(sym("s-seq")) });
-        tls_write_enc(fd, key, iv, seq, 21, concat(bytes_byte(1), bytes_byte(0)));
+    pub fn acr_tls_close(conn: TLSConnection) -> bool {
+        let fd = tlsconnection_fd(conn);
+        let client = tlsconnection_client(conn);
+        tls_write_enc(fd, (if al_truthy(client) { tlsconnection_c_key(conn) } else { tlsconnection_s_key(conn) }), (if al_truthy(client) { tlsconnection_c_iv(conn) } else { tlsconnection_s_iv(conn) }), (if al_truthy(client) { tlsconnection_c_seq(conn) } else { tlsconnection_s_seq(conn) }), 21, bytes_u16_be(256));
         acr_tcp_close(fd)
     }
 
     /// Tail-recursive HTTPS accept loop.
     // local
     // !caps: (!io !fs-ro !actors !dyn)
-    fn acr_https_accept_loop(lfd: i64, cert_der: String, priv_seed: String, handler: Val) -> Val {
+    fn acr_https_accept_loop<R>(lfd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>) -> bool {
         let fd = acr_tcp_accept(lfd, 60000);
         if (!fd.is_none()) {
             spawn(
@@ -2217,9 +2719,10 @@ pub mod acr_tls {
         }
     }
 
-    /// Start HTTPS server. Returns handle map.
+    /// Start HTTPS with a handler receiving :method, :path, :query and :body strings.
+    /// The returned listener handle supplies the bound port and supports stop.
     // !caps: (!io !fs-ro !actors !dyn)
-    pub fn acr_https_start(port: i64, handler: Val, cert_der: String, priv_seed: String) -> Val {
+    pub fn acr_https_start<R>(port: i64, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, cert_der: String, priv_seed: String) -> HashMap<Symbol, i64> {
         let lr = acr_tcp_listen(port);
         let lfd = head(lr);
         let actual_port = tail(lr);
@@ -2239,7 +2742,7 @@ pub mod acr_tls {
             Some(__xar_m) => {
                 if (is_pair(__xar_m) && (head(__xar_m) == sym("ready")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) {
                     let p = head(tail(__xar_m));
-                    HashMap::from([(sym("lfd"), lfd), (sym("port"), p), (sym("pid"), srv_pid)])
+                    HashMap::from([(sym("lfd"), lfd), (sym("port"), p)])
                 } else {
                     None
                 }
@@ -2248,13 +2751,13 @@ pub mod acr_tls {
     }
 
     /// Get HTTPS server port.
-    pub fn acr_https_port(handle: HashMap<Val, Val>) -> i64 {
+    pub fn acr_https_port(handle: HashMap<Symbol, i64>) -> i64 {
         handle.get(sym("port"))
     }
 
     /// Stop HTTPS server.
     // !caps: (!io !actors)
-    pub fn acr_https_stop(handle: HashMap<Val, Val>) -> Val {
+    pub fn acr_https_stop(handle: HashMap<Symbol, i64>) -> bool {
         acr_tcp_close(handle.get(sym("lfd")));
         true
     }
@@ -2262,7 +2765,7 @@ pub mod acr_tls {
     /// Read complete HTTP request (headers + declared Content-Length body) over TLS before dispatch.
     // local
     // !caps: !io
-    fn acr_https_read_req_loop(conn: HashMap<Val, Val>, timeout_ms: i64, acc: String, max_len: i64) -> Val {
+    fn acr_https_read_req_loop(conn: TLSConnection, timeout_ms: i64, acc: String, max_len: i64) -> Option<(TLSConnection, String)> {
         if (acc.len() >= max_len) {
             None
         } else {
@@ -2300,17 +2803,17 @@ pub mod acr_tls {
     /// Handle one HTTPS connection (reads complete HTTP request before dispatch; never reuses AEAD nonces).
     // local
     // !caps: (!io !fs-ro !actors !dyn)
-    fn acr_https_handle_conn(fd: i64, cert_der: String, priv_seed: String, handler: Val) -> Val {
+    fn acr_https_handle_conn<R>(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>) -> bool {
         let conn = tls_server_hs(fd, cert_der, priv_seed, 10000);
         if conn.is_none() {
-            acr_tcp_close(fd)
+            None
         } else {
             let rd = acr_https_read_req_loop(conn, 10000, "", 4194304);
             if rd.is_none() {
-                acr_tcp_close(conn.get(sym("fd")))
+                acr_tcp_close(tlsconnection_fd(conn))
             } else {
                 let conn2 = head(rd);
-                let resp_wire = build_http_resp(handler(parse_http_req(tail(rd))));
+                let resp_wire = build_http_resp(call_http_handler(handler, tail(rd)));
                 let conn3 = acr_tls_write(conn2, resp_wire);
                 if conn3.is_none() {
                     None
@@ -2321,101 +2824,56 @@ pub mod acr_tls {
         }
     }
 
-    /// Parse simple HTTP request.
+    /// Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
     // local
-    fn parse_http_req(data: String) -> Val {
-        let nl = {
-            let __nl = (|__nl, i| {
-                if (i >= data.len()) {
-                    data.len()
-                } else if ((al_at(data, i) == 13) &&
-                    (al_wrap((i + 1)) < data.len()) &&
-                    (al_at(data, al_wrap((i + 1))) == 10)) {
-                    i
-                } else {
-                    __nl(__nl, al_wrap((i + 1)))
-                }
-            });
-            __nl(__nl, 0)
+    // !caps: !dyn
+    fn call_http_handler<R>(handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, data: String) -> HashMap<Symbol, R> {
+        let nl = string_find(data, "\r\n", 0);
+        let line = if (nl < 0) {
+            ""
+        } else {
+            (&data[0..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         };
-        let rl = (&data[0..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let sp1 = {
-            let __nl = (|__nl, i| {
-                if (i >= rl.len()) {
-                    0
-                } else if (al_at(rl, i) == 32) {
-                    i
-                } else {
-                    __nl(__nl, al_wrap((i + 1)))
-                }
-            });
-            __nl(__nl, 0)
+        let sp1 = bytes_find_byte(line, 0, 32);
+        let sp2 = (if (sp1 < 0) { -1 } else { bytes_find_byte(line, al_wrap((sp1 + 1)), 32) });
+        let method = if (sp1 < 0) {
+            ""
+        } else {
+            (&line[0..sp1] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         };
-        let method = (&rl[0..sp1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let rest = (&rl[al_wrap((sp1 + 1))..rl.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let sp2 = {
-            let __nl = (|__nl, i| {
-                if (i >= rest.len()) {
-                    rest.len()
-                } else if (al_at(rest, i) == 32) {
-                    i
-                } else {
-                    __nl(__nl, al_wrap((i + 1)))
-                }
-            });
-            __nl(__nl, 0)
+        let fpath = if (sp2 < 0) {
+            ""
+        } else {
+            (&line[al_wrap((sp1 + 1))..sp2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         };
-        let fpath = (&rest[0..sp2] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let qpos = {
-            let __nl = (|__nl, i| {
-                if (i >= fpath.len()) {
-                    fpath.len()
-                } else if (al_at(fpath, i) == 63) {
-                    i
-                } else {
-                    __nl(__nl, al_wrap((i + 1)))
-                }
-            });
-            __nl(__nl, 0)
+        let qpos = bytes_find_byte(fpath, 0, 63);
+        let path = if (qpos < 0) {
+            fpath
+        } else {
+            (&fpath[0..qpos] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         };
-        let path = (&fpath[0..qpos] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let query = if (qpos < fpath.len()) {
+        let query = if (qpos < 0) {
+            ""
+        } else {
             (&fpath[al_wrap((qpos + 1))..fpath.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
+        };
+        let start = find_http_body_start(data, 0);
+        let body = if (start < 0) {
             ""
-        };
-        let bstart = {
-            let __nl = (|__nl, i| {
-                if (al_wrap((i + 3)) >= data.len()) {
-                    data.len()
-                } else if ((al_at(data, i) == 13) &&
-                    (al_at(data, al_wrap((i + 1))) == 10) &&
-                    (al_at(data, al_wrap((i + 2))) == 13) &&
-                    (al_at(data, al_wrap((i + 3))) == 10)) {
-                    al_wrap((i + 4))
-                } else {
-                    __nl(__nl, al_wrap((i + 1)))
-                }
-            });
-            __nl(__nl, 0)
-        };
-        let body = if (bstart < data.len()) {
-            (&data[bstart..data.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         } else {
-            ""
+            (&data[start..data.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         };
-        HashMap::from([
+        handler(HashMap::from([
             (sym(":method"), method),
             (sym(":path"), path),
             (sym(":query"), query),
-            (sym(":body"), body),
-            (sym(":headers"), HashMap::new())
-        ])
+            (sym(":body"), body)
+        ]))
     }
 
     /// Build simple HTTP response.
     // local
-    fn build_http_resp(resp: HashMap<Val, Val>) -> Val {
+    fn build_http_resp<V>(resp: HashMap<Symbol, V>) -> String {
         let status = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
         let body = (if resp.contains_key(sym(":body")) { resp.get(sym(":body")) } else { "" });
         let ct = if resp.contains_key(sym(":content-type")) {
@@ -2423,18 +2881,18 @@ pub mod acr_tls {
         } else {
             "text/plain"
         };
-        concat("HTTP/1.1 ", number_to_string(status), " OK\r\n", "Content-Type: ", ct, "\r\n", "Content-Length: ", number_to_string(body.len()), "\r\n", "Connection: close\r\n\r\n", body)
+        concat("HTTP/1.1 ", status.to_string(), " OK\r\n", "Content-Type: ", ct, "\r\n", "Content-Length: ", number_to_string(body.len()), "\r\n", "Connection: close\r\n\r\n", body)
     }
 
     /// Make HTTPS GET request (unpinned).
     // !caps: (!io !fs-ro)
-    pub fn acr_https_get(host: String, port: i64, path: String) -> Val {
+    pub fn acr_https_get(host: String, port: i64, path: String) -> Option<String> {
         acr_https_request(host, port, "GET", path, "", 10000)
     }
 
     /// Make HTTPS GET request pinned to an expected 32-byte Ed25519 server public key (rejects non-32B pins).
     // !caps: (!io !fs-ro)
-    pub fn acr_https_get_pinned(host: String, port: i64, path: String, expected_pub: String) -> Val {
+    pub fn acr_https_get_pinned(host: String, port: i64, path: String, expected_pub: String) -> Option<String> {
         if (!(expected_pub.len() == 32)) {
             None
         } else {
@@ -2442,41 +2900,61 @@ pub mod acr_tls {
         }
     }
 
-    /// Find the byte offset right after "\r\n\r\n" in an HTTP response (or -1 if incomplete).
+    /// Find the offset after the HTTP header terminator, or -1 when incomplete.
     // local
     fn find_http_body_start(resp: String, i: i64) -> i64 {
-        if (al_wrap((i + 3)) >= resp.len()) {
+        let end = string_find(resp, "\r\n\r\n", i);
+        if (end < 0) {
             -1
-        } else if ((al_at(resp, i) == 13) &&
-            (al_at(resp, al_wrap((i + 1))) == 10) &&
-            (al_at(resp, al_wrap((i + 2))) == 13) &&
-            (al_at(resp, al_wrap((i + 3))) == 10)) {
-            al_wrap((i + 4))
         } else {
-            find_http_body_start(resp, al_wrap((i + 1)))
+            al_wrap((end + 4))
         }
     }
 
-    /// Parse decimal digits starting at s[i..end) after optional spaces/tabs, returning -1 on invalid.
+    /// Accept only trailing spaces/tabs after the decimal header value.
     // local
-    fn parse_cl_digits(s: String, i: i64, end: i64, acc: i64, nd: i64) -> i64 {
+    fn http_ows_only(s: String, i: i64, end: i64) -> bool {
+        if (i == end) {
+            true
+        } else {
+            {
+                let c = al_at(s, i);
+                (if ((c == 32) || (c == 9)) { http_ows_only(s, al_wrap((i + 1)), end) } else { None })
+            }
+        }
+    }
+
+    /// Parse a bounded decimal Content-Length with optional whitespace on either side.
+    // local
+    fn parse_cl_digits(s: String, i: i64, end: i64, acc: i64, seen: bool) -> i64 {
         if (i >= end) {
-            if (nd > 0) {
+            if al_truthy(seen) {
                 acc
             } else {
                 -1
             }
         } else {
             let c = al_at(s, i);
-            if ((nd == 0) && ((c == 32) || (c == 9))) {
-                parse_cl_digits(s, al_wrap((i + 1)), end, acc, 0)
-            } else if ((c >= 48) && (c <= 57)) {
-                parse_cl_digits(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))), al_wrap((nd + 1)))
-            } else if ((c == 13) || (c == 10) || (c == 32) || (c == 9)) {
-                if (nd > 0) {
-                    acc
-                } else {
+            if ((c >= 48) && (c <= 57)) {
+                if (acc > 419430) {
                     -1
+                } else {
+                    let v = al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48))));
+                    if (v > 4194304) {
+                        -1
+                    } else {
+                        parse_cl_digits(s, al_wrap((i + 1)), end, v, true)
+                    }
+                }
+            } else if ((c == 32) || (c == 9)) {
+                if al_truthy(seen) {
+                    if al_truthy(http_ows_only(s, al_wrap((i + 1)), end)) {
+                        acc
+                    } else {
+                        -1
+                    }
+                } else {
+                    parse_cl_digits(s, al_wrap((i + 1)), end, acc, None)
                 }
             } else {
                 -1
@@ -2517,7 +2995,11 @@ pub mod acr_tls {
                 if (!(found == -2)) {
                     -1
                 } else {
-                    let v = parse_cl_digits(hdrs, al_wrap((i + 15)), end, 0, 0);
+                    let v = if ((nl0 < al_wrap((i + 16))) || (!(al_at(hdrs, al_wrap((nl0 - 1))) == 13))) {
+                        -1
+                    } else {
+                        parse_cl_digits(hdrs, al_wrap((i + 15)), al_wrap((nl0 - 1)), 0, None)
+                    };
                     if (v < 0) {
                         -1
                     } else {
@@ -2533,7 +3015,7 @@ pub mod acr_tls {
     /// Read HTTPS response records until authenticated close_notify ('eof), rejecting truncated/error reads.
     // local
     // !caps: !io
-    fn acr_https_read_loop(conn: HashMap<Val, Val>, timeout_ms: i64, acc: String, max_len: i64) -> Val {
+    fn acr_https_read_loop(conn: TLSConnection, timeout_ms: i64, acc: String, max_len: i64) -> Option<(TLSConnection, String)> {
         if (acc.len() >= max_len) {
             None
         } else {
@@ -2566,7 +3048,7 @@ pub mod acr_tls {
     /// Internal HTTPS request implementation with optional Ed25519 pubkey pinning.
     // local
     // !caps: (!io !fs-ro)
-    fn acr_https_request_impl(host: String, port: i64, method: String, path: String, body: String, pin_pub: String, timeout_ms: i64) -> Val {
+    fn acr_https_request_impl(host: String, port: i64, method: String, path: String, body: String, pin_pub: String, timeout_ms: i64) -> Option<String> {
         let conn = if (pin_pub.len() > 0) {
             acr_tls_connect_pinned(host, port, pin_pub, timeout_ms)
         } else {
@@ -2582,7 +3064,7 @@ pub mod acr_tls {
             } else {
                 let rd_result = acr_https_read_loop(conn2, timeout_ms, "", 4194304);
                 if rd_result.is_none() {
-                    let _ = acr_tcp_close(conn2.get(sym("fd")));
+                    let _ = acr_tcp_close(tlsconnection_fd(conn2));
                     None
                 } else {
                     let conn3 = head(rd_result);
@@ -2609,13 +3091,13 @@ pub mod acr_tls {
 
     /// Make HTTPS request (unpinned). Returns verified response body or nil.
     // !caps: (!io !fs-ro)
-    pub fn acr_https_request(host: String, port: i64, method: String, path: String, body: String, timeout_ms: i64) -> Val {
+    pub fn acr_https_request(host: String, port: i64, method: String, path: String, body: String, timeout_ms: i64) -> Option<String> {
         acr_https_request_impl(host, port, method, path, body, "", timeout_ms)
     }
 
     /// Make HTTPS request pinned to an expected 32-byte Ed25519 server public key (rejects non-32B pins).
     // !caps: (!io !fs-ro)
-    pub fn acr_https_request_pinned(host: String, port: i64, method: String, path: String, body: String, expected_pub: String, timeout_ms: i64) -> Val {
+    pub fn acr_https_request_pinned(host: String, port: i64, method: String, path: String, body: String, expected_pub: String, timeout_ms: i64) -> Option<String> {
         if (!(expected_pub.len() == 32)) {
             None
         } else {
