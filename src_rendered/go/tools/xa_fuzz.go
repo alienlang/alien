@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 122 fns, 0 structs | 32 effectful]
+// [Alien pure view (go) | 126 fns, 0 structs | 32 effectful]
 // effects: sys-exec=8, spawn=1
 package alien
 
@@ -1382,16 +1382,14 @@ func xafFormatLeanInt(s string) string {
 	}
 }
 
-// Scan forward from an offset to the next LF byte or end of string.
+// Scan to the next LF byte without calling a predicate for each byte; preserve the end-of-input sentinel.
 func xafFindNl(s string, i int64, n int64) int64 {
-	return xafScanLeftWhile(
-		s,
-		i,
-		n,
-		func(c int64) bool {
-			return (!(c == 10))
-		},
-	)
+	hit := bytesFindByte(s, i, 10)
+	if ((hit < 0) || (hit >= n)) {
+		return n
+	} else {
+		return hit
+	}
 }
 
 // Whitelist standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound) for oracle proofs.
@@ -1531,6 +1529,79 @@ func xafVerifyLeanOracle(cfg XafzCfg, td string, caseId string, lp string, nativ
 	}
 }
 
+// Scan a numeric field in a live IR verification summary without copying a substring.
+// local
+func xafIrSummaryDigits(out string, pos int64, end int64) int64 {
+	if (pos < end) {
+		c := alAt(out, pos)
+		if ((c >= 48) && (c <= 57)) {
+			return xafIrSummaryDigits(out, alWrap((pos + 1)), end)
+		} else {
+			return pos
+		}
+	} else {
+		return pos
+	}
+}
+
+// Require one structured PASS line, not a mention inside other output or a mixed PASS/FAIL log.
+// local
+func xafIrPassSummaryP(out string, pos int64, n int64, seen bool) bool {
+	if (pos >= n) {
+		return seen
+	} else {
+		end := xafFindNl(out, pos, n)
+		if alTruthy(stringEqAt(out, pos, "IR-VERIFY FAIL")) {
+			return nil
+		} else if alTruthy(stringEqAt(out, pos, "IR-VERIFY PASS (")) {
+			start := alWrap((pos + 16))
+			after := xafIrSummaryDigits(out, start, end)
+			return alAnd(
+				(!alTruthy(seen)),
+				func() any {
+					return alAnd(
+						(after > start),
+						func() any {
+							return alAnd(
+								(alWrap((after + 6)) < end),
+								func() any {
+									return alAnd(
+										stringEqAt(out, after, " ms): "),
+										func() any {
+											return xafIrPassSummaryP(out, alWrap((end + 1)), n, true)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		} else {
+			return xafIrPassSummaryP(out, alWrap((end + 1)), n, seen)
+		}
+	}
+}
+
+// Check statement boundaries, duplicate summaries, and malformed durations in the IR result parser.
+// local
+func xafIrSummarySelfTest() bool {
+	pass := "IR-VERIFY PASS (10 ms): verified"
+	mixed := alCat(pass, "\nIR-VERIFY FAIL (12 ms): failed\n")
+	duplicate := alCat(pass, "\n", pass, "\n")
+	mention := alCat("warning: expected ", pass)
+	malformed := "IR-VERIFY PASS ( ms): verified"
+	return alAnd(
+		xafIrPassSummaryP(pass, 0, alLen(pass), nil),
+		func() any {
+			return ((!(alTruthy(xafIrPassSummaryP(mixed, 0, alLen(mixed), nil)))) &&
+				(!(alTruthy(xafIrPassSummaryP(duplicate, 0, alLen(duplicate), nil)))) &&
+				(!(alTruthy(xafIrPassSummaryP(mention, 0, alLen(mention), nil)))) &&
+				(!(alTruthy(xafIrPassSummaryP(malformed, 0, alLen(malformed), nil)))))
+		},
+	)
+}
+
 // Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker.
 // !caps: !exec
 func xafVerifyIrCase(cfg XafzCfg, caseId string, lp string) *string {
@@ -1547,8 +1618,8 @@ func xafVerifyIrCase(cfg XafzCfg, caseId string, lp string) *string {
 			return alCat(caseId, " alien-ir-verify SIGNAL CRASH rc=", alStr(rc), " out=", xafTrunc(out, 320), " err=", xafTrunc(err, 320))
 		} else if (!(rc == 0)) {
 			return alCat(caseId, " alien-ir-verify FAILED rc=", alStr(rc), " out=", xafTrunc(out, 320), " err=", xafTrunc(err, 320))
-		} else if (!(alTruthy(xafContains(out, "IR-VERIFY PASS")))) {
-			return alCat(caseId, " alien-ir-verify missing IR-VERIFY PASS marker", " out=", xafTrunc(out, 320), " err=", xafTrunc(err, 320))
+		} else if (!(alTruthy(xafIrPassSummaryP(out, 0, alLen(out), nil)))) {
+			return alCat(caseId, " alien-ir-verify missing or invalid IR-VERIFY PASS summary", " out=", xafTrunc(out, 320), " err=", xafTrunc(err, 320))
 		} else {
 			return nil
 		}
@@ -2730,6 +2801,23 @@ func xafRunSerial(cfg XafzCfg, td string, selfTest bool, count int64, jitN int64
 	}
 }
 
+// Dispatch cases that also run AIR evaluation (and possibly Lean) ahead of cheaper cases.
+// Case indices stay in seed order for result accounting; each group keeps its original order.
+// local
+func xafPrioritizeCases(jobs XafzJobList, heavy XafzJobList, light XafzJobList) XafzJobList {
+	if (jobs == nil) {
+		return append(reverse(heavy), reverse(light))
+	} else {
+		job := alHead(jobs)
+		mode := nth(3, job)
+		if ((mode == 0) || (mode == 1)) {
+			return xafPrioritizeCases(alTail(jobs), alCons(job, heavy), light)
+		} else {
+			return xafPrioritizeCases(alTail(jobs), heavy, alCons(job, light))
+		}
+	}
+}
+
 // Run curated, random, and JIT-batch fuzz suites across a bounded !actors worker pool with deterministic failure reporting.
 // !caps: (!actors !fs !exec !try)
 func xafRunParallel(cfg XafzCfg, td string, selfTest bool, count int64, jitN int64, jobs int64) (*string, int64, int64, int64, int64, int64) {
@@ -2738,9 +2826,9 @@ func xafRunParallel(cfg XafzCfg, td string, selfTest bool, count int64, jitN int
 	seed0 := alMapGetOr(cfg, "seed", 1337)
 	curJobs, idx1, leanC0, irC0, airC0 := func() any { if alTruthy(selfTest) { return xafBuildCuratedJobs(xafCuratedCases(), 0, wantLean, wantIr, 0, 0, 0, nil) }; return alValues(nil, 0, 0, 0, 0) }()
 	rndJobs, idx2, seedAfter, leanC1, irC1, airC1 := xafBuildFuzzJobs(0, count, idx1, seed0, wantLean, wantIr, leanC0, irC0, airC0, nil)
-	caseJobs := append(curJobs, rndJobs)
+	caseJobs := xafPrioritizeCases(append(curJobs, rndJobs), nil, nil)
 	allJobs := func() any { if (jitN > 0) { return alCons([]any{alSym("jit"), idx2, jitN, seedAfter}, caseJobs) }; return caseJobs }()
-	totJobs := xafListLen(allJobs)
+	totJobs := func() any { if (jitN > 0) { return alWrap((idx2 + 1)) }; return idx2 }()
 	if (totJobs <= 0) {
 		return nil, leanC1, irC1, airC1, 0, 0
 	} else {
@@ -3120,6 +3208,9 @@ func xaCliMain() int64 {
 				return 1
 			} else if (alEq(irMode, alSym("on")) && (!alTruthy(irAvail))) {
 				print(alCat("alien-fuzz: --ir-verify enabled but verifier not executable: ", irVer))
+				return 1
+			} else if (alTruthy(selfTest) && (!alTruthy(xafIrSummarySelfTest()))) {
+				print("alien-fuzz: IR summary parser self-test failed")
 				return 1
 			} else {
 				leanSkip := alAnd(

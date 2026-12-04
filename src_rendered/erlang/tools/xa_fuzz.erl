@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 122 fns, 0 structs | 32 effectful]
+% [Alien pure view (erlang) | 126 fns, 0 structs | 32 effectful]
 % effects: sys-exec=8, spawn=1
 -module(alien_mod).
 -export([xaf_is_ws/1, xaf_is_nl/1, xaf_scan_left_while/4, xaf_scan_right_while/4, xaf_trim_left/3, xaf_trim_right/3, xaf_trim/1, xaf_contains/2, xaf_trunc/2, xaf_path_join/2, xaf_file_exists_p/1, xaf_executable_p/1, xaf_ms_since/1, xaf_parse_uint_loop/4, xaf_parse_uint/1, xaf_nth_list_or/3, xaf_nth_list/2, xaf_list_len_loop/2, xaf_list_len/1, xaf_filter_fix_vars/3, xaf_rng_next/1, xaf_rng_range/2, xaf_rng_pick_or/3, xaf_rng_pick/2, xaf_int_boundary_pool/0, xaf_small_int_pool/0, xaf_int_cmp_op/1, xaf_fx_cmp_op/1, xaf_int_bin_op/1, xaf_fx_bin_op/1, xaf_fx_bit_op/1, xaf_shift_amt_pool/0, xaf_gen_int_leaf/3, xaf_gen_int_expr/5, xaf_gen_int_prog/1, xaf_gen_ftree/2, xaf_gen_adt_prog/1, xaf_gen_o2_stress_prog_ex/2, xaf_gen_o2_stress_prog/1, xaf_adv_oob_pool/0, xaf_adv_bad_pool/0, xaf_adv_pick_one/2, xaf_adv_gen_list/3, xaf_gen_adv_prog/1, xaf_big_f64_mul_pool/0, xaf_small_coef_pool/0, xaf_str_key_pool_a/0, xaf_str_key_pool_b/0, xaf_str_key_pool_c/0, xaf_int_key_pool_a/0, xaf_int_key_pool_b/0, xaf_gen_jit_stress_prog/1, xaf_gen_wave2_prog/1, xaf_curated_cases/0, xaf_resolve_lean/1, xaf_run_cmd/2, xaf_format_lean_int/1, xaf_find_nl/3, xaf_allowed_axiom_p/1, xaf_check_axioms_csv/3, xaf_verify_oracle_axioms_loop/4, xaf_verify_lean_oracle/5, xaf_verify_ir_case/3, xaf_verify_air_eval_case/5, xaf_make_t_tokens/2, xaf_make_t_list_str/1, xaf_last_elem/1, xaf_find_fuzz_main/1, xaf_adv_expected_output/1, xaf_verify_adv_case/5, xaf_verify_pure_case/5, xaf_run_case/5, xaf_run_curated_loop/6, xaf_gen_by_mode/2, xaf_run_fuzz_loop/8, xaf_jit_t2_sample_p/1, xaf_gen_jit_batch_by_mode/2, xaf_gen_jit_batch_loop/6, xaf_jit_batch_driver_src/0, xaf_parse_batch_out_loop/8, xaf_diff_res_maps/5, xaf_wire_u32/1, xaf_wire_i64/1, xaf_wire_str/1, xaf_wire_fix/1, xaf_wire_dec_u32/2, xaf_wire_sbw_req/1, xaf_wire_dec_sbw_reply/1, xaf_verify_jit_t2_gc64k_loop/4, xaf_take_chunk/3, xaf_build_eval_chunk_src/4, xaf_parse_eval_chunk_out/8, xaf_verify_jit_eval_batched/7, xaf_run_jit_batch/4, xaf_min2/2, xaf_worker_cfg/9, xaf_exec_pool_job/3, xaf_job_meta/1, xaf_pool_worker_loop/3, xaf_pool_worker/11, xaf_spawn_pool_workers/5, xaf_dispatch_init/4, xaf_fail_queued/3, xaf_pool_loop/4, xaf_build_curated_jobs/8, xaf_build_fuzz_jobs/10, xaf_check_pool_cases/3, xaf_run_serial/5, xaf_run_parallel/6, xaf_print_help/0, xaf_last_slash/2, xaf_self_dir/0, xaf_default_path/2, xaf_fill_default/4, xaf_fill_defaults/1, xaf_default_cfg/0, xaf_parse_args_loop/2, xaf_rstrip_nl_loop/2, xaf_rstrip_nl/1, xaf_mktemp_dir/0, xaf_cleanup_and_exit/4, xa_cli_main/0]).
@@ -1229,10 +1229,14 @@ xaf_format_lean_int(S) ->
         false -> S
     end.
 
-%% Scan forward from an offset to the next LF byte or end of string.
+%% Scan to the next LF byte without calling a predicate for each byte; preserve the end-of-input sentinel.
 % -spec xaf_find_nl(string(), integer(), integer()) -> integer().
 xaf_find_nl(S, I, N) ->
-    xaf_scan_left_while(S, I, N, fun(C) -> (not (C =:= 10)) end).
+    Hit = bytes_find_byte(S, I, 10),
+    case ((Hit < 0) orelse (Hit >= N)) of
+        true -> N;
+        false -> Hit
+    end.
 
 %% Whitelist standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound) for oracle proofs.
 % -spec xaf_allowed_axiom_p(string()) -> boolean().
@@ -1394,6 +1398,73 @@ xaf_verify_lean_oracle(Cfg, Td, CaseId, Lp, NativeOut) ->
             end
     end.
 
+%% Scan a numeric field in a live IR verification summary without copying a substring.
+% local
+% -spec xaf_ir_summary_digits(string(), integer(), integer()) -> integer().
+xaf_ir_summary_digits(Out, Pos, End) ->
+    case (Pos < End) of
+        true ->
+            C = al_at(Out, Pos),
+            case ((C >= 48) andalso (C =< 57)) of
+                true -> xaf_ir_summary_digits(Out, al_wrap((Pos + 1)), End);
+                false -> Pos
+            end;
+        false -> Pos
+    end.
+
+%% Require one structured PASS line, not a mention inside other output or a mixed PASS/FAIL log.
+% local
+% -spec xaf_ir_pass_summary_p(string(), integer(), integer(), boolean()) -> boolean().
+xaf_ir_pass_summary_p(Out, Pos, N, Seen) ->
+    case (Pos >= N) of
+        true -> Seen;
+        false ->
+            End = xaf_find_nl(Out, Pos, N),
+            case al_truthy(string_eq_at(Out, Pos, "IR-VERIFY FAIL")) of
+                true -> nil;
+                false -> case al_truthy(string_eq_at(Out, Pos, "IR-VERIFY PASS (")) of
+                    true -> Start = al_wrap((Pos + 16)),
+                    After = xaf_ir_summary_digits(Out, Start, End),
+                    case (not al_truthy(Seen)) of
+                        true ->
+                            case (After > Start) of
+                                true ->
+                                    case (al_wrap((After + 6)) < End) of
+                                        true ->
+                                            case al_truthy(string_eq_at(Out, After, " ms): ")) of
+                                                true ->
+                                                    xaf_ir_pass_summary_p(Out, al_wrap((End + 1)), N, true);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> xaf_ir_pass_summary_p(Out, al_wrap((End + 1)), N, Seen)
+                end
+            end
+    end.
+
+%% Check statement boundaries, duplicate summaries, and malformed durations in the IR result parser.
+% local
+% -spec xaf_ir_summary_self_test() -> boolean().
+xaf_ir_summary_self_test() ->
+    Pass = "IR-VERIFY PASS (10 ms): verified",
+    Mixed = (Pass ++ "\nIR-VERIFY FAIL (12 ms): failed\n"),
+    Duplicate = (Pass ++ "\n" ++ Pass ++ "\n"),
+    Mention = ("warning: expected " ++ Pass),
+    Malformed = "IR-VERIFY PASS ( ms): verified",
+    case al_truthy(xaf_ir_pass_summary_p(Pass, 0, al_len(Pass), nil)) of
+        true ->
+            ((not al_truthy(xaf_ir_pass_summary_p(Mixed, 0, al_len(Mixed), nil))) andalso
+                (not al_truthy(xaf_ir_pass_summary_p(Duplicate, 0, al_len(Duplicate), nil))) andalso
+                (not al_truthy(xaf_ir_pass_summary_p(Mention, 0, al_len(Mention), nil))) andalso
+                (not al_truthy(xaf_ir_pass_summary_p(Malformed, 0, al_len(Malformed), nil))));
+        false -> nil
+    end.
+
 %% Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker.
 % !caps: !exec
 % -spec xaf_verify_ir_case(xafz_cfg(), string(), string()) -> string() | nil.
@@ -1411,8 +1482,8 @@ xaf_verify_ir_case(Cfg, CaseId, Lp) ->
                 true -> (CaseId ++ " alien-ir-verify SIGNAL CRASH rc=" ++ al_str(Rc) ++ " out=" ++ xaf_trunc(Out, 320) ++ " err=" ++ xaf_trunc(Err, 320));
                 false -> case (not (Rc =:= 0)) of
                     true -> (CaseId ++ " alien-ir-verify FAILED rc=" ++ al_str(Rc) ++ " out=" ++ xaf_trunc(Out, 320) ++ " err=" ++ xaf_trunc(Err, 320));
-                    false -> case (not al_truthy(xaf_contains(Out, "IR-VERIFY PASS"))) of
-                        true -> (CaseId ++ " alien-ir-verify missing IR-VERIFY PASS marker" ++ " out=" ++ xaf_trunc(Out, 320) ++ " err=" ++ xaf_trunc(Err, 320));
+                    false -> case (not al_truthy(xaf_ir_pass_summary_p(Out, 0, al_len(Out), nil))) of
+                        true -> (CaseId ++ " alien-ir-verify missing or invalid IR-VERIFY PASS summary" ++ " out=" ++ xaf_trunc(Out, 320) ++ " err=" ++ xaf_trunc(Err, 320));
                         false -> nil
                     end
                 end
@@ -2594,6 +2665,22 @@ xaf_run_serial(Cfg, Td, SelfTest, Count, JitN) ->
             end
     end.
 
+%% Dispatch cases that also run AIR evaluation (and possibly Lean) ahead of cheaper cases.
+%% Case indices stay in seed order for result accounting; each group keeps its original order.
+% local
+% -spec xaf_prioritize_cases(xafz_job_list(), xafz_job_list(), xafz_job_list()) -> xafz_job_list().
+xaf_prioritize_cases(Jobs, Heavy, Light) ->
+    case (Jobs =:= nil orelse Jobs =:= []) of
+        true -> (lists:reverse(Heavy) ++ lists:reverse(Light));
+        false ->
+            Job = al_car(Jobs),
+            Mode = al_nth(3, Job),
+            case ((Mode =:= 0) orelse (Mode =:= 1)) of
+                true -> xaf_prioritize_cases(al_cdr(Jobs), al_cons(Job, Heavy), Light);
+                false -> xaf_prioritize_cases(al_cdr(Jobs), Heavy, al_cons(Job, Light))
+            end
+    end.
+
 %% Run curated, random, and JIT-batch fuzz suites across a bounded !actors worker pool with deterministic failure reporting.
 % !caps: (!actors !fs !exec !try)
 % -spec xaf_run_parallel(xafz_cfg(), string(), boolean(), integer(), integer(), integer()) -> {string() | nil, integer(), integer(), integer(), integer(), integer()}.
@@ -2606,12 +2693,15 @@ xaf_run_parallel(Cfg, Td, SelfTest, Count, JitN, Jobs) ->
         false -> {values, nil, 0, 0, 0, 0}
     end,
     {values, RndJobs, Idx2, SeedAfter, LeanC1, IrC1, AirC1} = xaf_build_fuzz_jobs(0, Count, Idx1, Seed0, WantLean, WantIr, LeanC0, IrC0, AirC0, nil),
-    CaseJobs = (CurJobs ++ RndJobs),
+    CaseJobs = xaf_prioritize_cases((CurJobs ++ RndJobs), nil, nil),
     AllJobs = case (JitN > 0) of
         true -> al_cons([jit, Idx2, JitN, SeedAfter], CaseJobs);
         false -> CaseJobs
     end,
-    TotJobs = xaf_list_len(AllJobs),
+    TotJobs = case (JitN > 0) of
+        true -> al_wrap((Idx2 + 1));
+        false -> Idx2
+    end,
     case (TotJobs =< 0) of
         true -> {values, nil, LeanC1, IrC1, AirC1, 0, 0};
         false ->
@@ -3014,79 +3104,83 @@ xa_cli_main() ->
                                                         false -> case ((IrMode =:= on) andalso (not al_truthy(IrAvail))) of
                                                             true -> print(("alien-fuzz: --ir-verify enabled but verifier not executable: " ++ IrVer)),
                                                             1;
-                                                            false -> LeanSkip = case al_truthy(SelfTest) of
-                                                                true ->
-                                                                    ((not al_truthy(ExpLeanOracle)) andalso
-                                                                        ((LeanBin =:= nil orelse LeanBin =:= []) orelse (not al_truthy(LeanToolOk))));
-                                                                false -> nil
-                                                            end,
-                                                            LeanSkipWhy = case (LeanBin =:= nil orelse LeanBin =:= []) of
-                                                                true -> "lean not found";
-                                                                false -> "alien-lean not found"
-                                                            end,
-                                                            IrSkip = ((IrMode =:= auto) andalso (not al_truthy(IrAvail))),
-                                                            _Lsk = case al_truthy(LeanSkip) of
-                                                                true -> print(("[SKIP] Lean 4 differential oracle: " ++ LeanSkipWhy));
-                                                                false -> nil
-                                                            end,
-                                                            _Isk = case al_truthy(IrSkip) of
-                                                                true -> print("[SKIP] Live IR CFG verifier: alien-ir-verify not found");
-                                                                false -> nil
-                                                            end,
-                                                            SkipBanner = case (al_truthy(LeanSkip) andalso al_truthy(IrSkip)) of
-                                                                true -> (LeanSkipWhy ++ "; alien-ir-verify not found");
-                                                                false -> case al_truthy(LeanSkip) of
-                                                                    true -> (LeanSkipWhy ++ "; Lean oracle NOT verified");
-                                                                    false -> case al_truthy(IrSkip) of
-                                                                        true -> "alien-ir-verify not found; IR verification NOT run";
-                                                                        false -> true
+                                                            false -> case (al_truthy(SelfTest) andalso (not al_truthy(xaf_ir_summary_self_test()))) of
+                                                                true -> print("alien-fuzz: IR summary parser self-test failed"),
+                                                                1;
+                                                                false -> LeanSkip = case al_truthy(SelfTest) of
+                                                                    true ->
+                                                                        ((not al_truthy(ExpLeanOracle)) andalso
+                                                                            ((LeanBin =:= nil orelse LeanBin =:= []) orelse (not al_truthy(LeanToolOk))));
+                                                                    false -> nil
+                                                                end,
+                                                                LeanSkipWhy = case (LeanBin =:= nil orelse LeanBin =:= []) of
+                                                                    true -> "lean not found";
+                                                                    false -> "alien-lean not found"
+                                                                end,
+                                                                IrSkip = ((IrMode =:= auto) andalso (not al_truthy(IrAvail))),
+                                                                _Lsk = case al_truthy(LeanSkip) of
+                                                                    true -> print(("[SKIP] Lean 4 differential oracle: " ++ LeanSkipWhy));
+                                                                    false -> nil
+                                                                end,
+                                                                _Isk = case al_truthy(IrSkip) of
+                                                                    true -> print("[SKIP] Live IR CFG verifier: alien-ir-verify not found");
+                                                                    false -> nil
+                                                                end,
+                                                                SkipBanner = case (al_truthy(LeanSkip) andalso al_truthy(IrSkip)) of
+                                                                    true -> (LeanSkipWhy ++ "; alien-ir-verify not found");
+                                                                    false -> case al_truthy(LeanSkip) of
+                                                                        true -> (LeanSkipWhy ++ "; Lean oracle NOT verified");
+                                                                        false -> case al_truthy(IrSkip) of
+                                                                            true -> "alien-ir-verify not found; IR verification NOT run";
+                                                                            false -> true
+                                                                        end
                                                                     end
+                                                                end,
+                                                                WantLean = case (not (LeanBin =:= nil orelse LeanBin =:= [])) of
+                                                                    true ->
+                                                                        case al_truthy(LeanToolOk) of
+                                                                            true ->
+                                                                                case ExpLeanOracle of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> SelfTest end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end,
+                                                                Cfg1 = al_put(Cfg0, "lean-bin", LeanBin),
+                                                                Cfg2 = al_put(Cfg1, "lean-oracle", WantLean),
+                                                                Cfg = al_put(Cfg2, "ir-verify", WantIr),
+                                                                TdRes = xaf_mktemp_dir(),
+                                                                case al_null(al_car(TdRes)) of
+                                                                    true ->
+                                                                        print(("alien-fuzz: " ++ al_cdr(TdRes))),
+                                                                        1;
+                                                                    false ->
+                                                                        Td = al_cdr(TdRes),
+                                                                        {values, RunErr, LeanC1, IrC1, AirC1, T2N, JeN} = case (Jobs =< 1) of
+                                                                            true -> xaf_run_serial(Cfg, Td, SelfTest, Count, JitN);
+                                                                            false -> xaf_run_parallel(Cfg, Td, SelfTest, Count, JitN, Jobs)
+                                                                        end,
+                                                                        case (not (RunErr =:= nil orelse RunErr =:= [])) of
+                                                                            true -> xaf_cleanup_and_exit(Td, T0, nil, RunErr);
+                                                                            false ->
+                                                                                CurN = case al_truthy(SelfTest) of
+                                                                                    true -> xaf_list_len(xaf_curated_cases());
+                                                                                    false -> 0
+                                                                                end,
+                                                                                Tot = al_wrap((al_wrap((CurN + Count)) + JitN)),
+                                                                                xaf_cleanup_and_exit(
+                                                                                    Td,
+                                                                                    T0,
+                                                                                    SkipBanner,
+                                                                                    ("cases=" ++ al_str(Tot) ++ " curated=" ++ al_str(CurN) ++ " random=" ++ al_str(Count) ++ " seed=" ++ al_str(maps:get("seed", Cfg, nil)) ++ " lean_oracles=" ++ al_str(LeanC1) ++ case al_truthy(LeanSkip) of
+                                                                                        true -> ("(SKIPPED: " ++ LeanSkipWhy ++ ")");
+                                                                                        false -> ""
+                                                                                    end ++ " air_eval=" ++ al_str(AirC1) ++ " ir_verified=" ++ al_str(IrC1) ++ case al_truthy(IrSkip) of
+                                                                                        true -> "(SKIPPED: alien-ir-verify not found)";
+                                                                                        false -> ""
+                                                                                    end ++ " jit_batch=" ++ al_str(JitN) ++ " tier2_seccomp=" ++ al_str(T2N) ++ " jit_eval=" ++ al_str(JeN) ++ " mismatches=0 crashes=0")
+                                                                                )
+                                                                        end
                                                                 end
-                                                            end,
-                                                            WantLean = case (not (LeanBin =:= nil orelse LeanBin =:= [])) of
-                                                                true ->
-                                                                    case al_truthy(LeanToolOk) of
-                                                                        true ->
-                                                                            case ExpLeanOracle of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> SelfTest end;
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end,
-                                                            Cfg1 = al_put(Cfg0, "lean-bin", LeanBin),
-                                                            Cfg2 = al_put(Cfg1, "lean-oracle", WantLean),
-                                                            Cfg = al_put(Cfg2, "ir-verify", WantIr),
-                                                            TdRes = xaf_mktemp_dir(),
-                                                            case al_null(al_car(TdRes)) of
-                                                                true ->
-                                                                    print(("alien-fuzz: " ++ al_cdr(TdRes))),
-                                                                    1;
-                                                                false ->
-                                                                    Td = al_cdr(TdRes),
-                                                                    {values, RunErr, LeanC1, IrC1, AirC1, T2N, JeN} = case (Jobs =< 1) of
-                                                                        true -> xaf_run_serial(Cfg, Td, SelfTest, Count, JitN);
-                                                                        false -> xaf_run_parallel(Cfg, Td, SelfTest, Count, JitN, Jobs)
-                                                                    end,
-                                                                    case (not (RunErr =:= nil orelse RunErr =:= [])) of
-                                                                        true -> xaf_cleanup_and_exit(Td, T0, nil, RunErr);
-                                                                        false ->
-                                                                            CurN = case al_truthy(SelfTest) of
-                                                                                true -> xaf_list_len(xaf_curated_cases());
-                                                                                false -> 0
-                                                                            end,
-                                                                            Tot = al_wrap((al_wrap((CurN + Count)) + JitN)),
-                                                                            xaf_cleanup_and_exit(
-                                                                                Td,
-                                                                                T0,
-                                                                                SkipBanner,
-                                                                                ("cases=" ++ al_str(Tot) ++ " curated=" ++ al_str(CurN) ++ " random=" ++ al_str(Count) ++ " seed=" ++ al_str(maps:get("seed", Cfg, nil)) ++ " lean_oracles=" ++ al_str(LeanC1) ++ case al_truthy(LeanSkip) of
-                                                                                    true -> ("(SKIPPED: " ++ LeanSkipWhy ++ ")");
-                                                                                    false -> ""
-                                                                                end ++ " air_eval=" ++ al_str(AirC1) ++ " ir_verified=" ++ al_str(IrC1) ++ case al_truthy(IrSkip) of
-                                                                                    true -> "(SKIPPED: alien-ir-verify not found)";
-                                                                                    false -> ""
-                                                                                end ++ " jit_batch=" ++ al_str(JitN) ++ " tier2_seccomp=" ++ al_str(T2N) ++ " jit_eval=" ++ al_str(JeN) ++ " mismatches=0 crashes=0")
-                                                                            )
-                                                                    end
                                                             end
                                                         end
                                                     end

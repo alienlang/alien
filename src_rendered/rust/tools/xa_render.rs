@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1290 fns, 0 structs | 101 effectful]
+// [Alien pure view (rust) | 1292 fns, 0 structs | 101 effectful]
 // effects: sys-exec=49, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -24690,6 +24690,31 @@ pub fn xar_cpp_form_refs_sym_p(target_raw: Val, expr: Val) -> Val {
     }
 }
 
+/// Collect struct forward declarations for a scope so forward-declared functions can reference structs defined later.
+pub fn xar_cpp_collect_struct_fwds_loop(forms: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let f = head(forms);
+        let rem = tail(forms);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (al_eq(head(f), sym("struct")) || al_eq(head(f), sym("defstruct"))) &&
+            pairp(tail(f)) &&
+            (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+            let (_ssym, sname_raw, tparams) = xar_split_type_hdr(head(tail(f)));
+            let kw = xar_env_kw(env);
+            let cm = xar_env_curmod(env);
+            let cname = xar_cpp_decl_pascal(sname_raw, cm, stbl, kw);
+            let (tvars, _tpset) = xar_disambig_tparams(tparams, kw, true);
+            let tdecl = xar_cpp_fmt_tparams_decl(tvars, None);
+            xar_cpp_collect_struct_fwds_loop(rem, env, stbl, cons(concat(tdecl, "struct ", cname, ";\n"), acc))
+        } else {
+            xar_cpp_collect_struct_fwds_loop(rem, env, stbl, acc)
+        }
+    }
+}
+
 /// Collect forward declarations only for functions in `forms` that are referenced by an earlier code form in the same scope.
 pub fn xar_cpp_collect_fwd_decls_loop(forms: Val, seen_earlier: Val, env: Val, stbl: Val, acc: Val) -> Val {
     if forms.is_none() {
@@ -24727,6 +24752,16 @@ pub fn xar_cpp_collect_fwd_decls_loop(forms: Val, seen_earlier: Val, env: Val, s
         } else {
             xar_cpp_collect_fwd_decls_loop(rem, next_seen, env, stbl, acc)
         }
+    }
+}
+
+/// Emit struct forward declarations followed by function forward declarations when any function prototype is needed.
+pub fn xar_cpp_collect_fwd_decls(forms: Val, env: Val, stbl: Val) -> Val {
+    let fn_fwds = xar_cpp_collect_fwd_decls_loop(forms, None, env, stbl, None);
+    if (fn_fwds.len() == 0) {
+        ""
+    } else {
+        concat(xar_cpp_collect_struct_fwds_loop(forms, env, stbl, None), fn_fwds)
     }
 }
 
@@ -25053,7 +25088,7 @@ pub fn xar_cpp_render_module_env(form: Val, env: Val, stbl: Val, annotate: Val, 
     let body = tail(tail(form));
     let menv0 = xar_env_with_mod(xar_env_with_used(xar_cpp_env_empty(stbl), xar_env_used(env)), mlow, HashMap::new(), HashMap::new());
     let menv = xar_cpp_env_seed_top_defs(body, menv0);
-    let fwds = xar_cpp_collect_fwd_decls_loop(body, None, menv, stbl, None);
+    let fwds = xar_cpp_collect_fwd_decls(body, menv, stbl);
     let bstr = xar_cpp_render_top_loop(body, stbl, annotate, menv, docmap, doc_pfx, 0, None);
     concat("namespace ", ns, " {\n\n", fwds, bstr, "}  // namespace ", ns, "\n\n")
 }
@@ -25131,11 +25166,11 @@ pub fn xar_cpp_render_top_loop(forms: Val, stbl: Val, annotate: Val, env: Val, d
 /// Emit lightweight C++20 definitions only for the `Al*` types and `sexp`/`al_*` helpers referenced in the rendered body.
 pub fn xar_cpp_prelude_code(used: Val) -> Val {
     concat(if (used.contains_key("AlSym") || used.contains_key("al_sym")) {
-        concat("struct AlSym {\n", "  std::string name;\n", "  bool operator==(const AlSym&) const = default;\n", "};\n", "template <> struct std::hash<AlSym> {\n", "  size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n", "};\n\n")
+        concat("struct AlSym {\n", "  std::string name;\n", "  bool operator==(const AlSym&) const = default;\n", "};\n", "template <> struct std::hash<AlSym> {\n", "  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n", "};\n\n")
     } else {
         ""
     }, (if used.contains_key("AlPid") { "using AlPid = int64_t;\n\n" } else { "" }), if used.contains_key("AlVal") {
-        concat("struct AlVal {\n", "  AlVal() = default;\n", "  AlVal(const AlVal&) = default;\n", "  AlVal(AlVal&&) = default;\n", "  AlVal& operator=(const AlVal&) = default;\n", "  AlVal& operator=(AlVal&&) = default;\n", "  template <typename T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, AlVal>, int> = 0>\n", "  AlVal(T&&) {}\n", "  bool is_null() const { return false; }\n", "  explicit operator bool() const { return !is_null(); }\n", "  explicit operator int64_t() const { return 0; }\n", "  explicit operator double() const { return 0.0; }\n", "  explicit operator std::string() const { return {}; }\n", "  template <typename T> const T* try_as() const { return nullptr; }\n", "  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n", "  AlVal operator-() const { return {}; }\n", "  AlVal operator~() const { return {}; }\n", "  bool operator!() const { return is_null(); }\n", "};\n", "inline AlVal operator+(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator-(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator*(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator/(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator%(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator<<(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator>>(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator&(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator|(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator^(const AlVal&, const AlVal&) { return {}; }\n", "inline bool operator==(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator!=(const AlVal&, const AlVal&) { return true; }\n", "inline bool operator<(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator<=(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator>(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator>=(const AlVal&, const AlVal&) { return false; }\n", "template <> struct std::hash<AlVal> {\n", "  size_t operator()(const AlVal&) const noexcept { return 0; }\n", "};\n\n")
+        concat("struct AlVal {\n", "  AlVal() = default;\n", "  AlVal(const AlVal&) = default;\n", "  AlVal(AlVal&&) = default;\n", "  AlVal& operator=(const AlVal&) = default;\n", "  AlVal& operator=(AlVal&&) = default;\n", "  template <typename T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, AlVal>, int> = 0>\n", "  AlVal(T&&) {}\n", "  bool is_null() const { return false; }\n", "  explicit operator bool() const { return !is_null(); }\n", "  explicit operator int64_t() const { return 0; }\n", "  explicit operator double() const { return 0.0; }\n", "  explicit operator std::string() const { return {}; }\n", "  template <typename T> const T* try_as() const { return nullptr; }\n", "  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n", "  AlVal operator-() const { return {}; }\n", "  AlVal operator~() const { return {}; }\n", "  bool operator!() const { return is_null(); }\n", "};\n", "inline AlVal operator+(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator-(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator*(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator/(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator%(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator<<(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator>>(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator&(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator|(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator^(const AlVal&, const AlVal&) { return {}; }\n", "inline bool operator==(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator!=(const AlVal&, const AlVal&) { return true; }\n", "inline bool operator<(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator<=(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator>(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator>=(const AlVal&, const AlVal&) { return false; }\n", "template <> struct std::hash<AlVal> {\n", "  std::size_t operator()(const AlVal&) const noexcept { return 0; }\n", "};\n\n")
     } else {
         ""
     }, if used.contains_key("AlPair") {
@@ -25594,7 +25629,11 @@ pub fn xar_cpp_render_prelude(body: Val) -> Val {
 
 /// Emit minimal standard C++20 `#include` headers (plus `<stdexcept>`/`<limits>`/`<tuple>`/`<type_traits>` when referenced).
 pub fn xar_cpp_render_includes(full_body: Val) -> Val {
-    concat("#include <cstdint>\n", "#include <functional>\n", if al_truthy(xar_str_contains_p(full_body, "std::numeric_limits")) {
+    concat(if al_truthy(xar_str_contains_p(full_body, "std::size_t")) {
+        "#include <cstddef>\n"
+    } else {
+        ""
+    }, "#include <cstdint>\n", "#include <functional>\n", if al_truthy(xar_str_contains_p(full_body, "std::numeric_limits")) {
         "#include <limits>\n"
     } else {
         ""
@@ -25756,7 +25795,7 @@ pub fn xar_render_cpp_program_full(forms: Val, annotate: Val, cases: Val, docs: 
         let stbl = xar_cpp_prescan_extras(forms, None, kw, stbl0, cases);
         let banner = xar_cpp_render_banner(stats);
         let env0 = xar_cpp_env_seed_top_defs(forms, xar_cpp_env_empty(stbl));
-        let fwds = xar_cpp_collect_fwd_decls_loop(forms, None, env0, stbl, None);
+        let fwds = xar_cpp_collect_fwd_decls(forms, env0, stbl);
         let body0 = xar_cpp_render_top_loop(forms, stbl, annotate, env0, docs, "t:", 0, None);
         let body = concat(fwds, body0);
         let prelude = xar_cpp_render_prelude(body);
