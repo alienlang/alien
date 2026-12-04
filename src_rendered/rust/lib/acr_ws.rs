@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 96 fns, 14 structs | 37 effectful]
+// [Alien pure view (rust) | 97 fns, 17 structs | 37 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -36,13 +36,13 @@ pub mod acr_ws {
         pub is_client: bool,
         pub max_frame_bytes: i64,
         pub timeout_ms: i64,
-        pub writer: Pid,
-        pub reader: Pid,
+        pub writer: Pid<WsWriterCmd>,
+        pub reader: Pid<WsReaderCmd>,
         pub path: String,
         pub headers: HashMap<String, String>,
     }
 
-    pub fn make_wsconn(fd: i64, is_client: bool, max_frame_bytes: i64, timeout_ms: i64, writer: Pid, reader: Pid, path: String, headers: HashMap<String, String>) -> WsConn {
+    pub fn make_wsconn(fd: i64, is_client: bool, max_frame_bytes: i64, timeout_ms: i64, writer: Pid<WsWriterCmd>, reader: Pid<WsReaderCmd>, path: String, headers: HashMap<String, String>) -> WsConn {
         WsConn { fd, is_client, max_frame_bytes, timeout_ms, writer, reader, path, headers }
     }
 
@@ -62,60 +62,95 @@ pub mod acr_ws {
     pub struct WsServer {
         pub lfd: i64,
         pub port: i64,
-        pub sup: Pid,
-        pub reaper: Pid,
+        pub sup: Pid<WsSupCmd>,
+        pub reaper: Pid<WsReaperMsg>,
     }
 
-    pub fn make_wsserver(lfd: i64, port: i64, sup: Pid, reaper: Pid) -> WsServer {
+    pub fn make_wsserver(lfd: i64, port: i64, sup: Pid<WsSupCmd>, reaper: Pid<WsReaperMsg>) -> WsServer {
         WsServer { lfd, port, sup, reaper }
     }
+
+    /// Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
+    /// (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
+    pub type WsSupCmd = Vec<AlienVal<(Symbol, Pid<WsSupNotice>)>>;
+
+    /// Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
+    pub type WsSupNotice = Vec<AlienVal<(Symbol, Pid<WsSupOpaque>)>>;
+
+    /// Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
+    /// here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum WsSupOpaque {
+        WsSupUnmodelled,
+    }
+
+    /// Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
+    pub type WsConnReply = AlienVal<(WsWriterReply, WsReaderReply)>;
 
     /// Messages sent to a connection's dedicated writer actor.
     #[derive(Debug, Clone, PartialEq)]
     pub enum WsWriterCmd {
-        WsWriteFrame(Pid, i64, bool, String),
-        WsWriteClose(Pid, i64, String, bool),
-        WsWriterStop(Pid),
+        WsWriteFrame(Pid<WsWriterReply>, i64, bool, String),
+        WsWriteClose(Pid<WsWriterReply>, i64, String, bool),
+        WsWriterStop(Pid<WsWriterReply>),
     }
 
     /// Reply from writer actor confirming whether the frame/close completed, tagged with writer pid.
     #[derive(Debug, Clone, PartialEq)]
     pub enum WsWriterReply {
-        WsWriteAck(Pid, bool, bool),
+        WsWriteAck(Pid<WsWriterCmd>, bool, bool),
     }
 
     /// Messages sent to a connection's dedicated reader actor.
     #[derive(Debug, Clone, PartialEq)]
     pub enum WsReaderCmd {
-        WsReadMsg(Pid, i64),
-        WsReaderDrainClose(Pid, i64),
-        WsReaderStop(Pid),
+        WsReadMsg(Pid<WsReaderReply>, i64),
+        WsReaderDrainClose(Pid<WsReaderReply>, i64),
+        WsReaderStop(Pid<WsReaderReply>),
     }
 
     /// Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid.
     #[derive(Debug, Clone, PartialEq)]
     pub enum WsReaderReply {
-        WsReadAns(Pid, Option<WsMessage>),
+        WsReadAns(Pid<WsReaderCmd>, Option<WsMessage>),
     }
 
     /// Internal messages handled by the WebSocket server connection reaper actor.
     #[derive(Debug, Clone, PartialEq)]
     pub enum WsReaperMsg {
         WsReaperAccept(i64),
-        WsReaperTrack(Pid, Pid, Pid),
-        WsReaperClosed(Pid),
-        WsReaperStop(Pid),
+        WsReaperTrack(Pid<WsConnReply>, Pid<WsWriterCmd>, Pid<WsReaderCmd>),
+        WsReaperClosed(Pid<WsConnReply>),
+        WsReaperStop(Pid<WsReaperReply>),
+    }
+
+    /// Reply from the reaper actor confirming shutdown, tagged with the reaper pid.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum WsReaperReply {
+        WsReaperStopped(Pid<WsReaperMsg>),
     }
 
     /// Tracked resource record for one active server connection actor.
     pub struct WsConnTrack {
         pub cfd: i64,
-        pub writer: Option<Pid>,
-        pub reader: Option<Pid>,
+        pub writer: Option<Pid<WsWriterCmd>>,
+        pub reader: Option<Pid<WsReaderCmd>>,
     }
 
-    pub fn make_wsconntrack(cfd: i64, writer: Option<Pid>, reader: Option<Pid>) -> WsConnTrack {
+    pub fn make_wsconntrack(cfd: i64, writer: Option<Pid<WsWriterCmd>>, reader: Option<Pid<WsReaderCmd>>) -> WsConnTrack {
         WsConnTrack { cfd, writer, reader }
+    }
+
+    /// Actors the reaper killed and still owes a 'down notice, kept one map per protocol so every
+    /// tracked handle keeps its own invariant message type.
+    pub struct WsPendingDowns {
+        pub conns: HashMap<Pid<WsConnReply>, bool>,
+        pub writers: HashMap<Pid<WsWriterCmd>, bool>,
+        pub readers: HashMap<Pid<WsReaderCmd>, bool>,
+    }
+
+    pub fn make_wspendingdowns(conns: HashMap<Pid<WsConnReply>, bool>, writers: HashMap<Pid<WsWriterCmd>, bool>, readers: HashMap<Pid<WsReaderCmd>, bool>) -> WsPendingDowns {
+        WsPendingDowns { conns, writers, readers }
     }
 
     /// Result of reading one raw WebSocket frame from the buffered TCP stream.
@@ -1091,7 +1126,7 @@ pub mod acr_ws {
     /// Synchronously request writer actor to transmit one frame, returning t on success.
     // local
     // !caps: !actors
-    fn writer_send_frame(writer: Pid, opcode: i64, fin: bool, payload: String) -> bool {
+    fn writer_send_frame(writer: Pid<WsWriterCmd>, opcode: i64, fin: bool, payload: String) -> bool {
         let me = self_();
         send(writer, acr_ws::WsWriterCmd::WsWriteFrame(me, opcode, fin, payload));
         let __xar_msg = recv_timeout(30000); // recv-match
@@ -1113,7 +1148,7 @@ pub mod acr_ws {
     /// Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
     // local
     // !caps: !actors
-    fn writer_send_close_ack(writer: Pid, code: i64, reason: String, shutdown_fd: bool) -> WsWriterReply {
+    fn writer_send_close_ack(writer: Pid<WsWriterCmd>, code: i64, reason: String, shutdown_fd: bool) -> WsWriterReply {
         let me = self_();
         send(writer, acr_ws::WsWriterCmd::WsWriteClose(me, code, reason, shutdown_fd));
         let __xar_msg = recv_timeout(15000); // recv-match
@@ -1135,7 +1170,7 @@ pub mod acr_ws {
     /// Synchronously request writer actor to send a Close frame (at most once), returning t on success.
     // local
     // !caps: !actors
-    fn writer_send_close(writer: Pid, code: i64, reason: String, shutdown_fd: bool) -> bool {
+    fn writer_send_close(writer: Pid<WsWriterCmd>, code: i64, reason: String, shutdown_fd: bool) -> bool {
         match writer_send_close_ack(writer, code, reason, shutdown_fd) {
             acr_ws::WsWriterReply::WsWriteAck(_, ok, _) => {
                 ok
@@ -1146,7 +1181,7 @@ pub mod acr_ws {
     /// Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
     // local
     // !caps: (!io !fs-ro !actors)
-    fn ws_writer_loop(fd: i64, is_client: bool, write_tmo: i64, close_sent: bool, fd_closed: bool, owner: Option<Pid>) -> Symbol {
+    fn ws_writer_loop(fd: i64, is_client: bool, write_tmo: i64, close_sent: bool, fd_closed: bool, owner: Option<Pid<WsConnReply>>) -> Symbol {
         let wself = self_();
         let __xar_msg = recv(); // recv-match
         if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
@@ -1211,7 +1246,7 @@ pub mod acr_ws {
     /// Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
     // local
     // !caps: (!io !actors)
-    fn ws_read_message_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, timeout_ms: i64, writer: Pid, frag_op: i64, frag_len: i64, frag_parts: Vec<String>) -> WsReadStep {
+    fn ws_read_message_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, timeout_ms: i64, writer: Pid<WsWriterCmd>, frag_op: i64, frag_len: i64, frag_parts: Vec<String>) -> WsReadStep {
         match read_one_frame(fd, buf, is_client, max_frame_bytes, timeout_ms) {
             acr_ws::WsFrameRes::WsFrameTimeout => {
                 if (frag_op == 0) {
@@ -1314,9 +1349,10 @@ pub mod acr_ws {
     }
 
     /// Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
+    /// Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
     // local
     // !caps: (!io !actors)
-    fn ws_reader_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, writer: Pid, closed: bool, owner: Option<Pid>) -> Symbol {
+    fn ws_reader_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, writer: Pid<WsWriterCmd>, closed: bool, owner: Option<Pid<WsConnReply>>) -> Symbol {
         let rself = self_();
         let __xar_msg = recv(); // recv-match
         if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
@@ -1360,7 +1396,7 @@ pub mod acr_ws {
     /// Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set).
     // local
     // !caps: (!io !fs-ro !actors)
-    fn ws_make_conn(fd: i64, is_client: bool, opts: WsOpts, leftover: String, path: String, headers: HashMap<String, String>, owner: Option<Pid>) -> WsConn {
+    fn ws_make_conn(fd: i64, is_client: bool, opts: WsOpts, leftover: String, path: String, headers: HashMap<String, String>, owner: Option<Pid<WsConnReply>>) -> WsConn {
         let max_fb = wsopts_max_frame_bytes(opts);
         let rd_tmo = wsopts_read_timeout_ms(opts);
         let wr_tmo = wsopts_write_timeout_ms(opts);
@@ -1435,7 +1471,7 @@ pub mod acr_ws {
     /// Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
     // local
     // !caps: (!io !fs-ro !actors)
-    fn ws_upgrade_impl(fd: i64, opts: WsOpts, owner: Option<Pid>) -> Option<WsConn> {
+    fn ws_upgrade_impl(fd: i64, opts: WsOpts, owner: Option<Pid<WsConnReply>>) -> Option<WsConn> {
         let rd_tmo = wsopts_read_timeout_ms(opts);
         let wr_tmo = wsopts_write_timeout_ms(opts);
         match read_http_hdr_block(fd, "", 16384, rd_tmo, 0) {
@@ -1786,7 +1822,7 @@ pub mod acr_ws {
     /// Per-connection green actor: performs Upgrade handshake, invokes user handler, and cleans up.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn ws_conn_actor<R>(cfd: i64, handler: impl Fn(WsConn) -> R, opts: WsOpts, reaper: Pid) -> Symbol {
+    fn ws_conn_actor<R>(cfd: i64, handler: impl Fn(WsConn) -> R, opts: WsOpts, reaper: Pid<WsReaperMsg>) -> Symbol {
         let conn = ws_upgrade_impl(cfd, opts, self_());
         if conn.is_none() {
             net::acr_tcp_close(cfd);
@@ -1817,10 +1853,11 @@ pub mod acr_ws {
         true
     }
 
-    /// Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids.
+    /// Close every active connection socket, monitor helper actors, kill all active actors, and return the
+    /// grouped set of handles still owing a 'down notice.
     // local
     // !caps: (!io !actors)
-    fn ws_reaper_kill_all(active: HashMap<Pid, WsConnTrack>, pids: Vec<Pid>, pending: HashMap<Pid, bool>) -> HashMap<Pid, bool> {
+    fn ws_reaper_kill_all(active: HashMap<Pid<WsConnReply>, WsConnTrack>, pids: Vec<Pid<WsConnReply>>, pending: WsPendingDowns) -> WsPendingDowns {
         if pids.is_none() {
             pending
         } else {
@@ -1828,11 +1865,19 @@ pub mod acr_ws {
             let tr = active.get(cpid);
             let w = wsconntrack_writer(tr);
             let r = wsconntrack_reader(tr);
-            let p1 = map_put(pending, cpid, true);
+            let p1 = make_wspendingdowns(
+                map_put(wspendingdowns_conns(pending), cpid, true),
+                wspendingdowns_writers(pending),
+                wspendingdowns_readers(pending)
+            );
             let p2 = if (!r.is_none()) {
                 {
                     monitor(r);
-                    map_put(p1, r, true)
+                    make_wspendingdowns(
+                        wspendingdowns_conns(p1),
+                        wspendingdowns_writers(p1),
+                        map_put(wspendingdowns_readers(p1), r, true)
+                    )
                 }
             } else {
                 p1
@@ -1840,7 +1885,11 @@ pub mod acr_ws {
             let p3 = if (!w.is_none()) {
                 {
                     monitor(w);
-                    map_put(p2, w, true)
+                    make_wspendingdowns(
+                        wspendingdowns_conns(p2),
+                        map_put(wspendingdowns_writers(p2), w, true),
+                        wspendingdowns_readers(p2)
+                    )
                 }
             } else {
                 p2
@@ -1857,11 +1906,17 @@ pub mod acr_ws {
         }
     }
 
+    /// Count of killed actors still owing a 'down notice across all three protocol maps.
+    // local
+    fn ws_pending_downs_count(pending: WsPendingDowns) -> i64 {
+        al_wrap((wspendingdowns_conns(pending).len() + al_wrap((wspendingdowns_writers(pending).len() + wspendingdowns_readers(pending).len()))))
+    }
+
     /// Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals.
     // local
     // !caps: (!io !actors)
-    fn ws_reaper_await_downs(pending: HashMap<Pid, bool>, deadline_ns: i64) -> bool {
-        if (pending.len() == 0) {
+    fn ws_reaper_await_downs(pending: WsPendingDowns, deadline_ns: i64) -> bool {
+        if (ws_pending_downs_count(pending) == 0) {
             true
         } else {
             let rem_ms = al_div((deadline_ns - sys_time_ns()), 1000000);
@@ -1876,7 +1931,20 @@ pub mod acr_ws {
                     Some(__xar_m) => {
                         if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                             let p = head(tail(__xar_m));
-                            ws_reaper_await_downs((if (al_truthy(pidp(p)) && pending.contains_key(p)) { map_del(pending, p) } else { pending }), deadline_ns)
+                            ws_reaper_await_downs(if al_truthy(pidp(p)) {
+                                {
+                                    let cm = wspendingdowns_conns(pending);
+                                    let wm = wspendingdowns_writers(pending);
+                                    let rm = wspendingdowns_readers(pending);
+                                    make_wspendingdowns(
+                                        (if cm.contains_key(p) { map_del(cm, p) } else { cm }),
+                                        (if wm.contains_key(p) { map_del(wm, p) } else { wm }),
+                                        (if rm.contains_key(p) { map_del(rm, p) } else { rm })
+                                    )
+                                }
+                            } else {
+                                pending
+                            }, deadline_ns)
                         } else if matches!(__xar_m, acr_ws::WsReaperMsg::WsReaperTrack(..)) {
                             let writer = __xar_m.writer;
                             let reader = __xar_m.reader;
@@ -1884,7 +1952,11 @@ pub mod acr_ws {
                             monitor(writer);
                             sup::exit_actor(reader, sym("kill"));
                             sup::exit_actor(writer, sym("kill"));
-                            ws_reaper_await_downs(map_put(map_put(pending, reader, true), writer, true), deadline_ns)
+                            ws_reaper_await_downs(make_wspendingdowns(
+                                wspendingdowns_conns(pending),
+                                map_put(wspendingdowns_writers(pending), writer, true),
+                                map_put(wspendingdowns_readers(pending), reader, true)
+                            ), deadline_ns)
                         } else if matches!(__xar_m, acr_ws::WsReaperMsg::WsReaperAccept(..)) {
                             let cfd = __xar_m.cfd;
                             net::acr_tcp_close(cfd);
@@ -1901,7 +1973,7 @@ pub mod acr_ws {
     /// Connection spawner & crash-cleanup reaper for supervised WebSocket servers.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn ws_reaper_loop<R>(handler: impl Fn(WsConn) -> R, opts: WsOpts, reaper_self: Pid, active: HashMap<Pid, WsConnTrack>) -> Symbol {
+    fn ws_reaper_loop<R>(handler: impl Fn(WsConn) -> R, opts: WsOpts, reaper_self: Pid<WsReaperMsg>, active: HashMap<Pid<WsConnReply>, WsConnTrack>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let cpid = head(tail(__xar_msg));
@@ -1940,10 +2012,10 @@ pub mod acr_ws {
         } else if matches!(__xar_msg, acr_ws::WsReaperMsg::WsReaperStop(..)) {
             let reply_to = __xar_msg.reply_to;
             {
-                let pending = ws_reaper_kill_all(active, map_keys(active), HashMap::new());
+                let pending = ws_reaper_kill_all(active, map_keys(active), make_wspendingdowns(HashMap::new(), HashMap::new(), HashMap::new()));
                 ws_reaper_await_downs(pending, (sys_time_ns() + 2000000000));
             }
-            send(reply_to, vec![sym("ws-reaper-stopped"), reaper_self]);
+            send(reply_to, acr_ws::WsReaperReply::WsReaperStopped(reaper_self));
             sym("stopped")
         } else {
             ws_reaper_loop(handler, opts, reaper_self, active)
@@ -1953,7 +2025,7 @@ pub mod acr_ws {
     /// Supervised TCP accept loop forwarding each accepted socket to the WebSocket reaper.
     // local
     // !caps: (!io !actors)
-    fn ws_accept_loop(lfd: i64, reaper: Pid, poll_ms: i64) -> Symbol {
+    fn ws_accept_loop(lfd: i64, reaper: Pid<WsReaperMsg>, poll_ms: i64) -> Symbol {
         let cfd = net::acr_tcp_accept_opt(lfd, poll_ms);
         if (!cfd.is_none()) {
             send(reaper, acr_ws::WsReaperMsg::WsReaperAccept(cfd));
@@ -2018,7 +2090,7 @@ pub mod acr_ws {
         let lfd = wsserver_lfd(srv);
         let reaper = wsserver_reaper(srv);
         let me = self_();
-        send(sup_pid, vec![sym("stop"), me]);
+        send(sup_pid, cons(sym("stop"), cons(me, None)));
         net::acr_tcp_close(lfd);
         {
             let __xar_msg = recv_timeout(5000); // recv-match
@@ -2043,10 +2115,11 @@ pub mod acr_ws {
                     sym("timeout");
                 }
                 Some(__xar_m) => {
-                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("ws-reaper-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-                        (|p| (p == reaper))(head(tail(__xar_m)))) {
-                        let p = head(tail(__xar_m));
-                        sym("ok");
+                    match __xar_m {
+                        acr_ws::WsReaperReply::WsReaperStopped(p) if (p == reaper) => {
+                            sym("ok");
+                        }
+                        _ => {}
                     }
                 }
             }
