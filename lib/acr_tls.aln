@@ -2795,24 +2795,32 @@
   ;; Bytes allowed before the blank line ending an HTTP header block (the lib/acr_http.aln default).
   (def- https-max-header () -> i64 65536)
 
+  ;; Empty mailbox marker for an HTTPS worker actor monitored by https-reaper.
+  (data HttpsWorkerMsg
+    (HttpsWorkerUnused))
+
+  ;; Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid).
+  (type TlsHttpsReaperMsg (or sym (list (or sym i64 (pid HttpsWorkerMsg)))))
+
   ;; Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
   (def- (https-conn-actor r) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))
-                              (reaper pid)) -> bool (!io !fs-ro !actors !dyn)
+                              (reaper (pid TlsHttpsReaperMsg))) -> bool (!io !fs-ro !actors !dyn)
     (acr-https-handle-conn fd cert-der priv-seed handler)
-    (send reaper (list 'closed (self)))
+    (let (((me (pid HttpsWorkerMsg)) (self)))
+      (send reaper (cons 'closed (cons me nil))))
     t)
 
   ;; Spawn and monitor one worker per accepted socket, closing the socket of any worker that crashes or is
   ;; killed (a stale handle close is a no-op), so handler failures never leak descriptors or hang clients.
   ;; After 'stop it exits once every worker has finished.
   (def- (https-reaper r) ((cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))
-                          (active (map pid i64)) (stopping bool)) -> bool (!io !fs-ro !actors !dyn)
+                          (active (map (pid HttpsWorkerMsg) i64)) (stopping bool)) -> bool (!io !fs-ro !actors !dyn)
     (if (and stopping (fx= (len active) 0)) t
       (let ((msg (recv)))
         (cond
           ((and (pairp msg) (eq (car msg) 'accept))
-           (let* ((fd (nth 1 msg)) (me (self))
-                  (w (spawn (lambda () (https-conn-actor fd cert-der priv-seed handler me)) nil)))
+           (let* ((fd (nth 1 msg)) ((me (pid TlsHttpsReaperMsg)) (self))
+                  ((w (pid HttpsWorkerMsg)) (spawn (lambda () (https-conn-actor fd cert-der priv-seed handler me)) nil)))
              (monitor w)
              (https-reaper cert-der priv-seed handler (put active w fd) stopping)))
           ((and (pairp msg) (or (eq (car msg) 'closed) (eq (car msg) 'down)) (has active (nth 1 msg)))
@@ -2825,10 +2833,10 @@
   ;; Accept until acr-https-stop closes the listener. A zero-byte read reports whether the listener handle is
   ;; still open, so transient accept failures (EMFILE, a full handle table) back off and retry instead of
   ;; silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
-  (def- acr-https-accept-loop ((lfd i64) (reaper pid)) -> bool (!io !actors)
+  (def- acr-https-accept-loop ((lfd i64) (reaper (pid TlsHttpsReaperMsg))) -> bool (!io !actors)
     (let ((fd (acr-tcp-accept lfd -1)))
       (cond
-        ((not (null fd)) (progn (send reaper (list 'accept fd)) (acr-https-accept-loop lfd reaper)))
+        ((not (null fd)) (progn (send reaper (cons 'accept (cons fd nil))) (acr-https-accept-loop lfd reaper)))
         ((null (acr-tcp-read lfd 0 0)) (progn (send reaper 'stop) t))
         (t (progn (recv-match ((:after 20) nil)) (acr-https-accept-loop lfd reaper))))))
 

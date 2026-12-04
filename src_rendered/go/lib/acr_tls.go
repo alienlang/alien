@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 327 fns, 7 structs | 54 effectful]
+// [Alien pure view (go) | 327 fns, 8 structs | 54 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -5682,12 +5682,27 @@ func httpsMaxHeader() int64 {
 	return 65536
 }
 
+// Empty mailbox marker for an HTTPS worker actor monitored by https-reaper.
+type HttpsWorkerMsg interface {
+	isHttpsWorkerMsg()
+}
+
+type HttpsWorkerUnused struct{}
+
+func (HttpsWorkerUnused) isHttpsWorkerMsg() {}
+
+// Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid).
+type TlsHttpsReaperMsg = any /* AlSym | []any */
+
 // Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
 // local
 // !caps: (!io !fs-ro !actors !dyn)
-func httpsConnActor[R any](fd int64, certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R, reaper AlPid[any]) bool {
+func httpsConnActor[R any](fd int64, certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R, reaper AlPid[TlsHttpsReaperMsg]) bool {
 	acrHttpsHandleConn(fd, certDer, privSeed, handler)
-	send(reaper, []any{alSym("closed"), self()})
+	{
+		var me AlPid[HttpsWorkerMsg] = self()
+		send(reaper, alCons(alSym("closed"), alCons(me, nil)))
+	}
 	return true
 }
 
@@ -5696,15 +5711,15 @@ func httpsConnActor[R any](fd int64, certDer string, privSeed string, handler fu
 // After 'stop it exits once every worker has finished.
 // local
 // !caps: (!io !fs-ro !actors !dyn)
-func httpsReaper[R any](certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R, active map[AlPid[any]]int64, stopping bool) bool {
+func httpsReaper[R any](certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R, active map[AlPid[HttpsWorkerMsg]]int64, stopping bool) bool {
 	if (alTruthy(stopping) && (alLen(active) == 0)) {
 		return true
 	} else {
 		msg := recv()
 		if (pairp(msg) && alEq(alHead(msg), alSym("accept"))) {
 			fd := nth(1, msg)
-			me := self()
-			w := spawn(
+			var me AlPid[TlsHttpsReaperMsg] = self()
+			var w AlPid[HttpsWorkerMsg] = spawn(
 				func() any {
 					return httpsConnActor(fd, certDer, privSeed, handler, me)
 				},
@@ -5732,10 +5747,10 @@ func httpsReaper[R any](certDer string, privSeed string, handler func(map[AlSym]
 // silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
 // local
 // !caps: (!io !actors)
-func acrHttpsAcceptLoop(lfd int64, reaper AlPid[any]) bool {
+func acrHttpsAcceptLoop(lfd int64, reaper AlPid[TlsHttpsReaperMsg]) bool {
 	fd := acrTcpAccept(lfd, -1)
 	if (!(fd == nil)) {
-		send(reaper, []any{alSym("accept"), fd})
+		send(reaper, alCons(alSym("accept"), alCons(fd, nil)))
 		return acrHttpsAcceptLoop(lfd, reaper)
 	} else if (acrTcpRead(lfd, 0, 0) == nil) {
 		send(reaper, alSym("stop"))

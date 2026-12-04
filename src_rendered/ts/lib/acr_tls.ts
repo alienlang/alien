@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 327 fns, 7 structs | 54 effectful]
+// [Alien pure view (ts) | 327 fns, 8 structs | 54 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5236,12 +5236,22 @@ export namespace acr_tls {
     return 65536n;
   }
 
+  /** Empty mailbox marker for an HTTPS worker actor monitored by https-reaper. */
+  export type HttpsWorkerMsg = { tag: "HttpsWorkerUnused" };
+  export function HttpsWorkerUnused(): HttpsWorkerMsg { return { tag: "HttpsWorkerUnused" }; }
+
+  /** Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid). */
+  export type TlsHttpsReaperMsg = string | readonly (string | bigint | Pid<HttpsWorkerMsg>)[];
+
   /** Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper. */
   // local
   /** @caps (!io !fs-ro !actors !dyn) */
-  function httpsConnActor<R>(fd: bigint, certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>), reaper: Pid): boolean {
+  function httpsConnActor<R>(fd: bigint, certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>), reaper: Pid<TlsHttpsReaperMsg>): boolean {
     acrHttpsHandleConn(fd, certDer, privSeed, handler);
-    send(reaper, [sym("closed"), self()]);
+    {
+      const me: Pid<HttpsWorkerMsg> = self();
+      send(reaper, cons(sym("closed"), cons(me, null)));
+    }
     return true;
   }
 
@@ -5252,15 +5262,15 @@ export namespace acr_tls {
    */
   // local
   /** @caps (!io !fs-ro !actors !dyn) */
-  function httpsReaper<R>(certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>), active: ReadonlyMap<Pid, bigint>, stopping: boolean): boolean {
+  function httpsReaper<R>(certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>), active: ReadonlyMap<Pid<HttpsWorkerMsg>, bigint>, stopping: boolean): boolean {
     if ((al_truthy(stopping) && (al_len(active) === 0n))) {
       return true;
     } else {
       const msg = recv();
       if ((pairp(msg) && al_eq(head(msg), sym("accept")))) {
         const fd = nth(1n, msg);
-        const me = self();
-        const w = spawn(
+        const me: Pid<TlsHttpsReaperMsg> = self();
+        const w: Pid<HttpsWorkerMsg> = spawn(
           (() => {
             return httpsConnActor(fd, certDer, privSeed, handler, me);
           }),
@@ -5290,10 +5300,10 @@ export namespace acr_tls {
    */
   // local
   /** @caps (!io !actors) */
-  function acrHttpsAcceptLoop(lfd: bigint, reaper: Pid): boolean {
+  function acrHttpsAcceptLoop(lfd: bigint, reaper: Pid<TlsHttpsReaperMsg>): boolean {
     const fd = acrTcpAccept(lfd, -1n);
     if ((!(fd === null))) {
-      send(reaper, [sym("accept"), fd]);
+      send(reaper, cons(sym("accept"), cons(fd, null)));
       return acrHttpsAcceptLoop(lfd, reaper);
     } else if ((acrTcpRead(lfd, 0n, 0n) === null)) {
       send(reaper, sym("stop"));
