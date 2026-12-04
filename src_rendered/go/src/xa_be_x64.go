@@ -571,7 +571,9 @@ func xaBeX64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_b_string_eq_at") ||
 				alEqual(rtName, "rt_b_string_find") ||
 				alEqual(rtName, "rt_b_slice_ref") ||
-				alEqual(rtName, "rt_b_slice_eq"))
+				alEqual(rtName, "rt_b_slice_eq") ||
+				alEqual(rtName, "rt_b_shm_ring_attach") ||
+				alEqual(rtName, "rt_b_shm_ring_close"))
 		case 117:
 			return (alEqual(rtName, "rt_b_u8_vecp") ||
 				alEqual(rtName, "rt_b_u8_vec_len") ||
@@ -871,7 +873,9 @@ func xaBeX64RtFixedArityB(rtName any) any {
 			alEqual(rtName, "rt_b_sys_unlink") ||
 			alEqual(rtName, "rt_b_sys_readdir") ||
 			alEqual(rtName, "rt_b_slice_to_string") ||
-			alEqual(rtName, "rt_b_slice_to_symbol")) {
+			alEqual(rtName, "rt_b_slice_to_symbol") ||
+			alEqual(rtName, "rt_b_shm_ring_attach") ||
+			alEqual(rtName, "rt_b_shm_ring_close")) {
 			return 1
 		} else if (alEqual(rtName, "rt_b_string_ref") ||
 			alEqual(rtName, "rt_b_string_join") ||
@@ -885,7 +889,8 @@ func xaBeX64RtFixedArityB(rtName any) any {
 		} else if (alEqual(rtName, "rt_b_substring") ||
 			alEqual(rtName, "rt_b_string_eq_at") ||
 			alEqual(rtName, "rt_b_string_find") ||
-			alEqual(rtName, "rt_b_slice")) {
+			alEqual(rtName, "rt_b_slice") ||
+			alEqual(rtName, "rt_b_shm_ring_call")) {
 			return 3
 		} else if (alEqual(rtName, "rt_b_sys_argv") ||
 			alEqual(rtName, "rt_b_sys_time_ns") ||

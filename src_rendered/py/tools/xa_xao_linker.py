@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 693 fns, 0 structs | 193 effectful]
+# [Alien pure view (python) | 696 fns, 0 structs | 195 effectful]
 # effects: sys-exec=37, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -6388,6 +6388,7 @@ def xal_compile_one_xao_nt(cmd: XalStrList, out_xao2: str, label: str, cache_dir
         else:
             raw = read_file(tmp_xao1)
             if ((al_len(raw) >= 92) and al_truthy(string_eq_at(raw, 0, "XAO7"))):
+                xal_decode_xao2(raw)
                 if (al_truthy(sys_rename(tmp_xao1, out_xao2)) and
                     al_truthy(xal_atomic_write_ts(hmac_sha256(key, xal_mac_msg(out_xao2, raw)), xal_mac_path(out_xao2), 384, (tag + "m"), ts))):
                     return None
@@ -6478,7 +6479,10 @@ def xal_exec_iface_job_nt(job: list[Any], ts: str):
             else:
                 txt = read_file(out_tmp)
                 sys_unlink(out_tmp)
-                if al_truthy(xal_atomic_write_auth_ts(al_at(job, 7), txt, out, 420, ("xif" + str(idx)), ts)):
+                _rec, perr = xal_xif_parse(txt)
+                if al_truthy(perr):
+                    return ("Compiler produced malformed interface for " + orig_path + ": " + perr)
+                elif al_truthy(xal_atomic_write_auth_ts(al_at(job, 7), txt, out, 420, ("xif" + str(idx)), ts)):
                     return None
                 else:
                     return ("Failed writing interface for " + orig_path)
@@ -6554,7 +6558,9 @@ def xal_exec_mexp_job_nt(job: list[Any], ts: str):
             else:
                 txt = ("" if al_num_eq(head(st), 0) else read_file(out_tmp))
                 sys_unlink(out_tmp)
-                if al_truthy(xal_atomic_write_auth_ts(secret, txt, out, 420, ("xme" + str(idx)), ts)):
+                if (not al_eq(al_at(try_parse_lisp(txt), 0), sym("ok"))):
+                    return ("Compiler produced malformed macro expansion for " + src_path)
+                elif al_truthy(xal_atomic_write_auth_ts(secret, txt, out, 420, ("xme" + str(idx)), ts)):
                     return None
                 else:
                     return ("Failed writing macro expansion for " + src_path)
@@ -9284,6 +9290,8 @@ def xal_extract_macro_prelude(srcs: XalStrList, compiler_bin: str, cache_dir: st
                 sys_unlink(pre_tmp)
                 if (not al_eq(al_at(rd, 0), sym("ok"))):
                     return (None, ("Failed reading macro prelude output: " + al_at(rd, 1)))
+                elif (not al_eq(al_at(try_parse_lisp(al_at(rd, 1)), 0), sym("ok"))):
+                    return (None, "Compiler produced malformed manifest macro prelude")
                 else:
                     return (al_at(rd, 1), None)
 
@@ -12796,6 +12804,79 @@ def xal_st_moved_plan_check(td: str):
     else:
         return None
 
+# Return a fake compiler script that exits 0 after writing malformed XAO7, XIF1, macro-expansion, or prelude output to --out.
+def xal_st_bad_comp_script() -> str:
+    return ("#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n" + "case \" $* \" in\n" + "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n" + "  *\" xa-xao-expand-unit \"*) printf '(def main () (* 2' > \"$out\";;\n" + "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n" + "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n" + "esac\nexit 0\n")
+
+# Test that path p and its HMAC sidecar are both absent (nothing was signed into the cache).
+# !caps: !fs-ro
+def xal_st_unsigned_p(p: str) -> bool:
+    return (al_bool((sys_stat(p) is None)) and al_bool((sys_stat(xal_mac_path(p)) is None)))
+
+# A compiler that exits 0 but emits malformed XAO7, XIF1, macro-expansion, or prelude output must fail the job
+# without HMAC-signing it into the cache, where every later build would load it as a hit and fail.
+# !caps: (!io !fs !exec !try)
+def xal_st_compiler_output_check(td: str):
+    comp = xal_path_join(td, "bad_out_comp.sh")
+    wc = xa_try((lambda : bytes_write_file(xal_st_bad_comp_script(), comp, 448)))
+    key = "st-key"
+    src = xal_path_join(td, "bad_out_u.aln")
+    src_txt = "(def main () 0)\n"
+    ws = xa_try((lambda : bytes_write_file(src_txt, src, 384)))
+    obj = xal_path_join(td, ("u_" + xal_hash16("bad-xao7") + ".xao2"))
+    rx = xa_try((lambda : xal_compile_one_xao_nt([comp, "--call", "xa-compile-xao-air-x64"], obj, "bad (bad.aln)", td, "u0", key, "1")))
+    xif = xal_path_join(td, "xif_bad.xif")
+    ri = xa_try((lambda : xal_exec_iface_job_nt([sym("iface"), comp, src, None, [td, 0, xal_hash16(src_txt), src], xif, 0, key], "2")))
+    pre = xal_path_join(td, "xmp_bad.xmp")
+    pre_txt = "(defmacro twice (x) (list (quote *) 2 x))\n"
+    wp = xal_atomic_write_auth(key, pre_txt, pre, 384, "xmp")
+    ck = "st-comp-key"
+    xme = xal_path_join(td, "xme_bad.xme")
+    rm = xa_try(
+        (lambda : xal_exec_mexp_job_nt([
+            sym("mexp"),
+            comp,
+            src,
+            pre,
+            [
+                td,
+                0,
+                xal_hash16(src_txt),
+                xal_sha256_hex(src_txt),
+                xal_sha256_multi_hex([ck, "xmac2", pre_txt]),
+                ck
+            ],
+            xme,
+            0,
+            key
+        ], "3"))
+    )
+    rp = (lambda ptxt, perr: [ptxt, perr])(*(xal_extract_macro_prelude([src_txt], comp, td, "4")))
+    if (not (al_eq(al_at(wc, 0), sym("ok")) and al_eq(al_at(ws, 0), sym("ok")) and al_truthy(wp))):
+        return "compiler-output self-test: cannot create fixtures"
+    elif (al_eq(al_at(rx, 0), sym("ok")) and (al_at(rx, 1) is None)):
+        return "compiler-output self-test: malformed compiler XAO7 was accepted into the cache"
+    elif (al_eq(al_at(rx, 0), sym("err")) and (string_find(str(al_at(rx, 1)), "Malformed XAO7", 0) < 0)):
+        return ("compiler-output self-test: unexpected XAO7 error: " + str(al_at(rx, 1)))
+    elif (not (al_eq(al_at(ri, 0), sym("ok")) and
+        stringp(al_at(ri, 1)) and
+        (string_find(al_at(ri, 1), "malformed interface", 0) >= 0))):
+        return ("compiler-output self-test: malformed XIF1 interface was not rejected: " + str(al_at(ri, 1)))
+    elif (not (al_eq(al_at(rm, 0), sym("ok")) and
+        stringp(al_at(rm, 1)) and
+        (string_find(al_at(rm, 1), "malformed macro expansion", 0) >= 0))):
+        return ("compiler-output self-test: truncated macro expansion was not rejected: " + str(al_at(rm, 1)))
+    elif (not ((al_at(rp, 0) is None) and
+        stringp(al_at(rp, 1)) and
+        (string_find(al_at(rp, 1), "malformed manifest macro prelude", 0) >= 0))):
+        return "compiler-output self-test: truncated macro prelude was not rejected"
+    elif (not (al_truthy(xal_st_unsigned_p(obj)) and
+        al_truthy(xal_st_unsigned_p(xif)) and
+        al_truthy(xal_st_unsigned_p(xme)))):
+        return "compiler-output self-test: malformed compiler output left a signed cache artifact"
+    else:
+        return None
+
 # Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
 # !caps: (!io !fs !exec !actors !try)
 def xal_st_cache_checks():
@@ -12810,7 +12891,8 @@ def xal_st_cache_checks():
             e2a = xal_st_cache_dir_checks(td)
             e2c = (e2a if al_truthy(e2a) else xal_st_cache_entry_checks(td))
             e2m = (e2c if al_truthy(e2c) else xal_st_moved_plan_check(td))
-            e2b = (e2m if al_truthy(e2m) else xal_st_refused_dir_check(td))
+            e2v = (e2m if al_truthy(e2m) else xal_st_compiler_output_check(td))
+            e2b = (e2v if al_truthy(e2v) else xal_st_refused_dir_check(td))
             e2 = (e2b if al_truthy(e2b) else xal_st_cache_alias_checks(td))
             xal_rm_temp_dir(td)
             return e2
