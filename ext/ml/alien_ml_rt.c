@@ -434,9 +434,12 @@ static bool rt_create_session_dir(RtState *st, char *errbuf, size_t errsz) {
     return true;
 }
 
+static void rt_plans_free_all(RtState *st);
+
 static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     if (cli_fd >= 0) close(cli_fd);
     if (srv_fd >= 0) close(srv_fd);
+    rt_plans_free_all(st);
     for (int i = 1; i < RT_MAX_SLOTS; ++i) {
         if (st->slots[i].in_use) rt_free_slot_idx(st, i);
     }
@@ -1235,6 +1238,144 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                                 batch, n_heads, n_kv_heads, max_blk, causal, scale_arg.val.f32,
                                 out_h, errcode, errbuf, errsz);
     }
+    if (strcmp(verb, "EMBEDDING_BAG") == 0) {
+        if (ntoks != 9) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "EMBEDDING_BAG expects 8 args"); return false; }
+        uint64_t ht = 0, hv = 0, ho = 0, hw = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &ht, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hv, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &ho, errcode, errbuf, errsz)) return false;
+        RtSlot *sw = NULL;
+        if (strcmp(toks[4], "none") != 0) {
+            if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
+            sw = rt_lookup_handle(st, hw);
+            if (!sw) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale EMBEDDING_BAG weights handle"); return false; }
+        }
+        int64_t V = 0, B = 0, D = 0, mode = 0;
+        if (!rt_parse_i64(toks[5], &V) || !rt_parse_i64(toks[6], &B) ||
+            !rt_parse_i64(toks[7], &D) || !rt_parse_i64(toks[8], &mode) ||
+            (mode != 0 && mode != 1)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad EMBEDDING_BAG dims or mode"); return false;
+        }
+        return rt_op_embedding_bag(st, rt_lookup_handle(st, ht), rt_lookup_handle(st, hv),
+                                   rt_lookup_handle(st, ho), sw, V, B, D, (int)mode,
+                                   out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "EMBEDDING_BAG_BWD") == 0) {
+        if (ntoks != 9) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "EMBEDDING_BAG_BWD expects 8 args"); return false; }
+        uint64_t hg = 0, hv = 0, ho = 0, hw = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hg, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hv, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &ho, errcode, errbuf, errsz)) return false;
+        RtSlot *sw = NULL;
+        if (strcmp(toks[4], "none") != 0) {
+            if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
+            sw = rt_lookup_handle(st, hw);
+            if (!sw) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale EMBEDDING_BAG_BWD weights handle"); return false; }
+        }
+        int64_t V = 0, B = 0, D = 0, mode = 0;
+        if (!rt_parse_i64(toks[5], &V) || !rt_parse_i64(toks[6], &B) ||
+            !rt_parse_i64(toks[7], &D) || !rt_parse_i64(toks[8], &mode) ||
+            (mode != 0 && mode != 1)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad EMBEDDING_BAG_BWD dims or mode"); return false;
+        }
+        return rt_op_embedding_bag_bwd(st, rt_lookup_handle(st, hg), rt_lookup_handle(st, hv),
+                                       rt_lookup_handle(st, ho), sw, V, B, D, (int)mode,
+                                       out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "ROWWISE_ADAGRAD_STATE") == 0) {
+        if (ntoks != 7) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ROWWISE_ADAGRAD_STATE expects 6 args"); return false; }
+        uint64_t hw = 0, hg = 0, hs = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hg, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hs, errcode, errbuf, errsz)) return false;
+        int64_t V = 0, D = 0;
+        AlienArg wd_a;
+        if (!rt_parse_i64(toks[4], &V) || !rt_parse_i64(toks[5], &D) || !rt_parse_scalar_val(DT_F64, toks[6], &wd_a)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad ROWWISE_ADAGRAD_STATE args"); return false;
+        }
+        return rt_op_rowwise_adagrad_state(st, rt_lookup_handle(st, hw), rt_lookup_handle(st, hg),
+                                           rt_lookup_handle(st, hs), V, D, wd_a.val.f64,
+                                           out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "ROWWISE_ADAGRAD_PARAM") == 0) {
+        if (ntoks != 9) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ROWWISE_ADAGRAD_PARAM expects 8 args"); return false; }
+        uint64_t hw = 0, hg = 0, hs = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hg, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hs, errcode, errbuf, errsz)) return false;
+        int64_t V = 0, D = 0;
+        AlienArg lr_a, wd_a, eps_a;
+        if (!rt_parse_i64(toks[4], &V) || !rt_parse_i64(toks[5], &D) ||
+            !rt_parse_scalar_val(DT_F64, toks[6], &lr_a) ||
+            !rt_parse_scalar_val(DT_F64, toks[7], &wd_a) ||
+            !rt_parse_scalar_val(DT_F64, toks[8], &eps_a)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad ROWWISE_ADAGRAD_PARAM args"); return false;
+        }
+        return rt_op_rowwise_adagrad_param(st, rt_lookup_handle(st, hw), rt_lookup_handle(st, hg),
+                                           rt_lookup_handle(st, hs), V, D,
+                                           lr_a.val.f64, wd_a.val.f64, eps_a.val.f64,
+                                           out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "JAGGED_TO_PADDED") == 0) {
+        if (ntoks != 8) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "JAGGED_TO_PADDED expects 7 args"); return false; }
+        RtDtype dt;
+        uint64_t hv = 0, ho = 0;
+        int64_t B = 0, ml = 0, D = 0;
+        AlienArg pv;
+        if (!rt_parse_dtype(toks[1], &dt)) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad JAGGED_TO_PADDED dtype"); return false; }
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hv, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &ho, errcode, errbuf, errsz)) return false;
+        if (!rt_parse_i64(toks[4], &B) || !rt_parse_i64(toks[5], &ml) || !rt_parse_i64(toks[6], &D) ||
+            !rt_parse_scalar_val(dt, toks[7], &pv)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad JAGGED_TO_PADDED args"); return false;
+        }
+        return rt_op_jagged_to_padded(st, rt_lookup_handle(st, hv), rt_lookup_handle(st, ho),
+                                      B, ml, D, &pv, out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "PADDED_TO_JAGGED") == 0) {
+        if (ntoks != 7) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "PADDED_TO_JAGGED expects 6 args"); return false; }
+        uint64_t hd = 0, ho = 0;
+        int64_t B = 0, ml = 0, D = 0, L = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hd, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &ho, errcode, errbuf, errsz)) return false;
+        if (!rt_parse_i64(toks[3], &B) || !rt_parse_i64(toks[4], &ml) ||
+            !rt_parse_i64(toks[5], &D) || !rt_parse_i64(toks[6], &L)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad PADDED_TO_JAGGED args"); return false;
+        }
+        return rt_op_padded_to_jagged(st, rt_lookup_handle(st, hd), rt_lookup_handle(st, ho),
+                                      B, ml, D, L, out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "ARGSORT") == 0) {
+        if (ntoks != 6) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ARGSORT expects 5 args"); return false; }
+        uint64_t hi = 0;
+        int64_t outer = 0, alen = 0, inner = 0, desc = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
+        if (!rt_parse_i64(toks[2], &outer) || !rt_parse_i64(toks[3], &alen) ||
+            !rt_parse_i64(toks[4], &inner) || !rt_parse_i64(toks[5], &desc) ||
+            (desc != 0 && desc != 1)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad ARGSORT args"); return false;
+        }
+        return rt_op_argsort(st, rt_lookup_handle(st, hi), outer, alen, inner, desc != 0,
+                             out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "BUCKETIZE") == 0) {
+        if (ntoks != 4) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "BUCKETIZE expects 3 args"); return false; }
+        uint64_t hi = 0, hb = 0;
+        int64_t right = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+        if (!rt_parse_i64(toks[3], &right) || (right != 0 && right != 1)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad BUCKETIZE args"); return false;
+        }
+        return rt_op_bucketize(st, rt_lookup_handle(st, hi), rt_lookup_handle(st, hb), right != 0,
+                               out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "UNIQUE_CONSECUTIVE") == 0) {
+        if (ntoks != 2) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "UNIQUE_CONSECUTIVE expects 1 arg"); return false; }
+        uint64_t hi = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
+        return rt_op_unique_consecutive(st, rt_lookup_handle(st, hi), out_h, errcode, errbuf, errsz);
+    }
     strcpy(errcode, "ERR_PARSE");
     snprintf(errbuf, errsz, "unknown compute verb");
     return false;
@@ -1248,7 +1389,12 @@ static bool is_compute_verb(const char *v) {
            strcmp(v, "GEMM") == 0 || strcmp(v, "BMM") == 0 || strcmp(v, "REDUCE_AXIS") == 0 ||
            strcmp(v, "GATHER") == 0 || strcmp(v, "SCATTER_ADD") == 0 ||
            strcmp(v, "QUANT_PACK_W") == 0 || strcmp(v, "QUANT_PACK_S") == 0 ||
-           strcmp(v, "QGEMM") == 0 || strcmp(v, "PAGED_ATTN") == 0;
+           strcmp(v, "QGEMM") == 0 || strcmp(v, "PAGED_ATTN") == 0 ||
+           strcmp(v, "EMBEDDING_BAG") == 0 || strcmp(v, "EMBEDDING_BAG_BWD") == 0 ||
+           strcmp(v, "ROWWISE_ADAGRAD_STATE") == 0 || strcmp(v, "ROWWISE_ADAGRAD_PARAM") == 0 ||
+           strcmp(v, "JAGGED_TO_PADDED") == 0 || strcmp(v, "PADDED_TO_JAGGED") == 0 ||
+           strcmp(v, "ARGSORT") == 0 || strcmp(v, "BUCKETIZE") == 0 ||
+           strcmp(v, "UNIQUE_CONSECUTIVE") == 0;
 }
 
 static bool parse_opt_handle(const char *tok, uint64_t *out_h) {
@@ -1671,6 +1817,8 @@ static bool rt_parse_header3(char *line, char **t0, char **t1, char **t2, char *
     return true;
 }
 
+#include "rt_plan.h"
+
 /* -------------------------------------------------------------------------
  * V1 ASCII-Line Protocol Dispatcher
  * ------------------------------------------------------------------------- */
@@ -1699,6 +1847,66 @@ static bool handle_line(RtState *st, int fd, char *line) {
             if (rest[i] == ';') rest[i] = '\n';
         }
         handle_batch_run_buf(st, fd, req_id, rest, rlen, false);
+        return true;
+    }
+
+    if (strcmp(verb, "PLAN_CREATE_INLINE") == 0) {
+        size_t rlen = strlen(rest);
+        for (size_t i = 0; i < rlen; ++i) {
+            if (rest[i] == ';') rest[i] = '\n';
+        }
+        int plan_id = 0;
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_plan_create_buf(st, rest, rlen, &plan_id, errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_PARSE", errbuf);
+            return true;
+        }
+        char payload[32];
+        snprintf(payload, sizeof(payload), "%d", plan_id);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+
+    if (strcmp(verb, "PLAN_RUN") == 0) {
+        static char *ptoks[RT_PLAN_MAX_IO * 2 + 16];
+        ptoks[0] = t0; ptoks[1] = t1; ptoks[2] = t2;
+        int nr = split_ws(rest, ptoks + 3, RT_PLAN_MAX_IO * 2 + 13);
+        if (nr < 0) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "PLAN_RUN too many tokens");
+            return true;
+        }
+        handle_plan_run(st, fd, req_id, ptoks, 3 + nr);
+        return true;
+    }
+
+    if (strcmp(verb, "DIST_ALL_TO_ALL_V") == 0) {
+        /* V1 <req_id> DIST_ALL_TO_ALL_V <pg_id> <seq_num> <in_h> <W> [send_splits...] [recv_splits...] */
+        static char *dtoks[RT_DIST_MAX_WORLD * 2 + 16];
+        int nr = split_ws(rest, dtoks, RT_DIST_MAX_WORLD * 2 + 16);
+        int pg_id = 0, W = 0;
+        int64_t seq_num = 0;
+        uint64_t in_h = 0, out_h = 0;
+        if (nr < 4 || !rt_parse_int(dtoks[0], &pg_id) || !rt_parse_i64(dtoks[1], &seq_num) ||
+            !rt_parse_u64(dtoks[2], &in_h) || !rt_parse_int(dtoks[3], &W) ||
+            W <= 0 || W > RT_DIST_MAX_WORLD || nr != 4 + 2 * W) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALL_TO_ALL_V args");
+            return true;
+        }
+        int64_t ss[RT_DIST_MAX_WORLD], rs[RT_DIST_MAX_WORLD];
+        for (int i = 0; i < W; ++i) {
+            if (!rt_parse_i64(dtoks[4 + i], &ss[i]) || !rt_parse_i64(dtoks[4 + W + i], &rs[i])) {
+                send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALL_TO_ALL_V split integer");
+                return true;
+            }
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, ss, rs, &out_h, errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[64];
+        snprintf(payload, sizeof(payload), "%" PRIu64, out_h);
+        send_ok(fd, req_id, payload);
         return true;
     }
 
@@ -2306,6 +2514,74 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         handle_batch_run(st, fd, req_id, blob_id);
+        return true;
+    }
+    if (strcmp(verb, "PLAN_CREATE") == 0) {
+        uint64_t blob_id = 0;
+        if (ntoks != 4 || !rt_parse_u64(toks[3], &blob_id)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "PLAN_CREATE expects blob_id");
+            return true;
+        }
+        RtBlob *b = rt_blob_find(st, blob_id);
+        if (!b) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan blob_id");
+            return true;
+        }
+        uint8_t *raw = NULL;
+        size_t raw_len = 0;
+        bool ok = rt_read_file_all(st->dir_fd, b->name, &raw, &raw_len);
+        rt_blob_unlink(st, b);
+        if (!ok || !raw || raw_len == 0) {
+            free(raw);
+            send_err(fd, req_id, 0, "ERR_IO", "failed to read plan blob");
+            return true;
+        }
+        int plan_id = 0;
+        char errcode[64] = {0}, errbuf[256] = {0};
+        bool created = rt_plan_create_buf(st, (char *)raw, raw_len, &plan_id, errcode, errbuf, sizeof(errbuf));
+        free(raw);
+        if (!created) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_PARSE", errbuf);
+            return true;
+        }
+        char payload[32];
+        snprintf(payload, sizeof(payload), "%d", plan_id);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "PLAN_FREE") == 0) {
+        int plan_id = 0;
+        if (ntoks != 4 || !rt_parse_int(toks[3], &plan_id) ||
+            plan_id <= 0 || plan_id >= RT_MAX_PLANS || !st->plans[plan_id]) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
+            return true;
+        }
+        rt_plan_free_struct(st->plans[plan_id]);
+        st->plans[plan_id] = NULL;
+        send_ok(fd, req_id, NULL);
+        return true;
+    }
+    if (strcmp(verb, "DIST_ALL_TO_ALL") == 0) {
+        if (ntoks != 6) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_ALL_TO_ALL expects 3 args");
+            return true;
+        }
+        int pg_id = 0;
+        int64_t seq_num = 0;
+        uint64_t in_h = 0, out_h = 0;
+        if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
+            !rt_parse_u64(toks[5], &in_h)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALL_TO_ALL args");
+            return true;
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_dist_all_to_all(st, pg_id, seq_num, in_h, &out_h, errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[64];
+        snprintf(payload, sizeof(payload), "%" PRIu64, out_h);
+        send_ok(fd, req_id, payload);
         return true;
     }
     if (strcmp(verb, "DIST_INIT") == 0) {

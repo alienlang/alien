@@ -18,7 +18,8 @@
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
           rt-reset-peak rt-sync rt-epoch-push rt-epoch-pop rt-free
           rt-dist-init rt-dist-allreduce rt-dist-allgather rt-dist-reducescatter
-          rt-dist-broadcast rt-dist-barrier rt-dist-destroy
+          rt-dist-broadcast rt-dist-all-to-all rt-dist-all-to-all-v
+          rt-dist-barrier rt-dist-destroy
           with-ml-epoch
           rt-upload-f16 rt-download-f16
           rt-upload-bf16 rt-download-bf16
@@ -28,11 +29,15 @@
           rt-upload-i64 rt-download-i64
           rt-upload-bytes rt-download-bytes
           rt-kernel-load rt-kernel-load-arch rt-kernel-list rt-kernel-launch rt-batch-run
+          rt-plan-create rt-plan-run rt-plan-free
           rt-fill rt-arange rt-ew-unary rt-ew-binary rt-ew-ternary
           rt-cast rt-copy-strided rt-gemm rt-bmm
           rt-reduce-axis rt-gather rt-scatter-add
           rt-epoch-keep! rt-quant-pack-w! rt-quant-pack-s! rt-qgemm!
-          rt-kv-pool-alloc! rt-kv-pool-apply! rt-paged-attn!)
+          rt-kv-pool-alloc! rt-kv-pool-apply! rt-paged-attn!
+          rt-embedding-bag rt-embedding-bag-bwd
+          rt-jagged-to-padded rt-padded-to-jagged
+          rt-argsort rt-bucketize rt-unique-consecutive)
 
   ;; ---------------------------------------------------------------------------
   ;; Session struct and pure formatting/parsing helpers
@@ -1288,6 +1293,160 @@
                 (cat "SCATTER_ADD " (str rows) " " (str cols) " " (str idx-h) " " (str src-h))
                 "rt-scatter-add"))
 
+  ;; Evaluates fused CSR EmbeddingBag forward on the daemon.
+  (def rt-embedding-bag ((sess RtSession)
+                         (table-h i64)
+                         (vals-h i64)
+                         (offs-h i64)
+                         (w-opt (? i64))
+                         (vocab i64)
+                         (batch i64)
+                         (dim i64)
+                         (mode i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "EMBEDDING_BAG " (str table-h) " " (str vals-h) " " (str offs-h) " "
+                     (if (null w-opt) "none" (str w-opt)) " "
+                     (str vocab) " " (str batch) " " (str dim) " " (str mode))
+                "rt-embedding-bag"))
+
+  ;; Evaluates fused CSR EmbeddingBag backward into [vocab, dim] on the daemon.
+  (def rt-embedding-bag-bwd ((sess RtSession)
+                             (grad-h i64)
+                             (vals-h i64)
+                             (offs-h i64)
+                             (w-opt (? i64))
+                             (vocab i64)
+                             (batch i64)
+                             (dim i64)
+                             (mode i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "EMBEDDING_BAG_BWD " (str grad-h) " " (str vals-h) " " (str offs-h) " "
+                     (if (null w-opt) "none" (str w-opt)) " "
+                     (str vocab) " " (str batch) " " (str dim) " " (str mode))
+                "rt-embedding-bag-bwd"))
+
+  ;; Converts jagged CSR [L, D] to padded dense [B, max-len, D].
+  (def rt-jagged-to-padded ((sess RtSession)
+                            (dtype any)
+                            (vals-h i64)
+                            (offs-h i64)
+                            (batch i64)
+                            (max-len i64)
+                            (dim i64)
+                            (pad-val any)) -> (pair sym any) (!io !net !try)
+    (let* ((dt (sym-or-str dtype))
+           (rv (format-scalar-val dt pad-val)))
+      (if (eq (car rv) 'err)
+        rv
+        (rt-rpc-i64 sess
+                    (cat "JAGGED_TO_PADDED " dt " " (str vals-h) " " (str offs-h) " "
+                         (str batch) " " (str max-len) " " (str dim) " " (cdr rv))
+                    "rt-jagged-to-padded"))))
+
+  ;; Converts padded dense [B, max-len, D] back to jagged CSR [L, D].
+  (def rt-padded-to-jagged ((sess RtSession)
+                            (dense-h i64)
+                            (offs-h i64)
+                            (batch i64)
+                            (max-len i64)
+                            (dim i64)
+                            (total-len i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "PADDED_TO_JAGGED " (str dense-h) " " (str offs-h) " "
+                     (str batch) " " (str max-len) " " (str dim) " " (str total-len))
+                "rt-padded-to-jagged"))
+
+  ;; Computes stable argsort along axis [outer, axis-len, inner].
+  (def rt-argsort ((sess RtSession)
+                   (in-h i64)
+                   (outer i64)
+                   (axis-len i64)
+                   (inner i64)
+                   (descending-p bool)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "ARGSORT " (str in-h) " " (str outer) " " (str axis-len) " "
+                     (str inner) " " (if descending-p "1" "0"))
+                "rt-argsort"))
+
+  ;; Computes binary-search bucket indices against sorted 1D boundaries.
+  (def rt-bucketize ((sess RtSession)
+                     (in-h i64)
+                     (bounds-h i64)
+                     (right-p bool)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "BUCKETIZE " (str in-h) " " (str bounds-h) " " (if right-p "1" "0"))
+                "rt-bucketize"))
+
+  ;; Deduplicates adjacent equal elements of a 1D tensor.
+  (def rt-unique-consecutive ((sess RtSession) (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess (cat "UNIQUE_CONSECUTIVE " (str in-h)) "rt-unique-consecutive"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Daemon-side compiled plans (PLAN_CREATE / PLAN_RUN / PLAN_FREE)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compiles an op sequence with p:<idx> inputs once on the daemon and returns (ok . plan-id).
+  (def rt-plan-create ((sess RtSession)
+                       (n-inputs i64)
+                       (out-regs (list i64))
+                       (op-lines (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((cs (count-ops-semi op-lines 0 nil))
+           (nops (car cs))
+           (has-semi (cdr cs))
+           (l1 (cat "INPUTS " (str n-inputs)))
+           (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+           (l3 (cat "NOPS " (str nops)))
+           (all-lines (cons l1 (cons l2 (cons l3 op-lines)))))
+      (cond
+        ((not has-semi)
+         (let ((joined (string-join all-lines ";")))
+           (cond
+             ((has-ctl-char-p joined)
+              (cons 'err "rt-plan-create: invalid control character in op line"))
+             ((fx<= (len joined) 2097152)
+              (let ((rr (rt-rpc-checked sess (cat "PLAN_CREATE_INLINE " joined))))
+                (if (eq (car rr) 'err) rr (parse-i64-res (cdr rr) "rt-plan-create"))))
+             (t
+              (let* ((body (cat (string-join all-lines "\n") "\n"))
+                     (rb (alloc-and-write-blob sess body)))
+                (if (eq (car rb) 'err)
+                  rb
+                  (let* ((blob-id (cdr rb))
+                         (rr (rt-rpc-checked sess (cat "PLAN_CREATE " blob-id))))
+                    (if (eq (car rr) 'err)
+                      (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id)))) rr)
+                      (parse-i64-res (cdr rr) "rt-plan-create")))))))))
+        ((has-ctl-char-p (string-join op-lines " "))
+         (cons 'err "rt-plan-create: invalid control character in op line"))
+        (t
+         (let* ((body (cat (string-join all-lines "\n") "\n"))
+                (rb (alloc-and-write-blob sess body)))
+           (if (eq (car rb) 'err)
+             rb
+             (let* ((blob-id (cdr rb))
+                    (rr (rt-rpc-checked sess (cat "PLAN_CREATE " blob-id))))
+               (if (eq (car rr) 'err)
+                 (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id)))) rr)
+                 (parse-i64-res (cdr rr) "rt-plan-create")))))))))
+
+  ;; Executes a precompiled daemon plan in a single compact RPC and returns (ok . (list handle)).
+  (def rt-plan-run ((sess RtSession)
+                    (plan-id i64)
+                    (in-hs (list i64))
+                    (donate-hs (list i64))) -> (pair sym any) (!io !net !try)
+    (let* ((ni (length in-hs))
+           (nd (length donate-hs))
+           (cmd (cat "PLAN_RUN " (str plan-id) " " (str ni)
+                     (if (fx> ni 0) (cat " " (join-ints in-hs " ")) "")
+                     " " (str nd)
+                     (if (fx> nd 0) (cat " " (join-ints donate-hs " ")) ""))))
+      (parse-batch-handles (rt-rpc-checked sess cmd))))
+
+  ;; Releases a daemon-side compiled plan.
+  (def rt-plan-free ((sess RtSession) (plan-id i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (cat "PLAN_FREE " (str plan-id)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
   ;; ---------------------------------------------------------------------------
   ;; Distributed process group and collective RPC wrappers (7 verbs)
   ;; ---------------------------------------------------------------------------
@@ -1347,6 +1506,30 @@
                 (cat "DIST_BROADCAST " (str pg-id) " " (str seq-num) " "
                      (str src-rank) " " (str in-h))
                 "rt-dist-broadcast"))
+
+  ;; Runs an equal-split AllToAll collective across all ranks in the process group.
+  (def rt-dist-all-to-all ((sess RtSession)
+                           (pg-id i64)
+                           (seq-num i64)
+                           (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_ALL_TO_ALL " (str pg-id) " " (str seq-num) " " (str in-h))
+                "rt-dist-all-to-all"))
+
+  ;; Runs a variable-split AllToAllv collective across all ranks in the process group.
+  (def rt-dist-all-to-all-v ((sess RtSession)
+                             (pg-id i64)
+                             (seq-num i64)
+                             (in-h i64)
+                             (send-splits (list i64))
+                             (recv-splits (list i64))) -> (pair sym any) (!io !net !try)
+    (let ((w (length send-splits)))
+      (if (not (fx= w (length recv-splits)))
+        (cons 'err "rt-dist-all-to-all-v: send-splits and recv-splits length mismatch")
+        (rt-rpc-i64 sess
+                    (cat "DIST_ALL_TO_ALL_V " (str pg-id) " " (str seq-num) " " (str in-h) " "
+                         (str w) " " (join-ints send-splits " ") " " (join-ints recv-splits " "))
+                    "rt-dist-all-to-all-v"))))
 
   ;; Executes an explicit ring barrier across all ranks in the process group.
   (def rt-dist-barrier ((sess RtSession)

@@ -679,6 +679,13 @@
         nil
         "M9_RECSYS_DLRM_OK"
         (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m9b_recsys_prod_test"
+        "tests/ml/m9b_recsys_prod_test.aln"
+        nil
+        "M9B_RECSYS_PROD_OK"
+        (ml-modes))
       (run-marker-check repo-dir
         "m9 example (examples/ml/train_dlrm.aln)"
         (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/train_dlrm.aln" "--run" "main")
