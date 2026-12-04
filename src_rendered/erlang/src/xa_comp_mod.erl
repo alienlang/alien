@@ -4243,9 +4243,8 @@ xa_par_flush_ir(Mod, Sst, Sdefs) ->
         true -> [Mod, Sst, Sdefs];
         false ->
             Opt = xa_peephole_for_mod(lists:reverse(Raw), Mod),
-            Nsst = xa_stream_add_ir(Opt, 0, Sst),
-            Nsdefs = xa_par_collect_str_defs(Opt, al_nth(1, Nsst), Sdefs),
-            [xa_par_reset_code(Mod), Nsst, Nsdefs]
+            Out = xa_par_stream_fn(Opt, Sst, Sdefs),
+            [xa_par_reset_code(Mod), al_car(Out), al_cdr(Out)]
     end.
 
 %% Compile and flush a batch of lifted lambdas inside a parallel chunk worker.
@@ -4529,7 +4528,10 @@ xa_par_preintern_node(Cur, Rem, Mod) ->
                     false -> case ((Name =:= "case") andalso (is_list(Tl) andalso Tl =/= [])) of
                         true -> Pr = xa_par_preintern_case_cls(al_cdr(Tl), Mod, al_cons(al_car(Tl), Rem)),
                         xa_par_preintern_loop(al_cdr(Pr), al_car(Pr));
-                        false -> xa_par_preintern_node(Hd, al_cons(Tl, Rem), Mod)
+                        false -> case is_atom(Hd) of
+                            true -> xa_par_preintern_node(Tl, Rem, Mod);
+                            false -> xa_par_preintern_node(Hd, al_cons(Tl, Rem), Mod)
+                        end
                     end
                 end;
                 false -> case (is_tuple(Cur) andalso element(1, Cur) =:= al_vec) of

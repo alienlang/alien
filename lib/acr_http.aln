@@ -187,6 +187,27 @@
       (504 "Gateway Timeout")
       (else "OK")))
 
+  ;; Returns a pre-formatted HTTP/1.1 status line for common status codes, or formats one on demand.
+  (def- format-status-line ((code i64)) -> str
+    (case code
+      (200 "HTTP/1.1 200 OK\r\n")
+      (201 "HTTP/1.1 201 Created\r\n")
+      (202 "HTTP/1.1 202 Accepted\r\n")
+      (204 "HTTP/1.1 204 No Content\r\n")
+      (301 "HTTP/1.1 301 Moved Permanently\r\n")
+      (302 "HTTP/1.1 302 Found\r\n")
+      (304 "HTTP/1.1 304 Not Modified\r\n")
+      (400 "HTTP/1.1 400 Bad Request\r\n")
+      (401 "HTTP/1.1 401 Unauthorized\r\n")
+      (403 "HTTP/1.1 403 Forbidden\r\n")
+      (404 "HTTP/1.1 404 Not Found\r\n")
+      (405 "HTTP/1.1 405 Method Not Allowed\r\n")
+      (413 "HTTP/1.1 413 Content Too Large\r\n")
+      (431 "HTTP/1.1 431 Request Header Fields Too Large\r\n")
+      (500 "HTTP/1.1 500 Internal Server Error\r\n")
+      (503 "HTTP/1.1 503 Service Unavailable\r\n")
+      (else (cat "HTTP/1.1 " (str code) " " (status-reason code) "\r\n"))))
+
   ;; Extracts an integer option from opts map or returns default-val.
   (def- opt-i64 (opts key (default-val i64)) -> i64
     (if (and (mapp opts) (has opts key))
@@ -197,6 +218,38 @@
   ;; ---------------------------------------------------------------------------
   ;; HTTP/1.1 Header & Framing Parser
   ;; ---------------------------------------------------------------------------
+
+  ;; Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target.
+  (def- eq-ci-slice-loop ((raw str) (lo i64) (target str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((b0 (char-code-at raw (fx+ lo i)))
+             (b (if (and (fx>= b0 65) (fx<= b0 90)) (fx+ b0 32) b0)))
+        (if (fx= b (char-code-at target i))
+          (eq-ci-slice-loop raw lo target (fx+ i 1) n)
+          nil))))
+
+  ;; Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively.
+  (def- eq-ci-slice-p ((raw str) (lo i64) (hi i64) (target str)) -> bool
+    (let ((n (len target)))
+      (and (fx= (fx- hi lo) n) (eq-ci-slice-loop raw lo target 0 n))))
+
+  ;; Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
+  (def- intern-header-name ((raw str) (lo i64) (hi i64)) -> str
+    (let ((n (fx- hi lo)))
+      (cond
+        ((fx= n 4) (if (eq-ci-slice-p raw lo hi "host") "host" (ascii-lower (sub raw lo hi))))
+        ((fx= n 6) (if (eq-ci-slice-p raw lo hi "accept") "accept" (ascii-lower (sub raw lo hi))))
+        ((fx= n 10)
+         (cond
+           ((eq-ci-slice-p raw lo hi "connection") "connection")
+           ((eq-ci-slice-p raw lo hi "user-agent") "user-agent")
+           (t (ascii-lower (sub raw lo hi)))))
+        ((fx= n 12) (if (eq-ci-slice-p raw lo hi "content-type") "content-type" (ascii-lower (sub raw lo hi))))
+        ((fx= n 14) (if (eq-ci-slice-p raw lo hi "content-length") "content-length" (ascii-lower (sub raw lo hi))))
+        ((fx= n 15) (if (eq-ci-slice-p raw lo hi "accept-encoding") "accept-encoding" (ascii-lower (sub raw lo hi))))
+        ((fx= n 17) (if (eq-ci-slice-p raw lo hi "transfer-encoding") "transfer-encoding" (ascii-lower (sub raw lo hi))))
+        (t (ascii-lower (sub raw lo hi))))))
 
   ;; Parses header lines from raw[pos..n) into a map with lowercased header names.
   (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc map)) -> map
@@ -210,30 +263,53 @@
           (let ((colon (bytes-find-byte raw pos 58)))
             (if (or (fx< colon 0) (fx>= colon eol))
               (parse-headers-loop raw next-pos n acc)
-              (let* ((k (ascii-lower (trim-ows (sub raw pos colon))))
-                     (v (trim-ows (sub raw (fx+ colon 1) eol)))
-                     (acc1
-                       (cond
-                         ((fx= (len k) 0) acc)
-                         ((has acc k) (put acc k (cat (get acc k) ", " v)))
-                         (t (put acc k v)))))
-                (parse-headers-loop raw next-pos n acc1))))))))
+              (let* ((klo (trim-left-idx raw pos colon))
+                     (khi (trim-right-idx raw klo colon)))
+                (if (fx<= khi klo)
+                  (parse-headers-loop raw next-pos n acc)
+                  (let* ((k (intern-header-name raw klo khi))
+                         (vlo (trim-left-idx raw (fx+ colon 1) eol))
+                         (vhi (trim-right-idx raw vlo eol))
+                         (v (if (fx< vlo vhi) (sub raw vlo vhi) ""))
+                         (acc1 (if (has acc k)
+                                 (put acc k (cat (get acc k) ", " v))
+                                 (put acc k v))))
+                    (parse-headers-loop raw next-pos n acc1))))))))))
 
-  ;; Parses an HTTP/1.1 request line into (list 'ok method path query version) or (cons 'err msg).
-  (def- parse-request-line ((line str))
-    (let* ((n (len line))
-           (sp1 (bytes-find-byte line 0 32)))
-      (if (fx<= sp1 0)
+  ;; Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
+  (def- intern-method ((raw str) (lo i64) (hi i64)) -> str
+    (let ((n (fx- hi lo)))
+      (cond
+        ((and (fx= n 3) (string-eq-at raw lo "GET")) "GET")
+        ((and (fx= n 4) (string-eq-at raw lo "POST")) "POST")
+        ((and (fx= n 4) (string-eq-at raw lo "HEAD")) "HEAD")
+        ((and (fx= n 3) (string-eq-at raw lo "PUT")) "PUT")
+        ((and (fx= n 6) (string-eq-at raw lo "DELETE")) "DELETE")
+        (t (sub raw lo hi)))))
+
+  ;; Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
+  (def- intern-version ((raw str) (lo i64) (hi i64)) -> str
+    (let ((n (fx- hi lo)))
+      (cond
+        ((and (fx= n 8) (string-eq-at raw lo "HTTP/1.1")) "HTTP/1.1")
+        ((and (fx= n 8) (string-eq-at raw lo "HTTP/1.0")) "HTTP/1.0")
+        (t (sub raw lo hi)))))
+
+  ;; Parses an HTTP/1.1 request line from raw[0..n) into (list 'ok method path query version) or (cons 'err msg).
+  (def- parse-request-line-range ((raw str) (n i64))
+    (let ((sp1 (bytes-find-byte raw 0 32)))
+      (if (or (fx<= sp1 0) (fx>= sp1 n))
         (cons 'err "bad request line")
-        (let ((sp2 (bytes-find-byte line (fx+ sp1 1) 32)))
+        (let ((sp2 (bytes-find-byte raw (fx+ sp1 1) 32)))
           (if (or (fx<= sp2 (fx+ sp1 1)) (fx>= (fx+ sp2 1) n))
             (cons 'err "bad request line")
-            (let* ((method (sub line 0 sp1))
-                   (target (sub line (fx+ sp1 1) sp2))
-                   (version (sub line (fx+ sp2 1) n))
-                   (qidx (bytes-find-byte target 0 63))
-                   (path (if (fx>= qidx 0) (sub target 0 qidx) target))
-                   (query (if (fx>= qidx 0) (sub target (fx+ qidx 1) (len target)) "")))
+            (let* ((method (intern-method raw 0 sp1))
+                   (tlo (fx+ sp1 1))
+                   (qidx (bytes-find-byte raw tlo 63))
+                   (has-q (and (fx>= qidx tlo) (fx< qidx sp2)))
+                   (path (if has-q (sub raw tlo qidx) (sub raw tlo sp2)))
+                   (query (if has-q (sub raw (fx+ qidx 1) sp2) ""))
+                   (version (intern-version raw (fx+ sp2 1) n)))
               (list 'ok method path query version)))))))
 
   ;; Parses an HTTP/1.1 status line into (list 'ok version status-i64 reason) or (cons 'err msg).
@@ -259,9 +335,11 @@
   (def- should-keep-alive-p ((version str) (headers map)) -> bool
     (let ((conn (if (has headers "connection") (get headers "connection") "")))
       (cond
-        ((and (fx> (len conn) 0) (str-contains-ci conn "close")) nil)
-        ((equal version "HTTP/1.0")
-         (and (fx> (len conn) 0) (str-contains-ci conn "keep-alive")))
+        ((fx= (len conn) 0) (not (equal version "HTTP/1.0")))
+        ((or (equal conn "keep-alive") (equal conn "Keep-Alive")) t)
+        ((or (equal conn "close") (equal conn "Close")) nil)
+        ((str-contains-ci conn "close") nil)
+        ((equal version "HTTP/1.0") (str-contains-ci conn "keep-alive"))
         (t t))))
 
   ;; ---------------------------------------------------------------------------
@@ -271,27 +349,35 @@
   ;; Reads bytes from fd until "\r\n\r\n" is found (bounded by max-bytes), returning
   ;; (list 'ok header-block rest-buf) or (cons err-tag detail).
   (def- read-header-block ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64) (scan-from i64)) !io
-    (let ((idx (string-find buf "\r\n\r\n" scan-from)))
-      (if (fx>= idx 0)
-        (if (fx> idx max-bytes)
-          (cons 'too-large "header too large")
-          (list 'ok (sub buf 0 idx) (sub buf (fx+ idx 4) (len buf))))
-        (let ((blen (len buf)))
-          (if (fx>= blen (fx+ max-bytes 4))
-            (cons 'too-large "header too large")
-            (let* ((rem (fx- (fx+ max-bytes 4) blen))
-                   (want (if (fx< rem 4096) rem 4096))
-                   (chunk (net/acr-tcp-read fd want timeout-ms)))
-              (cond
-                ((null chunk) (cons 'timeout "header read timeout"))
-                ((fx= (len chunk) 0)
-                 (if (fx= blen 0)
-                   (cons 'eof "clean eof")
-                   (cons 'eof-partial "unexpected eof in headers")))
-                (t
-                 (let ((next-buf (if (fx= blen 0) chunk (cat buf chunk)))
-                       (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
-                   (read-header-block fd next-buf max-bytes timeout-ms next-scan))))))))))
+    (let ((blen (len buf)))
+      (if (fx= blen 0)
+        (let* ((rem (fx+ max-bytes 4))
+               (want (if (fx< rem 4096) rem 4096))
+               (chunk (net/acr-tcp-read fd want timeout-ms)))
+          (cond
+            ((null chunk) (cons 'timeout "header read timeout"))
+            ((fx= (len chunk) 0) (cons 'eof "clean eof"))
+            (t (read-header-block fd chunk max-bytes timeout-ms 0))))
+        (let ((idx (string-find buf "\r\n\r\n" scan-from)))
+          (cond
+            ((fx>= idx 0)
+             (if (fx> idx max-bytes)
+               (cons 'too-large "header too large")
+               (let ((after (fx+ idx 4)))
+                 (list 'ok (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
+            ((fx>= blen (fx+ max-bytes 4))
+             (cons 'too-large "header too large"))
+            (t
+             (let* ((rem (fx- (fx+ max-bytes 4) blen))
+                    (want (if (fx< rem 4096) rem 4096))
+                    (chunk (net/acr-tcp-read fd want timeout-ms)))
+               (cond
+                 ((null chunk) (cons 'timeout "header read timeout"))
+                 ((fx= (len chunk) 0) (cons 'eof-partial "unexpected eof in headers"))
+                 (t
+                  (let ((next-buf (cat buf chunk))
+                        (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
+                    (read-header-block fd next-buf max-bytes timeout-ms next-scan)))))))))))
 
   ;; Reads remaining bytes into reversed chunk list until exactly want bytes are collected.
   (def- read-exact-loop ((fd i64) (want i64) (got i64) (timeout-ms i64) (chunks list)) !io
@@ -410,19 +496,6 @@
   (def acr-http-text ((status i64) (body str)) -> map
     (acr-http-response status (map "content-type" "text/plain; charset=utf-8") body))
 
-  ;; Returns t if headers map contains any key matching lower-name case-insensitively.
-  (def- has-header-ci-loop ((hdrs map) (keys list) (lower-name str)) -> bool
-    (cond
-      ((null keys) nil)
-      ((equal (ascii-lower (str (car keys))) lower-name) t)
-      (t (has-header-ci-loop hdrs (cdr keys) lower-name))))
-
-  ;; Checks whether headers map contains a header name case-insensitively.
-  (def- has-header-ci ((hdrs map) (lower-name str)) -> bool
-    (if (mapp hdrs)
-      (has-header-ci-loop hdrs (map-keys hdrs) lower-name)
-      nil))
-
   ;; Strip CR/LF bytes from header names/values to prevent HTTP response splitting / CRLF injection.
   (def- strip-crlf-loop ((s str) (i i64) (n i64) (acc list)) -> str
     (if (fx>= i n)
@@ -438,16 +511,22 @@
       s
       (strip-crlf-loop s 0 (len s) nil)))
 
-  ;; Serializes a headers map into reversed "Name: Value\r\n" string chunks.
-  (def- format-headers-loop ((hdrs map) (keys list) (acc list)) -> list
+  ;; Serializes a headers map into reversed "Name: Value\r\n" chunks while tracking standard header presence.
+  ;; Returns (list chunks has-cl has-conn has-te has-host).
+  (def- format-headers-tracked ((hdrs map) (keys list) (acc list) (has-cl bool) (has-conn bool) (has-te bool) (has-host bool)) -> list
     (if (null keys)
-      acc
+      (list acc has-cl has-conn has-te has-host)
       (let* ((k (car keys))
              (ks (sanitize-hdr-str (str k)))
-             (vs (sanitize-hdr-str (str (get hdrs k)))))
-        (format-headers-loop hdrs (cdr keys) (cons (cat ks ": " vs "\r\n") acc)))))
+             (vs (sanitize-hdr-str (str (get hdrs k))))
+             (klen (len ks))
+             (cl1 (or has-cl (and (fx= klen 14) (eq-ci-slice-p ks 0 14 "content-length"))))
+             (cn1 (or has-conn (and (fx= klen 10) (eq-ci-slice-p ks 0 10 "connection"))))
+             (te1 (or has-te (and (fx= klen 17) (eq-ci-slice-p ks 0 17 "transfer-encoding"))))
+             (hs1 (or has-host (and (fx= klen 4) (eq-ci-slice-p ks 0 4 "host")))))
+        (format-headers-tracked hdrs (cdr keys) (cons (cat ks ": " vs "\r\n") acc) cl1 cn1 te1 hs1))))
 
-  ;; Serializes and writes a complete non-chunked HTTP/1.1 response to fd.
+  ;; Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
   (def- write-http-response ((fd i64) (resp map) (keep-alive bool) (timeout-ms i64)) -> bool !io
     (let* ((status (if (has resp ':status) (get resp ':status) 200))
            (hdrs (if (and (has resp ':headers) (mapp (get resp ':headers)))
@@ -456,18 +535,29 @@
            (body (if (and (has resp ':body) (stringp (get resp ':body)))
                    (get resp ':body)
                    ""))
-           (status-line (cat "HTTP/1.1 " (str status) " " (status-reason status) "\r\n"))
-           (h1 (format-headers-loop hdrs (map-keys hdrs) (list status-line)))
-           (h2 (if (has-header-ci hdrs "content-length")
-                 h1
-                 (cons (cat "content-length: " (str (len body)) "\r\n") h1)))
-           (h3 (if (has-header-ci hdrs "connection")
-                 h2
-                 (cons (if keep-alive "connection: keep-alive\r\n" "connection: close\r\n") h2)))
-           (parts (if (fx> (len body) 0)
-                    (cons body (cons "\r\n" h3))
-                    (cons "\r\n" h3)))
-           (wire (bytes-concat (reverse parts)))
+           (status-line (format-status-line status))
+           (hlen (len hdrs))
+           (conn-hdr (if keep-alive "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n"))
+           (wire
+             (cond
+               ((fx= hlen 0)
+                (cat status-line "content-length: " (str (len body)) "\r\n" conn-hdr body))
+               ((and (fx= hlen 1) (has hdrs "content-type"))
+                (cat status-line "content-type: " (sanitize-hdr-str (str (get hdrs "content-type")))
+                     "\r\ncontent-length: " (str (len body)) "\r\n" conn-hdr body))
+               (t
+                (let* ((ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil))
+                       (h1 (nth 0 ft))
+                       (has-cl (nth 1 ft))
+                       (has-conn (nth 2 ft))
+                       (h2 (if has-cl h1 (cons (cat "content-length: " (str (len body)) "\r\n") h1)))
+                       (h3 (if has-conn
+                             h2
+                             (cons (if keep-alive "connection: keep-alive\r\n" "connection: close\r\n") h2)))
+                       (parts (if (fx> (len body) 0)
+                                (cons body (cons "\r\n" h3))
+                                (cons "\r\n" h3))))
+                  (bytes-concat (reverse parts))))))
            (nw (net/acr-tcp-write fd wire timeout-ms)))
       (and (not (null nw)) (fx= nw (len wire)))))
 
@@ -479,12 +569,13 @@
            (ka (if (and is-req (has req-or-fd ':keep-alive)) (get req-or-fd ':keep-alive) nil))
            (tmo (if (and is-req (has req-or-fd ':write-timeout-ms)) (get req-or-fd ':write-timeout-ms) 15000))
            (hdrs (if (mapp headers) headers (map)))
-           (status-line (cat "HTTP/1.1 " (str status) " " (status-reason status) "\r\n"))
-           (h1 (format-headers-loop hdrs (map-keys hdrs) (list status-line)))
-           (h2 (if (has-header-ci hdrs "transfer-encoding")
-                 h1
-                 (cons "transfer-encoding: chunked\r\n" h1)))
-           (h3 (if (has-header-ci hdrs "connection")
+           (status-line (format-status-line status))
+           (ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil))
+           (h1 (nth 0 ft))
+           (has-conn (nth 2 ft))
+           (has-te (nth 3 ft))
+           (h2 (if has-te h1 (cons "transfer-encoding: chunked\r\n" h1)))
+           (h3 (if has-conn
                  h2
                  (cons (if ka "connection: keep-alive\r\n" "connection: close\r\n") h2)))
            (wire (bytes-concat (reverse (cons "\r\n" h3))))
@@ -578,9 +669,9 @@
                (rest0 (nth 2 hr))
                (hblen (len hdr-block))
                (first-crlf (string-find hdr-block "\r\n" 0))
-               (rline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
+               (rline-end (if (fx>= first-crlf 0) first-crlf hblen))
                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
-               (rl (parse-request-line rline)))
+               (rl (parse-request-line-range hdr-block rline-end)))
           (if (not (eq (car rl) 'ok))
             (cons 'bad-request (cdr rl))
             (let* ((method (nth 1 rl))
@@ -669,19 +760,23 @@
 
   ;; Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
   ;; and immediately closes any client fd whose connection actor crashed before normal cleanup.
-  (def- conn-reaper-loop ((handler any) (cfg map) (active map)) (!io !actors !dyn)
+  (def- conn-reaper-loop ((handler any) (cfg map) (reaper-self pid) (active map)) (!io !actors !dyn)
     (let ((msg (recv)))
       (cond
-        ((and (pairp msg) (eq (car msg) 'accept))
-         (let* ((cfd (nth 1 msg))
-                (reaper-self (self))
+        ((and (numberp msg) (not (f64p msg)))
+         (let* ((cfd msg)
                 (cpid (spawn (lambda () (conn-actor cfd handler cfg reaper-self)) nil)))
            (monitor cpid)
-           (conn-reaper-loop handler cfg (put active cpid cfd))))
+           (conn-reaper-loop handler cfg reaper-self (put active cpid cfd))))
+        ((and (pairp msg) (eq (car msg) 'accept))
+         (let* ((cfd (nth 1 msg))
+                (cpid (spawn (lambda () (conn-actor cfd handler cfg reaper-self)) nil)))
+           (monitor cpid)
+           (conn-reaper-loop handler cfg reaper-self (put active cpid cfd))))
         ((and (pairp msg) (eq (car msg) 'closed))
          (let* ((cpid (nth 1 msg))
                 (next-active (if (has active cpid) (del active cpid) active)))
-           (conn-reaper-loop handler cfg next-active)))
+           (conn-reaper-loop handler cfg reaper-self next-active)))
         ((and (pairp msg) (eq (car msg) 'down))
          (let ((cpid (nth 1 msg))
                (reason (nth 2 msg)))
@@ -690,19 +785,19 @@
                (if (not (eq reason 'normal))
                  (net/acr-tcp-close (get active cpid))
                  nil)
-               (conn-reaper-loop handler cfg (del active cpid)))
-             (conn-reaper-loop handler cfg active))))
+               (conn-reaper-loop handler cfg reaper-self (del active cpid)))
+             (conn-reaper-loop handler cfg reaper-self active))))
         ((and (pairp msg) (eq (car msg) 'stop))
-         (send (nth 1 msg) (list 'reaper-stopped (self)))
+         (send (nth 1 msg) (list 'reaper-stopped reaper-self))
          'stopped)
         (t
-         (conn-reaper-loop handler cfg active)))))
+         (conn-reaper-loop handler cfg reaper-self active)))))
 
   ;; Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
   (def- accept-loop-actor ((lfd i64) (reaper pid) (poll-ms i64)) (!io !actors)
     (let ((cfd (net/acr-tcp-accept lfd poll-ms)))
       (if (not (null cfd))
-        (send reaper (list 'accept cfd))
+        (send reaper cfd)
         nil)
       (accept-loop-actor lfd reaper poll-ms)))
 
@@ -720,7 +815,7 @@
                          ':max-body-bytes (opt-i64 opts ':max-body-bytes 16777216)
                          ':max-keep-alive-requests (opt-i64 opts ':max-keep-alive-requests 1000)))
                (poll-ms (opt-i64 opts ':accept-poll-ms 200))
-               (reaper (spawn (lambda () (conn-reaper-loop handler cfg (map))) nil))
+               (reaper (spawn (lambda () (conn-reaper-loop handler cfg (self) (map))) nil))
                (specs (list (list 'http-listener accept-loop-actor (list lfd reaper poll-ms))))
                (sup-pid (sup/start-supervisor-opts 'one-for-one specs 100 60))
                (_ready (recv-match
@@ -819,14 +914,18 @@
                (req-body (if (stringp body) body ""))
                (req-path (if (and (stringp path) (fx> (len path) 0)) path "/"))
                (req-line (cat method " " req-path " HTTP/1.1\r\n"))
-               (h1 (format-headers-loop hdrs (map-keys hdrs) (list req-line)))
-               (h2 (if (has-header-ci hdrs "host")
+               (ft (format-headers-tracked hdrs (map-keys hdrs) (list req-line) nil nil nil nil))
+               (h1 (nth 0 ft))
+               (has-cl (nth 1 ft))
+               (has-conn (nth 2 ft))
+               (has-host (nth 4 ft))
+               (h2 (if has-host
                      h1
                      (cons (cat "Host: " host ":" (str port) "\r\n") h1)))
-               (h3 (if (has-header-ci hdrs "connection")
+               (h3 (if has-conn
                      h2
                      (cons "Connection: close\r\n" h2)))
-               (h4 (if (or (has-header-ci hdrs "content-length")
+               (h4 (if (or has-cl
                            (and (fx= (len req-body) 0)
                                 (or (equal method "GET") (equal method "HEAD"))))
                      h3

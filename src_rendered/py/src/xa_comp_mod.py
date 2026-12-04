@@ -3604,9 +3604,8 @@ def xa_par_flush_ir(mod, sst, sdefs):
         return [mod, sst, sdefs]
     else:
         opt = xa_peephole_for_mod(reverse(raw), mod)
-        nsst = xa_stream_add_ir(opt, 0, sst)
-        nsdefs = xa_par_collect_str_defs(opt, nth(1, nsst), sdefs)
-        return [xa_par_reset_code(mod), nsst, nsdefs]
+        out = xa_par_stream_fn(opt, sst, sdefs)
+        return [xa_par_reset_code(mod), head(out), tail(out)]
 
 # Compile and flush a batch of lifted lambdas inside a parallel chunk worker.
 def xa_par_lam_batch(lams, mod, sst, sdefs):
@@ -3836,6 +3835,8 @@ def xa_par_preintern_node(cur, rem, mod):
         elif (al_equal(name, "case") and pairp(tl)):
             pr = xa_par_preintern_case_cls(tail(tl), mod, cons(head(tl), rem))
             return xa_par_preintern_loop(tail(pr), head(pr))
+        elif symbolp(hd):
+            return xa_par_preintern_node(tl, rem, mod)
         else:
             return xa_par_preintern_node(hd, cons(tl, rem), mod)
     elif vecp(cur):

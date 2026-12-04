@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 65 fns, 0 structs | 31 effectful]
+// [Alien pure view (rust) | 70 fns, 0 structs | 31 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -872,8 +872,93 @@ pub mod acr_net {
         }
     }
 
+    /// Parse one hexadecimal value in s[pos..end) into an i64.
+    // local
+    fn dns_parse_hex_val(s: String, pos: i64, end: i64, acc: i64) -> i64 {
+        if (pos >= end) {
+            acc
+        } else {
+            let c = al_at(s, pos);
+            let d = (if ((c >= 48) && (c <= 57)) { al_wrap((c - 48)) } else { (if ((c >= 97) && (c <= 102)) { al_wrap((c - 87)) } else { al_wrap((c - 55)) }) });
+            dns_parse_hex_val(s, al_wrap((pos + 1)), end, (al_wrap((acc << 4)) | d))
+        }
+    }
+
+    /// Prepend n zero 16-bit words onto acc.
+    // local
+    fn dns_prepend_zeros(n: i64, acc: Vec<i64>) -> Vec<i64> {
+        if (n <= 0) {
+            acc
+        } else {
+            dns_prepend_zeros(al_wrap((n - 1)), cons(0, acc))
+        }
+    }
+
+    /// Parse a dotted-decimal IPv4 tail starting at pos into two 16-bit big-endian words.
+    // local
+    fn dns_parse_ipv4_words(s: String, pos: i64, n: i64) -> Vec<i64> {
+        let r0 = ipv4_parse_oct(s, pos, n, 0, 0);
+        let r1 = ipv4_parse_oct(s, al_wrap((head(r0) + 1)), n, 0, 0);
+        let r2 = ipv4_parse_oct(s, al_wrap((head(r1) + 1)), n, 0, 0);
+        let r3 = ipv4_parse_oct(s, al_wrap((head(r2) + 1)), n, 0, 0);
+        vec![(al_wrap((tail(r0) << 8)) | tail(r1)), (al_wrap((tail(r2) << 8)) | tail(r3))]
+    }
+
+    /// Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev).
+    // local
+    fn dns_parse_ipv6_groups(s: String, pos: i64, n: i64, in_tail: bool, head_2: Vec<i64>, tail_2: Vec<i64>) -> Val {
+        if (pos >= n) {
+            cons(head_2, tail_2)
+        } else {
+            let r = ipv6_scan_hex(s, pos, n, 0);
+            let npos = head(r);
+            if ((npos < n) && (al_at(s, npos) == 46)) {
+                let ws = dns_parse_ipv4_words(s, pos, n);
+                let w0 = nth(0, ws);
+                let w1 = nth(1, ws);
+                if al_truthy(in_tail) {
+                    cons(head_2, cons(w1, cons(w0, tail_2)))
+                } else {
+                    cons(cons(w1, cons(w0, head_2)), tail_2)
+                }
+            } else {
+                let w = dns_parse_hex_val(s, pos, npos, 0);
+                let head1 = (if al_truthy(in_tail) { head_2 } else { cons(w, head_2) });
+                let tail1 = (if al_truthy(in_tail) { cons(w, tail_2) } else { tail_2 });
+                if (npos >= n) {
+                    cons(head1, tail1)
+                } else if ((al_wrap((npos + 1)) < n) && (al_at(s, al_wrap((npos + 1))) == 58)) {
+                    dns_parse_ipv6_groups(s, al_wrap((npos + 2)), n, true, head1, tail1)
+                } else {
+                    dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
+                }
+            }
+        }
+    }
+
+    /// Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6.
+    // local
+    fn dns_canonical_ip(ip: String) -> String {
+        if (!al_truthy(ipv6_literal_p(ip))) {
+            ip
+        } else {
+            let n = ip.len();
+            let starts_dc = ((n >= 2) && ((al_at(ip, 0) == 58) && (al_at(ip, 1) == 58)));
+            let parsed = if al_truthy(starts_dc) {
+                dns_parse_ipv6_groups(ip, 2, n, true, None, None)
+            } else {
+                dns_parse_ipv6_groups(ip, 0, n, None, None, None)
+            };
+            let head_2 = reverse(head(parsed));
+            let tail_2 = reverse(tail(parsed));
+            let zcnt = al_wrap((8 - al_wrap((head_2.len() + tail_2.len()))));
+            let ws = append(head_2, dns_prepend_zeros(zcnt, tail_2));
+            let br = dns_ipv6_best_run(ws, 0, -1, 0, -1, 0);
+            dns_fmt_ipv6_loop(ws, 0, head(br), tail(br), None)
+        }
+    }
+
     /// Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-    /// Wait for a matching DNS response from server-ip:server-port until deadline-ns.
     // local
     // !caps: !io
     fn dns_recv_loop(fd: i64, txid: i64, qtype: i64, server_ip: String, server_port: i64, deadline_ns: i64) -> Vec<String> {
@@ -916,6 +1001,7 @@ pub mod acr_net {
         if pkt.is_none() {
             None
         } else {
+            let canon_srv = dns_canonical_ip(server_ip);
             let bind_host = (if al_truthy(ipv6_literal_p(server_ip)) { "::" } else { "0.0.0.0" });
             let bp = acr_udp_bind(bind_host, 0);
             if bp.is_none() {
@@ -927,7 +1013,7 @@ pub mod acr_net {
                     acr_udp_close(fd);
                     None
                 } else {
-                    let res = dns_recv_loop(fd, txid, qtype, server_ip, server_port, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))));
+                    let res = dns_recv_loop(fd, txid, qtype, canon_srv, server_port, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))));
                     acr_udp_close(fd);
                     res
                 }

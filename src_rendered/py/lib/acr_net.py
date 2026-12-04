@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 65 fns, 0 structs | 31 effectful]
+# [Alien pure view (python) | 70 fns, 0 structs | 31 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -772,8 +772,84 @@ def acr_net__dns_parse_response(pkt: str, expected_txid: int, want_qtype: int):
             else:
                 return cons(sym("ok"), acr_net__dns_parse_answers(pkt, aoff, plen, ancount, want_qtype, None))
 
+# Parse one hexadecimal value in s[pos..end) into an i64.
+# local
+def acr_net__dns_parse_hex_val(s: str, pos: int, end: int, acc: int) -> int:
+    if (pos >= end):
+        return acc
+    else:
+        c = al_at(s, pos)
+        d = (al_wrap((c - 48)) if ((c >= 48) and (c <= 57)) else (al_wrap((c - 87)) if ((c >= 97) and (c <= 102)) else al_wrap((c - 55))))
+        return acr_net__dns_parse_hex_val(s, al_wrap((pos + 1)), end, (al_wrap((acc << 4)) | d))
+
+# Prepend n zero 16-bit words onto acc.
+# local
+def acr_net__dns_prepend_zeros(n: int, acc: list[int]) -> list[int]:
+    if (n <= 0):
+        return acc
+    else:
+        return acr_net__dns_prepend_zeros(al_wrap((n - 1)), cons(0, acc))
+
+# Parse a dotted-decimal IPv4 tail starting at pos into two 16-bit big-endian words.
+# local
+def acr_net__dns_parse_ipv4_words(s: str, pos: int, n: int) -> list[int]:
+    r0 = acr_net__ipv4_parse_oct(s, pos, n, 0, 0)
+    r1 = acr_net__ipv4_parse_oct(s, al_wrap((head(r0) + 1)), n, 0, 0)
+    r2 = acr_net__ipv4_parse_oct(s, al_wrap((head(r1) + 1)), n, 0, 0)
+    r3 = acr_net__ipv4_parse_oct(s, al_wrap((head(r2) + 1)), n, 0, 0)
+    return [(al_wrap((tail(r0) << 8)) | tail(r1)), (al_wrap((tail(r2) << 8)) | tail(r3))]
+
+# Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev).
+# local
+def acr_net__dns_parse_ipv6_groups(s: str, pos: int, n: int, in_tail: bool, head_2: list[int], tail_2: list[int]):
+    if (pos >= n):
+        return cons(head_2, tail_2)
+    else:
+        r = acr_net__ipv6_scan_hex(s, pos, n, 0)
+        npos = head(r)
+        if ((npos < n) and al_num_eq(al_at(s, npos), 46)):
+            ws = acr_net__dns_parse_ipv4_words(s, pos, n)
+            w0 = nth(0, ws)
+            w1 = nth(1, ws)
+            if al_truthy(in_tail):
+                return cons(head_2, cons(w1, cons(w0, tail_2)))
+            else:
+                return cons(cons(w1, cons(w0, head_2)), tail_2)
+        else:
+            w = acr_net__dns_parse_hex_val(s, pos, npos, 0)
+            head1 = (head_2 if al_truthy(in_tail) else cons(w, head_2))
+            tail1 = (cons(w, tail_2) if al_truthy(in_tail) else tail_2)
+            if (npos >= n):
+                return cons(head1, tail1)
+            elif ((al_wrap((npos + 1)) < n) and al_num_eq(al_at(s, al_wrap((npos + 1))), 58)):
+                return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 2)), n, True, head1, tail1)
+            else:
+                return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
+
+# Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6.
+# local
+def acr_net__dns_canonical_ip(ip: str) -> str:
+    if (not al_truthy(acr_net__ipv6_literal_p(ip))):
+        return ip
+    else:
+        n = al_len(ip)
+        starts_dc = (
+            al_bool((n >= 2)) and
+            (al_bool(al_num_eq(al_at(ip, 0), 58)) and al_bool(al_num_eq(al_at(ip, 1), 58)))
+        )
+        parsed = (
+            acr_net__dns_parse_ipv6_groups(ip, 2, n, True, None, None)
+            if al_truthy(starts_dc)
+            else acr_net__dns_parse_ipv6_groups(ip, 0, n, None, None, None)
+        )
+        head_2 = reverse(head(parsed))
+        tail_2 = reverse(tail(parsed))
+        zcnt = al_wrap((8 - al_wrap((al_len(head_2) + al_len(tail_2)))))
+        ws = append(head_2, acr_net__dns_prepend_zeros(zcnt, tail_2))
+        br = acr_net__dns_ipv6_best_run(ws, 0, -1, 0, -1, 0)
+        return acr_net__dns_fmt_ipv6_loop(ws, 0, head(br), tail(br), None)
+
 # Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-# Wait for a matching DNS response from server-ip:server-port until deadline-ns.
 # local
 # !caps: !io
 def acr_net__dns_recv_loop(fd: int, txid: int, qtype: int, server_ip: str, server_port: int, deadline_ns: int) -> list[str]:
@@ -811,6 +887,7 @@ def acr_net__acr_dns_query_server(host: str, server_ip: str, server_port: int, q
     if (pkt is None):
         return None
     else:
+        canon_srv = acr_net__dns_canonical_ip(server_ip)
         bind_host = ("::" if al_truthy(acr_net__ipv6_literal_p(server_ip)) else "0.0.0.0")
         bp = acr_net__acr_udp_bind(bind_host, 0)
         if (bp is None):
@@ -822,7 +899,7 @@ def acr_net__acr_dns_query_server(host: str, server_ip: str, server_port: int, q
                 acr_net__acr_udp_close(fd)
                 return None
             else:
-                res = acr_net__dns_recv_loop(fd, txid, qtype, server_ip, server_port, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))))
+                res = acr_net__dns_recv_loop(fd, txid, qtype, canon_srv, server_port, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))))
                 acr_net__acr_udp_close(fd)
                 return res
 
