@@ -1,0 +1,67 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R12 parity: subtag-exact raw-struct <struct>-p and match, raw-struct length/elt eval parity,
+;; polymorphic !e return-type instantiation, and exact-slot tuple vec-get-or typing with a nil default.
+(struct RawF (x f64) (y f64))
+(struct RawI (a i64) (b i64))
+(struct Raw4 (a f64) (b f64) (c f64) (d f64))
+(struct Raw1 (a i64))
+(struct BoxS (a i64) (s str))
+
+;; Dynamic opaque identity preventing constant folding of forged test vectors.
+(def dyn-id (x) x)
+
+;; Exercises flow-sensitive rawf-p narrowing followed by rawf-x without crashing on forged vectors.
+(def safe-rawf-x ((v any)) -> f64
+  (if (rawf-p v) (rawf-x v) -9.0))
+
+;; Exercises flow-sensitive rawi-p narrowing followed by rawi-a without crashing on forged vectors.
+(def safe-rawi-a ((v any)) -> i64
+  (if (rawi-p v) (rawi-a v) -9))
+
+;; Matches raw-f64, raw-i64, and boxed structs while rejecting forged vectors.
+(def match-structs ((v any)) -> f64
+  (match v
+    ((RawF x y) (f64+ x y))
+    ((RawI a b) (f64 (+ a b)))
+    ((BoxS a s) (f64 (+ a (len s))))
+    (_ -1.0)))
+
+;; Effect-polymorphic identity forwarding a function with its own effect variable.
+(def (id-fn !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) (!e !dyn) f)
+
+;; Polymorphic caller preserving its own !e through id-fn.
+(def (pass-fn !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) (!e !dyn)
+  (id-fn f))
+
+;; Pure helper passed through polymorphic id-fn.
+(def inc1 ((x i64)) -> i64 (+ x 1))
+
+;; Tuple vec-get-or with a nil default types to the exact i64 slot; the redundant null check stays valid.
+(def tup-opt-add ((tp (tuple i64 str))) -> i64
+  (let ((v (vec-get-or tp 0 nil)))
+    (if (null v) 0 (+ v 1))))
+
+;; Entrypoint verifying all R12 fixes identically across all 8 modes.
+(def main () !dyn
+  (let* ((rf (make-rawf 1.5 2.5))
+         (ri (make-rawi 10 20))
+         (r4 (dyn-id (make-raw4 1.0 2.0 3.0 4.0)))
+         (r1 (dyn-id (make-raw1 77)))
+         (bs (make-boxs 5 "hi"))
+         (frf (dyn-id (vec '__struct_rawf "bad1" "bad2")))
+         (fri (dyn-id (vec '__struct_rawi "bad1" "bad2")))
+         (frf-num (dyn-id (vec '__struct_rawf 1.5 2.5)))
+         (fri-num (dyn-id (vec '__struct_rawi 10 20)))
+         (f-pure (pass-fn inc1)))
+    (list
+      (rawf-p rf) (rawf-p frf) (rawf-p frf-num)
+      (rawi-p ri) (rawi-p fri) (rawi-p fri-num)
+      (boxs-p bs) (boxs-p rf)
+      (safe-rawf-x rf) (safe-rawf-x frf-num)
+      (safe-rawi-a ri) (safe-rawi-a fri-num)
+      (match-structs rf) (match-structs frf) (match-structs frf-num)
+      (match-structs ri) (match-structs fri) (match-structs fri-num)
+      (match-structs bs)
+      (length r4) (length r1) (elt r4 0) (elt r1 0)
+      (funcall f-pure 41)
+      (tup-opt-add (vec 9 "ok")))))

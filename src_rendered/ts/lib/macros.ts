@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 28 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -400,7 +400,7 @@ export namespace macros {
       return [
         sym("let"),
         [[rsym, expr]],
-        [sym("match"), rsym, [[errCtor, sym("_")], rsym], [[okCtor, var_], rest]]
+        [sym("match"), rsym, [[errCtor, sym("_")], rsym], adtLetSuccessArm(okCtor, var_, rsym, rest)]
       ];
     }
   }
@@ -416,7 +416,11 @@ export namespace macros {
       const expr = nth(1n, b);
       const osym = stringToSymbol((String(ogs) + ("_" + String(idx))));
       const rest = expandLetSome(tail(bnds), body, ogs, (idx + 1n), someCtor, noneCtor);
-      return [sym("let"), [[osym, expr]], [sym("match"), osym, [[noneCtor], osym], [[someCtor, var_], rest]]];
+      return [
+        sym("let"),
+        [[osym, expr]],
+        [sym("match"), osym, [[noneCtor], osym], adtLetSuccessArm(someCtor, var_, osym, rest)]
+      ];
     }
   }
 
@@ -789,6 +793,17 @@ export namespace macros {
         const bfsym = sym("bf#");
         return [sym("let"), [[bfsym, bindFn]], expandDoWith(bfsym, bindings, body, sym("d#"), 0n)];
       }
+    }
+  }
+
+  /** Emits the success arm, binding '_' lexically instead of treating it as a match wildcard. */
+  // local
+  function adtLetSuccessArm(ctor: unknown, var_: unknown, scrutinee: unknown, rest: unknown): unknown {
+    if (al_eq(var_, sym("_"))) {
+      const payload = stringToSymbol((String(scrutinee) + "_value"));
+      return [[ctor, payload], [sym("let"), [[var_, payload]], rest]];
+    } else {
+      return [[ctor, var_], rest];
     }
   }
 

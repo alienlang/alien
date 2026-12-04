@@ -965,9 +965,9 @@
 (def free-rt-tensors! (sess ts) (!io !net !try)
   (if (null ts)
     t
-    (let ((t (car ts)))
-      (if (ten/tensor-is-rt-p t)
-        (assert-ok "free rt tensor" (rt/rt-free sess (ten/tensor-rt-handle t)))
+    (let ((x (car ts)))
+      (if (ten/tensor-is-rt-p x)
+        (assert-ok "free rt tensor" (rt/rt-free sess (ten/tensor-rt-handle x)))
         t)
       (free-rt-tensors! sess (cdr ts)))))
 
@@ -1013,6 +1013,20 @@
     (sh/path-join tmpdir (cat name ".cuda")) (sh/path-join tmpdir (cat name ".cublas")) nil
     (cat "    setenv(\"" env "\", \"1\", 1);\n")))
 
+;; Allocates n small f32 buffers on sess and returns their handles.
+(def alloc-small-handles! ((sess rt/RtSession) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= n 0)
+    acc
+    (let ((h (assert-ok "alloc pool filler" (rt/rt-fill sess "f32" 1 1.0))))
+      (alloc-small-handles! sess (fx- n 1) (cons h acc)))))
+
+;; Frees every handle in hs on sess.
+(def free-handle-list! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (let ((_f (assert-ok "free pool filler" (rt/rt-free sess (car hs)))))
+      (free-handle-list! sess (cdr hs)))))
+
 ;; Checks allocation rollback, submitted checked-write failure, sync poisoning, and init unwind.
 (def test-mock-cuda-faults! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str)) (!io !fs !fs-ro !net !exec !try)
   (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_oom" "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC"))
@@ -1035,6 +1049,50 @@
     (let ((trace (read-file (sh/path-join tmpdir "m6_sync_fail.cuda"))))
       (assert-eq "failed sync destroys timer events" 2 (count-substr trace "cuEventDestroy_v2"))
       (assert-contains "failed sync releases backing buffer" trace "cuMemFree_v2")))
+  ;; Standalone KERNEL_LAUNCH, pool-full FREE, pool-full EPOCH_POP, and pool-drain FILL must report ERR_SESSION_POISONED.
+  (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_kl_sync_fail" "ALIEN_ML_MOCK_CUDA_FAIL_SYNC"))
+         (sess (assert-ok "start standalone kl sync-fault CUDA" (rt/rt-start launch "cuda")))
+         (kernel (assert-ok "parse add for standalone sync fail" (fe/parse-kernel (kern/kernel-vec-add-f32))))
+         (verified (assert-ok "verify add for standalone sync fail" (gv/verify-kernel kernel)))
+         (kid (assert-ok "load add for standalone sync fail" (rt/rt-kernel-load sess verified)))
+         (a (assert-ok "alloc kl a" (rt/rt-fill sess "f32" 1 1.0)))
+         (b (assert-ok "alloc kl b" (rt/rt-fill sess "f32" 1 2.0)))
+         (out (assert-ok "alloc kl out" (rt/rt-fill sess "f32" 1 0.0))))
+    (assert-err-substr "standalone KERNEL_LAUNCH sync fail reports ERR_SESSION_POISONED"
+      (rt/rt-kernel-launch sess kid '(1 1 1) '(32 1 1) nil
+        (list (list 'ro 'f32 a) (list 'ro 'f32 b) (list 'mut 'f32 out) (list 'scalar 'i32 1)))
+      "ERR_SESSION_POISONED")
+    (assert-err-substr "standalone KERNEL_LAUNCH poisoned session rejects PING" (rt/rt-ping sess) "ERR_SESSION_POISONED")
+    (assert-ok "stop standalone kl sync-fault CUDA" (rt/rt-stop sess)))
+  (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_free_sync_fail" "ALIEN_ML_MOCK_CUDA_FAIL_SYNC"))
+         (sess (assert-ok "start pool-full free sync-fault CUDA" (rt/rt-start launch "cuda")))
+         (hs (alloc-small-handles! sess 2049 nil))
+         (_fill (free-handle-list! sess (cdr hs))))
+    (assert-err-substr "pool-full FREE sync fail reports ERR_SESSION_POISONED"
+      (rt/rt-free sess (car hs)) "ERR_SESSION_POISONED")
+    (assert-err-substr "pool-full FREE poisoned session rejects PING" (rt/rt-ping sess) "ERR_SESSION_POISONED")
+    (assert-ok "stop pool-full free sync-fault CUDA" (rt/rt-stop sess)))
+  (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_epop_sync_fail" "ALIEN_ML_MOCK_CUDA_FAIL_SYNC"))
+         (sess (assert-ok "start pool-full epoch_pop sync-fault CUDA" (rt/rt-start launch "cuda")))
+         (hs (alloc-small-handles! sess 2048 nil))
+         (_fill (free-handle-list! sess hs))
+         (_ep (assert-ok "push epoch for pool-full pop" (rt/rt-epoch-push sess)))
+         (_big (assert-ok "alloc larger buffer to bypass pool" (rt/rt-fill sess "f32" 128 1.0))))
+    (assert-err-substr "pool-full EPOCH_POP sync fail reports ERR_SESSION_POISONED"
+      (rt/rt-epoch-pop sess nil) "ERR_SESSION_POISONED")
+    (assert-err-substr "pool-full EPOCH_POP poisoned session rejects PING" (rt/rt-ping sess) "ERR_SESSION_POISONED")
+    (assert-ok "stop pool-full epoch_pop sync-fault CUDA" (rt/rt-stop sess)))
+  (let* ((launch (build-mock-launcher! tmpdir "m6_drain_sync_fail" rt-bin cuda-so cublas-so
+                   (sh/path-join tmpdir "m6_drain_sync_fail.cuda") (sh/path-join tmpdir "m6_drain_sync_fail.cublas") nil
+                   (cat "    setenv(\"ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC\", \"1\", 1);\n"
+                        "    setenv(\"ALIEN_ML_MOCK_CUDA_FAIL_SYNC\", \"1\", 1);\n")))
+         (sess (assert-ok "start pool-drain sync-fault CUDA" (rt/rt-start launch "cuda")))
+         (h1 (assert-ok "alloc small pool entry" (rt/rt-fill sess "f32" 1 1.0)))
+         (_f1 (assert-ok "park small entry in pool" (rt/rt-free sess h1))))
+    (assert-err-substr "pool-drain FILL sync fail reports ERR_SESSION_POISONED"
+      (rt/rt-fill sess "f32" 1024 1.0) "ERR_SESSION_POISONED")
+    (assert-err-substr "pool-drain FILL poisoned session rejects PING" (rt/rt-ping sess) "ERR_SESSION_POISONED")
+    (assert-ok "stop pool-drain sync-fault CUDA" (rt/rt-stop sess)))
   (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_dtoh_fail" "ALIEN_ML_MOCK_CUDA_FAIL_DTOH"))
          (sess (assert-ok "start checked-readback fault CUDA" (rt/rt-start launch "cuda")))
          (kernel (assert-ok "parse checked add" (fe/parse-kernel (kern/kernel-vec-add-f32))))

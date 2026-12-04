@@ -320,7 +320,7 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
         st->cu_pool_len++;
         st->cu_pool_bytes += alloc_bytes;
     } else {
-        if (st->cu.stream) (void)rt_cuda_sync(st);
+        if (st->cu.stream && !st->poisoned) (void)rt_cuda_sync(st);
         st->cu.cuMemFree_v2(ptr);
     }
 }
@@ -817,7 +817,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
             if (!rt_cuda_alloc_dev(st, sizeof(uint32_t), &err_dev, &err_alloc) ||
                 st->cu.cuMemsetD32Async(err_dev, 0, 1, st->cu.stream) != CUDA_SUCCESS) {
                 if (err_dev) rt_cuda_free_dev(st, err_dev, err_alloc);
-                if (errcode) strcpy(errcode, "ERR_CUDA");
+                if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "failed to alloc/zero CUDA err_flag");
                 return false;
             }
@@ -842,8 +842,8 @@ static bool rt_kernel_launch(RtState *st, int kid,
             rt_cuda_free_dev(st, err_dev, err_alloc);
         }
 
-        if (r != CUDA_SUCCESS) {
-            if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (r != CUDA_SUCCESS || st->poisoned) {
+            if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA launch/sync failed: %d", r);
             return false;
         }

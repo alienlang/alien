@@ -621,10 +621,12 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
     if (!in || rank < 1 || rank > 8 || !shape || !in_strides || !out_strides || out_numel < 0)
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid copy_strided args");
-    int64_t total = 1;
     for (int d = 0; d < rank; ++d) {
         if (shape[d] < 0)
             return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "negative shape dim");
+    }
+    int64_t total = 1;
+    for (int d = 0; d < rank; ++d) {
         if (shape[d] == 0) { total = 0; break; }
         if (__builtin_mul_overflow(total, shape[d], &total))
             return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "shape overflow");

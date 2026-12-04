@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
 -module(macros).
 -export([]).
 
@@ -332,7 +332,11 @@ expand_let_result(Bnds, Body, Rgs, Idx, OkCtor, ErrCtor) ->
             Expr = al_nth(1, B),
             Rsym = al_sym((al_str(Rgs) ++ ("_" ++ al_str(Idx)))),
             Rest = expand_let_result(al_cdr(Bnds), Body, Rgs, (Idx + 1), OkCtor, ErrCtor),
-            ['let', [[Rsym, Expr]], [match, Rsym, [[ErrCtor, '_'], Rsym], [[OkCtor, Var], Rest]]]
+            [
+                'let',
+                [[Rsym, Expr]],
+                [match, Rsym, [[ErrCtor, '_'], Rsym], adt_let_success_arm(OkCtor, Var, Rsym, Rest)]
+            ]
     end.
 
 %% Expands let-some into nested hygienic match forms that short-circuit None values without re-invoking none-ctor.
@@ -346,7 +350,11 @@ expand_let_some(Bnds, Body, Ogs, Idx, SomeCtor, NoneCtor) ->
             Expr = al_nth(1, B),
             Osym = al_sym((al_str(Ogs) ++ ("_" ++ al_str(Idx)))),
             Rest = expand_let_some(al_cdr(Bnds), Body, Ogs, (Idx + 1), SomeCtor, NoneCtor),
-            ['let', [[Osym, Expr]], [match, Osym, [[NoneCtor], Osym], [[SomeCtor, Var], Rest]]]
+            [
+                'let',
+                [[Osym, Expr]],
+                [match, Osym, [[NoneCtor], Osym], adt_let_success_arm(SomeCtor, Var, Osym, Rest)]
+            ]
     end.
 
 %% Expands only the required short-circuit checks. A user binding can be the test itself because nil is
@@ -698,6 +706,16 @@ do_with(BindFn, Bindings, Body) ->
                 end
             end
         end
+    end.
+
+%% Emits the success arm, binding '_' lexically instead of treating it as a match wildcard.
+% local
+adt_let_success_arm(Ctor, Var, Scrutinee, Rest) ->
+    case (Var =:= '_') of
+        true ->
+            Payload = al_sym((al_str(Scrutinee) ++ "_value")),
+            [[Ctor, Payload], ['let', [[Var, Payload]], Rest]];
+        false -> [[Ctor, Var], Rest]
     end.
 
 %% Alien semantics helpers
