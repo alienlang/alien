@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 547 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 574 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -743,6 +743,46 @@ pub fn xa_air_opt_rebuild_fn(fn_: Val, blocks: Val) -> Val {
     )
 }
 
+/// The valtbl and valord walk of xa-air-opt-rebuild-blks-loop for blocks already numbered by position; returns
+/// `(valtbl valord)`, or nil as soon as a block's id differs from its index.
+pub fn xa_air_opt_rebuild_vt_loop(blocks: Val, b: i64, nb: i64, valtbl: Val, valord_rev: Val, vid: i64) -> Val {
+    if (b >= nb) {
+        vec![valtbl, reverse(valord_rev)]
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        if (!(xa_air_blk_id(blk) == b)) {
+            None
+        } else {
+            let insts = xa_air_blk_insts(blk);
+            let stp = xa_air_opt_reg_params_vt(xa_air_blk_params(blk), b, valtbl, valord_rev, vid);
+            let sti = xa_air_opt_reg_insts_vt(insts, 0, insts.len(), b, nth(0, stp), nth(1, stp), nth(2, stp));
+            xa_air_opt_rebuild_vt_loop(blocks, al_wrap((b + 1)), nb, nth(0, sti), nth(1, sti), nth(2, sti))
+        }
+    }
+}
+
+/// xa-air-opt-rebuild-fn for blocks whose `blkidx` (name -> index) is already known, as after pruning: rebuilds only
+/// valtbl and valord, falling back to the full rebuild when a block id does not match its position.
+pub fn xa_air_opt_rebuild_fn_bi(fn_: Val, blocks: Val, blkidx: Val) -> Val {
+    let vr = xa_air_opt_rebuild_vt_loop(blocks, 0, blocks.len(), HashMap::new(), None, 0);
+    if vr.is_none() {
+        xa_air_opt_rebuild_fn(fn_, blocks)
+    } else {
+        xa_air_mk_fn(
+            xa_air_fn_name(fn_),
+            xa_air_fn_params(fn_),
+            xa_air_fn_rets(fn_),
+            xa_air_fn_effects(fn_),
+            xa_air_fn_caps(fn_),
+            blocks,
+            nth(0, vr),
+            nth(1, vr),
+            blkidx,
+            xa_air_fn_attrs(fn_)
+        )
+    }
+}
+
 /// Fast RPO-only CFG helper (skips preds, in-edges, htargets, and idom)
 /// Fast fixnum membership check over a short list of block IDs.
 pub fn xa_air_opt_int_in_list_p(x: Val, xs: Val) -> Val {
@@ -825,8 +865,60 @@ pub fn xa_air_opt_has_handler_p(blocks: Val, b: Val, nb: Val) -> Val {
     }
 }
 
+/// Successor IDs of terminator operands with at most two distinct `blk-ref` targets (the `jump` / `br` shapes),
+/// exactly as xa-air-opt-blk-succs-args lists them, without its bookkeeping tuple; 'slow for a `sw-arm` or a third
+/// distinct target.
+pub fn xa_air_opt_blk_succs_2(args: Val, blkidx: Val, s1: Val, s2: Val) -> Val {
+    if args.is_none() {
+        if s1.is_none() {
+            None
+        } else if s2.is_none() {
+            vec![s1]
+        } else {
+            vec![s1, s2]
+        }
+    } else {
+        let a = head(args);
+        let tag = (if pairp(a) { head(a) } else { None });
+        if al_eq(tag, sym("blk-ref")) {
+            let bid = blkidx.get(nth(1, a));
+            if bid.is_none() {
+                xa_air_opt_blk_succs_2(tail(args), blkidx, s1, s2)
+            } else if s1.is_none() {
+                xa_air_opt_blk_succs_2(tail(args), blkidx, bid, None)
+            } else if (bid == s1) {
+                xa_air_opt_blk_succs_2(tail(args), blkidx, s1, s2)
+            } else if s2.is_none() {
+                xa_air_opt_blk_succs_2(tail(args), blkidx, s1, bid)
+            } else if (bid == s2) {
+                xa_air_opt_blk_succs_2(tail(args), blkidx, s1, s2)
+            } else {
+                sym("slow")
+            }
+        } else if al_eq(tag, sym("sw-arm")) {
+            sym("slow")
+        } else {
+            xa_air_opt_blk_succs_2(tail(args), blkidx, s1, s2)
+        }
+    }
+}
+
 /// Collects a block's deduplicated successor IDs from its terminator and (only when scan-insts-p) h.catch.enter ops.
 pub fn xa_air_opt_blk_succs_opt(blk: Val, blkidx: Val, scan_insts_p: Val) -> Val {
+    let fast = if (al_truthy(scan_insts_p) || blkidx.is_none() || xa_air_blk_term(blk).is_none()) {
+        sym("slow")
+    } else {
+        xa_air_opt_blk_succs_2(xa_air_term_args(xa_air_blk_term(blk)), blkidx, None, None)
+    };
+    if (!(al_eq(fast, sym("slow")))) {
+        fast
+    } else {
+        xa_air_opt_blk_succs_gen(blk, blkidx, scan_insts_p)
+    }
+}
+
+/// General case of xa-air-opt-blk-succs-opt.
+pub fn xa_air_opt_blk_succs_gen(blk: Val, blkidx: Val, scan_insts_p: Val) -> Val {
     if blkidx.is_none() {
         None
     } else {
@@ -869,6 +961,85 @@ pub fn xa_air_opt_build_rpo_num(rpo: Val, idx: Val, m: Val) -> Val {
     }
 }
 
+/// Fills a dense RPO rank table in place: slot `b` holds block `b`'s rank (-1 when unreachable) and the last slot the
+/// number of reachable blocks.
+// local
+// !unique: v: !i64-vec, -> !i64-vec
+fn xa_air_opt_rn_fill(rpo: Val, idx: i64, v: Vec<i64>) -> Vec<i64> {
+    if rpo.is_none() {
+        i64_vec_set(v, al_wrap((v.len() - 1)), idx)
+    } else {
+        xa_air_opt_rn_fill(tail(rpo), al_wrap((idx + 1)), i64_vec_set(v, head(rpo), idx))
+    }
+}
+
+/// RPO rank table of the reachable blocks `rpo` of an `nb`-block CFG: the dense table of xa-air-opt-rn-fill up to the
+/// dense cap, else the block -> rank map. Read it only through xa-air-opt-rn-get, -has and -count.
+pub fn xa_air_opt_rpo_rank(rpo: Val, nb: i64) -> Val {
+    if (nb <= xa_air_opt_dense_cap()) {
+        xa_air_opt_rn_fill(rpo, 0, vec![-1; (al_wrap((nb + 1))) as usize])
+    } else {
+        xa_air_opt_build_rpo_num(rpo, 0, HashMap::new())
+    }
+}
+
+/// RPO rank of block `b` in a rank table, or nil when `b` is unreachable or not a block of the table's CFG.
+pub fn xa_air_opt_rn_get(rn: Val, b: Val) -> Val {
+    if i64_vecp(rn) {
+        if (numberp(b) && (b >= 0) && (b < al_wrap((rn.len() - 1)))) {
+            let r = al_vec_ref(rn, b);
+            if (r < 0) {
+                None
+            } else {
+                r
+            }
+        } else {
+            None
+        }
+    } else {
+        rn.get(b)
+    }
+}
+
+/// True when block `b` is reachable in a rank table.
+pub fn xa_air_opt_rn_has(rn: Val, b: Val) -> Val {
+    if i64_vecp(rn) {
+        (!(xa_air_opt_rn_get(rn, b)).is_none())
+    } else {
+        rn.contains_key(b)
+    }
+}
+
+/// Number of reachable blocks recorded in a rank table.
+pub fn xa_air_opt_rn_count(rn: Val) -> Val {
+    if i64_vecp(rn) {
+        al_vec_ref(rn, al_wrap((rn.len() - 1)))
+    } else {
+        rn.len()
+    }
+}
+
+/// The block -> rank map of a rank table, for consumers outside this module (dominator construction).
+pub fn xa_air_opt_rn_map(rpo: Val, rn: Val) -> Val {
+    if i64_vecp(rn) {
+        xa_air_opt_build_rpo_num(rpo, 0, HashMap::new())
+    } else {
+        rn
+    }
+}
+
+/// Successor list of block `s`: computed from the block when `succs` is nil, else read from the precomputed table (a
+/// vector of successor lists indexed by block id, or a block -> successors map).
+pub fn xa_air_opt_succs_at(succs: Val, s: Val, blocks: Val, blkidx: Val, scan_insts_p: Val) -> Val {
+    if succs.is_none() {
+        xa_air_opt_blk_succs_opt(al_vec_ref(blocks, s), blkidx, scan_insts_p)
+    } else if vecp(succs) {
+        al_vec_ref(succs, s)
+    } else {
+        succs.get(s)
+    }
+}
+
 /// Iterative postorder DFS with dense visitation marks. The current cursor stays in arguments;
 /// a saved frame whose last successor is being visited needs only its block ID.
 // local
@@ -890,11 +1061,7 @@ fn xa_air_opt_rpo_dfs_dense(b: Val, edges: Val, parents: Val, seen: Vec<i64>, po
         let s = head(edges);
         let more = tail(edges);
         if (al_vec_ref(seen, s) == 0) {
-            let ss = if succs.is_none() {
-                xa_air_opt_blk_succs_opt(al_vec_ref(blocks, s), blkidx, scan_insts_p)
-            } else {
-                succs.get(s)
-            };
+            let ss = xa_air_opt_succs_at(succs, s, blocks, blkidx, scan_insts_p);
             xa_air_opt_rpo_dfs_dense(s, ss, cons((if more.is_none() { b } else { cons(b, more) }), parents), i64_vec_set(seen, s, 1), post, blocks, blkidx, scan_insts_p, succs)
         } else {
             xa_air_opt_rpo_dfs_dense(b, more, parents, seen, post, blocks, blkidx, scan_insts_p, succs)
@@ -913,18 +1080,20 @@ fn xa_air_opt_rpo_succs(blocks: Val, b: Val, nb: Val, blkidx: Val, scan_insts_p:
     }
 }
 
-/// Start RPO at entry, with bounded dense scratch space and a sparse fallback for large CFGs.
+/// Largest block or value count given a dense in-place `!i64-vec` scratch table: 4000 slots (32000 bytes) stay below the
+/// 32 KiB young-generation object limit, and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+pub fn xa_air_opt_dense_cap() -> i64 {
+    4000
+}
+
+/// Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
 // local
 fn xa_air_opt_rpo_dense(blocks: Val, blkidx: Val, scan_insts_p: Val, succs: Val) -> Val {
-    let s0 = if succs.is_none() {
-        xa_air_opt_blk_succs_opt(blocks[0], blkidx, scan_insts_p)
-    } else {
-        succs.get(0)
-    };
+    let s0 = xa_air_opt_succs_at(succs, 0, blocks, blkidx, scan_insts_p);
     let nb = blocks.len();
     if s0.is_none() {
         vec![0]
-    } else if (nb <= 256) {
+    } else if (nb <= xa_air_opt_dense_cap()) {
         xa_air_opt_rpo_dfs_dense(0, s0, None, i64_vec_set(vec![0; (nb) as usize], 0, 1), None, blocks, blkidx, scan_insts_p, succs)
     } else {
         let sm = if succs.is_none() {
@@ -939,7 +1108,7 @@ fn xa_air_opt_rpo_dense(blocks: Val, blkidx: Val, scan_insts_p: Val, succs: Val)
 /// Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists.
 pub fn xa_air_opt_blks_rpo_opt(blocks: Val, blkidx: Val, has_hnd: Val) -> Val {
     let rpo = xa_air_opt_rpo_dense(blocks, blkidx, has_hnd, None);
-    cons(rpo, xa_air_opt_build_rpo_num(rpo, 0, HashMap::new()))
+    cons(rpo, xa_air_opt_rpo_rank(rpo, blocks.len()))
 }
 
 /// Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0 without full CFG/idom.
@@ -976,26 +1145,107 @@ pub fn xa_air_opt_blks_cfg_rpo(blocks: Val, blkidx: Val) -> Val {
     vec![cfg, rpo, rpo_num, idom]
 }
 
+/// Successor-list vector and predecessor map of blocks `b` down to 0, built like xa-air-v-build-cfg-desc (terminator then
+/// handler edges, unique successors in first-seen order, predecessors in ascending block order).
+pub fn xa_air_opt_pri_loop(blocks: Val, b: i64, blkidx: Val, succ_acc: Val, preds_m: Val) -> Val {
+    if (b < 0) {
+        cons(xa_air_list_to_vec(succ_acc), preds_m)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let tedges = if term.is_none() {
+            None
+        } else {
+            xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None)
+        };
+        let insts = xa_air_blk_insts(blk);
+        let cres = xa_air_v_catch_edges_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, None, None);
+        let alledges = (if cres.is_none() { tedges } else { xa_append_fast(tedges, head(cres)) });
+        let succs = xa_air_v_edges_to_succs(alledges, None);
+        xa_air_opt_pri_loop(blocks, al_wrap((b - 1)), blkidx, cons(succs, succ_acc), xa_air_v_add_preds(b, succs, preds_m))
+    }
+}
+
+/// `(preds-m rpo idom)` of xa-air-opt-blks-cfg-rpo (its `(nth 2 (nth 0 r))`, `(nth 1 r)` and `(nth 3 r)`), without the
+/// edge, incoming-edge and handler-target tables, and with a dense RPO walk up to the dense cap.
+pub fn xa_air_opt_blks_pri(blocks: Val, blkidx: Val) -> Val {
+    let nb = blocks.len();
+    if (nb > xa_air_opt_dense_cap()) {
+        let cr = xa_air_opt_blks_cfg_rpo(blocks, blkidx);
+        vec![nth(2, nth(0, cr)), nth(1, cr), nth(3, cr)]
+    } else {
+        let sp = xa_air_opt_pri_loop(blocks, al_wrap((nb - 1)), blkidx, None, HashMap::new());
+        let preds_m = tail(sp);
+        let rpo = xa_air_opt_rpo_dense(blocks, blkidx, true, head(sp));
+        let idom = xa_air_v_compute_idom_loop(
+            rpo,
+            preds_m,
+            map_put(HashMap::new(), 0, 0),
+            xa_air_opt_build_rpo_num(rpo, 0, HashMap::new())
+        );
+        vec![preds_m, rpo, idom]
+    }
+}
+
 /// Returns full CFG, RPO, and immediate-dominator tables for an AIR function.
 pub fn xa_air_opt_fn_cfg_rpo(fn_: Val) -> Val {
     xa_air_opt_blks_cfg_rpo(xa_air_fn_blocks(fn_), xa_air_fn_blkidx(fn_))
 }
 
-/// Remaps an RPO list of old block IDs through an old-to-new ID map, dropping omitted blocks in O(B).
+/// Remaps an RPO list of old block IDs through an old-to-new ID table (a map, or the dense table of
+/// xa-air-opt-idm-fill), dropping omitted blocks in O(B).
 pub fn xa_air_opt_remap_rpo(rpo: Val, id_map: Val, acc: Val) -> Val {
     if rpo.is_none() {
         reverse(acc)
+    } else if i64_vecp(id_map) {
+        let nid = al_vec_ref(id_map, head(rpo));
+        xa_air_opt_remap_rpo(tail(rpo), id_map, (if (nid < 0) { acc } else { cons(nid, acc) }))
     } else {
         let nid = id_map.get(head(rpo));
         xa_air_opt_remap_rpo(tail(rpo), id_map, (if nid.is_none() { acc } else { cons(nid, acc) }))
     }
 }
 
-/// Retains entry block 0 and reachable blocks while renumbering contiguously and recording old-to-new IDs in one pass.
+/// Fills the dense old -> new block ID table of a compaction that keeps block 0 and every reachable block not in
+/// `absorbed` (nil for none), numbering kept blocks contiguously in index order; -1 marks a dropped block.
+// local
+// !unique: v: !i64-vec, -> !i64-vec
+fn xa_air_opt_idm_fill(b: i64, nb: i64, rpo_num: Val, absorbed: Val, next: i64, v: Vec<i64>) -> Vec<i64> {
+    if (b >= nb) {
+        v
+    } else if (((b == 0) || al_truthy(xa_air_opt_rn_has(rpo_num, b))) &&
+        (absorbed.is_none() || (!absorbed.contains_key(b)))) {
+        xa_air_opt_idm_fill(al_wrap((b + 1)), nb, rpo_num, absorbed, al_wrap((next + 1)), i64_vec_set(v, b, next))
+    } else {
+        xa_air_opt_idm_fill(al_wrap((b + 1)), nb, rpo_num, absorbed, next, v)
+    }
+}
+
+/// Old -> new block ID table for a compaction (see xa-air-opt-idm-fill): dense up to the dense cap, else the map the
+/// renumbering loop built.
+pub fn xa_air_opt_idm_table(nb: i64, rpo_num: Val, absorbed: Val, id_map: Val) -> Val {
+    if (nb <= xa_air_opt_dense_cap()) {
+        xa_air_opt_idm_fill(0, nb, rpo_num, absorbed, 0, vec![-1; (nb) as usize])
+    } else {
+        id_map
+    }
+}
+
+/// Initial old -> new ID map of a renumbering loop: none when xa-air-opt-idm-table rebuilds a dense table afterwards.
+pub fn xa_air_opt_idm_init(nb: i64) -> Val {
+    if (nb <= xa_air_opt_dense_cap()) {
+        None
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Retains entry block 0 and reachable blocks while renumbering contiguously and recording old-to-new IDs in one pass
+/// (only into a non-nil `id-map`).
 pub fn xa_air_opt_prune_renum_loop(blocks: Val, b: Val, nb: Val, rpo_num: Val, next_id: Val, blk_acc: Val, blkidx: Val, id_map: Val) -> Val {
     if (b >= nb) {
         vec![xa_air_list_to_vec(reverse(blk_acc)), blkidx, id_map]
-    } else if ((b == 0) || rpo_num.contains_key(b)) {
+    } else if ((b == 0) || al_truthy(xa_air_opt_rn_has(rpo_num, b))) {
         let blk0 = al_vec_ref(blocks, b);
         let bname = xa_air_blk_name(blk0);
         let nblk = if (b == next_id) {
@@ -1010,7 +1260,7 @@ pub fn xa_air_opt_prune_renum_loop(blocks: Val, b: Val, nb: Val, rpo_num: Val, n
                 xa_air_blk_attrs(blk0)
             )
         };
-        xa_air_opt_prune_renum_loop(blocks, al_wrap((b + 1)), nb, rpo_num, al_wrap((next_id + 1)), cons(nblk, blk_acc), map_put(blkidx, bname, next_id), map_put(id_map, b, next_id))
+        xa_air_opt_prune_renum_loop(blocks, al_wrap((b + 1)), nb, rpo_num, al_wrap((next_id + 1)), cons(nblk, blk_acc), map_put(blkidx, bname, next_id), (if id_map.is_none() { None } else { map_put(id_map, b, next_id) }))
     } else {
         xa_air_opt_prune_renum_loop(blocks, al_wrap((b + 1)), nb, rpo_num, next_id, blk_acc, blkidx, id_map)
     }
@@ -1025,11 +1275,11 @@ pub fn xa_air_opt_prune_unreachable_with_rpo(blocks: Val, blkidx: Val, rr_opt: V
         let rr = (if rr_opt.is_none() { xa_air_opt_blks_rpo(blocks, blkidx) } else { rr_opt });
         let rpo = head(rr);
         let rpo_num = tail(rr);
-        if (rpo_num.len() == nb) {
+        if (xa_air_opt_rn_count(rpo_num) == nb) {
             vec![blocks, blkidx, None, rpo]
         } else {
-            let pr = xa_air_opt_prune_renum_loop(blocks, 0, nb, rpo_num, 0, None, HashMap::new(), HashMap::new());
-            let nrpo = xa_air_opt_remap_rpo(rpo, nth(2, pr), None);
+            let pr = xa_air_opt_prune_renum_loop(blocks, 0, nb, rpo_num, 0, None, HashMap::new(), xa_air_opt_idm_init(nb));
+            let nrpo = xa_air_opt_remap_rpo(rpo, xa_air_opt_idm_table(nb, rpo_num, None, nth(2, pr)), None);
             vec![nth(0, pr), nth(1, pr), true, nrpo]
         }
     }
@@ -1721,7 +1971,7 @@ fn xa_air_opt_h_filter_rpreds(preds: Val, rpo_num: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let p = head(preds);
-        xa_air_opt_h_filter_rpreds(tail(preds), rpo_num, (if rpo_num.contains_key(p) { cons(p, acc) } else { acc }))
+        xa_air_opt_h_filter_rpreds(tail(preds), rpo_num, (if al_truthy(xa_air_opt_rn_has(rpo_num, p)) { cons(p, acc) } else { acc }))
     }
 }
 
@@ -1731,7 +1981,7 @@ fn xa_air_opt_h_rpreds(preds: Val, rpo_num: Val) -> Val {
     if (rpo_num.is_none() || preds.is_none()) {
         preds
     } else if tail(preds).is_none() {
-        if rpo_num.contains_key(head(preds)) {
+        if al_truthy(xa_air_opt_rn_has(rpo_num, head(preds))) {
             preds
         } else {
             None
@@ -2710,7 +2960,7 @@ pub fn xa_air_opt_h_has_backedge_p(preds: Val, brank: Val, rpo_num: Val) -> Val 
     if preds.is_none() {
         None
     } else {
-        let pr = rpo_num.get(head(preds));
+        let pr = xa_air_opt_rn_get(rpo_num, head(preds));
         if ((!pr.is_none()) && (pr >= brank)) {
             true
         } else {
@@ -2730,7 +2980,7 @@ pub fn xa_air_opt_h_find_lh_bparams(rpo: Val, blocks: Val, preds_m: Val, in_edge
             pairp(xa_air_blk_params(blk)) &&
             (!(al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")))) &&
             (!al_truthy(xa_air_opt_h_has_handler_in_edge_p(in_edges_m.get(b)))) &&
-            al_truthy(xa_air_opt_h_has_backedge_p(preds_m.get(b), rpo_num.get(b), rpo_num))) {
+            al_truthy(xa_air_opt_h_has_backedge_p(preds_m.get(b), xa_air_opt_rn_get(rpo_num, b), rpo_num))) {
             xa_air_opt_h_find_lh_bparams(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, cons(b, acc))
         } else {
             xa_air_opt_h_find_lh_bparams(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, acc)
@@ -3130,16 +3380,26 @@ pub fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Val, preds_m: Val, in_edges
             cons((if bparams.is_none() { fm0 } else { xa_air_opt_h_seed_params(bparams, fm0) }), ck0)
         } }) }) }) });
         let ir = xa_air_opt_h_facts_insts(insts, 0, insts.len(), head(in_res), tail(in_res), cond_m, carcdr_m, head(in_meta), tail(in_meta), subst, None, None, None, None, None);
-        let ninsts = nth(0, ir);
-        let efm = nth(1, ir);
-        let echk = nth(2, ir);
-        let ncond = nth(3, ir);
-        let ecint = nth(4, ir);
-        let eshr1 = nth(5, ir);
-        let nsubst = nth(6, ir);
-        let ichg = nth(7, ir);
-        let has_ce = nth(10, ir);
-        let ncarcdr = nth(11, ir);
+        let ninsts = head(ir);
+        let ir1 = tail(ir);
+        let efm = head(ir1);
+        let ir2 = tail(ir1);
+        let echk = head(ir2);
+        let ir3 = tail(ir2);
+        let ncond = head(ir3);
+        let ir4 = tail(ir3);
+        let ecint = head(ir4);
+        let ir5 = tail(ir4);
+        let eshr1 = head(ir5);
+        let ir6 = tail(ir5);
+        let nsubst = head(ir6);
+        let ir7 = tail(ir6);
+        let ichg = head(ir7);
+        let ir8 = tail(ir7);
+        let ir9 = tail(ir8);
+        let ir10 = tail(ir9);
+        let has_ce = head(ir10);
+        let ncarcdr = head(tail(ir10));
         let term0 = xa_air_blk_term(blk);
         let nterm = xa_air_opt_subst_term(term0, nsubst);
         let bchg = if al_truthy(pchg) {
@@ -3168,8 +3428,8 @@ pub fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Val, preds_m: Val, in_edges
             efm,
             echk,
             cons(ecint, eshr1),
-            (if al_truthy(has_ce) { nth(8, ir) } else { None }),
-            (if al_truthy(has_ce) { nth(9, ir) } else { None })
+            (if al_truthy(has_ce) { head(ir8) } else { None }),
+            (if al_truthy(has_ce) { head(ir9) } else { None })
         ]), ncond, ncarcdr, nsubst, nblks_m, nlive)
     }
 }
@@ -3216,7 +3476,7 @@ pub fn xa_air_opt_h_any_backedge_p(rpo: Val, preds_m: Val, rpo_num: Val) -> Val 
         None
     } else {
         let b = head(rpo);
-        if al_truthy(xa_air_opt_h_has_backedge_p(preds_m.get(b), rpo_num.get(b), rpo_num)) {
+        if al_truthy(xa_air_opt_h_has_backedge_p(preds_m.get(b), xa_air_opt_rn_get(rpo_num, b), rpo_num)) {
             true
         } else {
             xa_air_opt_h_any_backedge_p(tail(rpo), preds_m, rpo_num)
@@ -3238,11 +3498,7 @@ pub fn xa_air_opt_h_facts_with_rpo(blocks: Val, blkidx: Val) -> Val {
             xa_air_opt_h_cfg_loop(blocks, 0, nb, blkidx, has_hnd, HashMap::new(), HashMap::new(), HashMap::new())
         };
         let rpo = (if (nb == 1) { vec![0] } else { xa_air_opt_rpo_dense(blocks, blkidx, has_hnd, nth(0, hcfg)) });
-        let rpo_num = if (nb == 1) {
-            map_put(HashMap::new(), 0, 0)
-        } else {
-            xa_air_opt_build_rpo_num(rpo, 0, HashMap::new())
-        };
+        let rpo_num = (if (nb == 1) { map_put(HashMap::new(), 0, 0) } else { xa_air_opt_rpo_rank(rpo, nb) });
         let rpo_pair = cons(rpo, rpo_num);
         let rr = if (nb == 1) {
             xa_air_opt_h_facts_rpo_loop(vec![0], blocks, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
@@ -3252,7 +3508,12 @@ pub fn xa_air_opt_h_facts_with_rpo(blocks: Val, blkidx: Val) -> Val {
                 let in_edges_m = nth(2, hcfg);
                 let has_loop = xa_air_opt_h_any_backedge_p(rpo, preds_m, rpo_num);
                 let idom = if al_truthy(has_loop) {
-                    xa_air_v_compute_idom_loop(rpo, preds_m, map_put(HashMap::new(), 0, 0), rpo_num)
+                    xa_air_v_compute_idom_loop(
+                        rpo,
+                        preds_m,
+                        map_put(HashMap::new(), 0, 0),
+                        xa_air_opt_rn_map(rpo, rpo_num)
+                    )
                 } else {
                     HashMap::new()
                 };
@@ -3266,7 +3527,7 @@ pub fn xa_air_opt_h_facts_with_rpo(blocks: Val, blkidx: Val) -> Val {
                 } else {
                     xa_air_opt_h_lh_fixpoint(lhs, rpo, blocks, preds_m, in_edges_m, rpo_num, idom, HashMap::new(), 3)
                 };
-                xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, (if (rpo_num.len() == nb) { None } else { rpo_num }), idom, lh_pfacts, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
+                xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, (if (xa_air_opt_rn_count(rpo_num) == nb) { None } else { rpo_num }), idom, lh_pfacts, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
             }
         };
         let subst = nth(0, rr);
@@ -3279,7 +3540,7 @@ pub fn xa_air_opt_h_facts_with_rpo(blocks: Val, blkidx: Val) -> Val {
             } else {
                 xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None)
             };
-            let all_vis = (rpo_num.len() == nb);
+            let all_vis = (xa_air_opt_rn_count(rpo_num) == nb);
             let blks1 = if ((subst.len() == 0) || al_truthy(all_vis)) {
                 blks0
             } else {
@@ -5046,12 +5307,12 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
             al_truthy(pre_chg) ||
             al_truthy(tail(cr)) ||
             al_truthy(nth(2, pr))) {
-        xa_air_opt_h_refold(head(dr), nth(1, pr))
+        xa_air_opt_h_refold_loop(head(dr), nth(1, pr), al_wrap((head(dr).len() + 2)), None)
     } else {
         None
     };
-    if (pairp(rf) && al_truthy(tail(rf))) {
-        xa_air_opt_rebuild_fn(fn_, head(rf))
+    if (pairp(rf) && al_truthy(nth(1, rf))) {
+        xa_air_opt_rebuild_fn_bi(fn_, nth(0, rf), nth(2, rf))
     } else if (al_truthy(tail(pt)) ||
         al_truthy(nth(1, fr)) ||
         al_truthy(nth(1, gv)) ||
@@ -5059,7 +5320,7 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
         al_truthy(tail(cr)) ||
         al_truthy(nth(2, pr)) ||
         al_truthy(tail(dr))) {
-        xa_air_opt_rebuild_fn(fn_, head(dr))
+        xa_air_opt_rebuild_fn_bi(fn_, head(dr), nth(1, pr))
     } else {
         fn_
     }
@@ -5070,18 +5331,19 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
 /// and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
 /// kind the AIR verifier rejects). Returns (blocks . changed).
 pub fn xa_air_opt_h_refold(blocks: Val, blkidx: Val) -> Val {
-    xa_air_opt_h_refold_loop(blocks, blkidx, al_wrap((blocks.len() + 2)), None)
+    let r = xa_air_opt_h_refold_loop(blocks, blkidx, al_wrap((blocks.len() + 2)), None);
+    cons(nth(0, r), nth(1, r))
 }
 
 /// One refold round (facts, cfold, pruning, DCE), repeated while its cfold turns a `br` into a `jump` (pruning only
 /// follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
 /// Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
-/// Returns (blocks . changed), `chg` saying an earlier round changed them.
+/// Returns (blocks changed blkidx), `chg` saying an earlier round changed them and `blkidx` indexing the result.
 pub fn xa_air_opt_h_refold_loop(blocks: Val, blkidx: Val, fuel: i64, chg: Val) -> Val {
     let fr = xa_air_opt_h_facts_with_rpo(blocks, blkidx);
     let rr = nth(2, fr);
     if (nth(1, fr)).is_none() {
-        cons(blocks, chg)
+        vec![blocks, chg, blkidx]
     } else {
         let fb = nth(0, fr);
         let cr = xa_air_opt_h_cfold_with_rpo(fb, blkidx, (if rr.is_none() { None } else { head(rr) }));
@@ -5092,7 +5354,7 @@ pub fn xa_air_opt_h_refold_loop(blocks: Val, blkidx: Val, fuel: i64, chg: Val) -
                 (al_truthy(tail(cr)) && al_truthy(xa_air_opt_h_term_folded_p(fb, head(cr), 0, fb.len()))))) {
             xa_air_opt_h_refold_loop(head(dr), nth(1, pr), al_wrap((fuel - 1)), true)
         } else {
-            cons(head(dr), true)
+            vec![head(dr), true, nth(1, pr)]
         }
     }
 }
@@ -6883,16 +7145,25 @@ pub fn xa_air_opt_l_sr_rpo_loop(rpo: Val, blocks: Val, valtbl: Val, tag0_m: Val,
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
         let ir = xa_air_opt_l_sr_insts(insts, 0, insts.len(), valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, vec![fit61_m, None, None], tmp_id, None, None);
-        let nt0 = nth(1, ir);
-        let nci = nth(2, ir);
-        let ncb1 = nth(3, ir);
-        let nnotb1 = nth(4, ir);
-        let ndef = nth(5, ir);
-        let nsubst = nth(6, ir);
-        let nfit = nth(7, ir);
-        let ntmp = nth(8, ir);
-        let ichg = nth(9, ir);
-        let nhcase = (if al_truthy(has_hcase) { has_hcase } else { nth(10, ir) });
+        let ir1 = tail(ir);
+        let nt0 = head(ir1);
+        let ir2 = tail(ir1);
+        let nci = head(ir2);
+        let ir3 = tail(ir2);
+        let ncb1 = head(ir3);
+        let ir4 = tail(ir3);
+        let nnotb1 = head(ir4);
+        let ir5 = tail(ir4);
+        let ndef = head(ir5);
+        let ir6 = tail(ir5);
+        let nsubst = head(ir6);
+        let ir7 = tail(ir6);
+        let nfit = head(ir7);
+        let ir8 = tail(ir7);
+        let ntmp = head(ir8);
+        let ir9 = tail(ir8);
+        let ichg = head(ir9);
+        let nhcase = (if al_truthy(has_hcase) { has_hcase } else { head(tail(ir9)) });
         let orig_term = xa_air_blk_term(blk);
         let term0 = (if (nsubst.len() == 0) { orig_term } else { xa_air_opt_subst_term(orig_term, nsubst) });
         let nterm = xa_air_opt_l_sr_term(term0, nnotb1, ncb1);
@@ -6940,7 +7211,7 @@ pub fn xa_air_opt_l_sr_with_rpo_opt(blocks: Val, valtbl: Val, blkidx: Val, has_h
             } else {
                 xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None)
             };
-            let all_vis = (tail(rpo_pair).len() == nb);
+            let all_vis = (xa_air_opt_rn_count(tail(rpo_pair)) == nb);
             let blks1 = if ((subst.len() == 0) || al_truthy(all_vis)) {
                 blks0
             } else {
@@ -7349,6 +7620,146 @@ pub fn xa_air_opt_l_build_pt_cbr_maps(blocks: Val, b: Val, nb: Val, uses_m: Val,
     }
 }
 
+/// First pass of xa-air-opt-l-pt-cbr-maps: the passthrough map plus the threading candidates in block order, each
+/// `(bname shape . names)`, with `want` giving every candidate name a distinct counter slot below `nw`.
+/// Returns `(pt-m cands-rev want nw)`.
+pub fn xa_air_opt_l_pt_cbr_scan(blocks: Val, b: Val, nb: Val, pt_m: Val, cands: Val, want: Val, nw: i64) -> Val {
+    if (b >= nb) {
+        vec![pt_m, cands, want, nw]
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let bname = xa_air_blk_name(blk);
+        let pt = xa_air_opt_l_passthru_target(blk);
+        let cand = (if pt.is_none() { xa_air_opt_l_cbr_candidate(blk) } else { None });
+        if (!pt.is_none()) {
+            xa_air_opt_l_pt_cbr_scan(blocks, al_wrap((b + 1)), nb, map_put(pt_m, bname, pt), cands, want, nw)
+        } else if cand.is_none() {
+            xa_air_opt_l_pt_cbr_scan(blocks, al_wrap((b + 1)), nb, pt_m, cands, want, nw)
+        } else {
+            let wr = xa_air_opt_l_cbr_want_names(tail(cand), want, nw);
+            xa_air_opt_l_pt_cbr_scan(blocks, al_wrap((b + 1)), nb, pt_m, cons(cons(bname, cand), cands), head(wr), tail(wr))
+        }
+    }
+}
+
+/// Gives each not yet wanted name a fresh counter slot; returns `(want . nw)`.
+pub fn xa_air_opt_l_cbr_want_names(names: Val, want: Val, nw: i64) -> Val {
+    if names.is_none() {
+        cons(want, nw)
+    } else if want.contains_key(head(names)) {
+        xa_air_opt_l_cbr_want_names(tail(names), want, nw)
+    } else {
+        xa_air_opt_l_cbr_want_names(tail(names), map_put(want, head(names), nw), al_wrap((nw + 1)))
+    }
+}
+
+/// Counts the uses of wanted names into their slots of `cnt` in place, walking operands exactly like
+/// xa-air-opt-count-uses-ops (edge arguments of `blk-ref` and `sw-arm` operands included).
+// local
+// !unique: cnt: !i64-vec, -> !i64-vec
+fn xa_air_opt_l_cbr_count_ops(wl: Val, want: Val, cnt: Vec<i64>) -> Vec<i64> {
+    if wl.is_none() {
+        cnt
+    } else {
+        let op = head(wl);
+        let rem = tail(wl);
+        if (!pairp(op)) {
+            xa_air_opt_l_cbr_count_ops(rem, want, cnt)
+        } else {
+            let tag = head(op);
+            if al_eq(tag, sym("var")) {
+                let k = want.get(head(tail(op)));
+                if k.is_none() {
+                    xa_air_opt_l_cbr_count_ops(rem, want, cnt)
+                } else {
+                    xa_air_opt_l_cbr_count_ops(rem, want, i64_vec_set(cnt, k, al_wrap((al_vec_ref(cnt, k) + 1))))
+                }
+            } else if al_eq(tag, sym("blk-ref")) {
+                let args = nth(2, op);
+                xa_air_opt_l_cbr_count_ops((if rem.is_none() { args } else { xa_rev_prepend(args, rem) }), want, cnt)
+            } else if al_eq(tag, sym("sw-arm")) {
+                let bref = nth(2, op);
+                if (pairp(bref) && al_eq(head(bref), sym("blk-ref"))) {
+                    let args = nth(2, bref);
+                    xa_air_opt_l_cbr_count_ops((if rem.is_none() { args } else { xa_rev_prepend(args, rem) }), want, cnt)
+                } else {
+                    xa_air_opt_l_cbr_count_ops(rem, want, cnt)
+                }
+            } else {
+                xa_air_opt_l_cbr_count_ops(rem, want, cnt)
+            }
+        }
+    }
+}
+
+/// Counts wanted-name uses over one block's instruction arguments.
+// local
+// !unique: cnt: !i64-vec, -> !i64-vec
+fn xa_air_opt_l_cbr_count_insts(insts: Val, i: i64, n: i64, want: Val, cnt: Vec<i64>) -> Vec<i64> {
+    if (i >= n) {
+        cnt
+    } else {
+        xa_air_opt_l_cbr_count_insts(insts, al_wrap((i + 1)), n, want, xa_air_opt_l_cbr_count_ops(xa_air_inst_args(al_vec_ref(insts, i)), want, cnt))
+    }
+}
+
+/// Counts wanted-name uses over every block's instructions and terminator, like xa-air-opt-count-uses-blks.
+// local
+// !unique: cnt: !i64-vec, -> !i64-vec
+fn xa_air_opt_l_cbr_count_blks(blocks: Val, b: i64, nb: i64, want: Val, cnt: Vec<i64>) -> Vec<i64> {
+    if (b >= nb) {
+        cnt
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        let term = xa_air_blk_term(blk);
+        xa_air_opt_l_cbr_count_blks(blocks, al_wrap((b + 1)), nb, want, xa_air_opt_l_cbr_count_ops((if term.is_none() { None } else { xa_air_term_args(term) }), want, xa_air_opt_l_cbr_count_insts(insts, 0, insts.len(), want, cnt)))
+    }
+}
+
+/// True when every name of a candidate has exactly one use in the counter slots.
+pub fn xa_air_opt_l_cbr_single_slots_p(names: Val, want: Val, cnt: Val) -> Val {
+    if names.is_none() {
+        true
+    } else {
+        if (al_vec_ref(cnt, want.get(head(names))) == 1) {
+            xa_air_opt_l_cbr_single_slots_p(tail(names), want, cnt)
+        } else {
+            None
+        }
+    }
+}
+
+/// Records each candidate whose names are all single-use (one candidate per block, so the visiting order is free).
+pub fn xa_air_opt_l_cbr_collect(cands_rev: Val, want: Val, cnt: Val, cbr_m: Val) -> Val {
+    if cands_rev.is_none() {
+        cbr_m
+    } else {
+        let c = head(cands_rev);
+        xa_air_opt_l_cbr_collect(tail(cands_rev), want, cnt, if al_truthy(xa_air_opt_l_cbr_single_slots_p(tail(tail(c)), want, cnt)) {
+            map_put(cbr_m, head(c), head(tail(c)))
+        } else {
+            cbr_m
+        })
+    }
+}
+
+/// Passthrough and boolean-select threading maps `(pt-m . cbr-m)`, equal to xa-air-opt-l-build-pt-cbr-maps' but counting
+/// only the uses of the candidates' single-use names (in a dense counter vector) instead of every SSA name.
+pub fn xa_air_opt_l_pt_cbr_maps(blocks: Val, nb: i64) -> Val {
+    let sc = xa_air_opt_l_pt_cbr_scan(blocks, 0, nb, HashMap::new(), None, HashMap::new(), 0);
+    let cands = nth(1, sc);
+    let nw = nth(3, sc);
+    if cands.is_none() {
+        cons(nth(0, sc), HashMap::new())
+    } else if (nw > xa_air_opt_dense_cap()) {
+        xa_air_opt_l_build_pt_cbr_maps(blocks, 0, nb, None, HashMap::new(), HashMap::new())
+    } else {
+        let cnt = xa_air_opt_l_cbr_count_blks(blocks, 0, nb, nth(2, sc), vec![0; ((if (nw == 0) { 1 } else { nw })) as usize]);
+        cons(nth(0, sc), xa_air_opt_l_cbr_collect(cands, nth(2, sc), cnt, HashMap::new()))
+    }
+}
+
 /// Scans a predecessor for selected booleans and local constants; resolves the truth of the given edge argument.
 pub fn xa_air_opt_l_scan_pred_selects(insts: Val, i: Val, n: Val, def_m: Val, sel_m: Val, arg_op: Val) -> Val {
     if (i >= n) {
@@ -7680,7 +8091,7 @@ pub fn xa_air_opt_l_thread_blks(blocks: Val, b: Val, nb: Val, pt_m: Val, cbr_m: 
 /// Orchestrates AIR-L passthrough and boolean-select conditional jump threading, optionally skipping h.case scans.
 pub fn xa_air_opt_l_jump_thread_core_opt(blocks: Val, scan_insts_p: Val) -> Val {
     let nb = blocks.len();
-    let maps = xa_air_opt_l_build_pt_cbr_maps(blocks, 0, nb, None, HashMap::new(), HashMap::new());
+    let maps = xa_air_opt_l_pt_cbr_maps(blocks, nb);
     let pt_m = head(maps);
     let cbr_m = tail(maps);
     if ((pt_m.len() == 0) && (cbr_m.len() == 0)) {
@@ -8375,7 +8786,26 @@ pub fn xa_air_opt_gvn_term(term: Val, av: Val, tests: Val) -> Val {
     }
 }
 
-/// Visits reachable blocks in RPO, keeping separate availability, copy, and predicate tables.
+/// True when a terminator names no successor block (`ret`, `trap`, tail calls): its block's exit state is never read.
+pub fn xa_air_opt_gvn_no_succ_p(term: Val) -> Val {
+    (if term.is_none() { true } else { xa_air_opt_gvn_no_blkref_p(xa_air_term_args(term)) })
+}
+
+/// True when no operand is a `blk-ref` or `sw-arm` CFG edge.
+pub fn xa_air_opt_gvn_no_blkref_p(args: Val) -> Val {
+    if args.is_none() {
+        true
+    } else if (pairp(head(args)) &&
+        (al_eq(head(head(args)), sym("blk-ref")) || al_eq(head(head(args)), sym("sw-arm")))) {
+        None
+    } else {
+        xa_air_opt_gvn_no_blkref_p(tail(args))
+    }
+}
+
+/// Visits reachable blocks in RPO, keeping separate availability, copy, and predicate tables. An instruction-free
+/// block without successors (a shared trap or a bare `ret`) reads no availability and its exit state is never read, so it
+/// skips the join intersection, which is otherwise quadratic for a trap block shared by every type check.
 pub fn xa_air_opt_gvn_rpo_opt(rpo: Val, blocks: Val, pred_m: Val, exit_m: Val, subst: Val, tests: Val, edits: Val, cfg_chg: Val, hi: Val, valtbl: Val, has_hnd: Val) -> Val {
     if rpo.is_none() {
         vec![subst, edits, cfg_chg, exit_m, tests]
@@ -8383,22 +8813,26 @@ pub fn xa_air_opt_gvn_rpo_opt(rpo: Val, blocks: Val, pred_m: Val, exit_m: Val, s
         let b = head(rpo);
         let blk = al_vec_ref(blocks, b);
         let bname = xa_air_blk_name(blk);
+        let insts = xa_air_blk_insts(blk);
+        let term0 = xa_air_blk_term(blk);
         let preds = if ((b == 0) ||
                 (al_truthy(has_hnd) && al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")))) {
             None
         } else {
             pred_m.get(b)
         };
-        let in_ = xa_air_opt_gvn_in(preds, exit_m, bname);
-        let insts = xa_air_blk_insts(blk);
+        let in_ = if (pairp(preds) && (insts.len() == 0) && al_truthy(xa_air_opt_gvn_no_succ_p(term0))) {
+            xa_air_opt_pmap_empty()
+        } else {
+            xa_air_opt_gvn_in(preds, exit_m, bname)
+        };
         let ir = xa_air_opt_gvn_insts(insts, 0, insts.len(), in_, subst, tests, None, None, hi, valtbl);
         let av = nth(1, ir);
         let nsubst = nth(2, ir);
         let ntests = nth(3, ir);
-        let term0 = xa_air_blk_term(blk);
         let term = (if (nsubst.len() == 0) { term0 } else { xa_air_opt_subst_term(term0, nsubst) });
         let nterm = xa_air_opt_gvn_term(term, av, ntests);
-        let nedits = if (al_truthy(nth(4, ir)) || (!(al_eq(nterm, term0)))) {
+        let nedits = if (al_truthy(head(tail(tail(tail(tail(ir)))))) || (!(al_eq(nterm, term0)))) {
             map_put(edits, b, xa_air_mk_blk(b, bname, xa_air_blk_params(blk), nth(0, ir), nterm, xa_air_blk_attrs(blk)))
         } else {
             edits
@@ -8558,7 +8992,7 @@ pub fn xa_air_opt_jt_find_cands(blocks: Val, b: Val, nb: Val, pred_m: Val, rpo_n
         };
         let cand = if (pairp(ps) &&
                 pairp(tail(ps)) &&
-                (!(al_truthy(xa_air_opt_h_has_backedge_p(ps, rpo_num.get(b), rpo_num))))) {
+                (!(al_truthy(xa_air_opt_h_has_backedge_p(ps, xa_air_opt_rn_get(rpo_num, b), rpo_num))))) {
             xa_air_opt_jt_cand(blk, lim)
         } else {
             None
@@ -9241,7 +9675,7 @@ pub fn xa_air_opt_jt_min_rpo(decs: Val, rpo_num: Val, m: i64) -> Val {
     if decs.is_none() {
         m
     } else {
-        let r = rpo_num.get(nth(1, head(decs)));
+        let r = xa_air_opt_rn_get(rpo_num, nth(1, head(decs)));
         xa_air_opt_jt_min_rpo(tail(decs), rpo_num, (if ((!r.is_none()) && (r < m)) { r } else { m }))
     }
 }
@@ -9283,7 +9717,7 @@ pub fn xa_air_opt_jt_isect(a: i64, b: i64, idom: Val, rpo_num: Val, fuel: i64) -
         -1
     } else if (a == b) {
         a
-    } else if (rpo_num.get(a) > rpo_num.get(b)) {
+    } else if (xa_air_opt_rn_get(rpo_num, a) > xa_air_opt_rn_get(rpo_num, b)) {
         let pa = idom.get(a);
         if (pa.is_none() || (pa == a)) {
             -1
@@ -9336,7 +9770,7 @@ pub fn xa_air_opt_jt_idom_pass(rpo: Val, pred_m: Val, idom: Val, rpo_num: Val, f
 
 /// Computes immediate dominators over GVN's RPO and predecessor map, or nil if not stable within a few passes.
 pub fn xa_air_opt_jt_idom(rpo: Val, pred_m: Val, rpo_num: Val, idom: Val, rem: i64) -> Val {
-    let r = xa_air_opt_jt_idom_pass(rpo, pred_m, idom, rpo_num, al_wrap((rpo_num.len() + 2)), None);
+    let r = xa_air_opt_jt_idom_pass(rpo, pred_m, idom, rpo_num, al_wrap((xa_air_opt_rn_count(rpo_num) + 2)), None);
     if tail(r).is_none() {
         head(r)
     } else if (rem <= 1) {
@@ -10159,7 +10593,7 @@ pub fn xa_air_opt_l_sc_params_loop(bparams: Val, j: Val, edges: Val, bp_set: Val
         } else {
             None
         };
-        let def_rpo = (if ve.is_none() { None } else { rpo_num.get(nth(3, ve)) });
+        let def_rpo = (if ve.is_none() { None } else { xa_air_opt_rn_get(rpo_num, nth(3, ve)) });
         let ok = if (!ve.is_none()) {
             if (!def_rpo.is_none()) {
                 if (def_rpo < b_rpo) {
@@ -10218,7 +10652,7 @@ pub fn xa_air_opt_l_sc_find_elim(rpo: Val, blocks: Val, orig_blocks: Val, in_edg
                 xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, drop_m, new_bp_m, subst)
             } else {
                 let bp_set = xa_air_opt_l_sc_bparam_set(bparams, HashMap::new());
-                let pr = xa_air_opt_l_sc_params_loop(bparams, 0, edges, bp_set, rpo_num.get(b), rpo_num, valtbl, orig_blocks, None, None, subst, None);
+                let pr = xa_air_opt_l_sc_params_loop(bparams, 0, edges, bp_set, xa_air_opt_rn_get(rpo_num, b), rpo_num, valtbl, orig_blocks, None, None, subst, None);
                 if (nth(3, pr)).is_none() {
                     xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, drop_m, new_bp_m, subst)
                 } else {
@@ -10455,7 +10889,7 @@ pub fn xa_air_opt_l_sc_merge_rpo(rpo: Val, blocks: Val, blks_m: Val, blkidx: Val
 pub fn xa_air_opt_l_sc_compact_loop(blocks: Val, b: Val, nb: Val, rpo_num: Val, blks_m: Val, merged_m: Val, absorbed: Val, next_id: Val, acc: Val, blkidx: Val, id_map: Val) -> Val {
     if (b >= nb) {
         vec![xa_air_list_to_vec(reverse(acc)), blkidx, id_map]
-    } else if (((b == 0) || rpo_num.contains_key(b)) && (!absorbed.contains_key(b))) {
+    } else if (((b == 0) || al_truthy(xa_air_opt_rn_has(rpo_num, b))) && (!absorbed.contains_key(b))) {
         let mb = merged_m.get(b);
         let blk0 = (if (!mb.is_none()) { mb } else { xa_air_opt_l_sc_blk_at(b, blocks, blks_m) });
         let bname = xa_air_blk_name(blk0);
@@ -10471,7 +10905,7 @@ pub fn xa_air_opt_l_sc_compact_loop(blocks: Val, b: Val, nb: Val, rpo_num: Val, 
                 xa_air_blk_attrs(blk0)
             )
         };
-        xa_air_opt_l_sc_compact_loop(blocks, al_wrap((b + 1)), nb, rpo_num, blks_m, merged_m, absorbed, al_wrap((next_id + 1)), cons(nblk, acc), map_put(blkidx, bname, next_id), map_put(id_map, b, next_id))
+        xa_air_opt_l_sc_compact_loop(blocks, al_wrap((b + 1)), nb, rpo_num, blks_m, merged_m, absorbed, al_wrap((next_id + 1)), cons(nblk, acc), map_put(blkidx, bname, next_id), (if id_map.is_none() { None } else { map_put(id_map, b, next_id) }))
     } else {
         xa_air_opt_l_sc_compact_loop(blocks, al_wrap((b + 1)), nb, rpo_num, blks_m, merged_m, absorbed, next_id, acc, blkidx, id_map)
     }
@@ -10509,16 +10943,16 @@ pub fn xa_air_opt_l_simp_cfg_core(blocks: Val, orig_blocks: Val, blkidx: Val, va
         let mr = xa_air_opt_l_sc_merge_rpo(rpo, blocks, blks_m, blkidx, in_cnt_m, abnormal_m, has_ce_m, HashMap::new(), HashMap::new());
         let merged_m = head(mr);
         let absorbed = tail(mr);
-        let has_unreach = (rpo_num.len() < nb);
+        let has_unreach = (xa_air_opt_rn_count(rpo_num) < nb);
         if ((drop_m.len() == 0) && (merged_m.len() == 0) && (!al_truthy(has_unreach))) {
             vec![blocks, blkidx, None, rr]
         } else {
-            let cp = xa_air_opt_l_sc_compact_loop(blocks, 0, nb, rpo_num, blks_m, merged_m, absorbed, 0, None, HashMap::new(), HashMap::new());
+            let cp = xa_air_opt_l_sc_compact_loop(blocks, 0, nb, rpo_num, blks_m, merged_m, absorbed, 0, None, HashMap::new(), xa_air_opt_idm_init(nb));
             let nblks = nth(0, cp);
             let nblkidx = nth(1, cp);
-            let id_map = nth(2, cp);
+            let id_map = xa_air_opt_idm_table(nb, rpo_num, absorbed, nth(2, cp));
             let nrpo = xa_air_opt_remap_rpo(rpo, id_map, None);
-            let nrpo_num = xa_air_opt_build_rpo_num(nrpo, 0, HashMap::new());
+            let nrpo_num = xa_air_opt_rpo_rank(nrpo, nblks.len());
             vec![nblks, nblkidx, true, cons(nrpo, nrpo_num)]
         }
     }
@@ -11504,7 +11938,7 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
         al_truthy(tail(fd)) ||
         al_truthy(nth(2, pr)) ||
         al_truthy(tail(dr))) {
-        xa_air_opt_rebuild_fn(fn_, head(cr))
+        xa_air_opt_rebuild_fn_bi(fn_, head(cr), nth(1, pr))
     } else if al_truthy(tail(cr)) {
         xa_air_mk_fn(
             xa_air_fn_name(fn_),

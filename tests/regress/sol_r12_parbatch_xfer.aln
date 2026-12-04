@@ -1,0 +1,50 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Check transfer slots at 256B, at the next size, and after pool overflow and unwind.
+
+;; Build numbered inputs to detect lost work and out-of-order results.
+(def- indexes ((n i64) (acc (list i64))) -> (list i64)
+  (if (= n 0) acc (indexes (- n 1) (cons n acc))))
+
+;; Make a fresh leaf whose padded image is 256B at length 191 and 264B at 192.
+(def- payload ((i i64) (n i64)) -> str
+  (let* ((row "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-")
+         (body (cat row row row row)))
+    (cat (bytes-byte (fxand i 255)) (sub body 0 (- n 1)))))
+
+;; Verify every leaf, including indices assigned after the 4,096 small slots are all in use.
+(def- payloads-ok (xs (i i64) (end i64) (n i64)) -> bool
+  (if (null xs)
+    (= i end)
+    (and (equal (car xs) (payload i n)) (payloads-ok (cdr xs) (+ i 1) end n))))
+
+;; Make a large graph with many memo keys but only one child per distinct depth.
+(def- dag ((n i64) acc)
+  (if (= n 0) acc (dag (- n 1) (cons acc acc))))
+
+;; Check alias identity (not just structural equality) after each graph relocation.
+(def- dag-ok (x (depth i64) (leaf i64)) -> bool
+  (if (= depth 0)
+    (equal x leaf)
+    (and (pairp x) (eq (car x) (cdr x)) (dag-ok (car x) (- depth 1) leaf))))
+
+;; Exercise full cleanup of small images on error, plus nested graph and large leaf transfer.
+(def main () -> bool (!actors !try)
+  (let* ((count 4160)
+         (xs (indexes count nil))
+         (end (+ count 1))
+         (bad (xa-try (lambda () (pmap (lambda ((i i64)) (if (= i 273) (/ i (- i 273)) (payload i 191))) xs))))
+         (small (pmap (lambda ((i i64)) (payload i 191)) xs))
+         (pages (pmap (lambda ((i i64)) (payload i 192)) xs))
+         (graphs (pmap-vec (lambda ((n i64)) (dag n n)) (vec 257 2049 4097 6011)))
+         (f (future (u8-vec-make 190000 93)))
+         (v (force f)))
+    (and (eq (at bad 0) 'err)
+         (payloads-ok small 1 end 191)
+         (payloads-ok pages 1 end 192)
+         (dag-ok (at graphs 0) 257 257)
+         (dag-ok (at graphs 1) 2049 2049)
+         (dag-ok (at graphs 2) 4097 4097)
+         (dag-ok (at graphs 3) 6011 6011)
+         (= (len v) 190000)
+         (= (at v 189999) 93)
+         (equal (force f) v))))
