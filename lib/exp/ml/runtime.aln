@@ -14,8 +14,9 @@
   (import exp.ml.cpu_emit :as cpu)
   (import exp.ml.ptx_emit :as ptx)
   (export RtSession rtsession-p rtsession-backend rtsession-dir
-          rt-build-daemon rt-start rt-stop rt-raw-rpc
-          rt-ping rt-info rt-reset-peak rt-sync rt-epoch-push rt-epoch-pop rt-free
+          rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc
+          rt-ping rt-info rt-session-arch rt-session-has-cublas
+          rt-reset-peak rt-sync rt-epoch-push rt-epoch-pop rt-free
           rt-dist-init rt-dist-allreduce rt-dist-allgather rt-dist-reducescatter
           rt-dist-broadcast rt-dist-barrier rt-dist-destroy
           with-ml-epoch
@@ -24,7 +25,7 @@
           rt-upload-i32 rt-download-i32
           rt-upload-i64 rt-download-i64
           rt-upload-bytes rt-download-bytes
-          rt-kernel-load rt-kernel-launch rt-batch-run
+          rt-kernel-load rt-kernel-load-arch rt-kernel-launch rt-batch-run
           rt-fill rt-arange rt-ew-unary rt-ew-binary rt-ew-ternary
           rt-cast rt-copy-strided rt-gemm rt-bmm
           rt-reduce-axis rt-gather rt-scatter-add)
@@ -313,9 +314,12 @@
            (_wt (xa-try (lambda () (proc-wait ph)))))
       nil))
 
-  ;; Spawns alien-ml-rt directly via proc-spawn, reads READY handshake, and connects AF_UNIX.
-  (def rt-start ((rt-bin str) (backend str)) -> (pair sym any) (!net !exec !try)
-    (let ((sp (xa-try (lambda () (proc-spawn (list rt-bin "--serve" "--backend" backend))))))
+  ;; Spawns alien-ml-rt for backend with optional device-id, reads READY handshake, and connects AF_UNIX.
+  (def- rt-start-args ((rt-bin str) (backend str) (device-id any)) -> (pair sym any) (!net !exec !try)
+    (let* ((argv (if (null device-id)
+                   (list rt-bin "--backend" backend)
+                   (list rt-bin "--backend" backend "--device" (str device-id))))
+           (sp (xa-try (lambda () (proc-spawn argv)))))
       (if (not (eq (at sp 0) 'ok))
         (cons 'err (cat "rt-start: proc-spawn failed: " (str (at sp 1))))
         (let* ((ph (at sp 1))
@@ -342,6 +346,16 @@
                       (cons 'err (cat "rt-start: unix-connect failed on " sock-path ": "
                                       (if (eq (at conn 0) 'ok) "nil" (str (at conn 1))))))
                     (cons 'ok (make-rtsession ph (at conn 1) actual-be sess-dir)))))))))))
+
+  ;; Spawns alien-ml-rt for backend and explicit CUDA device-id, returning (ok . RtSession).
+  (def rt-start-device ((rt-bin str) (backend str) (device-id i64)) -> (pair sym any) (!net !exec !try)
+    (if (fx< device-id 0)
+      (cons 'err (cat "rt-start-device: device-id must be non-negative, got " (str device-id)))
+      (rt-start-args rt-bin backend device-id)))
+
+  ;; Spawns alien-ml-rt for backend without --device (respecting ALIEN_ML_DEVICE_ID) and returns (ok . RtSession).
+  (def rt-start ((rt-bin str) (backend str)) -> (pair sym any) (!net !exec !try)
+    (rt-start-args rt-bin backend nil))
 
   ;; Sends one raw ASCII protocol line over AF_UNIX and reads one bounded response line.
   (def rt-raw-rpc ((sess RtSession) (line str)) -> (pair sym any) (!net !try)
@@ -416,6 +430,41 @@
       (if (eq (car r) 'err)
         r
         (cons 'ok (parse-kv-loop (s/split-ws (cdr r)) (map))))))
+
+  ;; Counts leading ASCII decimal digits starting at index i in string s.
+  (def- leading-digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (leading-digits-end s (fx+ i 1) n)
+          i))))
+
+  ;; Maps a daemon sm_arch string (e.g. sm_80, sm_90, sm_100) to PTX target symbol ('sm_90 or 'sm_80).
+  (def- parse-sm-arch ((arch-str str)) -> sym
+    (if (not (s/starts-with arch-str "sm_"))
+      'sm_80
+      (let* ((rest (sub arch-str 3 (len arch-str)))
+             (end (leading-digits-end rest 0 (len rest)))
+             (digits (sub rest 0 end))
+             (v (s/parse-int-strict digits)))
+        (if (and (not (null v)) (or (fx>= v 90) (fx= v 9)))
+          'sm_90
+          'sm_80))))
+
+  ;; Queries daemon INFO and returns the PTX target arch ('sm_90 for sm_90+ / major >= 9, else 'sm_80).
+  (def rt-session-arch ((sess RtSession)) -> sym (!io !net !try)
+    (let ((ri (rt-info sess)))
+      (if (eq (car ri) 'err)
+        'sm_80
+        (parse-sm-arch (map-get-or (cdr ri) "sm_arch" "sm_80")))))
+
+  ;; Queries daemon INFO and returns t iff cuBLAS is active (cublas=1), else nil.
+  (def rt-session-has-cublas ((sess RtSession)) -> bool (!io !net !try)
+    (let ((ri (rt-info sess)))
+      (if (eq (car ri) 'err)
+        nil
+        (equal (map-get-or (cdr ri) "cublas" "0") "1"))))
 
   ;; Resets peak_bytes to current active_bytes in the daemon.
   (def rt-reset-peak ((sess RtSession)) -> (pair sym any) (!io !net !try)
@@ -654,13 +703,13 @@
                                 (cdr aliases)
                                 (cons (cat (str ro-idx) ":" (str mut-idx)) acc)))))))
 
-  ;; Lowers GirKernel to C11 or PTX according to session backend and loads it into the daemon.
-  (def rt-kernel-load ((sess RtSession) (k ir/GirKernel)) -> (pair sym any) (!io !fs !net !try)
+  ;; Lowers GirKernel to C11 or PTX for target arch and loads it into the daemon.
+  (def rt-kernel-load-arch ((sess RtSession) (k ir/GirKernel) (arch sym)) -> (pair sym any) (!io !fs !net !try)
     (let* ((be (rtsession-backend sess))
            (kind (cond ((equal be "cpu") "c11") ((equal be "cuda") "ptx") (t ""))))
       (if (equal kind "")
         (cons 'err (cat "rt-kernel-load: unsupported backend: " be))
-        (let ((emitted (if (equal kind "c11") (cpu/emit-c11 k) (ptx/emit-ptx k 'sm_80))))
+        (let ((emitted (if (equal kind "c11") (cpu/emit-c11 k) (ptx/emit-ptx k arch))))
           (if (eq (car emitted) 'err)
             emitted
             (let ((ral (encode-aliases-loop (ir/girkernel-params k) (ir/girkernel-aliases k) nil)))
@@ -686,6 +735,13 @@
                         (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
                           rk)
                         rk)))))))))))
+
+  ;; Lowers GirKernel to C11 or PTX (auto-selecting sm_80/sm_90 from session INFO) and loads it.
+  (def rt-kernel-load ((sess RtSession) (k ir/GirKernel)) -> (pair sym any) (!io !fs !net !try)
+    (let ((arch (if (equal (rtsession-backend sess) "cuda")
+                  (rt-session-arch sess)
+                  'sm_80)))
+      (rt-kernel-load-arch sess k arch)))
 
   ;; Normalizes a 1-to-3 element dimension list into (ok . (list dx dy dz)) or (err . msg).
   (def- normalize-dims3 ((dims (list i64)) (label str)) -> (pair sym any)
