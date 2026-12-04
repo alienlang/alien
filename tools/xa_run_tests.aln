@@ -1051,18 +1051,31 @@
           (sh/rm-rf td)
           res)))))
 
-;; Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
-(def xrt-ex-remote-jit (repo-root need-cd script-path work) (!fs-ro !exec)
+;; Run the ELF showcase after delaying the compiler beyond the old fixed startup wait.
+(def xrt-run-remote-jit-elf (repo-root need-cd script-path bin work) (!fs !exec !try)
+  (let* ((ck (sh/rand-hex 24))
+         (env (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" ck)))
+         (sleep-bin (sh/sys-which "sleep")))
+    (if (null sleep-bin)
+      (let ((r (xrt-exec-in-repo repo-root need-cd env
+                 (list bin "--call" "demo" "--args" "(\"build/alien-compiler\")"))))
+        (vec (at r 0) (cat "[SKIP] delayed remote JIT startup: sleep not found\n" (at r 1)) (at r 2)))
+      (let* ((comp (sh/path-join work "remote_jit_delayed_compiler"))
+             (wrapper (cat "#!/bin/sh\n" sleep-bin " 1 || exit $?\nexec build/alien-compiler \"$@\"\n")))
+        (if (sh/write-atomic comp wrapper 448)
+          (xrt-exec-in-repo repo-root need-cd env
+            (list bin "--call" "demo" "--args" (format-sexp (list comp))))
+          (vec 1 "" "remote_jit_tcp: failed to stage delayed compiler\n"))))))
+
+;; Compile and run the default ELF showcase in the runner's private work directory.
+(def xrt-ex-remote-jit (repo-root need-cd script-path work) (!fs !exec !try)
   (let* ((bin (sh/path-join work "ex_remote_jit"))
          (env0 (list (cons "PATH" script-path)))
          (r1 (xrt-exec-in-repo repo-root need-cd env0
                (list "build/alien" "--file" "examples/remote_jit_tcp.aln" "--out-elf" bin))))
     (if (not (fx= (at r1 0) 0))
       r1
-      (let* ((ck (sh/rand-hex 24))
-             (r2 (xrt-exec-in-repo repo-root need-cd
-                   (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" ck))
-                   (list bin "--call" "demo" "--args" "(\"build/alien-compiler\")"))))
+      (let ((r2 (xrt-run-remote-jit-elf repo-root need-cd script-path bin work)))
         (vec (at r2 0) (xrt-combine-output (at r1 1) (at r2 1)) (xrt-combine-output (at r1 2) (at r2 2)))))))
 
 ;; Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
@@ -1143,8 +1156,8 @@
 (def xrt-cmd-job (label log-save argv env-pairs cwd timeout-secs)
   (xrt-mk-job 'cmd label log-save (vec argv env-pairs cwd timeout-secs)))
 
-;; Execute one tagged job spec without !try (single outer xa-try boundary is owned by the caller/worker).
-(def xrt-exec-job (job) (!io !fs !exec)
+;; Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
+(def xrt-exec-job (job) (!io !fs !exec !try)
   (let* ((kind (at job 0))
          (pay (at job 3))
          (t0 (sys-time-ns))

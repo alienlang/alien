@@ -200,9 +200,9 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 | Flag | Description |
 |---|---|
 | `--file <path>` | Input `.aln` source file to compile, execute, verify, render, format, or extract. |
-| `--aln-manifest <path>` | Manifest file listing `.aln` sources to compile. |
+| `--aln-manifest <path>` | Manifest file listing `.aln` sources to compile, instead of `--file`. |
 | `--assemble [dir]` | Assemble all 23 compiler `.aln` modules into `<dir>/xa_compiler_all.aln`. |
-| `--jit-aln <path>` | Run in-process W^X JIT directly via the native compiler (no temp ELF). Supports default `--backend elf`, `--backend air-m4b` (requires an x86-64 `air-m4b` compiler binary with `M4B_X64_JIT_V01` ELF `PT_NOTE`, refusing legacy JIT fallback), and `--target aarch64-linux` (requires an AArch64 AIR compiler with `A64_AIR_JIT_V01` `PT_NOTE`, natively or via `qemu-aarch64`; `--safe-jit` on AArch64 requires a native AArch64 host). |
+| `--jit-aln <path>` | Run in-process W^X JIT directly via the native compiler (no temp ELF). Cannot be combined with `--file` or `--aln-manifest`. Supports default `--backend elf`, `--backend air-m4b` (requires an x86-64 `air-m4b` compiler binary with `M4B_X64_JIT_V01` ELF `PT_NOTE`, refusing legacy JIT fallback), and `--target aarch64-linux` (requires an AArch64 AIR compiler with `A64_AIR_JIT_V01` `PT_NOTE`, natively or via `qemu-aarch64`; `--safe-jit` on AArch64 requires a native AArch64 host). |
 | `--sandbox` | Run `--jit-aln` in the Tier 1 hardened in-process sandbox. |
 | `--safe-jit` | Run `--jit-aln` in the Tier 2 OS-isolated `seccomp-bpf` sandbox (`--caps none`). |
 | `--compile-daemon` | Invoke native compiler `--compile-daemon` (batch stdin mode). |
@@ -238,7 +238,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 | `--acr-coop` | Compile ACR in cooperative mode (omit preemption reduction polls; for preemption vs. starvation ablations). |
 | `--no-actor-fastpath` | Disable automatic delegation of single-file actor-free programs to stock `air-m4b` under `--acr`. |
 | `--bin`, `--out-elf <path>` | Output ELF64 path (default: temp file cleaned up after run). |
-| `--out-s <path>` | Keep generated GAS `.s` assembly at `<path>` (with `--backend gas`). |
+| `--out-s <path>` | Keep generated GAS `.s` assembly at `<path>`. Requires `--backend gas` on x86-64 without XAO caching. |
 | `-O1`, `--O1` | Default fast optimization tier (`~45 ms` cold small-file compile). |
 | `-O2`, `--O2` | Release optimization tier (leaf loops, peel inline, Escape/SRA, FBIP, BCE, LICM, O2 peephole). |
 | `--shake` / `--no-shake` | Enable / disable dead-code elimination (tree-shaken ELF64; `--no-shake` overrides the AArch64 and `air-m4b` default). |
@@ -266,7 +266,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 | `--timeout-ms <N>` | Wall-clock timeout in milliseconds for `--safe-jit` (default: `5000`). |
 | `--lib-dir <dir>` | Additional trusted search root for `(import ...)` modules. |
 | `--xao-cache <dir>` | Incremental `.xao` object cache via `alien-link`. |
-| `--auto-xao` | Auto incremental `.xao` cache in `<entry_dir>/.alien_xao_cache`. |
+| `--auto-xao` | Auto incremental `.xao` cache in `<entry_dir>/.alien_xao_cache`. Cannot be combined with `--aln-manifest` or `--out-s`. |
 | `--xao-linker <path>` / `--workers <N>` | Override `alien-link` binary path / parallel compile workers for `--xao-cache`. |
 | `--compiler`, `--native-compiler <path>` | Native Stage-2 compiler binary (auto-probes `alien-compiler`, `xa_stage2`). |
 | `--` | End of options; arguments after `--` are rejected by `alien` (use `--args` for function arguments). |
@@ -563,7 +563,7 @@ build/alien-fmt -i app.aln
   - **Tier 1**: All 16 standard library macro exports from [`lib/macros.aln`](../lib/macros.aln) (`when`, `unless`, `if-let`, `when-let`, `->`, `doto`, `let-ok`, `cond-let`, `some->`, `as->`, `cond->`, `and-let*`, `let-result`, `let-some`, `newtype`, `do-with`).
   - **Tier 2**: In-file `defmacro` definitions via template anti-unification.
   - Every rewrite is **round-trip verified**: a fold is kept only if re-expanding it reproduces the original expression.
-- **`--discover-macros`**: Suggests new macro definitions for repeated shapes using deterministic least-general generalization ranked by syntax nodes saved. Tune with `--discover-prefix <pfx>`, `--discover-min-gain <n>`, and `--discover-max <n>`.
+- **`--discover-macros`**: Suggests new macro definitions for repeated shapes using deterministic least-general generalization ranked by syntax nodes saved. Both discovery modes require an input file and are incompatible with `-i`/`--in-place`, `--check`, and `--self-test`. Use `--discover-prefix <pfx>`, `--discover-min-gain <n>`, and `--discover-max <n>` only with a discovery mode.
 - **`--discover-higher-order`**: Searches top-level function bodies for repeated shapes that share a `let`, `lambda`, or `bind` wrapper while parameterizing a step that references the wrapper's local variables.
   - The generated macro accepts the relevant binder names and dependent expressions as syntax so it **restores the original lexical scope** at expansion time.
   - For each shape group, it evaluates pairs from up to **5 evenly spaced source sites**.

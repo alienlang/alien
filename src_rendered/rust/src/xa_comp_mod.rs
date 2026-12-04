@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 930 fns, 0 structs | 137 effectful]
+// [Alien pure view (rust) | 937 fns, 0 structs | 140 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6263,8 +6263,8 @@ pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
 /// Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val) -> Val {
-    let mforms = xa_expand_program(forms0);
-    let _rsv = (if (objid == "std_") { true } else { xa_xao_chk_reserved_defs(mforms) });
+    let ifm = xa_xif_pick_item_metas(ifitems, None);
+    let mforms = xa_expand_program_if(forms0, ifm);
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
     let mod0a = xa_cmod_new();
@@ -6275,9 +6275,7 @@ pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehook
     };
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
-    let ifm = xa_xif_pick_item_metas(ifitems, None);
-    let mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e));
-    let mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm));
+    let mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e);
     let mod1 = if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
         mod1a
     } else {
@@ -6338,18 +6336,41 @@ pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehook
     }
 }
 
-/// XAO user units link against the separate stdlib unit (object id `std_`, exempt), so `xa-prep-embed-std`'s reservation
-/// never sees them: reject a unit definition of a private embedded-stdlib helper (`xa-pvec-*`, including the library
-/// twins `xa-pvec-len` / `xa-pvec-ref` / `xa-pvec-ok-p`). `xa-std-*` stays definable: the XAO compiler build links its own.
+/// Find a user definition owned by the embedded parser/stdlib, not merely a name sharing its prefix.
+pub fn xa_xao_std_conflict(std: Val, defs: Val) -> Val {
+    if std.is_none() {
+        None
+    } else {
+        let f = head(std);
+        if (pairp(f) && pairp(tail(f)) && symbolp(nth(1, f))) {
+            let nm = string_downcase((nth(1, f)).to_string());
+            if (al_truthy(xa_prep_std_name_p(nm)) && al_truthy(xa_sb_has_p(nm, defs))) {
+                nm
+            } else {
+                xa_xao_std_conflict(tail(std), defs)
+            }
+        } else {
+            xa_xao_std_conflict(tail(std), defs)
+        }
+    }
+}
+
+/// Reject private embedded helpers in user units (after struct/data expansion). A unit that carries the complete
+/// self-hosted stdlib may supply its xa-std-* names; other compiler modules can still use unrelated xa-std-* names.
 pub fn xa_xao_chk_reserved_defs(forms: Val) -> Val {
     if xa_xao_has_xa_def_p(forms).is_none() {
         true
     } else {
-        let pdef = xa_prep_first_private_def(forms, xa_prep_std_private_names(xa_std_embedded_forms(), None));
-        if pdef.is_none() {
-            true
+        let defs = xa_prep_user_std_defs(forms, None);
+        let std = xa_std_embedded_forms();
+        let pdef = xa_prep_first_private_def(forms, xa_prep_std_private_names(std, None));
+        let conflict = (if defs.is_none() { None } else { xa_xao_std_conflict(std, defs) });
+        if al_truthy(pdef) {
+            panic!("{}", concat("Reserved internal name: ", pdef));
+        } else if (al_truthy(conflict) && al_truthy(xa_prep_std_missing(std, defs))) {
+            panic!("{}", concat("Reserved internal name: ", conflict));
         } else {
-            panic!("{}", concat("Reserved internal name: ", concat(pdef, " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")));
+            true
         }
     }
 }
@@ -6721,8 +6742,8 @@ pub fn xa_xao_opt_hooks_a64(local_set: Val, force_2: Val) -> Val {
 /// Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val) -> Val {
-    let mforms = xa_expand_program(forms0);
-    let _rsv = (if (objid == "std_") { true } else { xa_xao_chk_reserved_defs(mforms) });
+    let ifm = xa_xif_pick_item_metas(ifitems, None);
+    let mforms = xa_expand_program_if(forms0, ifm);
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
     let mod0a = xa_cmod_new();
@@ -6733,9 +6754,7 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     };
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
-    let ifm = xa_xif_pick_item_metas(ifitems, None);
-    let mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e));
-    let mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm));
+    let mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e);
     let mod1 = if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
         mod1a
     } else {
@@ -7112,15 +7131,13 @@ pub fn xa_air_xao_x64_compile_par(funcs: Val, mod_data: Val, fn_lbl_map: Val, da
 /// x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val) -> Val {
-    let mforms = xa_expand_program(forms0);
-    let _rsv = (if (objid == "std_") { true } else { xa_xao_chk_reserved_defs(mforms) });
+    let ifm = xa_xif_pick_item_metas(ifitems, None);
+    let mforms = xa_expand_program_if(forms0, ifm);
     let _pchk = xa_check_pure_syntax(mforms);
     let mod0a = xa_cmod_new();
     let mod0 = xa_cmod_upd(mod0a, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
-    let ifm = xa_xif_pick_item_metas(ifitems, None);
-    let mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e));
-    let mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm));
+    let mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e);
     let mod1 = if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
         mod1a
     } else {
@@ -7607,7 +7624,7 @@ pub fn xa_xif_strip_def(f: Val) -> Val {
 /// Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 // !caps: !jit
 pub fn xa_xao_iface(forms0: Val) -> Val {
-    xa_xao_iface_core(forms0, None)
+    xa_xao_iface_core(forms0, None, true)
 }
 
 /// Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
@@ -7621,32 +7638,24 @@ pub fn xa_xao_iface_with(forms0: Val, extforms: Val) -> Val {
     };
     let items = (if pairp(extforms) { head(extforms) } else { None });
     let _ok = xa_xao_chk_ifitems(items);
-    xa_xao_iface_core(forms0, xa_xif_pick_item_metas(items, None))
+    xa_xao_iface_core(forms0, xa_xif_pick_item_metas(items, None), None)
 }
 
 /// Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table.
 // !caps: !jit
-pub fn xa_xao_iface_core(forms0: Val, ifm: Val) -> Val {
+pub fn xa_xao_iface_core(forms0: Val, ifm: Val, partial: Val) -> Val {
     let has_mac = xa_umac_has_defmacro_p(forms0);
     let has_mod = (if al_truthy(has_mac) { None } else { xa_mod_has_forms_p(forms0) });
-    let mforms0 = (if al_truthy(has_mac) { xa_expand_program(forms0) } else { (if al_truthy(has_mod) { xa_expand_modules(xa_xif_strip_forms(forms0, None)) } else { forms0 }) });
+    let mforms0 = (if al_truthy(has_mac) { xa_expand_program_if(forms0, ifm) } else { (if al_truthy(has_mod) { xa_expand_modules_if_opt(xa_xif_strip_forms(forms0, None), ifm, partial) } else { forms0 }) });
     let tares = xa_ta_xif_expand_if(mforms0, ifm);
     let mforms = head(tares);
     let tmetas = tail(tares);
     let sd0 = xa_xif_pick(mforms, vec!["struct", "defstruct", "data"], None);
     let sd = (if al_truthy(has_mac) { sd0 } else { xa_norm_vec_lits(sd0) });
-    let seed = (if ifm.is_none() { None } else { xa_mac_seed_metas(ifm, None, None) });
-    let stbl = if ifm.is_none() {
-        xa_mac_collect_structs(sd, None)
-    } else {
-        {
-            let ah = xa_avl_get("__all_tparams", seed);
-            xa_mac_collect_bodies(
-                sd,
-                xa_mac_collect_hdrs(sd, seed, (if ah.is_none() { None } else { tail(ah) }))
-            )
-        }
-    };
+    let init = (if al_truthy(partial) { xa_avl_put("__xif_partial_fields", true, None) } else { None });
+    let seed = xa_mac_seed_metas(ifm, init, None);
+    let alltp = tail(xa_avl_get("__all_tparams", seed));
+    let stbl = xa_mac_collect_bodies(sd, xa_mac_collect_hdrs(sd, seed, alltp));
     let exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None);
     let sdmetas = xa_xif_pick(exp, vec!["__xa_struct_meta", "__xa_data_meta"], None);
     let metas = xa_append_fast(tmetas, sdmetas);
@@ -7654,6 +7663,7 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val) -> Val {
     let tt = xa_cmod_typtbl(mod1);
     let stypes = (if tt.is_none() { None } else { head(tail(tt)) });
     let gdefs = xa_xif_pick(exp, vec!["defun"], None);
+    let _rsv = xa_xao_chk_reserved_defs(xa_append_fast(mforms, gdefs));
     let udefs = xa_xif_pick(mforms, vec!["def", "defun"], None);
     let r1 = xa_xif_sig_lines(gdefs, stypes, true, None, None);
     let r2 = xa_xif_sig_lines(udefs, stypes, None, tail(r1), head(r1));
@@ -7976,10 +7986,21 @@ pub fn xa_xif_apply_sigs(items: Val, mod_: Val) -> Val {
     xa_xif_apply_sigs_loop(items, xa_xif_pick_item_metas(items, None), mod_)
 }
 
-/// Apply sibling `xif-sig` items after the unit's own forms were scanned (so its own struct/data types are known),
-/// expanding stub types with the sibling metas plus the unit's own `__xa_type_meta` aliases `own`.
-pub fn xa_xif_apply_sigs_with(items: Val, own: Val, mod_: Val) -> Val {
-    xa_xif_apply_sigs_loop(items, xa_append_fast(xa_xif_pick_item_metas(items, None), own), mod_)
+/// Expand built-in macros (`struct`/`data`/type aliases) against sibling metas, enforce reserved stdlib names on
+/// expanded defs (unless compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+pub fn xa_xif_scan_unit(forms: Val, objid: Val, items: Val, ifm: Val, mod_: Val) -> Val {
+    let _pchk = xa_check_pure_syntax(forms);
+    let _nchk = xa_mod_chk_nested_modimp(forms);
+    let mforms = (if al_truthy(xa_mod_has_forms_p(forms)) { xa_expand_modules_if(forms, ifm) } else { forms });
+    let xforms = xa_expand_macros_seeded(mforms, ifm);
+    let _rsv = (if (objid == "std_") { true } else { xa_xao_chk_reserved_defs(xforms) });
+    let alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm));
+    let __th_1 = mod_;
+    let __th_2 = xa_scan_pre_metas(ifm, __th_1);
+    let __th_3 = xa_xif_pre_mark_gen(items, alias_metas, __th_2);
+    let __th_4 = xa_scan_pre_metas(xforms, __th_3);
+    let __th_5 = xa_scan_top_raw(xforms, __th_4);
+    xa_xif_apply_sigs_loop(items, alias_metas, __th_5)
 }
 
 /// Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
@@ -9507,8 +9528,14 @@ pub fn xa_umac_reserved_p(hn: Val) -> Val {
                                                                                                                                                                                                                 ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
                                                                                                                                                                                                             ) ||
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                (hn.len() >= 7) &&
-                                                                                                                                                                                                                ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    (hn.len() >= 7) &&
+                                                                                                                                                                                                                    ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                                ) ||
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    (hn.len() >= 8) &&
+                                                                                                                                                                                                                    ((&hn[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+                                                                                                                                                                                                                )
                                                                                                                                                                                                             )
                                                                                                                                                                                                         )
                                                                                                                                                                                                     )
@@ -11047,13 +11074,13 @@ pub fn xa_umac_chk_no_xam_defs(forms: Val) -> Val {
 
 /// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 /// check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
-pub fn xa_umac_prep_opts(forms0: Val, allow_stash: Val) -> Val {
+pub fn xa_umac_prep_opts(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
     let forms = xa_norm_vec_lits(forms0);
     let _chk = xa_check_no_internal_syms_only_opts(forms, allow_stash);
     let _chkx = xa_umac_chk_no_xam_defs(forms);
     let _nchk = xa_mod_chk_nested_modimp(forms);
     let hasm = xa_mod_has_forms_p(forms);
-    let mforms = (if al_truthy(hasm) { xa_expand_modules(forms) } else { forms });
+    let mforms = (if al_truthy(hasm) { xa_expand_modules_if(forms, ifm) } else { forms });
     let _pchk = (if al_truthy(hasm) { xa_mod_enforce_privs(mforms) } else { None });
     let _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None));
     let start_id = (xa_umac_max_mg_loop(vec![mforms], 0) + 1);
@@ -11062,7 +11089,7 @@ pub fn xa_umac_prep_opts(forms0: Val, allow_stash: Val) -> Val {
 
 /// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 pub fn xa_umac_prep(forms0: Val) -> Val {
-    xa_umac_prep_opts(forms0, None)
+    xa_umac_prep_opts(forms0, None, None)
 }
 
 /// Collect all top-level `defmacro` names into an AVL set for function/macro name-clash checking.
@@ -11509,12 +11536,12 @@ pub fn xa_mh_strip(forms: Val) -> Val {
 /// Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 /// dead private helpers (optionally allowing host stash ops in trusted evaluator builds).
 // !caps: !jit
-pub fn xa_expand_user_macros_safe_opts(forms0: Val, allow_stash: Val) -> Val {
+pub fn xa_expand_user_macros_safe_opts(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
     if xa_umac_has_defmacro_p(forms0).is_none() {
         let _chkx = xa_umac_chk_no_xam_defs(forms0);
         cons(true, forms0)
     } else {
-        let pr = xa_umac_prep_opts(forms0, allow_stash);
+        let pr = xa_umac_prep_opts(forms0, allow_stash, ifm);
         let hasm = nth(0, pr);
         let mforms = nth(1, pr);
         let start_id = nth(2, pr);
@@ -11535,7 +11562,7 @@ pub fn xa_expand_user_macros_safe_opts(forms0: Val, allow_stash: Val) -> Val {
 /// Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune dead private helpers.
 // !caps: !jit
 pub fn xa_expand_user_macros_safe(forms0: Val) -> Val {
-    xa_expand_user_macros_safe_opts(forms0, None)
+    xa_expand_user_macros_safe_opts(forms0, None, None)
 }
 
 /// Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`.
@@ -11598,11 +11625,17 @@ pub fn xa_expand_user_macros_try(forms0: Val) -> Val {
 /// Top-level user macro expander raising a compile error on expansion failure (optionally allowing host stash ops).
 // !caps: !jit
 pub fn xa_expand_user_macros_opts(forms0: Val, allow_stash: Val) -> Val {
+    xa_expand_user_macros_if(forms0, allow_stash, None)
+}
+
+/// Expand user macros after recognizing field type names supplied by sibling XIF metadata.
+// !caps: !jit
+pub fn xa_expand_user_macros_if(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
     if xa_umac_has_defmacro_p(forms0).is_none() {
         let _chkx = xa_umac_chk_no_xam_defs(forms0);
         forms0
     } else {
-        let r = xa_expand_user_macros_safe_opts(forms0, allow_stash);
+        let r = xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm);
         if al_truthy(head(r)) {
             tail(r)
         } else {
@@ -11620,8 +11653,14 @@ pub fn xa_expand_user_macros(forms0: Val) -> Val {
 /// Unified program frontend expansion: runs user macro expansion if `defmacro` is present, else normalizes vec literals and expands modules.
 // !caps: !jit
 pub fn xa_expand_program(forms0: Val) -> Val {
+    xa_expand_program_if(forms0, None)
+}
+
+/// Shares the frontend with standalone builds while keeping XIF type names visible during module flattening.
+// !caps: !jit
+pub fn xa_expand_program_if(forms0: Val, ifm: Val) -> Val {
     if al_truthy(xa_umac_has_defmacro_p(forms0)) {
-        xa_expand_user_macros(forms0)
+        xa_expand_user_macros_if(forms0, None, ifm)
     } else {
         let forms = xa_norm_vec_lits(forms0);
         let _chk = xa_check_no_internal_ops(forms);
@@ -11629,7 +11668,7 @@ pub fn xa_expand_program(forms0: Val) -> Val {
         let _nchk = xa_mod_chk_nested_modimp(forms);
         let hasm = xa_mod_has_forms_p(forms);
         if al_truthy(hasm) {
-            xa_mod_enforce_privs(xa_expand_modules(forms))
+            xa_mod_enforce_privs(xa_expand_modules_if(forms, ifm))
         } else {
             forms
         }
@@ -12500,9 +12539,18 @@ pub fn xa_xao_collect_unit_macs(forms: Val, uid: Val, mod_exps: Val, rmap: Val, 
     }
 }
 
+/// Collect global type headers before the macro pass flattens any unit's modules.
+pub fn xa_xao_prescan_types(units: Val, acc: Val) -> Val {
+    if units.is_none() {
+        acc
+    } else {
+        xa_xao_prescan_types(tail(units), xa_mod_prescan_types(head(units), acc))
+    }
+}
+
 /// Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
 // !caps: !jit
-pub fn xa_xao_pass1_units(units: Val, uid: Val, pub_rmap: Val, uinfo_acc: Val) -> Val {
+pub fn xa_xao_pass1_units(units: Val, uid: Val, pub_rmap: Val, uinfo_acc: Val, outer_types: Val) -> Val {
     if units.is_none() {
         cons(pub_rmap, reverse(uinfo_acc))
     } else {
@@ -12512,11 +12560,15 @@ pub fn xa_xao_pass1_units(units: Val, uid: Val, pub_rmap: Val, uinfo_acc: Val) -
         let _chk3 = xa_umac_chk_no_xam_pre_only(u0);
         let hasm = xa_mod_has_forms_p(u0);
         let mod_exps = (if al_truthy(hasm) { xa_xao_unit_mod_exports(u0, None) } else { None });
-        let um0 = (if al_truthy(hasm) { xa_mod_enforce_privs(xa_expand_modules(u0)) } else { u0 });
+        let um0 = if al_truthy(hasm) {
+            xa_mod_enforce_privs(xa_expand_modules_with_types(u0, outer_types))
+        } else {
+            u0
+        };
         let um = (if al_truthy(hasm) { xa_xao_expand_priv_mod_macs(um0, mod_exps) } else { um0 });
         let priv_rmap = xa_xao_collect_priv_rmap(um, uid, None);
         let pub_rmap1 = xa_xao_collect_pub_rmap(um, uid, pub_rmap);
-        xa_xao_pass1_units(tail(units), (uid + 1), pub_rmap1, cons(vec![uid, mod_exps, um, priv_rmap], uinfo_acc))
+        xa_xao_pass1_units(tail(units), (uid + 1), pub_rmap1, cons(vec![uid, mod_exps, um, priv_rmap], uinfo_acc), outer_types)
     }
 }
 
@@ -13001,10 +13053,38 @@ pub fn xa_xao_collect_pub_aliases(helpers: Val, pub_raw: Val, seen: Val, acc: Va
     }
 }
 
-/// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+/// Encode the outer namespace as plain reader data: module flattening needs names/arities, not an AVL object.
+pub fn xa_xao_pre_type_entries(keys: Val, types: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        reverse(acc)
+    } else {
+        let key = head(keys);
+        xa_xao_pre_type_entries(tail(keys), types, cons(vec![key, tail(xa_avl_get(key, types))], acc))
+    }
+}
+
+/// Include the header lookup in the prelude so its consumer uses the same struct field syntax as prelude extraction.
 // !caps: !jit
 pub fn xa_xao_macro_prelude(units: Val) -> Val {
-    let p1 = xa_xao_pass1_units(units, 0, None, None);
+    let outer_types = xa_xao_prescan_types(units, None);
+    let items = xa_xao_macro_prelude_with_types(units, outer_types);
+    if (al_truthy(items) && al_truthy(outer_types)) {
+        cons(
+            vec![
+                sym("xao-pre-types"),
+                xa_xao_pre_type_entries(xa_avl_keys_stk(vec![outer_types], None), outer_types, None)
+            ],
+            items
+        )
+    } else {
+        items
+    }
+}
+
+/// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+// !caps: !jit
+pub fn xa_xao_macro_prelude_with_types(units: Val, outer_types: Val) -> Val {
+    let p1 = xa_xao_pass1_units(units, 0, None, None, outer_types);
     let pub_rmap = head(p1);
     let uinfos = tail(p1);
     let p2 = xa_xao_pass2_units(uinfos, pub_rmap, None, None, None, None, cons(None, None), None);
@@ -13224,19 +13304,49 @@ pub fn xa_xao_extract_other_prelude(pitems: Val, uid_str: Val, ufn_names: Val, a
     }
 }
 
+/// Decode only well-formed (name arity) headers before the macro pass uses them for field disambiguation.
+pub fn xa_xao_read_pre_types(entries: Val, acc: Val) -> Val {
+    if entries.is_none() {
+        acc
+    } else if (!pairp(entries)) {
+        panic!("{}", "Malformed XAO macro prelude type headers");
+    } else {
+        let e = head(entries);
+        if (pairp(e) &&
+            stringp(head(e)) &&
+            pairp(tail(e)) &&
+            tail(tail(e)).is_none() &&
+            numberp(nth(1, e)) &&
+            al_truthy(xa_fixnum_fits(nth(1, e))) &&
+            (nth(1, e) >= 0)) {
+            xa_xao_read_pre_types(tail(entries), xa_avl_put(string_downcase(head(e)), nth(1, e), acc))
+        } else {
+            panic!("{}", "Malformed XAO macro prelude type header");
+        }
+    }
+}
+
 /// Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 // !caps: !jit
 pub fn xa_xao_expand_unit(unit_forms: Val, prelude_items: Val, unit_idx_str: Val) -> Val {
     let uforms = xa_norm_vec_lits(unit_forms);
-    let pitems = xa_norm_vec_lits(prelude_items);
+    let prelude = xa_norm_vec_lits(prelude_items);
     let _chk1 = xa_check_no_internal_syms_only(uforms);
-    let _chk2 = xa_check_no_internal_syms_only(pitems);
+    let _chk2 = xa_check_no_internal_syms_only(prelude);
+    let has_types = (pairp(prelude) && (pairp(head(prelude)) && (head(head(prelude)) == sym("xao-pre-types"))));
+    let _thdr = if (al_truthy(has_types) && (!(pairp(tail(head(prelude))) && tail(tail(head(prelude))).is_none()))) {
+        panic!("{}", "Malformed XAO macro prelude type headers")
+    } else {
+        true
+    };
+    let outer_types = (if al_truthy(has_types) { xa_xao_read_pre_types(nth(1, head(prelude)), None) } else { None });
+    let pitems = (if al_truthy(has_types) { tail(prelude) } else { prelude });
     let _chk3 = xa_umac_chk_no_xam_pre_only(uforms);
     let _chk3b = xa_umac_chk_no_xam_defs(uforms);
     let _chk3p = xa_umac_chk_no_xam_in(pitems, true);
     let _nchk = xa_mod_chk_nested_modimp(uforms);
     let hasm = xa_mod_has_forms_p(uforms);
-    let umforms = (if al_truthy(hasm) { xa_expand_modules(uforms) } else { uforms });
+    let umforms = (if al_truthy(hasm) { xa_expand_modules_with_types(uforms, outer_types) } else { uforms });
     let umchk = (if al_truthy(hasm) { xa_mod_enforce_privs(umforms) } else { umforms });
     let ufn_names = xa_xao_unit_fn_names(umchk, None);
     let other_p = xa_xao_extract_other_prelude(pitems, unit_idx_str, ufn_names, None);
@@ -13247,11 +13357,9 @@ pub fn xa_xao_expand_unit(unit_forms: Val, prelude_items: Val, unit_idx_str: Val
         (xa_umac_mentions_any(uforms, pmset)).is_none()) {
         uforms
     } else {
-        let umforms_2 = (if al_truthy(hasm) { xa_expand_modules(uforms) } else { uforms });
-        let _pchk0 = (if al_truthy(hasm) { xa_mod_enforce_privs(umforms_2) } else { None });
-        let _clash0 = xa_umac_chk_fn_macro_clash(umforms_2, xa_umac_top_macro_names(umforms_2, None));
-        let start_id = (xa_umac_max_mg_loop(vec![other_p, umforms_2], 0) + 1);
-        let combined = xa_append_fast(other_p, cons(vec![sym("__xa_xao_unit_sep__")], umforms_2));
+        let _clash0 = xa_umac_chk_fn_macro_clash(umforms, xa_umac_top_macro_names(umforms, None));
+        let start_id = (xa_umac_max_mg_loop(vec![other_p, umforms], 0) + 1);
+        let combined = xa_append_fast(other_p, cons(vec![sym("__xa_xao_unit_sep__")], umforms));
         let res = xa_umac_run_pass_h(combined, start_id, 0, true, None, xa_umac_total_fuel());
         if head(res).is_none() {
             panic!("{}", concat("Macro expansion error: ", tail(res)));
@@ -17929,6 +18037,9 @@ pub fn xa_air_m4b_tramp_par_sb_ir(acc: Val) -> Val {
         mov_mr(5, -48, 0),
         jmp(".Lm4b_jit_mkvec"),
         label("rt_sb_catch"),
+        mov_rm(3, 5, -16),
+        mov_rm(14, 5, -24),
+        mov_rm(15, 5, -32),
         mov_mr(5, -40, 0),
         mov_rm(0, 5, -80),
         cmp_ri(0, 2),

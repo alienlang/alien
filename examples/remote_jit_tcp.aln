@@ -127,9 +127,10 @@
     (_ (srv-loop))
     ((:after 5000) 'timeout)))
 
-;; Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
-(def run-server ((port Port)) (!actors !net !jit !try)
+;; Starts the authenticated server, then publishes readiness before entering the sandboxed JIT loop.
+(def run-server ((port Port) (ready str)) (!actors !net !jit !try !fs)
   (node-listen 1 port)
+  (write-file ready "ready")
   (srv-loop))
 
 ;; Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
@@ -150,10 +151,21 @@
     (send remote-main (JitBye))
     ans))
 
-;; Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
-(def spawn-srv ((parent pid) (comp str) (srv-lp str) (port Port)) (!actors !exec)
+;; Launches the separate JIT server process and reports its exit tuple to the parent.
+(def spawn-srv ((parent pid) (comp str) (srv-lp str) (port Port) (ready str)) (!actors !exec)
   (send parent (sys-exec (list comp "--jit-aln" srv-lp "--call" "run-server"
-                               "--args" (cat "(" (str port) ")")) "")))
+                               "--args" (format-sexp (list port ready))) "")))
+
+;; Waits for the server's readiness marker, or reports early server exit or a bounded startup timeout.
+(def- wait-srv-ready ((ready str) (deadline i64)) (!actors !io !fs-ro !try)
+  (cond
+    ((not (null (sys-lstat ready))) t)
+    ((>= (sys-time-ns) deadline)
+     (error "remote JIT server did not become ready within 10 seconds"))
+    (t
+     (recv-match
+       ((list rc _out err) (error (cat "remote JIT server exited before readiness (" (str rc) "): " err)))
+       ((:after 20) (wait-srv-ready ready deadline))))))
 
 ;; Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
 (def- mk-priv-dir () -> str !exec
@@ -175,18 +187,25 @@
       (int out)
       (error "no random port"))))
 
-;; Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir.
-(def demo ((compiler-bin str)) (!actors !net !fs !exec)
+;; Runs the client only after the staged server has bound the listener.
+(def- run-demo ((compiler-bin str) (td str) (p1 Port) (p2 Port)) (!actors !io !net !fs !exec !try)
+  (let* ((srv-lp (cat td "/srv.aln"))
+         (ready (cat td "/ready"))
+         (_w (write-file srv-lp (read-file "examples/remote_jit_tcp.aln")))
+         (_l (node-listen 2 p2))
+         (_bg (spawn spawn-srv (list (self) compiler-bin srv-lp p1 ready)))
+         (_wait (wait-srv-ready ready (+ (sys-time-ns) 10000000000)))
+         (res (run-client p1 p2))
+         (_srv-done (recv-match ((list _rc _out _err) t) ((:after 2000) nil))))
+    res))
+
+;; Orchestrates the two-process demo and removes its private staging directory on success or error.
+(def demo ((compiler-bin str)) (!actors !io !net !fs !exec !try)
   (let* ((p1 (random-port))
          (p2 (parse-port-pair p1 (random-port)))
          (td (mk-priv-dir))
-         (srv-lp (cat td "/srv.aln"))
-         (_w (write-file srv-lp (read-file "examples/remote_jit_tcp.aln")))
-         (_l (node-listen 2 p2))
-         (me (self))
-         (_bg (spawn spawn-srv (list me compiler-bin srv-lp p1)))
-         (_wait (recv-timeout 400))
-         (res (run-client p1 p2))
-         (_srv-done (recv-match ((list _rc _out _err) t) ((:after 2000) nil)))
+         (res (xa-try (lambda () (run-demo compiler-bin td p1 p2))))
          (_rm (sys-exec (list "/bin/rm" "-rf" "--" td) "")))
-    res))
+    (if (eq (at res 0) 'ok)
+      (at res 1)
+      (error (at res 1)))))

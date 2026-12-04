@@ -6903,7 +6903,65 @@
     ((null (xa-sb-get (xa-air-fn-name (car fns)) target-m)) nil)
     (t (xa-air-rt-fn-subset-p (cdr fns) target-m))))
 
-;; Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, and pre-shaken vs post-shaken soundness.
+;; True when IR instructions a, b are `(15 r lbl)` (lea-rip) then `(71 360 r)`: lbl becomes the gs:[360] landing pad
+;; that rt_sb_longjmp jumps to.
+(def xa-air-rt-m4b-pad-pair-p (a b)
+  (and (pairp a) (pairp b) (equal (car a) 15) (equal (car b) 71) (equal (nth 1 b) 360) (equal (nth 2 b) (nth 1 a))))
+
+;; Collects, in order, every rt_sb_longjmp landing-pad label the M4b x86-64 trampoline IR xs publishes in gs:[360].
+(def xa-air-rt-m4b-unwind-pads (xs acc)
+  (cond
+    ((or (null xs) (null (cdr xs))) (reverse acc))
+    ((xa-air-rt-m4b-pad-pair-p (car xs) (car (cdr xs)))
+     (xa-air-rt-m4b-unwind-pads (cdr (cdr xs)) (cons (nth 2 (car xs)) acc)))
+    (t (xa-air-rt-m4b-unwind-pads (cdr xs) acc))))
+
+;; Returns the IR instructions after the label `(0 lbl)` in xs, or nil when xs never defines lbl.
+(def xa-air-rt-m4b-after-label (xs lbl)
+  (cond
+    ((null xs) nil)
+    ((and (pairp (car xs)) (equal (car (car xs)) 0) (equal (nth 1 (car xs)) lbl)) (cdr xs))
+    (t (xa-air-rt-m4b-after-label (cdr xs) lbl))))
+
+;; True when the straight-line prefix xs of a landing pad (up to its first label, branch, call, ret or jmp-r) reloads
+;; each GC-root callee-saved register rbx/r14/r15 from an rbp frame slot (`(2 reg 5 off)`) and keeps it; flags r3/r14/r15
+;; record the reloads seen so far, and a later mov-rr / mov-ri / gs load into that register clears its flag.
+(def xa-air-rt-m4b-pad-reloads-p (xs r3 r14 r15)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) -1))
+           (stop (or (equal op 0) (equal op 5) (equal op 7) (equal op 9) (equal op 21) (equal op 60)))
+           (ld (and (equal op 2) (equal (nth 2 ins) 5)))
+           (wr (or (equal op 1) (equal op 4) (equal op 70)))
+           (dst (if (or ld wr) (nth 1 ins) -1)))
+      (if stop
+        (and r3 r14 r15)
+        (xa-air-rt-m4b-pad-reloads-p (cdr xs)
+          (if (equal dst 3) ld r3)
+          (if (equal dst 14) ld r14)
+          (if (equal dst 15) ld r15))))))
+
+;; Returns the landing pads in lbls whose straight-line prefix in the trampoline IR ir reaches a call (or any branch)
+;; before reloading rbx/r14/r15 from the counted frame. rt_sb_longjmp restores the entry-time TC+376..392 copies,
+;; which no GC updates, and rt_gc_entry pushes those registers as roots.
+(def xa-air-rt-m4b-stale-pads (ir lbls acc)
+  (if (null lbls)
+    (reverse acc)
+    (xa-air-rt-m4b-stale-pads ir (cdr lbls)
+      (if (xa-air-rt-m4b-pad-reloads-p (xa-air-rt-m4b-after-label ir (car lbls)) nil nil nil)
+        acc
+        (cons (car lbls) acc)))))
+
+;; True when the string s is an element of the list xs.
+(def xa-air-rt-m4b-str-in-p (s xs)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) s) t)
+    (t (xa-air-rt-m4b-str-in-p s (cdr xs)))))
+
+;; Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, pre-shaken vs post-shaken soundness,
+;; and that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call.
 (def xa-air-rt-m4b-selftest ()
   (let* ((m-x64 (xa-air-rt-full-mod "x86-64"))
          (m-a64 (xa-air-rt-full-mod "aarch64"))
@@ -6949,10 +7007,20 @@
                       (xa-air-rt-fn-subset-p (xa-air-mod-funcs shk-a64)
                         (xa-air-rt-fn-names-map (xa-air-mod-funcs shkn-a64) (map))))
                e2
-               (cons "shaken-mod parity/verify failed" e2))))
-    (if (null e3)
+               (cons "shaken-mod parity/verify failed" e2)))
+         ;; Opus-1 R4 regression: both x86-64 unwind landing pads (rt_sb_catch, rt_try_catch) must reload rbx/r14/r15
+         ;; from their counted frame before the GC-capable rt_intern_buf / rt_b_vec calls.
+         (tramp-ir (xa-air-m4b-trampoline-ir))
+         (pads (xa-air-rt-m4b-unwind-pads tramp-ir nil))
+         (stale (xa-air-rt-m4b-stale-pads tramp-ir pads nil))
+         (e4 (cond
+               ((not (and (xa-air-rt-m4b-str-in-p "rt_sb_catch" pads) (xa-air-rt-m4b-str-in-p "rt_try_catch" pads)))
+                (cons (cat "m4b unwind landing pads not found: " (str pads)) e3))
+               ((null stale) e3)
+               (t (cons (cat "m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: " (str stale)) e3)))))
+    (if (null e4)
       (list t "xa-air-rt-m4b-selftest" (xa-list-len (xa-air-mod-funcs m-x64)))
-      (list nil "xa-air-rt-m4b-selftest" (reverse e3)))))
+      (list nil "xa-air-rt-m4b-selftest" (reverse e4)))))
 
 ;;; ============================================================================
 ;;; 7. Self-Test (xa-air-rt-selftest)

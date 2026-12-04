@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 402 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 440 fns, 0 structs | 24 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1240,7 +1240,46 @@ def xaire_push_map_cmp_wl[Kt, Vt](ks: list[Kt], m1: dict[Kt, Vt], m2: dict[Kt, V
         else:
             return xaire_push_map_cmp_wl(tail(ks), m1, m2, cons(cons(m1.get(k), m2.get(k)), wl))
 
-# Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64) from virtual memory.
+# Accumulates 32-bit little-endian unsigned limbs of a tag-6 heap BigInt href from highest to lowest limb.
+def xaire_href_bigint_mag(mem: XaaeMemMap, addr: Any, i: int, acc: Any):
+    if (i < 0):
+        return acc
+    else:
+        limb = xaire_read_bytes_le_loop(mem, (addr + 24 + (i * 4)), 0, 4, 0)
+        return xaire_href_bigint_mag(mem, addr, (i - 1), ((acc * 4294967296) + limb))
+
+# Reconstructs the signed host integer value of a tag-6 heap BigInt href (header kind 48, sign at +8, nlimbs at +16, u32 limbs at +24).
+def xaire_href_bigint_val(addr: Any, mem: XaaeMemMap):
+    hk = xaire_href_hdr_kind(addr, mem)
+    sign = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
+    nl = xaire_unwrap_int(xaire_mem_load(mem, (addr + 16), "i64"))
+    if (numberp(hk) and
+        al_num_eq(hk, 48) and
+        numberp(sign) and
+        numberp(nl) and
+        (nl >= 0) and
+        (nl <= 16384)):
+        mag = xaire_href_bigint_mag(mem, addr, (nl - 1), 0)
+        if (sign < 0):
+            return (0 - mag)
+        else:
+            return mag
+    else:
+        return None
+
+# Reads raw f64 or i64 fields from a kind-120/152 heap struct href (starting at offset 16 up to totb) as host values.
+def xaire_href_raw_struct_fields(mem: XaaeMemMap, addr: Any, off: int, totb: int, is_f64: bool, acc: XaaeAnyList) -> XaaeAnyList:
+    if (off >= totb):
+        return reverse(acc)
+    else:
+        el = (
+            xaire_unwrap_f64(xaire_mem_load(mem, (addr + off), "f64"))
+            if al_truthy(is_f64)
+            else xaire_unwrap_int(xaire_mem_load(mem, (addr + off), "i64"))
+        )
+        return xaire_href_raw_struct_fields(mem, addr, (off + 8), totb, is_f64, cons(el, acc))
+
+# Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64, BigInt) from virtual memory.
 def xaire_deref_mem(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
     ok, dv = xaire_deref(v, dead_gens)
     if (ok is None):
@@ -1259,71 +1298,142 @@ def xaire_deref_mem(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
                 return (True, xaire_unwrap_f64(xaire_mem_load(mem, (addr + 8), "f64")))
             else:
                 return (True, dv)
+        elif al_num_eq(htag, 6):
+            iv = xaire_href_bigint_val(addr, mem)
+            if numberp(iv):
+                return (True, iv)
+            else:
+                return (True, dv)
         else:
             return (True, dv)
     else:
         return (True, dv)
 
-# Recursively materializes href-backed keys and values inside a map when returning top-level results.
-def xaire_reify_map_kvs(ks: XaaeAnyList, m: XaaeEnvMap, mem: XaaeMemMap, dgen: XaaeGenSet, depth: int, acc: XaaePairList[Any, Any]) -> XaaeEnvMap:
-    if (ks is None):
-        return map_from_pairs(reverse(acc))
+# Walks a cons spine (unwrapping arena wrappers and tag-1 heap hrefs) for top-level result reification.
+def xaire_reify_mem_collect_spine(cur: Any, mem: XaaeMemMap, rev_acc: XaaeAnyList):
+    if al_truthy(xaire_tag_head_p(cur, sym("xaire-aobj"))):
+        return xaire_reify_mem_collect_spine(nth(2, cur), mem, rev_acc)
+    elif (cur is None):
+        return (reverse(rev_acc), None)
+    elif (al_truthy(xaire_tag_head_p(cur, sym("xaire-href"))) and
+        al_num_eq(nth(2, cur), 1) and
+        (not (mem is None))):
+        addr = nth(1, cur)
+        return xaire_reify_mem_collect_spine(xaire_mem_load(mem, (addr + 16), "val"), mem, cons(xaire_mem_load(mem, (addr + 8), "val"), rev_acc))
+    elif (pairp(cur) and (not al_truthy(xaire_raw_p(cur))) and (not al_truthy(xaire_special_val_p(cur)))):
+        return xaire_reify_mem_collect_spine(tail(cur), mem, cons(head(cur), rev_acc))
     else:
-        k = head(ks)
-        rk = xaire_reify_mem_val(k, mem, dgen, al_wrap((depth + 1)))
-        rv = xaire_reify_mem_val(m.get(k), mem, dgen, al_wrap((depth + 1)))
-        return xaire_reify_map_kvs(tail(ks), m, mem, dgen, depth, cons(cons(rk, rv), acc))
+        return (reverse(rev_acc), cur)
 
-# Materializes each element of a list through xaire-reify-mem-val for final result formatting.
-def xaire_reify_list_items(xs: XaaeAnyList, mem: XaaeMemMap, dgen: XaaeGenSet, depth: int, acc: XaaeAnyList) -> XaaeAnyList:
-    if (xs is None):
-        return reverse(acc)
-    else:
-        return xaire_reify_list_items(tail(xs), mem, dgen, depth, cons(xaire_reify_mem_val(head(xs), mem, dgen, al_wrap((depth + 1))), acc))
-
-# Converts AIR-L heap hrefs (pairs, vecs, boxed f64) and arena wrappers into host values (capped at depth 128).
-def xaire_reify_mem_val(v: Any, mem: XaaeMemMap, dgen: XaaeGenSet, depth: int):
-    if (depth > 128):
-        return v
-    elif al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))):
-        return xaire_reify_mem_val(nth(2, v), mem, dgen, depth)
-    elif al_truthy(xaire_tag_head_p(v, sym("xaire-href"))):
-        addr = nth(1, v)
-        htag = nth(2, v)
-        if al_num_eq(htag, 1):
-            return cons(
-                xaire_reify_mem_val(xaire_mem_load(mem, (addr + 8), "val"), mem, dgen, al_wrap((depth + 1))),
-                xaire_reify_mem_val(xaire_mem_load(mem, (addr + 16), "val"), mem, dgen, al_wrap((depth + 1)))
-            )
-        elif al_num_eq(htag, 5):
-            hk = xaire_href_hdr_kind(addr, mem)
-            if (numberp(hk) and al_num_eq(hk, 104)):
-                vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
-                return xaire_list_to_vec(xaire_reify_list_items(xaire_href_vec_to_list(mem, addr, 0, vlen, None), mem, dgen, depth, None))
-            elif (numberp(hk) and al_num_eq(hk, 216)):
-                return xaire_unwrap_f64(xaire_mem_load(mem, (addr + 8), "f64"))
+# Explicit-stack iterative loop materializing AIR-L heap hrefs and arena wrappers at arbitrary nesting depth.
+def xaire_reify_mem_loop(mode: str, v: Any, stk: XaaeAnyList, mem: XaaeMemMap):
+    if al_eq(mode, sym("enter")):
+        if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))):
+            return xaire_reify_mem_loop(sym("enter"), nth(2, v), stk, mem)
+        elif (al_truthy(xaire_tag_head_p(v, sym("xaire-href"))) and (not (mem is None))):
+            addr = nth(1, v)
+            htag = nth(2, v)
+            if al_num_eq(htag, 1):
+                elems, tail_2 = xaire_reify_mem_collect_spine(v, mem, None)
+                return xaire_reify_mem_loop(sym("enter"), head(elems), cons([sym("list-elems"), tail(elems), None, al_bool((not (tail_2 is None))), tail_2], stk), mem)
+            elif al_num_eq(htag, 5):
+                hk = xaire_href_hdr_kind(addr, mem)
+                if (numberp(hk) and al_num_eq(hk, 104)):
+                    vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
+                    if (numberp(vlen) and (vlen >= 0)):
+                        items = xaire_href_vec_to_list(mem, addr, 0, vlen, None)
+                        if (items is None):
+                            return xaire_reify_mem_loop(sym("ret"), [], stk, mem)
+                        else:
+                            return xaire_reify_mem_loop(sym("enter"), head(items), cons([sym("vec-items"), tail(items), None], stk), mem)
+                    else:
+                        return xaire_reify_mem_loop(sym("ret"), v, stk, mem)
+                elif (numberp(hk) and (al_num_eq(hk, 120) or al_num_eq(hk, 152))):
+                    totb = xaire_href_totb(addr, mem)
+                    if (totb >= 16):
+                        fs = xaire_href_raw_struct_fields(mem, addr, 16, totb, al_bool(al_num_eq(hk, 120)), None)
+                        return xaire_reify_mem_loop(sym("enter"), xaire_mem_load(mem, (addr + 8), "val"), cons([sym("raw-struct"), fs], stk), mem)
+                    else:
+                        return xaire_reify_mem_loop(sym("ret"), v, stk, mem)
+                elif (numberp(hk) and al_num_eq(hk, 216)):
+                    return xaire_reify_mem_loop(sym("ret"), xaire_unwrap_f64(xaire_mem_load(mem, (addr + 8), "f64")), stk, mem)
+                else:
+                    return xaire_reify_mem_loop(sym("ret"), v, stk, mem)
+            elif al_num_eq(htag, 6):
+                iv = xaire_href_bigint_val(addr, mem)
+                return xaire_reify_mem_loop(sym("ret"), (iv if numberp(iv) else v), stk, mem)
             else:
-                return v
+                return xaire_reify_mem_loop(sym("ret"), v, stk, mem)
+        elif (pairp(v) and (not al_truthy(xaire_raw_p(v))) and (not al_truthy(xaire_special_val_p(v)))):
+            elems, tail_2 = xaire_reify_mem_collect_spine(v, mem, None)
+            return xaire_reify_mem_loop(sym("enter"), head(elems), cons([sym("list-elems"), tail(elems), None, al_bool((not (tail_2 is None))), tail_2], stk), mem)
+        elif vecp(v):
+            items = xaire_vec_to_list(v)
+            if (items is None):
+                return xaire_reify_mem_loop(sym("ret"), [], stk, mem)
+            else:
+                return xaire_reify_mem_loop(sym("enter"), head(items), cons([sym("vec-items"), tail(items), None], stk), mem)
+        elif mapp(v):
+            ks = map_keys(v)
+            if (ks is None):
+                return xaire_reify_mem_loop(sym("ret"), {}, stk, mem)
+            else:
+                return xaire_reify_mem_loop(sym("enter"), head(ks), cons([sym("map-kvs"), tail(ks), v, sym("key"), head(ks), None], stk), mem)
         else:
-            return v
-    elif (pairp(v) and (not al_truthy(xaire_raw_p(v))) and (not al_truthy(xaire_special_val_p(v)))):
-        return cons(
-            xaire_reify_mem_val(head(v), mem, dgen, al_wrap((depth + 1))),
-            xaire_reify_mem_val(tail(v), mem, dgen, al_wrap((depth + 1)))
-        )
-    elif vecp(v):
-        return xaire_list_to_vec(xaire_reify_list_items(xaire_vec_to_list(v), mem, dgen, depth, None))
-    elif mapp(v):
-        return xaire_reify_map_kvs(map_keys(v), v, mem, dgen, depth, None)
-    else:
+            return xaire_reify_mem_loop(sym("ret"), v, stk, mem)
+    elif (stk is None):
         return v
+    else:
+        fr = head(stk)
+        rest = tail(stk)
+        ftag = head(fr)
+        if al_eq(ftag, sym("vec-items")):
+            rem = nth(1, fr)
+            ndone = cons(v, nth(2, fr))
+            if (rem is None):
+                return xaire_reify_mem_loop(sym("ret"), xaire_list_to_vec(reverse(ndone)), rest, mem)
+            else:
+                return xaire_reify_mem_loop(sym("enter"), head(rem), cons([sym("vec-items"), tail(rem), ndone], rest), mem)
+        elif al_eq(ftag, sym("raw-struct")):
+            return xaire_reify_mem_loop(sym("ret"), xaire_list_to_vec(cons(v, nth(1, fr))), rest, mem)
+        elif al_eq(ftag, sym("list-elems")):
+            rem = nth(1, fr)
+            ndone = cons(v, nth(2, fr))
+            has_tail = nth(3, fr)
+            raw_tail = nth(4, fr)
+            if (not (rem is None)):
+                return xaire_reify_mem_loop(sym("enter"), head(rem), cons([sym("list-elems"), tail(rem), ndone, has_tail, raw_tail], rest), mem)
+            elif al_truthy(has_tail):
+                return xaire_reify_mem_loop(sym("enter"), raw_tail, cons([sym("list-tail"), ndone], rest), mem)
+            else:
+                return xaire_reify_mem_loop(sym("ret"), reverse(ndone), rest, mem)
+        elif al_eq(ftag, sym("list-tail")):
+            return xaire_reify_mem_loop(sym("ret"), xaire_rt_append_prefix(nth(1, fr), v), rest, mem)
+        else:
+            rem_ks = nth(1, fr)
+            orig_m = nth(2, fr)
+            phase = nth(3, fr)
+            slot = nth(4, fr)
+            rpairs = nth(5, fr)
+            if al_eq(phase, sym("key")):
+                return xaire_reify_mem_loop(sym("enter"), orig_m.get(slot), cons([sym("map-kvs"), rem_ks, orig_m, sym("val"), v, rpairs], rest), mem)
+            else:
+                np = cons(cons(slot, v), rpairs)
+                if (rem_ks is None):
+                    return xaire_reify_mem_loop(sym("ret"), map_from_pairs(reverse(np)), rest, mem)
+                else:
+                    return xaire_reify_mem_loop(sym("enter"), head(rem_ks), cons([sym("map-kvs"), tail(rem_ks), orig_m, sym("key"), head(rem_ks), np], rest), mem)
+
+# Converts AIR-L heap hrefs (pairs, vecs, raw structs, boxed f64, BigInt) and arena wrappers into host values iteratively.
+def xaire_reify_mem_val(v: Any, mem: XaaeMemMap):
+    return xaire_reify_mem_loop(sym("enter"), v, None, mem)
 
 # Reifies a list of return values from virtual memory before finalizing interpreter output.
 def xaire_reify_mem_list(vals: XaaeAnyList, mem: XaaeMemMap, dgen: XaaeGenSet, acc: XaaeAnyList) -> XaaeAnyList:
     if (vals is None):
         return reverse(acc)
     else:
-        return xaire_reify_mem_list(tail(vals), mem, dgen, cons(xaire_reify_mem_val(head(vals), mem, dgen, 0), acc))
+        return xaire_reify_mem_list(tail(vals), mem, dgen, cons(xaire_reify_mem_val(head(vals), mem), acc))
 
 # Compares raw f64 or i64 payload words of two raw-struct heap objects word-by-word.
 def xaire_href_raw_payload_eq(a1: Any, a2: Any, off: int, totb: int, is_f64: bool, mem: XaaeMemMap) -> bool:
@@ -1998,25 +2108,37 @@ def xaire_val_tag(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
             al_truthy(pidp(dv)) or
             al_truthy(futurep(dv))) else -1)))))))))))))
 
-# Reads the low-byte object-kind subtag from an AIR-L heap object's header word at its base address.
+# Reads the masked object-kind subtag (bits 3..7) from an AIR-L heap object's header word at its base address.
 def xaire_href_hdr_kind(addr: Any, mem: XaaeMemMap):
     w = mem.get(addr)
     if (w is None):
         return None
     elif al_truthy(xaire_tag_head_p(w, sym("wraw"))):
-        return (nth(1, w) % 256)
+        return ((nth(1, w) % 256) & 248)
     elif numberp(w):
-        return (w % 256)
+        return ((w % 256) & 248)
     else:
         return None
 
-# Checks whether a dereferenced value or heap href matches an AIR kind name (fix, number, list, pair, vec, etc.).
+# Recognizes special guard categories (fix, nil, number, list) alongside heap-header kinds.
+def xaire_guard_kind_p(k: Any) -> bool:
+    return (
+        stringp(k) and
+        (
+            al_bool((not (xaire_kind_info(k) is None))) or
+            (al_equal(k, "fix") or (al_equal(k, "nil") or (al_equal(k, "number") or al_equal(k, "list"))))
+        )
+    )
+
+# Checks whether a dereferenced value or heap href matches an AIR kind name (fix, nil, number, list, pair, vec, etc.).
 def xaire_val_is_kind_p(v: Any, kname: str, dead_gens: XaaeGenSet, mem: XaaeMemMap):
     ok, dv = xaire_deref(v, dead_gens)
     if (ok is None):
         return (None, dv)
     elif al_equal(kname, "fix"):
         return (True, xaire_fixnum_p(dv))
+    elif al_equal(kname, "nil"):
+        return (True, al_bool((dv is None)))
     elif al_equal(kname, "number"):
         return (True, ((
             lambda tg, hk:
@@ -2829,11 +2951,13 @@ def xaire_parse_simple_op(form: Any) -> XaaeParseRes:
         elif (al_equal(hd, "f") and al_num_eq(n, 2)):
             return xaire_parse_f_operand(nth(1, form))
         elif (al_equal(hd, "sym") and al_num_eq(n, 2)):
-            s = xaire_ident_str(nth(1, form))
-            if (s is None):
-                return xaire_err("invalid (sym ...)")
+            v = nth(1, form)
+            if symbolp(v):
+                return xaire_ok([sym("imm-sym"), symbol_to_string(v)])
+            elif stringp(v):
+                return xaire_ok([sym("imm-sym"), string_downcase(v)])
             else:
-                return xaire_ok([sym("imm-sym"), s])
+                return xaire_err("invalid (sym ...)")
         elif (al_equal(hd, "str") and al_num_eq(n, 2) and stringp(nth(1, form))):
             return xaire_ok([sym("imm-str"), nth(1, form)])
         elif (al_equal(hd, "data") and al_num_eq(n, 2)):
@@ -2850,11 +2974,7 @@ def xaire_parse_simple_op(form: Any) -> XaaeParseRes:
                 return xaire_ok([sym("imm-type"), tail(tr)])
         elif (al_equal(hd, "kind") and al_num_eq(n, 2)):
             k = xaire_ident_str(nth(1, form))
-            if (stringp(k) and
-                ((not (xaire_kind_info(k) is None)) or
-                    al_equal(k, "fix") or
-                    al_equal(k, "number") or
-                    al_equal(k, "list"))):
+            if al_truthy(xaire_guard_kind_p(k)):
                 return xaire_ok([sym("imm-kind"), k])
             else:
                 return xaire_err("unknown kind")
@@ -3022,7 +3142,7 @@ def xaire_parse_sym_arg0(a0: Any) -> XaaeParseRes:
     else:
         return xaire_parse_operand(a0)
 
-# Parses the kind operand of `h.is` / `h.check` (bare kind or `(kind K)`), including `fix`, `number`, and `list`.
+# Parses the kind operand of `h.is` / `h.check` (bare kind or `(kind K)`), including `fix`, `nil`, `number`, and `list`.
 def xaire_parse_kind_arg0(a0: Any) -> XaaeParseRes:
     if (pairp(a0) and
         al_truthy(xaire_proper_list_p(a0)) and
@@ -3030,11 +3150,7 @@ def xaire_parse_kind_arg0(a0: Any) -> XaaeParseRes:
         return xaire_parse_simple_op(a0)
     else:
         k = xaire_ident_str(a0)
-        if (stringp(k) and
-            ((not (xaire_kind_info(k) is None)) or
-                al_equal(k, "fix") or
-                al_equal(k, "number") or
-                al_equal(k, "list"))):
+        if al_truthy(xaire_guard_kind_p(k)):
             return xaire_ok([sym("imm-kind"), k])
         else:
             return xaire_err("unknown kind")
@@ -4437,7 +4553,7 @@ def xaire_href_vec_to_list(mem: XaaeMemMap, addr: Any, i: int, n: int, acc: Xaae
     else:
         return xaire_href_vec_to_list(mem, addr, al_wrap((i + 1)), n, cons(xaire_mem_load(mem, (addr + 16 + (i * 8)), "val"), acc))
 
-# Unboxes an f64 from a host float, integer, or tag-5 kind-216 heap f64 href for `rt_f64_unbox` and `rt_b_f64_*`.
+# Unboxes an f64 from a host float, integer, tag-5 kind-216 heap f64 href, or tag-6 heap BigInt href.
 def xaire_rt_unbox_f64(v: Any, dgen: XaaeGenSet, mem: XaaeMemMap):
     okd, dv = xaire_deref(v, dgen)
     if (okd is None):
@@ -4450,6 +4566,13 @@ def xaire_rt_unbox_f64(v: Any, dgen: XaaeGenSet, mem: XaaeMemMap):
         hk = xaire_href_hdr_kind(nth(1, dv), mem)
         if (numberp(hk) and al_num_eq(hk, 216)):
             return (True, xaire_unwrap_f64(xaire_mem_load(mem, (nth(1, dv) + 8), "f64")))
+        else:
+            return (None, [sym("trap"), "type", "expected f64 or number"])
+    elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 6)):
+        iv = xaire_href_bigint_val(nth(1, dv), mem)
+        if numberp(iv):
+            sign = xaire_unwrap_int(xaire_mem_load(mem, (nth(1, dv) + 8), "i64"))
+            return (True, (xaire_f64_neg_zero() if (al_num_eq(iv, 0) and numberp(sign) and (sign < 0)) else f64(iv)))
         else:
             return (None, [sym("trap"), "type", "expected f64 or number"])
     else:
@@ -4649,15 +4772,11 @@ def xaire_packed_rt_spec(rname: str):
 
 # Check arena liveness before reifying a tag-1 heap cell or boxed lane from AIR-L memory.
 def xaire_packed_deref(x: Any, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap):
-    ok, dv = xaire_deref(x, dgen)
+    ok, dv = xaire_deref_live_href(x, dgen, agen)
     if (ok is None):
         return (None, dv)
     else:
-        gen = (agen.get(nth(1, dv)) if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) else None)
-        if (numberp(gen) and (gen in dgen)):
-            return (None, [sym("trap"), "arena-use-after-free", "packed runtime operand is in a dead arena"])
-        else:
-            return xaire_deref_mem(dv, dgen, mem)
+        return xaire_deref_mem(dv, dgen, mem)
 
 # Dismantle the VM list spine first (including AIR-L heap pairs); never send VM wrappers to the host builtin.
 def xaire_packed_list(xs: Any, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, acc: XaaeAnyList):
@@ -4851,6 +4970,762 @@ def xaire_call_byte_op(spec: XaaeAnyList, args: XaaeAnyList, st: XaaeState):
         else:
             return xaire_byte_indexed(op, nth(3, spec), v, tail(args), dgen, astk, mem)
 
+# Reads a runtime operand without following references past the lifetime of their arena.
+def xaire_deref_live_href(v: Any, dgen: XaaeGenSet, agen: XaaeIntMap):
+    ok, dv = xaire_deref(v, dgen)
+    if (al_truthy(ok) and al_truthy(xaire_tag_head_p(dv, sym("xaire-href")))):
+        okl, res = xaire_check_addr_live(nth(1, dv), dgen, agen)
+        if al_truthy(okl):
+            return (True, dv)
+        else:
+            return (None, res)
+    else:
+        return (ok, dv)
+
+# Recognizes a user pair after shallow dereferencing (including AIR-L heap cons cells).
+def xaire_rt_pair_p(v: Any) -> bool:
+    return (
+        pairp(v) and
+        (al_bool((not al_truthy(xaire_raw_p(v)))) and al_bool((not al_truthy(xaire_special_val_p(v)))))
+    )
+
+# Checks for a byte match using boxed source arguments and the public runtime errors.
+def xaire_rt_string_eq_at(vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap):
+    if (not al_num_eq(xaire_list_len(vals), 3)):
+        return (None, [sym("trap"), "arity", "rt_b_string_eq_at expects 3 args"])
+    else:
+        ok1, s = xaire_deref_mem(nth(0, vals), dgen, mem)
+        if (ok1 is None):
+            return (None, s)
+        else:
+            ok2, i = xaire_deref_mem(nth(1, vals), dgen, mem)
+            if (ok2 is None):
+                return (None, i)
+            else:
+                ok3, pat = xaire_deref_mem(nth(2, vals), dgen, mem)
+                if (ok3 is None):
+                    return (None, pat)
+                elif ((not stringp(s)) or (not stringp(pat))):
+                    return (None, [sym("trap"), "type", "Expected string\n"])
+                elif (not numberp(i)):
+                    return (None, [sym("trap"), "type", "Expected integer\n"])
+                else:
+                    return (True, [((string_eq_at(s, i, pat) if (i >= 0) else None) if al_truthy(xaire_fixnum_p(i)) else None)])
+
+# Validates each cons cell and string independently, retaining the original first element for singleton joins.
+def xaire_rt_join_loop(xs, sep: str, dgen: XaaeGenSet, mem: XaaeMemMap, astk: XaaeArenaStack, first, rev: XaaeStrList):
+    ok, v = xaire_deref_mem(xs, dgen, mem)
+    if (ok is None):
+        return (None, v)
+    elif (v is None):
+        return (True, [("" if (rev is None) else (first if (tail(rev) is None) else xaire_wrap_arena(string_join(reverse(rev), sep), astk)))])
+    elif (not al_truthy(xaire_rt_pair_p(v))):
+        return (None, [sym("trap"), "type", "Expected pair\n"])
+    else:
+        oks, s = xaire_deref(head(v), dgen)
+        if (oks is None):
+            return (None, s)
+        elif (not stringp(s)):
+            return (None, [sym("trap"), "type", "Expected string\n"])
+        else:
+            return xaire_rt_join_loop(tail(v), sep, dgen, mem, astk, (head(v) if (rev is None) else first), cons(s, rev))
+
+# Validates separator and list elements for `rt_b_string_join` (both direct calls and closures).
+def xaire_rt_string_join(vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap, astk: XaaeArenaStack):
+    if (not al_num_eq(xaire_list_len(vals), 2)):
+        return (None, [sym("trap"), "arity", "rt_b_string_join expects 2 args"])
+    else:
+        ok, sep = xaire_deref(nth(1, vals), dgen)
+        if (ok is None):
+            return (None, sep)
+        elif (not stringp(sep)):
+            return (None, [sym("trap"), "type", "Expected string\n"])
+        else:
+            return xaire_rt_join_loop(head(vals), sep, dgen, mem, astk, None, None)
+
+# Dispatches boxed sequence operations (`len`, `at`, `elt`), delegating packed vectors and slices to `xaire-call-packed-rt`.
+# !caps: !try
+def xaire_rt_sequence(rname: str, vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap, st: XaaeState):
+    len_p = al_equal(rname, "rt_b_len")
+    elt_p = al_equal(rname, "rt_b_elt")
+    n = (1 if al_truthy(len_p) else 2)
+    if (not al_num_eq(xaire_list_len(vals), n)):
+        return (None, [sym("trap"), "arity", (rname + " expects " + str(n) + " args")])
+    else:
+        ok, v = xaire_deref_live_href(head(vals), dgen, xaire_st_agen(st))
+        if (ok is None):
+            return (None, v)
+        else:
+            href = xaire_tag_head_p(v, sym("xaire-href"))
+            addr = (nth(1, v) if al_truthy(href) else 0)
+            hk = (
+                xaire_href_hdr_kind(addr, mem)
+                if (al_truthy(href) and al_num_eq(nth(2, v), 5) and (not (mem is None)))
+                else None
+            )
+            hkm = (hk if numberp(hk) else -1)
+            vec_like = (
+                True
+                if vecp(v)
+                else al_or(
+                    xaire_tag_head_p(v, sym("xaire-struct")),
+                    lambda: (al_bool(al_num_eq(hkm, 104)) or (al_bool(al_num_eq(hkm, 120)) or al_bool(al_num_eq(hkm, 152))))
+                )
+            )
+            list_like = (
+                True
+                if (v is None)
+                else al_or(
+                    xaire_rt_pair_p(v),
+                    lambda: (al_bool(al_num_eq(nth(2, v), 1)) if al_truthy(href) else None)
+                )
+            )
+            if al_truthy(len_p):
+                if stringp(v):
+                    return (True, [al_len(v)])
+                elif al_truthy(slicep(v)):
+                    return (True, [al_len(v)])
+                elif mapp(v):
+                    return (True, [al_len(v)])
+                elif al_num_eq(hkm, 168):
+                    return xaire_call_rt("rt_b_map_len", vals, st)
+                elif (al_num_eq(hkm, 56) or
+                    al_num_eq(hkm, 88) or
+                    al_num_eq(hkm, 136) or
+                    al_num_eq(hkm, 184) or
+                    al_num_eq(hkm, 248)):
+                    return (True, [xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))])
+                elif al_num_eq(hkm, 200):
+                    return (True, [xaire_unwrap_int(xaire_mem_load(mem, (addr + 24), "i64"))])
+                elif isinstance(v, list):
+                    return (True, [al_len(v)])
+                elif isinstance(v, list):
+                    return (True, [al_len(v)])
+                elif isinstance(v, list):
+                    return (True, [al_len(v)])
+                elif isinstance(v, list):
+                    return (True, [al_len(v)])
+                elif isinstance(v, list):
+                    return (True, [al_len(v)])
+                elif al_truthy(vec_like):
+                    return xaire_call_rt("rt_b_vec_len", vals, st)
+                elif al_truthy(list_like):
+                    return xaire_rt_list_length(v, dgen, mem, 0)
+                else:
+                    return (None, [
+                        sym("trap"),
+                        "type",
+                        ("len expects str, vec, map, slice, or list, got " + xaire_rt_type_name(v, mem) + "\n")
+                    ])
+            elif stringp(v):
+                return xaire_call_rt(("rt_b_string_ref" if al_truthy(elt_p) else "rt_b_char_code_at"), vals, st)
+            elif al_truthy(vec_like):
+                return xaire_call_rt("rt_b_vec_ref", vals, st)
+            elif ((not al_truthy(elt_p)) and al_truthy(slicep(v))):
+                return xaire_call_rt("rt_b_slice_ref", vals, st)
+            elif ((not al_truthy(elt_p)) and isinstance(v, list)):
+                return xaire_call_rt("rt_b_i64_vec_ref", vals, st)
+            elif ((not al_truthy(elt_p)) and isinstance(v, list)):
+                return xaire_call_rt("rt_b_f64_vec_ref", vals, st)
+            elif ((not al_truthy(elt_p)) and isinstance(v, list)):
+                return xaire_call_rt("rt_b_f32_vec_ref", vals, st)
+            elif ((not al_truthy(elt_p)) and isinstance(v, list)):
+                return xaire_call_rt("rt_b_i32_vec_ref", vals, st)
+            elif ((not al_truthy(elt_p)) and isinstance(v, list)):
+                return xaire_call_rt("rt_b_u8_vec_ref", vals, st)
+            elif (al_truthy(list_like) or al_truthy(elt_p)):
+                return xaire_call_rt("rt_b_nth", [nth(1, vals), v], st)
+            else:
+                return (None, [
+                    sym("trap"),
+                    "type",
+                    ("at expects str, list, vec, typed vec, or slice, got " + xaire_rt_type_name(v, mem) + "\n")
+                ])
+
+# Names boxed values (including AIR-L heap f64, BigInt, and map hrefs) in polymorphic collection diagnostics.
+def xaire_rt_type_name(v: Any, mem: XaaeMemMap) -> str:
+    if numberp(v):
+        return "integer"
+    elif f64p(v):
+        return "f64"
+    elif symbolp(v):
+        return "symbol"
+    elif mapp(v):
+        return "map"
+    elif al_truthy(xaire_tag_head_p(v, sym("xaire-clo"))):
+        return "function"
+    elif al_truthy(xaire_tag_head_p(v, sym("xaire-href"))):
+        tg = nth(2, v)
+        if al_num_eq(tg, 6):
+            return "integer"
+        elif al_num_eq(tg, 4):
+            return "function"
+        elif (al_num_eq(tg, 5) and (not (mem is None))):
+            hk = xaire_href_hdr_kind(nth(1, v), mem)
+            if al_equal(hk, 216):
+                return "f64"
+            elif al_equal(hk, 168):
+                return "map"
+            else:
+                return "object"
+        else:
+            return "object"
+    else:
+        return "object"
+
+# Reads either field without losing access to virtual heap-backed pairs.
+def xaire_rt_pair_field(v, car_p: bool, dgen: XaaeGenSet, mem: XaaeMemMap):
+    ok, p = xaire_deref_mem(v, dgen, mem)
+    if (ok is None):
+        return (None, p)
+    elif (p is None):
+        return (True, None)
+    elif (not al_truthy(xaire_rt_pair_p(p))):
+        return (None, [sym("trap"), "type", "Expected pair\n"])
+    else:
+        return (True, (head(p) if al_truthy(car_p) else tail(p)))
+
+# Implements pair accessors for both runtime calls and first-class closures.
+def xaire_rt_accessor(rname: str, vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap):
+    if (not al_num_eq(xaire_list_len(vals), 1)):
+        return (None, [sym("trap"), "arity", (rname + " expects 1 arg")])
+    else:
+        ok, v = xaire_rt_pair_field(head(vals), (al_equal(rname, "rt_b_car") or (al_equal(rname, "rt_b_caar") or al_equal(rname, "rt_b_cdar"))), dgen, mem)
+        if (ok is None):
+            return (None, v)
+        elif (al_equal(rname, "rt_b_car") or al_equal(rname, "rt_b_cdr")):
+            return (True, [v])
+        else:
+            ok2, w = xaire_rt_pair_field(v, (al_equal(rname, "rt_b_caar") or al_equal(rname, "rt_b_cadr")), dgen, mem)
+            if al_truthy(ok2):
+                return (True, [w])
+            else:
+                return (None, w)
+
+# Finds a member tail or association entry without copying it, preserving object identity.
+def xaire_rt_list_search(needle, xs, assoc_p: bool, dgen: XaaeGenSet, mem: XaaeMemMap):
+    ok, v = xaire_deref_mem(xs, dgen, mem)
+    if (ok is None):
+        return (None, v)
+    elif (not al_truthy(xaire_rt_pair_p(v))):
+        return (True, [None])
+    else:
+        oke, entry = (xaire_deref_mem(head(v), dgen, mem) if al_truthy(assoc_p) else (True, None))
+        if (oke is None):
+            return (None, entry)
+        elif (al_truthy(assoc_p) and (not al_truthy(xaire_rt_pair_p(entry)))):
+            return xaire_rt_list_search(needle, tail(v), assoc_p, dgen, mem)
+        else:
+            okm, hit = xaire_deep_equal_wl([cons(needle, (head(entry) if al_truthy(assoc_p) else head(v)))], dgen, mem)
+            if (okm is None):
+                return (None, hit)
+            elif al_truthy(hit):
+                return (True, [(head(v) if al_truthy(assoc_p) else xs)])
+            else:
+                return xaire_rt_list_search(needle, tail(v), assoc_p, dgen, mem)
+
+# Moves a reversed prefix onto an arbitrary (possibly dotted) list tail.
+def xaire_rt_append_prefix(rev: XaaeAnyList, tail_2):
+    if (rev is None):
+        return tail_2
+    else:
+        return xaire_rt_append_prefix(tail(rev), cons(head(rev), tail_2))
+
+# Copies the cons prefixes of each argument except the final tail, which may be any value.
+def xaire_rt_append_loop(cur, rest: XaaeAnyList, rev: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap, astk: XaaeArenaStack):
+    if (rest is None):
+        return (True, [(cur if (rev is None) else xaire_wrap_arena(xaire_rt_append_prefix(rev, cur), astk))])
+    else:
+        ok, v = xaire_deref_mem(cur, dgen, mem)
+        if (ok is None):
+            return (None, v)
+        elif al_truthy(xaire_rt_pair_p(v)):
+            return xaire_rt_append_loop(tail(v), rest, cons(head(v), rev), dgen, mem, astk)
+        else:
+            return xaire_rt_append_loop(head(rest), tail(rest), rev, dgen, mem, astk)
+
+# Applies the pure collection calls whose result can be represented as a host map or list.
+def xaire_rt_map_op(rname: str, vals: XaaeAnyList, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, astk: XaaeArenaStack):
+    keys_p = al_equal(rname, "rt_b_map_keys")
+    pairs_p = al_equal(rname, "rt_b_map_from_pairs")
+    merge_p = al_equal(rname, "rt_b_map_merge")
+    n = (1 if (al_truthy(keys_p) or al_truthy(pairs_p)) else 2)
+    if (not al_num_eq(xaire_list_len(vals), n)):
+        return (None, [sym("trap"), "arity", (rname + " expects " + str(n) + " args")])
+    elif al_truthy(pairs_p):
+        return xaire_rt_map_pairs(head(vals), {}, dgen, agen, mem, astk)
+    else:
+        ok, m = xaire_deref_mem(head(vals), dgen, mem)
+        if (ok is None):
+            return (None, m)
+        elif (not mapp(m)):
+            return (None, [sym("trap"), "type", "Expected map\n"])
+        elif al_truthy(keys_p):
+            return (True, [xaire_wrap_arena(map_keys(m), astk)])
+        else:
+            ok2, k = xaire_deref_mem(nth(1, vals), dgen, mem)
+            if (ok2 is None):
+                return (None, k)
+            elif al_truthy(merge_p):
+                if (not mapp(k)):
+                    return (None, [sym("trap"), "type", "Expected map\n"])
+                else:
+                    return (True, [xaire_wrap_arena(map_merge(m, k), astk)])
+            else:
+                ok3, err = xaire_check_no_dead_wl([nth(1, vals)], dgen, agen)
+                if al_truthy(ok3):
+                    return (True, [xaire_wrap_arena(map_del(m, k), astk)])
+                else:
+                    return (None, err)
+
+# Builds the map in source order so the last occurrence of each key wins.
+def xaire_rt_map_pairs(xs, m: XaaeEnvMap, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, astk: XaaeArenaStack):
+    ok, v = xaire_deref_mem(xs, dgen, mem)
+    if (ok is None):
+        return (None, v)
+    elif (not al_truthy(xaire_rt_pair_p(v))):
+        return (True, [xaire_wrap_arena(m, astk)])
+    else:
+        oke, entry = xaire_deref_mem(head(v), dgen, mem)
+        if (oke is None):
+            return (None, entry)
+        elif (not al_truthy(xaire_rt_pair_p(entry))):
+            return (None, [sym("trap"), "type", "Expected pair\n"])
+        else:
+            okc, err = xaire_check_no_dead_wl([head(entry)], dgen, agen)
+            if (okc is None):
+                return (None, err)
+            else:
+                okk, key = xaire_deref_mem(head(entry), dgen, mem)
+                if al_truthy(okk):
+                    return xaire_rt_map_pairs(tail(v), map_put(m, key, tail(entry)), dgen, agen, mem, astk)
+                else:
+                    return (None, key)
+
+# Host closure sentinel substituted for VM closures during format-sexp/format-program so nested functions print as #<fn>.
+def xaire_fmt_fn_sentinel(x):
+    return x
+
+# Unforgeable private closure tag marking pre-formatted opaque AIR-L heap values (e.g. kind-168 maps of any length).
+def xaire_fmt_raw_tag(x):
+    return cons(x, None)
+
+# Formats non-structural tag-5 AIR-L heap objects (#<map:N>, packed vecs, pid, future, or #<obj>) in O(1).
+def xaire_href_opaque_sexp(addr: Any, hk: int, mem: XaaeMemMap) -> str:
+    if al_num_eq(hk, 168):
+        mlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
+        if (numberp(mlen) and (mlen >= 0)):
+            return ("#<map:" + (number_to_string(mlen) + ">"))
+        else:
+            return "#<obj>"
+    elif (al_num_eq(hk, 136) or
+        al_num_eq(hk, 56) or
+        al_num_eq(hk, 88) or
+        al_num_eq(hk, 184) or
+        al_num_eq(hk, 248)):
+        vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
+        pfx = ("#<i64-vec:" if al_num_eq(hk, 136) else ("#<f64-vec:" if al_num_eq(hk, 56) else ("#<f32-vec:" if al_num_eq(hk, 88) else ("#<i32-vec:" if al_num_eq(hk, 184) else "#<u8-vec:"))))
+        if (numberp(vlen) and (vlen >= 0)):
+            return (pfx + (number_to_string(vlen) + ">"))
+        else:
+            return "#<obj>"
+    elif al_num_eq(hk, 176):
+        return "#<future>"
+    elif al_num_eq(hk, 72):
+        pv = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
+        if numberp(pv):
+            u = xaire_uwrap(pv, 64)
+            hi = al_div(u, 4294967296)
+            lo = (u % 4294967296)
+            return ("#<pid:" + (number_to_string(hi) + ("." + (number_to_string(lo) + ">"))))
+        else:
+            return "#<obj>"
+    else:
+        return "#<obj>"
+
+# Walks a cons spine (host pairs or tag-1 heap hrefs) while checking arena liveness at each link.
+# Returns (values ok elems-in-order dotted-tail), with dotted-tail nil for proper lists.
+def xaire_reify_collect_spine(cur: Any, mem: XaaeMemMap, dgen: XaaeGenSet, agen: XaaeIntMap, rev_acc: XaaeAnyList):
+    ok, dv = xaire_deref_live_href(cur, dgen, agen)
+    if (ok is None):
+        return (None, dv, None)
+    elif (dv is None):
+        return (True, reverse(rev_acc), None)
+    elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and
+        al_num_eq(nth(2, dv), 1) and
+        (not (mem is None))):
+        addr = nth(1, dv)
+        return xaire_reify_collect_spine(xaire_mem_load(mem, (addr + 16), "val"), mem, dgen, agen, cons(xaire_mem_load(mem, (addr + 8), "val"), rev_acc))
+    elif al_truthy(xaire_rt_pair_p(dv)):
+        return xaire_reify_collect_spine(tail(dv), mem, dgen, agen, cons(head(dv), rev_acc))
+    else:
+        return (True, reverse(rev_acc), dv)
+
+# Explicit-stack iterative state machine reifying VM wrappers, closures, and AIR-L heap values at arbitrary depth.
+# Returns (values ok reified-val has-raw-p) without host-stack recursion.
+def xaire_reify_sexp_loop(mode: str, v: Any, stk: XaaeAnyList, has_raw: bool, mem: XaaeMemMap, dgen: XaaeGenSet, agen: XaaeIntMap):
+    if al_eq(mode, sym("enter")):
+        ok, dv = xaire_deref_live_href(v, dgen, agen)
+        if (ok is None):
+            return (None, dv, None)
+        elif al_truthy(xaire_tag_head_p(dv, sym("xaire-clo"))):
+            okc, err = xaire_check_no_dead_wl(nth(2, dv), dgen, agen)
+            if (okc is None):
+                return (None, err, None)
+            else:
+                return xaire_reify_sexp_loop(sym("ret"), xaire_fmt_fn_sentinel, stk, has_raw, mem, dgen, agen)
+        elif al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))):
+            sk = nth(1, dv)
+            if (al_equal(sk, "vec") or al_equal(sk, "raw-f64-struct") or al_equal(sk, "raw-i64-struct")):
+                items = nth(2, dv)
+                if (items is None):
+                    return xaire_reify_sexp_loop(sym("ret"), [], stk, has_raw, mem, dgen, agen)
+                else:
+                    return xaire_reify_sexp_loop(sym("enter"), head(items), cons([sym("vec-items"), tail(items), None], stk), has_raw, mem, dgen, agen)
+            else:
+                return xaire_reify_sexp_loop(sym("ret"), cons(xaire_fmt_raw_tag, "#<obj>"), stk, True, mem, dgen, agen)
+        elif al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))):
+            addr = nth(1, dv)
+            htag = nth(2, dv)
+            if (al_num_eq(htag, 1) and (not (mem is None))):
+                oks, elems, tail_2 = xaire_reify_collect_spine(dv, mem, dgen, agen, None)
+                if (oks is None):
+                    return (None, elems, None)
+                else:
+                    return xaire_reify_sexp_loop(sym("enter"), head(elems), cons([sym("list-elems"), tail(elems), None, al_bool((not (tail_2 is None))), tail_2], stk), has_raw, mem, dgen, agen)
+            elif al_num_eq(htag, 4):
+                return xaire_reify_sexp_loop(sym("ret"), xaire_fmt_fn_sentinel, stk, has_raw, mem, dgen, agen)
+            elif (al_num_eq(htag, 5) and (not (mem is None))):
+                hk = xaire_href_hdr_kind(addr, mem)
+                if (numberp(hk) and al_num_eq(hk, 104)):
+                    vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
+                    if (numberp(vlen) and (vlen >= 0)):
+                        items = xaire_href_vec_to_list(mem, addr, 0, vlen, None)
+                        if (items is None):
+                            return xaire_reify_sexp_loop(sym("ret"), [], stk, has_raw, mem, dgen, agen)
+                        else:
+                            return xaire_reify_sexp_loop(sym("enter"), head(items), cons([sym("vec-items"), tail(items), None], stk), has_raw, mem, dgen, agen)
+                    else:
+                        return xaire_reify_sexp_loop(sym("ret"), cons(xaire_fmt_raw_tag, "#<obj>"), stk, True, mem, dgen, agen)
+                elif (numberp(hk) and (al_num_eq(hk, 120) or al_num_eq(hk, 152))):
+                    totb = xaire_href_totb(addr, mem)
+                    if (totb >= 16):
+                        fs = xaire_href_raw_struct_fields(mem, addr, 16, totb, al_bool(al_num_eq(hk, 120)), None)
+                        return xaire_reify_sexp_loop(sym("enter"), xaire_mem_load(mem, (addr + 8), "val"), cons([sym("raw-struct"), fs], stk), has_raw, mem, dgen, agen)
+                    else:
+                        return xaire_reify_sexp_loop(sym("ret"), cons(xaire_fmt_raw_tag, "#<obj>"), stk, True, mem, dgen, agen)
+                elif (numberp(hk) and al_num_eq(hk, 216)):
+                    return xaire_reify_sexp_loop(sym("ret"), xaire_unwrap_f64(xaire_mem_load(mem, (addr + 8), "f64")), stk, has_raw, mem, dgen, agen)
+                elif numberp(hk):
+                    return xaire_reify_sexp_loop(sym("ret"), cons(xaire_fmt_raw_tag, xaire_href_opaque_sexp(addr, hk, mem)), stk, True, mem, dgen, agen)
+                else:
+                    return xaire_reify_sexp_loop(sym("ret"), cons(xaire_fmt_raw_tag, "#<obj>"), stk, True, mem, dgen, agen)
+            elif (al_num_eq(htag, 6) and (not (mem is None))):
+                iv = xaire_href_bigint_val(addr, mem)
+                if numberp(iv):
+                    return xaire_reify_sexp_loop(sym("ret"), iv, stk, has_raw, mem, dgen, agen)
+                else:
+                    return xaire_reify_sexp_loop(sym("ret"), cons(xaire_fmt_raw_tag, "#<obj>"), stk, True, mem, dgen, agen)
+            else:
+                return xaire_reify_sexp_loop(sym("ret"), cons(xaire_fmt_raw_tag, "#<obj>"), stk, True, mem, dgen, agen)
+        elif al_truthy(xaire_rt_pair_p(dv)):
+            oks, elems, tail_2 = xaire_reify_collect_spine(dv, mem, dgen, agen, None)
+            if (oks is None):
+                return (None, elems, None)
+            else:
+                return xaire_reify_sexp_loop(sym("enter"), head(elems), cons([sym("list-elems"), tail(elems), None, al_bool((not (tail_2 is None))), tail_2], stk), has_raw, mem, dgen, agen)
+        elif vecp(dv):
+            items = xaire_vec_to_list(dv)
+            if (items is None):
+                return xaire_reify_sexp_loop(sym("ret"), [], stk, has_raw, mem, dgen, agen)
+            else:
+                return xaire_reify_sexp_loop(sym("enter"), head(items), cons([sym("vec-items"), tail(items), None], stk), has_raw, mem, dgen, agen)
+        elif mapp(dv):
+            okm, err = xaire_check_no_dead_wl([dv], dgen, agen)
+            if (okm is None):
+                return (None, err, None)
+            else:
+                return xaire_reify_sexp_loop(sym("ret"), dv, stk, has_raw, mem, dgen, agen)
+        else:
+            return xaire_reify_sexp_loop(sym("ret"), dv, stk, has_raw, mem, dgen, agen)
+    elif (stk is None):
+        return (True, v, has_raw)
+    else:
+        fr = head(stk)
+        rest = tail(stk)
+        ftag = head(fr)
+        if al_eq(ftag, sym("vec-items")):
+            rem = nth(1, fr)
+            ndone = cons(v, nth(2, fr))
+            if (rem is None):
+                return xaire_reify_sexp_loop(sym("ret"), xaire_list_to_vec(reverse(ndone)), rest, has_raw, mem, dgen, agen)
+            else:
+                return xaire_reify_sexp_loop(sym("enter"), head(rem), cons([sym("vec-items"), tail(rem), ndone], rest), has_raw, mem, dgen, agen)
+        elif al_eq(ftag, sym("raw-struct")):
+            return xaire_reify_sexp_loop(sym("ret"), xaire_list_to_vec(cons(v, nth(1, fr))), rest, has_raw, mem, dgen, agen)
+        elif al_eq(ftag, sym("list-elems")):
+            rem = nth(1, fr)
+            ndone = cons(v, nth(2, fr))
+            has_tail = nth(3, fr)
+            raw_tail = nth(4, fr)
+            if (not (rem is None)):
+                return xaire_reify_sexp_loop(sym("enter"), head(rem), cons([sym("list-elems"), tail(rem), ndone, has_tail, raw_tail], rest), has_raw, mem, dgen, agen)
+            elif al_truthy(has_tail):
+                return xaire_reify_sexp_loop(sym("enter"), raw_tail, cons([sym("list-tail"), ndone], rest), has_raw, mem, dgen, agen)
+            else:
+                return xaire_reify_sexp_loop(sym("ret"), reverse(ndone), rest, has_raw, mem, dgen, agen)
+        else:
+            return xaire_reify_sexp_loop(sym("ret"), xaire_rt_append_prefix(nth(1, fr), v), rest, has_raw, mem, dgen, agen)
+
+# Reifies VM wrappers, nested closures, and AIR-L heap objects iteratively for S-expression and program formatting.
+def xaire_reify_sexp_val(v: Any, mem: XaaeMemMap, dgen: XaaeGenSet, agen: XaaeIntMap):
+    return xaire_reify_sexp_loop(sym("enter"), v, None, None, mem, dgen, agen)
+
+# Collects elements along a reified cons spine while stopping before any opaque `(xaire-fmt-raw-tag . text)` tail.
+def xaire_collect_reified_pair(p: Any, acc: XaaeAnyList) -> tuple[XaaeAnyList, Any]:
+    if (pairp(p) and (not al_eq(head(p), xaire_fmt_raw_tag))):
+        return xaire_collect_reified_pair(tail(p), cons(head(p), acc))
+    else:
+        return cons(acc, p)
+
+# Verifies that a reified host value is a nil-terminated proper list without treating raw-tag cells as pairs.
+def xaire_reify_proper_list_p(xs: Any) -> bool:
+    if (xs is None):
+        return True
+    elif (pairp(xs) and (not al_eq(head(xs), xaire_fmt_raw_tag))):
+        return xaire_reify_proper_list_p(tail(xs))
+    else:
+        return None
+
+# Explicit-stack formatter matching native `format-sexp` at arbitrary nesting depth, including opaque AIR-L heap tags.
+def xaire_format_sexp_loop(stk: XaaeFmtStk, out: XaaeStrList) -> str:
+    if (stk is None):
+        return bytes_concat(reverse(out))
+    else:
+        top = head(stk)
+        rem = tail(stk)
+        tag = head(top)
+        item = tail(top)
+        if al_num_eq(tag, 0):
+            return xaire_format_sexp_loop(rem, cons(item, out))
+        elif (pairp(item) and al_eq(head(item), xaire_fmt_raw_tag)):
+            return xaire_format_sexp_loop(rem, cons(tail(item), out))
+        elif pairp(item):
+            col = xaire_collect_reified_pair(item, None)
+            return xaire_format_sexp_loop(xaire_push_sep_items(reverse(head(col)), (
+                cons(cons(0, ")"), rem)
+                if (tail(col) is None)
+                else cons(cons(0, " . "), cons(cons(1, tail(col)), cons(cons(0, ")"), rem)))
+            )), cons("(", out))
+        elif vecp(item):
+            es = xaire_vec_to_list(item)
+            return xaire_format_sexp_loop(xaire_push_sep_items(es, cons(cons(0, ")"), rem)), cons("#(", out))
+        else:
+            return xaire_format_sexp_loop(rem, cons(format_sexp(item), out))
+
+# Formats a reified value into its canonical native S-expression string representation.
+def xaire_format_sexp_reified(rv: Any) -> str:
+    return xaire_format_sexp_loop([cons(1, rv)], None)
+
+# Picks a lowercase alphanumeric prefix absent from `flat` so placeholder symbols cannot collide with program text.
+def xaire_fresh_raw_prefix(flat: str, pfx: str) -> str:
+    if (string_find(flat, pfx, 0) < 0):
+        return pfx
+    else:
+        return xaire_fresh_raw_prefix(flat, (pfx + "x"))
+
+# Replaces all occurrences of `needle` in `s` with `rep` tail-recursively.
+def xaire_str_replace_loop(s: str, needle: str, rep: str, pos: int, acc: XaaeStrList) -> str:
+    hit = string_find(s, needle, pos)
+    if (hit < 0):
+        return bytes_concat(reverse(cons(al_sub(s, pos, al_len(s)), acc)))
+    else:
+        return xaire_str_replace_loop(s, needle, rep, (hit + al_len(needle)), cons(rep, cons(al_sub(s, pos, hit), acc)))
+
+# Substitutes recorded `(placeholder . raw-text)` pairs back into formatted program output.
+def xaire_apply_raw_subs(text: str, subs: XaaePairList[str, str]) -> str:
+    if (subs is None):
+        return text
+    else:
+        pr = head(subs)
+        return xaire_apply_raw_subs(xaire_str_replace_loop(text, head(pr), tail(pr), 0, None), tail(subs))
+
+# Iteratively replaces `(xaire-fmt-raw-tag . text)` leaves with collision-free lowercase symbols for `format-program`.
+def xaire_subst_raw_loop(mode: str, v: Any, stk: XaaeAnyList, pfx: str, idx: int, subs: XaaePairList[str, str]):
+    if al_eq(mode, sym("enter")):
+        if (pairp(v) and al_eq(head(v), xaire_fmt_raw_tag)):
+            tok = (pfx + (number_to_string(idx) + "z"))
+            return xaire_subst_raw_loop(sym("ret"), string_to_symbol(tok), stk, pfx, al_wrap((idx + 1)), cons(cons(tok, tail(v)), subs))
+        elif pairp(v):
+            col = xaire_collect_reified_pair(v, None)
+            elems = reverse(head(col))
+            tail_2 = tail(col)
+            return xaire_subst_raw_loop(sym("enter"), head(elems), cons([sym("list-elems"), tail(elems), None, al_bool((not (tail_2 is None))), tail_2], stk), pfx, idx, subs)
+        elif vecp(v):
+            items = xaire_vec_to_list(v)
+            if (items is None):
+                return xaire_subst_raw_loop(sym("ret"), [], stk, pfx, idx, subs)
+            else:
+                return xaire_subst_raw_loop(sym("enter"), head(items), cons([sym("vec-items"), tail(items), None], stk), pfx, idx, subs)
+        else:
+            return xaire_subst_raw_loop(sym("ret"), v, stk, pfx, idx, subs)
+    elif (stk is None):
+        return (v, subs)
+    else:
+        fr = head(stk)
+        rest = tail(stk)
+        ftag = head(fr)
+        if al_eq(ftag, sym("vec-items")):
+            rem = nth(1, fr)
+            ndone = cons(v, nth(2, fr))
+            if (rem is None):
+                return xaire_subst_raw_loop(sym("ret"), xaire_list_to_vec(reverse(ndone)), rest, pfx, idx, subs)
+            else:
+                return xaire_subst_raw_loop(sym("enter"), head(rem), cons([sym("vec-items"), tail(rem), ndone], rest), pfx, idx, subs)
+        elif al_eq(ftag, sym("list-elems")):
+            rem = nth(1, fr)
+            ndone = cons(v, nth(2, fr))
+            has_tail = nth(3, fr)
+            raw_tail = nth(4, fr)
+            if (not (rem is None)):
+                return xaire_subst_raw_loop(sym("enter"), head(rem), cons([sym("list-elems"), tail(rem), ndone, has_tail, raw_tail], rest), pfx, idx, subs)
+            elif al_truthy(has_tail):
+                return xaire_subst_raw_loop(sym("enter"), raw_tail, cons([sym("list-tail"), ndone], rest), pfx, idx, subs)
+            else:
+                return xaire_subst_raw_loop(sym("ret"), reverse(ndone), rest, pfx, idx, subs)
+        else:
+            return xaire_subst_raw_loop(sym("ret"), xaire_rt_append_prefix(nth(1, fr), v), rest, pfx, idx, subs)
+
+# Formats a reified proper list of forms via host `format-program`, preserving any opaque AIR-L heap summaries.
+def xaire_format_program_reified(rv: Any, has_raw: bool) -> str:
+    if (has_raw is None):
+        return format_program(rv)
+    else:
+        pfx = xaire_fresh_raw_prefix(xaire_format_sexp_reified(rv), "xairerawtok")
+        clean, subs = xaire_subst_raw_loop(sym("enter"), rv, None, pfx, 0, None)
+        return xaire_apply_raw_subs(format_program(clean), subs)
+
+# Runs public conversion, reader, and digest builtins on dereferenced arguments with source-style traps.
+def xaire_rt_text_op(rname: str, vals: XaaeAnyList, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, astk: XaaeArenaStack):
+    hmac_p = al_equal(rname, "rt_b_hmac_sha256")
+    n = (2 if al_truthy(hmac_p) else 1)
+    op = head(vals)
+    if (not al_num_eq(xaire_list_len(vals), n)):
+        return (None, [sym("trap"), "arity", (rname + " expects " + str(n) + " args")])
+    else:
+        okl, lv = xaire_deref_live_href(op, dgen, agen)
+        if (okl is None):
+            return (None, lv)
+        else:
+            ok, v = xaire_deref_mem(lv, dgen, mem)
+            if (ok is None):
+                return (None, v)
+            elif al_equal(rname, "rt_b_number_to_string"):
+                if numberp(v):
+                    return (True, [xaire_wrap_arena(number_to_string(v), astk)])
+                else:
+                    return (None, [sym("trap"), "type", "Expected integer\n"])
+            elif al_equal(rname, "rt_b_symbol_to_string"):
+                if ((v is None) or symbolp(v)):
+                    return (True, [("nil" if (v is None) else symbol_to_string(v))])
+                else:
+                    return (None, [sym("trap"), "type", "Runtime type error\n"])
+            elif (al_equal(rname, "rt_b_str") and stringp(v)):
+                return (True, [op])
+            elif (al_equal(rname, "rt_b_str") and
+                (numberp(v) or f64p(v) or al_truthy(slicep(v)) or (v is None) or symbolp(v))):
+                return (True, [xaire_wrap_arena(str(v), astk)])
+            elif (al_equal(rname, "rt_b_format_sexp") or
+                al_equal(rname, "rt_b_str") or
+                al_equal(rname, "rt_b_format_program")):
+                okc, err = xaire_check_no_dead_wl([op], dgen, agen)
+                if (okc is None):
+                    return (None, err)
+                else:
+                    okr, rv, has_raw = xaire_reify_sexp_val(op, mem, dgen, agen)
+                    if (okr is None):
+                        return (None, rv)
+                    elif al_equal(rname, "rt_b_format_program"):
+                        if al_truthy(xaire_reify_proper_list_p(rv)):
+                            return (True, [xaire_wrap_arena(xaire_format_program_reified(rv, has_raw), astk)])
+                        else:
+                            return (None, [sym("trap"), "type", "Expected pair\n"])
+                    else:
+                        return (True, [xaire_wrap_arena(xaire_format_sexp_reified(rv), astk)])
+            elif (not stringp(v)):
+                return (None, [sym("trap"), "type", "Expected string\n"])
+            elif al_equal(rname, "rt_b_parse_lisp"):
+                r = xaire_safe_parse_lisp(v)
+                if al_truthy(xaire_err_p(r)):
+                    return (None, [sym("trap"), "user", tail(r)])
+                else:
+                    return (True, [xaire_wrap_arena(tail(r), astk)])
+            elif al_truthy(hmac_p):
+                ok2, s = xaire_deref_mem(nth(1, vals), dgen, mem)
+                if (ok2 is None):
+                    return (None, s)
+                elif (not stringp(s)):
+                    return (None, [sym("trap"), "type", "Expected string\n"])
+                else:
+                    return (True, [xaire_wrap_arena(hmac_sha256(v, s), astk)])
+            else:
+                return (True, [xaire_wrap_arena(sha256(v), astk)])
+
+# Uses the host fixnum operations after checking source-level arity and operand types.
+def xaire_rt_fx(op: str, vals: XaaeAnyList, dgen: XaaeGenSet):
+    n = xaire_list_len(vals)
+    unary = (al_bool(al_num_eq(n, 1)) and al_equal(op, "fx-"))
+    if (not (al_truthy(unary) or al_num_eq(n, 2))):
+        return (None, [sym("trap"), "arity", "Arity mismatch\n"])
+    else:
+        ok, vs = xaire_deref_list(vals, dgen, None)
+        if (ok is None):
+            return (None, vs)
+        else:
+            a = (0 if al_truthy(unary) else head(vs))
+            b = (head(vs) if al_truthy(unary) else nth(1, vs))
+            if (not (al_truthy(xaire_fixnum_p(a)) and al_truthy(xaire_fixnum_p(b)))):
+                return (None, [sym("trap"), "type", "Expected integer\n"])
+            elif (al_num_eq(b, 0) and (al_equal(op, "fx/") or al_equal(op, "fxmod"))):
+                return (None, [sym("trap"), "div0", "Division by zero\n"])
+            else:
+                return (True, [(al_wrap((a + b)) if al_equal(op, "fx+") else (al_wrap((a - b)) if al_equal(op, "fx-") else (al_wrap((a * b)) if al_equal(op, "fx*") else (al_wrap((a // b)) if al_equal(op, "fx/") else ((a % b) if al_equal(op, "fxmod") else (al_bool((a < b)) if al_equal(op, "fx<") else (al_bool((a > b)) if al_equal(op, "fx>") else (al_bool((a <= b)) if al_equal(op, "fx<=") else (al_bool((a >= b)) if al_equal(op, "fx>=") else (al_bool(al_num_eq(a, b)) if al_equal(op, "fx=") else ((a & b) if al_equal(op, "fxand") else ((a | b) if al_equal(op, "fxor") else ((a ^ b) if al_equal(op, "fxxor") else (al_wrap((a << (b & 63))) if al_equal(op, "fxshl") else (a >> (b & 63))))))))))))))))])
+
+# Maps each fixnum runtime entry point to its source-level builtin name.
+def xaire_rt_fx_name(rname: str):
+    if al_equal(rname, "rt_b_fx_add"):
+        return "fx+"
+    elif (al_equal(rname, "rt_b_fx_sub") or al_equal(rname, "rt_b_fx_sub_v")):
+        return "fx-"
+    elif al_equal(rname, "rt_b_fx_mul"):
+        return "fx*"
+    elif al_equal(rname, "rt_b_fx_div"):
+        return "fx/"
+    elif al_equal(rname, "rt_b_fx_mod"):
+        return "fxmod"
+    elif al_equal(rname, "rt_b_fx_lt"):
+        return "fx<"
+    elif al_equal(rname, "rt_b_fx_gt"):
+        return "fx>"
+    elif al_equal(rname, "rt_b_fx_le"):
+        return "fx<="
+    elif al_equal(rname, "rt_b_fx_ge"):
+        return "fx>="
+    elif al_equal(rname, "rt_b_fx_eq"):
+        return "fx="
+    elif al_equal(rname, "rt_b_fxand"):
+        return "fxand"
+    elif al_equal(rname, "rt_b_fxor"):
+        return "fxor"
+    elif al_equal(rname, "rt_b_fxxor"):
+        return "fxxor"
+    elif al_equal(rname, "rt_b_fxshl"):
+        return "fxshl"
+    elif al_equal(rname, "rt_b_fxshr"):
+        return "fxshr"
+    else:
+        return None
+
 # Runtime routine fallback for call.rt / tailcall.rt
 # !caps: !try
 def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
@@ -4858,7 +5733,37 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
     dgen = xaire_st_dgen(st)
     agen = xaire_st_agen(st)
     mem = xaire_st_mem(st)
-    if (al_equal(rname, "rt_cons_slow") or al_equal(rname, "rt_b_cons")):
+    if (al_equal(rname, "rt_b_car") or
+        al_equal(rname, "rt_b_cdr") or
+        al_equal(rname, "rt_b_caar") or
+        al_equal(rname, "rt_b_cadr") or
+        al_equal(rname, "rt_b_cdar") or
+        al_equal(rname, "rt_b_cddr")):
+        return xaire_rt_accessor(rname, vals, dgen, mem)
+    elif (al_equal(rname, "rt_b_len") or al_equal(rname, "rt_b_at") or al_equal(rname, "rt_b_elt")):
+        return xaire_rt_sequence(rname, vals, dgen, mem, st)
+    elif (al_equal(rname, "rt_b_member") or al_equal(rname, "rt_b_assoc")):
+        if al_num_eq(xaire_list_len(vals), 2):
+            return xaire_rt_list_search(head(vals), nth(1, vals), al_equal(rname, "rt_b_assoc"), dgen, mem)
+        else:
+            return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
+    elif al_equal(rname, "rt_b_append"):
+        return xaire_rt_append_loop(head(vals), tail(vals), None, dgen, mem, astk)
+    elif (al_equal(rname, "rt_b_map_keys") or
+        al_equal(rname, "rt_b_map_del") or
+        al_equal(rname, "rt_b_map_from_pairs") or
+        al_equal(rname, "rt_b_map_merge")):
+        return xaire_rt_map_op(rname, vals, dgen, agen, mem, astk)
+    elif (al_equal(rname, "rt_b_str") or
+        al_equal(rname, "rt_b_number_to_string") or
+        al_equal(rname, "rt_b_symbol_to_string") or
+        al_equal(rname, "rt_b_format_sexp") or
+        al_equal(rname, "rt_b_format_program") or
+        al_equal(rname, "rt_b_parse_lisp") or
+        al_equal(rname, "rt_b_sha256") or
+        al_equal(rname, "rt_b_hmac_sha256")):
+        return xaire_rt_text_op(rname, vals, dgen, agen, mem, astk)
+    elif (al_equal(rname, "rt_cons_slow") or al_equal(rname, "rt_b_cons")):
         if al_num_eq(xaire_list_len(vals), 2):
             return (True, [xaire_wrap_arena(cons(nth(0, vals), nth(1, vals)), astk)])
         else:
@@ -4911,6 +5816,12 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                 return (None, [sym("trap"), "type", "rt_i64_to_val expects i64"])
         else:
             return (None, [sym("trap"), "arity", "rt_i64_to_val expects 1 arg"])
+    elif al_truthy(string_eq_at(rname, 0, "rt_b_fx")):
+        op = xaire_rt_fx_name(rname)
+        if (op is None):
+            return (None, [sym("trap"), "user", ("unknown runtime routine: " + rname)])
+        else:
+            return xaire_rt_fx(op, vals, dgen)
     elif (al_equal(rname, "rt_b_f64_add") or
         al_equal(rname, "rt_b_f64_sub") or
         al_equal(rname, "rt_b_f64_mul") or
@@ -5104,21 +6015,10 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                 return (None, [sym("trap"), "type", (rname + " expects vec or struct")])
         else:
             return (None, [sym("trap"), "arity", (rname + " expects 3 args")])
-    elif al_equal(rname, "rt_b_len"):
-        if al_num_eq(xaire_list_len(vals), 1):
-            ok, dv = xaire_deref_mem(head(vals), dgen, mem)
-            if (ok is None):
-                return (None, dv)
-            elif ((dv is None) or stringp(dv) or vecp(dv) or mapp(dv) or al_truthy(slicep(dv))):
-                return (True, [al_len(dv)])
-            elif al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))):
-                return (True, [xaire_list_len(nth(2, dv))])
-            elif (pairp(dv) and (not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv)))):
-                return xaire_rt_list_length(dv, dgen, mem, 0)
-            else:
-                return (None, [sym("trap"), "type", "len expects str, vec, map, slice, or list"])
-        else:
-            return (None, [sym("trap"), "arity", "rt_b_len expects 1 arg"])
+    elif al_equal(rname, "rt_b_string_eq_at"):
+        return xaire_rt_string_eq_at(vals, dgen, mem)
+    elif al_equal(rname, "rt_b_string_join"):
+        return xaire_rt_string_join(vals, dgen, mem, astk)
     elif al_equal(rname, "rt_b_string_length"):
         if al_num_eq(xaire_list_len(vals), 1):
             okd, dv = xaire_deref_mem(nth(0, vals), dgen, mem)
@@ -5248,29 +6148,6 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                 return (None, [sym("trap"), "type", "rt_b_sym expects symbol, string, or slice"])
         else:
             return (None, [sym("trap"), "arity", "rt_b_sym expects 1 arg"])
-    elif (al_equal(rname, "rt_b_str") or al_equal(rname, "rt_b_number_to_string")):
-        if al_num_eq(xaire_list_len(vals), 1):
-            ok, dv = xaire_deref_mem(head(vals), dgen, mem)
-            if (ok is None):
-                return (None, dv)
-            elif numberp(dv):
-                return (True, [xaire_wrap_arena(number_to_string(dv), astk)])
-            elif al_equal(rname, "rt_b_number_to_string"):
-                return (None, [sym("trap"), "type", "Expected integer"])
-            elif stringp(dv):
-                return (True, [head(vals)])
-            elif (symbolp(dv) and (not (dv is None))):
-                return (True, [xaire_wrap_arena(symbol_to_string(dv), astk)])
-            elif al_truthy(slicep(dv)):
-                return (True, [xaire_wrap_arena(slice_to_string(dv), astk)])
-            else:
-                live, err = xaire_check_no_dead_wl([head(vals)], dgen, agen)
-                if (live is None):
-                    return (None, err)
-                else:
-                    return (True, [xaire_wrap_arena(xaire_format_val(dv), astk)])
-        else:
-            return (None, [sym("trap"), "arity", (rname + " expects 1 arg")])
     elif al_equal(rname, "rt_b_int"):
         if al_num_eq(xaire_list_len(vals), 1):
             okd, dv = xaire_deref_mem(nth(0, vals), dgen, mem)
@@ -5315,6 +6192,30 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                 return xaire_rt_f64_to_int(fv, astk)
         else:
             return (None, [sym("trap"), "arity", "rt_b_f64_to_int expects 1 arg"])
+    elif al_equal(rname, "rt_b_f64_to_str"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okd, dv = xaire_deref_live_href(nth(0, vals), dgen, agen)
+            if (okd is None):
+                return (None, dv)
+            else:
+                okf, fv = xaire_rt_unbox_f64(dv, dgen, mem)
+                if al_truthy(okf):
+                    return (True, [xaire_wrap_arena(f64_to_str(fv), astk)])
+                elif (al_truthy(xaire_tag_head_p(fv, sym("trap"))) and al_equal(nth(1, fv), "type")):
+                    return (None, [sym("trap"), "type", "Expected integer"])
+                else:
+                    return (None, fv)
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_f64_to_str expects 1 arg"])
+    elif al_equal(rname, "rt_f64_to_str_raw"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            fv = xaire_unwrap_f64(nth(0, vals))
+            if f64p(fv):
+                return (True, [xaire_wrap_arena(f64_to_str(fv), astk)])
+            else:
+                return (None, [sym("trap"), "type", "rt_f64_to_str_raw expects f64"])
+        else:
+            return (None, [sym("trap"), "arity", "rt_f64_to_str_raw expects 1 arg"])
     elif al_equal(rname, "rt_b_nth"):
         if al_num_eq(xaire_list_len(vals), 2):
             okf, idx = xaire_req_fixnum(nth(0, vals), dgen, "rt_b_nth")
@@ -5351,6 +6252,24 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
             return (True, [xaire_wrap_arena({}, astk)])
         else:
             return (None, [sym("trap"), "arity", "rt_b_make_map expects 0 args"])
+    elif al_equal(rname, "rt_b_map_len"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okm, dm = xaire_deref_live_href(nth(0, vals), dgen, agen)
+            if (okm is None):
+                return (None, dm)
+            elif mapp(dm):
+                return (True, [al_len(dm)])
+            elif (al_truthy(xaire_tag_head_p(dm, sym("xaire-href"))) and al_num_eq(nth(2, dm), 5)):
+                addr = nth(1, dm)
+                kind = xaire_href_hdr_kind(addr, mem)
+                if (numberp(kind) and al_num_eq(kind, 168)):
+                    return (True, [xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))])
+                else:
+                    return (None, [sym("trap"), "type", "Expected map"])
+            else:
+                return (None, [sym("trap"), "type", "Expected map"])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_map_len expects 1 arg"])
     elif (al_equal(rname, "rt_b_map_get") or
         al_equal(rname, "rt_b_map_get_sym_raw") or
         al_equal(rname, "rt_b_map_get_raw")):
@@ -5480,59 +6399,6 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                     return (True, [None])
         else:
             return (None, [sym("trap"), "arity", "rt_str_range_eq expects 4 args"])
-    elif al_equal(rname, "rt_b_len"):
-        if al_num_eq(xaire_list_len(vals), 1):
-            okd, dv = xaire_deref(head(vals), dgen)
-            if (okd is None):
-                return (None, dv)
-            elif (vecp(dv) or
-                stringp(dv) or
-                mapp(dv) or
-                al_truthy(slicep(dv)) or
-                isinstance(dv, list) or
-                isinstance(dv, list) or
-                isinstance(dv, list) or
-                isinstance(dv, list) or
-                isinstance(dv, list)):
-                return (True, [al_len(dv)])
-            elif al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))):
-                return (True, [xaire_list_len(nth(2, dv))])
-            elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 5)):
-                return xaire_call_rt("rt_b_vec_len", vals, st)
-            elif ((dv is None) or
-                (pairp(dv) and (not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv)))) or
-                (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 1))):
-                return xaire_rt_list_length(head(vals), dgen, mem, 0)
-            else:
-                return (None, [sym("trap"), "type", "rt_b_len expects a collection"])
-        else:
-            return (None, [sym("trap"), "arity", "rt_b_len expects 1 arg"])
-    elif al_equal(rname, "rt_b_at"):
-        if al_num_eq(xaire_list_len(vals), 2):
-            okd, dv = xaire_deref(head(vals), dgen)
-            if (okd is None):
-                return (None, dv)
-            elif ((dv is None) or
-                (pairp(dv) and (not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv)))) or
-                (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 1))):
-                return xaire_call_rt("rt_b_nth", [nth(1, vals), head(vals)], st)
-            elif stringp(dv):
-                return xaire_call_rt("rt_b_char_code_at", vals, st)
-            elif (vecp(dv) or
-                al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) or
-                al_truthy(xaire_tag_head_p(dv, sym("xaire-href")))):
-                return xaire_call_rt("rt_b_vec_ref", vals, st)
-            elif (al_truthy(slicep(dv)) or
-                isinstance(dv, list) or
-                isinstance(dv, list) or
-                isinstance(dv, list) or
-                isinstance(dv, list) or
-                isinstance(dv, list)):
-                return xaire_call_packed_rt(rname, cons(2, at), vals, st)
-            else:
-                return (None, [sym("trap"), "type", "rt_b_at expects an indexed collection"])
-        else:
-            return (None, [sym("trap"), "arity", "rt_b_at expects 2 args"])
     elif al_equal(rname, "rt_b_put"):
         if al_num_eq(xaire_list_len(vals), 3):
             okd, coll = xaire_deref_mem(nth(0, vals), dgen, mem)
@@ -7502,19 +8368,13 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeState):
             return (None, [sym("trap"), "arity", "eq expects 2 args"])
     elif al_equal(bname, "cons"):
         return xaire_call_rt("rt_b_cons", vals, st)
-    elif (al_equal(bname, "car") or al_equal(bname, "cdr")):
-        if al_num_eq(xaire_list_len(vals), 1):
-            okd, dv = xaire_deref_mem(nth(0, vals), dgen, mem)
-            if (okd is None):
-                return (None, dv)
-            elif (dv is None):
-                return (True, [None])
-            elif ((not pairp(dv)) or al_truthy(xaire_raw_p(dv)) or al_truthy(xaire_special_val_p(dv))):
-                return (None, [sym("trap"), "type", (bname + ": expected pair")])
-            else:
-                return (True, [(head(dv) if al_equal(bname, "car") else tail(dv))])
-        else:
-            return (None, [sym("trap"), "arity", (bname + " expects 1 arg")])
+    elif (al_equal(bname, "car") or
+        al_equal(bname, "cdr") or
+        al_equal(bname, "caar") or
+        al_equal(bname, "cadr") or
+        al_equal(bname, "cdar") or
+        al_equal(bname, "cddr")):
+        return xaire_rt_accessor(("rt_b_" + bname), vals, dgen, mem)
     elif al_equal(bname, "list"):
         return (True, [xaire_wrap_arena(vals, astk)])
     elif (al_equal(bname, "not") or al_equal(bname, "null")):
@@ -7535,9 +8395,11 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeState):
         al_equal(bname, "mapp") or
         al_equal(bname, "f64p") or
         al_equal(bname, "slicep") or
-        al_equal(bname, "functionp")):
+        al_equal(bname, "functionp") or
+        al_equal(bname, "pidp") or
+        al_equal(bname, "futurep")):
         if al_num_eq(xaire_list_len(vals), 1):
-            k = ("pair" if al_equal(bname, "pairp") else ("string" if al_equal(bname, "stringp") else ("symbol" if al_equal(bname, "symbolp") else ("vec" if al_equal(bname, "vecp") else ("map" if al_equal(bname, "mapp") else ("f64" if al_equal(bname, "f64p") else ("slice" if al_equal(bname, "slicep") else "closure")))))))
+            k = ("closure" if al_equal(bname, "functionp") else ("string" if al_equal(bname, "stringp") else ("map" if al_equal(bname, "mapp") else al_sub(bname, 0, al_wrap((al_len(bname) - 1))))))
             okk, res = xaire_val_is_kind_p(nth(0, vals), k, dgen, mem)
             if (okk is None):
                 return (None, res)
@@ -7549,12 +8411,14 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeState):
         return xaire_call_rt("rt_b_vec_len", vals, st)
     elif al_equal(bname, "length"):
         return xaire_call_rt("rt_b_length", vals, st)
-    elif al_equal(bname, "len"):
-        return xaire_call_rt("rt_b_len", vals, st)
     elif al_equal(bname, "vec-ref"):
         return xaire_call_rt("rt_b_vec_ref", vals, st)
     elif al_equal(bname, "vec-set"):
         return xaire_call_rt("rt_b_vec_set", vals, st)
+    elif al_equal(bname, "string-eq-at"):
+        return xaire_call_rt("rt_b_string_eq_at", vals, st)
+    elif al_equal(bname, "string-join"):
+        return xaire_call_rt("rt_b_string_join", vals, st)
     elif al_equal(bname, "string-length"):
         return xaire_call_rt("rt_b_string_length", vals, st)
     elif al_equal(bname, "string-find"):
@@ -7573,14 +8437,14 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeState):
         return xaire_call_rt("rt_b_string_to_symbol", vals, st)
     elif al_equal(bname, "sym"):
         return xaire_call_rt("rt_b_sym", vals, st)
-    elif al_equal(bname, "str"):
-        return xaire_call_rt("rt_b_str", vals, st)
     elif al_equal(bname, "int"):
         return xaire_call_rt("rt_b_int", vals, st)
     elif al_equal(bname, "f64"):
         return xaire_call_rt("rt_b_f64", vals, st)
     elif al_equal(bname, "f64->int"):
         return xaire_call_rt("rt_b_f64_to_int", vals, st)
+    elif al_equal(bname, "f64->str"):
+        return xaire_call_rt("rt_b_f64_to_str", vals, st)
     elif al_equal(bname, "nth"):
         return xaire_call_rt("rt_b_nth", vals, st)
     elif (al_equal(bname, "char-code-at") or al_equal(bname, "byte")):
@@ -7589,20 +8453,86 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeState):
         return xaire_call_rt("rt_b_string_append", vals, st)
     elif al_equal(bname, "make-map"):
         return xaire_call_rt("rt_b_make_map", vals, st)
+    elif al_equal(bname, "map-len"):
+        return xaire_call_rt("rt_b_map_len", vals, st)
     elif (al_equal(bname, "get") or al_equal(bname, "map-get")):
         return xaire_call_rt("rt_b_map_get", vals, st)
     elif (al_equal(bname, "has") or al_equal(bname, "map-has")):
         return xaire_call_rt("rt_b_map_has", vals, st)
     elif al_equal(bname, "map-put"):
         return xaire_call_rt("rt_b_map_put", vals, st)
+    elif al_equal(bname, "put"):
+        return xaire_call_rt("rt_b_put", vals, st)
     elif al_equal(bname, "len"):
         return xaire_call_rt("rt_b_len", vals, st)
     elif al_equal(bname, "at"):
         return xaire_call_rt("rt_b_at", vals, st)
-    elif al_equal(bname, "put"):
-        return xaire_call_rt("rt_b_put", vals, st)
+    elif al_equal(bname, "elt"):
+        return xaire_call_rt("rt_b_elt", vals, st)
+    elif al_equal(bname, "append"):
+        return xaire_call_rt("rt_b_append", vals, st)
+    elif al_equal(bname, "assoc"):
+        return xaire_call_rt("rt_b_assoc", vals, st)
+    elif al_equal(bname, "member"):
+        return xaire_call_rt("rt_b_member", vals, st)
+    elif al_equal(bname, "map-keys"):
+        return xaire_call_rt("rt_b_map_keys", vals, st)
+    elif (al_equal(bname, "del") or al_equal(bname, "map-del")):
+        return xaire_call_rt("rt_b_map_del", vals, st)
+    elif al_equal(bname, "map-from-pairs"):
+        return xaire_call_rt("rt_b_map_from_pairs", vals, st)
+    elif al_equal(bname, "map-merge"):
+        return xaire_call_rt("rt_b_map_merge", vals, st)
+    elif al_equal(bname, "str"):
+        return xaire_call_rt("rt_b_str", vals, st)
+    elif al_equal(bname, "format-sexp"):
+        return xaire_call_rt("rt_b_format_sexp", vals, st)
+    elif al_equal(bname, "format-program"):
+        return xaire_call_rt("rt_b_format_program", vals, st)
+    elif al_equal(bname, "parse-lisp"):
+        return xaire_call_rt("rt_b_parse_lisp", vals, st)
+    elif al_equal(bname, "number-to-string"):
+        return xaire_call_rt("rt_b_number_to_string", vals, st)
+    elif al_equal(bname, "symbol-to-string"):
+        return xaire_call_rt("rt_b_symbol_to_string", vals, st)
+    elif al_equal(bname, "sha256"):
+        return xaire_call_rt("rt_b_sha256", vals, st)
+    elif al_equal(bname, "hmac-sha256"):
+        return xaire_call_rt("rt_b_hmac_sha256", vals, st)
+    elif (al_equal(bname, "fx+") or
+        al_equal(bname, "fx-") or
+        al_equal(bname, "fx*") or
+        al_equal(bname, "fx/") or
+        al_equal(bname, "fxmod") or
+        al_equal(bname, "fx<") or
+        al_equal(bname, "fx>") or
+        al_equal(bname, "fx<=") or
+        al_equal(bname, "fx>=") or
+        al_equal(bname, "fx=") or
+        al_equal(bname, "fxand") or
+        al_equal(bname, "fxor") or
+        al_equal(bname, "fxxor") or
+        al_equal(bname, "fxshl") or
+        al_equal(bname, "fxshr")):
+        return xaire_rt_fx(bname, vals, dgen)
+    elif al_equal(bname, "f64+"):
+        return xaire_call_rt("rt_b_f64_add", vals, st)
+    elif al_equal(bname, "f64-"):
+        return xaire_call_rt("rt_b_f64_sub", vals, st)
+    elif al_equal(bname, "f64*"):
+        return xaire_call_rt("rt_b_f64_mul", vals, st)
+    elif al_equal(bname, "f64/"):
+        return xaire_call_rt("rt_b_f64_div", vals, st)
+    elif al_equal(bname, "f64<"):
+        return xaire_call_rt("rt_b_f64_lt", vals, st)
+    elif al_equal(bname, "f64>"):
+        return xaire_call_rt("rt_b_f64_gt", vals, st)
+    elif al_equal(bname, "f64="):
+        return xaire_call_rt("rt_b_f64_eq", vals, st)
+    elif al_equal(bname, "f64sqrt"):
+        return xaire_call_rt("rt_b_f64_sqrt", vals, st)
     elif al_equal(bname, "reverse"):
-        return xaire_call_rt("rt_fbip_reverse", vals, st)
+        return xaire_call_rt("rt_b_reverse", vals, st)
     else:
         rname = xaire_packed_builtin_label(bname, 0, None)
         pspec = xaire_packed_rt_spec(rname)
@@ -7951,6 +8881,20 @@ def xaire_exec_clo_call(clo_v: Any, call_args: XaaeAnyList, dsts: XaaeAnyList, i
                 return xaire_exec_write_stdout(bargs, dsts, is_tail, st)
             elif al_equal(cname, "xa-try"):
                 return xaire_exec_xa_try(bargs, dsts, is_tail, st)
+            elif al_equal(cname, "funcall"):
+                if (bargs is None):
+                    return (None, [sym("trap"), "arity", "rt_b_funcall expects closure"])
+                else:
+                    return xaire_exec_clo_call(head(bargs), tail(bargs), dsts, is_tail, st)
+            elif al_equal(cname, "apply"):
+                if ((bargs is None) or (tail(bargs) is None)):
+                    return (None, [sym("trap"), "arity", "rt_b_apply expects closure and args"])
+                else:
+                    oka, args = xaire_flatten_apply_args(tail(bargs), xaire_st_dgen(st), xaire_st_mem(st), None)
+                    if al_truthy(oka):
+                        return xaire_exec_clo_call(head(bargs), args, dsts, is_tail, st)
+                    else:
+                        return (None, args)
             else:
                 okb, rvals = xaire_call_builtin_vals(cname, bargs, st)
                 if al_eq(okb, sym("unknown")):
@@ -9909,7 +10853,7 @@ def xaire_fmt_trap_vals(vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap, ac
         if (ok is None):
             return (None, dv)
         else:
-            s = (dv if stringp(dv) else xaire_format_val(xaire_reify_mem_val(dv, mem, dgen, 0)))
+            s = (dv if stringp(dv) else xaire_format_val(xaire_reify_mem_val(dv, mem)))
             return xaire_fmt_trap_vals(tail(vals), dgen, mem, cons(s, acc))
 
 # Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
@@ -10314,7 +11258,43 @@ def xaire_run_all_self_tests() -> XaaeAnyList:
     acc_87 = xaire_st_check("51d.rt_xa_try_fuel_propagates", m51d, "xa_main", None, 200, None, sym("trap"), "fuel", acc_86)
     m52 = "(air-module m52\n                 (func xa_main () -> (i64 i64 i64 i64 i64)\n                   (block entry ()\n                     (= s (h.const (sym FooBar)))\n                     (= nm (l.load val s (i 5)))\n                     (= (ln i64) (l.load i64 nm (i 6)))\n                     (= (b0 i8) (l.load i8 nm (i 14)))\n                     (= (b0z i64) (l.zext i64 b0))\n                     (= (i5 i64) (l.sub ln (i 1)))\n                     (= (bl i8) (l.loadx i8 nm i5 (i 1) (i 14)))\n                     (= (blz i64) (l.zext i64 bl))\n                     (= tv (h.const t))\n                     (= tnm (l.load val tv (i 5)))\n                     (= (tln i64) (l.load i64 tnm (i 6)))\n                     (= (tb i8) (l.load i8 tnm (i 14)))\n                     (= (tbz i64) (l.zext i64 tb))\n                     (ret ln b0z blz tln tbz))))"
     acc_88 = xaire_st_check("52.sym_name_load", m52, "xa_main", None, 1000, None, sym("done"), "(values 6 102 114 1 116)", acc_87)
-    return reverse(acc_88)
+    m53 = "(air-module m53\n                  (func heap_count () -> (val)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 6313)))\n                      (l.store i64 p (i 8) (i 3))\n                      (= (m val) (l.tag p (i 5)))\n                      (= (n val) (call.rt (sym rt_b_map_len) m))\n                      (ret n)))\n                  (func dead_count () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p ptr) (l.alloc (i 24) (i 6312)))\n                      (l.store i64 p (i 8) (i 2))\n                      (= (m val) (l.tag p (i 5)))\n                      (= (out val) (h.arena.exit nil))\n                      (= (n val) (call.rt (sym rt_b_map_len) m))\n                      (ret n))))"
+    m54 = "(air-module m54\n                  (func check_ok () -> (b1 b1 b1 val)\n                    (block entry ()\n                      (= vnil (h.const nil))\n                      (= v0 (h.const 0))\n                      (= vt (h.const t))\n                      (= (b_nil b1) (h.is (kind |nil|) vnil))\n                      (= (b_zero b1) (h.is (kind |nil|) v0))\n                      (= (b_true b1) (h.is (kind |nil|) vt))\n                      (= checked (h.check (kind |nil|) vnil))\n                      (ret b_nil b_zero b_true checked)))\n                  (func check_trap () -> (val)\n                    (block entry ()\n                      (= v42 (h.const 42))\n                      (= bad (h.check (kind |nil|) v42))\n                      (ret bad))))"
+    m55 = "(air-module m55\n                  (func f64_href_flagged () -> (val)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 16) (i 4313)))\n                      (l.store f64 p (i 8) (f 3.5))\n                      (= (v val) (l.tag p (i 5)))\n                      (= (s val) (call.rt (sym rt_b_f64_to_str) v))\n                      (ret s)))\n                  (func f64_href_dead () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p ptr) (l.alloc (i 16) (i 4312)))\n                      (l.store f64 p (i 8) (f 3.5))\n                      (= (v val) (l.tag p (i 5)))\n                      (= (out val) (h.arena.exit nil))\n                      (= (s val) (call.rt (sym rt_b_f64_to_str) v))\n                      (ret s)))\n                  (func bigint_hrefs () -> (val val val)\n                    (block entry ()\n                      (= (p1 ptr) (l.alloc (i 32) (i 8240)))\n                      (l.store i64 p1 (i 8) (i 1))\n                      (l.store i64 p1 (i 16) (i 1))\n                      (l.store i32 p1 (i 24) (i 42))\n                      (= (v1 val) (l.tag p1 (i 6)))\n                      (= (s1 val) (call.rt (sym rt_b_f64_to_str) v1))\n                      (= (p2 ptr) (l.alloc (i 32) (i 8241)))\n                      (l.store i64 p2 (i 8) (i -1))\n                      (l.store i64 p2 (i 16) (i 2))\n                      (l.store i32 p2 (i 24) (i 4294967295))\n                      (l.store i32 p2 (i 28) (i 1))\n                      (= (v2 val) (l.tag p2 (i 6)))\n                      (= (s2 val) (call.rt (sym rt_b_f64_to_str) v2))\n                      (= (p3 ptr) (l.alloc (i 32) (i 8241)))\n                      (l.store i64 p3 (i 8) (i 1))\n                      (l.store i64 p3 (i 16) (i 1))\n                      (l.store i32 p3 (i 24) (i 7))\n                      (= (v3 val) (l.tag p3 (i 6)))\n                      (= (s3 val) (call.rt (sym rt_b_f64_to_str) v3))\n                      (ret s1 s2 s3))))"
+    m56 = "(air-module m56\n                  (func id ((x val)) -> (val) (block entry ((x val)) (ret x)))\n                  (func xa_main () -> (val val val val)\n                    (block entry ()\n                      (= f (h.clo.new id))\n                      (= c1 (h.const 1))\n                      (= vnil (h.const nil))\n                      (= tail (h.cons c1 vnil))\n                      (= lst (h.cons f tail))\n                      (= s1 (call.rt (sym rt_b_str) lst))\n                      (= v (h.vec.new f))\n                      (= s2 (call.rt (sym rt_b_format_sexp) v))\n                      (= (pf ptr) (l.alloc (i 32) (i 8313)))\n                      (= tf (h.const (sym __struct_v2)))\n                      (l.store val pf (i 8) tf)\n                      (l.store f64 pf (i 16) (f 1.5))\n                      (l.store f64 pf (i 24) (f 2.5))\n                      (= (vf val) (l.tag pf (i 5)))\n                      (= s3 (call.rt (sym rt_b_str) vf))\n                      (= (pi ptr) (l.alloc (i 32) (i 8344)))\n                      (= ti (h.const (sym __struct_p2)))\n                      (l.store val pi (i 8) ti)\n                      (l.store i64 pi (i 16) (i 7))\n                      (l.store i64 pi (i 24) (i -9))\n                      (= (vi val) (l.tag pi (i 5)))\n                      (= s4 (call.rt (sym rt_b_format_sexp) vi))\n                      (ret s1 s2 s3 s4))))"
+    m57 = "(air-module m57\n                  (func id1 ((x val)) -> (val) (block entry ((x val)) (ret x)))\n                  (func id2 ((x val)) -> (val) (block entry ((x val)) (ret x)))\n                  (func wrap_h ((n i64) (x val)) -> (val)\n                    (block entry ((n i64) (x val)) (jump loop n x))\n                    (block loop ((k i64) (cur val))\n                      (= (z b1) (l.le k (i 0)))\n                      (br z (done cur) (step k cur)))\n                    (block step ((k i64) (cur val))\n                      (= vnil (h.const nil))\n                      (= nx (h.cons cur vnil))\n                      (= (k1 i64) (l.sub k (i 1)))\n                      (jump loop k1 nx))\n                    (block done ((res val)) (ret res)))\n                  (func wrap_l ((n i64) (x val)) -> (val)\n                    (block entry ((n i64) (x val)) (jump loop n x))\n                    (block loop ((k i64) (cur val))\n                      (= (z b1) (l.le k (i 0)))\n                      (br z (done cur) (step k cur)))\n                    (block step ((k i64) (cur val))\n                      (= (p ptr) (l.alloc (i 24) (i 6152)))\n                      (= vnil (h.const nil))\n                      (l.store val p (i 8) cur)\n                      (l.store val p (i 16) vnil)\n                      (= (nx val) (l.tag p (i 1)))\n                      (= (k1 i64) (l.sub k (i 1)))\n                      (jump loop k1 nx))\n                    (block done ((res val)) (ret res)))\n                  (func deep_clo () -> (val val val val val)\n                    (block entry ()\n                      (= f1 (h.clo.new id1))\n                      (= f2 (h.clo.new id2))\n                      (= a200 (call wrap_h (i 200) f1))\n                      (= b200 (call wrap_l (i 200) f2))\n                      (= sa (call.rt (sym rt_b_str) a200))\n                      (= sb (call.rt (sym rt_b_str) b200))\n                      (= eq200 (call.rt (sym rt_b_equal) sa sb))\n                      (= a500 (call wrap_l (i 500) f1))\n                      (= b500 (call wrap_h (i 500) f2))\n                      (= sc (call.rt (sym rt_b_str) a500))\n                      (= sd (call.rt (sym rt_b_str) b500))\n                      (= eq500 (call.rt (sym rt_b_equal) sc sd))\n                      (= len500 (call.rt (sym rt_b_len) sc))\n                      (= c500 (h.const 500))\n                      (= c505 (h.const 505))\n                      (= c1004 (h.const 1004))\n                      (= c1005 (h.const 1005))\n                      (= mid (call.rt (sym rt_b_substring) sc c500 c505))\n                      (= endc (call.rt (sym rt_b_substring) sc c1004 c1005))\n                      (ret eq200 eq500 len500 mid endc)))\n                  (func deep_data_dotted () -> (val val val val)\n                    (block entry ()\n                      (= c7 (h.const 7))\n                      (= d500 (call wrap_l (i 500) c7))\n                      (= sdata (call.rt (sym rt_b_str) d500))\n                      (= dlen (call.rt (sym rt_b_len) sdata))\n                      (= c500 (h.const 500))\n                      (= c501 (h.const 501))\n                      (= dmid (call.rt (sym rt_b_substring) sdata c500 c501))\n                      (= f1 (h.clo.new id1))\n                      (= c9 (h.const 9))\n                      (= (pd ptr) (l.alloc (i 24) (i 6152)))\n                      (l.store val pd (i 8) f1)\n                      (l.store val pd (i 16) c9)\n                      (= (dp val) (l.tag pd (i 1)))\n                      (= dd500 (call wrap_l (i 500) dp))\n                      (= sdot (call.rt (sym rt_b_format_sexp) dd500))\n                      (= dotlen (call.rt (sym rt_b_len) sdot))\n                      (= c511 (h.const 511))\n                      (= dotmid (call.rt (sym rt_b_substring) sdot c500 c511))\n                      (ret dlen dmid dotlen dotmid)))\n                  (func deep_top_ret () -> (val)\n                    (block entry ()\n                      (= c7 (h.const 7))\n                      (= r (call wrap_l (i 200) c7))\n                      (ret r)))\n                  (func deep_dead_uaf () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p ptr) (l.alloc (i 16) (i 4312)))\n                      (l.store f64 p (i 8) (f 1.25))\n                      (= (v val) (l.tag p (i 5)))\n                      (= (out val) (h.arena.exit nil))\n                      (= w (call wrap_l (i 200) v))\n                      (= s (call.rt (sym rt_b_str) w))\n                      (ret s))))"
+    m58 = "(air-module m58\n                  (func big_maps () -> (val val val val)\n                    (block entry ()\n                      (= (p1 ptr) (l.alloc (i 24) (i 6313)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= (p2 ptr) (l.alloc (i 24) (i 6312)))\n                      (l.store i64 p2 (i 8) (i 1000000))\n                      (= (m2 val) (l.tag p2 (i 5)))\n                      (= n1 (call.rt (sym rt_b_map_len) m1))\n                      (= n2 (call.rt (sym rt_b_len) m1))\n                      (= s1 (call.rt (sym rt_b_str) m1))\n                      (= s2 (call.rt (sym rt_b_format_sexp) m2))\n                      (ret n1 n2 s1 s2)))\n                  (func big_map_nested () -> (val val val val)\n                    (block entry ()\n                      (= (p1 ptr) (l.alloc (i 24) (i 6313)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= vnil (h.const nil))\n                      (= c1 (h.const 1))\n                      (= lst (h.cons m1 vnil))\n                      (= dot (h.cons c1 m1))\n                      (= v (h.vec.new m1))\n                      (= s_lst (call.rt (sym rt_b_str) lst))\n                      (= s_dot (call.rt (sym rt_b_format_sexp) dot))\n                      (= s_vec (call.rt (sym rt_b_str) v))\n                      (= s_prg (call.rt (sym rt_b_format_program) lst))\n                      (ret s_lst s_dot s_vec s_prg)))\n                  (func big_map_dead () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p1 ptr) (l.alloc (i 24) (i 6312)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= (out val) (h.arena.exit nil))\n                      (= s (call.rt (sym rt_b_str) m1))\n                      (ret s))))"
+    m59 = "(air-module m59\n                  (func xa_main () -> (val val val val val val val val)\n                    (block entry ()\n                      (= vnil (h.const nil))\n                      (= c10 (h.const 10))\n                      (= c20 (h.const 20))\n                      (= cm1 (h.const -1))\n                      (= c0 (h.const 0))\n                      (= c1 (h.const 1))\n                      (= c4 (h.const 4))\n                      (= c305 (h.const 305419896))\n                      (= t1 (h.cons c20 vnil))\n                      (= xs (h.cons c10 t1))\n                      (= iv (call.rt (sym rt_b_i64_vec_from_list) xs))\n                      (= iv_len (call.rt (sym rt_b_len) iv))\n                      (= iv_last (call.rt (sym rt_b_at) iv cm1))\n                      (= s0 (h.const (str \"xabc\")))\n                      (= sl (call.rt (sym rt_b_slice) s0 c1 c4))\n                      (= sl_len (call.rt (sym rt_b_len) sl))\n                      (= sl_last (call.rt (sym rt_b_at) sl cm1))\n                      (= el_last (call.rt (sym rt_b_elt) s0 cm1))\n                      (= b4 (call.rt (sym rt_b_bytes_u32) c305))\n                      (= u32v (call.rt (sym rt_b_bytes_u32_at) b4 c0))\n                      (= w1 (h.const (str \"ab\")))\n                      (= w2 (h.const (str \"cd\")))\n                      (= sep (h.const (str \"-\")))\n                      (= wt (h.cons w2 vnil))\n                      (= ws (h.cons w1 wt))\n                      (= bc (call.rt (sym rt_b_bytes_concat) ws))\n                      (= sj (call.rt (sym rt_b_string_join) ws sep))\n                      (ret iv_len iv_last sl_len sl_last el_last u32v bc sj))))"
+    exp200 = xaire_repeat_wrap(200, "7")
+    __th_1 = acc_88
+    __th_2 = xaire_st_check("53a.rt_map_len_href", m53, "heap_count", None, 1000, None, sym("done"), "3", __th_1)
+    __th_3 = xaire_st_check("53b.rt_map_len_dead_href", m53, "dead_count", None, 1000, None, sym("trap"), "arena-use-after-free", __th_2)
+    __th_4 = xaire_st_check("54a.kind_nil_is_check", m54, "check_ok", None, 1000, None, sym("done"), "(values t nil nil nil)", __th_3)
+    __th_5 = xaire_st_check("54b.kind_nil_check_trap", m54, "check_trap", None, 1000, None, sym("trap"), "type", __th_4)
+    __th_6 = xaire_st_check("55a.rt_f64_to_str_flagged_href", m55, "f64_href_flagged", None, 1000, None, sym("done"), "\"3.5\"", __th_5)
+    __th_7 = xaire_st_check("55b.rt_f64_to_str_dead_href", m55, "f64_href_dead", None, 1000, None, sym("trap"), "arena-use-after-free", __th_6)
+    __th_8 = xaire_st_check("55c.rt_f64_to_str_bigint_href", m55, "bigint_hrefs", None, 1000, None, sym("done"), "(values \"42.0\" \"-8589934591.0\" \"7.0\")", __th_7)
+    __th_9 = xaire_st_check("56.rt_str_nested_clo_and_raw_structs", m56, "xa_main", None, 1000, None, sym("done"), "(values \"(#<fn> 1)\" \"#(#<fn>)\" \"#(__struct_v2 1.5 2.5)\" \"#(__struct_p2 7 -9)\")", __th_8)
+    __th_10 = xaire_st_check("57a.deep_reify_clo_200_500", m57, "deep_clo", None, 100000, None, sym("done"), "(values t t 1005 \"#<fn>\" \")\")", __th_9)
+    __th_11 = xaire_st_check("57b.deep_reify_data_and_dotted_500", m57, "deep_data_dotted", None, 100000, None, sym("done"), "(values 1001 \"7\" 1011 \"(#<fn> . 9)\")", __th_10)
+    __th_12 = xaire_st_check("57c.deep_reify_top_ret_200", m57, "deep_top_ret", None, 100000, None, sym("done"), exp200, __th_11)
+    __th_13 = xaire_st_check("57d.deep_reify_dead_arena_200", m57, "deep_dead_uaf", None, 100000, None, sym("trap"), "arena-use-after-free", __th_12)
+    __th_14 = xaire_st_check("58a.map_168_2000_str_and_len", m58, "big_maps", None, 1000, None, sym("done"), "(values 2000 2000 \"#<map:2000>\" \"#<map:1000000>\")", __th_13)
+    __th_15 = xaire_st_check("58b.map_168_2000_nested_and_dotted", m58, "big_map_nested", None, 1000, None, sym("done"), "(values \"(#<map:2000>)\" \"(1 . #<map:2000>)\" \"#(#<map:2000>)\" \"#<map:2000>\\n\")", __th_14)
+    __th_16 = xaire_st_check("58c.map_168_2000_dead_uaf", m58, "big_map_dead", None, 1000, None, sym("trap"), "arena-use-after-free", __th_15)
+    __th_17 = xaire_st_check("59.seq_packed_slice_byte_compose", m59, "xa_main", None, 2000, None, sym("done"), "(values 2 20 3 99 \"c\" 305419896 \"abcd\" \"ab-cd\")", __th_16)
+    return reverse(__th_17)
+
+# Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
+def xaire_repeat_wrap(n: int, inner: str) -> str:
+    return xaire_repeat_wrap_loop(n, None, [inner])
+
+# Tail-recursively prepends `n` opening parens and appends `n` closing parens around the initial element of `closes`.
+def xaire_repeat_wrap_loop(n: int, opens: XaaeStrList, closes: XaaeStrList) -> str:
+    if (n <= 0):
+        return bytes_concat(xaire_append(opens, reverse(closes)))
+    else:
+        return xaire_repeat_wrap_loop(al_wrap((n - 1)), cons("(", opens), cons(")", closes))
 
 # Little-endian 8-byte word of a host string's data from byte `idx` (bytes past the end read as the NUL terminator and
 # zero padding of the 8-byte-rounded data area), modelling an i64 `l.load` at `14 + idx` on a string.

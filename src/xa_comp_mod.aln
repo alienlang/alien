@@ -4602,17 +4602,15 @@
 
 ;; Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
 (def xa-compile-xao-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p) (!jit !io !try)
-  (let* ((mforms (xa-expand-program forms0))
-         (_rsv (if (equal objid "std_") t (xa-xao-chk-reserved-defs mforms)))
+  (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
+         (mforms (xa-expand-program-if forms0 ifm))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (mod0a (xa-cmod-new))
          (mod0b (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
-         (ifm (xa-xif-pick-item-metas ifitems nil))
-         (mod0m (xa-xif-pre-mark-gen ifitems ifm (xa-scan-pre-metas ifm mod0e)))
-         (mod1a (xa-xif-apply-sigs-with ifitems (xa-ta-own-metas mforms ifm) (xa-scan-top-loop-if mforms mod0m ifm)))
+         (mod1a (xa-xif-scan-unit mforms objid ifitems ifm mod0e))
          (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
                  mod1a
                  (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a)))
@@ -4654,17 +4652,31 @@
       (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end)
       (xa-xao-format objid initlbl tres gres mres cres expnames mod5 user-text-end))))
 
-;; XAO user units link against the separate stdlib unit (object id `std_`, exempt), so `xa-prep-embed-std`'s reservation
-;; never sees them: reject a unit definition of a private embedded-stdlib helper (`xa-pvec-*`, including the library
-;; twins `xa-pvec-len` / `xa-pvec-ref` / `xa-pvec-ok-p`). `xa-std-*` stays definable: the XAO compiler build links its own.
+;; Find a user definition owned by the embedded parser/stdlib, not merely a name sharing its prefix.
+(def xa-xao-std-conflict (std defs)
+  (if (null std)
+    nil
+    (let ((f (car std)))
+      (if (and (pairp f) (pairp (cdr f)) (symbolp (nth 1 f)))
+        (let ((nm (string-downcase (str (nth 1 f)))))
+          (if (and (xa-prep-std-name-p nm) (xa-sb-has-p nm defs))
+            nm
+            (xa-xao-std-conflict (cdr std) defs)))
+        (xa-xao-std-conflict (cdr std) defs)))))
+
+;; Reject private embedded helpers in user units (after struct/data expansion). A unit that carries the complete
+;; self-hosted stdlib may supply its xa-std-* names; other compiler modules can still use unrelated xa-std-* names.
 (def xa-xao-chk-reserved-defs (forms)
   (if (null (xa-xao-has-xa-def-p forms))
     t
-    (let ((pdef (xa-prep-first-private-def forms (xa-prep-std-private-names (xa-std-embedded-forms) nil))))
-      (if (null pdef)
-        t
-        (error (cat "Reserved internal name: "
-                    (cat pdef " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")))))))
+    (let* ((defs (xa-prep-user-std-defs forms nil))
+           (std (xa-std-embedded-forms))
+           (pdef (xa-prep-first-private-def forms (xa-prep-std-private-names std nil)))
+           (conflict (if (null defs) nil (xa-xao-std-conflict std defs))))
+      (cond
+        (pdef (error (cat "Reserved internal name: " pdef)))
+        ((and conflict (xa-prep-std-missing std defs)) (error (cat "Reserved internal name: " conflict)))
+        (t t)))))
 
 ;; Cheap pre-filter for `xa-xao-chk-reserved-defs`: does any top-level definition name start with `xa-`?
 (def xa-xao-has-xa-def-p (forms)
@@ -4917,17 +4929,15 @@
 
 ;; Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 (def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p) (!jit !io !try)
-  (let* ((mforms (xa-expand-program forms0))
-         (_rsv (if (equal objid "std_") t (xa-xao-chk-reserved-defs mforms)))
+  (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
+         (mforms (xa-expand-program-if forms0 ifm))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (mod0a (xa-cmod-new))
          (mod0b (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
-         (ifm (xa-xif-pick-item-metas ifitems nil))
-         (mod0m (xa-xif-pre-mark-gen ifitems ifm (xa-scan-pre-metas ifm mod0e)))
-         (mod1a (xa-xif-apply-sigs-with ifitems (xa-ta-own-metas mforms ifm) (xa-scan-top-loop-if mforms mod0m ifm)))
+         (mod1a (xa-xif-scan-unit mforms objid ifitems ifm mod0e))
          (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
                  mod1a
                  (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a)))
@@ -5207,15 +5217,13 @@
 ;; Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
 ;; x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 (def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p) (!jit !io !try)
-  (let* ((mforms (xa-expand-program forms0))
-         (_rsv (if (equal objid "std_") t (xa-xao-chk-reserved-defs mforms)))
+  (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
+         (mforms (xa-expand-program-if forms0 ifm))
          (_pchk (xa-check-pure-syntax mforms))
          (mod0a (xa-cmod-new))
          (mod0 (xa-cmod-upd mod0a :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
-         (ifm (xa-xif-pick-item-metas ifitems nil))
-         (mod0m (xa-xif-pre-mark-gen ifitems ifm (xa-scan-pre-metas ifm mod0e)))
-         (mod1a (xa-xif-apply-sigs-with ifitems (xa-ta-own-metas mforms ifm) (xa-scan-top-loop-if mforms mod0m ifm)))
+         (mod1a (xa-xif-scan-unit mforms objid ifitems ifm mod0e))
          (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
                  mod1a
                  (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a)))
@@ -5577,7 +5585,7 @@
 
 ;; Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 (def xa-xao-iface (forms0) !jit
-  (xa-xao-iface-core forms0 nil))
+  (xa-xao-iface-core forms0 nil t))
 
 ;; Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
 ;; unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
@@ -5585,26 +5593,25 @@
   (let* ((_shape (if (or (null extforms) (and (pairp extforms) (null (cdr extforms)))) t (error "Malformed XAO extforms")))
          (items (if (pairp extforms) (car extforms) nil))
          (_ok (xa-xao-chk-ifitems items)))
-    (xa-xao-iface-core forms0 (xa-xif-pick-item-metas items nil))))
+    (xa-xao-iface-core forms0 (xa-xif-pick-item-metas items nil) nil)))
 
 ;; Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table.
-(def xa-xao-iface-core (forms0 ifm) !jit
+(def xa-xao-iface-core (forms0 ifm partial) !jit
   (let* ((has-mac (xa-umac-has-defmacro-p forms0))
          (has-mod (if has-mac nil (xa-mod-has-forms-p forms0)))
          (mforms0 (cond
-                    (has-mac (xa-expand-program forms0))
-                    (has-mod (xa-expand-modules (xa-xif-strip-forms forms0 nil)))
+                    (has-mac (xa-expand-program-if forms0 ifm))
+                    (has-mod (xa-expand-modules-if-opt (xa-xif-strip-forms forms0 nil) ifm partial))
                     (t forms0)))
          (tares (xa-ta-xif-expand-if mforms0 ifm))
          (mforms (car tares))
          (tmetas (cdr tares))
          (sd0 (xa-xif-pick mforms (list "struct" "defstruct" "data") nil))
          (sd (if has-mac sd0 (xa-norm-vec-lits sd0)))
-         (seed (if (null ifm) nil (xa-mac-seed-metas ifm nil nil)))
-         (stbl (if (null ifm)
-                 (xa-mac-collect-structs sd nil)
-                 (let ((ah (xa-avl-get "__all_tparams" seed)))
-                   (xa-mac-collect-bodies sd (xa-mac-collect-hdrs sd seed (if (null ah) nil (cdr ah)))))))
+         (init (if partial (xa-avl-put "__xif_partial_fields" t nil) nil))
+         (seed (xa-mac-seed-metas ifm init nil))
+         (alltp (cdr (xa-avl-get "__all_tparams" seed)))
+         (stbl (xa-mac-collect-bodies sd (xa-mac-collect-hdrs sd seed alltp)))
          (exp (xa-mac-expand-top-loop sd stbl (cons 1 nil) nil))
          (sdmetas (xa-xif-pick exp (list "__xa_struct_meta" "__xa_data_meta") nil))
          (metas (xa-append-fast tmetas sdmetas))
@@ -5612,6 +5619,7 @@
          (tt (xa-cmod-typtbl mod1))
          (stypes (if (null tt) nil (car (cdr tt))))
          (gdefs (xa-xif-pick exp (list "defun") nil))
+         (_rsv (xa-xao-chk-reserved-defs (xa-append-fast mforms gdefs)))
          (udefs (xa-xif-pick mforms (list "def" "defun") nil))
          (r1 (xa-xif-sig-lines gdefs stypes t nil nil))
          (r2 (xa-xif-sig-lines udefs stypes nil (cdr r1) (car r1)))
@@ -5821,10 +5829,21 @@
 (def xa-xif-apply-sigs (items mod)
   (xa-xif-apply-sigs-loop items (xa-xif-pick-item-metas items nil) mod))
 
-;; Apply sibling `xif-sig` items after the unit's own forms were scanned (so its own struct/data types are known),
-;; expanding stub types with the sibling metas plus the unit's own `__xa_type_meta` aliases `own`.
-(def xa-xif-apply-sigs-with (items own mod)
-  (xa-xif-apply-sigs-loop items (xa-append-fast (xa-xif-pick-item-metas items nil) own) mod))
+;; Expand built-in macros (`struct`/`data`/type aliases) against sibling metas, enforce reserved stdlib names on
+;; expanded defs (unless compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+(def xa-xif-scan-unit (forms objid items ifm mod)
+  (let* ((_pchk (xa-check-pure-syntax forms))
+         (_nchk (xa-mod-chk-nested-modimp forms))
+         (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules-if forms ifm) forms))
+         (xforms (xa-expand-macros-seeded mforms ifm))
+         (_rsv (if (equal objid "std_") t (xa-xao-chk-reserved-defs xforms)))
+         (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm))))
+    (->> mod
+      (xa-scan-pre-metas ifm)
+      (xa-xif-pre-mark-gen items alias-metas)
+      (xa-scan-pre-metas xforms)
+      (xa-scan-top-raw xforms)
+      (xa-xif-apply-sigs-loop items alias-metas))))
 
 ;; Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
 (def xa-uxd-ws-p ((ch i64)) -> bool
@@ -6775,7 +6794,8 @@
     (equal hn "->>")
     (and (>= (len hn) 5) (equal (sub hn 0 5) "__xa_"))
     (and (>= (len hn) 6) (equal (sub hn 0 6) "__xam_"))
-    (and (>= (len hn) 7) (equal (sub hn 0 7) "xa-std-"))))
+    (and (>= (len hn) 7) (equal (sub hn 0 7) "xa-std-"))
+    (and (>= (len hn) 8) (equal (sub hn 0 8) "xa-pvec-"))))
 
 ;; Parse and validate a `defmacro` parameter list (fixed params plus optional dotted or `&rest` tail), rejecting duplicates/reserved names.
 (def xa-umac-parse-params-loop (ps seen fixed mname)
@@ -7721,13 +7741,13 @@
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 ;; check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
-(def xa-umac-prep-opts (forms0 allow-stash)
+(def xa-umac-prep-opts (forms0 allow-stash ifm)
   (let* ((forms (xa-norm-vec-lits forms0))
          (_chk (xa-check-no-internal-syms-only-opts forms allow-stash))
          (_chkx (xa-umac-chk-no-xam-defs forms))
          (_nchk (xa-mod-chk-nested-modimp forms))
          (hasm (xa-mod-has-forms-p forms))
-         (mforms (if hasm (xa-expand-modules forms) forms))
+         (mforms (if hasm (xa-expand-modules-if forms ifm) forms))
          (_pchk (if hasm (xa-mod-enforce-privs mforms) nil))
          (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
          (start-id (+ (xa-umac-max-mg-loop (list mforms) 0) 1)))
@@ -7735,7 +7755,7 @@
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 (def xa-umac-prep (forms0)
-  (xa-umac-prep-opts forms0 nil))
+  (xa-umac-prep-opts forms0 nil nil))
 
 ;; Collect all top-level `defmacro` names into an AVL set for function/macro name-clash checking.
 (def xa-umac-top-macro-names (forms acc)
@@ -8033,11 +8053,11 @@
 
 ;; Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 ;; dead private helpers (optionally allowing host stash ops in trusted evaluator builds).
-(def xa-expand-user-macros-safe-opts (forms0 allow-stash) !jit
+(def xa-expand-user-macros-safe-opts (forms0 allow-stash ifm) !jit
   (if (null (xa-umac-has-defmacro-p forms0))
     (let ((_chkx (xa-umac-chk-no-xam-defs forms0)))
       (cons t forms0))
-    (let* ((pr (xa-umac-prep-opts forms0 allow-stash))
+    (let* ((pr (xa-umac-prep-opts forms0 allow-stash ifm))
            (hasm (nth 0 pr))
            (mforms (nth 1 pr))
            (start-id (nth 2 pr))
@@ -8053,7 +8073,7 @@
 
 ;; Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune dead private helpers.
 (def xa-expand-user-macros-safe (forms0) !jit
-  (xa-expand-user-macros-safe-opts forms0 nil))
+  (xa-expand-user-macros-safe-opts forms0 nil nil))
 
 ;; Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`.
 (def xa-expand-user-macros-try (forms0) (!try !jit)
@@ -8089,10 +8109,14 @@
 
 ;; Top-level user macro expander raising a compile error on expansion failure (optionally allowing host stash ops).
 (def xa-expand-user-macros-opts (forms0 allow-stash) !jit
+  (xa-expand-user-macros-if forms0 allow-stash nil))
+
+;; Expand user macros after recognizing field type names supplied by sibling XIF metadata.
+(def xa-expand-user-macros-if (forms0 allow-stash ifm) !jit
   (if (null (xa-umac-has-defmacro-p forms0))
     (let ((_chkx (xa-umac-chk-no-xam-defs forms0)))
       forms0)
-    (let ((r (xa-expand-user-macros-safe-opts forms0 allow-stash)))
+    (let ((r (xa-expand-user-macros-safe-opts forms0 allow-stash ifm)))
       (if (car r)
         (cdr r)
         (error (cat "Macro expansion error: " (cdr r)))))))
@@ -8103,15 +8127,19 @@
 
 ;; Unified program frontend expansion: runs user macro expansion if `defmacro` is present, else normalizes vec literals and expands modules.
 (def xa-expand-program (forms0) !jit
+  (xa-expand-program-if forms0 nil))
+
+;; Shares the frontend with standalone builds while keeping XIF type names visible during module flattening.
+(def xa-expand-program-if (forms0 ifm) !jit
   (if (xa-umac-has-defmacro-p forms0)
-    (xa-expand-user-macros forms0)
+    (xa-expand-user-macros-if forms0 nil ifm)
     (let* ((forms (xa-norm-vec-lits forms0))
            (_chk (xa-check-no-internal-ops forms))
            (_chkx (xa-umac-chk-no-xam-defs forms))
            (_nchk (xa-mod-chk-nested-modimp forms))
            (hasm (xa-mod-has-forms-p forms)))
       (if hasm
-        (xa-mod-enforce-privs (xa-expand-modules forms))
+        (xa-mod-enforce-privs (xa-expand-modules-if forms ifm))
         forms))))
 
 ;; Check whether a formatted `f64` string already contains `.`, `e`, or `E` so integer-valued floats get a `.0` suffix.
@@ -8755,8 +8783,14 @@
                      mset macs-acc)))))))
         (xa-xao-collect-unit-macs (cdr forms) uid mod-exps rmap mset macs-acc)))))
 
+;; Collect global type headers before the macro pass flattens any unit's modules.
+(def xa-xao-prescan-types (units acc)
+  (if (null units)
+    acc
+    (xa-xao-prescan-types (cdr units) (xa-mod-prescan-types (car units) acc))))
+
 ;; Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
-(def xa-xao-pass1-units (units uid pub-rmap uinfo-acc) !jit
+(def xa-xao-pass1-units (units uid pub-rmap uinfo-acc outer-types) !jit
   (if (null units)
     (cons pub-rmap (reverse uinfo-acc))
     (let* ((u0 (xa-norm-vec-lits (car units)))
@@ -8765,12 +8799,12 @@
            (_chk3 (xa-umac-chk-no-xam-pre-only u0))
            (hasm (xa-mod-has-forms-p u0))
            (mod-exps (if hasm (xa-xao-unit-mod-exports u0 nil) nil))
-           (um0 (if hasm (xa-mod-enforce-privs (xa-expand-modules u0)) u0))
+           (um0 (if hasm (xa-mod-enforce-privs (xa-expand-modules-with-types u0 outer-types)) u0))
            (um (if hasm (xa-xao-expand-priv-mod-macs um0 mod-exps) um0))
            (priv-rmap (xa-xao-collect-priv-rmap um uid nil))
            (pub-rmap1 (xa-xao-collect-pub-rmap um uid pub-rmap)))
       (xa-xao-pass1-units (cdr units) (+ uid 1) pub-rmap1
-        (cons (list uid mod-exps um priv-rmap) uinfo-acc)))))
+        (cons (list uid mod-exps um priv-rmap) uinfo-acc) outer-types))))
 
 ;; Pass 2 of XAO macro-prelude extraction: index all unit helpers and collect all alpha-renamed exported macros.
 (def xa-xao-pass2-units (uinfos pub-rmap mset macs-acc hmap tmap raw-pair rmaps-acc)
@@ -9128,9 +9162,24 @@
                   (xa-xao-collect-pub-aliases (cdr helpers) pub-raw (xa-avl-put onm t seen) (cons aitem acc)))))))
         (xa-xao-collect-pub-aliases (cdr helpers) pub-raw seen acc)))))
 
-;; Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+;; Encode the outer namespace as plain reader data: module flattening needs names/arities, not an AVL object.
+(def xa-xao-pre-type-entries (keys types acc)
+  (if (null keys)
+    (reverse acc)
+    (let ((key (car keys)))
+      (xa-xao-pre-type-entries (cdr keys) types (cons (list key (cdr (xa-avl-get key types))) acc)))))
+
+;; Include the header lookup in the prelude so its consumer uses the same struct field syntax as prelude extraction.
 (def xa-xao-macro-prelude (units) !jit
-  (let* ((p1 (xa-xao-pass1-units units 0 nil nil))
+  (let* ((outer-types (xa-xao-prescan-types units nil))
+         (items (xa-xao-macro-prelude-with-types units outer-types)))
+    (if (and items outer-types)
+      (cons (list 'xao-pre-types (xa-xao-pre-type-entries (xa-avl-keys-stk (list outer-types) nil) outer-types nil)) items)
+      items)))
+
+;; Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+(def xa-xao-macro-prelude-with-types (units outer-types) !jit
+  (let* ((p1 (xa-xao-pass1-units units 0 nil nil outer-types))
          (pub-rmap (car p1))
          (uinfos (cdr p1))
          (p2 (xa-xao-pass2-units uinfos pub-rmap nil nil nil nil (cons nil nil) nil))
@@ -9292,18 +9341,36 @@
             (t (error "Malformed XAO macro prelude item"))))
         (error "Malformed XAO macro prelude item")))))
 
+;; Decode only well-formed (name arity) headers before the macro pass uses them for field disambiguation.
+(def xa-xao-read-pre-types (entries acc)
+  (cond
+    ((null entries) acc)
+    ((not (pairp entries)) (error "Malformed XAO macro prelude type headers"))
+    (t
+     (let ((e (car entries)))
+       (if (and (pairp e) (stringp (car e)) (pairp (cdr e)) (null (cdr (cdr e)))
+                (numberp (nth 1 e)) (xa-fixnum-fits (nth 1 e)) (>= (nth 1 e) 0))
+         (xa-xao-read-pre-types (cdr entries) (xa-avl-put (string-downcase (car e)) (nth 1 e) acc))
+         (error "Malformed XAO macro prelude type header"))))))
+
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 (def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
   (let* ((uforms (xa-norm-vec-lits unit-forms))
-         (pitems (xa-norm-vec-lits prelude-items))
+         (prelude (xa-norm-vec-lits prelude-items))
          (_chk1 (xa-check-no-internal-syms-only uforms))
-         (_chk2 (xa-check-no-internal-syms-only pitems))
+         (_chk2 (xa-check-no-internal-syms-only prelude))
+         (has-types (and (pairp prelude) (pairp (car prelude)) (equal (car (car prelude)) 'xao-pre-types)))
+         (_thdr (if (and has-types (not (and (pairp (cdr (car prelude))) (null (cdr (cdr (car prelude)))))))
+                  (error "Malformed XAO macro prelude type headers")
+                  t))
+         (outer-types (if has-types (xa-xao-read-pre-types (nth 1 (car prelude)) nil) nil))
+         (pitems (if has-types (cdr prelude) prelude))
          (_chk3 (xa-umac-chk-no-xam-pre-only uforms))
          (_chk3b (xa-umac-chk-no-xam-defs uforms))
          (_chk3p (xa-umac-chk-no-xam-in pitems t))
          (_nchk (xa-mod-chk-nested-modimp uforms))
          (hasm (xa-mod-has-forms-p uforms))
-         (umforms (if hasm (xa-expand-modules uforms) uforms))
+         (umforms (if hasm (xa-expand-modules-with-types uforms outer-types) uforms))
          (umchk (if hasm (xa-mod-enforce-privs umforms) umforms))
          (ufn-names (xa-xao-unit-fn-names umchk nil))
          (other-p (xa-xao-extract-other-prelude pitems unit-idx-str ufn-names nil))
@@ -9313,9 +9380,7 @@
              (null hasm)
              (null (xa-umac-mentions-any uforms pmset)))
       uforms
-      (let* ((umforms (if hasm (xa-expand-modules uforms) uforms))
-             (_pchk0 (if hasm (xa-mod-enforce-privs umforms) nil))
-             (_clash0 (xa-umac-chk-fn-macro-clash umforms (xa-umac-top-macro-names umforms nil)))
+      (let* ((_clash0 (xa-umac-chk-fn-macro-clash umforms (xa-umac-top-macro-names umforms nil)))
              (start-id (+ (xa-umac-max-mg-loop (list other-p umforms) 0) 1))
              (combined (xa-append-fast other-p (cons (list '__xa_xao_unit_sep__) umforms)))
              (res (xa-umac-run-pass-h combined start-id 0 t nil (xa-umac-total-fuel))))
@@ -13325,6 +13390,12 @@
     (mov-mr 5 -48 0)
     (jmp ".Lm4b_jit_mkvec")
     (label "rt_sb_catch")
+    ;; Reload the GC-updated callee-saved roots from the counted frame BEFORE any GC-capable call (as rt_try_catch
+    ;; and the legacy rt_sb_catch do): rt_sb_longjmp restored the entry-time copies in TC+376..392, which no GC
+    ;; updates, so a collection inside the sandbox leaves them stale and rt_gc_entry would push them as roots.
+    (mov-rm 3 5 -16)
+    (mov-rm 14 5 -24)
+    (mov-rm 15 5 -32)
     (mov-mr 5 -40 0)
     (mov-rm 0 5 -80)
     (cmp-ri 0 2)

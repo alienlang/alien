@@ -448,13 +448,22 @@
           (equal s "xa-write-elf-raw") (equal s "xa-try")
           (equal s "error") (equal s "return-val") (equal s "catch-return")
           (equal s "apply") (equal s "funcall")
-          (xan-str-starts-with-p s "sys-")
+          (equal s "sys-argv") (equal s "sys-stat") (equal s "sys-lstat")
+          (equal s "sys-readlink") (equal s "sys-getcwd") (equal s "sys-mkdir")
+          (equal s "sys-rename") (equal s "sys-unlink") (equal s "sys-time-ns")
+          (equal s "sys-readdir") (equal s "sys-exec")
           (equal s "proc-spawn") (equal s "proc-write")
           (equal s "proc-read-line") (equal s "proc-wait")
-          (xan-str-starts-with-p s "unix-")
-          (xan-str-starts-with-p s "node-")
-          (xan-str-starts-with-p s "xa-jit-")
-          (xan-str-starts-with-p s "f64-vec-")
+          (equal s "unix-listen") (equal s "unix-accept") (equal s "unix-connect")
+          (equal s "unix-read-line") (equal s "unix-read-line-bounded")
+          (equal s "unix-write") (equal s "unix-write-bounded") (equal s "unix-close")
+          (equal s "node-listen") (equal s "node-connect")
+          (equal s "xa-jit-call") (equal s "xa-jit-sandbox")
+          (equal s "xa-jit-sandbox-stats") (equal s "xa-jit-sandbox-isolated")
+          (equal s "f64-vec-make") (equal s "f64-vec-from-list") (equal s "f64-vec-len")
+          (equal s "f64-vec-ref") (equal s "f64-vec-set") (equal s "f64-vec-add")
+          (equal s "f64-vec-mul") (equal s "f64-vec-scale") (equal s "f64-vec-axpy")
+          (equal s "f64-vec-dot") (equal s "f64-vec-sum")
           (equal s "f32-vec-dot")
           (equal s "f32-vec-sum")))))
 
@@ -2845,11 +2854,65 @@
     t
     (and (xan-pat-irrefutable-p (car ps) vmap) (xan-all-irref-pats-p (cdr ps) vmap))))
 
-;; Flatten nested (or ...) match patterns into individual (pat has-guard from-or) coverage items.
+;; Distribute nested `(or ...)` patterns inside constructor arguments into a list of flat patterns (bounded by cap).
+(def xan-dist-pat-or (pat cap)
+  (cond
+    ((fx<= cap 0) (list pat))
+    ((and (pairp pat) (xan-proper-list-p pat) (eq (car pat) 'or))
+     (xan-dist-pat-or-alts (cdr pat) cap nil))
+    ((and (pairp pat) (xan-proper-list-p pat) (symbolp (car pat)) (not (eq (car pat) 'quote)))
+     (let ((arg-lists (xan-dist-pat-args (cdr pat) cap)))
+       (xan-wrap-ctor-arg-lists (car pat) arg-lists nil)))
+    (t (list pat))))
+
+;; Flatten alternatives of an `(or ...)` pattern for nested exhaustiveness distribution.
+(def xan-dist-pat-or-alts (alts cap acc)
+  (if (or (null alts) (fx<= cap 0))
+    (reverse acc)
+    (let* ((xs (xan-dist-pat-or (car alts) cap))
+           (n (xan-proper-list-len xs)))
+      (xan-dist-pat-or-alts (cdr alts) (fx- cap n) (xan-rev-append xs acc)))))
+
+;; Cartesian-expand constructor argument lists that may contain nested `(or ...)` patterns, bounded by cap.
+(def xan-dist-pat-args (args cap)
+  (if (null args)
+    (list nil)
+    (let ((heads (xan-dist-pat-or (car args) cap))
+          (tails (xan-dist-pat-args (cdr args) cap)))
+      (xan-cart-cons-pats heads tails cap nil))))
+
+;; Prepend each head pattern onto every tail pattern list up to cap total combinations.
+(def xan-cart-cons-pats (heads tails cap acc)
+  (if (or (null heads) (fx<= cap 0))
+    (reverse acc)
+    (let* ((row (xan-cons-each-tail (car heads) tails cap nil))
+           (n (xan-proper-list-len row)))
+      (xan-cart-cons-pats (cdr heads) tails (fx- cap n) (xan-rev-append row acc)))))
+
+;; Prepend one head pattern onto each tail list up to cap entries.
+(def xan-cons-each-tail (h tails cap acc)
+  (if (or (null tails) (fx<= cap 0))
+    (reverse acc)
+    (xan-cons-each-tail h (cdr tails) (fx- cap 1) (cons (cons h (car tails)) acc))))
+
+;; Wrap each expanded constructor argument list back with its constructor head symbol.
+(def xan-wrap-ctor-arg-lists (hd arg-lists acc)
+  (if (null arg-lists)
+    (reverse acc)
+    (xan-wrap-ctor-arg-lists hd (cdr arg-lists) (cons (cons hd (car arg-lists)) acc))))
+
+;; Push each distributed pattern as a coverage item into acc.
+(def xan-push-or-items (pats hasg from-or acc)
+  (if (null pats)
+    acc
+    (xan-push-or-items (cdr pats) hasg from-or (cons (vec (car pats) hasg from-or) acc))))
+
+;; Flatten top-level and nested (or ...) match patterns into individual (pat has-guard from-or) coverage items.
 (def xan-expand-or-items (pat hasg from-or acc)
   (if (and (pairp pat) (xan-proper-list-p pat) (eq (car pat) 'or))
     (xan-expand-or-alts (cdr pat) hasg acc)
-    (cons (vec pat hasg from-or) acc)))
+    (let ((dpats (xan-dist-pat-or pat 64)))
+      (xan-push-or-items dpats hasg (or from-or (not (null (cdr dpats)))) acc))))
 
 ;; Flatten each alternative of an (or ...) pattern into the coverage item list.
 (def xan-expand-or-alts (alts hasg acc)
@@ -2941,18 +3004,57 @@
          (xan-collect-ctor-subpats vn nf (cdr pats) (cons (cdr p) acc)))
         (t (xan-collect-ctor-subpats vn nf (cdr pats) acc))))))
 
-;; Check whether specialized sub-pattern rows for one ADT constructor are exhaustive.
+;; Specialize a multi-column pattern matrix on column-0 ADT constructor `vn` (arity `nf`).
+(def xan-spec-rows-ctor (vn nf rows vmap acc)
+  (if (null rows)
+    (reverse acc)
+    (let* ((row (car rows))
+           (p0 (car row))
+           (rest (cdr row)))
+      (cond
+        ((and (fx= nf 0) (eq p0 vn))
+         (xan-spec-rows-ctor vn nf (cdr rows) vmap (cons rest acc)))
+        ((and (pairp p0) (eq (car p0) vn) (fx= (xan-proper-list-len (cdr p0)) nf))
+         (xan-spec-rows-ctor vn nf (cdr rows) vmap (cons (xan-append-fast (cdr p0) rest) acc)))
+        ((xan-pat-irrefutable-p p0 vmap)
+         (xan-spec-rows-ctor vn nf (cdr rows) vmap (cons (xan-append-fast (xan-repeat-kind nf '_ nil) rest) acc)))
+        (t (xan-spec-rows-ctor vn nf (cdr rows) vmap acc))))))
+
+;; Keep only matrix rows whose column-0 pattern is irrefutable, dropping column 0.
+(def xan-filter-irref-col0 (rows vmap acc)
+  (if (null rows)
+    (reverse acc)
+    (let ((row (car rows)))
+      (if (xan-pat-irrefutable-p (car row) vmap)
+        (xan-filter-irref-col0 (cdr rows) vmap (cons (cdr row) acc))
+        (xan-filter-irref-col0 (cdr rows) vmap acc)))))
+
+;; Verify that every variant of an ADT has an exhaustive specialized sub-pattern matrix.
+(def xan-all-variants-rows-cov-p (vlist rows dmap vmap depth)
+  (if (null vlist)
+    t
+    (let* ((v (car vlist))
+           (vn (car v))
+           (nf (xan-proper-list-len (cdr v)))
+           (srows (xan-spec-rows-ctor vn nf rows vmap nil)))
+      (if (xan-subpat-rows-exhaustive-p srows dmap vmap (fx+ depth 1))
+        (xan-all-variants-rows-cov-p (cdr vlist) rows dmap vmap depth)
+        nil))))
+
+;; Check whether specialized sub-pattern rows for one ADT constructor are exhaustive (supports multi-column nested ADTs).
 (def xan-subpat-rows-exhaustive-p (rows dmap vmap depth)
   (cond
-    ((null rows) nil)
-    ((null (car rows))
-     t ;; 0-arity variant matched
-     )
+    ((or (fx> depth 12) (null rows)) nil)
+    ((null (car rows)) t)
     ((null (cdr (car rows)))
-     ;; Single field: check directly via xan-pat-list-exhaustive-p
      (xan-pat-list-exhaustive-p (xan-map-car rows nil) dmap vmap (fx+ depth 1)))
-    ;; Multi-field: require some row with all irrefutable fields
-    (t (xan-any-all-irref-row-p rows vmap))))
+    ((xan-any-all-irref-row-p rows vmap) t)
+    (t
+     (let* ((col0 (xan-map-car rows nil))
+            (dname (xan-first-adt-in-pats col0 vmap)))
+       (if (and (not (null dname)) (has dmap dname))
+         (xan-all-variants-rows-cov-p (at (get dmap dname) 1) rows dmap vmap depth)
+         (xan-subpat-rows-exhaustive-p (xan-filter-irref-col0 rows vmap nil) dmap vmap (fx+ depth 1)))))))
 
 ;; Extract the first element from each sub-pattern row for single-field nested ADT recursion.
 (def xan-map-car (xs acc)
@@ -7135,81 +7237,68 @@
     ((xan-pat-is-ctor-refut-p (car ps) vmap smap) t)
     (t (xan-pats-any-ctor-refut-p (cdr ps) vmap smap))))
 
-;; Record `"C:idx"` keys in `marks` for every constructor field position holding a nested ADT/struct constructor pattern.
-(def xan-pat-mark-nested-ctors (pat vmap smap marks)
+;; Pre-scan nested constructor sub-patterns inside `pat`, threading `marks` left-to-right across `(or ...)` alternatives.
+(def xan-prescan-nested-pat (pat vmap smap marks)
+  (if (and (pairp pat) (symbolp (car pat)) (or (has vmap (car pat)) (has smap (car pat))))
+    (xan-prescan-ctor-args (str (car pat)) (cdr pat) 0 vmap smap marks)
+    (cons t marks)))
+
+;; Pre-scan one constructor argument at key `k = "ctor:idx"`, walking nested `(or ...)` alternatives sequentially.
+(def xan-prescan-ctor-arg (k a vmap smap marks)
+  (cond
+    ((and (pairp a) (eq (car a) 'or))
+     (xan-prescan-arg-or k (cdr a) vmap smap marks))
+    ((and (has marks k) (xan-pat-wild-like-p a vmap))
+     (cons nil "Nested catch-all sub-pattern on an unvalidated ADT/struct payload is unmodeled; match every constructor explicitly"))
+    (t
+     (xan-let-ok ((m1 (xan-prescan-nested-pat a vmap smap marks)))
+       (cons t (if (xan-pat-is-ctor-refut-p a vmap smap) (put m1 k t) m1))))))
+
+;; Walk alternatives of a nested `(or ...)` inside a constructor argument, updating `marks` after each alternative.
+(def xan-prescan-arg-or (k alts vmap smap marks)
+  (if (not (pairp alts))
+    (cons t marks)
+    (xan-let-ok ((m1 (xan-prescan-ctor-arg k (car alts) vmap smap marks)))
+      (xan-prescan-arg-or k (cdr alts) vmap smap m1))))
+
+;; Walk constructor sub-patterns `args` from left to right, rejecting marked catch-alls and updating `marks`.
+(def xan-prescan-ctor-args (cname args idx vmap smap marks)
+  (if (not (pairp args))
+    (cons t marks)
+    (let ((k (cat cname (cat ":" (str idx)))))
+      (xan-let-ok ((m1 (xan-prescan-ctor-arg k (car args) vmap smap marks)))
+        (xan-prescan-ctor-args cname (cdr args) (fx+ idx 1) vmap smap m1)))))
+
+;; Pre-scan one top-level clause pattern, threading `marks` sequentially across top-level `(or ...)` alternatives.
+(def xan-prescan-top-pat (pat sk utd-adt-p vmap smap marks)
   (cond
     ((and (pairp pat) (eq (car pat) 'or))
-     (xan-pat-mark-nested-or (cdr pat) vmap smap marks))
-    ((and (pairp pat) (symbolp (car pat)) (or (has vmap (car pat)) (has smap (car pat))))
-     (xan-pat-mark-nested-args (str (car pat)) (cdr pat) 0 vmap smap marks))
-    (t marks)))
+     (xan-prescan-top-or (cdr pat) sk utd-adt-p vmap smap marks))
+    ((and utd-adt-p (xan-pat-wild-like-p pat vmap))
+     (cons nil (cat "Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " (str sk))))
+    ((and (fx> (map-len marks) 0) (xan-pat-wild-like-p pat vmap))
+     (cons nil "Catch-all match arm after a nested ADT/struct payload pattern is unmodeled (forged payload fallthrough); match every constructor explicitly"))
+    (t
+     (xan-prescan-nested-pat pat vmap smap marks))))
 
-;; Fold `xan-pat-mark-nested-ctors` over `(or ...)` pattern alternatives.
-(def xan-pat-mark-nested-or (ps vmap smap marks)
-  (if (not (pairp ps))
-    marks
-    (xan-pat-mark-nested-or (cdr ps) vmap smap (xan-pat-mark-nested-ctors (car ps) vmap smap marks))))
-
-;; Walk constructor sub-patterns `args` at position `idx`, marking `"cname:idx"` when a sub-pattern refutes an ADT/struct.
-(def xan-pat-mark-nested-args (cname args idx vmap smap marks)
-  (if (not (pairp args))
-    marks
-    (let ((a (car args)))
-      (->>
-        (if (xan-pat-is-ctor-refut-p a vmap smap)
-          (put marks (cat cname (cat ":" (str idx))) t)
-          marks)
-        (xan-pat-mark-nested-ctors a vmap smap)
-        (xan-pat-mark-nested-args cname (cdr args) (fx+ idx 1) vmap smap)))))
-
-;; Return t iff `pat` places a catch-all-like sub-pattern at any marked `"C:idx"` nested ADT/struct field position.
-(def xan-pat-hits-marked-wild-p (pat vmap smap marks)
-  (cond
-    ((and (pairp pat) (eq (car pat) 'or))
-     (xan-pats-any-marked-wild-p (cdr pat) vmap smap marks))
-    ((and (pairp pat) (symbolp (car pat)) (or (has vmap (car pat)) (has smap (car pat))))
-     (xan-pat-args-marked-wild-p (str (car pat)) (cdr pat) 0 vmap smap marks))
-    (t nil)))
-
-;; True iff any alternative in `(or ...)` places a catch-all at a marked nested ADT/struct field position.
-(def xan-pats-any-marked-wild-p (ps vmap smap marks)
-  (cond
-    ((not (pairp ps)) nil)
-    ((xan-pat-hits-marked-wild-p (car ps) vmap smap marks) t)
-    (t (xan-pats-any-marked-wild-p (cdr ps) vmap smap marks))))
-
-;; Walk constructor sub-patterns `args`, returning t if position `idx` is marked and `wild-like` (or recursively inside).
-(def xan-pat-args-marked-wild-p (cname args idx vmap smap marks)
-  (if (not (pairp args))
-    nil
-    (let ((a (car args))
-          (k (cat cname (cat ":" (str idx)))))
-      (cond
-        ((and (has marks k) (xan-pat-wild-like-p a vmap)) t)
-        ((xan-pat-hits-marked-wild-p a vmap smap marks) t)
-        (t (xan-pat-args-marked-wild-p cname (cdr args) (fx+ idx 1) vmap smap marks))))))
+;; Walk top-level `(or ...)` alternatives sequentially so later catch-alls after refutable patterns fail closed.
+(def xan-prescan-top-or (alts sk utd-adt-p vmap smap marks)
+  (if (not (pairp alts))
+    (cons t marks)
+    (xan-let-ok ((m1 (xan-prescan-top-pat (car alts) sk utd-adt-p vmap smap marks)))
+      (xan-prescan-top-or (cdr alts) sk utd-adt-p vmap smap m1))))
 
 ;; Pre-scan ALL clauses of a match before state-reduction short-circuiting so V-05 rejects:
 ;; (1) any catch-all arm on an unvalidated ADT/struct scrutinee (even trailing after exhaustive constructors), and
-;; (2) any catch-all arm (outer or nested sub-pattern) following a refutable nested ADT/struct constructor pattern.
+;; (2) any catch-all arm (outer, nested, or later inside an `(or ...)`) following a refutable nested ADT/struct pattern.
 (def xan-vc-prescan-match-utd (cls sk utd-adt-p vmap smap marks)
   (if (null cls)
     (cons t nil)
     (let ((sr (xan-split-match-clause (car cls))))
       (if (null (at sr 0))
         (cons nil "Malformed match clause")
-        (let* ((pat (at sr 1))
-               (wild-p (xan-pat-wild-like-p pat vmap)))
-          (cond
-            ((and utd-adt-p wild-p)
-             (cons nil (cat "Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " (str sk))))
-            ((and (fx> (map-len marks) 0) wild-p)
-             (cons nil "Catch-all match arm after a nested ADT/struct payload pattern is unmodeled (forged payload fallthrough); match every constructor explicitly"))
-            ((and (fx> (map-len marks) 0) (xan-pat-hits-marked-wild-p pat vmap smap marks))
-             (cons nil "Nested catch-all sub-pattern on an unvalidated ADT/struct payload is unmodeled; match every constructor explicitly"))
-            (t
-             (let ((marks2 (xan-pat-mark-nested-ctors pat vmap smap marks)))
-               (xan-vc-prescan-match-utd (cdr cls) sk utd-adt-p vmap smap marks2)))))))))
+        (xan-let-ok ((marks2 (xan-prescan-top-pat (at sr 1) sk utd-adt-p vmap smap marks)))
+          (xan-vc-prescan-match-utd (cdr cls) sk utd-adt-p vmap smap marks2))))))
 
 ;; Match arm dispatcher across all clauses (pre-scans all arms for V-05 soundness, then expands ADT scrutinee!)
 (def xan-vc-eval-match-clauses (cls sv sk env sts cov-adts genv exp-k acc-brs)
@@ -7603,9 +7692,11 @@
             (xan-vc-eval (cons '* (cons (list '* (nth 0 args) (nth 1 args)) (cddr args))) env st genv exp-k)))
          ((and (eq hd '-) (fx= alen 1))
           (xan-vc-eval (list '- 0 (car args)) env st genv exp-k))
-         ((and (eq hd '-) (fx= alen 2))
-          (xan-let-ok ((ar (xan-vc-eval-args args env st genv)))
-            (xan-vc-eval-arith-op '- nil ar nil)))
+         ((and (eq hd '-) (fx>= alen 2))
+          (if (fx= alen 2)
+            (xan-let-ok ((ar (xan-vc-eval-args args env st genv)))
+              (xan-vc-eval-arith-op '- nil ar nil))
+            (xan-vc-eval (cons '- (cons (list '- (nth 0 args) (nth 1 args)) (cddr args))) env st genv exp-k)))
          ((and (or (eq hd '/) (eq hd 'mod)) (fx= alen 2))
           (xan-let-ok ((ar (xan-vc-eval-args args env st genv)))
             (xan-vc-eval-arith-op hd nil ar nil)))
@@ -7617,10 +7708,30 @@
           (let* ((cond-e (nth 0 args))
                  (t-e (nth 1 args))
                  (e-e (if (fx= alen 3) (nth 2 args) nil)))
-            (xan-let-ok ((cr (xan-vc-eval-cond cond-e env st genv))
-                         (tr (xan-vc-eval-on-sts t-e env (car cr) genv exp-k nil))
-                         (er (xan-vc-eval-on-sts e-e env (cdr cr) genv exp-k nil)))
-              (cons t (xan-append-fast tr er)))))
+            (xan-let-ok ((cr (xan-vc-eval-cond cond-e env st genv)))
+              (let ((tr0 (xan-vc-eval-on-sts t-e env (car cr) genv exp-k nil)))
+                (if (car tr0)
+                  (let* ((tk (if (and (null exp-k) (pairp (cdr tr0))
+                                      (not (eq (at (car (cdr tr0)) 1) 'empty-list)))
+                               (xan-strip-utd (at (car (cdr tr0)) 1))
+                               exp-k))
+                         (er0 (xan-vc-eval-on-sts e-e env (cdr cr) genv tk nil))
+                         (er1 (if (and (null (car er0)) (null exp-k) (not (null tk)))
+                                (xan-vc-eval-on-sts e-e env (cdr cr) genv nil nil)
+                                er0)))
+                    (if (car er1)
+                      (cons t (xan-append-fast (cdr tr0) (cdr er1)))
+                      er1))
+                  (if (not (null exp-k))
+                    tr0
+                    (xan-let-ok ((er0 (xan-vc-eval-on-sts e-e env (cdr cr) genv nil nil)))
+                      (let ((ek (if (and (pairp er0) (not (eq (at (car er0) 1) 'empty-list)))
+                                  (xan-strip-utd (at (car er0) 1))
+                                  nil)))
+                        (if (null ek)
+                          tr0
+                          (xan-let-ok ((tr1 (xan-vc-eval-on-sts t-e env (car cr) genv ek nil)))
+                            (cons t (xan-append-fast tr1 er0))))))))))))
          ((eq hd 'cond)
           (xan-vc-eval-cond-clauses args env (list st) genv exp-k nil))
          ((and (eq hd 'case) (fx>= alen 2))
@@ -7638,10 +7749,15 @@
               (xan-vc-eval-over-ests (cdr args) br genv exp-k nil))))
          ((or (eq hd 'progn) (eq hd 'with-arena))
           (xan-vc-eval-progn args env st genv exp-k))
-         ;; Lists
+         ;; Lists & typed pairs
          ((and (eq hd 'cons) (fx= alen 2))
-          (let* ((tail-ek (if (and (not (null exp-k)) (xan-list-kind-p exp-k)) exp-k 'empty-list))
-                 (head-ek (if (and (pairp exp-k) (eq (car exp-k) 'list)) (cdr exp-k) nil)))
+          (let* ((is-pair (and (pairp exp-k) (eq (car exp-k) 'pair)))
+                 (head-ek (cond (is-pair (cadr exp-k))
+                                ((and (pairp exp-k) (eq (car exp-k) 'list)) (cdr exp-k))
+                                (t nil)))
+                 (tail-ek (cond (is-pair (cddr exp-k))
+                                ((and (not (null exp-k)) (xan-list-kind-p exp-k)) exp-k)
+                                (t 'empty-list))))
             (xan-let-ok ((ar (xan-vc-eval-args-typed args (list head-ek tail-ek) env st genv)))
               (xan-vc-eval-cons-brs ar exp-k nil))))
          ((eq hd 'list)
@@ -7713,8 +7829,11 @@
   (cond
     ((null sts) (cons t (reverse acc)))
     ((null cls)
-     ;; Fallthrough of cond returns nil (false)
-     (cons t (xan-rev-append acc (xan-vc-sts-to-brs sts (xan-st-false-id) 'bool nil))))
+     ;; Fallthrough of cond returns nil (empty list when exp-k is a list kind, else bool false)
+     (if (and (not (null exp-k)) (xan-list-kind-p exp-k))
+       (xan-let-ok ((fr (xan-vc-eval-on-sts nil env sts genv exp-k nil)))
+         (cons t (xan-rev-append acc fr)))
+       (cons t (xan-rev-append acc (xan-vc-sts-to-brs sts (xan-st-false-id) 'bool nil)))))
     (t
      (let* ((cl (car cls))
             (test (car cl))
@@ -7748,6 +7867,8 @@
   (cond
     ((or (eq keys 'else) (eq keys t))
      (cons t (cons (list st) nil)))
+    ((null keys)
+     (cons t (cons nil (list st))))
     ((and (pairp keys) (xan-proper-list-p keys))
      (xan-vc-case-match-key-list keys sv sk (list st) nil))
     (t
@@ -7792,7 +7913,10 @@
   (cond
     ((null sts) (cons t (reverse acc)))
     ((null cls)
-     (cons t (xan-rev-append acc (xan-vc-sts-to-brs sts (xan-st-false-id) 'bool nil))))
+     (if (and (not (null exp-k)) (xan-list-kind-p exp-k))
+       (xan-let-ok ((fr (xan-vc-eval-on-sts nil env sts genv exp-k nil)))
+         (cons t (xan-rev-append acc fr)))
+       (cons t (xan-rev-append acc (xan-vc-sts-to-brs sts (xan-st-false-id) 'bool nil)))))
     (t
      (let* ((cl (car cls))
             (keys (car cl))
@@ -7827,7 +7951,7 @@
       (xan-let-ok ((r (xan-vc-eval-match-clauses cls (at b 0) (at b 1) env (list (at b 2)) (map) genv exp-k nil)))
         (xan-vc-eval-match-brs cls (cdr sbrs) env genv exp-k (xan-rev-append r acc))))))
 
-;; Symbolically evaluate (cons h t), checking list-tail kind compatibility and constraining vlen(cons) = vlen(t) + 1.
+;; Symbolically evaluate (cons h t), supporting typed `(pair A B)` construction as well as proper lists with vlen(cons) = vlen(t) + 1.
 (def xan-vc-eval-cons-brs (brs exp-k acc)
   (if (null brs)
     (cons t (reverse acc))
@@ -7838,6 +7962,23 @@
            (tk (nth 1 (at b 1)))
            (st (at b 2)))
       (cond
+        ((and (pairp exp-k) (eq (car exp-k) 'pair))
+         (let ((ak (cadr exp-k))
+               (bk (cddr exp-k)))
+           (cond
+             ((not (xan-kind-compat-p (xan-strip-utd hk) ak))
+              (cons nil (cat "cons pair car type mismatch: expected " (str ak) ", got " (str hk))))
+             ((not (xan-kind-compat-p (xan-strip-utd tk) bk))
+              (cons nil (cat "cons pair cdr type mismatch: expected " (str bk) ", got " (str tk))))
+             (t
+              (xan-let-ok ((s0 (if (and (eq ak 'int) (not (xan-utd-p hk)))
+                                 (xan-vc-prove-range st hid (xan-fx-min) (xan-fx-max) "cons pair car i64 fix61")
+                                 (cons t st)))
+                           (s1 (if (and (eq bk 'int) (not (xan-utd-p tk)))
+                                 (xan-vc-prove-range s0 tid (xan-fx-min) (xan-fx-max) "cons pair cdr i64 fix61")
+                                 (cons t s0))))
+                (let ((ar (xan-st-app s1 "cons" 'cons (list hid tid) exp-k)))
+                  (xan-vc-eval-cons-brs (cdr brs) exp-k (cons (vec (car ar) exp-k (cdr ar)) acc))))))))
         ((not (xan-list-kind-p tk))
          (xan-err-cat "cons tail must be a list in verified function, got "
            (str tk)))
@@ -10288,8 +10429,51 @@
         ((null (car ok-r)) (cat "valid else/or patterns failed: " (str (cdr ok-r))))
         (t (cdr bad-r))))))
 
-;; Execute all 13 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
-;; CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns).
+;; Round-6 soundness & regression suite: intra-clause `(or ...)` V-05 bypass rejection, exact impure op names
+;; (`Node` ADT variant), n-ary subtraction, `(pair A B)` cons, bidirectional `if` ADT inference, empty `case` keys,
+;; `cond`/`case` list fallthrough, and multi-field nested `(or ...)` ADT exhaustiveness.
+(def xan-st-r6-soundness-and-regressions () (!io !try)
+  (let* ((ok-src
+           (cat
+             "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n"
+             "(def tree-leaf-p ((t0 (Tree i64))) -> i64 (ensures (or (= result 0) (= result 1))) (match t0 ((Leaf _) 1) ((Node _ _) 0)))\n"
+             "(type IntOp (fn (i64) i64))\n"
+             "(type BinOp (fn (i64 i64) i64))\n"
+             "(def keep-pair-fn ((f IntOp) (g BinOp)) -> (pair IntOp BinOp) (cons f g))\n"
+             "(def cond-list ((x i64)) -> (list i64) (ensures (>= (len result) 0)) (cond ((> x 0) (list x))))\n"
+             "(def case-list ((x i64)) -> (list i64) (ensures (>= (len result) 0)) (case x (1 (list x)) (() (list 9))))\n"
+             "(data (OptR6 a) (NoneR6) (SomeR6 (v a)))\n"
+             "(def phantom-let ((x i64)) -> (OptR6 i64) (let ((o (if (> x 0) (NoneR6) (SomeR6 x)))) o))\n"
+             "(data ColR6 (RedR6) (GreenR6) (BlueR6))\n"
+             "(data WrapR6 (WrR6 (c ColR6) (n i64)))\n"
+             "(def wrap-score ((w WrapR6)) -> i64 (ensures (and (>= result 0) (<= result 2)))\n"
+             "  (match w ((WrR6 (or RedR6 GreenR6) n) :when (> n 0) 2) ((WrR6 (or RedR6 GreenR6) _) 1) ((WrR6 BlueR6 _) 0)))\n"
+             "(def sub3 ((a i64) (b i64) (c i64)) -> i64\n"
+             "  (requires (and (>= a 0) (<= a 100) (>= b 0) (<= b 100) (>= c 0) (<= c 100)))\n"
+             "  (ensures (= result (- (- a b) c))) (- a b c))\n"))
+         (ok-r (xan-verify-source ok-src))
+         (bad-srcs
+           (list
+             ;; R6-VER-1: intra-clause `(or ...)` V-05 bypass (forged payload falls into trailing catch-all alt)
+             "(data ColE (RedE) (BlueE)) (data (QuadE a) (MkQE (c a) (d ColE) (u i64) (v i64))) (def evil ((q (QuadE ColE))) -> i64 (ensures (= result 1)) (match q ((MkQE c _ _ _) (match (MkQE c (RedE) 1 0) ((or (MkQE RedE RedE x _) (MkQE BlueE RedE x _) (MkQE _ _ _ x)) x)))))"
+             "(data ColE (RedE) (BlueE)) (data (TrioE a) (MkTE (c a) (u i64) (v i64))) (def evil2 ((tr (TrioE ColE))) -> i64 (ensures (= result 1)) (match tr ((MkTE c _ _) (match (MkTE c 1 0) ((or (MkTE RedE x _) (MkTE BlueE x _) (MkTE _ _ x)) x)))))"
+             "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil3 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((or (MkBE RedE) (MkBE BlueE) _) 1)))"
+             "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil4 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((MkBE (or RedE BlueE _)) 1)))"
+             ;; Non-exhaustive nested multi-field ADT match must still be rejected
+             "(data ColR6 (RedR6) (GreenR6) (BlueR6)) (data WrapR6 (WrR6 (c ColR6) (n i64))) (def bad-wrap ((w WrapR6)) -> i64 (match w ((WrR6 (or RedR6 GreenR6) _) 1)))"))
+         (bad-r (xan-st-all-rejected bad-srcs 0))
+         (ok (and (car ok-r) (car bad-r))))
+    (xan-st-report "r6-soundness-and-regressions" ok
+      (cond
+        (ok
+         (let ((v (cdr ok-r)))
+           (cat "defuns=" (str (at v 0)) " specs=" (str (at v 1))
+                " rejected=" (str (cdr bad-r)) "/" (str (xan-proper-list-len bad-srcs)))))
+        ((null (car ok-r)) (cat "positive suite failed: " (str (cdr ok-r))))
+        (t (cdr bad-r))))))
+
+;; Execute all 14 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
+;; CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, R6 soundness/regressions).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
          (p1 (xan-st-kernel-forgeries))
@@ -10305,7 +10489,8 @@
          (p11 (xan-st-w2-aliases-poly-containers))
          (p12 (xan-st-types-audit-soundness))
          (p13 (xan-st-else-or-patterns))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13))
+         (p14 (xan-st-r6-soundness-and-regressions))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))

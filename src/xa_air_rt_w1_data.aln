@@ -5982,6 +5982,7 @@
                 (if (< i 0) (set! i (+ i n)))
                 (if (u>= i n) (tailcall "rt_prim_oob_val"))
                 (let ((wv i64 (val->i64 val_v)))
+                  ;; Same wording as rt_b_i32_vec_set: a BigInt is out of range, any other non-fixnum is a type error.
                   (if (!= (and wv 7) 0)
                     (if (== (and wv 7) 6)
                       (tailcall "rt_w1d_err_i32_rng_val")
@@ -6333,6 +6334,7 @@
                 (if (< i 0) (set! i (+ i n)))
                 (if (u>= i n) (tailcall "rt_prim_oob_val"))
                 (let ((wv i64 (val->i64 val_v)))
+                  ;; Same wording as rt_b_u8_vec_set: a BigInt is out of range, any other non-fixnum is a type error.
                   (if (!= (and wv 7) 0)
                     (if (== (and wv 7) 6)
                       (tailcall "rt_w1d_err_u8_rng_val")

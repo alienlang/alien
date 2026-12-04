@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 930 fns, 0 structs | 137 effectful]
+# [Alien pure view (python) | 937 fns, 0 structs | 140 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=8
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5458,8 +5458,8 @@ def xa_xao7_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod,
 # Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
 # !caps: (!jit !io !try)
 def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
-    mforms = xa_expand_program(forms0)
-    _rsv = (True if al_equal(objid, "std_") else xa_xao_chk_reserved_defs(mforms))
+    ifm = xa_xif_pick_item_metas(ifitems, None)
+    mforms = xa_expand_program_if(forms0, ifm)
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     mod0a = xa_cmod_new()
@@ -5470,9 +5470,7 @@ def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p
     )
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
-    ifm = xa_xif_pick_item_metas(ifitems, None)
-    mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e))
-    mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm))
+    mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e)
     mod1 = (
         mod1a
         if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
@@ -5519,18 +5517,37 @@ def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p
     else:
         return xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
 
-# XAO user units link against the separate stdlib unit (object id `std_`, exempt), so `xa-prep-embed-std`'s reservation
-# never sees them: reject a unit definition of a private embedded-stdlib helper (`xa-pvec-*`, including the library
-# twins `xa-pvec-len` / `xa-pvec-ref` / `xa-pvec-ok-p`). `xa-std-*` stays definable: the XAO compiler build links its own.
+# Find a user definition owned by the embedded parser/stdlib, not merely a name sharing its prefix.
+def xa_xao_std_conflict(std, defs):
+    if (std is None):
+        return None
+    else:
+        f = head(std)
+        if (pairp(f) and pairp(tail(f)) and symbolp(nth(1, f))):
+            nm = string_downcase(str(nth(1, f)))
+            if (al_truthy(xa_prep_std_name_p(nm)) and al_truthy(xa_sb_has_p(nm, defs))):
+                return nm
+            else:
+                return xa_xao_std_conflict(tail(std), defs)
+        else:
+            return xa_xao_std_conflict(tail(std), defs)
+
+# Reject private embedded helpers in user units (after struct/data expansion). A unit that carries the complete
+# self-hosted stdlib may supply its xa-std-* names; other compiler modules can still use unrelated xa-std-* names.
 def xa_xao_chk_reserved_defs(forms):
     if (xa_xao_has_xa_def_p(forms) is None):
         return True
     else:
-        pdef = xa_prep_first_private_def(forms, xa_prep_std_private_names(xa_std_embedded_forms(), None))
-        if (pdef is None):
-            return True
+        defs = xa_prep_user_std_defs(forms, None)
+        std = xa_std_embedded_forms()
+        pdef = xa_prep_first_private_def(forms, xa_prep_std_private_names(std, None))
+        conflict = (None if (defs is None) else xa_xao_std_conflict(std, defs))
+        if al_truthy(pdef):
+            raise RuntimeError(("Reserved internal name: " + pdef))
+        elif (al_truthy(conflict) and al_truthy(xa_prep_std_missing(std, defs))):
+            raise RuntimeError(("Reserved internal name: " + conflict))
         else:
-            raise RuntimeError(("Reserved internal name: " + (pdef + " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")))
+            return True
 
 # Cheap pre-filter for `xa-xao-chk-reserved-defs`: does any top-level definition name start with `xa-`?
 def xa_xao_has_xa_def_p(forms):
@@ -5852,8 +5869,8 @@ def xa_xao_opt_hooks_a64(local_set, force_2):
 # Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 # !caps: (!jit !io !try)
 def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
-    mforms = xa_expand_program(forms0)
-    _rsv = (True if al_equal(objid, "std_") else xa_xao_chk_reserved_defs(mforms))
+    ifm = xa_xif_pick_item_metas(ifitems, None)
+    mforms = xa_expand_program_if(forms0, ifm)
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     mod0a = xa_cmod_new()
@@ -5864,9 +5881,7 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     )
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
-    ifm = xa_xif_pick_item_metas(ifitems, None)
-    mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e))
-    mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm))
+    mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e)
     mod1 = (
         mod1a
         if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
@@ -6208,15 +6223,13 @@ def xa_air_xao_x64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod):
 # x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 # !caps: (!jit !io !try)
 def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
-    mforms = xa_expand_program(forms0)
-    _rsv = (True if al_equal(objid, "std_") else xa_xao_chk_reserved_defs(mforms))
+    ifm = xa_xif_pick_item_metas(ifitems, None)
+    mforms = xa_expand_program_if(forms0, ifm)
     _pchk = xa_check_pure_syntax(mforms)
     mod0a = xa_cmod_new()
     mod0 = xa_cmod_upd(mod0a, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
-    ifm = xa_xif_pick_item_metas(ifitems, None)
-    mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e))
-    mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm))
+    mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e)
     mod1 = (
         mod1a
         if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
@@ -6631,7 +6644,7 @@ def xa_xif_strip_def(f):
 # Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 # !caps: !jit
 def xa_xao_iface(forms0):
-    return xa_xao_iface_core(forms0, None)
+    return xa_xao_iface_core(forms0, None, True)
 
 # Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
 # unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
@@ -6644,28 +6657,23 @@ def xa_xao_iface_with(forms0, extforms):
     )
     items = (head(extforms) if pairp(extforms) else None)
     _ok = xa_xao_chk_ifitems(items)
-    return xa_xao_iface_core(forms0, xa_xif_pick_item_metas(items, None))
+    return xa_xao_iface_core(forms0, xa_xif_pick_item_metas(items, None), None)
 
 # Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table.
 # !caps: !jit
-def xa_xao_iface_core(forms0, ifm):
+def xa_xao_iface_core(forms0, ifm, partial):
     has_mac = xa_umac_has_defmacro_p(forms0)
     has_mod = (None if al_truthy(has_mac) else xa_mod_has_forms_p(forms0))
-    mforms0 = (xa_expand_program(forms0) if al_truthy(has_mac) else (xa_expand_modules(xa_xif_strip_forms(forms0, None)) if al_truthy(has_mod) else forms0))
+    mforms0 = (xa_expand_program_if(forms0, ifm) if al_truthy(has_mac) else (xa_expand_modules_if_opt(xa_xif_strip_forms(forms0, None), ifm, partial) if al_truthy(has_mod) else forms0))
     tares = xa_ta_xif_expand_if(mforms0, ifm)
     mforms = head(tares)
     tmetas = tail(tares)
     sd0 = xa_xif_pick(mforms, ["struct", "defstruct", "data"], None)
     sd = (sd0 if al_truthy(has_mac) else xa_norm_vec_lits(sd0))
-    seed = (None if (ifm is None) else xa_mac_seed_metas(ifm, None, None))
-    stbl = (
-        xa_mac_collect_structs(sd, None)
-        if (ifm is None)
-        else (
-            lambda ah:
-                xa_mac_collect_bodies(sd, xa_mac_collect_hdrs(sd, seed, (None if (ah is None) else tail(ah))))
-        )(xa_avl_get("__all_tparams", seed))
-    )
+    init = (xa_avl_put("__xif_partial_fields", True, None) if al_truthy(partial) else None)
+    seed = xa_mac_seed_metas(ifm, init, None)
+    alltp = tail(xa_avl_get("__all_tparams", seed))
+    stbl = xa_mac_collect_bodies(sd, xa_mac_collect_hdrs(sd, seed, alltp))
     exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None)
     sdmetas = xa_xif_pick(exp, ["__xa_struct_meta", "__xa_data_meta"], None)
     metas = xa_append_fast(tmetas, sdmetas)
@@ -6673,6 +6681,7 @@ def xa_xao_iface_core(forms0, ifm):
     tt = xa_cmod_typtbl(mod1)
     stypes = (None if (tt is None) else head(tail(tt)))
     gdefs = xa_xif_pick(exp, ["defun"], None)
+    _rsv = xa_xao_chk_reserved_defs(xa_append_fast(mforms, gdefs))
     udefs = xa_xif_pick(mforms, ["def", "defun"], None)
     r1 = xa_xif_sig_lines(gdefs, stypes, True, None, None)
     r2 = xa_xif_sig_lines(udefs, stypes, None, tail(r1), head(r1))
@@ -6929,10 +6938,21 @@ def xa_xif_pre_mark_gen(items, ifm, mod):
 def xa_xif_apply_sigs(items, mod):
     return xa_xif_apply_sigs_loop(items, xa_xif_pick_item_metas(items, None), mod)
 
-# Apply sibling `xif-sig` items after the unit's own forms were scanned (so its own struct/data types are known),
-# expanding stub types with the sibling metas plus the unit's own `__xa_type_meta` aliases `own`.
-def xa_xif_apply_sigs_with(items, own, mod):
-    return xa_xif_apply_sigs_loop(items, xa_append_fast(xa_xif_pick_item_metas(items, None), own), mod)
+# Expand built-in macros (`struct`/`data`/type aliases) against sibling metas, enforce reserved stdlib names on
+# expanded defs (unless compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+def xa_xif_scan_unit(forms, objid, items, ifm, mod):
+    _pchk = xa_check_pure_syntax(forms)
+    _nchk = xa_mod_chk_nested_modimp(forms)
+    mforms = (xa_expand_modules_if(forms, ifm) if al_truthy(xa_mod_has_forms_p(forms)) else forms)
+    xforms = xa_expand_macros_seeded(mforms, ifm)
+    _rsv = (True if al_equal(objid, "std_") else xa_xao_chk_reserved_defs(xforms))
+    alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm))
+    __th_1 = mod
+    __th_2 = xa_scan_pre_metas(ifm, __th_1)
+    __th_3 = xa_xif_pre_mark_gen(items, alias_metas, __th_2)
+    __th_4 = xa_scan_pre_metas(xforms, __th_3)
+    __th_5 = xa_scan_top_raw(xforms, __th_4)
+    return xa_xif_apply_sigs_loop(items, alias_metas, __th_5)
 
 # Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
 def xa_uxd_ws_p(ch: int) -> bool:
@@ -8162,7 +8182,10 @@ def xa_umac_reserved_p(hn):
                                                                                                                                                                                                         (al_bool((al_len(hn) >= 5)) and al_equal(al_sub(hn, 0, 5), "__xa_")) or
                                                                                                                                                                                                         (
                                                                                                                                                                                                             (al_bool((al_len(hn) >= 6)) and al_equal(al_sub(hn, 0, 6), "__xam_")) or
-                                                                                                                                                                                                            (al_bool((al_len(hn) >= 7)) and al_equal(al_sub(hn, 0, 7), "xa-std-"))
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                (al_bool((al_len(hn) >= 7)) and al_equal(al_sub(hn, 0, 7), "xa-std-")) or
+                                                                                                                                                                                                                (al_bool((al_len(hn) >= 8)) and al_equal(al_sub(hn, 0, 8), "xa-pvec-"))
+                                                                                                                                                                                                            )
                                                                                                                                                                                                         )
                                                                                                                                                                                                     )
                                                                                                                                                                                                 )
@@ -9575,13 +9598,13 @@ def xa_umac_chk_no_xam_defs(forms):
 
 # Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 # check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
-def xa_umac_prep_opts(forms0, allow_stash):
+def xa_umac_prep_opts(forms0, allow_stash, ifm):
     forms = xa_norm_vec_lits(forms0)
     _chk = xa_check_no_internal_syms_only_opts(forms, allow_stash)
     _chkx = xa_umac_chk_no_xam_defs(forms)
     _nchk = xa_mod_chk_nested_modimp(forms)
     hasm = xa_mod_has_forms_p(forms)
-    mforms = (xa_expand_modules(forms) if al_truthy(hasm) else forms)
+    mforms = (xa_expand_modules_if(forms, ifm) if al_truthy(hasm) else forms)
     _pchk = (xa_mod_enforce_privs(mforms) if al_truthy(hasm) else None)
     _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None))
     start_id = (xa_umac_max_mg_loop([mforms], 0) + 1)
@@ -9589,7 +9612,7 @@ def xa_umac_prep_opts(forms0, allow_stash):
 
 # Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 def xa_umac_prep(forms0):
-    return xa_umac_prep_opts(forms0, None)
+    return xa_umac_prep_opts(forms0, None, None)
 
 # Collect all top-level `defmacro` names into an AVL set for function/macro name-clash checking.
 def xa_umac_top_macro_names(forms, acc):
@@ -9963,12 +9986,12 @@ def xa_mh_strip(forms):
 # Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 # dead private helpers (optionally allowing host stash ops in trusted evaluator builds).
 # !caps: !jit
-def xa_expand_user_macros_safe_opts(forms0, allow_stash):
+def xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm):
     if (xa_umac_has_defmacro_p(forms0) is None):
         _chkx = xa_umac_chk_no_xam_defs(forms0)
         return cons(True, forms0)
     else:
-        pr = xa_umac_prep_opts(forms0, allow_stash)
+        pr = xa_umac_prep_opts(forms0, allow_stash, ifm)
         hasm = nth(0, pr)
         mforms = nth(1, pr)
         start_id = nth(2, pr)
@@ -9986,7 +10009,7 @@ def xa_expand_user_macros_safe_opts(forms0, allow_stash):
 # Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune dead private helpers.
 # !caps: !jit
 def xa_expand_user_macros_safe(forms0):
-    return xa_expand_user_macros_safe_opts(forms0, None)
+    return xa_expand_user_macros_safe_opts(forms0, None, None)
 
 # Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`.
 # !caps: (!try !jit)
@@ -10033,11 +10056,16 @@ def xa_expand_user_macros_try(forms0):
 # Top-level user macro expander raising a compile error on expansion failure (optionally allowing host stash ops).
 # !caps: !jit
 def xa_expand_user_macros_opts(forms0, allow_stash):
+    return xa_expand_user_macros_if(forms0, allow_stash, None)
+
+# Expand user macros after recognizing field type names supplied by sibling XIF metadata.
+# !caps: !jit
+def xa_expand_user_macros_if(forms0, allow_stash, ifm):
     if (xa_umac_has_defmacro_p(forms0) is None):
         _chkx = xa_umac_chk_no_xam_defs(forms0)
         return forms0
     else:
-        r = xa_expand_user_macros_safe_opts(forms0, allow_stash)
+        r = xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm)
         if al_truthy(head(r)):
             return tail(r)
         else:
@@ -10051,8 +10079,13 @@ def xa_expand_user_macros(forms0):
 # Unified program frontend expansion: runs user macro expansion if `defmacro` is present, else normalizes vec literals and expands modules.
 # !caps: !jit
 def xa_expand_program(forms0):
+    return xa_expand_program_if(forms0, None)
+
+# Shares the frontend with standalone builds while keeping XIF type names visible during module flattening.
+# !caps: !jit
+def xa_expand_program_if(forms0, ifm):
     if al_truthy(xa_umac_has_defmacro_p(forms0)):
-        return xa_expand_user_macros(forms0)
+        return xa_expand_user_macros_if(forms0, None, ifm)
     else:
         forms = xa_norm_vec_lits(forms0)
         _chk = xa_check_no_internal_ops(forms)
@@ -10060,7 +10093,7 @@ def xa_expand_program(forms0):
         _nchk = xa_mod_chk_nested_modimp(forms)
         hasm = xa_mod_has_forms_p(forms)
         if al_truthy(hasm):
-            return xa_mod_enforce_privs(xa_expand_modules(forms))
+            return xa_mod_enforce_privs(xa_expand_modules_if(forms, ifm))
         else:
             return forms
 
@@ -10800,9 +10833,16 @@ def xa_xao_collect_unit_macs(forms, uid, mod_exps, rmap, mset, macs_acc):
         else:
             return xa_xao_collect_unit_macs(tail(forms), uid, mod_exps, rmap, mset, macs_acc)
 
+# Collect global type headers before the macro pass flattens any unit's modules.
+def xa_xao_prescan_types(units, acc):
+    if (units is None):
+        return acc
+    else:
+        return xa_xao_prescan_types(tail(units), xa_mod_prescan_types(head(units), acc))
+
 # Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
 # !caps: !jit
-def xa_xao_pass1_units(units, uid, pub_rmap, uinfo_acc):
+def xa_xao_pass1_units(units, uid, pub_rmap, uinfo_acc, outer_types):
     if (units is None):
         return cons(pub_rmap, reverse(uinfo_acc))
     else:
@@ -10812,11 +10852,11 @@ def xa_xao_pass1_units(units, uid, pub_rmap, uinfo_acc):
         _chk3 = xa_umac_chk_no_xam_pre_only(u0)
         hasm = xa_mod_has_forms_p(u0)
         mod_exps = (xa_xao_unit_mod_exports(u0, None) if al_truthy(hasm) else None)
-        um0 = (xa_mod_enforce_privs(xa_expand_modules(u0)) if al_truthy(hasm) else u0)
+        um0 = (xa_mod_enforce_privs(xa_expand_modules_with_types(u0, outer_types)) if al_truthy(hasm) else u0)
         um = (xa_xao_expand_priv_mod_macs(um0, mod_exps) if al_truthy(hasm) else um0)
         priv_rmap = xa_xao_collect_priv_rmap(um, uid, None)
         pub_rmap1 = xa_xao_collect_pub_rmap(um, uid, pub_rmap)
-        return xa_xao_pass1_units(tail(units), (uid + 1), pub_rmap1, cons([uid, mod_exps, um, priv_rmap], uinfo_acc))
+        return xa_xao_pass1_units(tail(units), (uid + 1), pub_rmap1, cons([uid, mod_exps, um, priv_rmap], uinfo_acc), outer_types)
 
 # Pass 2 of XAO macro-prelude extraction: index all unit helpers and collect all alpha-renamed exported macros.
 def xa_xao_pass2_units(uinfos, pub_rmap, mset, macs_acc, hmap, tmap, raw_pair, rmaps_acc):
@@ -11231,10 +11271,34 @@ def xa_xao_collect_pub_aliases(helpers, pub_raw, seen, acc):
         else:
             return xa_xao_collect_pub_aliases(tail(helpers), pub_raw, seen, acc)
 
-# Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+# Encode the outer namespace as plain reader data: module flattening needs names/arities, not an AVL object.
+def xa_xao_pre_type_entries(keys, types, acc):
+    if (keys is None):
+        return reverse(acc)
+    else:
+        key = head(keys)
+        return xa_xao_pre_type_entries(tail(keys), types, cons([key, tail(xa_avl_get(key, types))], acc))
+
+# Include the header lookup in the prelude so its consumer uses the same struct field syntax as prelude extraction.
 # !caps: !jit
 def xa_xao_macro_prelude(units):
-    p1 = xa_xao_pass1_units(units, 0, None, None)
+    outer_types = xa_xao_prescan_types(units, None)
+    items = xa_xao_macro_prelude_with_types(units, outer_types)
+    if (al_truthy(items) and al_truthy(outer_types)):
+        return cons(
+            [
+                sym("xao-pre-types"),
+                xa_xao_pre_type_entries(xa_avl_keys_stk([outer_types], None), outer_types, None)
+            ],
+            items
+        )
+    else:
+        return items
+
+# Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+# !caps: !jit
+def xa_xao_macro_prelude_with_types(units, outer_types):
+    p1 = xa_xao_pass1_units(units, 0, None, None, outer_types)
     pub_rmap = head(p1)
     uinfos = tail(p1)
     p2 = xa_xao_pass2_units(uinfos, pub_rmap, None, None, None, None, cons(None, None), None)
@@ -11425,19 +11489,50 @@ def xa_xao_extract_other_prelude(pitems, uid_str, ufn_names, acc):
         else:
             raise RuntimeError("Malformed XAO macro prelude item")
 
+# Decode only well-formed (name arity) headers before the macro pass uses them for field disambiguation.
+def xa_xao_read_pre_types(entries, acc):
+    if (entries is None):
+        return acc
+    elif (not pairp(entries)):
+        raise RuntimeError("Malformed XAO macro prelude type headers")
+    else:
+        e = head(entries)
+        if (pairp(e) and
+            stringp(head(e)) and
+            pairp(tail(e)) and
+            (tail(tail(e)) is None) and
+            numberp(nth(1, e)) and
+            al_truthy(xa_fixnum_fits(nth(1, e))) and
+            (nth(1, e) >= 0)):
+            return xa_xao_read_pre_types(tail(entries), xa_avl_put(string_downcase(head(e)), nth(1, e), acc))
+        else:
+            raise RuntimeError("Malformed XAO macro prelude type header")
+
 # Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 # !caps: !jit
 def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
     uforms = xa_norm_vec_lits(unit_forms)
-    pitems = xa_norm_vec_lits(prelude_items)
+    prelude = xa_norm_vec_lits(prelude_items)
     _chk1 = xa_check_no_internal_syms_only(uforms)
-    _chk2 = xa_check_no_internal_syms_only(pitems)
+    _chk2 = xa_check_no_internal_syms_only(prelude)
+    has_types = (
+        pairp(prelude) and
+        (pairp(head(prelude)) and al_equal(head(head(prelude)), sym("xao-pre-types")))
+    )
+    _thdr = (
+        raise_err("Malformed XAO macro prelude type headers")
+        if (al_truthy(has_types) and
+            (not (pairp(tail(head(prelude))) and (tail(tail(head(prelude))) is None))))
+        else True
+    )
+    outer_types = (xa_xao_read_pre_types(nth(1, head(prelude)), None) if al_truthy(has_types) else None)
+    pitems = (tail(prelude) if al_truthy(has_types) else prelude)
     _chk3 = xa_umac_chk_no_xam_pre_only(uforms)
     _chk3b = xa_umac_chk_no_xam_defs(uforms)
     _chk3p = xa_umac_chk_no_xam_in(pitems, True)
     _nchk = xa_mod_chk_nested_modimp(uforms)
     hasm = xa_mod_has_forms_p(uforms)
-    umforms = (xa_expand_modules(uforms) if al_truthy(hasm) else uforms)
+    umforms = (xa_expand_modules_with_types(uforms, outer_types) if al_truthy(hasm) else uforms)
     umchk = (xa_mod_enforce_privs(umforms) if al_truthy(hasm) else umforms)
     ufn_names = xa_xao_unit_fn_names(umchk, None)
     other_p = xa_xao_extract_other_prelude(pitems, unit_idx_str, ufn_names, None)
@@ -11448,11 +11543,9 @@ def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
         (xa_umac_mentions_any(uforms, pmset) is None)):
         return uforms
     else:
-        umforms_2 = (xa_expand_modules(uforms) if al_truthy(hasm) else uforms)
-        _pchk0 = (xa_mod_enforce_privs(umforms_2) if al_truthy(hasm) else None)
-        _clash0 = xa_umac_chk_fn_macro_clash(umforms_2, xa_umac_top_macro_names(umforms_2, None))
-        start_id = (xa_umac_max_mg_loop([other_p, umforms_2], 0) + 1)
-        combined = xa_append_fast(other_p, cons([sym("__xa_xao_unit_sep__")], umforms_2))
+        _clash0 = xa_umac_chk_fn_macro_clash(umforms, xa_umac_top_macro_names(umforms, None))
+        start_id = (xa_umac_max_mg_loop([other_p, umforms], 0) + 1)
+        combined = xa_append_fast(other_p, cons([sym("__xa_xao_unit_sep__")], umforms))
         res = xa_umac_run_pass_h(combined, start_id, 0, True, None, xa_umac_total_fuel())
         if (head(res) is None):
             raise RuntimeError(("Macro expansion error: " + tail(res)))
@@ -15977,6 +16070,9 @@ def xa_air_m4b_tramp_par_sb_ir(acc):
         mov_mr(5, -48, 0),
         jmp(".Lm4b_jit_mkvec"),
         label("rt_sb_catch"),
+        mov_rm(3, 5, -16),
+        mov_rm(14, 5, -24),
+        mov_rm(15, 5, -32),
         mov_mr(5, -40, 0),
         mov_rm(0, 5, -80),
         cmp_ri(0, 2),

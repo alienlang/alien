@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 75 effectful]
+% [Alien pure view (erlang) | 134 fns, 0 structs | 76 effectful]
 % effects: spawn=1
 -module(alien_mod).
--export([xrt_write_stdout/1, xrt_write_stderr/1, xrt_combine_output/2, xrt_safe_home_p/1, xrt_augment_path/2, xrt_repo_root_p/1, xrt_walk_up_repo/2, xrt_which_in_dirs/2, xrt_which_in_path/2, xrt_self_exe/2, xrt_detect_repo_root/4, xrt_plain_reg_file_p/1, xrt_filter_dir_files/7, xrt_list_matching_files/5, xrt_build_config/1, xrt_cli_specs/0, xrt_usage_text/1, xrt_skip_zeros/3, xrt_validate_jobs/1, xrt_validate_gc_opt/2, xrt_check_raw_gc_eq/1, xrt_detect_jobs/0, xrt_cap16/1, xrt_valid_cmd_p/1, xrt_sys_tools/0, xrt_path_tools/0, xrt_required_bins/0, xrt_probe_path_tool/2, xrt_deps_sys_loop/1, xrt_deps_path_loop/2, xrt_deps_bins_loop/3, xrt_run_deps/2, xrt_new_state/1, xrt_emit_line/2, xrt_emit_output_lines/2, xrt_emit_output/2, xrt_captured_text/1, xrt_append_skiplines/3, xrt_symlink_p/1, xrt_save_log/3, xrt_record_step/6, xrt_emit_list/2, xrt_emit_fails/2, xrt_summary/1, xrt_dup_defs_allow/0, xrt_hws_byte_p/1, xrt_def_dash_byte_p/1, xrt_all_def_dash_p/3, xrt_def_keyword_p/1, xrt_name_delim_p/1, xrt_scan_kw_end/3, xrt_skip_hws/3, xrt_scan_name_end/3, xrt_extract_def_name/1, xrt_collect_def_names_lines/2, xrt_collect_def_names_files/3, xrt_find_sorted_dups/5, xrt_dup_names_only/1, xrt_dup_defs_tools_loop/4, xrt_dup_defs_check/1, xrt_scan_vm_builtins_line/4, xrt_scan_vm_builtins_lines/2, xrt_lisp_comment_cut/5, xrt_extract_quoted_loop/5, xrt_parse_stage0_lists/6, xrt_filter_have/4, xrt_stage0_map_check/1, xrt_resolve_bin_in_path/2, xrt_stage0_vm_selftest/3, xrt_compiler_modules/0, xrt_write_stub_modules/2, xrt_files_eq_raw/2, xrt_assemble_make_checks/9, xrt_assemble_atomicity_check/3, xrt_aln_script/3, xrt_sh_script/2, xrt_exec_in_repo/4, xrt_verify_summary_selftest/3, xrt_run_verify_cmd/4, xrt_tcp_check/5, xrt_temp_cmd/5, xrt_ex_remote_jit/4, xrt_ex_remote_jit_m4b/4, xrt_ex_tcp_actors/4, xrt_mk_job/4, xrt_cmd_job/6, xrt_exec_job/1, xrt_exec_job_safe/1, xrt_run_serial_step/2, xrt_run_serial_list/2, xrt_all_cmd_jobs_p/1, xrt_jobs_to_sh_specs/2, xrt_record_sh_results/3, xrt_wave_worker_loop/1, xrt_index_jobs/3, xrt_spawn_workers/3, xrt_init_live/2, xrt_dispatch_init/4, xrt_fail_remaining/3, xrt_wave_coord_loop/5, xrt_drain_downs/1, xrt_record_actor_results/4, xrt_clamp_wave_jobs/1, xrt_run_wave_actors/3, xrt_run_wave/3, xrt_fmt_check_files/1, xrt_wave1_jobs/2, xrt_wave2_jobs/4, xrt_do_test_body/5, xrt_run_examples_work/3, xrt_do_examples_body/2, xrt_dec_num_str_p/1, xrt_lean_all_passed_line_p/1, xrt_any_lean_all_passed_p/1, xrt_lean_log_reusable_p/1, xrt_irv_log_reusable_p/1, xrt_ensure_deps/1, xrt_cmd_test/2, xrt_cmd_examples/1, xrt_cmd_verify/1, xrt_cmd_all/2, xrt_cmd_fuzz/2, xrt_has_exact_line_p/2, xrt_has_prefix_line_p/2, xrt_pass_dur_line_p/2, xrt_has_pass_dur_line_p/2, xrt_fail_pos_rc_line_p/2, xrt_has_fail_pos_rc_line_p/2, xrt_line_index/3, xrt_st_check/3, xrt_st_bad_cli_loop/3, xrt_cmd_summary_selftest/1, xa_cli_main/0]).
+-export([xrt_write_stdout/1, xrt_write_stderr/1, xrt_combine_output/2, xrt_safe_home_p/1, xrt_augment_path/2, xrt_repo_root_p/1, xrt_walk_up_repo/2, xrt_which_in_dirs/2, xrt_which_in_path/2, xrt_self_exe/2, xrt_detect_repo_root/4, xrt_plain_reg_file_p/1, xrt_filter_dir_files/7, xrt_list_matching_files/5, xrt_build_config/1, xrt_cli_specs/0, xrt_usage_text/1, xrt_skip_zeros/3, xrt_validate_jobs/1, xrt_validate_gc_opt/2, xrt_check_raw_gc_eq/1, xrt_detect_jobs/0, xrt_cap16/1, xrt_valid_cmd_p/1, xrt_sys_tools/0, xrt_path_tools/0, xrt_required_bins/0, xrt_probe_path_tool/2, xrt_deps_sys_loop/1, xrt_deps_path_loop/2, xrt_deps_bins_loop/3, xrt_run_deps/2, xrt_new_state/1, xrt_emit_line/2, xrt_emit_output_lines/2, xrt_emit_output/2, xrt_captured_text/1, xrt_append_skiplines/3, xrt_symlink_p/1, xrt_save_log/3, xrt_record_step/6, xrt_emit_list/2, xrt_emit_fails/2, xrt_summary/1, xrt_dup_defs_allow/0, xrt_hws_byte_p/1, xrt_def_dash_byte_p/1, xrt_all_def_dash_p/3, xrt_def_keyword_p/1, xrt_name_delim_p/1, xrt_scan_kw_end/3, xrt_skip_hws/3, xrt_scan_name_end/3, xrt_extract_def_name/1, xrt_collect_def_names_lines/2, xrt_collect_def_names_files/3, xrt_find_sorted_dups/5, xrt_dup_names_only/1, xrt_dup_defs_tools_loop/4, xrt_dup_defs_check/1, xrt_scan_vm_builtins_line/4, xrt_scan_vm_builtins_lines/2, xrt_lisp_comment_cut/5, xrt_extract_quoted_loop/5, xrt_parse_stage0_lists/6, xrt_filter_have/4, xrt_stage0_map_check/1, xrt_resolve_bin_in_path/2, xrt_stage0_vm_selftest/3, xrt_compiler_modules/0, xrt_write_stub_modules/2, xrt_files_eq_raw/2, xrt_assemble_make_checks/9, xrt_assemble_atomicity_check/3, xrt_aln_script/3, xrt_sh_script/2, xrt_exec_in_repo/4, xrt_verify_summary_selftest/3, xrt_run_verify_cmd/4, xrt_tcp_check/5, xrt_temp_cmd/5, xrt_run_remote_jit_elf/5, xrt_ex_remote_jit/4, xrt_ex_remote_jit_m4b/4, xrt_ex_tcp_actors/4, xrt_mk_job/4, xrt_cmd_job/6, xrt_exec_job/1, xrt_exec_job_safe/1, xrt_run_serial_step/2, xrt_run_serial_list/2, xrt_all_cmd_jobs_p/1, xrt_jobs_to_sh_specs/2, xrt_record_sh_results/3, xrt_wave_worker_loop/1, xrt_index_jobs/3, xrt_spawn_workers/3, xrt_init_live/2, xrt_dispatch_init/4, xrt_fail_remaining/3, xrt_wave_coord_loop/5, xrt_drain_downs/1, xrt_record_actor_results/4, xrt_clamp_wave_jobs/1, xrt_run_wave_actors/3, xrt_run_wave/3, xrt_fmt_check_files/1, xrt_wave1_jobs/2, xrt_wave2_jobs/4, xrt_do_test_body/5, xrt_run_examples_work/3, xrt_do_examples_body/2, xrt_dec_num_str_p/1, xrt_lean_all_passed_line_p/1, xrt_any_lean_all_passed_p/1, xrt_lean_log_reusable_p/1, xrt_irv_log_reusable_p/1, xrt_ensure_deps/1, xrt_cmd_test/2, xrt_cmd_examples/1, xrt_cmd_verify/1, xrt_cmd_all/2, xrt_cmd_fuzz/2, xrt_has_exact_line_p/2, xrt_has_prefix_line_p/2, xrt_pass_dur_line_p/2, xrt_has_pass_dur_line_p/2, xrt_fail_pos_rc_line_p/2, xrt_has_fail_pos_rc_line_p/2, xrt_line_index/3, xrt_st_check/3, xrt_st_bad_cli_loop/3, xrt_cmd_summary_selftest/1, xa_cli_main/0]).
 
 %% Write non-empty text to stdout without adding a duplicate trailing newline.
 % !caps: !io
@@ -1457,8 +1457,36 @@ xrt_temp_cmd(RepoRoot, NeedCd, Pfx, ArgvPrefix, EnvPairs) ->
             Res
     end.
 
-%% Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
-% !caps: (!fs-ro !exec)
+%% Run the ELF showcase after delaying the compiler beyond the old fixed startup wait.
+% !caps: (!fs !exec !try)
+xrt_run_remote_jit_elf(RepoRoot, NeedCd, ScriptPath, Bin, Work) ->
+    Ck = exp_sh:rand_hex(24),
+    Env = [al_cons("PATH", ScriptPath), al_cons("ALIEN_NODE_COOKIE", Ck)],
+    SleepBin = exp_sh:sys_which("sleep"),
+    case (SleepBin =:= nil orelse SleepBin =:= []) of
+        true ->
+            R = xrt_exec_in_repo(
+                RepoRoot,
+                NeedCd,
+                Env,
+                [Bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]
+            ),
+            al_vec([
+                al_at(R, 0),
+                ("[SKIP] delayed remote JIT startup: sleep not found\n" ++ al_at(R, 1)),
+                al_at(R, 2)
+            ]);
+        false ->
+            Comp = exp_sh:path_join(Work, "remote_jit_delayed_compiler"),
+            Wrapper = ("#!/bin/sh\n" ++ SleepBin ++ " 1 || exit $?\nexec build/alien-compiler \"$@\"\n"),
+            case al_truthy(exp_sh:write_atomic(Comp, Wrapper, 448)) of
+                true -> xrt_exec_in_repo(RepoRoot, NeedCd, Env, [Bin, "--call", "demo", "--args", format_sexp([Comp])]);
+                false -> al_vec([1, "", "remote_jit_tcp: failed to stage delayed compiler\n"])
+            end
+    end.
+
+%% Compile and run the default ELF showcase in the runner's private work directory.
+% !caps: (!fs !exec !try)
 xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath, Work) ->
     Bin = exp_sh:path_join(Work, "ex_remote_jit"),
     Env0 = [al_cons("PATH", ScriptPath)],
@@ -1471,13 +1499,7 @@ xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath, Work) ->
     case (not (al_at(R1, 0) =:= 0)) of
         true -> R1;
         false ->
-            Ck = exp_sh:rand_hex(24),
-            R2 = xrt_exec_in_repo(
-                RepoRoot,
-                NeedCd,
-                [al_cons("PATH", ScriptPath), al_cons("ALIEN_NODE_COOKIE", Ck)],
-                [Bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]
-            ),
+            R2 = xrt_run_remote_jit_elf(RepoRoot, NeedCd, ScriptPath, Bin, Work),
             al_vec([
                 al_at(R2, 0),
                 xrt_combine_output(al_at(R1, 1), al_at(R2, 1)),
@@ -1618,8 +1640,8 @@ xrt_mk_job(Kind, Label, LogSave, Payload) ->
 xrt_cmd_job(Label, LogSave, Argv, EnvPairs, Cwd, TimeoutSecs) ->
     xrt_mk_job(cmd, Label, LogSave, al_vec([Argv, EnvPairs, Cwd, TimeoutSecs])).
 
-%% Execute one tagged job spec without !try (single outer xa-try boundary is owned by the caller/worker).
-% !caps: (!io !fs !exec)
+%% Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
+% !caps: (!io !fs !exec !try)
 xrt_exec_job(Job) ->
     Kind = al_at(Job, 0),
     Pay = al_at(Job, 3),

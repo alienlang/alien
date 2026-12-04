@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 633 fns, 0 structs | 165 effectful]
-// effects: sys-exec=31, spawn=7, pmap=2
+// [Alien pure view (ts) | 637 fns, 0 structs | 169 effectful]
+// effects: sys-exec=32, spawn=7, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9813,7 +9813,8 @@ export function xalPreludeMacroNamesLoop(items: unknown, acc: unknown): unknown 
         } else {
           return xalPreludeMacroNamesLoop(tail(items), acc);
         }
-      } else if (al_equal(tag, "xao-pre-alias")) {
+      } else if ((al_equal(tag, "xao-pre-alias") ||
+        (al_equal(tag, "xao-pre-types") && pairp(tail(it)) && (tail(tail(it)) === null)))) {
         return xalPreludeMacroNamesLoop(tail(items), acc);
       } else {
         return null;
@@ -14343,9 +14344,137 @@ export function xalStA64Tests(): unknown {
   }
 }
 
+/** Write fixture units and return a manifest in source order. */
+/** @caps (!io !fs) */
+export function xalStXifWriteUnits(td: string, sources: XalStrList, i: bigint, paths: XalStrList): XalStrList {
+  if ((sources === null)) {
+    return reverse(paths);
+  } else {
+    const path = xalPathJoin(td, ("unit-" + String(i) + ".aln"));
+    const _w = bytesWriteFile(head(sources), path, 384n);
+    return xalStXifWriteUnits(td, tail(sources), al_wrap((i + 1n)), cons((path + "\n"), paths));
+  }
+}
+
+/** Run one manifest through both native backends and check the value or specific build error. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xalStXifBackends(td: string, comp: string, man: string, targets: XalStrList, want: string, bad: boolean): unknown {
+  if ((targets === null)) {
+    return null;
+  } else {
+    const target = head(targets);
+    const out = xalPathJoin(td, (target + ".elf"));
+    const cache = xalPathJoin(td, ("cache-" + target));
+    const [_stats, err] = xalBuildManifestTarget(man, out, comp, cache, cons(0n, 180224n), target);
+    const problem = (al_truthy(bad) ? (
+      (al_truthy(err) && (stringFind(err, want, 0n) >= 0n))
+        ? null
+        : ("expected " + want + ", got " + (al_truthy(err) ? err : "success"))
+    ) : (al_truthy(err) ? err : (() => {
+      const r = sysExec([out, "--call", "main"], "");
+      if (((head(r) === 0n) && al_equal(head(tail(r)), (want + "\n")))) {
+        return null;
+      } else {
+        return ("expected " + want + ", got " + head(tail(r)) + nth(2n, r));
+      }
+    })()));
+    if (al_truthy(problem)) {
+      return (target + ": " + problem);
+    } else {
+      return xalStXifBackends(td, comp, man, tail(targets), want, bad);
+    }
+  }
+}
+
+/** Exercise the real XIF1/XAO7 stages in an isolated manifest and cache. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xalStXifBuild(comp: string, label: string, sources: XalStrList, want: string, bad: boolean): unknown {
+  const [td, tempErr] = xalMktempDir("xa_xif_test");
+  if (al_truthy(tempErr)) {
+    return tempErr;
+  } else {
+    const man = xalPathJoin(td, "test.manifest");
+    const paths = xalStXifWriteUnits(td, sources, 0n, null);
+    const _w = bytesWriteFile(bytesConcat(paths), man, 384n);
+    const problem = xalStXifBackends(td, comp, man, ["x86_64-linux", "x86_64-linux-air"], want, bad);
+    xalRmTempDir(td);
+    if (al_truthy(problem)) {
+      return (label + ": " + problem);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Cover provisional fields, late Wave-2 activation, reserved twin defs/structs/ADTs/macros, and module flattening. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xalStXifResolution(comp: string): unknown {
+  return al_or(
+    xalStXifBuild(comp, "cross-unit fields", [
+      "(type (Id a) a) (struct (Box a) (val a)) (data (Opt a) None (Some (val a)))",
+      "(struct Pt (x (Id f64))) (struct Hold (b (Box i64))) (data Wrap (W (x (Opt i64))) Empty)\n         (def mk () (list (pt-x (make-pt 1.5)) (box-val (hold-b (make-hold (make-box 42))))))\n         (def wrap () -> Wrap (W (Some 24)))",
+      "(def main () (list (mk) (match (wrap) ((W (Some n)) n) (_ 0))))"
+    ], "((1.5 42) 24)", null),
+    () => al_or(
+      xalStXifBuild(comp, "undefined generic field", ["(struct Hold (b (Missing i64)))", "(def main () 42)"], "unknown parameterized type missing", true),
+      () => al_or(
+        xalStXifBuild(comp, "wrong sibling type arity", ["(struct (Box a) (val a))", "(struct Hold (b (Box i64 str))) (def main () 42)"], "Type box expects 1 type argument, got 2", true),
+        () => al_or(
+          xalStXifBuild(comp, "caller-owned Wave-2 alias", [
+            "(def get-k ((m MyMap)) -> i64 (map-get-or m \"k\" 0))",
+            "(type MyMap (map str i64)) (def dyn-list () -> any (list 42))\n         (def take-str ((s str)) -> i64 (string-length s))\n         (def main () -> i64\n           (let ((xs (dyn-list)) (n (get-k (map \"k\" 7))))\n             (+ n (if (and (pairp xs) (stringp (car xs))) (take-str (car xs)) 0))))"
+          ], "7", null),
+          () => al_or(
+            xalStXifBuild(comp, "reserved parser twin", ["(def xa-std-parse-lisp-try (s) nil)", "(def main () 42)"], "Reserved internal name: xa-std-parse-lisp-try", true),
+            () => al_or(
+              xalStXifBuild(comp, "reserved parser twin via data", [
+                "(data Fake (xa-std-parse-lisp-try (x any)))",
+                "(def main () !try (xa-std-parse-lisp-try \"(+ 1 2)\"))"
+              ], "Reserved internal name: xa-std-parse-lisp-try", true),
+              () => al_or(
+                xalStXifBuild(comp, "reserved pvec len via data", ["(data Fake (xa-pvec-len (x any)))", "(def main () (xa-pvec-len (pvec-empty)))"], "Reserved internal name: xa-pvec-len", true),
+                () => al_or(
+                  xalStXifBuild(comp, "reserved pvec pred via struct", ["(struct xa-pvec-ok (v i64))", "(def main () (xa-pvec-ok-p (pvec-empty)))"], "Reserved internal name: xa-pvec-ok-p", true),
+                  () => al_or(
+                    xalStXifBuild(comp, "reserved pvec acc via struct", ["(struct xa-pvec (len i64) (ref i64))", "(def main () (xa-pvec-len (pvec-empty)))"], "Reserved internal name: xa-pvec-len", true),
+                    () => al_or(
+                      xalStXifBuild(comp, "reserved parser acc via struct", ["(struct xa-std-parse-lisp (try i64))", "(def main () (xa-std-parse-lisp-try \"(+ 1 2)\"))"], "Reserved internal name: xa-std-parse-lisp-try", true),
+                      () => al_or(
+                        xalStXifBuild(comp, "reserved pvec len via defmacro", ["(defmacro xa-pvec-len (x) 999)", "(def main () (xa-pvec-len (pvec-empty)))"], "reserved name", true),
+                        () => al_or(
+                          xalStXifBuild(comp, "module field and macro prelude", [
+                            "(type Real f64)",
+                            "(module gm (export Wrap make-wrap wrap-x) (struct Wrap (x Real)))",
+                            "(defmacro real-value () 3.5) (def main () (gm/wrap-x (gm/make-wrap (real-value))))"
+                          ], "3.5", null),
+                          () => al_or(
+                            xalStXifBuild(comp, "module field with outer type and sibling import", [
+                              "(type Real f64)",
+                              "(module a (export wrap-real) (def wrap-real () 99))\n         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x Real)) (def call-a () (wrap-real)))",
+                              "(def main () (list (b/wrap-x (b/make-wrap 2.5)) (b/call-a)))"
+                            ], "(2.5 99)", null),
+                            () => xalStXifBuild(comp, "genuine 2-field module import collision still rejected", [
+                              "(module a (export wrap-real) (def wrap-real () 99))\n         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x real)) (def call-a () (wrap-real)))",
+                              "(def main () (list (b/wrap-x (b/make-wrap 2.5 1)) (b/call-a)))"
+                            ], "conflicts with local definition in b", true)
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
 /** Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests. */
 /** @caps (!io !fs !exec !actors !try) */
-export function xalRunSelfTestAll(): unknown {
+export function xalRunSelfTestAll(comp: string): unknown {
   const rerr = (() => {
     const e0 = xalStReaderParity();
     const e1 = ((e0 === null) ? xalStNameEscape() : e0);
@@ -14360,8 +14489,20 @@ export function xalRunSelfTestAll(): unknown {
     print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
   }
   print((((rerr === null) ? "[PASS] " : "[FAIL] ") + "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers" + ((rerr === null) ? "" : (": " + rerr))));
-  if (al_truthy(rerr)) {
-    return [null, rerr];
+  const ierr = (al_truthy(rerr) ? rerr : (((!(al_equal(comp, ""))) && (sysStat(comp) === null)) ? ("Compiler not found: " + comp) : (((!(al_equal(comp, ""))) || al_truthy(sysStat("build/alien-compiler"))) ? (() => {
+    const err = xalStXifResolution((al_equal(comp, "") ? "build/alien-compiler" : comp));
+    if (al_truthy(err)) {
+      return err;
+    } else {
+      print("[PASS] XIF field resolution, Wave-2 aliases, and reserved names (elf + air-m4b)");
+      return null;
+    }
+  })() : (() => {
+    print("[SKIP] XIF integration: build/alien-compiler not found; pass --compiler");
+    return null;
+  })())));
+  if (al_truthy(ierr)) {
+    return [null, ierr];
   } else {
     return xalRunSelfTest();
   }
@@ -14395,7 +14536,7 @@ export function xaCliMain(): bigint {
       print(xalUsageLine());
       return 0n;
     } else if (al_truthy(al_at(opts, 7n))) {
-      const [stats, serr] = xalRunSelfTestAll();
+      const [stats, serr] = xalRunSelfTestAll(al_at(opts, 2n));
       if (al_truthy(serr)) {
         print(("FAIL: " + serr));
         return 1n;

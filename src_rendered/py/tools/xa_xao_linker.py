@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 633 fns, 0 structs | 165 effectful]
-# effects: sys-exec=31, spawn=7, pmap=2
+# [Alien pure view (python) | 637 fns, 0 structs | 169 effectful]
+# effects: sys-exec=32, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8421,7 +8421,8 @@ def xal_prelude_macro_names_loop(items, acc):
                     return xal_prelude_macro_names_loop(tail(items), map_put(acc, string_downcase(str(nth(1, form))), True))
                 else:
                     return xal_prelude_macro_names_loop(tail(items), acc)
-            elif al_equal(tag, "xao-pre-alias"):
+            elif (al_equal(tag, "xao-pre-alias") or
+                (al_equal(tag, "xao-pre-types") and pairp(tail(it)) and (tail(tail(it)) is None))):
                 return xal_prelude_macro_names_loop(tail(items), acc)
             else:
                 return None
@@ -12334,9 +12335,128 @@ def xal_st_a64_tests():
     else:
         return xal_st_btbl_and_xao7()
 
+# Write fixture units and return a manifest in source order.
+# !caps: (!io !fs)
+def xal_st_xif_write_units(td: str, sources: XalStrList, i: int, paths: XalStrList) -> XalStrList:
+    if (sources is None):
+        return reverse(paths)
+    else:
+        path = xal_path_join(td, ("unit-" + str(i) + ".aln"))
+        _w = bytes_write_file(head(sources), path, 384)
+        return xal_st_xif_write_units(td, tail(sources), al_wrap((i + 1)), cons((path + "\n"), paths))
+
+# Run one manifest through both native backends and check the value or specific build error.
+# !caps: (!io !fs !exec !actors !try)
+def xal_st_xif_backends(td: str, comp: str, man: str, targets: XalStrList, want: str, bad: bool):
+    if (targets is None):
+        return None
+    else:
+        target = head(targets)
+        out = xal_path_join(td, (target + ".elf"))
+        cache = xal_path_join(td, ("cache-" + target))
+        _stats, err = xal_build_manifest_target(man, out, comp, cache, cons(0, 180224), target)
+        problem = ((
+            None
+            if (al_truthy(err) and (string_find(err, want, 0) >= 0))
+            else ("expected " + want + ", got " + (err if al_truthy(err) else "success"))
+        ) if al_truthy(bad) else (err if al_truthy(err) else (
+            lambda r:
+                (
+                    None
+                    if (al_num_eq(head(r), 0) and al_equal(head(tail(r)), (want + "\n")))
+                    else ("expected " + want + ", got " + head(tail(r)) + nth(2, r))
+                )
+        )(sys_exec([out, "--call", "main"], ""))))
+        if al_truthy(problem):
+            return (target + ": " + problem)
+        else:
+            return xal_st_xif_backends(td, comp, man, tail(targets), want, bad)
+
+# Exercise the real XIF1/XAO7 stages in an isolated manifest and cache.
+# !caps: (!io !fs !exec !actors !try)
+def xal_st_xif_build(comp: str, label: str, sources: XalStrList, want: str, bad: bool):
+    td, temp_err = xal_mktemp_dir("xa_xif_test")
+    if al_truthy(temp_err):
+        return temp_err
+    else:
+        man = xal_path_join(td, "test.manifest")
+        paths = xal_st_xif_write_units(td, sources, 0, None)
+        _w = bytes_write_file(bytes_concat(paths), man, 384)
+        problem = xal_st_xif_backends(td, comp, man, ["x86_64-linux", "x86_64-linux-air"], want, bad)
+        xal_rm_temp_dir(td)
+        if al_truthy(problem):
+            return (label + ": " + problem)
+        else:
+            return None
+
+# Cover provisional fields, late Wave-2 activation, reserved twin defs/structs/ADTs/macros, and module flattening.
+# !caps: (!io !fs !exec !actors !try)
+def xal_st_xif_resolution(comp: str):
+    return al_or(
+        xal_st_xif_build(comp, "cross-unit fields", [
+            "(type (Id a) a) (struct (Box a) (val a)) (data (Opt a) None (Some (val a)))",
+            "(struct Pt (x (Id f64))) (struct Hold (b (Box i64))) (data Wrap (W (x (Opt i64))) Empty)\n         (def mk () (list (pt-x (make-pt 1.5)) (box-val (hold-b (make-hold (make-box 42))))))\n         (def wrap () -> Wrap (W (Some 24)))",
+            "(def main () (list (mk) (match (wrap) ((W (Some n)) n) (_ 0))))"
+        ], "((1.5 42) 24)", None),
+        lambda: al_or(
+            xal_st_xif_build(comp, "undefined generic field", ["(struct Hold (b (Missing i64)))", "(def main () 42)"], "unknown parameterized type missing", True),
+            lambda: al_or(
+                xal_st_xif_build(comp, "wrong sibling type arity", ["(struct (Box a) (val a))", "(struct Hold (b (Box i64 str))) (def main () 42)"], "Type box expects 1 type argument, got 2", True),
+                lambda: al_or(
+                    xal_st_xif_build(comp, "caller-owned Wave-2 alias", [
+                        "(def get-k ((m MyMap)) -> i64 (map-get-or m \"k\" 0))",
+                        "(type MyMap (map str i64)) (def dyn-list () -> any (list 42))\n         (def take-str ((s str)) -> i64 (string-length s))\n         (def main () -> i64\n           (let ((xs (dyn-list)) (n (get-k (map \"k\" 7))))\n             (+ n (if (and (pairp xs) (stringp (car xs))) (take-str (car xs)) 0))))"
+                    ], "7", None),
+                    lambda: al_or(
+                        xal_st_xif_build(comp, "reserved parser twin", ["(def xa-std-parse-lisp-try (s) nil)", "(def main () 42)"], "Reserved internal name: xa-std-parse-lisp-try", True),
+                        lambda: al_or(
+                            xal_st_xif_build(comp, "reserved parser twin via data", [
+                                "(data Fake (xa-std-parse-lisp-try (x any)))",
+                                "(def main () !try (xa-std-parse-lisp-try \"(+ 1 2)\"))"
+                            ], "Reserved internal name: xa-std-parse-lisp-try", True),
+                            lambda: al_or(
+                                xal_st_xif_build(comp, "reserved pvec len via data", ["(data Fake (xa-pvec-len (x any)))", "(def main () (xa-pvec-len (pvec-empty)))"], "Reserved internal name: xa-pvec-len", True),
+                                lambda: al_or(
+                                    xal_st_xif_build(comp, "reserved pvec pred via struct", ["(struct xa-pvec-ok (v i64))", "(def main () (xa-pvec-ok-p (pvec-empty)))"], "Reserved internal name: xa-pvec-ok-p", True),
+                                    lambda: al_or(
+                                        xal_st_xif_build(comp, "reserved pvec acc via struct", ["(struct xa-pvec (len i64) (ref i64))", "(def main () (xa-pvec-len (pvec-empty)))"], "Reserved internal name: xa-pvec-len", True),
+                                        lambda: al_or(
+                                            xal_st_xif_build(comp, "reserved parser acc via struct", ["(struct xa-std-parse-lisp (try i64))", "(def main () (xa-std-parse-lisp-try \"(+ 1 2)\"))"], "Reserved internal name: xa-std-parse-lisp-try", True),
+                                            lambda: al_or(
+                                                xal_st_xif_build(comp, "reserved pvec len via defmacro", ["(defmacro xa-pvec-len (x) 999)", "(def main () (xa-pvec-len (pvec-empty)))"], "reserved name", True),
+                                                lambda: al_or(
+                                                    xal_st_xif_build(comp, "module field and macro prelude", [
+                                                        "(type Real f64)",
+                                                        "(module gm (export Wrap make-wrap wrap-x) (struct Wrap (x Real)))",
+                                                        "(defmacro real-value () 3.5) (def main () (gm/wrap-x (gm/make-wrap (real-value))))"
+                                                    ], "3.5", None),
+                                                    lambda: al_or(
+                                                        xal_st_xif_build(comp, "module field with outer type and sibling import", [
+                                                            "(type Real f64)",
+                                                            "(module a (export wrap-real) (def wrap-real () 99))\n         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x Real)) (def call-a () (wrap-real)))",
+                                                            "(def main () (list (b/wrap-x (b/make-wrap 2.5)) (b/call-a)))"
+                                                        ], "(2.5 99)", None),
+                                                        lambda: xal_st_xif_build(comp, "genuine 2-field module import collision still rejected", [
+                                                            "(module a (export wrap-real) (def wrap-real () 99))\n         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x real)) (def call-a () (wrap-real)))",
+                                                            "(def main () (list (b/wrap-x (b/make-wrap 2.5 1)) (b/call-a)))"
+                                                        ], "conflicts with local definition in b", True)
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 # !caps: (!io !fs !exec !actors !try)
-def xal_run_self_test_all():
+def xal_run_self_test_all(comp: str):
     rerr = (
         lambda e0:
             (
@@ -12350,8 +12470,16 @@ def xal_run_self_test_all():
     if (xal_rc_corpus_path() is None):
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
     print((("[PASS] " if (rerr is None) else "[FAIL] ") + "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers" + ("" if (rerr is None) else (": " + rerr))))
-    if al_truthy(rerr):
-        return (None, rerr)
+    ierr = (rerr if al_truthy(rerr) else (("Compiler not found: " + comp) if ((not al_equal(comp, "")) and (sys_stat(comp) is None)) else ((
+        lambda err:
+            (
+                err
+                if al_truthy(err)
+                else (print("[PASS] XIF field resolution, Wave-2 aliases, and reserved names (elf + air-m4b)"), None)[-1]
+            )
+    )(xal_st_xif_resolution(("build/alien-compiler" if al_equal(comp, "") else comp))) if ((not al_equal(comp, "")) or al_truthy(sys_stat("build/alien-compiler"))) else (print("[SKIP] XIF integration: build/alien-compiler not found; pass --compiler"), None)[-1])))
+    if al_truthy(ierr):
+        return (None, ierr)
     else:
         return xal_run_self_test()
 
@@ -12381,7 +12509,7 @@ def xa_cli_main() -> int:
             print(xal_usage_line())
             return 0
         elif al_truthy(al_at(opts, 7)):
-            stats, serr = xal_run_self_test_all()
+            stats, serr = xal_run_self_test_all(al_at(opts, 2))
             if al_truthy(serr):
                 print(("FAIL: " + serr))
                 return 1

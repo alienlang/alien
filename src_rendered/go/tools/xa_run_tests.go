@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 75 effectful]
+// [Alien pure view (go) | 134 fns, 0 structs | 76 effectful]
 // effects: spawn=1
 package alien
 
@@ -1610,8 +1610,42 @@ func xrtTempCmd(repoRoot any, needCd any, pfx any, argvPrefix any, envPairs any)
 	}
 }
 
-// Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
-// !caps: (!fs-ro !exec)
+// Run the ELF showcase after delaying the compiler beyond the old fixed startup wait.
+// !caps: (!fs !exec !try)
+func xrtRunRemoteJitElf(repoRoot any, needCd any, scriptPath any, bin any, work any) any {
+	ck := sh.randHex(24)
+	env := []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", ck)}
+	sleepBin := sh.sysWhich("sleep")
+	if (sleepBin == nil) {
+		r := xrtExecInRepo(
+			repoRoot,
+			needCd,
+			env,
+			[]any{bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"},
+		)
+		return []any{
+			alAt(r, 0),
+			alCat("[SKIP] delayed remote JIT startup: sleep not found\n", alAt(r, 1)),
+			alAt(r, 2),
+		}
+	} else {
+		comp := sh.pathJoin(work, "remote_jit_delayed_compiler")
+		wrapper := alCat("#!/bin/sh\n", sleepBin, " 1 || exit $?\nexec build/alien-compiler \"$@\"\n")
+		if alTruthy(sh.writeAtomic(comp, wrapper, 448)) {
+			return xrtExecInRepo(
+				repoRoot,
+				needCd,
+				env,
+				[]any{bin, "--call", "demo", "--args", formatSexp([]any{comp})},
+			)
+		} else {
+			return []any{1, "", "remote_jit_tcp: failed to stage delayed compiler\n"}
+		}
+	}
+}
+
+// Compile and run the default ELF showcase in the runner's private work directory.
+// !caps: (!fs !exec !try)
 func xrtExRemoteJit(repoRoot any, needCd any, scriptPath any, work any) any {
 	bin := sh.pathJoin(work, "ex_remote_jit")
 	env0 := []any{alCons("PATH", scriptPath)}
@@ -1624,13 +1658,7 @@ func xrtExRemoteJit(repoRoot any, needCd any, scriptPath any, work any) any {
 	if (!(alAt(r1, 0) == 0)) {
 		return r1
 	} else {
-		ck := sh.randHex(24)
-		r2 := xrtExecInRepo(
-			repoRoot,
-			needCd,
-			[]any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", ck)},
-			[]any{bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"},
-		)
+		r2 := xrtRunRemoteJitElf(repoRoot, needCd, scriptPath, bin, work)
 		return []any{
 			alAt(r2, 0),
 			xrtCombineOutput(alAt(r1, 1), alAt(r2, 1)),
@@ -1790,8 +1818,8 @@ func xrtCmdJob(label any, logSave any, argv any, envPairs any, cwd any, timeoutS
 	return xrtMkJob(alSym("cmd"), label, logSave, []any{argv, envPairs, cwd, timeoutSecs})
 }
 
-// Execute one tagged job spec without !try (single outer xa-try boundary is owned by the caller/worker).
-// !caps: (!io !fs !exec)
+// Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
+// !caps: (!io !fs !exec !try)
 func xrtExecJob(job any) any {
 	kind := alAt(job, 0)
 	pay := alAt(job, 3)
