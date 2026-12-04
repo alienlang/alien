@@ -6,7 +6,6 @@
 ;;; Env:
 ;;;   COMPILER=build/alien-compiler
 ;;;   ALIEN=build/alien
-;;;   AIR_M5A_PARITY_SOURCE=auto|offline|origin/arm64 (default: auto)
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -24,16 +23,6 @@
 ;; Combine captured stdout and stderr from an exec-cmd result vector.
 (def- combined-out (res)
   (cat (at res 1) (at res 2)))
-
-;; Return the first line of text (up to the first LF, stripping a preceding CR), matching `head -n 1`.
-(def- first-line (text)
-  (let ((nl (bytes-find-byte text 0 10)))
-    (if (fx< nl 0)
-      text
-      (let ((end (if (and (fx> nl 0) (fx= (byte text (fx- nl 1)) 13))
-                   (fx- nl 1)
-                   nl)))
-        (sub text 0 end)))))
 
 ;; Compare two regular files byte-for-byte directly without xa-try for safe use inside with-temp-dir.
 (def- files-equal-raw (p1 p2) !fs-ro
@@ -79,13 +68,13 @@
         nil)
       (check-a64-elf-hdr a64))))
 
-;; Compile and run src on both x86-64 --backend elf and --target aarch64-linux under qemu-aarch64, returning #(ok elf-rc a64-rc elf-out a64-out elf-err a64-err).
+;; Compile and run src on x86-64 and on --target aarch64-linux under qemu-aarch64, returning #(ok elf-rc a64-rc elf-out a64-out elf-err a64-err).
 (def- diff-m5a (w comp alien qemu name src gc-args) (!io !fs !exec)
   (let* ((aln (cat w "/" name ".aln"))
          (elf (cat w "/" name ".elf"))
          (a64 (cat w "/" name ".a64"))
          (_w (write-file aln (cat src "\n")))
-         (c1 (sh/exec-cmd (list alien "--compiler" comp "--backend" "elf" "--file" aln "--out-elf" elf) "")))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "--file" aln "--out-elf" elf) "")))
     (if (not (fx= (at c1 0) 0))
       (progn
         (print (cat "FAIL: " name " x86-64 compile failed (rc=" (str (at c1 0)) "): " (combined-out c1)))
@@ -128,16 +117,16 @@
                (t
                 (vec t elf-rc a64-rc elf-out a64-out elf-err a64-err))))))))))
 
-;; Compile src on oracle-backend and aarch64-linux, asserting exit 1, exact AArch64 stderr line, and matching oracle stderr.
-(def- diff-m5a-err (w comp alien qemu name expected-err src oracle-backend) (!io !fs !exec)
+;; Compile src on x86-64 and aarch64-linux, asserting exit 1, exact AArch64 stderr line, and matching x86-64 stderr.
+(def- diff-m5a-err (w comp alien qemu name expected-err src) (!io !fs !exec)
   (let* ((aln (cat w "/" name ".aln"))
          (elf (cat w "/" name ".elf"))
          (a64 (cat w "/" name ".a64"))
          (_w (write-file aln (cat src "\n")))
-         (c1 (sh/exec-cmd (list alien "--compiler" comp "--backend" oracle-backend "--file" aln "--out-elf" elf) "")))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "--file" aln "--out-elf" elf) "")))
     (if (not (fx= (at c1 0) 0))
       (progn
-        (print (cat "FAIL: " name " oracle compile failed (rc=" (str (at c1 0)) "): " (combined-out c1)))
+        (print (cat "FAIL: " name " x86-64 compile failed (rc=" (str (at c1 0)) "): " (combined-out c1)))
         nil)
       (let ((c2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "--file" aln "--out-elf" a64) "")))
         (cond
@@ -467,52 +456,31 @@
          nil)
         (t (check-offline-fixtures-nonempty parity-dir (cdr names)))))))
 
-;; Run check 10: resolve parity mode (origin/arm64 vs offline), verify manifest and 1:1 fixture integrity, returning #(ok pass-cnt mode label git-bin).
-(def- step-validate-parity-source (parity-src-mode pass-cnt) (!io !fs-ro !exec)
-  (let* ((git-bin (sh/which "git"))
-         (has-origin (and (not (null git-bin))
-                          (fx= (at (sh/exec-cmd (list git-bin "rev-parse" "--verify" "origin/arm64") "") 0) 0)))
-         (parity-mode (cond
-                        ((equal parity-src-mode "auto") (if has-origin "origin/arm64" "offline"))
-                        ((or (equal parity-src-mode "origin/arm64") (equal parity-src-mode "offline")) parity-src-mode)
-                        (t nil))))
-    (cond
-      ((null parity-mode)
-       (print (cat "FAIL: invalid AIR_M5A_PARITY_SOURCE='" parity-src-mode "' (expected auto, offline, or origin/arm64)"))
-       (vec nil pass-cnt nil nil git-bin))
-      ((equal parity-mode "origin/arm64")
-       (if (not has-origin)
-         (progn
-           (print "FAIL: origin/arm64 git branch not found (requested AIR_M5A_PARITY_SOURCE=origin/arm64)")
-           (vec nil pass-cnt nil nil git-bin))
-         (vec t (fx+ pass-cnt 1) "origin/arm64" "origin/arm64 source programs" git-bin)))
-      (t
-       (let* ((parity-dir "tests/air_m5a_parity")
-              (manifest (cat parity-dir "/MANIFEST.txt"))
-              (label (if has-origin
-                       "fresh offline parity replacements (offline mode)"
-                       "fresh offline parity replacements (origin/arm64 absent)"))
-              (expected (parity-expected-names)))
-         (cond
-           ((not (sh/file-p manifest))
-            (print (cat "FAIL: missing offline parity manifest " manifest))
-            (vec nil pass-cnt nil nil git-bin))
-           (t
-            (let* ((m-lines (parse-manifest-lines (s/split-lines (read-file manifest)) nil))
-                   (exp-files (build-expected-parity-files expected (list "MANIFEST.txt")))
-                   (act-files (if (sh/dir-p parity-dir)
-                                (filter-dir-entries (sys-readdir parity-dir) nil)
-                                nil)))
-              (cond
-                ((not (equal expected m-lines))
-                 (print (cat "FAIL: " manifest " case list does not match expected 34 parity cases"))
-                 (vec nil pass-cnt nil nil git-bin))
-                ((not (equal exp-files act-files))
-                 (print (cat "FAIL: " parity-dir " file set does not match MANIFEST.txt 1:1 (missing or orphan files)"))
-                 (vec nil pass-cnt nil nil git-bin))
-                ((not (check-offline-fixtures-nonempty parity-dir expected))
-                 (vec nil pass-cnt nil nil git-bin))
-                (t (vec t (fx+ pass-cnt 1) "offline" label git-bin)))))))))))
+;; Run check 10: verify the offline parity manifest and 1:1 fixture integrity, returning #(ok pass-cnt label).
+(def- step-validate-parity-source (pass-cnt) (!io !fs-ro !exec)
+  (let* ((parity-dir "tests/air_m5a_parity")
+         (manifest (cat parity-dir "/MANIFEST.txt"))
+         (label "offline parity fixtures")
+         (expected (parity-expected-names)))
+    (if (not (sh/file-p manifest))
+      (progn
+        (print (cat "FAIL: missing offline parity manifest " manifest))
+        (vec nil pass-cnt nil))
+      (let* ((m-lines (parse-manifest-lines (s/split-lines (read-file manifest)) nil))
+             (exp-files (build-expected-parity-files expected (list "MANIFEST.txt")))
+             (act-files (if (sh/dir-p parity-dir)
+                          (filter-dir-entries (sys-readdir parity-dir) nil)
+                          nil)))
+        (cond
+          ((not (equal expected m-lines))
+           (print (cat "FAIL: " manifest " case list does not match expected 34 parity cases"))
+           (vec nil pass-cnt nil))
+          ((not (equal exp-files act-files))
+           (print (cat "FAIL: " parity-dir " file set does not match MANIFEST.txt 1:1 (missing or orphan files)"))
+           (vec nil pass-cnt nil))
+          ((not (check-offline-fixtures-nonempty parity-dir expected))
+           (vec nil pass-cnt nil))
+          (t (vec t (fx+ pass-cnt 1) label)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Step 6: Live qemu-aarch64 execution of CLI smoke, hex ELF, and 4 raw ELFs
@@ -777,12 +745,12 @@
 ;; Step 11: Runtime error parity tests
 ;; ---------------------------------------------------------------------------
 
-;; Run a list of #(name expected-err src oracle-backend) error-parity cases via diff-m5a-err.
+;; Run a list of #(name expected-err src) error-parity cases via diff-m5a-err.
 (def- run-err-cases (w comp alien qemu cases pass-cnt) (!io !fs !exec)
   (if (null cases)
     pass-cnt
     (let ((c (car cases)))
-      (if (not (diff-m5a-err w comp alien qemu (at c 0) (at c 1) (at c 2) (at c 3)))
+      (if (not (diff-m5a-err w comp alien qemu (at c 0) (at c 1) (at c 2)))
         nil
         (run-err-cases w comp alien qemu (cdr cases) (fx+ pass-cnt 1))))))
 
@@ -790,13 +758,13 @@
 (def- step-runtime-errors (w comp alien qemu pass-cnt) (!io !fs !exec)
   (run-err-cases w comp alien qemu
     (list
-      (vec "err_int" "LispError: Expected integer" "(def id (x) x) (print (+ 1 (id \"x\")))" "elf")
-      (vec "err_div0" "LispError: Division by zero" "(def id (x) x) (print (fx/ 7 (id 0)))" "elf")
-      (vec "err_pair" "LispError: Expected pair" "(def id (x) x) (print (car (id 123)))" "air")
-      (vec "err_oob_str" "LispError: Index out of bounds" "(def id (x) x) (print (byte \"ab\" (id 5)))" "elf")
-      (vec "err_oob_vec" "LispError: Index out of bounds" "(def id (x) x) (print (vec-ref (vec 1 2) (id -3)))" "elf")
-      (vec "err_len_type" "LispError: len expects str, vec, map, slice, or list, got integer" "(def id (x) x) (print (len (id 42)))" "elf")
-      (vec "err_user" "LispError: boom 42" "(print (error \"boom\" 42))" "elf"))
+      (vec "err_int" "LispError: Expected integer" "(def id (x) x) (print (+ 1 (id \"x\")))")
+      (vec "err_div0" "LispError: Division by zero" "(def id (x) x) (print (fx/ 7 (id 0)))")
+      (vec "err_pair" "LispError: Expected pair" "(def id (x) x) (print (car (id 123)))")
+      (vec "err_oob_str" "LispError: Index out of bounds" "(def id (x) x) (print (byte \"ab\" (id 5)))")
+      (vec "err_oob_vec" "LispError: Index out of bounds" "(def id (x) x) (print (vec-ref (vec 1 2) (id -3)))")
+      (vec "err_len_type" "LispError: len expects str, vec, map, slice, or list, got integer" "(def id (x) x) (print (len (id 42)))")
+      (vec "err_user" "LispError: boom 42" "(print (error \"boom\" 42))"))
     pass-cnt))
 
 ;; ---------------------------------------------------------------------------
@@ -853,70 +821,8 @@
           (fx+ p1 1))))))
 
 ;; ---------------------------------------------------------------------------
-;; Step 13: 34-program AArch64 parity suite (origin/arm64 or offline fixtures)
+;; Step 13: 34-program AArch64 parity suite (offline fixtures)
 ;; ---------------------------------------------------------------------------
-
-;; Collect lines from a matched `(def <name> ` start until the first blank line or EOF, matching sed `/^start/,/^$/p`.
-(def- collect-until-blank (lines acc)
-  (if (null lines)
-    (bytes-concat (reverse acc))
-    (let ((ln (car lines)))
-      (if (fx= (len ln) 0)
-        (bytes-concat (reverse (cons "\n" acc)))
-        (collect-until-blank (cdr lines) (cons "\n" (cons ln acc)))))))
-
-;; Locate a line starting with prefix in lines and extract its block through the next blank line.
-(def- extract-def-block-loop (lines prefix)
-  (cond
-    ((null lines) "")
-    ((s/starts-with (car lines) prefix) (collect-until-blank lines nil))
-    (t (extract-def-block-loop (cdr lines) prefix))))
-
-;; Extract a single top-level `(def <name> ` definition block from file-path up to its trailing blank line.
-(def- extract-def-block (file-path def-name) !fs-ro
-  (let* ((txt (read-file file-path))
-         (lines (s/split-lines txt)))
-    (extract-def-block-loop lines (cat "(def " def-name " "))))
-
-;; Return the helper preamble required by specific origin/arm64 fixtures.
-(def- origin-arm64-preamble (fx-name helpers)
-  (cond
-    ((equal fx-name "string-scanner") (at helpers 0))
-    ((equal fx-name "list-source") (at helpers 1))
-    ((equal fx-name "list-constructor") (at helpers 2))
-    ((equal fx-name "numeric-compare") (at helpers 3))
-    ((equal fx-name "polymorphic-reads") (at helpers 4))
-    (t "")))
-
-;; Execute all 34 origin/arm64 parity fixtures under qemu-aarch64 vs x86-64 --backend elf.
-(def- run-origin-arm64-loop (w comp alien qemu git-bin helpers names pass-cnt arm64-cnt) (!io !fs !exec)
-  (if (null names)
-    (vec t pass-cnt arm64-cnt)
-    (let* ((fx-name (car names))
-           (g-res (sh/exec-cmd (list git-bin "show" (cat "origin/arm64:tests/arm64/" fx-name ".aln")) "")))
-      (if (not (fx= (at g-res 0) 0))
-        (progn
-          (print (cat "FAIL: git show origin/arm64:tests/arm64/" fx-name ".aln failed (rc=" (str (at g-res 0)) ")"))
-          (vec nil pass-cnt arm64-cnt))
-        (let* ((src (cat (origin-arm64-preamble fx-name helpers) (at g-res 1)))
-               (res (diff-m5a w comp alien qemu (cat "a64_" fx-name) src (list "--gc-size" "65536"))))
-          (if (not (at res 0))
-            (vec nil pass-cnt arm64-cnt)
-            (let* ((a64-rc (at res 2))
-                   (elf-err (at res 5))
-                   (a64-err (at res 6)))
-              (if (and (not (fx= a64-rc 0))
-                       (or (not (equal fx-name "error-branches"))
-                           (not (fx= a64-rc 1))
-                           (fx= (len elf-err) 0)
-                           (fx= (len a64-err) 0)
-                           (not (equal (first-line elf-err) (first-line a64-err)))))
-                (progn
-                  (print (cat "FAIL: origin/arm64 fixture " fx-name " exited " (str a64-rc) " unexpectedly or stderr mismatch"))
-                  (print (cat "  elf err: " elf-err))
-                  (print (cat "  a64 err: " a64-err))
-                  (vec nil pass-cnt arm64-cnt))
-                (run-origin-arm64-loop w comp alien qemu git-bin helpers (cdr names) (fx+ pass-cnt 1) (fx+ arm64-cnt 1))))))))))
 
 ;; Execute all 34 offline parity fixtures in tests/air_m5a_parity/ verifying rc=0, empty stderr, and exact .expected match.
 (def- run-offline-parity-loop (w comp alien qemu parity-dir names pass-cnt arm64-cnt) (!io !fs !exec)
@@ -952,24 +858,10 @@
             (t
              (run-offline-parity-loop w comp alien qemu parity-dir (cdr names) (fx+ pass-cnt 1) (fx+ arm64-cnt 1)))))))))
 
-;; Run checks 35-68: execute the full 34-program parity suite in either origin/arm64 or offline mode, returning #(ok pass-cnt arm64-cnt).
-(def- step-parity-suite (w comp alien qemu parity-mode git-bin pass-cnt) (!io !fs !exec)
+;; Run checks 35-68: execute the full 34-program offline parity suite, returning #(ok pass-cnt arm64-cnt).
+(def- step-parity-suite (w comp alien qemu pass-cnt) (!io !fs !exec)
   (let* ((names (parity-expected-names))
-         (res (if (equal parity-mode "origin/arm64")
-                (let* ((scan-h (s/replace-all (extract-def-block "src/xa_stdlib.aln" "xa-std-scan-run")
-                                              "xa-std-scan-run"
-                                              "scan-reader-run"))
-                       (list-h (extract-def-block "src/xa_ir_asm.aln" "xa-rev-prepend"))
-                       (case-h (extract-def-block "src/xa_comp_expr.aln" "xa-case-norm-datums"))
-                       (cmp-raw (cat (extract-def-block "src/xa_ir_asm.aln" "xa-str-cmp-rev")
-                                     (extract-def-block "src/xa_ir_asm.aln" "xa-str-cmp")))
-                       (cmp-h (s/replace-all (s/replace-all cmp-raw "xa-str-cmp(" "fixture-cmp-str (")
-                                             "xa-str-cmp "
-                                             "fixture-cmp-str "))
-                       (poly-h "(defstruct xa-cmod xcmcode xcmcold xcmdata xcmfuns xcmfunord xcmtops xcmlams xcmid xcmsyms xcmsymord xcmstrs xcmstrord xcmbigs xcmbigord xcmquos xcmpure xcmglobs xcmglobord xcmlocals xcmexports xcmprof xcmcaps xcminline xcmutbl xcmo2)\n")
-                       (helpers (vec scan-h list-h case-h cmp-h poly-h)))
-                  (run-origin-arm64-loop w comp alien qemu git-bin helpers names pass-cnt 0))
-                (run-offline-parity-loop w comp alien qemu "tests/air_m5a_parity" names pass-cnt 0))))
+         (res (run-offline-parity-loop w comp alien qemu "tests/air_m5a_parity" names pass-cnt 0)))
     (cond
       ((not (at res 0)) res)
       ((not (fx= (at res 2) 34))
@@ -1186,20 +1078,18 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Run the complete AIR-M5A selftest suite inside work directory w, returning 0 on pass or 1 on failure.
-(def- run-suite (w comp alien parity-src-mode) (!io !fs !exec)
+(def- run-suite (w comp alien) (!io !fs !exec)
   (let ((p1 (step-offline-cli w comp alien 0)))
     (if (null p1)
       1
       (let ((p2 (step-emit-raw-elfs w comp p1)))
         (if (null p2)
           1
-          (let ((par-info (step-validate-parity-source parity-src-mode p2)))
+          (let ((par-info (step-validate-parity-source p2)))
             (if (not (at par-info 0))
               1
               (let* ((p3 (at par-info 1))
-                     (parity-mode (at par-info 2))
-                     (parity-label (at par-info 3))
-                     (git-bin (at par-info 4))
+                     (parity-label (at par-info 2))
                      (qemu (sh/find-qemu-aarch64)))
                 (if (null qemu)
                   (progn
@@ -1220,7 +1110,7 @@
                               (let ((p7 (step-bcond-far w comp alien qemu p6)))
                                 (if (null p7)
                                   1
-                                  (let ((par-res (step-parity-suite w comp alien qemu parity-mode git-bin p7)))
+                                  (let ((par-res (step-parity-suite w comp alien qemu p7)))
                                     (if (not (at par-res 0))
                                       1
                                       (let* ((p8 (at par-res 1))
@@ -1239,10 +1129,9 @@
          (user-w (if (and (pairp args) (stringp (car args)) (fx> (len (car args)) 0))
                    (car args)
                    nil))
-         (env-map (sh/getenv-many (list "COMPILER" "ALIEN" "AIR_M5A_PARITY_SOURCE")))
+         (env-map (sh/getenv-many (list "COMPILER" "ALIEN")))
          (comp (env-or-default env-map "COMPILER" "build/alien-compiler"))
          (alien (env-or-default env-map "ALIEN" "build/alien"))
-         (parity-src-mode (env-or-default env-map "AIR_M5A_PARITY_SOURCE" "auto"))
          (asm-chk (tk/check-assembled ".")))
     (cond
       ((not (car asm-chk))
@@ -1259,7 +1148,7 @@
          (progn
            (print (cat "FAIL: failed to create work directory " user-w))
            1)
-         (run-suite user-w comp alien parity-src-mode)))
+         (run-suite user-w comp alien)))
       (t
        (sh/with-temp-dir "air-m5a-selftest"
-                         (lambda (w) (run-suite w comp alien parity-src-mode)))))))
+                         (lambda (w) (run-suite w comp alien)))))))

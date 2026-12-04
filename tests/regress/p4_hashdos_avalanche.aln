@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Regression test for H1 (keyed wymix avalanche string/slice/range/symbol hashing) and bytes-*-at offset error parity.
 
 ;; Select one of 6 printable ASCII characters sharing low nibble 0x1 (!, 1, A, Q, a, q).

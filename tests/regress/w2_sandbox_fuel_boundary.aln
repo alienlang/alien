@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Sandbox fuel accounting off-by-one: rt_sandbox_tick traps on (< fuel 0), so N ticks with fuel=N succeed and with fuel=N-1 fail.
 (def- mk-x64-tick-pkg (tick-addr jitvbase)
   (let* ((tbytes (bytes-concat
@@ -76,11 +76,11 @@
 
 (def xa-jit-compile-sandbox (forms symalist jitvbase caps)
   (let ((th (assoc "rt_sandbox_tick" symalist)))
-    (if (null th)
-      (error "missing rt_sandbox_tick in rt_jit_symtab")
-      (if (not (null (assoc "__xa_arch_a64" symalist)))
-        (mk-a64-tick-pkg (cdr th) jitvbase)
-        (mk-x64-tick-pkg (cdr th) jitvbase)))))
+    (cond
+      ((null th) (error "missing rt_sandbox_tick in rt_jit_symtab"))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tick-pkg (cdr th) jitvbase))
+      (t (mk-x64-tick-pkg (cdr th) jitvbase)))))
 
 (def main () !jit
   (list

@@ -4,10 +4,10 @@
 -- Mechanically proves two core runtime subsystems of Alien:
 --   Part A: 2-Generation Cheney Copying GC & Remembered-Set Write Barrier
 --           (`rt_gc_copy`, `rt_gc_cheney`, `rt_gc_minor`, `rt_gc_major`, `rt_rem_slot`
---            in `src/xa_rt_gc_io.aln`)
+--            in `src/xa_air_rt*.aln`)
 --   Part B: Persistent 32-Way Bitmap-Indexed HAMT
 --           (`rt_b_map_get`, `rt_b_map_put`, `rt_b_map_del`, `rt_b_map_merge`
---            in `src/xa_rt_prims.aln`)
+--            in `src/xa_air_rt_w1_data.aln`)
 
 namespace AlienGCHamtProofs
 
@@ -1473,7 +1473,7 @@ abbrev MAX_DEPTH : Nat := 13
 
 /-- Exact Alien bit-32 collision HNODE bitmap flag (`1 <<< 32 = 4294967296`,
     matching `rt_hnode_merge2`/`rt_map_find_pair`/`rt_hnode_put`/`rt_hnode_del`
-    in `src/xa_rt_prims.aln`). -/
+    in `src/xa_air_rt_w1_data.aln`). -/
 abbrev COLLISION_FLAG : Nat := 4294967296
 
 /-- Test whether an HNODE's 64-bit bitmap word carries bit-32 `COLLISION_FLAG`. -/
@@ -1604,7 +1604,7 @@ private theorem chunkAt_eq_of_hash64_eq {h₁ h₂ depth : Nat}
     chunkAt h₁ depth = chunkAt h₂ depth :=
   (samePathAt_13_iff_hash64_eq h₁ h₂).mpr heq depth hd
 
-/-- Persistent 32-way bitmap-indexed HAMT algebraic data type matching `src/xa_rt_prims.aln`:
+/-- Persistent 32-way bitmap-indexed HAMT algebraic data type matching `src/xa_air_rt_w1_data.aln`:
     - `empty`                : `nil` (empty map root)
     - `leaf h k v`           : single `(k . v)` cons-pair leaf
     - `collision bm h bucket`: bit-32 `COLLISION_FLAG` HNODE at depth 13 holding colliding `(k, v)` pairs
@@ -2117,7 +2117,7 @@ def makeTwoBranch (i₁ i₂ : Nat) (c₁ c₂ : Hamt K V) : Hamt K V :=
 
 /-- Split two distinct-key leaves into a minimal 64-bit trie subtree, falling back at
     `depth = 13` (`shift = 65`) to a bit-32 `COLLISION_FLAG = 4294967296` collision HNODE
-    (models `rt_hnode_merge2` in `src/xa_rt_prims.aln:1903-1960`). -/
+    (models `rt_hnode_merge2` in `src/xa_air_rt_w1_data.aln`). -/
 def splitLeaves (depth : Nat) (h₁ : Nat) (k₁ : K) (v₁ : V)
     (h₂ : Nat) (k₂ : K) (v₂ : V) : Hamt K V :=
   if _h : depth < MAX_DEPTH then

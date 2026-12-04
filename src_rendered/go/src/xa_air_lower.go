@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 782 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 789 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1239,16 +1239,147 @@ func xaAirLEmitF64(f any, st any) any {
 	return xaAirLEmit1("v", "val", "h.const", []any{[]any{alSym("imm-data"), alHead(dr)}}, alTail(dr))
 }
 
+// True when element x is a list headed by the reader's `__xa_vec_lit` vector-literal marker.
+func xaAirLVecLitHeadP(x any) bool {
+	return alAnd(
+		pairp(x),
+		func() any {
+			return alAnd(symbolp(alHead(x)), func() any { return xaAirLSymEq(alHead(x), "__xa_vec_lit") })
+		},
+	)
+}
+
+// Push every car of list spine x, then a non-nil improper tail, onto the element worklist.
+func xaAirLMlSpinePush(x any, work any) any {
+	if pairp(x) {
+		return xaAirLMlSpinePush(alTail(x), alCons(alHead(x), work))
+	} else if (x == nil) {
+		return work
+	} else {
+		return alCons(x, work)
+	}
+}
+
+// Push the elements of vector v from index i onto acc (the result is the element list reversed).
+func xaAirLMlVecRev(v any, i int64, acc any) any {
+	if (i >= alLen(v)) {
+		return acc
+	} else {
+		return xaAirLMlVecRev(v, alWrap((i + 1)), alCons(alVecRef(v, i), acc))
+	}
+}
+
+// Scan a worklist of element-position values for a `(__xa_vec_lit ...)` form inside pairs or vectors.
+func xaAirLHasVecLitLoop(work any) bool {
+	if (work == nil) {
+		return nil
+	} else {
+		x := alHead(work)
+		if alTruthy(xaAirLVecLitHeadP(x)) {
+			return true
+		} else if pairp(x) {
+			return xaAirLHasVecLitLoop(xaAirLMlSpinePush(x, alTail(work)))
+		} else if vecp(x) {
+			return xaAirLHasVecLitLoop(xaAirLMlVecRev(x, 0, alTail(work)))
+		} else {
+			return xaAirLHasVecLitLoop(alTail(work))
+		}
+	}
+}
+
+// Turn reversed elements into `(v e)` conversion items in source order ahead of work.
+func xaAirLMlPushRev(rev any, work any) any {
+	if (rev == nil) {
+		return work
+	} else {
+		return xaAirLMlPushRev(alTail(rev), alCons([]any{alSym("v"), alHead(rev)}, work))
+	}
+}
+
+// Pop n converted values from vals onto acc (restoring source order); returns (acc . remaining-vals).
+func xaAirLMlPop(n int64, vals any, acc any) any {
+	if (n <= 0) {
+		return alCons(acc, vals)
+	} else {
+		return xaAirLMlPop(alWrap((n - 1)), alTail(vals), alCons(alHead(vals), acc))
+	}
+}
+
+// Walk list spine x collecting its cars reversed and their count; returns (rev-cars n tail).
+func xaAirLMlSpine(x any, rev any, n int64) any {
+	if pairp(x) {
+		return xaAirLMlSpine(alTail(x), alCons(alHead(x), rev), alWrap((n + 1)))
+	} else {
+		return []any{rev, n, x}
+	}
+}
+
+// Iterative post-order rebuild: `(v x)` converts an element, `(w n)` pops n values into a vector and
+// `(l n tail?)` pops n cars (after the converted improper tail when tail? is set) into a list.
+func xaAirLMlLoop(work any, vals any) any {
+	if (work == nil) {
+		return alHead(vals)
+	} else {
+		it := alHead(work)
+		rest := alTail(work)
+		tag := alHead(it)
+		if alEq(tag, alSym("v")) {
+			x := nth(1, it)
+			if (alTruthy(xaAirLVecLitHeadP(x)) && alTruthy(xaAirProperListP(x))) {
+				return xaAirLMlLoop(
+					xaAirLMlPushRev(reverse(alTail(x)), alCons([]any{alSym("w"), xaListLen(alTail(x))}, rest)),
+					vals,
+				)
+			} else if pairp(x) {
+				sp := xaAirLMlSpine(x, nil, 0)
+				tl := nth(2, sp)
+				hasTl := (!(tl == nil))
+				rev := func() any { if alTruthy(hasTl) { return alCons(tl, alHead(sp)) }; return alHead(sp) }()
+				return xaAirLMlLoop(xaAirLMlPushRev(rev, alCons([]any{alSym("l"), nth(1, sp), hasTl}, rest)), vals)
+			} else if vecp(x) {
+				return xaAirLMlLoop(
+					xaAirLMlPushRev(xaAirLMlVecRev(x, 0, nil), alCons([]any{alSym("w"), alLen(x)}, rest)),
+					vals,
+				)
+			} else {
+				return xaAirLMlLoop(rest, alCons(x, vals))
+			}
+		} else if alEq(tag, alSym("w")) {
+			pr := xaAirLMlPop(nth(1, it), vals, nil)
+			return xaAirLMlLoop(rest, alCons(xaAirListToVec(alHead(pr)), alTail(pr)))
+		} else {
+			hasTl := nth(2, it)
+			tl := func() any { if alTruthy(hasTl) { return alHead(vals) }; return nil }()
+			vals1 := func() any { if alTruthy(hasTl) { return alTail(vals) }; return vals }()
+			pr := xaAirLMlPop(nth(1, it), vals1, tl)
+			return xaAirLMlLoop(rest, alCons(alHead(pr), alTail(pr)))
+		}
+	}
+}
+
+// Materialize every nested `(__xa_vec_lit ...)` form of quoted or vector literal data into a real vector (improper
+// pairs preserved) so module data, `--emit-air` text and alien-air-eval agree with native code; marker-free data is
+// returned unchanged.
+func xaAirLMaterializeVecLits(x any) any {
+	if alTruthy(xaAirLHasVecLitLoop([]any{x})) {
+		return xaAirLMlLoop([]any{[]any{alSym("v"), x}}, nil)
+	} else {
+		return x
+	}
+}
+
 // Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
 // formatting on giant literal tables) and emit an `h.const` referencing its label.
-func xaAirLEmitPairData(p any, st any) any {
+func xaAirLEmitPairData(p0 any, st any) any {
+	p := xaAirLMaterializeVecLits(p0)
 	dr := func() any { if alTruthy(xaAirLSmallSexpP(p, nil, 128)) { return xaAirLInternData("pair_", "pair", alCat("P:", xaStdFormatSexp(p)), p, st) }; return xaAirLAllocData("pair_", "pair", p, st) }()
 	return xaAirLEmit1("v", "val", "h.const", []any{[]any{alSym("imm-data"), alHead(dr)}}, alTail(dr))
 }
 
 // Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
 // referencing its label.
-func xaAirLEmitVecData(v any, st any) any {
+func xaAirLEmitVecData(v0 any, st any) any {
+	v := xaAirLMaterializeVecLits(v0)
 	dr := func() any { if alTruthy(xaAirLSmallSexpP(v, nil, 128)) { return xaAirLInternData("vec_", "vec", alCat("V:", xaStdFormatSexp(v)), v, st) }; return xaAirLAllocData("vec_", "vec", v, st) }()
 	return xaAirLEmit1("v", "val", "h.const", []any{[]any{alSym("imm-data"), alHead(dr)}}, alTail(dr))
 }
@@ -1922,11 +2053,10 @@ func xaAirLInferRetcntLoop(stk any, fnRetMap any, hasMv any, maxCnt any) any {
 		} else {
 			hn := symbolToString(alHead(e))
 			args := alTail(e)
-			if (alEqual(hn, "quote") || alEqual(hn, "lambda")) {
+			if (alEqual(hn, "quote") || alEqual(hn, "lambda") || alEqual(hn, "__xa_vec_lit")) {
 				nc := func() any { if (alEq(mode, alSym("tail")) && (maxCnt < 1)) { return 1 }; return maxCnt }()
 				return xaAirLInferRetcntLoop(rem, fnRetMap, hasMv, nc)
-			} else if (alEqual(hn, "__xa_vec_lit") ||
-				alEqual(hn, "__xa_while") ||
+			} else if (alEqual(hn, "__xa_while") ||
 				alEqual(hn, "__xa_raw_f64_struct") ||
 				alEqual(hn, "__xa_raw_f64_ref") ||
 				alEqual(hn, "__xa_raw_i64_struct") ||
@@ -2275,10 +2405,9 @@ func xaAirLExprCanMvLoop(stk any, mvSet any, fnRetMap any) any {
 		} else {
 			hn := symbolToString(alHead(e))
 			args := alTail(e)
-			if (alEqual(hn, "quote") || alEqual(hn, "lambda")) {
+			if (alEqual(hn, "quote") || alEqual(hn, "lambda") || alEqual(hn, "__xa_vec_lit")) {
 				return xaAirLExprCanMvLoop(rem, mvSet, fnRetMap)
-			} else if (alEqual(hn, "__xa_vec_lit") ||
-				alEqual(hn, "__xa_while") ||
+			} else if (alEqual(hn, "__xa_while") ||
 				alEqual(hn, "__xa_raw_f64_struct") ||
 				alEqual(hn, "__xa_raw_f64_ref") ||
 				alEqual(hn, "__xa_raw_i64_struct") ||
@@ -2900,51 +3029,6 @@ func xaAirLValidateThreadSteps(steps any) any {
 			return xaAirErr("air-lower: invalid ->> step")
 		}
 	}
-}
-
-// Iteratively fold nested `__xa_vec_lit` and quoted constants into a compile-time vector when all
-// elements are constant.
-func xaAirLConstVecLoop(stk any) any {
-	if (stk == nil) {
-		return nil
-	} else {
-		fr := alHead(stk)
-		rem := alTail(stk)
-		todo := alHead(fr)
-		acc := alTail(fr)
-		if (todo == nil) {
-			v := xaAirListToVec(reverse(acc))
-			if (rem == nil) {
-				return alCons(true, v)
-			} else {
-				pfr := alHead(rem)
-				return xaAirLConstVecLoop(alCons(alCons(alHead(pfr), alCons(v, alTail(pfr))), alTail(rem)))
-			}
-		} else {
-			e := alHead(todo)
-			rest := alTail(todo)
-			if ((e == nil) || alEq(e, true) || numberp(e) || f64p(e) || stringp(e) || vecp(e)) {
-				return xaAirLConstVecLoop(alCons(alCons(rest, alCons(e, acc)), rem))
-			} else if (pairp(e) && alTruthy(xaAirProperListP(e)) && symbolp(alHead(e))) {
-				hn := symbolToString(alHead(e))
-				args := alTail(e)
-				if (alEqual(hn, "quote") && (xaListLen(args) == 1)) {
-					return xaAirLConstVecLoop(alCons(alCons(rest, alCons(alHead(args), acc)), rem))
-				} else if alEqual(hn, "__xa_vec_lit") {
-					return xaAirLConstVecLoop(alCons(alCons(args, nil), alCons(alCons(rest, acc), rem)))
-				} else {
-					return nil
-				}
-			} else {
-				return nil
-			}
-		}
-	}
-}
-
-// Attempt to evaluate a `__xa_vec_lit` element list as a compile-time constant vector, or return nil if dynamic.
-func xaAirLConstVecElems(xs any) any {
-	return xaAirLConstVecLoop([]any{alCons(xs, nil)})
 }
 
 // Lower a `quote` datum into an `h.const` immediate or interned module data reference.
@@ -5325,7 +5409,7 @@ func xaAirLDirectCalleeP(s any, env any, fnSigs any) any {
 	)
 }
 
-// Format a compile-time call arity mismatch error matching legacy compiler wording.
+// Format a compile-time call arity mismatch error.
 func xaAirLArityErr(name any, lo any, hi any, argc any) any {
 	return xaAirErr(
 		alCat("Arity mismatch: ", alCat(name, alCat(" expects ", alCat(func() any {
@@ -5622,7 +5706,7 @@ func xaAirLScanSetqLoop(stk any, acc any) any {
 		} else {
 			hn := symbolToString(alHead(e))
 			args := alTail(e)
-			if (alEqual(hn, "quote") || alEqual(hn, "lambda")) {
+			if (alEqual(hn, "quote") || alEqual(hn, "lambda") || alEqual(hn, "__xa_vec_lit")) {
 				return xaAirLScanSetqLoop(rem, acc)
 			} else if alEqual(hn, "__xa_setq") {
 				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return symbolToString(alHead(args)) }; return nil }()
@@ -5726,7 +5810,7 @@ func xaAirLCollectMkeysLoop(stk any, env any, seen any, accRev any) any {
 		} else {
 			hn := symbolToString(alHead(e))
 			args := alTail(e)
-			if (alEqual(hn, "quote") || alEqual(hn, "lambda")) {
+			if (alEqual(hn, "quote") || alEqual(hn, "lambda") || alEqual(hn, "__xa_vec_lit")) {
 				return xaAirLCollectMkeysLoop(rem, env, seen, accRev)
 			} else if alEqual(hn, "__xa_setq") {
 				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return symbolToString(alHead(args)) }; return nil }()
@@ -5840,7 +5924,7 @@ func xaAirLFreeVarsLoop(stk any, env any, st any, seen any, accRev any) any {
 		} else {
 			hn := symbolToString(alHead(e))
 			args := alTail(e)
-			if alEqual(hn, "quote") {
+			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 				return xaAirLFreeVarsLoop(rem, env, st, seen, accRev)
 			} else if alEqual(hn, "lambda") {
 				if ((args == nil) || (!alTruthy(xaAirProperListP(alHead(args))))) {
@@ -6473,7 +6557,7 @@ func xaAirLKnownStructMap(kst any, env any, acc any) any {
 }
 
 // Map `(pname uniq base)` unique (`!T`) parameter entries through the entry environment to ownership entries at arena
-// depth 0 (the legacy `__u:<param>` seeds).
+// depth 0 (the `__u:<param>` seeds).
 func xaAirLUniqParamMap(kst any, env any, acc any) any {
 	if (kst == nil) {
 		return acc
@@ -8208,13 +8292,8 @@ func xaAirLEvalCall(expr any, env any, inTail any, wantMv any, kstk any, st any)
 					return xaAirLReturn([]any{alSym("ok"), alHead(qr)}, inTail, wantMv, kstk, alTail(qr))
 				}
 			} else if alEqual(hn, "__xa_vec_lit") {
-				cv := xaAirLConstVecElems(args)
-				if (!(cv == nil)) {
-					r := xaAirLEmitVecData(alTail(cv), st)
-					return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
-				} else {
-					return xaAirLEvalArgs(args, env, alSym("prim-h"), []any{"h.vec.new", inTail, wantMv}, kstk, st)
-				}
+				r := xaAirLEmitVecData(xaAirListToVec(args), st)
+				return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 			} else if alEqual(hn, "__xa_uniq") {
 				if (argc < 2) {
 					return xaAirLCont([]any{alSym("err"), "air-lower: malformed __xa_uniq"}, kstk, st)
@@ -8840,7 +8919,7 @@ func xaAirLUniqPend(st any, v any, base any) any {
 	)
 }
 
-// Track unique ownership through a lexical binding of `nm` to `v`, mirroring the legacy `__u:` entries: binding a
+// Track unique ownership through a lexical binding of `nm` to `v`, mirroring the `__u:` entries: binding a
 // pending `__xa_uniq` result makes `nm` its owner; any other binding of `nm` to `v` drops a stale ownership.
 func xaAirLUniqBind(st any, nm any, v any) any {
 	fb := xaAirLStFbip(st)
@@ -13360,7 +13439,7 @@ func xaAirLCwEvList(e any, env any, ks any, vs any, ctx any) any {
 				ctx,
 			)
 		} else if alEqual(hn, "__xa_vec_lit") {
-			return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), argc, "vec"}, ks)), vs, ctx)
+			return xaAirLCwRun(ks, alCons("vec", vs), ctx)
 		} else if alEqual(hn, "__xa_uniq") {
 			if (argc >= 2) {
 				return xaAirLCwEv(nth(1, args), env, ks, vs, ctx)
@@ -14652,7 +14731,7 @@ func xaAirLRccUsesOkP(stk any, p any, rraw any, fpar any, pm any, fnSigs any) an
 			cls := xaAirLRccF64OpClass(hn, fnSigs)
 			return xaAirLRccUsesOkP(
 				func() any {
-					if alEqual(hn0, "quote") {
+					if (alEqual(hn0, "quote") || alEqual(hn0, "__xa_vec_lit")) {
 						return rem
 					} else if alEqual(hn0, "if") {
 						if pairp(args) {

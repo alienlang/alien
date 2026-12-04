@@ -61,25 +61,25 @@
          "bare -- still accepted"
          f1)))
 
-;; Check that one AIR M4 backend accepts each instrumentation flag and writes an executable ELF per flag.
-(def run-m4-out-elf-flags (alien comp io-aln tdir backend flags env-base fail) (!io !fs-ro !exec)
+;; Check that one target accepts each instrumentation flag and writes an executable ELF per flag.
+(def run-out-elf-flags (alien comp io-aln tdir target flags env-base fail) (!io !fs-ro !exec)
   (if (null flags)
     fail
     (let* ((flag (car flags))
            (fargs (if (equal flag "--trace") (list flag "main") (list flag)))
-           (m4-out (sh/path-join tdir (cat "m4_" backend (s/replace-all flag "-" "_"))))
-           (argv (append (list alien "--file" io-aln "--compiler" comp "--backend" backend)
-                         (append fargs (list "--out-elf" m4-out))))
+           (out (sh/path-join tdir (cat "oe_" target (s/replace-all flag "-" "_"))))
+           (argv (append (list alien "--file" io-aln "--compiler" comp "--target" target)
+                         (append fargs (list "--out-elf" out))))
            (r (sh/exec-env env-base argv ""))
-           (ok (and (fx= (at r 0) 0) (sh/exec-p m4-out)))
-           (f1 (chk ok (cat backend " accepts " flag) fail)))
-      (run-m4-out-elf-flags alien comp io-aln tdir backend (cdr flags) env-base f1))))
+           (ok (and (fx= (at r 0) 0) (sh/exec-p out)))
+           (f1 (chk ok (cat target " accepts " flag) fail)))
+      (run-out-elf-flags alien comp io-aln tdir target (cdr flags) env-base f1))))
 
-;; Run AIR M4 --out-elf instrumentation-flag acceptance checks across air-m4a and air-m4b.
-(def run-m4-out-elf-group (alien comp io-aln tdir env-base fail) (!io !fs-ro !exec)
+;; Run group 3: --out-elf instrumentation-flag acceptance checks on x86-64 and AArch64.
+(def run-out-elf-group (alien comp io-aln tdir env-base fail) (!io !fs-ro !exec)
   (let* ((flags (list "--trace" "--profile" "--profile-json" "--check-contracts"))
-         (f1 (run-m4-out-elf-flags alien comp io-aln tdir "air-m4a" flags env-base fail)))
-    (run-m4-out-elf-flags alien comp io-aln tdir "air-m4b" flags env-base f1)))
+         (f1 (run-out-elf-flags alien comp io-aln tdir "x86-64-linux" flags env-base fail)))
+    (run-out-elf-flags alien comp io-aln tdir "aarch64-linux" flags env-base f1)))
 
 ;; Run standalone native verifier theorem check (`--verify-native --json`).
 (def run-verify-native-group (alien tdir env-base fail) (!io !fs !exec)
@@ -211,57 +211,17 @@
                     "--discover-macros" clean) "")))
     (chk (fx= (at tuned 0) 0) "fmt accepts tuning flags with a discovery mode and input" f3)))
 
-;; Reject an assembly destination in every mode that cannot produce GAS, before touching any outputs.
+;; The GAS --out-s destination went away with the legacy backend: it must be rejected before touching any outputs.
 (def run-out-s-group (alien io-aln tdir env-base fail) (!io !fs-ro !exec)
   (let* ((out (sh/path-join tdir "requested assembly.s"))
          (bin (sh/path-join tdir "assembly probe.elf"))
-         (cache (sh/path-join tdir "assembly cache"))
-         (daemon (sh/path-join tdir "assembly daemon"))
-         (assemble (sh/path-join tdir "assembly-only"))
-         (no-compiler (sh/path-join tdir "nonexistent compiler"))
-         (args (list alien "--out-elf" bin "--out-s" out "--json"))
-         (src (list "--file" io-aln))
-         (gas (append src (list "--backend" "gas")))
-         (need-gas "--out-s requires --backend gas on x86-64 without XAO caching")
-         (f1 (run-rejected-options args
-               (list (cons src need-gas)
-                     (cons (append gas (list "--target" "aarch64-linux")) need-gas)
-                     (cons (append gas (list "--xao-cache" cache)) need-gas)
-                     (cons (append gas (list "--auto-xao")) "--auto-xao cannot be combined with --out-s"))
-               1 1 env-base fail))
-         (f2 (run-rejected-options (append args (list "--backend" "gas"))
-               (list (cons (append src (list "--render" "compact")) need-gas)
-                     (cons (append src (list "--lean")) need-gas)
-                     (cons (append src (list "--verify")) need-gas)
-                     (cons (append src (list "--verify-native")) need-gas)
-                     (cons (append src (list "--fmt-check")) need-gas)
-                     (cons (append src (list "--expand-macros")) need-gas)
-                     (cons (append src (list "--emit-air")) need-gas)
-                     (cons (append src (list "--emit-air-l")) need-gas)
-                     (cons (list "--jit-aln" io-aln) need-gas)
-                     (cons (list "--reader-self-test") need-gas)
-                     (cons (list "--setup-git-diff" "py" "--dry-run") need-gas)
-                     (cons (list "--eval-fast" "nil" "--daemon-dir" daemon) need-gas)
-                     (cons (list "--compile-daemon" "--compiler" no-compiler) need-gas)
-                     (cons (list "--daemon-start" "--daemon-dir" daemon "--compiler" no-compiler) need-gas)
-                     (cons (list "--daemon-stop" "--daemon-dir" daemon) need-gas)
-                     (cons (list "--daemon-status" "--daemon-dir" daemon) need-gas)
-                     (cons (list "--assemble" assemble) need-gas)
-                     (cons nil need-gas))
-               1 1 env-base f1))
-         (f3 (chk (not (or (sh/exists-p bin) (sh/exists-p out) (sh/exists-p cache) (sh/exists-p daemon) (sh/exists-p assemble)))
-                  "rejected --out-s combinations leave no outputs" f2))
-         (help (sh/exec-env env-base (list alien "--help") ""))
-         (f4 (chk (and (fx= (at help 0) 0)
-                       (s/contains (at help 1) "--out-s <path>")
-                       (s/contains (at help 1) "requires --backend gas on x86-64 without XAO caching"))
-                  "--help documents the --out-s constraints" f3)))
-    (if (or (null (sh/sys-which "as")) (null (sh/sys-which "ld")))
-      (progn
-        (print "[SKIP] positive GAS --out-s: as or ld not found")
-        f4)
-      (let ((r (sh/exec-env env-base (append args gas) "")))
-        (chk (and (fx= (at r 0) 0) (sh/exec-p bin) (sh/exists-p out)) "GAS publishes the requested assembly and ELF" f4)))))
+         (r (sh/exec-env env-base (list alien "--file" io-aln "--out-elf" bin "--out-s" out) ""))
+         (f1 (chk (and (not (fx= (at r 0) 0)) (s/contains (combined-out r) "unknown argument: --out-s"))
+                  "rejects the removed --out-s flag" fail))
+         (help (sh/exec-env env-base (list alien "--help") "")))
+    (chk (and (not (sh/exists-p bin)) (not (sh/exists-p out))
+              (fx= (at help 0) 0) (not (s/contains (at help 1) "--out-s")))
+         "the removed --out-s leaves no outputs and is absent from --help" f1)))
 
 ;; Source selections are mutually exclusive before even a non-compile mode can ignore them.
 (def run-input-selection-group (alien source tdir env-base fail) (!io !fs !exec)
@@ -345,26 +305,21 @@
          "alien-fuzz / alien-ir-verify do not exec CWD build/ binaries"
          fail)))
 
-;; Check one AIR M4 backend honours --check-contracts, --trace, and --profile end to end with `--run main`.
-(def run-m4-run-flags (alien m5-aln backend env-base fail) (!io !exec)
-  (let* ((rc (sh/exec-env env-base (list alien "--file" m5-aln "--check-contracts" "--backend" backend "--run" "main") ""))
+;; Run group 8: --check-contracts, --trace, and --profile are honoured end to end during `--run main`.
+(def run-run-flags-group (alien m5-aln env-base fail) (!io !exec)
+  (let* ((rc (sh/exec-env env-base (list alien "--file" m5-aln "--check-contracts" "--run" "main") ""))
          (f1 (chk (and (fx= (at rc 0) 0) (has-line-prefix (combined-out rc) "5"))
-                  (cat "--backend " backend " --check-contracts --run main")
+                  "--check-contracts --run main"
                   fail))
-         (rt (sh/exec-env env-base (list alien "--file" m5-aln "--trace" "main" "--backend" backend "--run" "main") ""))
+         (rt (sh/exec-env env-base (list alien "--file" m5-aln "--trace" "main" "--run" "main") ""))
          (f2 (chk (and (fx= (at rt 0) 0) (s/contains (combined-out rt) "TRACE {\"fn\":\"main\""))
-                  (cat "--backend " backend " --trace main --run main")
+                  "--trace main --run main"
                   f1))
-         (rp (sh/exec-env env-base (list alien "--file" m5-aln "--profile" "--backend" backend "--run" "main") ""))
+         (rp (sh/exec-env env-base (list alien "--file" m5-aln "--profile" "--run" "main") ""))
          (op (combined-out rp)))
     (chk (and (fx= (at rp 0) 0) (s/contains op "PROFILE_TOP:") (s/contains op "main calls=1"))
-         (cat "--backend " backend " --profile --run main")
+         "--profile --run main"
          f2)))
-
-;; Run group 8: air-m4a and air-m4b honour --check-contracts, --trace, and --profile during `--run main`.
-(def run-m4-run-group (alien m5-aln env-base fail) (!io !exec)
-  (let ((f1 (run-m4-run-flags alien m5-aln "air-m4a" env-base fail)))
-    (run-m4-run-flags alien m5-aln "air-m4b" env-base f1)))
 
 ;; Run group 9: duplicate top-level definitions and private def- scoping across build modes.
 (def run-manifest-dup-group (alien alien-link comp tdir env-base fail) (!io !fs !exec)
@@ -405,7 +360,7 @@
          "private def- per-file scope kept with --xao-cache"
          f4)))
 
-;; Run group 10: world-writable $HOME/.local/bin as/ld are never executed under `--backend gas`.
+;; Run group 10: a build never executes world-writable $HOME/.local/bin as/ld.
 (def run-home-ww-group (alien m5-aln tdir env-base fail) (!io !fs !exec)
   (let* ((fh (sh/path-join tdir "fh"))
          (lbin (sh/path-join fh ".local/bin"))
@@ -420,7 +375,7 @@
          (_w2 (write-file ld-p (cat "#!/bin/sh\ntouch -- " (sh-single-quote pwn-ld) "\nexit 1\n")))
          (_c2 (sh/chmod "777" ld-p))
          (env-fh (cons (cons "HOME" fh) env-base))
-         (_r (sh/exec-env env-fh (list alien "--backend" "gas" "--file" m5-aln "--run" "main") "")))
+         (_r (sh/exec-env env-fh (list alien "--file" m5-aln "--run" "main") "")))
     (chk (and (not (sh/exists-p pwn-as)) (not (sh/exists-p pwn-ld)))
          "world-writable $HOME/.local/bin as/ld not executed"
          fail)))
@@ -438,9 +393,9 @@
                     fail)))
       (check-bad-args-loop base (cdr bads) want-rc label-pfx env-base f1))))
 
-;; Check one compiled backend's runtime --args validation on malformed inputs and a commented single-list form.
-(def check-backend-args (alien args-aln tdir env-base backend fail) (!io !fs-ro !exec)
-  (let* ((is-a64 (equal backend "aarch64"))
+;; Check one compiled target's runtime --args validation on malformed inputs and a commented single-list form.
+(def check-target-args (alien args-aln tdir env-base target fail) (!io !fs-ro !exec)
+  (let* ((is-a64 (equal target "aarch64"))
          (qemu (if is-a64
                  (let ((q1 (sh/which "qemu-aarch64")))
                    (if (not (null q1)) q1 (sh/which "qemu-aarch64-static")))
@@ -449,19 +404,17 @@
       (progn
         (print "[SKIP] AArch64 runtime --args: qemu-aarch64 not found")
         fail)
-      (let* ((bin-p (sh/path-join tdir (cat "args-bin-" backend)))
-             (bcmd (if is-a64
-                     (list alien "--file" args-aln "--target" "aarch64-linux" "--out-elf" bin-p)
-                     (list alien "--file" args-aln "--backend" backend "--out-elf" bin-p)))
+      (let* ((bin-p (sh/path-join tdir (cat "args-bin-" target)))
+             (bcmd (list alien "--file" args-aln "--target" (cat target "-linux") "--out-elf" bin-p))
              (rb (sh/exec-env env-base bcmd "")))
         (if (not (fx= (at rb 0) 0))
-          (chk nil (cat "build " backend " argument fixture") fail)
+          (chk nil (cat "build " target " argument fixture") fail)
           (let* ((rcmd (if is-a64 (list qemu bin-p "--call" "take") (list bin-p "--call" "take")))
                  (f1 (check-bad-args-loop rcmd (list "(42) (43)" "(42 . 43)" "42") 1
-                                          (cat backend " runtime") env-base fail))
+                                          (cat target " runtime") env-base fail))
                  (rok (sh/exec-env env-base (append rcmd (list "--args" " (42) ; one argument")) ""))
                  (ok (and (fx= (at rok 0) 0) (equal (s/trim-right (at rok 1)) "42"))))
-            (chk ok (cat backend " runtime accepts one argument form") f1)))))))
+            (chk ok (cat target " runtime accepts one argument form") f1)))))))
 
 ;; Run group 12: unified --args validation across CLI, sandboxed JIT, AIR evaluator, and compiled runtimes.
 (def run-args-parity-group (alien air-eval tdir env-base fail) (!io !fs !exec)
@@ -497,9 +450,8 @@
           (chk (and (fx= (at rd 0) 0) (equal (s/trim-right (at rd 1)) "(1 . 2)"))
                "AIR evaluator accepts a nested dotted value" fa))
         (chk nil "emit AIR argument fixture" f7))
-      (check-backend-args alien args-aln tdir env-base "elf")
-      (check-backend-args alien args-aln tdir env-base "air-m4b")
-      (check-backend-args alien args-aln tdir env-base "aarch64"))))
+      (check-target-args alien args-aln tdir env-base "x86-64")
+      (check-target-args alien args-aln tdir env-base "aarch64"))))
 
 ;; Run group 13: security & lifecycle regressions (#1 symlink traversal/CWD, #7/#9 noexec mounts, #10 unlinked CWD, #11 setgid daemon-dir).
 (def run-audit-sec-group (alien alien-run comp m5-aln tdir env-base fail) (!io !fs !exec)
@@ -648,14 +600,14 @@
          ;; #10: unlinked CWD fails cleanly without uncaught LispError
          (r10a (sh/exec-env env-base
                  (list "/bin/sh" "-c"
-                       "d=\"$1/doomed1\"; mkdir -p -- \"$d\" && cd -- \"$d\" && rmdir -- \"$d\" && \"$2\" --json --file \"$3\" --bin rel_bin --out-s rel_s --backend gas"
+                       "d=\"$1/doomed1\"; mkdir -p -- \"$d\" && cd -- \"$d\" && rmdir -- \"$d\" && \"$2\" --json --file \"$3\" --bin rel_bin"
                        "_" sec-d alien m5-aln)
                  ""))
          (o10a (combined-out r10a))
          (f10a (chk (and (not (fx= (at r10a 0) 0))
                          (not (s/contains o10a "LispError"))
                          (s/contains o10a "\"ok\":false"))
-                    "#10a unlinked CWD --bin/--out-s exits cleanly without LispError"
+                    "#10a unlinked CWD --bin exits cleanly without LispError"
                     f-dd5))
          (r10b (sh/exec-env env-base
                  (list "/bin/sh" "-c"
@@ -1018,14 +970,14 @@
              (alien-eval (sh/path-join bin-dir "alien-eval"))
              (air-eval (sh/path-join bin-dir "alien-air-eval"))
              (f1 (run-group-1 alien io-aln env-base 0))
-             (f2 (run-m4-out-elf-group alien comp io-aln tdir env-base f1))
+             (f2 (run-out-elf-group alien comp io-aln tdir env-base f1))
              (f3 (run-verify-native-group alien tdir env-base f2))
              (f4 (run-caps-group alien io-aln env-base f3))
              (f5 (run-fmt-help-group alien alien-fmt alien-ir-verify io-aln tdir env-base f4))
              (f6 (run-fmt-inplace-group alien-fmt tdir env-base f5))
              (f7 (run-nogit-group alien tdir env-base f6))
              (f8 (run-cwd-build-group alien-fuzz alien-ir-verify io-aln tdir env-base f7))
-             (f9 (run-m4-run-group alien m5-aln env-base f8))
+             (f9 (run-run-flags-group alien m5-aln env-base f8))
              (f10 (run-manifest-dup-group alien alien-link comp tdir env-base f9))
              (f11 (run-home-ww-group alien m5-aln tdir env-base f10))
              (f12 (run-args-parity-group alien air-eval tdir env-base f11))

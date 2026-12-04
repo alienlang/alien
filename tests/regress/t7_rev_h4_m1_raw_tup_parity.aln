@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; H4 + M1: subtag-exact raw f64/i64 struct guards in typed lambdas and plain subtag-104 tuple guards across all backends.
 (struct t7r-pt (x f64) (y f64))
 (struct t7r-pt1 (x f64))

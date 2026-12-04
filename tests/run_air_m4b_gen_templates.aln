@@ -80,7 +80,7 @@
     (progn
       (write-file src (bytes-concat (list (splice all (car bounds) (cdr bounds) (stub-region)) "\n"
                                           (read-file (gen-source)))))
-      (tk/compile-aln comp "elf" nil src out))))
+      (tk/compile-aln comp "x86-64" nil src out))))
 
 ;; Generate a fresh region with the live compiler, returning (t . region) or (nil . message).
 (def generate (live tmp) (!fs-ro !exec)

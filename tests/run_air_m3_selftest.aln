@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_air_m3_selftest.aln -- End-to-end AIR Milestone 3 gate:
 ;;;   1. Optimizer unit self-test (xa-air-opt-selftest).
-;;;   2. Full-language differential suite (--backend elf vs --backend air):
+;;;   2. Full-language differential suite (-O1 vs -O2):
 ;;;      public_pvec_name, lambda_captures_nested, raw_structs_i64_f64,
 ;;;      actors_recv_match, profile_parity, and examples_parity (4 examples).
 ;;;   3. AIR self-compile fixed point (AIR-Stage-1 -> AIR-Stage-2 == AIR-Stage-3).
@@ -37,47 +37,47 @@
 (def selftest-ok-out-p (out)
   (or (equal out "t") (s/starts-with out "(t ")))
 
-;; Build an alien CLI compile argv list for backend, optional extra flags, input file, and output binary.
-(def alien-compile-argv (alien comp backend extra-flags src-path out-elf)
-  (append (list alien "--compiler" comp "--backend" backend)
+;; Build an alien CLI compile argv list for an optimization level (-O1/-O2), extra flags, input file, and output binary.
+(def alien-compile-argv (alien comp opt extra-flags src-path out-elf)
+  (append (list alien "--compiler" comp opt)
           (append extra-flags (list "--file" src-path "--out-elf" out-elf))))
 
-;; Compile src on both elf and air backends, assert identical rc and stdout bytes, returning (t . air-out) or (nil . "").
+;; Compile src at -O1 and -O2, assert identical rc and stdout bytes, returning (t . o2-out) or (nil . "").
 (def diff-air (w comp alien name src call-fn extra-flags) (!io !fs !exec)
   (let* ((aln (sh/path-join w (cat name ".aln")))
-         (elf-bin (sh/path-join w (cat name ".elf")))
-         (air-bin (sh/path-join w (cat name ".air.elf")))
+         (o1-bin (sh/path-join w (cat name ".o1")))
+         (o2-bin (sh/path-join w (cat name ".o2")))
          (_w (write-file aln (cat src "\n")))
-         (c-elf (sh/exec-cmd (alien-compile-argv alien comp "elf" extra-flags aln elf-bin) "")))
-    (if (not (fx= (at c-elf 0) 0))
+         (c-o1 (sh/exec-cmd (alien-compile-argv alien comp "-O1" extra-flags aln o1-bin) "")))
+    (if (not (fx= (at c-o1 0) 0))
       (progn
-        (print (cat "FAIL: " name " elf compile (rc=" (str (at c-elf 0)) "): "
-                    (s/rstrip-nl (cat (at c-elf 1) (at c-elf 2)))))
+        (print (cat "FAIL: " name " -O1 compile (rc=" (str (at c-o1 0)) "): "
+                    (s/rstrip-nl (cat (at c-o1 1) (at c-o1 2)))))
         (cons nil ""))
-      (let ((c-air (sh/exec-cmd (alien-compile-argv alien comp "air" extra-flags aln air-bin) "")))
-        (if (not (fx= (at c-air 0) 0))
+      (let ((c-o2 (sh/exec-cmd (alien-compile-argv alien comp "-O2" extra-flags aln o2-bin) "")))
+        (if (not (fx= (at c-o2 0) 0))
           (progn
-            (print (cat "FAIL: " name " air compile (rc=" (str (at c-air 0)) "): "
-                        (s/rstrip-nl (cat (at c-air 1) (at c-air 2)))))
+            (print (cat "FAIL: " name " -O2 compile (rc=" (str (at c-o2 0)) "): "
+                        (s/rstrip-nl (cat (at c-o2 1) (at c-o2 2)))))
             (cons nil ""))
-          (let* ((r-elf (sh/exec-cmd (list elf-bin "--call" call-fn) ""))
-                 (r-air (sh/exec-cmd (list air-bin "--call" call-fn) ""))
-                 (elf-rc (at r-elf 0))
-                 (air-rc (at r-air 0))
-                 (elf-out (at r-elf 1))
-                 (air-out (at r-air 1)))
+          (let* ((r-o1 (sh/exec-cmd (list o1-bin "--call" call-fn) ""))
+                 (r-o2 (sh/exec-cmd (list o2-bin "--call" call-fn) ""))
+                 (o1-rc (at r-o1 0))
+                 (o2-rc (at r-o2 0))
+                 (o1-out (at r-o1 1))
+                 (o2-out (at r-o2 1)))
             (cond
-              ((not (fx= elf-rc air-rc))
-               (print (cat "FAIL: " name " exit code mismatch (elf=" (str elf-rc) " air=" (str air-rc) ")"))
-               (print (cat "  elf err: " (s/rstrip-nl (at r-elf 2))))
-               (print (cat "  air err: " (s/rstrip-nl (at r-air 2))))
+              ((not (fx= o1-rc o2-rc))
+               (print (cat "FAIL: " name " exit code mismatch (o1=" (str o1-rc) " o2=" (str o2-rc) ")"))
+               (print (cat "  -O1 err: " (s/rstrip-nl (at r-o1 2))))
+               (print (cat "  -O2 err: " (s/rstrip-nl (at r-o2 2))))
                (cons nil ""))
-              ((not (equal elf-out air-out))
+              ((not (equal o1-out o2-out))
                (print (cat "FAIL: " name " stdout mismatch:"))
-               (print (cat "  elf: " (s/rstrip-nl elf-out)))
-               (print (cat "  air: " (s/rstrip-nl air-out)))
+               (print (cat "  -O1: " (s/rstrip-nl o1-out)))
+               (print (cat "  -O2: " (s/rstrip-nl o2-out)))
                (cons nil ""))
-              (t (cons t air-out)))))))))
+              (t (cons t o2-out)))))))))
 
 ;; Scan forward over ASCII digits starting at i and return the exclusive end index.
 (def scan-digits-end (txt i n)
@@ -108,25 +108,25 @@
         t
         (has-profile-json-line-p (cdr lines))))))
 
-;; Verify Step 2d: --profile and --profile-json stdout and fib-p call-count parity between elf and air.
+;; Verify Step 2d: --profile and --profile-json stdout and fib-p call-count parity between -O1 and -O2.
 (def check-profile-parity (w comp alien) (!io !fs !exec)
   (let* ((src-path (sh/path-join w "prof_test.aln"))
-         (elf-bin (sh/path-join w "prof_elf.elf"))
-         (air-bin (sh/path-join w "prof_air.elf"))
+         (o1-bin (sh/path-join w "prof_o1"))
+         (o2-bin (sh/path-join w "prof_o2"))
          (_w (write-file src-path
                (cat "(def fib-p (n)\n"
                     "  (if (<= n 1) n (+ (fib-p (- n 1)) (fib-p (- n 2)))))\n"
                     "(def run () (fib-p 10))\n")))
-         (ce (sh/exec-cmd (alien-compile-argv alien comp "elf" (list "--profile") src-path elf-bin) ""))
-         (ca (sh/exec-cmd (alien-compile-argv alien comp "air" (list "--profile") src-path air-bin) "")))
+         (ce (sh/exec-cmd (alien-compile-argv alien comp "-O1" (list "--profile") src-path o1-bin) ""))
+         (ca (sh/exec-cmd (alien-compile-argv alien comp "-O2" (list "--profile") src-path o2-bin) "")))
     (if (or (not (fx= (at ce 0) 0)) (not (fx= (at ca 0) 0)))
       (progn
         (print "FAIL: profile_parity compile failed")
         nil)
-      (let* ((pe (sh/exec-cmd (list elf-bin "--call" "run" "--profile") ""))
-             (pa (sh/exec-cmd (list air-bin "--call" "run" "--profile") ""))
-             (elf-calls (extract-fib-calls-loop (s/split-lines (at pe 2))))
-             (air-calls (extract-fib-calls-loop (s/split-lines (at pa 2)))))
+      (let* ((pe (sh/exec-cmd (list o1-bin "--call" "run" "--profile") ""))
+             (pa (sh/exec-cmd (list o2-bin "--call" "run" "--profile") ""))
+             (o1-calls (extract-fib-calls-loop (s/split-lines (at pe 2))))
+             (o2-calls (extract-fib-calls-loop (s/split-lines (at pa 2)))))
         (cond
           ((or (not (fx= (at pe 0) 0)) (not (fx= (at pa 0) 0)))
            (print "FAIL: profile_parity run failed")
@@ -134,16 +134,16 @@
           ((not (equal (at pe 1) (at pa 1)))
            (print "FAIL: profile_parity stdout mismatch")
            nil)
-          ((or (fx= (len elf-calls) 0) (equal elf-calls "0") (not (equal elf-calls air-calls)))
-           (print (cat "FAIL: profile_parity call count mismatch (elf='" elf-calls "' air='" air-calls "')"))
-           (print (cat "  elf err: " (s/rstrip-nl (at pe 2))))
-           (print (cat "  air err: " (s/rstrip-nl (at pa 2))))
+          ((or (fx= (len o1-calls) 0) (equal o1-calls "0") (not (equal o1-calls o2-calls)))
+           (print (cat "FAIL: profile_parity call count mismatch (o1='" o1-calls "' o2='" o2-calls "')"))
+           (print (cat "  -O1 err: " (s/rstrip-nl (at pe 2))))
+           (print (cat "  -O2 err: " (s/rstrip-nl (at pa 2))))
            nil)
           (t
-           (let* ((je (sh/exec-cmd (list elf-bin "--call" "run" "--profile-json") ""))
-                  (ja (sh/exec-cmd (list air-bin "--call" "run" "--profile-json") ""))
+           (let* ((je (sh/exec-cmd (list o1-bin "--call" "run" "--profile-json") ""))
+                  (ja (sh/exec-cmd (list o2-bin "--call" "run" "--profile-json") ""))
                   (ja-err (at ja 2))
-                  (needle (cat "\"fn\":\"fib-p\",\"calls\":" elf-calls ",\"cycles\":")))
+                  (needle (cat "\"fn\":\"fib-p\",\"calls\":" o1-calls ",\"cycles\":")))
              (cond
                ((or (not (fx= (at je 0) 0)) (not (fx= (at ja 0) 0)))
                 (print "FAIL: profile-json run failed")
@@ -153,17 +153,17 @@
                 nil)
                ((or (not (s/contains ja-err needle))
                     (not (has-profile-json-line-p (s/split-lines ja-err))))
-                (print "FAIL: profile-json invalid or mismatched JSON on --backend air:")
-                (print (cat "  air err: " (s/rstrip-nl ja-err)))
+                (print "FAIL: profile-json invalid or mismatched JSON at -O2:")
+                (print (cat "  -O2 err: " (s/rstrip-nl ja-err)))
                 nil)
                (t t)))))))))
 
-;; Compile and run an example program on elf and air backends (optionally passing ALIEN_NODE_COOKIE), asserting stdout parity.
+;; Compile and run an example program at -O1 and -O2 (optionally passing ALIEN_NODE_COOKIE), asserting stdout parity.
 (def check-example-parity (w comp alien ex-name ex-file ex-flags ex-cookie) (!io !fs !exec)
-  (let* ((elf-bin (sh/path-join w (cat "ex_" ex-name ".elf")))
-         (air-bin (sh/path-join w (cat "ex_" ex-name ".air.elf")))
-         (ce (sh/exec-cmd (alien-compile-argv alien comp "elf" ex-flags ex-file elf-bin) ""))
-         (ca (sh/exec-cmd (alien-compile-argv alien comp "air" ex-flags ex-file air-bin) "")))
+  (let* ((o1-bin (sh/path-join w (cat "ex_" ex-name ".o1")))
+         (o2-bin (sh/path-join w (cat "ex_" ex-name ".o2")))
+         (ce (sh/exec-cmd (alien-compile-argv alien comp "-O1" ex-flags ex-file o1-bin) ""))
+         (ca (sh/exec-cmd (alien-compile-argv alien comp "-O2" ex-flags ex-file o2-bin) "")))
     (if (or (not (fx= (at ce 0) 0)) (not (fx= (at ca 0) 0)))
       (progn
         (print (cat "FAIL: example " ex-name " compile failed"))
@@ -171,17 +171,17 @@
       (let* ((env-pairs (if (and (stringp ex-cookie) (fx> (len ex-cookie) 0))
                           (list (cons "ALIEN_NODE_COOKIE" ex-cookie))
                           nil))
-             (re (sh/exec-env env-pairs (list elf-bin "--call" "demo") ""))
-             (ra (sh/exec-env env-pairs (list air-bin "--call" "demo") "")))
+             (re (sh/exec-env env-pairs (list o1-bin "--call" "demo") ""))
+             (ra (sh/exec-env env-pairs (list o2-bin "--call" "demo") "")))
         (cond
           ((or (not (fx= (at re 0) 0)) (not (fx= (at ra 0) 0)))
-           (print (cat "FAIL: example " ex-name " exited non-zero (elf="
-                       (str (at re 0)) " air=" (str (at ra 0)) ")"))
+           (print (cat "FAIL: example " ex-name " exited non-zero (o1="
+                       (str (at re 0)) " o2=" (str (at ra 0)) ")"))
            nil)
           ((not (equal (at re 1) (at ra 1)))
            (print (cat "FAIL: example " ex-name " stdout mismatch:"))
-           (print (cat "  elf: " (s/rstrip-nl (at re 1))))
-           (print (cat "  air: " (s/rstrip-nl (at ra 1))))
+           (print (cat "  -O1: " (s/rstrip-nl (at re 1))))
+           (print (cat "  -O2: " (s/rstrip-nl (at ra 1))))
            nil)
           (t t))))))
 
@@ -190,21 +190,21 @@
   (let* ((s1 (sh/path-join w "air_stage1"))
          (s2 (sh/path-join w "air_stage2"))
          (s3 (sh/path-join w "air_stage3"))
-         (r1 (sh/exec-timed (list comp "--call" "xa-compile-air-to-elf-packed"
+         (r1 (sh/exec-timed (list comp "--call" "xa-compile-air-m4b-elf-packed"
                                   "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" s1) "")))
     (if (not (fx= (at r1 0) 0))
       (progn
         (print (cat "FAIL: AIR stage1 compile failed (rc=" (str (at r1 0)) "): "
                     (s/rstrip-nl (cat (at r1 1) (at r1 2)))))
         nil)
-      (let ((r2 (sh/exec-timed (list s1 "--call" "xa-compile-air-to-elf-packed"
+      (let ((r2 (sh/exec-timed (list s1 "--call" "xa-compile-air-m4b-elf-packed"
                                      "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" s2) "")))
         (if (not (fx= (at r2 0) 0))
           (progn
             (print (cat "FAIL: AIR stage2 compile failed (rc=" (str (at r2 0)) "): "
                         (s/rstrip-nl (cat (at r2 1) (at r2 2)))))
             nil)
-          (let ((r3 (sh/exec-timed (list s2 "--call" "xa-compile-air-to-elf-packed"
+          (let ((r3 (sh/exec-timed (list s2 "--call" "xa-compile-air-m4b-elf-packed"
                                          "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" s3) "")))
             (if (not (fx= (at r3 0) 0))
               (progn
@@ -225,27 +225,27 @@
                                 "s (" (str sz2) " B)"))
                     t))))))))))
 
-;; Compile and execute a benchmark on elf and air backends with run-args, asserting exit 0 and byte-identical stdout.
+;; Compile and execute a benchmark at -O1 and -O2 with run-args, asserting exit 0 and byte-identical stdout.
 (def check-bench-parity (w comp alien b-name b-file run-args) (!io !fs !exec)
-  (let* ((elf-bin (sh/path-join w (cat "bench_" b-name ".elf")))
-         (air-bin (sh/path-join w (cat "bench_" b-name ".air.elf")))
-         (ce (sh/exec-cmd (alien-compile-argv alien comp "elf" nil b-file elf-bin) ""))
-         (ca (sh/exec-cmd (alien-compile-argv alien comp "air" nil b-file air-bin) "")))
+  (let* ((o1-bin (sh/path-join w (cat "bench_" b-name ".o1")))
+         (o2-bin (sh/path-join w (cat "bench_" b-name ".o2")))
+         (ce (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil b-file o1-bin) ""))
+         (ca (sh/exec-cmd (alien-compile-argv alien comp "-O2" nil b-file o2-bin) "")))
     (if (or (not (fx= (at ce 0) 0)) (not (fx= (at ca 0) 0)))
       (progn
         (print (cat "FAIL: benchmark " b-name " compile failed"))
         nil)
-      (let ((re (sh/exec-cmd (cons elf-bin run-args) ""))
-            (ra (sh/exec-cmd (cons air-bin run-args) "")))
+      (let ((re (sh/exec-cmd (cons o1-bin run-args) ""))
+            (ra (sh/exec-cmd (cons o2-bin run-args) "")))
         (cond
           ((or (not (fx= (at re 0) 0)) (not (fx= (at ra 0) 0)))
-           (print (cat "FAIL: benchmark " b-name " exited non-zero (elf="
-                       (str (at re 0)) " air=" (str (at ra 0)) ")"))
+           (print (cat "FAIL: benchmark " b-name " exited non-zero (o1="
+                       (str (at re 0)) " o2=" (str (at ra 0)) ")"))
            nil)
           ((not (equal (at re 1) (at ra 1)))
            (print (cat "FAIL: benchmark " b-name " stdout mismatch:"))
-           (print (cat "  elf: " (s/rstrip-nl (at re 1))))
-           (print (cat "  air: " (s/rstrip-nl (at ra 1))))
+           (print (cat "  -O1: " (s/rstrip-nl (at re 1))))
+           (print (cat "  -O2: " (s/rstrip-nl (at ra 1))))
            nil)
           (t t))))))
 
@@ -287,28 +287,28 @@
 ;; Verify Step 5 (§13 hostile DoS gate): 80-stage diamond AIR compile, sandbox compile+run, and RA stress all < 5000ms.
 (def check-hostile-dos-gate (w comp alien) (!io !fs !exec)
   (let* ((dos-aln (sh/path-join w "dos_hostile.aln"))
-         (dos-elf (sh/path-join w "dos_hostile.elf"))
-         (dos-air (sh/path-join w "dos_hostile.air.elf"))
+         (dos-o1 (sh/path-join w "dos_hostile_o1"))
+         (dos-o2 (sh/path-join w "dos_hostile_o2"))
          (_w (write-file dos-aln (cat (build-hostile-diamond-src) "\n")))
-         (ce (sh/exec-cmd (alien-compile-argv alien comp "elf" nil dos-aln dos-elf) ""))
-         (ca (sh/exec-timed (alien-compile-argv alien comp "air" nil dos-aln dos-air) ""))
-         (air-dos-ms (at ca 3)))
+         (ce (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil dos-aln dos-o1) ""))
+         (ca (sh/exec-timed (alien-compile-argv alien comp "-O2" nil dos-aln dos-o2) ""))
+         (dos-ms (at ca 3)))
     (cond
       ((or (not (fx= (at ce 0) 0)) (not (fx= (at ca 0) 0)))
        (print "FAIL: hostile 80-stage diamond compile failed")
        nil)
-      ((>= air-dos-ms 5000)
-       (print (cat "FAIL: hostile 80-stage diamond AIR compile took " (str air-dos-ms) "ms (limit < 5000ms)"))
+      ((>= dos-ms 5000)
+       (print (cat "FAIL: hostile 80-stage diamond -O2 compile took " (str dos-ms) "ms (limit < 5000ms)"))
        nil)
       (t
-       (let* ((re (sh/exec-cmd (list dos-elf "--call" "run") ""))
-              (ra (sh/exec-cmd (list dos-air "--call" "run") "")))
+       (let* ((re (sh/exec-cmd (list dos-o1 "--call" "run") ""))
+              (ra (sh/exec-cmd (list dos-o2 "--call" "run") "")))
          (if (or (not (fx= (at re 0) (at ra 0))) (not (equal (at re 1) (at ra 1))))
            (progn
-             (print (cat "FAIL: hostile 80-stage diamond ELF vs AIR mismatch (elf_rc="
-                         (str (at re 0)) " air_rc=" (str (at ra 0)) ")"))
-             (print (cat "  elf: " (s/rstrip-nl (at re 1))))
-             (print (cat "  air: " (s/rstrip-nl (at ra 1))))
+             (print (cat "FAIL: hostile 80-stage diamond -O1 vs -O2 mismatch (o1_rc="
+                         (str (at re 0)) " o2_rc=" (str (at ra 0)) ")"))
+             (print (cat "  -O1: " (s/rstrip-nl (at re 1))))
+             (print (cat "  -O2: " (s/rstrip-nl (at ra 1))))
              nil)
            (let* ((rsb (sh/exec-timed
                          (list alien "--compiler" comp "--jit-aln" dos-aln "--sandbox" "--run" "run") ""))
@@ -322,7 +322,7 @@
                             (str sb-ms) "ms (limit < 5000ms)"))
                 nil)
                ((not (equal (at re 1) (at rsb 1)))
-                (print "FAIL: hostile 80-stage diamond ELF vs sandbox mismatch")
+                (print "FAIL: hostile 80-stage diamond -O1 vs sandbox mismatch")
                 nil)
                (t
                 (let* ((rra (sh/exec-timed (list comp "--call" "xa-air-ra-bench-suite") ""))
@@ -338,7 +338,7 @@
                                  (str ra-rc) ", " (str ra-ms) "ms)"))
                      nil)
                     (t
-                     (print (cat "  [PASS] hostile DoS gate: air=" (str air-dos-ms)
+                     (print (cat "  [PASS] hostile DoS gate: o2=" (str dos-ms)
                                  "ms sb=" (str sb-ms) "ms ra-stress=" (str ra-ms)
                                  "ms (out=" (s/rstrip-nl (at ra 1)) ")"))
                      t))))))))))))
@@ -806,7 +806,7 @@
                                       "          (xa-be-x64-check-all-fns-ir (nth 0 (cdr rfast)) (xa-air-mod-funcs mod)))))")
                                 "\n"))
                      (_wd (write-file drv-aln (cat (read-file "src/xa_compiler_all.aln") drv-src "\n")))
-                     (cdrv (sh/exec-cmd (alien-compile-argv alien comp "elf" nil drv-aln drv-bin) "")))
+                     (cdrv (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil drv-aln drv-bin) "")))
                 (if (not (fx= (at cdrv 0) 0))
                   (progn
                     (print "FAIL: R2 simd_drv compile failed")
@@ -1032,7 +1032,6 @@
 (def check-audit-6k-cgap (w comp alien) (!io !fs !exec)
   (let* ((aln (sh/path-join w "cgap_reg.aln"))
          (airh (sh/path-join w "cgap_reg.airh"))
-         (b-elf (sh/path-join w "cgap_elf_o1"))
          (b-o1 (sh/path-join w "cgap_air_o1"))
          (b-o2 (sh/path-join w "cgap_air_o2"))
          (src (string-join
@@ -1080,36 +1079,28 @@
                     (s/rstrip-nl (cat (at c-airh 1) (at c-airh 2)))))
         nil)
       (let* ((_wa (write-file airh (at c-airh 1)))
-             (c-elf (sh/exec-cmd (alien-compile-argv alien comp "elf" (list "-O1") aln b-elf) ""))
-             (c-o1 (sh/exec-cmd (alien-compile-argv alien comp "air" (list "-O1") aln b-o1) ""))
-             (c-o2 (sh/exec-cmd (alien-compile-argv alien comp "air" (list "-O2") aln b-o2) "")))
+             (c-o1 (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil aln b-o1) ""))
+             (c-o2 (sh/exec-cmd (alien-compile-argv alien comp "-O2" nil aln b-o2) "")))
         (cond
-          ((not (fx= (at c-elf 0) 0))
-           (print (cat "FAIL: cgap_reg elf -O1 compile: " (s/rstrip-nl (cat (at c-elf 1) (at c-elf 2)))))
-           nil)
           ((not (fx= (at c-o1 0) 0))
-           (print (cat "FAIL: cgap_reg air -O1 compile: " (s/rstrip-nl (cat (at c-o1 1) (at c-o1 2)))))
+           (print (cat "FAIL: cgap_reg -O1 compile: " (s/rstrip-nl (cat (at c-o1 1) (at c-o1 2)))))
            nil)
           ((not (fx= (at c-o2 0) 0))
-           (print (cat "FAIL: cgap_reg air -O2 compile: " (s/rstrip-nl (cat (at c-o2 1) (at c-o2 2)))))
+           (print (cat "FAIL: cgap_reg -O2 compile: " (s/rstrip-nl (cat (at c-o2 1) (at c-o2 2)))))
            nil)
           (t
-           (let* ((r-ref (sh/exec-cmd (list b-elf "--gc-size" "65536" "--call" "main") ""))
-                  (r-o1 (sh/exec-cmd (list b-o1 "--gc-size" "65536" "--call" "main") ""))
+           (let* ((r-o1 (sh/exec-cmd (list b-o1 "--gc-size" "65536" "--call" "main") ""))
                   (r-o2 (sh/exec-cmd (list b-o2 "--gc-size" "65536" "--call" "main") ""))
-                  (o-ref (s/rstrip-nl (at r-ref 1)))
                   (o-o1 (s/rstrip-nl (at r-o1 1)))
                   (o-o2 (s/rstrip-nl (at r-o2 1))))
              (cond
-               ((or (not (fx= (at r-ref 0) 0)) (not (fx= (at r-o1 0) 0)) (not (fx= (at r-o2 0) 0)))
-                (print (cat "FAIL: cgap_reg non-zero exit (elf=" (str (at r-ref 0))
-                            " o1=" (str (at r-o1 0)) " o2=" (str (at r-o2 0)) ")"))
+               ((or (not (fx= (at r-o1 0) 0)) (not (fx= (at r-o2 0) 0)))
+                (print (cat "FAIL: cgap_reg non-zero exit (o1=" (str (at r-o1 0)) " o2=" (str (at r-o2 0)) ")"))
                 nil)
-               ((or (not (equal o-ref o-o1)) (not (equal o-ref o-o2)))
+               ((not (equal o-o1 o-o2))
                 (print "FAIL: cgap_reg mismatch:")
-                (print (cat "  elf-O1: " o-ref))
-                (print (cat "  air-O1: " o-o1))
-                (print (cat "  air-O2: " o-o2))
+                (print (cat "  -O1: " o-o1))
+                (print (cat "  -O2: " o-o2))
                 nil)
                (t
                 (print "  [PASS] cgap-regressions (u64/i64 bigint, tag-cse moving-GC, vlin/mlin/rlin verify+parity, ret-list/num, numberp)")
@@ -1141,8 +1132,8 @@
                          "  (list (good 10 0)\n"
                          "        (xa-try (lambda () (f (vec 1 2) \"not-a-vec\")))\n"
                          "        (xa-try (lambda () (g 1152921504606846975 1)))))\n")))
-             (c1 (sh/exec-cmd (list alien "--compiler" comp "--backend" "air" "-O1" "--file" src-p "--out-elf" b-o1) ""))
-             (c2 (sh/exec-cmd (list alien "--compiler" comp "--backend" "air" "-O2" "--file" src-p "--out-elf" b-o2) "")))
+             (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src-p "--out-elf" b-o1) ""))
+             (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--file" src-p "--out-elf" b-o2) "")))
         (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)))
           (progn
             (print "FAIL: P5 AIR self-TCO compile failed")
@@ -1215,7 +1206,7 @@
                               "          (xa-n18-eff (if (xa-air-err-p orl) (error \"n18 opt-l\") (cdr orl))))))")
                         "\n"))
              (_wd (write-file drv-aln (cat (read-file "src/xa_compiler_all.aln") drv-src "\n")))
-             (cdrv (sh/exec-cmd (alien-compile-argv alien comp "elf" nil drv-aln drv-bin) "")))
+             (cdrv (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil drv-aln drv-bin) "")))
         (if (not (fx= (at cdrv 0) 0))
           (progn
             (print "FAIL: neon #18 driver compile failed")

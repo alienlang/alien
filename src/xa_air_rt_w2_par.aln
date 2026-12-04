@@ -2168,7 +2168,7 @@
           (if (== ok 0) (call-void "rt_fatal_str" (data "rt_d_w2p_msg_msg_err")))
           (ret out))))
 
-    ;; ---- In-process task value transfer (same design as rt_xfer_pack in xa_rt_actors.aln) ----
+    ;; ---- In-process task value transfer ----
     ;; Task results, task errors and future thunk environments never leave the process, so they bypass the wire codec
     ;; (its 256-level depth cap and tree expansion of shared sub-objects are remote-message quotas). The packer copies
     ;; the value graph into one off-heap image with an iterative Cheney scan and an address-keyed memo table: no
@@ -3220,7 +3220,7 @@
                 (ret (nil)))
 
               ;; Tier-1 sandbox symbol-name cap: interning a name over 1024 bytes inside the sandbox is a memory-limit
-              ;; error even when the symbol already exists (legacy rt_hash_lower's 1 KiB cap). A val-returning tail
+              ;; error even when the symbol already exists. A val-returning tail
               ;; target for the frameless leaves.
               (routine "rt_w2p_sb_sym_cap" () -> (val)
                 (attrs noguard noreturn)
@@ -3399,7 +3399,7 @@
               (hl-set nend)))
           (tc-store semi-size 65536))))
 
-    ;; Actor error hook (installed at TC+63392, the same slot as legacy rt_actor_catch). The actor body runs inside the
+    ;; Actor error hook (installed at TC+63392). The actor body runs inside the
     ;; rt_b_xa_try frame published by rt_w2p_actor_child_entry, but with TC+320 (sandbox) reset to 0 so user code can use
     ;; xa-try itself. A user xa-try overwrites the unwind record TC+344..392, so the actor's own record is saved in the
     ;; actor struct (act+96 -> 6 words) and restored here before jumping to the actor's catch point.
@@ -4603,7 +4603,7 @@
                 (set! i (+ i 1)))
               (ret out))))))
 
-    ;; pfold(map_fn, combine, init, xs) -- exact 4-arg order matching xa_rt_actors.aln:6697
+    ;; pfold(map_fn, combine, init, xs) -- the user-facing 4-argument order
     (routine "rt_b_pfold" ((map_fn val) (combine val) (init val) (xs val)) -> (val)
       (if (or (!= (and (val->i64 map_fn) 7) 4) (!= (and (val->i64 combine) 7) 4))
         (progn (call-void "rt_err_notfn") (ret (nil))))
@@ -4676,7 +4676,7 @@
                       (set! res_arr local_out)))
                   (call-void "rt_w2p_tc_lock_clr" 4)
                   (call-void "rt_spin_unlock" l0lk)
-                  ;; Errors are raised in sequential-tree order (legacy parity): the left fold of the chunk
+                  ;; Errors are raised in sequential-tree order: the left fold of the chunk
                   ;; results runs up to the first errored chunk (errj), and only then is that chunk's error raised,
                   ;; so a combine error at an earlier fold step beats the mapper/combine error of chunk errj.
                   (let ((tc0 i64 (tc-load base)))
@@ -6315,7 +6315,7 @@
           (let ((r1 i64 -4))
             (while (== r1 -4)
               (set! r1 (sys recvfrom fd (ptr->i64 sbuf) 40 256 0 0)))
-            ;; legacy result codes: 2 = clean EOF before any greeting byte (listener at capacity), 3 = timeout,
+            ;; result codes: 2 = clean EOF before any greeting byte (listener at capacity), 3 = timeout,
             ;; 4 = truncated greeting, 5 = network error
             (if (!= r1 40)
               (progn

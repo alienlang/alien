@@ -148,7 +148,7 @@ pub fn xa_acr_stock_rt_names() -> Val {
 
 /// Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
 pub fn xa_acr_stock_data_names() -> Val {
-    let rt_d0 = xa_air_m4b_collect_data_lbls(xa_air_m4b_rt_data(None), HashMap::new());
+    let rt_d0 = xa_air_m4b_collect_data_lbls(xa_air_m4b_rt_data_opts(None, None), HashMap::new());
     let raw = xa_air_rt_full_raw_and_lbl_map();
     xa_acr_collect_air_data_names(nth(0, raw), rt_d0)
 }
@@ -685,8 +685,7 @@ fn xa_acr_check_asm_blocks(bs: Val, i: Val, n: Val, table: Val, rets: Val, roots
 }
 
 /// Check all handwritten call boundaries before emitting native code.
-// local
-fn xa_acr_check_asm_calls(fs: Val, roots: Val) -> Val {
+pub fn xa_acr_check_asm_calls(fs: Val, roots: Val) -> Val {
     if fs.is_none() {
         true
     } else {

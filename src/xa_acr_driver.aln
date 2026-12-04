@@ -98,7 +98,7 @@
 
 ;; Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
 (def xa-acr-stock-data-names ()
-  (let* ((rt-d0 (xa-air-m4b-collect-data-lbls (xa-air-m4b-rt-data nil) (map)))
+  (let* ((rt-d0 (xa-air-m4b-collect-data-lbls (xa-air-m4b-rt-data-opts nil nil) (map)))
          (raw (xa-air-rt-full-raw-and-lbl-map)))
     (xa-acr-collect-air-data-names (nth 0 raw) rt-d0)))
 
@@ -509,7 +509,7 @@
         (xa-acr-check-asm-blocks bs (fx+ i 1) n table rets roots)))))
 
 ;; Check all handwritten call boundaries before emitting native code.
-(def- xa-acr-check-asm-calls (fs roots)
+(def xa-acr-check-asm-calls (fs roots)
   (if (null fs)
     t
     (let* ((f (car fs)) (bs (xa-air-fn-blocks f)))

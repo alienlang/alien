@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Tier-1 sandbox peak check in the shared line reader (#14): the 64 KiB scratch buffer is still mapped while the
 ;; result string is allocated, so a line whose buffer + string exceed the remaining budget must trap, not overshoot.
 

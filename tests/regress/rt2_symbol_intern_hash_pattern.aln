@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b
+;; regress: modes=o1,o2,gc64k,noa64
 ;; (no a64 mode: the 3 s self-timing below is meaningless under qemu emulation)
 ;; Pathological symbol-name family for the old intern hash: names that differ only in a few trailing digits behind a
 ;; long shared prefix (reviewer pattern p6). The runner has no per-case timeout, so the program times itself:

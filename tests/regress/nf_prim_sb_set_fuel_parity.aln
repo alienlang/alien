@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Neon-review R1: the legacy SIMD fuel charge (xa-rt-emit-simd-fuel-onto) traps only when the charge exceeds the
 ;; remaining fuel, like rt_sandbox_tick and the portable runtime, so all five typed-vector setters need the exact same
 ;; minimal Tier-1 fuel on the native x86 runtime (o1/o2/gc64k/air/air-o2) and the portable runtime (m4b/a64).
@@ -51,11 +51,11 @@
   (let* ((nm (car forms))
          (ar (cadr forms))
          (hit (assoc nm symalist)))
-    (if (null hit)
-      (error (cat "missing sym: " nm))
-      (if (not (null (assoc "__xa_arch_a64" symalist)))
-        (mk-a64-tramp-pkg (cdr hit) ar jitvbase)
-        (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
 
 ;; Builds a list of n copies of x.
 (def mk-list (n x acc) (if (<= n 0) acc (mk-list (- n 1) x (cons x acc))))

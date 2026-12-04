@@ -33,7 +33,7 @@
          (combined (cat (read-file "src/xa_compiler_all.aln")
                         (read-file "tests/air_selftest.aln")))
          (_w (write-file all-aln combined))
-         (cres (tk/compile-aln comp "elf" nil all-aln bin)))
+         (cres (tk/compile-aln comp "x86-64" nil all-aln bin)))
     (if (not (fx= (at cres 0) 0))
       (progn
         (print (cat "FAIL: compile air_selftest (rc=" (str (at cres 0)) "): "

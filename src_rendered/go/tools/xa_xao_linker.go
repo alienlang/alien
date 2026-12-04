@@ -8175,22 +8175,16 @@ func xalTailStr(s string, maxn int64) string {
 	}
 }
 
-// Map a legacy XAO1 compiler entrypoint name to its direct binary XAO7 counterpart.
+// Map an XAO1 text compiler entrypoint name to its direct binary XAO7 counterpart.
 func xalXao6EntryName(fn string) any {
-	if alEqual(fn, "xa-compile-xao") {
-		return "xa-compile-xao7"
-	} else if alEqual(fn, "xa-compile-xao-a64") {
+	if alEqual(fn, "xa-compile-xao-a64") {
 		return "xa-compile-xao7-a64"
 	} else if alEqual(fn, "xa-compile-xao-air-x64") {
 		return "xa-compile-xao7-air-x64"
-	} else if alEqual(fn, "xa-compile-stdlib-xao") {
-		return "xa-compile-stdlib-xao7"
 	} else if alEqual(fn, "xa-compile-stdlib-xao-a64") {
 		return "xa-compile-stdlib-xao7-a64"
 	} else if alEqual(fn, "xa-compile-stdlib-xao-air-x64") {
 		return "xa-compile-stdlib-xao7-air-x64"
-	} else if alEqual(fn, "xa-compile-rt-xao") {
-		return "xa-compile-rt-xao7"
 	} else if alEqual(fn, "xa-compile-rt-xao-a64") {
 		return "xa-compile-rt-xao7-a64"
 	} else if alEqual(fn, "xa-compile-rt-xao-air-x64") {
@@ -8497,10 +8491,8 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 		callFn := func() any {
 			if (alEq(modeTag, true) || alEqual(modeTag, "aarch64-linux")) {
 				return "xa-compile-xao-a64"
-			} else if alEqual(modeTag, "x86_64-linux-air") {
-				return "xa-compile-xao-air-x64"
 			} else {
-				return "xa-compile-xao"
+				return "xa-compile-xao-air-x64"
 			}
 		}()
 		source := xalReadMatchingSourceNotry(srcPath, alAt(meta, 4))
@@ -12930,8 +12922,6 @@ func xalOutputInputAlias(output any, inputs any) any {
 func xalNormTarget(tgt string) any {
 	if (alEqual(tgt, "x86_64-linux") || alEqual(tgt, "x86-64-linux")) {
 		return "x86_64-linux"
-	} else if (alEqual(tgt, "x86_64-linux-air") || alEqual(tgt, "x86-64-linux-air")) {
-		return "x86_64-linux-air"
 	} else if (alEqual(tgt, "aarch64-linux") || alEqual(tgt, "arm64-linux")) {
 		return "aarch64-linux"
 	} else {
@@ -13016,7 +13006,7 @@ func xalPreflightBuild(cacheDir any, outElf any) (any, any, any, any, any) {
 func xalBuildManifestTarget(manifestPath any, outElf any, compilerBin any, cacheDir any, wbPair any, target any) (any, any) {
 	ntgt := xalNormTarget(func() any { if ((target == nil) || alEqual(target, "")) { return "x86_64-linux" }; return target }())
 	if (ntgt == nil) {
-		return nil, alCat("Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): ", target)
+		return nil, alCat("Invalid target (expected x86_64-linux or aarch64-linux): ", target)
 	} else {
 		bytes := xalReadInput(compilerBin)
 		if (bytes == nil) {
@@ -13141,10 +13131,8 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 			stdEntry := func() any {
 				if alEqual(target, "aarch64-linux") {
 					return "xa-compile-stdlib-xao-a64"
-				} else if alEqual(target, "x86_64-linux-air") {
-					return "xa-compile-stdlib-xao-air-x64"
 				} else {
-					return "xa-compile-stdlib-xao"
+					return "xa-compile-stdlib-xao-air-x64"
 				}
 			}()
 			bj0 := func() any { if (alTruthy(includeStdlib) && (!alTruthy(stdHit))) { return []any{[]any{alSym("base"), compilerBin, stdEntry, "_stdlib", cacheDir, stdX2, 500000, secret}} }; return nil }()
@@ -13274,10 +13262,8 @@ func xalRunMissBuild(userPaths any, fstats any, srcMap any, mkey any, planPath a
 	rtEntry := func() any {
 		if alEqual(target, "aarch64-linux") {
 			return "xa-compile-rt-xao-a64"
-		} else if alEqual(target, "x86_64-linux-air") {
-			return "xa-compile-rt-xao-air-x64"
 		} else {
-			return "xa-compile-rt-xao"
+			return "xa-compile-rt-xao-air-x64"
 		}
 	}()
 	rtJob := func() any { if (!alTruthy(rtHit)) { return []any{alSym("base"), compilerBin, rtEntry, "_runtime", cacheDir, rtX2, 200000, secret} }; return nil }()
@@ -13469,7 +13455,7 @@ func xalBuildManifestPrivate(manifestPath string, outElf string, compiler []any,
 	isA64 := alEqual(target, "aarch64-linux")
 	if (target == nil) {
 		xalCleanupStageInfo(stageInfo)
-		return alValues(nil, alCat("Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): ", rawTarget))
+		return alValues(nil, alCat("Invalid target (expected x86_64-linux or aarch64-linux): ", rawTarget))
 	} else if ((workers < 0) || (workers > 64)) {
 		xalCleanupStageInfo(stageInfo)
 		return alValues(nil, "Invalid workers (must be 0..64)")
@@ -13798,14 +13784,14 @@ func xalRunSelfTestSigs() any {
 			} else {
 				_o1, eW := xalParseCli(
 	[]any{"--workers", "65"},
-	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux"},
 )
 				if (eW == nil) {
 					return "Self-test failed: --workers 65 was not rejected"
 				} else {
 					_o2, eB := xalParseCli(
 	[]any{"--bss-size", "268435457"},
-	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux"},
 )
 					if (eB == nil) {
 						return "Self-test failed: --bss-size > 256MiB was not rejected"
@@ -14830,23 +14816,7 @@ func xalParseCli(args XalStrList, opts []any) (any, any) {
 				if alTruthy(ntgt) {
 					return xalParseCli(alTail(rem), alPut(opts, 8, ntgt))
 				} else {
-					return nil, alCat("Invalid --target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): ", alHead(rem))
-				}
-			}
-		} else if alEqual(flag, "--backend") {
-			if (rem == nil) {
-				return nil, "Missing value for --backend"
-			} else {
-				be := alHead(rem)
-				if (alEqual(be, "elf") || alEqual(be, "air-m4b")) {
-					return xalParseCli(
-						alTail(rem),
-						func() any { if (alLen(opts) > 9) { return alPut(opts, 9, be) }; return opts }(),
-					)
-				} else if alEqual(be, "air") {
-					return nil, "Invalid --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)"
-				} else {
-					return nil, alCat("Invalid --backend (expected elf or air-m4b): ", be)
+					return nil, alCat("Invalid --target (expected x86_64-linux or aarch64-linux): ", alHead(rem))
 				}
 			}
 		} else if alEqual(flag, "--workers") {
@@ -16298,28 +16268,23 @@ func xalStA64VeneerAndGuards() any {
 				expV2 := (4072669200 | alWrap(alShl((alShr(tva, 32) & 65535), 5)))
 				expV3 := 3592356352
 				kX64 := xalCompilerCacheKey("x86_64-linux", "same")
-				kAir := xalCompilerCacheKey("x86_64-linux-air", "same")
 				kA64 := xalCompilerCacheKey("aarch64-linux", "same")
 				fakeFs := []any{[]any{0, "a.aln", 1, 0, xalHash16("x")}}
 				cliA64, cliErr1 := xalParseCli(
 	[]any{"--target", "arm64-linux"},
-	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux"},
 )
 				_cliBad, cliErr2 := xalParseCli(
 	[]any{"--target", "riscv64-linux"},
-	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux"},
 )
-				cliBe, cliErr3 := xalParseCli(
-	[]any{"--backend", "air-m4b"},
-	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+				_cliBe, cliErr3 := xalParseCli(
+	[]any{"--backend", "elf"},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux"},
 )
-				_cliBe2, cliErr4 := xalParseCli(
-	[]any{"--backend", "bogus"},
-	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
-)
-				_cliBe3, cliErr5 := xalParseCli(
-	[]any{"--backend", "air"},
-	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+				_cliXa, cliErr4 := xalParseCli(
+	[]any{"--target", "x86_64-linux-air"},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux"},
 )
 				if (!(wFarBl == 2483027972)) {
 					return alCat("a64 veneer bl mismatch: ", alStr(wFarBl))
@@ -16331,29 +16296,22 @@ func xalStA64VeneerAndGuards() any {
 					return "a64 x16 veneer instruction words mismatch"
 				} else if (!(xalReadU64At(elf, alWrap((64 + 32))) == 316)) {
 					return "a64 veneer island codeend / deduplication mismatch"
-				} else if (alEqual(kX64, kA64) || alEqual(kX64, kAir) || alEqual(kAir, kA64)) {
-					return "cache key collided between x86_64-linux, x86_64-linux-air, and aarch64-linux"
-				} else if (alEqual(xalPlanFileNameFor("x86_64-linux"), xalPlanFileNameFor("aarch64-linux")) ||
-					alEqual(xalPlanFileNameFor("x86_64-linux"), xalPlanFileNameFor("x86_64-linux-air")) ||
-					alEqual(xalPlanFileNameFor("x86_64-linux-air"), xalPlanFileNameFor("aarch64-linux"))) {
+				} else if alEqual(kX64, kA64) {
+					return "cache key collided between x86_64-linux and aarch64-linux"
+				} else if alEqual(xalPlanFileNameFor("x86_64-linux"), xalPlanFileNameFor("aarch64-linux")) {
 					return "plan file name collided across targets"
-				} else if (alEqual(xalSigFileNameFor("x86_64-linux"), xalSigFileNameFor("aarch64-linux")) ||
-					alEqual(xalSigFileNameFor("x86_64-linux"), xalSigFileNameFor("x86_64-linux-air")) ||
-					alEqual(xalSigFileNameFor("x86_64-linux-air"), xalSigFileNameFor("aarch64-linux"))) {
+				} else if alEqual(xalSigFileNameFor("x86_64-linux"), xalSigFileNameFor("aarch64-linux")) {
 					return "sig file name collided across targets"
-				} else if (alEqual(xalManifestKey(kX64, fakeFs), xalManifestKey(kA64, fakeFs)) ||
-					alEqual(xalManifestKey(kX64, fakeFs), xalManifestKey(kAir, fakeFs))) {
+				} else if alEqual(xalManifestKey(kX64, fakeFs), xalManifestKey(kA64, fakeFs)) {
 					return "manifest key collided across targets"
 				} else if (alTruthy(cliErr1) || (!(alEqual(alAt(cliA64, 8), "aarch64-linux")))) {
 					return "alien-link --target arm64-linux normalization failed"
 				} else if (cliErr2 == nil) {
 					return "alien-link invalid --target was not rejected"
-				} else if (alTruthy(cliErr3) || (!(alEqual(alAt(cliBe, 9), "air-m4b")))) {
-					return "alien-link --backend air-m4b parsing failed"
+				} else if (cliErr3 == nil) {
+					return "alien-link --backend was not rejected"
 				} else if (cliErr4 == nil) {
-					return "alien-link invalid --backend was not rejected"
-				} else if (cliErr5 == nil) {
-					return "alien-link --backend air was not rejected"
+					return "alien-link --target x86_64-linux-air was not rejected"
 				} else {
 					return nil
 				}
@@ -17001,7 +16959,7 @@ func xalStXifWriteUnits(td string, sources XalStrList, i int64, paths XalStrList
 	}
 }
 
-// Run one manifest through both native backends and check the value or specific build error.
+// Run one manifest through each listed native target and check the value or specific build error.
 // !caps: (!io !fs !exec !actors !try)
 func xalStXifBackends(td string, comp string, man string, targets XalStrList, want string, bad bool) any {
 	if (targets == nil) {
@@ -17047,7 +17005,7 @@ func xalStXifBuild(comp string, label string, sources XalStrList, want string, b
 		man := xalPathJoin(td, "test.manifest")
 		paths := xalStXifWriteUnits(td, sources, 0, nil)
 		_w := bytesWriteFile(bytesConcat(paths), man, 384)
-		problem := xalStXifBackends(td, comp, man, []any{"x86_64-linux", "x86_64-linux-air"}, want, bad)
+		problem := xalStXifBackends(td, comp, man, []any{"x86_64-linux"}, want, bad)
 		xalRmTempDir(td)
 		if alTruthy(problem) {
 			return alCat(label, ": ", problem)
@@ -17263,7 +17221,7 @@ func xalRunSelfTestAll(comp string) (any, any) {
 			if alTruthy(err) {
 				return err
 			} else {
-				print("[PASS] XIF field resolution, Wave-2 aliases, and reserved names (elf + air-m4b)")
+				print("[PASS] XIF field resolution, Wave-2 aliases, and reserved names (x86-64 AIR)")
 				return nil
 			}
 		} else {
@@ -17280,7 +17238,7 @@ func xalRunSelfTestAll(comp string) (any, any) {
 
 // Return the single-line CLI usage string for alien-link.
 func xalUsageLine() string {
-	return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
+	return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
 }
 
 // Check whether the leading CLI argument requests help (--help or -h).
@@ -17298,7 +17256,7 @@ func xaCliMain() int64 {
 		print(xalUsageLine())
 		return 0
 	} else {
-		opts, perr := xalParseCli(cliArgs, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
+		opts, perr := xalParseCli(cliArgs, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux"})
 		if alTruthy(perr) {
 			print(alCat("ERROR: ", perr))
 			return 1
@@ -17340,16 +17298,8 @@ func xaCliMain() int64 {
 			workers := alAt(opts, 4)
 			bssSz := alAt(opts, 5)
 			asJson := alAt(opts, 6)
-			rawTarget := alAt(opts, 8)
-			be := func() any { if (alLen(opts) > 9) { return alAt(opts, 9) }; return "" }()
-			beConflict := ((alEqual(be, "elf") &&
-					(alEqual(rawTarget, "aarch64-linux") || alEqual(rawTarget, "x86_64-linux-air"))) ||
-				(alEqual(be, "air-m4b") && alEqual(rawTarget, "aarch64-linux")))
-			target := func() any { if (alEqual(rawTarget, "x86_64-linux") && alEqual(be, "air-m4b")) { return "x86_64-linux-air" }; return rawTarget }()
-			if alTruthy(beConflict) {
-				print(alCat("ERROR: --backend ", be, " is incompatible with --target ", rawTarget))
-				return 1
-			} else if (alEqual(man, "") || alEqual(outElf, "") || alEqual(comp, "")) {
+			target := alAt(opts, 8)
+			if (alEqual(man, "") || alEqual(outElf, "") || alEqual(comp, "")) {
 				print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")
 				return 1
 			} else {

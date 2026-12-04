@@ -587,7 +587,7 @@
         (if (== ok 0) (progn (call-void "rt_err_not_num") (ret 0)))
         (ret lane)))
 
-    ;; i32 lane value of x: a BigInt is out of range, any other non-fixnum is "Expected integer" (legacy/alien-eval).
+    ;; i32 lane value of x: a BigInt is out of range, any other non-fixnum is "Expected integer" (as in alien-eval).
     (routine "rt_w1d_val_to_i32" ((x val)) -> (i64)
       (attrs noguard)
       (let ((w i64 (val->i64 x)))
@@ -600,7 +600,7 @@
             (progn (call-void "rt_err_i32_rng") (ret 0)))
           (ret v))))
 
-    ;; u8 lane value of x: a BigInt is out of range, any other non-fixnum is "Expected integer" (legacy/alien-eval).
+    ;; u8 lane value of x: a BigInt is out of range, any other non-fixnum is "Expected integer" (as in alien-eval).
     (routine "rt_w1d_val_to_u8" ((x val)) -> (i64)
       (attrs noguard)
       (let ((w i64 (val->i64 x)))
@@ -681,7 +681,7 @@
         (call-void "rt_err_not_f64" w)
         (ret (f 0.0))))
 
-    ;; Strict f64 scalar (f64-vec-scale / f64-vec-axpy): integers are rejected like the legacy runtime
+    ;; Strict f64 scalar (f64-vec-scale / f64-vec-axpy): integers are rejected
     (routine "rt_w1d_scalar_f64" ((x val)) -> (f64)
       (attrs noguard)
       (let ((w i64 (val->i64 x)))
@@ -778,7 +778,7 @@
                   (if (< sign 0)
                     (set! fbits (or fbits 2147483648)))
                   (ret (trunc i32 fbits)))))))
-        ;; Non-numbers report "Expected integer", like the legacy runtime and alien-eval.
+        ;; Non-numbers report "Expected integer", like alien-eval.
         (call-void "rt_err_not_num")
         (ret (trunc i32 0))))
 
@@ -971,7 +971,7 @@
              (z i64 (* (xor y (shr y 27)) -7723592293110705685)))
         (ret (xor z (shr z 31)))))
 
-    ;; Structural-hash work budget (TC+63416, the legacy rt_vh_take slot): rt_val_hash resets it to 262144 units and every
+    ;; Structural-hash work budget (TC+63416): rt_val_hash resets it to 262144 units and every
     ;; pair/vec/struct/map/hnode node (1 + hashed slots) and string/slice/BigInt payload over 512 bytes takes units, so
     ;; shared DAG keys ((get m (dag 8 7)), 32^8 paths) stop after bounded work. Returns 1 after taking n units, else 0
     ;; and leaves a sticky -1 (callers then hash to the depth-limit constant).
@@ -2067,8 +2067,8 @@
           (set! i (+ i 1)))
         (ret 1)))
 
-    ;; Tier-1 sandbox HAMT subset walk for map equality: charges 1 fuel unit per visited HAMT slot (matching legacy
-    ;; rt_hsub_loop), so equal and unequal maps both meter exact work without adding cost to unsandboxed calls.
+    ;; Tier-1 sandbox HAMT subset walk for map equality: charges 1 fuel unit per visited HAMT slot, so equal and
+    ;; unequal maps both meter exact work without adding cost to unsandboxed calls.
     (routine "rt_w1d_hnode_subset_sb" ((hn val) (m2 val)) -> (i64)
       (attrs noguard)
       (let* ((hdr i64 (load i64 (i64->ptr (- (val->i64 hn) 5)) 0))
@@ -4746,7 +4746,7 @@
           (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr sublen 6))))
           (ret (if (!= (call "rt_w1d_eq_bytes_raw" (+ (+ (- ws 2) 16) i) sublen (+ (- wsub 2) 16) sublen) 0) (true) (nil))))))
 
-    ;; Sandboxed string-find mirroring the legacy rt_sfind_sb fuel schedule exactly (first-byte candidates only, no
+    ;; Sandboxed string-find with a fixed fuel schedule (first-byte candidates only, no
     ;; last-byte pre-check): 1 at entry, 1 when a mismatch step lands on a 64-aligned index, 1 per 64 verified needle
     ;; bytes, and 1 per failed candidate.
     (routine "rt_w1d_string_find_sb" ((hay val) (needle val) (start val)) -> (val)
@@ -5806,8 +5806,8 @@
               (set! acc (call "rt_w1d_f64_dot_chunk" a b 0 na has_avx)))
             (tailcall "rt_f64_box" acc)))))
 
-    ;; d[i] = sc*x[i] + y[i] at raw addresses: the first nf 4-lane blocks fused (FMA, the legacy AVX2+FMA path), then
-    ;; nu unfused lanes computed as (x[i]*sc)+y[i], the legacy SSE2 operand order (NaN sign/payload parity). Each lane
+    ;; d[i] = sc*x[i] + y[i] at raw addresses: the first nf 4-lane blocks fused (FMA, the AVX2+FMA path), then
+    ;; nu unfused lanes computed as (x[i]*sc)+y[i], the SSE2 operand order (NaN sign/payload parity). Each lane
     ;; loads x and y before storing d, so d may alias y (FBIP) or x.
     (routine "rt_w1d_f64_axpy_lanes" ((dp i64) (px i64) (py i64) (nf i64) (nu i64) (sc f64)) -> ()
       (attrs noguard)
@@ -5841,7 +5841,7 @@
               (set! k (- k 1)))
             (ret)))))
 
-    ;; f64-vec-axpy a*x+y into a fresh f64-vec; checks a, then x, then y, then lengths (the legacy order).
+    ;; f64-vec-axpy a*x+y into a fresh f64-vec; checks a, then x, then y, then lengths.
     (routine "rt_b_f64_vec_axpy" ((a val) (x val) (y val)) -> (val)
       (let* ((sc f64 (call "rt_w1d_scalar_f64" a))
              (wx i64 (val->i64 x))
@@ -6085,7 +6085,7 @@
                   (tailcall "rt_w1d_fbip_f32_vec_set_slow" v i val_v))))))))
 
     ;; Four f64 partial sums of the widened f32 lanes at byte offsets 0/4/8/12 of each 64-byte (16-lane) block, nb
-    ;; blocks from p, each accumulated in block order onto out[0..3]. One quarter of the legacy AVX2 4-ymm sum.
+    ;; blocks from p, each accumulated in block order onto out[0..3]. One quarter of the AVX2 4-ymm sum.
     (routine "rt_w1d_f32_sum4_lanes" ((p i64) (nb i64) (out i64)) -> ()
       (attrs noguard)
       (let ((c ptr (i64->ptr p))
@@ -6109,7 +6109,7 @@
         (ret)))
 
     ;; Four fused (FMA) f64 partials of widened f32 products at byte offsets 0/4/8/12 of each 64-byte block of a and
-    ;; b (nb blocks), each accumulated in block order onto out[0..3]. One quarter of the legacy AVX2 4-ymm dot.
+    ;; b (nb blocks), each accumulated in block order onto out[0..3]. One quarter of the AVX2 4-ymm dot.
     (routine "rt_w1d_f32_dot4_lanes" ((pa i64) (pb i64) (nb i64) (out i64)) -> ()
       (attrs noguard)
       (let ((ca ptr (i64->ptr pa))
@@ -6162,7 +6162,7 @@
             (set! t (+ t tb))))
         (ret)))
 
-    ;; f32-vec sum (dot when dot=1, of a and b) of m lanes from `start`, in the legacy rt_b_f32_vec_sum/dot order so
+    ;; f32-vec sum (dot when dot=1, of a and b) of m lanes from `start`, in the rt_b_f32_vec_sum/dot order so
     ;; results are bit-identical: with AVX2+FMA and m >= 8 the 4 ymm accumulators of widened lanes (16 partials,
     ;; fused products), the 4-lane step into ymm0, a 0.0-seeded sequential lane hsum, then a scalar tail; otherwise a
     ;; 0.0-seeded sequential scalar sum (unfused products).
@@ -6271,7 +6271,7 @@
                   (set! k (+ k 1)))))
             (ret acc)))))
 
-    ;; f32-vec-sum: f64 total in the legacy order (4-chunk split for n >= 32768 lanes, combined (c0+c1)+(c2+c3)).
+    ;; f32-vec-sum: f64 total in the fixed order (4-chunk split for n >= 32768 lanes, combined (c0+c1)+(c2+c3)).
     (routine "rt_b_f32_vec_sum" ((v val)) -> (val)
       (let ((w i64 (val->i64 v)))
         (if (!= (and w 7) 5) (progn (call-void "rt_err_not_f32v" w) (ret (nil))))
@@ -6389,7 +6389,7 @@
             (call-void "rt_w1d_f32_scale_lanes" (+ p 16) (+ (val->i64 v) 11) n (f32->f64 sc))
             (ret (i64->val (or p 5)))))))
 
-    ;; f32-vec-dot: f64 total in the legacy order (fused widened products; 4-chunk split for n >= 32768 lanes).
+    ;; f32-vec-dot: f64 total in the fixed order (fused widened products; 4-chunk split for n >= 32768 lanes).
     (routine "rt_b_f32_vec_dot" ((a val) (b val)) -> (val)
       (let ((wa i64 (val->i64 a))
             (wb i64 (val->i64 b)))
@@ -9861,7 +9861,7 @@
           (store i8 op wp (trunc i8 34))
           (ret out)))))
 
-    ;; format-sexp of a symbol, byte-for-byte the legacy/alien-eval rule (xa-std-sym-needs-bar): |bars| only for "",
+    ;; format-sexp of a symbol, byte-for-byte the alien-eval rule (xa-std-sym-needs-bar): |bars| only for "",
     ;; "nil", ".", a leading #, number-like names, whitespace/delimiters and | \ ; other control bytes print raw (R2-12).
     (routine "rt_w1d_fmt_sym" ((sym val)) -> (val)
       (let* ((sn val (call "rt_b_symbol_to_string" sym))
@@ -9988,7 +9988,7 @@
         (ret out)))
 
     ;; Lists print with an explicit heap stack (entry = (tag . item), tag 0 = literal chunk, 1 = value), so the nesting
-    ;; depth of a list is bounded by the heap, not by the machine stack (the legacy printer is iterative the same way).
+    ;; depth of a list is bounded by the heap, not by the machine stack.
     (routine "rt_w1d_fmt_list" ((x val)) -> (val)
       (let* ((stk val (call "rt_b_cons" (call "rt_b_cons" (fix-word 8) x) (nil)))
              (out val (nil))
@@ -10135,8 +10135,7 @@
                 (tailcall "rt_w1d_join_rev_chunks" rchunks (+ tot 1))))))
         (ret (data "rt_d_obj_str"))))
 
-    ;; Nesting depth is bounded by the real stack-limit check in every routine prologue (like the legacy printer),
-    ;; not by a fixed counter: a 10^6-deep list prints on the legacy runtime.
+    ;; Nesting depth is bounded by the real stack-limit check in every routine prologue, not by a fixed counter.
     (routine "rt_b_format_sexp" ((x val)) -> (val)
       (if (== (and (val->i64 x) 7) 1)
         (tailcall "rt_w1d_fmt_list" x))
@@ -10324,7 +10323,7 @@
         (cons 'impl (cons x86 (cons (cons 'aarch64 (cdr x86)) (cdr (cdr impl)))))))))
 
 ;; Returns the register-resident SIMD kernels behind the f64/f32/i32/u8 vector primitives and byte scans. Each keeps the
-;; exact lane grouping and reduction order of its portable caller (and of the legacy x86-64 runtime), so results are
+;; exact lane grouping and reduction order of its portable caller, so results are
 ;; bit-identical; 256-bit (AVX2) regions end in a single vzeroupper. AArch64 mirrors the AVX2+FMA order
 ;; (rt_has_avx2_fma = 1): the `_avx` routines carry 128-bit NEON arms of the same order and the 16-byte SSE2 bodies
 ;; double as NEON arms (xa-air-rt-w1d-a64-shared). Only the x86-64 and aarch64 arms of the callers' `impl` forms reach
@@ -10614,8 +10613,8 @@
             (ret res)))
         (portable (ret (f 0.0)))))
 
-    ;; AVX2+FMA f64 axpy d = sc*x + y: nf 4-lane blocks fused (vfmadd231pd with the y block as addend, the legacy
-    ;; operand order), then nu unfused scalar lanes (x*sc)+y. Each block loads x and y before storing d (d may alias y).
+    ;; AVX2+FMA f64 axpy d = sc*x + y: nf 4-lane blocks fused (vfmadd231pd with the y block as addend)
+    ;;, then nu unfused scalar lanes (x*sc)+y. Each block loads x and y before storing d (d may alias y).
     (routine "rt_w1x_f64_axpy_avx" ((dp i64) (px i64) (py i64) (nf i64) (nu i64) (sc f64)) -> ()
       (attrs noguard)
       (impl
@@ -10705,7 +10704,7 @@
 
     ;; AVX2 f32 sum of m >= 8 lanes at p (f64 total): 4-lane group j of each 16-lane block widened into ymm j
     ;; (two blocks per iteration), ((y0+y1)+(y2+y3)), remaining 4-lane groups into y0, then a 0.0-seeded sequential
-    ;; sum of its lanes and of the scalar tail: the legacy rt_b_f32_vec_sum order (see rt_w1d_f32_red_chunk).
+    ;; sum of its lanes and of the scalar tail: the rt_b_f32_vec_sum order (see rt_w1d_f32_red_chunk).
     (routine "rt_w1x_f32_sum_avx" ((p i64) (m i64)) -> (f64)
       (attrs noguard)
       (impl
@@ -10802,7 +10801,7 @@
         (portable (ret (f 0.0)))))
 
     ;; AVX2+FMA f32 dot of m >= 8 lane pairs (f64 total): as rt_w1x_f32_sum_avx with fused widened products; the
-    ;; scalar tail is unfused (the legacy rt_b_f32_vec_dot order).
+    ;; scalar tail is unfused (the rt_b_f32_vec_dot order).
     (routine "rt_w1x_f32_dot_avx" ((pa i64) (pb i64) (m i64)) -> (f64)
       (attrs noguard)
       (impl

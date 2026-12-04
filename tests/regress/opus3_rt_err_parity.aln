@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Opus-3 R1: runtime type-error wording parity between the legacy runtime (o1/o2/gc64k/air/air-o2), the portable
 ;; runtime (m4b/a64) and alien-eval. Before the fix the portable runtime reported non-integer u8/i32 elements as
 ;; "out of range", non-numeric f32 elements as "expected an f64 value, got <type>", <= 1030-argument cat type errors with

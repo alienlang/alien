@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 440 fns, 0 structs | 27 effectful]
+// [Alien pure view (ts) | 441 fns, 0 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2230,11 +2230,15 @@ export function xaireFmtLoop(stk: XaaeFmtStk, out: XaaeStrList): string {
       return xaireFmtLoop(xairePushSepItems(es, cons(cons(0n, ")"), rem)), cons("#(", out));
     } else if (pairp(item)) {
       const col = xaireCollectPair(item, null);
-      return xaireFmtLoop(xairePushSepItems(reverse(head(col)), (
-        (tail(col) === null)
-          ? cons(cons(0n, ")"), rem)
-          : cons(cons(0n, " . "), cons(cons(1n, tail(col)), cons(cons(0n, ")"), rem)))
-      )), cons("(", out));
+      if (((tail(col) === null) && al_truthy(xaireQuoteFormRevP(head(col))))) {
+        return xaireFmtLoop(cons(cons(1n, head(head(col))), rem), cons("'", out));
+      } else {
+        return xaireFmtLoop(xairePushSepItems(reverse(head(col)), (
+          (tail(col) === null)
+            ? cons(cons(0n, ")"), rem)
+            : cons(cons(0n, " . "), cons(cons(1n, tail(col)), cons(cons(0n, ")"), rem)))
+        )), cons("(", out));
+      }
     } else if (vecp(item)) {
       const es = xaireVecToList(item);
       return xaireFmtLoop(xairePushSepItems(es, cons(cons(0n, ")"), rem)), cons("#(", out));
@@ -2252,6 +2256,17 @@ export function xaireFmtLoop(stk: XaaeFmtStk, out: XaaeStrList): string {
       return xaireFmtLoop(rem, cons(formatSexp(item), out));
     }
   }
+}
+
+/** True when reversed proper-list elements spell `(quote x)`, which the native printer abbreviates as `'x`. */
+export function xaireQuoteFormRevP(ritems: XaaeAnyList): boolean {
+  return (
+    pairp(ritems) &&
+    (
+      pairp(tail(ritems)) &&
+      (al_bool((tail(tail(ritems)) === null)) && al_eq(head(tail(ritems)), sym("quote")))
+    )
+  );
 }
 
 /** Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail. */

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Dynamically check the two-limb quotient/remainder and multi-limb carry/borrow paths.
 (def- div-pair (a b)
   (list (/ a b) (mod a b)))

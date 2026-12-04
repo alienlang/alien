@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 20 fns, 0 structs | 6 effectful]
 -module(alien_mod).
--export([xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_selftest_all/0]).
+-export([xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_selftest_all/0]).
 
 %% Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
 % local
@@ -173,7 +173,6 @@ xa_acr_c_compile_top_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Acc) ->
     end.
 
 %% Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-% local
 xa_acr_c_drop_dio_epoll_forms(Forms, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
@@ -193,7 +192,6 @@ xa_acr_c_drop_dio_epoll_forms(Forms, Acc) ->
     end.
 
 %% Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-% local
 xa_acr_c_drop_dio_epoll_sigs(Sigs, Acc) ->
     case (Sigs =:= nil orelse Sigs =:= []) of
         true -> lists:reverse(Acc);

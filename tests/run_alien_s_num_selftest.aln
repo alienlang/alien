@@ -20,10 +20,6 @@
 ;; Return the compiler modules in Makefile order for isolated testing.
 (def compiler-modules ()
   (list "src/xa_ir_asm.aln"
-        "src/xa_rt_gc_io.aln"
-        "src/xa_rt_num.aln"
-        "src/xa_rt_prims.aln"
-        "src/xa_rt_actors.aln"
         "src/xa_stdlib.aln"
         "src/xa_stdlib_embed.aln"
         "src/xa_air.aln"
@@ -40,7 +36,6 @@
         "src/xa_be_x64.aln"
         "src/xa_be_a64.aln"
         "src/xa_comp_analysis.aln"
-        "src/xa_comp_expr.aln"
         "src/xa_comp_mod.aln"
         "src/xa_acr_driver.aln"
         "src/xa_acr_x64_switch.aln"
@@ -228,7 +223,7 @@
             (print (cat "[PASS] Reusing pre-verified compiler (" seed ")"))
             (cons seed alien-env))
           (let* ((alien-w (sh/path-join work-dir "alien"))
-                 (cr (tk/compile-aln seed "elf" nil "tools/xa_cli.aln" alien-w)))
+                 (cr (tk/compile-aln seed "x86-64" nil "tools/xa_cli.aln" alien-w)))
             (if (not (fx= (at cr 0) 0))
               (progn
                 (print (cat "FAIL: compile tools/xa_cli.aln: " (at cr 2)))
@@ -239,17 +234,17 @@
       (let* ((s1 (sh/path-join work-dir "stage1"))
              (s2 (sh/path-join work-dir "stage2"))
              (s3 (sh/path-join work-dir "stage3"))
-             (r1 (tk/compile-aln seed "elf" nil comp-all s1)))
+             (r1 (tk/compile-aln seed "x86-64" nil comp-all s1)))
         (if (not (fx= (at r1 0) 0))
           (progn
             (print (cat "FAIL: stage1 compile: " (at r1 2)))
             nil)
-          (let ((r2 (tk/compile-aln s1 "elf" nil comp-all s2)))
+          (let ((r2 (tk/compile-aln s1 "x86-64" nil comp-all s2)))
             (if (not (fx= (at r2 0) 0))
               (progn
                 (print (cat "FAIL: stage2 compile: " (at r2 2)))
                 nil)
-              (let ((r3 (tk/compile-aln s2 "elf" nil comp-all s3)))
+              (let ((r3 (tk/compile-aln s2 "x86-64" nil comp-all s3)))
                 (cond
                   ((not (fx= (at r3 0) 0))
                    (progn
@@ -263,7 +258,7 @@
                    (let* ((sz (sh/file-size s2))
                           (_p2 (print (cat "[PASS] Stage-2 == Stage-3 fixed point (" (str sz) " B)")))
                           (alien-w (sh/path-join work-dir "alien"))
-                          (ra (tk/compile-aln s2 "elf" nil "tools/xa_cli.aln" alien-w)))
+                          (ra (tk/compile-aln s2 "x86-64" nil "tools/xa_cli.aln" alien-w)))
                      (if (not (fx= (at ra 0) 0))
                        (progn
                          (print (cat "FAIL: compile tools/xa_cli.aln: " (at ra 2)))
@@ -277,7 +272,7 @@
          (st-src (sh/path-join work-dir "num_selftest_all.aln"))
          (st-bin (sh/path-join work-dir "num_selftest"))
          (_w (write-file st-src (cat (read-file comp-all) (read-file "tests/alien_s_num_selftest.aln"))))
-         (cr (tk/compile-aln comp "elf" nil st-src st-bin)))
+         (cr (tk/compile-aln comp "x86-64" nil st-src st-bin)))
     (if (not (fx= (at cr 0) 0))
       (progn
         (print (cat "FAIL: compile num_selftest: " (at cr 2)))
@@ -337,7 +332,7 @@
           (let* ((seed-all (sh/path-join work-dir "seed_probe_all.aln"))
                  (seed-bin (sh/path-join work-dir "seed_probe"))
                  (_ws (write-file seed-all (cat (at gshow 1) (read-file probe-src))))
-                 (cr (tk/compile-aln seed "elf" nil seed-all seed-bin)))
+                 (cr (tk/compile-aln seed "x86-64" nil seed-all seed-bin)))
             (if (not (fx= (at cr 0) 0))
               (progn
                 (print (cat "FAIL: compile seed_probe: " (at cr 2)))
@@ -491,13 +486,15 @@
                 (print "[SKIP] Direct native leaf + rt_cstr_to_num suite on aarch64: qemu-aarch64 not found")
                 t))))))))
 
-;; Compile a source file via the alien CLI for a backend or target flag into out-elf.
-(def alien-compile (alien comp flag-name flag-val src-path out-elf) (!io !exec)
-  (let ((r (sh/exec-cmd (list alien "--compiler" comp "--lib-dir" "lib" flag-name flag-val "--file" src-path "--out-elf" out-elf) "")))
+;; Compile a source file via the alien CLI with the given flags (optimization level or target) into out-elf.
+(def alien-compile (alien comp flags src-path out-elf) (!io !exec)
+  (let ((r (sh/exec-cmd (append (list alien "--compiler" comp "--lib-dir" "lib")
+                                (append flags (list "--file" src-path "--out-elf" out-elf)))
+                        "")))
     (if (fx= (at r 0) 0)
       t
       (progn
-        (print (cat "FAIL: compile " src-path " (" flag-name " " flag-val "): " (at r 2)))
+        (print (cat "FAIL: compile " src-path " (" (string-join flags " ") "): " (at r 2)))
         nil))))
 
 ;; Run end-to-end run-all and test-cstr-cli differentials for one heap flag configuration.
@@ -507,10 +504,10 @@
          (r-x64 (sh/exec-cmd (cons x64-bin run-args) "")))
     (cond
       ((not (fx= (at r-elf 0) 0))
-       (print (cat "FAIL: num_diff.elf run-all failed (" label "): " (at r-elf 2)))
+       (print (cat "FAIL: num_diff -O1 run-all failed (" label "): " (at r-elf 2)))
        nil)
       ((not (fx= (at r-x64 0) 0))
-       (print (cat "FAIL: num_diff.x64 run-all failed (" label "): " (at r-x64 2)))
+       (print (cat "FAIL: num_diff -O2 run-all failed (" label "): " (at r-x64 2)))
        nil)
       ((not (s/contains (at r-x64 1) "\"5.0e-324\""))
        (print "FAIL: test-f64-parse did not evaluate floats")
@@ -522,7 +519,7 @@
        (print "FAIL: exact exponent E+3 missing")
        nil)
       ((not (equal (at r-elf 1) (at r-x64 1)))
-       (print (cat "FAIL: run-all x64 mismatch (" label ")"))
+       (print (cat "FAIL: run-all -O1 vs -O2 mismatch (" label ")"))
        nil)
       (t
        (let ((a64-ok (if (not (null qemu))
@@ -549,7 +546,7 @@
                ((or (not (fx= (at c-elf 0) 0))
                     (not (fx= (at c-x64 0) 0))
                     (not (equal (at c-elf 1) (at c-x64 1))))
-                (print (cat "FAIL: cli x64 mismatch (" label ")"))
+                (print (cat "FAIL: cli -O1 vs -O2 mismatch (" label ")"))
                 nil)
                ((not (null qemu))
                 (let ((c-a64 (sh/exec-cmd (cons qemu (cons a64-bin cli-args)) "")))
@@ -562,37 +559,37 @@
                 (print (cat "[SKIP] End-to-end aarch64 test-cstr-cli (" label "): qemu-aarch64 not found"))
                 t)))))))))
 
-;; Stage 5: run end-to-end elf vs air-m4b vs aarch64 numeric differentials under default heap and GC64K.
+;; Stage 5: run end-to-end x86-64 -O1 vs -O2 vs aarch64 numeric differentials under default heap and GC64K.
 (def stage-5-e2e-diff (alien comp work-dir qemu) (!io !fs !exec)
-  (let* ((_p (print "=== 5. End-to-end x86-64 elf vs air-m4b vs qemu-aarch64 differentials ==="))
+  (let* ((_p (print "=== 5. End-to-end x86-64 -O1 vs -O2 vs qemu-aarch64 differentials ==="))
          (src (sh/path-join work-dir "num_diff.aln"))
-         (b-elf (sh/path-join work-dir "num_diff.elf"))
-         (b-x64 (sh/path-join work-dir "num_diff.x64"))
+         (b-elf (sh/path-join work-dir "num_diff.o1"))
+         (b-x64 (sh/path-join work-dir "num_diff.o2"))
          (b-a64 (sh/path-join work-dir "num_diff.a64"))
          (_w (write-file src (num-diff-source))))
     (cond
-      ((not (and (alien-compile alien comp "--backend" "elf" src b-elf)
-                 (alien-compile alien comp "--backend" "air-m4b" src b-x64)
-                 (alien-compile alien comp "--target" "aarch64-linux" src b-a64)))
+      ((not (and (alien-compile alien comp (list "-O1") src b-elf)
+                 (alien-compile alien comp (list "-O2") src b-x64)
+                 (alien-compile alien comp (list "--target" "aarch64-linux") src b-a64)))
        nil)
       ((and (run-diff-mode b-elf b-x64 b-a64 qemu "" nil)
             (run-diff-mode b-elf b-x64 b-a64 qemu "--gc-size 65536" (list "--gc-size" "65536")))
        (progn
          (if (not (null qemu))
-           (print "[PASS] End-to-end elf == air-m4b(x64) == aarch64(qemu) differentials (default heap + GC64K)")
-           (print "[PASS] End-to-end elf == air-m4b(x64) differentials (default heap + GC64K; aarch64 skipped)"))
+           (print "[PASS] End-to-end x86-64 -O1 == -O2 == aarch64(qemu) differentials (default heap + GC64K)")
+           (print "[PASS] End-to-end x86-64 -O1 == -O2 differentials (default heap + GC64K; aarch64 skipped)"))
          t))
       (t nil))))
 
-;; Stage 6: run bench/f64_bench.aln --call rt parity across elf, air-m4b, and qemu-aarch64.
+;; Stage 6: run bench/f64_bench.aln --call rt parity across x86-64 -O1, -O2, and qemu-aarch64.
 (def stage-6-f64-bench (alien comp work-dir qemu) (!io !exec)
   (let* ((_p (print "=== 6. f64_bench round-trip + parse differential ==="))
-         (b-elf (sh/path-join work-dir "f64b.elf"))
-         (b-x64 (sh/path-join work-dir "f64b.x64"))
+         (b-elf (sh/path-join work-dir "f64b.o1"))
+         (b-x64 (sh/path-join work-dir "f64b.o2"))
          (b-a64 (sh/path-join work-dir "f64b.a64")))
-    (if (not (and (alien-compile alien comp "--backend" "elf" "bench/f64_bench.aln" b-elf)
-                  (alien-compile alien comp "--backend" "air-m4b" "bench/f64_bench.aln" b-x64)
-                  (alien-compile alien comp "--target" "aarch64-linux" "bench/f64_bench.aln" b-a64)))
+    (if (not (and (alien-compile alien comp (list "-O1") "bench/f64_bench.aln" b-elf)
+                  (alien-compile alien comp (list "-O2") "bench/f64_bench.aln" b-x64)
+                  (alien-compile alien comp (list "--target" "aarch64-linux") "bench/f64_bench.aln" b-a64)))
       nil
       (let* ((r-elf (sh/exec-cmd (list b-elf "--call" "rt") ""))
              (r-x64 (sh/exec-cmd (list b-x64 "--call" "rt") "")))
@@ -600,7 +597,7 @@
           ((or (not (fx= (at r-elf 0) 0))
                (not (fx= (at r-x64 0) 0))
                (not (equal (at r-elf 1) (at r-x64 1))))
-           (print "FAIL: f64_bench rt mismatch between elf and air-m4b")
+           (print "FAIL: f64_bench rt mismatch between -O1 and -O2")
            nil)
           ((not (equal (s/rstrip-nl (at r-x64 1)) "0"))
            (print "FAIL: f64_bench rt non-zero")

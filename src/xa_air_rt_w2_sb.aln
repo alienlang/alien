@@ -511,8 +511,8 @@
           (if (and (not (and (u>= n0 c0) (u<= n0 l0)))
                    (or (u< n0 c0) (== (call "rt_w1s_arena_grow" n0) 0)))
             (progn
-              ;; A large request on a small nursery (or one far past the nursery size) goes straight to old-gen, as
-              ;; legacy rt_alloc_large does (rt_w2s_large_old_p). The sandbox budget was charged above (TC+336), so
+              ;; A large request on a small nursery (or one far past the nursery size) goes straight to old-gen
+              ;; (rt_w2s_large_old_p). The sandbox budget was charged above (TC+336), so
               ;; TC+408 moves to the current heap pointer before a possible major GC and the limit is re-capped after
               ;; from TC+368, which holds the uncapped nursery end (rt_old_alloc's post-GC fixup may cap hl).
               (if (!= (call "rt_w2s_large_old_p" sz) 0)
@@ -655,7 +655,7 @@
           (set! i (+ i 1)))
         (ret 0)))
 
-    ;; Raises the legacy runtime's error for a non-string or NUL-bearing fn-name ("File I/O error" for NUL, R2-8).
+    ;; Raises the runtime error for a non-string or NUL-bearing fn-name ("File I/O error" for NUL, R2-8).
     (routine "rt_w2s_check_no_nul" ((s val)) -> ()
       (attrs noguard)
       (let ((w i64 (val->i64 s)))
@@ -1467,14 +1467,15 @@
             (ret 16)
             (ret 0)))
         (if (== n 5)
-          (if (and (== (zext i64 (load i8 p 0)) 102)
-                   (== (zext i64 (load i8 p 1)) 115)
-                   (== (zext i64 (load i8 p 2)) 45)
-                   (== (zext i64 (load i8 p 3)) 114))
-            (let ((c4 i64 (zext i64 (load i8 p 4))))
-              (if (== c4 111) (ret 2))
-              (if (== c4 119) (ret 6))))
-          (ret 0))
+          (progn
+            (if (and (== (zext i64 (load i8 p 0)) 102)
+                     (== (zext i64 (load i8 p 1)) 115)
+                     (== (zext i64 (load i8 p 2)) 45)
+                     (== (zext i64 (load i8 p 3)) 114))
+              (let ((c4 i64 (zext i64 (load i8 p 4))))
+                (if (== c4 111) (ret 2))
+                (if (== c4 119) (ret 6))))
+            (ret 0)))
         (if (== n 6)
           (if (and (== (zext i64 (load i8 p 0)) 97)
                    (== (zext i64 (load i8 p 1)) 99)
@@ -1976,7 +1977,7 @@
                       (ret ev_res)))))))))))
 
     ;; Early argument failure of xa-jit-sandbox(-stats): #(err msg), or #(err msg 0 0 elapsed-ns) for the stats variant,
-    ;; matching the legacy runtime whose catch frame is armed before it validates mem/steps/fn-name (R2-8).
+    ;; the catch frame is armed before mem/steps/fn-name are validated (R2-8).
     (routine "rt_w2s_sb_early_err" ((msg val) (want_stats i64) (t0 i64)) -> (val)
       (let ((esym val (call "rt_intern_buf" (+ (- (val->i64 (data "rt_d_w2s_err")) 2) 16) 3)))
         (if (== want_stats 0)
@@ -2010,8 +2011,8 @@
              (steps_v val (loadx val (i64->ptr av) 5 8 0))
              (mw i64 (val->i64 mem_v))
              (sw i64 (val->i64 steps_v)))
-        ;; Argument errors are results, never host LispErrors, checked in the legacy order (mem, steps, fn-name)
-        ;; with the legacy messages; the stats variant also returns its #(err msg 0 0 ns) shape (R2-8).
+        ;; Argument errors are results, never host LispErrors, checked in order (mem, steps, fn-name)
+        ;; with fixed messages; the stats variant also returns its #(err msg 0 0 ns) shape (R2-8).
         (if (!= (and mw 7) 0)
           (ret (call "rt_w2s_sb_early_err" (data "rt_d_msg_not_num") want_stats t0)))
         (if (<= mw 0)

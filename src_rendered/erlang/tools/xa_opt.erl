@@ -12178,11 +12178,11 @@ xao_st_e2e_parity(Laws, TmpDir) ->
                     write_file(OrigSrcP, ProgTxt),
                     write_file(OptSrcP, OptTxt),
                     C1 = sys_exec(
-                        [Comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", OrigSrcP, "--out-elf", OrigBinP],
+                        [Comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", OrigSrcP, "--out-elf", OrigBinP],
                         ""
                     ),
                     C2 = sys_exec(
-                        [Comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", OptSrcP, "--out-elf", OptBinP],
+                        [Comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", OptSrcP, "--out-elf", OptBinP],
                         ""
                     ),
                     Rc1 = al_nth(0, C1),
@@ -16324,8 +16324,14 @@ xao_st_test_opt_e2e_lean(Laws, TmpDir) ->
                     Ob = xao_path_join(TmpDir, "lean-e2e-opt.elf"),
                     _W1 = write_file(Sp, Src),
                     _W2 = write_file(Op, xao_format_out(Oforms)),
-                    C1 = sys_exec([Comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", Sp, "--out-elf", Sb], ""),
-                    C2 = sys_exec([Comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", Op, "--out-elf", Ob], ""),
+                    C1 = sys_exec(
+                        [Comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", Sp, "--out-elf", Sb],
+                        ""
+                    ),
+                    C2 = sys_exec(
+                        [Comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", Op, "--out-elf", Ob],
+                        ""
+                    ),
                     R1 = case (al_car(C1) =:= 0) of
                         true -> sys_exec([Sb, "--call", "main"], "");
                         false -> [1, ""]
@@ -16400,8 +16406,14 @@ xao_st_e2e_pair(Comp, TmpDir, Tag, Src, Laws) ->
             Ob = xao_path_join(TmpDir, (Tag ++ "-opt.elf")),
             _W1 = write_file(Sp, Src),
             _W2 = write_file(Op, xao_format_out(Oforms)),
-            C1 = sys_exec([Comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", Sp, "--out-elf", Sb], ""),
-            C2 = sys_exec([Comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", Op, "--out-elf", Ob], ""),
+            C1 = sys_exec(
+                [Comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", Sp, "--out-elf", Sb],
+                ""
+            ),
+            C2 = sys_exec(
+                [Comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", Op, "--out-elf", Ob],
+                ""
+            ),
             case (not (al_car(C1) =:= 0)) of
                 true -> al_cons(nil, (Tag ++ ": original failed to compile"));
                 false -> case (not (al_car(C2) =:= 0)) of

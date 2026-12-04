@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; R1-07: module macros wrapping effectful builtins (read-file, mmap-file, write-file, sys-exec, xa-try, error)
 ;; shield unshadowed builtins via __xa_b_* so caller locals cannot hijack them, while module-defined functions
 ;; of the same name still resolve to the module definition.

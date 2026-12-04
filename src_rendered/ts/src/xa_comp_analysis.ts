@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 2039 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 1863 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -423,11 +423,6 @@ export function xaCmodSetCflags(mod: unknown, cflags: unknown): unknown {
   ]);
 }
 
-/** Updates the return-guard metadata inside `xcmo2` while preserving all sibling slots. */
-export function xaCmodSetRetguard(mod: unknown, rg: unknown): unknown {
-  return xaCmodSetO2(mod, [xaCmodO2P(mod), xaCmodLintbl(mod), xaCmodTyptbl(mod), xaCmodCflags(mod), rg, xaCmodExtra(mod)]);
-}
-
 /** Updates the extended analysis tuple `(utbl fncaps)` in slot 5 of `xcmo2`. */
 export function xaCmodSetExtra(mod: unknown, extra: unknown): unknown {
   return xaCmodSetO2(mod, [
@@ -783,12 +778,6 @@ export function xaCmodLabel(pfx: unknown, mod: unknown): unknown {
 /** Prepends one IR instruction to the module's hot code stream in O(1). */
 export function xaCmodEmit(ins: unknown, mod: unknown): unknown {
   return cons(cons(ins, head(mod)), tail(mod));
-}
-
-/** Prepends one IR instruction to the module's cold code stream in O(1). */
-export function xaCmodEmitCold(ins: unknown, mod: unknown): unknown {
-  const r1 = tail(mod);
-  return cons(head(mod), cons(cons(ins, head(r1)), tail(r1)));
 }
 
 /** Prepends one static data item to the module's data segment (metadata slot 13). */
@@ -1752,20 +1741,6 @@ export function xaArityCheck(name: unknown, rng: unknown, argc: unknown): unknow
   }
 }
 
-/** Checks whether a top-level form list defines a `defun` with the given name. */
-export function xaHasDefunP(forms: unknown, target: unknown): unknown {
-  if ((forms === null)) {
-    return null;
-  } else {
-    const f = head(forms);
-    if ((pairp(f) && al_equal(head(f), sym("defun")) && al_equal(String(nth(1n, f)), target))) {
-      return true;
-    } else {
-      return xaHasDefunP(tail(forms), target);
-    }
-  }
-}
-
 /** Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates. */
 export function xaTypeFbipBaseP(s: unknown): unknown {
   return (
@@ -2319,11 +2294,6 @@ export function xaIsTypeExprLoop(stk: unknown, stbl: unknown, isstypes: unknown,
   }
 }
 
-/** Context-free strict check whether an expression is a valid built-in type specifier. */
-export function xaIsTypeExprP(expr: unknown): unknown {
-  return xaIsTypeExprLoop([cons(expr, null)], null, null, null, null, true);
-}
-
 /** Validates a type expression, leaving a field provisional only in isolated XIF discovery. */
 export function xaNormTypeValidateLoop(stk: unknown, stbl: unknown, isstypes: unknown, tpset: unknown, allow_alltp: unknown): unknown {
   return xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, (al_bool((isstypes === null)) && al_bool((!(xaAvlGet("__xif_partial_fields", stbl) === null)))), null);
@@ -2616,11 +2586,6 @@ export function xaNormSymType(s: unknown): unknown {
   }
 }
 
-/** Context-free wrapper normalizing a surface type annotation without module type tables. */
-export function xaNormType(typ: unknown): unknown {
-  return xaNormTypeIn(typ, null, null, null, null);
-}
-
 /** Formats an internal gradual-type tag (`0`, `1`, or string) back into a displayable name for error messages. */
 export function xaTypName(typ: unknown): unknown {
   if (al_equal(typ, 0n)) {
@@ -2703,36 +2668,6 @@ export function xaTypCompatP(t1: unknown, t2: unknown): unknown {
   }
 }
 
-/** Looks up a function's normalized parameter-type list in the module's gradual type table. */
-export function xaTypFnParams(fname: unknown, mod: unknown): unknown {
-  const tt = xaCmodTyptbl(mod);
-  if ((tt === null)) {
-    return null;
-  } else {
-    const hit = xaSbGetVal(fname, head(tt));
-    if ((hit === null)) {
-      return null;
-    } else {
-      return head(hit);
-    }
-  }
-}
-
-/** Looks up a function's normalized return type in the module's gradual type table, defaulting to `0` (`any`). */
-export function xaTypFnRet(fname: unknown, mod: unknown): unknown {
-  const tt = xaCmodTyptbl(mod);
-  if ((tt === null)) {
-    return 0n;
-  } else {
-    const hit = xaSbGetVal(fname, head(tt));
-    if ((hit === null)) {
-      return 0n;
-    } else {
-      return tail(hit);
-    }
-  }
-}
-
 /** Looks up a struct's `(field-count . field-types)` entry in `stypes`, adding `"struct:"` prefix if bare. */
 export function xaTypStructRec(sname: unknown, mod: unknown): unknown {
   const tt = xaCmodTyptbl(mod);
@@ -2781,20 +2716,6 @@ export function xaTypStructNf(sname: unknown, mod: unknown): unknown {
     return null;
   } else {
     return head(rec);
-  }
-}
-
-/** Looks up the 1-based field type of a struct in `stypes`, returning `0` (`any`) when unknown or out of range. */
-export function xaTypStructFieldType(sname: unknown, idx: unknown, mod: unknown): unknown {
-  const rec = xaTypStructRec(sname, mod);
-  if ((rec === null)) {
-    return 0n;
-  } else if ((head(rec) < 0n)) {
-    return 0n;
-  } else if (((idx < 1n) || (idx > head(rec)))) {
-    return 0n;
-  } else {
-    return nth((idx - 1n), tail(rec));
   }
 }
 
@@ -3502,13 +3423,6 @@ export function xaSplitRetRefinementIn(rawret: unknown, stbl: unknown, isstypes:
   return xaSplitRetRefinementTp(rawret, stbl, isstypes, null);
 }
 
-/** Extracts `(normalized-return-type . body)` from a `defun` signature tail. */
-export function xaSplitDefunBody(rest: unknown): unknown {
-  const sig = xaSplitDefunSig(rest);
-  const rt = (al_truthy(head(sig)) ? xaNormType(head(xaSplitRetRefinementIn(nth(1n, sig), null, null))) : 0n);
-  return cons(rt, nth(4n, sig));
-}
-
 /**
  * Whitelist of valid capability annotation names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`,
  * `jit`, `try`, `dyn`).
@@ -3538,39 +3452,6 @@ export function xaCapNameValidP(low: unknown): unknown {
   );
 }
 
-/** Validates one `!cap` annotation, rejecting unknown capabilities and the removed `!pure` syntax. */
-export function xaParseOneCap(sym_2: unknown): unknown {
-  if ((symbolp(sym_2) === null)) {
-    throw new Error(("Unknown capability annotation: " + String(sym_2)));
-  } else {
-    const raw = String(sym_2);
-    if (((al_len(raw) < 2n) || (!(al_equal(al_at(raw, 0n), 33n))))) {
-      throw new Error(("Unknown capability annotation: " + raw));
-    } else {
-      const low = stringDowncase(al_sub(raw, 1n, al_len(raw)));
-      if (al_equal(low, "pure")) {
-        throw new Error("Capability error: functions are pure by default; !pure is removed");
-      } else if (al_truthy(xaCapNameValidP(low))) {
-        return low;
-      } else {
-        throw new Error(("Unknown capability annotation: " + raw));
-      }
-    }
-  }
-}
-
-/** Validates and lowers a list of `!cap` symbols into canonical capability name strings. */
-export function xaParseCapListLoop(xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return reverse(acc);
-  } else if ((pairp(xs) === null)) {
-    throw new Error("Unknown capability annotation: invalid capability list");
-  } else {
-    const c = xaParseOneCap(head(xs));
-    return xaParseCapListLoop(tail(xs), cons(c, acc));
-  }
-}
-
 /** Formats a list of capability symbols into `(!c1 !c2)` syntax for diagnostics and metadata. */
 export function xaFmtCapListLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
@@ -3578,23 +3459,6 @@ export function xaFmtCapListLoop(xs: unknown, acc: unknown): unknown {
   } else {
     const sep = (al_equal(al_len(acc), 1n) ? "" : " ");
     return xaFmtCapListLoop(tail(xs), (acc + (sep + String(head(xs)))));
-  }
-}
-
-/** Parses a single `!cap` or capability list into `(cap-strings . formatted-spec)`. */
-export function xaParseFnCapSpec(c0: unknown): unknown {
-  if (symbolp(c0)) {
-    const c = xaParseOneCap(c0);
-    return cons([c], String(c0));
-  } else if (pairp(c0)) {
-    const caps = xaParseCapListLoop(c0, null);
-    if ((caps === null)) {
-      throw new Error("Unknown capability annotation: empty capability list");
-    } else {
-      return cons(caps, xaFmtCapListLoop(c0, "("));
-    }
-  } else {
-    throw new Error("Unknown capability annotation: invalid capability spec");
   }
 }
 
@@ -4249,16 +4113,6 @@ export function xaWrapContractsMvUq(fname: unknown, reqs: unknown, enss: unknown
   }
 }
 
-/** Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values. */
-export function xaWrapContractsMv(fname: unknown, reqs: unknown, enss: unknown, decs: unknown, body: unknown, retcnt: unknown): unknown {
-  return xaWrapContractsMvUq(fname, reqs, enss, decs, body, retcnt, null, null);
-}
-
-/** Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions. */
-export function xaWrapContracts(fname: unknown, reqs: unknown, enss: unknown, decs: unknown, body: unknown): unknown {
-  return xaWrapContractsMvUq(fname, reqs, enss, decs, body, 1n, null, null);
-}
-
 /** Checks whether any typed parameter default expression contains macro/sugar forms needing expansion. */
 export function xaMacParamsNeedP(ps: unknown): unknown {
   if ((ps === null)) {
@@ -4350,11 +4204,6 @@ export function xaMacFieldTypeIn(spec: unknown, stbl: unknown, tpset: unknown): 
   }
 }
 
-/** Context-free wrapper normalizing a struct/variant field's optional type annotation. */
-export function xaMacFieldType(spec: unknown): unknown {
-  return xaMacFieldTypeIn(spec, null, null);
-}
-
 /**
  * Heuristic identifying type expressions in 2-element lists to disambiguate `(defstruct S (x T))` vs
  * `(defstruct S (x y))`.
@@ -4384,11 +4233,6 @@ export function xaMacFieldTexprPIn(texpr: unknown, stbl: unknown, tpset: unknown
   }
 }
 
-/** Context-free wrapper testing whether an expression looks like a field type annotation. */
-export function xaMacFieldTexprP(texpr: unknown, stbl: unknown): unknown {
-  return xaMacFieldTexprPIn(texpr, stbl, null);
-}
-
 /** Extracts field specs from either `(defstruct S (f1 f2))` or `(defstruct S (f1 T1) (f2 T2))` syntax. */
 export function xaMacStructFieldsInWith(form: unknown, stbl: unknown, tpset: unknown): unknown {
   const r2 = tail(tail(form));
@@ -4415,16 +4259,6 @@ export function xaMacStructFieldsInWith(form: unknown, stbl: unknown, tpset: unk
       return r2;
     }
   }
-}
-
-/** Extracts `defstruct`/`struct` field specs using declared struct/data metadata. */
-export function xaMacStructFieldsIn(form: unknown, stbl: unknown): unknown {
-  return xaMacStructFieldsInWith(form, stbl, null);
-}
-
-/** Context-free wrapper extracting the field spec list from a `defstruct`/`struct` form. */
-export function xaMacStructFields(form: unknown): unknown {
-  return xaMacStructFieldsIn(form, null);
 }
 
 /** Deterministic polynomial hash (mod 100000) seeding an ADT's variant discriminant base tag. */
@@ -4752,11 +4586,6 @@ export function xaMacStructFnames(fields: unknown, acc: unknown): unknown {
   } else {
     return xaMacStructFnames(tail(fields), cons(xaMacFieldName(head(fields)), acc));
   }
-}
-
-/** Context-free wrapper collecting normalized field types from a field-spec list. */
-export function xaMacStructFtypes(fields: unknown, acc: unknown): unknown {
-  return xaMacStructFtypesIn(fields, null, null, acc);
 }
 
 /** Converts struct/variant field specs into typed formal parameters for the generated constructor. */
@@ -5693,20 +5522,6 @@ export function xaMacPatHasOrVarsP(pat: unknown, allowAdt: unknown, stbl: unknow
   return xaMacPatHasOrVarsLoop([pat], allowAdt, stbl);
 }
 
-/** Tests whether a pattern is a single top-level `(or ...)` with no nested `or`-subpatterns. */
-export function xaMacPatTopOrFlatP(pat: unknown): unknown {
-  return (
-    pairp(pat) &&
-    (
-      symbolp(head(pat)) &&
-      (
-        al_equal(stringDowncase(String(head(pat))), "or") &&
-        al_bool((xaMacCollectOrsLoop(tail(pat), null) === null))
-      )
-    )
-  );
-}
-
 /** Substitutes each alternative of a located `or`-subpattern back into its surrounding zipper context. */
 export function xaMacPatPlugOrAlts(alts: unknown, ctx: unknown, acc: unknown): unknown {
   if ((alts === null)) {
@@ -5805,39 +5620,6 @@ export function xaMacVecPackBnds(vsyms: unknown, pkgsym: unknown, idx: unknown, 
     return reverse(acc);
   } else {
     return xaMacVecPackBnds(tail(vsyms), pkgsym, (idx + 1n), cons([head(vsyms), [sym("__xa_b_vec-ref"), pkgsym, idx]], acc));
-  }
-}
-
-/** Lowers an `or`-pattern with a tiny body into a direct `if` cascade across disjuncts without `mv-let` overhead. */
-export function xaMacBindOrLoop(rpats: unknown, vsym: unknown, allowAdt: unknown, body: unknown, stbl: unknown, gid: unknown, acc: unknown): unknown {
-  if ((rpats === null)) {
-    return cons(acc, gid);
-  } else {
-    const p = head(rpats);
-    const tr = xaMacPtEval(p, vsym, allowAdt, null, stbl, gid);
-    const tst = head(tr);
-    const gid1 = tail(tr);
-    const br = xaMacBindSimple(p, vsym, allowAdt, body, stbl, gid1);
-    const bexpr = head(br);
-    const gid2 = tail(br);
-    const nacc = (al_eq(tst, true) ? bexpr : [sym("if"), tst, bexpr, acc]);
-    return xaMacBindOrLoop(tail(rpats), vsym, allowAdt, body, stbl, gid2, nacc);
-  }
-}
-
-/** Bounded AST node counter deciding whether a match body is small enough to inline across `or` disjuncts. */
-export function xaMacNodeCountCap(stk: unknown, cnt: unknown, limit: unknown): unknown {
-  if ((cnt > limit)) {
-    return cnt;
-  } else if ((stk === null)) {
-    return cnt;
-  } else {
-    const x = head(stk);
-    if (pairp(x)) {
-      return xaMacNodeCountCap(cons(head(x), cons(tail(x), tail(stk))), (cnt + 1n), limit);
-    } else {
-      return xaMacNodeCountCap(tail(stk), (cnt + 1n), limit);
-    }
   }
 }
 
@@ -6002,11 +5784,6 @@ export function xaMacSplitAllClauses(clauses: unknown, acc: unknown): unknown {
   }
 }
 
-/** Splits raw reversed `match` clauses and lowers them into a nested `if` cascade via `xa-mac-match-scls-loop`. */
-export function xaMacMatchClausesLoop(rcls: unknown, vsym: unknown, allowAdt: unknown, stbl: unknown, gid: unknown, acc: unknown): unknown {
-  return xaMacMatchSclsLoop(reverse(xaMacSplitAllClauses(reverse(rcls), null)), vsym, allowAdt, stbl, gid, acc);
-}
-
 /** Tail-recursive proper-list predicate used across `match` and ADT pattern validation. */
 export function xaMacProperListP(xs: unknown): unknown {
   if ((xs === null)) {
@@ -6148,24 +5925,6 @@ export function xaMacAdtSimpleFieldsP(pats: unknown, stbl: unknown): unknown {
       }
     } else {
       return null;
-    }
-  }
-}
-
-/** Rejects duplicate non-wildcard pattern variables within a flat variable list. */
-export function xaMacCheckDupPvars(pats: unknown, seen: unknown): unknown {
-  if ((pats === null)) {
-    return true;
-  } else {
-    const p = head(pats);
-    const nm = (symbolp(p) ? String(p) : "");
-    const low = stringDowncase(nm);
-    if ((al_equal(low, "") || al_equal(low, "_"))) {
-      return xaMacCheckDupPvars(tail(pats), seen);
-    } else if ((!(xaSbHasP(low, seen) === null))) {
-      throw new Error(("Match error: duplicate pattern variable " + nm));
-    } else {
-      return xaMacCheckDupPvars(tail(pats), xaAvlPut(low, true, seen));
     }
   }
 }
@@ -7377,11 +7136,6 @@ export function xaMacRwBndUniqueIn(b: unknown, stbl: unknown): unknown {
   }
 }
 
-/** Context-free wrapper extracting an optional `!T` uniqueness container base from a `let` binding. */
-export function xaMacRwBndUnique(b: unknown): unknown {
-  return xaMacRwBndUniqueIn(b, null);
-}
-
 /**
  * Explicit-stack macro rewriter for `let`/`let*` that strips/checks binder types and tags `!T` bindings
  * with `__xa_uniq`.
@@ -8586,17 +8340,6 @@ export function xaInternalOpNameP(hn: unknown): unknown {
   return xaStrIn(hn, "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p", "__xa_plain_vec_p", "__xa_recv_stash_take", "__xa_recv_stash_put", "__xa_recv_deadline", "__xa_recv_mbox_raw", "__xa_uniq", "__xa_while", "__xa_setq", "__xa_str_range_to_sym", "__xa_map_get_str_range", "__xa_mod_priv_meta", "__xa_mod_top", "__xa_contract_fail", "__xa_contract_nonnegative", "__xa_str_range_eq", "__xa_str_range_to_str", "__xa_slice_chk", "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta", "__xa_par_run", "__xa_future", "__xa_par_vec", "__xa_par_ref");
 }
 
-/** Tests whether an identifier starts with the reserved `__xa_` compiler-internal prefix (case-insensitive). */
-export function xaChkXaPfxP(s: unknown): unknown {
-  return (
-    al_bool((al_len(s) >= 5n)) &&
-    (
-      al_bool((al_at(s, 0n) === 95n)) &&
-      (al_bool((al_at(s, 1n) === 95n)) && al_equal(al_sub(stringDowncase(s), 0n, 5n), "__xa_"))
-    )
-  );
-}
-
 /** Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings. */
 export function xaChkLicmPfxP(s: unknown): unknown {
   return (
@@ -8697,11 +8440,6 @@ export function xaChkBadOpHeadOpts(s: unknown, allowStash: unknown): unknown {
   } else {
     return null;
   }
-}
-
-/** Rejects call-head uses of internal compiler ops or reserved `__xa_` symbols in normal user code. */
-export function xaChkBadOpHeadP(s: unknown): unknown {
-  return xaChkBadOpHeadOpts(s, null);
 }
 
 /** Pushes all elements (including any improper dotted tail) of a list onto an explicit validation worklist. */
@@ -10147,21 +9885,6 @@ export function xaSbCheckRecvCls(cls: unknown, depth: unknown, stk: unknown, nod
         }
       }
     }
-  }
-}
-
-/** Validates a flat symbol parameter list against sandbox improper-list and total AST node limits. */
-export function xaSbCheckSymParams(ps: unknown, nodes: unknown): unknown {
-  if ((nodes > 32768n)) {
-    throw new Error("Sandbox AST node limit exceeded");
-  } else if ((ps === null)) {
-    return nodes;
-  } else if ((pairp(ps) === null)) {
-    throw new Error("Sandbox improper list in code position");
-  } else if ((symbolp(head(ps)) === null)) {
-    throw new Error("Sandbox improper list in code position");
-  } else {
-    return xaSbCheckSymParams(tail(ps), (nodes + 1n));
   }
 }
 
@@ -11774,17 +11497,6 @@ export function xaModRwExprList(xs: unknown, lex: unknown, env: unknown, kstk: u
     return xaModRwExprCont(null, lex, env, kstk);
   } else {
     return xaModRwExprEval(head(xs), lex, env, cons([0n, null, tail(xs), lex], kstk));
-  }
-}
-
-/** Extends a module-rewriting lexical scope AVL set with a list of bare or typed parameter symbols. */
-export function xaModLexAddList(syms: unknown, set_2: unknown): unknown {
-  if ((!pairp(syms))) {
-    return set_2;
-  } else {
-    const s = head(syms);
-    const nm = stringDowncase((pairp(s) ? String(head(s)) : String(s)));
-    return xaModLexAddList(tail(syms), xaAvlPut(nm, true, set_2));
   }
 }
 
@@ -13708,119 +13420,6 @@ export function xaModTypeArity(t0: unknown, env: unknown): unknown {
   }
 }
 
-/** Explicit-stack predicate checking whether a return-annotation subform is a module-valid type expression. */
-export function xaModIsTypeLoop(stk: unknown, typmap: unknown, env: unknown): unknown {
-  if ((stk === null)) {
-    return true;
-  } else {
-    const e = head(head(stk));
-    const intarg = tail(head(stk));
-    const rem = tail(stk);
-    if (symbolp(e)) {
-      const s = stringDowncase(String(e));
-      if (((al_len(s) > 1n) && al_equal(al_at(s, 0n), 33n))) {
-        if (((intarg === null) && al_truthy(xaTypeFbipBaseP(al_sub(s, 1n, al_len(s)))))) {
-          return xaModIsTypeLoop(rem, typmap, env);
-        } else {
-          return null;
-        }
-      } else if (al_truthy(xaBuiltinTypeNameP(s))) {
-        if ((al_equal(s, "values") ||
-          al_equal(s, "struct") ||
-          al_equal(s, "data") ||
-          al_equal(s, "type") ||
-          al_equal(s, "module") ||
-          al_equal(s, "import") ||
-          al_equal(s, "t") ||
-          al_equal(s, "nil") ||
-          al_equal(s, "_") ||
-          al_equal(s, "?") ||
-          al_equal(s, "tuple"))) {
-          return null;
-        } else {
-          return xaModIsTypeLoop(rem, typmap, env);
-        }
-      } else {
-        const ar = xaModTypeArity(e, env);
-        if ((!(ar === null))) {
-          if ((ar > 0n)) {
-            return null;
-          } else {
-            return xaModIsTypeLoop(rem, typmap, env);
-          }
-        } else if (al_truthy(intarg)) {
-          return xaModIsTypeLoop(rem, typmap, env);
-        } else {
-          return null;
-        }
-      }
-    } else if ((pairp(e) && al_truthy(xaProperListP(e)) && symbolp(head(e)))) {
-      const hs = stringDowncase(String(head(e)));
-      const args = tail(e);
-      const argc = xaListLen(args);
-      const ar = xaModTypeArity(head(e), env);
-      if (((!(ar === null)) && (ar > 0n))) {
-        if (al_equal(ar, argc)) {
-          return xaModIsTypeLoop(xaPushTargsTag(reverse(args), true, rem), typmap, env);
-        } else {
-          return null;
-        }
-      } else if (al_equal(hs, "!vec")) {
-        if (((intarg === null) && al_equal(argc, 1n))) {
-          return xaModIsTypeLoop(xaPushTargsTag(reverse(args), true, rem), typmap, env);
-        } else {
-          return null;
-        }
-      } else if (al_equal(hs, "!map")) {
-        if (((intarg === null) && al_equal(argc, 2n))) {
-          return xaModIsTypeLoop(xaPushTargsTag(reverse(args), true, rem), typmap, env);
-        } else {
-          return null;
-        }
-      } else if (al_truthy(xaBuiltinTypeCtorP(hs))) {
-        if (al_equal(hs, "struct")) {
-          if ((al_equal(argc, 1n) && symbolp(head(args)))) {
-            return xaModIsTypeLoop(rem, typmap, env);
-          } else {
-            return null;
-          }
-        } else if ((al_equal(hs, "vec") ||
-          al_equal(hs, "list") ||
-          al_equal(hs, "pvec") ||
-          al_equal(hs, "?") ||
-          al_equal(hs, "future"))) {
-          if (al_equal(argc, 1n)) {
-            return xaModIsTypeLoop(xaPushTargsTag(reverse(args), true, rem), typmap, env);
-          } else {
-            return null;
-          }
-        } else if ((al_equal(hs, "map") || al_equal(hs, "pair"))) {
-          if (al_equal(argc, 2n)) {
-            return xaModIsTypeLoop(xaPushTargsTag(reverse(args), true, rem), typmap, env);
-          } else {
-            return null;
-          }
-        } else if ((al_equal(hs, "values") || al_equal(hs, "tuple"))) {
-          if ((argc >= 1n)) {
-            return xaModIsTypeLoop(xaPushTargsTag(reverse(args), true, rem), typmap, env);
-          } else {
-            return null;
-          }
-        } else if (((al_equal(argc, 2n) || (al_equal(argc, 3n) && al_truthy(xaFnEffSyntaxP(nth(2n, args))))) &&
-          al_truthy(xaProperListP(head(args))))) {
-          return xaModIsTypeLoop(xaPushTargsTag(reverse(head(args)), true, cons(cons(nth(1n, args), true), rem)), typmap, env);
-        } else {
-          return null;
-        }
-      } else {
-        return null;
-      }
-    } else {
-      return null;
-    }
-  }
-}
-
 /** Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements. */
 export function xaModRwRetSig(rawret: unknown, lex: unknown, env: unknown): unknown {
   const typmap = xaModAllTypesEnv(env);
@@ -14853,12 +14452,6 @@ export function xaModChkDefunPrivIn(f: unknown, privmap: unknown, ownmod: unknow
   const s1 = ((!(tail(sp) === null)) ? cons(tail(sp), s0) : s0);
   const s2 = xaRevPrepend(nth(4n, sig), s1);
   return xaModChkPrivLoop(s2, privmap, ownmod);
-}
-
-/** Wrapper enforcing module privacy on a `defun` using the module prefix of its own function name. */
-export function xaModChkDefunPriv(f: unknown, privmap: unknown): unknown {
-  const fn0 = xaDefHdrName(nth(1n, f));
-  return xaModChkDefunPrivIn(f, privmap, ((fn0 === null) ? null : xaModPrivOfFn(String(fn0))));
 }
 
 /** Scans expanded forms for `__xa_mod_priv_meta` and `__xa_mod_top` markers to recover `privmap` and `authcounts`. */
@@ -15908,11 +15501,6 @@ export function xaExpandTypeAliasesLim(forms: unknown, ifm: unknown, nodelim: un
     const tmetas = xaTaValidateAll(order, sdmap, dst0, tamap, true, tlim, xaTaTotalLim(nodelim), null);
     return xaAppendFast(tmetas, xaTaRwTopLoop(forms, sdmap, dst1, tamap, tlim, null));
   }
-}
-
-/** Collects, expands, and extracts `__xa_type_meta` records for XIF1 without rejecting cross-unit external types. */
-export function xaTaXifExpand(forms: unknown): unknown {
-  return xaTaXifExpandIf(forms, null);
 }
 
 /**
@@ -17368,25 +16956,6 @@ export function xaFeScanFormsOpts(forms: unknown, allowStash: unknown): unknown 
   return xaFeScanLoop(xaChkPushExprs(forms, true, null), (al_truthy(allowStash) ? 8n : 0n));
 }
 
-/** Entry point executing the fused frontend validation and feature-flag scan over raw user forms. */
-export function xaFeScanForms(forms: unknown): unknown {
-  return xaFeScanFormsOpts(forms, null);
-}
-
-/**
- * Sandbox frontend pipeline: fused scan, conditional literal/module/macro expansion with node cap, and
- * stdlib prepending.
- */
-export function xaPrepFormsSandbox(forms0: unknown, nodelim: unknown): unknown {
-  const flags = xaFeScanForms(forms0);
-  const forms = ((!(al_equal((flags & 1n), 0n))) ? xaNvlForms(forms0) : forms0);
-  const hasmod = al_bool((!(al_equal((flags & 2n), 0n))));
-  const modded = (al_truthy(hasmod) ? xaExpandModules(forms) : forms);
-  const expanded = (al_truthy(hasmod) ? xaExpandMacrosLim(modded, nodelim) : ((!(al_equal((flags & 4n), 0n))) ? xaExpandMacrosBody(modded, nodelim) : modded));
-  const pforms = ((nodelim > 0n) ? xaAppendFast(xaPrepStdForms(expanded), expanded) : xaPrepEmbedStd(expanded));
-  return cons(expanded, pforms);
-}
-
 /**
  * Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
  * and allowing host stash ops in trusted evaluator builds.
@@ -17407,11 +16976,6 @@ export function xaPrepFormsOpts(forms0: unknown, embed: unknown, allowStash: unk
 /** Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib. */
 export function xaPrepFormsWith(forms0: unknown, embed: unknown): unknown {
   return xaPrepFormsOpts(forms0, embed, null);
-}
-
-/** Default frontend preparation entry point running full expansion and embedding the stdlib. */
-export function xaPrepForms(forms0: unknown): unknown {
-  return xaPrepFormsWith(forms0, true);
 }
 
 /**
@@ -18031,11 +17595,6 @@ export function xaScanTopRaw(forms: unknown, mod: unknown): unknown {
   }
 }
 
-/** Registers one `__xa_struct_meta` form during `xa-scan-top-raw` and continues scanning remaining forms. */
-export function xaScanStructMeta(f: unknown, rem: unknown, mod: unknown): unknown {
-  return xaScanTopRaw(rem, xaScanPreStructMeta(f, mod));
-}
-
 /** Maps each ADT variant's integer discriminant tag under `"datatag:<tag>"` in `stypes` for type inference. */
 export function xaScanDataPutTags(vmeta: unknown, tkey: unknown, st: unknown): unknown {
   if ((vmeta === null)) {
@@ -18044,11 +17603,6 @@ export function xaScanDataPutTags(vmeta: unknown, tkey: unknown, st: unknown): u
     const tagk = nth(1n, head(vmeta));
     return xaScanDataPutTags(tail(vmeta), tkey, xaSbPut(("datatag:" + String(tagk)), tkey, st));
   }
-}
-
-/** Registers one `__xa_data_meta` form during `xa-scan-top-raw` and continues scanning remaining forms. */
-export function xaScanDataMeta(f: unknown, rem: unknown, mod: unknown): unknown {
-  return xaScanTopRaw(rem, xaScanPreDataMeta(f, mod));
 }
 
 /** Appends symbols from an `(export ...)` form into `xa-cmod`'s export list (slot 16). */
@@ -18092,16 +17646,6 @@ export function xaParseTypedParamsTp(ps: unknown, stypes: unknown, tpset: unknow
       return xaParseTypedParamsTp(tail(ps), stypes, tpset, cons(p, nacc), cons(0n, tacc), reqacc, cons(null, rawacc), hastyp);
     }
   }
-}
-
-/** Parses bare, typed `(x T)`, and refined `(x T pred)` `defun` parameters without function-local type params. */
-export function xaParseTypedParamsIn(ps: unknown, stypes: unknown, nacc: unknown, tacc: unknown, reqacc: unknown, rawacc: unknown, hastyp: unknown): unknown {
-  return xaParseTypedParamsTp(ps, stypes, null, nacc, tacc, reqacc, rawacc, hastyp);
-}
-
-/** Context-free wrapper parsing typed `defun` parameters without a module struct table. */
-export function xaParseTypedParams(ps: unknown, nacc: unknown, tacc: unknown, hastyp: unknown): unknown {
-  return xaParseTypedParamsIn(ps, null, nacc, tacc, null, null, hastyp);
 }
 
 /** Stores or clears a function's normalized `(param-types . ret-type)` signature in `xa-cmod`'s gradual type table. */
@@ -18748,58 +18292,6 @@ export function xaFreeVarSetq(args: unknown, bnd: unknown, rem: unknown, outer: 
   return xaFreeVarsLoop(s2, outer, fset, forder);
 }
 
-/** Converts a codegen lexical-environment alist into an AVL set of outer variable names. */
-export function xaLexenvToSet(lexenv: unknown, acc: unknown): unknown {
-  if ((lexenv === null)) {
-    return acc;
-  } else {
-    const nm = head(head(lexenv));
-    const nacc = ((stringp(nm) === null) ? acc : xaAvlPut(nm, true, acc));
-    return xaLexenvToSet(tail(lexenv), nacc);
-  }
-}
-
-/** Computes the deterministic list of enclosing lexical variables captured by a `lambda` expression. */
-export function xaLambdaFreeVars(params: unknown, body: unknown, lexenv: unknown): unknown {
-  const bnd = xaSymSetAddList(params, null);
-  const outer = xaLexenvToSet(lexenv, null);
-  const stk = xaPushExprsWith(bnd, null, body);
-  const res = xaFreeVarsLoop(stk, outer, null, null);
-  const allfree = tail(res);
-  return xaFilterInLex(allfree, lexenv, null);
-}
-
-/**
- * Filters free variable names down to those actually bound in the enclosing lexical environment (excluding
- * globals/fns).
- */
-export function xaFilterInLex(names: unknown, lexenv: unknown, acc: unknown): unknown {
-  if ((names === null)) {
-    return reverse(acc);
-  } else {
-    const nm = head(names);
-    if ((al_bool((xaLexLookup(nm, lexenv) === null)) === null)) {
-      return xaFilterInLex(tail(names), lexenv, cons(nm, acc));
-    } else {
-      return xaFilterInLex(tail(names), lexenv, acc);
-    }
-  }
-}
-
-/** Linearly looks up a variable's binding entry in the codegen lexical environment alist. */
-export function xaLexLookup(nm: unknown, lexenv: unknown): unknown {
-  if ((lexenv === null)) {
-    return null;
-  } else {
-    const ent = head(lexenv);
-    if (al_equal(head(ent), nm)) {
-      return tail(ent);
-    } else {
-      return xaLexLookup(nm, tail(lexenv));
-    }
-  }
-}
-
 /** Explicit-stack scan collecting mutated (`__xa_setq`) and closure-captured variable sets within a function body. */
 export function xaScanMutcapLoop(stk: unknown, mset: unknown, cset: unknown): unknown {
   if ((stk === null)) {
@@ -19015,11 +18507,6 @@ export function xaAnalyzeFnBodyWith(params: unknown, body: unknown): unknown {
   }
 }
 
-/** Wrapper invoking `xa-analyze-fn-body-with` with no extra initial outer parameters. */
-export function xaAnalyzeFnBody(body: unknown): unknown {
-  return xaAnalyzeFnBodyWith(null, body);
-}
-
 /** Converts a list of formal parameter symbols into an ordered list of parameter name strings. */
 export function xaParamNamesList(params: unknown, acc: unknown): unknown {
   if ((params === null)) {
@@ -19027,125 +18514,6 @@ export function xaParamNamesList(params: unknown, acc: unknown): unknown {
   } else {
     return xaParamNamesList(tail(params), cons(String(head(params)), acc));
   }
-}
-
-/** Explicit-stack scan testing whether a variable name appears free or bound outside quoted data. */
-export function xaExprUsesVarLoop(stk: unknown, vname: unknown): unknown {
-  if ((stk === null)) {
-    return null;
-  } else {
-    const expr = head(stk);
-    const rem = tail(stk);
-    if (symbolp(expr)) {
-      return xaExprUsesVarSym(String(expr), vname, rem);
-    } else if ((pairp(expr) === null)) {
-      return xaExprUsesVarLoop(rem, vname);
-    } else {
-      const hd = head(expr);
-      if ((symbolp(hd) && al_equal(String(hd), "quote"))) {
-        return xaExprUsesVarLoop(rem, vname);
-      } else if ((symbolp(hd) && al_equal(String(hd), "__xa_vec_lit"))) {
-        return xaExprUsesVarLoop(rem, vname);
-      } else {
-        return xaExprUsesVarLoop(xaRevPrepend(expr, rem), vname);
-      }
-    }
-  }
-}
-
-/** Checks one symbol against `vname` during `xa-expr-uses-var-loop`. */
-export function xaExprUsesVarSym(nm: unknown, vname: unknown, rem: unknown): unknown {
-  if (al_equal(nm, vname)) {
-    return true;
-  } else {
-    return xaExprUsesVarLoop(rem, vname);
-  }
-}
-
-/** Predicate testing whether an expression mentions the given variable name anywhere unquoted. */
-export function xaExprUsesVarP(expr: unknown, vname: unknown): unknown {
-  return xaExprUsesVarLoop([expr], vname);
-}
-
-/** Recognizes side-effect-free core arithmetic, list, vector, map, string, and byte builtins (plus extended ops). */
-export function xaPureOpP(hname: unknown): unknown {
-  return al_or(
-    xaStrIn(hname, "+", "-", "*", "/", "mod", "fx+", "fx-", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fx<", "fx>", "fx<=", "fx>=", "fx=", "car", "cdr", "cadr", "cddr", "caar", "cdar", "nth", "cons", "list", "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "vecp", "futurep", "mapp", "pidp", "eq", "equal", "<", ">", "<=", ">=", "=", "vec", "vec-ref", "vec-len", "map-len", "map-get", "map-has", "make-map", "map-put", "map-del", "map-keys", "char-code-at", "string-eq-at", "string-find", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "bytes-patch-u32", "bytes-u32-at", "bytes-u64-at", "string-length", "char-code", "string-ref", "substring", "string-append", "string-downcase"),
-    () => xaPureOpExtP(hname)
-  );
-}
-
-/** Recognizes side-effect-free typed-vector builtins for `f32-vec`, `i32-vec`, and `u8-vec`. */
-export function xaPureOpVec3P(hname: unknown): unknown {
-  return xaStrIn(hname, "f32-vec-make", "f32-vec-from-list", "f32-vecp", "f32-vec-len", "f32-vec-ref", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "f32-vec-sum", "i32-vec-make", "i32-vec-from-list", "i32-vecp", "i32-vec-len", "i32-vec-ref", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "i32-vec-sum", "u8-vec-make", "u8-vec-from-list", "u8-vecp", "u8-vec-len", "u8-vec-ref", "u8-vec-set", "u8-vec-find", "u8-vec-sum");
-}
-
-/** Extended pure-builtin set covering `vec-set`, slices, SHA-256, `f64`/`i64` vectors, raw structs, and aliases. */
-export function xaPureOpExtP(hname: unknown): unknown {
-  return al_or(
-    xaStrIn(hname, "vec-set", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "bytes-i64-at", "slice", "sha256", "hmac-sha256", "slicep", "slice-len", "slice-ref", "slice-to-string", "slice-to-symbol", "slice-eq", "map-from-pairs", "map-merge", "f64-vec-from-list", "f64-vec-len", "f64-vec-ref", "f64-vecp", "f64-vec-dot", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-sum", "f64-vec-axpy", "f64-vec-set", "i64-vec-make", "i64-vec-from-list", "i64-vec-len", "i64-vec-ref", "i64-vec-set", "i64-vec-sum", "i64-vecp", "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p", "__xa_plain_vec_p", "f64", "f64->int", "f64->str", "f64p", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "len", "at", "put", "str", "sym", "int", "cat", "sub", "byte", "get", "has", "del"),
-    () => xaPureOpVec3P(hname)
-  );
-}
-
-/**
- * Explicit-stack check verifying an expression calls only unshadowed pure builtins and pure control flow
- * (updates lowered to in-place FBIP writes are never pure, see `xa-pure-fbip-inplace-p`).
- */
-export function xaPureExprLoop(stk: unknown, ctx: unknown, mod: unknown): unknown {
-  if ((stk === null)) {
-    return true;
-  } else {
-    const expr = head(stk);
-    const rem = tail(stk);
-    if ((pairp(expr) === null)) {
-      return xaPureExprLoop(rem, ctx, mod);
-    } else {
-      const hd = head(expr);
-      if ((symbolp(hd) === null)) {
-        return null;
-      } else {
-        const hname = String(hd);
-        if ((al_equal(hname, "quote") || al_equal(hname, "__xa_vec_lit"))) {
-          return xaPureExprLoop(rem, ctx, mod);
-        } else if ((al_equal(hname, "if") ||
-          al_equal(hname, "and") ||
-          al_equal(hname, "or") ||
-          al_equal(hname, "progn"))) {
-          return xaPureExprLoop(xaRevPrepend(tail(expr), rem), ctx, mod);
-        } else if ((al_bool((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null)) === null)) {
-          return null;
-        } else if ((al_bool((xaSbGet(hname, xaCmodXcmfuns(mod)) === null)) === null)) {
-          return null;
-        } else if ((xaPureOpP(hname) === null)) {
-          return null;
-        } else if (al_truthy(xaPureFbipInplaceP(hname, tail(expr), ctx, mod))) {
-          return null;
-        } else {
-          return xaPureExprLoop(xaRevPrepend(tail(expr), rem), ctx, mod);
-        }
-      }
-    }
-  }
-}
-
-/**
- * An update that codegen lowers to an in-place `rt_fbip_*` write on a uniquely owned container is not
- * reorderable: self-TCO scheduling must never move it before a sibling argument that still reads the target.
- */
-export function xaPureFbipInplaceP(hname: unknown, args: unknown, ctx: unknown, mod: unknown): unknown {
-  if ((!(al_equal(xaListLen(args), 3n)))) {
-    return null;
-  } else if (al_equal(hname, "put")) {
-    return al_bool((!(xaCgFbipPutLbl(xaCgUniqueExprBase(head(args), ctx, mod)) === null)));
-  } else {
-    return al_bool((!(xaCgFbip3argLbl(hname, args, ctx, mod) === null)));
-  }
-}
-
-/** Predicate reporting whether an expression is guaranteed side-effect-free in the current `fnctx` and module. */
-export function xaPureExprP(expr: unknown, ctx: unknown, mod: unknown): unknown {
-  return xaPureExprLoop([expr], ctx, mod);
 }
 
 /** Linear string membership test used by capability allowlists and stdlib shadow detection. */
@@ -19640,76 +19008,6 @@ export function xaCheckCapsMod(mod: unknown): unknown {
   }
 }
 
-/** Tests whether an operand is an atomic constant, variable, or quoted datum evaluable without clobbering registers. */
-export function xaLeafAtomP(expr: unknown): unknown {
-  if ((expr === null)) {
-    return true;
-  } else if (numberp(expr)) {
-    return true;
-  } else if (stringp(expr)) {
-    return true;
-  } else if (symbolp(expr)) {
-    return true;
-  } else if ((pairp(expr) === null)) {
-    return true;
-  } else {
-    const hd = head(expr);
-    return (symbolp(hd) && al_equal(String(hd), "quote"));
-  }
-}
-
-/** Checks whether `t` or `nil` is unshadowed by parameters and thus usable as an immediate `eq` literal in a leaf fn. */
-export function xaLeafEqSymLitP(nm: unknown, pset: unknown): unknown {
-  if (((!(al_equal(nm, "t"))) && (!(al_equal(nm, "nil"))))) {
-    return null;
-  } else {
-    return al_bool((xaSbHasP(nm, pset) === null));
-  }
-}
-
-/** Tests whether an operand to `equal` is an immediate fixnum/symbol/nil literal eligible for inline leaf `eq` codegen. */
-export function xaLeafEqLitP(expr: unknown, pset: unknown): unknown {
-  if ((expr === null)) {
-    return true;
-  } else if (numberp(expr)) {
-    return xaFixnumFits(expr);
-  } else if (symbolp(expr)) {
-    return xaLeafEqSymLitP(String(expr), pset);
-  } else if ((pairp(expr) === null)) {
-    return null;
-  } else {
-    const hd = head(expr);
-    if ((symbolp(hd) && al_equal(String(hd), "quote"))) {
-      return xaLeafEqQvalP(nth(1n, expr));
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Tests whether a quoted datum is a nil, symbol, or 61-bit fixnum comparable via single-instruction `eq`. */
-export function xaLeafEqQvalP(qv: unknown): unknown {
-  if ((qv === null)) {
-    return true;
-  } else if (symbolp(qv)) {
-    return true;
-  } else if (numberp(qv)) {
-    return xaFixnumFits(qv);
-  } else {
-    return null;
-  }
-}
-
-/** Unary builtins that leaf-function codegen can emit inline without runtime calls or frame setup. */
-export function xaLeafOp1P(hname: unknown): unknown {
-  return xaStrIn(hname, "car", "cdr", "cadr", "cddr", "caar", "cdar", "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "vecp", "mapp", "pidp", "vec-len", "map-len", "slicep", "slice-len", "f64p", "string-length", "char-code");
-}
-
-/** Binary builtins that leaf-function codegen can emit inline when the second operand is atomic. */
-export function xaLeafOp2P(hname: unknown): unknown {
-  return xaStrIn(hname, "eq", "string-ref", "char-code-at", "byte", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fx+", "fx-", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "<", ">", "<=", ">=", "=");
-}
-
 /** Pushes all test and body forms of `cond` clauses onto a flat analysis stack. */
 export function xaLeafCondPush(cls: unknown, stk: unknown): unknown {
   if ((cls === null)) {
@@ -19720,212 +19018,9 @@ export function xaLeafCondPush(cls: unknown, stk: unknown): unknown {
   }
 }
 
-/** Explicit-stack verifier confirming every operation in a function body is inline-emittable with zero calls. */
-export function xaLeafLoop(stk: unknown, pset: unknown, funs: unknown): unknown {
-  if ((stk === null)) {
-    return true;
-  } else {
-    const expr = head(stk);
-    const rem = tail(stk);
-    if ((pairp(expr) === null)) {
-      return xaLeafLoop(rem, pset, funs);
-    } else {
-      const hd = head(expr);
-      if ((symbolp(hd) === null)) {
-        return null;
-      } else {
-        const hname = String(hd);
-        const args = tail(expr);
-        if (al_equal(hname, "quote")) {
-          return xaLeafLoop(rem, pset, funs);
-        } else if ((al_equal(hname, "if") ||
-          al_equal(hname, "and") ||
-          al_equal(hname, "or") ||
-          al_equal(hname, "progn"))) {
-          return xaLeafLoop(xaRevPrepend(args, rem), pset, funs);
-        } else if (al_equal(hname, "cond")) {
-          return xaLeafLoop(xaLeafCondPush(args, rem), pset, funs);
-        } else if ((al_bool((xaSbHasP(hname, pset) === null)) === null)) {
-          return null;
-        } else if ((al_bool((xaSbGet(hname, funs) === null)) === null)) {
-          return null;
-        } else {
-          const argc = xaListLen(args);
-          if ((al_equal(argc, 1n) && al_truthy(xaLeafOp1P(hname)))) {
-            return xaLeafLoop(cons(head(args), rem), pset, funs);
-          } else if ((al_equal(argc, 2n) && al_equal(hname, "nth"))) {
-            return xaLeafCheckNth(args, rem, pset, funs);
-          } else if ((al_equal(argc, 2n) && al_truthy(xaLeafOp2P(hname)))) {
-            return xaLeafCheckOp2(args, rem, pset, funs);
-          } else if ((al_equal(argc, 2n) && al_equal(hname, "equal"))) {
-            return xaLeafCheckEqual(args, rem, pset, funs);
-          } else {
-            return null;
-          }
-        }
-      }
-    }
-  }
-}
-
-/** Restricts leaf-function `nth` calls to constant indices `0..7` that codegen unrolls inline. */
-export function xaLeafCheckNth(args: unknown, rem: unknown, pset: unknown, funs: unknown): unknown {
-  const k = head(args);
-  if ((numberp(k) === null)) {
-    return null;
-  } else if (((k < 0n) || (k > 7n))) {
-    return null;
-  } else {
-    return xaLeafLoop(cons(nth(1n, args), rem), pset, funs);
-  }
-}
-
-/** Requires the second operand of a binary leaf op to be atomic so register-only leaf codegen needs no spills. */
-export function xaLeafCheckOp2(args: unknown, rem: unknown, pset: unknown, funs: unknown): unknown {
-  const a1 = head(args);
-  const a2 = nth(1n, args);
-  if ((xaLeafAtomP(a2) === null)) {
-    return null;
-  } else {
-    const s1 = cons(a2, rem);
-    return xaLeafLoop(cons(a1, s1), pset, funs);
-  }
-}
-
-/** Accepts `equal` in leaf functions only when one side is an immediate `eq`-comparable literal. */
-export function xaLeafCheckEqual(args: unknown, rem: unknown, pset: unknown, funs: unknown): unknown {
-  const a1 = head(args);
-  const a2 = nth(1n, args);
-  if (al_truthy(xaLeafEqLitP(a2, pset))) {
-    return xaLeafLoop(cons(a1, rem), pset, funs);
-  } else if ((al_truthy(xaLeafEqLitP(a1, pset)) && al_truthy(xaLeafAtomP(a2)))) {
-    return xaLeafLoop(cons(a2, rem), pset, funs);
-  } else {
-    return null;
-  }
-}
-
-/**
- * Decides whether a non-lambda function (<=3 params, no mutations/captures, call-free body) qualifies for
- * frameless leaf codegen.
- */
-export function xaIsLeafFnP(params: unknown, body: unknown, mset: unknown, cset: unknown, islam: unknown, funs: unknown): unknown {
-  if (al_truthy(islam)) {
-    return null;
-  } else if ((al_bool((mset === null)) === null)) {
-    return null;
-  } else if ((al_bool((cset === null)) === null)) {
-    return null;
-  } else if ((xaListLen(params) > 3n)) {
-    return null;
-  } else {
-    const pset = xaSymSetAddList(params, null);
-    return xaLeafLoop(body, pset, funs);
-  }
-}
-
-/** Control/allocating/variadic forms excluded from `-O1` direct function inlining. */
-export function xaInlineBannedHeadP(hname: unknown): unknown {
-  return xaStrIn(hname, "lambda", "__xa_setq", "__xa_while", "with-arena", "catch-return", "return-val", "cons", "list", "values", "append", "funcall", "apply", "string-append", "error");
-}
-
 /** Detects quoted pairs/vectors/maps whose static construction disqualifies a function from simple AST inlining. */
 export function xaInlineCompoundQuoteP(args: unknown): unknown {
   return (pairp(args) && (pairp(head(args)) || (vecp(head(args)) || mapp(head(args)))));
-}
-
-/**
- * Bounded explicit-stack checker verifying an inline candidate is non-self-recursive, ban-free, and within
- * its node budget.
- */
-export function xaInlineAstLoop(stk: unknown, fname: unknown, budget: unknown): unknown {
-  if ((budget < 0n)) {
-    return null;
-  } else if ((stk === null)) {
-    return true;
-  } else {
-    const expr = head(stk);
-    const rem = tail(stk);
-    const nb = (budget - 1n);
-    if ((pairp(expr) === null)) {
-      return xaInlineAstLoop(rem, fname, nb);
-    } else {
-      const hd = head(expr);
-      const args = tail(expr);
-      if ((symbolp(hd) === null)) {
-        return xaInlineAstLoop(xaRevPrepend(expr, rem), fname, nb);
-      } else {
-        const hname = String(hd);
-        if (al_equal(hname, fname)) {
-          return null;
-        } else if (al_equal(hname, "__xa_vec_lit")) {
-          return null;
-        } else if (al_equal(hname, "quote")) {
-          if (al_truthy(xaInlineCompoundQuoteP(args))) {
-            return null;
-          } else {
-            return xaInlineAstLoop(rem, fname, nb);
-          }
-        } else if (al_truthy(xaInlineBannedHeadP(hname))) {
-          return null;
-        } else if ((al_equal(hname, "let") || al_equal(hname, "let*"))) {
-          return xaInlineAstLet(args, rem, fname, nb);
-        } else if (al_equal(hname, "case")) {
-          return xaInlineAstLoop(cons(head(args), xaRefScanPushCase(tail(args), rem)), fname, nb);
-        } else if (al_equal(hname, "mv-let")) {
-          return xaInlineAstLoop(xaRevPrepend(tail(args), rem), fname, nb);
-        } else if (al_equal(hname, "cond")) {
-          return xaInlineAstLoop(xaLeafCondPush(args, rem), fname, nb);
-        } else {
-          return xaInlineAstLoop(xaRevPrepend(args, rem), fname, nb);
-        }
-      }
-    }
-  }
-}
-
-/** Queues `let`/`let*` RHSs and body onto the inline-eligibility budget checker. */
-export function xaInlineAstLet(args: unknown, rem: unknown, fname: unknown, nb: unknown): unknown {
-  const bnds = head(args);
-  const body = tail(args);
-  const s1 = xaPushMcRhss(bnds, rem);
-  return xaInlineAstLoop(xaRevPrepend(body, s1), fname, nb);
-}
-
-/**
- * Decides whether a single-expression function (<=4 args, <=14 AST nodes, excluding paren helpers) enters
- * the inline table.
- */
-export function xaInlineFnOkP(fname: unknown, arity: unknown, body: unknown): unknown {
-  if ((al_equal(fname, "xa-std-lparen") || al_equal(fname, "xa-std-rparen"))) {
-    return null;
-  } else if ((arity > 4n)) {
-    return null;
-  } else if ((body === null)) {
-    return null;
-  } else if ((al_bool((tail(body) === null)) === null)) {
-    return null;
-  } else {
-    return xaInlineAstLoop([head(body)], fname, 14n);
-  }
-}
-
-/** Populates `xcminline` with every function satisfying `xa-inline-fn-ok-p`. */
-export function xaBuildInlineTblLoop(names: unknown, funs: unknown, tbl: unknown): unknown {
-  if ((names === null)) {
-    return tbl;
-  } else {
-    const fname = head(names);
-    const frec = xaSbGetVal(fname, funs);
-    const arity = nth(1n, frec);
-    const params = nth(2n, frec);
-    const body = nth(3n, frec);
-    if (al_truthy(xaInlineFnOkP(fname, arity, body))) {
-      return xaBuildInlineTblLoop(tail(names), funs, xaSbPut(fname, [arity, params, head(body), null], tbl));
-    } else {
-      return xaBuildInlineTblLoop(tail(names), funs, tbl);
-    }
-  }
 }
 
 /** Pushes `case` clause bodies onto the reachability/reference scan stack while skipping datum keys. */
@@ -20142,15 +19237,6 @@ export function xaStaticFixExprP(expr: unknown, pfix: unknown, funs: unknown): u
         return xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "string-length", "char-code", "char-code-at", "byte", "length", "len", "vec-len", "map-len", "string-find", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "slice-len", "slice-ref", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "i32-vec-ref", "u8-vec-len", "u8-vec-ref", "u8-vec-sum");
       }
     }
-  }
-}
-
-/** Builds an initial all-`1` parameter-flag list for fixnum-parameter inference. */
-export function xaFpMkOnes(n: unknown, acc: unknown): unknown {
-  if ((n <= 0n)) {
-    return acc;
-  } else {
-    return xaFpMkOnes((n - 1n), cons(1n, acc));
   }
 }
 
@@ -20501,20 +19587,6 @@ export function xaFpPrepareDefunsWith(names: unknown, funs: unknown, raw0: unkno
       const mset = ((!(mhit === null)) ? nth(2n, mhit) : nth(2n, xaAnalyzeFnBodyWith(params, body)));
       return xaFpPrepareDefunsWith(tail(names), funs, raw0, mresTbl, cons([fn, params, body, mset], acc));
     }
-  }
-}
-
-/** Precomputes `(fn params body mset)` records for all module functions before running fixparam sweeps. */
-export function xaFpPrepareDefuns(names: unknown, funs: unknown, acc: unknown): unknown {
-  if ((names === null)) {
-    return reverse(acc);
-  } else {
-    const fn = head(names);
-    const frec = xaSbGetVal(fn, funs);
-    const params = nth(2n, frec);
-    const body = nth(3n, frec);
-    const mset = nth(2n, xaAnalyzeFnBodyWith(params, body));
-    return xaFpPrepareDefuns(tail(names), funs, cons([fn, params, body, mset], acc));
   }
 }
 
@@ -22310,17 +21382,6 @@ export function xaTypPairpEnvLoop(stk: unknown, env: unknown): unknown {
   }
 }
 
-/** Pushes `and` operands onto `xa-typ-chk-loop`'s worklist while threading `(pairp v)` type refinements left-to-right. */
-export function xaTypChkPushAnd(xs: unknown, env: unknown, stk: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return xaRevPrepend(acc, stk);
-  } else {
-    const e = head(xs);
-    const nenv = xaTypPairpEnvLoop([e], env);
-    return xaTypChkPushAnd(tail(xs), nenv, stk, cons([e, env, 0n], acc));
-  }
-}
-
 /**
  * Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
  * `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
@@ -24084,15 +23145,6 @@ export function xaGtypRefineAliasChain(cur: unknown, rt: unknown, vfields: unkno
   }
 }
 
-/** Shadows a list of newly bound variable names to `nil` (`any`) in the generic type environment. */
-export function xaGtypEnvShadow(syms: unknown, env: unknown): unknown {
-  if ((syms === null)) {
-    return env;
-  } else {
-    return xaGtypEnvShadow(tail(syms), xaGtypEnvPut(String(head(syms)), null, env));
-  }
-}
-
 /** Binds formal parameters to their instantiated generic types in the local generic type environment. */
 export function xaGtypEnvBindParams(params: unknown, ptypes: unknown, env: unknown): unknown {
   if ((params === null)) {
@@ -24206,21 +23258,6 @@ export function xaGtypTagEqPair(condexpr: unknown, env: unknown, state: unknown)
   }
 }
 
-/** Refines `vnm` to `"pair"` in `env` inside a `(pairp vnm)` guard unless it already has a more specific pair/list type. */
-export function xaGtypRefinePairpVar(vnm: unknown, env: unknown, dyn: unknown): unknown {
-  const hit = xaAvlGet(vnm, head(env));
-  const cur = ((hit === null) ? null : xaGtypDeref(tail(hit), head(dyn)));
-  if ((al_equal(cur, "pair") ||
-    al_equal(cur, "list") ||
-    (pairp(cur) &&
-      (al_equal(head(cur), "g") || al_equal(head(cur), "h")) &&
-      (al_equal(nth(1n, cur), "pair") || al_equal(nth(1n, cur), "list"))))) {
-    return env;
-  } else {
-    return xaGtypEnvPut(vnm, "pair", env);
-  }
-}
-
 /** Tests whether a type is a function type with at least one parameter (never a valid `xa-try` thunk). */
 export function xaGtypFnArityPosP(tp: unknown, dyn: unknown): unknown {
   const d = xaGtypDeref(tp, head(dyn));
@@ -24236,31 +23273,6 @@ export function xaGtypBuiltinHeadP(hs: unknown, env: unknown, state: unknown): u
     al_bool((xaSbHasP(hs, head(env)) === null)) &&
     al_bool((xaSbHasP(hs, al_vec_ref(state, 1n)) === null))
   );
-}
-
-/**
- * Refines a `(vecp v)` branch (including `match` vector patterns) without discarding known vector types.
- * Keep a rigid parameter's identity while recording the outer vector kind proven by the guard.
- */
-export function xaGtypRefineVecpVar(vnm: unknown, env: unknown, dyn: unknown): unknown {
-  const hit = xaAvlGet(vnm, head(env));
-  const cur = ((hit === null) ? null : xaGtypDeref(tail(hit), head(dyn)));
-  if ((pairp(cur) && al_equal(head(cur), "tp"))) {
-    return xaGtypEnvPut(vnm, ["tp", nth(1n, cur), "vec"], env);
-  } else if ((al_equal(cur, "pair") ||
-    al_equal(cur, "list") ||
-    al_equal(cur, "map") ||
-    al_truthy(xaGtypScalarStrP(cur)) ||
-    (pairp(cur) &&
-      (al_equal(head(cur), "g") || al_equal(head(cur), "h") || al_equal(head(cur), "m")) &&
-      (al_equal(nth(1n, cur), "pair") ||
-        al_equal(nth(1n, cur), "list") ||
-        al_equal(nth(1n, cur), "map"))) ||
-    (pairp(cur) && al_equal(head(cur), "fn")))) {
-    return xaGtypEnvPut(vnm, "vec", env);
-  } else {
-    return env;
-  }
 }
 
 /**
@@ -27145,16 +26157,6 @@ export function xaGtypCallFnType(callee: unknown, ftype: unknown, arg_vals: unkn
   }
 }
 
-/** Allocates fresh unification variables for each parameter of a `lambda` and binds them in `env`. */
-export function xaGtypAllocParamUvs(params: unknown, env: unknown, gid: unknown, acc: unknown): unknown {
-  if ((params === null)) {
-    return [env, reverse(acc), gid];
-  } else {
-    const uv = ["uv", gid];
-    return xaGtypAllocParamUvs(tail(params), xaGtypEnvPut(String(head(params)), uv, env), (gid + 1n), cons(uv, acc));
-  }
-}
-
 /** Counts occurrences of an unbound unification variable `uid` across a worklist of type terms. */
 export function xaGtypCountUv(uid: unknown, stk: unknown, subst: unknown, cnt: unknown): unknown {
   if ((stk === null)) {
@@ -29339,11 +28341,6 @@ export function xaGtypChkDefuns(names: unknown, funs: unknown, ft2: unknown, st0
   }
 }
 
-/** Whole-module generic typechecking pass without a work budget (see `xa-gtyp-check-mod-lim`). */
-export function xaGtypCheckMod(names: unknown, funs: unknown, tops: unknown, ft2: unknown, st0: unknown): unknown {
-  return xaGtypCheckModLim(names, funs, tops, ft2, st0, xaTypBuildMsets(names, funs, new Map()), null);
-}
-
 /** Pre-indexes raw signatures once for this checker invocation, including cross-module signatures. */
 export function xaGtypIndexRaws(keys: unknown, st0: unknown, acc: unknown): unknown {
   if ((keys === null)) {
@@ -30540,20 +29537,6 @@ export function xaExprsUseVarP(exprs: unknown, vname: unknown): unknown {
   return xaEuvLoop(exprs, vname);
 }
 
-/** Initializes unboxed parameter reference-count tracking (`0`) for `-O2` weighted parameter ordering. */
-export function xaO2OrdInit(params: unknown, boxed: unknown, ord: unknown, tbl: unknown): unknown {
-  if ((params === null)) {
-    return cons(reverse(ord), tbl);
-  } else {
-    const pn = String(head(params));
-    if ((xaSbHasP(pn, boxed) === null)) {
-      return xaO2OrdInit(tail(params), boxed, cons(pn, ord), xaSbPut(pn, 0n, tbl));
-    } else {
-      return xaO2OrdInit(tail(params), boxed, ord, tbl);
-    }
-  }
-}
-
 /** Queues `let*` initializers with incrementally extended shadowing sets during parameter-use counting. */
 export function xaO2OrdPushLetstar(bnds: unknown, shad: unknown, stk: unknown): unknown {
   if ((bnds === null)) {
@@ -30566,785 +29549,12 @@ export function xaO2OrdPushLetstar(bnds: unknown, shad: unknown, stk: unknown): 
   }
 }
 
-/** Increments an unshadowed parameter's usage count in the `-O2` register-priority counter table. */
-export function xaO2OrdBump(nm: unknown, shad: unknown, cnts: unknown): unknown {
-  if ((xaSbHasP(nm, shad) === null)) {
-    const hit = xaSbGetVal(nm, cnts);
-    if ((hit === null)) {
-      return cnts;
-    } else {
-      return xaSbPut(nm, al_wrap((hit + 1n)), cnts);
-    }
-  } else {
-    return cnts;
-  }
-}
-
-/**
- * Queues only non-identity arguments of a self-TCO call so loop-invariant pass-through parameters are not
- * over-weighted.
- */
-export function xaO2OrdPushSelfArgs(args: unknown, pnames: unknown, shad: unknown, stk: unknown): unknown {
-  if ((args === null)) {
-    return stk;
-  } else {
-    const a = head(args);
-    const pn = head(pnames);
-    if ((symbolp(a) && al_equal(String(a), pn))) {
-      return xaO2OrdPushSelfArgs(tail(args), tail(pnames), shad, stk);
-    } else {
-      return xaO2OrdPushSelfArgs(tail(args), tail(pnames), shad, cons(cons(a, shad), stk));
-    }
-  }
-}
-
-/** Explicit-stack counter tallying unshadowed parameter references to rank hot parameters for callee-saved registers. */
-export function xaO2OrdCount(stk: unknown, cnts: unknown, fname: unknown, pnames: unknown, pcnt: unknown): unknown {
-  if ((stk === null)) {
-    return cnts;
-  } else {
-    const top = head(stk);
-    const rem = tail(stk);
-    const expr = head(top);
-    const shad = tail(top);
-    if (symbolp(expr)) {
-      return xaO2OrdCount(rem, xaO2OrdBump(String(expr), shad, cnts), fname, pnames, pcnt);
-    } else if ((pairp(expr) === null)) {
-      return xaO2OrdCount(rem, cnts, fname, pnames, pcnt);
-    } else {
-      const hd = head(expr);
-      const args = tail(expr);
-      if ((symbolp(hd) === null)) {
-        return xaO2OrdCount(xaPushExprsWith(shad, rem, expr), cnts, fname, pnames, pcnt);
-      } else {
-        const hn = String(hd);
-        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
-          return xaO2OrdCount(rem, cnts, fname, pnames, pcnt);
-        } else if (al_equal(hn, "let")) {
-          const bnds = head(args);
-          const s1 = xaPushLetRhss(bnds, shad, rem);
-          const nshad = xaSymSetAddList(xaLetBindNames(bnds, null), shad);
-          return xaO2OrdCount(xaPushExprsWith(nshad, s1, tail(args)), cnts, fname, pnames, pcnt);
-        } else if (al_equal(hn, "let*")) {
-          const res = xaO2OrdPushLetstar(head(args), shad, rem);
-          return xaO2OrdCount(xaPushExprsWith(head(res), tail(res), tail(args)), cnts, fname, pnames, pcnt);
-        } else if (al_equal(hn, "mv-let")) {
-          const s1 = cons(cons(nth(1n, args), shad), rem);
-          const nshad = xaSymSetAddList(head(args), shad);
-          return xaO2OrdCount(xaPushExprsWith(nshad, s1, tail(tail(args))), cnts, fname, pnames, pcnt);
-        } else if (al_equal(hn, "lambda")) {
-          const nshad = xaSymSetAddList(head(args), shad);
-          return xaO2OrdCount(xaPushExprsWith(nshad, rem, tail(args)), cnts, fname, pnames, pcnt);
-        } else if (al_equal(hn, "case")) {
-          return xaO2OrdCount(cons(cons(head(args), shad), xaPushCaseClauses(tail(args), shad, rem)), cnts, fname, pnames, pcnt);
-        } else if (al_equal(hn, "cond")) {
-          return xaO2OrdCount(xaPushCondClauses(args, shad, rem), cnts, fname, pnames, pcnt);
-        } else if (al_equal(hn, "__xa_setq")) {
-          const nc = xaO2OrdBump(String(head(args)), shad, cnts);
-          return xaO2OrdCount(cons(cons(nth(1n, args), shad), rem), nc, fname, pnames, pcnt);
-        } else {
-          const nc = xaO2OrdBump(hn, shad, cnts);
-          const nstk = (
-            ((!(al_equal(fname, ""))) && al_equal(hn, fname) && al_equal(xaListLen(args), pcnt))
-              ? xaO2OrdPushSelfArgs(args, pnames, shad, rem)
-              : xaPushExprsWith(shad, rem, args)
-          );
-          return xaO2OrdCount(nstk, nc, fname, pnames, pcnt);
-        }
-      }
-    }
-  }
-}
-
-/** Pairs each unboxed parameter name with its tallied usage count for descending sort. */
-export function xaO2OrdPairs(ord: unknown, cnts: unknown, acc: unknown): unknown {
-  if ((ord === null)) {
-    return reverse(acc);
-  } else {
-    const nm = head(ord);
-    const c = xaSbGetVal(nm, cnts);
-    return xaO2OrdPairs(tail(ord), cnts, cons(cons(nm, c), acc));
-  }
-}
-
-/** Single selection-sort pass extracting the highest-count parameter while preserving declaration order on ties. */
-export function xaO2OrdPickMax(xs: unknown, bestNm: unknown, bestC: unknown, rest: unknown): unknown {
-  if ((xs === null)) {
-    return cons(bestNm, reverse(rest));
-  } else {
-    const p = head(xs);
-    if ((tail(p) > bestC)) {
-      return xaO2OrdPickMax(tail(xs), head(p), tail(p), cons(cons(bestNm, bestC), rest));
-    } else {
-      return xaO2OrdPickMax(tail(xs), bestNm, bestC, cons(p, rest));
-    }
-  }
-}
-
-/** Selection-sorts parameters by descending usage weight for `-O2` register assignment priority. */
-export function xaO2OrdSort(pairs: unknown, acc: unknown): unknown {
-  if ((pairs === null)) {
-    return reverse(acc);
-  } else {
-    const p0 = head(pairs);
-    const res = xaO2OrdPickMax(tail(pairs), head(p0), tail(p0), null);
-    return xaO2OrdSort(tail(res), cons(head(res), acc));
-  }
-}
-
-/** Computes `-O2` hotness-ordered parameter list so the most frequently used parameters claim hardware registers first. */
-export function xaO2OrderParams(fname: unknown, params: unknown, body: unknown, boxed: unknown): unknown {
-  const init = xaO2OrdInit(params, boxed, null, null);
-  const ord = head(init);
-  if (((ord === null) || (tail(ord) === null))) {
-    return ord;
-  } else {
-    const pnames = xaParamNamesList(params, null);
-    const cnts = xaO2OrdCount(xaPushExprsWith(null, null, body), tail(init), fname, pnames, xaListLen(pnames));
-    const pairs = xaO2OrdPairs(ord, cnts, null);
-    return xaO2OrdSort(pairs, null);
-  }
-}
-
-/** Pushes a sequence onto the `-O2` zero-frame leaf-loop stack, propagating `tail` status only to the last form. */
-export function xaLfo2PushSeq(xs: unknown, slots: unknown, tail_2: unknown, pset: unknown, stk: unknown): unknown {
-  if ((xs === null)) {
-    return stk;
-  } else if ((tail(xs) === null)) {
-    return cons([head(xs), slots, tail_2, pset], stk);
-  } else {
-    return xaLfo2PushSeq(tail(xs), slots, tail_2, pset, cons([head(xs), slots, null, pset], stk));
-  }
-}
-
-/** Pushes non-tail argument or initializer expressions onto the `-O2` leaf-loop check stack. */
-export function xaLfo2PushAllNontail(xs: unknown, slots: unknown, pset: unknown, stk: unknown): unknown {
-  if ((xs === null)) {
-    return stk;
-  } else {
-    return xaLfo2PushAllNontail(tail(xs), slots, pset, cons([head(xs), slots, null, pset], stk));
-  }
-}
-
-/** Pushes `cond` tests as non-tail and clause bodies with propagated `tail` status for `-O2` leaf-loop detection. */
-export function xaLfo2PushCond(cls: unknown, slots: unknown, tail_2: unknown, pset: unknown, stk: unknown): unknown {
-  if ((cls === null)) {
-    return stk;
-  } else {
-    const cl = head(cls);
-    if ((cl === null)) {
-      return xaLfo2PushCond(tail(cls), slots, tail_2, pset, stk);
-    } else if ((tail(cl) === null)) {
-      return xaLfo2PushCond(tail(cls), slots, tail_2, pset, cons([head(cl), slots, null, pset], stk));
-    } else {
-      return xaLfo2PushCond(tail(cls), slots, tail_2, pset, cons([head(cl), slots, null, pset], xaLfo2PushSeq(tail(cl), slots, tail_2, pset, stk)));
-    }
-  }
-}
-
-/** Pushes `case` clause bodies onto the `-O2` leaf-loop check stack. */
-export function xaLfo2PushCase(cls: unknown, slots: unknown, tail_2: unknown, pset: unknown, stk: unknown): unknown {
-  if ((cls === null)) {
-    return stk;
-  } else {
-    const cl = head(cls);
-    return xaLfo2PushCase(tail(cls), slots, tail_2, pset, xaLfo2PushSeq(tail(cl), slots, tail_2, pset, stk));
-  }
-}
-
-/** Validates a `let` fits within the 4-register zero-frame slot budget and queues its RHSs and body. */
-export function xaLfo2PushLet(args: unknown, slots: unknown, tail_2: unknown, pset: unknown, rem: unknown): unknown {
-  const bnds = head(args);
-  const nb = xaListLen(bnds);
-  const nslots = (slots + nb);
-  if ((nslots > 4n)) {
-    return null;
-  } else {
-    const npset = xaSymSetAddList(xaLetBindNames(bnds, null), pset);
-    const s1 = xaLfo2PushSeq(tail(args), nslots, tail_2, npset, rem);
-    return cons(true, xaLfo2PushAllNontail(xaO2CollectRhss(bnds, null), slots, pset, s1));
-  }
-}
-
-/** Queues `let*` RHSs with sequentially incremented slot count and parameter-shadow set for `-O2` leaf-loop checking. */
-export function xaLfo2LetstarLoop(bnds: unknown, slots: unknown, curPset: unknown, stk: unknown): unknown {
-  if ((bnds === null)) {
-    return cons(curPset, stk);
-  } else {
-    const b = head(bnds);
-    const s1 = cons([nth(1n, b), slots, null, curPset], stk);
-    const npset = xaAvlPut(String(head(b)), true, curPset);
-    return xaLfo2LetstarLoop(tail(bnds), (slots + 1n), npset, s1);
-  }
-}
-
-/** Validates a `let*` fits within the 4-register zero-frame slot budget and queues its RHSs and body. */
-export function xaLfo2PushLetstar(args: unknown, slots: unknown, tail_2: unknown, pset: unknown, rem: unknown): unknown {
-  const bnds = head(args);
-  const nb = xaListLen(bnds);
-  const nslots = (slots + nb);
-  if ((nslots > 4n)) {
-    return null;
-  } else {
-    const res = xaLfo2LetstarLoop(bnds, slots, pset, rem);
-    return cons(true, xaLfo2PushSeq(tail(args), nslots, tail_2, head(res), tail(res)));
-  }
-}
-
 /** Extracts the ordered list of initializer RHS expressions from a `let` binding list. */
 export function xaO2CollectRhss(bnds: unknown, acc: unknown): unknown {
   if ((bnds === null)) {
     return reverse(acc);
   } else {
     return xaO2CollectRhss(tail(bnds), cons(nth(1n, head(bnds)), acc));
-  }
-}
-
-/**
- * Explicit-stack `-O2` zero-frame leaf-loop verifier allowing inline builtins, `<=4` register locals, and
- * self-tail calls.
- */
-export function xaLfo2Loop(stk: unknown, fname: unknown, pcnt: unknown, funs: unknown): unknown {
-  if ((stk === null)) {
-    return true;
-  } else {
-    const item = head(stk);
-    const rem = tail(stk);
-    const expr = nth(0n, item);
-    const slots = nth(1n, item);
-    const tail_2 = nth(2n, item);
-    const pset = nth(3n, item);
-    if ((pairp(expr) === null)) {
-      return xaLfo2Loop(rem, fname, pcnt, funs);
-    } else {
-      const hd = head(expr);
-      if ((symbolp(hd) === null)) {
-        return null;
-      } else {
-        const hname = String(hd);
-        const args = tail(expr);
-        if (al_equal(hname, "quote")) {
-          return xaLfo2Loop(rem, fname, pcnt, funs);
-        } else if (al_equal(hname, "if")) {
-          return xaLfo2If(args, slots, tail_2, pset, rem, fname, pcnt, funs);
-        } else if ((al_equal(hname, "and") || al_equal(hname, "or") || al_equal(hname, "progn"))) {
-          return xaLfo2Loop(xaLfo2PushSeq(args, slots, tail_2, pset, rem), fname, pcnt, funs);
-        } else if (al_equal(hname, "cond")) {
-          return xaLfo2Loop(xaLfo2PushCond(args, slots, tail_2, pset, rem), fname, pcnt, funs);
-        } else if (al_equal(hname, "case")) {
-          return null;
-        } else if (al_equal(hname, "let")) {
-          const lr = xaLfo2PushLet(args, slots, tail_2, pset, rem);
-          if ((lr === null)) {
-            return null;
-          } else {
-            return xaLfo2Loop(tail(lr), fname, pcnt, funs);
-          }
-        } else if (al_equal(hname, "let*")) {
-          const lr = xaLfo2PushLetstar(args, slots, tail_2, pset, rem);
-          if ((lr === null)) {
-            return null;
-          } else {
-            return xaLfo2Loop(tail(lr), fname, pcnt, funs);
-          }
-        } else if ((al_bool((xaSbHasP(hname, pset) === null)) === null)) {
-          return null;
-        } else if (al_equal(hname, fname)) {
-          if ((al_truthy(tail_2) && al_equal(xaListLen(args), pcnt))) {
-            return xaLfo2Loop(xaLfo2PushAllNontail(args, slots, pset, rem), fname, pcnt, funs);
-          } else {
-            return null;
-          }
-        } else if ((al_bool((xaSbGet(hname, funs) === null)) === null)) {
-          return null;
-        } else {
-          return xaLfo2Builtin(hname, args, slots, pset, rem, fname, pcnt, funs);
-        }
-      }
-    }
-  }
-}
-
-/**
- * Validates 2- or 3-arg `if` forms in `-O2` leaf-loop analysis, marking test non-tail and branches with
- * inherited `tail`.
- */
-export function xaLfo2If(args: unknown, slots: unknown, tail_2: unknown, pset: unknown, rem: unknown, fname: unknown, pcnt: unknown, funs: unknown): unknown {
-  const argc = xaListLen(args);
-  if (al_equal(argc, 2n)) {
-    const s1 = cons([nth(1n, args), slots, tail_2, pset], rem);
-    return xaLfo2Loop(cons([head(args), slots, null, pset], s1), fname, pcnt, funs);
-  } else if (al_equal(argc, 3n)) {
-    const s1 = cons([nth(2n, args), slots, tail_2, pset], rem);
-    const s2 = cons([nth(1n, args), slots, tail_2, pset], s1);
-    return xaLfo2Loop(cons([head(args), slots, null, pset], s2), fname, pcnt, funs);
-  } else {
-    return null;
-  }
-}
-
-/** Checks that a builtin call in an `-O2` leaf-loop uses only inline-emittable leaf ops with atomic second operands. */
-export function xaLfo2Builtin(hname: unknown, args: unknown, slots: unknown, pset: unknown, rem: unknown, fname: unknown, pcnt: unknown, funs: unknown): unknown {
-  const argc = xaListLen(args);
-  if ((al_equal(argc, 1n) && al_truthy(xaLeafOp1P(hname)))) {
-    return xaLfo2Loop(cons([head(args), slots, null, pset], rem), fname, pcnt, funs);
-  } else if ((al_equal(argc, 2n) && al_equal(hname, "nth"))) {
-    const k = head(args);
-    if (((numberp(k) === null) || (k < 0n) || (k > 7n))) {
-      return null;
-    } else {
-      return xaLfo2Loop(cons([nth(1n, args), slots, null, pset], rem), fname, pcnt, funs);
-    }
-  } else if ((al_equal(argc, 2n) && al_truthy(xaLeafOp2P(hname)))) {
-    const a1 = head(args);
-    const a2 = nth(1n, args);
-    if ((xaLeafAtomP(a2) === null)) {
-      return null;
-    } else {
-      return xaLfo2Loop(cons([a1, slots, null, pset], cons([a2, slots, null, pset], rem)), fname, pcnt, funs);
-    }
-  } else if ((al_equal(argc, 2n) && al_equal(hname, "equal"))) {
-    const a1 = head(args);
-    const a2 = nth(1n, args);
-    if (al_truthy(xaLeafEqLitP(a2, pset))) {
-      return xaLfo2Loop(cons([a1, slots, null, pset], rem), fname, pcnt, funs);
-    } else if ((al_truthy(xaLeafEqLitP(a1, pset)) && al_truthy(xaLeafAtomP(a2)))) {
-      return xaLfo2Loop(cons([a2, slots, null, pset], rem), fname, pcnt, funs);
-    } else {
-      return null;
-    }
-  } else {
-    return null;
-  }
-}
-
-/**
- * Decides whether a non-lambda function (`<=4` params, no mutations/captures) qualifies for `-O2`
- * zero-frame self-TCO leaf codegen.
- */
-export function xaIsLeafFnO2P(fname: unknown, params: unknown, body: unknown, mset: unknown, cset: unknown, islam: unknown, funs: unknown): unknown {
-  if (al_truthy(islam)) {
-    return null;
-  } else if ((al_bool((mset === null)) === null)) {
-    return null;
-  } else if ((al_bool((cset === null)) === null)) {
-    return null;
-  } else {
-    const pcnt = xaListLen(params);
-    if ((pcnt > 4n)) {
-      return null;
-    } else {
-      const pset = xaSymSetAddList(params, null);
-      return xaLfo2Loop(xaLfo2PushSeq(body, pcnt, true, pset, null), fname, pcnt, funs);
-    }
-  }
-}
-
-/** Pushes sequence forms onto the self-TCO detector stack, keeping `tail` true only on the final expression. */
-export function xaTcoPushSeq(xs: unknown, tail_2: unknown, shad: unknown, stk: unknown): unknown {
-  if ((xs === null)) {
-    return stk;
-  } else if ((tail(xs) === null)) {
-    return cons([head(xs), tail_2, shad], stk);
-  } else {
-    return xaTcoPushSeq(tail(xs), tail_2, shad, cons([head(xs), null, shad], stk));
-  }
-}
-
-/** Pushes `cond` clause bodies onto the self-TCO detector stack with inherited `tail` status. */
-export function xaTcoPushCond(cls: unknown, tail_2: unknown, shad: unknown, stk: unknown): unknown {
-  if ((cls === null)) {
-    return stk;
-  } else {
-    const cl = head(cls);
-    if ((pairp(cl) && pairp(tail(cl)))) {
-      return xaTcoPushCond(tail(cls), tail_2, shad, xaTcoPushSeq(tail(cl), tail_2, shad, stk));
-    } else {
-      return xaTcoPushCond(tail(cls), tail_2, shad, stk);
-    }
-  }
-}
-
-/** Pushes `case` clause bodies onto the self-TCO detector stack with inherited `tail` status. */
-export function xaTcoPushCase(cls: unknown, tail_2: unknown, shad: unknown, stk: unknown): unknown {
-  if ((cls === null)) {
-    return stk;
-  } else {
-    const cl = head(cls);
-    if (pairp(cl)) {
-      return xaTcoPushCase(tail(cls), tail_2, shad, xaTcoPushSeq(tail(cl), tail_2, shad, stk));
-    } else {
-      return xaTcoPushCase(tail(cls), tail_2, shad, stk);
-    }
-  }
-}
-
-/** Adds `let`/`let*` bound variable names to `shad` so shadowed calls do not falsely trigger self-TCO detection. */
-export function xaTcoLetShad(bnds: unknown, shad: unknown): unknown {
-  if ((bnds === null)) {
-    return shad;
-  } else {
-    const b = head(bnds);
-    if (pairp(b)) {
-      return xaTcoLetShad(tail(bnds), xaAvlPut(String(xaMacBndVar(b)), true, shad));
-    } else {
-      return xaTcoLetShad(tail(bnds), shad);
-    }
-  }
-}
-
-/**
- * Explicit-stack tail-position walk checking whether a function body contains at least one unshadowed
- * direct self-tail call.
- */
-export function xaTcoHasLoop(stk: unknown, fname: unknown, arity: unknown): unknown {
-  if ((stk === null)) {
-    return null;
-  } else {
-    const item = head(stk);
-    const rem = tail(stk);
-    const expr = head(item);
-    const tail_2 = nth(1n, item);
-    const shad = nth(2n, item);
-    if (((tail_2 === null) || (pairp(expr) === null))) {
-      return xaTcoHasLoop(rem, fname, arity);
-    } else {
-      const hd = head(expr);
-      if ((symbolp(hd) === null)) {
-        return xaTcoHasLoop(rem, fname, arity);
-      } else {
-        const hn = String(hd);
-        const args = tail(expr);
-        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
-          return xaTcoHasLoop(rem, fname, arity);
-        } else if (al_equal(hn, "if")) {
-          const argc = xaListLen(args);
-          if (al_equal(argc, 2n)) {
-            return xaTcoHasLoop(cons([nth(1n, args), tail_2, shad], rem), fname, arity);
-          } else if (al_equal(argc, 3n)) {
-            return xaTcoHasLoop(cons([nth(1n, args), tail_2, shad], cons([nth(2n, args), tail_2, shad], rem)), fname, arity);
-          } else {
-            return xaTcoHasLoop(rem, fname, arity);
-          }
-        } else if ((al_equal(hn, "progn") || al_equal(hn, "and") || al_equal(hn, "or"))) {
-          return xaTcoHasLoop(xaTcoPushSeq(args, tail_2, shad, rem), fname, arity);
-        } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
-          if ((pairp(args) && pairp(tail(args)))) {
-            const nshad = xaTcoLetShad(head(args), shad);
-            return xaTcoHasLoop(xaTcoPushSeq(tail(args), tail_2, nshad, rem), fname, arity);
-          } else {
-            return xaTcoHasLoop(rem, fname, arity);
-          }
-        } else if (al_equal(hn, "cond")) {
-          return xaTcoHasLoop(xaTcoPushCond(args, tail_2, shad, rem), fname, arity);
-        } else if (al_equal(hn, "case")) {
-          if (pairp(args)) {
-            return xaTcoHasLoop(xaTcoPushCase(tail(args), tail_2, shad, rem), fname, arity);
-          } else {
-            return xaTcoHasLoop(rem, fname, arity);
-          }
-        } else if (al_equal(hn, "__xa_uniq")) {
-          return xaTcoHasLoop((pairp(tail(args)) ? cons([nth(1n, args), tail_2, shad], rem) : rem), fname, arity);
-        } else if ((al_equal(hn, fname) && (xaSbHasP(hn, shad) === null) && al_equal(xaListLen(args), arity))) {
-          return true;
-        } else {
-          return xaTcoHasLoop(rem, fname, arity);
-        }
-      }
-    }
-  }
-}
-
-/** Predicate reporting whether a named function has a direct self-recursive call in tail position. */
-export function xaFnHasSelfTco(fname: unknown, arity: unknown, body: unknown): unknown {
-  if (al_equal(al_len(fname), 0n)) {
-    return null;
-  } else {
-    return xaTcoHasLoop(xaTcoPushSeq(body, true, null, null), fname, arity);
-  }
-}
-
-/** Checks that a function has 1–4 unmutated, unboxed `f64`-typed parameters eligible to live in `xmm8..xmm11`. */
-export function xaXmmCountF64Params(params: unknown, ptypes: unknown, mutset: unknown, boxset: unknown, cnt: unknown): unknown {
-  if (((params === null) || (ptypes === null))) {
-    return (al_bool((cnt >= 1n)) && al_bool((cnt <= 4n)));
-  } else if (al_equal(head(ptypes), "f64")) {
-    const pn = String(head(params));
-    if (((!(xaSbHasP(pn, mutset) === null)) || (!(xaSbHasP(pn, boxset) === null)))) {
-      return null;
-    } else if ((cnt >= 4n)) {
-      return null;
-    } else {
-      return xaXmmCountF64Params(tail(params), tail(ptypes), mutset, boxset, (cnt + 1n));
-    }
-  } else {
-    return xaXmmCountF64Params(tail(params), tail(ptypes), mutset, boxset, cnt);
-  }
-}
-
-/** Whitelist of builtins safe to call inside an unboxed `xmm8..xmm11` self-TCO loop without clobbering `xmm8..xmm11`. */
-export function xaXmmAllowedBuiltinP(hn: unknown): unknown {
-  return xaStrIn(hn, "+", "-", "*", "<", "<=", ">", ">=", "=", "fx+", "fx-", "fx*", "fx<", "fx<=", "fx>", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "f64", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "f64->int", "f64-vec-ref", "f64-vec-len", "vec-ref", "vec-len", "at", "len", "byte", "char-code-at", "string-length", "i64-vec-len", "__xa_raw_f64_ref", "car", "cdr", "null", "not", "eq", "pairp", "vecp", "f64p", "f32-vecp", "i32-vecp", "u8-vecp", "f64-vecp", "f32-vec-len", "i32-vec-len", "u8-vec-len", "i32-vec-ref", "u8-vec-ref", "u8-vec-sum");
-}
-
-/**
- * Recognizes 1-arg struct field accessor functions (`__xa_raw_f64_ref`/`vec-ref`) that inline safely inside
- * `xmm8..xmm11` loops.
- */
-export function xaXmmStructAccP(hname: unknown, argc: unknown, mod: unknown): unknown {
-  if ((!(al_equal(argc, 1n)))) {
-    return null;
-  } else {
-    const fhit = xaSbGet(hname, xaCmodXcmfuns(mod));
-    if ((fhit === null)) {
-      return null;
-    } else {
-      const frec = tail(fhit);
-      const ps = nth(2n, frec);
-      const bd = nth(3n, frec);
-      if ((pairp(ps) && (tail(ps) === null) && pairp(bd) && (tail(bd) === null))) {
-        const b0 = head(bd);
-        if ((pairp(b0) && symbolp(head(b0)) && al_equal(xaListLen(tail(b0)), 2n))) {
-          const bh = String(head(b0));
-          const ba0 = nth(1n, b0);
-          const ba1 = nth(2n, b0);
-          return (
-            (
-              al_equal(bh, "__xa_raw_f64_ref") ||
-              (
-                al_equal(bh, "vec-ref") &&
-                (
-                  al_bool((!(al_equal(bh, String(head(ps)))))) &&
-                  al_bool((xaSbGet(bh, xaCmodXcmfuns(mod)) === null))
-                )
-              )
-            ) &&
-            (
-              symbolp(ba0) &&
-              (al_equal(String(ba0), String(head(ps))) && (numberp(ba1) && al_bool((ba1 >= 0n))))
-            )
-          );
-        } else {
-          return null;
-        }
-      } else {
-        return null;
-      }
-    }
-  }
-}
-
-/** Pushes a sequence onto the `xmm8..xmm11` eligibility stack, keeping `tail` true only on the last form. */
-export function xaXmmPushSeq(xs: unknown, tail_2: unknown, pset: unknown, stk: unknown): unknown {
-  if ((xs === null)) {
-    return stk;
-  } else if ((tail(xs) === null)) {
-    return cons([head(xs), tail_2, pset], stk);
-  } else {
-    return xaXmmPushSeq(tail(xs), tail_2, pset, cons([head(xs), null, pset], stk));
-  }
-}
-
-/** Pushes non-tail call arguments onto the `xmm8..xmm11` body-check stack. */
-export function xaXmmPushNontail(xs: unknown, pset: unknown, stk: unknown): unknown {
-  if ((xs === null)) {
-    return stk;
-  } else {
-    return xaXmmPushNontail(tail(xs), pset, cons([head(xs), null, pset], stk));
-  }
-}
-
-/** Validates and queues `cond` tests (non-tail) and clause bodies onto the `xmm8..xmm11` body-check stack. */
-export function xaXmmPushCond(cls: unknown, tail_2: unknown, pset: unknown, stk: unknown): unknown {
-  if ((cls === null)) {
-    return cons(true, stk);
-  } else {
-    const cl = head(cls);
-    if ((pairp(cl) === null)) {
-      return null;
-    } else {
-      const s1 = (pairp(tail(cl)) ? xaXmmPushSeq(tail(cl), tail_2, pset, stk) : stk);
-      return xaXmmPushCond(tail(cls), tail_2, pset, cons([head(cl), null, pset], s1));
-    }
-  }
-}
-
-/** Validates and queues `case` clause bodies onto the `xmm8..xmm11` body-check stack. */
-export function xaXmmPushCase(cls: unknown, tail_2: unknown, pset: unknown, stk: unknown): unknown {
-  if ((cls === null)) {
-    return cons(true, stk);
-  } else {
-    const cl = head(cls);
-    if ((pairp(cl) === null)) {
-      return null;
-    } else {
-      return xaXmmPushCase(tail(cls), tail_2, pset, xaXmmPushSeq(tail(cl), tail_2, pset, stk));
-    }
-  }
-}
-
-/** Queues `let` RHSs and extends `pset` with bound names during `xmm8..xmm11` self-TCO body validation. */
-export function xaXmmPushLetBnds(bnds: unknown, outerpset: unknown, curpset: unknown, stk: unknown): unknown {
-  if ((bnds === null)) {
-    return cons(curpset, stk);
-  } else if ((pairp(bnds) === null)) {
-    return null;
-  } else {
-    const b = head(bnds);
-    if (((pairp(b) === null) || (pairp(tail(b)) === null))) {
-      return null;
-    } else {
-      const vn = String(xaMacBndVar(b));
-      return xaXmmPushLetBnds(tail(bnds), outerpset, xaAvlPut(vn, true, curpset), cons([nth(1n, b), null, outerpset], stk));
-    }
-  }
-}
-
-/** Queues `let*` RHSs while sequentially extending `pset` during `xmm8..xmm11` self-TCO body validation. */
-export function xaXmmPushLetstarBnds(bnds: unknown, curpset: unknown, stk: unknown): unknown {
-  if ((bnds === null)) {
-    return cons(curpset, stk);
-  } else if ((pairp(bnds) === null)) {
-    return null;
-  } else {
-    const b = head(bnds);
-    if (((pairp(b) === null) || (pairp(tail(b)) === null))) {
-      return null;
-    } else {
-      const vn = String(xaMacBndVar(b));
-      return xaXmmPushLetstarBnds(tail(bnds), xaAvlPut(vn, true, curpset), cons([nth(1n, b), null, curpset], stk));
-    }
-  }
-}
-
-/**
- * Verifies every call in an `xmm8..xmm11` loop candidate is a self-tail call, allowed builtin, struct
- * accessor, or `$f64` ABI callee.
- */
-export function xaXmmBodyLoop(stk: unknown, fname: unknown, arity: unknown, mod: unknown): unknown {
-  if ((stk === null)) {
-    return true;
-  } else {
-    const item = head(stk);
-    const rem = tail(stk);
-    const expr = head(item);
-    const tail_2 = nth(1n, item);
-    const pset = nth(2n, item);
-    if ((pairp(expr) === null)) {
-      return xaXmmBodyLoop(rem, fname, arity, mod);
-    } else {
-      const hd = head(expr);
-      if ((symbolp(hd) === null)) {
-        return null;
-      } else {
-        const hn = String(hd);
-        const args = tail(expr);
-        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
-          return xaXmmBodyLoop(rem, fname, arity, mod);
-        } else if (al_equal(hn, "if")) {
-          const argc = xaListLen(args);
-          if (al_equal(argc, 2n)) {
-            return xaXmmBodyLoop(cons([head(args), null, pset], cons([nth(1n, args), tail_2, pset], rem)), fname, arity, mod);
-          } else if (al_equal(argc, 3n)) {
-            return xaXmmBodyLoop(cons(
-              [head(args), null, pset],
-              cons([nth(1n, args), tail_2, pset], cons([nth(2n, args), tail_2, pset], rem))
-            ), fname, arity, mod);
-          } else {
-            return null;
-          }
-        } else if ((al_equal(hn, "progn") || al_equal(hn, "and") || al_equal(hn, "or"))) {
-          return xaXmmBodyLoop(xaXmmPushSeq(args, tail_2, pset, rem), fname, arity, mod);
-        } else if (al_equal(hn, "cond")) {
-          const res = xaXmmPushCond(args, tail_2, pset, rem);
-          if ((res === null)) {
-            return null;
-          } else {
-            return xaXmmBodyLoop(tail(res), fname, arity, mod);
-          }
-        } else if (al_equal(hn, "case")) {
-          if ((pairp(args) === null)) {
-            return null;
-          } else {
-            const res = xaXmmPushCase(tail(args), tail_2, pset, cons([head(args), null, pset], rem));
-            if ((res === null)) {
-              return null;
-            } else {
-              return xaXmmBodyLoop(tail(res), fname, arity, mod);
-            }
-          }
-        } else if (al_equal(hn, "let")) {
-          if ((pairp(args) === null)) {
-            return null;
-          } else {
-            const res = xaXmmPushLetBnds(head(args), pset, pset, rem);
-            if ((res === null)) {
-              return null;
-            } else {
-              return xaXmmBodyLoop(xaXmmPushSeq(tail(args), tail_2, head(res), tail(res)), fname, arity, mod);
-            }
-          }
-        } else if (al_equal(hn, "let*")) {
-          if ((pairp(args) === null)) {
-            return null;
-          } else {
-            const res = xaXmmPushLetstarBnds(head(args), pset, rem);
-            if ((res === null)) {
-              return null;
-            } else {
-              return xaXmmBodyLoop(xaXmmPushSeq(tail(args), tail_2, head(res), tail(res)), fname, arity, mod);
-            }
-          }
-        } else if ((al_bool((xaSbHasP(hn, pset) === null)) === null)) {
-          return null;
-        } else if (al_equal(hn, fname)) {
-          if ((al_truthy(tail_2) && al_equal(xaListLen(args), arity))) {
-            return xaXmmBodyLoop(xaXmmPushNontail(args, pset, rem), fname, arity, mod);
-          } else {
-            return null;
-          }
-        } else if (((xaSbHasP(hn, xaCmodXcmfuns(mod)) === null) && al_truthy(xaXmmAllowedBuiltinP(hn)))) {
-          return xaXmmBodyLoop(xaXmmPushNontail(args, pset, rem), fname, arity, mod);
-        } else if ((al_truthy(xaXmmStructAccP(hn, xaListLen(args), mod)) ||
-          (al_truthy(xaO2FnF64abiP(hn, mod)) &&
-            al_truthy((() => {
-              const frec = xaSbGetVal(hn, xaCmodXcmfuns(mod));
-              return (al_bool((!(frec === null))) && al_equal(xaListLen(args), nth(1n, frec)));
-            })())))) {
-          return xaXmmBodyLoop(xaXmmPushNontail(args, pset, rem), fname, arity, mod);
-        } else {
-          return null;
-        }
-      }
-    }
-  }
-}
-
-/** Entry point validating that a function's body preserves `xmm8..xmm11` across all operations. */
-export function xaXmmTcoBodyOkP(fname: unknown, body: unknown, mod: unknown): unknown {
-  const frec = xaSbGetVal(fname, xaCmodXcmfuns(mod));
-  if ((frec === null)) {
-    return null;
-  } else {
-    const arity = nth(1n, frec);
-    const pset0 = xaSymSetAddList(nth(2n, frec), null);
-    return xaXmmBodyLoop(xaXmmPushSeq(body, true, pset0, null), fname, arity, mod);
-  }
-}
-
-/** Top-level `-O2` gate deciding whether a self-TCO function keeps 1–4 `f64` parameters unboxed in `xmm8..xmm11`. */
-export function xaXmmTcoEligibleP(fname: unknown, params: unknown, body: unknown, mutset: unknown, boxset: unknown, mod: unknown): unknown {
-  if (al_equal(al_len(fname), 0n)) {
-    return null;
-  } else {
-    const ptypes = xaTypFnParams(fname, mod);
-    if ((xaXmmCountF64Params(params, ptypes, mutset, boxset, 0n) === null)) {
-      return null;
-    } else if ((xaFnHasSelfTco(fname, xaListLen(params), body) === null)) {
-      return null;
-    } else {
-      return xaXmmTcoBodyOkP(fname, body, mod);
-    }
   }
 }
 
@@ -31423,25 +29633,6 @@ export function xaO2InlineAstLoop(stk: unknown, fname: unknown, funs: unknown, n
   }
 }
 
-/**
- * Restricts 1-level self-recursive peel-inlining to bodies whose root is a branching/binding form
- * (`if`/`let`/`let*`/`cond`/`case`).
- */
-export function xaO2PeelHeadOkP(b0: unknown): unknown {
-  if (((pairp(b0) === null) || (symbolp(head(b0)) === null))) {
-    return null;
-  } else {
-    const hn = String(head(b0));
-    return (
-      al_equal(hn, "if") ||
-      (
-        al_equal(hn, "let") ||
-        (al_equal(hn, "let*") || (al_equal(hn, "cond") || al_equal(hn, "case")))
-      )
-    );
-  }
-}
-
 /** Increments a function's external (non-self) call-site count in the `-O2` inline cost table. */
 export function xaO2CcInc(nm: unknown, cnts: unknown): unknown {
   const hit = xaSbGetVal(nm, cnts);
@@ -31506,75 +29697,6 @@ export function xaO2CcDefuns(names: unknown, funs: unknown, cnts: unknown): unkn
     const ncnts = xaO2CcScan(nth(3n, frec), fn, funs, cnts);
     return xaO2CcDefuns(tail(names), funs, ncnts);
   }
-}
-
-/**
- * Applies `-O2` size/call-count thresholds to select non-recursive inlinees (up to 95 nodes if single-use)
- * and 1-level self-recursive peel candidates.
- */
-export function xaO2InlineFnCheck(fname: unknown, arity: unknown, body: unknown, funs: unknown, ccnt: unknown): unknown {
-  if ((al_equal(fname, "xa-std-lparen") || al_equal(fname, "xa-std-rparen"))) {
-    return null;
-  } else if ((arity > 6n)) {
-    return null;
-  } else if (((body === null) || (al_bool((tail(body) === null)) === null))) {
-    return null;
-  } else {
-    const res = xaO2InlineAstLoop([head(body)], fname, funs, 0n, 0n, 0n);
-    if ((res === null)) {
-      return null;
-    } else {
-      const nodes = head(res);
-      const scnt = nth(1n, res);
-      const ucnt = nth(2n, res);
-      if (al_equal(scnt, 0n)) {
-        if ((nodes <= 20n)) {
-          return cons(true, null);
-        } else if (((nodes <= 45n) && al_equal(ucnt, 0n) && (ccnt <= 5n))) {
-          return cons(true, null);
-        } else if (((nodes <= 45n) && (ccnt <= 3n))) {
-          return cons(true, null);
-        } else if ((ccnt <= 1n)) {
-          return cons(true, null);
-        } else {
-          return null;
-        }
-      } else if (((arity <= 4n) &&
-        (nodes <= 38n) &&
-        al_equal(ucnt, 0n) &&
-        (ccnt <= 2n) &&
-        al_truthy(xaO2PeelHeadOkP(head(body))))) {
-        return cons(true, true);
-      } else {
-        return null;
-      }
-    }
-  }
-}
-
-/** Populates the `-O2` `xcminline` table with `(arity params body peel-p)` entries for all qualifying functions. */
-export function xaBuildInlineTblO2Loop(names: unknown, funs: unknown, cnts: unknown, tbl: unknown): unknown {
-  if ((names === null)) {
-    return tbl;
-  } else {
-    const fname = head(names);
-    const frec = xaSbGetVal(fname, funs);
-    const arity = nth(1n, frec);
-    const params = nth(2n, frec);
-    const body = nth(3n, frec);
-    const chk = xaO2InlineFnCheck(fname, arity, body, funs, xaO2CcGet(fname, cnts));
-    if ((chk === null)) {
-      return xaBuildInlineTblO2Loop(tail(names), funs, cnts, tbl);
-    } else {
-      return xaBuildInlineTblO2Loop(tail(names), funs, cnts, xaSbPut(fname, [arity, params, head(body), tail(chk)], tbl));
-    }
-  }
-}
-
-/** Entry point computing whole-module call counts and building the `-O2` inline/peel-inline table. */
-export function xaBuildInlineTblO2(names: unknown, funs: unknown, tbl: unknown): unknown {
-  const cnts = xaO2CcDefuns(names, funs, null);
-  return xaBuildInlineTblO2Loop(names, funs, cnts, tbl);
 }
 
 /** Predicate checking whether an AST node is a symbol matching `vname`. */
@@ -32273,17 +30395,6 @@ export function xaO2AllPureLexP(xs: unknown, lex: unknown): unknown {
   }
 }
 
-/** Checks that every element in a list is a syntactically pure atom. */
-export function xaO2AllPureAtomsP(xs: unknown): unknown {
-  if ((xs === null)) {
-    return true;
-  } else if (al_truthy(xaO2PureAtomP(head(xs)))) {
-    return xaO2AllPureAtomsP(tail(xs));
-  } else {
-    return null;
-  }
-}
-
 /** Tests whether an AST literal is an integer fitting in Alien's 61-bit tagged fixnum range. */
 export function xaO2FixnumLitP(x: unknown): unknown {
   return (numberp(x) ? xaFixnumFits(x) : null);
@@ -32651,22 +30762,6 @@ export function xaO2SliceCallSh(expr: unknown, hn: unknown, shad: unknown): unkn
   } else {
     return xaO2SliceCallP(expr);
   }
-}
-
-/** Tests whether any slice-related builtin name is shadowed in `lex`. */
-export function xaO2SliceNamesInP(names: unknown, lex: unknown): unknown {
-  if ((names === null)) {
-    return null;
-  } else if ((xaO2ShadowedP(head(names), lex) === null)) {
-    return xaO2SliceNamesInP(tail(names), lex);
-  } else {
-    return true;
-  }
-}
-
-/** Returns the list of slice-producer and slice-consumer builtin names checked by deforestation. */
-export function xaO2SliceNames(): unknown {
-  return ["slice", "slice-to-string", "slice-to-symbol", "slice-eq", "str", "sym", "get", "map-get"];
 }
 
 /**
@@ -35391,70 +33486,6 @@ export function xaO2RwBindLetSfenv(rbnds: unknown, allb: unknown, oshad: unknown
   }
 }
 
-/** Sequentially updates `tenv` across a forward-ordered `let*` binding list during `-O2` simplification. */
-export function xaO2RwBindLetstarFwd(bnds: unknown, te: unknown, mset: unknown, ctxinfo: unknown): unknown {
-  if ((bnds === null)) {
-    return te;
-  } else {
-    const b = head(bnds);
-    const bnm = String(xaMacBndVar(b));
-    const bt = ((!(xaSbHasP(bnm, mset) === null)) ? 0n : xaO2RwInferTyp(nth(1n, b), te, mset, ctxinfo));
-    return xaO2RwBindLetstarFwd(tail(bnds), xaAvlPut(bnm, bt, te), mset, ctxinfo);
-  }
-}
-
-/** Reverses accumulated `let*` bindings and computes their resulting `tenv` for subsequent bindings/body. */
-export function xaO2RwBindLetstarRevTenv(revbnds: unknown, otenv: unknown, mset: unknown, ctxinfo: unknown): unknown {
-  return xaO2RwBindLetstarFwd(reverse(revbnds), otenv, mset, ctxinfo);
-}
-
-/** Sequentially updates `sfenv` (and `shad`/`tenv`) across a forward-ordered `let*` binding list. */
-export function xaO2RwBindLetstarSfenvFwd(bnds: unknown, sh: unknown, te: unknown, sf: unknown, mset: unknown, ctxinfo: unknown): unknown {
-  if ((bnds === null)) {
-    return sf;
-  } else {
-    const b = head(bnds);
-    const bnm = String(xaMacBndVar(b));
-    const rhs = nth(1n, b);
-    const bt = ((!(xaSbHasP(bnm, mset) === null)) ? 0n : xaO2RwInferTyp(rhs, te, mset, ctxinfo));
-    const bsf = ((!(xaSbHasP(bnm, mset) === null)) ? null : xaO2RwStrictFixnumP(rhs, sf, sh, te, mset, ctxinfo));
-    return xaO2RwBindLetstarSfenvFwd(tail(bnds), xaAvlPut(bnm, true, sh), xaAvlPut(bnm, bt, te), xaAvlPut(bnm, (al_truthy(bsf) ? true : null), sf), mset, ctxinfo);
-  }
-}
-
-/** Reverses accumulated `let*` bindings and computes their resulting `sfenv`. */
-export function xaO2RwBindLetstarRevSfenv(revbnds: unknown, oshad: unknown, otenv: unknown, osf: unknown, mset: unknown, ctxinfo: unknown): unknown {
-  return xaO2RwBindLetstarSfenvFwd(reverse(revbnds), oshad, otenv, osf, mset, ctxinfo);
-}
-
-/**
- * Forward-scans `let*` bindings to record each RHS's `(shad tenv sfenv)` snapshot and returns reversed
- * `(bindings . env-snapshots)` for backward simplification.
- */
-export function xaO2LetstarPrep(bnds: unknown, sh: unknown, te: unknown, sf: unknown, mset: unknown, ctxinfo: unknown, rbndsAcc: unknown, envsAcc: unknown): unknown {
-  if ((bnds === null)) {
-    return cons(rbndsAcc, envsAcc);
-  } else {
-    const b = head(bnds);
-    const rest = tail(bnds);
-    const nrb = cons(b, rbndsAcc);
-    const nenvs = cons([sh, te, sf], envsAcc);
-    if ((rest === null)) {
-      return cons(nrb, nenvs);
-    } else {
-      const bnm = String(xaMacBndVar(b));
-      const rhs = nth(1n, b);
-      const ismut = xaSbHasP(bnm, mset);
-      const bt = (al_truthy(ismut) ? 0n : xaO2RwInferTyp(rhs, te, mset, ctxinfo));
-      const bsf = (al_truthy(ismut) ? null : xaO2RwStrictFixnumP(rhs, sf, sh, te, mset, ctxinfo));
-      const nsh = xaAvlPut(bnm, true, sh);
-      const nte = xaAvlPut(bnm, bt, te);
-      const nsf = xaAvlPut(bnm, (al_truthy(bsf) ? true : null), sf);
-      return xaO2LetstarPrep(rest, nsh, nte, nsf, mset, ctxinfo, nrb, nenvs);
-    }
-  }
-}
-
 /**
  * Bottom-up `-O2` optimizer for parallel `let`: tries SRA, slice sinking, copy prop, CSE, and trap-free DCE
  * per binding.
@@ -35592,17 +33623,6 @@ export function xaO2SimplifyLetstarLoop(rbnds: unknown, renvs: unknown, curbody:
 export function xaO2SimplifyLetWith(hd: unknown, bnds: unknown, rbnds: unknown, renvs: unknown, body: unknown, mset: unknown, globs: unknown, shad: unknown, otenv: unknown, osf: unknown, ctxinfo: unknown): unknown {
   if (al_equal(String(hd), "let*")) {
     return xaO2SimplifyLetstarLoop(rbnds, renvs, body, null, mset, globs, ctxinfo);
-  } else {
-    const bshad = xaSymSetAddList(xaO2LetBndNames(bnds, null), shad);
-    return xaO2SimplifyLetLoop(bnds, bnds, 0n, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, null);
-  }
-}
-
-/** Dispatches `-O2` binding-level simplification for `let` vs `let*`. */
-export function xaO2SimplifyLet(hd: unknown, bnds: unknown, body: unknown, mset: unknown, globs: unknown, shad: unknown, otenv: unknown, osf: unknown, ctxinfo: unknown): unknown {
-  if (al_equal(String(hd), "let*")) {
-    const prep = xaO2LetstarPrep(bnds, shad, otenv, osf, mset, ctxinfo, null, null);
-    return xaO2SimplifyLetstarLoop(head(prep), tail(prep), body, null, mset, globs, ctxinfo);
   } else {
     const bshad = xaSymSetAddList(xaO2LetBndNames(bnds, null), shad);
     return xaO2SimplifyLetLoop(bnds, bnds, 0n, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, null);
@@ -36494,17 +34514,6 @@ export function xaO2RwFixptPseed(body: unknown, pseed: unknown, funs: unknown, m
   }
 }
 
-/** Iterates `-O2` AST rewriting on one function body up to 5 rounds until convergence, returning `(body . changed-p)`. */
-export function xaO2RwFixptChg(body: unknown, params: unknown, fseed: unknown, funs: unknown, mset: unknown, globs: unknown, ctxinfo: unknown, tenv0: unknown, sfenv0: unknown, iter: unknown, chg: unknown): unknown {
-  const pseed = xaO2BshadNames(params, xaSymSetAddList(params, fseed));
-  return xaO2RwFixptPseed(body, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, iter, chg);
-}
-
-/** Iterates `-O2` bottom-up AST simplification to a fixed point (capped at 4 passes) per function. */
-export function xaO2RwFixpt(body: unknown, params: unknown, fseed: unknown, funs: unknown, mset: unknown, globs: unknown, ctxinfo: unknown, tenv0: unknown, sfenv0: unknown, iter: unknown): unknown {
-  return head(xaO2RwFixptChg(body, params, fseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, iter, null));
-}
-
 /** Rewrites every module function under `-O2`, reusing and updating cached `mres-tbl` entries, and returns `(list updated-funs changed-p updated-mres-tbl)`. */
 export function xaO2RwDefunsLoopMres(names: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, mresTbl: unknown, chg: unknown, utbl: unknown): unknown {
   if ((names === null)) {
@@ -36544,20 +34553,6 @@ export function xaO2RwDefunsLoopMres(names: unknown, funs: unknown, globs: unkno
     const nmres = (al_truthy(fchg) ? xaSbPut(fn, xaAnalyzeFnBodyWith(params, nbody), mresTbl) : mresTbl);
     return xaO2RwDefunsLoopMres(tail(names), nfuns, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nmres, (al_truthy(chg) ? chg : fchg), utbl);
   }
-}
-
-/**
- * Rewrites every module function under `-O2` and returns `(updated-funs . changed-p)` so unchanged modules
- * can reuse precomputed `noalloc`/`totaltbl` tables.
- */
-export function xaO2RwDefunsLoopChg(names: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, chg: unknown, utbl: unknown): unknown {
-  const res = xaO2RwDefunsLoopMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, null, chg, utbl);
-  return cons(nth(0n, res), nth(1n, res));
-}
-
-/** Runs `-O2` AST simplification across every function in the module with initialized `tenv`, `sfenv`, and `ctxinfo`. */
-export function xaO2RwDefunsLoop(names: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, utbl: unknown): unknown {
-  return head(xaO2RwDefunsLoopChg(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, null, null, utbl));
 }
 
 /** Recognizes `(cdr vname)` when tracking FBIP linear-spine list traversal. */
@@ -37043,48 +35038,6 @@ export function xaO2FbipBodyMaskLoop(stk: unknown, fname: unknown, mask: unknown
       }
     }
   }
-}
-
-/** Seeds closed-call-site functions with FBIP linear-spine candidate parameters using precomputed `fseed`. */
-export function xaO2LinSeedCandsWith(names: unknown, mod: unknown, hasexps: unknown, expset: unknown, fseed: unknown, tbl: unknown): unknown {
-  if ((names === null)) {
-    return tbl;
-  } else {
-    const fn = head(names);
-    if ((xaFpCanSeedP(fn, mod, hasexps, expset) === null)) {
-      return xaO2LinSeedCandsWith(tail(names), mod, hasexps, expset, fseed, tbl);
-    } else {
-      const frec = xaSbGetVal(fn, xaCmodXcmfuns(mod));
-      const arity = nth(1n, frec);
-      if (al_equal(arity, 0n)) {
-        return xaO2LinSeedCandsWith(tail(names), mod, hasexps, expset, fseed, tbl);
-      } else {
-        const params = nth(2n, frec);
-        const body = nth(3n, frec);
-        const mask = xaO2FbipBodyMaskLoop(body, fn, 0n);
-        if ((!((mask & 3n) === 3n))) {
-          return xaO2LinSeedCandsWith(tail(names), mod, hasexps, expset, fseed, tbl);
-        } else {
-          const mres = xaAnalyzeFnBodyWith(params, body);
-          const cset = nth(1n, mres);
-          const mset = nth(2n, mres);
-          const bs = xaO2BshadLoop(body, xaO2BshadNames(params, fseed));
-          const fres = xaO2LinInitFlags(fn, arity, params, 0n, params, body, mset, cset, null, null, bs);
-          if ((fres === null)) {
-            return xaO2LinSeedCandsWith(tail(names), mod, hasexps, expset, fseed, tbl);
-          } else {
-            const ent = [0n, 0n, tail(fres)];
-            return xaO2LinSeedCandsWith(tail(names), mod, hasexps, expset, fseed, xaSbPut(fn, ent, tbl));
-          }
-        }
-      }
-    }
-  }
-}
-
-/** Seeds closed-call-site functions with FBIP linear-spine candidate parameters into the ownership table. */
-export function xaO2LinSeedCands(names: unknown, mod: unknown, hasexps: unknown, expset: unknown, tbl: unknown): unknown {
-  return xaO2LinSeedCandsWith(names, mod, hasexps, expset, xaO2BshadFns(xaCmodXcmfunord(mod), null), tbl);
 }
 
 /**
@@ -37707,37 +35660,6 @@ export function xaO2VlinInitFlags(fname: unknown, arity: unknown, params: unknow
   }
 }
 
-/** Seeds closed-call-site functions with FBIP flat-vector candidate parameters into the ownership table. */
-export function xaO2VlinSeedCands(names: unknown, mod: unknown, hasexps: unknown, expset: unknown, tbl: unknown): unknown {
-  if ((names === null)) {
-    return tbl;
-  } else {
-    const fn = head(names);
-    if ((xaFpCanSeedP(fn, mod, hasexps, expset) === null)) {
-      return xaO2VlinSeedCands(tail(names), mod, hasexps, expset, tbl);
-    } else {
-      const frec = xaSbGetVal(fn, xaCmodXcmfuns(mod));
-      const arity = nth(1n, frec);
-      if (al_equal(arity, 0n)) {
-        return xaO2VlinSeedCands(tail(names), mod, hasexps, expset, tbl);
-      } else {
-        const params = nth(2n, frec);
-        const body = nth(3n, frec);
-        const mres = xaAnalyzeFnBodyWith(params, body);
-        const cset = nth(1n, mres);
-        const mset = nth(2n, mres);
-        const fres = xaO2VlinInitFlags(fn, arity, params, 0n, params, body, mset, cset, null, xaCmodXcmfuns(mod), null);
-        if ((fres === null)) {
-          return xaO2VlinSeedCands(tail(names), mod, hasexps, expset, tbl);
-        } else {
-          const ent = [0n, 0n, tail(fres)];
-          return xaO2VlinSeedCands(tail(names), mod, hasexps, expset, xaSbPut(fn, ent, tbl));
-        }
-      }
-    }
-  }
-}
-
 /** Intersects an external call site's fresh-vector proofs against a callee's flat-vector FBIP parameter flags. */
 export function xaO2VlinMergeExt(args: unknown, flags: unknown, shad: unknown, mod: unknown, acc: unknown): unknown {
   if ((flags === null)) {
@@ -37981,11 +35903,6 @@ export function xaLintblBce(lt: unknown): unknown {
   return xaNthSafe(6n, lt);
 }
 
-/** Extracts the unboxed cross-call `$f64` dual-entry ABI table from slot 7 of `lintbl`. */
-export function xaLintblF64abi(ltbl: unknown): unknown {
-  return xaNthSafe(7n, ltbl);
-}
-
 /**
  * Extracts proven linear-ownership parameter name lists for called, non-escaped functions (shared by `vlin`
  * and `rlin`).
@@ -38012,26 +35929,6 @@ export function xaO2VlinFinalize(names: unknown, funs: unknown, rawtbl: unknown,
         return xaO2VlinFinalize(tail(names), funs, rawtbl, out);
       }
     }
-  }
-}
-
-/**
- * Top-level FBIP flat-vector linear-ownership pass producing `fname -> linear-param-names` for in-place
- * `*-vec-set`/`axpy`.
- */
-export function xaO2ComputeVlintbl(mod: unknown, out: unknown): unknown {
-  const exps = xaCmodXcmexports(mod);
-  const hasexps = al_bool((al_bool((exps === null)) === null));
-  const expset = xaFpBuildExpSet(exps, null);
-  const names = xaCmodXcmfunord(mod);
-  const cand = xaO2VlinSeedCands(names, mod, hasexps, expset, null);
-  if ((cand === null)) {
-    return out;
-  } else {
-    const tbl1 = xaO2VlinScanDefuns(names, mod, cand);
-    const tstk = xaO2RlinPush3(xaCmodXcmtops(mod), null, null, null);
-    const tbl2 = xaO2VlinScanLoop(tstk, "", mod, tbl1);
-    return xaO2VlinFinalize(names, xaCmodXcmfuns(mod), tbl2, out);
   }
 }
 
@@ -38394,37 +36291,6 @@ export function xaO2MlinInitFlags(fname: unknown, arity: unknown, params: unknow
   }
 }
 
-/** Seeds closed-call-site functions with FBIP HAMT map candidate parameters into the ownership table. */
-export function xaO2MlinSeedCands(names: unknown, mod: unknown, hasexps: unknown, expset: unknown, tbl: unknown): unknown {
-  if ((names === null)) {
-    return tbl;
-  } else {
-    const fn = head(names);
-    if ((xaFpCanSeedP(fn, mod, hasexps, expset) === null)) {
-      return xaO2MlinSeedCands(tail(names), mod, hasexps, expset, tbl);
-    } else {
-      const frec = xaSbGetVal(fn, xaCmodXcmfuns(mod));
-      const arity = nth(1n, frec);
-      if (al_equal(arity, 0n)) {
-        return xaO2MlinSeedCands(tail(names), mod, hasexps, expset, tbl);
-      } else {
-        const params = nth(2n, frec);
-        const body = nth(3n, frec);
-        const mres = xaAnalyzeFnBodyWith(params, body);
-        const cset = nth(1n, mres);
-        const mset = nth(2n, mres);
-        const fres = xaO2MlinInitFlags(fn, arity, params, 0n, params, body, mset, cset, null, xaCmodXcmfuns(mod), null);
-        if ((fres === null)) {
-          return xaO2MlinSeedCands(tail(names), mod, hasexps, expset, tbl);
-        } else {
-          const ent = [0n, 0n, tail(fres)];
-          return xaO2MlinSeedCands(tail(names), mod, hasexps, expset, xaSbPut(fn, ent, tbl));
-        }
-      }
-    }
-  }
-}
-
 /** Intersects an external call site's fresh-map proofs against a callee's HAMT map FBIP parameter flags. */
 export function xaO2MlinMergeExt(args: unknown, flags: unknown, shad: unknown, mod: unknown, acc: unknown): unknown {
   if ((flags === null)) {
@@ -38599,23 +36465,6 @@ export function xaO2MlinFinalize(names: unknown, funs: unknown, rawtbl: unknown,
         return xaO2MlinFinalize(tail(names), funs, rawtbl, out);
       }
     }
-  }
-}
-
-/** Top-level FBIP HAMT map linear-ownership pass enabling in-place HAMT mutation in self-TCO builder loops. */
-export function xaO2ComputeMlintbl(mod: unknown, out: unknown): unknown {
-  const exps = xaCmodXcmexports(mod);
-  const hasexps = al_bool((al_bool((exps === null)) === null));
-  const expset = xaFpBuildExpSet(exps, null);
-  const names = xaCmodXcmfunord(mod);
-  const cand = xaO2MlinSeedCands(names, mod, hasexps, expset, null);
-  if ((cand === null)) {
-    return out;
-  } else {
-    const tbl1 = xaO2MlinScanDefuns(names, mod, cand);
-    const tstk = xaO2RlinPush3(xaCmodXcmtops(mod), null, null, null);
-    const tbl2 = xaO2MlinScanLoop(tstk, "", mod, tbl1);
-    return xaO2MlinFinalize(names, xaCmodXcmfuns(mod), tbl2, out);
   }
 }
 
@@ -39027,37 +36876,6 @@ export function xaO2RlinInitFlags(fname: unknown, arity: unknown, params: unknow
   }
 }
 
-/** Seeds closed-call-site functions with `rlin` accumulator candidates into the ownership table. */
-export function xaO2RlinSeedCands(names: unknown, mod: unknown, hasexps: unknown, expset: unknown, tbl: unknown): unknown {
-  if ((names === null)) {
-    return tbl;
-  } else {
-    const fn = head(names);
-    if ((xaFpCanSeedP(fn, mod, hasexps, expset) === null)) {
-      return xaO2RlinSeedCands(tail(names), mod, hasexps, expset, tbl);
-    } else {
-      const frec = xaSbGetVal(fn, xaCmodXcmfuns(mod));
-      const arity = nth(1n, frec);
-      if (al_equal(arity, 0n)) {
-        return xaO2RlinSeedCands(tail(names), mod, hasexps, expset, tbl);
-      } else {
-        const params = nth(2n, frec);
-        const body = nth(3n, frec);
-        const mres = xaAnalyzeFnBodyWith(params, body);
-        const cset = nth(1n, mres);
-        const mset = nth(2n, mres);
-        const fres = xaO2RlinInitFlags(fn, arity, params, 0n, params, body, mset, cset, null, null);
-        if ((fres === null)) {
-          return xaO2RlinSeedCands(tail(names), mod, hasexps, expset, tbl);
-        } else {
-          const ent = [0n, 0n, tail(fres)];
-          return xaO2RlinSeedCands(tail(names), mod, hasexps, expset, xaSbPut(fn, ent, tbl));
-        }
-      }
-    }
-  }
-}
-
 /** Pushes expressions paired with `(shad lshad)` onto the `rlin` call-site scanner stack. */
 export function xaO2RlinPush3(xs: unknown, shad: unknown, lshad: unknown, stk: unknown): unknown {
   if ((xs === null)) {
@@ -39260,27 +37078,6 @@ export function xaO2RlinScanDefuns(names: unknown, mod: unknown, tbl: unknown): 
       const stk0 = xaO2RlinPush3(body, shad0, null, null);
       const tbl2 = xaO2RlinScanLoop(stk0, fn, mod, tbl);
       return xaO2RlinScanDefuns(tail(names), mod, tbl2);
-    }
-  }
-}
-
-/** Top-level FBIP reverse linear-ownership pass enabling zero-allocation in-place `reverse` on accumulator lists. */
-export function xaO2ComputeRlintbl(mod: unknown, out: unknown): unknown {
-  if (al_truthy(xaO2RlinOpsShadowedP(xaCmodXcmfuns(mod)))) {
-    return out;
-  } else {
-    const exps = xaCmodXcmexports(mod);
-    const hasexps = al_bool((al_bool((exps === null)) === null));
-    const expset = xaFpBuildExpSet(exps, null);
-    const names = xaCmodXcmfunord(mod);
-    const cand = xaO2RlinSeedCands(names, mod, hasexps, expset, null);
-    if ((cand === null)) {
-      return out;
-    } else {
-      const tbl1 = xaO2RlinScanDefuns(names, mod, cand);
-      const tstk = xaO2RlinPush3(xaCmodXcmtops(mod), null, null, null);
-      const tbl2 = xaO2RlinScanLoop(tstk, "", mod, tbl1);
-      return xaO2VlinFinalize(names, xaCmodXcmfuns(mod), tbl2, out);
     }
   }
 }
@@ -39589,14 +37386,6 @@ export function xaO2NoallocSeedWith(names: unknown, funs: unknown, hasraw: unkno
   }
 }
 
-/**
- * Optimistically seeds unmutated, uncaptured functions whose bodies use only non-allocating builtins and
- * direct user calls.
- */
-export function xaO2NoallocSeed(names: unknown, funs: unknown, hasraw: unknown, cands: unknown, candlist: unknown): unknown {
-  return xaO2NoallocSeedWith(names, funs, hasraw, null, cands, candlist);
-}
-
 /** Prunes any candidate function that calls a callee no longer in the `noalloc` set, tracking whether the set shrank. */
 export function xaO2NoallocFixptStep(todo: unknown, funs: unknown, curset: unknown, hasraw: unknown, nextset: unknown, nextlist: unknown, changed: unknown): unknown {
   if ((todo === null)) {
@@ -39629,11 +37418,6 @@ export function xaO2NoallocFixpt(candlist: unknown, funs: unknown, curset: unkno
 export function xaO2ComputeNoallocWith(mod: unknown, hasraw: unknown, mresTbl: unknown): unknown {
   const sr = xaO2NoallocSeedWith(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), hasraw, mresTbl, null, null);
   return xaO2NoallocFixpt(tail(sr), xaCmodXcmfuns(mod), head(sr), hasraw);
-}
-
-/** Top-level `-O2` non-allocating function analysis (`noalloc`) enabling GC-root elision and CSE. */
-export function xaO2ComputeNoalloc(mod: unknown): unknown {
-  return xaO2ComputeNoallocWith(mod, xaO2ModHasRawStructP(mod), null);
 }
 
 /**
@@ -39680,11 +37464,6 @@ export function xaO2TotalSeedCandsWith(names: unknown, funs: unknown, fncaps: un
       }
     }
   }
-}
-
-/** Seeds pure, unmutated, uncaptured functions whose return types match their bodies into the totality worklist. */
-export function xaO2TotalSeedCands(names: unknown, funs: unknown, fncaps: unknown, globs: unknown, tfn: unknown, ftypes: unknown, stypes: unknown, acc: unknown): unknown {
-  return xaO2TotalSeedCandsWith(names, funs, fncaps, globs, tfn, ftypes, stypes, null, acc);
 }
 
 /** Build a lookup set of all candidate function names for monotonic upper-bound filtering before least-fixpoint iteration. */
@@ -39794,11 +37573,6 @@ export function xaO2ComputeTotaltblWith(mod: unknown, mresTbl: unknown): unknown
       }
     }
   }
-}
-
-/** Top-level `-O2` totality analysis (`totaltbl`) proving pure functions never raise traps, unlocking DCE and LICM. */
-export function xaO2ComputeTotaltbl(mod: unknown): unknown {
-  return xaO2ComputeTotaltblWith(mod, null);
 }
 
 /**
@@ -40360,28 +38134,6 @@ export function xaO2BceArgGe0P(expr: unknown, benv: unknown, funs: unknown, mset
   }
 }
 
-/** Extracts container names bounding an operand in subtraction forms during BCE. */
-export function xaO2BceSubLenVar(expr: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
-  if (symbolp(expr)) {
-    const hit = xaAvlGet(String(expr), xaO2BceEnvLelen(benv));
-    if (((hit === null) || (tail(hit) === null))) {
-      return null;
-    } else if ((al_truthy(xaO2BceAvlTrue(String(expr), xaO2BceEnvGe0(benv))) ||
-      al_truthy(xaO2BceAvlTrue(String(expr), xaO2BceEnvMaxk(benv))))) {
-      return tail(hit);
-    } else {
-      return null;
-    }
-  } else {
-    const lc = xaO2BceLenCallVar(expr, xaO2BceEnvShad(benv), funs, mset);
-    if ((lc === null)) {
-      return null;
-    } else {
-      return [cons(head(lc), tail(lc))];
-    }
-  }
-}
-
 /** Collects `(ctr-type . ctr-var)` pairs proving `expr <= (len ctr)` (handling `(len v)`, `lelen` vars, and `x - c`). */
 export function xaO2BceExprLelenPairs(expr: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
   const lc = xaO2BceLenCallVar(expr, xaO2BceEnvShad(benv), funs, mset);
@@ -40508,21 +38260,6 @@ export function xaO2BcePurgeKeys(ks: unknown, tr: unknown, islt: unknown, badset
       );
       const nacc = (al_equal(fval, val) ? acc : ((fval === null) ? xaO2BceDelKey(acc, k) : xaAvlPut(k, fval, acc)));
       return xaO2BcePurgeKeys(tail(ks), tr, islt, badset, nacc);
-    }
-  }
-}
-
-/** Explicit-stack AVL sweep stripping stale references to shadowed variables across all `lelen` or `ltbnd` entries. */
-export function xaO2BcePurgeAvlLoop(stk: unknown, islt: unknown, badset: unknown, acc: unknown): unknown {
-  if ((stk === null)) {
-    return acc;
-  } else {
-    const tr = head(stk);
-    const rem = tail(stk);
-    if ((tr === null)) {
-      return xaO2BcePurgeAvlLoop(rem, islt, badset, acc);
-    } else {
-      return xaO2BcePurgeAvlLoop(rem, islt, badset, xaO2BcePurgeKeys(mapKeys(tr), tr, islt, badset, acc));
     }
   }
 }
@@ -41302,11 +39039,6 @@ export function xaO2BceInitCandsWith(names: unknown, mod: unknown, hasexps: unkn
   }
 }
 
-/** Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE. */
-export function xaO2BceInitCands(names: unknown, mod: unknown, hasexps: unknown, expset: unknown, tfn: unknown, funs: unknown, ftypes: unknown, finfo: unknown, tbl: unknown): unknown {
-  return xaO2BceInitCandsWith(names, mod, hasexps, expset, tfn, funs, ftypes, null, finfo, tbl);
-}
-
 /** Populates a function's entry `benv` `lelen` map from its currently proven `(j . k)` parameter pairs. */
 export function xaO2BceSeedFnLelen(pairs: unknown, pnames: unknown, lelen: unknown): unknown {
   if ((pairs === null)) {
@@ -41379,11 +39111,6 @@ export function xaO2BceScanDefunsWith(names: unknown, mode: unknown, funs: unkno
   }
 }
 
-/** Runs one BCE call-site/escape scan sweep across every function body in the module. */
-export function xaO2BceScanDefuns(names: unknown, mode: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, tbl: unknown): unknown {
-  return xaO2BceScanDefunsWith(names, mode, funs, globs, ftypes, stypes, finfo, null, tbl);
-}
-
 /** Executes one full BCE analysis sweep across all module functions and top-level forms with optional `mres-tbl`. */
 export function xaO2BceRunPassWith(names: unknown, tops: unknown, mode: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
   const t1 = xaO2BceScanDefunsWith(names, mode, funs, globs, ftypes, stypes, finfo, mresTbl, tbl);
@@ -41395,11 +39122,6 @@ export function xaO2BceRunPassWith(names: unknown, tops: unknown, mode: unknown,
     const tstate = ["", ftypes, stypes, tmset, sym("sound"), funs];
     return xaO2BceScanLoop(xaO2BcePushList(tops, benv0, null, null), "", mode, tstate, funs, globs, tmset, finfo, t1);
   }
-}
-
-/** Executes one full BCE analysis sweep across all module functions and top-level forms. */
-export function xaO2BceRunPass(names: unknown, tops: unknown, mode: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, tbl: unknown): unknown {
-  return xaO2BceRunPassWith(names, tops, mode, funs, globs, ftypes, stypes, finfo, null, tbl);
 }
 
 /**
@@ -41426,22 +39148,6 @@ export function xaO2BceChangedNames(names: unknown, t1: unknown, t2: unknown, ac
   }
 }
 
-/** Checks whether two successive BCE tables are identical to detect fixpoint convergence. */
-export function xaO2BceTblSameP(names: unknown, t1: unknown, t2: unknown): unknown {
-  if ((names === null)) {
-    return true;
-  } else {
-    const fn = head(names);
-    const h1 = xaSbGetVal(fn, t1);
-    const h2 = xaSbGetVal(fn, t2);
-    if ((!(al_equal(h1, h2)))) {
-      return null;
-    } else {
-      return xaO2BceTblSameP(tail(names), t1, t2);
-    }
-  }
-}
-
 /** Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), reusing `mres-tbl`. */
 export function xaO2BceFixptDirtyWith(allnames: unknown, dirty: unknown, mode: unknown, round: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
   if ((round >= 64n)) {
@@ -41457,14 +39163,6 @@ export function xaO2BceFixptDirtyWith(allnames: unknown, dirty: unknown, mode: u
   }
 }
 
-/**
- * Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), returning
- * the converged table or `nil` on cap overflow.
- */
-export function xaO2BceFixptDirty(allnames: unknown, dirty: unknown, mode: unknown, round: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, tbl: unknown): unknown {
-  return xaO2BceFixptDirtyWith(allnames, dirty, mode, round, funs, globs, ftypes, stypes, finfo, null, tbl);
-}
-
 /** Iterates `xa-o2-bce-run-pass-with` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize. */
 export function xaO2BceFixptWith(names: unknown, tops: unknown, mode: unknown, round: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
   if ((round >= 64n)) {
@@ -41478,11 +39176,6 @@ export function xaO2BceFixptWith(names: unknown, tops: unknown, mode: unknown, r
       return xaO2BceFixptDirtyWith(names, dirty, mode, (round + 1n), funs, globs, ftypes, stypes, finfo, mresTbl, ntbl);
     }
   }
-}
-
-/** Iterates `xa-o2-bce-run-pass` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize. */
-export function xaO2BceFixpt(names: unknown, tops: unknown, mode: unknown, round: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, tbl: unknown): unknown {
-  return xaO2BceFixptWith(names, tops, mode, round, funs, globs, ftypes, stypes, finfo, null, tbl);
 }
 
 /** Extracts parameter names whose finalized BCE `ge0` flag remained `1`. */
@@ -41550,12 +39243,6 @@ export function xaO2ComputeBcetblWith(mod: unknown, hasexps: unknown, expset: un
       return xaO2BceFinalize(names, tbl1, finfo, null);
     }
   }
-}
-
-/** Top-level `-O2` inter-procedural BCE analysis computing loop-range `ge0` and `<= (len ctr)` facts for `def-` helpers. */
-export function xaO2ComputeBcetbl(mod: unknown): unknown {
-  const exps = xaCmodXcmexports(mod);
-  return xaO2ComputeBcetblWith(mod, al_bool((al_bool((exps === null)) === null)), xaFpBuildExpSet(exps, null), null);
 }
 
 /**
@@ -41771,32 +39458,6 @@ export function xaO2ComputeLintblMres(mod: unknown, reuse: unknown, noalloc0: un
   }
 }
 
-/**
- * Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
- * reusing precomputed `noalloc`/`totaltbl` when AST rewriting made no changes.
- */
-export function xaO2ComputeLintblWith(mod: unknown, reuse: unknown, noalloc0: unknown, totaltbl0: unknown): unknown {
-  const names = xaCmodXcmfunord(mod);
-  const fseed = xaO2BshadFns(names, null);
-  const hasraw = xaO2ModHasRawStructP(mod);
-  return xaO2ComputeLintblMres(mod, reuse, noalloc0, totaltbl0, fseed, hasraw, null);
-}
-
-/** Master `-O2` inter-procedural analysis bundle computing `(cons vlin mlin rlin noalloc totaltbl bcetbl)`. */
-export function xaO2ComputeLintbl(mod: unknown): unknown {
-  return xaO2ComputeLintblWith(mod, null, null, null);
-}
-
-/** Collects module-level function names that shadow builtins into an AVL set. */
-export function xaO2ModuleShadow(names: unknown, shad: unknown): unknown {
-  if ((names === null)) {
-    return shad;
-  } else {
-    const name = head(names);
-    return xaO2ModuleShadow(tail(names), (al_truthy(xaBuiltinInfo(name)) ? xaAvlPut(name, true, shad) : shad));
-  }
-}
-
 /** Push all elements of a vector onto the depth-check worklist at depth `d`. */
 export function xaAstDepthPushVec(v: unknown, i: unknown, d: unknown, stk: unknown): unknown {
   if ((i < 0n)) {
@@ -41864,20 +39525,6 @@ export function xaAstExceedsDepthP(x: unknown, lim: unknown): unknown {
     return xaAstDepthLoop([cons(x, 0n)], lim);
   } else {
     return null;
-  }
-}
-
-/** Check whether any function body in `names` exceeds `lim` AST nesting depth before shipping `funs` across `pmap-vec`. */
-export function xaO2FunsExceedDepthP(names: unknown, funs: unknown, lim: unknown): unknown {
-  if ((names === null)) {
-    return null;
-  } else {
-    const frec = xaSbGetVal(head(names), funs);
-    if (((!(frec === null)) && al_truthy(xaAstExceedsDepthP(nth(3n, frec), lim)))) {
-      return true;
-    } else {
-      return xaO2FunsExceedDepthP(tail(names), funs, lim);
-    }
   }
 }
 
@@ -42124,12 +39771,6 @@ export function xaO2RwDefunsParMres(names: unknown, funs: unknown, globs: unknow
   }
 }
 
-/** Run `-O2` AST rewrites across all functions, parallelizing via `pmap-vec` for non-sandbox modules with >=160 safe-depth defs. */
-export function xaO2RwDefunsPar(names: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, sb: unknown, utbl: unknown): unknown {
-  const res = xaO2RwDefunsParMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, null, sb, utbl);
-  return cons(nth(0n, res), nth(1n, res));
-}
-
 /**
  * Top-level `-O2` AST optimization driver reusing precomputed `mres0`, optionally skipping redundant generic
  * pre-check when callers already ran `xa-o2-precheck-types-with`, and returning `(list mod2 rwchg mres1)`.
@@ -42192,28 +39833,6 @@ export function xaO2TransformModMresOpts(mod0: unknown, mres0: unknown, skipGchk
   return [mod2, rwchg, mres1];
 }
 
-/** Top-level `-O2` AST optimization driver reusing precomputed `mres0` and returning `(list mod2 rwchg mres1)`. */
-export function xaO2TransformModMres(mod: unknown, mres0: unknown): unknown {
-  return xaO2TransformModMresOpts(mod, mres0, null);
-}
-
-/**
- * Top-level `-O2` AST optimization driver returning `(transformed-mod . changed-p)` so callers can skip
- * redundant post-rewrite inference passes when no function body changed.
- */
-export function xaO2TransformModChg(mod: unknown): unknown {
-  const res = xaO2TransformModMres(mod, null);
-  return cons(nth(0n, res), nth(1n, res));
-}
-
-/**
- * Top-level `-O2` AST optimization driver: computes initial `totaltbl`/`noalloc`, rewrites all functions,
- * then computes final `lintbl`.
- */
-export function xaO2TransformMod(mod: unknown): unknown {
-  return head(xaO2TransformModChg(mod));
-}
-
 /** Linear string membership test used when querying FBIP linear-ownership parameter lists. */
 export function xaO2StrInListP(s: string, xs: XaCompAnaStrList): boolean {
   if ((xs === null)) {
@@ -42222,36 +39841,6 @@ export function xaO2StrInListP(s: string, xs: XaCompAnaStrList): boolean {
     return true;
   } else {
     return xaO2StrInListP(s, tail(xs));
-  }
-}
-
-/** Queries whether a function parameter is certified for FBIP linear-spine (cons-cell) reuse in `lintbl`. */
-export function xaO2ParamLinearP(fname: unknown, pname: unknown, mod: unknown): unknown {
-  const ctbl = xaLintblCons(xaCmodLintbl(mod));
-  if ((ctbl === null)) {
-    return null;
-  } else {
-    const hit = xaSbGetVal(fname, ctbl);
-    if ((hit === null)) {
-      return null;
-    } else {
-      return xaO2StrInListP(pname, hit);
-    }
-  }
-}
-
-/** Queries whether a function parameter is certified for FBIP in-place flat-vector updates in `lintbl`. */
-export function xaO2ParamVlinP(fname: unknown, pname: unknown, mod: unknown): unknown {
-  const vtbl = xaLintblVec(xaCmodLintbl(mod));
-  if ((vtbl === null)) {
-    return null;
-  } else {
-    const hit = xaSbGetVal(fname, vtbl);
-    if ((hit === null)) {
-      return null;
-    } else {
-      return xaO2StrInListP(pname, hit);
-    }
   }
 }
 
@@ -42282,41 +39871,6 @@ export function xaO2ParamRlinP(fname: unknown, pname: unknown, mod: unknown): un
     } else {
       return xaO2StrInListP(pname, hit);
     }
-  }
-}
-
-/** Queries whether a function is certified non-allocating (`noalloc`) in `lintbl`. */
-export function xaO2FnNoallocP(fname: unknown, mod: unknown): unknown {
-  const ntbl = xaLintblNoalloc(xaCmodLintbl(mod));
-  if ((ntbl === null)) {
-    return null;
-  } else {
-    return xaSbHasP(fname, ntbl);
-  }
-}
-
-/** Queries whether a function is certified total and trap-free (`totaltbl`) in `lintbl`. */
-export function xaO2FnTotalP(fname: unknown, mod: unknown): unknown {
-  const ttbl = xaLintblTotal(xaCmodLintbl(mod));
-  if ((ttbl === null)) {
-    return null;
-  } else {
-    return xaSbHasP(fname, ttbl);
-  }
-}
-
-/** Queries whether a function satisfies raw purity (defined, untraced, zero capability mask, no declared caps). */
-export function xaO2FnPureP(fname: unknown, mod: unknown): unknown {
-  return xaO2FunsPureRawP(fname, xaCmodXcmfuns(mod), xaCmodFncaps(mod), xaCmodXcmglobs(mod), xaCmodTraceFn(mod));
-}
-
-/** Looks up a function's proven `(ge0-params . lelen-pairs)` BCE invariants from `lintbl`. */
-export function xaO2FnBceFacts(fname: unknown, mod: unknown): unknown {
-  const btbl = xaLintblBce(xaCmodLintbl(mod));
-  if ((btbl === null)) {
-    return null;
-  } else {
-    return xaSbGetVal(fname, btbl);
   }
 }
 
@@ -42720,14 +40274,6 @@ export function xaO2PreCheckDefunsWith(names: unknown, funs: unknown, globs: unk
   }
 }
 
-/**
- * Validates parameter counts (<=1030), form shapes, `TAG_CELL` bans, and bodies for all module functions in
- * `-O2` precheck.
- */
-export function xaO2PreCheckDefuns(names: unknown, funs: unknown, globs: unknown, cspec: unknown): unknown {
-  return xaO2PreCheckDefunsWith(names, funs, globs, cspec, null);
-}
-
 /** Entry point running `-O1`-equivalent compile-time validation reusing precomputed `mres-tbl`. */
 export function xaO2PrecheckModWith(mod: unknown, mresTbl: unknown): unknown {
   const gord = xaCmodXcmglobord(mod);
@@ -42740,24 +40286,6 @@ export function xaO2PrecheckModWith(mod: unknown, mresTbl: unknown): unknown {
     const _ok1 = xaO2PreCheckDefunsWith(xaCmodXcmfunord(mod), funs, globs, cspec, mresTbl);
     const _ok2 = xaO2PreLoop(xaPushExprsWith(null, null, xaCmodXcmtops(mod)), funs, globs, cspec, true);
     return mod;
-  }
-}
-
-/**
- * Entry point running `-O1`-equivalent compile-time validation over all functions and top-level forms
- * before `-O2` transforms.
- */
-export function xaO2PrecheckMod(mod: unknown): unknown {
-  return xaO2PrecheckModWith(mod, null);
-}
-
-/** Queries whether a function has an unboxed `$f64` dual-entry ABI in `lintbl`. */
-export function xaO2FnF64abiP(fname: unknown, mod: unknown): unknown {
-  const ftbl = xaLintblF64abi(xaCmodLintbl(mod));
-  if ((ftbl === null)) {
-    return null;
-  } else {
-    return xaSbHasP(fname, ftbl);
   }
 }
 
@@ -43613,136 +41141,6 @@ export function xaO2MvPushCase(cls: unknown, hasdef: unknown, curfn: unknown, de
 }
 
 /**
- * Explicit-stack verifier proving every control-flow leaf of an expression returns exactly `nvals` values
- * (up to call depth 3).
- */
-export function xaO2ExactMvLoop(stk: unknown, nvals: unknown, mod: unknown): unknown {
-  if ((stk === null)) {
-    return true;
-  } else {
-    const item = head(stk);
-    const rem = tail(stk);
-    const expr = head(item);
-    const curfn = nth(1n, item);
-    const depth = nth(2n, item);
-    const shad = nth(3n, item);
-    if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
-      return null;
-    } else {
-      const hn = String(head(expr));
-      const args = tail(expr);
-      if (al_equal(hn, "values")) {
-        if (al_equal(xaListLen(args), nvals)) {
-          return xaO2ExactMvLoop(rem, nvals, mod);
-        } else {
-          return null;
-        }
-      } else if ((al_equal(hn, "__xa_contract_fail") ||
-        (al_equal(hn, "error") &&
-          (xaSbHasP(hn, shad) === null) &&
-          (xaSbHasP(hn, xaCmodXcmfuns(mod)) === null)))) {
-        return xaO2ExactMvLoop(rem, nvals, mod);
-      } else if (al_equal(hn, "if")) {
-        if ((al_equal(xaListLen(args), 3n) === null)) {
-          return null;
-        } else {
-          const s1 = cons([nth(2n, args), curfn, depth, shad], rem);
-          const s2 = cons([nth(1n, args), curfn, depth, shad], s1);
-          return xaO2ExactMvLoop(s2, nvals, mod);
-        }
-      } else if (al_equal(hn, "progn")) {
-        if ((pairp(args) === null)) {
-          return null;
-        } else {
-          return xaO2ExactMvLoop(cons([xaO2MvLastExpr(args), curfn, depth, shad], rem), nvals, mod);
-        }
-      } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
-        if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
-          return null;
-        } else {
-          const nshad = xaSymSetAddList(xaO2LetBndNames(head(args), null), shad);
-          return xaO2ExactMvLoop(cons([xaO2MvLastExpr(tail(args)), curfn, depth, nshad], rem), nvals, mod);
-        }
-      } else if (al_equal(hn, "mv-let")) {
-        if (((pairp(args) === null) || (pairp(tail(args)) === null) || (pairp(tail(tail(args))) === null))) {
-          return null;
-        } else {
-          const nshad = xaSymSetAddList(head(args), shad);
-          return xaO2ExactMvLoop(cons([xaO2MvLastExpr(tail(tail(args))), curfn, depth, nshad], rem), nvals, mod);
-        }
-      } else if (al_equal(hn, "cond")) {
-        const res = xaO2MvPushCond(args, curfn, depth, shad, rem);
-        if ((res === null)) {
-          return null;
-        } else {
-          return xaO2ExactMvLoop(tail(res), nvals, mod);
-        }
-      } else if (al_equal(hn, "case")) {
-        if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
-          return null;
-        } else {
-          const res = xaO2MvPushCase(tail(args), null, curfn, depth, shad, rem);
-          if ((res === null)) {
-            return null;
-          } else {
-            return xaO2ExactMvLoop(tail(res), nvals, mod);
-          }
-        }
-      } else if (((!(al_equal(curfn, ""))) && al_equal(hn, curfn) && (xaSbHasP(hn, shad) === null))) {
-        return xaO2ExactMvLoop(rem, nvals, mod);
-      } else if (((depth <= 0n) || (!(xaSbHasP(hn, shad) === null)))) {
-        return null;
-      } else {
-        const frec = xaSbGetVal(hn, xaCmodXcmfuns(mod));
-        if (((frec === null) ||
-          al_truthy((() => {
-            const arity = xaCmodDeclaredRetcnt(hn, mod);
-            return (al_bool((!(arity === null))) && al_bool((!(al_equal(arity, nvals)))));
-          })()))) {
-          return null;
-        } else {
-          const arity = nth(1n, frec);
-          const fbody = nth(3n, frec);
-          if ((al_equal(xaListLen(args), arity) && pairp(fbody))) {
-            const fshad = xaSymSetAddList(nth(2n, frec), null);
-            return xaO2ExactMvLoop(cons([xaO2MvLastExpr(fbody), hn, (depth - 1n), fshad], rem), nvals, mod);
-          } else {
-            return null;
-          }
-        }
-      }
-    }
-  }
-}
-
-/** Wrapper invoking `xa-o2-exact-mv-loop` on one producer expression. */
-export function xaO2ExactMvExprP(expr: unknown, nvals: unknown, mod: unknown, curfn: unknown, depth: unknown, shad: unknown): unknown {
-  return xaO2ExactMvLoop([[expr, curfn, depth, shad]], nvals, mod);
-}
-
-/** Converts a codegen lexical environment alist into an AVL shadow set for multi-value producer analysis. */
-export function xaO2MvLexicalShadow(env: unknown, shad: unknown): unknown {
-  if ((env === null)) {
-    return shad;
-  } else {
-    const nm = head(head(env));
-    return xaO2MvLexicalShadow(tail(env), (stringp(nm) ? xaAvlPut(nm, true, shad) : shad));
-  }
-}
-
-/**
- * Entry point proving a `mv-let` producer returns an exact count of `1..4` values so codegen can skip
- * dynamic arity checks.
- */
-export function xaO2ExactMvP(expr: unknown, nvals: unknown, mod: unknown, env: unknown): unknown {
-  if (((nvals < 1n) || (nvals > 4n))) {
-    return null;
-  } else {
-    return xaO2ExactMvExprP(expr, nvals, mod, "", 3n, xaO2MvLexicalShadow(env, null));
-  }
-}
-
-/**
  * Single-value return inference for undeclared callees: true when every tail
  * leaf of the (transitively inlined) body yields exactly one value. Forms that
  * may return several values (funcall, apply, nonlocal returns, ...) and
@@ -43962,11 +41360,6 @@ export function xaO2FunctionSingleRetP(callee: unknown, funs: unknown, globs: un
   } else {
     return xaO2SingleRetLoop([[xaO2MvLastExpr(nth(3n, frec)), callee, 0n, xaSymSetAddList(nth(2n, frec), null)]], xaAvlPut(callee, true, null), [funs, globs, retcnts]);
   }
-}
-
-/** Uses the module's arity and function tables to guard scalar tail calls and LICM. */
-export function xaO2CalleeSingleRetP(callee: unknown, mod: unknown): unknown {
-  return xaO2FunctionSingleRetP(callee, xaCmodXcmfuns(mod), xaCmodXcmglobs(mod), xaNthSafe(5n, xaCmodCflags(mod)));
 }
 
 /**
@@ -45458,16 +42851,6 @@ export function xaFncapFnMask(nm: unknown, info: unknown, globs: unknown): unkno
     } else {
       return tail(xhit);
     }
-  }
-}
-
-/** Returns the decoded list of inferred capability names for a function (nil if pure). */
-export function xaFncapFnIcaps(nm: unknown, info: unknown, globs: unknown): unknown {
-  const m = xaFncapFnMask(nm, info, globs);
-  if (al_equal(m, 0n)) {
-    return null;
-  } else {
-    return xaMaskToCaps(m);
   }
 }
 

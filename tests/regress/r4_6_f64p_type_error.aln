@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Require a string so a float argument is visibly rejected by the checker.
 (def first-char ((x str)) -> str (string-ref x 0))
 ;; Use a typed call to check the inferred branch type.
