@@ -1,9 +1,11 @@
-// [Alien pure view (go) | 400 fns, 0 structs | 57 effectful]
+// [Alien pure view (go) | 400 fns, 0 structs | 60 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
 // Alien semantics helpers used below
 type AlSym string
+
+type AlPid any
 
 type AlPair struct {
 	Head any
@@ -295,12 +297,12 @@ func xavNegFramed(name any, noalloc any, fnName any, nslots any, body ...any) an
 }
 
 // Return a 2-value failure tuple for xav-bind-ok error-chaining.
-func xavFail2(msg string) (any, any) {
+func xavFail2(msg string) (bool, string) {
 	return nil, msg
 }
 
 // Return a 3-value failure tuple for xav-bind-ok error-chaining.
-func xavFail3(msg string) (any, any, any) {
+func xavFail3(msg string) (bool, any, string) {
 	return nil, nil, msg
 }
 
@@ -355,8 +357,9 @@ func xavAppendFast[A any](xs []A, ys []A) []A {
 	return xavRevAppend(reverse(xs), ys)
 }
 
-// Return true if every element of a list satisfies a checked predicate.
-func xavListAllP[A any](pred XaiPred[A], xs []A) bool {
+// Return true if every element of a list satisfies an effect-polymorphic predicate.
+// !caps: !e
+func xavListAllP[A any](pred func(A) bool, xs []A) bool {
 	if (xs == nil) {
 		return true
 	} else if alTruthy(pred(alHead(xs))) {
@@ -366,8 +369,9 @@ func xavListAllP[A any](pred XaiPred[A], xs []A) bool {
 	}
 }
 
-// Return true if any element of a list satisfies a checked predicate.
-func xavListAnyP[A any](pred XaiPred[A], xs []A) bool {
+// Return true if any element of a list satisfies an effect-polymorphic predicate.
+// !caps: !e
+func xavListAnyP[A any](pred func(A) bool, xs []A) bool {
 	if (xs == nil) {
 		return nil
 	} else if alTruthy(pred(alHead(xs))) {
@@ -377,7 +381,8 @@ func xavListAnyP[A any](pred XaiPred[A], xs []A) bool {
 	}
 }
 
-// Left-fold a list using a checked accumulator step function.
+// Left-fold a list using an effect-polymorphic accumulator step function.
+// !caps: !e
 func xavListFold[A any, B any](f func(B, A) B, acc B, xs []A) B {
 	if (xs == nil) {
 		return acc
@@ -625,7 +630,7 @@ func xavExecutableP(path string) bool {
 
 // Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
 // !caps: (!fs-ro !exec)
-func xavResolveTool(name string) any {
+func xavResolveTool(name string) *string {
 	if alTruthy(xavExecutableP(alCat("/usr/bin/", name))) {
 		return alCat("/usr/bin/", name)
 	} else if alTruthy(xavExecutableP(alCat("/bin/", name))) {
@@ -639,7 +644,7 @@ func xavResolveTool(name string) any {
 		if ((alLen(found) > 0) && alTruthy(xavExecutableP(found))) {
 			return found
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	}
 }
@@ -666,7 +671,7 @@ func xavMktempDir() struct{ Head bool; Tail string } {
 
 // Recursively delete an absolute scratch directory after verification completes.
 // !caps: !exec
-func xavRmRf(td any) any {
+func xavRmRf(td *string) any {
 	if ((!(td == nil)) && (alLen(td) > 0) && (alAt(td, 0) == 47)) {
 		return sysExec([]any{"/bin/rm", "-rf", "--", td}, "")
 	} else {
@@ -676,17 +681,17 @@ func xavRmRf(td any) any {
 
 // Run a subprocess via sys-exec and flag signal crashes or non-zero exits with truncated diagnostics.
 // !caps: !exec
-func xavRunCmd(argv XaiStrList, label string) any {
+func xavRunCmd(argv XaiStrList, label string) (bool, string) {
 	res := sysExec(argv, "")
 	rc := nth(0, res)
 	out := nth(1, res)
 	err := nth(2, res)
 	if ((rc < 0) || (rc >= 128)) {
-		return alValues(nil, alCat(label, " SIGNAL CRASH rc=", alStr(rc), " out=", xavTrunc(out, 180), " err=", xavTrunc(err, 180)))
+		return nil, alCat(label, " SIGNAL CRASH rc=", alStr(rc), " out=", xavTrunc(out, 180), " err=", xavTrunc(err, 180))
 	} else if (!(rc == 0)) {
-		return alValues(nil, alCat(label, " failed rc=", alStr(rc), " out=", xavTrunc(out, 180), " err=", xavTrunc(err, 180)))
+		return nil, alCat(label, " failed rc=", alStr(rc), " out=", xavTrunc(out, 180), " err=", xavTrunc(err, 180))
 	} else {
-		return alValues(true, out)
+		return true, out
 	}
 }
 
@@ -947,7 +952,7 @@ func xavScanStrFast(s string, start int64, n int64) any {
 }
 
 // Parse a short decimal integer slice directly into a fixnum without intermediate substrings.
-func xavScanFixnum(s string, idx int64, end int64, acc int64) any {
+func xavScanFixnum(s string, idx int64, end int64, acc int64) *int64 {
 	if (idx >= end) {
 		return acc
 	} else {
@@ -955,13 +960,13 @@ func xavScanFixnum(s string, idx int64, end int64, acc int64) any {
 		if ((cc >= 48) && (cc <= 57)) {
 			return xavScanFixnum(s, alWrap((idx + 1)), end, alWrap((alWrap((acc * 10)) + alWrap((cc - 48)))))
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	}
 }
 
 // Intern a symbol slice case-insensitively using a slice-keyed cache to avoid duplicate allocations.
-func xavInternSym(s string, idx int64, end int64, symtab XaiSymCache) (any, any) {
+func xavInternSym(s string, idx int64, end int64, symtab XaiSymCache) (AlSym, XaiSymCache) {
 	sl := alSub(s, idx, end)
 	hit := alGet(symtab, sl)
 	if alTruthy(hit) {
@@ -974,7 +979,7 @@ func xavInternSym(s string, idx int64, end int64, symtab XaiSymCache) (any, any)
 }
 
 // Decode an unquoted S-expression atom slice into a fixnum, bigint, nil, t, or interned symbol.
-func xavParseAtomSlice(s string, idx int64, end int64, symtab XaiSymCache) any {
+func xavParseAtomSlice(s string, idx int64, end int64, symtab XaiSymCache) (any, XaiSymCache) {
 	nlen := alWrap((end - idx))
 	c0 := alAt(s, idx)
 	if ((c0 >= 48) && (c0 <= 57)) {
@@ -983,10 +988,10 @@ func xavParseAtomSlice(s string, idx int64, end int64, symtab XaiSymCache) any {
 			if (v == nil) {
 				return xavInternSym(s, idx, end, symtab)
 			} else {
-				return alValues(v, symtab)
+				return v, symtab
 			}
 		} else if alTruthy(xavAllDigitsP(s, alWrap((idx + 1)), end)) {
-			return alValues(alInt(alSub(s, idx, end)), symtab)
+			return alInt(alSub(s, idx, end)), symtab
 		} else {
 			return xavInternSym(s, idx, end, symtab)
 		}
@@ -1000,9 +1005,9 @@ func xavParseAtomSlice(s string, idx int64, end int64, symtab XaiSymCache) any {
 			c2 := alAt(s, alWrap((idx + 2)))
 			return ((c2 == 108) || (c2 == 76))
 		}())) {
-		return alValues(nil, symtab)
+		return nil, symtab
 	} else if ((nlen == 1) && ((c0 == 116) || (c0 == 84))) {
-		return alValues(true, symtab)
+		return true, symtab
 	} else if ((c0 == 45) &&
 		(nlen > 1) &&
 		alTruthy(func() any {
@@ -1014,10 +1019,10 @@ func xavParseAtomSlice(s string, idx int64, end int64, symtab XaiSymCache) any {
 			if (v == nil) {
 				return xavInternSym(s, idx, end, symtab)
 			} else {
-				return alValues(alWrap((0 - v)), symtab)
+				return alWrap((0 - v)), symtab
 			}
 		} else if alTruthy(xavAllDigitsP(s, alWrap((idx + 1)), end)) {
-			return alValues(alInt(alSub(s, idx, end)), symtab)
+			return alInt(alSub(s, idx, end)), symtab
 		} else {
 			return xavInternSym(s, idx, end, symtab)
 		}
@@ -1287,7 +1292,7 @@ func xavTrapLabelP(lbl any) bool {
 // Populate a HAMT membership set from a list of keys via checked higher-order fold.
 func xavBuildSetLoop[K any](xs []K, m map[K]bool) map[K]bool {
 	return xavListFold(
-		func(acc any, x any) any {
+		func(acc map[K]bool, x K) map[K]bool {
 			return alPut(acc, x, true)
 		},
 		m,
@@ -1298,7 +1303,7 @@ func xavBuildSetLoop[K any](xs []K, m map[K]bool) map[K]bool {
 // Map a list of keys to a shared value via checked higher-order fold.
 func xavBuildMaskMapLoop[K any, V any](xs []K, mask V, m map[K]V) map[K]V {
 	return xavListFold(
-		func(acc any, x any) any {
+		func(acc map[K]V, x K) map[K]V {
 			return alPut(acc, x, mask)
 		},
 		m,
@@ -1730,7 +1735,7 @@ func xavNormCalleeFn(lbl any) any {
 }
 
 // Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-func xavCallClobberMasks(lbl any, rtTbls []any, fnMvMin XaiStrIntMap) any {
+func xavCallClobberMasks(lbl any, rtTbls []any, fnMvMin XaiStrIntMap) (int64, int64, int64, int64) {
 	raxOnly := nth(1, rtTbls)
 	ccaSet := nth(2, rtTbls)
 	xmmPres := nth(3, rtTbls)
@@ -1754,22 +1759,22 @@ func xavCallClobberMasks(lbl any, rtTbls []any, fnMvMin XaiStrIntMap) any {
 		}()
 		gset := (4038 & (gclr ^ 65535))
 		if alTruthy(isF64abi) {
-			return alValues(4039, 0, 65534, 1)
+			return 4039, 0, 65534, 1
 		} else {
-			return alValues(gset, gclr, 65535, 0)
+			return gset, gclr, 65535, 0
 		}
 	} else if alEqual(lbl, "rt_apply_tp") {
-		return alValues(3014, 1025, 65535, 0)
+		return 3014, 1025, 65535, 0
 	} else if alHas(raxOnly, lbl) {
-		return alValues(0, 1, 0, 0)
+		return 0, 1, 0, 0
 	} else if alHas(ccaSet, lbl) {
-		return alValues(70, 1, 0, 0)
+		return 70, 1, 0, 0
 	} else if alHas(xmmPres, lbl) {
-		return alValues(4038, 1, 0, 0)
+		return 4038, 1, 0, 0
 	} else if alHas(xmmPart, lbl) {
-		return alValues(4038, 1, alGet(xmmPart, lbl), 0)
+		return 4038, 1, alGet(xmmPart, lbl), 0
 	} else {
-		return alValues(4038, 1, 65535, 0)
+		return 4038, 1, 65535, 0
 	}
 }
 
@@ -2370,7 +2375,7 @@ func xavMinTailMvLoop(tcs XaiStrList, cur XaiStrIntMap, acc int64) int64 {
 }
 
 // Run one relaxation pass propagating minimum MV return counts across interprocedural tail calls.
-func xavMvFixptPass(names XaiStrList, info map[string]struct{ Head int64; Tail XaiStrList }, cur XaiStrIntMap, changed bool) (any, any) {
+func xavMvFixptPass(names XaiStrList, info map[string]struct{ Head int64; Tail XaiStrList }, cur XaiStrIntMap, changed bool) (XaiStrIntMap, bool) {
 	if (names == nil) {
 		return cur, changed
 	} else {
@@ -8674,7 +8679,7 @@ func xavAirVerifyFnForm(fform any, fnEffMap XaiStrSet) (any, any) {
 // Mark every parameter name in `ps` in a lookup set (used to identify entry function parameters).
 func xavAirP1AddParamPtrsAll(ps XaiStrPairList, m XaiStrSet) XaiStrSet {
 	return xavListFold(
-		func(acc any, p any) any {
+		func(acc XaiStrSet, p XaiStrPair) XaiStrSet {
 			return alPut(acc, alHead(p), true)
 		},
 		m,
@@ -8685,7 +8690,7 @@ func xavAirP1AddParamPtrsAll(ps XaiStrPairList, m XaiStrSet) XaiStrSet {
 // Initialize an SSA metadata map (`def-blk` or `def-pos`) with a uniform value `val` for all function parameters.
 func xavAirInitFpMap[K any, A any, V any](ps []struct{ Head K; Tail A }, val V, m map[K]V) map[K]V {
 	return xavListFold(
-		func(acc any, p any) any {
+		func(acc map[K]V, p struct{ Head K; Tail A }) map[K]V {
 			return alPut(acc, alHead(p), val)
 		},
 		m,
@@ -8696,7 +8701,7 @@ func xavAirInitFpMap[K any, A any, V any](ps []struct{ Head K; Tail A }, val V, 
 // Seed the SSA value-type map with the declared types of all function parameters.
 func xavAirInitFpTy(ps XaiStrPairList, m XaiStrStrMap) XaiStrStrMap {
 	return xavListFold(
-		func(acc any, p any) any {
+		func(acc XaiStrStrMap, p XaiStrPair) XaiStrStrMap {
 			return alPut(acc, alHead(p), alTail(p))
 		},
 		m,
@@ -8705,23 +8710,23 @@ func xavAirInitFpTy(ps XaiStrPairList, m XaiStrStrMap) XaiStrStrMap {
 }
 
 // Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails.
-func xavAirScanModItems(items any, fns []any, fnEffMap XaiStrSet) any {
+func xavAirScanModItems(items any, fns []any, fnEffMap XaiStrSet) (bool, []any, XaiStrSet, *string) {
 	if (items == nil) {
-		return alValues(true, reverse(fns), fnEffMap, nil)
+		return true, reverse(fns), fnEffMap, nil
 	} else if (!pairp(items)) {
-		return alValues(nil, nil, fnEffMap, "malformed air-module item list (dotted tail)")
+		return nil, nil, fnEffMap, "malformed air-module item list (dotted tail)"
 	} else {
 		it := alHead(items)
 		if (pairp(it) && alEqual(xavAirId(alHead(it)), "func")) {
 			if (xavListLen(it) < 6) {
-				return alValues(nil, nil, fnEffMap, "malformed (func ...) form")
+				return nil, nil, fnEffMap, "malformed (func ...) form"
 			} else {
 				fnName := xavAirId(nth(1, it))
 				body0 := alTail(alTail(alTail(alTail(alTail(it)))))
 				hasAttrs := (pairp(body0) && pairp(alHead(body0)) && alEqual(xavAirId(alHead(alHead(body0))), "attrs"))
 				if (alTruthy(hasAttrs) &&
 					((xavListLen(alHead(body0)) < 1) || (!alTruthy(xavAirClausesProperP(alTail(alHead(body0))))))) {
-					return alValues(nil, nil, fnEffMap, "malformed function (attrs ...) form")
+					return nil, nil, fnEffMap, "malformed function (attrs ...) form"
 				} else {
 					allocP := func() any { if alTruthy(hasAttrs) { return xavAirFnHasAllocEffP(alTail(alHead(body0))) }; return nil }()
 					return xavAirScanModItems(
@@ -8738,7 +8743,7 @@ func xavAirScanModItems(items any, fns []any, fnEffMap XaiStrSet) any {
 }
 
 // Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions.
-func xavAirVerifyFnsLoop(fns []any, fnEffMap XaiStrSet, cnt int64) (any, any, any) {
+func xavAirVerifyFnsLoop(fns []any, fnEffMap XaiStrSet, cnt int64) (bool, string, int64) {
 	if (fns == nil) {
 		return true, "OK", cnt
 	} else {
@@ -9324,7 +9329,7 @@ func xavAmirRslotsHasGcP(rslots XaiRslotsMap, framed bool, hasPushi bool, nslots
 // Check whether a stack write spanning `[lo, hi)` overlaps any 8-byte slot holding a saved callee-saved register.
 func xavAmirSoffsOverlapP(ks XaiIntList, soffs XaiIntIntMap, lo int64, hi int64) bool {
 	return xavListAnyP(
-		func(k any) any {
+		func(k int64) bool {
 			off := alGet(soffs, k)
 			return ((lo < alWrap((off + 8))) && (hi > off))
 		},
@@ -9335,7 +9340,7 @@ func xavAmirSoffsOverlapP(ks XaiIntList, soffs XaiIntIntMap, lo int64, hi int64)
 // True if any saved callee-saved slot [rbp+off..off+8) lies below nrsp (i.e. off < nrsp + 8).
 func xavAmirSoffsPoppedP(ks XaiIntList, soffs XaiIntIntMap, nrspRbp int64) bool {
 	return xavListAnyP(
-		func(k any) any {
+		func(k int64) bool {
 			return (alGet(soffs, k) < nrspRbp)
 		},
 		ks,
@@ -9345,7 +9350,7 @@ func xavAmirSoffsPoppedP(ks XaiIntList, soffs XaiIntIntMap, nrspRbp int64) bool 
 // Compare every key in `ks` for identical saved-register stack offsets across two `soffs` maps.
 func xavAmirSoffsEqLoop(ks XaiIntList, a XaiIntIntMap, b XaiIntIntMap) bool {
 	return xavListAllP(
-		func(k any) any {
+		func(k int64) bool {
 			return (alHas(b, k) && (alGet(a, k) == alGet(b, k)))
 		},
 		ks,
@@ -9408,7 +9413,7 @@ func xavAmirStEqP(s1 []any, s2 []any) bool {
 }
 
 // Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
-func xavAmirStMerge(old []any, new_2 []any, fnName string, blk int64) any {
+func xavAmirStMerge(old []any, new_2 []any, fnName string, blk int64) (bool, any) {
 	rsp1 := nth(0, old)
 	rsp2 := nth(0, new_2)
 	ns1 := nth(1, old)
@@ -9416,19 +9421,19 @@ func xavAmirStMerge(old []any, new_2 []any, fnName string, blk int64) any {
 	fl1 := nth(2, old)
 	fl2 := nth(2, new_2)
 	if (!(rsp1 == rsp2)) {
-		return alValues(nil, alCat(fnName, " blk#", alStr(blk), ": MIR stack depth mismatch at merge (", alStr(rsp1), " vs ", alStr(rsp2), ")"))
+		return nil, alCat(fnName, " blk#", alStr(blk), ": MIR stack depth mismatch at merge (", alStr(rsp1), " vs ", alStr(rsp2), ")")
 	} else if (!((fl1 & 1087) == (fl2 & 1087))) {
-		return alValues(nil, alCat(fnName, " blk#", alStr(blk), ": MIR frame state mismatch at merge (", alStr((fl1 & 1087)), " vs ", alStr((fl2 & 1087)), ")"))
+		return nil, alCat(fnName, " blk#", alStr(blk), ": MIR frame state mismatch at merge (", alStr((fl1 & 1087)), " vs ", alStr((fl2 & 1087)), ")")
 	} else if (alTruthy(xavFlagP(fl1, 2)) && (!(ns1 == ns2)) && (!(alTruthy(xavFlagP(fl1, 1024))))) {
-		return alValues(nil, alCat(fnName, " blk#", alStr(blk), ": MIR nslots mismatch at merge (", alStr(ns1), " vs ", alStr(ns2), ")"))
+		return nil, alCat(fnName, " blk#", alStr(blk), ": MIR nslots mismatch at merge (", alStr(ns1), " vs ", alStr(ns2), ")")
 	} else if (!(alTruthy(xavAmirSoffsEqP(nth(7, old), nth(7, new_2))))) {
-		return alValues(nil, alCat(fnName, " blk#", alStr(blk), ": MIR saved-root slot offsets mismatch at merge"))
+		return nil, alCat(fnName, " blk#", alStr(blk), ": MIR saved-root slot offsets mismatch at merge")
 	} else {
 		structFl := (fl1 & 1087)
 		dirtyFl := ((fl1 | fl2) & 448)
 		proFl := ((fl1 & fl2) & 31232)
 		mfl := ((structFl | (dirtyFl | proFl)) | alWrap(alShl(func() any { if (xavHi(fl1) > xavHi(fl2)) { return xavHi(fl1) }; return xavHi(fl2) }(), 16)))
-		return alValues(true, xavAmirMkSt(
+		return true, xavAmirMkSt(
 			rsp1,
 			func() any { if (ns2 < ns1) { return ns2 }; return ns1 }(),
 			mfl,
@@ -9439,7 +9444,7 @@ func xavAmirStMerge(old []any, new_2 []any, fnName string, blk int64) any {
 			nth(7, old),
 			(nth(8, old) & nth(8, new_2)),
 			(nth(9, old) | nth(9, new_2)),
-		))
+		)
 	}
 }
 
@@ -11117,12 +11122,12 @@ func xavVerifyAirForm(form any) any {
 
 // Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables.
 // !caps: (!fs-ro !try)
-func xavVerifyAirFileRt(airPath string, rtTbls []any) (any, any, any, any, any) {
+func xavVerifyAirFileRt(airPath string, rtTbls []any) (bool, string, int64, int64, int64) {
 	if (!alTruthy(xavFileExistsP(airPath))) {
 		return nil, alCat("AIR file not found: ", airPath), 0, 0, 0
 	} else {
 		rf := xaTry(
-			func() any {
+			func() string {
 				return readFile(airPath)
 			},
 		)
@@ -11146,7 +11151,7 @@ func xavVerifyAirFileRt(airPath string, rtTbls []any) (any, any, any, any, any) 
 
 // Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
 // !caps: (!fs-ro !try)
-func xavVerifyAirFile(airPath string) any {
+func xavVerifyAirFile(airPath string) (bool, string, int64, int64, int64) {
 	return xavVerifyAirFileRt(airPath, xavMakeRtTables())
 }
 
@@ -12944,10 +12949,10 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 
 // Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
 // !caps: (!fs !exec !try)
-func xavStRunOne(job any, comp string, td string, rtTbls []any, verbose any) any {
+func xavStRunOne(job any, comp string, td string, rtTbls []any, verbose any) []any {
 	kind := alAt(job, 0)
 	tr := xaTry(
-		func() any {
+		func() []any {
 			return xavStRunOneRaw(job, comp, td, rtTbls, verbose)
 		},
 	)
@@ -12995,9 +13000,9 @@ func xavStInitLive(pids any, m any) any {
 
 // Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers.
 // !caps: !actors
-func xavStDispatchInit(pids any, jobs any, pend int64, active any) any {
+func xavStDispatchInit(pids []AlPid, jobs []any, pend int64, active map[AlPid][]any) ([]any, int64, map[AlPid][]any) {
 	if (pids == nil) {
-		return alValues(jobs, pend, active)
+		return jobs, pend, active
 	} else if (jobs == nil) {
 		send(alHead(pids), nil)
 		return xavStDispatchInit(alTail(pids), nil, pend, active)

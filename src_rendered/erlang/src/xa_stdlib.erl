@@ -124,11 +124,12 @@ xa_std_is_quote_form(V) ->
             end
     end.
 
-%% Splits a proper or improper list into (reversed-elements . final-tail) iteratively.
+%% Splits a proper or improper list into (values reversed-elements final-tail) iteratively.
+% -spec xa_std_collect_list(any(), list()) -> {list(), any()}.
 xa_std_collect_list(Cur, Acc) ->
     case (is_list(Cur) andalso Cur =/= []) of
         true -> xa_std_collect_list(al_cdr(Cur), al_cons(al_car(Cur), Acc));
-        false -> al_cons(Acc, Cur)
+        false -> {values, Acc, Cur}
     end.
 
 %% Pushes formatter jobs in print order; tag 2 emits a leading space before its datum.
@@ -149,9 +150,7 @@ xa_std_fmt_pair(Item, Stk, Out, Lp, Rp) ->
     case al_truthy(xa_std_is_quote_form(Item)) of
         true -> xa_std_fmt_loop(al_cons(al_cons(1, al_nth(1, Item)), Stk), al_cons("'", Out), Lp, Rp);
         false ->
-            Col = xa_std_collect_list(Item, nil),
-            Relems = al_car(Col),
-            Tail = al_cdr(Col),
+            {values, Relems, Tail} = xa_std_collect_list(Item, nil),
             S1 = al_cons(al_cons(0, Rp), Stk),
             S2 = xa_std_fmt_pair_tail(Tail, S1),
             S3 = xa_std_push_rev_elems(Relems, S2),
@@ -465,7 +464,8 @@ xa_std_scan_run(S, Idx, N, Term) ->
             end
     end.
 
-%% Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
+%% Scans a delimited string (34) or |symbol| (124) into (values next-idx text), or (values nil msg) if unterminated.
+% -spec xa_std_scan_str(string(), integer(), integer(), list(), integer()) -> {integer() | nil, string()}.
 xa_std_scan_str(S, Idx, N, Acc, Term) ->
     E = xa_std_scan_run(S, Idx, N, Term),
     Acc2 = case (E > Idx) of
@@ -474,32 +474,34 @@ xa_std_scan_str(S, Idx, N, Acc, Term) ->
     end,
     case ((E + 1) >= N) of
         true -> case ((E < N) andalso (al_at(S, E) =:= Term)) of
-            true -> al_cons((E + 1), xa_std_join_rev(Acc2));
+            true -> {values, (E + 1), xa_std_join_rev(Acc2)};
             false ->
-                al_cons(nil, case (Term =:= 34) of
+                {values, nil, case (Term =:= 34) of
     true -> "Unterminated string literal";
     false -> "Unterminated |symbol|"
-end)
+end}
         end;
         false -> case (al_at(S, E) =:= Term) of
-            true -> al_cons((E + 1), xa_std_join_rev(Acc2));
+            true -> {values, (E + 1), xa_std_join_rev(Acc2)};
             false -> xa_std_scan_str_esc(S, E, N, Acc2, Term)
         end
     end.
 
 %% Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+% -spec xa_std_scan_str_esc(string(), integer(), integer(), list(), integer()) -> {integer() | nil, string()}.
 xa_std_scan_str_esc(S, Idx, N, Acc, Term) ->
     Nxtch = string_ref(S, (Idx + 1)),
     Rep = xa_std_unesc(Nxtch),
     xa_std_scan_str(S, (Idx + 2), N, al_cons(Rep, Acc), Term).
 
 %% Slices one delimited token with no temporary chunk list on the common unescaped path.
+% -spec xa_std_read_delimited(string(), integer(), integer(), integer()) -> {integer() | nil, string()}.
 xa_std_read_delimited(S, Idx, N, Term) ->
     End = xa_std_scan_run(S, Idx, N, Term),
     case (End >= N) of
         true -> xa_std_unclosed_token(Term);
         false -> case (al_at(S, End) =:= Term) of
-            true -> al_cons(al_wrap((End + 1)), al_sub(S, Idx, End));
+            true -> {values, al_wrap((End + 1)), al_sub(S, Idx, End)};
             false -> case (al_wrap((End + 1)) >= N) of
                 true -> xa_std_unclosed_token(Term);
                 false -> xa_std_scan_str_esc(
@@ -517,14 +519,17 @@ xa_std_read_delimited(S, Idx, N, Term) ->
     end.
 
 %% Reads one string token, preserving its case and bytes.
+% -spec xa_std_tok_str(string(), integer(), integer()) -> {integer() | nil, string()}.
 xa_std_tok_str(S, Idx, N) ->
     xa_std_read_delimited(S, Idx, N, 34).
 
 %% Reads one bar symbol token; the caller interns the text after a successful read.
+% -spec xa_std_tok_bar(string(), integer(), integer()) -> {integer() | nil, string()}.
 xa_std_tok_bar(S, Idx, N) ->
     xa_std_read_delimited(S, Idx, N, 124).
 
 %% Advances from the start of a comment's body to EOF or the next line.
+% -spec xa_std_tok_comment(string(), integer(), integer()) -> integer().
 xa_std_tok_comment(S, Idx, N) ->
     End = xa_std_skip_comment(S, Idx, N),
     case (End < N) of
@@ -533,14 +538,16 @@ xa_std_tok_comment(S, Idx, N) ->
     end.
 
 %% Selects the same diagnostic at EOF whether or not the token contained escapes.
+% -spec xa_std_unclosed_token(integer()) -> {integer() | nil, string()}.
 xa_std_unclosed_token(Term) ->
-    al_cons(nil, case (Term =:= 34) of
+    {values, nil, case (Term =:= 34) of
     true -> "Unterminated string literal";
     false -> "Unterminated |symbol|"
-end).
+end}.
 
 %% Checks the suffix for lexical errors, which take precedence over an earlier structural error.
 %% Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
+% -spec xa_std_tok_loop(string(), integer(), integer(), string()) -> {atom(), any()}.
 xa_std_tok_loop(S, Idx, N, Msg) ->
     case (Idx >= N) of
         true -> al_vec([err, Msg]);
@@ -550,10 +557,10 @@ xa_std_tok_loop(S, Idx, N, Msg) ->
             case (Cc =:= 59) of
                 true -> xa_std_tok_loop(S, xa_std_skip_comment(S, Next, N), N, Msg);
                 false -> case ((Cc =:= 34) orelse (Cc =:= 124)) of
-                    true -> Tok = xa_std_read_delimited(S, Next, N, Cc),
-                    case al_null(al_car(Tok)) of
-                        true -> al_vec([err, al_cdr(Tok)]);
-                        false -> xa_std_tok_loop(S, al_car(Tok), N, Msg)
+                    true -> {values, Nidx, Sv} = xa_std_read_delimited(S, Next, N, Cc),
+                    case (Nidx =:= nil orelse Nidx =:= []) of
+                        true -> al_vec([err, Sv]);
+                        false -> xa_std_tok_loop(S, Nidx, N, Msg)
                     end;
                     false -> case ((Cc =:= 44) andalso (Next < N) andalso (al_at(S, Next) =:= 64)) of
                         true -> xa_std_tok_loop(S, al_wrap((Next + 1)), N, Msg);
@@ -732,10 +739,12 @@ xa_std_close_list(Ritems) ->
     end.
 
 %% Closes a vector after the caller has rejected dotted-pair syntax.
+% -spec xa_std_close_vec(list()) -> any().
 xa_std_close_vec(Items) ->
     al_apply(vec, xa_std_fix_dots(Items, nil)).
 
 %% Constructs the active frame's value after its delimiter and prefixes have been checked.
+% -spec xa_std_close_frame(integer(), list()) -> any().
 xa_std_close_frame(Kind, Items) ->
     case (Kind =:= 2) of
         true -> xa_std_close_vec(Items);
@@ -743,6 +752,7 @@ xa_std_close_frame(Kind, Items) ->
     end.
 
 %% Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
+% -spec xa_std_parse_end(any(), any(), any()) -> {atom(), any()}.
 xa_std_parse_end(Items, Pfx, Parents) ->
     case ((not (Parents =:= nil orelse Parents =:= [])) orelse (not (Pfx =:= nil orelse Pfx =:= []))) of
         true -> al_vec([err, "Unclosed '(' or '#(' or dangling quote"]);
@@ -750,6 +760,7 @@ xa_std_parse_end(Items, Pfx, Parents) ->
     end.
 
 %% Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
+% -spec xa_std_attach(any(), string(), integer(), integer(), any(), any(), integer(), any()) -> {atom(), any()}.
 xa_std_attach(Val, S, Idx, N, Items, Pfx, Kind, Parents) ->
     V = case (Pfx =:= nil orelse Pfx =:= []) of
         true -> Val;
@@ -758,6 +769,7 @@ xa_std_attach(Val, S, Idx, N, Items, Pfx, Kind, Parents) ->
     xa_std_parse_loop(S, Idx, N, al_cons(V, Items), nil, Kind, Parents).
 
 %% Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+% -spec xa_std_parse_rparen(string(), integer(), integer(), any(), any(), integer(), any()) -> {atom(), any()}.
 xa_std_parse_rparen(S, Idx, N, Items, Pfx, Kind, Parents) ->
     case (Parents =:= nil orelse Parents =:= []) of
         true -> xa_std_tok_loop(S, Idx, N, "Unexpected ')'");
@@ -774,21 +786,19 @@ xa_std_parse_rparen(S, Idx, N, Items, Pfx, Kind, Parents) ->
     end.
 
 %% Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+% -spec xa_std_parse_delimited(string(), integer(), integer(), any(), any(), integer(), any(), integer()) -> {atom(), any()}.
 xa_std_parse_delimited(S, Idx, N, Items, Pfx, Kind, Parents, Cc) ->
-    Tok = case (Cc =:= 124) of
-        true -> xa_std_tok_bar(S, Idx, N);
-        false -> xa_std_tok_str(S, Idx, N)
-    end,
-    case al_null(al_car(Tok)) of
-        true -> al_vec([err, al_cdr(Tok)]);
+    {values, Nidx, Sv} = xa_std_read_delimited(S, Idx, N, Cc),
+    case (Nidx =:= nil orelse Nidx =:= []) of
+        true -> al_vec([err, Sv]);
         false ->
             xa_std_attach(
                 case (Cc =:= 124) of
-                    true -> al_sym(al_cdr(Tok));
-                    false -> al_cdr(Tok)
+                    true -> al_sym(Sv);
+                    false -> Sv
                 end,
                 S,
-                al_car(Tok),
+                Nidx,
                 N,
                 Items,
                 Pfx,
@@ -798,6 +808,7 @@ xa_std_parse_delimited(S, Idx, N, Items, Pfx, Kind, Parents, Cc) ->
     end.
 
 %% Reads directly into reversed frame elements instead of building and then walking a token list.
+% -spec xa_std_parse_loop(string(), integer(), integer(), any(), any(), integer(), any()) -> {atom(), any()}.
 xa_std_parse_loop(S, Idx, N, Items, Pfx, Kind, Parents) ->
     case (Idx >= N) of
         true -> xa_std_parse_end(Items, Pfx, Parents);
@@ -852,6 +863,7 @@ xa_std_parse_loop(S, Idx, N, Items, Pfx, Kind, Parents) ->
     end.
 
 %% Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
+% -spec xa_std_parse_lisp_try(any()) -> {atom(), any()}.
 xa_std_parse_lisp_try(Src) ->
     N = al_len(Src),
     Start = case ((N >= 2) andalso al_truthy(string_eq_at(Src, 0, "#!"))) of
@@ -861,6 +873,7 @@ xa_std_parse_lisp_try(Src) ->
     xa_std_parse_loop(Src, Start, N, nil, nil, 0, nil).
 
 %% Tail-recursive Lisp reader that raises the shared reader's syntax diagnostic.
+% -spec xa_std_parse_lisp(any()) -> list().
 xa_std_parse_lisp(Src) ->
     R = xa_std_parse_lisp_try(Src),
     case (al_at(R, 0) =:= ok) of
@@ -1001,10 +1014,11 @@ xa_std_bitlen(N, Acc, P64) ->
     end.
 
 %% Scales an exact ratio (num/den) by 2^k, shifting numerator for k >= 0 or denominator for k < 0.
+% -spec xa_std_nd_scaled(any(), any(), integer()) -> {any(), any()}.
 xa_std_nd_scaled(Num, Den, K) ->
     case (K >= 0) of
-        true -> al_cons((Num * xa_std_pow(2, K, 1)), Den);
-        false -> al_cons(Num, (Den * xa_std_pow(2, (0 - K), 1)))
+        true -> {values, (Num * xa_std_pow(2, K, 1)), Den};
+        false -> {values, Num, (Den * xa_std_pow(2, (0 - K), 1))}
     end.
 
 %% Multiplies an f64 by 2^(-k) using exact power-of-two steps (2^64 and 2) without introducing rounding error.
@@ -1035,10 +1049,9 @@ xa_std_f64_build(Q, K, Neg) ->
     end.
 
 %% Rounds exact scaled ratio (num/den)*2^k via IEEE-754 nearest-even before assembling the f64.
+% -spec xa_std_f64_round(any(), any(), integer(), any()) -> any().
 xa_std_f64_round(Num, Den, K, Neg) ->
-    Nd = xa_std_nd_scaled(Num, Den, K),
-    Nn = al_car(Nd),
-    Dd = al_cdr(Nd),
+    {values, Nn, Dd} = xa_std_nd_scaled(Num, Den, K),
     Q = al_div(Nn, Dd),
     R2 = (al_mod(Nn, Dd) * 2),
     xa_std_f64_build(
@@ -1060,8 +1073,8 @@ xa_std_f64_round(Num, Den, K, Neg) ->
 xa_std_f64_from_ratio(Num, Den, Neg) ->
     P64 = xa_std_pow(2, 64, 1),
     K0 = (52 - (xa_std_bitlen(Num, 0, P64) - xa_std_bitlen(Den, 0, P64))),
-    Nd = xa_std_nd_scaled(Num, Den, K0),
-    K1 = case (al_div(al_car(Nd), al_cdr(Nd)) < 4503599627370496) of
+    {values, Nn, Dd} = xa_std_nd_scaled(Num, Den, K0),
+    K1 = case (al_div(Nn, Dd) < 4503599627370496) of
         true -> (K0 + 1);
         false -> K0
     end,

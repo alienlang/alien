@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 822 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 824 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1199,6 +1199,12 @@ def xa_cg_expr(expr, intail, ctx, mod):
                 return xa_cg_raw_i64_struct(args, intail, ctx, mod)
             elif al_equal(hname, "__xa_raw_i64_ref"):
                 return xa_cg_raw_i64_ref(args, intail, ctx, mod)
+            elif al_equal(hname, "__xa_plain_vec_p"):
+                return xa_cg_plain_vec_p(args, intail, ctx, mod)
+            elif al_equal(hname, "__xa_raw_f64_struct_p"):
+                return xa_cg_raw_struct_p(120, args, intail, ctx, mod)
+            elif al_equal(hname, "__xa_raw_i64_struct_p"):
+                return xa_cg_raw_struct_p(152, args, intail, ctx, mod)
             elif al_equal(hname, "if"):
                 return xa_cg_if(args, intail, ctx, mod)
             elif al_equal(hname, "let"):
@@ -2977,6 +2983,10 @@ def xa_expr_type_call(hname, args, ctx, mod):
         return "f64"
     elif al_equal(hname, "__xa_raw_i64_ref"):
         return 0
+    elif (al_equal(hname, "__xa_plain_vec_p") or
+        al_equal(hname, "__xa_raw_f64_struct_p") or
+        al_equal(hname, "__xa_raw_i64_struct_p")):
+        return "bool"
     elif al_truthy(xa_sb_has_p(hname, xa_cmod_xcmfuns(mod))):
         rt = xa_typ_fn_ret(hname, mod)
         if (rt is None):
@@ -10756,6 +10766,78 @@ def xa_cg_raw_i64_ref(args, intail, ctx, mod):
             r1 = xa_cg_expr(s, None, ctx, mod)
             ctx1 = xa_ctx_restore_car(saved, r1)
             return xa_cg_raw_checked_ref(152, ci, intail, ctx1, tail(r1))
+
+# Compile internal `__xa_plain_vec_p`, matching tag-5 boxed vector subtag 104 only (excluding raw structs 120/152).
+def xa_cg_plain_vec_p(args, intail, ctx, mod):
+    saved = xa_fnctx_xfcslot(ctx)
+    r1 = xa_cg_expr(head(args), None, ctx, mod)
+    ctx1 = xa_ctx_restore_car(saved, r1)
+    lp = xa_cmod_label(".Lpv", tail(r1))
+    ldone = head(lp)
+    return cons(
+        ctx1,
+        xa_emit(
+            tail(lp),
+            mov_rr(2, 0),
+            mov_ri(0, 7),
+            lea_rm(1, 2, -5),
+            test_ri(1, 7),
+            jcc("ne", ldone),
+            mov_rm(1, 2, -5),
+            and_ri(1, 248),
+            cmp_ri(1, 104),
+            mov_rrip(1, "rt_val_t"),
+            cmovcc("e", 0, 1),
+            label(ldone),
+            xa_finish_tail(intail, ctx1)
+        )
+    )
+
+# Compile internal `__xa_raw_{f64,i64}_struct_p`, matching tag-5 subtag (`120`/`152`), byte size (`16 + nf*8`),
+# and slot-0 interned struct tag symbol using only `rax`/`rcx`/`rdx`.
+def xa_cg_raw_struct_p(sub, args, intail, ctx, mod):
+    nf = nth(1, args)
+    totb = (16 + (nf * 8))
+    tag_q = nth(2, args)
+    qv = (
+        nth(1, tag_q)
+        if (pairp(tag_q) and symbolp(head(tag_q)) and al_equal(str(head(tag_q)), "quote"))
+        else tag_q
+    )
+    saved = xa_fnctx_xfcslot(ctx)
+    r1 = xa_cg_expr(head(args), None, ctx, mod)
+    ctx1 = xa_ctx_restore_car(saved, r1)
+    lp = xa_cmod_label(".Lrp", tail(r1))
+    ldone = head(lp)
+    m1 = xa_emit(
+        tail(lp),
+        mov_rr(2, 0),
+        mov_ri(0, 7),
+        lea_rm(1, 2, -5),
+        test_ri(1, 7),
+        jcc("ne", ldone),
+        mov_rm(1, 2, -5),
+        and_ri(1, 248),
+        cmp_ri(1, sub),
+        jcc("ne", ldone),
+        mov_rm(1, 2, -5),
+        shr_ri(1, 8),
+        cmp_ri(1, totb),
+        jcc("ne", ldone),
+        mov_rm(1, 2, 3)
+    )
+    m2 = xa_cg_sym_lit_into(str(qv), 2, m1)
+    return cons(
+        ctx1,
+        xa_emit(
+            m2,
+            cmp_rr(1, 2),
+            mov_rrip(1, "rt_val_t"),
+            cmovcc("e", 0, 1),
+            label(ldone),
+            xa_finish_tail(intail, ctx1)
+        )
+    )
 
 # Compile `(eq a b)` inline via immediate, register-direct, or single-load compare + `cmovcc` boolean materialization.
 def xa_cg_inline_eq_over(args, intail, ctx, mod):

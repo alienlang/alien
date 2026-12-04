@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 822 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 824 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1373,6 +1373,12 @@ export function xaCgExpr(expr: unknown, intail: unknown, ctx: unknown, mod: unkn
         return xaCgRawI64Struct(args, intail, ctx, mod);
       } else if (al_equal(hname, "__xa_raw_i64_ref")) {
         return xaCgRawI64Ref(args, intail, ctx, mod);
+      } else if (al_equal(hname, "__xa_plain_vec_p")) {
+        return xaCgPlainVecP(args, intail, ctx, mod);
+      } else if (al_equal(hname, "__xa_raw_f64_struct_p")) {
+        return xaCgRawStructP(120n, args, intail, ctx, mod);
+      } else if (al_equal(hname, "__xa_raw_i64_struct_p")) {
+        return xaCgRawStructP(152n, args, intail, ctx, mod);
       } else if (al_equal(hname, "if")) {
         return xaCgIf(args, intail, ctx, mod);
       } else if (al_equal(hname, "let")) {
@@ -3397,6 +3403,10 @@ export function xaExprTypeCall(hname: unknown, args: unknown, ctx: unknown, mod:
     return "f64";
   } else if (al_equal(hname, "__xa_raw_i64_ref")) {
     return 0n;
+  } else if ((al_equal(hname, "__xa_plain_vec_p") ||
+    al_equal(hname, "__xa_raw_f64_struct_p") ||
+    al_equal(hname, "__xa_raw_i64_struct_p"))) {
+    return "bool";
   } else if (al_truthy(xaSbHasP(hname, xaCmodXcmfuns(mod)))) {
     const rt = xaTypFnRet(hname, mod);
     if ((rt === null)) {
@@ -12074,6 +12084,82 @@ export function xaCgRawI64Ref(args: unknown, intail: unknown, ctx: unknown, mod:
       return xaCgRawCheckedRef(152n, ci, intail, ctx1, tail(r1));
     }
   }
+}
+
+/** Compile internal `__xa_plain_vec_p`, matching tag-5 boxed vector subtag 104 only (excluding raw structs 120/152). */
+export function xaCgPlainVecP(args: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
+  const saved = xaFnctxXfcslot(ctx);
+  const r1 = xaCgExpr(head(args), null, ctx, mod);
+  const ctx1 = xaCtxRestoreCar(saved, r1);
+  const lp = xaCmodLabel(".Lpv", tail(r1));
+  const ldone = head(lp);
+  return cons(
+    ctx1,
+    xaEmit(
+      tail(lp),
+      movRr(2n, 0n),
+      movRi(0n, 7n),
+      leaRm(1n, 2n, -5n),
+      testRi(1n, 7n),
+      jcc("ne", ldone),
+      movRm(1n, 2n, -5n),
+      andRi(1n, 248n),
+      cmpRi(1n, 104n),
+      movRrip(1n, "rt_val_t"),
+      cmovcc("e", 0n, 1n),
+      label(ldone),
+      xaFinishTail(intail, ctx1)
+    )
+  );
+}
+
+/**
+ * Compile internal `__xa_raw_{f64,i64}_struct_p`, matching tag-5 subtag (`120`/`152`), byte size (`16 + nf*8`),
+ * and slot-0 interned struct tag symbol using only `rax`/`rcx`/`rdx`.
+ */
+export function xaCgRawStructP(sub: unknown, args: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
+  const nf = nth(1n, args);
+  const totb = (16n + (nf * 8n));
+  const tagQ = nth(2n, args);
+  const qv = (
+    (pairp(tagQ) && symbolp(head(tagQ)) && al_equal(String(head(tagQ)), "quote"))
+      ? nth(1n, tagQ)
+      : tagQ
+  );
+  const saved = xaFnctxXfcslot(ctx);
+  const r1 = xaCgExpr(head(args), null, ctx, mod);
+  const ctx1 = xaCtxRestoreCar(saved, r1);
+  const lp = xaCmodLabel(".Lrp", tail(r1));
+  const ldone = head(lp);
+  const m1 = xaEmit(
+    tail(lp),
+    movRr(2n, 0n),
+    movRi(0n, 7n),
+    leaRm(1n, 2n, -5n),
+    testRi(1n, 7n),
+    jcc("ne", ldone),
+    movRm(1n, 2n, -5n),
+    andRi(1n, 248n),
+    cmpRi(1n, sub),
+    jcc("ne", ldone),
+    movRm(1n, 2n, -5n),
+    shrRi(1n, 8n),
+    cmpRi(1n, totb),
+    jcc("ne", ldone),
+    movRm(1n, 2n, 3n)
+  );
+  const m2 = xaCgSymLitInto(String(qv), 2n, m1);
+  return cons(
+    ctx1,
+    xaEmit(
+      m2,
+      cmpRr(1n, 2n),
+      movRrip(1n, "rt_val_t"),
+      cmovcc("e", 0n, 1n),
+      label(ldone),
+      xaFinishTail(intail, ctx1)
+    )
+  );
 }
 
 /** Compile `(eq a b)` inline via immediate, register-direct, or single-load compare + `cmovcc` boolean materialization. */

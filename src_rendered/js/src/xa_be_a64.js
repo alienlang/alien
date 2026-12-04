@@ -29943,10 +29943,11 @@ function xaBeA64CompileJit(forms, symalist, jitvbase) {
   const uforms = xaExpandUserMacros(forms);
   const mforms = xaPrepFormsWith(uforms, xaFormsUseStdP([uforms]));
   const noTc = xaCliNoTypecheckP();
+  const strictTc = xaCliStrictTypesP();
   const mod0a = xaCmodNew();
   const mod0 = (
-    al_truthy(noTc)
-      ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithNoTc(null, true)])
+    (al_truthy(noTc) || al_truthy(strictTc))
+      ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
       : mod0a
   );
   const mod1 = xaScanTopLoop(mforms, mod0);
@@ -29976,7 +29977,7 @@ function xaBeA64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
   const _nstd = xaSbCheckNoStdRedef(expanded);
   const pforms = xaAppendFast(xaPrepStdForms(expanded), expanded);
   const cspec = xaSandboxCapsSpec(caps);
-  const cf = xaCflagsWithNoTc([null, cspec, true], xaCliNoTypecheckDirectP());
+  const cf = xaCflagsWithTc([null, cspec, true], xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP());
   const mod0a = xaCmodNew();
   const mod0 = xaCmodUpd(mod0a, _pure, true, _o2, [null, null, null, cf]);
   const mod1 = xaScanTopLoop(pforms, mod0);

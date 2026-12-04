@@ -2,6 +2,8 @@
 ;;; Demonstrates all 16 macros exported by lib/macros.aln:
 ;;;   when, unless, if-let, when-let, ->, doto, let-ok, cond-let,
 ;;;   some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
+;;; Also showcases Wave-T7 nullable (? T) narrowing, (tuple ...), (values ...) + typed bind,
+;;; typed lambda, and effect-polymorphic (fn ... !e) helpers.
 ;;; Run:
 ;;;   build/alien --lib-dir lib --file examples/macros_demo.aln --out-elf /tmp/macros_demo && /tmp/macros_demo --call demo
 
@@ -10,6 +12,8 @@
 
 ;; Map associating string keys with 64-bit integer scores for lookup demos.
 (type ScoreMap (map str i64))
+(type OptScore (? i64))
+(type ScoreCard (tuple str i64))
 
 ;; Nominal integer wrapper generated via `newtype` to demonstrate type-safe score values.
 (newtype Score i64)
@@ -19,14 +23,30 @@
 ;; Doubles a number; used as a bare-symbol step in -> and cond-> demos.
 (def- dbl ((n i64)) -> i64 (* n 2))
 
-;; Returns the map value only when strictly positive, yielding nil otherwise to drive conditional macros.
-(def- lookup-pos ((m ScoreMap) (key str))
+;; Returns the map value only when strictly positive, yielding nil otherwise as a typed (? i64).
+(def- lookup-pos ((m ScoreMap) (key str)) -> OptScore
   (let ((v (map-get-or m key 0)))
     (if (> v 0) v nil)))
 
-;; Halves even integers and returns nil for odd ones to exercise nil-short-circuiting pipelines.
-(def- safe-half ((n i64))
+;; Halves even integers and returns nil for odd ones as (? i64) to drive nil-short-circuiting pipelines.
+(def- safe-half ((n i64)) -> OptScore
   (if (= (mod n 2) 0) (/ n 2) nil))
+
+;; Narrows a nullable OptScore to a guaranteed i64 via flow-sensitive null checking.
+(def- score-or ((v OptScore) (fallback i64)) -> i64
+  (if (not (null v)) v fallback))
+
+;; Splits an integer into quotient and remainder using statically checked multiple return values.
+(def- split-score ((n i64)) -> (values i64 i64)
+  (values (/ n 2) (mod n 2)))
+
+;; Packs a label and narrowed optional score into a fixed-arity heterogeneous (tuple str i64).
+(def- make-score-card ((label str) (v OptScore)) -> ScoreCard
+  (vec label (score-or v 0)))
+
+;; Applies an effect-polymorphic unary transform (fn (i64) i64 !e) to an integer score.
+(def- (apply-score !e) ((f (fn (i64) i64 !e)) (n i64)) -> i64 !e
+  (f n))
 
 ;; Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
 (def- parse-positive ((n i64)) -> any
@@ -45,8 +65,8 @@
   (let ((v (map-get-or m key 0)))
     (if (> v 0) (result/Some v) (result/None))))
 
-;; Exercises all 16 standard macros from lib/macros.aln and returns a tagged summary list.
-(def demo ()
+;; Exercises all 16 standard macros from lib/macros.aln alongside T7 typed helpers and returns a tagged summary list.
+(def demo () -> (list any)
   (let* (((scores ScoreMap) (map "alpha" 10 "beta" 0))
          (a (when (> 3 2) 10 11))
          (b (unless nil 22))
@@ -82,7 +102,10 @@
                ((x (lookup-pos-opt scores "alpha"))
                 (_ (result/Some 0))
                 (y (result/Some 2)))
-               (result/Some (* x y)))))
+               (result/Some (* x y))))
+         (card (make-score-card "alpha" (lookup-pos scores "alpha")))
+         (boosted (apply-score (lambda ((x i64)) -> i64 (+ x 1)) (at card 1)))
+         (split-sum (bind ((q i64) (r i64)) (split-score boosted) (+ q r))))
     (list 'macros-ok
           (list 'when a 'unless b 'if-let c 'when-let d)
           (list 'thread e 'doto f 'let-ok g 'cond-let h)
@@ -90,4 +113,5 @@
           (list 'newtype nt
                 'let-result (result/result-unwrap-or lr 0)
                 'let-some (result/option-unwrap-or ls 0)
-                'do-with (result/option-unwrap-or dw 0)))))
+                'do-with (result/option-unwrap-or dw 0))
+          (list 'card-label (at card 0) 'boosted boosted 'split-sum split-sum))))

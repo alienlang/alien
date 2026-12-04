@@ -1,9 +1,11 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 77 effectful]
+// [Alien pure view (go) | 136 fns, 0 structs | 77 effectful]
 // effects: spawn=1
 package alien
 
 // Alien semantics helpers used below
 type AlSym string
+
+type AlPid any
 
 type AlPair struct {
 	Head any
@@ -150,9 +152,47 @@ func alRecv() any { return nil }
 
 // import exp.testkit as tk
 
+// List of string tokens (argv, lines, file paths, tool names).
+type XrtStrList = []string
+
+// Fixed-arity command result triple #(rc stdout stderr).
+type XrtCmdRes = []any
+
+// Timed job execution result #(rc stdout stderr elapsed-ms).
+type XrtJobRes = []any
+
+// Immutable runner accounting state #(fails-rev skipped-rev skiplines-rev capture-p captured-rev).
+type XrtState = []any
+
+// Tagged job specification #(kind label log-save payload).
+type XrtJob = []any
+
+// Indexed actor-wave work item #(idx job).
+type XrtIdxJob = []any
+
+// Map from string keys to boolean membership flags.
+type XrtStrSet = map[string]bool
+
+// Map from worker actor PID to boolean live-monitor membership.
+type XrtPidSet = map[AlPid]bool
+
+// Map from worker actor PID to its active indexed job item.
+type XrtActiveMap = map[AlPid]XrtIdxJob
+
+// Map from 0-based submission index to settled timed job result.
+type XrtResMap = map[int64]XrtJobRes
+
+// Immutable runner configuration map.
+type XrtCfg = map[string]any
+
+// Convert a dynamic exp.sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
+func xrtAsCmdRes(r []any) XrtCmdRes {
+	return []any{alAt(r, 0), alAt(r, 1), alAt(r, 2)}
+}
+
 // Write non-empty text to stdout without adding a duplicate trailing newline.
 // !caps: !io
-func xrtWriteStdout(text any) any {
+func xrtWriteStdout(text string) any {
 	n := alLen(text)
 	if (n == 0) {
 		return nil
@@ -165,7 +205,7 @@ func xrtWriteStdout(text any) any {
 
 // Write non-empty text to stderr via print-err without adding a duplicate trailing newline.
 // !caps: !io
-func xrtWriteStderr(text any) any {
+func xrtWriteStderr(text string) any {
 	n := alLen(text)
 	if (n == 0) {
 		return nil
@@ -177,7 +217,7 @@ func xrtWriteStderr(text any) any {
 }
 
 // Combine captured stdout and stderr strings without gluing adjacent lines when stdout lacks a trailing LF.
-func xrtCombineOutput(out any, err any) any {
+func xrtCombineOutput(out string, err string) string {
 	if (alLen(err) == 0) {
 		return out
 	} else if (alLen(out) == 0) {
@@ -243,7 +283,7 @@ func xrtRepoRootP(dir any) any {
 
 // Walk upward from dir (bounded to 16 levels) to locate an enclosing Alien repository root, or nil.
 // !caps: !fs-ro
-func xrtWalkUpRepo(dir any, depth any) any {
+func xrtWalkUpRepo(dir *string, depth int64) *string {
 	if ((dir == nil) || (depth <= 0)) {
 		return nil
 	} else if alTruthy(xrtRepoRootP(dir)) {
@@ -260,7 +300,7 @@ func xrtWalkUpRepo(dir any, depth any) any {
 
 // Scan colon-separated absolute PATH directories in order for an executable regular file matching name.
 // !caps: !fs-ro
-func xrtWhichInDirs(name any, dirs any) any {
+func xrtWhichInDirs(name string, dirs XrtStrList) *string {
 	if (dirs == nil) {
 		return nil
 	} else {
@@ -280,7 +320,7 @@ func xrtWhichInDirs(name any, dirs any) any {
 
 // Locate a bare executable strictly along search-path in PATH precedence order with zero forks.
 // !caps: !fs-ro
-func xrtWhichInPath(name any, searchPath any) any {
+func xrtWhichInPath(name any, searchPath any) *string {
 	if ((!stringp(name)) ||
 		(alLen(name) == 0) ||
 		alEqual(name, ".") ||
@@ -296,20 +336,20 @@ func xrtWhichInPath(name any, searchPath any) any {
 
 // Resolve the canonical path of the running executable via /proc/self/exe with PATH/slash-safe argv0 fallback.
 // !caps: (!fs-ro !exec)
-func xrtSelfExe(argv0 any, basePath any) any {
+func xrtSelfExe(argv0 string, basePath string) string {
 	lnk := sysReadlink("/proc/self/exe")
 	if (stringp(lnk) && (alLen(lnk) > 1) && (alAt(lnk, 0) == 47) && alTruthy(sh.fileP(lnk))) {
 		return lnk
-	} else if (stringp(argv0) && (alLen(argv0) > 0) && alTruthy(s.contains(argv0, "/"))) {
+	} else if ((alLen(argv0) > 0) && alTruthy(s.contains(argv0, "/"))) {
 		rp := sh.realpath(argv0)
 		if (stringp(rp) && alTruthy(sh.fileP(rp))) {
 			return rp
 		} else {
 			return ""
 		}
-	} else if (stringp(argv0) && (alLen(argv0) > 0)) {
+	} else if (alLen(argv0) > 0) {
 		hit := xrtWhichInPath(argv0, basePath)
-		if stringp(hit) {
+		if (!(hit == nil)) {
 			return hit
 		} else {
 			return ""
@@ -321,24 +361,24 @@ func xrtSelfExe(argv0 any, basePath any) any {
 
 // Detect the Alien repository root from ALIEN_REPO_ROOT, CWD, ALIEN_SCRIPT_PATH ancestors, executable ancestors, or CWD ancestors.
 // !caps: !fs-ro
-func xrtDetectRepoRoot(envRepo any, curDir any, selfExe any, envScript any) any {
-	dSp := func() any { if (stringp(envScript) && (alLen(envScript) > 0)) { return sh.dirname(envScript) }; return "" }()
-	d1 := func() any { if (stringp(selfExe) && (alLen(selfExe) > 0)) { return sh.dirname(selfExe) }; return "" }()
-	if (stringp(envRepo) && (alLen(envRepo) > 0) && alTruthy(xrtRepoRootP(envRepo))) {
+func xrtDetectRepoRoot(envRepo *string, curDir string, selfExe string, envScript *string) string {
+	dSp := func() any { if ((!(envScript == nil)) && (alLen(envScript) > 0)) { return sh.dirname(envScript) }; return "" }()
+	d1 := func() any { if (alLen(selfExe) > 0) { return sh.dirname(selfExe) }; return "" }()
+	if ((!(envRepo == nil)) && (alLen(envRepo) > 0) && alTruthy(xrtRepoRootP(envRepo))) {
 		return envRepo
 	} else if alTruthy(xrtRepoRootP(curDir)) {
 		return curDir
 	} else {
 		fromSp := func() any { if (alLen(dSp) > 0) { return xrtWalkUpRepo(dSp, 16) }; return nil }()
-		if stringp(fromSp) {
+		if (!(fromSp == nil)) {
 			return fromSp
 		} else {
 			fromExe := func() any { if (alLen(d1) > 0) { return xrtWalkUpRepo(d1, 16) }; return nil }()
-			if stringp(fromExe) {
+			if (!(fromExe == nil)) {
 				return fromExe
 			} else {
 				up := xrtWalkUpRepo(curDir, 16)
-				if stringp(up) {
+				if (!(up == nil)) {
 					return up
 				} else {
 					return curDir
@@ -607,9 +647,9 @@ func xrtRequiredBins() any {
 
 // Probe an optional tool along aug-path in PATH order (checking qemu-aarch64-static fallback for qemu-aarch64).
 // !caps: !fs-ro
-func xrtProbePathTool(name any, augPath any) any {
+func xrtProbePathTool(name string, augPath string) *string {
 	hit := xrtWhichInPath(name, augPath)
-	if stringp(hit) {
+	if (!(hit == nil)) {
 		return hit
 	} else if alEqual(name, "qemu-aarch64") {
 		return xrtWhichInPath("qemu-aarch64-static", augPath)
@@ -686,13 +726,13 @@ func xrtRunDeps(repoRoot any, augPath any) any {
 }
 
 // Construct a fresh immutable runner state #(fails-rev skipped-rev skiplines-rev capture-p captured-rev).
-func xrtNewState(captureP any) any {
+func xrtNewState(captureP bool) XrtState {
 	return []any{nil, nil, nil, captureP, nil}
 }
 
 // Emit one line either directly to stdout (normal mode) or into the state capture buffer (selftest mode).
 // !caps: !io
-func xrtEmitLine(st any, line any) any {
+func xrtEmitLine(st XrtState, line string) XrtState {
 	if alTruthy(alAt(st, 3)) {
 		return []any{alAt(st, 0), alAt(st, 1), alAt(st, 2), true, alCons(line, alAt(st, 4))}
 	} else {
@@ -702,7 +742,7 @@ func xrtEmitLine(st any, line any) any {
 }
 
 // Emit captured multi-line step output directly to stdout or append its lines to the state capture buffer.
-func xrtEmitOutputLines(lines any, capRev any) any {
+func xrtEmitOutputLines(lines XrtStrList, capRev XrtStrList) XrtStrList {
 	if (lines == nil) {
 		return capRev
 	} else {
@@ -712,7 +752,7 @@ func xrtEmitOutputLines(lines any, capRev any) any {
 
 // Emit a step's combined output string to stdout or into the selftest capture buffer without extra blank lines.
 // !caps: !io
-func xrtEmitOutput(st any, text any) any {
+func xrtEmitOutput(st XrtState, text string) XrtState {
 	if (alLen(text) == 0) {
 		return st
 	} else if alTruthy(alAt(st, 3)) {
@@ -730,12 +770,12 @@ func xrtEmitOutput(st any, text any) any {
 }
 
 // Return the full newline-joined text captured in a selftest state.
-func xrtCapturedText(st any) any {
+func xrtCapturedText(st XrtState) string {
 	return stringJoin(reverse(alAt(st, 4)), "\n")
 }
 
 // Prepend formatted "  (<label>) <skip-line>" entries onto skiplines-rev in submission order.
-func xrtAppendSkiplines(label any, skips any, skiplinesRev any) any {
+func xrtAppendSkiplines(label string, skips XrtStrList, skiplinesRev XrtStrList) XrtStrList {
 	if (skips == nil) {
 		return skiplinesRev
 	} else {
@@ -749,7 +789,7 @@ func xrtAppendSkiplines(label any, skips any, skiplinesRev any) any {
 
 // Test whether path is a symbolic link without following it via sys-lstat (zero forks).
 // !caps: !fs-ro
-func xrtSymlinkP(path any) any {
+func xrtSymlinkP(path any) bool {
 	if ((!stringp(path)) || (alLen(path) == 0)) {
 		return nil
 	} else {
@@ -760,15 +800,15 @@ func xrtSymlinkP(path any) any {
 
 // Save step output and exit code sidecar (<path> and <path>.rc) safely, refusing symlinks and catching I/O errors.
 // !caps: (!io !fs !try)
-func xrtSaveLog(logSave any, text any, rc any) any {
-	if (stringp(logSave) && (alLen(logSave) > 0)) {
+func xrtSaveLog(logSave string, text string, rc int64) any {
+	if (alLen(logSave) > 0) {
 		rcPath := alCat(logSave, ".rc")
 		if (alTruthy(xrtSymlinkP(logSave)) || alTruthy(xrtSymlinkP(rcPath))) {
 			printErr(alCat("WARNING: refusing to write log through symlink: ", logSave))
 			return nil
 		} else {
 			tr := xaTry(
-				func() any {
+				func() bool {
 					writeFile(logSave, text)
 					writeFile(rcPath, alCat(alStr(rc), "\n"))
 					return true
@@ -788,13 +828,13 @@ func xrtSaveLog(logSave any, text any, rc any) any {
 
 // Emit a step's header, output, and [PASS]/[PASS-WITH-SKIPS]/[FAIL] verdict, updating runner state.
 // !caps: (!io !fs !try)
-func xrtRecordStep(st any, label any, combined any, rc any, durStr any, logSave any) any {
+func xrtRecordStep(st XrtState, label string, combined string, rc int64, durStr string, logSave string) XrtState {
 	_sv := xrtSaveLog(logSave, combined, rc)
 	st1 := xrtEmitLine(st, alCat(">>> ", label))
 	st2 := xrtEmitOutput(st1, combined)
 	skips := tk.skipScan(combined)
 	nsk := alLen(skips)
-	durSfx := func() any { if (stringp(durStr) && (alLen(durStr) > 0)) { return alCat(" (", durStr, ")") }; return "" }()
+	durSfx := func() any { if (alLen(durStr) > 0) { return alCat(" (", durStr, ")") }; return "" }()
 	if (!(rc == 0)) {
 		st3 := xrtEmitLine(st2, alCat("[FAIL] ", label, " (rc=", alStr(rc), ")"))
 		return []any{alCons(label, alAt(st3, 0)), alAt(st3, 1), alAt(st3, 2), alAt(st3, 3), alAt(st3, 4)}
@@ -819,7 +859,7 @@ func xrtRecordStep(st any, label any, combined any, rc any, durStr any, logSave 
 
 // Emit every string in xs sequentially through xrt-emit-line.
 // !caps: !io
-func xrtEmitList(st any, xs any) any {
+func xrtEmitList(st XrtState, xs XrtStrList) XrtState {
 	if (xs == nil) {
 		return st
 	} else {
@@ -829,7 +869,7 @@ func xrtEmitList(st any, xs any) any {
 
 // Emit failure labels prefixed with two spaces through xrt-emit-line.
 // !caps: !io
-func xrtEmitFails(st any, xs any) any {
+func xrtEmitFails(st XrtState, xs XrtStrList) XrtState {
 	if (xs == nil) {
 		return st
 	} else {
@@ -839,7 +879,7 @@ func xrtEmitFails(st any, xs any) any {
 
 // Print the honest final runner summary and return (cons rc final-state); skips never yield plain all-passed.
 // !caps: !io
-func xrtSummary(st any) any {
+func xrtSummary(st XrtState) struct{ Head int64; Tail XrtState } {
 	fails := reverse(alAt(st, 0))
 	skipped := reverse(alAt(st, 1))
 	skiplines := reverse(alAt(st, 2))
@@ -993,7 +1033,7 @@ func xrtScanNameEnd(ln any, i any, n any) any {
 }
 
 // Extract the top-level defined symbol name from a column-0 source line (plain or generic header), or return nil if not a definition.
-func xrtExtractDefName(ln any) any {
+func xrtExtractDefName(ln string) *string {
 	n := alLen(ln)
 	if ((n < 5) || (!(alAt(ln, 0) == 40))) {
 		return nil
@@ -1009,14 +1049,14 @@ func xrtExtractDefName(ln any) any {
 			if (nmEnd > nmStart) {
 				return alSub(ln, nmStart, nmEnd)
 			} else {
-				return nil
+				panic("non-exhaustive")
 			}
 		}
 	}
 }
 
 // Collect all column-0 top-level definition names from a list of source lines into acc.
-func xrtCollectDefNamesLines(lines any, acc any) any {
+func xrtCollectDefNamesLines(lines XrtStrList, acc XrtStrList) XrtStrList {
 	if (lines == nil) {
 		return acc
 	} else {
@@ -1030,7 +1070,7 @@ func xrtCollectDefNamesLines(lines any, acc any) any {
 
 // Collect all column-0 top-level definition names across a list of repo-relative files via pure read-file.
 // !caps: !fs-ro
-func xrtCollectDefNamesFiles(rootDir any, relFiles any, acc any) any {
+func xrtCollectDefNamesFiles(rootDir string, relFiles XrtStrList, acc XrtStrList) XrtStrList {
 	if (relFiles == nil) {
 		return acc
 	} else {
@@ -1042,12 +1082,12 @@ func xrtCollectDefNamesFiles(rootDir any, relFiles any, acc any) any {
 }
 
 // Scan a sorted list of strings and return sorted unique names that appear at least twice (excluding whitelist).
-func xrtFindSortedDups(xs any, prev any, prevDup any, allow any, acc any) any {
+func xrtFindSortedDups(xs XrtStrList, prev *string, prevDup bool, allow XrtStrList, acc XrtStrList) XrtStrList {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
 		cur := alHead(xs)
-		if (stringp(prev) && alEqual(cur, prev)) {
+		if ((!(prev == nil)) && alEqual(cur, prev)) {
 			if (alTruthy(prevDup) || (!(member(cur, allow) == nil))) {
 				return xrtFindSortedDups(alTail(xs), cur, true, allow, acc)
 			} else {
@@ -1060,15 +1100,15 @@ func xrtFindSortedDups(xs any, prev any, prevDup any, allow any, acc any) any {
 }
 
 // Compute sorted unique duplicate definition names from an unsorted list of extracted names.
-func xrtDupNamesOnly(names any) any {
+func xrtDupNamesOnly(names XrtStrList) XrtStrList {
 	return xrtFindSortedDups(s.sortStrings(names), nil, nil, xrtDupDefsAllow(), nil)
 }
 
 // Check each tools/*.aln file individually for duplicate top-level definitions.
 // !caps: !fs-ro
-func xrtDupDefsToolsLoop(rootDir any, files any, outRev any, failP any) any {
+func xrtDupDefsToolsLoop(rootDir string, files XrtStrList, outRev XrtStrList, failP bool) (bool, XrtStrList) {
 	if (files == nil) {
-		return alCons(failP, outRev)
+		return failP, outRev
 	} else {
 		rel := alHead(files)
 		names := xrtCollectDefNamesFiles(rootDir, []any{rel}, nil)
@@ -1084,12 +1124,10 @@ func xrtDupDefsToolsLoop(rootDir any, files any, outRev any, failP any) any {
 
 // Check tools/*.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs.
 // !caps: !fs-ro
-func xrtDupDefsCheck(rootDir any) any {
+func xrtDupDefsCheck(rootDir string) XrtCmdRes {
 	toolFiles := xrtListMatchingFiles(rootDir, "tools", "", ".aln", nil)
 	srcFiles := xrtListMatchingFiles(rootDir, "src", "xa_", ".aln", "xa_compiler_all.aln")
-	tRes := xrtDupDefsToolsLoop(rootDir, toolFiles, nil, nil)
-	fail1 := alHead(tRes)
-	out1 := alTail(tRes)
+	fail1, out1 := xrtDupDefsToolsLoop(rootDir, toolFiles, nil, nil)
 	srcNames := xrtCollectDefNamesFiles(rootDir, srcFiles, nil)
 	srcDups := xrtDupNamesOnly(srcNames)
 	fail2 := alOr(fail1, func() any { return (!(srcDups == nil)) })
@@ -1161,14 +1199,14 @@ func xrtLispCommentCut(ln any, i any, n any, inStr any, esc any) any {
 }
 
 // Extract every double-quoted string literal on a comment-stripped line, deduplicating via seen map.
-func xrtExtractQuotedLoop(ln any, pos any, n any, seen any, accRev any) any {
+func xrtExtractQuotedLoop(ln string, pos int64, n int64, seen XrtStrSet, accRev XrtStrList) (XrtStrSet, XrtStrList) {
 	q1 := bytesFindByte(ln, pos, 34)
 	if ((q1 < 0) || (alWrap((q1 + 1)) >= n)) {
-		return alCons(seen, accRev)
+		return seen, accRev
 	} else {
 		q2 := bytesFindByte(ln, alWrap((q1 + 1)), 34)
 		if (q2 < 0) {
-			return alCons(seen, accRev)
+			return seen, accRev
 		} else {
 			nm := alSub(ln, alWrap((q1 + 1)), q2)
 			if ((alLen(nm) > 0) && (!(alHas(seen, nm)))) {
@@ -1181,9 +1219,9 @@ func xrtExtractQuotedLoop(ln any, pos any, n any, seen any, accRev any) any {
 }
 
 // Parse xat-stage0-vm-names and xat-stage0-native-only-names from tools/xa_self_test.aln lines.
-func xrtParseStage0Lists(lines any, sec any, seenV any, vmnRev any, seenN any, natRev any) any {
+func xrtParseStage0Lists(lines XrtStrList, sec int64, seenV XrtStrSet, vmnRev XrtStrList, seenN XrtStrSet, natRev XrtStrList) (XrtStrList, XrtStrList) {
 	if (lines == nil) {
-		return alCons(reverse(vmnRev), reverse(natRev))
+		return reverse(vmnRev), reverse(natRev)
 	} else {
 		ln := alHead(lines)
 		sec2 := func() any {
@@ -1202,11 +1240,11 @@ func xrtParseStage0Lists(lines any, sec any, seenV any, vmnRev any, seenN any, n
 			cut := xrtLispCommentCut(ln, 0, n, nil, nil)
 			clean := func() any { if (cut < n) { return alSub(ln, 0, cut) }; return ln }()
 			if (sec2 == 1) {
-				r := xrtExtractQuotedLoop(clean, 0, alLen(clean), seenV, vmnRev)
-				return xrtParseStage0Lists(alTail(lines), sec2, alHead(r), alTail(r), seenN, natRev)
+				sv2, vr2 := xrtExtractQuotedLoop(clean, 0, alLen(clean), seenV, vmnRev)
+				return xrtParseStage0Lists(alTail(lines), sec2, sv2, vr2, seenN, natRev)
 			} else {
-				r := xrtExtractQuotedLoop(clean, 0, alLen(clean), seenN, natRev)
-				return xrtParseStage0Lists(alTail(lines), sec2, seenV, vmnRev, alHead(r), alTail(r))
+				sn2, nr2 := xrtExtractQuotedLoop(clean, 0, alLen(clean), seenN, natRev)
+				return xrtParseStage0Lists(alTail(lines), sec2, seenV, vmnRev, sn2, nr2)
 			}
 		} else {
 			return xrtParseStage0Lists(alTail(lines), sec2, seenV, vmnRev, seenN, natRev)
@@ -1215,7 +1253,7 @@ func xrtParseStage0Lists(lines any, sec any, seenV any, vmnRev any, seenN any, n
 }
 
 // Partition names into those missing from have (want-present = nil) or unexpectedly present (want-present = t).
-func xrtFilterHave(names any, have any, wantPresent any, acc any) any {
+func xrtFilterHave(names XrtStrList, have XrtStrSet, wantPresent bool, acc XrtStrList) XrtStrList {
 	if (names == nil) {
 		return reverse(acc)
 	} else {
@@ -1231,7 +1269,7 @@ func xrtFilterHave(names any, have any, wantPresent any, acc any) any {
 
 // Pure Alien port of stage0_map_check: verify xat-stage0-vm-names vs bootstrap/stage0_vm.c builtins.
 // !caps: !fs-ro
-func xrtStage0MapCheck(repoRoot any) any {
+func xrtStage0MapCheck(repoRoot string) XrtCmdRes {
 	vmPath := sh.pathJoin(repoRoot, "bootstrap/stage0_vm.c")
 	stPath := sh.pathJoin(repoRoot, "tools/xa_self_test.aln")
 	if (!alTruthy(sh.fileP(vmPath))) {
@@ -1242,9 +1280,7 @@ func xrtStage0MapCheck(repoRoot any) any {
 		vmSrc := readFile(vmPath)
 		have := xrtScanVmBuiltinsLines(s.splitLines(vmSrc), map[any]any{})
 		stSrc := readFile(stPath)
-		parsed := xrtParseStage0Lists(s.splitLines(stSrc), 0, map[any]any{}, nil, map[any]any{}, nil)
-		vmn := alHead(parsed)
-		nat := alTail(parsed)
+		vmn, nat := xrtParseStage0Lists(s.splitLines(stSrc), 0, map[any]any{}, nil, map[any]any{}, nil)
 		miss := xrtFilterHave(vmn, have, nil, nil)
 		both := xrtFilterHave(nat, have, true, nil)
 		m1 := func() any { if (miss == nil) { return nil }; return []any{alCat("names in xat-stage0-vm-names missing from stage0_vm.c: ", stringJoin(miss, " "))} }()
@@ -1269,14 +1305,14 @@ func xrtStage0MapCheck(repoRoot any) any {
 
 // Resolve an executable command token (slash path or strict PATH-order lookup along search-path).
 // !caps: !fs-ro
-func xrtResolveBinInPath(bin any, searchPath any) any {
+func xrtResolveBinInPath(bin any, searchPath string) *string {
 	if ((!stringp(bin)) || (alLen(bin) == 0)) {
 		return nil
 	} else if alTruthy(s.contains(bin, "/")) {
 		if (alTruthy(sh.fileP(bin)) && alTruthy(sh.execP(bin))) {
 			return bin
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	} else {
 		return xrtWhichInPath(bin, searchPath)
@@ -1285,7 +1321,7 @@ func xrtResolveBinInPath(bin any, searchPath any) any {
 
 // Compile bootstrap/stage0_vm.c with CC into a private temp dir and run --self-test ([SKIP] if CC absent).
 // !caps: (!fs !exec)
-func xrtStage0VmSelftest(repoRoot any, ccCmd any, augPath any) any {
+func xrtStage0VmSelftest(repoRoot string, ccCmd any, augPath string) XrtCmdRes {
 	parts0 := s.splitWs(func() any { if stringp(ccCmd) { return ccCmd }; return "" }())
 	parts := func() any { if (parts0 == nil) { return []any{"cc"} }; return parts0 }()
 	ccBin := alHead(parts)
@@ -1304,12 +1340,12 @@ func xrtStage0VmSelftest(repoRoot any, ccCmd any, augPath any) any {
 				alCons(resolved, alTail(parts)),
 				[]any{"-O2", "-std=c11", "-Wall", "-Wextra", "-o", outBin, srcC, "-lm"},
 			)
-			cr := sh.execEnv(envp, compileArgv, "")
+			cr := xrtAsCmdRes(sh.execEnv(envp, compileArgv, ""))
 			if (!(alAt(cr, 0) == 0)) {
 				sh.rmRf(s0d)
 				return cr
 			} else {
-				rr := sh.execEnv(envp, []any{outBin, "--self-test"}, "")
+				rr := xrtAsCmdRes(sh.execEnv(envp, []any{outBin, "--self-test"}, ""))
 				sh.rmRf(s0d)
 				return []any{
 					alAt(rr, 0),
@@ -1386,7 +1422,7 @@ func xrtFilesEqRaw(p1 any, p2 any) any {
 
 // Run optional Makefile assemble stale-rebuild, failure-preservation, and SIGTERM interruption checks.
 // !caps: (!fs !exec)
-func xrtAssembleMakeChecks(repoRoot any, d any, out any, expected any, last any, makeParts any, makeResolved any, toResolved any, augPath any) any {
+func xrtAssembleMakeChecks(repoRoot string, d string, out string, expected string, last string, makeParts XrtStrList, makeResolved string, toResolved string, augPath string) XrtCmdRes {
 	envp := []any{
 		alCons("PATH", augPath),
 		alCons("MAKEFLAGS", nil),
@@ -1401,14 +1437,14 @@ func xrtAssembleMakeChecks(repoRoot any, d any, out any, expected any, last any,
 	if (!alTruthy(cpOk)) {
 		return []any{1, "", "assemble-atomicity: failed to copy Makefile\n"}
 	} else {
-		r1 := sh.execEnv(envp, mkArgv, "")
+		r1 := xrtAsCmdRes(sh.execEnv(envp, mkArgv, ""))
 		if (!(alAt(r1, 0) == 0)) {
 			return r1
 		} else if (!(alTruthy(xrtFilesEqRaw(out, expected)))) {
 			return []any{1, "", "assemble-atomicity: make assemble output mismatch\n"}
 		} else {
 			writeFile(out, "stale\n")
-			r2 := sh.execEnv(envp, mkArgv, "")
+			r2 := xrtAsCmdRes(sh.execEnv(envp, mkArgv, ""))
 			if (!(alAt(r2, 0) == 0)) {
 				return r2
 			} else if (!(alTruthy(xrtFilesEqRaw(out, expected)))) {
@@ -1418,7 +1454,7 @@ func xrtAssembleMakeChecks(repoRoot any, d any, out any, expected any, last any,
 				if (!(alTruthy(sysRename(last, lastBak)) && alTruthy(sysMkdir(last)))) {
 					return []any{1, "", "assemble-atomicity: failed to replace last module with directory\n"}
 				} else {
-					r3 := sh.execEnv(envp, mkArgv, "")
+					r3 := xrtAsCmdRes(sh.execEnv(envp, mkArgv, ""))
 					if (alAt(r3, 0) == 0) {
 						return []any{1, "", "make assemble unexpectedly succeeded on directory module\n"}
 					} else if (!(alTruthy(xrtFilesEqRaw(out, expected)))) {
@@ -1427,7 +1463,7 @@ func xrtAssembleMakeChecks(repoRoot any, d any, out any, expected any, last any,
 						sh.rmRf(last)
 						sigSh := alCat("set -eu; d=\"$1\"; last=\"$2\"; out=\"$3\"; exp=\"$4\"; to_bin=\"$5\"; shift 5; ", "writer=\"\"; cleanup_sig() { [ -z \"$writer\" ] || { kill -TERM \"$writer\" 2>/dev/null || true; wait \"$writer\" 2>/dev/null || true; }; rm -f -- \"$last\"; }; ", "trap 'cleanup_sig' EXIT; trap 'cleanup_sig; trap - EXIT; exit 1' HUP INT TERM; ", "mkfifo \"$last\"; ", "\"$to_bin\" 10s \"$@\" > \"$d/interruption\" 2>&1 & writer=$!; ", "while :; do set -- \"$d/src\"/.xa_compiler_all.*; [ ! -s \"$1\" ] || break; ", "if ! kill -0 \"$writer\" 2>/dev/null; then cat \"$d/interruption\"; exit 1; fi; ", "sleep 0.05 2>/dev/null || sleep 1; done; ", "kill -TERM \"$writer\"; if wait \"$writer\" 2>/dev/null; then exit 1; fi; writer=\"\"; ", "rm -f -- \"$last\"; cmp \"$out\" \"$exp\"")
 						sigArgv := append([]any{"/bin/sh", "-c", sigSh, "_", d, last, out, expected, toResolved}, mkArgv)
-						r4 := sh.execEnv(envp, sigArgv, "")
+						r4 := xrtAsCmdRes(sh.execEnv(envp, sigArgv, ""))
 						sysRename(lastBak, last)
 						return r4
 					}
@@ -1439,7 +1475,7 @@ func xrtAssembleMakeChecks(repoRoot any, d any, out any, expected any, last any,
 
 // Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks.
 // !caps: (!fs !exec)
-func xrtAssembleAtomicityCheck(repoRoot any, makeCmd any, augPath any) any {
+func xrtAssembleAtomicityCheck(repoRoot string, makeCmd any, augPath string) XrtCmdRes {
 	d := sh.mktempDir("alien-asm")
 	if (d == nil) {
 		return []any{1, "", "assemble-atomicity: failed to create temp dir\n"}
@@ -1456,7 +1492,7 @@ func xrtAssembleAtomicityCheck(repoRoot any, makeCmd any, augPath any) any {
 			return []any{1, "", "assemble-atomicity: failed to create src dir\n"}
 		} else {
 			xrtWriteStubModules(d, xrtCompilerModules())
-			r0 := sh.execCmd([]any{alienBin, "--assemble", srcDir}, "")
+			r0 := xrtAsCmdRes(sh.execCmd([]any{alienBin, "--assemble", srcDir}, ""))
 			if (!(alAt(r0, 0) == 0)) {
 				sh.rmRf(d)
 				return r0
@@ -1469,7 +1505,7 @@ func xrtAssembleAtomicityCheck(repoRoot any, makeCmd any, augPath any) any {
 					sh.rmRf(d)
 					return []any{1, "", "assemble-atomicity: failed to stage directory module\n"}
 				} else {
-					r1 := sh.execCmd([]any{alienBin, "--assemble", srcDir}, "")
+					r1 := xrtAsCmdRes(sh.execCmd([]any{alienBin, "--assemble", srcDir}, ""))
 					if (alAt(r1, 0) == 0) {
 						sh.rmRf(d)
 						return []any{1, "", "build/alien --assemble unexpectedly succeeded on directory module\n"}
@@ -1484,7 +1520,7 @@ func xrtAssembleAtomicityCheck(repoRoot any, makeCmd any, augPath any) any {
 						} else {
 							writeFile(out, "previous\n")
 							hlOk := sh.hardlink(out, oldLink)
-							r2 := func() any { if alTruthy(hlOk) { return sh.execCmd([]any{alienBin, "--assemble", srcDir}, "") }; return []any{1, "", "assemble-atomicity: hardlink failed\n"} }()
+							r2 := func() any { if alTruthy(hlOk) { return xrtAsCmdRes(sh.execCmd([]any{alienBin, "--assemble", srcDir}, "")) }; return []any{1, "", "assemble-atomicity: hardlink failed\n"} }()
 							if (!(alAt(r2, 0) == 0)) {
 								sh.rmRf(d)
 								return r2
@@ -1500,7 +1536,7 @@ func xrtAssembleAtomicityCheck(repoRoot any, makeCmd any, augPath any) any {
 								mbin := alHead(mp)
 								mres := xrtResolveBinInPath(mbin, augPath)
 								tres := xrtWhichInPath("timeout", augPath)
-								if (stringp(mres) && stringp(tres)) {
+								if ((!(mres == nil)) && (!(tres == nil))) {
 									rm := xrtAssembleMakeChecks(repoRoot, d, out, expected, last, mp, mres, tres, augPath)
 									sh.rmRf(d)
 									return rm
@@ -1530,17 +1566,13 @@ func xrtShScript(shRel any, extraArgs any) any {
 
 // Execute argv inside repo-root with env-pairs, skipping the cd shell wrapper when already in repo-root.
 // !caps: !exec
-func xrtExecInRepo(repoRoot any, needCd any, envPairs any, argv any) any {
-	if alTruthy(needCd) {
-		return sh.execInDir(repoRoot, envPairs, argv, "")
-	} else {
-		return sh.execEnv(envPairs, argv, "")
-	}
+func xrtExecInRepo(repoRoot string, needCd bool, envPairs any, argv XrtStrList) XrtCmdRes {
+	return xrtAsCmdRes(func() any { if alTruthy(needCd) { return sh.execInDir(repoRoot, envPairs, argv, "") }; return sh.execEnv(envPairs, argv, "") }())
 }
 
 // Run bench/verify/run_verify.aln --summary-selftest directly via build/alien-run (zero bash dependency).
 // !caps: (!fs-ro !exec)
-func xrtVerifySummarySelftest(repoRoot any, needCd any, scriptPath any) any {
+func xrtVerifySummarySelftest(repoRoot string, needCd bool, scriptPath string) XrtCmdRes {
 	alnAbs := sh.pathJoin(repoRoot, "bench/verify/run_verify.aln")
 	envp := []any{alCons("PATH", scriptPath)}
 	if (!alTruthy(sh.fileP(alnAbs))) {
@@ -1557,7 +1589,7 @@ func xrtVerifySummarySelftest(repoRoot any, needCd any, scriptPath any) any {
 
 // Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing).
 // !caps: (!fs-ro !exec)
-func xrtRunVerifyCmd(repoRoot any, needCd any, scriptPath any, extraArgs any) any {
+func xrtRunVerifyCmd(repoRoot string, needCd bool, scriptPath string, extraArgs XrtStrList) XrtCmdRes {
 	alnAbs := sh.pathJoin(repoRoot, "bench/verify/run_verify.aln")
 	envp := []any{alCons("PATH", scriptPath)}
 	if (!alTruthy(sh.fileP(alnAbs))) {
@@ -1574,7 +1606,7 @@ func xrtRunVerifyCmd(repoRoot any, needCd any, scriptPath any, extraArgs any) an
 
 // Run a raw-socket TCP wire/auth check script for a given backend inside a private temp dir ([SKIP] if python3 missing).
 // !caps: (!fs-ro !exec)
-func xrtTcpCheck(repoRoot any, needCd any, scriptPath any, kind any, be any) any {
+func xrtTcpCheck(repoRoot string, needCd bool, scriptPath string, kind string, be string) XrtCmdRes {
 	isWire := alEqual(kind, "wire")
 	labelBase := func() any { if alTruthy(isWire) { return "tcp-wire-and-mailbox-cap" }; return "tcp-handshake-negative-auth" }()
 	shRel := func() any { if alTruthy(isWire) { return "tests/act_tcp_check.sh" }; return "tests/act_auth_check.sh" }()
@@ -1600,7 +1632,7 @@ func xrtTcpCheck(repoRoot any, needCd any, scriptPath any, kind any, be any) any
 
 // Run a script inside a private temp dir passed as its final argument, removing the temp dir afterward.
 // !caps: (!fs-ro !exec)
-func xrtTempCmd(repoRoot any, needCd any, pfx any, argvPrefix any, envPairs any) any {
+func xrtTempCmd(repoRoot string, needCd bool, pfx string, argvPrefix XrtStrList, envPairs any) XrtCmdRes {
 	td := sh.mktempDir(pfx)
 	if (td == nil) {
 		return []any{1, "", alCat(pfx, ": failed to create temp dir\n")}
@@ -1613,7 +1645,7 @@ func xrtTempCmd(repoRoot any, needCd any, pfx any, argvPrefix any, envPairs any)
 
 // Run the ELF showcase after delaying the compiler beyond the old fixed startup wait.
 // !caps: (!fs !exec !try)
-func xrtRunRemoteJitElf(repoRoot any, needCd any, scriptPath any, bin any, work any) any {
+func xrtRunRemoteJitElf(repoRoot string, needCd bool, scriptPath string, bin string, work string) XrtCmdRes {
 	ck := sh.randHex(24)
 	env := []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", ck)}
 	sleepBin := sh.sysWhich("sleep")
@@ -1647,7 +1679,7 @@ func xrtRunRemoteJitElf(repoRoot any, needCd any, scriptPath any, bin any, work 
 
 // Check that a server launch failure reports the child exit and leaves no staged files on either backend.
 // !caps: (!fs-ro !exec)
-func xrtExRemoteJitCleanup(repoRoot any, needCd any, scriptPath any, bin any) any {
+func xrtExRemoteJitCleanup(repoRoot string, needCd bool, scriptPath string, bin string) XrtCmdRes {
 	td := sh.mktempDir("rjitfail")
 	if (td == nil) {
 		return []any{1, "", "remote_jit_tcp cleanup: failed to create temp dir"}
@@ -1684,7 +1716,7 @@ func xrtExRemoteJitCleanup(repoRoot any, needCd any, scriptPath any, bin any) an
 
 // Compile and run the default ELF showcase in the runner's private work directory.
 // !caps: (!fs !exec !try)
-func xrtExRemoteJit(repoRoot any, needCd any, scriptPath any, work any) any {
+func xrtExRemoteJit(repoRoot string, needCd bool, scriptPath string, work string) XrtCmdRes {
 	bin := sh.pathJoin(work, "ex_remote_jit")
 	env0 := []any{alCons("PATH", scriptPath)}
 	r1 := xrtExecInRepo(
@@ -1708,7 +1740,7 @@ func xrtExRemoteJit(repoRoot any, needCd any, scriptPath any, work any) any {
 
 // Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
 // !caps: (!fs-ro !exec)
-func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any, work any) any {
+func xrtExRemoteJitM4b(repoRoot string, needCd bool, scriptPath string, work string) XrtCmdRes {
 	want := "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))"
 	bin := sh.pathJoin(work, "ex_remote_jit_m4b")
 	env0 := []any{alCons("PATH", scriptPath)}
@@ -1828,7 +1860,7 @@ func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any, work any) any {
 
 // Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
 // !caps: (!fs-ro !exec)
-func xrtExTcpActors(repoRoot any, needCd any, scriptPath any, work any) any {
+func xrtExTcpActors(repoRoot string, needCd bool, scriptPath string, work string) XrtCmdRes {
 	bin := sh.pathJoin(work, "ex_tcp_actors")
 	env0 := []any{alCons("PATH", scriptPath)}
 	r1 := xrtExecInRepo(
@@ -1855,18 +1887,18 @@ func xrtExTcpActors(repoRoot any, needCd any, scriptPath any, work any) any {
 }
 
 // Construct a tagged job spec vector #(kind label log-save payload).
-func xrtMkJob(kind any, label any, logSave any, payload any) any {
+func xrtMkJob(kind AlSym, label string, logSave string, payload any) XrtJob {
 	return []any{kind, label, logSave, payload}
 }
 
 // Construct a plain external command job spec #(cmd label log-save #(argv env-pairs cwd timeout-secs)).
-func xrtCmdJob(label any, logSave any, argv any, envPairs any, cwd any, timeoutSecs any) any {
+func xrtCmdJob(label string, logSave string, argv XrtStrList, envPairs any, cwd any, timeoutSecs any) XrtJob {
 	return xrtMkJob(alSym("cmd"), label, logSave, []any{argv, envPairs, cwd, timeoutSecs})
 }
 
 // Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
 // !caps: (!io !fs !exec !try)
-func xrtExecJob(job any) any {
+func xrtExecJob(job XrtJob) XrtJobRes {
 	kind := alAt(job, 0)
 	pay := alAt(job, 3)
 	t0 := sysTimeNs()
@@ -1876,16 +1908,20 @@ func xrtExecJob(job any) any {
 			envp := alAt(pay, 1)
 			dir := alAt(pay, 2)
 			tsecs := alAt(pay, 3)
-			if ((dir == nil) && (tsecs == nil)) {
-				return sh.execEnv(envp, argv, "")
-			} else if (dir == nil) {
-				return sh.execTimeout(tsecs, envp, argv, "")
-			} else if (tsecs == nil) {
-				return sh.execInDir(dir, envp, argv, "")
-			} else {
-				shArgv := alCons("/bin/sh", alCons("-c", alCons("CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\"", alCons("_", alCons(dir, argv)))))
-				return sh.execTimeout(tsecs, envp, shArgv, "")
-			}
+			return xrtAsCmdRes(
+				func() any {
+					if ((dir == nil) && (tsecs == nil)) {
+						return sh.execEnv(envp, argv, "")
+					} else if (dir == nil) {
+						return sh.execTimeout(tsecs, envp, argv, "")
+					} else if (tsecs == nil) {
+						return sh.execInDir(dir, envp, argv, "")
+					} else {
+						shArgv := alCons("/bin/sh", alCons("-c", alCons("CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\"", alCons("_", alCons(dir, argv)))))
+						return sh.execTimeout(tsecs, envp, shArgv, "")
+					}
+				}(),
+			)
 		} else if alEq(kind, alSym("temp-cmd")) {
 			return xrtTempCmd(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3), alAt(pay, 4))
 		} else if alEq(kind, alSym("dup-defs")) {
@@ -1919,10 +1955,10 @@ func xrtExecJob(job any) any {
 
 // Execute one job spec guarded by a single-depth xa-try boundary, returning #(rc out err elapsed-ms).
 // !caps: (!io !fs !exec !try)
-func xrtExecJobSafe(job any) any {
+func xrtExecJobSafe(job XrtJob) XrtJobRes {
 	t0 := sysTimeNs()
 	tr := xaTry(
-		func() any {
+		func() XrtJobRes {
 			return xrtExecJob(job)
 		},
 	)
@@ -1937,7 +1973,7 @@ func xrtExecJobSafe(job any) any {
 
 // Run one job serially and record its output and verdict in runner state (no duration suffix on serial runs).
 // !caps: (!io !fs !exec !try)
-func xrtRunSerialStep(st any, job any) any {
+func xrtRunSerialStep(st XrtState, job XrtJob) XrtState {
 	res := xrtExecJobSafe(job)
 	comb := xrtCombineOutput(alAt(res, 1), alAt(res, 2))
 	return xrtRecordStep(st, alAt(job, 1), comb, alAt(res, 0), "", alAt(job, 2))
@@ -1945,7 +1981,7 @@ func xrtRunSerialStep(st any, job any) any {
 
 // Run a list of jobs serially in order, threading runner state.
 // !caps: (!io !fs !exec !try)
-func xrtRunSerialList(st any, jobs any) any {
+func xrtRunSerialList(st XrtState, jobs []XrtJob) XrtState {
 	if (jobs == nil) {
 		return st
 	} else {
@@ -1954,7 +1990,7 @@ func xrtRunSerialList(st any, jobs any) any {
 }
 
 // Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel.
-func xrtAllCmdJobsP(jobs any) any {
+func xrtAllCmdJobsP(jobs []XrtJob) bool {
 	if (jobs == nil) {
 		return true
 	} else if alEq(alAt(alHead(jobs), 0), alSym("cmd")) {
@@ -1965,7 +2001,7 @@ func xrtAllCmdJobsP(jobs any) any {
 }
 
 // Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
-func xrtJobsToShSpecs(jobs any, acc any) any {
+func xrtJobsToShSpecs(jobs []XrtJob, acc any) any {
 	if (jobs == nil) {
 		return reverse(acc)
 	} else {
@@ -1980,7 +2016,7 @@ func xrtJobsToShSpecs(jobs any, acc any) any {
 
 // Replay submission-ordered exp.sh/run-parallel results #(id rc out err ms) against original jobs into state.
 // !caps: (!io !fs !try)
-func xrtRecordShResults(st any, jobs any, results any) any {
+func xrtRecordShResults(st XrtState, jobs []XrtJob, results any) XrtState {
 	if ((jobs == nil) || (results == nil)) {
 		return st
 	} else {
@@ -1995,7 +2031,7 @@ func xrtRecordShResults(st any, jobs any, results any) any {
 
 // OS-thread worker actor loop executing heterogeneous wave jobs until receiving a nil shutdown sentinel.
 // !caps: (!io !fs !exec !actors !try)
-func xrtWaveWorkerLoop(parent any) any {
+func xrtWaveWorkerLoop(parent AlPid) any {
 	msg := recv()
 	if (msg == nil) {
 		return nil
@@ -2008,10 +2044,10 @@ func xrtWaveWorkerLoop(parent any) any {
 	}
 }
 
-// Tag each job with its 0-based submission index, returning (cons total indexed-items).
-func xrtIndexJobs(jobs any, idx any, acc any) any {
+// Tag each job with its 0-based submission index, returning (values total indexed-items).
+func xrtIndexJobs(jobs []XrtJob, idx int64, acc []XrtIdxJob) (int64, []XrtIdxJob) {
 	if (jobs == nil) {
-		return alCons(idx, reverse(acc))
+		return idx, reverse(acc)
 	} else {
 		return xrtIndexJobs(alTail(jobs), alWrap((idx + 1)), alCons([]any{idx, alHead(jobs)}, acc))
 	}
@@ -2019,7 +2055,7 @@ func xrtIndexJobs(jobs any, idx any, acc any) any {
 
 // Spawn and monitor nw bounded OS-thread worker actors reporting back to parent.
 // !caps: (!io !fs !exec !actors !try)
-func xrtSpawnWorkers(parent any, nw any, acc any) any {
+func xrtSpawnWorkers(parent AlPid, nw int64, acc []AlPid) []AlPid {
 	if (nw <= 0) {
 		return acc
 	} else {
@@ -2030,7 +2066,7 @@ func xrtSpawnWorkers(parent any, nw any, acc any) any {
 }
 
 // Build a HAMT membership set tracking monitored worker PIDs whose DOWN notices have not yet been drained.
-func xrtInitLive(pids any, acc any) any {
+func xrtInitLive(pids []AlPid, acc XrtPidSet) XrtPidSet {
 	if (pids == nil) {
 		return acc
 	} else {
@@ -2038,11 +2074,11 @@ func xrtInitLive(pids any, acc any) any {
 	}
 }
 
-// Dispatch one initial job to each worker actor and return #(rem-jobs pending active-map).
+// Dispatch one initial job to each worker actor and return (values rem-jobs pending active-map).
 // !caps: !actors
-func xrtDispatchInit(pids any, items any, pending any, active any) any {
+func xrtDispatchInit(pids []AlPid, items []XrtIdxJob, pending int64, active XrtActiveMap) ([]XrtIdxJob, int64, XrtActiveMap) {
 	if ((pids == nil) || (items == nil)) {
-		return []any{items, pending, active}
+		return items, pending, active
 	} else {
 		wpid := alHead(pids)
 		item := alHead(items)
@@ -2052,7 +2088,7 @@ func xrtDispatchInit(pids any, items any, pending any, active any) any {
 }
 
 // Synthesize failure results for queued items if every monitored worker crashes unexpectedly.
-func xrtFailRemaining(remItems any, reason any, results any) any {
+func xrtFailRemaining(remItems []XrtIdxJob, reason any, results XrtResMap) XrtResMap {
 	if (remItems == nil) {
 		return results
 	} else {
@@ -2070,9 +2106,9 @@ func xrtFailRemaining(remItems any, reason any, results any) any {
 
 // Coordinator loop collecting OS-thread worker results and monitor DOWN notices while feeding queued jobs.
 // !caps: !actors
-func xrtWaveCoordLoop(remItems any, pending any, results any, active any, live any) any {
+func xrtWaveCoordLoop(remItems []XrtIdxJob, pending int64, results XrtResMap, active XrtActiveMap, live XrtPidSet) (XrtResMap, XrtPidSet) {
 	if (pending <= 0) {
-		return alCons(results, live)
+		return results, live
 	} else {
 		ev := func() any {
 			__xar_msg := alRecv() // recv-match
@@ -2134,7 +2170,7 @@ func xrtWaveCoordLoop(remItems any, pending any, results any, active any, live a
 				active1 := alDel(active, wpid)
 				pending1 := alWrap((pending - 1))
 				if ((pending1 <= 0) && pairp(remItems)) {
-					return alCons(xrtFailRemaining(remItems, reason, results1), live1)
+					return xrtFailRemaining(remItems, reason, results1), live1
 				} else {
 					return xrtWaveCoordLoop(remItems, pending1, results1, active1, live1)
 				}
@@ -2145,7 +2181,7 @@ func xrtWaveCoordLoop(remItems any, pending any, results any, active any, live a
 
 // Drain remaining worker monitor DOWN notices so none leak into subsequent wave calls.
 // !caps: !actors
-func xrtDrainDowns(live any) any {
+func xrtDrainDowns(live XrtPidSet) any {
 	if (alLen(live) <= 0) {
 		return nil
 	} else {
@@ -2169,13 +2205,13 @@ func xrtDrainDowns(live any) any {
 
 // Replay indexed actor-pool results 0..total-1 in deterministic submission order into runner state.
 // !caps: (!io !fs !try)
-func xrtRecordActorResults(st any, jobs any, idx any, results any) any {
+func xrtRecordActorResults(st XrtState, jobs []XrtJob, idx int64, results XrtResMap) XrtState {
 	if (jobs == nil) {
 		return st
 	} else {
 		j := alHead(jobs)
 		raw := func() any { if alHas(results, idx) { return alGet(results, idx) }; return nil }()
-		r := func() any { if (vecp(raw) && (alLen(raw) >= 4)) { return raw }; return []any{1, "", "[FAIL] wave job produced no result\n", 0} }()
+		r := func() any { if (!(raw == nil)) { return raw }; return []any{1, "", "[FAIL] wave job produced no result\n", 0} }()
 		comb := xrtCombineOutput(alAt(r, 1), alAt(r, 2))
 		secStr := alCat(alStr(alDiv(alAt(r, 3), 1000)), "s")
 		st2 := xrtRecordStep(st, alAt(j, 1), comb, alAt(r, 0), secStr, alAt(j, 2))
@@ -2184,7 +2220,7 @@ func xrtRecordActorResults(st any, jobs any, idx any, results any) any {
 }
 
 // Clamp a wave worker count to 1..64 so high -j values are not artificially capped to 16 on Wave 1.
-func xrtClampWaveJobs(n any) any {
+func xrtClampWaveJobs(n any) int64 {
 	if (!numberp(n)) {
 		return 1
 	} else if (n < 1) {
@@ -2198,27 +2234,25 @@ func xrtClampWaveJobs(n any) any {
 
 // Execute a wave of jobs using the monitored OS-thread actor pool and record results in submission order.
 // !caps: (!io !fs !exec !actors !try)
-func xrtRunWaveActors(st any, maxJobs any, jobs any) any {
+func xrtRunWaveActors(st XrtState, maxJobs any, jobs []XrtJob) XrtState {
 	if (jobs == nil) {
 		return st
 	} else {
 		mj := xrtClampWaveJobs(maxJobs)
-		indexed := xrtIndexJobs(jobs, 0, nil)
-		total := alHead(indexed)
-		items := alTail(indexed)
+		total, items := xrtIndexJobs(jobs, 0, nil)
 		nw := func() any { if (mj < total) { return mj }; return total }()
 		pids := xrtSpawnWorkers(self(), nw, nil)
 		live0 := xrtInitLive(pids, map[any]any{})
-		init := xrtDispatchInit(pids, items, 0, map[any]any{})
-		done := xrtWaveCoordLoop(alAt(init, 0), alAt(init, 1), map[any]any{}, alAt(init, 2), live0)
-		_drain := xrtDrainDowns(alTail(done))
-		return xrtRecordActorResults(st, jobs, 0, alHead(done))
+		rem, pend, active := xrtDispatchInit(pids, items, 0, map[any]any{})
+		resMap, liveRem := xrtWaveCoordLoop(rem, pend, map[any]any{}, active, live0)
+		_drain := xrtDrainDowns(liveRem)
+		return xrtRecordActorResults(st, jobs, 0, resMap)
 	}
 }
 
 // Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel).
 // !caps: (!io !fs !exec !actors !try)
-func xrtRunWave(st any, maxJobs any, jobs any) any {
+func xrtRunWave(st XrtState, maxJobs any, jobs []XrtJob) XrtState {
 	if (jobs == nil) {
 		return st
 	} else if alTruthy(xrtAllCmdJobsP(jobs)) {

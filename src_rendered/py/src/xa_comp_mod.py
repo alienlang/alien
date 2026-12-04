@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 937 fns, 0 structs | 140 effectful]
+# [Alien pure view (python) | 950 fns, 0 structs | 142 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=8
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -331,8 +331,33 @@ def xa_emit_raw_i64_guard(reg, scr, scr2, lok, acc):
         label(lok)
     )
 
-# Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, vectors, structs, and ADTs.
-def xa_emit_type_guard_core(pt, reg, scr, scr2, lok, allowbig, mod, acc):
+# Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+def xa_tg_parse_uint_loop(s, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        c = al_at(s, i)
+        if ((c >= 48) and (c <= 57)):
+            return xa_tg_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        else:
+            return None
+
+# Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+def xa_tg_parse_uint(s):
+    if (stringp(s) and (al_len(s) > 0)):
+        return xa_tg_parse_uint_loop(s, 0, al_len(s), 0)
+    else:
+        return None
+
+# Strip one or more leading `"opt:"` prefixes from a normalized optional runtime type string.
+def xa_tg_strip_opt_pfx(s):
+    if (stringp(s) and (al_len(s) >= 5) and al_equal(al_sub(s, 0, 4), "opt:")):
+        return xa_tg_strip_opt_pfx(al_sub(s, 4, al_len(s)))
+    else:
+        return s
+
+# Non-optional runtime type guard emitter for fixnums, raw i64s, primitives, futures, tuples, vectors, structs, and ADTs.
+def xa_emit_type_guard_nonopt(pt, reg, scr, scr2, lok, allowbig, mod, acc):
     if ((pt is None) or al_equal(pt, 0) or al_equal(pt, "bool")):
         return acc
     elif al_equal(pt, 1):
@@ -369,6 +394,8 @@ def xa_emit_type_guard_core(pt, reg, scr, scr2, lok, allowbig, mod, acc):
         return xa_emit_tg_box_sub(reg, scr, 200, acc)
     elif al_equal(pt, "pid"):
         return xa_emit_tg_box_sub(reg, scr, 72, acc)
+    elif al_equal(pt, "future"):
+        return xa_emit_tg_box_sub(reg, scr, 176, acc)
     elif al_equal(pt, "vec"):
         return xa_asm(
             acc,
@@ -385,10 +412,37 @@ def xa_emit_type_guard_core(pt, reg, scr, scr2, lok, allowbig, mod, acc):
         )
     elif al_equal(pt, "pvec"):
         return xa_emit_tg_pvec(reg, scr, scr2, lok, mod, acc)
+    elif (stringp(pt) and (al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "tup:")):
+        n = xa_tg_parse_uint(al_sub(pt, 4, al_len(pt)))
+        if (n is None):
+            return acc
+        else:
+            return xa_asm(
+                acc,
+                xa_emit_tg_box_sub(reg, scr, 104),
+                mov_rm(scr, reg, 3),
+                cmp_ri(scr, n),
+                jcc("ne", "rt_err_type")
+            )
     elif stringp(pt):
         return xa_emit_tg_struct(reg, scr, scr2, pt, mod, acc)
     else:
         return acc
+
+# Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, futures, tuples, optionals, vectors, structs, and ADTs.
+def xa_emit_type_guard_core(pt, reg, scr, scr2, lok, allowbig, mod, acc):
+    if (stringp(pt) and (al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "opt:")):
+        inner = xa_tg_strip_opt_pfx(pt)
+        if (al_equal(inner, "") or al_equal(inner, "any") or al_equal(inner, "bool")):
+            return acc
+        else:
+            inner_pt = (1 if al_equal(inner, "i64") else inner)
+            inner_lok = ((lok + "o") if stringp(lok) else al_wrap((lok + 536870912)))
+            b1 = xa_asm(acc, cmp_ri(reg, 7), jcc("e", lok))
+            b2 = xa_emit_type_guard_nonopt(inner_pt, reg, scr, scr2, inner_lok, None, mod, b1)
+            return xa_asm(b2, label(lok))
+    else:
+        return xa_emit_type_guard_nonopt(pt, reg, scr, scr2, lok, allowbig, mod, acc)
 
 # Emit a labeled runtime type guard for a single function parameter at entry, choosing non-clobbering scratch registers.
 def xa_emit_param_type_guard(pt, reg, idx, flbl, allowbig, mod, acc):
@@ -2036,6 +2090,7 @@ def xa_cli_val_flag_p(a):
         "--out",
         "--out-elf",
         "--out-elf-hex",
+        "--out-elf-raw",
         "--jit-aln",
         "--gc-size",
         "--gc-thresh",
@@ -2085,10 +2140,70 @@ def xa_cli_no_typecheck_p():
     else:
         return None
 
-# Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5.
-def xa_cflags_with_no_tc(cflags, no_tc):
-    if (no_tc is None):
+# Scan an argv tail (excluding `argv[0]`) before `--` for `--strict-types`, skipping values of value-taking flags.
+def xa_cli_strict_types_loop(argv):
+    if (pairp(argv) is None):
+        return None
+    else:
+        a = head(argv)
+        if al_equal(a, "--"):
+            return None
+        elif al_equal(a, "--strict-types"):
+            return True
+        elif al_truthy(xa_cli_val_flag_p(a)):
+            rest = tail(argv)
+            if pairp(rest):
+                return xa_cli_strict_types_loop(tail(rest))
+            else:
+                return None
+        else:
+            return xa_cli_strict_types_loop(tail(argv))
+
+# Check the live compiler process argv (skipping `argv[0]`) for `--strict-types` directly (safe inside sandbox compile mode 1).
+# !caps: !io
+def xa_cli_strict_types_direct_p():
+    av = sys_argv()
+    if pairp(av):
+        return xa_cli_strict_types_loop(tail(av))
+    else:
+        return None
+
+# Check the compiler process argv (skipping `argv[0]`) for `--strict-types`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
+# !caps: (!io !try)
+def xa_cli_strict_types_p():
+    r = xa_try((lambda : sys_argv()))
+    if (al_eq(r[0], sym("ok")) and pairp(r[1])):
+        return xa_cli_strict_types_loop(tail(r[1]))
+    else:
+        return None
+
+# Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5 and slot 7 (`pend`).
+def xa_cflags_with_tc(cflags, no_tc, strict_tc):
+    pend = xa_nth_safe(7, cflags)
+    if ((no_tc is None) and (strict_tc is None)):
         return cflags
+    elif (strict_tc is None):
+        if (pend is None):
+            return [
+                xa_nth_safe(0, cflags),
+                xa_nth_safe(1, cflags),
+                xa_nth_safe(2, cflags),
+                xa_nth_safe(3, cflags),
+                xa_nth_safe(4, cflags),
+                xa_nth_safe(5, cflags),
+                True
+            ]
+        else:
+            return [
+                xa_nth_safe(0, cflags),
+                xa_nth_safe(1, cflags),
+                xa_nth_safe(2, cflags),
+                xa_nth_safe(3, cflags),
+                xa_nth_safe(4, cflags),
+                xa_nth_safe(5, cflags),
+                True,
+                pend
+            ]
     else:
         return [
             xa_nth_safe(0, cflags),
@@ -2097,12 +2212,26 @@ def xa_cflags_with_no_tc(cflags, no_tc):
             xa_nth_safe(3, cflags),
             xa_nth_safe(4, cflags),
             xa_nth_safe(5, cflags),
+            al_bool((not (no_tc is None))),
+            pend,
             True
         ]
+
+# Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5, slot 7 (`pend`), and slot 8 (`strict-tc`).
+def xa_cflags_with_no_tc(cflags, no_tc):
+    if (no_tc is None):
+        return cflags
+    else:
+        return xa_cflags_with_tc(cflags, True, xa_nth_safe(8, cflags))
 
 # Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 def xa_cmod_no_typecheck_p(mod):
     return al_bool((not (xa_nth_safe(6, xa_cmod_cflags(mod)) is None)))
+
+# Report whether strict static type checking is enabled on `mod` (`cflags` slot 8 = `strict-tc`, unless `no-tc` is set).
+def xa_cmod_strict_types_p(mod):
+    cf = xa_cmod_cflags(mod)
+    return (al_bool((xa_nth_safe(6, cf) is None)) and al_bool((not (xa_nth_safe(8, cf) is None))))
 
 # Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
 def xa_trace_cache_retcounts(mod):
@@ -2112,7 +2241,16 @@ def xa_trace_cache_retcounts(mod):
         cf = xa_cmod_cflags(mod)
         return xa_cmod_set_cflags(
             mod,
-            xa_cflags_with_no_tc([nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_trace_retcounts(mod), xa_nth_safe(5, cf)], xa_nth_safe(6, cf))
+            xa_cflags_with_tc([
+                nth(0, cf),
+                nth(1, cf),
+                nth(2, cf),
+                nth(3, cf),
+                xa_trace_retcounts(mod),
+                xa_nth_safe(5, cf),
+                None,
+                xa_nth_safe(7, cf)
+            ], xa_nth_safe(6, cf), xa_nth_safe(8, cf))
         )
 
 # Query the number of return value lanes a traced function can produce (1 for scalar, or inferred MV capacity).
@@ -3280,10 +3418,11 @@ def xa_build_user_ir_shk(forms, shk):
     uforms = xa_expand_user_macros(forms)
     pforms = xa_prep_forms(uforms)
     no_tc = xa_cli_no_typecheck_p()
+    strict_tc = xa_cli_strict_types_p()
     mod0a = xa_cmod_new()
     mod0 = (
-        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_no_tc(None, True)])
-        if al_truthy(no_tc)
+        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+        if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
     mod1 = xa_scan_top_loop_pre(pforms, mod0)
@@ -3916,7 +4055,7 @@ def xa_stream_compile_init_as(initlbl, mod, vbase, sst):
 # Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
 # !caps: (!jit !io !try)
 def xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, cflags):
-    cf = xa_cflags_with_no_tc(cflags, al_or(xa_nth_safe(6, cflags), lambda: xa_cli_no_typecheck_p()))
+    cf = xa_cflags_with_tc(cflags, al_or(xa_nth_safe(6, cflags), lambda: xa_cli_no_typecheck_p()), al_or(xa_nth_safe(8, cflags), lambda: xa_cli_strict_types_p()))
     return xa_compile_stream_opts3_core(xa_expand_user_macros(forms), pfx, shk, prof, pure, o2, cf)
 
 # Compile pre-macro-expanded forms into a streaming ELF/JIT image with full option flags.
@@ -4045,7 +4184,7 @@ def xa_compile_to_elf_packed(forms):
 # !caps: (!jit !io !try)
 def xa_compile_to_elf_eval(forms):
     pfx = xa_rt_stream_prefix()
-    cf = xa_cflags_with_no_tc(None, xa_cli_no_typecheck_p())
+    cf = xa_cflags_with_tc(None, xa_cli_no_typecheck_p(), xa_cli_strict_types_p())
     return xa_compile_stream_opts3_core_opts(xa_expand_user_macros_opts(forms, True), pfx, None, None, None, None, cf, True)
 
 # Compile forms at `-O1` with tree-shaking enabled into a packed ELF64 image.
@@ -4176,10 +4315,11 @@ def xa_jit_compile(forms, symalist, jitvbase):
         uforms = xa_expand_user_macros(forms)
         mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p([uforms]))
         no_tc = xa_cli_no_typecheck_p()
+        strict_tc = xa_cli_strict_types_p()
         mod0a = xa_cmod_new()
         mod0 = (
-            xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_no_tc(None, True)])
-            if al_truthy(no_tc)
+            xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+            if (al_truthy(no_tc) or al_truthy(strict_tc))
             else mod0a
         )
         mod1 = xa_scan_top_loop_pre(mforms, mod0)
@@ -4321,7 +4461,7 @@ def xa_jit_compile_sandbox(forms0, symalist, jitvbase, caps):
         _nstd = xa_sb_check_no_std_redef(expanded)
         pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded)
         cspec = xa_sandbox_caps_spec(caps)
-        cf = xa_cflags_with_no_tc([None, cspec, True], xa_cli_no_typecheck_direct_p())
+        cf = xa_cflags_with_tc([None, cspec, True], xa_cli_no_typecheck_direct_p(), xa_cli_strict_types_direct_p())
         mod0a = xa_cmod_new()
         mod0 = xa_cmod_upd(mod0a, _pure, True, _o2, [None, None, None, cf])
         mod1 = xa_scan_top_loop(pforms, mod0)
@@ -5462,10 +5602,11 @@ def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p
     mforms = xa_expand_program_if(forms0, ifm)
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
+    strict_tc = xa_cli_strict_types_p()
     mod0a = xa_cmod_new()
     mod0b = (
-        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_no_tc(None, True)])
-        if al_truthy(no_tc)
+        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+        if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
@@ -5873,10 +6014,11 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     mforms = xa_expand_program_if(forms0, ifm)
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
+    strict_tc = xa_cli_strict_types_p()
     mod0a = xa_cmod_new()
     mod0b = (
-        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_no_tc(None, True)])
-        if al_truthy(no_tc)
+        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+        if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
@@ -6226,8 +6368,15 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
     ifm = xa_xif_pick_item_metas(ifitems, None)
     mforms = xa_expand_program_if(forms0, ifm)
     _pchk = xa_check_pure_syntax(mforms)
+    no_tc = xa_cli_no_typecheck_p()
+    strict_tc = xa_cli_strict_types_p()
     mod0a = xa_cmod_new()
-    mod0 = xa_cmod_upd(mod0a, _objpfx, objid)
+    mod0b = (
+        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+        if (al_truthy(no_tc) or al_truthy(strict_tc))
+        else mod0a
+    )
+    mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e)
     mod1 = (
@@ -6460,7 +6609,10 @@ def xa_xif_strip_ret_ref(rawret, fntpset):
         if (symbolp(t0) and
             (al_equal(string_downcase(str(t0)), "values") or
                 al_equal(string_downcase(str(t0)), "fn") or
-                al_equal(string_downcase(str(t0)), "struct"))):
+                al_equal(string_downcase(str(t0)), "struct") or
+                al_equal(string_downcase(str(t0)), "?") or
+                al_equal(string_downcase(str(t0)), "tuple") or
+                al_equal(string_downcase(str(t0)), "future"))):
             return rawret
         elif (al_truthy(ment_res) or al_truthy(xa_ret_pred_head_p(p0))):
             return t0
@@ -6468,6 +6620,49 @@ def xa_xif_strip_ret_ref(rawret, fntpset):
             return rawret
     else:
         return rawret
+
+# Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars.
+def xa_xif_hdr_tpset(ps, acc):
+    if (pairp(ps) is None):
+        return acc
+    else:
+        p = head(ps)
+        if (symbolp(p) and (xa_sym_bang_p(p) is None)):
+            return xa_xif_hdr_tpset(tail(ps), xa_avl_put(string_downcase(str(p)), True, acc))
+        else:
+            return xa_xif_hdr_tpset(tail(ps), acc)
+
+# Test whether a generic function header tail declares any `!e` effect variable.
+def xa_xif_hdr_has_effvar_p(ps):
+    if (pairp(ps) is None):
+        return None
+    elif al_truthy(xa_sym_bang_p(head(ps))):
+        return True
+    else:
+        return xa_xif_hdr_has_effvar_p(tail(ps))
+
+# Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
+def xa_xif_raw_has_fn_eff_p(stk):
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (pairp(x) and
+            symbolp(head(x)) and
+            al_equal(string_downcase(str(head(x))), "fn") and
+            pairp(tail(x)) and
+            pairp(tail(tail(x))) and
+            pairp(tail(tail(tail(x)))) and
+            al_truthy((
+                lambda ef:
+                    al_or(xa_sym_bang_p(ef), lambda: (xa_sym_bang_p(head(ef)) if pairp(ef) else None))
+            )(nth(3, x)))):
+            return True
+        elif pairp(x):
+            return xa_xif_raw_has_fn_eff_p(cons(head(x), cons(tail(x), rem)))
+        else:
+            return xa_xif_raw_has_fn_eff_p(rem)
 
 # Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
 def xa_xif_esc_line_rep(c):
@@ -6495,28 +6690,36 @@ def xa_xif_esc_line_loop(s, i, n, start, acc):
 def xa_xif_esc_line(s):
     return xa_xif_esc_line_loop(s, 0, al_len(s), 0, None)
 
-# Format a typed, generic, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+# Format a typed, generic, unique-annotated, effect-polymorphic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
 # without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
 def xa_xif_sig_line(f, stypes, isgen):
     hdr = nth(1, f)
     isgenfn = pairp(hdr)
-    hinfo = (xa_parse_type_hdr(hdr, "Function error") if al_truthy(isgenfn) else None)
-    fname = (nth(0, hinfo) if al_truthy(isgenfn) else string_downcase(str(hdr)))
-    fntpset = (xa_str_list_to_avl(nth(2, hinfo), None) if al_truthy(isgenfn) else None)
+    hdn = xa_def_hdr_name(hdr)
+    fname = (string_downcase(str(hdn)) if symbolp(hdn) else string_downcase(str(hdr)))
+    fntpset = (xa_xif_hdr_tpset(tail(hdr), None) if al_truthy(isgenfn) else None)
     params = nth(2, f)
     sig = xa_split_defun_sig(tail(tail(tail(f))))
     hasret = head(sig)
     rawret = (xa_xif_strip_ret_ref(nth(1, sig), fntpset) if al_truthy(hasret) else None)
+    hascap = nth(2, sig)
+    rawcap = nth(3, sig)
     if (al_truthy(isgen) or
         al_truthy(isgenfn) or
         al_truthy(hasret) or
         al_truthy(xa_xif_params_typed_p(params))):
         sp = xa_xif_strip_params(params, None)
-        stub = (
-            [sym("def"), hdr, sp, sym("->"), rawret, None]
-            if al_truthy(hasret)
-            else [sym("def"), hdr, sp, None]
+        pts = xa_xif_param_raw_types(sp, None)
+        rawtypes = (cons(rawret, pts) if al_truthy(hasret) else pts)
+        keep_cap = (
+            al_or(
+                (xa_xif_hdr_has_effvar_p(tail(hdr)) if al_truthy(isgenfn) else None),
+                lambda: xa_xif_raw_has_fn_eff_p(rawtypes)
+            )
+            if al_truthy(hascap)
+            else None
         )
+        stub = ([sym("def"), hdr, sp, sym("->"), rawret, rawcap, None] if (al_truthy(hasret) and al_truthy(keep_cap)) else ([sym("def"), hdr, sp, sym("->"), rawret, None] if al_truthy(hasret) else ([sym("def"), hdr, sp, rawcap, None] if al_truthy(keep_cap) else [sym("def"), hdr, sp, None])))
         return xa_cat5(
             "S ",
             xa_xao_esc(fname),
@@ -6620,7 +6823,7 @@ def xa_xif_strip_forms(forms, acc):
     else:
         return xa_xif_strip_forms(tail(forms), cons(xa_xif_strip_def(head(forms)), acc))
 
-# Replace a `def`/`defun` body with `nil` while preserving its parameter list and return-type arrow for fast XIF extraction.
+# Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction.
 def xa_xif_strip_def(f):
     if (pairp(f) and symbolp(head(f))):
         hn = string_downcase(str(head(f)))
@@ -6628,8 +6831,12 @@ def xa_xif_strip_def(f):
             if (pairp(tail(f)) and pairp(tail(tail(f))) and pairp(tail(tail(tail(f))))):
                 tail_2 = tail(tail(tail(f)))
                 sig = xa_split_defun_sig(tail_2)
-                if al_truthy(head(sig)):
+                if (al_truthy(head(sig)) and al_truthy(nth(2, sig))):
+                    return [head(f), nth(1, f), nth(2, f), sym("->"), nth(1, sig), nth(3, sig), None]
+                elif al_truthy(head(sig)):
                     return [head(f), nth(1, f), nth(2, f), sym("->"), nth(1, sig), None]
+                elif al_truthy(nth(2, sig)):
+                    return [head(f), nth(1, f), nth(2, f), nth(3, sig), None]
                 else:
                     return [head(f), nth(1, f), nth(2, f), None]
             else:
@@ -6732,10 +6939,12 @@ def xa_xif_raw_has_param_p(stk, stypes):
                 al_equal(hs, "!map") or
                 al_equal(hs, "pair") or
                 al_equal(hs, "slice") or
-                al_equal(hs, "fn")):
+                al_equal(hs, "fn") or
+                al_equal(hs, "?") or
+                al_equal(hs, "tuple") or
+                al_equal(hs, "future") or
+                al_equal(hs, "values")):
                 return True
-            elif al_equal(hs, "values"):
-                return xa_xif_raw_has_param_p(xa_rev_prepend(tail(x), rem), stypes)
             elif al_equal(hs, "struct"):
                 return xa_xif_raw_has_param_p(rem, stypes)
             else:
@@ -6807,9 +7016,11 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
     stypes = (None if (tt0 is None) else head(tail(tt0)))
     hdr = (nth(1, stub) if pairp(tail(stub)) else None)
     isgenfn = pairp(hdr)
-    hinfo = (xa_parse_type_hdr(hdr, "Function error") if al_truthy(isgenfn) else None)
+    hinfo = (xa_parse_fn_hdr(hdr, "Function error") if al_truthy(isgenfn) else None)
     fntps = (nth(2, hinfo) if al_truthy(isgenfn) else None)
-    fntpset = (xa_str_list_to_avl(fntps, None) if al_truthy(isgenfn) else None)
+    fneff = (nth(3, hinfo) if al_truthy(isgenfn) else None)
+    fntpset = (None if (fntps is None) else xa_str_list_to_avl(fntps, None))
+    effset = (None if (fneff is None) else xa_str_list_to_avl(fneff, None))
     rawparams = nth(2, stub)
     pu = xa_parse_param_uniques(rawparams, None, None)
     params = xa_xif_sanitize_params(rawparams, stypes, fntpset, name, None)
@@ -6834,10 +7045,21 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
     )
     sname = (str(head(hdr)) if al_truthy(isgenfn) else (str(hdr) if symbolp(hdr) else name))
     rawptypes = nth(4, pr)
+    _effok = xa_validate_fn_type_effs((cons(rawret, rawptypes) if al_truthy(ret_ok) else rawptypes), effset)
+    cres = (xa_parse_fn_cap_spec_in(nth(3, sig), effset) if al_truthy(nth(2, sig)) else None)
+    fneffdecl = (None if (cres is None) else nth(1, cres))
     need_gen = (
         isgenfn
         if al_truthy(isgenfn)
-        else xa_xif_raw_has_param_p((cons(rawret, rawptypes) if al_truthy(ret_ok) else rawptypes), stypes)
+        else (
+            True
+            if (not (fneff is None))
+            else (
+                True
+                if (not (fneffdecl is None))
+                else xa_xif_raw_has_param_p((cons(rawret, rawptypes) if al_truthy(ret_ok) else rawptypes), stypes)
+            )
+        )
     )
     mod1 = xa_xif_record_xu(name, head(pu), xa_scan_record_fnmeta(sname, cons(tail(pu), head(pu)), runiq, None, mod))
     mod2 = xa_xif_put_extft(name, nth(1, pr), rtype, nth(2, pr), mod1)
@@ -6847,10 +7069,16 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
         else xa_xif_put_extft(sname, nth(1, pr), rtype, nth(2, pr), mod2)
     )
     mod4 = xa_xif_record_gfn(name, rawptypes, rawret, ret_ok, fntps, need_gen, mod3)
+    mod5 = (
+        mod4
+        if al_equal(sname, name)
+        else xa_xif_record_gfn(sname, rawptypes, rawret, ret_ok, fntps, need_gen, mod4)
+    )
+    mod6 = xa_scan_record_fneff(name, fneff, fneffdecl, mod5)
     if al_equal(sname, name):
-        return mod4
+        return mod6
     else:
-        return xa_xif_record_gfn(sname, rawptypes, rawret, ret_ok, fntps, need_gen, mod4)
+        return xa_scan_record_fneff(sname, fneff, fneffdecl, mod6)
 
 # Wrapper registering a single `xif-sig` stub without sibling type-alias metas.
 def xa_xif_apply_sig(name, stub, mod):
@@ -7123,7 +7351,9 @@ def xa_uxd_handle_compile_pre(forms, req, pfx):
     contracts = nth(7, req)
     trace_fn = nth(8, req)
     prof = nth(10, req)
-    no_tc = al_bool((not (xa_nth_safe(13, req) is None)))
+    tc_raw = xa_nth_safe(13, req)
+    strict_tc = al_eq(tc_raw, sym("strict"))
+    no_tc = (al_bool((not al_truthy(strict_tc))) and al_bool((not (tc_raw is None))))
     cspec = (None if (caps is None) else xa_parse_caps_spec(caps))
     tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
     cflags0 = (
@@ -7131,19 +7361,21 @@ def xa_uxd_handle_compile_pre(forms, req, pfx):
         if (al_truthy(contracts) or (not (cspec is None)) or (not (tfn is None)))
         else None
     )
-    cflags = xa_cflags_with_no_tc(cflags0, no_tc)
+    cflags = xa_cflags_with_tc(cflags0, no_tc, strict_tc)
     packed = xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags)
     _ = xa_write_elf_raw(out_path, packed)
     return ("OK " + (str(head(packed)) + "\n"))
 
 # Compile pre-macro-expanded forms for an `air-m4b` daemon request through the portable M4b pipeline (request caps,
-# shake, -O2, contracts, trace and `--no-typecheck`, as the cold `alien --backend air-m4b` build) and write the ELF.
+# shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien --backend air-m4b` build) and write the ELF.
 # !caps: (!jit !try !fs)
 def xa_uxd_handle_compile_air(forms, req):
     caps = nth(3, req)
     trace_fn = nth(8, req)
     tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
-    cmod = xa_air_prep_cmod_tc(forms, ("all" if (caps is None) else caps), nth(4, req), nth(10, req), nth(5, req), nth(6, req), nth(7, req), tfn, True, al_bool((not (xa_nth_safe(13, req) is None))), True)
+    tc_raw = xa_nth_safe(13, req)
+    tc_mode = (sym("strict") if al_eq(tc_raw, sym("strict")) else (True if (not (tc_raw is None)) else None))
+    cmod = xa_air_prep_cmod_tc(forms, ("all" if (caps is None) else caps), nth(4, req), nth(10, req), nth(5, req), nth(6, req), nth(7, req), tfn, True, tc_mode, True)
     packed = xa_compile_air_m4b_cmod_elf(cmod, nth(10, req))
     _ = xa_write_elf_raw(nth(2, req), packed)
     return ("OK " + (str(head(packed)) + "\n"))
@@ -7182,7 +7414,7 @@ def xa_uxd_compile_elf_reply(cfd, req, forms, pfx):
         _ = xa_uxd_reply_close(cfd, (al_at(res, 1) if al_equal(al_at(res, 0), sym("ok")) else xa_uxd_err_line(al_at(res, 1))))
         return [p]
 
-# Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional `no-tc`).
+# Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
 def xa_uxd_eval_parse(req):
     rlen = xa_list_len(req)
     if ((not al_equal(rlen, 7)) and (not al_equal(rlen, 8))):
@@ -7194,7 +7426,8 @@ def xa_uxd_eval_parse(req):
         caps = nth(4, req)
         mb_raw = nth(5, req)
         ms_raw = nth(6, req)
-        no_tc = al_bool((not (xa_nth_safe(7, req) is None)))
+        tc_raw = xa_nth_safe(7, req)
+        tc_mode = (sym("strict") if al_eq(tc_raw, sym("strict")) else (True if (not (tc_raw is None)) else None))
         if (stringp(fn_name) is None):
             return cons(None, "bad eval fn name")
         elif (xa_uxd_eval_caps_ok_p(caps) is None):
@@ -7222,7 +7455,7 @@ def xa_uxd_eval_parse(req):
             )
             return cons(
                 True,
-                [forms, fn_name, args, ("none" if (caps is None) else caps), max_bytes, max_steps, no_tc]
+                [forms, fn_name, args, ("none" if (caps is None) else caps), max_bytes, max_steps, tc_mode]
             )
 
 # Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
@@ -7251,26 +7484,33 @@ def xa_uxd_run_eval(line):
 def xa_uxd_eval_worker():
     return xa_uxd_run_eval(read_line())
 
-# Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to check whether its optional 8th element requests `--no-typecheck`.
-def xa_uxd_eval_no_tc_p(line: str) -> bool:
+# Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
+def xa_uxd_eval_tc_mode(line: str):
     pres = xa_std_parse_lisp_try(line)
     if (not al_eq(al_at(pres, 0), sym("ok"))):
         return None
     else:
         parsed = al_at(pres, 1)
         if (pairp(head(parsed)) and (tail(parsed) is None) and al_eq(head(head(parsed)), sym("eval"))):
-            return al_bool((not (xa_nth_safe(7, head(parsed)) is None)))
+            v = xa_nth_safe(7, head(parsed))
+            if al_eq(v, sym("strict")):
+                return sym("strict")
+            elif (not (v is None)):
+                return True
+            else:
+                return None
         else:
             return None
+
+# Inspect a raw daemon `(eval ...)` wire line to check whether its optional 8th element requests `--no-typecheck`.
+def xa_uxd_eval_no_tc_p(line: str) -> bool:
+    return al_eq(xa_uxd_eval_tc_mode(line), True)
 
 # Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 # !caps: (!exec !net)
 def xa_uxd_handle_eval(cfd, line: str):
-    cmd = (
-        "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker"
-        if al_truthy(xa_uxd_eval_no_tc_p(line))
-        else "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"
-    )
+    tcm = xa_uxd_eval_tc_mode(line)
+    cmd = ("exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --strict-types --call xa-uxd-eval-worker" if al_eq(tcm, sym("strict")) else ("exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker" if (not (tcm is None)) else "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"))
     res = sys_exec(["/bin/sh", "-c", cmd], (line + "\n"))
     out = head(tail(res))
     if (al_equal(head(res), 0) and (al_len(out) > 0) and (al_len(out) <= 262144)):
@@ -7687,7 +7927,8 @@ def xa_build_user_ir_for_lean(forms, o2):
     uforms = xa_expand_user_macros(forms)
     pforms = xa_prep_forms(uforms)
     no_tc = xa_cli_no_typecheck_p()
-    cflags = xa_cflags_with_no_tc(None, no_tc)
+    strict_tc = xa_cli_strict_types_p()
+    cflags = xa_cflags_with_tc(None, no_tc, strict_tc)
     mod0a = xa_cmod_new()
     xcmo2 = ([o2, None, None, cflags] if (al_truthy(o2) or (not (cflags is None))) else None)
     mod0 = xa_cmod_upd(mod0a, _o2, xcmo2)
@@ -11572,15 +11813,21 @@ def xa_air_drv_join_errs(errs, acc):
         else:
             return xa_cat3(acc, "; ", s)
 
-# Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool) for AIR def reconstruction.
+# Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool/pvec/future/tup/opt) for AIR def reconstruction.
 def xa_air_type_code_to_sym(tc):
-    if ((tc is None) or al_equal(tc, 0) or al_equal(tc, "bool") or al_equal(tc, "pvec")):
+    if ((tc is None) or
+        al_equal(tc, 0) or
+        al_equal(tc, "bool") or
+        al_equal(tc, "pvec") or
+        al_equal(tc, "future")):
         return None
     elif al_equal(tc, 1):
         return sym("i64")
     elif stringp(tc):
         if (((al_len(tc) >= 7) and al_equal(al_sub(tc, 0, 7), "struct:")) or
-            ((al_len(tc) >= 4) and al_equal(al_sub(tc, 0, 4), "adt:"))):
+            ((al_len(tc) >= 4) and al_equal(al_sub(tc, 0, 4), "adt:")) or
+            ((al_len(tc) >= 5) and al_equal(al_sub(tc, 0, 4), "tup:")) or
+            ((al_len(tc) >= 5) and al_equal(al_sub(tc, 0, 4), "opt:"))):
             return None
         else:
             return string_to_symbol(tc)
@@ -11986,12 +12233,15 @@ def xa_air_shake_mod(mod, force_2, std_roots, keep_all_std_p):
 # Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 # !caps: (!jit !io !try)
 def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p):
-    return xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_cli_no_typecheck_p(), None)
+    no_tc = xa_cli_no_typecheck_p()
+    strict_tc = xa_cli_strict_types_p()
+    tc_mode = (raise_err("CLI error: --strict-types cannot be combined with --no-typecheck") if (al_truthy(no_tc) and al_truthy(strict_tc)) else (True if al_truthy(no_tc) else (sym("strict") if al_truthy(strict_tc) else None)))
+    return xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, None)
 
-# `xa-air-prep-cmod-opts` with an explicit `no-tc` instead of the process argv `--no-typecheck` (so it needs no `!io`)
-# and `pre-p` for forms whose user macros are already expanded: the warm daemon passes both per request.
+# `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
+# instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
 # !caps: (!jit !try)
-def xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, no_tc, pre_p):
+def xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p):
     cspec = xa_parse_caps_spec(caps_str)
     tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
     cflags0 = (
@@ -11999,7 +12249,9 @@ def xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_f
         if (al_truthy(contracts) or (not (cspec is None)) or (not (tfn is None)))
         else None
     )
-    cflags = xa_cflags_with_no_tc(cflags0, no_tc)
+    strict_tc = al_eq(tc_mode, sym("strict"))
+    no_tc = (al_bool((not al_truthy(strict_tc))) and al_bool((not (tc_mode is None))))
+    cflags = xa_cflags_with_tc(cflags0, no_tc, strict_tc)
     uforms = (forms if al_truthy(pre_p) else xa_expand_user_macros(forms))
     has_user_std = al_bool((not (xa_prep_user_std_defs(uforms, None) is None)))
     hmask = xa_air_needed_hook_mask(uforms, no_std_hooks_p, has_user_std)

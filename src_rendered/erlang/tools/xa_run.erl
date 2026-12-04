@@ -2228,7 +2228,10 @@ xar_compute_hint_key(Opts, Rp1, St1, Rp2, St2, Src, Mods) ->
     end,
     Tc = case al_truthy(al_map_get_or(Opts, "no-typecheck", nil)) of
         true -> "no-tc";
-        false -> "tc"
+        false -> case al_truthy(al_map_get_or(Opts, "strict-types", nil)) of
+            true -> "strict";
+            false -> "tc"
+        end
     end,
     Caps = al_map_get_or(Opts, "caps", nil),
     CapsK = case (Caps =:= nil orelse Caps =:= []) of
@@ -2302,7 +2305,10 @@ xar_compute_cache_key(Opts, ToolFp, Src, Mods) ->
     end,
     Tc = case al_truthy(al_map_get_or(Opts, "no-typecheck", nil)) of
         true -> "no-tc";
-        false -> "tc"
+        false -> case al_truthy(al_map_get_or(Opts, "strict-types", nil)) of
+            true -> "strict";
+            false -> "tc"
+        end
     end,
     Caps = al_map_get_or(Opts, "caps", nil),
     CapsK = case (Caps =:= nil orelse Caps =:= []) of
@@ -2600,7 +2606,10 @@ xar_build_alien_cmd(Cli, Compiler, LibDir, Opts, ScriptPath, OutBin) ->
     end,
     P3 = case al_truthy(al_map_get_or(Opts, "no-typecheck", nil)) of
         true -> (P2 ++ ["--no-typecheck"]);
-        false -> P2
+        false -> case al_truthy(al_map_get_or(Opts, "strict-types", nil)) of
+            true -> (P2 ++ ["--strict-types"]);
+            false -> P2
+        end
     end,
     Caps = al_map_get_or(Opts, "caps", nil),
     P4 = case (not (Caps =:= nil orelse Caps =:= [])) of
@@ -3201,9 +3210,10 @@ xar_print_help() ->
     print("  --build-only          Compile/fetch cached ELF binary and print its path (do not execute)"),
     print("  --no-cache            Bypass binary cache and compile into a private temp dir (also via ALIEN_SCRIPT_NO_CACHE=1)"),
     print("  --no-typecheck        Skip offline static type checking for faster script launch"),
+    print("  --strict-types        Require explicit type annotations on all top-level defs and reject implicit any"),
     print("  -O2, --O2, --o2       Compile script with -O2 optimization"),
     print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap"),
-    print("  --self-test           Run built-in 20-check self-test suite"),
+    print("  --self-test           Run built-in 21-check self-test suite"),
     print("  -h, --help            Print usage and exit 0"),
     0.
 
@@ -3255,35 +3265,38 @@ xar_parse_args_loop(Args, Opts) ->
                                 true -> xar_parse_args_loop(Rest, al_put(Opts, "no-cache", true));
                                 false -> case (A =:= "--no-typecheck") of
                                     true -> xar_parse_args_loop(Rest, al_put(Opts, "no-typecheck", true));
-                                    false -> case ((A =:= "-O2") orelse (A =:= "--o2") orelse (A =:= "--O2")) of
-                                        true -> xar_parse_args_loop(Rest, al_put(Opts, "o2", true));
-                                        false -> case (A =:= "--check-contracts") of
-                                            true -> xar_parse_args_loop(Rest, al_put(Opts, "check-contracts", true));
-                                            false -> case (A =:= "--fast") of
-                                                true -> xar_parse_args_loop(Rest, al_put(Opts, "fast", true));
-                                                false -> case (A =:= "--shake") of
-                                                    true -> xar_parse_args_loop(Rest, al_put(Opts, "shake", true));
-                                                    false -> case (A =:= "--caps") of
-                                                        true -> xar_take_caps(Rest, Opts);
-                                                        false -> case (A =:= "--lib-dir") of
-                                                            true -> xar_take_opt(A, Rest, Opts, "lib-dir");
-                                                            false -> case (A =:= "--compiler") of
-                                                                true -> xar_take_opt(A, Rest, Opts, "compiler");
-                                                                false -> case (A =:= "--cli") of
-                                                                    true -> xar_take_opt(A, Rest, Opts, "cli");
-                                                                    false -> case (A =:= "--cache-dir") of
-                                                                        true -> xar_take_opt(A, Rest, Opts, "cache-dir");
-                                                                        false -> case ((A =:= "--gc-size") orelse (A =:= "--gc-thresh")) of
-                                                                            true -> case (Rest =:= nil orelse Rest =:= []) of
-                                                                                true -> al_cons(nil, ("missing value for " ++ A));
-                                                                                false -> case (not al_truthy(xar_uint_str_p(al_car(Rest)))) of
-                                                                                    true -> al_cons(nil, ("invalid integer for " ++ A ++ ": " ++ al_car(Rest)));
-                                                                                    false -> xar_parse_args_loop(al_cdr(Rest), al_put(Opts, "gc-size", al_car(Rest)))
+                                    false -> case (A =:= "--strict-types") of
+                                        true -> xar_parse_args_loop(Rest, al_put(Opts, "strict-types", true));
+                                        false -> case ((A =:= "-O2") orelse (A =:= "--o2") orelse (A =:= "--O2")) of
+                                            true -> xar_parse_args_loop(Rest, al_put(Opts, "o2", true));
+                                            false -> case (A =:= "--check-contracts") of
+                                                true -> xar_parse_args_loop(Rest, al_put(Opts, "check-contracts", true));
+                                                false -> case (A =:= "--fast") of
+                                                    true -> xar_parse_args_loop(Rest, al_put(Opts, "fast", true));
+                                                    false -> case (A =:= "--shake") of
+                                                        true -> xar_parse_args_loop(Rest, al_put(Opts, "shake", true));
+                                                        false -> case (A =:= "--caps") of
+                                                            true -> xar_take_caps(Rest, Opts);
+                                                            false -> case (A =:= "--lib-dir") of
+                                                                true -> xar_take_opt(A, Rest, Opts, "lib-dir");
+                                                                false -> case (A =:= "--compiler") of
+                                                                    true -> xar_take_opt(A, Rest, Opts, "compiler");
+                                                                    false -> case (A =:= "--cli") of
+                                                                        true -> xar_take_opt(A, Rest, Opts, "cli");
+                                                                        false -> case (A =:= "--cache-dir") of
+                                                                            true -> xar_take_opt(A, Rest, Opts, "cache-dir");
+                                                                            false -> case ((A =:= "--gc-size") orelse (A =:= "--gc-thresh")) of
+                                                                                true -> case (Rest =:= nil orelse Rest =:= []) of
+                                                                                    true -> al_cons(nil, ("missing value for " ++ A));
+                                                                                    false -> case (not al_truthy(xar_uint_str_p(al_car(Rest)))) of
+                                                                                        true -> al_cons(nil, ("invalid integer for " ++ A ++ ": " ++ al_car(Rest)));
+                                                                                        false -> xar_parse_args_loop(al_cdr(Rest), al_put(Opts, "gc-size", al_car(Rest)))
+                                                                                    end
+                                                                                end;
+                                                                                false -> case al_truthy(xar_starts_with_dash_p(A)) of
+                                                                                    true -> al_cons(nil, ("unknown option: " ++ A));
+                                                                                    false -> al_cons(true, al_put(al_put(Opts, "script", A), "script-args", Rest))
                                                                                 end
-                                                                            end;
-                                                                            false -> case al_truthy(xar_starts_with_dash_p(A)) of
-                                                                                true -> al_cons(nil, ("unknown option: " ++ A));
-                                                                                false -> al_cons(true, al_put(al_put(Opts, "script", A), "script-args", Rest))
                                                                             end
                                                                         end
                                                                     end
@@ -3437,7 +3450,7 @@ xar_st_ino_nlink(Path) ->
         false -> ""
     end.
 
-%% Run self-test checks 15..20 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
+%% Run self-test checks 16..21 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
 % !caps: (!io !fs !exec !try)
 % -spec xar_st_run_audit_checks(string(), string(), string(), xar_strlist(), string(), string(), string(), list(integer())) -> list(integer()).
 xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript, St0) ->
@@ -3459,7 +3472,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     end,
     St15 = xar_st_record(
         Ok15,
-        "15. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
+        "16. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
         case al_truthy(Ok15) of
             true -> "5 over-mount cases verified";
             false -> "over-mount bypassed"
@@ -3539,7 +3552,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     end,
     St16 = xar_st_record(
         Ok16,
-        "16. cache fast path enforces nlink == 1 on sentinel/binary/sidecar",
+        "17. cache fast path enforces nlink == 1 on sentinel/binary/sidecar",
         case al_truthy(Ok16) of
             true -> "hardlinks rejected & replaced";
             false -> (In1 ++ " -> " ++ In2 ++ " -> " ++ In3 ++ " / " ++ Sh3 ++ " -> " ++ Sh4)
@@ -3570,7 +3583,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
         (xar_realpath(RpGoodCh) =:= RpDirC)),
     St17 = xar_st_record(
         Ok17,
-        "17. xar-realpath preserves trailing '/' on symlink targets",
+        "18. xar-realpath preserves trailing '/' on symlink targets",
         case al_truthy(Ok17) of
             true -> "file/ -> nil, dir/ -> dir";
             false -> "trailing-slash mismatch"
@@ -3582,7 +3595,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     Ok18 = (al_vec_get_or(R18, 0, 1) =:= 0),
     St18 = xar_st_record(
         Ok18,
-        "18. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)",
+        "19. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)",
         case al_truthy(Ok18) of
             true -> "CWD hijack & lib injection blocked";
             false -> ("rc=" ++ al_str(al_vec_get_or(R18, 0, -1)) ++ " " ++ al_vec_get_or(R18, 2, ""))
@@ -3594,7 +3607,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     Ok19 = (al_vec_get_or(R19, 0, 1) =:= 0),
     St19 = xar_st_record(
         Ok19,
-        "19. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)",
+        "20. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)",
         case al_truthy(Ok19) of
             true -> "same-size/mtime swap caused cache miss";
             false -> ("rc=" ++ al_str(al_vec_get_or(R19, 0, -1)))
@@ -3606,7 +3619,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     Ok20 = (al_vec_get_or(R20, 0, 1) =:= 0),
     St20 = xar_st_record(
         Ok20,
-        "20. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)",
+        "21. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)",
         case al_truthy(Ok20) of
             true -> "ALIEN_SCRIPT_PATH=UNSET";
             false -> ("rc=" ++ al_str(al_vec_get_or(R20, 0, -1)) ++ " " ++ al_vec_get_or(R20, 2, ""))
@@ -4288,6 +4301,69 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 end,
                 St13
             ),
+            StrictScript = xar_path_join(work, "strict_ok.aln"),
+            _W15 = write_file(StrictScript, "(def xa-cli-main () -> i64 !io (print \"strict-ok\") 0)\n"),
+            R15Cf = xar_st_exec((Base ++ ["--strict-types", "--no-typecheck", StrictScript])),
+            R15Run = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--strict-types", StrictScript])),
+            B15d = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--build-only", StrictScript])),
+            B15n = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--no-typecheck", "--build-only", StrictScript])),
+            B15s = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--strict-types", "--build-only", StrictScript])),
+            Bin15d = xar_strip_one_nl(al_vec_get_or(B15d, 1, "")),
+            Bin15n = xar_strip_one_nl(al_vec_get_or(B15n, 1, "")),
+            Bin15s = xar_strip_one_nl(al_vec_get_or(B15s, 1, "")),
+            Ok15s = case (not (al_vec_get_or(R15Cf, 0, 0) =:= 0)) of
+                true ->
+                    case al_truthy(xar_str_contains_p(
+                        al_vec_get_or(R15Cf, 2, ""),
+                        "--strict-types cannot be combined with --no-typecheck"
+                    )) of
+                        true ->
+                            case (al_vec_get_or(R15Run, 0, 1) =:= 0) of
+                                true ->
+                                    case (al_vec_get_or(R15Run, 1, "") =:= "strict-ok\n") of
+                                        true ->
+                                            case (al_vec_get_or(B15d, 0, 1) =:= 0) of
+                                                true ->
+                                                    case (al_vec_get_or(B15n, 0, 1) =:= 0) of
+                                                        true ->
+                                                            case (al_vec_get_or(B15s, 0, 1) =:= 0) of
+                                                                true ->
+                                                                    case al_truthy(xar_regular_file_p(Bin15d)) of
+                                                                        true ->
+                                                                            case al_truthy(xar_regular_file_p(Bin15n)) of
+                                                                                true ->
+                                                                                    case al_truthy(xar_regular_file_p(Bin15s)) of
+                                                                                        true ->
+                                                                                            ((not (Bin15s =:= Bin15d)) andalso (not (Bin15s =:= Bin15n)));
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            St15s = xar_st_record(
+                Ok15s,
+                "15. --strict-types flag parsing, --no-typecheck conflict, and distinct cache key",
+                case al_truthy(Ok15s) of
+                    true -> "3 distinct tc/no-tc/strict cache keys";
+                    false -> ("cf=" ++ al_str(al_vec_get_or(R15Cf, 0, -1)) ++ " run=" ++ al_str(al_vec_get_or(R15Run, 0, -1)))
+                end,
+                St14
+            ),
             StFinal = xar_st_run_audit_checks(
                 SelfExe,
                 CliAbs,
@@ -4296,7 +4372,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 work,
                 CacheDir,
                 xar_path_join(work, "fast_hello.aln"),
-                St14
+                St15s
             ),
             xar_rm_temp_dir(work),
             print(("alien-run self-test: " ++ al_str(al_vec_get_or(StFinal, 0, 0)) ++ " passed, " ++ al_str(al_vec_get_or(StFinal, 1, 1)) ++ " failed")),
@@ -4333,65 +4409,69 @@ xa_cli_main() ->
                         end,
                         Mnts = xar_load_mountinfo(),
                         xar_run_self_test(opts, SelfExe, SelfDir, Mnts);
-                        false -> case (al_truthy(al_map_get_or(opts, "build-only", nil)) andalso
-                            al_truthy(al_map_get_or(opts, "no-cache", nil))) of
-                            true -> xar_err("--build-only cannot be combined with --no-cache", 2);
-                            false -> case al_null(al_map_get_or(opts, "script", nil)) of
-                                true -> xar_err("missing <script.aln> (use --help for usage)", 2);
-                                false -> ScriptPath = al_map_get_or(opts, "script", ""),
-                                case ((al_len(ScriptPath) =:= 0) orelse al_truthy(xar_has_bad_ctrl_p(ScriptPath))) of
-                                    true -> xar_err("invalid script path", 1);
-                                    false -> case (not al_truthy(xar_regular_file_p(ScriptPath))) of
-                                        true -> xar_err(("script file not found or not a regular file: " ++ ScriptPath), 1);
-                                        false -> SelfDir_1 = xar_real_self_dir(Argv0),
-                                        ProcEnv = xar_load_proc_env(),
-                                        ProcSt = xar_load_proc_status(),
-                                        Mnts_1 = xar_load_mountinfo(),
-                                        xar_let_ok_with(
-                                            e(xar_err(e, 1)),
-                                            (cli(
-                                                xar_resolve_tool(
-                                                    al_map_get_or(opts, "cli", nil),
-                                                    SelfDir_1,
-                                                    ["alien"],
-                                                    "alien CLI",
-                                                    "--cli",
-                                                    Mnts_1
-                                                )
-                                            ))(compiler(
-                                                xar_resolve_tool(
-                                                    al_map_get_or(opts, "compiler", nil),
-                                                    SelfDir_1,
-                                                    ["alien-compiler", "xa_stage2"],
-                                                    "compiler",
-                                                    "--compiler",
-                                                    Mnts_1
-                                                )
-                                            )),
-                                            [begin
-                                                RepoRoot = xar_detect_repo_root(SelfDir_1, cli),
-                                                xar_let_ok_with(
-                                                    e(xar_err(e, 1)),
-                                                    (lib_dir(xar_resolve_lib_dir(al_map_get_or(opts, "lib-dir", nil), RepoRoot)))(),
-                                                    [begin
-                                                        EnvNoCache = (xar_getenv(ProcEnv, "ALIEN_SCRIPT_NO_CACHE") =:= "1"),
-                                                        NoCache = case al_map_get_or(opts, "no-cache", nil) of
-                                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                            _ ->
-                                                                case al_truthy(EnvNoCache) of
-                                                                    true ->
-                                                                        (not al_truthy(al_map_get_or(opts, "build-only", nil)));
-                                                                    false -> nil
-                                                                end
-                                                        end,
-                                                        case al_truthy(NoCache) of
-                                                            true -> xar_run_no_cache(opts, cli, compiler, 'lib-dir');
-                                                            false -> xar_run_cached(opts, cli, compiler, 'lib-dir', RepoRoot, ProcEnv, ProcSt, Mnts_1)
-                                                        end
-                                                    end]
-                                                )
-                                            end]
-                                        )
+                        false -> case (al_truthy(al_map_get_or(opts, "strict-types", nil)) andalso
+                            al_truthy(al_map_get_or(opts, "no-typecheck", nil))) of
+                            true -> xar_err("--strict-types cannot be combined with --no-typecheck", 2);
+                            false -> case (al_truthy(al_map_get_or(opts, "build-only", nil)) andalso
+                                al_truthy(al_map_get_or(opts, "no-cache", nil))) of
+                                true -> xar_err("--build-only cannot be combined with --no-cache", 2);
+                                false -> case al_null(al_map_get_or(opts, "script", nil)) of
+                                    true -> xar_err("missing <script.aln> (use --help for usage)", 2);
+                                    false -> ScriptPath = al_map_get_or(opts, "script", ""),
+                                    case ((al_len(ScriptPath) =:= 0) orelse al_truthy(xar_has_bad_ctrl_p(ScriptPath))) of
+                                        true -> xar_err("invalid script path", 1);
+                                        false -> case (not al_truthy(xar_regular_file_p(ScriptPath))) of
+                                            true -> xar_err(("script file not found or not a regular file: " ++ ScriptPath), 1);
+                                            false -> SelfDir_1 = xar_real_self_dir(Argv0),
+                                            ProcEnv = xar_load_proc_env(),
+                                            ProcSt = xar_load_proc_status(),
+                                            Mnts_1 = xar_load_mountinfo(),
+                                            xar_let_ok_with(
+                                                e(xar_err(e, 1)),
+                                                (cli(
+                                                    xar_resolve_tool(
+                                                        al_map_get_or(opts, "cli", nil),
+                                                        SelfDir_1,
+                                                        ["alien"],
+                                                        "alien CLI",
+                                                        "--cli",
+                                                        Mnts_1
+                                                    )
+                                                ))(compiler(
+                                                    xar_resolve_tool(
+                                                        al_map_get_or(opts, "compiler", nil),
+                                                        SelfDir_1,
+                                                        ["alien-compiler", "xa_stage2"],
+                                                        "compiler",
+                                                        "--compiler",
+                                                        Mnts_1
+                                                    )
+                                                )),
+                                                [begin
+                                                    RepoRoot = xar_detect_repo_root(SelfDir_1, cli),
+                                                    xar_let_ok_with(
+                                                        e(xar_err(e, 1)),
+                                                        (lib_dir(xar_resolve_lib_dir(al_map_get_or(opts, "lib-dir", nil), RepoRoot)))(),
+                                                        [begin
+                                                            EnvNoCache = (xar_getenv(ProcEnv, "ALIEN_SCRIPT_NO_CACHE") =:= "1"),
+                                                            NoCache = case al_map_get_or(opts, "no-cache", nil) of
+                                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                _ ->
+                                                                    case al_truthy(EnvNoCache) of
+                                                                        true ->
+                                                                            (not al_truthy(al_map_get_or(opts, "build-only", nil)));
+                                                                        false -> nil
+                                                                    end
+                                                            end,
+                                                            case al_truthy(NoCache) of
+                                                                true -> xar_run_no_cache(opts, cli, compiler, 'lib-dir');
+                                                                false -> xar_run_cached(opts, cli, compiler, 'lib-dir', RepoRoot, ProcEnv, ProcSt, Mnts_1)
+                                                            end
+                                                        end]
+                                                    )
+                                                end]
+                                            )
+                                        end
                                     end
                                 end
                             end

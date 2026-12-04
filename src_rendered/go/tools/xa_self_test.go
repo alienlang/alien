@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 653 fns, 0 structs | 316 effectful]
+// [Alien pure view (go) | 661 fns, 0 structs | 316 effectful]
 // effects: sys-exec=113, spawn=14, io=2
 package alien
 
@@ -1287,6 +1287,10 @@ func xatStage0VmNames() any {
 		"xa-try",
 		"xa-jit-sandbox",
 		"xa-jit-sandbox-stats",
+		"bytes-byte",
+		"bytes-u32",
+		"bytes-u64",
+		"bytes-concat",
 		"pmap",
 		"pmap-vec",
 		"pfold",
@@ -1377,24 +1381,57 @@ func xatIsTypeHead(hd any) any {
 	return alEq(hd, alSym("type"))
 }
 
-// Validate that a generic header tail is a proper list of distinct non-reserved symbol type parameters.
-func xatTparamsValidP(tps any, seen any) any {
+// Validate that a `!`-prefixed effect parameter has a non-empty suffix not colliding with builtin caps or unique bases.
+func xatEffParamValidP(nm any) any {
+	if ((alLen(nm) <= 1) || (!(alAt(nm, 0) == 33))) {
+		return nil
+	} else {
+		suf := alSub(nm, 1, alLen(nm))
+		return (!(alEqual(suf, "io") ||
+			alEqual(suf, "fs") ||
+			alEqual(suf, "fs-ro") ||
+			alEqual(suf, "fs-rw") ||
+			alEqual(suf, "net") ||
+			alEqual(suf, "exec") ||
+			alEqual(suf, "actors") ||
+			alEqual(suf, "jit") ||
+			alEqual(suf, "try") ||
+			alEqual(suf, "dyn") ||
+			alEqual(suf, "pure") ||
+			alEqual(suf, "vec") ||
+			alEqual(suf, "map") ||
+			alEqual(suf, "i64-vec") ||
+			alEqual(suf, "f64-vec") ||
+			alEqual(suf, "f32-vec") ||
+			alEqual(suf, "i32-vec") ||
+			alEqual(suf, "u8-vec")))
+	}
+}
+
+// Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters.
+func xatTparamsValidP(tps any, seen any, allowEff any) any {
 	if (tps == nil) {
 		return true
 	} else if (pairp(tps) && (!(alHead(tps) == nil)) && symbolp(alHead(tps))) {
 		nm := stringDowncase(alStr(alHead(tps)))
 		if (alEqual(nm, "t") || alHas(seen, nm)) {
 			return nil
+		} else if ((alLen(nm) > 0) && (alAt(nm, 0) == 33)) {
+			if (alTruthy(allowEff) && alTruthy(xatEffParamValidP(nm))) {
+				return xatTparamsValidP(alTail(tps), alPut(seen, nm, true), allowEff)
+			} else {
+				return nil
+			}
 		} else {
-			return xatTparamsValidP(alTail(tps), alPut(seen, nm, true))
+			return xatTparamsValidP(alTail(tps), alPut(seen, nm, true), allowEff)
 		}
 	} else {
 		return nil
 	}
 }
 
-// Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, or nil if invalid.
-func xatDefHdrSym(hdr any) any {
+// Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars when enabled.
+func xatHdrSym(hdr any, allowEff any) any {
 	if ((!(hdr == nil)) && symbolp(hdr) && (!(alEqual(stringDowncase(alStr(hdr)), "t")))) {
 		return hdr
 	} else if (pairp(hdr) &&
@@ -1402,11 +1439,21 @@ func xatDefHdrSym(hdr any) any {
 		symbolp(alHead(hdr)) &&
 		(!(alEqual(stringDowncase(alStr(alHead(hdr))), "t"))) &&
 		pairp(alTail(hdr)) &&
-		alTruthy(xatTparamsValidP(alTail(hdr), map[any]any{}))) {
+		alTruthy(xatTparamsValidP(alTail(hdr), map[any]any{}, allowEff))) {
 		return alHead(hdr)
 	} else {
 		return nil
 	}
+}
+
+// Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters.
+func xatDefHdrSym(hdr any) any {
+	return xatHdrSym(hdr, true)
+}
+
+// Extract the defined symbol from a `type`/`struct`/`data` header, rejecting `!`-prefixed parameters.
+func xatTypeHdrSym(hdr any) any {
+	return xatHdrSym(hdr, nil)
 }
 
 // Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
@@ -1466,6 +1513,10 @@ func xatIsTypeSpec(t0 any, tpset any, tdecls any) any {
 			alEqual(s, "bytes") ||
 			alEqual(s, "fn") ||
 			alEqual(s, "function") ||
+			alEqual(s, "?") ||
+			alEqual(s, "tuple") ||
+			alEqual(s, "future") ||
+			alEqual(s, "values") ||
 			alHas(tpset, s) ||
 			alHas(tdecls, s))
 	} else {
@@ -1548,6 +1599,44 @@ func xatLetBindSym(lhs any) any {
 	}
 }
 
+// Check whether a type annotation carries a `!` uniqueness prefix (symbol, string, or parameterized `(!vec T)`).
+func xatTypeIsUniqueP(typ any) any {
+	if symbolp(typ) {
+		s := alStr(typ)
+		return ((alLen(s) > 0) && (alAt(s, 0) == 33))
+	} else if stringp(typ) {
+		return ((alLen(typ) > 0) && (alAt(typ, 0) == 33))
+	} else if pairp(typ) {
+		hd := alHead(typ)
+		if symbolp(hd) {
+			s := alStr(hd)
+			return ((alLen(s) > 0) && (alAt(s, 0) == 33))
+		} else if stringp(hd) {
+			return ((alLen(hd) > 0) && (alAt(hd, 0) == 33))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Extract the bound variable symbol from a bare `x` or typed `(x Type)` lambda/bind spec, rejecting `!` unique types.
+func xatLamBindSym(spec any) any {
+	if ((!(spec == nil)) && symbolp(spec)) {
+		return spec
+	} else if (pairp(spec) &&
+		(!(alHead(spec) == nil)) &&
+		symbolp(alHead(spec)) &&
+		pairp(alTail(spec)) &&
+		(alTail(alTail(spec)) == nil) &&
+		(!alTruthy(xatTypeIsUniqueP(alHead(alTail(spec)))))) {
+		return alHead(spec)
+	} else {
+		return nil
+	}
+}
+
 // Strip an optional `-> ReturnType` annotation from a `lambda` body form list.
 func xatLambdaBody(rest any) any {
 	if (pairp(rest) &&
@@ -1580,6 +1669,22 @@ func xatStripContracts(rest any) any {
 	}
 }
 
+// Verify every element of a parenthesized capability clause is a `!`-prefixed symbol in a proper list.
+func xatEffListP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) &&
+		symbolp(alHead(xs)) &&
+		alTruthy(func() any {
+			s := alStr(alHead(xs))
+			return ((alLen(s) > 0) && (alAt(s, 0) == 33))
+		}())) {
+		return xatEffListP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
 // Strip an optional `!cap` or `(!cap ...)` annotation before auditing a function body.
 func xatStripCap(rest any) any {
 	if (pairp(rest) && pairp(alTail(rest))) {
@@ -1590,12 +1695,7 @@ func xatStripCap(rest any) any {
 				return ((alLen(s) > 0) && (alAt(s, 0) == 33))
 			}())) {
 			return alTail(rest)
-		} else if (pairp(c0) &&
-			symbolp(alHead(c0)) &&
-			alTruthy(func() any {
-				s := alStr(alHead(c0))
-				return ((alLen(s) > 0) && (alAt(s, 0) == 33))
-			}())) {
+		} else if (pairp(c0) && alTruthy(xatEffListP(c0))) {
 			return alTail(rest)
 		} else {
 			return rest
@@ -1640,7 +1740,7 @@ func xatCollectAritiesLoop(forms any, arities any, names any, tdecls any) (any, 
 					return xatCollectAritiesLoop(alTail(forms), arities, names, tdecls)
 				}
 			} else if (alTruthy(xatIsStructHead(alHead(f))) && pairp(alTail(f))) {
-				hsym := xatDefHdrSym(alHead(alTail(f)))
+				hsym := xatTypeHdrSym(alHead(alTail(f)))
 				if (!(hsym == nil)) {
 					nstr := stringDowncase(alStr(hsym))
 					tpset := xatHdrTparamsMap(alHead(alTail(f)))
@@ -1674,14 +1774,14 @@ func xatCollectTypeNamesLoop(forms any, acc any) any {
 				pairp(alTail(f)) &&
 				pairp(alTail(alTail(f))) &&
 				(alTail(alTail(alTail(f))) == nil)) {
-				hsym := xatDefHdrSym(alHead(alTail(f)))
+				hsym := xatTypeHdrSym(alHead(alTail(f)))
 				if (!(hsym == nil)) {
 					return xatCollectTypeNamesLoop(alTail(forms), alCons(stringDowncase(alStr(hsym)), acc))
 				} else {
 					return xatCollectTypeNamesLoop(alTail(forms), acc)
 				}
 			} else if (alTruthy(xatIsStructHead(alHead(f))) && pairp(alTail(f))) {
-				hsym := xatDefHdrSym(alHead(alTail(f)))
+				hsym := xatTypeHdrSym(alHead(alTail(f)))
 				if (!(hsym == nil)) {
 					return xatCollectTypeNamesLoop(alTail(forms), alCons(stringDowncase(alStr(hsym)), acc))
 				} else {
@@ -1814,16 +1914,45 @@ func xatAuditCasePush(cls any, bmap any, stk any) any {
 	}
 }
 
-// Validate and bind target variable names of a `mv-let`/`bind` form.
-func xatAuditMvVars(vars any, bmap any, fn any, issues any) any {
+// Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope.
+func xatAuditLamParams(params any, bmap any, seen any, fn any, issues any) any {
+	if (params == nil) {
+		return alValues(bmap, issues)
+	} else if (pairp(params) == nil) {
+		return alValues(bmap, alCons(alCat(fn, ":bad_lambda"), issues))
+	} else {
+		ps := xatLamBindSym(alHead(params))
+		if (ps == nil) {
+			return xatAuditLamParams(alTail(params), bmap, seen, fn, alCons(alCat(fn, ":bad_lambda"), issues))
+		} else {
+			pnm := alStr(ps)
+			if alHas(seen, pnm) {
+				return xatAuditLamParams(alTail(params), bmap, seen, fn, alCons(alCat(fn, ":bad_lambda"), issues))
+			} else {
+				return xatAuditLamParams(alTail(params), alPut(bmap, pnm, true), alPut(seen, pnm, true), fn, issues)
+			}
+		}
+	}
+}
+
+// Validate and bind bare or typed `(var Type)` target variable names of a `mv-let`/`bind` form.
+func xatAuditMvVars(vars any, bmap any, seen any, fn any, issues any) any {
 	if (vars == nil) {
 		return alValues(bmap, issues)
 	} else if (pairp(vars) == nil) {
 		return alValues(bmap, alCons(alCat(fn, ":bad_mv_let"), issues))
-	} else if (symbolp(alHead(vars)) == nil) {
-		return xatAuditMvVars(alTail(vars), bmap, fn, alCons(alCat(fn, ":bad_mv_let"), issues))
 	} else {
-		return xatAuditMvVars(alTail(vars), alPut(bmap, alStr(alHead(vars)), true), fn, issues)
+		vs := xatLamBindSym(alHead(vars))
+		if (vs == nil) {
+			return xatAuditMvVars(alTail(vars), bmap, seen, fn, alCons(alCat(fn, ":bad_mv_let"), issues))
+		} else {
+			vnm := alStr(vs)
+			if alHas(seen, vnm) {
+				return xatAuditMvVars(alTail(vars), bmap, seen, fn, alCons(alCat(fn, ":bad_mv_let"), issues))
+			} else {
+				return xatAuditMvVars(alTail(vars), alPut(bmap, vnm, true), alPut(seen, vnm, true), fn, issues)
+			}
+		}
 	}
 }
 
@@ -2057,7 +2186,7 @@ func xatAuditWalk(fn any, stk any, arities any, builtins any, specials any, issu
 						(!alTruthy(xatProperListP(alTail(alTail(args)))))) {
 						return xatAuditWalk(fn, rem, arities, builtins, specials, alCons(alCat(fn, ":bad_mv_let"), issues))
 					} else {
-						nb, iss1 := xatAuditMvVars(alHead(args), bound, fn, issues)
+						nb, iss1 := xatAuditMvVars(alHead(args), bound, map[any]any{}, fn, issues)
 						return xatAuditWalk(
 							fn,
 							alCons(alCons(alHead(alTail(args)), bound), xatPushSameBound(alTail(alTail(args)), nb, rem)),
@@ -2073,15 +2202,25 @@ func xatAuditWalk(fn any, stk any, arities any, builtins any, specials any, issu
 						(!alTruthy(xatProperListP(alTail(args))))) {
 						return xatAuditWalk(fn, rem, arities, builtins, specials, alCons(alCat(fn, ":bad_lambda"), issues))
 					} else {
-						nb, iss1 := xatAuditParams(alHead(args), bound, fn, issues)
-						return xatAuditWalk(
-							fn,
-							xatPushSameBound(xatLambdaBody(alTail(args)), nb, rem),
-							arities,
-							builtins,
-							specials,
-							iss1,
-						)
+						nb, iss1 := xatAuditLamParams(alHead(args), bound, map[any]any{}, fn, issues)
+						rest := alTail(args)
+						hasArrow := (pairp(rest) &&
+							symbolp(alHead(rest)) &&
+							alEqual(alStr(alHead(rest)), "->") &&
+							pairp(alTail(rest)))
+						if (alTruthy(hasArrow) &&
+							((pairp(alTail(alTail(rest))) == nil) || alTruthy(xatTypeIsUniqueP(alHead(alTail(rest)))))) {
+							return xatAuditWalk(fn, rem, arities, builtins, specials, alCons(alCat(fn, ":bad_lambda"), iss1))
+						} else {
+							return xatAuditWalk(
+								fn,
+								xatPushSameBound(xatLambdaBody(rest), nb, rem),
+								arities,
+								builtins,
+								specials,
+								iss1,
+							)
+						}
 					}
 				} else if alEqual(h, "cond") {
 					return xatAuditWalk(fn, xatAuditCondPush(args, bound, rem), arities, builtins, specials, issues)
@@ -2163,10 +2302,22 @@ func xatStaticAuditLoop(forms any, arities any, builtins any, specials any, issu
 				if (pairp(alTail(f)) &&
 					pairp(alTail(alTail(f))) &&
 					(alTail(alTail(alTail(f))) == nil) &&
-					(!(xatDefHdrSym(alHead(alTail(f))) == nil))) {
+					(!(xatTypeHdrSym(alHead(alTail(f))) == nil))) {
 					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, issues)
 				} else {
 					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, alCons("type:bad_decl", issues))
+				}
+			} else if alTruthy(xatIsStructHead(alHead(f))) {
+				if (pairp(alTail(f)) && (!(xatTypeHdrSym(alHead(alTail(f))) == nil))) {
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, issues)
+				} else {
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, alCons("struct:bad_hdr", issues))
+				}
+			} else if alEq(alHead(f), alSym("data")) {
+				if (pairp(alTail(f)) && (!(xatTypeHdrSym(alHead(alTail(f))) == nil))) {
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, issues)
+				} else {
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, alCons("data:bad_hdr", issues))
 				}
 			} else {
 				return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, issues)
@@ -2742,6 +2893,63 @@ func xatPhase0Wave12Selfcheck() any {
 	}
 }
 
+// Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
+func xatPhase0T7Selfcheck() any {
+	okSrc := alCat("(type xa-OptInt (? i64))\n", "(type xa-PairIS (tuple i64 str))\n", "(type xa-FutInt (future i64))\n", "(type xa-MvIS (values i64 str))\n", "(struct xa-s-opt (v ?))\n", "(struct xa-s-tup (v tuple))\n", "(struct xa-s-fut (v future))\n", "(struct xa-s-val (v values))\n", "(def (xa-t7-poly a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x))\n", "(def (xa-t7-poly2 a !e) ((x a) (f (fn (a) a !e))) -> a (!io !e) (funcall f x))\n", "(def xa-t7-tail-bind ((x i64)) -> i64\n", "  (if (fx<= x 0) 0 (bind ((a i64)) (values (fx- x 1)) (xa-t7-tail-bind a))))\n", "(def xa-t7-use ((o (? i64)) (p (tuple i64 str)) (fut (future i64))) -> (values i64 str)\n", "  (let ((inc (lambda ((n i64) d) -> i64 (+ n d)))\n", "        (so (make-xa-s-opt o))\n", "        (st (make-xa-s-tup p))\n", "        (sf (make-xa-s-fut fut))\n", "        (sv (make-xa-s-val (values 1 2))))\n", "    (bind ((a i64) (b str)) (values (funcall inc (if (null o) 0 o) (at p 0)) (at p 1))\n", "      (mv-let ((k i64) s) (values (+ a (force fut)) b)\n", "        (let ((_keep (list so st sf sv)))\n", "          (values (xa-t7-poly k inc) s))))))\n")
+	okForms := xaStdParseLisp(okSrc)
+	okTnames := xatCollectTypeNamesLoop(okForms, nil)
+	okTdecls := xatMapPutList(map[any]any{}, okTnames)
+	badTrForms := xaStdParseLisp(alCat("(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n", "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n", "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n"))
+	badStForms := xaStdParseLisp(alCat("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n", "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n", "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n", "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n", "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n", "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n", "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n", "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n", "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n", "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n", "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n", "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n", "(type (xa-t7-bad-te !e) i64)\n", "(struct (xa-t7-bad-se !e) (x i64))\n", "(data (xa-t7-bad-de !e) (xa-c i64))\n"))
+	badCapForms := xaStdParseLisp("(def (xa-t7-bad-cap !io) ((x i64)) x)\n")
+	badUniqForms := xaStdParseLisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n")
+	badEmptyForms := xaStdParseLisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n")
+	okAr, okNames := xatCollectAritiesLoop(okForms, map[any]any{}, nil, okTdecls)
+	bsAr, _bsNames := xatCollectAritiesLoop(badStForms, map[any]any{}, nil, map[any]any{})
+	okIss := xatStaticAudit(okForms, okAr)
+	okTr := xatAuditTailRec(okForms)
+	okNs := xatAppendList(xatCheckNsLoop(okNames, nil), xatCheckTypeNsLoop(okTnames, nil))
+	btr := xatAuditTailRec(badTrForms)
+	bst := xatStaticAudit(badStForms, bsAr)
+	bcap := xatStaticAudit(badCapForms, map[any]any{})
+	buniq := xatStaticAudit(badUniqForms, map[any]any{})
+	bemp := xatStaticAudit(badEmptyForms, map[any]any{})
+	if (!(okIss == nil)) {
+		return alCat("t7 positive static issues: ", stringJoin(okIss, ", "))
+	} else if (!(okTr == nil)) {
+		return alCat("t7 positive false non-tail: ", alHead(okTr))
+	} else if (!(okNs == nil)) {
+		return alCat("t7 positive false ns: ", alHead(okNs))
+	} else if ((member("xa-t7-nt-lam", btr) == nil) ||
+		(member("xa-t7-nt-bind1", btr) == nil) ||
+		(member("xa-t7-nt-bind2", btr) == nil)) {
+		return "t7 missed non-tail self-rec in typed lambda or bind"
+	} else if ((member("xa-t7-ub-lam:unbound:z", bst) == nil) ||
+		(member("xa-t7-ub-bind:unbound:w", bst) == nil) ||
+		(member("xa-t7-bad-cl:unbound:missing-v", bst) == nil)) {
+		return "t7 missed unbound var in typed lambda, bind, or malformed cap list"
+	} else if ((member("xa-t7-bad-lu:bad_lambda", bst) == nil) ||
+		(member("xa-t7-bad-lup:bad_lambda", bst) == nil) ||
+		(member("xa-t7-bad-lus:bad_lambda", bst) == nil) ||
+		(member("xa-t7-bad-lret:bad_lambda", bst) == nil) ||
+		(member("xa-t7-bad-ldup:bad_lambda", bst) == nil) ||
+		(member("xa-t7-bad-lnb:bad_lambda", bst) == nil) ||
+		(member("xa-t7-bad-bu:bad_mv_let", bst) == nil) ||
+		(member("xa-t7-bad-bus:bad_mv_let", bst) == nil) ||
+		(member("xa-t7-bad-bd:bad_mv_let", bst) == nil)) {
+		return "t7 missed invalid typed lambda or bind form"
+	} else if ((member("def:bad_hdr", bcap) == nil) ||
+		(member("def:bad_hdr", buniq) == nil) ||
+		(member("def:bad_hdr", bemp) == nil) ||
+		(member("type:bad_decl", bst) == nil) ||
+		(member("struct:bad_hdr", bst) == nil) ||
+		(member("data:bad_hdr", bst) == nil)) {
+		return "t7 missed invalid effect/type parameter header"
+	} else {
+		return nil
+	}
+}
+
 // Phase 0: verify 34-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 // !caps: (!io !fs-ro !exec)
 func xatRunPhase0(cfg any) any {
@@ -2810,11 +3018,14 @@ func xatRunPhase0(cfg any) any {
 					sibMap, fcnt := xatScanSiblingsLoop(toolsDir, entries, map[any]any{}, 0)
 					dups := xatFindCollisionsLoop(names, sibMap, nil)
 					w12Sc := xatPhase0Wave12Selfcheck()
+					t7Sc := xatPhase0T7Selfcheck()
 					ms := xatMsSince(t0)
 					if (!(dups == nil)) {
 						return alCat("Phase 0 tools/src name collision: ", alHead(dups))
 					} else if (!(w12Sc == nil)) {
 						return alCat("Phase 0 Wave 1+2 auditor self-check: ", w12Sc)
+					} else if (!(t7Sc == nil)) {
+						return alCat("Phase 0 Wave T7 auditor self-check: ", t7Sc)
 					} else if (!(xatObjdumpSelfcheck() == nil)) {
 						return alCat("Phase 0 objdump sanity self-check: ", xatObjdumpSelfcheck())
 					} else if (!(xatCheckStdEmbedParity(dir) == nil)) {
@@ -16633,7 +16844,7 @@ func xatCheckP16a(cliBin any, comp any, td any) any {
 						"p16a_rej_lam",
 						"(def f () (lambda ((v !vec)) (at v 0)))\n",
 						nil,
-						[]any{"typed parameters are not supported"},
+						[]any{"not supported in lambda/bind"},
 						"Phase16A-rej-lambda-uniq",
 					},
 				},

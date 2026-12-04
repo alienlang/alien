@@ -51,6 +51,7 @@ xa_air_rt_w2s_data() ->
         [data, "rt_d_w2s_iso_self_exe", "string", "/proc/self/exe"],
         [data, "rt_d_w2s_iso_worker_flag", "string", "--sandbox-worker"],
         [data, "rt_d_w2s_iso_notc_flag", "string", "--no-typecheck"],
+        [data, "rt_d_w2s_iso_strict_flag", "string", "--strict-types"],
         [data, "rt_d_w2s_iso_dashdash", "string", "--"],
         [data, "rt_d_w2s_iso_f_call", "string", "--call"],
         [data, "rt_d_w2s_iso_f_args", "string", "--args"],
@@ -5150,7 +5151,7 @@ xa_air_rt_w2s_iso_routines() ->
                                                     [
                                                         'let',
                                                         [
-                                                            [av_exec, ptr, [alloca, 32]],
+                                                            [av_exec, ptr, [alloca, 40]],
                                                             [ev_exec, ptr, [alloca, 8]],
                                                             [notc, i64, 0],
                                                             [argc, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_argc"]], 0]],
@@ -5180,7 +5181,16 @@ xa_air_rt_w2s_iso_routines() ->
                                                                         [call, "rt_w2s_cstr_eq", ap, ['+', ['-', ['val->i64', [data, "rt_d_w2s_iso_notc_flag"]], 2], 16]],
                                                                         0
                                                                     ],
-                                                                    [progn, ['set!', notc, 1], [break]]
+                                                                    [progn, ['set!', notc, ['or', notc, 1]], ['set!', ai, ['+', ai, 1]], [continue]]
+                                                                ],
+                                                                [
+                                                                    'if',
+                                                                    [
+                                                                        '!=',
+                                                                        [call, "rt_w2s_cstr_eq", ap, ['+', ['-', ['val->i64', [data, "rt_d_w2s_iso_strict_flag"]], 2], 16]],
+                                                                        0
+                                                                    ],
+                                                                    [progn, ['set!', notc, ['or', notc, 2]], ['set!', ai, ['+', ai, 1]], [continue]]
                                                                 ],
                                                                 [
                                                                     'if',
@@ -5301,13 +5311,32 @@ xa_air_rt_w2s_iso_routines() ->
                                                         [store, i64, av_exec, 8, ['+', ['-', ['val->i64', [data, "rt_d_w2s_iso_worker_flag"]], 2], 16]],
                                                         [
                                                             'if',
-                                                            ['!=', notc, 0],
+                                                            ['==', notc, 3],
                                                             [
                                                                 progn,
                                                                 [store, i64, av_exec, 16, ['+', ['-', ['val->i64', [data, "rt_d_w2s_iso_notc_flag"]], 2], 16]],
-                                                                [store, i64, av_exec, 24, 0]
+                                                                [store, i64, av_exec, 24, ['+', ['-', ['val->i64', [data, "rt_d_w2s_iso_strict_flag"]], 2], 16]],
+                                                                [store, i64, av_exec, 32, 0]
                                                             ],
-                                                            [store, i64, av_exec, 16, 0]
+                                                            [
+                                                                'if',
+                                                                ['==', notc, 1],
+                                                                [
+                                                                    progn,
+                                                                    [store, i64, av_exec, 16, ['+', ['-', ['val->i64', [data, "rt_d_w2s_iso_notc_flag"]], 2], 16]],
+                                                                    [store, i64, av_exec, 24, 0]
+                                                                ],
+                                                                [
+                                                                    'if',
+                                                                    ['==', notc, 2],
+                                                                    [
+                                                                        progn,
+                                                                        [store, i64, av_exec, 16, ['+', ['-', ['val->i64', [data, "rt_d_w2s_iso_strict_flag"]], 2], 16]],
+                                                                        [store, i64, av_exec, 24, 0]
+                                                                    ],
+                                                                    [store, i64, av_exec, 16, 0]
+                                                                ]
+                                                            ]
                                                         ],
                                                         [store, i64, ev_exec, 0, 0],
                                                         ['sys-void', execve, [load, i64, av_exec, 0], ['ptr->i64', av_exec], ['ptr->i64', ev_exec]],

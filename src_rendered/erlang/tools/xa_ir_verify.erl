@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 400 fns, 0 structs | 57 effectful]
+% [Alien pure view (erlang) | 400 fns, 0 structs | 60 effectful]
 % effects: sys-exec=5, spawn=1
 -module(alien_mod).
 -export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/3, xav_rslots_merge/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/5, xav_index_fn/1, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_taint_store_loop/5, xav_taint_store_range/4, xav_uninit_range_loop/4, xav_uninit_below_window/5, xav_uninit_read_p/3, xav_hi/1, xav_hi_set/2, xav_rslots_bad_loop/5, xav_rslots_bad_p/4, xav_count_store/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_fx_guard_edge/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms_rt/2, xav_verify_ir_forms/1, xav_verify_ir_file_rt/2, xav_verify_ir_file/1, xav_verify_lisp_opt_rt/6, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_sizes_only/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_cases/5, xav_run_neg_tests_rt_loop/5, xav_print_lines/1, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_write_cmp_i_reg/1, xav_write_n20_reg/1, xav_write_n22_reg/1, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/7, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_make_edges_fx/8, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form_rt/2, xav_verify_air_form/1, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_rt_loop/5, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_leg_pos/5, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/3, xav_collect_air_reg_n22/5, xav_run_air_suite_jobs/4, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_run_air_suite/3, xav_run_self_test/4, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
@@ -117,12 +117,12 @@ xav_neg_framed(Name, Noalloc, FnName, Nslots, Body) ->
     (['xav-neg-case'] ++ [Name] ++ [Noalloc] ++ [[list, 0, FnName]] ++ [[list, 18, 5]] ++ [[list, 1, 5, 4]] ++ [[list, 20, Nslots]] ++ [[list, 18, 3]] ++ [[list, 18, 14]] ++ [[list, 18, 15]] ++ Body ++ [[list, 2, 15, 5, -32]] ++ [[list, 2, 14, 5, -24]] ++ [[list, 2, 3, 5, -16]] ++ [[list, 1, 4, 5]] ++ [[list, 19, 5]] ++ [[list, 21]]).
 
 %% Return a 2-value failure tuple for xav-bind-ok error-chaining.
-% -spec xav_fail2(string()) -> any().
+% -spec xav_fail2(string()) -> {boolean(), string()}.
 xav_fail2(Msg) ->
     {values, nil, Msg}.
 
 %% Return a 3-value failure tuple for xav-bind-ok error-chaining.
-% -spec xav_fail3(string()) -> any().
+% -spec xav_fail3(string()) -> {boolean(), any(), string()}.
 xav_fail3(Msg) ->
     {values, nil, nil, Msg}.
 
@@ -175,8 +175,9 @@ xav_rev_append(Rxs, Tail) ->
 xav_append_fast(Xs, Ys) ->
     xav_rev_append(lists:reverse(Xs), Ys).
 
-%% Return true if every element of a list satisfies a checked predicate.
-% -spec xav_list_all_p(xai_pred(A), list(A)) -> boolean().
+%% Return true if every element of a list satisfies an effect-polymorphic predicate.
+% !caps: !e
+% -spec xav_list_all_p(fun((A) -> boolean()), list(A)) -> boolean().
 xav_list_all_p(Pred, Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -186,8 +187,9 @@ xav_list_all_p(Pred, Xs) ->
         end
     end.
 
-%% Return true if any element of a list satisfies a checked predicate.
-% -spec xav_list_any_p(xai_pred(A), list(A)) -> boolean().
+%% Return true if any element of a list satisfies an effect-polymorphic predicate.
+% !caps: !e
+% -spec xav_list_any_p(fun((A) -> boolean()), list(A)) -> boolean().
 xav_list_any_p(Pred, Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -197,7 +199,8 @@ xav_list_any_p(Pred, Xs) ->
         end
     end.
 
-%% Left-fold a list using a checked accumulator step function.
+%% Left-fold a list using an effect-polymorphic accumulator step function.
+% !caps: !e
 % -spec xav_list_fold(fun((B, A) -> B), B, list(A)) -> B.
 xav_list_fold(F, Acc, Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -442,7 +445,7 @@ xav_executable_p(Path) ->
 
 %% Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
 % !caps: (!fs-ro !exec)
-% -spec xav_resolve_tool(string()) -> any().
+% -spec xav_resolve_tool(string()) -> string() | nil.
 xav_resolve_tool(Name) ->
     case al_truthy(xav_executable_p(("/usr/bin/" ++ Name))) of
         true -> ("/usr/bin/" ++ Name);
@@ -481,6 +484,7 @@ xav_mktemp_dir() ->
 
 %% Recursively delete an absolute scratch directory after verification completes.
 % !caps: !exec
+% -spec xav_rm_rf(string() | nil) -> any().
 xav_rm_rf(Td) ->
     case ((not (Td =:= nil orelse Td =:= [])) andalso (al_len(Td) > 0) andalso (al_at(Td, 0) =:= 47)) of
         true -> sys_exec(["/bin/rm", "-rf", "--", Td], "");
@@ -489,7 +493,7 @@ xav_rm_rf(Td) ->
 
 %% Run a subprocess via sys-exec and flag signal crashes or non-zero exits with truncated diagnostics.
 % !caps: !exec
-% -spec xav_run_cmd(xai_str_list(), string()) -> any().
+% -spec xav_run_cmd(xai_str_list(), string()) -> {boolean(), string()}.
 xav_run_cmd(Argv, Label) ->
     Res = sys_exec(Argv, ""),
     Rc = al_nth(0, Res),
@@ -780,7 +784,7 @@ xav_scan_str_fast(S, Start, N) ->
     end.
 
 %% Parse a short decimal integer slice directly into a fixnum without intermediate substrings.
-% -spec xav_scan_fixnum(string(), integer(), integer(), integer()) -> any().
+% -spec xav_scan_fixnum(string(), integer(), integer(), integer()) -> integer() | nil.
 xav_scan_fixnum(S, Idx, End, Acc) ->
     case (Idx >= End) of
         true -> Acc;
@@ -793,7 +797,7 @@ xav_scan_fixnum(S, Idx, End, Acc) ->
     end.
 
 %% Intern a symbol slice case-insensitively using a slice-keyed cache to avoid duplicate allocations.
-% -spec xav_intern_sym(string(), integer(), integer(), xai_sym_cache()) -> any().
+% -spec xav_intern_sym(string(), integer(), integer(), xai_sym_cache()) -> {atom(), xai_sym_cache()}.
 xav_intern_sym(S, Idx, End, Symtab) ->
     Sl = al_sub(S, Idx, End),
     Hit = maps:get(Sl, Symtab, nil),
@@ -806,7 +810,7 @@ xav_intern_sym(S, Idx, End, Symtab) ->
     end.
 
 %% Decode an unquoted S-expression atom slice into a fixnum, bigint, nil, t, or interned symbol.
-% -spec xav_parse_atom_slice(string(), integer(), integer(), xai_sym_cache()) -> any().
+% -spec xav_parse_atom_slice(string(), integer(), integer(), xai_sym_cache()) -> {any(), xai_sym_cache()}.
 xav_parse_atom_slice(S, Idx, End, Symtab) ->
     Nlen = al_wrap((End - Idx)),
     C0 = al_at(S, Idx),
@@ -1524,7 +1528,7 @@ xav_norm_callee_fn(Lbl) ->
     end.
 
 %% Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-% -spec xav_call_clobber_masks(any(), list(), xai_str_int_map()) -> any().
+% -spec xav_call_clobber_masks(any(), list(), xai_str_int_map()) -> {integer(), integer(), integer(), integer()}.
 xav_call_clobber_masks(Lbl, RtTbls, FnMvMin) ->
     RaxOnly = al_nth(1, RtTbls),
     CcaSet = al_nth(2, RtTbls),
@@ -2166,7 +2170,7 @@ xav_min_tail_mv_loop(Tcs, Cur, Acc) ->
     end.
 
 %% Run one relaxation pass propagating minimum MV return counts across interprocedural tail calls.
-% -spec xav_mv_fixpt_pass(xai_str_list(), #{string() => {integer(), xai_str_list()}}, xai_str_int_map(), boolean()) -> any().
+% -spec xav_mv_fixpt_pass(xai_str_list(), #{string() => {integer(), xai_str_list()}}, xai_str_int_map(), boolean()) -> {xai_str_int_map(), boolean()}.
 xav_mv_fixpt_pass(Names, Info, Cur, Changed) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> {values, Cur, Changed};
@@ -7958,7 +7962,7 @@ xav_air_init_fp_ty(Ps, M) ->
     xav_list_fold(fun(Acc, P) -> al_put(Acc, al_car(P), al_cdr(P)) end, M, Ps).
 
 %% Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails.
-% -spec xav_air_scan_mod_items(any(), list(), xai_str_set()) -> any().
+% -spec xav_air_scan_mod_items(any(), list(), xai_str_set()) -> {boolean(), list(), xai_str_set(), string() | nil}.
 xav_air_scan_mod_items(Items, Fns, FnEffMap) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> {values, true, lists:reverse(Fns), FnEffMap, nil};
@@ -8000,7 +8004,7 @@ xav_air_scan_mod_items(Items, Fns, FnEffMap) ->
     end.
 
 %% Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions.
-% -spec xav_air_verify_fns_loop(list(), xai_str_set(), integer()) -> any().
+% -spec xav_air_verify_fns_loop(list(), xai_str_set(), integer()) -> {boolean(), string(), integer()}.
 xav_air_verify_fns_loop(Fns, FnEffMap, Cnt) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> {values, true, "OK", Cnt};
@@ -8666,7 +8670,7 @@ xav_amir_st_eq_p(S1, S2) ->
     end.
 
 %% Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
-% -spec xav_amir_st_merge(list(), list(), string(), integer()) -> any().
+% -spec xav_amir_st_merge(list(), list(), string(), integer()) -> {boolean(), any()}.
 xav_amir_st_merge(Old, New, FnName, Blk) ->
     Rsp1 = al_nth(0, Old),
     Rsp2 = al_nth(0, New),
@@ -10441,7 +10445,7 @@ xav_verify_air_form(Form) ->
 
 %% Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables.
 % !caps: (!fs-ro !try)
-% -spec xav_verify_air_file_rt(string(), list()) -> any().
+% -spec xav_verify_air_file_rt(string(), list()) -> {boolean(), string(), integer(), integer(), integer()}.
 xav_verify_air_file_rt(AirPath, RtTbls) ->
     case (not al_truthy(xav_file_exists_p(AirPath))) of
         true -> {values, nil, ("AIR file not found: " ++ AirPath), 0, 0, 0};
@@ -10465,7 +10469,7 @@ xav_verify_air_file_rt(AirPath, RtTbls) ->
 
 %% Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
 % !caps: (!fs-ro !try)
-% -spec xav_verify_air_file(string()) -> any().
+% -spec xav_verify_air_file(string()) -> {boolean(), string(), integer(), integer(), integer()}.
 xav_verify_air_file(AirPath) ->
     xav_verify_air_file_rt(AirPath, xav_make_rt_tables()).
 
@@ -11237,7 +11241,7 @@ xav_st_run_one_raw(Job, Comp, Td, RtTbls, Verbose) ->
 
 %% Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
 % !caps: (!fs !exec !try)
-% -spec xav_st_run_one(any(), string(), string(), list(), any()) -> any().
+% -spec xav_st_run_one(any(), string(), string(), list(), any()) -> list().
 xav_st_run_one(Job, Comp, Td, RtTbls, Verbose) ->
     Kind = al_at(Job, 0),
     Tr = al_try(fun() -> xav_st_run_one_raw(Job, Comp, Td, RtTbls, Verbose) end),
@@ -11281,7 +11285,7 @@ xav_st_init_live(Pids, M) ->
 
 %% Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers.
 % !caps: !actors
-% -spec xav_st_dispatch_init(any(), any(), integer(), any()) -> any().
+% -spec xav_st_dispatch_init(list(pid()), list(), integer(), #{pid() => list()}) -> {list(), integer(), #{pid() => list()}}.
 xav_st_dispatch_init(Pids, Jobs, Pend, Active) ->
     case (Pids =:= nil orelse Pids =:= []) of
         true -> {values, Jobs, Pend, Active};
