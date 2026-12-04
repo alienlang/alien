@@ -156,13 +156,14 @@ pub mod result {
         }
     }
 
-    /// Safe vector lookup supporting negative and arbitrary-precision indices; errors on non-integer index.
-    pub fn vec_get_opt<A>(v: Vec<A>, i: Val) -> Option<A> {
+    /// Checks a generic index without narrowing exact BigInts to fixnums at the function boundary.
+    pub fn vec_get_opt<A, Index>(v: Vec<A>, i: Index) -> Option<A> {
         if numberp(i).is_none() {
             panic!("{}", "vec-get-opt: expected integer index");
         } else {
             let n = v.len();
-            let idx = (if (i < 0) { (i + n) } else { i });
+            let pos = (i as i64);
+            let idx = (if (pos < 0) { (pos + n) } else { pos });
             if ((idx < 0) || (idx >= n)) {
                 result::Option::None
             } else {
@@ -173,12 +174,13 @@ pub mod result {
 
     /// Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
     /// Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
-    pub fn pvec_get_opt<A>(pv: Vec<A>, i: Val) -> Option<A> {
+    pub fn pvec_get_opt<A, Index>(pv: Vec<A>, i: Index) -> Option<A> {
         if numberp(i).is_none() {
             panic!("{}", "pvec-get-opt: expected integer index");
         } else {
             let n = xa_pvec_len(pv);
-            let idx = (if (i < 0) { (i + n) } else { i });
+            let pos = (i as i64);
+            let idx = (if (pos < 0) { (pos + n) } else { pos });
             if ((idx < 0) || (idx >= n)) {
                 result::Option::None
             } else {

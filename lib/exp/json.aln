@@ -21,7 +21,8 @@
           json-null json-true json-false
           json-null-p json-true-p json-false-p json-bool-p
           quote-str json-quote-str
-          parse-array-item)
+          parse-array-item parse-unique parse-unique-array-item)
+  (import exp.json_scan :as scan)
 
   ;; Persistent map representing a decoded JSON object with string keys.
   (type JsonObj (map str any))
@@ -83,65 +84,13 @@
                            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
                            (bytes-byte (fxor 128 (fxand cp 63))))))))
 
-  ;; Reads a continuation byte once, after confirming it is inside the input.
-  (def- cont-at-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
-    (and (fx< i n)
-         (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
-
-  ;; Returns the byte length (2..4) of a strictly valid RFC 3629 UTF-8 sequence at i, or 0 when invalid
-  ;; (overlong forms, UTF-16 surrogates encoded as CESU-8, code points above U+10FFFF, truncation).
-  (def- utf8-len ((s str) (i i64) (n i64)) -> i64
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 194) (fx<= c 223)) (if (cont-at-p s (fx+ i 1) n 128 191) 2 0))
-        ((fx= c 224)
-         (if (and (cont-at-p s (fx+ i 1) n 160 191) (cont-at-p s (fx+ i 2) n 128 191)) 3 0))
-        ((fx= c 237)
-         (if (and (cont-at-p s (fx+ i 1) n 128 159) (cont-at-p s (fx+ i 2) n 128 191)) 3 0))
-        ((and (fx>= c 225) (fx<= c 239))
-         (if (and (cont-at-p s (fx+ i 1) n 128 191) (cont-at-p s (fx+ i 2) n 128 191)) 3 0))
-        ((fx= c 240)
-         (if (and (cont-at-p s (fx+ i 1) n 144 191) (cont-at-p s (fx+ i 2) n 128 191) (cont-at-p s (fx+ i 3) n 128 191))
-           4
-           0))
-        ((and (fx>= c 241) (fx<= c 243))
-         (if (and (cont-at-p s (fx+ i 1) n 128 191) (cont-at-p s (fx+ i 2) n 128 191) (cont-at-p s (fx+ i 3) n 128 191))
-           4
-           0))
-        ((fx= c 244)
-         (if (and (cont-at-p s (fx+ i 1) n 128 143) (cont-at-p s (fx+ i 2) n 128 191) (cont-at-p s (fx+ i 3) n 128 191))
-           4
-           0))
-        (t 0))))
-
   ;; ---------------------------------------------------------------------------
   ;; String parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Skips printable ASCII four bytes at a time, falling back to exact byte checks at a special byte or the tail.
-  (def- scan-plain ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 34) (fx= b 92) (fx< b 32)) i)
-          ((fx>= b 128)
-           (let ((ul (utf8-len s i n)))
-             (if (fx= ul 0) i (scan-plain s (fx+ i ul) n))))
-          ((and (fx<= (fx+ i 4) n) (plain-word-p (bytes-u32-at s i)))
-           (scan-plain s (fx+ i 4) n))
-          (t (scan-plain s (fx+ i 1) n))))))
-
-  ;; Uses lane masks 0x20202020 and 0x80808080 for controls/non-ASCII, then checks quote and backslash.
-  ;; A borrow may flag extra bytes, but never hides a match; the scalar path then checks the first byte.
-  (def- plain-word-p ((w i64)) -> bool
-    (and (fx= (fxand (fxor w (fx- w 538976288)) 2155905152) 0)
-         (fx= (fxand (fx- (fxxor w 572662306) 16843009) 2155905152) 0)
-         (fx= (fxand (fx- (fxxor w 1549556828) 16843009) 2155905152) 0)))
-
   ;; Accumulates unescaped segments and decodes escape sequences until closing quote or error.
   (def- parse-str-loop ((s str) (i i64) (n i64) (acc StrParts)) -> (values bool str i64)
-    (let ((j (scan-plain s i n)))
+    (let ((j (scan/scan-plain s i n)))
       (if (fx>= j n)
         (values nil "unterminated JSON string" j)
         (let ((b (byte s j)))
@@ -272,8 +221,8 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Parses comma-separated array elements up to closing bracket, bounded by nesting depth.
-  (def- parse-array-loop ((s str) (i i64) (n i64) (acc (list any)) (depth i64)) -> (values bool any i64)
-    (bind ((ok bool) val (next i64)) (parse-value s i n (fx+ depth 1))
+  (def- parse-array-loop ((s str) (i i64) (n i64) (acc (list any)) (depth i64) (unique-keys bool)) -> (values bool any i64)
+    (bind ((ok bool) val (next i64)) (parse-value s i n (fx+ depth 1) unique-keys)
       (if (not ok)
         (values nil val next)
         (let ((j (skip-ws s next n)))
@@ -285,42 +234,46 @@
                 ((fx= b 93)
                  (values t (apply vec (reverse acc1)) (fx+ j 1)))
                 ((fx= b 44)
-                 (parse-array-loop s (skip-ws s (fx+ j 1) n) n acc1 depth))
+                 (parse-array-loop s (skip-ws s (fx+ j 1) n) n acc1 depth unique-keys))
                 (t
                  (values nil "expected ',' or ']' in JSON array" j)))))))))
 
-  ;; Parses comma-separated string-key to value pairs into a HAMT map up to closing brace.
-  (def- parse-object-loop ((s str) (i i64) (n i64) (m JsonObj) (depth i64)) -> (values bool any i64)
+  ;; Parses object members into a HAMT, optionally rejecting repeated decoded names before inserting.
+  (def- parse-object-loop ((s str) (i i64) (n i64) (m JsonObj) (depth i64) (unique-keys bool)) -> (values bool any i64)
     (if (or (fx>= i n) (not (fx= (byte s i) 34)))
       (values nil "expected string key in JSON object" i)
       (bind ((kok bool) (key str) (k-next i64)) (parse-string s i n)
         (if (not kok)
           (values nil key k-next)
           (let ((cpos (skip-ws s k-next n)))
-            (if (or (fx>= cpos n) (not (fx= (byte s cpos) 58)))
-              (values nil "expected ':' after JSON object key" cpos)
-              (bind ((vok bool) val (v-next i64)) (parse-value s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1))
-                (if (not vok)
-                  (values nil val v-next)
-                  (let* ((j (skip-ws s v-next n))
-                         (m1 (put m key val)))
-                    (if (fx>= j n)
-                      (values nil "unterminated JSON object" j)
-                      (let ((b (byte s j)))
-                        (cond
-                          ((fx= b 125)
-                           (values t m1 (fx+ j 1)))
-                          ((fx= b 44)
-                           (parse-object-loop s (skip-ws s (fx+ j 1) n) n m1 depth))
-                          (t
-                           (values nil "expected ',' or '}' in JSON object" j))))))))))))))
+            (cond
+              ((or (fx>= cpos n) (not (fx= (byte s cpos) 58)))
+               (values nil "expected ':' after JSON object key" cpos))
+              ((and unique-keys (has m key))
+               (values nil (cat "duplicate JSON object key at offset " (str i)) i))
+              (t
+               (bind ((vok bool) val (v-next i64)) (parse-value s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1) unique-keys)
+                 (if (not vok)
+                   (values nil val v-next)
+                   (let* ((j (skip-ws s v-next n))
+                          (m1 (put m key val)))
+                     (if (fx>= j n)
+                       (values nil "unterminated JSON object" j)
+                       (let ((b (byte s j)))
+                         (cond
+                           ((fx= b 125)
+                            (values t m1 (fx+ j 1)))
+                           ((fx= b 44)
+                            (parse-object-loop s (skip-ws s (fx+ j 1) n) n m1 depth unique-keys))
+                           (t
+                            (values nil "expected ',' or '}' in JSON object" j)))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Value dispatcher
   ;; ---------------------------------------------------------------------------
 
   ;; Dispatches a value after whitespace has been skipped; depth counts enclosing containers.
-  (def- parse-value ((s str) (p i64) (n i64) (depth i64)) -> (values bool any i64)
+  (def- parse-value ((s str) (p i64) (n i64) (depth i64) (unique-keys bool)) -> (values bool any i64)
     (if (fx>= p n)
       (values nil "unexpected end of JSON input" p)
       (let ((b (byte s p)))
@@ -333,12 +286,12 @@
              (if (and (fx< p1 n) (fx= (byte s p1) 125))
                (values t (map) (fx+ p1 1))
                (let (((m0 JsonObj) (map)))
-                 (parse-object-loop s p1 n m0 depth)))))
+                 (parse-object-loop s p1 n m0 depth unique-keys)))))
           ((fx= b 91)
            (let ((p1 (bytes-skip-ws s (fx+ p 1))))
              (if (and (fx< p1 n) (fx= (byte s p1) 93))
                (values t #() (fx+ p1 1))
-               (parse-array-loop s p1 n nil depth))))
+               (parse-array-loop s p1 n nil depth unique-keys))))
           ((and (fx= b 116) (fx<= (fx+ p 4) n) (string-eq-at s p "true"))
            (values t 'json-true (fx+ p 4)))
           ((and (fx= b 102) (fx<= (fx+ p 5) n) (string-eq-at s p "false"))
@@ -350,10 +303,10 @@
           (t
            (values nil (cat "unexpected character at offset " (str p)) p))))))
 
-  ;; Parses a full document with a known number of enclosing containers.
-  (def- parse-at-depth ((s str) (depth i64)) -> ParseResult
+  ;; Parses a full document at a known enclosing depth, with the caller's duplicate-key policy.
+  (def- parse-at-depth ((s str) (depth i64) (unique-keys bool)) -> ParseResult
     (let ((n (len s)))
-      (bind ((ok bool) val (pos i64)) (parse-value s (bytes-skip-ws s 0) n depth)
+      (bind ((ok bool) val (pos i64)) (parse-value s (bytes-skip-ws s 0) n depth unique-keys)
         (if (not ok)
           (cons nil val)
           (let ((end (skip-ws s pos n)))
@@ -361,11 +314,17 @@
               (cons t val)
               (cons nil (cat "trailing characters at offset " (str end)))))))))
 
-  ;; Parses a full JSON document string, returning (cons t val) or (cons nil error-message).
-  (def parse ((s str)) -> ParseResult (parse-at-depth s 0))
+  ;; Parses a full document, retaining the last value when an object name repeats.
+  (def parse ((s str)) -> ParseResult (parse-at-depth s 0 nil))
 
   ;; Parses one complete JSON value as an array item, reserving one level of the nesting limit for its parent.
-  (def parse-array-item ((s str)) -> ParseResult (parse-at-depth s 1))
+  (def parse-array-item ((s str)) -> ParseResult (parse-at-depth s 1 nil))
+
+  ;; Parses a document and rejects duplicate decoded member names at any object depth.
+  (def parse-unique ((s str)) -> ParseResult (parse-at-depth s 0 t))
+
+  ;; Enforces unique object names and reserves one level for a surrounding array.
+  (def parse-unique-array-item ((s str)) -> ParseResult (parse-at-depth s 1 t))
 
   ;; Parses a full JSON document string (convenience alias for parse).
   (def json-parse ((s str)) -> ParseResult (parse s))
@@ -399,13 +358,13 @@
       (if (fx>= j n)
         (bytes-concat (reverse (cons "\"" chunks)))
         (let ((next (fx+ j 1)))
-          (escape-loop s next (scan-plain s next n) n
+          (escape-loop s next (scan/scan-plain s next n) n
                        (cons (esc-byte (byte s j)) chunks))))))
 
   ;; Quotes a raw string as JSON, writing invalid UTF-8 bytes as lossy Latin-1 \u00XX escapes.
   (def quote-str ((s str)) -> str
     (let* ((n (len s))
-           (j (scan-plain s 0 n)))
+           (j (scan/scan-plain s 0 n)))
       (if (fx= j n)
         (cat "\"" s "\"")
         (escape-loop s 0 j n (list "\"")))))
@@ -421,13 +380,13 @@
 
   ;; Finds the first byte index in s[i..n) that does not start a valid UTF-8 sequence, or n if valid UTF-8.
   (def- scan-invalid-utf8 ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte s i)))
-        (if (fx< b 128)
-          (scan-invalid-utf8 s (fx+ i 1) n)
-          (let ((ul (utf8-len s i n)))
-            (if (fx= ul 0) i (scan-invalid-utf8 s (fx+ i ul) n)))))))
+    (cond
+      ((fx>= i n) n)
+      ((and (fx<= (fx+ i 4) n) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+       (scan-invalid-utf8 s (fx+ i 4) n))
+      ((fx< (byte s i) 128) (scan-invalid-utf8 s (fx+ i 1) n))
+      (t (let ((ul (scan/utf8-len s i n)))
+           (if (fx= ul 0) i (scan-invalid-utf8 s (fx+ i ul) n))))))
 
   ;; Rebuilds string s replacing each invalid UTF-8 byte b with its 2-byte UTF-8 encoding of U+00XX (matching quote-str).
   (def- canonical-json-key-loop ((s str) (i i64) (n i64) (acc StrParts)) -> str

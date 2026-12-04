@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 79 fns, 0 structs | 27 effectful]
+// [Alien pure view (js) | 82 fns, 0 structs | 29 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -69,6 +69,33 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import acr_supervisor as sup
 
+/**
+ * Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
+ * detail), and rest the bytes already buffered past them.
+ */
+/** @typedef {[string, string, string]} AcrHttp__RdRes */
+
+/** Parsed request line #(tag method path query version); an 'err result carries its detail as method. */
+/** @typedef {[string, string, string, string, string]} AcrHttp__ReqLine */
+
+/** Parsed status line #(tag version status reason); an 'err result carries its detail as version. */
+/** @typedef {[string, string, bigint, string]} AcrHttp__StatusLine */
+
+/** Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host). */
+/** @typedef {[readonly string[], boolean, boolean, boolean, boolean]} AcrHttp__HdrState */
+
+/**
+ * Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
+ * --strict-types their value type is a type parameter: a record is built as a mixed literal, then
+ * widened here at zero cost (the constant-false join only steers the type checker).
+ */
+// local
+/** @template U, V @param {ReadonlyMap<string, U>} m @returns {ReadonlyMap<string, V>} */
+function acr_http__hrec(m) {
+  const e = ((0n === 1n) ? sym("hrec") : m);
+  return e;
+}
+
 /** Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF). */
 // local
 /** @param {bigint} b @returns {boolean} */
@@ -97,7 +124,7 @@ function acr_http__findUpperLoop(s, i, n) {
 
 /** Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices. */
 // local
-/** @param {string} s @param {bigint} i @param {bigint} n @param {readonly unknown[]} acc @returns {string} */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {readonly string[]} acc @returns {string} */
 function acr_http__lowerChunksLoop(s, i, n, acc) {
   if ((i >= n)) {
     return bytesConcat(reverse(acc));
@@ -305,7 +332,7 @@ function acr_http__nibbleToHex(d) {
 
 /** Builds reversed lowercase hex digit chunks for positive integer n. */
 // local
-/** @param {bigint} n @param {readonly unknown[]} acc @returns {string} */
+/** @param {bigint} n @param {readonly string[]} acc @returns {string} */
 function acr_http__intToHexLoop(n, acc) {
   if ((n === 0n)) {
     return bytesConcat(acc);
@@ -529,12 +556,12 @@ function acr_http__formatStatusLine(code) {
   }
 }
 
-/** Extracts an integer option from opts map or returns default-val. */
+/** Extracts an integer option from opts map or returns default-val (non-integer values fall back too). */
 // local
-/** @param {bigint} defaultVal @returns {bigint} */
+/** @template U @param {(ReadonlyMap<string, U> | null)} opts @param {string} key @param {bigint} defaultVal @returns {bigint} */
 function acr_http__optI64(opts, key, defaultVal) {
   if ((mapp(opts) && opts.has(key))) {
-    const v = opts.get(key);
+    const v = ((0n === 1n) ? sym("opt") : opts.get(key));
     if ((numberp(v) && (!f64p(v)))) {
       return v;
     } else {
@@ -767,7 +794,7 @@ function acr_http__headFramingOkP(blk) {
 
 /** Prefixes ", " separators onto duplicate field values given newest-first, yielding arrival order. */
 // local
-/** @param {readonly unknown[]} revExtras @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+/** @param {readonly string[]} revExtras @param {readonly string[]} acc @returns {readonly string[]} */
 function acr_http__dupChunksLoop(revExtras, acc) {
   if ((revExtras === null)) {
     return acc;
@@ -778,7 +805,7 @@ function acr_http__dupChunksLoop(revExtras, acc) {
 
 /** Rewrites each duplicated field in acc to its first value joined with later values by ", ". */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} acc @param {ReadonlyMap<unknown, unknown>} dups @param {readonly unknown[]} keys @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {ReadonlyMap<string, string>} acc @param {ReadonlyMap<string, readonly string[]>} dups @param {readonly string[]} keys @returns {ReadonlyMap<string, string>} */
 function acr_http__mergeDupsLoop(acc, dups, keys) {
   if ((keys === null)) {
     return acc;
@@ -796,7 +823,7 @@ function acr_http__mergeDupsLoop(acc, dups, keys) {
  * skips lines without a colon and trims whitespace around names.
  */
 // local
-/** @param {string} raw @param {bigint} pos @param {bigint} n @param {ReadonlyMap<unknown, unknown>} acc @param {ReadonlyMap<unknown, unknown>} dups @param {bigint} ndups @param {boolean} strict */
+/** @param {string} raw @param {bigint} pos @param {bigint} n @param {ReadonlyMap<string, string>} acc @param {ReadonlyMap<string, readonly string[]>} dups @param {bigint} ndups @param {boolean} strict @returns {(ReadonlyMap<string, string> | null)} */
 function acr_http__parseHeadersLoop(raw, pos, n, acc, dups, ndups, strict) {
   if ((pos >= n)) {
     if ((ndups === 0n)) {
@@ -897,25 +924,25 @@ function acr_http__http1VersionRangeP(raw, lo, hi) {
 }
 
 /**
- * Parses an HTTP/1.1 request line from raw[0..n) into (list 'ok method path query version) or
- * (cons 'err msg), requiring a token method, a target without SP or control bytes, and HTTP/1.x.
+ * Parses an HTTP/1.1 request line from raw[0..n) into #('ok method path query version) or
+ * #('err detail "" "" ""), requiring a token method, a target without SP or control bytes, and HTTP/1.x.
  */
 // local
-/** @param {string} raw @param {bigint} n */
+/** @param {string} raw @param {bigint} n @returns {AcrHttp__ReqLine} */
 function acr_http__parseRequestLineRange(raw, n) {
   const sp1 = bytesFindByte(raw, 0n, 32n);
   if (((sp1 <= 0n) || (sp1 >= n))) {
-    return cons(sym("err"), "bad request line");
+    return [sym("err"), "bad request line", "", "", ""];
   } else {
     const sp2 = bytesFindByte(raw, al_wrap((sp1 + 1n)), 32n);
     if (((sp2 <= al_wrap((sp1 + 1n))) || (al_wrap((sp2 + 1n)) >= n))) {
-      return cons(sym("err"), "bad request line");
+      return [sym("err"), "bad request line", "", "", ""];
     } else {
       const tlo = al_wrap((sp1 + 1n));
       if ((!(al_truthy(acr_http__tokenRangeP(raw, 0n, sp1)) &&
         al_truthy(acr_http__atomLoop(raw, tlo, sp2)) &&
         al_truthy(acr_http__http1VersionRangeP(raw, al_wrap((sp2 + 1n)), n))))) {
-        return cons(sym("err"), "bad request line");
+        return [sym("err"), "bad request line", "", "", ""];
       } else {
         const method = acr_http__internMethod(raw, 0n, sp1);
         const qidx = bytesFindByte(raw, tlo, 63n);
@@ -929,14 +956,14 @@ function acr_http__parseRequestLineRange(raw, n) {
   }
 }
 
-/** Parses an HTTP/1.1 status line into (list 'ok version status-i64 reason) or (cons 'err msg). */
+/** Parses an HTTP/1.1 status line into #('ok version status reason) or #('err detail 0 ""). */
 // local
-/** @param {string} line */
+/** @param {string} line @returns {AcrHttp__StatusLine} */
 function acr_http__parseStatusLine(line) {
   const n = al_len(line);
   const sp1 = bytesFindByte(line, 0n, 32n);
   if ((sp1 <= 0n)) {
-    return cons(sym("err"), "bad status line");
+    return [sym("err"), "bad status line", 0n, ""];
   } else {
     const version = al_sub(line, 0n, sp1);
     const sp2 = bytesFindByte(line, al_wrap((sp1 + 1n)), 32n);
@@ -944,7 +971,7 @@ function acr_http__parseStatusLine(line) {
     const reason = (((sp2 >= 0n) && (al_wrap((sp2 + 1n)) < n)) ? al_sub(line, al_wrap((sp2 + 1n)), n) : "");
     const code = acr_http__parseNonnegInt(codeStr);
     if (((code < 100n) || (code > 999n))) {
-      return cons(sym("err"), "invalid status code");
+      return [sym("err"), "invalid status code", 0n, ""];
     } else {
       return [sym("ok"), version, code, reason];
     }
@@ -953,7 +980,7 @@ function acr_http__parseStatusLine(line) {
 
 /** Determines whether an HTTP connection should be kept alive given version and lowercased headers. */
 // local
-/** @param {string} version @param {ReadonlyMap<unknown, unknown>} headers @returns {boolean} */
+/** @param {string} version @param {ReadonlyMap<string, string>} headers @returns {boolean} */
 function acr_http__shouldKeepAliveP(version, headers) {
   const conn = (headers.has("connection") ? headers.get("connection") : "");
   if ((al_len(conn) === 0n)) {
@@ -973,20 +1000,20 @@ function acr_http__shouldKeepAliveP(version, headers) {
 
 /**
  * Reads bytes from fd until "\r\n\r\n" is found (bounded by max-bytes), returning
- * (list 'ok header-block rest-buf) or (cons err-tag detail).
+ * #('ok header-block rest-buf) or #(err-tag detail "").
  */
 // local
-/** @param {bigint} fd @param {string} buf @param {bigint} maxBytes @param {bigint} timeoutMs @param {bigint} scanFrom @caps !io */
+/** @param {bigint} fd @param {string} buf @param {bigint} maxBytes @param {bigint} timeoutMs @param {bigint} scanFrom @caps !io @returns {AcrHttp__RdRes} */
 function acr_http__readHeaderBlock(fd, buf, maxBytes, timeoutMs, scanFrom) {
   const blen = al_len(buf);
   if ((blen === 0n)) {
     const rem = al_wrap((maxBytes + 4n));
     const want = ((rem < 4096n) ? rem : 4096n);
-    const chunk = net.acrTcpRead(fd, want, timeoutMs);
+    const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
     if ((chunk === null)) {
-      return cons(sym("timeout"), "header read timeout");
+      return [sym("timeout"), "header read timeout", ""];
     } else if ((al_len(chunk) === 0n)) {
-      return cons(sym("eof"), "clean eof");
+      return [sym("eof"), "clean eof", ""];
     } else {
       return acr_http__readHeaderBlock(fd, chunk, maxBytes, timeoutMs, 0n);
     }
@@ -994,21 +1021,21 @@ function acr_http__readHeaderBlock(fd, buf, maxBytes, timeoutMs, scanFrom) {
     const idx = stringFind(buf, "\r\n\r\n", scanFrom);
     if ((idx >= 0n)) {
       if ((idx > maxBytes)) {
-        return cons(sym("too-large"), "header too large");
+        return [sym("too-large"), "header too large", ""];
       } else {
         const after = al_wrap((idx + 4n));
         return [sym("ok"), al_sub(buf, 0n, idx), ((after === blen) ? "" : al_sub(buf, after, blen))];
       }
     } else if ((blen >= al_wrap((maxBytes + 4n)))) {
-      return cons(sym("too-large"), "header too large");
+      return [sym("too-large"), "header too large", ""];
     } else {
       const rem = al_wrap((al_wrap((maxBytes + 4n)) - blen));
       const want = ((rem < 4096n) ? rem : 4096n);
-      const chunk = net.acrTcpRead(fd, want, timeoutMs);
+      const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
       if ((chunk === null)) {
-        return cons(sym("timeout"), "header read timeout");
+        return [sym("timeout"), "header read timeout", ""];
       } else if ((al_len(chunk) === 0n)) {
-        return cons(sym("eof-partial"), "unexpected eof in headers");
+        return [sym("eof-partial"), "unexpected eof in headers", ""];
       } else {
         const nextBuf = (buf + chunk);
         const nextScan = ((blen > 3n) ? al_wrap((blen - 3n)) : 0n);
@@ -1020,25 +1047,25 @@ function acr_http__readHeaderBlock(fd, buf, maxBytes, timeoutMs, scanFrom) {
 
 /** Reads remaining bytes into reversed chunk list until exactly want bytes are collected. */
 // local
-/** @param {bigint} fd @param {bigint} want @param {bigint} got @param {bigint} timeoutMs @param {readonly unknown[]} chunks @caps !io */
+/** @param {bigint} fd @param {bigint} want @param {bigint} got @param {bigint} timeoutMs @param {readonly string[]} chunks @caps !io @returns {AcrHttp__RdRes} */
 function acr_http__readExactLoop(fd, want, got, timeoutMs, chunks) {
   if ((got >= want)) {
     return [sym("ok"), bytesConcat(reverse(chunks)), ""];
   } else {
     const rem = al_wrap((want - got));
     const ask = ((rem < 16384n) ? rem : 16384n);
-    const chunk = net.acrTcpRead(fd, ask, timeoutMs);
+    const chunk = net.acrTcpReadOpt(fd, ask, timeoutMs);
     if (((chunk === null) || (al_len(chunk) === 0n))) {
-      return cons(sym("err"), "unexpected eof or timeout reading body");
+      return [sym("err"), "unexpected eof or timeout reading body", ""];
     } else {
       return acr_http__readExactLoop(fd, want, al_wrap((got + al_len(chunk))), timeoutMs, cons(chunk, chunks));
     }
   }
 }
 
-/** Reads exactly want bytes starting from buf then fd, returning (list 'ok body rest-buf) or (cons 'err msg). */
+/** Reads exactly want bytes starting from buf then fd, returning #('ok body rest-buf) or #('err detail ""). */
 // local
-/** @param {bigint} fd @param {string} buf @param {bigint} want @param {bigint} timeoutMs @caps !io */
+/** @param {bigint} fd @param {string} buf @param {bigint} want @param {bigint} timeoutMs @caps !io @returns {AcrHttp__RdRes} */
 function acr_http__readExactBody(fd, buf, want, timeoutMs) {
   const blen = al_len(buf);
   if ((want <= 0n)) {
@@ -1052,27 +1079,27 @@ function acr_http__readExactBody(fd, buf, want, timeoutMs) {
   }
 }
 
-/** Reads bytes until "\r\n" (bounded by max-line), returning (list 'ok line rest-buf) or (cons 'err msg). */
+/** Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail ""). */
 // local
-/** @param {bigint} fd @param {string} buf @param {bigint} maxLine @param {bigint} timeoutMs @param {bigint} scanFrom @caps !io */
+/** @param {bigint} fd @param {string} buf @param {bigint} maxLine @param {bigint} timeoutMs @param {bigint} scanFrom @caps !io @returns {AcrHttp__RdRes} */
 function acr_http__readLineCrlf(fd, buf, maxLine, timeoutMs, scanFrom) {
   const idx = stringFind(buf, "\r\n", scanFrom);
   if ((idx >= 0n)) {
     if ((idx > maxLine)) {
-      return cons(sym("err"), "line too long");
+      return [sym("err"), "line too long", ""];
     } else {
       return [sym("ok"), al_sub(buf, 0n, idx), al_sub(buf, al_wrap((idx + 2n)), al_len(buf))];
     }
   } else {
     const blen = al_len(buf);
     if ((blen >= al_wrap((maxLine + 2n)))) {
-      return cons(sym("err"), "line too long");
+      return [sym("err"), "line too long", ""];
     } else {
       const rem = al_wrap((al_wrap((maxLine + 2n)) - blen));
       const want = ((rem < 1024n) ? rem : 1024n);
-      const chunk = net.acrTcpRead(fd, want, timeoutMs);
+      const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
       if (((chunk === null) || (al_len(chunk) === 0n))) {
-        return cons(sym("err"), "unexpected eof or timeout reading line");
+        return [sym("err"), "unexpected eof or timeout reading line", ""];
       } else {
         const nextBuf = ((blen === 0n) ? chunk : (buf + chunk));
         const nextScan = ((blen > 1n) ? al_wrap((blen - 1n)) : 0n);
@@ -1083,26 +1110,26 @@ function acr_http__readLineCrlf(fd, buf, maxLine, timeoutMs, scanFrom) {
 }
 
 /**
- * Consumes trailing chunked headers until an empty CRLF line, returning (list 'ok rest-buf) or (cons 'err msg).
+ * Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
  * Trailer lines holding control bytes (a bare CR or LF line end) are rejected so the trailer section
  * cannot end at a different offset for a recipient that honors bare LF.
  */
 // local
-/** @param {bigint} fd @param {string} buf @param {bigint} timeoutMs @param {bigint} maxLines @caps !io */
+/** @param {bigint} fd @param {string} buf @param {bigint} timeoutMs @param {bigint} maxLines @caps !io @returns {AcrHttp__RdRes} */
 function acr_http__consumeTrailers(fd, buf, timeoutMs, maxLines) {
   if ((maxLines <= 0n)) {
-    return cons(sym("err"), "too many trailer lines");
+    return [sym("err"), "too many trailer lines", ""];
   } else {
     const lr = acr_http__readLineCrlf(fd, buf, 8192n, timeoutMs, 0n);
-    if ((!(al_eq(head(lr), sym("ok"))))) {
+    if ((!(al_eq(al_at(lr, 0n), sym("ok"))))) {
       return lr;
     } else {
-      const line = nth(1n, lr);
-      const rest = nth(2n, lr);
+      const line = al_at(lr, 1n);
+      const rest = al_at(lr, 2n);
       if ((al_len(line) === 0n)) {
-        return [sym("ok"), rest];
+        return [sym("ok"), "", rest];
       } else if ((!(al_truthy(acr_http__noCtlLoop(line, 0n, al_len(line)))))) {
-        return cons(sym("err"), "invalid trailer line");
+        return [sym("err"), "invalid trailer line", ""];
       } else {
         return acr_http__consumeTrailers(fd, rest, timeoutMs, al_wrap((maxLines - 1n)));
       }
@@ -1111,44 +1138,44 @@ function acr_http__consumeTrailers(fd, buf, timeoutMs, maxLines) {
 }
 
 /**
- * Reads HTTP/1.1 chunked transfer-encoded body chunks, returning (list 'ok body rest-buf) or (cons 'err msg).
+ * Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf) or #('err detail "").
  * The size bound is checked as sz > max-body - total so a 2^60-1 chunk size cannot wrap the sum.
  */
 // local
-/** @param {bigint} fd @param {string} buf @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {readonly unknown[]} parts @caps !io */
+/** @param {bigint} fd @param {string} buf @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {readonly string[]} parts @caps !io @returns {AcrHttp__RdRes} */
 function acr_http__readChunkedLoop(fd, buf, maxBody, timeoutMs, total, parts) {
   const lr = acr_http__readLineCrlf(fd, buf, 1024n, timeoutMs, 0n);
-  if ((!(al_eq(head(lr), sym("ok"))))) {
+  if ((!(al_eq(al_at(lr, 0n), sym("ok"))))) {
     return lr;
   } else {
-    const szLine = nth(1n, lr);
-    const buf1 = nth(2n, lr);
+    const szLine = al_at(lr, 1n);
+    const buf1 = al_at(lr, 2n);
     const sz = acr_http__parseHexInt(szLine);
     if ((sz < 0n)) {
-      return cons(sym("err"), "invalid chunk size");
+      return [sym("err"), "invalid chunk size", ""];
     } else if ((sz === 0n)) {
       const tr = acr_http__consumeTrailers(fd, buf1, timeoutMs, 64n);
-      if ((!(al_eq(head(tr), sym("ok"))))) {
+      if ((!(al_eq(al_at(tr, 0n), sym("ok"))))) {
         return tr;
       } else {
-        return [sym("ok"), bytesConcat(reverse(parts)), nth(1n, tr)];
+        return [sym("ok"), bytesConcat(reverse(parts)), al_at(tr, 2n)];
       }
     } else if ((sz > al_wrap((maxBody - total)))) {
-      return cons(sym("err"), "chunked body too large");
+      return [sym("err"), "chunked body too large", ""];
     } else {
       const br = acr_http__readExactBody(fd, buf1, sz, timeoutMs);
-      if ((!(al_eq(head(br), sym("ok"))))) {
+      if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
         return br;
       } else {
-        const chunkData = nth(1n, br);
-        const buf2 = nth(2n, br);
+        const chunkData = al_at(br, 1n);
+        const buf2 = al_at(br, 2n);
         const cr = acr_http__readExactBody(fd, buf2, 2n, timeoutMs);
-        if ((!(al_eq(head(cr), sym("ok"))))) {
+        if ((!(al_eq(al_at(cr, 0n), sym("ok"))))) {
           return cr;
-        } else if ((!(al_equal(nth(1n, cr), "\r\n")))) {
-          return cons(sym("err"), "missing chunk CRLF");
+        } else if ((!(al_equal(al_at(cr, 1n), "\r\n")))) {
+          return [sym("err"), "missing chunk CRLF", ""];
         } else {
-          return acr_http__readChunkedLoop(fd, nth(2n, cr), maxBody, timeoutMs, al_wrap((total + sz)), cons(chunkData, parts));
+          return acr_http__readChunkedLoop(fd, al_at(cr, 2n), maxBody, timeoutMs, al_wrap((total + sz)), cons(chunkData, parts));
         }
       }
     }
@@ -1157,16 +1184,16 @@ function acr_http__readChunkedLoop(fd, buf, maxBody, timeoutMs, total, parts) {
 
 /** Reads all remaining bytes from fd until clean EOF, bounded by max-body. */
 // local
-/** @param {bigint} fd @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {readonly unknown[]} chunks @caps !io */
+/** @param {bigint} fd @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {readonly string[]} chunks @caps !io @returns {AcrHttp__RdRes} */
 function acr_http__readUntilEofLoop(fd, maxBody, timeoutMs, total, chunks) {
   if ((total >= maxBody)) {
-    return cons(sym("err"), "body too large");
+    return [sym("err"), "body too large", ""];
   } else {
     const rem = al_wrap((maxBody - total));
     const ask = ((rem < 16384n) ? rem : 16384n);
-    const chunk = net.acrTcpRead(fd, ask, timeoutMs);
+    const chunk = net.acrTcpReadOpt(fd, ask, timeoutMs);
     if ((chunk === null)) {
-      return cons(sym("err"), "timeout reading body");
+      return [sym("err"), "timeout reading body", ""];
     } else if ((al_len(chunk) === 0n)) {
       return [sym("ok"), bytesConcat(reverse(chunks)), ""];
     } else {
@@ -1176,30 +1203,30 @@ function acr_http__readUntilEofLoop(fd, maxBody, timeoutMs, total, chunks) {
 }
 
 /** Builds an HTTP response map with :status, :headers, and :body fields. */
-/** @param {bigint} status @param {string} body @returns {ReadonlyMap<unknown, unknown>} */
+/** @template K, U, V @param {bigint} status @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @returns {ReadonlyMap<string, V>} */
 function acr_http__acrHttpResponse(status, headers, body) {
-  return new Map([
+  return acr_http__hrec(new Map([
     [sym(":status"), status],
     [sym(":headers"), (mapp(headers) ? headers : new Map())],
     [sym(":body"), (stringp(body) ? body : "")]
-  ]);
+  ]));
 }
 
 /** Builds a JSON HTTP response with Content-Type: application/json; charset=utf-8. */
-/** @param {bigint} status @param {string} body @returns {ReadonlyMap<unknown, unknown>} */
+/** @template V @param {bigint} status @param {string} body @returns {ReadonlyMap<string, V>} */
 function acr_http__acrHttpJson(status, body) {
   return acr_http__acrHttpResponse(status, new Map([["content-type", "application/json; charset=utf-8"]]), body);
 }
 
 /** Builds a plain-text HTTP response with Content-Type: text/plain; charset=utf-8. */
-/** @param {bigint} status @param {string} body @returns {ReadonlyMap<unknown, unknown>} */
+/** @template V @param {bigint} status @param {string} body @returns {ReadonlyMap<string, V>} */
 function acr_http__acrHttpText(status, body) {
   return acr_http__acrHttpResponse(status, new Map([["content-type", "text/plain; charset=utf-8"]]), body);
 }
 
 /** Strip CR/LF/NUL bytes from header names/values to prevent HTTP response splitting / CRLF injection. */
 // local
-/** @param {string} s @param {bigint} i @param {bigint} n @param {readonly unknown[]} acc @returns {string} */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {readonly string[]} acc @returns {string} */
 function acr_http__stripCrlfLoop(s, i, n, acc) {
   if ((i >= n)) {
     return bytesConcat(reverse(acc));
@@ -1231,17 +1258,17 @@ function acr_http__sanitizeHdrStr(s) {
 
 /**
  * Serializes a headers map into reversed "Name: Value\r\n" chunks while tracking standard header presence.
- * Returns (list chunks has-cl has-conn has-te has-host).
+ * Returns #(chunks has-cl has-conn has-te has-host).
  */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} hdrs @param {readonly unknown[]} keys @param {readonly unknown[]} acc @param {boolean} hasCl @param {boolean} hasConn @param {boolean} hasTe @param {boolean} hasHost @returns {readonly unknown[]} */
+/** @template K, U @param {ReadonlyMap<K, U>} hdrs @param {readonly K[]} keys @param {readonly string[]} acc @param {boolean} hasCl @param {boolean} hasConn @param {boolean} hasTe @param {boolean} hasHost @returns {AcrHttp__HdrState} */
 function acr_http__formatHeadersTracked(hdrs, keys, acc, hasCl, hasConn, hasTe, hasHost) {
   if ((keys === null)) {
     return [acc, hasCl, hasConn, hasTe, hasHost];
   } else {
-    const k = head(keys);
-    const ks = acr_http__sanitizeHdrStr(String(k));
-    const vs = acr_http__sanitizeHdrStr(String(hdrs.get(k)));
+    const k0 = head(keys);
+    const ks = acr_http__sanitizeHdrStr(String(k0));
+    const vs = acr_http__sanitizeHdrStr(String(hdrs.get(k0)));
     const klen = al_len(ks);
     const cl1 = (
       al_truthy(hasCl)
@@ -1269,15 +1296,16 @@ function acr_http__formatHeadersTracked(hdrs, keys, acc, hasCl, hasConn, hasTe, 
 
 /** Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304). */
 // local
-/** @returns {boolean} */
+/** @template A @param {A} status @returns {boolean} */
 function acr_http__statusNoBodyP(status) {
+  const s = ((0n === 1n) ? sym("status") : status);
   return (
-    numberp(status) &&
+    numberp(s) &&
     (
-      al_bool((!f64p(status))) &&
+      al_bool((!f64p(s))) &&
       (
-        (al_bool((status >= 100n)) && al_bool((status < 200n))) ||
-        (al_bool((status === 204n)) || al_bool((status === 304n)))
+        (al_bool((s >= 100n)) && al_bool((s < 200n))) ||
+        (al_bool((s === 204n)) || al_bool((s === 304n)))
       )
     )
   );
@@ -1290,8 +1318,9 @@ function acr_http__statusNoBodyP(status) {
  * response.
  */
 // local
-/** @param {bigint} fd @param {ReadonlyMap<unknown, unknown>} resp @param {boolean} keepAlive @param {bigint} timeoutMs @param {boolean} headP @caps !io @returns {boolean} */
-function acr_http__writeHttpResponse(fd, resp, keepAlive, timeoutMs, headP) {
+/** @template V @param {bigint} fd @param {ReadonlyMap<string, V>} resp0 @param {boolean} keepAlive @param {bigint} timeoutMs @param {boolean} headP @caps !io @returns {boolean} */
+function acr_http__writeHttpResponse(fd, resp0, keepAlive, timeoutMs, headP) {
+  const resp = ((0n === 1n) ? sym("resp") : resp0);
   const status = (resp.has(sym(":status")) ? resp.get(sym(":status")) : 200n);
   const hdrs = (
     (resp.has(sym(":headers")) && mapp(resp.get(sym(":headers"))))
@@ -1307,9 +1336,9 @@ function acr_http__writeHttpResponse(fd, resp, keepAlive, timeoutMs, headP) {
   const connHdr = (al_truthy(keepAlive) ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n");
   const wire = ((hlen === 0n) ? (statusLine + clLine + connHdr + body) : (((hlen === 1n) && hdrs.has("content-type")) ? (statusLine + "content-type: " + acr_http__sanitizeHdrStr(String(hdrs.get("content-type"))) + "\r\n" + clLine + connHdr + body) : (() => {
     const ft = acr_http__formatHeadersTracked(hdrs, mapKeys(hdrs), [statusLine], null, null, null, null);
-    const h1 = nth(0n, ft);
-    const hasCl = nth(1n, ft);
-    const hasConn = nth(2n, ft);
+    const h1 = al_at(ft, 0n);
+    const hasCl = al_at(ft, 1n);
+    const hasConn = al_at(ft, 2n);
     const h2 = ((al_truthy(noBody) || al_truthy(hasCl)) ? h1 : cons(clLine, h1));
     const h3 = (
       al_truthy(hasConn)
@@ -1319,7 +1348,7 @@ function acr_http__writeHttpResponse(fd, resp, keepAlive, timeoutMs, headP) {
     const parts = ((al_len(body) > 0n) ? cons(body, cons("\r\n", h3)) : cons("\r\n", h3));
     return bytesConcat(reverse(parts));
   })()));
-  const nw = net.acrTcpWrite(fd, wire, timeoutMs);
+  const nw = net.acrTcpWriteOpt(fd, wire, timeoutMs);
   return (al_bool((!(nw === null))) && al_bool((nw === al_len(wire))));
 }
 
@@ -1327,22 +1356,23 @@ function acr_http__writeHttpResponse(fd, resp, keepAlive, timeoutMs, headP) {
  * Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately.
  * Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
  */
-/** @param {bigint} status @caps !io @returns {ReadonlyMap<unknown, unknown>} */
+/** @template A, K, U, V @param {A} reqOrFd @param {bigint} status @param {(ReadonlyMap<K, U> | null)} headers @caps !io @returns {ReadonlyMap<string, V>} */
 function acr_http__acrHttpStreamStart(reqOrFd, status, headers) {
-  const isReq = mapp(reqOrFd);
-  const fd = (al_truthy(isReq) ? reqOrFd.get(sym(":fd")) : reqOrFd);
-  const ka = ((al_truthy(isReq) && reqOrFd.has(sym(":keep-alive"))) ? reqOrFd.get(sym(":keep-alive")) : null);
+  const rq = ((0n === 1n) ? sym("req") : reqOrFd);
+  const isReq = mapp(rq);
+  const fd = (al_truthy(isReq) ? rq.get(sym(":fd")) : rq);
+  const ka = ((al_truthy(isReq) && rq.has(sym(":keep-alive"))) ? rq.get(sym(":keep-alive")) : null);
   const tmo = (
-    (al_truthy(isReq) && reqOrFd.has(sym(":write-timeout-ms")))
-      ? reqOrFd.get(sym(":write-timeout-ms"))
+    (al_truthy(isReq) && rq.has(sym(":write-timeout-ms")))
+      ? rq.get(sym(":write-timeout-ms"))
       : 15000n
   );
   const hdrs = (mapp(headers) ? headers : new Map());
   const statusLine = acr_http__formatStatusLine(status);
   const ft = acr_http__formatHeadersTracked(hdrs, mapKeys(hdrs), [statusLine], null, null, null, null);
-  const h1 = nth(0n, ft);
-  const hasConn = nth(2n, ft);
-  const hasTe = nth(3n, ft);
+  const h1 = al_at(ft, 0n);
+  const hasConn = al_at(ft, 2n);
+  const hasTe = al_at(ft, 3n);
   const h2 = (al_truthy(hasTe) ? h1 : cons("transfer-encoding: chunked\r\n", h1));
   const h3 = (
     al_truthy(hasConn)
@@ -1350,19 +1380,20 @@ function acr_http__acrHttpStreamStart(reqOrFd, status, headers) {
       : cons((al_truthy(ka) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2)
   );
   const wire = bytesConcat(reverse(cons("\r\n", h3)));
-  const nw = net.acrTcpWrite(fd, wire, tmo);
+  const nw = net.acrTcpWriteOpt(fd, wire, tmo);
   const ok = (al_bool((!(nw === null))) && al_bool((nw === al_len(wire))));
-  return new Map([
+  return acr_http__hrec(new Map([
     [sym(":fd"), fd],
     [sym(":keep-alive"), ka],
     [sym(":timeout-ms"), tmo],
     [sym(":ok"), ok]
-  ]);
+  ]));
 }
 
 /** Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st, returning t on success or nil on error. */
-/** @param {ReadonlyMap<unknown, unknown>} st @param {string} data @caps !io @returns {boolean} */
-function acr_http__acrHttpStreamChunk(st, data) {
+/** @template V @param {ReadonlyMap<string, V>} st0 @param {string} data @caps !io @returns {boolean} */
+function acr_http__acrHttpStreamChunk(st0, data) {
+  const st = ((0n === 1n) ? sym("stream") : st0);
   if ((!al_truthy(st.get(sym(":ok"))))) {
     return null;
   } else {
@@ -1373,7 +1404,7 @@ function acr_http__acrHttpStreamChunk(st, data) {
       const fd = st.get(sym(":fd"));
       const tmo = st.get(sym(":timeout-ms"));
       const frame = (acr_http__intToHex(n) + "\r\n" + data + "\r\n");
-      const nw = net.acrTcpWrite(fd, frame, tmo);
+      const nw = net.acrTcpWriteOpt(fd, frame, tmo);
       return (al_bool((!(nw === null))) && al_bool((nw === al_len(frame))));
     }
   }
@@ -1383,20 +1414,21 @@ function acr_http__acrHttpStreamChunk(st, data) {
  * Finalizes a chunked HTTP/1.1 stream by writing the terminating "0\r\n\r\n" chunk.
  * Returns a streamed completion marker map so handlers can return it directly.
  */
-/** @param {ReadonlyMap<unknown, unknown>} st @caps !io @returns {ReadonlyMap<unknown, unknown>} */
-function acr_http__acrHttpStreamEnd(st) {
+/** @template U, V @param {ReadonlyMap<string, U>} st0 @caps !io @returns {ReadonlyMap<string, V>} */
+function acr_http__acrHttpStreamEnd(st0) {
+  const st = ((0n === 1n) ? sym("stream") : st0);
   if ((!al_truthy(st.get(sym(":ok"))))) {
-    return new Map([[sym(":streamed"), true], [sym(":keep-alive"), null], [sym(":ok"), null]]);
+    return acr_http__hrec(new Map([[sym(":streamed"), true], [sym(":keep-alive"), null], [sym(":ok"), null]]));
   } else {
     const fd = st.get(sym(":fd"));
     const tmo = st.get(sym(":timeout-ms"));
-    const nw = net.acrTcpWrite(fd, "0\r\n\r\n", tmo);
+    const nw = net.acrTcpWriteOpt(fd, "0\r\n\r\n", tmo);
     const ok = (al_bool((!(nw === null))) && al_bool((nw === 5n)));
-    return new Map([
+    return acr_http__hrec(new Map([
       [sym(":streamed"), true],
       [sym(":keep-alive"), (al_truthy(ok) ? st.get(sym(":keep-alive")) : null)],
       [sym(":ok"), ok]
-    ]);
+    ]));
   }
 }
 
@@ -1412,25 +1444,25 @@ function acr_http__routeMethodOkP(routeMethod, reqMethod) {
  * and (list method pattern handler) where trailing "*" denotes a prefix route.
  */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} req @param {string} method @param {string} path @caps (!io !actors !dyn) */
+/** @template R, V, W @param {readonly R[]} routes @param {ReadonlyMap<string, V>} req @param {string} method @param {string} path @caps (!io !actors !dyn) @returns {ReadonlyMap<string, W>} */
 function acr_http__routerDispatchLoop(routes, req, method, path) {
   if ((routes === null)) {
     return acr_http__acrHttpText(404n, "Not Found");
   } else {
-    const r = head(routes);
-    if ((pairp(r) && al_eq(head(r), sym("prefix")))) {
-      const rm = nth(1n, r);
-      const rp = nth(2n, r);
-      const rfn = nth(3n, r);
+    const r0 = ((0n === 1n) ? sym("route") : head(routes));
+    if ((pairp(r0) && al_eq(head(r0), sym("prefix")))) {
+      const rm = nth(1n, r0);
+      const rp = nth(2n, r0);
+      const rfn = nth(3n, r0);
       if ((al_truthy(acr_http__routeMethodOkP(rm, method)) && al_truthy(acr_http__startsWithP(path, rp)))) {
         return rfn(req);
       } else {
         return acr_http__routerDispatchLoop(tail(routes), req, method, path);
       }
-    } else if (pairp(r)) {
-      const rm = nth(0n, r);
-      const rp = nth(1n, r);
-      const rfn = nth(2n, r);
+    } else if (pairp(r0)) {
+      const rm = nth(0n, r0);
+      const rp = nth(1n, r0);
+      const rfn = nth(2n, r0);
       const rplen = al_len(rp);
       const matched = ((!(al_truthy(acr_http__routeMethodOkP(rm, method)))) ? null : (((rplen > 0n) && (al_at(rp, al_wrap((rplen - 1n))) === 42n)) ? acr_http__startsWithP(path, al_sub(rp, 0n, al_wrap((rplen - 1n)))) : al_equal(path, rp)));
       if (al_truthy(matched)) {
@@ -1445,31 +1477,32 @@ function acr_http__routerDispatchLoop(routes, req, method, path) {
 }
 
 /** Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback. */
-/** @param {readonly unknown[]} routes @caps (!io !actors !dyn) */
+/** @template R, V, W @param {readonly R[]} routes @caps (!io !actors !dyn) @returns {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} */
 function acr_http__acrHttpRouter(routes) {
   return ((req) => {
-    return acr_http__routerDispatchLoop(routes, req, req.get(sym(":method")), req.get(sym(":path")));
+    const rq = ((0n === 1n) ? sym("req") : req);
+    return acr_http__routerDispatchLoop(routes, req, rq.get(sym(":method")), rq.get(sym(":path")));
   });
 }
 
 /**
- * Parses one complete HTTP/1.1 request from fd + leftover buf, returning (list 'ok req next-buf)
- * or (cons err-tag detail). The request head is validated strictly (CRLF-only framing, no NUL,
+ * Parses one complete HTTP/1.1 request from fd + leftover buf, returning #('ok "" req next-buf)
+ * or #(err-tag detail nil ""). The request head is validated strictly (CRLF-only framing, no NUL,
  * token field names, no obs-fold) before any framing decision is taken from its fields.
  */
 // local
-/** @param {bigint} fd @param {string} buf @param {ReadonlyMap<unknown, unknown>} cfg @caps !io */
+/** @template V @param {bigint} fd @param {string} buf @param {ReadonlyMap<string, bigint>} cfg @caps !io @returns {[string, string, (ReadonlyMap<string, V> | null), string]} */
 function acr_http__readHttpRequest(fd, buf, cfg) {
   const maxHdr = cfg.get(sym(":max-header-bytes"));
   const maxBody = cfg.get(sym(":max-body-bytes"));
   const rdTmo = cfg.get(sym(":read-timeout-ms"));
   const wrTmo = cfg.get(sym(":write-timeout-ms"));
   const hr = acr_http__readHeaderBlock(fd, buf, maxHdr, rdTmo, 0n);
-  if ((!(al_eq(head(hr), sym("ok"))))) {
-    return hr;
+  if ((!(al_eq(al_at(hr, 0n), sym("ok"))))) {
+    return [al_at(hr, 0n), al_at(hr, 1n), null, ""];
   } else {
-    const hdrBlock = nth(1n, hr);
-    const rest0 = nth(2n, hr);
+    const hdrBlock = al_at(hr, 1n);
+    const rest0 = al_at(hr, 2n);
     const hblen = al_len(hdrBlock);
     const firstCrlf = stringFind(hdrBlock, "\r\n", 0n);
     const rlineEnd = ((firstCrlf >= 0n) ? firstCrlf : hblen);
@@ -1477,85 +1510,88 @@ function acr_http__readHttpRequest(fd, buf, cfg) {
     const rl = (
       al_truthy(acr_http__headFramingOkP(hdrBlock))
         ? acr_http__parseRequestLineRange(hdrBlock, rlineEnd)
-        : cons(sym("err"), "invalid header framing")
+        : [sym("err"), "invalid header framing", "", "", ""]
     );
     const headers = (
-      al_eq(head(rl), sym("ok"))
+      al_eq(al_at(rl, 0n), sym("ok"))
         ? acr_http__parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, true)
         : null
     );
-    if ((!(al_eq(head(rl), sym("ok"))))) {
-      return cons(sym("bad-request"), tail(rl));
+    if ((!(al_eq(al_at(rl, 0n), sym("ok"))))) {
+      return [sym("bad-request"), al_at(rl, 1n), null, ""];
     } else if ((headers === null)) {
-      return cons(sym("bad-request"), "invalid header field");
+      return [sym("bad-request"), "invalid header field", null, ""];
     } else {
-      const method = nth(1n, rl);
-      const path = nth(2n, rl);
-      const query = nth(3n, rl);
-      const version = nth(4n, rl);
+      const method = al_at(rl, 1n);
+      const path = al_at(rl, 2n);
+      const query = al_at(rl, 3n);
+      const version = al_at(rl, 4n);
       const ka = acr_http__shouldKeepAliveP(version, headers);
       const hasTe = al_bool(headers.has("transfer-encoding"));
       const te = (al_truthy(hasTe) ? headers.get("transfer-encoding") : "");
       const hasCl = al_bool(headers.has("content-length"));
       if ((al_truthy(hasTe) && al_truthy(hasCl))) {
-        return cons(sym("bad-request"), "conflicting transfer-encoding and content-length");
+        return [sym("bad-request"), "conflicting transfer-encoding and content-length", null, ""];
       } else if (al_truthy(hasTe)) {
         if ((!(al_equal(acr_http__asciiLower(acr_http__trimOws(te)), "chunked")))) {
-          return cons(sym("bad-request"), "unsupported transfer-encoding");
+          return [sym("bad-request"), "unsupported transfer-encoding", null, ""];
         } else {
           const br = acr_http__readChunkedLoop(fd, rest0, maxBody, rdTmo, 0n, null);
-          if ((!(al_eq(head(br), sym("ok"))))) {
-            return cons(sym("bad-request"), tail(br));
+          if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
+            return [sym("bad-request"), al_at(br, 1n), null, ""];
           } else {
             return [
               sym("ok"),
-              new Map([
+              "",
+              acr_http__hrec(new Map([
                 [sym(":method"), method],
                 [sym(":path"), path],
                 [sym(":query"), query],
                 [sym(":version"), version],
                 [sym(":headers"), headers],
-                [sym(":body"), nth(1n, br)],
+                [sym(":body"), al_at(br, 1n)],
                 [sym(":fd"), fd],
                 [sym(":keep-alive"), ka],
                 [sym(":write-timeout-ms"), wrTmo]
-              ]),
-              nth(2n, br)
+              ])),
+              al_at(br, 2n)
             ];
           }
         }
       } else if (al_truthy(hasCl)) {
         const cl = acr_http__parseNonnegInt(headers.get("content-length"));
         if ((cl < 0n)) {
-          return cons(sym("bad-request"), "invalid content-length");
+          return [sym("bad-request"), "invalid content-length", null, ""];
         } else if ((cl > maxBody)) {
-          return cons(sym("too-large"), "body too large");
+          return [sym("too-large"), "body too large", null, ""];
         } else {
           const br = acr_http__readExactBody(fd, rest0, cl, rdTmo);
-          if ((!(al_eq(head(br), sym("ok"))))) {
-            return cons(sym("bad-request"), tail(br));
+          if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
+            return [sym("bad-request"), al_at(br, 1n), null, ""];
           } else {
             return [
               sym("ok"),
-              new Map([
+              "",
+              acr_http__hrec(new Map([
                 [sym(":method"), method],
                 [sym(":path"), path],
                 [sym(":query"), query],
                 [sym(":version"), version],
                 [sym(":headers"), headers],
-                [sym(":body"), nth(1n, br)],
+                [sym(":body"), al_at(br, 1n)],
                 [sym(":fd"), fd],
                 [sym(":keep-alive"), ka],
                 [sym(":write-timeout-ms"), wrTmo]
-              ]),
-              nth(2n, br)
+              ])),
+              al_at(br, 2n)
             ];
           }
         }
       } else {
         return [
           sym("ok"),
-          new Map([
+          "",
+          acr_http__hrec(new Map([
             [sym(":method"), method],
             [sym(":path"), path],
             [sym(":query"), query],
@@ -1565,7 +1601,7 @@ function acr_http__readHttpRequest(fd, buf, cfg) {
             [sym(":fd"), fd],
             [sym(":keep-alive"), ka],
             [sym(":write-timeout-ms"), wrTmo]
-          ]),
+          ])),
           rest0
         ];
       }
@@ -1575,14 +1611,15 @@ function acr_http__readHttpRequest(fd, buf, cfg) {
 
 /** Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection. */
 // local
-/** @param {bigint} fd @param {string} buf @param {unknown} handler @param {ReadonlyMap<unknown, unknown>} cfg @param {bigint} remReqs @caps (!io !actors !dyn) */
+/** @template V, W @param {bigint} fd @param {string} buf @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {bigint} remReqs @caps (!io !actors !dyn) @returns {string} */
 function acr_http__connServeLoop(fd, buf, handler, cfg, remReqs) {
   if ((remReqs <= 0n)) {
     return sym("max-requests");
   } else {
     const rr = acr_http__readHttpRequest(fd, buf, cfg);
-    if ((!(al_eq(head(rr), sym("ok"))))) {
-      const tag = head(rr);
+    const req0 = al_at(rr, 2n);
+    if (((!(al_eq(al_at(rr, 0n), sym("ok")))) || (req0 === null))) {
+      const tag = al_at(rr, 0n);
       const wrTmo = cfg.get(sym(":write-timeout-ms"));
       if (al_eq(tag, sym("too-large"))) {
         acr_http__writeHttpResponse(fd, acr_http__acrHttpText(431n, "Request Too Large"), null, wrTmo, null);
@@ -1593,12 +1630,12 @@ function acr_http__connServeLoop(fd, buf, handler, cfg, remReqs) {
       }
       return tag;
     } else {
-      const req = nth(1n, rr);
-      const nextBuf = nth(2n, rr);
+      const req = ((0n === 1n) ? sym("req") : req0);
+      const nextBuf = al_at(rr, 3n);
       const ka = (al_truthy(req.get(sym(":keep-alive"))) ? al_bool((remReqs > 1n)) : null);
       const wrTmo = cfg.get(sym(":write-timeout-ms"));
       const headP = al_equal(req.get(sym(":method")), "HEAD");
-      const resp = handler(req);
+      const resp = ((0n === 1n) ? sym("resp") : handler(req));
       if ((mapp(resp) && al_truthy(resp.get(sym(":streamed"))))) {
         if ((al_truthy(ka) && al_truthy(resp.get(sym(":keep-alive"))))) {
           return acr_http__connServeLoop(fd, nextBuf, handler, cfg, al_wrap((remReqs - 1n)));
@@ -1622,7 +1659,7 @@ function acr_http__connServeLoop(fd, buf, handler, cfg, remReqs) {
 
 /** Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting. */
 // local
-/** @param {bigint} fd @param {unknown} handler @param {ReadonlyMap<unknown, unknown>} cfg @param {Pid} reaper @caps (!io !actors !dyn) */
+/** @template V, W @param {bigint} fd @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid} reaper @caps (!io !actors !dyn) @returns {string} */
 function acr_http__connActor(fd, handler, cfg, reaper) {
   acr_http__connServeLoop(fd, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
   net.acrTcpClose(fd);
@@ -1635,7 +1672,7 @@ function acr_http__connActor(fd, handler, cfg, reaper) {
  * and immediately closes any client fd whose connection actor crashed before normal cleanup.
  */
 // local
-/** @param {unknown} handler @param {ReadonlyMap<unknown, unknown>} cfg @param {Pid} reaperSelf @param {ReadonlyMap<unknown, unknown>} active @caps (!io !actors !dyn) */
+/** @template V, W @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid} reaperSelf @param {ReadonlyMap<Pid, bigint>} active @caps (!io !actors !dyn) @returns {string} */
 function acr_http__connReaperLoop(handler, cfg, reaperSelf, active) {
   const msg = recv();
   if ((numberp(msg) && (!f64p(msg)))) {
@@ -1683,22 +1720,20 @@ function acr_http__connReaperLoop(handler, cfg, reaperSelf, active) {
 
 /** Supervised TCP accept loop forwarding each accepted client fd to the connection reaper. */
 // local
-/** @param {bigint} lfd @param {Pid} reaper @param {bigint} pollMs @caps (!io !actors) */
+/** @param {bigint} lfd @param {Pid} reaper @param {bigint} pollMs @caps (!io !actors) @returns {string} */
 function acr_http__acceptLoopActor(lfd, reaper, pollMs) {
-  const cfd = net.acrTcpAccept(lfd, pollMs);
+  const cfd = net.acrTcpAcceptOpt(lfd, pollMs);
   if ((!(cfd === null))) {
     send(reaper, cfd);
   }
   return acr_http__acceptLoopActor(lfd, reaper, pollMs);
 }
 
-/**
- * Starts a supervised green-actor HTTP/1.1 server on port (0 for ephemeral 127.0.0.1 port) with opts map.
- * Returns a server handle map on success, or nil if binding fails.
- */
-/** @param {bigint} port @param {unknown} handler @caps (!io !actors !dyn) */
-function acr_http__acrHttpStart(port, handler, opts) {
-  const lp = net.acrTcpListen(port);
+/** Binds, supervises and wires the server actors for acr-http-start, returning the handle map or nil. */
+// local
+/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !dyn) @returns {(ReadonlyMap<string, X> | null)} */
+function acr_http__httpStartImpl(port, handler, opts) {
+  const lp = net.acrTcpListenOpt(port);
   if ((lp === null)) {
     return null;
   } else {
@@ -1735,36 +1770,48 @@ function acr_http__acrHttpStart(port, handler, opts) {
         return null;
       }
     })();
-    return new Map([
+    return acr_http__hrec(new Map([
       [sym(":lfd"), lfd],
       [sym(":port"), boundPort],
       [sym(":sup"), supPid],
       [sym(":reaper"), reaper]
-    ]);
+    ]));
   }
 }
 
+/**
+ * Starts a supervised green-actor HTTP/1.1 server on port (0 for ephemeral 127.0.0.1 port) with opts map.
+ * Returns a server handle map on success, or nil if binding fails (gradual result, like acr_net's compat API).
+ */
+/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !dyn) @returns {R} */
+function acr_http__acrHttpStart(port, handler, opts) {
+  const srv = ((0n === 1n) ? sym("server") : acr_http__httpStartImpl(port, handler, opts));
+  return srv;
+}
+
 /** Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map. */
-/** @param {bigint} port @param {unknown} handler @caps (!io !actors !dyn) */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !dyn) @returns {R} */
 function acr_http__acrHttpListen(port, handler) {
   return acr_http__acrHttpStart(port, handler, new Map());
 }
 
 /** Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options. */
-/** @param {bigint} port @param {unknown} handler @caps (!io !actors !dyn) */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !dyn) @returns {R} */
 function acr_http__acrHttpServe(port, handler) {
   return acr_http__acrHttpStart(port, handler, new Map());
 }
 
 /** Returns the bound TCP port number of a running HTTP server handle. */
-/** @param {ReadonlyMap<unknown, unknown>} handle @returns {bigint} */
+/** @template V @param {ReadonlyMap<string, V>} handle @returns {bigint} */
 function acr_http__acrHttpPort(handle) {
-  return handle.get(sym(":port"));
+  const h = ((0n === 1n) ? sym("handle") : handle);
+  return h.get(sym(":port"));
 }
 
 /** Cleanly stops a running HTTP server: shuts down supervisor, closes listener socket, and stops reaper. */
-/** @param {ReadonlyMap<unknown, unknown>} handle @caps (!io !actors) @returns {boolean} */
-function acr_http__acrHttpStop(handle) {
+/** @template V @param {ReadonlyMap<string, V>} handle0 @caps (!io !actors) @returns {boolean} */
+function acr_http__acrHttpStop(handle0) {
+  const handle = ((0n === 1n) ? sym("handle") : handle0);
   const supPid = handle.get(sym(":sup"));
   const lfd = handle.get(sym(":lfd"));
   const reaper = handle.get(sym(":reaper"));
@@ -1803,49 +1850,50 @@ function acr_http__acrHttpStop(handle) {
 
 /** Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil. */
 // local
-/** @param {bigint} fd @param {string} method @param {bigint} timeoutMs @caps !io */
+/** @template V @param {bigint} fd @param {string} method @param {bigint} timeoutMs @caps !io @returns {(ReadonlyMap<string, V> | null)} */
 function acr_http__readHttpResponse(fd, method, timeoutMs) {
   const hr = acr_http__readHeaderBlock(fd, "", 65536n, timeoutMs, 0n);
-  if ((!(al_eq(head(hr), sym("ok"))))) {
+  if ((!(al_eq(al_at(hr, 0n), sym("ok"))))) {
     return null;
   } else {
-    const hdrBlock = nth(1n, hr);
-    const rest0 = nth(2n, hr);
+    const hdrBlock = al_at(hr, 1n);
+    const rest0 = al_at(hr, 2n);
     const hblen = al_len(hdrBlock);
     const firstCrlf = stringFind(hdrBlock, "\r\n", 0n);
     const sline = ((firstCrlf >= 0n) ? al_sub(hdrBlock, 0n, firstCrlf) : hdrBlock);
     const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : hblen);
     const sl = acr_http__parseStatusLine(sline);
-    if ((!(al_eq(head(sl), sym("ok"))))) {
+    if ((!(al_eq(al_at(sl, 0n), sym("ok"))))) {
       return null;
     } else {
-      const version = nth(1n, sl);
-      const status = nth(2n, sl);
-      const reason = nth(3n, sl);
-      const headers = acr_http__parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, null);
+      const version = al_at(sl, 1n);
+      const status = al_at(sl, 2n);
+      const reason = al_at(sl, 3n);
+      const headers0 = acr_http__parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, null);
+      const headers = ((headers0 === null) ? new Map() : headers0);
       const te = (headers.has("transfer-encoding") ? headers.get("transfer-encoding") : "");
       const hasCl = al_bool(headers.has("content-length"));
       const noBody = (al_equal(method, "HEAD") || (al_bool((status === 204n)) || al_bool((status === 304n))));
       if (al_truthy(noBody)) {
-        return new Map([
+        return acr_http__hrec(new Map([
           [sym(":status"), status],
           [sym(":reason"), reason],
           [sym(":version"), version],
           [sym(":headers"), headers],
           [sym(":body"), ""]
-        ]);
+        ]));
       } else if (((al_len(te) > 0n) && al_truthy(acr_http__strContainsCi(te, "chunked")))) {
         const br = acr_http__readChunkedLoop(fd, rest0, 16777216n, timeoutMs, 0n, null);
-        if ((!(al_eq(head(br), sym("ok"))))) {
+        if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
           return null;
         } else {
-          return new Map([
+          return acr_http__hrec(new Map([
             [sym(":status"), status],
             [sym(":reason"), reason],
             [sym(":version"), version],
             [sym(":headers"), headers],
-            [sym(":body"), nth(1n, br)]
-          ]);
+            [sym(":body"), al_at(br, 1n)]
+          ]));
         }
       } else if (al_truthy(hasCl)) {
         const cl = acr_http__parseNonnegInt(headers.get("content-length"));
@@ -1853,16 +1901,16 @@ function acr_http__readHttpResponse(fd, method, timeoutMs) {
           return null;
         } else {
           const br = acr_http__readExactBody(fd, rest0, cl, timeoutMs);
-          if ((!(al_eq(head(br), sym("ok"))))) {
+          if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
             return null;
           } else {
-            return new Map([
+            return acr_http__hrec(new Map([
               [sym(":status"), status],
               [sym(":reason"), reason],
               [sym(":version"), version],
               [sym(":headers"), headers],
-              [sym(":body"), nth(1n, br)]
-            ]);
+              [sym(":body"), al_at(br, 1n)]
+            ]));
           }
         }
       } else {
@@ -1871,30 +1919,26 @@ function acr_http__readHttpResponse(fd, method, timeoutMs) {
             ? acr_http__readUntilEofLoop(fd, 16777216n, timeoutMs, al_len(rest0), [rest0])
             : acr_http__readUntilEofLoop(fd, 16777216n, timeoutMs, 0n, null)
         );
-        if ((!(al_eq(head(br), sym("ok"))))) {
+        if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
           return null;
         } else {
-          return new Map([
+          return acr_http__hrec(new Map([
             [sym(":status"), status],
             [sym(":reason"), reason],
             [sym(":version"), version],
             [sym(":headers"), headers],
-            [sym(":body"), nth(1n, br)]
-          ]);
+            [sym(":body"), al_at(br, 1n)]
+          ]));
         }
       }
     }
   }
 }
 
-/**
- * Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
- * Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil.
- * Returns nil without connecting when method is not a token or path/host hold SP, CTL, or DEL bytes,
- * so caller-supplied strings can never inject extra header lines or a second pipelined request.
- */
-/** @param {string} host @param {bigint} port @param {string} method @param {string} path @param {string} body @param {bigint} timeoutMs @caps !io */
-function acr_http__acrHttpRequest(host, port, method, path, headers, body, timeoutMs) {
+/** Validates the request target and performs the request for acr-http-request, returning the response or nil. */
+// local
+/** @template K, U, V @param {string} host @param {bigint} port @param {string} method @param {string} path @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {bigint} timeoutMs @caps !io @returns {(ReadonlyMap<string, V> | null)} */
+function acr_http__httpRequestImpl(host, port, method, path, headers, body, timeoutMs) {
   const reqPath = ((stringp(path) && (al_len(path) > 0n)) ? path : "/");
   if ((!(stringp(method) &&
     al_truthy(acr_http__tokenRangeP(method, 0n, al_len(method))) &&
@@ -1906,11 +1950,28 @@ function acr_http__acrHttpRequest(host, port, method, path, headers, body, timeo
   }
 }
 
+/**
+ * Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
+ * Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil
+ * (a gradual result, like acr_net's compat API, so callers keep using it without a nil check).
+ * Returns nil without connecting when method is not a token or path/host hold SP, CTL, or DEL bytes,
+ * so caller-supplied strings can never inject extra header lines or a second pipelined request.
+ */
+/** @template K, U, R @param {string} host @param {bigint} port @param {string} method @param {string} path @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {bigint} timeoutMs @caps !io @returns {R} */
+function acr_http__acrHttpRequest(host, port, method, path, headers, body, timeoutMs) {
+  const resp = (
+    (0n === 1n)
+      ? sym("resp")
+      : acr_http__httpRequestImpl(host, port, method, path, headers, body, timeoutMs)
+  );
+  return resp;
+}
+
 /** Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request. */
 // local
-/** @param {string} host @param {bigint} port @param {string} method @param {string} reqPath @param {string} body @param {bigint} timeoutMs @caps !io */
+/** @template K, U, V @param {string} host @param {bigint} port @param {string} method @param {string} reqPath @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {bigint} timeoutMs @caps !io @returns {(ReadonlyMap<string, V> | null)} */
 function acr_http__acrHttpSendRequest(host, port, method, reqPath, headers, body, timeoutMs) {
-  const fd = net.acrTcpConnect(host, port, timeoutMs);
+  const fd = net.acrTcpConnectOpt(host, port, timeoutMs);
   if ((fd === null)) {
     return null;
   } else {
@@ -1918,10 +1979,10 @@ function acr_http__acrHttpSendRequest(host, port, method, reqPath, headers, body
     const reqBody = (stringp(body) ? body : "");
     const reqLine = (method + " " + reqPath + " HTTP/1.1\r\n");
     const ft = acr_http__formatHeadersTracked(hdrs, mapKeys(hdrs), [reqLine], null, null, null, null);
-    const h1 = nth(0n, ft);
-    const hasCl = nth(1n, ft);
-    const hasConn = nth(2n, ft);
-    const hasHost = nth(4n, ft);
+    const h1 = al_at(ft, 0n);
+    const hasCl = al_at(ft, 1n);
+    const hasConn = al_at(ft, 2n);
+    const hasHost = al_at(ft, 4n);
     const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + host + ":" + String(port) + "\r\n"), h1));
     const h3 = (al_truthy(hasConn) ? h2 : cons("Connection: close\r\n", h2));
     const h4 = (
@@ -1932,7 +1993,7 @@ function acr_http__acrHttpSendRequest(host, port, method, reqPath, headers, body
     );
     const parts = ((al_len(reqBody) > 0n) ? cons(reqBody, cons("\r\n", h4)) : cons("\r\n", h4));
     const wire = bytesConcat(reverse(parts));
-    const nw = net.acrTcpWrite(fd, wire, timeoutMs);
+    const nw = net.acrTcpWriteOpt(fd, wire, timeoutMs);
     if (((nw === null) || (!(nw === al_len(wire))))) {
       net.acrTcpClose(fd);
       return null;
@@ -1945,13 +2006,13 @@ function acr_http__acrHttpSendRequest(host, port, method, reqPath, headers, body
 }
 
 /** Convenience HTTP/1.1 GET client returning response map or nil on error. */
-/** @param {string} host @param {bigint} port @param {string} path @caps !io */
+/** @template R @param {string} host @param {bigint} port @param {string} path @caps !io @returns {R} */
 function acr_http__acrHttpGet(host, port, path) {
   return acr_http__acrHttpRequest(host, port, "GET", path, new Map(), "", 10000n);
 }
 
 /** Convenience HTTP/1.1 POST client returning response map or nil on error. */
-/** @param {string} host @param {bigint} port @param {string} path @param {string} body @caps !io */
+/** @template K, U, R @param {string} host @param {bigint} port @param {string} path @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @caps !io @returns {R} */
 function acr_http__acrHttpPost(host, port, path, headers, body) {
   return acr_http__acrHttpRequest(host, port, "POST", path, headers, body, 10000n);
 }
