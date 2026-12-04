@@ -29969,9 +29969,10 @@ xa_be_a64_compile_jit(Forms, Symalist, Jitvbase) ->
     Uforms = xa_expand_user_macros(Forms),
     Mforms = xa_prep_forms_with(Uforms, xa_forms_use_std_p([Uforms])),
     NoTc = xa_cli_no_typecheck_p(),
+    StrictTc = xa_cli_strict_types_p(),
     Mod0a = xa_cmod_new(),
-    Mod0 = case al_truthy(NoTc) of
-        true -> xa_cmod_upd(Mod0a, ':o2', [nil, nil, nil, xa_cflags_with_no_tc(nil, true)]);
+    Mod0 = case (al_truthy(NoTc) orelse al_truthy(StrictTc)) of
+        true -> xa_cmod_upd(Mod0a, ':o2', [nil, nil, nil, xa_cflags_with_tc(nil, NoTc, StrictTc)]);
         false -> Mod0a
     end,
     Mod1 = xa_scan_top_loop(Mforms, Mod0),
@@ -30002,7 +30003,11 @@ xa_be_a64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     _Nstd = xa_sb_check_no_std_redef(Expanded),
     Pforms = xa_append_fast(xa_prep_std_forms(Expanded), Expanded),
     Cspec = xa_sandbox_caps_spec(Caps),
-    Cf = xa_cflags_with_no_tc([nil, Cspec, true], xa_cli_no_typecheck_direct_p()),
+    Cf = xa_cflags_with_tc(
+        [nil, Cspec, true],
+        xa_cli_no_typecheck_direct_p(),
+        xa_cli_strict_types_direct_p()
+    ),
     Mod0a = xa_cmod_new(),
     Mod0 = xa_cmod_upd(Mod0a, ':pure', true, ':o2', [nil, nil, nil, Cf]),
     Mod1 = xa_scan_top_loop(Pforms, Mod0),

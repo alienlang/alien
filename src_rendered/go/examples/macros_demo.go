@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 8 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 12 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12,6 +12,33 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -31,6 +58,10 @@ func alMapGetOr(m any, k any, d any) any {
 // Map associating string keys with 64-bit integer scores for lookup demos.
 type ScoreMap = map[string]int64
 
+type OptScore = *int64
+
+type ScoreCard = []any
+
 func init() {
 	newtype(score, i64)
 }
@@ -47,25 +78,54 @@ func dbl(n int64) int64 {
 	return (n * 2)
 }
 
-// Returns the map value only when strictly positive, yielding nil otherwise to drive conditional macros.
+// Returns the map value only when strictly positive, yielding nil otherwise as a typed (? i64).
 // local
-func lookupPos(m ScoreMap, key string) any {
+func lookupPos(m ScoreMap, key string) OptScore {
 	v := alMapGetOr(m, key, 0)
 	if (v > 0) {
 		return v
 	} else {
-		return nil
+		panic("non-exhaustive")
 	}
 }
 
-// Halves even integers and returns nil for odd ones to exercise nil-short-circuiting pipelines.
+// Halves even integers and returns nil for odd ones as (? i64) to drive nil-short-circuiting pipelines.
 // local
-func safeHalf(n int64) any {
+func safeHalf(n int64) OptScore {
 	if (alMod(n, 2) == 0) {
 		return alDiv(n, 2)
 	} else {
-		return nil
+		panic("non-exhaustive")
 	}
+}
+
+// Narrows a nullable OptScore to a guaranteed i64 via flow-sensitive null checking.
+// local
+func scoreOr(v OptScore, fallback int64) int64 {
+	if (!(v == nil)) {
+		return v
+	} else {
+		return fallback
+	}
+}
+
+// Splits an integer into quotient and remainder using statically checked multiple return values.
+// local
+func splitScore(n int64) (int64, int64) {
+	return alDiv(n, 2), alMod(n, 2)
+}
+
+// Packs a label and narrowed optional score into a fixed-arity heterogeneous (tuple str i64).
+// local
+func makeScoreCard(label string, v OptScore) ScoreCard {
+	return []any{label, scoreOr(v, 0)}
+}
+
+// Applies an effect-polymorphic unary transform (fn (i64) i64 !e) to an integer score.
+// local
+// !caps: !e
+func applyScore(f func(int64) int64, n int64) int64 {
+	return f(n)
 }
 
 // Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
@@ -99,8 +159,8 @@ func lookupPosOpt(m ScoreMap, key string) result.Option[int64] {
 	}
 }
 
-// Exercises all 16 standard macros from lib/macros.aln and returns a tagged summary list.
-func demo() any {
+// Exercises all 16 standard macros from lib/macros.aln alongside T7 typed helpers and returns a tagged summary list.
+func demo() []any {
 	var scores ScoreMap = map[any]any{"alpha": 10, "beta": 0}
 	a := when((3 > 2), 10, 11)
 	b := unless(nil, 22)
@@ -127,6 +187,17 @@ func demo() any {
 		(x(lookupPosOpt(scores, "alpha")))(_(result.some(0)), y(result.some(2))),
 		result.some((x * y)),
 	)
+	card := makeScoreCard("alpha", lookupPos(scores, "alpha"))
+	boosted := applyScore(
+		func(x int64) int64 {
+			return (x + 1)
+		},
+		alAt(card, 1),
+	)
+	splitSum := func() any {
+		q, r := splitScore(boosted)
+		return (q + r)
+	}()
 	return []any{
 		alSym("macros-ok"),
 		[]any{alSym("when"), a, alSym("unless"), b, alSym("if-let"), c, alSym("when-let"), d},
@@ -152,6 +223,14 @@ func demo() any {
 			result.optionUnwrapOr(ls, 0),
 			alSym("do-with"),
 			result.optionUnwrapOr(dw, 0),
+		},
+		[]any{
+			alSym("card-label"),
+			alAt(card, 0),
+			alSym("boosted"),
+			boosted,
+			alSym("split-sum"),
+			splitSum,
 		},
 	}
 }

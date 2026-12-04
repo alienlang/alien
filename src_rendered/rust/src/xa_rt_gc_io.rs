@@ -203,64 +203,65 @@ pub fn xa_rt_emit_data_msgs_onto(acc: Val) -> Val {
     let __th_65 = xa_rt_data_cstr("rt_fl_compd", "--compile-daemon", __th_64);
     let __th_66 = xa_rt_data_cstr("rt_fl_sbworker", "--sandbox-worker", __th_65);
     let __th_67 = xa_rt_data_cstr("rt_fl_notypecheck", "--no-typecheck", __th_66);
-    let __th_68 = xa_rt_data_cstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", __th_67);
-    let __th_69 = xa_rt_data_cstr("rt_msg_prof_calls", " calls=", __th_68);
-    let __th_70 = xa_rt_data_cstr("rt_msg_prof_cyc", " cycles=", __th_69);
-    let __th_71 = xa_rt_data_cstr("rt_msg_profj_hdr", "{\"profile\":[", __th_70);
-    let __th_72 = xa_rt_data_cstr("rt_msg_profj_fn", "{\"fn\":\"", __th_71);
-    let __th_73 = xa_rt_data_cstr("rt_msg_profj_calls", "\",\"calls\":", __th_72);
-    let __th_74 = xa_rt_data_cstr("rt_msg_profj_cyc", ",\"cycles\":", __th_73);
-    let __th_75 = xa_rt_data_cstr("rt_msg_profj_rbrace", "}", __th_74);
-    let __th_76 = xa_rt_data_cstr("rt_msg_profj_comma", ",", __th_75);
-    let __th_77 = xa_rt_data_cstr("rt_msg_profj_end", "]}\n", __th_76);
-    let __th_78 = xa_rt_data_cstr("rt_msg_profj_esc_q", "\\\"", __th_77);
-    let __th_79 = xa_rt_data_cstr("rt_msg_profj_esc_bs", "\\\\", __th_78);
-    let __th_80 = xa_rt_data_cstr("rt_msg_profj_qmark", "?", __th_79);
-    let __th_81 = xa_rt_data_q("rt_msg_vec_open", 10275, __th_80);
-    let __th_82 = xa_rt_data_q("rt_msg_vec_close", 41, __th_81);
-    let __th_83 = xa_rt_data_cstr("rt_msg_map_pfx", "#<map:", __th_82);
-    let __th_84 = xa_rt_data_cstr("rt_msg_pid_pfx", "#<pid:", __th_83);
-    let __th_85 = xa_rt_data_cstr("rt_msg_i64v_pfx", "#<i64-vec:", __th_84);
-    let __th_86 = xa_rt_data_cstr("rt_msg_f32v_pfx", "#<f32-vec:", __th_85);
-    let __th_87 = xa_rt_data_cstr("rt_msg_i32v_pfx", "#<i32-vec:", __th_86);
-    let __th_88 = xa_rt_data_cstr("rt_msg_f64v_pfx", "#<f64-vec:", __th_87);
-    let __th_89 = xa_rt_data_cstr("rt_msg_u8v_pfx", "#<u8-vec:", __th_88);
-    let __th_90 = xa_rt_data_cstr("rt_msg_gt", ">", __th_89);
-    let __th_91 = xa_rt_data_cstr("rt_msg_not_map", "Expected map\n", __th_90);
-    let __th_92 = xa_rt_data_cstr("rt_msg_not_slice", "Expected slice\n", __th_91);
-    let __th_93 = xa_rt_data_cstr("rt_msg_not_pid", "Expected pid\n", __th_92);
-    let __th_94 = xa_rt_data_cstr("rt_msg_clone_err", "Actor clone failed\n", __th_93);
-    let __th_95 = xa_rt_data_cstr("rt_msg_net_err", "Network syscall error\n", __th_94);
-    let __th_96 = xa_rt_data_cstr("rt_msg_msg_err", "Unserializable message value\n", __th_95);
-    let __th_97 = xa_rt_data_cstr("rt_sym_down_cstr", "down", __th_96);
-    let __th_98 = xa_rt_data_cstr("rt_sym_normal_cstr", "normal", __th_97);
-    let __th_99 = xa_rt_data_cstr("rt_sym_timeout_cstr", "timeout", __th_98);
-    let __th_100 = xa_rt_data_cstr("rt_sym_ok_cstr", "ok", __th_99);
-    let __th_101 = xa_rt_data_cstr("rt_sym_error_cstr", "error", __th_100);
-    let __th_102 = xa_rt_data_cstr("rt_sym_noproc_cstr", "noproc", __th_101);
-    let __th_103 = xa_rt_pl_errdata(__th_102);
-    let __th_104 = xa_rt_data_cstr(
+    let __th_68 = xa_rt_data_cstr("rt_fl_strict_types", "--strict-types", __th_67);
+    let __th_69 = xa_rt_data_cstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", __th_68);
+    let __th_70 = xa_rt_data_cstr("rt_msg_prof_calls", " calls=", __th_69);
+    let __th_71 = xa_rt_data_cstr("rt_msg_prof_cyc", " cycles=", __th_70);
+    let __th_72 = xa_rt_data_cstr("rt_msg_profj_hdr", "{\"profile\":[", __th_71);
+    let __th_73 = xa_rt_data_cstr("rt_msg_profj_fn", "{\"fn\":\"", __th_72);
+    let __th_74 = xa_rt_data_cstr("rt_msg_profj_calls", "\",\"calls\":", __th_73);
+    let __th_75 = xa_rt_data_cstr("rt_msg_profj_cyc", ",\"cycles\":", __th_74);
+    let __th_76 = xa_rt_data_cstr("rt_msg_profj_rbrace", "}", __th_75);
+    let __th_77 = xa_rt_data_cstr("rt_msg_profj_comma", ",", __th_76);
+    let __th_78 = xa_rt_data_cstr("rt_msg_profj_end", "]}\n", __th_77);
+    let __th_79 = xa_rt_data_cstr("rt_msg_profj_esc_q", "\\\"", __th_78);
+    let __th_80 = xa_rt_data_cstr("rt_msg_profj_esc_bs", "\\\\", __th_79);
+    let __th_81 = xa_rt_data_cstr("rt_msg_profj_qmark", "?", __th_80);
+    let __th_82 = xa_rt_data_q("rt_msg_vec_open", 10275, __th_81);
+    let __th_83 = xa_rt_data_q("rt_msg_vec_close", 41, __th_82);
+    let __th_84 = xa_rt_data_cstr("rt_msg_map_pfx", "#<map:", __th_83);
+    let __th_85 = xa_rt_data_cstr("rt_msg_pid_pfx", "#<pid:", __th_84);
+    let __th_86 = xa_rt_data_cstr("rt_msg_i64v_pfx", "#<i64-vec:", __th_85);
+    let __th_87 = xa_rt_data_cstr("rt_msg_f32v_pfx", "#<f32-vec:", __th_86);
+    let __th_88 = xa_rt_data_cstr("rt_msg_i32v_pfx", "#<i32-vec:", __th_87);
+    let __th_89 = xa_rt_data_cstr("rt_msg_f64v_pfx", "#<f64-vec:", __th_88);
+    let __th_90 = xa_rt_data_cstr("rt_msg_u8v_pfx", "#<u8-vec:", __th_89);
+    let __th_91 = xa_rt_data_cstr("rt_msg_gt", ">", __th_90);
+    let __th_92 = xa_rt_data_cstr("rt_msg_not_map", "Expected map\n", __th_91);
+    let __th_93 = xa_rt_data_cstr("rt_msg_not_slice", "Expected slice\n", __th_92);
+    let __th_94 = xa_rt_data_cstr("rt_msg_not_pid", "Expected pid\n", __th_93);
+    let __th_95 = xa_rt_data_cstr("rt_msg_clone_err", "Actor clone failed\n", __th_94);
+    let __th_96 = xa_rt_data_cstr("rt_msg_net_err", "Network syscall error\n", __th_95);
+    let __th_97 = xa_rt_data_cstr("rt_msg_msg_err", "Unserializable message value\n", __th_96);
+    let __th_98 = xa_rt_data_cstr("rt_sym_down_cstr", "down", __th_97);
+    let __th_99 = xa_rt_data_cstr("rt_sym_normal_cstr", "normal", __th_98);
+    let __th_100 = xa_rt_data_cstr("rt_sym_timeout_cstr", "timeout", __th_99);
+    let __th_101 = xa_rt_data_cstr("rt_sym_ok_cstr", "ok", __th_100);
+    let __th_102 = xa_rt_data_cstr("rt_sym_error_cstr", "error", __th_101);
+    let __th_103 = xa_rt_data_cstr("rt_sym_noproc_cstr", "noproc", __th_102);
+    let __th_104 = xa_rt_pl_errdata(__th_103);
+    let __th_105 = xa_rt_data_cstr(
         "rt_msg_parse_vdot",
         "Dotted pair syntax not allowed inside vector literal\n",
-        __th_103
+        __th_104
     );
-    let __th_105 = xa_rt_data_cstr("rt_msg_parse_err", "Lisp parse error\n", __th_104);
-    let __th_106 = xa_rt_data_cstr("rt_msg_ok_pfx", "OK ", __th_105);
-    let __th_107 = xa_rt_data_cstr("rt_sym_quote_cstr", "quote", __th_106);
-    let __th_108 = xa_rt_data_cstr("rt_sym_qq_cstr", "quasiquote", __th_107);
-    let __th_109 = xa_rt_data_cstr("rt_sym_unq_cstr", "unquote", __th_108);
-    let __th_110 = xa_rt_data_cstr("rt_sym_unqs_cstr", "unquote-splicing", __th_109);
-    let __th_111 = xa_rt_data_cstr("rt_sym_dot_cstr", ".", __th_110);
-    let __th_112 = xa_rt_data_cstr("rt_sym_veclit_cstr", "__xa_vec_lit", __th_111);
-    let __th_113 = xa_rt_data_cstr("rt_fl_dashdash", "--", __th_112);
-    let __th_114 = xa_rt_data_cstr("rt_cstr_xa_cli_main", "xa-cli-main", __th_113);
-    let __th_115 = xa_rt_data_cstr("rt_cstr_pfx_usrbin", "/usr/bin/", __th_114);
-    let __th_116 = xa_rt_data_cstr("rt_cstr_pfx_bin", "/bin/", __th_115);
-    let __th_117 = xa_rt_data_cstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_116);
-    let __th_118 = xa_rt_data_cstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_117);
-    let __th_119 = xa_rt_data_cstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_118);
-    let __th_120 = xa_rt_data_cstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_119);
-    xa_rt_emit_sandbox_data_onto(__th_120)
+    let __th_106 = xa_rt_data_cstr("rt_msg_parse_err", "Lisp parse error\n", __th_105);
+    let __th_107 = xa_rt_data_cstr("rt_msg_ok_pfx", "OK ", __th_106);
+    let __th_108 = xa_rt_data_cstr("rt_sym_quote_cstr", "quote", __th_107);
+    let __th_109 = xa_rt_data_cstr("rt_sym_qq_cstr", "quasiquote", __th_108);
+    let __th_110 = xa_rt_data_cstr("rt_sym_unq_cstr", "unquote", __th_109);
+    let __th_111 = xa_rt_data_cstr("rt_sym_unqs_cstr", "unquote-splicing", __th_110);
+    let __th_112 = xa_rt_data_cstr("rt_sym_dot_cstr", ".", __th_111);
+    let __th_113 = xa_rt_data_cstr("rt_sym_veclit_cstr", "__xa_vec_lit", __th_112);
+    let __th_114 = xa_rt_data_cstr("rt_fl_dashdash", "--", __th_113);
+    let __th_115 = xa_rt_data_cstr("rt_cstr_xa_cli_main", "xa-cli-main", __th_114);
+    let __th_116 = xa_rt_data_cstr("rt_cstr_pfx_usrbin", "/usr/bin/", __th_115);
+    let __th_117 = xa_rt_data_cstr("rt_cstr_pfx_bin", "/bin/", __th_116);
+    let __th_118 = xa_rt_data_cstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_117);
+    let __th_119 = xa_rt_data_cstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_118);
+    let __th_120 = xa_rt_data_cstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_119);
+    let __th_121 = xa_rt_data_cstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_120);
+    xa_rt_emit_sandbox_data_onto(__th_121)
 }
 
 /// Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data.
@@ -5961,7 +5962,8 @@ pub fn xa_rt_emit_vcf_body_onto(acc: Val) -> Val {
             "rt_fl_profjson",
             "rt_fl_sbworker",
             "rt_fl_compd",
-            "rt_fl_notypecheck"
+            "rt_fl_notypecheck",
+            "rt_fl_strict_types"
         ], "rt_vcf_next"),
         label("rt_vcf_unknown"),
         xa_rt_emit_vcf_write_onto("rt_msg_vcf_err", None),

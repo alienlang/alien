@@ -15,8 +15,20 @@
   ;; List of floating-point timing samples in milliseconds.
   (type F64List (list f64))
 
-  ;; Benchmark result tuple vector carrying summary statistics and samples.
-  (type BenchVec (vec any))
+  ;; Timing result tuple carrying ok flag, median ms, min ms, last stdout, and error message.
+  (type TimeRepsResult (tuple bool f64 f64 str str))
+
+  ;; Single timed subprocess execution tuple carrying exit code, stdout, stderr, and elapsed ms.
+  (type TimedExecF64 (tuple i64 str str f64))
+
+  ;; Interleaved A/B timing loop tuple carrying ok flag, old samples, new samples, and error message.
+  (type AbInterleaveResult (tuple bool F64List F64List str))
+
+  ;; Single A/B benchmark entrypoint row carrying name, old/new min & median ms, digest, and runs.
+  (type AbRow (tuple str f64 f64 f64 f64 str i64))
+
+  ;; Overall A/B benchmark result tuple carrying ok flag, entrypoint rows, and error message.
+  (type AbBenchResult (tuple bool (list AbRow) str))
 
   ;; -------------------------------------------------------------------------
   ;; Internal helpers (pure + minimal OS wrappers so exp.bench is standalone)
@@ -126,7 +138,7 @@
            nil)))))
 
   ;; Probe trusted system directories for an executable regular file (used for optional taskset).
-  (def- probe-sys-exec ((name str) (dirs StrList)) !fs-ro
+  (def- probe-sys-exec ((name str) (dirs StrList)) -> (? str) !fs-ro
     (if (null dirs)
       nil
       (let* ((p (path-join (car dirs) name))
@@ -296,7 +308,7 @@
       (f64= d d)))
 
   ;; Computes a finite ratio with positive denominator, or nil if the inputs or quotient are not finite.
-  (def- finite-ratio (num den)
+  (def- finite-ratio (num den) -> (? f64)
     (let ((n (f64 num))
           (d (f64 den)))
       (if (and (finite-f64-p n) (finite-f64-p d) (f64> d 0.0))
@@ -320,9 +332,9 @@
   ;; -------------------------------------------------------------------------
 
   ;; Run argv for rem repetitions, collecting high-resolution f64 wall times in milliseconds.
-  (def- time-reps-loop ((argv StrList) (rem i64) (times F64List) (last-out str)) -> BenchVec (!io !exec)
+  (def- time-reps-loop ((argv StrList) (rem i64) (times F64List) (last-out str)) -> TimeRepsResult (!io !exec)
     (if (<= rem 0)
-      (vec t (median-f64 times) (min-f64 times) last-out "")
+      (vec t (or (median-f64 times) 0.0) (or (min-f64 times) 0.0) last-out "")
       (let* ((t0 (sys-time-ns))
              (ex (sys-exec argv ""))
              (t1 (sys-time-ns))
@@ -335,7 +347,7 @@
             (time-reps-loop argv (- rem 1) (cons dt-ms times) out))))))
 
   ;; Time argv over reps repetitions via sys-time-ns, returning #(ok med-ms-f64 min-ms-f64 last-stdout err-msg).
-  (def time-cmd-reps (argv reps) -> BenchVec (!io !exec)
+  (def time-cmd-reps (argv reps) -> TimeRepsResult (!io !exec)
     (cond
       ((or (not (pairp argv)) (not (valid-nonempty-str-p (car argv))) (not (valid-str-list-p (cdr argv))))
        (vec nil 0.0 0.0 "" "time-cmd-reps: invalid argv"))
@@ -345,7 +357,7 @@
        (time-reps-loop argv reps nil ""))))
 
   ;; Run one command with sys-time-ns timing, returning #(rc out err ms-f64).
-  (def- exec-timed-f64 ((argv StrList)) -> BenchVec (!io !exec)
+  (def- exec-timed-f64 ((argv StrList)) -> TimedExecF64 (!io !exec)
     (let* ((t0 (sys-time-ns))
            (ex (sys-exec argv ""))
            (t1 (sys-time-ns))
@@ -353,7 +365,7 @@
       (vec (norm-rc (car ex)) (cadr ex) (nth 2 ex) dt-ms)))
 
   ;; Run rem interleaved old/new iterations for one benchmark entrypoint, accumulating f64 ms lists.
-  (def- ab-interleave-loop ((old-cmd StrList) (new-cmd StrList) (rem i64) (old-ms F64List) (new-ms F64List)) -> BenchVec (!io !exec)
+  (def- ab-interleave-loop ((old-cmd StrList) (new-cmd StrList) (rem i64) (old-ms F64List) (new-ms F64List)) -> AbInterleaveResult (!io !exec)
     (if (<= rem 0)
       (vec t old-ms new-ms "")
       (let ((r1 (exec-timed-f64 old-cmd)))
@@ -368,7 +380,7 @@
 
   ;; Verify exact output digest parity (warmup runs under warm-pfx, e.g. the memory cap + pin) and run interleaved
   ;; A/B timings for each entrypoint in fn-names under time-pfx (pin only), so wrapper startup never skews samples.
-  (def- ab-fns-loop ((fns StrList) (old-bin str) (new-bin str) (warm-pfx StrList) (time-pfx StrList) (runs i64) (acc (list BenchVec))) -> BenchVec (!io !exec)
+  (def- ab-fns-loop ((fns StrList) (old-bin str) (new-bin str) (warm-pfx StrList) (time-pfx StrList) (runs i64) (acc (list AbRow))) -> AbBenchResult (!io !exec)
     (if (null fns)
       (vec t (reverse acc) "")
       (let ((fn (car fns)))
@@ -391,7 +403,13 @@
                    (vec nil nil (cat fn ": " (at ir 3)))
                    (let* ((oms (at ir 1))
                           (nms (at ir 2))
-                          (entry (vec fn (min-f64 oms) (median-f64 oms) (min-f64 nms) (median-f64 nms) (trim-str (at ro 1)) runs)))
+                          ((entry AbRow) (vec fn
+                                              (or (min-f64 oms) 0.0)
+                                              (or (median-f64 oms) 0.0)
+                                              (or (min-f64 nms) 0.0)
+                                              (or (median-f64 nms) 0.0)
+                                              (trim-str (at ro 1))
+                                              runs)))
                      (ab-fns-loop (cdr fns) old-bin new-bin warm-pfx time-pfx runs (cons entry acc))))))))))))
 
   ;; Validate remaining bytes of a taskset CPU list specification ([0-9,:-]).
@@ -411,7 +429,7 @@
            (and (fx>= c0 48) (fx<= c0 57) (valid-cpu-list-loop s 1 (len s))))))
 
   ;; Normalize an optional CPU pin argument (non-negative int or valid CPU list string) to a string or nil.
-  (def- norm-pin (pin-cpu)
+  (def- norm-pin (pin-cpu) -> (? str)
     (cond
       ((null pin-cpu) nil)
       ((and (numberp pin-cpu) (>= pin-cpu 0)) (str pin-cpu))
@@ -422,7 +440,7 @@
   ;; cap-argv (e.g. systemd-run --scope -p MemoryMax=...) wraps the compiles and the untimed parity warmups only:
   ;; timed samples run the binaries directly (plus taskset when pinned) so the wrapper's startup is never measured;
   ;; cap the whole bench process if the timed runs need a memory bound too.
-  (def run-ab-bench (old-comp new-comp src-aln fn-names runs pin-cpu work-dir cap-argv) -> BenchVec (!io !fs !exec)
+  (def run-ab-bench (old-comp new-comp src-aln fn-names runs pin-cpu work-dir cap-argv) -> AbBenchResult (!io !fs !exec)
     (let ((pin-s (norm-pin pin-cpu)))
       (cond
         ((or (not (valid-nonempty-str-p old-comp))

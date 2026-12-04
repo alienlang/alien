@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 637 fns, 0 structs | 169 effectful]
+// [Alien pure view (ts) | 641 fns, 0 structs | 169 effectful]
 // effects: sys-exec=32, spawn=7, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3484,6 +3484,8 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
         const tr2 = xalFlushModRefs(mst);
         const nmst = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mst, 0n, ""), 1n, new Map()), 2n, null), 7n, 0n), 8n, 0n), 9n, u2), 10n, 0n), 11n, c2), 12n, tr2), 13n, new Map());
         return xalScanLoop(s, al_wrap((i + 1n)), n, 0n, null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
+      } else if (((depth === al_wrap((bdepth + 2n))) && (hst === 16n))) {
+        return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 3n, hkind, hname, 0n, defuns, ldefuns, topOrd, refs, mapPut(mapPut(mapPut(mst, 7n, 0n), 8n, 0n), 10n, 0n));
       } else if (((depth === al_wrap((bdepth + 2n))) && (hst === 4n))) {
         return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 9n, hkind, hname, pc, defuns, ldefuns, topOrd, refs, mapPut(mst, 10n, 0n));
       } else if (((depth === al_wrap((bdepth + 1n))) && ((hst === 9n) || (hst === 10n) || (hst === 12n)))) {
@@ -3493,8 +3495,6 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
         const cm = ((hst === 14n) ? al_at(mst, 10n) : 0n);
         const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), cm, mst, defuns, ldefuns, topOrd);
         return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
-      } else if (((depth === al_wrap((bdepth + 2n))) && (hst === 16n))) {
-        return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 3n, hkind, hname, 0n, defuns, ldefuns, topOrd, refs, mapPut(mapPut(mapPut(mst, 7n, 0n), 8n, 0n), 10n, 0n));
       } else {
         const nd = al_wrap((depth - 1n));
         const inDecl = (al_bool((hst === 6n)) || (al_bool((hst === 7n)) || al_bool((hst === 8n))));
@@ -3678,13 +3678,17 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
         const cm = (al_truthy(isSym) ? (al_at(mstTr, 10n) | xalCapTokMask(tok)) : al_at(mstTr, 10n));
         return xalScanLoop(s, e, n, depth, null, 14n, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, mapPut(mstTr, 10n, cm));
       } else if ((hst === 15n)) {
-        if (al_truthy(isInt)) {
+        if ((!al_truthy(isSym))) {
           return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstTr);
         } else {
           return xalScanLoop(s, e, n, depth, null, 16n, hkind, tok, 0n, defuns, ldefuns, topOrd, nrefs, mapPut(mapPut(mapPut(mstTr, 7n, 0n), 8n, 0n), 10n, 0n));
         }
       } else if ((hst === 16n)) {
-        return xalScanLoop(s, e, n, depth, null, 16n, hkind, hname, 0n, defuns, ldefuns, topOrd, nrefs, mstTr);
+        if (al_truthy(isSym)) {
+          return xalScanLoop(s, e, n, depth, null, 16n, hkind, hname, 0n, defuns, ldefuns, topOrd, nrefs, mstTr);
+        } else {
+          return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstTr);
+        }
       } else {
         return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstTr);
       }
@@ -8228,7 +8232,29 @@ export function xalXifValidMetaP(m: string): boolean {
   }
 }
 
-/** Validate that an unescaped XIF1 'S' stub parses as one plain or generic def/defun matching the declared signature name. */
+/** Check that xs is a proper list of non-nil symbols (generic/effect-polymorphic def header params). */
+export function xalXifSymListP(xs: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if ((pairp(xs) && symbolp(head(xs)) && (!(head(xs) === null)))) {
+    return xalXifSymListP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Check that xs is a proper nil-terminated list (rejecting dotted tails on XIF1 stubs). */
+export function xalXifProperListP(xs: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if (pairp(xs)) {
+    return xalXifProperListP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared signature name. */
 export function xalXifValidStubP(name: string, stub: string): boolean {
   const r = tryParseLisp(stub);
   if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
@@ -8244,26 +8270,38 @@ export function xalXifValidStubP(name: string, stub: string): boolean {
               return (
                 pairp(f)
                   ? (
-                    symbolp(head(f))
+                    al_truthy(xalXifProperListP(f))
                       ? (
-                        al_truthy((() => {
-                          const h = stringDowncase(String(head(f)));
-                          return (al_equal(h, "def") || al_equal(h, "defun"));
-                        })())
+                        symbolp(head(f))
                           ? (
-                            pairp(tail(f))
+                            al_truthy((() => {
+                              const h = stringDowncase(String(head(f)));
+                              return (al_equal(h, "def") || al_equal(h, "defun"));
+                            })())
                               ? (
-                                pairp(tail(tail(f)))
-                                  ? (() => {
-                                    const hdr = nth(1n, f);
-                                    if (symbolp(hdr)) {
-                                      return al_equal(stringDowncase(String(hdr)), stringDowncase(name));
-                                    } else if ((pairp(hdr) && symbolp(head(hdr)) && pairp(tail(hdr)))) {
-                                      return al_equal(stringDowncase(String(head(hdr))), stringDowncase(name));
-                                    } else {
-                                      return null;
-                                    }
-                                  })()
+                                pairp(tail(f))
+                                  ? (
+                                    pairp(tail(tail(f)))
+                                      ? (
+                                        pairp(tail(tail(tail(f))))
+                                          ? (() => {
+                                            const hdr = nth(1n, f);
+                                            if ((symbolp(hdr) && (!(hdr === null)))) {
+                                              return al_equal(stringDowncase(String(hdr)), stringDowncase(name));
+                                            } else if ((pairp(hdr) &&
+                                              symbolp(head(hdr)) &&
+                                              (!(head(hdr) === null)) &&
+                                              pairp(tail(hdr)) &&
+                                              al_truthy(xalXifSymListP(tail(hdr))))) {
+                                              return al_equal(stringDowncase(String(head(hdr))), stringDowncase(name));
+                                            } else {
+                                              return null;
+                                            }
+                                          })()
+                                          : null
+                                      )
+                                      : null
+                                  )
                                   : null
                               )
                               : null
@@ -8444,10 +8482,10 @@ export function xalUnitMayHaveIfaceLoop(s: string, i: bigint, n: bigint, depth: 
       if (((hst >= 1n) && (hst <= 4n))) {
         return true;
       } else {
-        return xalUnitMayHaveIfaceLoop(s, xalMacSkipStr(s, al_wrap((i + 1n)), n), n, depth, ((hst === 5n) ? 0n : hst));
+        return xalUnitMayHaveIfaceLoop(s, xalMacSkipStr(s, al_wrap((i + 1n)), n), n, depth, (((hst === 5n) || (hst === 6n)) ? 0n : hst));
       }
     } else if ((c === 124n)) {
-      if (((hst >= 1n) && (hst <= 5n))) {
+      if (((hst >= 1n) && (hst <= 6n))) {
         return true;
       } else {
         const res = xalMacScanBar(s, al_wrap((i + 1n)), n, 0n, true);
@@ -8458,7 +8496,7 @@ export function xalUnitMayHaveIfaceLoop(s: string, i: bigint, n: bigint, depth: 
         }
       }
     } else if ((c === 92n)) {
-      if (((hst >= 1n) && (hst <= 5n))) {
+      if (((hst >= 1n) && (hst <= 6n))) {
         return true;
       } else {
         return xalUnitMayHaveIfaceLoop(s, bytesScanAtom(s, al_wrap((i + 1n))), n, depth, 0n);
@@ -8486,6 +8524,8 @@ export function xalUnitMayHaveIfaceLoop(s: string, i: bigint, n: bigint, depth: 
         return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), 4n);
       } else if ((hst === 4n)) {
         return true;
+      } else if ((hst === 5n)) {
+        return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), 6n);
       } else {
         return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), 0n);
       }
@@ -8527,7 +8567,14 @@ export function xalUnitMayHaveIfaceLoop(s: string, i: bigint, n: bigint, depth: 
           return xalUnitMayHaveIfaceLoop(s, e, n, depth, 4n);
         }
       } else if ((hst === 5n)) {
-        if (((al_wrap((e - i)) === 2n) && (c === 45n) && (al_at(s, al_wrap((i + 1n))) === 62n))) {
+        if ((((al_wrap((e - i)) === 2n) && (c === 45n) && (al_at(s, al_wrap((i + 1n))) === 62n)) ||
+          ((c === 33n) && (al_wrap((e - i)) >= 2n)))) {
+          return true;
+        } else {
+          return xalUnitMayHaveIfaceLoop(s, e, n, depth, 0n);
+        }
+      } else if ((hst === 6n)) {
+        if (((c === 33n) && (al_wrap((e - i)) >= 2n))) {
           return true;
         } else {
           return xalUnitMayHaveIfaceLoop(s, e, n, depth, 0n);
@@ -8555,10 +8602,11 @@ export function xalXifPushTok(acc: unknown, tok: unknown): unknown {
 }
 
 /**
- * Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/module/export/import + def/defun headers),
+ * Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/type/module/export/import + def/defun headers & caps),
  * skipping function bodies and comments while failing closed to full-h16 on defmacro, |...|, escapes, control bytes, or unusual syntax.
- * Modes: 0=skip body, 1=form head at bdepth+1, 2=record full decl form, 3=module name, 4=def name, 5=def params start,
- * 6=def params body, 7=after def params (expect -> or skip), 8=return-type start, 9=return-type list body.
+ * Modes: 0=skip body, 1=form head at bdepth+1, 2=record full decl form, 3=module name, 4=def header start, 5=def params start,
+ * 6=def params body, 7=after def params (expect -> or !cap or skip), 8=return-type start, 9=return-type list body,
+ * 10=after return-type (expect !cap or skip), 11=tentative cap list start, 12=generic def header body, 13=cap list body.
  */
 export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unknown, bdepth: unknown, mode: unknown, mayIf: unknown, acc: unknown): unknown {
   if ((i >= n)) {
@@ -8582,21 +8630,30 @@ export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unkno
       const ni = xalMacSkipStr(s, al_wrap((i + 1n)), n);
       if ((depth === bdepth)) {
         return [null, true];
-      } else if (((mode === 1n) || (mode === 3n) || (mode === 4n) || (mode === 5n))) {
+      } else if (((mode === 1n) ||
+        (mode === 3n) ||
+        (mode === 4n) ||
+        (mode === 5n) ||
+        (mode === 12n) ||
+        (mode === 13n))) {
         return [null, true];
       } else if (((mode === 2n) || (mode === 6n) || (mode === 9n))) {
         return xalIfaceHdrLoop(s, ni, n, depth, bdepth, mode, mayIf, xalXifPushTok(acc, al_sub(s, i, ni)));
-      } else if ((mode === 7n)) {
-        return xalIfaceHdrLoop(s, ni, n, depth, bdepth, 0n, mayIf, acc);
       } else if ((mode === 8n)) {
-        return xalIfaceHdrLoop(s, ni, n, depth, bdepth, 0n, true, xalXifPushTok(acc, al_sub(s, i, ni)));
+        return xalIfaceHdrLoop(s, ni, n, depth, bdepth, 10n, true, xalXifPushTok(acc, al_sub(s, i, ni)));
       } else {
         return xalIfaceHdrLoop(s, ni, n, depth, bdepth, 0n, mayIf, acc);
       }
     } else if (((c === 39n) || (c === 96n) || (c === 44n))) {
       if ((depth === bdepth)) {
         return [null, true];
-      } else if (((mode === 1n) || (mode === 3n) || (mode === 4n) || (mode === 5n) || (mode === 8n))) {
+      } else if (((mode === 1n) ||
+        (mode === 3n) ||
+        (mode === 4n) ||
+        (mode === 5n) ||
+        (mode === 8n) ||
+        (mode === 12n) ||
+        (mode === 13n))) {
         return [null, true];
       } else if (((mode === 2n) || (mode === 6n) || (mode === 9n))) {
         const ni = (
@@ -8605,8 +8662,6 @@ export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unkno
             : al_wrap((i + 1n))
         );
         return xalIfaceHdrLoop(s, ni, n, depth, bdepth, mode, mayIf, xalXifPushTok(acc, al_sub(s, i, ni)));
-      } else if ((mode === 7n)) {
-        return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, depth, bdepth, 0n, mayIf, acc);
       } else {
         return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, depth, bdepth, 0n, mayIf, acc);
       }
@@ -8619,7 +8674,9 @@ export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unkno
         (mode === 5n) ||
         (mode === 6n) ||
         (mode === 8n) ||
-        (mode === 9n))) {
+        (mode === 9n) ||
+        (mode === 12n) ||
+        (mode === 13n))) {
         return [null, true];
       } else {
         return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, depth, bdepth, 0n, mayIf, acc);
@@ -8627,19 +8684,19 @@ export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unkno
     } else if ((c === 40n)) {
       if ((depth === bdepth)) {
         return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), bdepth, 1n, mayIf, acc);
-      } else if (((mode === 1n) || (mode === 3n) || (mode === 4n))) {
+      } else if (((mode === 1n) || (mode === 3n) || (mode === 12n) || (mode === 13n))) {
         return [null, true];
+      } else if ((mode === 4n)) {
+        return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), bdepth, 12n, true, xalXifPushTok(acc, "("));
       } else if ((mode === 2n)) {
         return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), bdepth, 2n, mayIf, xalXifPushTok(acc, "("));
       } else if ((mode === 5n)) {
         return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), bdepth, 6n, mayIf, xalXifPushTok(acc, "("));
       } else if ((mode === 6n)) {
         return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), bdepth, 6n, true, xalXifPushTok(acc, "("));
-      } else if ((mode === 7n)) {
-        return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), bdepth, 0n, mayIf, acc);
-      } else if ((mode === 8n)) {
-        return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), bdepth, 9n, true, xalXifPushTok(acc, "("));
-      } else if ((mode === 9n)) {
+      } else if (((mode === 7n) || (mode === 10n))) {
+        return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), bdepth, 11n, mayIf, acc);
+      } else if (((mode === 8n) || (mode === 9n))) {
         return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), bdepth, 9n, true, xalXifPushTok(acc, "("));
       } else {
         return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), bdepth, 0n, mayIf, acc);
@@ -8651,6 +8708,20 @@ export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unkno
         return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, 0n, 0n, 0n, mayIf, xalXifPushTok(acc, ")mod"));
       } else if (((mode === 1n) || (mode === 3n) || (mode === 4n) || (mode === 5n) || (mode === 8n))) {
         return [null, true];
+      } else if ((mode === 12n)) {
+        const nd = al_wrap((depth - 1n));
+        if ((nd === al_wrap((bdepth + 1n)))) {
+          return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, nd, bdepth, 5n, true, xalXifPushTok(acc, ")"));
+        } else {
+          return [null, true];
+        }
+      } else if ((mode === 13n)) {
+        const nd = al_wrap((depth - 1n));
+        if ((nd === al_wrap((bdepth + 1n)))) {
+          return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, nd, bdepth, 0n, true, xalXifPushTok(acc, ")!cap"));
+        } else {
+          return [null, true];
+        }
       } else if ((mode === 2n)) {
         const nd = al_wrap((depth - 1n));
         return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, nd, bdepth, ((nd === bdepth) ? 0n : 2n), mayIf, xalXifPushTok(acc, ")"));
@@ -8664,7 +8735,7 @@ export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unkno
       } else if ((mode === 9n)) {
         const nd = al_wrap((depth - 1n));
         if ((nd === al_wrap((bdepth + 1n)))) {
-          return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, nd, bdepth, 0n, mayIf, xalXifPushTok(acc, ")"));
+          return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, nd, bdepth, 10n, mayIf, xalXifPushTok(acc, ")"));
         } else {
           return xalIfaceHdrLoop(s, al_wrap((i + 1n)), n, nd, bdepth, 9n, mayIf, xalXifPushTok(acc, ")"));
         }
@@ -8723,13 +8794,31 @@ export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unkno
       } else if ((mode === 7n)) {
         if (((al_wrap((e - i)) === 2n) && (c === 45n) && (al_at(s, al_wrap((i + 1n))) === 62n))) {
           return xalIfaceHdrLoop(s, e, n, depth, bdepth, 8n, true, xalXifPushTok(acc, "->"));
+        } else if (((c === 33n) && (al_wrap((e - i)) >= 2n))) {
+          return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0n, true, xalXifPushTok(acc, ("!cap:" + stringDowncase(al_sub(s, i, e)))));
         } else {
           return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0n, mayIf, acc);
         }
       } else if ((mode === 8n)) {
-        return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0n, true, xalXifPushTok(acc, stringDowncase(al_sub(s, i, e))));
+        return xalIfaceHdrLoop(s, e, n, depth, bdepth, 10n, true, xalXifPushTok(acc, stringDowncase(al_sub(s, i, e))));
       } else if ((mode === 9n)) {
         return xalIfaceHdrLoop(s, e, n, depth, bdepth, 9n, true, xalXifPushTok(acc, stringDowncase(al_sub(s, i, e))));
+      } else if ((mode === 10n)) {
+        if (((c === 33n) && (al_wrap((e - i)) >= 2n))) {
+          return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0n, true, xalXifPushTok(acc, ("!cap:" + stringDowncase(al_sub(s, i, e)))));
+        } else {
+          return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0n, mayIf, acc);
+        }
+      } else if ((mode === 11n)) {
+        if (((c === 33n) && (al_wrap((e - i)) >= 2n))) {
+          return xalIfaceHdrLoop(s, e, n, depth, bdepth, 13n, true, xalXifPushTok(xalXifPushTok(acc, "(!cap"), stringDowncase(al_sub(s, i, e))));
+        } else {
+          return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0n, mayIf, acc);
+        }
+      } else if ((mode === 12n)) {
+        return xalIfaceHdrLoop(s, e, n, depth, bdepth, 12n, true, xalXifPushTok(acc, stringDowncase(al_sub(s, i, e))));
+      } else if ((mode === 13n)) {
+        return xalIfaceHdrLoop(s, e, n, depth, bdepth, 13n, true, xalXifPushTok(acc, stringDowncase(al_sub(s, i, e))));
       } else {
         return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0n, mayIf, acc);
       }
@@ -12003,9 +12092,137 @@ export function xalRunSelfTestXif(): unknown {
         } else if ((!(al_truthy(m6) && al_equal(k6, "fh6")))) {
           return "Self-test failed: xal-iface-header-key did not fail closed on |...|";
         } else {
-          return null;
+          return xalRunSelfTestT7Types();
         }
       }
+    }
+  }
+}
+
+/** Verify XIF1 stub validation, header-key invalidation, and XSG8 sig scanning for T7 effect-poly defs and new types. */
+export function xalRunSelfTestT7Types(): unknown {
+  const stubOpt = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e nil)";
+  const stubT7 = "(def (t7-fn !e) ((x (? i64)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) (!io !e) nil)";
+  const stubBadHdr = "(def (bad-fn 123) ((x i64)) -> i64 nil)";
+  const srcEff1 = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e (match o ((Some x) (Some (f x))) (None None)))\n";
+  const srcEff2 = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e (match o ((Some x) (Some (f x))) (None (None))))\n";
+  const srcEff3 = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) (!io !e) (match o ((Some x) (Some (f x))) (None None)))\n";
+  const srcEff4 = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b (!io !e)))) -> (Option b) !e (match o ((Some x) (Some (f x))) (None None)))\n";
+  const srcCap1 = "(def log-x ((x i64)) -> i64 !io x)\n";
+  const srcCap2 = "(def log-x ((x i64)) -> i64 !net x)\n";
+  const srcT7a = "(def f ((x (? i64)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) (if (null x) nil (vec (force fut) \"ok\")))\n";
+  const srcT7b = "(def f ((x (? i64)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) nil)\n";
+  const srcT7c = "(def f ((x (? str)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) nil)\n";
+  const srcType1 = "(type OptInt (? i64))\n";
+  const srcType2 = "(type OptInt (? str))\n";
+  const sigEff = xalScanSigs(srcEff1);
+  const sigIoe = xalScanSigs(srcEff3);
+  const sigRev = xalScanSigs("(def (rev-cap !e) ((f (fn () i64 (!e !net)))) -> i64 (!e !net) (f))\n");
+  const sigMod = xalScanSigs("(module em (export om) (def (om a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) (!io !e) o))\n");
+  const dhT1 = al_at(xalScanSigs(srcType1), 7n);
+  const dhT2 = al_at(xalScanSigs(srcType2), 7n);
+  if ((!(al_truthy(xalXifValidStubP("option-map", stubOpt))))) {
+    return "Self-test failed: xal-xif-valid-stub-p rejected effect-poly option-map stub";
+  } else if ((!(al_truthy(xalXifValidStubP("t7-fn", stubT7))))) {
+    return "Self-test failed: xal-xif-valid-stub-p rejected T7 (?/tuple/future/!e) stub";
+  } else if (al_truthy(xalXifValidStubP("bad-fn", stubBadHdr))) {
+    return "Self-test failed: xal-xif-valid-stub-p accepted non-symbol generic header";
+  } else if (al_truthy(xalXifValidStubP("bad-dot", "(def (bad-dot a) (x) nil . tail)"))) {
+    return "Self-test failed: xal-xif-valid-stub-p accepted improper stub list";
+  } else if ((!(((al_at(sigEff, 0n)).get("option-map") === 2n) &&
+    (!(al_at(sigEff, 9n)).has("option-map")) &&
+    ((al_at(sigIoe, 0n)).get("option-map") === 2n) &&
+    ((al_at(sigIoe, 9n)).get("option-map") === 1n) &&
+    ((al_at(sigRev, 0n)).get("rev-cap") === 1n) &&
+    ((al_at(sigRev, 9n)).get("rev-cap") === 8n) &&
+    ((al_at(sigMod, 0n)).get("em/om") === 2n) &&
+    ((al_at(sigMod, 9n)).get("em/om") === 1n) &&
+    (al_len(al_at(xalScanSigs("(def (. a) (x) x)\n(def (g . b) (x) x)\n"), 0n)) === 0n)))) {
+    return "Self-test failed: XSG8 scanner missed generic/effect-poly def arity, cap mask, or malformed header rejection";
+  } else if (al_equal(dhT1, dhT2)) {
+    return "Self-test failed: XSG8 decl hash missed (type ...) alias change";
+  } else if ((!(al_truthy(xalUnitMayHaveIfaceP(srcEff1)) &&
+    al_truthy(xalUnitMayHaveIfaceP(srcT7a)) &&
+    al_truthy(xalUnitMayHaveIfaceP(srcType1)) &&
+    al_truthy(xalUnitMayHaveIfaceP("(def f (x) !io (print x))\n")) &&
+    al_truthy(xalUnitMayHaveIfaceP("(def f (x) (!io !net) (print x))\n")) &&
+    al_truthy(xalUnitMayHaveIfaceP("(def f (x) (|!io|) (print x))\n")) &&
+    al_truthy(xalUnitMayHaveIfaceP("(def f (x) (\\!io) (print x))\n")) &&
+    al_truthy(xalUnitMayHaveIfaceP("(def f (x) (|!io| !net) (print x))\n")) &&
+    (!(al_truthy(xalUnitMayHaveIfaceP("(def plain (x) (+ x 1))\n"))))))) {
+    return "Self-test failed: xal-unit-may-have-iface-p regression on T7 forms";
+  } else {
+    const [ke1, me1] = xalIfaceHeaderKey(srcEff1, "e1");
+    const [ke2, me2] = xalIfaceHeaderKey(srcEff2, "e2");
+    const [ke3, me3] = xalIfaceHeaderKey(srcEff3, "e3");
+    const [ke4, me4] = xalIfaceHeaderKey(srcEff4, "e4");
+    const [kc1, mc1] = xalIfaceHeaderKey(srcCap1, "c1");
+    const [kc2, mc2] = xalIfaceHeaderKey(srcCap2, "c2");
+    const [kt1, mt1] = xalIfaceHeaderKey(srcT7a, "t1");
+    const [kt2, mt2] = xalIfaceHeaderKey(srcT7b, "t2");
+    const [kt3, mt3] = xalIfaceHeaderKey(srcT7c, "t3");
+    if ((!(al_truthy(me1) && al_truthy(me2) && al_equal(ke1, ke2) && (!(al_equal(ke1, "e1")))))) {
+      return "Self-test failed: xal-iface-header-key failed on effect-poly body-only edit";
+    } else if (((!al_truthy(me3)) || al_equal(ke1, ke3))) {
+      return "Self-test failed: xal-iface-header-key missed !e -> (!io !e) cap change";
+    } else if (((!al_truthy(me4)) || al_equal(ke1, ke4))) {
+      return "Self-test failed: xal-iface-header-key missed fn effect param change";
+    } else if (((!al_truthy(mc1)) || (!al_truthy(mc2)) || al_equal(kc1, kc2))) {
+      return "Self-test failed: xal-iface-header-key missed !io -> !net cap change";
+    } else if ((!(al_truthy(mt1) && al_truthy(mt2) && al_equal(kt1, kt2) && (!(al_equal(kt1, "t1")))))) {
+      return "Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit";
+    } else if (((!al_truthy(mt3)) || al_equal(kt1, kt3))) {
+      return "Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change";
+    } else {
+      return xalRunSelfTestT7MultiUnitEff();
+    }
+  }
+}
+
+/** Verify multi-unit XIF1/XSG8 propagation and !e -> (!io !e) header-key invalidation for effect-polymorphic apply-e. */
+export function xalRunSelfTestT7MultiUnitEff(): unknown {
+  const stubAe = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e nil)";
+  const stubAeIo = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 (!io !e) nil)";
+  const srcU0E = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))\n";
+  const srcU0E2 = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (+ (f x) 1))\n";
+  const srcU0Ioe = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 (!io !e) (f x))\n";
+  const srcU0NoretE = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) !e (f x))\n";
+  const srcU0NoretIoe = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) (!io !e) (f x))\n";
+  const srcU1 = "(def main () -> i64 !io (apply-e (lambda ((n i64)) -> i64 (+ n 1)) 41))\n";
+  const xifU0Txt = ("XIF1\nT apply-e\nS apply-e 2 " + stubAe + "\n");
+  const sumU0E = xalScanSummary(srcU0E, al_len(srcU0E), 1n, "1111111111111111111111111111111111111111111111111111111111111111");
+  const sumU0Ioe = xalScanSummary(srcU0Ioe, al_len(srcU0Ioe), 2n, "2222222222222222222222222222222222222222222222222222222222222222");
+  const sumU1 = xalScanSummary(srcU1, al_len(srcU1), 1n, "3333333333333333333333333333333333333333333333333333333333333333");
+  const cmU0E = xalUnpackU64Map(al_at(sumU0E, 9n));
+  const cmU0Ioe = xalUnpackU64Map(al_at(sumU0Ioe, 9n));
+  const [recU0, perr] = xalXifParse(xifU0Txt);
+  if ((al_truthy(perr) ||
+    (!(al_truthy(xalXifValidStubP("apply-e", stubAe)))) ||
+    (!(al_truthy(xalXifValidStubP("apply-e", stubAeIo)))))) {
+    return "Self-test failed: XIF1 rejected apply-e effect-poly stub";
+  } else {
+    const imap = mapPut(mapPut(new Map(), 0n, recU0), 1n, [null, null, null]);
+    const ictx = xalXifContext(imap, 2n, new Map());
+    const xifForU1 = xalXifTextFor(1n, al_at(sumU1, 5n), al_at(sumU1, 10n), "", ictx);
+    const [ka1, ma1] = xalIfaceHeaderKey(srcU0E, "ae1");
+    const [ka2, ma2] = xalIfaceHeaderKey(srcU0E2, "ae2");
+    const [ka3, ma3] = xalIfaceHeaderKey(srcU0Ioe, "ae3");
+    const [kn1, mn1] = xalIfaceHeaderKey(srcU0NoretE, "an1");
+    const [kn2, mn2] = xalIfaceHeaderKey(srcU0NoretIoe, "an2");
+    if ((stringFind(xifForU1, ("(xif-sig \"apply-e\" 2 " + stubAe + ")"), 0n) < 0n)) {
+      return "Self-test failed: multi-unit XIF1 did not propagate apply-e effect-poly stub to caller unit";
+    } else if ((cmU0E.has("apply-e") ||
+      (!(cmU0Ioe.get("apply-e") === 1n)) ||
+      al_equal(al_at(sumU0E, 7n), al_at(sumU0Ioe, 7n)))) {
+      return "Self-test failed: XSG8 cmask or decl-hash missed apply-e !e -> (!io !e) change";
+    } else if ((!(al_truthy(ma1) && al_truthy(ma2) && al_equal(ka1, ka2) && (!(al_equal(ka1, "ae1")))))) {
+      return "Self-test failed: xal-iface-header-key changed on apply-e body-only edit";
+    } else if (((!al_truthy(ma3)) || al_equal(ka1, ka3))) {
+      return "Self-test failed: xal-iface-header-key missed apply-e !e -> (!io !e) invalidation";
+    } else if (((!al_truthy(mn1)) || (!al_truthy(mn2)) || al_equal(kn1, kn2))) {
+      return "Self-test failed: xal-iface-header-key missed no-ret apply-e !e -> (!io !e) invalidation";
+    } else {
+      return null;
     }
   }
 }

@@ -21,9 +21,16 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
 4. [Data Types, Generics, `struct`, `data`, and `match`](#data-types-generics-struct-data-and-match)
    - [Optional Gradual & Generic Type Hints](#optional-gradual--generic-type-hints)
    - [Reading Alien Types: TypeScript, Rust & Lean 4 Mental Translation](#reading-alien-types-typescript-rust--lean-4-mental-translation)
+   - [Live Rendered Examples (`alien-render`)](#live-rendered-examples-alien-render)
    - [Parameterized Built-In Containers](#parameterized-built-in-containers)
+   - [Fixed-Arity Heterogeneous Tuples (`tuple`)](#fixed-arity-heterogeneous-tuples-tuple)
+   - [Nullable Types (`(? T)`) & Flow-Sensitive Narrowing](#nullable-types--t--flow-sensitive-narrowing)
+   - [Statically Checked Multiple Values (`values`) & Typed `bind`/`mv-let`](#statically-checked-multiple-values-values--typed-bindmv-let)
+   - [Optional Typed `lambda` Parameters & Return Types](#optional-typed-lambda-parameters--return-types)
    - [Explicit Function-Level Type Parameters](#explicit-function-level-type-parameters)
-   - [Statically Checked Function Types](#statically-checked-function-types)
+   - [Statically Checked, Effect-Annotated & Effect-Polymorphic Function Types](#statically-checked-effect-annotated--effect-polymorphic-function-types)
+   - [Parameterized Futures (`(future T)`)](#parameterized-futures-future-t)
+   - [Opt-In Strict Typing (`--strict-types`)](#opt-in-strict-typing---strict-types)
    - [Type Aliases (`type`)](#type-aliases-type)
    - [Immutable Records (`struct`)](#immutable-records-struct)
    - [Algebraic Data Types (`data`) & Exhaustive `match`](#algebraic-data-types-data--exhaustive-match)
@@ -133,7 +140,7 @@ Key rules for `f64` literals:
 - **No `case` float keys**: Using a float literal as a `case` key (alone or inside a key list) is a **compile error** (`Float literal not allowed as a case key ...`; `alien-eval` raises the same message when it reaches the `case`). Because `eq`/`equal` on floats has edge cases (`0.0 = -0.0`, `NaN != NaN`), compare floats with `f64=` in an `if` or `cond`.
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
-  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L3536) model bars float-like symbols identically to the runtime.
+  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4033) model bars float-like symbols identically to the runtime.
   - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang and keeps them verbatim in `compact`.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
@@ -149,7 +156,7 @@ Key rules for `f64` literals:
 - **Parser implementation (`(f64 "...")`)**: Correctly rounded (nearest, ties to even) across three tiers:
   1. Inline fast path for `<= 15` significant digits and `|exponent| <= 22` (one exact rounding).
   2. Native Eisel-Lemire parser ([`rt_el_scan`](../src/xa_rt_prims.aln#L2789), 19 significant digits plus sticky tail, sharing the `5^k` tables) for longer mantissas, larger exponents, and subnormals.
-  3. Exact big-integer fallback [`xa-std-f64-parse`](../src/xa_stdlib.aln#L759) (runtime hook [`xfn___xa_f64_parse`](../src/xa_comp_mod.aln#L5104)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, values below ~`2^-1021` with an unclear rounding bit, or inputs with no digits).
+  3. Exact big-integer fallback [`xa-std-f64-parse`](../src/xa_stdlib.aln#L757) (runtime hook [`xfn___xa_f64_parse`](../src/xa_comp_mod.aln#L5213)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, values below ~`2^-1021` with an unclear rounding bit, or inputs with no digits).
 - **Malformed signs & negative zero**: A sign with no digits (`"-"`, `"-x"`, `"-.e5"`) is malformed input and parses as `0.0`. `"-0"`, `"-0.0"`, and `"-1e-400"` parse as `-0.0`.
 
 ### Escaped Symbols
@@ -165,13 +172,13 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L3536) / [`aSymRepr`](../tools/xa_lean.aln#L3523)).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4033) / [`aSymRepr`](../tools/xa_lean.aln#L4019)).
 
 ### One-Reader Parity Across the Toolchain
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_rt_gc_io.aln#L7553) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_rt_gc_io.aln#L7554) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -193,9 +200,9 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 | `(def- name (params...) [-> ret] [!caps...] [contracts...] body...)` | Module-private / internal helper function; enables unboxed `$f64` ABI and inter-procedural BCE in `-O2`. |
 | `(let ((x e1) (y e2)) body...)` | Parallel lexical bindings; duplicate names in one `let` are a compile error. |
 | `(let* ((x e1) (y e2)) body...)` | Sequential lexical bindings; rebinding an earlier name in `let*` is legal. |
-| `(bind (a b ...) producer body...)` | Destructure multiple return values produced by `(values v1 v2 ...)`. |
-| `(values v1 v2 ...)` | Return multiple values (zero-TLS exact passing in `-O2`). |
-| `(lambda (params...) body...)` | First-class lexical closure. |
+| `(bind (a b ...) producer body...)` | Destructure multiple return values produced by `(values v1 v2 ...)`; binders may be bare `a` or typed `(a T)`. |
+| `(values v1 v2 ...)` | Return multiple values (statically checked via `-> (values T1 T2 ...)`, zero-TLS exact passing in `-O2`). |
+| `(lambda (params...) [-> RetType] body...)` | First-class lexical closure; parameters may be bare `x` or typed `(x T)`, with optional `-> RetType`. |
 | `(progn e1 e2 ...)` | Evaluate expressions in sequence and return the last value. |
 | `(->> x form1 form2 ...)` | Tail-preserving hygienic thread-last pipeline (inserts the running value as the last argument of each step). |
 | `(map k1 v1 ...)` | Construct an immutable 32-way HAMT map (`(map)` for empty). |
@@ -240,42 +247,240 @@ The compiler enforces the following checks statically across every compilation m
 
 ### Optional Gradual & Generic Type Hints
 
-Type annotations are optional on `def`/`def-` parameters and return types (`-> T`), `let`/`let*` bindings, `struct` fields, and `data` constructor fields. Unannotated positions default to `any`.
+Type annotations are optional on `def`/`def-` parameters and return types (`-> T`), `let`/`let*` bindings, `bind`/`mv-let` binders, `lambda` parameters and return types, `struct` fields, and `data` constructor fields. Unannotated positions default to `any` in standard gradual mode, or become compile errors when opt-in `--strict-types` is enabled.
 
 | Category | Type Names |
 |---|---|
 | Scalars & atoms | `i64` (alias `int`), `f64`, `bool`, `str`, `sym`, `pid`, `any` |
+| Nullable types | `(? T)` (`T \| nil`; nested `(? (? T))` collapses to `(? T)`) |
 | Persistent / boxed collections (bare & parameterized) | `vec` / `(vec T)`, `list` / `(list T)`, `pvec` / `(pvec T)`, `map` / `(map K V)`, `pair` / `(pair A B)`, `slice` |
+| Fixed-arity heterogeneous tuples | `(tuple T1 T2 ...)` (erased to `vec` with runtime length-`N` guard) |
+| Multiple return values | `(values T1 T2 ...)` (return-type position; 1-arg `(values T)` unifies with `T`) |
+| Parameterized futures | `future` (gradual), `(future T)` |
 | Packed SIMD vectors | [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-8) |
 | Affine unique handles | `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
-| Function types | `fn` (gradual), `(fn () R)`, `(fn (A B ...) R)` |
+| Function types (gradual, pure, concrete, effect-poly) | `fn` (gradual), `(fn (A ...) R)` (legacy gradual effect), `(fn (A ...) R ())` / `(fn (A ...) R !pure)` (pure), `(fn (A ...) R !io)` / `(fn (A ...) R (!io !fs))` (concrete cap bound), `(fn (A ...) R !e)` (effect-polymorphic) |
 | User-defined, generic & alias types | Any `struct`/`data` name (including parametric `(Option a)`, `(Result ok err)`, `(Box a)`), nominal `(newtype ...)`, and `(type ...)` aliases |
 
 Parameters and return types may also carry **inline refinements** `(x i64 (> x 0)) -> (i64 (>= result 0))` alongside block contract clauses (`requires`, `ensures`, `decreases`). Unlike unit tests that check individual example inputs, verified contracts mathematically guarantee an invariant holds for **all valid inputs** (verified in Lean 4 via `alien --verify` or natively via `alien --verify-native`) with zero runtime overhead unless `--check-contracts` is enabled. See [Verification & Security](verification-and-security.md#why-formal-verification-and-why-lean-4) for why this matters and how it works.
 
-**Execution & checking tradeoff continuum**: Static type checking runs on every compilation by default, while `--no-typecheck` lets fast-iteration scripts opt out when needed (keeping runtime type guards intact); see [CLI & Tooling](cli-and-tooling.md#execution--checking-tradeoff-continuum) for execution modes (`alien-run`, `--eval-fast`, `--jit-aln`, `--fast`, `-O1`/`-O2`, `--no-typecheck`, `--check-contracts`, and `--verify`).
+**Execution & checking tradeoff continuum**: Static type checking runs on every compilation by default. Dial it down with `--no-typecheck` for exploratory scripting (keeping runtime type guards intact), or dial it up with `--strict-types` to forbid implicit or explicit `any` and unparameterized containers across all user definitions; see [CLI & Tooling](cli-and-tooling.md#execution--checking-tradeoff-continuum) for the full continuum (`alien-run`, `--eval-fast`, `--jit-aln`, `--fast`, `--no-typecheck`, `-O1`/`-O2`, `--strict-types`, `--check-contracts`, `--verify-native`, and `--verify`).
 
 ### Reading Alien Types: TypeScript, Rust & Lean 4 Mental Translation
 
-If you are coming from TypeScript, Rust, or another mainstream typed language, Alien's type syntax follows one uniform rule: **generic type parameters attach directly to the declared name as `(Name tp1 tp2 ...)`**, while value parameters (for `def`/`def-`) or fields (for `struct`/`data`) come immediately after. In particular, `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` is **not** a two-argument untyped function: `(swap a b)` corresponds to `swap<A, B>`, and `((p (pair a b)))` is its single typed value parameter `(p: [A, B])`.
+If you are coming from TypeScript, Rust, or another mainstream typed language, Alien's type syntax follows one uniform rule: **generic type and effect parameters attach directly to the declared name as `(Name tp1 tp2 ... !e)`**, while value parameters (for `def`/`def-`) or fields (for `struct`/`data`) come immediately after. In particular, `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` is **not** a two-argument untyped function: `(swap a b)` corresponds to `swap<A, B>`, and `((p (pair a b)))` is its single typed value parameter `(p: [A, B])`. Similarly, `(def (option-map a b !e) ...)` declares two type parameters `a`, `b` and one effect variable `!e`.
 
-Use this table as a mental translation (you can also run `build/alien --file app.aln --render ts` or `--render rust` on any Alien file to view it in familiar syntax live):
+Use this table as a mental translation (run `build/alien --file app.aln --render ts` or `--render rust` on any Alien file to view it in familiar syntax live):
 
-| Alien Form | TypeScript Equivalent (`--render ts`) | Where Rust or Lean 4 Is More Expressive |
-|---|---|---|
-| `(vec T)`, `(list T)`, `(pvec T)` | `readonly T[]` | Rust distinguishes `Vec<T>` vs linked/persistent collections |
-| `(map K V)`, `(pair A B)` | `ReadonlyMap<K, V>`, `[A, B]` | Rust: `HashMap<K, V>`, `(A, B)` |
-| `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` | `function swap<A, B>(p: [A, B]): [B, A]` | Rust: `fn swap<A, B>(p: (A, B)) -> (B, A)` |
-| `(fn (A B) R)`, `(fn () R)` | `(a0: A, a1: B) => R`, `() => R` | Rust: `impl Fn(A, B) -> R` / `Box<dyn Fn(A, B) -> R>` |
-| `(type (Table v) (map str v))` | `type Table<V> = ReadonlyMap<string, V>` | Rust: `type Table<V> = HashMap<String, V>;` |
-| `(struct (Box a) (val a))` | `interface Box<A> { readonly val: A }` | Rust: `struct Box<A> { pub val: A }` |
-| `(data (Option a) (None) (Some (val a)))` | `type Option<A> = { tag: "None" } \| { tag: "Some"; val: A }` | **Rust** `enum Option<A> { None, Some(A) }` matches ADTs + guarded `match` directly |
-| `(newtype UserId i64)` | Structural TS has no native nominal primitive (needs a brand) | **Rust** tuple struct `struct UserId(i64);` (distinct type, unboxed 64-bit) |
-| `(!vec T)`, `(!map K V)` | No ownership types (`--render ts` emits `/** @unique ... */` + `readonly T[]`) | **Rust** move-only ownership: `fn bump(v: Vec<i64>) -> Vec<i64>` (vs `&Vec<i64>` for read-only borrows like `vec-get-or`) |
-| `(x i64 (> x 0)) -> (i64 (>= result 0))` | Runtime guards only (`if (!(x > 0)) throw ...`) | **Lean 4** (`--lean` / `--verify`) expresses statically proved refinements as propositions (`(_h_req : x > 0) ... result ≥ 0`) |
-| `(values i64 str)` | `[bigint, string]` | Rust: `(i64, String)` |
+| Alien Form | TypeScript Equivalent (`--render ts`) | Rust Equivalent (`--render rust`) | Lean 4 Model (`--lean` / `--verify`) |
+|---|---|---|---|
+| `(vec T)`, `(list T)`, `(pvec T)` | `readonly T[]` | `Vec<T>` | `List AVal` / `AVal` (`pvec` guarded) |
+| `(map K V)`, `(pair A B)` | `ReadonlyMap<K, V>`, `[A, B]` | `HashMap<K, V>`, `(A, B)` | Pure finite map / pair in `AVal` |
+| `(? T)` | `T \| null` (flow-narrowed in `if`/`cond`/`and`/`or`) | `Option<T>` (`!s.is_none()` narrowing) | Nullable `AVal` (`nil` or guarded `T`) |
+| `(tuple T1 T2 ...)` | `[T1, T2, ...]` | `(T1, T2, ...)` (erased to `vec` of len `N`) | `AVal.vec` with exact length `N` guard |
+| `(values T1 T2 ...)` + `(bind ((a T1) (b T2)) ...)` | `[T1, T2, ...]`, `const [a, b]: [T1, T2] = ...` | `(T1, T2, ...)`, `let (a, b): (T1, T2) = ...` | Direct `bind` destructuring with `AVal` guards |
+| `(lambda ((x T1)) -> T2 ...)` | `(x: T1): T2 => { ... }` | `\|x: T1\| -> T2 { ... }` | Pure closure with `AVal` param/return guards |
+| `(future T)` / `(force f)` | `Promise<T>` / `force(f)` | `Future<T>` / `force(f)` | Fail-closed (impure concurrency rejected in pure Lean) |
+| `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` | `function swap<A, B>(p: [A, B]): [B, A]` | `fn swap<A, B>(p: (A, B)) -> (B, A)` | Polymorphic extracted `def` over `AVal` |
+| `(fn (A B) R)` / `(fn (A) R !pure)` / `(fn (A) R !io)` | `(a0: A, a1: B) => R` (`/** @caps ... */`) | `impl Fn(A, B) -> R` (`// !caps: ...`) | Pure `fn` admitted; concrete impure `fn` fail-closed |
+| `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` | `/** @caps !e */ function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B>` | `// !caps: !e fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B>` | Pure instantiation (`!e = ()`) validated cleanly |
+| `(type (Table v) (map str v))` | `type Table<V> = ReadonlyMap<string, V>` | `type Table<V> = HashMap<String, V>;` | Expanded capture-avoidingly before extraction |
+| `(struct (Box a) (val a))` | `interface Box<A> { readonly val: A }` | `struct Box<A> { pub val: A }` | `structure Box (a : Type) where val : a` |
+| `(data (Option a) (None) (Some (val a)))` | `type Option<A> = { tag: "None" } \| { tag: "Some"; val: A }` | `enum Option<A> { None, Some(A) }` | `inductive OptionVal (a : Type)` |
+| `(newtype UserId i64)` | Branded wrapper (TS is structural) | `struct UserId(i64);` (nominal, unboxed 64-bit) | Single-field nominal `structure` |
+| `(!vec T)`, `(!map K V)` | `/** @unique ... */ readonly T[]` | Move-only `mut v: Vec<T>` (vs `&Vec<T>` borrows) | Pure value semantics (uniqueness is representation-only) |
+| `(x i64 (> x 0)) -> (i64 (>= result 0))` | Runtime guards (`if (!(x > 0)) throw ...`) | `debug_assert!(x > 0)` / `debug_assert!(result >= 0)` | Proved propositions (`(_h_req : x > 0) ... result >= 0`) |
 
 Note that `alien-render --lang ts` maps Alien's arbitrary-precision integers (`i64`) to `bigint` and `f64` to `number`.
+
+### Live Rendered Examples (`alien-render`)
+
+The following single `.aln` module exercises `(? T)`, `(tuple ...)`, `(future T)`, `(values ...)`, typed `lambda`/`bind`, and effect-polymorphic `(def (option-map a b !e) ... !e)`, compiles and runs cleanly under `--strict-types` (`37`), and renders directly to TypeScript and Rust:
+
+```lisp
+(data (Option a)
+  (None)
+  (Some (val a)))
+
+;; Effect-polymorphic map over Option (pure or effectful without !dyn).
+(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e
+  (match o
+    (None (None))
+    ((Some v) (Some (f v)))))
+
+;; Statically checked multiple return values.
+(def divmod ((a i64) (b i64)) -> (values i64 i64)
+  (values (/ a b) (mod a b)))
+
+;; Nullable return (? T) with flow-sensitive narrowing.
+(def find-label ((id i64)) -> (? str)
+  (if (> id 0) "ok" nil))
+
+(def label-len ((s (? str))) -> i64
+  (if (not (null s)) (string-length s) 0))
+
+;; Fixed-arity heterogeneous tuple + parameterized (future T).
+(def build-summary ((n i64)) -> (tuple i64 str (future i64))
+  (vec n "sum" (future (+ n 10))))
+
+(def main () -> i64
+  (bind ((q i64) (r i64)) (divmod 23 5)
+    (let* ((dbl (lambda ((x i64)) -> i64 (* x 2)))
+           (mapped (option-map (Some q) dbl))
+           (v (match mapped (None 0) ((Some n) n)))
+           (rec (build-summary (+ v r)))
+           (fut (at rec -1)))
+      (+ (at rec 0)
+         (+ (string-length (at rec 1))
+            (+ (force fut) (label-len (find-label 1))))))))
+```
+
+```bash
+build/alien --file t7_showcase.aln --strict-types --run main
+# => 37
+```
+
+**Live TypeScript output (`build/alien-render --file t7_showcase.aln --lang ts`, semantics helper prelude omitted):**
+
+```ts
+export type Option<A> = { tag: "None" } | { tag: "Some"; val: A };
+export function None<A>(): Option<A> { return { tag: "None" }; }
+export function Some<A>(val: A): Option<A> { return { tag: "Some", val }; }
+
+/** Effect-polymorphic map over Option (pure or effectful without !dyn). */
+/** @caps !e */
+export function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B> {
+  const __xar_m = o;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
+    return None();
+  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+    const v = __xar_m.val;
+    return Some(f(v));
+  } else {
+    return null;
+  }
+}
+
+/** Statically checked multiple return values. */
+export function divmod(a: bigint, b: bigint): [bigint, bigint] {
+  return [al_div(a, b), al_mod(a, b)];
+}
+
+/** Nullable return (? T) with flow-sensitive narrowing. */
+export function findLabel(id: bigint): string | null {
+  if ((id > 0n)) {
+    return "ok";
+  } else {
+    return null;
+  }
+}
+
+export function labelLen(s: string | null): bigint {
+  if ((!(s === null))) {
+    return al_len(s);
+  } else {
+    return 0n;
+  }
+}
+
+/** Fixed-arity heterogeneous tuple + parameterized (future T). */
+export function buildSummary(n: bigint): [bigint, string, Promise<bigint>] {
+  return [n, "sum", future((n + 10n))];
+}
+
+export function main(): bigint {
+  const [q, r]: [bigint, bigint] = divmod(23n, 5n);
+  const dbl = ((x: bigint): bigint => {
+  return (x * 2n);
+});
+  const mapped = optionMap(Some(q), dbl);
+  const v = (() => {
+  const __xar_m = mapped;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
+    return 0n;
+  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+    const n = __xar_m.val;
+    return n;
+  } else {
+    return null;
+  }
+})();
+  const rec = buildSummary((v + r));
+  const fut = al_at(rec, -1n);
+  return (al_at(rec, 0n) + (al_len(al_at(rec, 1n)) + (force(fut) + labelLen(findLabel(1n)))));
+}
+```
+
+**Live Rust output (`build/alien-render --file t7_showcase.aln --lang rust`, semantics helper prelude omitted):**
+
+```rust
+#[derive(Debug, Clone, PartialEq)]
+pub enum Option<A> {
+    None,
+    Some(A),
+}
+
+/// Effect-polymorphic map over Option (pure or effectful without !dyn).
+// !caps: !e
+pub fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B> {
+    match o {
+        Option::None => {
+            Option::None
+        }
+        Option::Some(v) => {
+            Option::Some(f(v))
+        }
+    }
+}
+
+/// Statically checked multiple return values.
+pub fn divmod(a: i64, b: i64) -> (i64, i64) {
+    (al_div(a, b), al_mod(a, b))
+}
+
+/// Nullable return (? T) with flow-sensitive narrowing.
+pub fn find_label(id: i64) -> Option<String> {
+    if (id > 0) {
+        "ok"
+    } else {
+        None
+    }
+}
+
+pub fn label_len(s: Option<String>) -> i64 {
+    if (!s.is_none()) {
+        s.len()
+    } else {
+        0
+    }
+}
+
+/// Fixed-arity heterogeneous tuple + parameterized (future T).
+pub fn build_summary(n: i64) -> (i64, String, Future<i64>) {
+    vec![n, "sum", future((n + 10))]
+}
+
+pub fn main() -> i64 {
+    let (q, r): (i64, i64) = divmod(23, 5);
+    let dbl = (|x: i64| -> i64 {
+    (x * 2)
+});
+    let mapped = option_map(Option::Some(q), dbl);
+    let v = {
+    match mapped {
+        Option::None => {
+            0
+        }
+        Option::Some(n) => {
+            n
+        }
+    }
+};
+    let rec = build_summary((v + r));
+    let fut = al_at(rec, -1);
+    (al_at(rec, 0) + ((al_at(rec, 1)).len() + (force(fut) + label_len(find_label(1)))))
+}
+```
 
 ### Parameterized Built-In Containers
 
@@ -315,9 +520,111 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 }
 ```
 
+### Fixed-Arity Heterogeneous Tuples (`tuple`)
+
+`(tuple T1 T2 ...)` types a fixed-arity heterogeneous vector of exact length `N` (`N >= 1`; bare `tuple`, empty `(tuple)`, and nested `!` uniqueness annotations are rejected statically).
+
+- **Erased runtime representation with length-`N` guard**: At runtime, `(tuple T1 T2 ...)` is erased to an ordinary flat `vec` and guarded across all three compiled backends (legacy x86-64, AIR x86-64, AIR AArch64) and `alien-eval` by a `tup:N` runtime check (`vecp` plus `vec-len == N`), with zero O(N) element scans.
+- **Exact positional construction**: `(vec e1 e2 ...)` and `#(e1 e2 ...)` check each slot against `T1`, `T2`, ... and reject length mismatches or dynamic non-tuple vectors where a concrete `(tuple ...)` is expected.
+- **Constant-index typing & compile-time bounds rejection**: Indexing a `(tuple T1 ... TN)` with an integer constant `k` (including negative indices such as `-1` for the last slot) types `(vec-ref t k)` and `(at t k)` precisely as `Tk`, rejects out-of-bounds constant indices (`k < -N` or `k >= N`) at compile time, types `(vec-get-or t k default)` to `Tk` when in-bounds (or `default`'s type when statically out of bounds), and checks `(vec-set t k val)` / `(put t k val)` against `Tk` while preserving the tuple type.
+- **Gradual & homogeneous `vec` interop**: A homogeneous `(tuple T T ...)` passes cleanly into `(vec T)`, and any `(tuple ...)` passes into bare `vec` (for example `(vec-len r)`).
+
+```lisp
+(def make-record () -> (tuple i64 str bool)
+  (vec 40 "ok" t))
+
+(def demo-tuple () -> (list i64)
+  (let* ((r (make-record))
+         (r2 (vec-set r 0 42)))
+    (list (vec-ref r2 0)
+          (string-length (at r2 1))
+          (if (at r2 -1) 1 0)
+          (vec-get-or r2 9 99))))
+; => (42 2 1 99)
+```
+
+### Nullable Types (`(? T)`) & Flow-Sensitive Narrowing
+
+`(? T)` represents a nullable value (`T | nil`). Nested nullables `(? (? T))` automatically collapse to `(? T)` (including through `(type ...)` aliases). Bare `?` and nested `!` unique annotations inside `(? ...)` are rejected statically.
+
+- **Subtyping & null safety**: Passing a value of type `T` or `nil` where `(? T)` is expected succeeds. Passing a `(? T)` where non-nullable `T` is expected is a static type error until the variable is narrowed.
+- **Flow-sensitive narrowing**: The typechecker narrows local variables across `if`, `cond`, `and`, and `or` branches based on:
+  - `(null x)` and `(not (null x))` (narrowing `(? T)` to `nil` in one branch and `T` in the other),
+  - bare truthy/falsy tests `x` (such as `(if x ...)` or `(or s "fallback")`, narrowing `(? T)` to `T` when truthy and `nil` when falsy),
+  - unshadowed built-in type predicates: `stringp`, `f64p`, `numberp`, `symbolp`, `vecp`, `pvecp`, `mapp`, `pairp`, `pidp`, `functionp`, `futurep`, `slicep`, packed vector predicates (`i64-vecp`, `f64-vecp`, `f32-vecp`, `i32-vecp`, `u8-vecp`), and unmodified compiler-generated `<struct>-p` / `<data>-p` predicates (redefining a predicate disables narrowing for it).
+- **Runtime `opt:*` guards**: Compiled parameter and return guards accept `nil` and validate non-`nil` values against `T` consistently across legacy x86-64, AIR x86-64, AIR AArch64, and `alien-eval`.
+
+```lisp
+(def find-name ((id i64)) -> (? str)
+  (if (= id 1) "alice" nil))
+
+(def or-default ((s (? str))) -> str
+  (or s "fallback"))
+
+(def name-len ((s (? str))) -> i64
+  (cond
+    ((null s) 0)
+    ((and s (> (string-length s) 3)) (string-length s))
+    (t (string-length s))))
+
+(def demo-nullable () -> (list i64)
+  (list (name-len (find-name 1))
+        (name-len (find-name 2))
+        (string-length (or-default nil))))
+; => (5 0 8)
+```
+
+### Statically Checked Multiple Values (`values`) & Typed `bind`/`mv-let`
+
+Functions returning multiple values can declare `-> (values T1 T2 ...)`, and callers can optionally annotate binders in `(bind ...)` (or `(mv-let ...)`):
+
+- **Exact slot-count & element-wise checking**: Every `(values e1 e2 ...)` return path is checked slot-by-slot against `-> (values T1 T2 ...)`, and mismatched arities across `if`/`cond` branches or between a producer and `(bind ((a T1) (b T2)) producer body...)` are static type errors.
+- **Single-value unification & mixed binders**: 1-argument `(values T)` unifies with `T`. `bind` accepts mixed bare and typed binders such as `(bind ((v i64) lbl) (pick-pair t) ...)`.
+- **No `!` uniqueness on `bind` binders**: Affine unique `!` annotations are rejected in `bind`/`mv-let` binder positions.
+
+```lisp
+(def divmod ((a i64) (b i64)) -> (values i64 i64)
+  (values (/ a b) (mod a b)))
+
+(def (swap-vals a b) ((x a) (y b)) -> (values b a)
+  (values y x))
+
+(def demo-values () -> i64
+  (bind ((q i64) (r i64)) (divmod 23 5)
+    (bind ((s str) (n i64)) (swap-vals q "ok")
+      (+ (+ q r) (+ n (string-length s))))))
+; => 13
+```
+
+### Optional Typed `lambda` Parameters & Return Types
+
+Closures accept optional per-parameter type annotations and an optional `-> RetType` annotation:
+
+```text
+(lambda ((x T1) (y T2)) -> RetType body...)
+(lambda ((x T1) y) body...)
+```
+
+- **Static checking & variance**: Typed lambdas check parameter types contravariantly and return types covariantly against expected `(fn ...)` types, and support `-> (values ...)` multi-value returns.
+- **Shadow-proof runtime guards**: Parameter and return annotations on `lambda` emit inline shadow-proof runtime checks (calling unshadowable `__xa_b_*` internal predicates) across all three compiled backends and `alien-eval`, so even dynamic callers (`(funcall f "bad")`) or local shadowing of `numberp`/`error` cannot bypass a lambda's contract.
+- **No `!` uniqueness on `lambda`**: Affine unique `!` annotations are rejected on `lambda` parameters and returns to preserve closure FBIP soundness.
+
+```lisp
+(def apply-i64 ((f (fn (i64) i64)) (x i64)) -> i64
+  (f x))
+
+(def demo-lambda () -> i64
+  (let ((add1 (lambda ((x i64)) -> i64 (+ x 1)))
+        (mk-mv (lambda ((x i64) (s str)) -> (values i64 str)
+                 (values (+ x 10) s))))
+    (bind ((n i64) (lbl str)) (mk-mv (apply-i64 add1 4) "ok")
+      (+ n (string-length lbl)))))
+; => 17
+```
+
 ### Explicit Function-Level Type Parameters
 
-`def`, `def-`, `defun`, and `defun-local` accept explicit function-level type parameters by writing the header name as `(name tp1 tp2 ...)` (just like `name<Tp1, Tp2, ...>` in TypeScript or Rust, followed by the value parameter list):
+`def`, `def-`, `defun`, and `defun-local` accept explicit function-level type parameters (and effect parameters `!e`) by writing the header name as `(name tp1 tp2 ... [!e])` (just like `name<Tp1, Tp2, ...>` in TypeScript or Rust, followed by the value parameter list):
 
 ```lisp
 (def (id a) ((x a)) -> a x)
@@ -349,32 +656,87 @@ function constFn<A, B>(x: A, y: B): A {
 - **Call-site instantiation**: Every call site instantiates each type parameter with fresh unification variables, so `(id 41)` and `(id "ok")` unify independently to `i64` and `str`.
 - **Full toolchain parity**: Supported across modules, exports, `XIF1` cross-unit interfaces, the Stage-0 VM, and every standalone tool (`alien-eval`, `alien-opt`, `alien-verify`, `alien-lean`, `alien-render`, `alien-fmt`).
 
-### Statically Checked Function Types
+### Statically Checked, Effect-Annotated & Effect-Polymorphic Function Types
 
-Function values can be annotated with explicit parameter and return types using `(fn (A B ...) R)` or `(fn () R)` for zero-argument thunks:
+Function values can be annotated with parameter types, return type, and an optional third **effect specification**:
+
+| Function Type Form | Meaning |
+|---|---|
+| `fn` | Bare gradual function type (compatible with any `(fn ...)` in non-strict mode; rejected by `--strict-types`). |
+| `(fn (A B ...) R)` | Legacy 2-argument form: statically checked parameter/return types with gradual effect handling for backwards compatibility. |
+| `(fn (A B ...) R ())` or `(fn (A B ...) R !pure)` | **Guaranteed pure** function value (zero capabilities; rejects any effectful callback statically). |
+| `(fn (A B ...) R !io)` or `(fn (A B ...) R (!io !fs))` | **Concrete capability bound**: accepts pure functions or functions whose effects are a subset of the declared capability set. |
+| `(fn (A B ...) R !e)` or `(fn (A B ...) R (!io !e))` | **Effect-polymorphic**: binds `!e` in the enclosing polymorphic header `(def (name a b !e) ... !e)` and propagates the callback's concrete effects directly to each caller **without requiring `!dyn`**. |
+
+- **No `!dyn` required for effect-polymorphic HOFs**: Higher-order helpers like `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` stay pure when called with a pure callback (passing `--caps none`) and statically require `!io` (or whatever capability `f` uses) when called with an effectful callback, across single-file builds and separate `.xao` modules (`XIF1`).
+- **Checked call & value sites**: Checked across top-level function references, fixed-arity builtins, lambdas (with bidirectional parameter checking and contravariant effect subtyping), `funcall`, Lisp-1 local function calls `(f x)`, `pmap-vec`, `pmap`, and `pfold`.
+- **Effect variable rules**: Effect variables (`!e`, `!eff`, etc.) are permitted only on `def`/`def-`/`defun`/`defun-local` headers (not on `struct`, `data`, or `type` headers), must not collide with built-in capability names (`!io`, `!fs`, ..., `!dyn`), `!pure`, or unique container bases, and any undeclared `!e` is a compile error.
 
 ```lisp
-(def (apply-twice a) ((f (fn (a) a)) (x a)) -> a
-  (f (f x)))
+(data (Option a)
+  (None)
+  (Some (val a)))
 
-(def (compose a b c) ((g (fn (b) c)) (f (fn (a) b)) (x a)) -> c
-  (g (f x)))
+(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e
+  (match o
+    (None (None))
+    ((Some v) (Some (f v)))))
+
+(def run-pure ((f (fn (i64) i64 !pure)) (x i64)) -> i64
+  (f x))
+
+(def run-io ((f (fn (i64) i64 !io)) (x i64)) -> i64 !io
+  (f x))
+
+(def pure-inc ((x i64)) -> i64 (+ x 1))
+
+(def log-inc ((x i64)) -> i64 !io
+  (progn (print x) (+ x 10)))
+
+(def pure-demo () -> (Option i64)
+  (option-map (Some (run-pure pure-inc 4)) pure-inc))   ; pure, passes --caps none
+
+(def io-demo () -> (Option i64) !io
+  (option-map (Some (run-io log-inc 4)) log-inc))       ; requires !io, zero !dyn
 ```
 
-TypeScript rendering (`--render ts`):
+### Parameterized Futures (`(future T)`)
 
-```ts
-export function applyTwice<A>(f: ((a0: A) => A), x: A): A {
-  return f(f(x));
-}
+Asynchronous pure computations carry their result type directly in `(future T)`:
 
-export function compose<A, B, C>(g: ((a0: B) => C), f: ((a0: A) => B), x: A): C {
-  return g(f(x));
-}
+- **Inference & unwrapping**: `(future expr)` infers `(future T)` from `expr : T`. `(force f)` unwraps `(future T)` to `T` and statically rejects non-future arguments (while accepting gradual bare `future` as `any`).
+- **Narrowing & runtime guard**: `(futurep x)` narrows `(? (future T))` to `(future T)` (and `any` to `future`). Compiled parameter and return guards verify the runtime future header (`tag 5`, subtag `176`, i.e., `futurep`) across all three compiled backends and `alien-eval`.
+- **Pure verification fail-closed**: `alien-verify` and `alien-lean` validate `(future T)` syntax and reject `future`/`force` fail-closed as impure concurrency outside pure sequential verification.
+
+```lisp
+(def make-fut ((n i64)) -> (future i64)
+  (future (+ n 10)))
+
+(def await-opt ((f (? (future i64)))) -> i64
+  (if (futurep f) (force f) -1))
+
+(def demo-future () -> (list i64)
+  (list (force (make-fut 32))
+        (await-opt (make-fut 5))
+        (await-opt nil)))
+; => (42 15 -1)
 ```
 
-- **Checked call & value sites**: Checked across top-level function references (e.g., `add1`), fixed-arity builtins (e.g., `string-length`), lambdas (with bidirectional parameter type checking from the expected `(fn ...)` type), `funcall`, Lisp-1 local function calls `(f x)`, `pmap-vec`, `pmap`, and `pfold`.
-- **Gradual compatibility**: Bare `fn` remains gradually compatible with any `(fn (...) R)` type in both directions.
+### Opt-In Strict Typing (`--strict-types`)
+
+`--strict-types` sits at the opposite end of Alien's checking continuum from `--no-typecheck`:
+
+```text
+--eval-fast / --fast  <->  --no-typecheck  <->  default gradual typing  <->  --strict-types  <->  --check-contracts / --verify / Lean 4
+```
+
+When `--strict-types` is passed, the compiler enforces complete static annotations across all user code:
+
+- **Explicit user signatures**: Rejects any unannotated parameter or missing `-> RetType` on user `def`/`def-`/`defun`/`defun-local` definitions.
+- **No `any` escape hatch**: Rejects explicit `any` or `t` in user signatures, `struct`/`data` fields, `(type ...)` targets, and inline `let`/`bind`/`lambda` annotations.
+- **No unparameterized containers or generics**: Rejects bare `vec`, `vector`, `list`, `map`, `pair`, `pvec`, `fn`, `function`, `future`, `tuple`, and unparameterized generic user types (requiring e.g. `(vec i64)`, `(map str i64)`, `(fn (i64) i64 !pure)`, `(future i64)`, `(Option i64)`).
+- **No unconstrained untyped lambdas**: Requires explicit parameter types on `lambda` unless every parameter type is constrained by a concrete expected `(fn (E ...) R)` context.
+- **CLI compatibility**: Conflicts with `--no-typecheck`. Supported across `alien` (`-O1`, `-O2`, `--backend elf`/`gas`/`air`/`air-m4b`, `--target aarch64-linux`), `alien-run` (separate `strict` cache key), warm daemon RPC (`--fast`, `--eval-fast`), `--jit-aln`, `--sandbox`, `--safe-jit`, `--emit-air`/`--emit-air-l`, `--verify`, and `--verify-native`. See [CLI & Tooling: `--strict-types` Reference & Compatibility](cli-and-tooling.md#--strict-types-reference--compatibility).
 
 ### Type Aliases (`type`)
 
@@ -624,7 +986,9 @@ Every function without capability tags is **pure**. Functions performing side ef
 | `!actors` | `actors` | OS-thread or ACR (`--acr`) green actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, plus `lib/acr_supervisor.aln`) |
 | `!jit` | `jit` | Live W^X JIT and sandboxes (`xa-jit-call`, `xa-jit-sandbox`, `xa-jit-sandbox-stats`, `xa-jit-sandbox-isolated`) |
 | `!try` | `try` | Nestable error trapping (`xa-try`; independent of `!jit`; disallowed inside `xa-jit-sandbox*`) |
-| `!dyn` | *(fn-level)* | First-class effectful closures and indirect calls (`funcall`/`apply`) whose target may perform effects |
+| `!dyn` | *(fn-level)* | First-class effectful closures and indirect calls (`funcall`/`apply`) whose target effects are not tracked statically by an effect-annotated or effect-polymorphic `(fn (A ...) R !e)` signature |
+
+Higher-order functions that thread a callback's effects cleanly can declare an effect variable `!e` on the header, e.g. `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)`, avoiding `!dyn` completely while tracking the callback's exact capabilities statically across callers and `.xao` modules (`XIF1`). See [Statically Checked, Effect-Annotated & Effect-Polymorphic Function Types](#statically-checked-effect-annotated--effect-polymorphic-function-types).
 
 ```lisp
 ;; Pure core: zero capability tags
@@ -701,7 +1065,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11656); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11657); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
@@ -798,7 +1162,7 @@ These constructs require **no capability tags**; the compiler statically verifie
   - The `K` chunk results are then folded left with `c`.
   - **Determinism guarantee**: The result is bit-for-bit identical across 1 core, 4+ cores, and `alien-eval` for *any* combiner `c`, and equals the plain left fold `c(...c(c(e, f(x0)), f(x1))..., f(xn-1))` whenever `n < 64` or whenever `c` is associative with identity `e`.
 - **`(par-run thunks)`**: Evaluates a vector of zero-argument pure thunks in parallel and returns a vector of their results in input order.
-- **[`(future expr)`](api-reference.md#zero-capability-pure-concurrency) / `(force fut)` / `(futurep v)`**: Lazy/async worker-pool computation (with inline fallback inside sandboxes).
+- **[`(future expr)`](api-reference.md#zero-capability-pure-concurrency) / `(force fut)` / `(futurep v)`**: Lazy/async worker-pool computation typed as `(future T)` (with `(force fut) -> T`, `(futurep v)` flow-sensitive narrowing, runtime `futurep` guard on tag 5 / subtag 176, and inline fallback inside sandboxes). See [Parameterized Futures (`(future T)`)](#parameterized-futures-future-t).
   > **Known caveat**: On the default legacy backend, a `future` dropped without ever being forced (or an errored future, or one shared with another thread) retains its 4 KiB block and result message for the life of the process; forced, unshared futures are freed. The portable runtime reclaims all futures. See [Compiler Internals](internals.md).
 
 ### Zero-Copy Borrowed `pmap`
@@ -965,7 +1329,7 @@ Alien maintains strict value and error parity across AOT (`-O1`, `-O2`, GC64K), 
 
 ### Embedded Stdlib Everywhere
 
-The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embed.aln) and [`src/xa_stdlib.aln`](../src/xa_stdlib.aln), including the 12 public stdlib functions: 6 persistent 32-way vector ops [`pvec-empty`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib), `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`, alongside [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-program`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1329), and [`xa-std-f64-parse`](../src/xa_stdlib.aln#L759)) is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
+The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embed.aln) and [`src/xa_stdlib.aln`](../src/xa_stdlib.aln), including the 12 public stdlib functions: 6 persistent 32-way vector ops [`pvec-empty`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib), `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`, alongside [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-program`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1327), and [`xa-std-f64-parse`](../src/xa_stdlib.aln#L757)) is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
 
 - **Immunity to user shadowing**: If a user program defines a function with the same name as a builtin (`reverse`, `get`, `cons`, `len`, `str`, `cat`, `<`, `vec`, `apply`, etc.), the compiler respells the embedded stdlib's internal call sites and value references to the real builtins so `map-keys`, `format-sexp`, `parse-lisp`, `format-program`, and `pvec-*` keep working reliably.
 - The self-test verifies every builtin in the compiler's builtin tables plus all public stdlib functions across AOT, `--jit-aln`, and sandbox (excluding `xa-jit-*` inside sandboxes, which can never hold `jit`).
@@ -1027,13 +1391,13 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 | `9` | `i64-vec` | By length, then element-wise numerically |
 | `10` | Other handles (PIDs, closures, futures, etc.) | Bytewise by printed form (`#<pid:0.1>`, `#<fn>`, `#<future>`) |
 | `11` | `f64-vec` | By length, then element-wise in IEEE order (`NaN` last; `0.0` and `-0.0` tie on equality) |
-| `12–14` | Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`) | Classified after `f64-vec` in [`xa-std-kr`](../src/xa_stdlib.aln#L872) and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically) |
+| `12–14` | Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`) | Classified after `f64-vec` in [`xa-std-kr`](../src/xa_stdlib.aln#L870) and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically) |
 
 > **Determinism tie exception**: Handles with identical printed forms, specifically two or more **closures** (`#<fn>`) or **futures** (`#<future>`), have no run-stable tie-breaker without running them, so multiple such keys in one map may appear in an unspecified relative order across runs. Likewise, because keys containing `NaN` are never `equal`, multiple distinct `NaN` keys may appear in any relative order (they print identically and are interchangeable). Every other key kind (including PIDs, `f64-vec`, `f32-vec`, `i32-vec`, and `u8-vec`) has a strict total order.
 
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1329) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L5103)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1327) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L5212)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

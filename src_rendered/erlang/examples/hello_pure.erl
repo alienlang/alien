@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 11 fns, 3 structs | 0 effectful]
+% [Alien pure view (erlang) | 19 fns, 3 structs | 1 effectful]
 -module(alien_mod).
--export([adt_core__unwrap_or/2, adt_core__score_result/1, swap/1, apply_twice/2, demo/0]).
--export_type([entryvec/0, scoremap/0, entryindex/0]).
+-export([adt_core__unwrap_or/2, adt_core__score_result/1, swap/1, score_or/2, keep_seed/2, demo/0]).
+-export_type([optscore/0, scorepair/0, arenareport/0, arenastats/0, adtstats/0, simdstats/0, headerinfo/0, demoresult/0]).
 
 %% Generic single-field immutable wrapper struct.
 -record(adt_core__box, {val}).
@@ -12,14 +12,29 @@
 %% Fallible outcome ADT representing either a success value (`Ok`) or an error message (`Err`).
 %% -type adt_core__result(Ok, Err) :: {ok, Ok} | {err, Err}.
 
-%% Fixed-element integer vector representing one agent's `(index, index^2)` entry.
--type entryvec() :: list(integer()).
+%% Optional integer score returning nil outside the supported tier range.
+-type optscore() :: integer() | nil.
 
-%% Map associating string keys with 64-bit integer scores.
--type scoremap() :: #{string() => integer()}.
+%% Fixed 2-tuple pairing quotient and remainder scores.
+-type scorepair() :: {integer(), integer()}.
 
-%% Map indexing agent name strings to their `EntryVec` pairs.
--type entryindex() :: #{string() => entryvec()}.
+%% Fixed 6-tuple carrying budget, entry, and ADT scores produced inside the arena pass.
+-type arenareport() :: {integer(), integer(), integer(), integer(), integer(), integer()}.
+
+%% Fixed 4-tuple summarizing arena budget quotient, remainder, entry id, and squared id.
+-type arenastats() :: {integer(), integer(), integer(), integer()}.
+
+%% Fixed 2-tuple pairing scored Some/Ok and None fallback ADT outcomes.
+-type adtstats() :: {integer(), integer()}.
+
+%% Fixed 4-tuple summarizing packed i32-vec and u8-vec SIMD dot, sum, and find results.
+-type simdstats() :: {integer(), integer(), integer(), integer()}.
+
+%% Fixed 3-tuple packing magic tag, version number, and payload value.
+-type headerinfo() :: {string(), integer(), integer()}.
+
+%% Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries.
+-type demoresult() :: {atom(), arenastats(), adtstats(), simdstats(), headerinfo()}.
 
 % module adt.core
 
@@ -46,24 +61,45 @@ adt_core__unwrap_or(Opt, Fallback) ->
 adt_core__score_result(Opt) ->
     Result_1 = case Opt of
         {none} -> 0;
-        {some, {ok, N}} when (N > 10) -> (N * 2);
-        {some, {ok, N_1}} when (N_1 > 0) -> N_1;
-        {some, {ok, _}} -> 0;
-        {some, {err, _Msg}} -> 0;
+        {some, Res} -> case Res of
+            {ok, N} when ((N > 10) andalso (N =< 1000000)) -> (N * 2);
+            {ok, N_1} when (N_1 > 0) -> N_1;
+            {ok, _} -> 0;
+            {err, _Msg} -> 0;
+            _ -> nil
+        end;
         _ -> nil
     end,
     al_assert((Result_1 >= 0), "ensures"),
     Result_1.
 
-%% Generic polymorphic pair swap demonstrating explicit function-level type parameters.
+%% Generic polymorphic tuple swap demonstrating explicit function-level type parameters.
 % -spec swap({A, B}) -> {B, A}.
 swap(P) ->
-    al_cons(al_cdr(P), al_car(P)).
+    al_vec([al_at(P, 1), al_at(P, 0)]).
 
-%% Applies a statically checked unary endomorphism twice to a polymorphic value.
-% -spec apply_twice(fun((A) -> A), A) -> A.
-apply_twice(F, X) ->
-    F(F(X)).
+%% Computes an optional tier bonus returning nil outside the supported 1..100 range.
+% local
+% -spec lookup_bonus(integer()) -> optscore().
+lookup_bonus(Tier) ->
+    case ((Tier > 0) andalso (Tier =< 100)) of
+        true -> (Tier * 7);
+        false -> nil
+    end.
+
+%% Unwraps a nullable score via flow-sensitive narrowing to a guaranteed i64.
+% -spec score_or(optscore(), integer()) -> integer().
+score_or(Opt, Fallback) ->
+    case (not (Opt =:= nil orelse Opt =:= [])) of
+        true -> Opt;
+        false -> Fallback
+    end.
+
+%% Accepts any effect-annotated endomorphism and returns its seed value while preserving effect !e.
+% !caps: !e
+% -spec keep_seed(fun((A) -> A), A) -> A.
+keep_seed(_F, X) ->
+    X.
 
 %% Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 % local
@@ -77,116 +113,173 @@ clamp_pos(X) ->
     al_assert((Result_1 >= 0), "ensures"),
     Result_1.
 
-%% Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates.
+%% Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements.
 % local
-% !unique: M: (!map str entryvec), -> (!map str entryvec)
-% -spec build_unique_index(integer(), integer(), #{string() => entryvec()}) -> #{string() => entryvec()}.
-build_unique_index(I, N, M) ->
-    case (I >= N) of
-        true -> M;
-        false ->
-            K = ("agent-" ++ al_str(I)),
-            V0 = al_vec([0, 0]),
-            V1 = al_put(V0, 0, I),
-            V2 = al_put(V1, 1, (I * I)),
-            build_unique_index((I + 1), N, al_put(M, K, V2))
-    end.
+% -spec compute_adt_score(integer()) -> integer().
+compute_adt_score(Seed) ->
+    Clamped = case (Seed > 0) of
+        true -> clamp_pos(Seed);
+        false -> 0
+    end,
+    Boxed = adt_core__make_box(Clamped),
+    adt_core__score_result({some, {ok, adt_core__box_val(Boxed)}}).
 
-%% Increments every element in [i, n) of a linear !i32-vec in place via tail recursion.
+%% Unwraps an empty Option against a non-negative fallback with verified refinements.
+% local
+% -spec compute_adt_none(integer()) -> integer().
+compute_adt_none(Fallback) ->
+    adt_core__unwrap_or(
+        {none},
+        case (Fallback >= 0) of
+            true -> Fallback;
+            false -> 0
+        end
+    ).
+
+%% Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination.
 % local
 % !unique: Iv: !i32-vec, -> !i32-vec
-% -spec bump_i32(list(integer()), integer(), integer()) -> list(integer()).
-bump_i32(Iv, I, N) ->
-    case (I >= N) of
+% -spec bump_i32(list(integer()), integer()) -> list(integer()).
+bump_i32(Iv, Rem) ->
+    % decreases: Rem
+    al_assert((Rem >= 0), "requires"),
+    case (Rem =< 0) of
         true -> Iv;
-        false -> bump_i32(al_put(Iv, I, (al_at(Iv, I) + 1)), (I + 1), N)
+        false ->
+            Idx = (Rem - 1),
+            case ((Idx >= 0) andalso (Idx < al_len(Iv))) of
+                true ->
+                    Cur = al_at(Iv, Idx),
+                    bump_i32(
+                        i32_vec_set(
+                            Iv,
+                            Idx,
+                            case ((Cur >= -1000000) andalso (Cur =< 1000000)) of
+                                true -> (Cur + 1);
+                                false -> Cur
+                            end
+                        ),
+                        Idx
+                    );
+                false -> Iv
+            end
     end.
 
-%% Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
+%% Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
 % local
-% -spec simd_summary() -> list(integer()).
+% !unique: -> !i32-vec
+% -spec make_bumped_i32() -> list(integer()).
+make_bumped_i32() ->
+    bump_i32(al_vec(lists:duplicate(4, 10)), 4).
+
+%% Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
+% local
+% -spec simd_summary() -> simdstats().
 simd_summary() ->
-    Fv = al_vec([1.0, 2.0, 3.0, 4.0]),
-    Fv2 = f32_vec_scale(Fv, 2.0),
-    Fdot = trunc(f32_vec_dot(Fv, Fv2)),
-    Iv0 = al_vec(lists:duplicate(4, 10)),
-    Iv1 = bump_i32(Iv0, 0, 4),
-    Isum = al_vec_sum(Iv1),
-    Uv = al_vec([65, 76, 73, 69, 78]),
-    Uidx = u8_vec_find(Uv, 73, 0),
-    Usum = al_vec_sum(Uv),
-    [Fdot, Isum, Uidx, Usum].
-
-%% Returns map length along with the indexed id and square for key as multiple return values.
-% local
-% -spec stats(entryindex(), string()) -> any().
-stats(M, Key) ->
-    V = al_map_get_or(M, Key, al_vec([0, 0])),
-    {values, al_len(M), al_vec_get_or(V, 0, 0), al_vec_get_or(V, 1, 0)}.
-
-%% Looks up a default score from a typed ScoreMap with a non-negative fallback.
-% local
-% -spec default_score(scoremap(), string()) -> integer().
-default_score(M, Key) ->
-    al_map_get_or(M, Key, 0).
-
-%% End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
-%% checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
-demo() ->
-    SeedPair = swap(al_cons(0, 19)),
-    SeedVal = apply_twice(fun(N) -> (N + 1) end, al_car(SeedPair)),
-    Boxed = adt_core__make_box(clamp_pos(SeedVal)),
-    OptHit = {some, {ok, adt_core__box_val(Boxed)}},
-    OptMiss = {none},
-    Defaults = #{"fallback" => 7},
-    Fallback = default_score(Defaults, "fallback"),
-    ArenaRes = begin
-        % with-arena
-        M0 = #{},
-        M1 = build_unique_index(0, 100, M0),
-        OrigCnt = al_len(M1),
-        M2 = maps:remove("agent-0", M1),
-        SScore = adt_core__score_result(OptHit),
-        SNone = adt_core__unwrap_or(OptMiss, Fallback),
-        {values, Cnt, Id, Sq} = stats(M2, "agent-42"),
-        [OrigCnt, Cnt, Id, Sq, SScore, SNone]
+    W0 = al_vec(lists:duplicate(4, 2)),
+    Iv1 = make_bumped_i32(),
+    IdotRaw = case (al_len(W0) == al_len(Iv1)) of
+        true -> i32_vec_dot(W0, Iv1);
+        false -> 0
     end,
-    Hdr = bytes_concat(["ALIN", bytes_u32(1), bytes_u64(42)]),
+    Idot = case ((IdotRaw >= 0) andalso (IdotRaw =< 1000000)) of
+        true -> IdotRaw;
+        false -> 0
+    end,
+    IsumRaw = al_vec_sum(Iv1),
+    Isum = case ((IsumRaw >= 0) andalso (IsumRaw =< 1000000)) of
+        true -> IsumRaw;
+        false -> 0
+    end,
+    Uv0 = al_vec(lists:duplicate(5, 65)),
+    Uv1 = u8_vec_set(Uv0, 2, 73),
+    UidxRaw = u8_vec_find(Uv1, 73, 0),
+    Uidx = case ((UidxRaw >= -1) andalso (UidxRaw =< 1000000)) of
+        true -> UidxRaw;
+        false -> -1
+    end,
+    UsumRaw = al_vec_sum(Uv1),
+    Usum = case ((UsumRaw >= 0) andalso (UsumRaw =< 1000000)) of
+        true -> UsumRaw;
+        false -> 0
+    end,
+    al_vec([Idot, Isum, Uidx, Usum]).
+
+%% Packs a fixed-arity heterogeneous header record as (tuple str i64 i64).
+% local
+% -spec make_header(string(), integer(), integer()) -> headerinfo().
+make_header(Magic, Ver, Val) ->
+    al_vec([Magic, Ver, Val]).
+
+%% Returns a pure typed closure incrementing bounded integers by 2.
+% local
+% -spec make_stepper() -> fun((integer()) -> integer()).
+make_stepper() ->
+    fun(N) -> case ((N >= -1000) andalso (N =< 1000)) of
+            true -> (N + 2);
+            false -> 0
+        end end.
+
+%% Splits a bounded total into quotient and remainder via typed bind over (values ...).
+% local
+% -spec split_budget(integer()) -> scorepair().
+split_budget(Total) ->
+    case ((Total >= 0) andalso (Total =< 10000)) of
+        true ->
+            {values, Q, R} = {values, al_div(Total, 4), al_mod(Total, 4)},
+            al_vec([Q, R]);
+        false -> al_vec([0, 0])
+    end.
+
+%% Builds a 2-element (vec i64) holding (id, id^2) for bounded id values.
+% local
+% -spec make_entry(integer()) -> list(integer()).
+make_entry(Id) ->
+    case ((Id >= 0) andalso (Id =< 100000)) of
+        true -> al_vec([Id, (Id * Id)]);
+        false -> al_vec([0, 0])
+    end.
+
+%% Packs the 6 arena-pass integers into a fixed-arity ArenaReport tuple.
+% local
+% -spec pack_arena_report(integer(), integer(), integer(), integer(), integer(), integer()) -> arenareport().
+pack_arena_report(Q, R, Id, Sq, SScore, SNone) ->
+    al_vec([Q, R, Id, Sq, SScore, SNone]).
+
+%% Runs the arena-scoped budget split, ADT scoring, and entry lookup, returning an ArenaReport tuple.
+% local
+% -spec run_arena_pass(integer(), integer()) -> arenareport().
+run_arena_pass(SeedVal, Fallback) ->
+    % with-arena
+    Budget = split_budget(170),
+    SScore = compute_adt_score(SeedVal),
+    SNone = compute_adt_none(Fallback),
+    Entry = make_entry(42),
+    {values, Q, R, Id, Sq} = {values, al_at(Budget, 0), al_at(Budget, 1), al_vec_get_or(Entry, 0, 0), al_vec_get_or(Entry, 1, 0)},
+    pack_arena_report(Q, R, Id, Sq, SScore, SNone).
+
+%% End-to-end pure showcase combining qualified ADTs, strict types, nullable narrowing,
+%% heterogeneous tuples, typed bind/lambda, effect polymorphism, arenas, and SIMD vecs.
+% -spec demo() -> demoresult().
+demo() ->
+    SeedPair = swap(al_vec([0, 19])),
+    _Stepper = make_stepper(),
+    S0 = al_at(SeedPair, 0),
+    SeedVal = case ((S0 > 0) andalso (S0 =< 1000)) of
+        true -> (S0 + 2);
+        false -> 1
+    end,
+    Fallback = score_or(lookup_bonus(1), 0),
+    ArenaRes = run_arena_pass(SeedVal, Fallback),
     Simd = simd_summary(),
-    [
+    Hdr = make_header("ALIEN", 2, al_at(ArenaRes, 2)),
+    al_vec([
         'pure-ok',
-        [
-            'orig-len',
-            al_nth(0, ArenaRes),
-            'after-del',
-            al_nth(1, ArenaRes),
-            id,
-            al_nth(2, ArenaRes),
-            sq,
-            al_nth(3, ArenaRes)
-        ],
-        ['adt-score', al_nth(4, ArenaRes), 'adt-none', al_nth(5, ArenaRes)],
-        [
-            'simd-f32-dot',
-            al_nth(0, Simd),
-            'i32-sum',
-            al_nth(1, Simd),
-            'u8-find',
-            al_nth(2, Simd),
-            'u8-sum',
-            al_nth(3, Simd)
-        ],
-        [
-            'bytes-len',
-            al_len(Hdr),
-            magic,
-            al_sub(Hdr, 0, 4),
-            ver,
-            bytes_u32_at(Hdr, 4),
-            val,
-            bytes_u64_at(Hdr, 8)
-        ]
-    ].
+        al_vec([al_at(ArenaRes, 0), al_at(ArenaRes, 1), al_at(ArenaRes, 2), al_at(ArenaRes, 3)]),
+        al_vec([al_at(ArenaRes, 4), al_at(ArenaRes, 5)]),
+        Simd,
+        Hdr
+    ]).
 
 %% Alien semantics helpers
 
@@ -198,6 +291,22 @@ al_assert(Cond, Kind) ->
     case al_truthy(Cond) of
         true -> ok;
         false -> erlang:error({contract_failed, Kind})
+    end.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
     end.
 
 al_vec(Xs) -> {al_vec, Xs}.
@@ -212,13 +321,6 @@ al_at(L, I) when is_list(L) ->
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
 
-al_map_get_or(M, K, D) when is_map(M) ->
-    case maps:find(K, M) of
-        {ok, V} -> V;
-        error -> D
-    end;
-al_map_get_or(_, _, _) -> erlang:error(badarg).
-
 al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
@@ -228,43 +330,11 @@ al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
     end;
 al_vec_get_or(_, _, _) -> erlang:error(badarg).
 
-al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
-al_put({al_vec, L}, I, V) ->
-    Len = length(L),
-    K = case I < 0 of true -> Len + I; false -> I end,
-    {Prefix, [_ | Suffix]} = lists:split(K, L),
-    {al_vec, Prefix ++ [V | Suffix]}.
-
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
-
-al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
-al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
-
-al_nth(I, L) when is_list(L), I >= 0 ->
-    case I < length(L) of
-        true -> lists:nth(I + 1, L);
-        false -> nil
-    end;
-al_nth(_, _) -> nil.
-
-al_cons(H, nil) -> [H];
-al_cons(H, T) -> [H | T].
-
-al_car([H | _]) -> H;
-al_car(_) -> nil.
-
-al_cdr([_ | T]) -> T;
-al_cdr(_) -> nil.
-
-al_str(X) when is_integer(X) -> integer_to_list(X);
-al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
-al_str(X) when is_atom(X) -> atom_to_list(X);
-al_str(X) when is_list(X) -> X;
-al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_vec_sum({al_vec, L}) -> lists:sum(L);
 al_vec_sum(L) when is_list(L) -> lists:sum(L).

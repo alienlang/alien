@@ -2363,7 +2363,15 @@ func xarKeyAppendMods(mods []XarVecRes, acc XarStrList) XarStrList {
 func xarComputeHintKey(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, src string, mods []XarVecRes) string {
 	fastFp := alCat(rp1, ":", alStr(nth(0, st1)), ":", alStr(nth(1, st1)), ":", alStr(nth(2, st1)), "\n", rp2, ":", alStr(nth(0, st2)), ":", alStr(nth(1, st2)), ":", alStr(nth(2, st2)))
 	tier := func() any { if alTruthy(alMapGetOr(opts, "o2", nil)) { return "O2" }; return "O1" }()
-	tc := func() any { if alTruthy(alMapGetOr(opts, "no-typecheck", nil)) { return "no-tc" }; return "tc" }()
+	tc := func() any {
+		if alTruthy(alMapGetOr(opts, "no-typecheck", nil)) {
+			return "no-tc"
+		} else if alTruthy(alMapGetOr(opts, "strict-types", nil)) {
+			return "strict"
+		} else {
+			return "tc"
+		}
+	}()
 	caps := alMapGetOr(opts, "caps", nil)
 	capsK := func() any { if (caps == nil) { return "-" }; return alCat("=", caps) }()
 	ccK := func() any { if alTruthy(alMapGetOr(opts, "check-contracts", nil)) { return "1" }; return "0" }()
@@ -2419,7 +2427,15 @@ func xarComputeHintKey(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, s
 // Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 func xarComputeCacheKey(opts XarOpts, toolFp string, src string, mods []XarVecRes) string {
 	tier := func() any { if alTruthy(alMapGetOr(opts, "o2", nil)) { return "O2" }; return "O1" }()
-	tc := func() any { if alTruthy(alMapGetOr(opts, "no-typecheck", nil)) { return "no-tc" }; return "tc" }()
+	tc := func() any {
+		if alTruthy(alMapGetOr(opts, "no-typecheck", nil)) {
+			return "no-tc"
+		} else if alTruthy(alMapGetOr(opts, "strict-types", nil)) {
+			return "strict"
+		} else {
+			return "tc"
+		}
+	}()
 	caps := alMapGetOr(opts, "caps", nil)
 	capsK := func() any { if (caps == nil) { return "-" }; return alCat("=", caps) }()
 	ccK := func() any { if alTruthy(alMapGetOr(opts, "check-contracts", nil)) { return "1" }; return "0" }()
@@ -2687,7 +2703,15 @@ func xarBuildAlienCmd(cli string, compiler string, libDir any, opts XarOpts, scr
 	p0 := []any{cli, "--compiler", compiler}
 	p1 := func() any { if (!(libDir == nil)) { return append(p0, []any{"--lib-dir", libDir}) }; return p0 }()
 	p2 := func() any { if alTruthy(alMapGetOr(opts, "o2", nil)) { return append(p1, []any{"-O2"}) }; return p1 }()
-	p3 := func() any { if alTruthy(alMapGetOr(opts, "no-typecheck", nil)) { return append(p2, []any{"--no-typecheck"}) }; return p2 }()
+	p3 := func() any {
+		if alTruthy(alMapGetOr(opts, "no-typecheck", nil)) {
+			return append(p2, []any{"--no-typecheck"})
+		} else if alTruthy(alMapGetOr(opts, "strict-types", nil)) {
+			return append(p2, []any{"--strict-types"})
+		} else {
+			return p2
+		}
+	}()
 	caps := alMapGetOr(opts, "caps", nil)
 	p4 := func() any { if (!(caps == nil)) { return append(p3, []any{"--caps", caps}) }; return p3 }()
 	p5 := func() any { if alTruthy(alMapGetOr(opts, "check-contracts", nil)) { return append(p4, []any{"--check-contracts"}) }; return p4 }()
@@ -3277,9 +3301,10 @@ func xarPrintHelp() int64 {
 	print("  --build-only          Compile/fetch cached ELF binary and print its path (do not execute)")
 	print("  --no-cache            Bypass binary cache and compile into a private temp dir (also via ALIEN_SCRIPT_NO_CACHE=1)")
 	print("  --no-typecheck        Skip offline static type checking for faster script launch")
+	print("  --strict-types        Require explicit type annotations on all top-level defs and reject implicit any")
 	print("  -O2, --O2, --o2       Compile script with -O2 optimization")
 	print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap")
-	print("  --self-test           Run built-in 20-check self-test suite")
+	print("  --self-test           Run built-in 21-check self-test suite")
 	print("  -h, --help            Print usage and exit 0")
 	return 0
 }
@@ -3335,6 +3360,8 @@ func xarParseArgsLoop(args XarStrList, opts XarOpts) XarResult {
 			return xarParseArgsLoop(rest, alPut(opts, "no-cache", true))
 		} else if alEqual(a, "--no-typecheck") {
 			return xarParseArgsLoop(rest, alPut(opts, "no-typecheck", true))
+		} else if alEqual(a, "--strict-types") {
+			return xarParseArgsLoop(rest, alPut(opts, "strict-types", true))
 		} else if (alEqual(a, "-O2") || alEqual(a, "--o2") || alEqual(a, "--O2")) {
 			return xarParseArgsLoop(rest, alPut(opts, "o2", true))
 		} else if alEqual(a, "--check-contracts") {
@@ -3504,7 +3531,7 @@ func xarStInoNlink(path string) string {
 	}
 }
 
-// Run self-test checks 15..20 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
+// Run self-test checks 16..21 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
 // !caps: (!io !fs !exec !try)
 func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarStrList, work string, cacheDir string, fastScript string, st0 []int64) []int64 {
 	mi1 := alCat("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n", "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n", "102 100 0:80 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n")
@@ -3527,7 +3554,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	)
 	st15 := xarStRecord(
 		ok15,
-		"15. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
+		"16. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
 		func() any { if alTruthy(ok15) { return "5 over-mount cases verified" }; return "over-mount bypassed" }(),
 		st0,
 	)
@@ -3616,7 +3643,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	)
 	st16 := xarStRecord(
 		ok16,
-		"16. cache fast path enforces nlink == 1 on sentinel/binary/sidecar",
+		"17. cache fast path enforces nlink == 1 on sentinel/binary/sidecar",
 		func() any { if alTruthy(ok16) { return "hardlinks rejected & replaced" }; return alCat(in1, " -> ", in2, " -> ", in3, " / ", sh3, " -> ", sh4) }(),
 		st15,
 	)
@@ -3644,7 +3671,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 		alEqual(xarRealpath(rpGoodCh), rpDirC))
 	st17 := xarStRecord(
 		ok17,
-		"17. xar-realpath preserves trailing '/' on symlink targets",
+		"18. xar-realpath preserves trailing '/' on symlink targets",
 		func() any { if alTruthy(ok17) { return "file/ -> nil, dir/ -> dir" }; return "trailing-slash mismatch" }(),
 		st16,
 	)
@@ -3653,7 +3680,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	ok18 := (alVecGetOr(r18, 0, 1) == 0)
 	st18 := xarStRecord(
 		ok18,
-		"18. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)",
+		"19. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)",
 		func() any { if alTruthy(ok18) { return "CWD hijack & lib injection blocked" }; return alCat("rc=", alStr(alVecGetOr(r18, 0, -1)), " ", alVecGetOr(r18, 2, "")) }(),
 		st17,
 	)
@@ -3662,7 +3689,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	ok19 := (alVecGetOr(r19, 0, 1) == 0)
 	st19 := xarStRecord(
 		ok19,
-		"19. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)",
+		"20. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)",
 		func() any { if alTruthy(ok19) { return "same-size/mtime swap caused cache miss" }; return alCat("rc=", alStr(alVecGetOr(r19, 0, -1))) }(),
 		st18,
 	)
@@ -3671,7 +3698,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	ok20 := (alVecGetOr(r20, 0, 1) == 0)
 	st20 := xarStRecord(
 		ok20,
-		"20. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)",
+		"21. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)",
 		func() any { if alTruthy(ok20) { return "ALIEN_SCRIPT_PATH=UNSET" }; return alCat("rc=", alStr(alVecGetOr(r20, 0, -1)), " ", alVecGetOr(r20, 2, "")) }(),
 		st19,
 	)
@@ -4391,6 +4418,76 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				func() any { if alTruthy(ok14) { return "distinct cache keys" }; return alCat("rc=", alStr(alVecGetOr(r14a, 0, -1)), "/", alStr(alVecGetOr(r14b, 0, -1)), "/", alStr(alVecGetOr(r14c, 0, -1))) }(),
 				st13,
 			)
+			strictScript := xarPathJoin(work, "strict_ok.aln")
+			_w15 := writeFile(strictScript, "(def xa-cli-main () -> i64 !io (print \"strict-ok\") 0)\n")
+			r15Cf := xarStExec(append(base, []any{"--strict-types", "--no-typecheck", strictScript}))
+			r15Run := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--strict-types", strictScript}))
+			b15d := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--build-only", strictScript}))
+			b15n := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--no-typecheck", "--build-only", strictScript}))
+			b15s := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--strict-types", "--build-only", strictScript}))
+			bin15d := xarStripOneNl(alVecGetOr(b15d, 1, ""))
+			bin15n := xarStripOneNl(alVecGetOr(b15n, 1, ""))
+			bin15s := xarStripOneNl(alVecGetOr(b15s, 1, ""))
+			ok15s := alAnd(
+				(!(alVecGetOr(r15Cf, 0, 0) == 0)),
+				func() any {
+					return alAnd(
+						xarStrContainsP(
+							alVecGetOr(r15Cf, 2, ""),
+							"--strict-types cannot be combined with --no-typecheck",
+						),
+						func() any {
+							return alAnd(
+								(alVecGetOr(r15Run, 0, 1) == 0),
+								func() any {
+									return alAnd(
+										alEqual(alVecGetOr(r15Run, 1, ""), "strict-ok\n"),
+										func() any {
+											return alAnd(
+												(alVecGetOr(b15d, 0, 1) == 0),
+												func() any {
+													return alAnd(
+														(alVecGetOr(b15n, 0, 1) == 0),
+														func() any {
+															return alAnd(
+																(alVecGetOr(b15s, 0, 1) == 0),
+																func() any {
+																	return alAnd(
+																		xarRegularFileP(bin15d),
+																		func() any {
+																			return alAnd(
+																				xarRegularFileP(bin15n),
+																				func() any {
+																					return alAnd(
+																						xarRegularFileP(bin15s),
+																						func() any {
+																							return ((!(alEqual(bin15s, bin15d))) && (!(alEqual(bin15s, bin15n))))
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			st15s := xarStRecord(
+				ok15s,
+				"15. --strict-types flag parsing, --no-typecheck conflict, and distinct cache key",
+				func() any { if alTruthy(ok15s) { return "3 distinct tc/no-tc/strict cache keys" }; return alCat("cf=", alStr(alVecGetOr(r15Cf, 0, -1)), " run=", alStr(alVecGetOr(r15Run, 0, -1))) }(),
+				st14,
+			)
 			stFinal := xarStRunAuditChecks(
 				selfExe,
 				cliAbs,
@@ -4399,7 +4496,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				work,
 				cacheDir,
 				xarPathJoin(work, "fast_hello.aln"),
-				st14,
+				st15s,
 			)
 			xarRmTempDir(work)
 			print(alCat("alien-run self-test: ", alStr(alVecGetOr(stFinal, 0, 0)), " passed, ", alStr(alVecGetOr(stFinal, 1, 1)), " failed"))
@@ -4432,6 +4529,9 @@ func xaCliMain() int64 {
 					selfDir := func() any { if alTruthy(xarAbsPathP(selfExe)) { return xarDirname(selfExe) }; return "" }()
 					mnts := xarLoadMountinfo()
 					return xarRunSelfTest(opts, selfExe, selfDir, mnts)
+				} else if (alTruthy(alMapGetOr(opts, "strict-types", nil)) &&
+					alTruthy(alMapGetOr(opts, "no-typecheck", nil))) {
+					return xarErr("--strict-types cannot be combined with --no-typecheck", 2)
 				} else if (alTruthy(alMapGetOr(opts, "build-only", nil)) && alTruthy(alMapGetOr(opts, "no-cache", nil))) {
 					return xarErr("--build-only cannot be combined with --no-cache", 2)
 				} else if (alMapGetOr(opts, "script", nil) == nil) {

@@ -270,12 +270,12 @@ func xaStdIsQuoteForm(v any) any {
 	}
 }
 
-// Splits a proper or improper list into (reversed-elements . final-tail) iteratively.
-func xaStdCollectList(cur any, acc any) any {
+// Splits a proper or improper list into (values reversed-elements final-tail) iteratively.
+func xaStdCollectList(cur any, acc []any) ([]any, any) {
 	if pairp(cur) {
 		return xaStdCollectList(alTail(cur), alCons(alHead(cur), acc))
 	} else {
-		return alCons(acc, cur)
+		return acc, cur
 	}
 }
 
@@ -299,9 +299,7 @@ func xaStdFmtPair(item any, stk any, out any, lp any, rp any) any {
 	if alTruthy(xaStdIsQuoteForm(item)) {
 		return xaStdFmtLoop(alCons(alCons(1, nth(1, item)), stk), alCons("'", out), lp, rp)
 	} else {
-		col := xaStdCollectList(item, nil)
-		relems := alHead(col)
-		tail := alTail(col)
+		relems, tail := xaStdCollectList(item, nil)
 		s1 := alCons(alCons(0, rp), stk)
 		s2 := xaStdFmtPairTail(tail, s1)
 		s3 := xaStdPushRevElems(relems, s2)
@@ -624,37 +622,37 @@ func xaStdScanRun(s any, idx any, n any, term any) any {
 	}
 }
 
-// Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
-func xaStdScanStr(s any, idx any, n any, acc any, term any) any {
+// Scans a delimited string (34) or |symbol| (124) into (values next-idx text), or (values nil msg) if unterminated.
+func xaStdScanStr(s string, idx int64, n int64, acc []any, term int64) (*int64, string) {
 	e := xaStdScanRun(s, idx, n, term)
 	acc2 := func() any { if (e > idx) { return alCons(alSub(s, idx, e), acc) }; return acc }()
 	if ((e + 1) >= n) {
 		if ((e < n) && alEqual(alAt(s, e), term)) {
-			return alCons((e + 1), xaStdJoinRev(acc2))
+			return (e + 1), xaStdJoinRev(acc2)
 		} else {
-			return alCons(nil, func() any { if alEqual(term, 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }())
+			return nil, func() any { if alEqual(term, 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }()
 		}
 	} else if alEqual(alAt(s, e), term) {
-		return alCons((e + 1), xaStdJoinRev(acc2))
+		return (e + 1), xaStdJoinRev(acc2)
 	} else {
 		return xaStdScanStrEsc(s, e, n, acc2, term)
 	}
 }
 
 // Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
-func xaStdScanStrEsc(s any, idx any, n any, acc any, term any) any {
+func xaStdScanStrEsc(s string, idx int64, n int64, acc []any, term int64) (*int64, string) {
 	nxtch := stringRef(s, (idx + 1))
 	rep := xaStdUnesc(nxtch)
 	return xaStdScanStr(s, (idx + 2), n, alCons(rep, acc), term)
 }
 
 // Slices one delimited token with no temporary chunk list on the common unescaped path.
-func xaStdReadDelimited(s any, idx any, n any, term any) any {
+func xaStdReadDelimited(s string, idx int64, n int64, term int64) (*int64, string) {
 	end := xaStdScanRun(s, idx, n, term)
 	if (end >= n) {
 		return xaStdUnclosedToken(term)
 	} else if (alAt(s, end) == term) {
-		return alCons(alWrap((end + 1)), alSub(s, idx, end))
+		return alWrap((end + 1)), alSub(s, idx, end)
 	} else if (alWrap((end + 1)) >= n) {
 		return xaStdUnclosedToken(term)
 	} else {
@@ -669,17 +667,17 @@ func xaStdReadDelimited(s any, idx any, n any, term any) any {
 }
 
 // Reads one string token, preserving its case and bytes.
-func xaStdTokStr(s any, idx any, n any) any {
+func xaStdTokStr(s string, idx int64, n int64) (*int64, string) {
 	return xaStdReadDelimited(s, idx, n, 34)
 }
 
 // Reads one bar symbol token; the caller interns the text after a successful read.
-func xaStdTokBar(s any, idx any, n any) any {
+func xaStdTokBar(s string, idx int64, n int64) (*int64, string) {
 	return xaStdReadDelimited(s, idx, n, 124)
 }
 
 // Advances from the start of a comment's body to EOF or the next line.
-func xaStdTokComment(s any, idx any, n any) any {
+func xaStdTokComment(s string, idx int64, n int64) int64 {
 	end := xaStdSkipComment(s, idx, n)
 	if (end < n) {
 		return alWrap((end + 1))
@@ -689,13 +687,13 @@ func xaStdTokComment(s any, idx any, n any) any {
 }
 
 // Selects the same diagnostic at EOF whether or not the token contained escapes.
-func xaStdUnclosedToken(term any) any {
-	return alCons(nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }())
+func xaStdUnclosedToken(term int64) (*int64, string) {
+	return nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }()
 }
 
 // Checks the suffix for lexical errors, which take precedence over an earlier structural error.
 // Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
-func xaStdTokLoop(s any, idx any, n any, msg any) any {
+func xaStdTokLoop(s string, idx int64, n int64, msg string) []any {
 	if (idx >= n) {
 		return []any{alSym("err"), msg}
 	} else {
@@ -704,11 +702,11 @@ func xaStdTokLoop(s any, idx any, n any, msg any) any {
 		if (cc == 59) {
 			return xaStdTokLoop(s, xaStdSkipComment(s, next, n), n, msg)
 		} else if ((cc == 34) || (cc == 124)) {
-			tok := xaStdReadDelimited(s, next, n, cc)
-			if (alHead(tok) == nil) {
-				return []any{alSym("err"), alTail(tok)}
+			nidx, sv := xaStdReadDelimited(s, next, n, cc)
+			if (nidx == nil) {
+				return []any{alSym("err"), sv}
 			} else {
-				return xaStdTokLoop(s, alHead(tok), n, msg)
+				return xaStdTokLoop(s, nidx, n, msg)
 			}
 		} else if ((cc == 44) && (next < n) && (alAt(s, next) == 64)) {
 			return xaStdTokLoop(s, alWrap((next + 1)), n, msg)
@@ -890,12 +888,12 @@ func xaStdCloseList(ritems any) any {
 }
 
 // Closes a vector after the caller has rejected dotted-pair syntax.
-func xaStdCloseVec(items any) any {
+func xaStdCloseVec(items []any) any {
 	return alApply(vec, xaStdFixDots(items, nil))
 }
 
 // Constructs the active frame's value after its delimiter and prefixes have been checked.
-func xaStdCloseFrame(kind any, items any) any {
+func xaStdCloseFrame(kind int64, items []any) any {
 	if (kind == 2) {
 		return xaStdCloseVec(items)
 	} else {
@@ -904,7 +902,7 @@ func xaStdCloseFrame(kind any, items any) any {
 }
 
 // Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
-func xaStdParseEnd(items any, pfx any, parents any) any {
+func xaStdParseEnd(items any, pfx any, parents any) []any {
 	if ((!(parents == nil)) || (!(pfx == nil))) {
 		return []any{alSym("err"), "Unclosed '(' or '#(' or dangling quote"}
 	} else {
@@ -913,13 +911,13 @@ func xaStdParseEnd(items any, pfx any, parents any) any {
 }
 
 // Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
-func xaStdAttach(val any, s any, idx any, n any, items any, pfx any, kind any, parents any) any {
+func xaStdAttach(val any, s string, idx int64, n int64, items any, pfx any, kind int64, parents any) []any {
 	v := func() any { if (pfx == nil) { return val }; return xaStdWrapQuotes(xaStdUndot(val), pfx) }()
 	return xaStdParseLoop(s, idx, n, alCons(v, items), nil, kind, parents)
 }
 
 // Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
-func xaStdParseRparen(s any, idx any, n any, items any, pfx any, kind any, parents any) any {
+func xaStdParseRparen(s string, idx int64, n int64, items any, pfx any, kind int64, parents any) []any {
 	if (parents == nil) {
 		return xaStdTokLoop(s, idx, n, "Unexpected ')'")
 	} else if (!(pfx == nil)) {
@@ -935,15 +933,15 @@ func xaStdParseRparen(s any, idx any, n any, items any, pfx any, kind any, paren
 }
 
 // Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
-func xaStdParseDelimited(s any, idx any, n any, items any, pfx any, kind any, parents any, cc any) any {
-	tok := func() any { if (cc == 124) { return xaStdTokBar(s, idx, n) }; return xaStdTokStr(s, idx, n) }()
-	if (alHead(tok) == nil) {
-		return []any{alSym("err"), alTail(tok)}
+func xaStdParseDelimited(s string, idx int64, n int64, items any, pfx any, kind int64, parents any, cc int64) []any {
+	nidx, sv := xaStdReadDelimited(s, idx, n, cc)
+	if (nidx == nil) {
+		return []any{alSym("err"), sv}
 	} else {
 		return xaStdAttach(
-			func() any { if (cc == 124) { return alSym(alTail(tok)) }; return alTail(tok) }(),
+			func() any { if (cc == 124) { return alSym(sv) }; return sv }(),
 			s,
-			alHead(tok),
+			nidx,
 			n,
 			items,
 			pfx,
@@ -954,7 +952,7 @@ func xaStdParseDelimited(s any, idx any, n any, items any, pfx any, kind any, pa
 }
 
 // Reads directly into reversed frame elements instead of building and then walking a token list.
-func xaStdParseLoop(s any, idx any, n any, items any, pfx any, kind any, parents any) any {
+func xaStdParseLoop(s string, idx int64, n int64, items any, pfx any, kind int64, parents any) []any {
 	if (idx >= n) {
 		return xaStdParseEnd(items, pfx, parents)
 	} else {
@@ -1008,14 +1006,14 @@ func xaStdParseLoop(s any, idx any, n any, items any, pfx any, kind any, parents
 }
 
 // Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
-func xaStdParseLispTry(src any) any {
+func xaStdParseLispTry(src any) []any {
 	n := alLen(src)
 	start := func() any { if ((n >= 2) && alTruthy(stringEqAt(src, 0, "#!"))) { return xaStdTokComment(src, 2, n) }; return 0 }()
 	return xaStdParseLoop(src, start, n, nil, nil, 0, nil)
 }
 
 // Tail-recursive Lisp reader that raises the shared reader's syntax diagnostic.
-func xaStdParseLisp(src any) any {
+func xaStdParseLisp(src any) []any {
 	r := xaStdParseLispTry(src)
 	if alEq(alVecRef(r, 0), alSym("ok")) {
 		return alVecRef(r, 1)
@@ -1160,11 +1158,11 @@ func xaStdBitlen(n any, acc any, p64 any) any {
 }
 
 // Scales an exact ratio (num/den) by 2^k, shifting numerator for k >= 0 or denominator for k < 0.
-func xaStdNdScaled(num any, den any, k any) any {
+func xaStdNdScaled(num any, den any, k int64) (any, any) {
 	if (k >= 0) {
-		return alCons((num * xaStdPow(2, k, 1)), den)
+		return (num * xaStdPow(2, k, 1)), den
 	} else {
-		return alCons(num, (den * xaStdPow(2, (0 - k), 1)))
+		return num, (den * xaStdPow(2, (0 - k), 1))
 	}
 }
 
@@ -1194,10 +1192,8 @@ func xaStdF64Build(q any, k any, neg any) any {
 }
 
 // Rounds exact scaled ratio (num/den)*2^k via IEEE-754 nearest-even before assembling the f64.
-func xaStdF64Round(num any, den any, k any, neg any) any {
-	nd := xaStdNdScaled(num, den, k)
-	nn := alHead(nd)
-	dd := alTail(nd)
+func xaStdF64Round(num any, den any, k int64, neg any) any {
+	nn, dd := xaStdNdScaled(num, den, k)
 	q := alDiv(nn, dd)
 	r2 := (alMod(nn, dd) * 2)
 	return xaStdF64Build(
@@ -1221,8 +1217,8 @@ func xaStdF64Round(num any, den any, k any, neg any) any {
 func xaStdF64FromRatio(num any, den any, neg any) any {
 	p64 := xaStdPow(2, 64, 1)
 	k0 := (52 - (xaStdBitlen(num, 0, p64) - xaStdBitlen(den, 0, p64)))
-	nd := xaStdNdScaled(num, den, k0)
-	k1 := func() any { if (alDiv(alHead(nd), alTail(nd)) < 4503599627370496) { return (k0 + 1) }; return k0 }()
+	nn, dd := xaStdNdScaled(num, den, k0)
+	k1 := func() any { if (alDiv(nn, dd) < 4503599627370496) { return (k0 + 1) }; return k0 }()
 	return xaStdF64Round(num, den, func() any { if (k1 > 1074) { return 1074 }; return k1 }(), neg)
 }
 

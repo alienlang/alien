@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 440 fns, 0 structs | 24 effectful]
+% [Alien pure view (erlang) | 440 fns, 0 structs | 27 effectful]
 -module(alien_mod).
 -export([xaire_fx_min/0, xaire_fx_max/0, xaire_fx_half/0, xaire_fx_mod/0, xaire_i64_min/0, xaire_i64_max/0, xaire_i64_half/0, xaire_u64_mod/0, xaire_u32_mod/0, xaire_fixnum_p/1, xaire_fx_wrap/1, xaire_i64_wrap/1, xaire_pow2_loop/2, xaire_pow2/1, xaire_type_bits/1, xaire_type_bytes/1, xaire_int_wrap/2, xaire_uwrap/2, xaire_u64_binop/3, xaire_u64_and/2, xaire_u64_or/2, xaire_u64_xor/2, xaire_u64_not/2, xaire_popcnt_loop/2, xaire_popcnt/2, xaire_bitlen_loop/2, xaire_clz64/1, xaire_ctz_loop/2, xaire_ctz64/1, xaire_bswap_loop/3, xaire_bswap/2, xaire_rotr32/3, xaire_trunc_div/2, xaire_trunc_rem/2, xaire_list_len_loop/2, xaire_list_len/1, xaire_proper_list_p/1, xaire_rev_append/2, xaire_append/2, xaire_list_set_loop/5, xaire_list_set/3, xaire_list_every/2, xaire_list_map_loop/3, xaire_join_sp_loop/2, xaire_join_sp/1, xaire_hex_val/1, xaire_parse_hex_loop/4, xaire_parse_hex/1, xaire_all_digits_p/3, xaire_parse_int_str/1, xaire_hex_digit_ch/1, xaire_to_hex_loop/2, xaire_to_hex/1, xaire_ident_str/1, xaire_val_ident_str/1, xaire_list_to_vec/1, xaire_vec_to_list_loop/3, xaire_vec_to_list/1, xaire_f64_two64/0, xaire_f64_neg_zero/0, xaire_f64_nan/0, xaire_f64_inf/0, xaire_f64_ninf/0, xaire_f64_nan_p/1, xaire_f64_neg_zero_p/1, xaire_f64_ldexp/2, xaire_bits_to_f64/1, xaire_f64_scale_step/4, xaire_f64_to_bits/1, xaire_bits32_to_f64/1, xaire_f64_to_bits32/1, xaire_round_f32/1, xaire_cvt_f64_to_i64/1, xaire_round_dyadic_f64/3, xaire_round_dyadic_f32/3, xaire_f64_unpack_fin/1, xaire_fma_core/4, xaire_f64_fma/3, xaire_f32_fma/3, xaire_fcmp/3, xaire_mk_i64/1, xaire_mk_int_typed/2, xaire_mk_f64/1, xaire_mk_ptr/1, xaire_mk_b1/1, xaire_mk_vec/2, xaire_mk_href/2, xaire_mk_clo/2, xaire_mk_struct/2, xaire_mk_aobj/2, xaire_tag_head_p/2, xaire_raw_p/1, xaire_special_val_p/1, xaire_unwrap_int/1, xaire_unwrap_strict_int/1, xaire_unwrap_f64/1, xaire_b1_true_p/1, xaire_deref/2, xaire_wrap_arena/2, xaire_push_all_wl/2, xaire_push_map_wl/3, xaire_check_no_dead_wl/3, xaire_push_zip_wl/3, xaire_push_map_cmp_wl/4, xaire_href_bigint_mag/4, xaire_href_bigint_val/2, xaire_href_raw_struct_fields/6, xaire_deref_mem/3, xaire_reify_mem_collect_spine/3, xaire_reify_mem_loop/4, xaire_reify_mem_val/2, xaire_reify_mem_list/4, xaire_href_raw_payload_eq/6, xaire_href_vec_push_wl/6, xaire_href_raw_vs_vec_eq/7, xaire_deep_equal_wl/3, xaire_list_len_deref/3, xaire_rt_list_length/4, xaire_rev_append_deref/3, xaire_record_alloc_gen/5, xaire_evac_href_step/9, xaire_evac_finish/5, xaire_evac_map_pairs/3, xaire_evac_push/5, xaire_evacuate_list/5, xaire_fmt_f64/1, xaire_fmt_list_join/3, xaire_push_map_fmt_rev/2, xaire_fmt_vec_elems/3, xaire_fmt_loop/2, xaire_collect_pair/2, xaire_push_sep_items_rev/2, xaire_push_sep_items/2, xaire_format_val/1, xaire_kind_info/1, xaire_tc_slot_info/1, xaire_tc_slot_qwords/1, xaire_val_tag/3, xaire_href_hdr_kind/2, xaire_guard_kind_p/1, xaire_val_is_kind_p/4, xaire_val_len/2, xaire_check_fact/6, xaire_check_facts_list/6, xaire_hp_init/0, xaire_tc_init/0, xaire_val_to_word64/1, xaire_word64_to_val/1, xaire_fix_word_to_val/1, xaire_word_as_u64/1, xaire_word_as_val/1, xaire_read_byte/2, xaire_write_byte/3, xaire_read_bytes_le_loop/5, xaire_write_bytes_le_loop/5, xaire_mem_load/3, xaire_mem_store/4, xaire_mem_store_safe/5, xaire_check_addr_live/3, xaire_base_addr/3, xaire_memcpy_words_loop/5, xaire_zero_mem_loop/4, xaire_memcpy_words_rev_loop/4, xaire_memcpy_loop/5, xaire_memcpy_rev_loop/4, xaire_memcpy/4, xaire_memset_loop/5, xaire_ok/1, xaire_err/1, xaire_err_p/1, xaire_parse_map_loop/3, xaire_safe_parse_lisp/1, xaire_scalar_type_p/1, xaire_vec_elem_p/1, xaire_parse_type/1, xaire_fact_valid_str_p/1, xaire_parse_fact/1, xaire_parse_facts_loop/2, xaire_parse_param/1, xaire_parse_params_loop/2, xaire_parse_rets_loop/2, xaire_hex_imm_p/1, xaire_scan_digits/3, xaire_fl_lit_valid_p/1, xaire_parse_f64_str/1, xaire_parse_f_operand/1, xaire_parse_simple_op/1, xaire_parse_blk_ref_args/2, xaire_parse_blk_ref/1, xaire_parse_operand/1, xaire_parse_op_list/2, xaire_op_takes_type0_p/1, xaire_op_takes_sym0_p/1, xaire_type_form_p/1, xaire_parse_type_arg0/1, xaire_parse_sym_arg0/1, xaire_parse_kind_arg0/1, xaire_parse_fact_arg/1, xaire_parse_sw_key/1, xaire_sw_key_tag_list_p/1, xaire_parse_sw_key_group/3, xaire_parse_sw_arm/1, xaire_parse_sw_arms/2, xaire_all_sw_arms_p/1, xaire_grouped_sw_arms_p/1, xaire_default_clause_p/1, xaire_op_tag_hd_p/1, xaire_parse_hcase_flat/2, xaire_parse_hcase_tail/1, xaire_parse_typed0_rest/2, xaire_parse_sym0_rest/2, xaire_parse_op_args/2, xaire_clause_head_p/1, xaire_split_tail_clauses/2, xaire_parse_clauses/4, xaire_parse_dst_spec/1, xaire_parse_dsts_loop/2, xaire_single_typed_dst_p/1, xaire_parse_dsts/1, xaire_parse_inst/1, xaire_split_switch_flat/2, xaire_parse_term/1, xaire_parse_blk_body/2, xaire_parse_block/1, xaire_reg_params_types/2, xaire_reg_dsts_types/4, xaire_reg_insts_types/4, xaire_parse_blocks_loop/4, xaire_parse_func/1, xaire_byte_int_p/1, xaire_byte_list_ok_p/1, xaire_byte_vec_to_list/4, xaire_extract_byte_list/1, xaire_byte_list_to_str_loop/2, xaire_str_to_cbytes_loop/4, xaire_resolve_data_val/2, xaire_parse_mod_items/4, xaire_parse_module/1, xaire_st_fn/1, xaire_st_blk/1, xaire_st_pc/1, xaire_st_env/1, xaire_st_cstk/1, xaire_st_kstk/1, xaire_st_astk/1, xaire_st_ngen/1, xaire_st_dgen/1, xaire_st_agen/1, xaire_st_mem/1, xaire_st_hp/1, xaire_st_tc/1, xaire_st_fuel/1, xaire_st_cyc/1, xaire_st_data/1, xaire_st_fmap/1, xaire_st_chkf/1, xaire_st_nfid/1, xaire_st_cfid/1, xaire_st_asize/1, xaire_st_cur_clo/1, xaire_st_with_pc/5, xaire_st_with_mem/9, xaire_req_int/2, xaire_req_f64/2, xaire_eval_op/4, xaire_eval_ops_loop/5, xaire_eval_ops/4, xaire_op_val_type/2, xaire_bind_params_env/4, xaire_check_params_facts/5, xaire_bind_params_loop/7, xaire_bind_dsts_loop/8, xaire_jump_to_blk/4, xaire_drop_catches_for_frame/2, xaire_unwind_arenas_to/3, xaire_str_hash56_loop/4, xaire_str_hash56/1, xaire_boxed_f64_binop/4, xaire_boxed_f64_cmp/3, xaire_rt_num_binop/5, xaire_rt_num_cmp/4, xaire_check_str_range/5, xaire_href_totb/2, xaire_href_vec_to_list/5, xaire_rt_unbox_f64/3, xaire_req_fixnum/3, xaire_rt_string_find/2, xaire_clamp_str_idx/2, xaire_rt_nth_loop/4, xaire_rt_reverse_loop/4, xaire_rt_f64_to_int/2, xaire_packed_rt_spec/1, xaire_packed_deref/4, xaire_packed_list/5, xaire_packed_args/5, xaire_packed_apply/3, xaire_call_packed_rt/4, xaire_byte_op/1, xaire_byte_concat/4, xaire_byte_indexed/7, xaire_call_byte_op/3, xaire_deref_live_href/3, xaire_rt_pair_p/1, xaire_rt_string_eq_at/3, xaire_rt_join_loop/7, xaire_rt_string_join/4, xaire_rt_sequence/5, xaire_rt_type_name/2, xaire_rt_pair_field/4, xaire_rt_accessor/4, xaire_rt_list_search/5, xaire_rt_append_prefix/2, xaire_rt_append_loop/6, xaire_rt_map_op/6, xaire_rt_map_pairs/6, xaire_fmt_fn_sentinel/1, xaire_fmt_raw_tag/1, xaire_href_opaque_sexp/3, xaire_reify_collect_spine/5, xaire_reify_sexp_loop/7, xaire_reify_sexp_val/4, xaire_collect_reified_pair/2, xaire_reify_proper_list_p/1, xaire_format_sexp_loop/2, xaire_format_sexp_reified/1, xaire_fresh_raw_prefix/2, xaire_str_replace_loop/5, xaire_apply_raw_subs/2, xaire_subst_raw_loop/6, xaire_format_program_reified/2, xaire_rt_text_op/6, xaire_rt_fx/3, xaire_rt_fx_name/1, xaire_call_rt/3, xaire_all_nums_p/1, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_map2/5, xaire_simd_or_loop/4, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2, xaire_match_sw_key_p/2, xaire_match_case_arms/3, xaire_var_results_p/1, xaire_call_fills_results_p/2, xaire_rg_remove/3, xaire_rg_add/2, xaire_term_retguard/1, xaire_push_tail_rg/2, xaire_check_rgs_loop/4, xaire_apply_frame_rgs/4, xaire_exec_call_clo/6, xaire_exec_call/5, xaire_fold_rt_binop/4, xaire_packed_builtin_label/3, xaire_call_builtin_vals/3, xaire_save_result_count/4, xaire_read_result_count/3, xaire_save_call_result_count/3, xaire_st_with_tc/2, xaire_insts_has_clo_self_p/3, xaire_fn_uses_clo_self_p/1, xaire_trap_err_msg/1, xaire_find_try_frame/1, xaire_restore_try_st/5, xaire_unwind_trap_frame/4, xaire_unwind_trap/2, xaire_return_rvals/4, xaire_exec_write_stdout/4, xaire_exec_xa_try/4, xaire_exec_clo_call/5, xaire_flatten_apply_tail/4, xaire_flatten_apply_args/4, xaire_exec_inst/2, xaire_fit_mv_vals/3, xaire_drop_arenas_for_frame/3, xaire_result_count_attr/3, xaire_take_result_count/2, xaire_ret_result_count/2, xaire_exec_term/2, xaire_unwind_cstk_to/2, xaire_fmt_vals_list/2, xaire_fmt_trap_vals/4, xaire_step_loop/1, xaire_coerce_cli_arg/2, xaire_coerce_cli_args/3, xaire_write_raw_bytes_loop/4, xaire_materialize_raw_data_loop/4, xaire_tc_captured_stdout/1, xaire_eval_module_opts/6, xaire_eval_module/5, xaire_run_src/5, xaire_run_src_io/5, xaire_res_ok_str/1, xaire_st_check/9, xaire_st_check_io/10, xaire_run_all_self_tests/0, xaire_repeat_wrap/2, xaire_repeat_wrap_loop/3, xaire_str_word/5, xaire_report_self_tests/3, xaire_print_help/0, xaire_default_cfg/0, xaire_parse_cli/2, xaire_parse_cli_args_str/1, xaire_usage_err/1, xaire_read_cli_file/1, xa_cli_main/0]).
--export_type([xaae_str_list/0, xaae_int_list/0, xaae_gen_set/0, xaae_int_map/0, xaae_mem_map/0, xaae_str_map/0, xaae_env_map/0, xaae_arena_stack/0, xaae_fmt_stk/0, xaae_parse_res/0, xaae_pair_list/2, xaae_pred/1, xaae_any_list/0, xaae_any_vec/0, xaae_state/0]).
+-export_type([xaae_str_list/0, xaae_int_list/0, xaae_gen_set/0, xaae_int_map/0, xaae_mem_map/0, xaae_str_map/0, xaae_env_map/0, xaae_arena_stack/0, xaae_fmt_stk/0, xaae_parse_res/0, xaae_pair_list/2, xaae_pred/1, xaae_any_list/0, xaae_any_vec/0, xaae_st_result/0, xaae_st_list/0, xaae_state/0]).
 
 %% Homogeneous list of strings (formatted tokens, function order, CLI args).
 -type xaae_str_list() :: list(string()).
@@ -44,6 +44,12 @@
 
 %% Homogeneous flat vector of arbitrary runtime or AST values.
 -type xaae_any_vec() :: list(any()).
+
+%% Self-test case outcome #(name passed-p got-str expected-str).
+-type xaae_st_result() :: {string(), boolean(), string(), string()}.
+
+%% List of recorded self-test case outcomes.
+-type xaae_st_list() :: list(xaae_st_result()).
 
 %% Engine state is private to the interpreter; AIR values never observe this representation.
 -type xaae_state() :: list(any()).
@@ -408,8 +414,9 @@ xaire_list_set_loop(Xs, Idx, V, I, Acc) ->
 xaire_list_set(Xs, Idx, V) ->
     xaire_list_set_loop(Xs, Idx, V, 0, nil).
 
-%% Tail-recursively checks whether every element of a list satisfies a checked unary predicate.
-% -spec xaire_list_every(xaae_pred(A), list(A)) -> boolean().
+%% Tail-recursively checks whether every element of a list satisfies an effect-polymorphic unary predicate.
+% !caps: !e
+% -spec xaire_list_every(fun((A) -> boolean()), list(A)) -> boolean().
 xaire_list_every(Pred, Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -419,7 +426,8 @@ xaire_list_every(Pred, Xs) ->
         end
     end.
 
-%% Tail-recursively maps a checked unary function over a list, preserving element order.
+%% Tail-recursively maps an effect-polymorphic unary function over a list, preserving element order.
+% !caps: !e
 % -spec xaire_list_map_loop(fun((A) -> B), list(A), list(B)) -> list(B).
 xaire_list_map_loop(F, Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -538,6 +546,7 @@ xaire_to_hex(U) ->
     xaire_to_hex_loop(xaire_uwrap(U, 64), nil).
 
 %% Normalizes an AIR symbol or string token to a non-empty identifier string (lowercasing strings).
+% -spec xaire_ident_str(any()) -> string() | nil.
 xaire_ident_str(X) ->
     case is_atom(X) of
         true -> S = symbol_to_string(X),
@@ -555,6 +564,7 @@ xaire_ident_str(X) ->
     end.
 
 %% Extracts a valid AIR SSA variable or parameter identifier, rejecting the reserved boolean symbol t.
+% -spec xaire_val_ident_str(any()) -> string() | nil.
 xaire_val_ident_str(X) ->
     S = xaire_ident_str(X),
     case ((S =:= nil orelse S =:= []) orelse (S =:= "t")) of
@@ -1338,7 +1348,7 @@ xaire_b1_true_p(V) ->
     end.
 
 %% Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap).
-% -spec xaire_deref(any(), xaae_gen_set()) -> any().
+% -spec xaire_deref(any(), xaae_gen_set()) -> {boolean(), any()}.
 xaire_deref(V, DeadGens) ->
     case al_truthy(xaire_tag_head_p(V, 'xaire-aobj')) of
         true ->
@@ -1379,7 +1389,7 @@ xaire_push_map_wl(Ks, M, Wl) ->
     end.
 
 %% Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation.
-% -spec xaire_check_no_dead_wl(xaae_any_list(), xaae_gen_set(), xaae_int_map()) -> any().
+% -spec xaire_check_no_dead_wl(xaae_any_list(), xaae_gen_set(), xaae_int_map()) -> {boolean(), any()}.
 xaire_check_no_dead_wl(Wl, DeadGens, Agen) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> {values, true, nil};
@@ -1429,7 +1439,7 @@ xaire_push_zip_wl(Xs, Ys, Wl) ->
     end.
 
 %% Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist.
-% -spec xaire_push_map_cmp_wl(list(Kt), #{Kt => Vt}, #{Kt => Vt}, xaae_pair_list(Vt, Vt)) -> any().
+% -spec xaire_push_map_cmp_wl(list(Kt), #{Kt => Vt}, #{Kt => Vt}, xaae_pair_list(Vt, Vt)) -> {boolean(), xaae_pair_list(Vt, Vt)}.
 xaire_push_map_cmp_wl(Ks, M1, M2, Wl) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> {values, true, Wl};
@@ -1492,7 +1502,7 @@ xaire_href_raw_struct_fields(Mem, Addr, Off, Totb, IsF64, Acc) ->
     end.
 
 %% Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64, BigInt) from virtual memory.
-% -spec xaire_deref_mem(any(), xaae_gen_set(), xaae_mem_map()) -> any().
+% -spec xaire_deref_mem(any(), xaae_gen_set(), xaae_mem_map()) -> {boolean(), any()}.
 xaire_deref_mem(V, DeadGens, Mem) ->
     {values, Ok, Dv} = xaire_deref(V, DeadGens),
     case (Ok =:= nil orelse Ok =:= []) of
@@ -3486,7 +3496,8 @@ xaire_err(Msg) ->
 xaire_err_p(R) ->
     al_null(al_car(R)).
 
-%% Tail-recursively maps a fallible parser function over a list, short-circuiting on the first error.
+%% Tail-recursively maps an effect-polymorphic fallible parser function over a list, short-circuiting on the first error.
+% !caps: !e
 % -spec xaire_parse_map_loop(fun((A) -> xaae_parse_res()), list(A), xaae_any_list()) -> xaae_parse_res().
 xaire_parse_map_loop(ParseFn, Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -8493,7 +8504,7 @@ xaire_all_strs_p(Xs) ->
     xaire_list_every(fun(X) -> is_list(X) end, Xs).
 
 %% Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object.
-% -spec xaire_deref_list(xaae_any_list(), xaae_gen_set(), xaae_any_list()) -> any().
+% -spec xaire_deref_list(xaae_any_list(), xaae_gen_set(), xaae_any_list()) -> {boolean(), any()}.
 xaire_deref_list(Xs, DeadGens, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> {values, true, lists:reverse(Acc)};
@@ -14721,7 +14732,7 @@ xaire_tc_captured_stdout(Tc) ->
 %% Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
 %% with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
 % !caps: (!io !try)
-% -spec xaire_eval_module_opts(xaae_any_list(), any(), xaae_any_list(), any(), boolean(), boolean()) -> any().
+% -spec xaire_eval_module_opts(xaae_any_list(), string() | nil, xaae_any_list(), any(), boolean(), boolean()) -> {xaae_any_list(), string()}.
 xaire_eval_module_opts(Mod, FnNameOpt, CliArgs, Fuel, CheckFacts, CaptureIo) ->
     Mdata0 = al_nth(2, Mod),
     Fmap = al_nth(3, Mod),
@@ -14802,14 +14813,14 @@ xaire_eval_module_opts(Mod, FnNameOpt, CliArgs, Fuel, CheckFacts, CaptureIo) ->
 %% Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
 %% binds coerced CLI args, and starts the trampoline step loop.
 % !caps: (!io !try)
-% -spec xaire_eval_module(xaae_any_list(), any(), xaae_any_list(), any(), boolean()) -> xaae_any_list().
+% -spec xaire_eval_module(xaae_any_list(), string() | nil, xaae_any_list(), any(), boolean()) -> xaae_any_list().
 xaire_eval_module(Mod, FnNameOpt, CliArgs, Fuel, CheckFacts) ->
     {values, Res, _Out} = xaire_eval_module_opts(Mod, FnNameOpt, CliArgs, Fuel, CheckFacts, nil),
     Res.
 
 %% Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
 % !caps: (!io !try)
-% -spec xaire_run_src(any(), any(), xaae_any_list(), any(), boolean()) -> xaae_any_list().
+% -spec xaire_run_src(any(), string() | nil, xaae_any_list(), any(), boolean()) -> xaae_any_list().
 xaire_run_src(Src, FnName, Args, Fuel, CheckFacts) ->
     Mr = xaire_parse_module(Src),
     case al_truthy(xaire_err_p(Mr)) of
@@ -14819,7 +14830,7 @@ xaire_run_src(Src, FnName, Args, Fuel, CheckFacts) ->
 
 %% Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`.
 % !caps: (!io !try)
-% -spec xaire_run_src_io(any(), any(), xaae_any_list(), any(), boolean()) -> any().
+% -spec xaire_run_src_io(any(), string() | nil, xaae_any_list(), any(), boolean()) -> {xaae_any_list(), string()}.
 xaire_run_src_io(Src, FnName, Args, Fuel, CheckFacts) ->
     Mr = xaire_parse_module(Src),
     case al_truthy(xaire_err_p(Mr)) of
@@ -14847,7 +14858,7 @@ xaire_res_ok_str(Res) ->
 
 %% Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
 % !caps: (!io !try)
-% -spec xaire_st_check(string(), string(), any(), xaae_any_list(), any(), boolean(), atom(), string(), xaae_any_list()) -> xaae_any_list().
+% -spec xaire_st_check(string(), string(), string() | nil, xaae_any_list(), any(), boolean(), atom(), string(), xaae_st_list()) -> xaae_st_list().
 xaire_st_check(Name, Src, Fn, Args, Fuel, Chk, ExpTag, ExpVal, Acc) ->
     {values, Res, _Out} = xaire_run_src_io(Src, Fn, Args, Fuel, Chk),
     Tag = al_car(Res),
@@ -14864,11 +14875,11 @@ xaire_st_check(Name, Src, Fn, Args, Fuel, Chk, ExpTag, ExpVal, Acc) ->
             end
         end
     end,
-    al_cons([Name, Pass, xaire_res_ok_str(Res), ExpVal], Acc).
+    al_cons(al_vec([Name, Pass, xaire_res_ok_str(Res), ExpVal]), Acc).
 
 %% Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
 % !caps: (!io !try)
-% -spec xaire_st_check_io(string(), string(), any(), xaae_any_list(), any(), boolean(), atom(), string(), string(), xaae_any_list()) -> xaae_any_list().
+% -spec xaire_st_check_io(string(), string(), string() | nil, xaae_any_list(), any(), boolean(), atom(), string(), string(), xaae_st_list()) -> xaae_st_list().
 xaire_st_check_io(Name, Src, Fn, Args, Fuel, Chk, ExpTag, ExpVal, ExpOut, Acc) ->
     {values, Res, Out} = xaire_run_src_io(Src, Fn, Args, Fuel, Chk),
     Tag = al_car(Res),
@@ -14886,17 +14897,17 @@ xaire_st_check_io(Name, Src, Fn, Args, Fuel, Chk, ExpTag, ExpVal, ExpOut, Acc) -
         end
     end,
     Pass = case al_truthy(ResOk) of true -> (Out =:= ExpOut); false -> nil end,
-    al_cons([
+    al_cons(al_vec([
     Name,
     Pass,
     (xaire_res_ok_str(Res) ++ (" stdout=" ++ format_sexp(Out))),
     (ExpVal ++ (" stdout=" ++ format_sexp(ExpOut)))
-], Acc).
+]), Acc).
 
 %% Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 %% fact-check, and privileged-op regression suite.
 % !caps: (!io !try)
-% -spec xaire_run_all_self_tests() -> xaae_any_list().
+% -spec xaire_run_all_self_tests() -> xaae_st_list().
 xaire_run_all_self_tests() ->
     Acc = nil,
     M1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))",
@@ -15745,7 +15756,7 @@ xaire_str_word(S, Idx, K, Mul, Acc) ->
 
 %% Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1.
 % !caps: !io
-% -spec xaire_report_self_tests(xaae_any_list(), integer(), integer()) -> integer().
+% -spec xaire_report_self_tests(xaae_st_list(), integer(), integer()) -> integer().
 xaire_report_self_tests(Results, PassCnt, FailCnt) ->
     case (Results =:= nil orelse Results =:= []) of
         true ->
@@ -15756,10 +15767,10 @@ xaire_report_self_tests(Results, PassCnt, FailCnt) ->
             end;
         false ->
             R = al_car(Results),
-            Nm = al_nth(0, R),
-            Ok = al_nth(1, R),
-            Got = al_nth(2, R),
-            Exp = al_nth(3, R),
+            Nm = al_at(R, 0),
+            Ok = al_at(R, 1),
+            Got = al_at(R, 2),
+            Exp = al_at(R, 3),
             case al_truthy(Ok) of
                 true -> xaire_report_self_tests(al_cdr(Results), al_wrap((PassCnt + 1)), FailCnt);
                 false ->
@@ -15862,7 +15873,7 @@ xaire_parse_cli(Args, Cfg) ->
     end.
 
 %% Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists.
-% -spec xaire_parse_cli_args_str(any()) -> xaae_parse_res().
+% -spec xaire_parse_cli_args_str(string() | nil) -> xaae_parse_res().
 xaire_parse_cli_args_str(S) ->
     case (S =:= nil orelse S =:= []) of
         true -> xaire_ok(nil);

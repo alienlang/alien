@@ -1,9 +1,29 @@
-// [Alien pure view (ts) | 8 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 12 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
@@ -30,6 +50,10 @@ import * as result from "./result";
 /** Map associating string keys with 64-bit integer scores for lookup demos. */
 export type ScoreMap = ReadonlyMap<string, bigint>;
 
+export type OptScore = bigint | null;
+
+export type ScoreCard = [string, bigint];
+
 newtype(score, i64);
 
 /** Increments a number by 1; used as a bare-symbol step in some-> demos. */
@@ -44,9 +68,9 @@ function dbl(n: bigint): bigint {
   return (n * 2n);
 }
 
-/** Returns the map value only when strictly positive, yielding nil otherwise to drive conditional macros. */
+/** Returns the map value only when strictly positive, yielding nil otherwise as a typed (? i64). */
 // local
-function lookupPos(m: ScoreMap, key: string): unknown {
+function lookupPos(m: ScoreMap, key: string): OptScore {
   const v = al_map_get_or(m, key, 0n);
   if ((v > 0n)) {
     return v;
@@ -55,14 +79,43 @@ function lookupPos(m: ScoreMap, key: string): unknown {
   }
 }
 
-/** Halves even integers and returns nil for odd ones to exercise nil-short-circuiting pipelines. */
+/** Halves even integers and returns nil for odd ones as (? i64) to drive nil-short-circuiting pipelines. */
 // local
-function safeHalf(n: bigint): unknown {
+function safeHalf(n: bigint): OptScore {
   if ((al_mod(n, 2n) === 0n)) {
     return al_div(n, 2n);
   } else {
     return null;
   }
+}
+
+/** Narrows a nullable OptScore to a guaranteed i64 via flow-sensitive null checking. */
+// local
+function scoreOr(v: OptScore, fallback: bigint): bigint {
+  if ((!(v === null))) {
+    return v;
+  } else {
+    return fallback;
+  }
+}
+
+/** Splits an integer into quotient and remainder using statically checked multiple return values. */
+// local
+function splitScore(n: bigint): [bigint, bigint] {
+  return [al_div(n, 2n), al_mod(n, 2n)];
+}
+
+/** Packs a label and narrowed optional score into a fixed-arity heterogeneous (tuple str i64). */
+// local
+function makeScoreCard(label: string, v: OptScore): ScoreCard {
+  return [label, scoreOr(v, 0n)];
+}
+
+/** Applies an effect-polymorphic unary transform (fn (i64) i64 !e) to an integer score. */
+// local
+/** @caps !e */
+function applyScore(f: ((a0: bigint) => bigint), n: bigint): bigint {
+  return f(n);
 }
 
 /** Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping. */
@@ -96,8 +149,8 @@ function lookupPosOpt(m: ScoreMap, key: string): result.Option<bigint> {
   }
 }
 
-/** Exercises all 16 standard macros from lib/macros.aln and returns a tagged summary list. */
-export function demo(): unknown {
+/** Exercises all 16 standard macros from lib/macros.aln alongside T7 typed helpers and returns a tagged summary list. */
+export function demo(): readonly unknown[] {
   const scores: ScoreMap = new Map([["alpha", 10n], ["beta", 0n]]);
   const a = when(al_bool((3n > 2n)), 10n, 11n);
   const b = unless(null, 22n);
@@ -124,6 +177,14 @@ export function demo(): unknown {
     (x(lookupPosOpt(scores, "alpha")))(_(result.some(0n)), y(result.some(2n))),
     result.some((x * y))
   );
+  const card = makeScoreCard("alpha", lookupPos(scores, "alpha"));
+  const boosted = applyScore(((x: bigint): bigint => {
+    return (x + 1n);
+  }), al_at(card, 1n));
+  const splitSum = (() => {
+    const [q, r]: [bigint, bigint] = splitScore(boosted);
+    return (q + r);
+  })();
   return [
     sym("macros-ok"),
     [sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d],
@@ -138,7 +199,8 @@ export function demo(): unknown {
       result.optionUnwrapOr(ls, 0n),
       sym("do-with"),
       result.optionUnwrapOr(dw, 0n)
-    ]
+    ],
+    [sym("card-label"), al_at(card, 0n), sym("boosted"), boosted, sym("split-sum"), splitSum]
   ];
 }
 

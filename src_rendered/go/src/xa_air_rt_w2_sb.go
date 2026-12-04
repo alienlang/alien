@@ -73,6 +73,7 @@ func xaAirRtW2sData() any {
 		[]any{alSym("data"), "rt_d_w2s_iso_self_exe", "string", "/proc/self/exe"},
 		[]any{alSym("data"), "rt_d_w2s_iso_worker_flag", "string", "--sandbox-worker"},
 		[]any{alSym("data"), "rt_d_w2s_iso_notc_flag", "string", "--no-typecheck"},
+		[]any{alSym("data"), "rt_d_w2s_iso_strict_flag", "string", "--strict-types"},
 		[]any{alSym("data"), "rt_d_w2s_iso_dashdash", "string", "--"},
 		[]any{alSym("data"), "rt_d_w2s_iso_f_call", "string", "--call"},
 		[]any{alSym("data"), "rt_d_w2s_iso_f_args", "string", "--args"},
@@ -11531,7 +11532,7 @@ func xaAirRtW2sIsoRoutines() any {
 													[]any{
 														alSym("let"),
 														[]any{
-															[]any{alSym("av_exec"), alSym("ptr"), []any{alSym("alloca"), 32}},
+															[]any{alSym("av_exec"), alSym("ptr"), []any{alSym("alloca"), 40}},
 															[]any{alSym("ev_exec"), alSym("ptr"), []any{alSym("alloca"), 8}},
 															[]any{alSym("notc"), alSym("i64"), 0},
 															[]any{
@@ -11611,7 +11612,35 @@ func xaAirRtW2sIsoRoutines() any {
 																		},
 																		0,
 																	},
-																	[]any{alSym("progn"), []any{alSym("set!"), alSym("notc"), 1}, []any{alSym("break")}},
+																	[]any{
+																		alSym("progn"),
+																		[]any{alSym("set!"), alSym("notc"), []any{alSym("or"), alSym("notc"), 1}},
+																		[]any{alSym("set!"), alSym("ai"), []any{alSym("+"), alSym("ai"), 1}},
+																		[]any{alSym("continue")},
+																	},
+																},
+																[]any{
+																	alSym("if"),
+																	[]any{
+																		alSym("!="),
+																		[]any{
+																			alSym("call"),
+																			"rt_w2s_cstr_eq",
+																			alSym("ap"),
+																			[]any{
+																				alSym("+"),
+																				[]any{alSym("-"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2s_iso_strict_flag"}}, 2},
+																				16,
+																			},
+																		},
+																		0,
+																	},
+																	[]any{
+																		alSym("progn"),
+																		[]any{alSym("set!"), alSym("notc"), []any{alSym("or"), alSym("notc"), 2}},
+																		[]any{alSym("set!"), alSym("ai"), []any{alSym("+"), alSym("ai"), 1}},
+																		[]any{alSym("continue")},
+																	},
 																},
 																[]any{
 																	alSym("if"),
@@ -11941,7 +11970,7 @@ func xaAirRtW2sIsoRoutines() any {
 														},
 														[]any{
 															alSym("if"),
-															[]any{alSym("!="), alSym("notc"), 0},
+															[]any{alSym("=="), alSym("notc"), 3},
 															[]any{
 																alSym("progn"),
 																[]any{
@@ -11955,9 +11984,58 @@ func xaAirRtW2sIsoRoutines() any {
 																		16,
 																	},
 																},
-																[]any{alSym("store"), alSym("i64"), alSym("av_exec"), 24, 0},
+																[]any{
+																	alSym("store"),
+																	alSym("i64"),
+																	alSym("av_exec"),
+																	24,
+																	[]any{
+																		alSym("+"),
+																		[]any{alSym("-"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2s_iso_strict_flag"}}, 2},
+																		16,
+																	},
+																},
+																[]any{alSym("store"), alSym("i64"), alSym("av_exec"), 32, 0},
 															},
-															[]any{alSym("store"), alSym("i64"), alSym("av_exec"), 16, 0},
+															[]any{
+																alSym("if"),
+																[]any{alSym("=="), alSym("notc"), 1},
+																[]any{
+																	alSym("progn"),
+																	[]any{
+																		alSym("store"),
+																		alSym("i64"),
+																		alSym("av_exec"),
+																		16,
+																		[]any{
+																			alSym("+"),
+																			[]any{alSym("-"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2s_iso_notc_flag"}}, 2},
+																			16,
+																		},
+																	},
+																	[]any{alSym("store"), alSym("i64"), alSym("av_exec"), 24, 0},
+																},
+																[]any{
+																	alSym("if"),
+																	[]any{alSym("=="), alSym("notc"), 2},
+																	[]any{
+																		alSym("progn"),
+																		[]any{
+																			alSym("store"),
+																			alSym("i64"),
+																			alSym("av_exec"),
+																			16,
+																			[]any{
+																				alSym("+"),
+																				[]any{alSym("-"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2s_iso_strict_flag"}}, 2},
+																				16,
+																			},
+																		},
+																		[]any{alSym("store"), alSym("i64"), alSym("av_exec"), 24, 0},
+																	},
+																	[]any{alSym("store"), alSym("i64"), alSym("av_exec"), 16, 0},
+																},
+															},
 														},
 														[]any{alSym("store"), alSym("i64"), alSym("ev_exec"), 0, 0},
 														[]any{

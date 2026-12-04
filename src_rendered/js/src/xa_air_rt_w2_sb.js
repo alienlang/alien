@@ -55,6 +55,7 @@ function xaAirRtW2sData() {
     [sym("data"), "rt_d_w2s_iso_self_exe", "string", "/proc/self/exe"],
     [sym("data"), "rt_d_w2s_iso_worker_flag", "string", "--sandbox-worker"],
     [sym("data"), "rt_d_w2s_iso_notc_flag", "string", "--no-typecheck"],
+    [sym("data"), "rt_d_w2s_iso_strict_flag", "string", "--strict-types"],
     [sym("data"), "rt_d_w2s_iso_dashdash", "string", "--"],
     [sym("data"), "rt_d_w2s_iso_f_call", "string", "--call"],
     [sym("data"), "rt_d_w2s_iso_f_args", "string", "--args"],
@@ -8009,7 +8010,7 @@ function xaAirRtW2sIsoRoutines() {
                           [
                             sym("let"),
                             [
-                              [sym("av_exec"), sym("ptr"), [sym("alloca"), 32n]],
+                              [sym("av_exec"), sym("ptr"), [sym("alloca"), 40n]],
                               [sym("ev_exec"), sym("ptr"), [sym("alloca"), 8n]],
                               [sym("notc"), sym("i64"), 0n],
                               [
@@ -8068,7 +8069,31 @@ function xaAirRtW2sIsoRoutines() {
                                     ],
                                     0n
                                   ],
-                                  [sym("progn"), [sym("set!"), sym("notc"), 1n], [sym("break")]]
+                                  [
+                                    sym("progn"),
+                                    [sym("set!"), sym("notc"), [sym("or"), sym("notc"), 1n]],
+                                    [sym("set!"), sym("ai"), [sym("+"), sym("ai"), 1n]],
+                                    [sym("continue")]
+                                  ]
+                                ],
+                                [
+                                  sym("if"),
+                                  [
+                                    sym("!="),
+                                    [
+                                      sym("call"),
+                                      "rt_w2s_cstr_eq",
+                                      sym("ap"),
+                                      [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_iso_strict_flag"]], 2n], 16n]
+                                    ],
+                                    0n
+                                  ],
+                                  [
+                                    sym("progn"),
+                                    [sym("set!"), sym("notc"), [sym("or"), sym("notc"), 2n]],
+                                    [sym("set!"), sym("ai"), [sym("+"), sym("ai"), 1n]],
+                                    [sym("continue")]
+                                  ]
                                 ],
                                 [
                                   sym("if"),
@@ -8306,7 +8331,7 @@ function xaAirRtW2sIsoRoutines() {
                             ],
                             [
                               sym("if"),
-                              [sym("!="), sym("notc"), 0n],
+                              [sym("=="), sym("notc"), 3n],
                               [
                                 sym("progn"),
                                 [
@@ -8316,9 +8341,46 @@ function xaAirRtW2sIsoRoutines() {
                                   16n,
                                   [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_iso_notc_flag"]], 2n], 16n]
                                 ],
-                                [sym("store"), sym("i64"), sym("av_exec"), 24n, 0n]
+                                [
+                                  sym("store"),
+                                  sym("i64"),
+                                  sym("av_exec"),
+                                  24n,
+                                  [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_iso_strict_flag"]], 2n], 16n]
+                                ],
+                                [sym("store"), sym("i64"), sym("av_exec"), 32n, 0n]
                               ],
-                              [sym("store"), sym("i64"), sym("av_exec"), 16n, 0n]
+                              [
+                                sym("if"),
+                                [sym("=="), sym("notc"), 1n],
+                                [
+                                  sym("progn"),
+                                  [
+                                    sym("store"),
+                                    sym("i64"),
+                                    sym("av_exec"),
+                                    16n,
+                                    [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_iso_notc_flag"]], 2n], 16n]
+                                  ],
+                                  [sym("store"), sym("i64"), sym("av_exec"), 24n, 0n]
+                                ],
+                                [
+                                  sym("if"),
+                                  [sym("=="), sym("notc"), 2n],
+                                  [
+                                    sym("progn"),
+                                    [
+                                      sym("store"),
+                                      sym("i64"),
+                                      sym("av_exec"),
+                                      16n,
+                                      [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_iso_strict_flag"]], 2n], 16n]
+                                    ],
+                                    [sym("store"), sym("i64"), sym("av_exec"), 24n, 0n]
+                                  ],
+                                  [sym("store"), sym("i64"), sym("av_exec"), 16n, 0n]
+                                ]
+                              ]
                             ],
                             [sym("store"), sym("i64"), sym("ev_exec"), 0n, 0n],
                             [

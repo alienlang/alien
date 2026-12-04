@@ -184,6 +184,7 @@ func xaAirRtW1sData() any {
 		[]any{alSym("data"), "rt_d_w1s_fl_sbw", "string", "--sandbox-worker"},
 		[]any{alSym("data"), "rt_d_w1s_fl_compd", "string", "--compile-daemon"},
 		[]any{alSym("data"), "rt_d_w1s_fl_notc", "string", "--no-typecheck"},
+		[]any{alSym("data"), "rt_d_w1s_fl_strict", "string", "--strict-types"},
 	})
 }
 
@@ -23034,6 +23035,20 @@ func xaAirRtW1sCliRoutines() any {
 						"rt_cli_cstr_eq_str",
 						alSym("arg"),
 						[]any{alSym("data"), "rt_d_w1s_fl_notc"},
+					},
+					0,
+				},
+				[]any{alSym("ret"), 1},
+			},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("!="),
+					[]any{
+						alSym("call"),
+						"rt_cli_cstr_eq_str",
+						alSym("arg"),
+						[]any{alSym("data"), "rt_d_w1s_fl_strict"},
 					},
 					0,
 				},

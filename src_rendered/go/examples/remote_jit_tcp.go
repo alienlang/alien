@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 16 fns, 1 structs | 9 effectful]
+// [Alien pure view (go) | 19 fns, 1 structs | 12 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=1
 package alien
 
@@ -110,7 +110,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 type Port = int64
 
 // Iterative AST-validator worklist item pairing a subexpression with its nesting depth.
-type AstWorkItem = struct{ Head any; Tail int64 }
+type AstWorkItem = []any
 
 // Explicit stack of pending `AstWorkItem` nodes for bounded AST validation.
 type AstWorkStack = []AstWorkItem
@@ -146,13 +146,13 @@ type JitBye struct{}
 func (JitBye) isJitMsg() {}
 
 // Pure 0-tag helpers
-// Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+// Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
 // local
 func astPushVec(v []any, i int64, n int64, d int64, stk AstWorkStack) AstWorkStack {
 	if (i >= n) {
 		return stk
 	} else {
-		return astPushVec(v, alWrap((i + 1)), n, d, alCons(alCons(alAt(v, i), d), stk))
+		return astPushVec(v, alWrap((i + 1)), n, d, alCons([]any{alAt(v, i), d}, stk))
 	}
 }
 
@@ -166,13 +166,13 @@ func astBoundedLoop(stk AstWorkStack, rem int64, maxDepth int64) bool {
 	} else {
 		item := alHead(stk)
 		rest := alTail(stk)
-		node := alHead(item)
-		d := alTail(item)
+		node := alAt(item, 0)
+		d := alAt(item, 1)
 		if (d > maxDepth) {
 			return nil
 		} else if pairp(node) {
 			return astBoundedLoop(
-				alCons(alCons(alHead(node), alWrap((d + 1))), alCons(alCons(alTail(node), d), rest)),
+				alCons([]any{alHead(node), alWrap((d + 1))}, alCons([]any{alTail(node), d}, rest)),
 				alWrap((rem - 1)),
 				maxDepth,
 			)
@@ -198,7 +198,7 @@ func astBoundedLoop(stk AstWorkStack, rem int64, maxDepth int64) bool {
 // Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
 // local
 func astBoundedP(form any, maxNodes int64, maxDepth int64) bool {
-	return astBoundedLoop([]any{alCons(form, 0)}, maxNodes, maxDepth)
+	return astBoundedLoop([]any{[]any{form, 0}}, maxNodes, maxDepth)
 }
 
 // Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
@@ -253,18 +253,10 @@ func rstripNlLoop(s string, end int64) string {
 	}
 }
 
-// Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
+// Returns a distinct (server-port, client-port) pair as multiple return values in 20000..31999.
 // local
-func parsePortPair(p1 Port, p2Raw Port) Port {
-	if (p2Raw == p1) {
-		if (p1 < 31999) {
-			return alWrap((p1 + 1))
-		} else {
-			return 20000
-		}
-	} else {
-		return p2Raw
-	}
+func parsePortPair(p1 Port, p2Raw Port) (Port, Port) {
+	return p1, func() any { if (p2Raw == p1) { return func() any { if (p1 < 31999) { return alWrap((p1 + 1)) }; return 20000 }() }; return p2Raw }()
 }
 
 // Server & Client shell functions with explicit minimal effect tags
@@ -414,10 +406,10 @@ func waitSrvReady(ready string, deadline int64) any {
 	}
 }
 
-// Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
+// Attempts to create a private 0700 temp directory (umask 077), returning nil on failure.
 // local
 // !caps: !exec
-func mkPrivDir() string {
+func tryMkPrivDir() *string {
 	ex := sysExec(
 		[]any{
 			"/bin/sh",
@@ -431,14 +423,26 @@ func mkPrivDir() string {
 	if ((rc == 0) && (alLen(td) > 0) && (alAt(td, 0) == 47)) {
 		return td
 	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Creates a private 0700 temp directory for staging the server script, narrowing (? str) or erroring.
+// local
+// !caps: !exec
+func mkPrivDir() string {
+	td := tryMkPrivDir()
+	if (!(td == nil)) {
+		return td
+	} else {
 		panic("failed to create private temp dir")
 	}
 }
 
-// Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
+// Draws a random port in 20000..31999 from the kernel CSPRNG, returning nil on command failure.
 // local
 // !caps: !exec
-func randomPort() Port {
+func tryRandomPort() *Port {
 	r := sysExec(
 		[]any{
 			"/bin/sh",
@@ -451,6 +455,18 @@ func randomPort() Port {
 	if ((nth(0, r) == 0) && (alLen(out) > 0)) {
 		return alInt(out)
 	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Random port in 20000..31999 from the kernel CSPRNG, narrowing (? Port) or erroring.
+// local
+// !caps: !exec
+func randomPort() Port {
+	p := tryRandomPort()
+	if (!(p == nil)) {
+		return p
+	} else {
 		panic("no random port")
 	}
 }
@@ -461,10 +477,17 @@ func serverExitError(rc int64, err string) any {
 	panic(alCat("Remote JIT server exited (rc=", alStr(rc), "): ", err))
 }
 
+// Invokes a client callback against server and client ports while tracking its static effect set.
+// local
+// !caps: (!actors !net)
+func runClientFn(f func(Port, Port) []any, p1 Port, p2 Port) []any {
+	return f(p1, p2)
+}
+
 // Runs the client only after the staged server has bound the listener, reporting early server exits cleanly.
 // local
 // !caps: (!actors !io !net !fs !exec !try)
-func runDemo(compilerBin string, td string, p1 Port, p2 Port) any {
+func runDemo(compilerBin string, td string, p1 Port, p2 Port) []any {
 	srvLp := alCat(td, "/srv.aln")
 	ready := alCat(td, "/ready")
 	_w := bytesWriteFile(readFile("examples/remote_jit_tcp.aln"), srvLp, 384)
@@ -472,8 +495,14 @@ func runDemo(compilerBin string, td string, p1 Port, p2 Port) any {
 	_bg := spawn(spawnSrv, []any{self(), compilerBin, srvLp, p1, ready})
 	_wait := waitSrvReady(ready, (sysTimeNs() + 10000000000))
 	attempt := xaTry(
-		func() any {
-			return runClient(p1, p2)
+		func() []any {
+			return runClientFn(
+				func(sp Port, cp Port) []any {
+					return runClient(sp, cp)
+				},
+				p1,
+				p2,
+			)
 		},
 	)
 	{
@@ -508,12 +537,11 @@ func runDemo(compilerBin string, td string, p1 Port, p2 Port) any {
 
 // Orchestrates the two-process demo and removes its private staging directory on success or error.
 // !caps: (!actors !io !net !fs !exec !try)
-func demo(compilerBin string) any {
-	p1 := randomPort()
-	p2 := parsePortPair(p1, randomPort())
+func demo(compilerBin string) []any {
+	p1, p2 := parsePortPair(randomPort(), randomPort())
 	td := mkPrivDir()
 	res := xaTry(
-		func() any {
+		func() []any {
 			return runDemo(compilerBin, td, p1, p2)
 		},
 	)

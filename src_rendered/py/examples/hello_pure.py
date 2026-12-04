@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 11 fns, 3 structs | 0 effectful]
+# [Alien pure view (python) | 19 fns, 3 structs | 1 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -12,17 +12,18 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
-def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
-    if v is None: return None
-    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
-def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
-    if not isinstance(s, str): return s[i:j]
-    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
-def al_map_get_or(m, k, d):  # preserves nil values when key is present
-    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
-    return m[k] if k in m else d
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
     if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
     if type(i) is not int: raise TypeError("index must be an integer")
@@ -78,33 +79,66 @@ def adt_core__score_result(opt: AdtCore__Option[AdtCore__Result[int, str]]) -> i
     match opt:
         case AdtCore__None():
             result = 0
-        case AdtCore__Some(AdtCore__Ok(n)) if (n > 10):
-            result = (n * 2)
-        case AdtCore__Some(AdtCore__Ok(n)) if (n > 0):
-            result = n
-        case AdtCore__Some(AdtCore__Ok(_)):
-            result = 0
-        case AdtCore__Some(AdtCore__Err(_msg)):
-            result = 0
+        case AdtCore__Some(res):
+            match res:
+                case AdtCore__Ok(n) if ((n > 10) and (n <= 1000000)):
+                    result = (n * 2)
+                case AdtCore__Ok(n) if (n > 0):
+                    result = n
+                case AdtCore__Ok(_):
+                    result = 0
+                case AdtCore__Err(_msg):
+                    result = 0
     assert (result >= 0), "ensures"
     return result
 
-# Fixed-element integer vector representing one agent's `(index, index^2)` entry.
-type EntryVec = list[int]
+# Optional integer score returning nil outside the supported tier range.
+type OptScore = int | None
 
-# Map associating string keys with 64-bit integer scores.
-type ScoreMap = dict[str, int]
+# Fixed 2-tuple pairing quotient and remainder scores.
+type ScorePair = tuple[int, int]
 
-# Map indexing agent name strings to their `EntryVec` pairs.
-type EntryIndex = dict[str, EntryVec]
+# Fixed 6-tuple carrying budget, entry, and ADT scores produced inside the arena pass.
+type ArenaReport = tuple[int, int, int, int, int, int]
 
-# Generic polymorphic pair swap demonstrating explicit function-level type parameters.
+# Fixed 4-tuple summarizing arena budget quotient, remainder, entry id, and squared id.
+type ArenaStats = tuple[int, int, int, int]
+
+# Fixed 2-tuple pairing scored Some/Ok and None fallback ADT outcomes.
+type AdtStats = tuple[int, int]
+
+# Fixed 4-tuple summarizing packed i32-vec and u8-vec SIMD dot, sum, and find results.
+type SimdStats = tuple[int, int, int, int]
+
+# Fixed 3-tuple packing magic tag, version number, and payload value.
+type HeaderInfo = tuple[str, int, int]
+
+# Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries.
+type DemoResult = tuple[str, ArenaStats, AdtStats, SimdStats, HeaderInfo]
+
+# Generic polymorphic tuple swap demonstrating explicit function-level type parameters.
 def swap[A, B](p: tuple[A, B]) -> tuple[B, A]:
-    return cons(tail(p), head(p))
+    return [p[1], p[0]]
 
-# Applies a statically checked unary endomorphism twice to a polymorphic value.
-def apply_twice[A](f: Callable[[A], A], x: A) -> A:
-    return f(f(x))
+# Computes an optional tier bonus returning nil outside the supported 1..100 range.
+# local
+def lookup_bonus(tier: int) -> OptScore:
+    if ((tier > 0) and (tier <= 100)):
+        return (tier * 7)
+    else:
+        return None
+
+# Unwraps a nullable score via flow-sensitive narrowing to a guaranteed i64.
+def score_or(opt: OptScore, fallback: int) -> int:
+    if (not (opt is None)):
+        return opt
+    else:
+        return fallback
+
+# Accepts any effect-annotated endomorphism and returns its seed value while preserving effect !e.
+# !caps: !e
+def keep_seed[A](_f: Callable[[A], A], x: A) -> A:
+    return x
 
 # Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 # local
@@ -117,116 +151,116 @@ def clamp_pos(x: int) -> int:
     assert (result >= 0), "ensures"
     return result
 
-# Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates.
+# Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements.
 # local
-# !unique: m: (!map str entryvec), -> (!map str entryvec)
-def build_unique_index(i: int, n: int, m: dict[str, EntryVec]) -> dict[str, EntryVec]:
-    if (i >= n):
-        return m
-    else:
-        k = ("agent-" + str(i))
-        v0: list[int] = [0, 0]  # !unique
-        v1: list[int] = map_put(v0, 0, i)  # !unique
-        v2: list[int] = map_put(v1, 1, (i * i))  # !unique
-        return build_unique_index((i + 1), n, map_put(m, k, v2))
+def compute_adt_score(seed: int) -> int:
+    clamped = (clamp_pos(seed) if (seed > 0) else 0)
+    boxed = adt_core__make_box(clamped)
+    return adt_core__score_result(AdtCore__Some(AdtCore__Ok(adt_core__box_val(boxed))))
 
-# Increments every element in [i, n) of a linear !i32-vec in place via tail recursion.
+# Unwraps an empty Option against a non-negative fallback with verified refinements.
+# local
+def compute_adt_none(fallback: int) -> int:
+    return adt_core__unwrap_or(AdtCore__None(), (fallback if (fallback >= 0) else 0))
+
+# Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination.
 # local
 # !unique: iv: !i32-vec, -> !i32-vec
-def bump_i32(iv: list[int], i: int, n: int) -> list[int]:
-    if (i >= n):
+def bump_i32(iv: list[int], rem: int) -> list[int]:
+    # decreases: rem
+    assert (rem >= 0), "requires"
+    if (rem <= 0):
         return iv
     else:
-        return bump_i32(map_put(iv, i, (al_at(iv, i) + 1)), (i + 1), n)
+        idx = (rem - 1)
+        if ((idx >= 0) and (idx < al_len(iv))):
+            cur = al_vec_ref(iv, idx)
+            return bump_i32(i32_vec_set(iv, idx, ((cur + 1) if ((cur >= -1000000) and (cur <= 1000000)) else cur)), idx)
+        else:
+            return iv
 
-# Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
+# Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
 # local
-def simd_summary() -> list[int]:
-    fv = list([f64(1), f64(2), f64(3), f64(4)])
-    fv2 = f32_vec_scale(fv, f64(2))
-    fdot = f64_to_int(f32_vec_dot(fv, fv2))
-    iv0: list[int] = ([10] * 4)  # !unique
-    iv1: list[int] = bump_i32(iv0, 0, 4)  # !unique
-    isum = sum(iv1)
-    uv = list([65, 76, 73, 69, 78])
-    uidx = u8_vec_find(uv, 73, 0)
-    usum = sum(uv)
-    return [fdot, isum, uidx, usum]
+# !unique: -> !i32-vec
+def make_bumped_i32() -> list[int]:
+    return bump_i32(([10] * 4), 4)
 
-# Returns map length along with the indexed id and square for key as multiple return values.
+# Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
 # local
-def stats(m: EntryIndex, key: str):
-    v: EntryVec = al_map_get_or(m, key, [0, 0])
-    return (al_len(m), al_vec_get_or(v, 0, 0), al_vec_get_or(v, 1, 0))
+def simd_summary() -> SimdStats:
+    w0 = ([2] * 4)
+    iv1 = make_bumped_i32()
+    idot_raw = (i32_vec_dot(w0, iv1) if al_num_eq(al_len(w0), al_len(iv1)) else 0)
+    idot = (idot_raw if ((idot_raw >= 0) and (idot_raw <= 1000000)) else 0)
+    isum_raw = sum(iv1)
+    isum = (isum_raw if ((isum_raw >= 0) and (isum_raw <= 1000000)) else 0)
+    uv0 = ([65] * 5)
+    uv1 = u8_vec_set(uv0, 2, 73)
+    uidx_raw = u8_vec_find(uv1, 73, 0)
+    uidx = (uidx_raw if ((uidx_raw >= -1) and (uidx_raw <= 1000000)) else -1)
+    usum_raw = sum(uv1)
+    usum = (usum_raw if ((usum_raw >= 0) and (usum_raw <= 1000000)) else 0)
+    return [idot, isum, uidx, usum]
 
-# Looks up a default score from a typed ScoreMap with a non-negative fallback.
+# Packs a fixed-arity heterogeneous header record as (tuple str i64 i64).
 # local
-def default_score(m: ScoreMap, key: str) -> int:
-    return al_map_get_or(m, key, 0)
+def make_header(magic: str, ver: int, val: int) -> HeaderInfo:
+    return [magic, ver, val]
 
-# End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
-# checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
-def demo():
-    seed_pair = swap(cons(0, 19))
-    seed_val = apply_twice((lambda n: (n + 1)), head(seed_pair))
-    boxed = adt_core__make_box(clamp_pos(seed_val))
-    opt_hit = AdtCore__Some(AdtCore__Ok(adt_core__box_val(boxed)))
-    opt_miss = AdtCore__None()
-    defaults: ScoreMap = {"fallback": 7}
-    fallback = default_score(defaults, "fallback")
-    arena_res = (
-        lambda m0:
-            (
-                lambda m1:
-                    (
-                        lambda orig_cnt:
-                            (
-                                lambda m2:
-                                    (
-                                        lambda s_score:
-                                            (
-                                                lambda s_none:
-                                                    (lambda cnt, id, sq: [orig_cnt, cnt, id, sq, s_score, s_none])(*(stats(m2, "agent-42")))
-                                            )(adt_core__unwrap_or(opt_miss, fallback))
-                                    )(adt_core__score_result(opt_hit))
-                            )(map_del(m1, "agent-0"))
-                    )(al_len(m1))
-            )(build_unique_index(0, 100, m0))
-    )({})
-    hdr = bytes_concat(["ALIN", bytes_u32(1), bytes_u64(42)])
+# Returns a pure typed closure incrementing bounded integers by 2.
+# local
+def make_stepper() -> Callable[[int], int]:
+    return (lambda n: ((n + 2) if ((n >= -1000) and (n <= 1000)) else 0))
+
+# Splits a bounded total into quotient and remainder via typed bind over (values ...).
+# local
+def split_budget(total: int) -> ScorePair:
+    if ((total >= 0) and (total <= 10000)):
+        q, r = (al_div(total, 4), (total % 4))
+        return [q, r]
+    else:
+        return [0, 0]
+
+# Builds a 2-element (vec i64) holding (id, id^2) for bounded id values.
+# local
+def make_entry(id: int) -> list[int]:
+    if ((id >= 0) and (id <= 100000)):
+        return [id, (id * id)]
+    else:
+        return [0, 0]
+
+# Packs the 6 arena-pass integers into a fixed-arity ArenaReport tuple.
+# local
+def pack_arena_report(q: int, r: int, id: int, sq: int, s_score: int, s_none: int) -> ArenaReport:
+    return [q, r, id, sq, s_score, s_none]
+
+# Runs the arena-scoped budget split, ADT scoring, and entry lookup, returning an ArenaReport tuple.
+# local
+def run_arena_pass(seed_val: int, fallback: int) -> ArenaReport:
+    # with-arena
+    budget = split_budget(170)
+    s_score = compute_adt_score(seed_val)
+    s_none = compute_adt_none(fallback)
+    entry = make_entry(42)
+    q, r, id, sq = (budget[0], budget[1], al_vec_get_or(entry, 0, 0), al_vec_get_or(entry, 1, 0))
+    return pack_arena_report(q, r, id, sq, s_score, s_none)
+
+# End-to-end pure showcase combining qualified ADTs, strict types, nullable narrowing,
+# heterogeneous tuples, typed bind/lambda, effect polymorphism, arenas, and SIMD vecs.
+def demo() -> DemoResult:
+    seed_pair = swap([0, 19])
+    _stepper = make_stepper()
+    s0 = seed_pair[0]
+    seed_val = ((s0 + 2) if ((s0 > 0) and (s0 <= 1000)) else 1)
+    fallback = score_or(lookup_bonus(1), 0)
+    arena_res = run_arena_pass(seed_val, fallback)
     simd = simd_summary()
+    hdr = make_header("ALIEN", 2, arena_res[2])
     return [
         sym("pure-ok"),
-        [
-            sym("orig-len"),
-            nth(0, arena_res),
-            sym("after-del"),
-            nth(1, arena_res),
-            sym("id"),
-            nth(2, arena_res),
-            sym("sq"),
-            nth(3, arena_res)
-        ],
-        [sym("adt-score"), nth(4, arena_res), sym("adt-none"), nth(5, arena_res)],
-        [
-            sym("simd-f32-dot"),
-            nth(0, simd),
-            sym("i32-sum"),
-            nth(1, simd),
-            sym("u8-find"),
-            nth(2, simd),
-            sym("u8-sum"),
-            nth(3, simd)
-        ],
-        [
-            sym("bytes-len"),
-            al_len(hdr),
-            sym("magic"),
-            al_sub(hdr, 0, 4),
-            sym("ver"),
-            bytes_u32_at(hdr, 4),
-            sym("val"),
-            bytes_u64_at(hdr, 8)
-        ]
+        [arena_res[0], arena_res[1], arena_res[2], arena_res[3]],
+        [arena_res[4], arena_res[5]],
+        simd,
+        hdr
     ]
 

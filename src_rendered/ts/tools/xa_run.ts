@@ -2249,7 +2249,7 @@ export function xarKeyAppendMods(mods: readonly XarVecRes[], acc: XarStrList): X
 export function xarComputeHintKey(opts: XarOpts, rp1: string, st1: unknown, rp2: string, st2: unknown, src: string, mods: readonly XarVecRes[]): string {
   const fastFp = (rp1 + ":" + String(nth(0n, st1)) + ":" + String(nth(1n, st1)) + ":" + String(nth(2n, st1)) + "\n" + rp2 + ":" + String(nth(0n, st2)) + ":" + String(nth(1n, st2)) + ":" + String(nth(2n, st2)));
   const tier = (al_truthy(al_map_get_or(opts, "o2", null)) ? "O2" : "O1");
-  const tc = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? "no-tc" : "tc");
+  const tc = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? "no-tc" : (al_truthy(al_map_get_or(opts, "strict-types", null)) ? "strict" : "tc"));
   const caps = al_map_get_or(opts, "caps", null);
   const capsK = ((caps === null) ? "-" : ("=" + caps));
   const ccK = (al_truthy(al_map_get_or(opts, "check-contracts", null)) ? "1" : "0");
@@ -2305,7 +2305,7 @@ export function xarComputeHintKey(opts: XarOpts, rp1: string, st1: unknown, rp2:
 /** Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules. */
 export function xarComputeCacheKey(opts: XarOpts, toolFp: string, src: string, mods: readonly XarVecRes[]): string {
   const tier = (al_truthy(al_map_get_or(opts, "o2", null)) ? "O2" : "O1");
-  const tc = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? "no-tc" : "tc");
+  const tc = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? "no-tc" : (al_truthy(al_map_get_or(opts, "strict-types", null)) ? "strict" : "tc"));
   const caps = al_map_get_or(opts, "caps", null);
   const capsK = ((caps === null) ? "-" : ("=" + caps));
   const ccK = (al_truthy(al_map_get_or(opts, "check-contracts", null)) ? "1" : "0");
@@ -2564,7 +2564,7 @@ export function xarBuildAlienCmd(cli: string, compiler: string, libDir: unknown,
   const p0 = [cli, "--compiler", compiler];
   const p1 = ((!(libDir === null)) ? append(p0, ["--lib-dir", libDir]) : p0);
   const p2 = (al_truthy(al_map_get_or(opts, "o2", null)) ? append(p1, ["-O2"]) : p1);
-  const p3 = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? append(p2, ["--no-typecheck"]) : p2);
+  const p3 = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? append(p2, ["--no-typecheck"]) : (al_truthy(al_map_get_or(opts, "strict-types", null)) ? append(p2, ["--strict-types"]) : p2));
   const caps = al_map_get_or(opts, "caps", null);
   const p4 = ((!(caps === null)) ? append(p3, ["--caps", caps]) : p3);
   const p5 = (
@@ -3131,9 +3131,10 @@ export function xarPrintHelp(): bigint {
   print("  --build-only          Compile/fetch cached ELF binary and print its path (do not execute)");
   print("  --no-cache            Bypass binary cache and compile into a private temp dir (also via ALIEN_SCRIPT_NO_CACHE=1)");
   print("  --no-typecheck        Skip offline static type checking for faster script launch");
+  print("  --strict-types        Require explicit type annotations on all top-level defs and reject implicit any");
   print("  -O2, --O2, --o2       Compile script with -O2 optimization");
   print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap");
-  print("  --self-test           Run built-in 20-check self-test suite");
+  print("  --self-test           Run built-in 21-check self-test suite");
   print("  -h, --help            Print usage and exit 0");
   return 0n;
 }
@@ -3192,6 +3193,8 @@ export function xarParseArgsLoop(args: XarStrList, opts: XarOpts): XarResult {
       return xarParseArgsLoop(rest, mapPut(opts, "no-cache", true));
     } else if (al_equal(a, "--no-typecheck")) {
       return xarParseArgsLoop(rest, mapPut(opts, "no-typecheck", true));
+    } else if (al_equal(a, "--strict-types")) {
+      return xarParseArgsLoop(rest, mapPut(opts, "strict-types", true));
     } else if ((al_equal(a, "-O2") || al_equal(a, "--o2") || al_equal(a, "--O2"))) {
       return xarParseArgsLoop(rest, mapPut(opts, "o2", true));
     } else if (al_equal(a, "--check-contracts")) {
@@ -3353,7 +3356,7 @@ export function xarStInoNlink(path: string): string {
   }
 }
 
-/** Run self-test checks 15..20 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11). */
+/** Run self-test checks 16..21 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11). */
 /** @caps (!io !fs !exec !try) */
 export function xarStRunAuditChecks(selfExe: string, cli: string, compiler: string, base: XarStrList, work: string, cacheDir: string, fastScript: string, st0: readonly bigint[]): readonly bigint[] {
   const mi1 = ("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n" + "102 100 0:80 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n");
@@ -3376,7 +3379,7 @@ export function xarStRunAuditChecks(selfExe: string, cli: string, compiler: stri
       )
       : null
   );
-  const st15 = xarStRecord(ok15, "15. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)", (al_truthy(ok15) ? "5 over-mount cases verified" : "over-mount bypassed"), st0);
+  const st15 = xarStRecord(ok15, "16. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)", (al_truthy(ok15) ? "5 over-mount cases verified" : "over-mount bypassed"), st0);
   const hlCache = xarPathJoin(work, "hl_cache");
   const hlOther = xarPathJoin(work, "hl_other");
   const hlScript = xarPathJoin(work, "hl_s.aln");
@@ -3448,7 +3451,7 @@ export function xarStRunAuditChecks(selfExe: string, cli: string, compiler: stri
       )
       : null
   );
-  const st16 = xarStRecord(ok16, "16. cache fast path enforces nlink == 1 on sentinel/binary/sidecar", (
+  const st16 = xarStRecord(ok16, "17. cache fast path enforces nlink == 1 on sentinel/binary/sidecar", (
     al_truthy(ok16)
       ? "hardlinks rejected & replaced"
       : (in1 + " -> " + in2 + " -> " + in3 + " / " + sh3 + " -> " + sh4)
@@ -3480,11 +3483,11 @@ export function xarStRunAuditChecks(selfExe: string, cli: string, compiler: stri
       )
     )
   );
-  const st17 = xarStRecord(ok17, "17. xar-realpath preserves trailing '/' on symlink targets", (al_truthy(ok17) ? "file/ -> nil, dir/ -> dir" : "trailing-slash mismatch"), st16);
+  const st17 = xarStRecord(ok17, "18. xar-realpath preserves trailing '/' on symlink targets", (al_truthy(ok17) ? "file/ -> nil, dir/ -> dir" : "trailing-slash mismatch"), st16);
   const f3Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; " + "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; " + "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; " + "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; " + "cp -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " + "chmod 755 -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " + "cli_dir=$(dirname -- \"$cli\"); comp_dir=$(dirname -- \"$comp\"); " + "out1=$(cd \"$w/evil1\" && PATH=\"$cli_dir:$comp_dir:/usr/bin:/bin\" \"$w/inst1/bin/alien-run\" --cache-dir \"$cdir\" \"$fast\"); " + "[ \"$out1\" = \"fast-ok\" ]; [ ! -e \"$w/evil1/PWNED_TOOL\" ]; " + "cp -- \"$self\" \"$w/inst2/bin/alien-run\"; cp -- \"$cli\" \"$w/inst2/bin/alien\"; cp -- \"$comp\" \"$w/inst2/bin/alien-compiler\"; " + "printf '; marker\\n' > \"$w/evil2/lib/macros.aln\"; " + "printf '(module evilmod (export evil-val) (def evil-val () 99))\\n' > \"$w/evil2/lib/evilmod.aln\"; " + "printf '(import evilmod)\\n(def xa-cli-main () !io (print (evil-val)) 0)\\n' > \"$w/imp_evil.aln\"; " + "if (cd \"$w/evil2\" && \"$w/inst2/bin/alien-run\" --cache-dir \"$w/c_evil2\" \"$w/imp_evil.aln\" >/dev/null 2>&1); then exit 9; fi; " + "exit 0");
   const r18 = xarStExec(["/bin/sh", "-c", f3Sh, "_", work, selfExe, cli, compiler, fastScript, cacheDir]);
   const ok18 = al_bool((al_vec_get_or(r18, 0n, 1n) === 0n));
-  const st18 = xarStRecord(ok18, "18. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)", (
+  const st18 = xarStRecord(ok18, "19. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)", (
     al_truthy(ok18)
       ? "CWD hijack & lib injection blocked"
       : ("rc=" + String(al_vec_get_or(r18, 0n, -1n)) + " " + al_vec_get_or(r18, 2n, ""))
@@ -3492,7 +3495,7 @@ export function xarStRunAuditChecks(selfExe: string, cli: string, compiler: stri
   const f4Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; " + "mkdir -p \"$w/fp/build\"; " + "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; " + "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; " + "out1=$(\"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\"); [ \"$out1\" = \"fp-v1\" ]; " + "sz=$(stat -c %s -- \"$w/fp/build/alien-compiler\"); mt=$(stat -c %Y -- \"$w/fp/build/alien-compiler\"); " + "head -c \"$sz\" /dev/zero > \"$w/fp/build/c.new\"; chmod 755 -- \"$w/fp/build/c.new\"; " + "mv -f -- \"$w/fp/build/c.new\" \"$w/fp/build/alien-compiler\"; touch -d \"@$mt\" -- \"$w/fp/build/alien-compiler\"; " + "if \"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\" >/dev/null 2>&1; then exit 9; fi; " + "exit 0");
   const r19 = xarStExec(["/bin/sh", "-c", f4Sh, "_", work, selfExe, cli, compiler]);
   const ok19 = al_bool((al_vec_get_or(r19, 0n, 1n) === 0n));
-  const st19 = xarStRecord(ok19, "19. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)", (
+  const st19 = xarStRecord(ok19, "20. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)", (
     al_truthy(ok19)
       ? "same-size/mtime swap caused cache miss"
       : ("rc=" + String(al_vec_get_or(r19, 0n, -1n)))
@@ -3500,7 +3503,7 @@ export function xarStRunAuditChecks(selfExe: string, cli: string, compiler: stri
   const f11Sh = ("set -eu; w=\"$1\"; cdir=\"$2\"; shift 2; " + "d=\"$w/d$(printf '\\001')x\"; mkdir -p -- \"$d\"; ln -s -- \"d$(printf '\\001')x\" \"$w/ctrl_link\"; " + "printf '(def xa-cli-main () (!io !exec) (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf %%s \\\\\\\"\\${ALIEN_SCRIPT_PATH-UNSET}\\\\\\\"\") \"\"))) (print (nth 1 ex)) 0))\\n' > \"$d/s.aln\"; " + "out=$(cd \"$w\" && ALIEN_SCRIPT_PATH=/outer/stale/caller.aln \"$@\" --cache-dir \"$cdir\" ctrl_link/s.aln); " + "[ \"$out\" = \"UNSET\" ]");
   const r20 = xarStExec(append(["/bin/sh", "-c", f11Sh, "_", work, cacheDir], base));
   const ok20 = al_bool((al_vec_get_or(r20, 0n, 1n) === 0n));
-  const st20 = xarStRecord(ok20, "20. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)", (
+  const st20 = xarStRecord(ok20, "21. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)", (
     al_truthy(ok20)
       ? "ALIEN_SCRIPT_PATH=UNSET"
       : ("rc=" + String(al_vec_get_or(r20, 0n, -1n)) + " " + al_vec_get_or(r20, 2n, ""))
@@ -4095,7 +4098,63 @@ export function xarRunSelfTest(opts: XarOpts, selfExe: string, selfDir: string, 
         ? "distinct cache keys"
         : ("rc=" + String(al_vec_get_or(r14a, 0n, -1n)) + "/" + String(al_vec_get_or(r14b, 0n, -1n)) + "/" + String(al_vec_get_or(r14c, 0n, -1n)))
     ), st13);
-    const stFinal = xarStRunAuditChecks(selfExe, cliAbs, compAbs, base, work, cacheDir, xarPathJoin(work, "fast_hello.aln"), st14);
+    const strictScript = xarPathJoin(work, "strict_ok.aln");
+    const _w15 = writeFile(strictScript, "(def xa-cli-main () -> i64 !io (print \"strict-ok\") 0)\n");
+    const r15Cf = xarStExec(append(base, ["--strict-types", "--no-typecheck", strictScript]));
+    const r15Run = xarStExec(append(base, ["--cache-dir", cacheDir, "--strict-types", strictScript]));
+    const b15d = xarStExec(append(base, ["--cache-dir", cacheDir, "--build-only", strictScript]));
+    const b15n = xarStExec(append(base, ["--cache-dir", cacheDir, "--no-typecheck", "--build-only", strictScript]));
+    const b15s = xarStExec(append(base, ["--cache-dir", cacheDir, "--strict-types", "--build-only", strictScript]));
+    const bin15d = xarStripOneNl(al_vec_get_or(b15d, 1n, ""));
+    const bin15n = xarStripOneNl(al_vec_get_or(b15n, 1n, ""));
+    const bin15s = xarStripOneNl(al_vec_get_or(b15s, 1n, ""));
+    const ok15s = (
+      (!(al_vec_get_or(r15Cf, 0n, 0n) === 0n))
+        ? (
+          al_truthy(xarStrContainsP(al_vec_get_or(r15Cf, 2n, ""), "--strict-types cannot be combined with --no-typecheck"))
+            ? (
+              (al_vec_get_or(r15Run, 0n, 1n) === 0n)
+                ? (
+                  al_equal(al_vec_get_or(r15Run, 1n, ""), "strict-ok\n")
+                    ? (
+                      (al_vec_get_or(b15d, 0n, 1n) === 0n)
+                        ? (
+                          (al_vec_get_or(b15n, 0n, 1n) === 0n)
+                            ? (
+                              (al_vec_get_or(b15s, 0n, 1n) === 0n)
+                                ? (
+                                  al_truthy(xarRegularFileP(bin15d))
+                                    ? (
+                                      al_truthy(xarRegularFileP(bin15n))
+                                        ? (
+                                          al_truthy(xarRegularFileP(bin15s))
+                                            ? (al_bool((!(al_equal(bin15s, bin15d)))) && al_bool((!(al_equal(bin15s, bin15n)))))
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const st15s = xarStRecord(ok15s, "15. --strict-types flag parsing, --no-typecheck conflict, and distinct cache key", (
+      al_truthy(ok15s)
+        ? "3 distinct tc/no-tc/strict cache keys"
+        : ("cf=" + String(al_vec_get_or(r15Cf, 0n, -1n)) + " run=" + String(al_vec_get_or(r15Run, 0n, -1n)))
+    ), st14);
+    const stFinal = xarStRunAuditChecks(selfExe, cliAbs, compAbs, base, work, cacheDir, xarPathJoin(work, "fast_hello.aln"), st15s);
     xarRmTempDir(work);
     print(("alien-run self-test: " + String(al_vec_get_or(stFinal, 0n, 0n)) + " passed, " + String(al_vec_get_or(stFinal, 1n, 1n)) + " failed"));
     if ((al_vec_get_or(stFinal, 1n, 1n) === 0n)) {
@@ -4120,7 +4179,8 @@ export function xaCliMain(): bigint {
       const selfDir = (al_truthy(xarAbsPathP(selfExe)) ? xarDirname(selfExe) : "");
       const mnts = xarLoadMountinfo();
       return xarRunSelfTest(opts, selfExe, selfDir, mnts);
-    })() : ((al_truthy(al_map_get_or(opts, "build-only", null)) &&
+    })() : ((al_truthy(al_map_get_or(opts, "strict-types", null)) &&
+      al_truthy(al_map_get_or(opts, "no-typecheck", null))) ? xarErr("--strict-types cannot be combined with --no-typecheck", 2n) : ((al_truthy(al_map_get_or(opts, "build-only", null)) &&
       al_truthy(al_map_get_or(opts, "no-cache", null))) ? xarErr("--build-only cannot be combined with --no-cache", 2n) : ((al_map_get_or(opts, "script", null) === null) ? xarErr("missing <script.aln> (use --help for usage)", 2n) : (() => {
       const scriptPath = al_map_get_or(opts, "script", "");
       if (((al_len(scriptPath) === 0n) || al_truthy(xarHasBadCtrlP(scriptPath)))) {
@@ -4152,7 +4212,7 @@ export function xaCliMain(): bigint {
           })());
         })());
       }
-    })())))));
+    })()))))));
   }
 }
 
