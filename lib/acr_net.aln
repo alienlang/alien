@@ -782,7 +782,10 @@
   ;; Send one non-blocking RFC-1035 DNS query (qtype 1=A, 28=AAAA) to server-ip:server-port over UDP.
   ;; Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/error.
   (def acr-dns-query-server ((host str) (server-ip str) (server-port i64) (qtype i64) (timeout-ms i64)) -> (list str) !io
-    (let* ((tmo (if (fx<= timeout-ms 0) 2000 timeout-ms))
+    (let* ((tmo (cond
+                  ((fx<= timeout-ms 0) 2000)
+                  ((fx> timeout-ms 86400000) 86400000)
+                  (t timeout-ms)))
            (now (sys-time-ns))
            (txid0 (fxand (fxshr now 4) 65535))
            (txid (if (fx= txid0 0) 1 txid0))
@@ -848,5 +851,8 @@
            (let ((servers (dns-parse-resolv-conf)))
              (if (null servers)
                nil
-               (let ((tmo (if (fx<= timeout-ms 0) 3000 timeout-ms)))
+               (let ((tmo (cond
+                            ((fx<= timeout-ms 0) 3000)
+                            ((fx> timeout-ms 86400000) 86400000)
+                            (t timeout-ms))))
                  (dns-try-servers host servers (fx+ (sys-time-ns) (fx* tmo 1000000))))))))))))

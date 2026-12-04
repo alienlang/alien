@@ -1,0 +1,654 @@
+;;; tests/acr/t31_acr_r21_audit_regress.aln -- Permanent strict-typed regressions for Neon-4 R21 ACR audit port:
+;;;   1. Forced exits ('kill, self-kill, linked crash, I/O-parked kill) bypass user xa-try and with-arena frames.
+;;;   2. Killed ST_RUNNABLE actors terminate on entry/first poll without executing post-kill side effects.
+;;;   3. Complex heap exit-actor reasons and link/unlink/duplicate-monitor churn.
+;;;   4. Supervisor 'shutdown propagation (parent and cross-actor), nested parent-crash cascade, and fast
+;;;      one-for-all reaping of an I/O-parked child inside xa-try (< 1500ms, already dead before respawn).
+;;;   5. DNS huge timeout-ms clamping against 61-bit fixnum deadline wrap.
+;;;   6. HTTP/1.1 server & client hardening: strict chunked trailers, Expect: 100-continue / 417, overall
+;;;      Slowloris header & body deadline returning 408 Request Timeout, HTTP/1.1 Host validation, handler
+;;;      status/header-name/CTL sanitization, HEAD streaming bodiless alignment, and client bare-LF rejection.
+;;;   7. Selective recv-match stress: 10,000 queued messages from 4 concurrent senders + guard-throw stash FIFO.
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_supervisor :as sup)
+
+;; Assert that cond-ok is truthy, aborting with label on failure.
+(def- assert-ok ((label str) (cond-ok bool)) -> bool
+  (if cond-ok t (error (cat "t31 FAIL: " label))))
+
+;; Return t if string s starts with prefix p.
+(def- prefix-p ((s str) (p str)) -> bool
+  (and (fx<= (len p) (len s)) (string-eq-at s 0 p)))
+
+;; Extract the first CRLF-delimited line of string r.
+(def- first-line ((r str)) -> str
+  (let ((i (string-find r "\r\n" 0)))
+    (if (fx>= i 0) (sub r 0 i) r)))
+
+;; Sleep for ms milliseconds using a dedicated sleeper actor so parent mailbox traffic never truncates the delay.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (let ((me (self)))
+    (spawn (lambda ()
+             (recv-timeout ms)
+             (send me 't31-sleep-done))
+           nil)
+    (recv-match
+      ('t31-sleep-done t)
+      ((:after (fx+ ms 5000)) nil))))
+
+;; Read from TCP socket fd until EOF or timeout, returning (cons 'ok bytes) or (cons 'timeout bytes).
+(def- read-all ((fd i64) (acc str) (tmo i64)) -> (pair sym str) !io
+  (let ((chunk (net/acr-tcp-read-opt fd 4096 tmo)))
+    (cond
+      ((null chunk) (cons 'timeout acc))
+      ((fx= (len chunk) 0) (cons 'ok acc))
+      (t (read-all fd (cat acc chunk) tmo)))))
+
+;; Send raw wire bytes on a fresh TCP connection to 127.0.0.1:port and return full raw response ("" on error).
+(def- raw-exch ((port i64) (wire str) (tmo i64)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (if (null fd)
+      ""
+      (let ((nw (net/acr-tcp-write-opt fd wire 5000)))
+        (assert-ok "raw-write" (and (not (null nw)) (fx= nw (len wire))))
+        (let ((resp (read-all fd "" tmo)))
+          (net/acr-tcp-close fd)
+          (cdr resp))))))
+
+;; Monitor target-pid right now and return t iff it is already dead (receives 'noproc).
+(def- already-dead-p ((target pid)) -> bool !actors
+  (monitor target)
+  (let ((r (recv-match
+             ((list 'down p reason) :when (equal p target) (cons t reason))
+             ((:after 3000) nil))))
+    (and (pairp r) (eq (cdr r) 'noproc))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1: Untrappable forced exits, immediate pre-exec kill, & link races
+;; ---------------------------------------------------------------------------
+
+;; Bounded busy loop used to hold a worker briefly while another runnable actor is killed.
+(def- busy-spin ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (busy-spin (fx- n 1) (fxxor (fx+ (fx* acc 1664525) 1013904223) n))))
+
+;; Actor blocked in recv inside xa-try to verify 'kill cannot be caught and swallowed.
+(def- try-recv-actor ((parent pid)) -> sym (!actors !try)
+  (send parent 'try-recv-ready)
+  (let ((r (xa-try (lambda () (recv)))))
+    (send parent (list 'swallowed-recv r))
+    'swallowed))
+
+;; Actor spinning inside xa-try to verify 'kill at rt_acr_poll_slow cannot be caught and swallowed.
+(def- try-spin-actor ((parent pid)) -> sym (!actors !try)
+  (send parent 'try-spin-ready)
+  (let ((r (xa-try (lambda () (busy-spin 50000000 1)))))
+    (send parent (list 'swallowed-spin r))
+    'swallowed))
+
+;; Actor blocked in a 20s TCP read inside xa-try to verify 'kill cancels I/O and bypasses xa-try.
+(def- try-io-actor ((parent pid) (fd i64)) -> sym (!io !actors !try)
+  (send parent 'try-io-ready)
+  (let ((r (xa-try (lambda () (net/acr-tcp-read-opt fd 1024 20000)))))
+    (send parent (list 'swallowed-io r))
+    'swallowed))
+
+;; Actor attempting to catch a self-targeted 'kill inside xa-try after receiving its start signal.
+(def- self-kill-in-try ((parent pid)) -> sym (!actors !try)
+  (recv)
+  (let ((r (xa-try (lambda () (sup/exit-actor (self) 'kill)))))
+    (send parent (list 'self-kill-swallowed r))
+    'swallowed))
+
+;; Actor attempting to catch a self-targeted abnormal exit inside xa-try after receiving its start signal.
+(def- self-abn-in-try ((parent pid)) -> sym (!actors !try)
+  (recv)
+  (let ((r (xa-try (lambda () (sup/exit-actor (self) 'boom)))))
+    (send parent (list 'self-abn-swallowed r))
+    'swallowed))
+
+;; Non-trapping actor linked to peer while executing inside nested xa-try + with-arena.
+(def- linked-in-try-arena ((parent pid) (peer pid)) -> sym (!actors !try)
+  (sup/link peer)
+  (send parent 'linked-ready)
+  (let ((r (xa-try (lambda ()
+                     (with-arena
+                       (xa-try (lambda () (recv-timeout 500))))))))
+    (send parent (list 'linked-swallowed r))
+    'swallowed))
+
+;; Actor that spins briefly and reports a side effect if allowed to finish after being killed.
+(def- side-effect-actor ((parent pid)) -> sym !actors
+  (busy-spin 5000000 1)
+  (send parent 'ran-after-kill)
+  'done)
+
+;; Collect n trapped complex heap exit-actor signals and verify payload integrity.
+(def- trap-collector ((parent pid) (n i64) (acc i64)) -> sym !actors
+  (if (fx<= n 0)
+    (progn (send parent (list 'trapped-ok acc)) 'done)
+    (let ((m (recv-timeout 5000)))
+      (if (and (pairp m) (pairp (cdr m)) (eq (nth 0 (cdr m)) 'exit))
+        (let ((reason (nth 2 (cdr m))))
+          (if (and (mapp reason) (has reason "k") (vecp (get reason "v")))
+            (trap-collector parent (fx- n 1) (fx+ acc (at (get reason "v") 0)))
+            (progn (send parent (list 'bad-reason reason)) 'err)))
+        (progn (send parent (list 'bad-msg m)) 'err)))))
+
+;; Send n exit-actor signals carrying nested heap maps/vectors/strings to target.
+(def- exit-reason-sender ((target pid) (i i64) (n i64)) -> sym !actors
+  (if (fx>= i n)
+    'done
+    (let ((reason (map "k" (cat "reason-" (str i) "-0123456789abcdef")
+                       "v" (vec i (list i (fx+ i 1) (fx+ i 2))))))
+      (sup/exit-actor target reason)
+      (exit-reason-sender target (fx+ i 1) n))))
+
+;; Ephemeral actor that either crashes or exits normally for link/unlink/monitor churn.
+(def- quick-die ((crash-p bool)) -> sym !actors
+  (if crash-p (error "t31-quick-boom") 'quick-ok))
+
+;; Run n rounds of concurrent link/unlink/duplicate-monitor churn against dying actors.
+(def- churn-worker ((parent pid) (i i64) (n i64)) -> sym !actors
+  (if (fx>= i n)
+    (progn (send parent 'churn-ok) 'ok)
+    (let ((p (spawn quick-die (list (fx= (mod i 2) 0)))))
+      (sup/trap-exit t)
+      (monitor p)
+      (monitor p)
+      (sup/link p)
+      (if (fx= (mod i 3) 0) (sup/unlink p) nil)
+      (let ((d1 (recv-match ((list 'down q _) :when (equal q p) 'd1) ((:after 3000) 'to)))
+            (d2 (recv-match ((list 'down q _) :when (equal q p) 'd2) ((:after 3000) 'to))))
+        (recv-match ((list 'exit q _) :when (equal q p) 'ex) ((:after 0) 'none))
+        (if (and (eq d1 'd1) (eq d2 'd2))
+          (churn-worker parent (fx+ i 1) n)
+          (progn (send parent (list 'churn-fail i d1 d2)) 'fail))))))
+
+;; Phase 1: verify untrappable kills (recv, spin, I/O, self, linked), pre-exec kill, heap reasons, and churn.
+(def- phase-1-kills-and-links () -> bool (!io !actors !try)
+  (let ((me (self)))
+    ;; 1a. Remote 'kill bypasses user xa-try around parked recv, spinning rt_acr_poll, and parked I/O.
+    (let* ((c1 (spawn try-recv-actor (list me)))
+           (_m1 (monitor c1)))
+      (assert-ok "p1-try-recv-ready" (eq (recv-match ('try-recv-ready 'ok) ((:after 3000) 'to)) 'ok))
+      (sleep-ms 10)
+      (sup/exit-actor c1 'kill)
+      (let ((r1 (recv-match
+                  ((list 'down p reason) :when (equal p c1) reason)
+                  ((list 'swallowed-recv _) 'swallowed)
+                  ((:after 3000) 'timeout))))
+        (assert-ok "p1-kill-bypasses-try-recv" (eq r1 'error))))
+    (let* ((c1b (spawn try-spin-actor (list me)))
+           (_m1b (monitor c1b)))
+      (assert-ok "p1-try-spin-ready" (eq (recv-match ('try-spin-ready 'ok) ((:after 3000) 'to)) 'ok))
+      (sup/exit-actor c1b 'kill)
+      (let ((r1b (recv-match
+                   ((list 'down p reason) :when (equal p c1b) reason)
+                   ((list 'swallowed-spin _) 'swallowed)
+                   ((:after 3000) 'timeout))))
+        (assert-ok "p1-kill-bypasses-try-spin" (eq r1b 'error))))
+    (let ((lp (net/acr-tcp-listen-opt 0)))
+      (assert-ok "p1-io-listen" (not (null lp)))
+      (if (null lp)
+        nil
+        (let* ((lfd (car lp))
+               (cfd (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 3000))
+               (sfd (net/acr-tcp-accept-opt lfd 3000)))
+          (assert-ok "p1-io-pair" (and (not (null cfd)) (not (null sfd))))
+          (if (and (not (null cfd)) (not (null sfd)))
+            (let* ((c1c (spawn try-io-actor (list me cfd)))
+                   (_m1c (monitor c1c)))
+              (assert-ok "p1-try-io-ready" (eq (recv-match ('try-io-ready 'ok) ((:after 3000) 'to)) 'ok))
+              (sleep-ms 40)
+              (let ((t0 (sys-time-ns)))
+                (sup/exit-actor c1c 'kill)
+                (let* ((r1c (recv-match
+                              ((list 'down p reason) :when (equal p c1c) reason)
+                              ((list 'swallowed-io _) 'swallowed)
+                              ((:after 2000) 'timeout)))
+                       (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+                  (assert-ok "p1-kill-bypasses-try-io" (and (eq r1c 'error) (fx< ms 1500)))))
+              (net/acr-tcp-close cfd)
+              (net/acr-tcp-close sfd))
+            nil)
+          (net/acr-tcp-close lfd))))
+    ;; 1b. Self-targeted 'kill and abnormal exit both bypass user xa-try.
+    (let* ((c2 (spawn self-kill-in-try (list me)))
+           (_m2 (monitor c2))
+           (_g2 (send c2 'go))
+           (r2 (recv-match
+                 ((list 'down p reason) :when (equal p c2) reason)
+                 ((list 'self-kill-swallowed _) 'swallowed)
+                 ((:after 3000) 'timeout))))
+      (assert-ok "p1-self-kill-bypasses-try" (eq r2 'error)))
+    (let* ((c2b (spawn self-abn-in-try (list me)))
+           (_m2b (monitor c2b))
+           (_g2b (send c2b 'go))
+           (r2b (recv-match
+                  ((list 'down p reason) :when (equal p c2b) reason)
+                  ((list 'self-abn-swallowed _) 'swallowed)
+                  ((:after 3000) 'timeout))))
+      (assert-ok "p1-self-abn-bypasses-try" (eq r2b 'error)))
+    ;; 1c. Linked abnormal crash bypasses nested xa-try + with-arena.
+    (let* ((crasher (spawn (lambda () (recv) (error "t31-linked-boom")) nil))
+           (c3 (spawn linked-in-try-arena (list me crasher)))
+           (_m3 (monitor c3)))
+      (assert-ok "p1-linked-ready" (eq (recv-match ('linked-ready 'ok) ((:after 3000) 'to)) 'ok))
+      (send crasher 'go)
+      (let ((r3 (recv-match
+                  ((list 'down p reason) :when (equal p c3) reason)
+                  ((list 'linked-swallowed _) 'swallowed)
+                  ((:after 3000) 'timeout))))
+        (assert-ok "p1-linked-crash-bypasses-try-arena" (eq r3 'error))))
+    ;; 1d. Killed runnable actor waiting behind busy work dies before completing user side effects.
+    (let* ((hog (spawn (lambda () (busy-spin 500000 1)) nil))
+           (c4 (spawn side-effect-actor (list me)))
+           (_m4 (monitor c4))
+           (_k4 (sup/exit-actor c4 'kill))
+           (_mh (monitor hog))
+           (d4 (recv-match
+                 ('ran-after-kill 'ran-after-kill)
+                 ((list 'down p reason) :when (equal p c4) reason)
+                 ((:after 3000) 'timeout)))
+           (_dh (recv-match
+                  ((list 'down p _) :when (equal p hog) 'ok)
+                  ((:after 5000) 'timeout))))
+      (assert-ok "p1-kill-runnable-down" (eq d4 'error)))
+    ;; 1e. Complex heap exit reasons delivered cleanly under GC pressure.
+    (let ((_trapper (spawn (lambda ()
+                             (sup/trap-exit t)
+                             (send me 'trap-ready)
+                             (trap-collector me 120 0))
+                           nil)))
+      (assert-ok "p1-trap-ready" (eq (recv-match ('trap-ready 'ok) ((:after 3000) 'to)) 'ok))
+      (spawn exit-reason-sender (list _trapper 0 60))
+      (spawn exit-reason-sender (list _trapper 60 120))
+      (let ((rt (recv-match
+                  ((list 'trapped-ok s) s)
+                  ((list 'bad-reason _) -1)
+                  ((list 'bad-msg _) -2)
+                  ((:after 5000) -3))))
+        (assert-ok "p1-heap-exit-reasons" (fx= rt 7140))))
+    ;; 1f. Link/unlink/duplicate-monitor churn.
+    (spawn churn-worker (list me 0 60))
+    (spawn churn-worker (list me 0 60))
+    (let ((ch1 (recv-match ('churn-ok 'ok) ((list 'churn-fail _ _ _) 'fail) ((:after 10000) 'to)))
+          (ch2 (recv-match ('churn-ok 'ok) ((list 'churn-fail _ _ _) 'fail) ((:after 10000) 'to))))
+      (assert-ok "p1-link-mon-churn" (and (eq ch1 'ok) (eq ch2 'ok)))))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Phase 2: Supervisor 'shutdown propagation & fast I/O child reaping (MED-1)
+;; ---------------------------------------------------------------------------
+
+;; Supervised child that announces its PID and blocks until killed or told to crash.
+(def- sup-worker ((parent pid) (tag sym)) -> sym !actors
+  (send parent (list 'up tag (self)))
+  (let ((m (recv)))
+    (if (eq m 'crash) (error "t31-sup-worker-crash") 'ok)))
+
+;; Supervised child parked in a 20s TCP read inside xa-try (MED-1 regression trigger).
+(def- sup-io-worker ((parent pid) (fd i64)) -> sym (!io !actors !try)
+  (send parent (list 'up 'io-kid (self)))
+  (let ((_r (xa-try (lambda () (net/acr-tcp-read-opt fd 1024 20000)))))
+    (send parent 'io-kid-swallowed)
+    'swallowed))
+
+;; Parent actor owning a nested supervisor; dies on 'die to test parent-link propagation.
+(def- nested-sup-holder ((top pid)) -> sym (!io !actors !dyn)
+  (let ((sub (sup/start-supervisor-opts 'one-for-one (list (list 'grand sup-worker (list top 'grand))) 3 60)))
+    (sup/link sub)
+    (send top (list 'sub-sup sub))
+    (recv-match
+      ('die (error "t31-holder-crash")))))
+
+;; Phase 2: verify 'shutdown propagation (parent + cross-actor), parent-crash cascade, and fast I/O reaping.
+(def- phase-2-supervisor () -> bool (!io !actors !dyn !try)
+  (let ((me (self)))
+    ;; 2a. Explicit (exit-actor sub 'shutdown) from parent shuts down supervisor cleanly and kills children.
+    (let* ((sub1 (sup/start-supervisor-opts 'one-for-one (list (list 'w1 sup-worker (list me 'w1))) 3 60))
+           (_r1 (recv-match ((list 'sup-ready p _) :when (equal p sub1) 'ok) ((:after 3000) 'to)))
+           (wp1 (recv-match ((list 'up 'w1 p) p) ((:after 3000) nil))))
+      (assert-ok "p2-sub1-worker-up" (pidp wp1))
+      (if (pidp wp1)
+        (progn
+          (monitor wp1)
+          (monitor sub1)
+          (sup/exit-actor sub1 'shutdown)
+          (let ((sd1 (recv-match ((list 'down p r) :when (equal p sub1) r) ((:after 3000) 'to)))
+                (wd1 (recv-match ((list 'down p r) :when (equal p wp1) r) ((:after 3000) 'to)))
+                (st1 (recv-match ((list 'sup-stopped p) :when (equal p sub1) 'ok) ((:after 2000) 'to))))
+            (assert-ok "p2-shutdown-sub-exited" (eq sd1 'normal))
+            (assert-ok "p2-shutdown-child-killed" (eq wd1 'error))
+            (assert-ok "p2-shutdown-sup-stopped" (eq st1 'ok))))
+        nil))
+    ;; 2b. Cross-actor (exit-actor sub 'shutdown) from a non-parent actor also shuts down supervisor cleanly.
+    (let* ((sub1b (sup/start-supervisor-opts 'one-for-one (list (list 'w1b sup-worker (list me 'w1b))) 3 60))
+           (_r1b (recv-match ((list 'sup-ready p _) :when (equal p sub1b) 'ok) ((:after 3000) 'to)))
+           (wp1b (recv-match ((list 'up 'w1b p) p) ((:after 3000) nil))))
+      (assert-ok "p2-sub1b-worker-up" (pidp wp1b))
+      (if (pidp wp1b)
+        (progn
+          (monitor wp1b)
+          (monitor sub1b)
+          (spawn (lambda () (sup/exit-actor sub1b 'shutdown)) nil)
+          (let ((sd1b (recv-match ((list 'down p r) :when (equal p sub1b) r) ((:after 3000) 'to)))
+                (wd1b (recv-match ((list 'down p r) :when (equal p wp1b) r) ((:after 3000) 'to)))
+                (st1b (recv-match ((list 'sup-stopped p) :when (equal p sub1b) 'ok) ((:after 2000) 'to))))
+            (assert-ok "p2-xactor-shutdown-sub" (eq sd1b 'normal))
+            (assert-ok "p2-xactor-shutdown-child" (eq wd1b 'error))
+            (assert-ok "p2-xactor-shutdown-stopped" (eq st1b 'ok))))
+        nil))
+    ;; 2c. Linked parent crash shuts down nested supervisor ('error) and grandchild ('error).
+    (let* ((holder (spawn nested-sup-holder (list me)))
+           (sub2 (recv-match ((list 'sub-sup p) p) ((:after 3000) nil)))
+           (gp (recv-match ((list 'up 'grand p) p) ((:after 3000) nil))))
+      (assert-ok "p2-nested-up" (and (pidp sub2) (pidp gp)))
+      (if (and (pidp sub2) (pidp gp))
+        (progn
+          (monitor sub2)
+          (monitor gp)
+          (send holder 'die)
+          (let ((sd2 (recv-match ((list 'down p r) :when (equal p sub2) r) ((:after 3000) 'to)))
+                (gd (recv-match ((list 'down p r) :when (equal p gp) r) ((:after 3000) 'to))))
+            (assert-ok "p2-parent-crash-sub-exited" (eq sd2 'error))
+            (assert-ok "p2-parent-crash-grand-killed" (eq gd 'error))))
+        nil))
+    ;; 2d. MED-1 regression: one-for-all supervisor with one child parked in 20s TCP read inside xa-try
+    ;;     restarts in < 1500ms (never 5000ms) with the old I/O child already dead before respawn.
+    (let ((lp (net/acr-tcp-listen-opt 0)))
+      (assert-ok "p2-io-listen" (not (null lp)))
+      (if (null lp)
+        nil
+        (let* ((lfd (car lp))
+               (cfd (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 3000))
+               (sfd (net/acr-tcp-accept-opt lfd 3000)))
+          (assert-ok "p2-io-pair" (and (not (null cfd)) (not (null sfd))))
+          (if (and (not (null cfd)) (not (null sfd)))
+            (let* ((sub3 (sup/start-supervisor-opts 'one-for-all
+                           (list (list 'io-kid sup-io-worker (list me cfd))
+                                 (list 'boom-kid sup-worker (list me 'boom-kid)))
+                           5 60))
+                   (_r3 (recv-match ((list 'sup-ready p _) :when (equal p sub3) 'ok) ((:after 3000) 'to)))
+                   (io-old (recv-match ((list 'up 'io-kid p) p) ((:after 3000) nil)))
+                   (bm-old (recv-match ((list 'up 'boom-kid p) p) ((:after 3000) nil))))
+              (assert-ok "p2-med1-kids-up" (and (pidp io-old) (pidp bm-old)))
+              (sleep-ms 50)
+              (let ((t0 (sys-time-ns)))
+                (if (pidp bm-old) (send bm-old 'crash) nil)
+                (let* ((restarted (recv-match
+                                    ((list 'children-restarted 'one-for-all 'boom-kid _ _ _) t)
+                                    ('io-kid-swallowed nil)
+                                    ((:after 3000) nil)))
+                       (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+                  (assert-ok "p2-med1-fast-restart" (and restarted (fx< ms 1500)))
+                  (if (pidp io-old)
+                    (assert-ok "p2-med1-old-io-dead" (already-dead-p io-old))
+                    nil)))
+              (send sub3 'stop)
+              (assert-ok "p2-med1-stop"
+                (eq (recv-match ((list 'sup-stopped p) :when (equal p sub3) 'ok) ((:after 3000) 'to)) 'ok))
+              (net/acr-tcp-close cfd)
+              (net/acr-tcp-close sfd))
+            nil)
+          (net/acr-tcp-close lfd)))))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Phase 3: lib/acr_net.aln DNS timeout-ms clamp
+;; ---------------------------------------------------------------------------
+
+;; Phase 3: verify huge timeout-ms (2e12) does not wrap fixnum deadline to negative and return nil in 0ms.
+(def- phase-3-dns () -> bool (!io !actors)
+  (let ((me (self))
+        (sp (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (assert-ok "p3-udp-bind" (not (null sp)))
+    (if (null sp)
+      nil
+      (let* ((sfd (car sp))
+             (port (cdr sp))
+             (q (spawn (lambda ()
+                         (let ((r (net/acr-dns-query-server "example.com" "127.0.0.1" port 1 2000000000000)))
+                           (send me (list 'dns-early r))))
+                       nil))
+             (got (recv-match
+                    ((list 'dns-early _) 'early-wrap)
+                    ((:after 100) 'waiting))))
+        (sup/exit-actor q 'kill)
+        (net/acr-udp-close sfd)
+        (assert-ok "p3-dns-huge-tmo-no-wrap" (eq got 'waiting)))))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Phase 4: lib/acr_http.aln Server & Client hardening (strict-typed)
+;; ---------------------------------------------------------------------------
+
+;; Single-shot mock TCP server sending raw response wire bytes then closing.
+(def- mock-http-once ((resp-wire str) (parent pid)) -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      nil
+      (let ((lfd (car lp))
+            (port (cdr lp)))
+        (send parent (list 'mock-port port))
+        (let ((cfd (net/acr-tcp-accept-opt lfd 3000)))
+          (if (not (null cfd))
+            (progn
+              (net/acr-tcp-read-opt cfd 4096 2000)
+              (net/acr-tcp-write-opt cfd resp-wire 2000)
+              (net/acr-tcp-close cfd))
+            nil)
+          (net/acr-tcp-close lfd)
+          t)))))
+
+;; Handler returning plain-text "pong".
+(def- (h-ping v w) ((req (map sym v))) -> (map sym w)
+  (http/acr-http-text 200 "pong"))
+
+;; Handler echoing the request body.
+(def- (h-echo v w) ((req0 (map sym v))) -> (map sym w)
+  (let ((req (if (fx= 0 1) 'req req0)))
+    (http/acr-http-text 200 (get req ':body))))
+
+;; Streaming handler used to verify HEAD suppresses chunked framing and body bytes.
+(def- (h-head-stream v w) ((req (map sym v))) -> (map sym w) (!io !actors)
+  (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
+    (http/acr-http-stream-chunk st "FORBIDDEN_HEAD_BODY")
+    (http/acr-http-stream-end st)))
+
+;; Handler returning an out-of-range status code (9999) to verify normalization to 500.
+(def- (h-bad-status v w) ((req (map sym v))) -> (map sym w)
+  (http/acr-http-response 9999 (map) "hi"))
+
+;; Handler returning invalid non-token header names and a CTL byte (VT=11) in a valid header value.
+(def- (h-bad-hdrname v w) ((req (map sym v))) -> (map sym w)
+  (http/acr-http-response 200
+    (map "Bad Name" "1" "X:Injected" "2" "" "3" "x-good" (cat "ok" (bytes-byte 11) "v"))
+    "hi"))
+
+;; Phase 4: verify all HTTP/1.1 server & client hardening fixes.
+(def- phase-4-http () -> bool (!io !actors !dyn)
+  (let* ((handler
+           (http/acr-http-router
+             (list
+               (list "GET" "/ping" h-ping)
+               (list "POST" "/echo" h-echo)
+               (list "HEAD" "/stream" h-head-stream)
+               (list "GET" "/badstatus" h-bad-status)
+               (list "GET" "/badhdrname" h-bad-hdrname))))
+         (srv (http/acr-http-start 0 handler
+                (map ':read-timeout-ms 400 ':write-timeout-ms 2000 ':max-header-bytes 256 ':max-body-bytes 16)))
+         (port (http/acr-http-port srv)))
+    ;; 4a. Strict chunked trailers (colon-less and obs-fold rejected with 400; valid trailer + pipeline ok).
+    (let ((r-tr1 (raw-exch port
+                   "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nGET /evil HTTP/1.1\r\n\r\n"
+                   2000))
+          (r-tr2 (raw-exch port
+                   "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n folded: 1\r\n\r\n"
+                   2000))
+          (r-tr3 (raw-exch port
+                   "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Check: ok\r\n\r\nGET /ping HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+                   2000)))
+      (assert-ok "p4-trailer-nocolon-400" (prefix-p (first-line r-tr1) "HTTP/1.1 400"))
+      (assert-ok "p4-trailer-obsfold-400" (prefix-p (first-line r-tr2) "HTTP/1.1 400"))
+      (assert-ok "p4-trailer-valid-pipeline"
+        (and (prefix-p r-tr3 "HTTP/1.1 200")
+             (fx>= (string-find r-tr3 "helloHTTP/1.1 200 OK" 0) 0)
+             (fx>= (string-find r-tr3 "\r\n\r\npong" 0) 0))))
+    ;; 4b. Expect: 100-continue succeeds; Expect: 100-continue with >max-body gets 413; Expect: foo gets 417.
+    (let ((fd100 (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+      (assert-ok "p4-expect-connect" (not (null fd100)))
+      (if (null fd100)
+        nil
+        (let* ((_w100 (net/acr-tcp-write-opt fd100
+                        "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n" 2000))
+               (interim (net/acr-tcp-read-opt fd100 1024 1000))
+               (_wb (net/acr-tcp-write-opt fd100 "hello" 2000))
+               (final (cdr (read-all fd100 "" 2000))))
+          (net/acr-tcp-close fd100)
+          (assert-ok "p4-expect-100-interim" (and (not (null interim)) (equal interim "HTTP/1.1 100 Continue\r\n\r\n")))
+          (assert-ok "p4-expect-100-final"
+            (and (prefix-p final "HTTP/1.1 200") (fx>= (string-find final "\r\n\r\nhello" 0) 0))))))
+    (let ((r-e413 (raw-exch port
+                    "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n" 2000))
+          (r-e417 (raw-exch port
+                    "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: unknown-ext\r\nConnection: close\r\n\r\nhello" 2000)))
+      (assert-ok "p4-expect-oversize-413-no-100" (prefix-p (first-line r-e413) "HTTP/1.1 413"))
+      (assert-ok "p4-expect-unsupported-417" (prefix-p (first-line r-e417) "HTTP/1.1 417")))
+    ;; 4c. LOW-1 regression: Slowloris headers AND slow body upload past 400ms read-timeout-ms BOTH get 408!
+    (let ((fds (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+      (assert-ok "p4-slow-hdr-connect" (not (null fds)))
+      (if (null fds)
+        nil
+        (progn
+          (net/acr-tcp-write-opt fds "GET /ping HTTP/1.1\r\n" 2000)
+          (sleep-ms 250)
+          (net/acr-tcp-write-opt fds "Host: a\r\n" 2000)
+          (sleep-ms 250)
+          (net/acr-tcp-write-opt fds "Connection: close\r\n\r\n" 2000)
+          (let ((rs (cdr (read-all fds "" 1500))))
+            (net/acr-tcp-close fds)
+            (assert-ok "p4-slowloris-hdr-408" (prefix-p (first-line rs) "HTTP/1.1 408"))))))
+    (let ((fdb (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+      (assert-ok "p4-slow-body-connect" (not (null fdb)))
+      (if (null fdb)
+        nil
+        (progn
+          (net/acr-tcp-write-opt fdb "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\nConnection: close\r\n\r\n" 2000)
+          (sleep-ms 250)
+          (net/acr-tcp-write-opt fdb "abc" 2000)
+          (sleep-ms 250)
+          (net/acr-tcp-write-opt fdb "def" 2000)
+          (let ((rb (cdr (read-all fdb "" 1500))))
+            (net/acr-tcp-close fdb)
+            (assert-ok "p4-slow-body-408" (prefix-p (first-line rb) "HTTP/1.1 408"))))))
+    ;; 4d. HTTP/1.1 Host validation (missing/dup rejected 400; HTTP/1.0 without Host accepted 200).
+    (let ((r-nohost (raw-exch port "GET /ping HTTP/1.1\r\nConnection: close\r\n\r\n" 2000))
+          (r-duphost (raw-exch port "GET /ping HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: close\r\n\r\n" 2000))
+          (r-h10 (raw-exch port "GET /ping HTTP/1.0\r\n\r\n" 2000)))
+      (assert-ok "p4-missing-host-400" (prefix-p (first-line r-nohost) "HTTP/1.1 400"))
+      (assert-ok "p4-dup-host-400" (prefix-p (first-line r-duphost) "HTTP/1.1 400"))
+      (assert-ok "p4-http10-no-host-200" (prefix-p (first-line r-h10) "HTTP/1.1 200")))
+    ;; 4e. Out-of-range status normalized, bad header names dropped, CTL stripped, HEAD stream bodiless.
+    (let ((r-st (raw-exch port "GET /badstatus HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n" 2000))
+          (r-hn (raw-exch port "GET /badhdrname HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n" 2000))
+          (r-hs (raw-exch port
+                  "HEAD /stream HTTP/1.1\r\nHost: a\r\n\r\nGET /ping HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+                  2000)))
+      (assert-ok "p4-bad-status-500" (prefix-p (first-line r-st) "HTTP/1.1 500"))
+      (assert-ok "p4-bad-hdr-skipped"
+        (and (fx< (string-find r-hn "Bad Name:" 0) 0)
+             (fx< (string-find r-hn "X:Injected:" 0) 0)
+             (fx>= (string-find r-hn "x-good: okv\r\n" 0) 0)))
+      (assert-ok "p4-head-stream-bodiless-pipeline"
+        (and (fx< (string-find r-hs "FORBIDDEN_HEAD_BODY" 0) 0)
+             (fx< (string-find r-hs "transfer-encoding: chunked" 0) 0)
+             (fx>= (string-find r-hs "\r\n\r\nHTTP/1.1 200 OK" 0) 0)
+             (fx>= (string-find r-hs "\r\n\r\npong" 0) 0))))
+    ;; 4f. Client rejects bare LF in response headers.
+    (let ((me (self)))
+      (spawn mock-http-once (list "HTTP/1.1 200 OK\r\nX-Bad: 1\nX-Two: 2\r\nContent-Length: 2\r\n\r\nok" me))
+      (let* ((mp (recv-match ((list 'mock-port p) p) ((:after 2000) 0)))
+             (c (http/acr-http-get "127.0.0.1" mp "/")))
+        (assert-ok "p4-client-reject-bare-lf" (null c))))
+    (http/acr-http-stop srv))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Phase 5: Selective recv-match stress (10k messages + guard-throw stash FIFO)
+;; ---------------------------------------------------------------------------
+
+;; Send n noise messages followed by (sender-done sid) to target.
+(def- stress-sender ((target pid) (sid i64) (i i64) (n i64)) -> sym !actors
+  (if (fx>= i n)
+    (progn (send target (list 'sender-done sid)) 'done)
+    (progn
+      (send target (list 'noise sid i (cat "p-" (str sid) "-" (str i))))
+      (stress-sender target sid (fx+ i 1) n))))
+
+;; Selectively receive rem (sender-done sid) messages across thousands of queued noise messages.
+(def- await-sender-dones ((rem i64)) -> bool !actors
+  (if (fx<= rem 0)
+    t
+    (let ((r (recv-match
+               ((list 'sender-done sid) sid)
+               ((:after 15000) -1))))
+      (if (fx< r 0) nil (await-sender-dones (fx- rem 1))))))
+
+;; Drain exactly rem queued messages, returning the count drained.
+(def- drain-exact ((rem i64) (acc i64)) -> i64 !actors
+  (if (fx<= rem 0)
+    acc
+    (progn
+      (recv)
+      (drain-exact (fx- rem 1) (fx+ acc 1)))))
+
+;; Phase 5: verify 10k queued messages + 4 concurrent senders + :when guard error stash FIFO in a clean actor.
+(def- phase-5-recv-stress () -> bool (!io !actors !try)
+  (let* ((top (self))
+         (worker
+           (spawn
+             (lambda ()
+               (let ((me (self)))
+                 ;; 5a. :when guard throwing preserves skipped + current + remaining stash in FIFO order.
+                 (send me (list 'k 1 "one"))
+                 (send me (list 'k 2 "two"))
+                 (send me (list 'k 3 "three"))
+                 (let ((r1 (xa-try (lambda ()
+                                     (recv-match
+                                       ((list 'k n s) :when (if (fx= n 2) (error "t31-guard-boom") nil) s)
+                                       ((:after 500) 'to))))))
+                   (assert-ok "p5-guard-throw-caught" (and (vecp r1) (eq (at r1 0) 'err)))
+                   (assert-ok "p5-guard-throw-fifo-1" (equal (recv) (list 'k 1 "one")))
+                   (assert-ok "p5-guard-throw-fifo-2" (equal (recv) (list 'k 2 "two")))
+                   (assert-ok "p5-guard-throw-fifo-3" (equal (recv) (list 'k 3 "three"))))
+                 ;; 5b. 4 concurrent senders x 2500 noise messages = 10,000 queued messages + selective recv-match.
+                 (spawn stress-sender (list me 0 0 2500))
+                 (spawn stress-sender (list me 1 0 2500))
+                 (spawn stress-sender (list me 2 0 2500))
+                 (spawn stress-sender (list me 3 0 2500))
+                 (assert-ok "p5-10k-dones" (await-sender-dones 4))
+                 (assert-ok "p5-10k-drained" (fx= (drain-exact 10000 0) 10000))
+                 (send top 'p5-done)))
+             nil))
+         (_m (monitor worker))
+         (res (recv-match
+                ('p5-done 'ok)
+                ((list 'down p reason) :when (equal p worker) reason)
+                ((:after 20000) 'timeout))))
+    (assert-ok "p5-worker-ok" (eq res 'ok)))
+  t)
+
+;; Entry point executing all 5 Neon-4 R21 ACR audit regression phases.
+(def xa-cli-main () -> i64 (!io !actors !dyn !try)
+  (phase-1-kills-and-links)
+  (phase-2-supervisor)
+  (phase-3-dns)
+  (phase-4-http)
+  (phase-5-recv-stress)
+  (print "PASS t31_acr_r21_audit_regress: kills=ok links=ok sup=ok dns=ok http=ok recv10k=ok")
+  0)

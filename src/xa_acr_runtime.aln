@@ -902,9 +902,11 @@
                         (sys-void futex (+ w 32) 128 wseq_s 0 0 0))
                       (store-rel i64 (i64->ptr w) 176 0)
                       (continue))))))
-            ;; Refill reduction budget and context-switch into the green actor.
+            ;; Refill reduction budget (0 if forced exit is already pending) and context-switch into the green actor.
             (let* ((atc i64 (load i64 (i64->ptr act) 32))
-                   (budget i64 (load-acq i64 (i64->ptr (sym-addr "acr_slice_budget")) 0)))
+                   (budget i64 (if (== (load-acq i64 (i64->ptr act) 192) 2)
+                                 0
+                                 (load-acq i64 (i64->ptr (sym-addr "acr_slice_budget")) 0))))
               (store i64 (i64->ptr (+ atc 122880)) 0 budget)
               (store i64 (i64->ptr (+ atc 122912)) 0 0)
               (store i64 (i64->ptr (+ atc 122928)) 0 0)
@@ -1284,6 +1286,24 @@
         (call-void "rt_sb_longjmp" (nil))
         (ret)))
 
+    ;; Unconditionally terminate the current green actor on a forced exit signal, bypassing any active
+    ;; user xa-try or sandbox boundary so kill and linked abnormal exits cannot be caught and swallowed.
+    (routine "rt_acr_force_die" () -> ()
+      (attrs noguard noreturn)
+      (let ((tc i64 (tc-load base)))
+        (if (!= (load i64 (i64->ptr (+ tc 63392)) 0) 0)
+          (tailcall "rt_acr_actor_catch" (data "acr_d_msg_killed")))
+        (tailcall "rt_fatal_str" (data "acr_d_msg_killed"))))
+
+    ;; Terminate the current green actor immediately if a forced exit (act+192 == 2) is pending.
+    ;; Call only after releasing any borrowed fd refs, locks, or temporary buffers.
+    (routine "rt_acr_check_force_exit" () -> ()
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base))
+             (act i64 (load i64 (i64->ptr (+ tc 122888)) 0)))
+        (if (and (!= act 0) (== (load-acq i64 (i64->ptr act) 192) 2))
+          (tailcall "rt_acr_force_die"))))
+
     ;; Inner thunk run under rt_b_xa_try: saves unwind record in TC+122920, decodes spawn args,
     ;; invokes user actor function, and reclaims/rewinds heap before returning to rt_b_xa_try.
     (routine "rt_acr_apply_list_entry" () -> (val)
@@ -1299,6 +1319,10 @@
         (store i64 (i64->ptr (+ tc0 122920)) 0 (ptr->i64 sv))
         (store i64 (i64->ptr (+ tc0 63392)) 0 (sym-addr "rt_acr_actor_catch"))
         (tc-store sandbox 0)
+        (if (== (load-acq i64 (i64->ptr act) 192) 2)
+          (progn
+            (call-void "rt_acr_force_die")
+            (ret (nil))))
         (let* ((fn val (load val (i64->ptr act) 104))
                (amsg i64 (load i64 (i64->ptr act) 112)))
           (store val (i64->ptr act) 104 (nil))
@@ -1409,7 +1433,7 @@
             (ret)))
         (if (== (load-acq i64 (i64->ptr act) 192) 2)
           (progn
-            (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+            (call-void "rt_acr_force_die")
             (ret)))
         (let* ((w i64 (load i64 (i64->ptr (+ tc 122896)) 0))
                (sched_rsp i64 (load i64 (i64->ptr w) 40))
@@ -1435,7 +1459,7 @@
           (while (== 1 1)
             (if (and (!= is_green 0) (== (load-acq i64 (i64->ptr act) 192) 2))
               (progn
-                (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                (call-void "rt_acr_force_die")
                 (ret (nil) 0)))
             (let ((mlk i64 (+ act 64))
                   (m i64 0)
@@ -1955,6 +1979,8 @@
       (list "rt_acr_ensure_sched" nil nil)
       (list "rt_acr_reclaim_heap_keep_rb" (list "i64") nil)
       (list "rt_acr_actor_catch" (list "val") nil)
+      (list "rt_acr_force_die" nil nil)
+      (list "rt_acr_check_force_exit" nil nil)
       (list "rt_acr_apply_list_entry" nil (list "val"))
       (list "rt_acr_actor_entry" nil nil)
       (list "rt_acr_poll_slow" nil nil)

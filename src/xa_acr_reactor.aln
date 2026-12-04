@@ -962,7 +962,10 @@
               (break))
             (call-void "rt_acr_reactor_del_fd" lfd)
             (sys-void close lfd)
-            (if (< cfd 0) (ret (nil)))
+            (if (< cfd 0)
+              (progn
+                (call-void "rt_acr_check_force_exit")
+                (ret (nil))))
             (tailcall "rt_w1s_ux_fd_publish" cfd)))))
 
     ;; Shared non-blocking green-actor line reader for unix-read-line and unix-read-line-bounded.
@@ -1084,6 +1087,7 @@
                     (store i64 (i64->ptr (+ tc 88)) 0 0)
                     (store i64 (i64->ptr (+ tc 312)) 0 0)
                     (sys-void munmap buf cap)
+                    (call-void "rt_acr_check_force_exit")
                     (ret (nil))))
                 (if (and (> n 0) (== (zext i64 (load i8 (i64->ptr buf) (- n 1))) 13))
                   (set! n (- n 1)))
@@ -1157,6 +1161,7 @@
                   (set! off (+ off rc))))
               (call-void "rt_acr_reactor_del_fd" fd)
               (sys-void close fd)
+              (if (== ok 0) (call-void "rt_acr_check_force_exit"))
               (ret (if (!= ok 0) (true) (nil))))))))
 
     ;; Non-blocking green-actor wrapper for (unix-write h s).
@@ -1502,7 +1507,10 @@
               (if (and (> tmo_ms 0) (< wdl 0)) (break))
               (if (<= (call "rt_acr_reactor_wait_fd_dl" lfd 1 wdl (+ lh 1)) 0) (break))))
           (call-void "rt_acr_tcp_fd_put" lh)
-          (if (< cfd 0) (ret (nil)))
+          (if (< cfd 0)
+            (progn
+              (call-void "rt_acr_check_force_exit")
+              (ret (nil))))
           (let ((one_i i64 (ptr->i64 (alloca 8))))
             (store i32 (i64->ptr one_i) 0 (trunc i32 1))
             (sys-void setsockopt cfd 6 1 one_i 4)
@@ -1553,7 +1561,7 @@
                   (if (or (== rc -115) (== rc -114) (== rc -4))
                     (progn
                       (if (== (call "rt_acr_connect_wait" fd tmo_ms deadline) 0)
-                        (progn (sys-void close fd) (ret (nil))))
+                        (progn (sys-void close fd) (call-void "rt_acr_check_force_exit") (ret (nil))))
                       (tailcall "rt_acr_tcp_fd_publish" fd)))
                   (sys-void close fd)
                   (ret (nil)))))))))
@@ -1606,6 +1614,7 @@
               (if (<= rc 0)
                 (progn
                   (if (> mcap 0) (sys-void munmap buf mcap))
+                  (if (< rc 0) (call-void "rt_acr_check_force_exit"))
                   (ret (if (== rc 0) (data "acr_d_reactor_empty") (nil)))))
               (let ((out val (call "rt_w1s_str_from_buf" buf rc)))
                 (if (> mcap 0) (sys-void munmap buf mcap))
@@ -1649,6 +1658,7 @@
               (if (<= rc 0) (progn (set! ok 0) (break)))
               (set! off (+ off rc))))
           (call-void "rt_acr_tcp_fd_put" th)
+          (if (== ok 0) (call-void "rt_acr_check_force_exit"))
           (ret (if (!= ok 0) (fix-word (shl off 3)) (nil))))))
 
     ;; Close an owned TCP/UDP handle: mark it CLOSING, wake reactor waiters parked under it, and shut
@@ -1938,7 +1948,7 @@
                   (if (or (== rc -115) (== rc -114) (== rc -4))
                     (progn
                       (if (== (call "rt_acr_connect_wait" fd tmo_ms deadline) 0)
-                        (progn (sys-void close fd) (ret (nil))))
+                        (progn (sys-void close fd) (call-void "rt_acr_check_force_exit") (ret (nil))))
                       (tailcall "rt_acr_tcp_fd_publish" fd)))
                   (sys-void close fd)
                   (ret (nil)))))))))
@@ -2063,6 +2073,7 @@
                   (if (and (> tmo_ms 0) (< wdl 0)) (break))
                   (if (<= (call "rt_acr_reactor_wait_fd_dl" fd 4 wdl (+ th 1)) 0) (break))))
               (call-void "rt_acr_tcp_fd_put" th)
+              (if (< rc 0) (call-void "rt_acr_check_force_exit"))
               (ret (if (< rc 0) (nil) (fix-word (shl rc 3)))))))))
 
     ;; Non-blocking UDP recvfrom retrying EAGAIN via epoll EPOLLIN.
@@ -2114,6 +2125,7 @@
               (if (< rc 0)
                 (progn
                   (if (> mcap 0) (sys-void munmap buf mcap))
+                  (call-void "rt_acr_check_force_exit")
                   (ret (nil))))
               (let ((payload val (if (== rc 0)
                                    (data "acr_d_reactor_empty")
@@ -3410,6 +3422,7 @@
     (xa-sb-put "rt_acr_current_actor" (list "i64"))
     (xa-sb-put "rt_acr_park_wait_io" nil)
     (xa-sb-put "rt_acr_wake_from_io" nil)
+    (xa-sb-put "rt_acr_check_force_exit" nil)
     (xa-sb-put "rt_acr_desc_release" nil)
     (xa-sb-put "rt_acr_ctx_switch" nil)
     (xa-sb-put "rt_acr_tbl_lookup" (list "i64"))

@@ -205,6 +205,10 @@
                 (reason (nth 2 msg))
                 (entry (if (pidp dead-pid) (sup-find-child children dead-pid) nil)))
            (cond
+             ((and (pidp dead-pid) (null entry) (eq reason 'shutdown))
+              (sup-kill-all (reverse children))
+              (send parent (list 'sup-stopped (self)))
+              'stopped)
              ((and (pidp dead-pid) (equal dead-pid parent))
               (sup-kill-all (reverse children))
               (if (eq reason 'normal)

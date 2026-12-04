@@ -499,6 +499,7 @@
                                     "t28_acr_tls_ca_p256"
                                     "t29_acr_ws_https"
                                     "t30_acr_dist_v2"
+                                    "t31_acr_r21_audit_regress"
                                     "t_huntlib_supervisor"
                                     "t_huntlib_net_dns"
                                     "t_huntlib_tls"

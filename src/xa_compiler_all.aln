@@ -168610,8 +168610,9 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                 (progn
                   (if (and (== target self_act) (>= (load-acq i64 (i64->ptr target) 8) 0))
                     (progn
+                      (store-rel i64 (i64->ptr target) 192 2)
                       (call-void "rt_acr_desc_release" target)
-                      (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                      (call-void "rt_acr_force_die")
                       (ret (true))))
                   (call-void "rt_acr_otp_force_exit" target)
                   (call-void "rt_acr_desc_release" target)
@@ -168623,8 +168624,9 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                       (progn
                         (if (and (== target self_act) (>= (load-acq i64 (i64->ptr target) 8) 0))
                           (progn
+                            (store-rel i64 (i64->ptr target) 192 2)
                             (call-void "rt_acr_desc_release" target)
-                            (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                            (call-void "rt_acr_force_die")
                             (ret (true))))
                         (call-void "rt_acr_otp_force_exit" target)))
                     (call-void "rt_acr_desc_release" target)
@@ -168649,8 +168651,9 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                             (progn
                               (call-void "rt_w2p_msg_free" enc)
                               (set! enc 0)
+                              (store-rel i64 (i64->ptr dst) 192 2)
                               (call-void "rt_acr_desc_release" dst)
-                              (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                              (call-void "rt_acr_force_die")
                               (ret (true)))
                             (call-void "rt_acr_otp_force_exit" dst))))
                       (call-void "rt_acr_desc_release" dst)))
@@ -170154,9 +170157,11 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                         (sys-void futex (+ w 32) 128 wseq_s 0 0 0))
                       (store-rel i64 (i64->ptr w) 176 0)
                       (continue))))))
-            ;; Refill reduction budget and context-switch into the green actor.
+            ;; Refill reduction budget (0 if forced exit is already pending) and context-switch into the green actor.
             (let* ((atc i64 (load i64 (i64->ptr act) 32))
-                   (budget i64 (load-acq i64 (i64->ptr (sym-addr "acr_slice_budget")) 0)))
+                   (budget i64 (if (== (load-acq i64 (i64->ptr act) 192) 2)
+                                 0
+                                 (load-acq i64 (i64->ptr (sym-addr "acr_slice_budget")) 0))))
               (store i64 (i64->ptr (+ atc 122880)) 0 budget)
               (store i64 (i64->ptr (+ atc 122912)) 0 0)
               (store i64 (i64->ptr (+ atc 122928)) 0 0)
@@ -170536,6 +170541,24 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (call-void "rt_sb_longjmp" (nil))
         (ret)))
 
+    ;; Unconditionally terminate the current green actor on a forced exit signal, bypassing any active
+    ;; user xa-try or sandbox boundary so kill and linked abnormal exits cannot be caught and swallowed.
+    (routine "rt_acr_force_die" () -> ()
+      (attrs noguard noreturn)
+      (let ((tc i64 (tc-load base)))
+        (if (!= (load i64 (i64->ptr (+ tc 63392)) 0) 0)
+          (tailcall "rt_acr_actor_catch" (data "acr_d_msg_killed")))
+        (tailcall "rt_fatal_str" (data "acr_d_msg_killed"))))
+
+    ;; Terminate the current green actor immediately if a forced exit (act+192 == 2) is pending.
+    ;; Call only after releasing any borrowed fd refs, locks, or temporary buffers.
+    (routine "rt_acr_check_force_exit" () -> ()
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base))
+             (act i64 (load i64 (i64->ptr (+ tc 122888)) 0)))
+        (if (and (!= act 0) (== (load-acq i64 (i64->ptr act) 192) 2))
+          (tailcall "rt_acr_force_die"))))
+
     ;; Inner thunk run under rt_b_xa_try: saves unwind record in TC+122920, decodes spawn args,
     ;; invokes user actor function, and reclaims/rewinds heap before returning to rt_b_xa_try.
     (routine "rt_acr_apply_list_entry" () -> (val)
@@ -170551,6 +170574,10 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (store i64 (i64->ptr (+ tc0 122920)) 0 (ptr->i64 sv))
         (store i64 (i64->ptr (+ tc0 63392)) 0 (sym-addr "rt_acr_actor_catch"))
         (tc-store sandbox 0)
+        (if (== (load-acq i64 (i64->ptr act) 192) 2)
+          (progn
+            (call-void "rt_acr_force_die")
+            (ret (nil))))
         (let* ((fn val (load val (i64->ptr act) 104))
                (amsg i64 (load i64 (i64->ptr act) 112)))
           (store val (i64->ptr act) 104 (nil))
@@ -170661,7 +170688,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
             (ret)))
         (if (== (load-acq i64 (i64->ptr act) 192) 2)
           (progn
-            (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+            (call-void "rt_acr_force_die")
             (ret)))
         (let* ((w i64 (load i64 (i64->ptr (+ tc 122896)) 0))
                (sched_rsp i64 (load i64 (i64->ptr w) 40))
@@ -170687,7 +170714,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
           (while (== 1 1)
             (if (and (!= is_green 0) (== (load-acq i64 (i64->ptr act) 192) 2))
               (progn
-                (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                (call-void "rt_acr_force_die")
                 (ret (nil) 0)))
             (let ((mlk i64 (+ act 64))
                   (m i64 0)
@@ -171207,6 +171234,8 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (list "rt_acr_ensure_sched" nil nil)
       (list "rt_acr_reclaim_heap_keep_rb" (list "i64") nil)
       (list "rt_acr_actor_catch" (list "val") nil)
+      (list "rt_acr_force_die" nil nil)
+      (list "rt_acr_check_force_exit" nil nil)
       (list "rt_acr_apply_list_entry" nil (list "val"))
       (list "rt_acr_actor_entry" nil nil)
       (list "rt_acr_poll_slow" nil nil)
@@ -174388,7 +174417,10 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (break))
             (call-void "rt_acr_reactor_del_fd" lfd)
             (sys-void close lfd)
-            (if (< cfd 0) (ret (nil)))
+            (if (< cfd 0)
+              (progn
+                (call-void "rt_acr_check_force_exit")
+                (ret (nil))))
             (tailcall "rt_w1s_ux_fd_publish" cfd)))))
 
     ;; Shared non-blocking green-actor line reader for unix-read-line and unix-read-line-bounded.
@@ -174510,6 +174542,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                     (store i64 (i64->ptr (+ tc 88)) 0 0)
                     (store i64 (i64->ptr (+ tc 312)) 0 0)
                     (sys-void munmap buf cap)
+                    (call-void "rt_acr_check_force_exit")
                     (ret (nil))))
                 (if (and (> n 0) (== (zext i64 (load i8 (i64->ptr buf) (- n 1))) 13))
                   (set! n (- n 1)))
@@ -174583,6 +174616,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                   (set! off (+ off rc))))
               (call-void "rt_acr_reactor_del_fd" fd)
               (sys-void close fd)
+              (if (== ok 0) (call-void "rt_acr_check_force_exit"))
               (ret (if (!= ok 0) (true) (nil))))))))
 
     ;; Non-blocking green-actor wrapper for (unix-write h s).
@@ -174928,7 +174962,10 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (if (and (> tmo_ms 0) (< wdl 0)) (break))
               (if (<= (call "rt_acr_reactor_wait_fd_dl" lfd 1 wdl (+ lh 1)) 0) (break))))
           (call-void "rt_acr_tcp_fd_put" lh)
-          (if (< cfd 0) (ret (nil)))
+          (if (< cfd 0)
+            (progn
+              (call-void "rt_acr_check_force_exit")
+              (ret (nil))))
           (let ((one_i i64 (ptr->i64 (alloca 8))))
             (store i32 (i64->ptr one_i) 0 (trunc i32 1))
             (sys-void setsockopt cfd 6 1 one_i 4)
@@ -174979,7 +175016,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                   (if (or (== rc -115) (== rc -114) (== rc -4))
                     (progn
                       (if (== (call "rt_acr_connect_wait" fd tmo_ms deadline) 0)
-                        (progn (sys-void close fd) (ret (nil))))
+                        (progn (sys-void close fd) (call-void "rt_acr_check_force_exit") (ret (nil))))
                       (tailcall "rt_acr_tcp_fd_publish" fd)))
                   (sys-void close fd)
                   (ret (nil)))))))))
@@ -175032,6 +175069,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (if (<= rc 0)
                 (progn
                   (if (> mcap 0) (sys-void munmap buf mcap))
+                  (if (< rc 0) (call-void "rt_acr_check_force_exit"))
                   (ret (if (== rc 0) (data "acr_d_reactor_empty") (nil)))))
               (let ((out val (call "rt_w1s_str_from_buf" buf rc)))
                 (if (> mcap 0) (sys-void munmap buf mcap))
@@ -175075,6 +175113,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (if (<= rc 0) (progn (set! ok 0) (break)))
               (set! off (+ off rc))))
           (call-void "rt_acr_tcp_fd_put" th)
+          (if (== ok 0) (call-void "rt_acr_check_force_exit"))
           (ret (if (!= ok 0) (fix-word (shl off 3)) (nil))))))
 
     ;; Close an owned TCP/UDP handle: mark it CLOSING, wake reactor waiters parked under it, and shut
@@ -175364,7 +175403,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                   (if (or (== rc -115) (== rc -114) (== rc -4))
                     (progn
                       (if (== (call "rt_acr_connect_wait" fd tmo_ms deadline) 0)
-                        (progn (sys-void close fd) (ret (nil))))
+                        (progn (sys-void close fd) (call-void "rt_acr_check_force_exit") (ret (nil))))
                       (tailcall "rt_acr_tcp_fd_publish" fd)))
                   (sys-void close fd)
                   (ret (nil)))))))))
@@ -175489,6 +175528,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                   (if (and (> tmo_ms 0) (< wdl 0)) (break))
                   (if (<= (call "rt_acr_reactor_wait_fd_dl" fd 4 wdl (+ th 1)) 0) (break))))
               (call-void "rt_acr_tcp_fd_put" th)
+              (if (< rc 0) (call-void "rt_acr_check_force_exit"))
               (ret (if (< rc 0) (nil) (fix-word (shl rc 3)))))))))
 
     ;; Non-blocking UDP recvfrom retrying EAGAIN via epoll EPOLLIN.
@@ -175540,6 +175580,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (if (< rc 0)
                 (progn
                   (if (> mcap 0) (sys-void munmap buf mcap))
+                  (call-void "rt_acr_check_force_exit")
                   (ret (nil))))
               (let ((payload val (if (== rc 0)
                                    (data "acr_d_reactor_empty")
@@ -176836,6 +176877,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     (xa-sb-put "rt_acr_current_actor" (list "i64"))
     (xa-sb-put "rt_acr_park_wait_io" nil)
     (xa-sb-put "rt_acr_wake_from_io" nil)
+    (xa-sb-put "rt_acr_check_force_exit" nil)
     (xa-sb-put "rt_acr_desc_release" nil)
     (xa-sb-put "rt_acr_ctx_switch" nil)
     (xa-sb-put "rt_acr_tbl_lookup" (list "i64"))

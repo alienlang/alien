@@ -277,8 +277,9 @@
                 (progn
                   (if (and (== target self_act) (>= (load-acq i64 (i64->ptr target) 8) 0))
                     (progn
+                      (store-rel i64 (i64->ptr target) 192 2)
                       (call-void "rt_acr_desc_release" target)
-                      (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                      (call-void "rt_acr_force_die")
                       (ret (true))))
                   (call-void "rt_acr_otp_force_exit" target)
                   (call-void "rt_acr_desc_release" target)
@@ -290,8 +291,9 @@
                       (progn
                         (if (and (== target self_act) (>= (load-acq i64 (i64->ptr target) 8) 0))
                           (progn
+                            (store-rel i64 (i64->ptr target) 192 2)
                             (call-void "rt_acr_desc_release" target)
-                            (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                            (call-void "rt_acr_force_die")
                             (ret (true))))
                         (call-void "rt_acr_otp_force_exit" target)))
                     (call-void "rt_acr_desc_release" target)
@@ -316,8 +318,9 @@
                             (progn
                               (call-void "rt_w2p_msg_free" enc)
                               (set! enc 0)
+                              (store-rel i64 (i64->ptr dst) 192 2)
                               (call-void "rt_acr_desc_release" dst)
-                              (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                              (call-void "rt_acr_force_die")
                               (ret (true)))
                             (call-void "rt_acr_otp_force_exit" dst))))
                       (call-void "rt_acr_desc_release" dst)))
