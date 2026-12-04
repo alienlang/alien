@@ -4652,7 +4652,15 @@ fn xa_acr_rt_abi_routines() -> Val {
                             ]
                         ],
                         vec![sym("tc-store"), sym("root-stash"), sym("tl")],
-                        vec![sym("ret"), sym("hd")]
+                        vec![
+                            sym("ret"),
+                            vec![
+                                sym("load"),
+                                sym("val"),
+                                vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("hd")], 1]],
+                                8
+                            ]
+                        ]
                     ]
                 ]
             ],
@@ -4693,7 +4701,22 @@ fn xa_acr_rt_abi_routines() -> Val {
                                     vec![
                                         sym("load"),
                                         sym("val"),
-                                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("st")], 1]],
+                                        vec![
+                                            sym("i64->ptr"),
+                                            vec![
+                                                sym("-"),
+                                                vec![
+                                                    sym("val->i64"),
+                                                    vec![
+                                                        sym("load"),
+                                                        sym("val"),
+                                                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("st")], 1]],
+                                                        8
+                                                    ]
+                                                ],
+                                                1
+                                            ]
+                                        ],
                                         8
                                     ]
                                 ],

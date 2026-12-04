@@ -215,6 +215,12 @@
          (_42 (assert-eq "ms-tiny-neg" (s/fmt-ms-from-ns -10000) "0.0"))
          (_43 (assert-eq "ms-f64" (s/fmt-ms-from-ns 1500000.0) "1.5"))
          (_43a (assert-eq "ms-f64-hi" (s/fmt-ms-from-ns 500000000000000500000.0) "500000000000000.5"))
+         (_43b (assert-eq "ms-f64 exact ties round away from zero"
+                (list (s/fmt-ms-from-ns 150000.0) (s/fmt-ms-from-ns -150000.0) (s/fmt-ms-from-ns 350000.0))
+                (list "0.2" "-0.2" "0.4")))
+         (_43c (assert-eq "ms-f64 just below and above tie"
+                (list (s/fmt-ms-from-ns 149999.99999999997) (s/fmt-ms-from-ns 150000.00000000003))
+                (list "0.1" "0.2")))
          (_44 (assert-eq "tbl-empty" (s/fmt-table nil nil) ""))
          (_45 (assert-eq "tbl-std"
                 (s/fmt-table (list "Lang" "Ms") (list (list "Alien" "1.2") (list "C" 10)))

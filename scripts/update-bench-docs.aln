@@ -3931,7 +3931,7 @@
                                 (progn
                                   (if (not quiet)
                                     (print (cat "[OK] All " (str total-n)
-                                                " benchmark SVG charts and Markdown tables are up to date."))
+                                                " benchmark output files (SVG charts and Markdown) are up to date."))
                                     nil)
                                   0)))
                             (let ((pf-r (preflight-safe-outputs all-outputs root)))
@@ -3952,7 +3952,7 @@
   (let* ((specs (list
                   (list "root" 'str nil nil "Repository root directory (default: auto-detected repo root)")
                   (list "results" 'str nil nil "Path to bench/results.json")
-                  (list "verify-results" 'str nil nil "Path to bench/verify/verif_results.json")
+                  (list "verify-results" 'str nil nil "Path to verification results JSON (the default file is optional)")
                   (list "check" 'flag nil nil "Exit 0 if all SVGs and Markdown marker blocks are up to date; exit 1 if stale")
                   (list "quiet" 'flag nil nil "Suppress routine status output")))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))

@@ -13,6 +13,7 @@
 (import exp.path :as path)
 (import exp.fs_safe :as fs)
 (import exp.str :as s)
+(import exp.sh :as sh)
 
 ;; Asserts condition is truthy, raising descriptive error on failure.
 (def assert-true (name cond-val)
@@ -482,7 +483,6 @@
          (ws-b (cat ws "/b"))
          (ws-bc (cat ws-b "/c"))
          (sym-ws (cat base-dir "/sym_ws"))
-         (_m0 (sys-mkdir base-dir))
          (_m1 (sys-mkdir ws))
          (_m2 (sys-mkdir outside))
          (_m2s (sys-mkdir out-sub))
@@ -539,9 +539,11 @@
     (sys-exec (list "/bin/rm" "-rf" base-dir) "")
     t))
 
-;; Entry point for exp_fs_safe integration test runner.
+;; Entry point for exp_fs_safe integration tests in private scratch under TMPDIR.
 (def main () (!io !fs-ro !fs-rw !exec !try !dyn)
-  (let ((base-dir (cat "/tmp/alien_fs_safe_test_" (number-to-string (sys-time-ns)))))
+  (let ((base-dir (sh/mktemp-dir "alien_fs_safe_test")))
+    (if (null base-dir)
+      (error "could not create private exp.fs_safe test directory"))
     (test-fs-safe-all base-dir)
     (print "ALL_TESTS_PASSED")
     0))

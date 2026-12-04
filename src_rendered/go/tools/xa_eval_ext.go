@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 808 fns, 0 structs | 140 effectful]
+// [Alien pure view (go) | 809 fns, 0 structs | 140 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -5053,7 +5053,7 @@ func xaeDefstructFieldsLoop(nstr any, fields any, idx any, genv any, pts any, cp
 			accsym,
 			xaeMakeCloT(
 				[]any{alSym("v")},
-				[]any{[]any{alSym("vec-ref"), alSym("v"), idx}},
+				[]any{[]any{alSym("__xae_b_vec-ref"), alSym("v"), idx}},
 				nil,
 				genv,
 				alStr(accsym),
@@ -5069,7 +5069,7 @@ func xaeDefstructFieldsLoop(nstr any, fields any, idx any, genv any, pts any, cp
 			updsym,
 			xaeMakeCloT(
 				[]any{alSym("v"), alSym("nv")},
-				[]any{[]any{alSym("vec-set"), alSym("v"), idx, alSym("nv")}},
+				[]any{[]any{alSym("__xae_b_vec-set"), alSym("v"), idx, alSym("nv")}},
 				nil,
 				g1,
 				alStr(updsym),
@@ -5135,7 +5135,7 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 			mksym,
 			xaeMakeCloT(
 				fields,
-				[]any{alCons(alSym("vec"), alCons([]any{alSym("quote"), tag}, fields))},
+				[]any{alCons(alSym("__xae_b_vec"), alCons([]any{alSym("quote"), tag}, fields))},
 				nil,
 				g1,
 				alStr(mksym),
@@ -5154,11 +5154,15 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 				[]any{
 					[]any{
 						alSym("and"),
-						[]any{alSym("vecp"), alSym("v")},
+						[]any{alSym("__xae_b_vecp"), alSym("v")},
 						[]any{
 							alSym("and"),
-							[]any{alSym("fx="), []any{alSym("vec-len"), alSym("v")}, alWrap((nf + 1))},
-							[]any{alSym("eq"), []any{alSym("vec-ref"), alSym("v"), 0}, []any{alSym("quote"), tag}},
+							[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-len"), alSym("v")}, alWrap((nf + 1))},
+							[]any{
+								alSym("__xae_b_eq"),
+								[]any{alSym("__xae_b_vec-ref"), alSym("v"), 0},
+								[]any{alSym("quote"), tag},
+							},
 						},
 					},
 				},
@@ -5198,22 +5202,22 @@ func xaeDataFieldsLoop(vlow any, fields any, idx any, nf any, vtag any, genv any
 		_ra := xaeChkReservedName(accsym)
 		chk := []any{
 			alSym("and"),
-			[]any{alSym("vecp"), alSym("v")},
+			[]any{alSym("__xae_b_vecp"), alSym("v")},
 			[]any{
 				alSym("and"),
-				[]any{alSym("fx="), []any{alSym("vec-len"), alSym("v")}, alWrap((nf + 1))},
+				[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-len"), alSym("v")}, alWrap((nf + 1))},
 				[]any{
 					alSym("and"),
-					[]any{alSym("numberp"), []any{alSym("vec-ref"), alSym("v"), 0}},
-					[]any{alSym("fx="), []any{alSym("vec-ref"), alSym("v"), 0}, vtag},
+					[]any{alSym("__xae_b_numberp"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}},
+					[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}, vtag},
 				},
 			},
 		}
 		body := []any{
 			alSym("if"),
 			chk,
-			[]any{alSym("vec-ref"), alSym("v"), idx},
-			[]any{alSym("error"), alCat(vlow, "-", fstr, ": wrong variant")},
+			[]any{alSym("__xae_b_vec-ref"), alSym("v"), idx},
+			[]any{alSym("__xa_b_error"), alCat(vlow, "-", fstr, ": wrong variant")},
 		}
 		g1 := xaeEnvDefineGlobal(
 			accsym,
@@ -5291,7 +5295,7 @@ func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any,
 			vsym,
 			xaeMakeCloT(
 				fields,
-				[]any{alCons(alSym("vec"), alCons(vtag, fields))},
+				[]any{alCons(alSym("__xae_b_vec"), alCons(vtag, fields))},
 				nil,
 				g1,
 				vlow,
@@ -5310,14 +5314,14 @@ func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any,
 				[]any{
 					[]any{
 						alSym("and"),
-						[]any{alSym("vecp"), alSym("v")},
+						[]any{alSym("__xae_b_vecp"), alSym("v")},
 						[]any{
 							alSym("and"),
-							[]any{alSym("fx="), []any{alSym("vec-len"), alSym("v")}, alWrap((nf + 1))},
+							[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-len"), alSym("v")}, alWrap((nf + 1))},
 							[]any{
 								alSym("and"),
-								[]any{alSym("numberp"), []any{alSym("vec-ref"), alSym("v"), 0}},
-								[]any{alSym("fx="), []any{alSym("vec-ref"), alSym("v"), 0}, vtag},
+								[]any{alSym("__xae_b_numberp"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}},
+								[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}, vtag},
 							},
 						},
 					},
@@ -5387,26 +5391,35 @@ func xaeEvalData(args any, genv any) (any, any) {
 							[]any{
 								[]any{
 									alSym("and"),
-									[]any{alSym("vecp"), alSym("v")},
+									[]any{alSym("__xae_b_vecp"), alSym("v")},
 									[]any{
 										alSym("and"),
-										[]any{alSym("fx>="), []any{alSym("vec-len"), alSym("v")}, 1},
+										[]any{alSym("__xae_b_fx>="), []any{alSym("__xae_b_vec-len"), alSym("v")}, 1},
 										[]any{
 											alSym("and"),
-											[]any{alSym("numberp"), []any{alSym("vec-ref"), alSym("v"), 0}},
+											[]any{alSym("__xae_b_numberp"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}},
 											[]any{
 												alSym("let"),
-												[]any{[]any{alSym("idx"), []any{alSym("fx-"), []any{alSym("vec-ref"), alSym("v"), 0}, baseTag}}},
+												[]any{
+													[]any{
+														alSym("idx"),
+														[]any{alSym("__xae_b_fx-"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}, baseTag},
+													},
+												},
 												[]any{
 													alSym("and"),
-													[]any{alSym("fx>="), alSym("idx"), 0},
+													[]any{alSym("__xae_b_fx>="), alSym("idx"), 0},
 													[]any{
 														alSym("and"),
-														[]any{alSym("fx<"), alSym("idx"), nv},
+														[]any{alSym("__xae_b_fx<"), alSym("idx"), nv},
 														[]any{
-															alSym("fx="),
-															[]any{alSym("vec-len"), alSym("v")},
-															[]any{alSym("fx+"), []any{alSym("vec-ref"), []any{alSym("quote"), avec}, alSym("idx")}, 1},
+															alSym("__xae_b_fx="),
+															[]any{alSym("__xae_b_vec-len"), alSym("v")},
+															[]any{
+																alSym("__xae_b_fx+"),
+																[]any{alSym("__xae_b_vec-ref"), []any{alSym("quote"), avec}, alSym("idx")},
+																1,
+															},
 														},
 													},
 												},
@@ -5514,43 +5527,38 @@ func xaeRecvCheckPcls(pcls any, genv any, isAdt any) any {
 	}
 }
 
-// Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
-// duplicate eq messages preserve exact FIFO order and consumed peeked messages are flagged stolen.
-func xaeRecvReconcileLoop(sf any, pre any, cur any, msg any, post any) any {
-	if (!pairp(cur)) {
-		return alValues(nil, post, true)
-	} else if (pairp(sf) && alEq(alHead(cur), alHead(sf))) {
-		return xaeRecvReconcileLoop(alTail(sf), alCons(alHead(cur), pre), alTail(cur), msg, post)
-	} else if pairp(sf) {
-		return xaeRecvReconcileLoop(alTail(sf), pre, cur, msg, post)
-	} else if alEq(alHead(cur), msg) {
-		return alValues(pre, alTail(cur), nil)
+// Walks the post-guard stash `cur` against the pre-guard FIFO envelopes `sf` (which end at the peeked envelope
+// `menv`) by envelope identity, returning `(sk-rev tail stolen)`: survivors of the skipped prefix stay tested.
+func xaeRecvReconcilePrefix(sf any, cur any, menv any, nsk any) any {
+	if (pairp(cur) && (!(alEq(alHead(sf), menv)))) {
+		if alEq(alHead(cur), alHead(sf)) {
+			return xaeRecvReconcilePrefix(alTail(sf), alTail(cur), menv, alCons(alHead(cur), nsk))
+		} else {
+			return xaeRecvReconcilePrefix(alTail(sf), cur, menv, nsk)
+		}
+	} else if (pairp(cur) && alEq(alHead(cur), menv)) {
+		return alValues(nsk, alTail(cur), nil)
 	} else {
-		return xaeRecvReconcileLoop(nil, alCons(alHead(cur), pre), alTail(cur), msg, post)
+		return alValues(nsk, cur, true)
 	}
 }
 
-// Reconciles post-guard host stash against the pre-guard snapshot with an O(1) fast path when unchanged.
-func xaeRecvReconcile(post any, saved any, skRev any, msg any, q any) (any, any, any) {
+// Reconciles the post-guard host stash against the installed `saved` envelope list (O(1) when untouched), so
+// duplicate `eq`/`equal` messages are never confused across nested receives, rebuilds or unwinds.
+func xaeRecvReconcile(post any, saved any, menv any, skRev any, q any) (any, any, any) {
 	if alEq(post, saved) {
 		return skRev, q, nil
 	} else {
-		return xaeRecvReconcileLoop(
-			func() any { if (skRev == nil) { return nil }; return reverse(skRev) }(),
-			nil,
-			post,
-			msg,
-			post,
-		)
+		return xaeRecvReconcilePrefix(saved, post, menv, nil)
 	}
 }
 
-// Tries recv-match arms and their :when guards against one message using unboxed depth `d`, preserving
-// host TLS[65480] FIFO stash across guard unwinds and threading genv updates across falsy guards.
+// Tries recv-match arms and their :when guards against one message (envelope `menv`) using unboxed depth `d`,
+// preserving the host TLS[65480] FIFO envelope stash across guard unwinds and threading genv updates.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeRecvMatchFirstArmD(pcls any, msg any, lenv any, genv any, isAdt any, skRev any, q any, d int64) (any, any, any, any, any) {
+func xaeRecvMatchFirstArmD(pcls any, msg any, menv any, lenv any, genv any, isAdt any, skRev any, q any, q0ok any, d int64) (any, any, any, any, any, any) {
 	if (pcls == nil) {
-		return nil, genv, skRev, q, nil
+		return nil, genv, skRev, q, nil, q0ok
 	} else {
 		sc := alHead(pcls)
 		pat := alAt(sc, 0)
@@ -5559,34 +5567,38 @@ func xaeRecvMatchFirstArmD(pcls any, msg any, lenv any, genv any, isAdt any, skR
 		body := alAt(sc, 3)
 		res := xaeMatchPat(xaeNormTopPat(pat, isAdt), msg, lenv, genv)
 		if (res == nil) {
-			return xaeRecvMatchFirstArmD(alTail(pcls), msg, lenv, genv, isAdt, skRev, q, d)
+			return xaeRecvMatchFirstArmD(alTail(pcls), msg, menv, lenv, genv, isAdt, skRev, q, q0ok, d)
 		} else if (!alTruthy(hasg)) {
-			return alCons(alTail(res), body), genv, skRev, q, nil
+			return alCons(alTail(res), body), genv, skRev, q, nil, q0ok
 		} else {
-			saved := xaeRevAppend(skRev, alCons(msg, q))
+			saved := xaeRevAppend(skRev, alCons(menv, q))
 			__xa_recv_stash_put(saved)
 			gv, ng := xaeEvalNtD(guard, alTail(res), genv, d)
 			post := __xa_recv_stash_take()
-			nsk, nq, stolen := xaeRecvReconcile(post, saved, skRev, msg, q)
+			nq0ok := func() any { if alEq(post, saved) { return q0ok }; return nil }()
+			nsk, nq, stolen := xaeRecvReconcile(post, saved, menv, skRev, q)
 			if alTruthy(gv) {
-				return alCons(alTail(res), body), ng, nsk, nq, stolen
+				return alCons(alTail(res), body), ng, nsk, nq, stolen, nq0ok
 			} else if alTruthy(stolen) {
-				return nil, ng, nsk, nq, true
+				return nil, ng, nsk, nq, true, nq0ok
 			} else {
-				return xaeRecvMatchFirstArmD(alTail(pcls), msg, lenv, ng, isAdt, nsk, nq, d)
+				return xaeRecvMatchFirstArmD(alTail(pcls), msg, menv, lenv, ng, isAdt, nsk, nq, nq0ok, d)
 			}
 		}
 	}
 }
 
-// Scans host TLS[65480] stashed then newly arriving mailbox messages with explicit depth `d`, preserving
-// FIFO stash across xa-try/catch-return/guard unwinds and tail-call optimization for matched bodies.
+// Scans host TLS[65480] stashed envelopes, then newly arriving mailbox messages (enveloped on arrival), with depth
+// `d`, reusing the untouched incoming stash list on MPSC matches and keeping FIFO order across guard unwinds.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeRecvMatchLoopD(pcls any, isAdt any, deadline any, q any, skRev any, hasAfter any, abody any, lenv any, genv any, d int64) (any, any) {
+func xaeRecvMatchLoopD(pcls any, isAdt any, deadline any, q any, skRev any, q0st any, hasAfter any, abody any, lenv any, genv any, d int64) (any, any) {
+	q0 := alHead(q0st)
+	q0ok := alTail(q0st)
 	if pairp(q) {
-		msg := alHead(q)
+		menv := alHead(q)
+		msg := alHead(menv)
 		nq := alTail(q)
-		hit, ng, nsk, nq2, stolen := xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, skRev, nq, d)
+		hit, ng, nsk, nq2, stolen, nq0ok := xaeRecvMatchFirstArmD(pcls, msg, menv, lenv, genv, isAdt, skRev, nq, q0ok, d)
 		if alTruthy(hit) {
 			__xa_recv_stash_put(xaeRevAppend(nsk, nq2))
 			if (alTail(hit) == nil) {
@@ -5595,12 +5607,14 @@ func xaeRecvMatchLoopD(pcls any, isAdt any, deadline any, q any, skRev any, hasA
 				return xaeEvalSeqD(alTail(hit), alHead(hit), ng, d)
 			}
 		} else {
+			nq0st := func() any { if alEq(nq0ok, q0ok) { return q0st }; return alCons(q0, nq0ok) }()
 			return xaeRecvMatchLoopD(
 				pcls,
 				isAdt,
 				deadline,
 				nq2,
-				func() any { if alTruthy(stolen) { return nsk }; return alCons(msg, nsk) }(),
+				func() any { if alTruthy(stolen) { return nsk }; return alCons(menv, nsk) }(),
+				nq0st,
 				hasAfter,
 				abody,
 				lenv,
@@ -5611,7 +5625,17 @@ func xaeRecvMatchLoopD(pcls any, isAdt any, deadline any, q any, skRev any, hasA
 	} else {
 		got, ng1 := xaeRecvMboxUntil(deadline, genv)
 		if (got == nil) {
-			__xa_recv_stash_put(func() any { if (skRev == nil) { return nil }; return reverse(skRev) }())
+			__xa_recv_stash_put(
+				func() any {
+					if alTruthy(q0ok) {
+						return q0
+					} else if (skRev == nil) {
+						return nil
+					} else {
+						return reverse(skRev)
+					}
+				}(),
+			)
 			if (abody == nil) {
 				return nil, ng1
 			} else {
@@ -5619,21 +5643,24 @@ func xaeRecvMatchLoopD(pcls any, isAdt any, deadline any, q any, skRev any, hasA
 			}
 		} else {
 			msg := alTail(got)
-			hit, ng2, nsk, nq2, stolen := xaeRecvMatchFirstArmD(pcls, msg, lenv, ng1, isAdt, skRev, nil, d)
+			menv := alCons(msg, nil)
+			hit, ng2, nsk, nq2, stolen, nq0ok := xaeRecvMatchFirstArmD(pcls, msg, menv, lenv, ng1, isAdt, skRev, nil, q0ok, d)
 			if alTruthy(hit) {
-				__xa_recv_stash_put(xaeRevAppend(nsk, nq2))
+				__xa_recv_stash_put(func() any { if alTruthy(nq0ok) { return q0 }; return xaeRevAppend(nsk, nq2) }())
 				if (alTail(hit) == nil) {
 					return nil, ng2
 				} else {
 					return xaeEvalSeqD(alTail(hit), alHead(hit), ng2, d)
 				}
 			} else {
+				nq0st := func() any { if (q0ok == nil) { return q0st }; return alCons(q0, nil) }()
 				return xaeRecvMatchLoopD(
 					pcls,
 					isAdt,
 					deadline,
 					nq2,
-					func() any { if alTruthy(stolen) { return nsk }; return alCons(msg, nsk) }(),
+					func() any { if alTruthy(stolen) { return nsk }; return alCons(menv, nsk) }(),
+					nq0st,
 					hasAfter,
 					abody,
 					lenv,
@@ -5680,7 +5707,7 @@ func xaeEvalRecvMatchD(clauses any, lenv any, genv any, d int64) any {
 	}()
 	abody := func() any { if alTruthy(hasAfter) { return alTail(aspec) }; return nil }()
 	q := __xa_recv_stash_take()
-	return xaeRecvMatchLoopD(pcls, isAdt, deadline, q, nil, hasAfter, abody, lenv, ng1, d)
+	return xaeRecvMatchLoopD(pcls, isAdt, deadline, q, nil, alCons(q, true), hasAfter, abody, lenv, ng1, d)
 }
 
 // Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
@@ -6297,6 +6324,10 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeRaise("Module error: import must be at top level")
 	case alSym("__xa_vec_lit"):
 		return alValues(alApply(vec, args), genv)
+	case alSym("__xae_b_vec"), alSym("__xae_b_vecp"), alSym("__xae_b_vec-len"), alSym("__xae_b_vec-ref"), alSym("__xae_b_vec-set"), alSym("__xae_b_eq"), alSym("__xae_b_fx="), alSym("__xae_b_fx>="), alSym("__xae_b_fx<"), alSym("__xae_b_fx-"), alSym("__xae_b_fx+"), alSym("__xae_b_numberp"):
+		argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+		s := alStr(hd)
+		return xaeDispatchBuiltinD(alSym(alSub(s, 8, alLen(s))), argVals, ng1, d)
 	case alSym("fxshl"), alSym("fxshr"):
 		if (pairp(args) &&
 			pairp(alTail(args)) &&
@@ -7607,6 +7638,17 @@ func init() {
 	xaeDefB(xaeBFxshr, "fxshr", fxshr, idx, idx)
 }
 
+// Raises spawn's argument-list error with the improper tail's type, as both compiled runtimes report it (like apply).
+func xaeCheckSpawnArgs(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if pairp(xs) {
+		return xaeCheckSpawnArgs(alTail(xs))
+	} else {
+		return xaeRaise(alCat("spawn: expected proper list, got ", xaeTypeName(xs)))
+	}
+}
+
 // Builtin handler for spawn snapshotting callable and genv to launch a real OS-thread actor running xae-actor-entry.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeBSpawn(args any, genv any) any {
@@ -7616,7 +7658,7 @@ func xaeBSpawn(args any, genv any) any {
 	if ((!alTruthy(functionp(fn))) || alTruthy(xaeFuturep(fn))) {
 		return xaeRaise("Not callable")
 	} else {
-		xaeCheckProperList(aList, "spawn")
+		xaeCheckSpawnArgs(aList)
 		xaeCheckPure(aList, "spawn")
 		fnSnap := xaeSnapFn(fn)
 		genvSnap := xaeSnapGenv(genv)
@@ -11023,7 +11065,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 					nfnm := func() any { if (curmod == nil) { return fnm }; return alSym(alCat(curmod, "/", stringDowncase(alStr(fnm)))) }()
 					ps := nth(2, f)
 					mlex := xaeMacBindPs(ps, map[any]any{})
-					menv2 := func() any { if (curmod == nil) { return env }; return xaeModEnvMt(env) }()
+					menv2 := func() any { if ((curmod == nil) && (alLen(alAt(env, 4)) == 0) && (alLen(alAt(env, 5)) == 0)) { return env }; return xaeModEnvMt(env) }()
 					nbody := xaeModRwExprs(alTail(alTail(alTail(f))), mlex, menv2)
 					return xaeModRwTopList(
 						outerTypes,
@@ -11340,6 +11382,7 @@ func xaeExpandModulesWithPrivs(forms any) any {
 	modmap := alAt(col, 0)
 	privmap := xaeModBuildPrivmapLoop(mapKeys(modmap), modmap, map[any]any{})
 	topdefs := xaeModTopDeclDefs(forms, modmap, alAt(col, 2), alAt(col, 1))
+	topmfl := func() any { if (alLen(modmap) == 0) { return alCons(map[any]any{}, nil) }; return xaeMflModule(forms) }()
 	env0 := []any{
 		nil,
 		topdefs,
@@ -11349,8 +11392,8 @@ func xaeExpandModulesWithPrivs(forms any) any {
 		map[any]any{},
 		modmap,
 		nil,
-		nil,
-		map[any]any{},
+		alTail(topmfl),
+		alHead(topmfl),
 		map[any]any{},
 	}
 	rewritten := xaeModRwTopList(outerTypes, forms, env0, nil, nil)
@@ -11596,10 +11639,15 @@ func xaePvBadOpHeadP(s any) any {
 			return alOr(
 				xaeMacXamPfxP(low),
 				func() any {
-					return alAnd(
-						xaePvXaPfxP(low),
+					return alOr(
+						((alLen(low) >= 8) && alEqual(alSub(low, 0, 8), "__xae_b_")),
 						func() any {
-							return ((!(alEqual(low, "__xa_vec_lit"))) && (xaeShieldedBiAliasName(low) == nil))
+							return alAnd(
+								xaePvXaPfxP(low),
+								func() any {
+									return ((!(alEqual(low, "__xa_vec_lit"))) && (xaeShieldedBiAliasName(low) == nil))
+								},
+							)
 						},
 					)
 				},
@@ -16724,34 +16772,48 @@ func xaeTestVec() any {
 		),
 		func() any {
 			return alAnd(
-				xaeAssertOk(
-					"vec-quote-fmt",
-					xaeFormatSexp(alHead(xaeParseLisp("'#(1 2 #(3))"))),
-					"'#(1 2 #(3))",
-				),
+				xaeAssertErr("generated builtin is not source syntax", "(__xae_b_vec-set (vec 1) 0 9)", env),
 				func() any {
 					return alAnd(
-						xaeAssertRun("vec-quote-eval", "'#(1 2 #(3))", []any{1, 2, []any{3}}, xaeMakeEnv()),
+						xaeAssertErr(
+							"macro cannot emit a generated builtin",
+							"(defmacro bad () (list (sym \"__xae_b_vec-set\") '(vec 1) 0 9)) (bad)",
+							env,
+						),
 						func() any {
 							return alAnd(
-								xaeAssertErr("vec-oob-pos", "(vec-ref #(1 2) 2)", xaeMakeEnv()),
+								xaeAssertOk(
+									"vec-quote-fmt",
+									xaeFormatSexp(alHead(xaeParseLisp("'#(1 2 #(3))"))),
+									"'#(1 2 #(3))",
+								),
 								func() any {
 									return alAnd(
-										xaeAssertErr("vec-oob-neg", "(vec-ref #(1 2) -3)", xaeMakeEnv()),
+										xaeAssertRun("vec-quote-eval", "'#(1 2 #(3))", []any{1, 2, []any{3}}, xaeMakeEnv()),
 										func() any {
 											return alAnd(
-												xaeAssertErr("vec-nonvec", "(vec-ref '(1 2) 0)", xaeMakeEnv()),
+												xaeAssertErr("vec-oob-pos", "(vec-ref #(1 2) 2)", xaeMakeEnv()),
 												func() any {
 													return alAnd(
-														xaeAssertErr("vec-set-empty", "(vec-set #() 0 1)", xaeMakeEnv()),
+														xaeAssertErr("vec-oob-neg", "(vec-ref #(1 2) -3)", xaeMakeEnv()),
 														func() any {
 															return alAnd(
-																xaeAssertErr("vec-len-nonvec", "(vec-len '(1 2))", xaeMakeEnv()),
+																xaeAssertErr("vec-nonvec", "(vec-ref '(1 2) 0)", xaeMakeEnv()),
 																func() any {
 																	return alAnd(
-																		xaeAssertErr("vec-dotted", "#(1 . 2)", xaeMakeEnv()),
+																		xaeAssertErr("vec-set-empty", "(vec-set #() 0 1)", xaeMakeEnv()),
 																		func() any {
-																			return xaeAssertErr("vec-unclosed", "#(1 2", xaeMakeEnv())
+																			return alAnd(
+																				xaeAssertErr("vec-len-nonvec", "(vec-len '(1 2))", xaeMakeEnv()),
+																				func() any {
+																					return alAnd(
+																						xaeAssertErr("vec-dotted", "#(1 . 2)", xaeMakeEnv()),
+																						func() any {
+																							return xaeAssertErr("vec-unclosed", "#(1 2", xaeMakeEnv())
+																						},
+																					)
+																				},
+																			)
 																		},
 																	)
 																},

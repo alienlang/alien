@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 648 fns, 0 structs | 311 effectful]
-# effects: sys-exec=112, spawn=14, io=2
+# [Alien pure view (python) | 653 fns, 0 structs | 316 effectful]
+# effects: sys-exec=113, spawn=14, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -809,7 +809,7 @@ def xat_first_err(errs):
     else:
         return head(errs)
 
-# Return the canonical 33-module concatenation order for assembling `src/xa_compiler_all.aln`.
+# Return the canonical 34-module concatenation order for assembling `src/xa_compiler_all.aln`.
 def xat_compiler_modules():
     return [
         "xa_ir_asm",
@@ -842,6 +842,7 @@ def xat_compiler_modules():
         "xa_acr_runtime",
         "xa_acr_dirty_io",
         "xa_acr_reactor",
+        "xa_acr_par",
         "xa_acr_pass",
         "xa_acr_compile",
         "xa_acr_compile_a64"
@@ -2255,7 +2256,7 @@ def xat_phase0_wave12_selfcheck():
     else:
         return None
 
-# Phase 0: verify 33-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
+# Phase 0: verify 34-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
     t0 = sys_time_ns()
@@ -2266,7 +2267,7 @@ def xat_run_phase0(cfg):
     assembled = xat_read_mods_loop(dir, xat_compiler_modules(), None)
     existing = (read_file(all_path) if al_truthy(xat_stat_exists(all_path)) else "")
     if ((not al_equal(existing, "")) and (not al_equal(assembled, existing))):
-        return ("Phase 0: 33-module concat != xa_compiler_all.aln (" + str(al_len(assembled)) + " vs " + str(al_len(existing)) + ")")
+        return ("Phase 0: 34-module concat != xa_compiler_all.aln (" + str(al_len(assembled)) + " vs " + str(al_len(existing)) + ")")
     else:
         raw_forms = xa_std_parse_lisp(assembled)
         has_mac = xat_forms_has_defmacro(raw_forms)
@@ -2334,7 +2335,7 @@ def xat_run_phase0(cfg):
                     elif (fcnt < 8):
                         return ("Phase 0 tools scan found only " + str(fcnt) + " tools/*.aln files (expected >= 8) in " + tools_dir)
                     else:
-                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "33-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln files)"))
+                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "34-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln files)"))
                         return None
 
 # Build the serialized IR/data/BSS program exercising x86-64 IR opcodes 0..75 (RIP-rel, SIB, rep-movsq, popcnt, lock atomics, pause).
@@ -13730,6 +13731,63 @@ def xat_check_p17a_xao_xif2(linker_bin, comp, td):
         )(xat_path_join(xd, "br06_src.aln"))
     ])
 
+# Check the installed macro definitions without embedding copies or relying on a later type error.
+# !caps: (!fs !exec)
+def xat_check_p17_macro_validation(cli_bin, comp, libd, td):
+    dup_r = xat_path_join(td, "p17_let_result_dup.aln")
+    dup_o = xat_path_join(td, "p17_let_some_dup.aln")
+    bad_type = xat_path_join(td, "p17_newtype_bad_bang.aln")
+    num_type = xat_path_join(td, "p17_newtype_numeric_bang.aln")
+    good_type = xat_path_join(td, "p17_newtype_valid_bang.aln")
+    write_file(dup_r, "(import macros)\n(def main () (let-result (Ok oK) () 42))\n")
+    write_file(dup_o, "(import macros)\n(def main () (let-some (Some sOmE) () 42))\n")
+    write_file(bad_type, "(import macros)\n(newtype Bad !nil)\n(def main () 42)\n")
+    write_file(num_type, "(import macros)\n(newtype Bad !123)\n(def main () 42)\n")
+    write_file(good_type, "(import macros)\n(newtype Good !vec)\n(def main () 42)\n")
+    return xat_first_err([
+        xat_expect_fail_tokens([cli_bin, "--compiler", comp, "--lib-dir", libd, "--file", dup_r, "--macroexpand"], ["let-result: constructor pair must be distinct"], "Phase17 let-result duplicate constructors"),
+        xat_expect_fail_tokens([cli_bin, "--compiler", comp, "--lib-dir", libd, "--file", dup_o, "--macroexpand"], ["let-some: constructor pair must be distinct"], "Phase17 let-some duplicate constructors"),
+        xat_expect_fail_tokens([cli_bin, "--compiler", comp, "--lib-dir", libd, "--file", bad_type, "--macroexpand"], ["newtype: invalid base type"], "Phase17 newtype invalid !base type"),
+        xat_expect_fail_tokens([cli_bin, "--compiler", comp, "--lib-dir", libd, "--file", num_type, "--macroexpand"], ["newtype: invalid base type"], "Phase17 newtype numeric !base type"),
+        xat_expect_ok_tokens([cli_bin, "--compiler", comp, "--lib-dir", libd, "--file", good_type, "--macroexpand"], ["!vec"], "Phase17 newtype valid !base type")
+    ])
+
+# The old result_io locals already avoided this capture at runtime. Check the generated bindings too so
+# dropping the explicit gensyms fails even if the runtime output remains correct.
+# !caps: (!fs !exec)
+def xat_check_p17_result_io_hygiene(cli_bin, comp, libd, td):
+    src = xat_path_join(td, "p17_result_io_hygiene.aln")
+    dst = xat_path_join(td, "p17_result_io_data")
+    bin = xat_path_join(td, "p17_result_io_hygiene.elf")
+    argv = [cli_bin, "--compiler", comp, "--lib-dir", libd, "--file", src]
+    write_file(
+        src,
+        ("(import result)\n(import result_io)\n" + "(def main ((rio-path str) (rio-data str) (rio-stdin str) (rio-argv (list str))) (!fs !exec !try)\n" + "  (let ((rio-res \"outer\"))\n" + "    (list (ok-p (try-write-file rio-data rio-path))\n" + "          (ok-val (try-read-file rio-data))\n" + "          (ok-val (try-mmap-file rio-data))\n" + "          (ok-val (try-sys-exec rio-argv rio-stdin))\n" + "          rio-res)))\n")
+    )
+    expanded = sys_exec(append(argv, ["--macroexpand"]), "")
+    out = head(tail(expanded))
+    if (not al_num_eq(head(expanded), 0)):
+        return ("Phase17 result_io --macroexpand failed: " + nth(2, expanded))
+    elif al_truthy(xat_check_all_tokens(out, [
+        "_rio-path str)",
+        "_rio-data str)",
+        "_rio-argv (list str))",
+        "_rio-stdin str)",
+        "_rio-res (result/result"
+    ])):
+        return "Phase17 result_io --macroexpand missing gensymed macro-local bindings"
+    elif ((string_find(out, "((rio-path str) rio-data)", 0) >= 0) or
+        (string_find(out, "((rio-data str) rio-path)", 0) >= 0) or
+        (string_find(out, "((rio-res (result/result", 0) >= 0) or
+        (string_find(out, "((rio-argv (list str)) rio-argv)", 0) >= 0) or
+        (string_find(out, "((rio-stdin str) rio-stdin)", 0) >= 0)):
+        return "Phase17 result_io --macroexpand emitted an ordinary macro-local binding"
+    else:
+        return al_or(
+            xat_expect_ok_tokens(append(argv, ["--bin", bin]), None, "Phase17 build result_io hygiene fixture"),
+            lambda: xat_expect_ok_exact([bin, "--call", "main", "--args", format_sexp(["payload", dst, "stdin", ["/bin/cat"]])], "(t \"payload\" \"payload\" (0 \"stdin\" \"\") \"outer\")", "Phase17 result_io caller names and swapped args")
+        )
+
 # Phase 17 standard-library checks: let-ok in a Wave-2 typed module (N-11), (import result_io) under restricted
 # --caps (N-12), and lib/result.aln immune to user pvec-len / try-parse-lisp overrides (N-13).
 # !caps: (!fs !exec)
@@ -13804,7 +13862,9 @@ def xat_check_p17_neon_lib(cfg, cli_bin, comp, td):
             "main"
         ], ["Capability error"], "Phase17 N-12 try-read-file still needs fs-ro at the call site"),
         xat_expect_ok_tokens([cli_bin, "--compiler", comp, "--lib-dir", libd, "--file", rhj, "--run", "main"], ["(t 42 ((+ 1 2)) 1000)"], "Phase17 N-13 lib/result immune to user pvec-len/try-parse-lisp"),
-        xat_expect_fail_tokens([cli_bin, "--compiler", comp, "--lib-dir", libd, "--file", rio_ty, "--run", "main"], ["let binding expected str, got i64"], "Phase17 N-12 result_io macros keep static argument types")
+        xat_expect_fail_tokens([cli_bin, "--compiler", comp, "--lib-dir", libd, "--file", rio_ty, "--run", "main"], ["let binding expected str, got i64"], "Phase17 N-12 result_io macros keep static argument types"),
+        xat_check_p17_macro_validation(cli_bin, comp, libd, td),
+        xat_check_p17_result_io_hygiene(cli_bin, comp, libd, td)
     ])
 
 # Return the Phase 17E pure-concurrency fixture (`pmap`, `pmap-vec`, `pfold`, `par-let`, lazy `future`/`force`, nested arena, traps, parallel AVX2).
@@ -14274,6 +14334,7 @@ def xat_check_p17b(cli_bin, comp, td):
     b_o1 = xat_path_join(td, "p17b_o1_elf")
     b_o2 = xat_path_join(td, "p17b_o2_elf")
     b_chk = xat_path_join(td, "p17b_chk_elf")
+    b_chk1 = xat_path_join(td, "p17b_chk1_elf")
     lp_vok = xat_path_join(td, "p17b_v_inline_ok.aln")
     lp_vbad_ret = xat_path_join(td, "p17b_v_inline_bad.aln")
     lp_vbad_i32 = xat_path_join(td, "p17b_v_bad_i32.aln")
@@ -14282,6 +14343,7 @@ def xat_check_p17b(cli_bin, comp, td):
     lp_vbad_parlet = xat_path_join(td, "p17b_v_parlet.aln")
     lp_vbad_ort = xat_path_join(td, "p17b_v_ort.aln")
     lp_vbad_io = xat_path_join(td, "p17b_v_io_skip.aln")
+    lp_vbad_json2 = xat_path_join(td, "p17b_v_json2.aln")
     src = string_join(
         [
             "(struct p17pt (x i64))",
@@ -14293,11 +14355,28 @@ def xat_check_p17b(cli_bin, comp, td):
             "  (make-p17pt x))",
             "(def p17-nonempty ((x i64)) -> (list (pairp result))",
             "  (if (> x 0) (list x) nil))",
+            "(def p17-patch-u8 ((buf !u8-vec) (idx i64) (b i64)) -> i64",
+            "  (requires (and (>= idx 0) (< idx (u8-vec-len buf)) (>= b 0) (<= b 255)))",
+            "  (ensures (= result (u8-vec-len buf)))",
+            "  (u8-vec-len (u8-vec-set buf idx b)))",
+            "(def p17-bump-u ((v !i64-vec)) -> !i64-vec",
+            "  (requires (> (i64-vec-len v) 0))",
+            "  (ensures (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1)))",
+            "  (i64-vec-set v 0 (+ (i64-vec-ref v 0) 1)))",
+            "(def p17-bump-u-guard ((v !i64-vec)) -> !i64-vec",
+            "  (ensures (or (<= (i64-vec-len v) 0) (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1))))",
+            "  (if (<= (i64-vec-len v) 0) v (i64-vec-set v 0 (+ (i64-vec-ref v 0) 1))))",
+            "(def p17-bump-u-buggy ((v !i64-vec)) -> !i64-vec",
+            "  (requires (> (i64-vec-len v) 0))",
+            "  (ensures (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1)))",
+            "  (i64-vec-set v 0 (+ (i64-vec-ref v 0) 2)))",
             "(def p17b-ok () (list (p17-safe-at (vec 10 20 30) 1) (p17-clamp 25) (p17pt-x (p17-mkpt 9)) (p17-nonempty 4)))",
+            "(def p17b-uniq-ok () (let* ((n (p17-patch-u8 (u8-vec-from-list '(10 20 30)) 1 99)) ((v1 !i64-vec) (p17-bump-u (i64-vec-make 4 10))) ((v2 !i64-vec) (p17-bump-u-guard (i64-vec-make 0 0))) ((v3 !i64-vec) (p17-bump-u-guard (i64-vec-make 2 20)))) (list n (i64-vec-ref v1 0) (i64-vec-len v2) (i64-vec-ref v3 0))))",
             "(def p17b-bad-param () (p17-safe-at (vec 10 20) 5))",
             "(def p17b-bad-ret () (p17-clamp 5))",
             "(def p17b-bad-mkpt () (p17-mkpt -1))",
-            "(def p17b-bad-nonempty () (p17-nonempty 0))"
+            "(def p17b-bad-nonempty () (p17-nonempty 0))",
+            "(def p17b-bad-uniq-ens () (i64-vec-ref (p17-bump-u-buggy (i64-vec-make 4 10)) 0))"
         ],
         "\n"
     )
@@ -14327,9 +14406,14 @@ def xat_check_p17b(cli_bin, comp, td):
         "(data OptR2 (NoneR2) (SomeR2 (v i64)))\n(def bad-ort ((x OptR2)) -> i64 (ensures (= result 1)) (match x ((or NoneR2 t) 1)))\n"
     )
     write_file(lp_vbad_io, "(def u-skip (x) (ensures (> result 0)) (+ x 1))\n")
+    write_file(
+        lp_vbad_json2,
+        "(def ok-first ((x i64 (>= x 0))) -> (i64 (>= result 0)) x)\n(def bad-second ((x i64 (>= x 0))) -> (i64 (> result 0)) x)\n"
+    )
     eb = xat_first_err([
         xat_expect_ok_tokens([cli_bin, "--compiler", comp, "--file", lp, "-O1", "--bin", b_o1], ["Built"], "Phase17B build -O1"),
         xat_expect_ok_tokens([cli_bin, "--compiler", comp, "--file", lp, "-O2", "--bin", b_o2], ["Built"], "Phase17B build -O2"),
+        xat_expect_ok_tokens([cli_bin, "--compiler", comp, "--file", lp, "-O1", "--check-contracts", "--bin", b_chk1], ["Built"], "Phase17B build -O1 --check-contracts"),
         xat_expect_ok_tokens([cli_bin, "--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", b_chk], ["Built"], "Phase17B build -O2 --check-contracts"),
         xat_expect_fail_tokens([cli_bin, "--compiler", comp, "--file", lp_badv, "--verify"], ["error"], "Phase17B --verify !io+ensures fail-closed")
     ])
@@ -14340,6 +14424,10 @@ def xat_check_p17b(cli_bin, comp, td):
             xat_call_ok(b_o1, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O1"),
             xat_call_ok(b_o2, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O2"),
             xat_call_ok(b_chk, "p17b-ok", "(20 25 9 (4))", "Phase17B valid --check-contracts"),
+            xat_call_ok(b_chk1, "p17b-uniq-ok", "(3 11 0 21)", "Phase17B unique+ensures -O1 --check-contracts"),
+            xat_call_ok(b_chk, "p17b-uniq-ok", "(3 11 0 21)", "Phase17B unique+ensures -O2 --check-contracts"),
+            xat_expect_fail_tokens([b_chk1, "--call", "p17b-bad-uniq-ens"], ["Contract violation", "ensures"], "Phase17B unique+ensures -O1 violation trap"),
+            xat_expect_fail_tokens([b_chk, "--call", "p17b-bad-uniq-ens"], ["Contract violation", "ensures"], "Phase17B unique+ensures -O2 violation trap"),
             xat_call_ok(b_o2, "p17b-bad-ret", "5", "Phase17B unchecked bad-ret"),
             xat_expect_fail_tokens([b_chk, "--call", "p17b-bad-param"], ["Contract violation", "requires"], "Phase17B checked param trap"),
             xat_expect_fail_tokens([b_chk, "--call", "p17b-bad-ret"], ["Contract violation", "ensures"], "Phase17B checked ret trap"),
@@ -14365,6 +14453,7 @@ def xat_check_p17b(cli_bin, comp, td):
                     "\"lean_exit\":0"
                 ], "Phase17B --verify inline-refinement ok"),
                 xat_expect_fail_stdout_tokens([cli_bin, "--verify", "--file", lp_vbad_ret, "--json"], ["\"ok\":false"], "Phase17B --verify broken inline-refinement fails"),
+                xat_expect_fail_stdout_tokens([cli_bin, "--verify", "--file", lp_vbad_json2, "--json"], ["\"ok\":false", "error: unsolved goals"], "Phase17B --verify --json reports Lean error line after passing theorem"),
                 xat_expect_fail_stdout_tokens([cli_bin, "--verify", "--file", lp_vbad_i32, "--json"], ["\"ok\":false"], "Phase17B --verify OOB i32-vec-ref fails"),
                 xat_expect_fail_stdout_tokens([cli_bin, "--verify", "--file", lp_vbad_u8f, "--json"], ["\"ok\":false"], "Phase17B --verify invalid u8-vec-find start fails"),
                 xat_expect_fail_stdout_tokens([cli_bin, "--verify", "--file", lp_vbad_bm, "--json"], ["\"ok\":false"], "Phase17B --verify guarded non-exhaustive bool match fails"),
@@ -15171,6 +15260,94 @@ def xat_check_frontend_evalfast(cli_bin, comp, td):
         else:
             return e_stop
 
+# Compiles each negative contract-type fixture both with and without `--check-contracts` at `-O1` and `-O2`.
+# !caps: (!io !fs !exec)
+def xat_check_unique_contract_types_loop(cli, comp, td, cases):
+    if (cases is None):
+        return None
+    else:
+        c = head(cases)
+        nm = nth(0, c)
+        src = nth(1, c)
+        tok = nth(2, c)
+        lp = xat_path_join(td, ("n4_ct_" + nm + ".aln"))
+        bp = xat_path_join(td, ("n4_ct_" + nm + "_bin"))
+        _w = write_file(lp, src)
+        err = xat_first_err([
+            xat_expect_fail_tokens([cli, "--compiler", comp, "--file", lp, "-O1", "--bin", bp], ["Type error", tok], ("Phase18B contract type " + nm + " -O1")),
+            xat_expect_fail_tokens([cli, "--compiler", comp, "--file", lp, "-O1", "--check-contracts", "--bin", bp], ["Type error", tok], ("Phase18B contract type " + nm + " -O1 --check-contracts")),
+            xat_expect_fail_tokens([cli, "--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", bp], ["Type error", tok], ("Phase18B contract type " + nm + " -O2 --check-contracts"))
+        ])
+        if (not (err is None)):
+            return err
+        else:
+            return xat_check_unique_contract_types_loop(cli, comp, td, tail(cases))
+
+# Verifies `--check-contracts` preserves parameterized `(!vec T)`/`(!map K V)` and gradual `!T` static types.
+# !caps: (!io !fs !exec)
+def xat_check_unique_contract_types(cfg, td):
+    cli = cfg.get("cli")
+    comp = cfg.get("compiler")
+    cases = [
+        [
+            "bad_map",
+            "(def bad-map ((m (!map str i64))) -> (!map str i64) (ensures (= (map-get m \"a\") 10)) (map-put m 123 \"wrong\"))\n(def main () (bad-map (map-put (make-map) \"a\" 10)))\n",
+            "expected str, got i64"
+        ],
+        [
+            "bad_vec",
+            "(def bad-vec ((v (!vec i64))) -> (!vec i64) (requires (> (vec-len v) 0)) (ensures (> (vec-len v) 0)) (vec-set v 0 \"not-an-int\"))\n(def main () (bad-vec (vec 1 2)))\n",
+            "expected i64, got str"
+        ],
+        [
+            "bad_f64_box",
+            "(def bad-f64-box ((v (!vec f64))) -> (!vec f64) (requires (> (vec-len v) 0)) (ensures (> (vec-len v) 0)) (vec-set v 0 \"not-a-float\"))\n(def main () (+ (vec-ref (bad-f64-box (vec 1.5 2.5)) 0) 1.0))\n",
+            "expected f64, got str"
+        ],
+        [
+            "bad_read",
+            "(def needs-str ((s str)) -> i64 (len s))\n(def bad-read ((v (!vec i64))) -> (!vec i64) (requires (> (vec-len v) 0)) (ensures (> (vec-len v) 0)) (let ((_ (needs-str (vec-ref v 0)))) (vec-set v 0 1)))\n(def main () (bad-read (vec 1 2)))\n",
+            "expected str, got i64"
+        ],
+        [
+            "bad_poly_ret",
+            "(def (first-elem a) ((v (vec a))) -> a (vec-ref v 0))\n(def bad-poly-ret ((v (!vec i64))) -> str (requires (> (vec-len v) 0)) (ensures (> (vec-len v) 0)) (first-elem (vec-set v 0 1)))\n(def main () (bad-poly-ret (vec 1 2)))\n",
+            "expected str, got i64"
+        ],
+        [
+            "bad_gradual",
+            "(def bad-gradual ((v !i64-vec)) -> !i64-vec (requires (> (i64-vec-len v) 0)) (ensures (> (i64-vec-len v) 0)) (let ((_ (f64-vec-len v))) (i64-vec-set v 0 1)))\n(def main () (bad-gradual (i64-vec-make 1 1)))\n",
+            "expected f64-vec, got i64-vec"
+        ]
+    ]
+    return xat_check_unique_contract_types_loop(cli, comp, td, cases)
+
+# Run each pre-state regression with runtime checks and assert both value and failure precedence.
+# !caps: (!io !fs !exec)
+def xat_check_unique_contract_order(cfg, td, modes):
+    if (modes is None):
+        return None
+    else:
+        mode = head(modes)
+        flags = tail(mode)
+        cli = cfg.get("cli")
+        comp = cfg.get("compiler")
+        src_dir = cfg.get("dir")
+        lp = xat_path_join(("." if al_equal(src_dir, "src") else xat_dirname(src_dir)), "tests/n4_unique_contract_order.aln")
+        bp = xat_path_join(td, ("n4_contract_" + head(mode)))
+        label = ("Phase18B unique contract order " + head(mode))
+        build_err = xat_expect_ok_tokens(append([cli, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bp], flags), ["Built"], (label + " build"))
+        if (not (build_err is None)):
+            return build_err
+        else:
+            ok_err = xat_expect_ok_exact([bp, "--call", "main"], "(#(err \"empty input\") 7 11 0 11 7 8 5 99 21)", label)
+            bad_err = xat_expect_fail_tokens([bp, "--call", "bad"], ["Contract violation: ensures in check-first"], label)
+            return (
+                ok_err
+                if al_truthy(ok_err)
+                else (bad_err if al_truthy(bad_err) else xat_check_unique_contract_order(cfg, td, tail(modes)))
+            )
+
 # Phase 18: run generics (18A), inline refinements (18B), deep `match` (18C), modules/imports (18D), and frontend/parser fixes (18F).
 # !caps: (!io !fs !exec)
 def xat_run_phase18(cfg, td):
@@ -15182,7 +15359,19 @@ def xat_run_phase18(cfg, td):
     if (not (e17a is None)):
         return e17a
     else:
-        e17b = xat_check_p17b(cli_bin, comp, td)
+        e17b = al_or(
+            xat_check_p17b(cli_bin, comp, td),
+            lambda: al_or(
+                xat_check_unique_contract_order(cfg, td, [
+                    ["o1", "-O1"],
+                    ["o2", "-O2"],
+                    ["air", "--backend", "air"],
+                    ["air-o2", "--backend", "air", "-O2"],
+                    ["m4b", "--backend", "air-m4b"]
+                ]),
+                lambda: xat_check_unique_contract_types(cfg, td)
+            )
+        )
         if (not (e17b is None)):
             return e17b
         else:

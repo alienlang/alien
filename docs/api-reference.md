@@ -430,7 +430,7 @@ See [Language Guide: Pure Concurrency & Erlang-Style Actors](language-guide.md#p
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | [`pmap`](../src/xa_air_rt_w2_par.aln#L4310) | `(pmap f xs)` | `!actors` | Zero-copy borrowed parallel map of pure function `f` over list `xs` (`<= 126` items zero `mmap`/`munmap`, lowest-index trap capture). |
-| [`spawn`](../src/xa_air_rt_w2_par.aln#L5463) | `(spawn fn args-list)` | `!actors` | Spawn a new OS-thread (`clone`) actor with `256 KB` private TLS heap running `(apply fn args-list)`; returns its `pid`. |
+| [`spawn`](../src/xa_air_rt_w2_par.aln#L5463) | `(spawn fn args-list)` | `!actors` | Spawn a new OS-thread (`clone`) actor with `256 KB` private TLS heap running `(apply fn args-list)`; returns its `pid`. `args-list` must be a proper list (else `spawn: expected proper list, got <type>`, checked before the actor starts). |
 | [`self`](../src/xa_air_rt_w2_par.aln#L5316) | `(self)` | `!actors` | Return the calling actor's own `pid`. |
 | [`pidp`](../src/xa_air_rt_w2_par.aln#L5308) | `(pidp x)` | `pure` | `t` iff `x` is a `pid`. |
 | [`send`](../src/xa_air_rt_w2_par.aln#L5639) | `(send pid msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` (binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected on legacy runtime and all TCP pids). |

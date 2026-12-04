@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 134 fns, 0 structs | 76 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 77 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1486,6 +1486,39 @@ pub fn xrt_run_remote_jit_elf(repo_root: Val, need_cd: Val, script_path: Val, bi
     }
 }
 
+/// Check that a server launch failure reports the child exit and leaves no staged files on either backend.
+// !caps: (!fs-ro !exec)
+pub fn xrt_ex_remote_jit_cleanup(repo_root: Val, need_cd: Val, script_path: Val, bin: Val) -> Val {
+    let td = sh::mktemp_dir("rjitfail");
+    if td.is_none() {
+        vec![1, "", "remote_jit_tcp cleanup: failed to create temp dir"]
+    } else {
+        let env = vec![
+            cons("PATH", script_path),
+            cons("TMPDIR", td),
+            cons("ALIEN_NODE_BIND", "127.0.0.1"),
+            cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))
+        ];
+        let r = xrt_exec_in_repo(repo_root, need_cd, env, vec![bin, "--call", "demo", "--args", format_sexp(vec![sh::path_join(td, "missing-compiler")])]);
+        let left = sys_readdir(td);
+        let cleaned = sh::rm_rf(td);
+        if (!((al_at(r, 0) == 1) &&
+            al_truthy(s::contains(al_at(r, 2), "Remote JIT server exited (rc=127):")))) {
+            vec![
+                1,
+                al_at(r, 1),
+                concat("remote_jit_tcp cleanup: expected the server's launch failure: ", al_at(r, 2))
+            ]
+        } else if al_truthy(left) {
+            vec![1, "", concat("remote_jit_tcp cleanup: staging directory leaked: ", format_sexp(left))]
+        } else if cleaned.is_none() {
+            vec![1, "", "remote_jit_tcp cleanup: failed to remove test temp dir"]
+        } else {
+            vec![0, "", ""]
+        }
+    }
+}
+
 /// Compile and run the default ELF showcase in the runner's private work directory.
 // !caps: (!fs !exec !try)
 pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val, work: Val) -> Val {
@@ -1496,10 +1529,15 @@ pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val, work: V
         r1
     } else {
         let r2 = xrt_run_remote_jit_elf(repo_root, need_cd, script_path, bin, work);
+        let r3 = if (al_at(r2, 0) == 0) {
+            xrt_ex_remote_jit_cleanup(repo_root, need_cd, script_path, bin)
+        } else {
+            vec![0, "", ""]
+        };
         vec![
-            al_at(r2, 0),
-            xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
-            xrt_combine_output(al_at(r1, 2), al_at(r2, 2))
+            (if (al_at(r2, 0) == 0) { al_at(r3, 0) } else { al_at(r2, 0) }),
+            xrt_combine_output(al_at(r1, 1), xrt_combine_output(al_at(r2, 1), al_at(r3, 1))),
+            xrt_combine_output(al_at(r1, 2), xrt_combine_output(al_at(r2, 2), al_at(r3, 2)))
         ]
     }
 }
@@ -1526,10 +1564,21 @@ pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val, wor
         let out2 = s::rstrip_nl(al_at(r2, 1));
         let base_out = xrt_combine_output(al_at(r1, 1), concat(out2, "\n"));
         let base_err = xrt_combine_output(al_at(r1, 2), al_at(r2, 2));
+        let cleanup = if ((al_at(r2, 0) == 0) && (out2 == want)) {
+            xrt_ex_remote_jit_cleanup(repo_root, need_cd, script_path, bin)
+        } else {
+            vec![0, "", ""]
+        };
         if (!(al_at(r2, 0) == 0)) {
             vec![al_at(r2, 0), xrt_combine_output(al_at(r1, 1), al_at(r2, 1)), base_err]
         } else if (!(out2 == want)) {
             vec![1, concat(base_out, "FAIL: remote_jit_tcp air-m4b unexpected output: ", out2, "\n"), base_err]
+        } else if (!(al_at(cleanup, 0) == 0)) {
+            vec![
+                al_at(cleanup, 0),
+                xrt_combine_output(base_out, al_at(cleanup, 1)),
+                xrt_combine_output(base_err, al_at(cleanup, 2))
+            ]
         } else {
             let cm_path = sh::path_join(repo_root, "src/xa_comp_mod.aln");
             let has_jit = if al_truthy(sh::file_p(cm_path)) {

@@ -1067,6 +1067,25 @@
             (list bin "--call" "demo" "--args" (format-sexp (list comp))))
           (vec 1 "" "remote_jit_tcp: failed to stage delayed compiler\n"))))))
 
+;; Check that a server launch failure reports the child exit and leaves no staged files on either backend.
+(def xrt-ex-remote-jit-cleanup (repo-root need-cd script-path bin) (!fs-ro !exec)
+  (let ((td (sh/mktemp-dir "rjitfail")))
+    (if (null td)
+      (vec 1 "" "remote_jit_tcp cleanup: failed to create temp dir")
+      (let* ((env (list (cons "PATH" script-path) (cons "TMPDIR" td)
+                        (cons "ALIEN_NODE_BIND" "127.0.0.1") (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24))))
+             (r (xrt-exec-in-repo repo-root need-cd env
+                  (list bin "--call" "demo" "--args" (format-sexp (list (sh/path-join td "missing-compiler"))))))
+             (left (sys-readdir td))
+             (cleaned (sh/rm-rf td)))
+        (cond
+          ((not (and (fx= (at r 0) 1) (s/contains (at r 2) "Remote JIT server exited (rc=127):")))
+           (vec 1 (at r 1) (cat "remote_jit_tcp cleanup: expected the server's launch failure: " (at r 2))))
+          (left (vec 1 "" (cat "remote_jit_tcp cleanup: staging directory leaked: " (format-sexp left))))
+          ((null cleaned) (vec 1 "" "remote_jit_tcp cleanup: failed to remove test temp dir"))
+          (t (vec 0 "" "")))))))
+
+
 ;; Compile and run the default ELF showcase in the runner's private work directory.
 (def xrt-ex-remote-jit (repo-root need-cd script-path work) (!fs !exec !try)
   (let* ((bin (sh/path-join work "ex_remote_jit"))
@@ -1075,8 +1094,13 @@
                (list "build/alien" "--file" "examples/remote_jit_tcp.aln" "--out-elf" bin))))
     (if (not (fx= (at r1 0) 0))
       r1
-      (let ((r2 (xrt-run-remote-jit-elf repo-root need-cd script-path bin work)))
-        (vec (at r2 0) (xrt-combine-output (at r1 1) (at r2 1)) (xrt-combine-output (at r1 2) (at r2 2)))))))
+      (let* ((r2 (xrt-run-remote-jit-elf repo-root need-cd script-path bin work))
+             (r3 (if (fx= (at r2 0) 0)
+                   (xrt-ex-remote-jit-cleanup repo-root need-cd script-path bin)
+                   (vec 0 "" ""))))
+        (vec (if (fx= (at r2 0) 0) (at r3 0) (at r2 0))
+             (xrt-combine-output (at r1 1) (xrt-combine-output (at r2 1) (at r3 1)))
+             (xrt-combine-output (at r1 2) (xrt-combine-output (at r2 2) (at r3 2))))))))
 
 ;; Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
 (def xrt-ex-remote-jit-m4b (repo-root need-cd script-path work) (!fs-ro !exec)
@@ -1093,12 +1117,18 @@
                    (list bin "--call" "demo" "--args" "(\"build/alien-compiler\")")))
              (out2 (s/rstrip-nl (at r2 1)))
              (base-out (xrt-combine-output (at r1 1) (cat out2 "\n")))
-             (base-err (xrt-combine-output (at r1 2) (at r2 2))))
+             (base-err (xrt-combine-output (at r1 2) (at r2 2)))
+             (cleanup (if (and (fx= (at r2 0) 0) (equal out2 want))
+                        (xrt-ex-remote-jit-cleanup repo-root need-cd script-path bin)
+                        (vec 0 "" ""))))
         (cond
           ((not (fx= (at r2 0) 0))
            (vec (at r2 0) (xrt-combine-output (at r1 1) (at r2 1)) base-err))
           ((not (equal out2 want))
            (vec 1 (cat base-out "FAIL: remote_jit_tcp air-m4b unexpected output: " out2 "\n") base-err))
+          ((not (fx= (at cleanup 0) 0))
+           (vec (at cleanup 0) (xrt-combine-output base-out (at cleanup 1))
+                (xrt-combine-output base-err (at cleanup 2))))
           (t
            (let* ((cm-path (sh/path-join repo-root "src/xa_comp_mod.aln"))
                   (has-jit (and (sh/file-p cm-path)

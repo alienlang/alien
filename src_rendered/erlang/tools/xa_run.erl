@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 183 fns, 0 structs | 81 effectful]
+% [Alien pure view (erlang) | 184 fns, 0 structs | 81 effectful]
 % effects: sys-exec=34, io=6
 -module(alien_mod).
--export([xar_shell_argv/1, xar_write_stdout/1, xar_print_err_raw/2, xar_write_stderr/1, xar_forward_io/2, xar_norm_rc/1, xar_err/2, xar_hex_nibble/1, xar_hex_val/1, xar_bytes_to_hex_loop/4, xar_sha256_hex/1, xar_hex_char_p/1, xar_digit_byte_p/1, xar_str_all_bytes_loop/4, xar_hex64_p/1, xar_bad_ctrl_byte_p/1, xar_has_bad_ctrl_loop/3, xar_has_bad_ctrl_p/1, xar_strip_one_nl/1, xar_uint_str_p/1, xar_ws_byte_p/1, xar_trim_right/3, xar_trim/1, xar_last_slash/2, xar_strip_trailing_slashes/2, xar_dirname/1, xar_basename/1, xar_path_join/2, xar_abs_path_p/1, xar_explicit_path/1, xar_starts_with_dash_p/1, xar_match_at_loop/5, xar_str_contains_p/2, xar_str_list_contains_p/2, xar_format_ms/1, xar_lc_first/1, xar_split_slashes_loop/4, xar_split_slashes/1, xar_has_dot_seg_p/1, xar_try_read_file/1, xar_try_mmap_file/1, xar_load_proc_env/0, xar_proc_env_find_loop/5, xar_getenv/2, xar_split_ws_loop/5, xar_parse_proc_status_loop/5, xar_load_proc_status/0, xar_skip_spaces_loop/4, xar_parse_uint_slice_loop/4, xar_parse_uint_slice/3, xar_mount_prefix_at_p/5, xar_mountinfo_tail_in_line/3, xar_mount_collect_loop/6, xar_mount_has_mid_p/2, xar_mount_find_root_loop/3, xar_mount_find_same_child_loop/4, xar_mount_find_shallow_child_loop/6, xar_mount_walk_loop/3, xar_mount_resolve/2, xar_load_mountinfo/0, xar_mount_has_opt_loop/5, xar_posix_dac_fstype_p/1, xar_posix_dac_mount_p/2, xar_mount_exec_ok_p/2, xar_reg_stat_p/1, xar_dir_stat_p/1, xar_symlink_stat_p/1, xar_try_stat/1, xar_try_lstat/1, xar_regular_file_p/1, xar_dir_p/1, xar_executable_p/1, xar_exec_ok_slow_p/1, xar_exec_ok_p/2, xar_try_getcwd/0, xar_realpath_loop/4, xar_realpath/1, xar_logical_cwd/1, xar_walk_abs_symlink_stack/2, xar_walk_rel_symlink_stack/2, xar_check_abs_symlink_hit/1, xar_check_rel_symlink_hit/1, xar_mod_path_symlink_hit/1, xar_path_symlink_hit/2, xar_real_self_exe/1, xar_real_self_dir/1, xar_sh_trust_fns/0, xar_which/1, xar_join_abs_all/3, xar_probe_exec/2, xar_which_first/1, xar_resolve_tool/6, xar_detect_repo_root/2, xar_resolve_lib_dir/2, xar_mktemp_dir/1, xar_mktemp_dir_in/2, xar_rm_temp_dir/1, xar_hex_val_ci/1, xar_parse_hex_uint_loop/4, xar_parse_hex_uint/1, xar_split_byte_loop/6, xar_parse_stat_rec/1, xar_parse_stat_lines_loop/2, xar_stat_batch/2, xar_stat_rec_dir_0700_p/2, xar_stat_rec_reg_p/3, xar_stat_rec_any_reg_p/1, xar_stat_fingerprint/2, xar_parse_lisp/1, xar_ascii_tolower/1, xar_import_at_p/3, xar_may_have_import_loop/3, xar_may_have_import_p/1, xar_mod_seg_start_p/1, xar_mod_seg_char_p/1, xar_valid_mod_name_loop/5, xar_valid_mod_name_p/1, xar_split_mod_segs_loop/5, xar_split_mod_segs/1, xar_probe_mod_segs_loop/2, xar_probe_one_mod_root/2, xar_probe_mod_roots/3, xar_find_mod_file/3, xar_format_bad_mod_arg/1, xar_check_import_form/4, xar_scan_mod_children/4, xar_scan_ast_mods_loop/4, xar_scan_ast_mods_imports/1, xar_filter_ext_imports_loop/3, xar_format_cycle_loop/3, xar_push_visit_frames/3, xar_scan_file_imports/2, xar_resolve_dfs_loop/8, xar_collect_script_deps/2, xar_key_append_mods/2, xar_compute_hint_key/7, xar_compute_cache_key/4, xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/8, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/13, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_inode_stamp/1, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_safety_and_speed/4, xar_run_self_test/4, xa_cli_main/0]).
+-export([xar_shell_argv/1, xar_write_stdout/1, xar_safe_sh_argv/2, xar_print_err_raw/2, xar_write_stderr/1, xar_forward_io/2, xar_norm_rc/1, xar_err/2, xar_hex_nibble/1, xar_hex_val/1, xar_bytes_to_hex_loop/4, xar_sha256_hex/1, xar_hex_char_p/1, xar_digit_byte_p/1, xar_str_all_bytes_loop/4, xar_hex64_p/1, xar_bad_ctrl_byte_p/1, xar_has_bad_ctrl_loop/3, xar_has_bad_ctrl_p/1, xar_strip_one_nl/1, xar_uint_str_p/1, xar_ws_byte_p/1, xar_trim_right/3, xar_trim/1, xar_last_slash/2, xar_strip_trailing_slashes/2, xar_dirname/1, xar_basename/1, xar_path_join/2, xar_abs_path_p/1, xar_explicit_path/1, xar_starts_with_dash_p/1, xar_match_at_loop/5, xar_str_contains_p/2, xar_str_list_contains_p/2, xar_format_ms/1, xar_lc_first/1, xar_split_slashes_loop/4, xar_split_slashes/1, xar_has_dot_seg_p/1, xar_try_read_file/1, xar_try_mmap_file/1, xar_load_proc_env/0, xar_proc_env_find_loop/5, xar_getenv/2, xar_split_ws_loop/5, xar_parse_proc_status_loop/5, xar_load_proc_status/0, xar_skip_spaces_loop/4, xar_parse_uint_slice_loop/4, xar_parse_uint_slice/3, xar_mount_prefix_at_p/5, xar_mountinfo_tail_in_line/3, xar_mount_collect_loop/6, xar_mount_has_mid_p/2, xar_mount_find_root_loop/3, xar_mount_find_same_child_loop/4, xar_mount_find_shallow_child_loop/6, xar_mount_walk_loop/3, xar_mount_resolve/2, xar_load_mountinfo/0, xar_mount_has_opt_loop/5, xar_posix_dac_fstype_p/1, xar_posix_dac_mount_p/2, xar_mount_exec_ok_p/2, xar_reg_stat_p/1, xar_dir_stat_p/1, xar_symlink_stat_p/1, xar_try_stat/1, xar_try_lstat/1, xar_regular_file_p/1, xar_dir_p/1, xar_executable_p/1, xar_exec_ok_slow_p/1, xar_exec_ok_p/2, xar_try_getcwd/0, xar_realpath_loop/4, xar_realpath/1, xar_logical_cwd/1, xar_walk_abs_symlink_stack/2, xar_walk_rel_symlink_stack/2, xar_check_abs_symlink_hit/1, xar_check_rel_symlink_hit/1, xar_mod_path_symlink_hit/1, xar_path_symlink_hit/2, xar_real_self_exe/1, xar_real_self_dir/1, xar_sh_trust_fns/0, xar_which/1, xar_join_abs_all/3, xar_probe_exec/2, xar_which_first/1, xar_resolve_tool/6, xar_detect_repo_root/2, xar_resolve_lib_dir/2, xar_mktemp_dir/1, xar_mktemp_dir_in/2, xar_rm_temp_dir/1, xar_hex_val_ci/1, xar_parse_hex_uint_loop/4, xar_parse_hex_uint/1, xar_split_byte_loop/6, xar_parse_stat_rec/1, xar_parse_stat_lines_loop/2, xar_stat_batch/2, xar_stat_rec_dir_0700_p/2, xar_stat_rec_reg_p/3, xar_stat_rec_any_reg_p/1, xar_stat_fingerprint/2, xar_parse_lisp/1, xar_ascii_tolower/1, xar_import_at_p/3, xar_may_have_import_loop/3, xar_may_have_import_p/1, xar_mod_seg_start_p/1, xar_mod_seg_char_p/1, xar_valid_mod_name_loop/5, xar_valid_mod_name_p/1, xar_split_mod_segs_loop/5, xar_split_mod_segs/1, xar_probe_mod_segs_loop/2, xar_probe_one_mod_root/2, xar_probe_mod_roots/3, xar_find_mod_file/3, xar_format_bad_mod_arg/1, xar_check_import_form/4, xar_scan_mod_children/4, xar_scan_ast_mods_loop/4, xar_scan_ast_mods_imports/1, xar_filter_ext_imports_loop/3, xar_format_cycle_loop/3, xar_push_visit_frames/3, xar_scan_file_imports/2, xar_resolve_dfs_loop/8, xar_collect_script_deps/2, xar_key_append_mods/2, xar_compute_hint_key/7, xar_compute_cache_key/4, xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/8, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/13, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_inode_stamp/1, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_safety_and_speed/4, xar_run_self_test/4, xa_cli_main/0]).
 -export_type([xar_strlist/0, xar_opts/0, xar_strset/0, xar_result/0, xar_tagresult/0, xar_vecres/0]).
 
 %% List of strings (CLI arguments, path segments, module names).
@@ -83,6 +83,11 @@ xar_write_stdout(S) ->
             _R = al_try(fun() -> write_stdout(S) end),
             nil
     end.
+
+%% Build an argv invoking /bin/sh -c with SHELLOPTS and BASHOPTS stripped so caller shell options cannot alter internal helpers.
+% -spec xar_safe_sh_argv(string(), xar_strlist()) -> xar_strlist().
+xar_safe_sh_argv(Script, Args) ->
+    ["/usr/bin/env" | ["-u" | ["SHELLOPTS" | ["-u" | ["BASHOPTS" | ["/bin/sh" | ["-c" | al_cons(Script, Args)]]]]]]].
 
 %% Write non-empty raw bytes to fd 2 without adding a trailing newline (zero-fork print-err when LF-terminated).
 % !caps: (!io !fs-ro !exec !try)
@@ -539,8 +544,8 @@ xar_getenv(ProcEnv, Name) ->
                 false -> al_cdr(Hit)
             end;
         false ->
-            ShCmd = "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"",
-            Ex = sys_exec(xar_shell_argv([ShCmd, "_", Name]), ""),
+            ShCmd = "IFS=' \t\n'; set -f; unset -f '[' test printf 2>/dev/null; case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"",
+            Ex = sys_exec(xar_safe_sh_argv(ShCmd, ["_", Name]), ""),
             case (al_nth(0, Ex) =:= 0) of
                 true -> al_nth(1, Ex);
                 false -> nil
@@ -1047,11 +1052,14 @@ xar_executable_p(Path) ->
         (not al_truthy(al_nth(3, St))) andalso
         (not ((al_nth(2, St) band 73) =:= 0))).
 
-%% Verify via shell test -x that the current user actually has execute permission on path.
+%% Verify via sanitized shell test -x that the current user actually has execute permission on path.
 % !caps: !exec
 % -spec xar_exec_ok_slow_p(string()) -> boolean().
 xar_exec_ok_slow_p(Path) ->
-    (al_nth(0, sys_exec(xar_shell_argv(["[ -x \"$1\" ]", "_", Path]), "")) =:= 0).
+    (al_nth(0, sys_exec(
+    xar_safe_sh_argv("IFS=' \t\n'; set -f; unset -f '[' test 2>/dev/null; [ -x \"$1\" ]", ["_", Path]),
+    ""
+)) =:= 0).
 
 %% Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
 % !caps: (!fs-ro !exec !try)
@@ -1510,18 +1518,15 @@ xar_resolve_lib_dir(Explicit, RepoRoot) ->
 % -spec xar_mktemp_dir(string()) -> xar_result().
 xar_mktemp_dir(Pfx) ->
     Ex = sys_exec(
-        xar_shell_argv(
-            [
-                "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
-                "_",
-                Pfx
-            ]
+        xar_safe_sh_argv(
+            "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
+            ["_", Pfx]
         ),
         ""
     ),
     Rc = al_nth(0, Ex),
     Out = al_nth(1, Ex),
-    case ((Rc =:= 0) andalso (al_len(Out) > 0)) of
+    case ((Rc =:= 0) andalso (al_len(Out) > 0) andalso (not al_truthy(xar_has_bad_ctrl_p(Out)))) of
         true -> al_cons(true, Out);
         false -> al_cons(nil, "failed to create private temporary directory")
     end.
@@ -1531,19 +1536,15 @@ xar_mktemp_dir(Pfx) ->
 % -spec xar_mktemp_dir_in(string(), string()) -> xar_result().
 xar_mktemp_dir_in(Parent, Pfx) ->
     Ex = sys_exec(
-        xar_shell_argv(
-            [
-                "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
-                "_",
-                Parent,
-                Pfx
-            ]
+        xar_safe_sh_argv(
+            "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
+            ["_", Parent, Pfx]
         ),
         ""
     ),
     Rc = al_nth(0, Ex),
     Out = al_nth(1, Ex),
-    case ((Rc =:= 0) andalso (al_len(Out) > 0)) of
+    case ((Rc =:= 0) andalso (al_len(Out) > 0) andalso (not al_truthy(xar_has_bad_ctrl_p(Out)))) of
         true -> al_cons(true, Out);
         false -> al_cons(nil, "failed to create staging directory in cache")
     end.
@@ -2370,8 +2371,8 @@ xar_compute_cache_key(Opts, ToolFp, Src, Mods) ->
 % !caps: !exec
 % -spec xar_ensure_cache_dir_slow(string()) -> xar_result().
 xar_ensure_cache_dir_slow(Dir) ->
-    ShCmd = ("PATH=/usr/bin:/bin; d=\"$1\"; " ++ "chk_pfx() { " ++ "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " ++ "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " ++ "cur=\"/\"; p=\"${p#/}\"; " ++ "while [ -n \"$p\" ]; do " ++ "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " ++ "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " ++ "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " ++ "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " ++ "done; return 0; }; " ++ "chk_pfx \"$d\" || exit 2; " ++ "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " ++ "need_purge=0; me=$(id -u) || exit 1; " ++ "if [ -e \"$d\" ]; then " ++ "[ -d \"$d\" ] || exit 3; " ++ "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " ++ "[ \"$ow\" = \"$me\" ] || exit 4; " ++ "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " ++ "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " ++ "else " ++ "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " ++ "need_purge=1; " ++ "fi; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " ++ "sent=\"$d/.alien-run-v2-owner\"; " ++ "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " ++ "if [ \"$need_purge\" = 1 ]; then " ++ "for f in \"$d\"/script-* \"$d\"/.hint-*; do " ++ "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " ++ "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " ++ "done; " ++ "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " ++ "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " ++ "fi; " ++ "readlink -f -- \"$d\""),
-    Ex = sys_exec(xar_shell_argv([ShCmd, "_", Dir]), ""),
+    ShCmd = ("IFS=' \t\n'; set -f; unset -f '[' test true pwd umask id stat chmod mkdir rm mktemp printf mv readlink 2>/dev/null; " ++ "unset GLOBIGNORE; PATH=/usr/bin:/bin; d=\"$1\"; " ++ "chk_pfx() { " ++ "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " ++ "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " ++ "cur=\"/\"; p=\"${p#/}\"; " ++ "while [ -n \"$p\" ]; do " ++ "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " ++ "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " ++ "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " ++ "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " ++ "done; return 0; }; " ++ "chk_pfx \"$d\" || exit 2; " ++ "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " ++ "need_purge=0; me=$(id -u) || exit 1; " ++ "if [ -e \"$d\" ]; then " ++ "[ -d \"$d\" ] || exit 3; " ++ "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " ++ "[ \"$ow\" = \"$me\" ] || exit 4; " ++ "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " ++ "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " ++ "else " ++ "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " ++ "need_purge=1; " ++ "fi; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " ++ "sent=\"$d/.alien-run-v2-owner\"; " ++ "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " ++ "if [ \"$need_purge\" = 1 ]; then " ++ "set +f; for f in \"$d\"/script-* \"$d\"/.hint-*; do set -f; " ++ "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " ++ "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " ++ "done; set -f; " ++ "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " ++ "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " ++ "fi; " ++ "readlink -f -- \"$d\""),
+    Ex = sys_exec(xar_safe_sh_argv(ShCmd, ["_", Dir]), ""),
     Rc = al_nth(0, Ex),
     Out = xar_strip_one_nl(al_nth(1, Ex)),
     case ((Rc =:= 0) andalso al_truthy(xar_abs_path_p(Out))) of
@@ -2472,7 +2473,10 @@ xar_default_tmp_cache(ProcEnv, ProcSt) ->
             al_cons(true, (Td ++ "/alien-script-cache-" ++ al_vec_get_or(ProcSt, 1, "")));
         false ->
             Ex = sys_exec(
-                xar_shell_argv(["PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\""]),
+                xar_safe_sh_argv(
+                    "IFS=' \t\n'; set -f; unset -f id printf 2>/dev/null; PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\"",
+                    nil
+                ),
                 ""
             ),
             Out = al_nth(1, Ex),
@@ -2517,8 +2521,8 @@ xar_resolve_cache_dir(Explicit, RepoRoot, ProcEnv, ProcSt, Mnts) ->
 % !caps: !exec
 % -spec xar_cache_check_owners_slow(string(), string(), string()) -> boolean().
 xar_cache_check_owners_slow(CacheDir, Entry, Sidecar) ->
-    ShCmd = ("PATH=/usr/bin:/bin; me=$(id -u) || exit 1; " ++ "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; " ++ "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; " ++ "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0"),
-    Ex = sys_exec(xar_shell_argv([ShCmd, "_", CacheDir, Entry, Sidecar]), ""),
+    ShCmd = ("IFS=' \t\n'; set -f; unset -f '[' test id stat 2>/dev/null; PATH=/usr/bin:/bin; me=$(id -u) || exit 1; " ++ "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; " ++ "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; " ++ "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0"),
+    Ex = sys_exec(xar_safe_sh_argv(ShCmd, ["_", CacheDir, Entry, Sidecar]), ""),
     (al_nth(0, Ex) =:= 0).
 
 %% Verify an existing cached binary and its .sha256 sidecar, enforcing uid ownership and nlink == 1 plus sha256 integrity.
@@ -2784,19 +2788,47 @@ xar_build_exec_argv(BinPath, ScriptPath, ScriptArgs) ->
     AbsScript = xar_realpath(ScriptPath),
     HaveScript = ((not (AbsScript =:= nil orelse AbsScript =:= [])) andalso
         (not al_truthy(xar_has_bad_ctrl_p(AbsScript)))),
-    Cmd = al_cons(case al_truthy(xar_abs_path_p(BinPath)) of
-    true -> BinPath;
-    false -> ("./" ++ BinPath)
-end, ScriptArgs),
-    ExecCmd = case al_truthy(xar_str_contains_p(BinPath, "=")) of
-        true -> (["/usr/bin/nice", "-n", "0", "--"] ++ Cmd);
-        false -> Cmd
+    SafeBin = case al_truthy(xar_abs_path_p(BinPath)) of
+        true -> BinPath;
+        false -> ("./" ++ BinPath)
     end,
-    EnvOpts = case al_truthy(HaveScript) of
-        true -> ["env", "--", ("ALIEN_SCRIPT_PATH=" ++ AbsScript)];
-        false -> ["env", "-u", "ALIEN_SCRIPT_PATH", "--"]
+    EnvBin = case al_truthy(xar_regular_file_p("/usr/bin/env")) of
+        true -> "/usr/bin/env";
+        false -> case al_truthy(xar_regular_file_p("/bin/env")) of
+            true -> "/bin/env";
+            false -> nil
+        end
     end,
-    (EnvOpts ++ ExecCmd).
+    NiceBin = case (al_truthy(xar_regular_file_p("/usr/bin/nice")) andalso
+        al_truthy(xar_executable_p("/usr/bin/nice"))) of
+        true -> "/usr/bin/nice";
+        false -> case (al_truthy(xar_regular_file_p("/bin/nice")) andalso al_truthy(xar_executable_p("/bin/nice"))) of
+            true -> "/bin/nice";
+            false -> nil
+        end
+    end,
+    HasEq = xar_str_contains_p(SafeBin, "="),
+    EqCmd = case (not (NiceBin =:= nil orelse NiceBin =:= [])) of
+        true -> [NiceBin | ["-n" | ["0" | ["--" | al_cons(SafeBin, ScriptArgs)]]]];
+        false -> ["/bin/sh" | ["-c" | ["exec -- \"$@\"" | ["_" | al_cons(SafeBin, ScriptArgs)]]]]
+    end,
+    case (al_truthy(HaveScript) andalso (not (EnvBin =:= nil orelse EnvBin =:= []))) of
+        true -> EnvAssign = ("ALIEN_SCRIPT_PATH=" ++ AbsScript),
+        case al_truthy(HasEq) of
+            true -> [EnvBin | ["--" | al_cons(EnvAssign, EqCmd)]];
+            false -> [EnvBin | ["--" | [EnvAssign | al_cons(SafeBin, ScriptArgs)]]]
+        end;
+        false -> case al_truthy(HaveScript) of
+            true -> ["/bin/sh" | ["-c" | ["ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"" | ["_" | [AbsScript | al_cons(SafeBin, ScriptArgs)]]]]];
+            false -> case (not (EnvBin =:= nil orelse EnvBin =:= [])) of
+                true -> case al_truthy(HasEq) of
+                    true -> [EnvBin | ["-u" | ["ALIEN_SCRIPT_PATH" | al_cons("--", EqCmd)]]];
+                    false -> [EnvBin | ["-u" | ["ALIEN_SCRIPT_PATH" | ["--" | al_cons(SafeBin, ScriptArgs)]]]]
+                end;
+                false -> ["/bin/sh" | ["-c" | ["unset ALIEN_SCRIPT_PATH; exec -- \"$@\"" | ["_" | al_cons(SafeBin, ScriptArgs)]]]]
+            end
+        end
+    end.
 
 %% Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.
 % !caps: (!io !fs-ro !exec !try)
@@ -3581,7 +3613,31 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
         end,
         St19
     ),
-    St20.
+    BfSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " ++ "decoy=\"$w/bf_decoy\"; mkdir -p -m 700 -- \"$decoy\"; printf ok > \"$decoy/keep\"; " ++ "c0777=\"$w/bf_cache777\"; mkdir -p -- \"$c0777\"; chmod 777 -- \"$c0777\"; " ++ "pbin=\"$w/bf_priv\"; mkdir -p -m 700 -- \"$pbin\"; " ++ "cp -- \"$cli\" \"$pbin/alien\"; cp -- \"$comp\" \"$pbin/alien-compiler\"; " ++ "chmod 700 -- \"$pbin/alien\" \"$pbin/alien-compiler\"; " ++ "out1=$(env \"BASH_FUNC_mktemp%%=() { printf '%s' '$decoy'; }\" \"BASH_FUNC_chmod%%=() { return 0; }\" " ++ "  \"SHELLOPTS=noexec:nounset\" \"$self\" --no-cache --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " ++ "[ \"$out1\" = \"fast-ok\" ]; [ -f \"$decoy/keep\" ]; " ++ "out2=$(env \"BASH_FUNC_stat%%=() { case \\\"\\$2\\\" in '%u') /usr/bin/id -u;; '%a') echo 700;; '%u:%a') printf '%s:700' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%a:%h') printf '%s:600:1' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%h') printf '%s:1' \\\"\\$(/usr/bin/id -u)\\\";; esac; }\" " ++ "  \"BASH_FUNC_chmod%%=() { return 0; }\" \"SHELLOPTS=noexec\" " ++ "  \"$self\" --cache-dir \"$c0777\" --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " ++ "[ \"$out2\" = \"fast-ok\" ]; [ \"$(stat -c '%a' -- \"$c0777\")\" = \"700\" ]; " ++ "out3=$(env \"BASH_FUNC_[%%=() { return 1; }\" \"SHELLOPTS=noexec\" " ++ "  \"$self\" --no-cache --cli \"$pbin/alien\" --compiler \"$pbin/alien-compiler\" \"$scr\"); " ++ "[ \"$out3\" = \"fast-ok\" ]"),
+    R21 = xar_st_exec(["/bin/sh", "-c", BfSh, "_", Work, SelfExe, Cli, Compiler, FastScript]),
+    Ok21 = (al_vec_get_or(R21, 0, 1) =:= 0),
+    St21 = xar_st_record(
+        Ok21,
+        "21. BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]",
+        case al_truthy(Ok21) of
+            true -> "mktemp/0700/exec-ok hardened";
+            false -> ("rc=" ++ al_str(al_vec_get_or(R21, 0, -1)) ++ " " ++ al_vec_get_or(R21, 2, ""))
+        end,
+        St20
+    ),
+    EqSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " ++ "ceq=\"$w/cache=eq\"; errf=\"$w/eq.err\"; " ++ "out=$(env SHELLOPTS=xtrace \"$self\" --cache-dir \"$ceq\" --cli \"$cli\" --compiler \"$comp\" \"$scr\" 2>\"$errf\"); " ++ "[ \"$out\" = \"fast-ok\" ]; [ ! -s \"$errf\" ]"),
+    R22 = xar_st_exec(["/bin/sh", "-c", EqSh, "_", Work, SelfExe, Cli, Compiler, FastScript]),
+    Ok22 = (al_vec_get_or(R22, 0, 1) =:= 0),
+    St22 = xar_st_record(
+        Ok22,
+        "22. SHELLOPTS=xtrace does not pollute stderr on '=' cache paths",
+        case al_truthy(Ok22) of
+            true -> "stderr clean on '=' cache path";
+            false -> ("rc=" ++ al_str(al_vec_get_or(R22, 0, -1)) ++ " " ++ al_vec_get_or(R22, 2, ""))
+        end,
+        St21
+    ),
+    St22.
 
 %% Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 % !caps: (!io !fs !exec !try)

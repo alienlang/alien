@@ -326,6 +326,8 @@ pub mod macros {
         let body = (if al_truthy(hc) { tail(rest) } else { rest });
         if (al_truthy(hc) && (!(al_truthy(valid_fn_sym_p(c1)) && al_truthy(valid_fn_sym_p(c2))))) {
             panic!("{}", concat(who, ": invalid constructor pair ", format_sexp(arg1)));
+        } else if (al_truthy(hc) && (string_downcase(c1.to_string()) == string_downcase(c2.to_string()))) {
+            panic!("{}", concat(who, ": constructor pair must be distinct ", format_sexp(arg1)));
         } else if proper_list_p(bnds).is_none() {
             panic!("{}", concat(who, ": bindings must be a proper list"));
         } else if proper_list_p(body).is_none() {
@@ -469,7 +471,35 @@ pub mod macros {
                     if (!(low == "_")) {
                         if (!(al_at(low, 0) == 47)) {
                             if (!(al_at(low, (n - 1)) == 47)) {
-                                (if (al_at(low, 0) == 33) { (n > 1) } else { valid_sym_p(s) })
+                                if (al_at(low, 0) == 33) {
+                                    if (n > 1) {
+                                        {
+                                            let base = (&low[1..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                                            let p = try_parse_lisp(base);
+                                            if (!(base == "_")) {
+                                                if (!(al_at(base, 0) == 47)) {
+                                                    if al_eq(al_at(p, 0), sym("ok")) {
+                                                        if (al_at(p, 1) == vec![string_to_symbol(base)]) {
+                                                            valid_sym_p(string_to_symbol(base))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    valid_sym_p(s)
+                                }
                             } else {
                                 None
                             }

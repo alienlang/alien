@@ -3162,11 +3162,11 @@
            (_ru (xae-chk-reserved-name updsym))
            (stpt (xae-struct-pt nstr))
            (g1 (xae-env-define-global accsym
-                 (xae-make-clo-t '(v) (list (list 'vec-ref 'v idx)) nil genv (str accsym) nil nil nil
+                 (xae-make-clo-t '(v) (list (list '__xae_b_vec-ref 'v idx)) nil genv (str accsym) nil nil nil
                    (list stpt) (if rawi64 "i64raw" (car pts)))
                  genv))
            (g2 (xae-env-define-global updsym
-                 (xae-make-clo-t '(v nv) (list (list 'vec-set 'v idx 'nv)) nil g1 (str updsym) nil nil nil
+                 (xae-make-clo-t '(v nv) (list (list '__xae_b_vec-set 'v idx 'nv)) nil g1 (str updsym) nil nil nil
                    (list stpt (car cpts)) nil)
                  g1)))
       (xae-defstruct-fields-loop nstr (cdr fields) (fx+ idx 1) g2 (cdr pts) (cdr cpts) rawi64))))
@@ -3199,14 +3199,14 @@
            (smap1 (put smap0 sname (cons tag nf)))
            (g1 (xae-genv-with-structs genv smap1))
            (g2 (xae-env-define-global mksym
-                 (xae-make-clo-t fields (list (cons 'vec (cons (list 'quote tag) fields))) nil g1 (str mksym)
+                 (xae-make-clo-t fields (list (cons '__xae_b_vec (cons (list 'quote tag) fields))) nil g1 (str mksym)
                    nil nil nil (xae-opt-pts cpts) nil)
                  g1))
            (g3 (xae-env-define-global predsym
                  (xae-make-clo '(v)
-                   (list (list 'and (list 'vecp 'v)
-                               (list 'and (list 'fx= (list 'vec-len 'v) (fx+ nf 1))
-                                     (list 'eq (list 'vec-ref 'v 0) (list 'quote tag)))))
+                   (list (list 'and (list '__xae_b_vecp 'v)
+                               (list 'and (list '__xae_b_fx= (list '__xae_b_vec-len 'v) (fx+ nf 1))
+                                     (list '__xae_b_eq (list '__xae_b_vec-ref 'v 0) (list 'quote tag)))))
                    nil g2 (str predsym))
                  g2))
            (g4 (xae-defstruct-fields-loop nstr fields 1 g3 pts cpts rawi64)))
@@ -3231,12 +3231,12 @@
     (let* ((fstr (string-downcase (str (car fields))))
            (accsym (sym (cat vlow "-" fstr)))
            (_ra (xae-chk-reserved-name accsym))
-           (chk (list 'and (list 'vecp 'v)
-                      (list 'and (list 'fx= (list 'vec-len 'v) (fx+ nf 1))
-                            (list 'and (list 'numberp (list 'vec-ref 'v 0))
-                                  (list 'fx= (list 'vec-ref 'v 0) vtag)))))
-           (body (list 'if chk (list 'vec-ref 'v idx)
-                       (list 'error (cat vlow "-" fstr ": wrong variant"))))
+           (chk (list 'and (list '__xae_b_vecp 'v)
+                      (list 'and (list '__xae_b_fx= (list '__xae_b_vec-len 'v) (fx+ nf 1))
+                            (list 'and (list '__xae_b_numberp (list '__xae_b_vec-ref 'v 0))
+                                  (list '__xae_b_fx= (list '__xae_b_vec-ref 'v 0) vtag)))))
+           (body (list 'if chk (list '__xae_b_vec-ref 'v idx)
+                       (list '__xa_b_error (cat vlow "-" fstr ": wrong variant"))))
            (g1 (xae-env-define-global accsym
                  (xae-make-clo-t '(v) (list body) nil genv (str accsym) nil nil nil
                    (list tpt) (car pts))
@@ -3282,15 +3282,15 @@
            (_rp (xae-chk-reserved-name vpredsym))
            (g1 (xae-genv-with-structs genv (put (xae-genv-structs genv) vsym (cons vtag nf))))
            (g2 (xae-env-define-global vsym
-                 (xae-make-clo-t fields (list (cons 'vec (cons vtag fields))) nil g1 vlow nil nil nil
+                 (xae-make-clo-t fields (list (cons '__xae_b_vec (cons vtag fields))) nil g1 vlow nil nil nil
                    (xae-opt-pts fpts) nil)
                  g1))
            (g3 (xae-env-define-global vpredsym
                  (xae-make-clo '(v)
-                   (list (list 'and (list 'vecp 'v)
-                               (list 'and (list 'fx= (list 'vec-len 'v) (fx+ nf 1))
-                                     (list 'and (list 'numberp (list 'vec-ref 'v 0))
-                                           (list 'fx= (list 'vec-ref 'v 0) vtag)))))
+                   (list (list 'and (list '__xae_b_vecp 'v)
+                               (list 'and (list '__xae_b_fx= (list '__xae_b_vec-len 'v) (fx+ nf 1))
+                                     (list 'and (list '__xae_b_numberp (list '__xae_b_vec-ref 'v 0))
+                                           (list '__xae_b_fx= (list '__xae_b_vec-ref 'v 0) vtag)))))
                    nil g2 (str vpredsym))
                  g2))
            (g4 (xae-data-fields-loop vlow fields 1 nf vtag g3 fpts tpt)))
@@ -3330,14 +3330,14 @@
                          (let ((avec (apply vec arities)))
                            (xae-env-define-global tpredsym
                              (xae-make-clo '(v)
-                               (list (list 'and (list 'vecp 'v)
-                                           (list 'and (list 'fx>= (list 'vec-len 'v) 1)
-                                                 (list 'and (list 'numberp (list 'vec-ref 'v 0))
-                                                       (list 'let (list (list 'idx (list 'fx- (list 'vec-ref 'v 0) base-tag)))
-                                                             (list 'and (list 'fx>= 'idx 0)
-                                                                   (list 'and (list 'fx< 'idx nv)
-                                                                         (list 'fx= (list 'vec-len 'v)
-                                                                               (list 'fx+ (list 'vec-ref (list 'quote avec) 'idx) 1)))))))))
+                               (list (list 'and (list '__xae_b_vecp 'v)
+                                           (list 'and (list '__xae_b_fx>= (list '__xae_b_vec-len 'v) 1)
+                                                 (list 'and (list '__xae_b_numberp (list '__xae_b_vec-ref 'v 0))
+                                                       (list 'let (list (list 'idx (list '__xae_b_fx- (list '__xae_b_vec-ref 'v 0) base-tag)))
+                                                             (list 'and (list '__xae_b_fx>= 'idx 0)
+                                                                   (list 'and (list '__xae_b_fx< 'idx nv)
+                                                                         (list '__xae_b_fx= (list '__xae_b_vec-len 'v)
+                                                                               (list '__xae_b_fx+ (list '__xae_b_vec-ref (list 'quote avec) 'idx) 1)))))))))
                                nil g2 (str tpredsym))
                              g2)))))
               (values tname g3))))))))
@@ -3409,31 +3409,29 @@
       (xae-pat-check-ors npat genv)
       (xae-recv-check-pcls (cdr pcls) genv is-adt))))
 
-;; Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
-;; duplicate eq messages preserve exact FIFO order and consumed peeked messages are flagged stolen.
-(def xae-recv-reconcile-loop (sf pre cur msg post)
+;; Walks the post-guard stash `cur` against the pre-guard FIFO envelopes `sf` (which end at the peeked envelope
+;; `menv`) by envelope identity, returning `(sk-rev tail stolen)`: survivors of the skipped prefix stay tested.
+(def xae-recv-reconcile-prefix (sf cur menv nsk)
   (cond
-    ((not (pairp cur)) (values nil post t))
-    ((and (pairp sf) (eq (car cur) (car sf)))
-     (xae-recv-reconcile-loop (cdr sf) (cons (car cur) pre) (cdr cur) msg post))
-    ((pairp sf)
-     (xae-recv-reconcile-loop (cdr sf) pre cur msg post))
-    ((eq (car cur) msg)
-     (values pre (cdr cur) nil))
-    (t
-     (xae-recv-reconcile-loop nil (cons (car cur) pre) (cdr cur) msg post))))
+    ((and (pairp cur) (not (eq (car sf) menv)))
+     (if (eq (car cur) (car sf))
+       (xae-recv-reconcile-prefix (cdr sf) (cdr cur) menv (cons (car cur) nsk))
+       (xae-recv-reconcile-prefix (cdr sf) cur menv nsk)))
+    ((and (pairp cur) (eq (car cur) menv)) (values nsk (cdr cur) nil))
+    (t (values nsk cur t))))
 
-;; Reconciles post-guard host stash against the pre-guard snapshot with an O(1) fast path when unchanged.
-(def xae-recv-reconcile (post saved sk-rev msg q)
+;; Reconciles the post-guard host stash against the installed `saved` envelope list (O(1) when untouched), so
+;; duplicate `eq`/`equal` messages are never confused across nested receives, rebuilds or unwinds.
+(def xae-recv-reconcile (post saved menv sk-rev q)
   (if (eq post saved)
     (values sk-rev q nil)
-    (xae-recv-reconcile-loop (if (null sk-rev) nil (reverse sk-rev)) nil post msg post)))
+    (xae-recv-reconcile-prefix saved post menv nil)))
 
-;; Tries recv-match arms and their :when guards against one message using unboxed depth `d`, preserving
-;; host TLS[65480] FIFO stash across guard unwinds and threading genv updates across falsy guards.
-(def xae-recv-match-first-arm-d (pcls msg lenv genv is-adt sk-rev q (d i64)) (!io !fs !net !exec !actors !jit !try)
+;; Tries recv-match arms and their :when guards against one message (envelope `menv`) using unboxed depth `d`,
+;; preserving the host TLS[65480] FIFO envelope stash across guard unwinds and threading genv updates.
+(def xae-recv-match-first-arm-d (pcls msg menv lenv genv is-adt sk-rev q q0ok (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (null pcls)
-    (values nil genv sk-rev q nil)
+    (values nil genv sk-rev q nil q0ok)
     (let* ((sc (car pcls))
            (pat (at sc 0))
            (hasg (at sc 1))
@@ -3442,43 +3440,54 @@
            (res (xae-match-pat (xae-norm-top-pat pat is-adt) msg lenv genv)))
       (cond
         ((null res)
-         (xae-recv-match-first-arm-d (cdr pcls) msg lenv genv is-adt sk-rev q d))
-        ((not hasg) (values (cons (cdr res) body) genv sk-rev q nil))
+         (xae-recv-match-first-arm-d (cdr pcls) msg menv lenv genv is-adt sk-rev q q0ok d))
+        ((not hasg) (values (cons (cdr res) body) genv sk-rev q nil q0ok))
         (t
-         (let ((saved (xae-rev-append sk-rev (cons msg q))))
+         (let ((saved (xae-rev-append sk-rev (cons menv q))))
            (__xa_recv_stash_put saved)
            (bind (gv ng) (xae-eval-nt-d guard (cdr res) genv d)
-             (let ((post (__xa_recv_stash_take)))
-               (bind (nsk nq stolen) (xae-recv-reconcile post saved sk-rev msg q)
+             (let* ((post (__xa_recv_stash_take))
+                    (nq0ok (if (eq post saved) q0ok nil)))
+               (bind (nsk nq stolen) (xae-recv-reconcile post saved menv sk-rev q)
                  (cond
-                   (gv (values (cons (cdr res) body) ng nsk nq stolen))
-                   (stolen (values nil ng nsk nq t))
-                   (t (xae-recv-match-first-arm-d (cdr pcls) msg lenv ng is-adt nsk nq d))))))))))))
+                   (gv (values (cons (cdr res) body) ng nsk nq stolen nq0ok))
+                   (stolen (values nil ng nsk nq t nq0ok))
+                   (t (xae-recv-match-first-arm-d (cdr pcls) msg menv lenv ng is-adt nsk nq nq0ok d))))))))))))
 
-;; Scans host TLS[65480] stashed then newly arriving mailbox messages with explicit depth `d`, preserving
-;; FIFO stash across xa-try/catch-return/guard unwinds and tail-call optimization for matched bodies.
-(def xae-recv-match-loop-d (pcls is-adt deadline q sk-rev has-after abody lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
-  (if (pairp q)
-    (let* ((msg (car q))
-           (nq (cdr q)))
-      (bind (hit ng nsk nq2 stolen) (xae-recv-match-first-arm-d pcls msg lenv genv is-adt sk-rev nq d)
-        (if hit
+;; Scans host TLS[65480] stashed envelopes, then newly arriving mailbox messages (enveloped on arrival), with depth
+;; `d`, reusing the untouched incoming stash list on MPSC matches and keeping FIFO order across guard unwinds.
+(def xae-recv-match-loop-d (pcls is-adt deadline q sk-rev q0st has-after abody lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (let ((q0 (car q0st))
+        (q0ok (cdr q0st)))
+    (if (pairp q)
+      (let* ((menv (car q))
+             (msg (car menv))
+             (nq (cdr q)))
+        (bind (hit ng nsk nq2 stolen nq0ok) (xae-recv-match-first-arm-d pcls msg menv lenv genv is-adt sk-rev nq q0ok d)
+          (if hit
+            (progn
+              (__xa_recv_stash_put (xae-rev-append nsk nq2))
+              (if (null (cdr hit)) (values nil ng) (xae-eval-seq-d (cdr hit) (car hit) ng d)))
+            (let ((nq0st (if (eq nq0ok q0ok) q0st (cons q0 nq0ok))))
+              (xae-recv-match-loop-d pcls is-adt deadline nq2 (if stolen nsk (cons menv nsk)) nq0st has-after abody lenv ng d)))))
+      (bind (got ng1) (xae-recv-mbox-until deadline genv)
+        (if (null got)
           (progn
-            (__xa_recv_stash_put (xae-rev-append nsk nq2))
-            (if (null (cdr hit)) (values nil ng) (xae-eval-seq-d (cdr hit) (car hit) ng d)))
-          (xae-recv-match-loop-d pcls is-adt deadline nq2 (if stolen nsk (cons msg nsk)) has-after abody lenv ng d))))
-    (bind (got ng1) (xae-recv-mbox-until deadline genv)
-      (if (null got)
-        (progn
-          (__xa_recv_stash_put (if (null sk-rev) nil (reverse sk-rev)))
-          (if (null abody) (values nil ng1) (xae-eval-seq-d abody lenv ng1 d)))
-        (let ((msg (cdr got)))
-          (bind (hit ng2 nsk nq2 stolen) (xae-recv-match-first-arm-d pcls msg lenv ng1 is-adt sk-rev nil d)
-            (if hit
-              (progn
-                (__xa_recv_stash_put (xae-rev-append nsk nq2))
-                (if (null (cdr hit)) (values nil ng2) (xae-eval-seq-d (cdr hit) (car hit) ng2 d)))
-              (xae-recv-match-loop-d pcls is-adt deadline nq2 (if stolen nsk (cons msg nsk)) has-after abody lenv ng2 d))))))))
+            (__xa_recv_stash_put
+              (cond
+                (q0ok q0)
+                ((null sk-rev) nil)
+                (t (reverse sk-rev))))
+            (if (null abody) (values nil ng1) (xae-eval-seq-d abody lenv ng1 d)))
+          (let* ((msg (cdr got))
+                 (menv (cons msg nil)))
+            (bind (hit ng2 nsk nq2 stolen nq0ok) (xae-recv-match-first-arm-d pcls msg menv lenv ng1 is-adt sk-rev nil q0ok d)
+              (if hit
+                (progn
+                  (__xa_recv_stash_put (if nq0ok q0 (xae-rev-append nsk nq2)))
+                  (if (null (cdr hit)) (values nil ng2) (xae-eval-seq-d (cdr hit) (car hit) ng2 d)))
+                (let ((nq0st (if (null q0ok) q0st (cons q0 nil))))
+                  (xae-recv-match-loop-d pcls is-adt deadline nq2 (if stolen nsk (cons menv nsk)) nq0st has-after abody lenv ng2 d))))))))))
 
 ;; Evaluates selective actor receive (recv-match ...) with explicit depth `d`, host TLS[65480] stash
 ;; preservation across unwinds, fixnum :after timeout parity, and TCO for arm bodies.
@@ -3503,7 +3512,7 @@
                               (+ (sys-time-ns) (* cms 1000000))))))
              (abody (if has-after (cdr aspec) nil))
              (q (__xa_recv_stash_take)))
-        (xae-recv-match-loop-d pcls is-adt deadline q nil has-after abody lenv ng1 d)))))
+        (xae-recv-match-loop-d pcls is-adt deadline q nil (cons q t) has-after abody lenv ng1 d)))))
 
 ;; Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
 (def xae-eval-recv-match (clauses lenv genv) (!io !fs !net !exec !actors !jit !try)
@@ -3910,6 +3919,11 @@
      (xae-raise "Module error: import must be at top level"))
     (__xa_vec_lit
      (values (apply vec args) genv))
+    ((__xae_b_vec __xae_b_vecp __xae_b_vec-len __xae_b_vec-ref __xae_b_vec-set
+      __xae_b_eq __xae_b_fx= __xae_b_fx>= __xae_b_fx< __xae_b_fx- __xae_b_fx+ __xae_b_numberp)
+     (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+       (let ((s (str hd)))
+         (xae-dispatch-builtin-d (sym (sub s 8 (len s))) arg-vals ng1 d))))
     ((fxshl fxshr)
      (if (and (pairp args) (pairp (cdr args)) (null (cddr args))
               (numberp (cadr args)) (not (xae-fix61p (cadr args))))
@@ -4735,6 +4749,13 @@
 
 ;; --- 8i. Actors & Distributed TCP ---
 
+;; Raises spawn's argument-list error with the improper tail's type, as both compiled runtimes report it (like apply).
+(def xae-check-spawn-args (xs)
+  (cond
+    ((null xs) nil)
+    ((pairp xs) (xae-check-spawn-args (cdr xs)))
+    (t (xae-raise (cat "spawn: expected proper list, got " (xae-type-name xs))))))
+
 ;; Builtin handler for spawn snapshotting callable and genv to launch a real OS-thread actor running xae-actor-entry.
 (def xae-b-spawn (args genv) (!io !fs !net !exec !actors !jit !try)
   (xae-arity2 args "spawn")
@@ -4743,7 +4764,7 @@
     (if (or (not (functionp fn)) (xae-futurep fn))
       (xae-raise "Not callable")
       (progn
-        (xae-check-proper-list a-list "spawn")
+        (xae-check-spawn-args a-list)
         (xae-check-pure a-list "spawn")
         (let ((fn-snap (xae-snap-fn fn))
               (genv-snap (xae-snap-genv genv)))
@@ -6794,7 +6815,9 @@
                       (nfnm (if (null curmod) fnm (sym (cat curmod "/" (string-downcase (str fnm))))))
                       (ps (nth 2 f))
                       (mlex (xae-mac-bind-ps ps (map)))
-                      (menv2 (if (null curmod)
+                      (menv2 (if (and (null curmod)
+                                      (fx= (len (at env 4)) 0)
+                                      (fx= (len (at env 5)) 0))
                                env
                                (xae-mod-env-mt env)))
                       (nbody (xae-mod-rw-exprs (cdr (cddr f)) mlex menv2)))
@@ -6996,7 +7019,8 @@
          (modmap (at col 0))
          (privmap (xae-mod-build-privmap-loop (map-keys modmap) modmap (map)))
          (topdefs (xae-mod-top-decl-defs forms modmap (at col 2) (at col 1)))
-         (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil nil (map) (map)))
+         (topmfl (if (fx= (len modmap) 0) (cons (map) nil) (xae-mfl-module forms)))
+         (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil (cdr topmfl) (car topmfl) (map)))
          (rewritten (xae-mod-rw-top-list outer-types forms env0 nil nil)))
     (cons rewritten privmap)))
 
@@ -7141,6 +7165,7 @@
   (let ((low (string-downcase s)))
     (or (xae-pv-internal-op-p low)
         (xae-mac-xam-pfx-p low)
+        (and (fx>= (len low) 8) (equal (sub low 0 8) "__xae_b_"))
         (and (xae-pv-xa-pfx-p low)
              (not (equal low "__xa_vec_lit"))
              (null (xae-shielded-bi-alias-name low))))))
@@ -10118,6 +10143,10 @@
               "#()" "#(1 2 3)" "#(1 (a #(2 3)) \"hi\")" "(#() #(1 2 3))" "(#(1 2 3) . #())"
               'found t)
         env)
+      (xae-assert-err "generated builtin is not source syntax"
+        "(__xae_b_vec-set (vec 1) 0 9)" env)
+      (xae-assert-err "macro cannot emit a generated builtin"
+        "(defmacro bad () (list (sym \"__xae_b_vec-set\") '(vec 1) 0 9)) (bad)" env)
       (xae-assert-ok "vec-quote-fmt" (xae-format-sexp (car (xae-parse-lisp "'#(1 2 #(3))"))) "'#(1 2 #(3))")
       (xae-assert-run "vec-quote-eval" "'#(1 2 #(3))" (vec 1 2 (vec 3)) (xae-make-env))
       (xae-assert-err "vec-oob-pos" "(vec-ref #(1 2) 2)" (xae-make-env))

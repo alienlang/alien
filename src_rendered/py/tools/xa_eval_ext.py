@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 808 fns, 0 structs | 140 effectful]
+# [Alien pure view (python) | 809 fns, 0 structs | 140 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4327,8 +4327,8 @@ def xae_defstruct_fields_loop(nstr, fields, idx, genv, pts, cpts, rawi64):
         _ra = xae_chk_reserved_name(accsym)
         _ru = xae_chk_reserved_name(updsym)
         stpt = xae_struct_pt(nstr)
-        g1 = xae_env_define_global(accsym, xae_make_clo_t([sym("v")], [[sym("vec-ref"), sym("v"), idx]], None, genv, str(accsym), None, None, None, [stpt], ("i64raw" if al_truthy(rawi64) else head(pts))), genv)
-        g2 = xae_env_define_global(updsym, xae_make_clo_t([sym("v"), sym("nv")], [[sym("vec-set"), sym("v"), idx, sym("nv")]], None, g1, str(updsym), None, None, None, [stpt, head(cpts)], None), g1)
+        g1 = xae_env_define_global(accsym, xae_make_clo_t([sym("v")], [[sym("__xae_b_vec-ref"), sym("v"), idx]], None, genv, str(accsym), None, None, None, [stpt], ("i64raw" if al_truthy(rawi64) else head(pts))), genv)
+        g2 = xae_env_define_global(updsym, xae_make_clo_t([sym("v"), sym("nv")], [[sym("__xae_b_vec-set"), sym("v"), idx, sym("nv")]], None, g1, str(updsym), None, None, None, [stpt, head(cpts)], None), g1)
         return xae_defstruct_fields_loop(nstr, tail(fields), al_wrap((idx + 1)), g2, tail(pts), tail(cpts), rawi64)
 
 # Evaluates (struct/defstruct ...), registering metadata and binding constructor, predicate, accessors, and updaters.
@@ -4363,15 +4363,15 @@ def xae_eval_defstruct(args, genv):
         _rp = xae_chk_reserved_name(predsym)
         smap1 = map_put(smap0, sname, cons(tag, nf))
         g1 = xae_genv_with_structs(genv, smap1)
-        g2 = xae_env_define_global(mksym, xae_make_clo_t(fields, [cons(sym("vec"), cons([sym("quote"), tag], fields))], None, g1, str(mksym), None, None, None, xae_opt_pts(cpts), None), g1)
+        g2 = xae_env_define_global(mksym, xae_make_clo_t(fields, [cons(sym("__xae_b_vec"), cons([sym("quote"), tag], fields))], None, g1, str(mksym), None, None, None, xae_opt_pts(cpts), None), g1)
         g3 = xae_env_define_global(predsym, xae_make_clo([sym("v")], [
             [
                 sym("and"),
-                [sym("vecp"), sym("v")],
+                [sym("__xae_b_vecp"), sym("v")],
                 [
                     sym("and"),
-                    [sym("fx="), [sym("vec-len"), sym("v")], al_wrap((nf + 1))],
-                    [sym("eq"), [sym("vec-ref"), sym("v"), 0], [sym("quote"), tag]]
+                    [sym("__xae_b_fx="), [sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1))],
+                    [sym("__xae_b_eq"), [sym("__xae_b_vec-ref"), sym("v"), 0], [sym("quote"), tag]]
                 ]
             ]
         ], None, g2, str(predsym)), g2)
@@ -4400,22 +4400,22 @@ def xae_data_fields_loop(vlow, fields, idx, nf, vtag, genv, pts, tpt):
         _ra = xae_chk_reserved_name(accsym)
         chk = [
             sym("and"),
-            [sym("vecp"), sym("v")],
+            [sym("__xae_b_vecp"), sym("v")],
             [
                 sym("and"),
-                [sym("fx="), [sym("vec-len"), sym("v")], al_wrap((nf + 1))],
+                [sym("__xae_b_fx="), [sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1))],
                 [
                     sym("and"),
-                    [sym("numberp"), [sym("vec-ref"), sym("v"), 0]],
-                    [sym("fx="), [sym("vec-ref"), sym("v"), 0], vtag]
+                    [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0]],
+                    [sym("__xae_b_fx="), [sym("__xae_b_vec-ref"), sym("v"), 0], vtag]
                 ]
             ]
         ]
         body = [
             sym("if"),
             chk,
-            [sym("vec-ref"), sym("v"), idx],
-            [sym("error"), (vlow + "-" + fstr + ": wrong variant")]
+            [sym("__xae_b_vec-ref"), sym("v"), idx],
+            [sym("__xa_b_error"), (vlow + "-" + fstr + ": wrong variant")]
         ]
         g1 = xae_env_define_global(accsym, xae_make_clo_t([sym("v")], [body], None, genv, str(accsym), None, None, None, [tpt], head(pts)), genv)
         return xae_data_fields_loop(vlow, tail(fields), al_wrap((idx + 1)), nf, vtag, g1, tail(pts), tpt)
@@ -4460,18 +4460,18 @@ def xae_data_commit_loop(vspecs, base_tag, k, genv, arities_rev, tpt):
         _rv = xae_chk_reserved_name(vsym)
         _rp = xae_chk_reserved_name(vpredsym)
         g1 = xae_genv_with_structs(genv, map_put(xae_genv_structs(genv), vsym, cons(vtag, nf)))
-        g2 = xae_env_define_global(vsym, xae_make_clo_t(fields, [cons(sym("vec"), cons(vtag, fields))], None, g1, vlow, None, None, None, xae_opt_pts(fpts), None), g1)
+        g2 = xae_env_define_global(vsym, xae_make_clo_t(fields, [cons(sym("__xae_b_vec"), cons(vtag, fields))], None, g1, vlow, None, None, None, xae_opt_pts(fpts), None), g1)
         g3 = xae_env_define_global(vpredsym, xae_make_clo([sym("v")], [
             [
                 sym("and"),
-                [sym("vecp"), sym("v")],
+                [sym("__xae_b_vecp"), sym("v")],
                 [
                     sym("and"),
-                    [sym("fx="), [sym("vec-len"), sym("v")], al_wrap((nf + 1))],
+                    [sym("__xae_b_fx="), [sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1))],
                     [
                         sym("and"),
-                        [sym("numberp"), [sym("vec-ref"), sym("v"), 0]],
-                        [sym("fx="), [sym("vec-ref"), sym("v"), 0], vtag]
+                        [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0]],
+                        [sym("__xae_b_fx="), [sym("__xae_b_vec-ref"), sym("v"), 0], vtag]
                     ]
                 ]
             ]
@@ -4513,26 +4513,26 @@ def xae_eval_data(args, genv):
                         xae_env_define_global(tpredsym, xae_make_clo([sym("v")], [
                             [
                                 sym("and"),
-                                [sym("vecp"), sym("v")],
+                                [sym("__xae_b_vecp"), sym("v")],
                                 [
                                     sym("and"),
-                                    [sym("fx>="), [sym("vec-len"), sym("v")], 1],
+                                    [sym("__xae_b_fx>="), [sym("__xae_b_vec-len"), sym("v")], 1],
                                     [
                                         sym("and"),
-                                        [sym("numberp"), [sym("vec-ref"), sym("v"), 0]],
+                                        [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0]],
                                         [
                                             sym("let"),
-                                            [[sym("idx"), [sym("fx-"), [sym("vec-ref"), sym("v"), 0], base_tag]]],
+                                            [[sym("idx"), [sym("__xae_b_fx-"), [sym("__xae_b_vec-ref"), sym("v"), 0], base_tag]]],
                                             [
                                                 sym("and"),
-                                                [sym("fx>="), sym("idx"), 0],
+                                                [sym("__xae_b_fx>="), sym("idx"), 0],
                                                 [
                                                     sym("and"),
-                                                    [sym("fx<"), sym("idx"), nv],
+                                                    [sym("__xae_b_fx<"), sym("idx"), nv],
                                                     [
-                                                        sym("fx="),
-                                                        [sym("vec-len"), sym("v")],
-                                                        [sym("fx+"), [sym("vec-ref"), [sym("quote"), avec], sym("idx")], 1]
+                                                        sym("__xae_b_fx="),
+                                                        [sym("__xae_b_vec-len"), sym("v")],
+                                                        [sym("__xae_b_fx+"), [sym("__xae_b_vec-ref"), [sym("quote"), avec], sym("idx")], 1]
                                                     ]
                                                 ]
                                             ]
@@ -4617,33 +4617,33 @@ def xae_recv_check_pcls(pcls, genv, is_adt):
         xae_pat_check_ors(npat, genv)
         return xae_recv_check_pcls(tail(pcls), genv, is_adt)
 
-# Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
-# duplicate eq messages preserve exact FIFO order and consumed peeked messages are flagged stolen.
-def xae_recv_reconcile_loop(sf, pre, cur, msg, post):
-    if (not pairp(cur)):
-        return (None, post, True)
-    elif (pairp(sf) and al_eq(head(cur), head(sf))):
-        return xae_recv_reconcile_loop(tail(sf), cons(head(cur), pre), tail(cur), msg, post)
-    elif pairp(sf):
-        return xae_recv_reconcile_loop(tail(sf), pre, cur, msg, post)
-    elif al_eq(head(cur), msg):
-        return (pre, tail(cur), None)
+# Walks the post-guard stash `cur` against the pre-guard FIFO envelopes `sf` (which end at the peeked envelope
+# `menv`) by envelope identity, returning `(sk-rev tail stolen)`: survivors of the skipped prefix stay tested.
+def xae_recv_reconcile_prefix(sf, cur, menv, nsk):
+    if (pairp(cur) and (not al_eq(head(sf), menv))):
+        if al_eq(head(cur), head(sf)):
+            return xae_recv_reconcile_prefix(tail(sf), tail(cur), menv, cons(head(cur), nsk))
+        else:
+            return xae_recv_reconcile_prefix(tail(sf), cur, menv, nsk)
+    elif (pairp(cur) and al_eq(head(cur), menv)):
+        return (nsk, tail(cur), None)
     else:
-        return xae_recv_reconcile_loop(None, cons(head(cur), pre), tail(cur), msg, post)
+        return (nsk, cur, True)
 
-# Reconciles post-guard host stash against the pre-guard snapshot with an O(1) fast path when unchanged.
-def xae_recv_reconcile(post, saved, sk_rev, msg, q):
+# Reconciles the post-guard host stash against the installed `saved` envelope list (O(1) when untouched), so
+# duplicate `eq`/`equal` messages are never confused across nested receives, rebuilds or unwinds.
+def xae_recv_reconcile(post, saved, menv, sk_rev, q):
     if al_eq(post, saved):
         return (sk_rev, q, None)
     else:
-        return xae_recv_reconcile_loop((None if (sk_rev is None) else reverse(sk_rev)), None, post, msg, post)
+        return xae_recv_reconcile_prefix(saved, post, menv, None)
 
-# Tries recv-match arms and their :when guards against one message using unboxed depth `d`, preserving
-# host TLS[65480] FIFO stash across guard unwinds and threading genv updates across falsy guards.
+# Tries recv-match arms and their :when guards against one message (envelope `menv`) using unboxed depth `d`,
+# preserving the host TLS[65480] FIFO envelope stash across guard unwinds and threading genv updates.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, sk_rev, q, d: int):
+def xae_recv_match_first_arm_d(pcls, msg, menv, lenv, genv, is_adt, sk_rev, q, q0ok, d: int):
     if (pcls is None):
-        return (None, genv, sk_rev, q, None)
+        return (None, genv, sk_rev, q, None, q0ok)
     else:
         sc = head(pcls)
         pat = al_at(sc, 0)
@@ -4652,30 +4652,34 @@ def xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, sk_rev, q, d: int)
         body = al_at(sc, 3)
         res = xae_match_pat(xae_norm_top_pat(pat, is_adt), msg, lenv, genv)
         if (res is None):
-            return xae_recv_match_first_arm_d(tail(pcls), msg, lenv, genv, is_adt, sk_rev, q, d)
+            return xae_recv_match_first_arm_d(tail(pcls), msg, menv, lenv, genv, is_adt, sk_rev, q, q0ok, d)
         elif (not al_truthy(hasg)):
-            return (cons(tail(res), body), genv, sk_rev, q, None)
+            return (cons(tail(res), body), genv, sk_rev, q, None, q0ok)
         else:
-            saved = xae_rev_append(sk_rev, cons(msg, q))
+            saved = xae_rev_append(sk_rev, cons(menv, q))
             __xa_recv_stash_put(saved)
             gv, ng = xae_eval_nt_d(guard, tail(res), genv, d)
             post = __xa_recv_stash_take()
-            nsk, nq, stolen = xae_recv_reconcile(post, saved, sk_rev, msg, q)
+            nq0ok = (q0ok if al_eq(post, saved) else None)
+            nsk, nq, stolen = xae_recv_reconcile(post, saved, menv, sk_rev, q)
             if al_truthy(gv):
-                return (cons(tail(res), body), ng, nsk, nq, stolen)
+                return (cons(tail(res), body), ng, nsk, nq, stolen, nq0ok)
             elif al_truthy(stolen):
-                return (None, ng, nsk, nq, True)
+                return (None, ng, nsk, nq, True, nq0ok)
             else:
-                return xae_recv_match_first_arm_d(tail(pcls), msg, lenv, ng, is_adt, nsk, nq, d)
+                return xae_recv_match_first_arm_d(tail(pcls), msg, menv, lenv, ng, is_adt, nsk, nq, nq0ok, d)
 
-# Scans host TLS[65480] stashed then newly arriving mailbox messages with explicit depth `d`, preserving
-# FIFO stash across xa-try/catch-return/guard unwinds and tail-call optimization for matched bodies.
+# Scans host TLS[65480] stashed envelopes, then newly arriving mailbox messages (enveloped on arrival), with depth
+# `d`, reusing the untouched incoming stash list on MPSC matches and keeping FIFO order across guard unwinds.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_recv_match_loop_d(pcls, is_adt, deadline, q, sk_rev, has_after, abody, lenv, genv, d: int):
+def xae_recv_match_loop_d(pcls, is_adt, deadline, q, sk_rev, q0st, has_after, abody, lenv, genv, d: int):
+    q0 = head(q0st)
+    q0ok = tail(q0st)
     if pairp(q):
-        msg = head(q)
+        menv = head(q)
+        msg = head(menv)
         nq = tail(q)
-        hit, ng, nsk, nq2, stolen = xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, sk_rev, nq, d)
+        hit, ng, nsk, nq2, stolen, nq0ok = xae_recv_match_first_arm_d(pcls, msg, menv, lenv, genv, is_adt, sk_rev, nq, q0ok, d)
         if al_truthy(hit):
             __xa_recv_stash_put(xae_rev_append(nsk, nq2))
             if (tail(hit) is None):
@@ -4683,26 +4687,29 @@ def xae_recv_match_loop_d(pcls, is_adt, deadline, q, sk_rev, has_after, abody, l
             else:
                 return xae_eval_seq_d(tail(hit), head(hit), ng, d)
         else:
-            return xae_recv_match_loop_d(pcls, is_adt, deadline, nq2, (nsk if al_truthy(stolen) else cons(msg, nsk)), has_after, abody, lenv, ng, d)
+            nq0st = (q0st if al_eq(nq0ok, q0ok) else cons(q0, nq0ok))
+            return xae_recv_match_loop_d(pcls, is_adt, deadline, nq2, (nsk if al_truthy(stolen) else cons(menv, nsk)), nq0st, has_after, abody, lenv, ng, d)
     else:
         got, ng1 = xae_recv_mbox_until(deadline, genv)
         if (got is None):
-            __xa_recv_stash_put((None if (sk_rev is None) else reverse(sk_rev)))
+            __xa_recv_stash_put((q0 if al_truthy(q0ok) else (None if (sk_rev is None) else reverse(sk_rev))))
             if (abody is None):
                 return (None, ng1)
             else:
                 return xae_eval_seq_d(abody, lenv, ng1, d)
         else:
             msg = tail(got)
-            hit, ng2, nsk, nq2, stolen = xae_recv_match_first_arm_d(pcls, msg, lenv, ng1, is_adt, sk_rev, None, d)
+            menv = cons(msg, None)
+            hit, ng2, nsk, nq2, stolen, nq0ok = xae_recv_match_first_arm_d(pcls, msg, menv, lenv, ng1, is_adt, sk_rev, None, q0ok, d)
             if al_truthy(hit):
-                __xa_recv_stash_put(xae_rev_append(nsk, nq2))
+                __xa_recv_stash_put((q0 if al_truthy(nq0ok) else xae_rev_append(nsk, nq2)))
                 if (tail(hit) is None):
                     return (None, ng2)
                 else:
                     return xae_eval_seq_d(tail(hit), head(hit), ng2, d)
             else:
-                return xae_recv_match_loop_d(pcls, is_adt, deadline, nq2, (nsk if al_truthy(stolen) else cons(msg, nsk)), has_after, abody, lenv, ng2, d)
+                nq0st = (q0st if (q0ok is None) else cons(q0, None))
+                return xae_recv_match_loop_d(pcls, is_adt, deadline, nq2, (nsk if al_truthy(stolen) else cons(menv, nsk)), nq0st, has_after, abody, lenv, ng2, d)
 
 # Evaluates selective actor receive (recv-match ...) with explicit depth `d`, host TLS[65480] stash
 # preservation across unwinds, fixnum :after timeout parity, and TCO for arm bodies.
@@ -4728,7 +4735,7 @@ def xae_eval_recv_match_d(clauses, lenv, genv, d: int):
     deadline = (-1 if (not al_truthy(has_after)) else (0 if (ams <= 0) else (lambda cms: (sys_time_ns() + (cms * 1000000)))((1000000000 if (ams > 1000000000) else ams))))
     abody = (tail(aspec) if al_truthy(has_after) else None)
     q = __xa_recv_stash_take()
-    return xae_recv_match_loop_d(pcls, is_adt, deadline, q, None, has_after, abody, lenv, ng1, d)
+    return xae_recv_match_loop_d(pcls, is_adt, deadline, q, None, cons(q, True), has_after, abody, lenv, ng1, d)
 
 # Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -5278,6 +5285,10 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         return xae_raise("Module error: import must be at top level")
     elif al_equal(__xar_case_k, sym("__xa_vec_lit")):
         return (vec(*args), genv)
+    elif al_equal(__xar_case_k, sym("__xae_b_vec")) or al_equal(__xar_case_k, sym("__xae_b_vecp")) or al_equal(__xar_case_k, sym("__xae_b_vec-len")) or al_equal(__xar_case_k, sym("__xae_b_vec-ref")) or al_equal(__xar_case_k, sym("__xae_b_vec-set")) or al_equal(__xar_case_k, sym("__xae_b_eq")) or al_equal(__xar_case_k, sym("__xae_b_fx=")) or al_equal(__xar_case_k, sym("__xae_b_fx>=")) or al_equal(__xar_case_k, sym("__xae_b_fx<")) or al_equal(__xar_case_k, sym("__xae_b_fx-")) or al_equal(__xar_case_k, sym("__xae_b_fx+")) or al_equal(__xar_case_k, sym("__xae_b_numberp")):
+        arg_vals, ng1 = xae_eval_args_d(args, lenv, genv, d)
+        s = str(hd)
+        return xae_dispatch_builtin_d(string_to_symbol(al_sub(s, 8, al_len(s))), arg_vals, ng1, d)
     elif al_equal(__xar_case_k, sym("fxshl")) or al_equal(__xar_case_k, sym("fxshr")):
         if (pairp(args) and
             pairp(tail(args)) and
@@ -6347,6 +6358,15 @@ xae_def_b(xae_b_fxshl, "fxshl", fxshl, idx, idx)
 
 xae_def_b(xae_b_fxshr, "fxshr", fxshr, idx, idx)
 
+# Raises spawn's argument-list error with the improper tail's type, as both compiled runtimes report it (like apply).
+def xae_check_spawn_args(xs):
+    if (xs is None):
+        return None
+    elif pairp(xs):
+        return xae_check_spawn_args(tail(xs))
+    else:
+        return xae_raise(("spawn: expected proper list, got " + xae_type_name(xs)))
+
 # Builtin handler for spawn snapshotting callable and genv to launch a real OS-thread actor running xae-actor-entry.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_b_spawn(args, genv):
@@ -6356,7 +6376,7 @@ def xae_b_spawn(args, genv):
     if ((not al_truthy(functionp(fn))) or al_truthy(xae_futurep(fn))):
         return xae_raise("Not callable")
     else:
-        xae_check_proper_list(a_list, "spawn")
+        xae_check_spawn_args(a_list)
         xae_check_pure(a_list, "spawn")
         fn_snap = xae_snap_fn(fn)
         genv_snap = xae_snap_genv(genv)
@@ -9149,7 +9169,13 @@ def xae_mod_rw_top_list(outer_types, forms, env, stk, acc):
                     nfnm = (fnm if (curmod is None) else string_to_symbol((curmod + "/" + string_downcase(str(fnm)))))
                     ps = nth(2, f)
                     mlex = xae_mac_bind_ps(ps, {})
-                    menv2 = (env if (curmod is None) else xae_mod_env_mt(env))
+                    menv2 = (
+                        env
+                        if ((curmod is None) and
+                            al_num_eq(al_len(al_at(env, 4)), 0) and
+                            al_num_eq(al_len(al_at(env, 5)), 0))
+                        else xae_mod_env_mt(env)
+                    )
                     nbody = xae_mod_rw_exprs(tail(tail(tail(f))), mlex, menv2)
                     return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc))
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
@@ -9386,7 +9412,8 @@ def xae_expand_modules_with_privs(forms):
     modmap = al_at(col, 0)
     privmap = xae_mod_build_privmap_loop(map_keys(modmap), modmap, {})
     topdefs = xae_mod_top_decl_defs(forms, modmap, al_at(col, 2), al_at(col, 1))
-    env0 = [None, topdefs, al_at(col, 2), al_at(col, 3), {}, {}, modmap, None, None, {}, {}]
+    topmfl = (cons({}, None) if al_num_eq(al_len(modmap), 0) else xae_mfl_module(forms))
+    env0 = [None, topdefs, al_at(col, 2), al_at(col, 3), {}, {}, modmap, None, tail(topmfl), head(topmfl), {}]
     rewritten = xae_mod_rw_top_list(outer_types, forms, env0, None, None)
     return cons(rewritten, privmap)
 
@@ -9574,12 +9601,16 @@ def xae_pv_bad_op_head_p(s):
         lambda: al_or(
             xae_mac_xam_pfx_p(low),
             lambda: (
-                (
-                    al_bool((not al_equal(low, "__xa_vec_lit"))) and
-                    al_bool((xae_shielded_bi_alias_name(low) is None))
+                True
+                if ((al_len(low) >= 8) and al_equal(al_sub(low, 0, 8), "__xae_b_"))
+                else (
+                    (
+                        al_bool((not al_equal(low, "__xa_vec_lit"))) and
+                        al_bool((xae_shielded_bi_alias_name(low) is None))
+                    )
+                    if al_truthy(xae_pv_xa_pfx_p(low))
+                    else None
                 )
-                if al_truthy(xae_pv_xa_pfx_p(low))
-                else None
             )
         )
     )
@@ -13796,29 +13827,37 @@ def xae_test_vec():
                             (
                                 (
                                     (
-                                        xae_assert_err("vec-unclosed", "#(1 2", xae_make_env())
-                                        if al_truthy(xae_assert_err("vec-dotted", "#(1 . 2)", xae_make_env()))
+                                        (
+                                            (
+                                                xae_assert_err("vec-unclosed", "#(1 2", xae_make_env())
+                                                if al_truthy(xae_assert_err("vec-dotted", "#(1 . 2)", xae_make_env()))
+                                                else None
+                                            )
+                                            if al_truthy(xae_assert_err("vec-len-nonvec", "(vec-len '(1 2))", xae_make_env()))
+                                            else None
+                                        )
+                                        if al_truthy(xae_assert_err("vec-set-empty", "(vec-set #() 0 1)", xae_make_env()))
                                         else None
                                     )
-                                    if al_truthy(xae_assert_err("vec-len-nonvec", "(vec-len '(1 2))", xae_make_env()))
+                                    if al_truthy(xae_assert_err("vec-nonvec", "(vec-ref '(1 2) 0)", xae_make_env()))
                                     else None
                                 )
-                                if al_truthy(xae_assert_err("vec-set-empty", "(vec-set #() 0 1)", xae_make_env()))
+                                if al_truthy(xae_assert_err("vec-oob-neg", "(vec-ref #(1 2) -3)", xae_make_env()))
                                 else None
                             )
-                            if al_truthy(xae_assert_err("vec-nonvec", "(vec-ref '(1 2) 0)", xae_make_env()))
+                            if al_truthy(xae_assert_err("vec-oob-pos", "(vec-ref #(1 2) 2)", xae_make_env()))
                             else None
                         )
-                        if al_truthy(xae_assert_err("vec-oob-neg", "(vec-ref #(1 2) -3)", xae_make_env()))
+                        if al_truthy(xae_assert_run("vec-quote-eval", "'#(1 2 #(3))", [1, 2, [3]], xae_make_env()))
                         else None
                     )
-                    if al_truthy(xae_assert_err("vec-oob-pos", "(vec-ref #(1 2) 2)", xae_make_env()))
+                    if al_truthy(xae_assert_ok("vec-quote-fmt", xae_format_sexp(head(xae_parse_lisp("'#(1 2 #(3))"))), "'#(1 2 #(3))"))
                     else None
                 )
-                if al_truthy(xae_assert_run("vec-quote-eval", "'#(1 2 #(3))", [1, 2, [3]], xae_make_env()))
+                if al_truthy(xae_assert_err("macro cannot emit a generated builtin", "(defmacro bad () (list (sym \"__xae_b_vec-set\") '(vec 1) 0 9)) (bad)", env))
                 else None
             )
-            if al_truthy(xae_assert_ok("vec-quote-fmt", xae_format_sexp(head(xae_parse_lisp("'#(1 2 #(3))"))), "'#(1 2 #(3))"))
+            if al_truthy(xae_assert_err("generated builtin is not source syntax", "(__xae_b_vec-set (vec 1) 0 9)", env))
             else None
         )
         if al_truthy(xae_assert_run("vec-main", "(let* ((v0 #())\n                (v1 #(1 2 3))\n                (v2 (vec 1 2 3))\n                (v3 (vec-set v1 1 99))\n                (v4 (vec-set v1 -1 77))\n                (nested #(1 (a #(2 3)) \"hi\")))\n           (list\n             (vecp v0) (vecp v1) (vecp '(1 2)) (vecp nil)\n             (if v0 'truthy 'falsy)\n             (vec-len v0) (vec-len v1)\n             (length v1) (elt v1 1) (elt v1 -1)\n             (vec-ref v1 0) (vec-ref v1 2) (vec-ref v1 -1) (vec-ref v1 -3)\n             (vec-ref v3 1) (vec-ref v1 1)\n             (vec-ref v4 2) (vec-ref v1 2)\n             (equal v1 v2) (eq v1 v2) (eq v1 v1)\n             (equal nested (vec 1 (list 'a (vec 2 3)) \"hi\"))\n             (equal '#(a b) (vec 'a 'b))\n             (format-sexp v0)\n             (format-sexp v1)\n             (format-sexp nested)\n             (format-sexp (list v0 v1))\n             (format-sexp (cons v1 v0))\n             (car (cdr (assoc #(1 2) (list (list #(1 2) 'found) (list #(3 4) 'other)))))\n             (not (null (member #(2 3) (list #(1 2) #(2 3)))))))", [

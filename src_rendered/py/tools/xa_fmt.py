@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 407 fns, 0 structs | 21 effectful]
-# effects: sys-exec=17, pmap=2
+# [Alien pure view (python) | 411 fns, 0 structs | 22 effectful]
+# effects: sys-exec=24, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -9010,9 +9010,9 @@ def xaf_run_self_test():
         )
         if al_truthy(xaf_st_case("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all))
         else None
-    ), xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests())
+    ), xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests())
     if al_truthy(ok):
-        print("[PASS] alien-fmt self-test: 165/165 cases passed")
+        print("[PASS] alien-fmt self-test: 166/166 cases passed")
         return 0
     else:
         print("[FAIL] alien-fmt self-test failed")
@@ -9114,7 +9114,7 @@ def xaf_disc_value_missing_p(args):
         )
 
 # Parse CLI flags (`-i`, `--check`, `--self-test`, `--no-*`, `--fold-*`, `--discover-*`) and file arguments.
-# Slot 5 of dcfg records explicit tuning, independently of the tuning values or the discovery mode.
+# Slot 6 of dcfg records explicit tuning (slots 4/5 track higher-order vs standard discovery), independently of the tuning values or the discovery mode.
 def xaf_parse_cli(args, in_place, check_only, self_test, flags, dcfg, files):
     if (args is None):
         return [in_place, check_only, self_test, flags, reverse(files), dcfg]
@@ -9143,7 +9143,7 @@ def xaf_parse_cli(args, in_place, check_only, self_test, flags, dcfg, files):
         elif al_equal(a, "--fold-discovered"):
             return xaf_parse_cli(tail(args), in_place, check_only, self_test, [None, None, None, None, True, True], dcfg, files)
         elif al_equal(a, "--discover-macros"):
-            return xaf_parse_cli(tail(args), in_place, check_only, self_test, flags, map_put(dcfg, 0, True), files)
+            return xaf_parse_cli(tail(args), in_place, check_only, self_test, flags, map_put(map_put(dcfg, 0, True), 5, True), files)
         elif al_equal(a, "--discover-higher-order"):
             return xaf_parse_cli(tail(args), in_place, check_only, self_test, flags, map_put(map_put(dcfg, 0, True), 4, True), files)
         elif al_equal(a, "--discover-prefix"):
@@ -9154,7 +9154,7 @@ def xaf_parse_cli(args, in_place, check_only, self_test, flags, dcfg, files):
                 if (not al_truthy(xaf_disc_valid_prefix_p(pfx))):
                     return [sym("usage-error"), ("invalid --discover-prefix: " + pfx), None, flags, None, dcfg]
                 else:
-                    return xaf_parse_cli(tail(tail(args)), in_place, check_only, self_test, flags, map_put(map_put(dcfg, 1, pfx), 5, True), files)
+                    return xaf_parse_cli(tail(tail(args)), in_place, check_only, self_test, flags, map_put(map_put(dcfg, 1, pfx), 6, True), files)
         elif (al_equal(a, "--discover-min-gain") or al_equal(a, "--discover-max")):
             if al_truthy(xaf_disc_value_missing_p(args)):
                 return [sym("usage-error"), (a + " requires an argument"), None, flags, None, dcfg]
@@ -9164,7 +9164,7 @@ def xaf_parse_cli(args, in_place, check_only, self_test, flags, dcfg, files):
                     return [sym("usage-error"), ("invalid " + a + ": " + head(tail(args))), None, flags, None, dcfg]
                 else:
                     slot = (2 if al_equal(a, "--discover-min-gain") else 3)
-                    return xaf_parse_cli(tail(tail(args)), in_place, check_only, self_test, flags, map_put(map_put(dcfg, slot, v), 5, True), files)
+                    return xaf_parse_cli(tail(tail(args)), in_place, check_only, self_test, flags, map_put(map_put(dcfg, slot, v), 6, True), files)
         elif ((al_len(a) > 1) and al_num_eq(al_at(a, 0), 45)):
             return [sym("usage-error"), ("unknown option: " + a), None, flags, None, dcfg]
         else:
@@ -9172,7 +9172,7 @@ def xaf_parse_cli(args, in_place, check_only, self_test, flags, dcfg, files):
 
 # Return the one-line CLI usage summary for `alien-fmt`.
 def xaf_usage_line() -> str:
-    return "Usage: alien-fmt [--self-test | -i | --check] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-macros | --discover-higher-order] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>"
+    return "Usage: alien-fmt [--self-test | -i | --check | --discover-macros | --discover-higher-order] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>"
 
 # Print full CLI help text describing formatting, folding, and discovery options.
 # !caps: !io
@@ -9184,55 +9184,175 @@ def xaf_print_help() -> int:
     print("  --self-test      Run the built-in self-test")
     print("  --fold-macros    Fold repeated shapes into lib/macros.aln (Tier 1) and in-file macros (Tier 2) calls")
     print("  --fold-discovered  Fold the macros defined at the top of the input (see --discover-macros) back into the code")
-    print("  --discover-macros / --discover-higher-order  Print suggested macro definitions instead of formatting")
-    print("  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Require a discovery mode")
-    print("  --check, -i and discovery require at least one input file; discovery cannot be combined with --self-test, --check or -i")
+    print("  --discover-macros / --discover-higher-order  Choose one; cannot combine with -i, --check, or formatting flags")
+    print("  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Tune macro discovery")
     print("  --help, -h       Show this help message")
     return 0
 
-# Print a usage error to stderr, distinct from --check finding an unformatted file (exit 1).
+# Reports CLI usage errors without a Lisp backtrace.
 # !caps: !io
-def xaf_cli_usage_error(msg: str) -> int:
+def xaf_cli_error(msg: str) -> int:
     print_err(("alien-fmt: " + msg + " (try --help)"))
     return 2
+
+# Parse argv using shared CLI defaults; discovery tracks explicit mode/tuning even when values equal defaults.
+def xaf_cli_config(args):
+    return xaf_parse_cli(args, None, None, None, [True, True, True, True, None, None], [None, "auto-mac-", 25, 15, None, None, None], None)
+
+# Reject combinations that would silently ignore a requested CLI action or setting.
+def xaf_cli_mode_error(in_place, check_only, self_test, flags, dcfg, files):
+    formatting = (
+        True
+        if (not al_truthy(al_at(flags, 0)))
+        else (
+            True
+            if (not al_truthy(al_at(flags, 1)))
+            else (
+                True
+                if (not al_truthy(al_at(flags, 2)))
+                else (True if (not al_truthy(al_at(flags, 3))) else al_at(flags, 4))
+            )
+        )
+    )
+    discovery = al_at(dcfg, 0)
+    tuning = al_at(dcfg, 6)
+    if (al_truthy(self_test) and
+        (al_truthy(in_place) or
+            al_truthy(check_only) or
+            al_truthy(discovery) or
+            al_truthy(tuning) or
+            al_truthy(formatting) or
+            (not (files is None)))):
+        return "--self-test cannot be combined with formatting, discovery, or file arguments"
+    elif (al_truthy(in_place) and al_truthy(check_only)):
+        return "-i/--in-place and --check are mutually exclusive"
+    elif (al_truthy(al_at(dcfg, 4)) and al_truthy(al_at(dcfg, 5))):
+        return "--discover-macros and --discover-higher-order are mutually exclusive"
+    elif (al_truthy(tuning) and (not al_truthy(discovery))):
+        return "discovery tuning requires --discover-macros or --discover-higher-order"
+    elif (al_truthy(discovery) and
+        (al_truthy(in_place) or al_truthy(check_only) or al_truthy(formatting))):
+        return "macro discovery cannot be combined with -i/--in-place, --check, or formatting flags"
+    elif ((files is None) and
+        (al_truthy(in_place) or al_truthy(check_only) or al_truthy(discovery) or al_truthy(formatting))):
+        return "at least one input file is required"
+    else:
+        return None
+
+# Check self-test conflicts at the parser boundary to avoid recursively invoking the self-test on failure.
+def xaf_st_self_test_conflict_p(args):
+    cfg = xaf_cli_config(cons("--self-test", args))
+    return al_equal(xaf_cli_mode_error(al_at(cfg, 0), al_at(cfg, 1), al_at(cfg, 2), al_at(cfg, 3), al_at(cfg, 5), al_at(cfg, 4)), "--self-test cannot be combined with formatting, discovery, or file arguments")
+
+# Checks that discovery cannot mask a conflicting check, rewrite, fold, or self-test request.
+# !caps: (!io !fs-ro !exec)
+def xaf_st_cli_discovery_modes():
+    self = sys_readlink("/proc/self/exe")
+    r_check = sys_exec([self, "--check", "--discover-macros", "unused.aln"], "")
+    r_write = sys_exec([self, "-i", "--discover-higher-order", "unused.aln"], "")
+    r_fold = sys_exec([self, "--fold-discovered", "--discover-macros", "unused.aln"], "")
+    r_both = sys_exec([self, "--discover-macros", "--discover-higher-order", "unused.aln"], "")
+    r_reversed = sys_exec([self, "--discover-higher-order", "--discover-macros", "unused.aln"], "")
+    r_tuning = sys_exec([self, "--discover-prefix", "foo", "unused.aln"], "")
+    r_empty = sys_exec([self, "--check"], "")
+    ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        al_bool(al_num_eq(nth(0, r_empty), 2)) and
+                                                                        al_bool((string_find(nth(2, r_empty), "at least one input file is required", 0) >= 0))
+                                                                    )
+                                                                    if al_truthy(xaf_st_self_test_conflict_p(["--discover-min-gain", "25"]))
+                                                                    else None
+                                                                )
+                                                                if al_truthy(xaf_st_self_test_conflict_p(["--discover-prefix", "foo"]))
+                                                                else None
+                                                            )
+                                                            if al_truthy(xaf_st_self_test_conflict_p(["--no-letstar"]))
+                                                            else None
+                                                        )
+                                                        if al_truthy(xaf_st_self_test_conflict_p(["--discover-macros"]))
+                                                        else None
+                                                    )
+                                                    if (string_find(nth(2, r_tuning), "discovery tuning requires", 0) >= 0)
+                                                    else None
+                                                )
+                                                if al_num_eq(nth(0, r_tuning), 2)
+                                                else None
+                                            )
+                                            if al_equal(nth(2, r_reversed), nth(2, r_both))
+                                            else None
+                                        )
+                                        if al_num_eq(nth(0, r_reversed), 2)
+                                        else None
+                                    )
+                                    if (string_find(nth(2, r_both), "mutually exclusive", 0) >= 0)
+                                    else None
+                                )
+                                if al_num_eq(nth(0, r_both), 2)
+                                else None
+                            )
+                            if (string_find(nth(2, r_fold), "macro discovery cannot be combined", 0) >= 0)
+                            else None
+                        )
+                        if al_num_eq(nth(0, r_fold), 2)
+                        else None
+                    )
+                    if (string_find(nth(2, r_write), "macro discovery cannot be combined", 0) >= 0)
+                    else None
+                )
+                if al_num_eq(nth(0, r_write), 2)
+                else None
+            )
+            if (string_find(nth(2, r_check), "macro discovery cannot be combined", 0) >= 0)
+            else None
+        )
+        if al_num_eq(nth(0, r_check), 2)
+        else None
+    )
+    print((("  [PASS] " if al_truthy(ok) else "[FAIL] ") + "cli-discovery-modes-and-empty-check"))
+    return ok
 
 # Top-level `alien-fmt` CLI entrypoint dispatching help, self-test, macro discovery, and file formatting.
 # !caps: (!io !fs !exec !try)
 def xa_cli_main() -> int:
     argv = sys_argv()
     args = (None if (argv is None) else tail(argv))
-    cfg = xaf_parse_cli(args, None, None, None, [True, True, True, True, None, None], [None, "auto-mac-", 25, 15, None, None], None)
+    cfg = xaf_cli_config(args)
     in_place = al_at(cfg, 0)
     check_only = al_at(cfg, 1)
     self_test = al_at(cfg, 2)
     flags = al_at(cfg, 3)
     files = al_at(cfg, 4)
     dcfg = al_at(cfg, 5)
-    discover = al_at(dcfg, 0)
-    tuned = al_at(dcfg, 5)
     if al_eq(in_place, sym("help")):
         return xaf_print_help()
     elif al_eq(in_place, sym("usage-error")):
-        return xaf_cli_usage_error(check_only)
-    elif (al_truthy(in_place) and al_truthy(check_only)):
-        return xaf_cli_usage_error("-i/--in-place and --check are mutually exclusive")
-    elif ((al_truthy(discover) or al_truthy(tuned)) and
-        (al_truthy(in_place) or al_truthy(check_only) or al_truthy(self_test))):
-        return xaf_cli_usage_error("macro discovery cannot be combined with -i/--in-place, --check, or --self-test")
-    elif (al_truthy(tuned) and (not al_truthy(discover))):
-        return xaf_cli_usage_error("discovery tuning flags require --discover-macros or --discover-higher-order")
-    elif (al_truthy(self_test) and
-        (al_truthy(in_place) or al_truthy(check_only) or (not (files is None)))):
-        return xaf_cli_usage_error("--self-test cannot be combined with -i/--check or file arguments")
-    elif al_truthy(self_test):
-        return xaf_run_self_test()
-    elif ((files is None) and (al_truthy(check_only) or al_truthy(in_place) or al_truthy(discover))):
-        return xaf_cli_usage_error((("--check" if al_truthy(check_only) else ("-i/--in-place" if al_truthy(in_place) else "macro discovery")) + " requires at least one input file"))
-    elif (files is None):
-        print(xaf_usage_line())
-        return 0
-    elif al_truthy(discover):
-        return xaf_discover_files(files, dcfg)
+        return xaf_cli_error(check_only)
     else:
-        return xaf_process_files(files, in_place, check_only, flags, 0)
+        err = xaf_cli_mode_error(in_place, check_only, self_test, flags, dcfg, files)
+        if al_truthy(err):
+            return xaf_cli_error(err)
+        elif al_truthy(self_test):
+            return xaf_run_self_test()
+        elif (files is None):
+            print(xaf_usage_line())
+            return 0
+        elif al_truthy(al_at(dcfg, 0)):
+            return xaf_discover_files(files, dcfg)
+        else:
+            return xaf_process_files(files, in_place, check_only, flags, 0)
 

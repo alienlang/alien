@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1891 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1922 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -3621,17 +3621,584 @@ func xaContractResultNames(n any, idx any, acc any) any {
 	}
 }
 
-// Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
-func xaWrapContractsMv(fname any, reqs any, enss any, decs any, body any, retcnt any) any {
+// Emits a persistent vector update through the builtin closure, never the FBIP updater.
+// The predicate and nonempty guard make the same-element update total on valid input.
+func xaCcCopyVec(v any, base any) any {
+	pred := alSym(alCat("__xa_b_", alCat(base, "p")))
+	lenop := alSym(alCat("__xa_b_", alCat(base, "-len")))
+	refop := alSym(alCat("__xa_b_", alCat(base, "-ref")))
+	setop := alSym(alCat("__xa_b_", alCat(base, "-set")))
+	idx := func() any { if alEqual(base, "vec") { return []any{alSym("if"), []any{alSym("__xa_b_fx>"), []any{lenop, v}, 1}, 1, 0} }; return 0 }()
+	return []any{
+		alSym("if"),
+		[]any{alSym("and"), []any{pred, v}, []any{alSym("__xa_b_fx>"), []any{lenop, v}, 0}},
+		[]any{alSym("__xa_b_funcall"), setop, v, idx, []any{refop, v, idx}},
+		v,
+	}
+}
+
+// Copy the body input, leaving the original handle in scope for `ensures`. Persistent insertion and
+// deletion of a fresh identity key give the body a new HAMT header; its older shared nodes are not FBIP-owned.
+func xaCcCopyMap(v any) any {
+	key := alSym("__xa_cc_key")
+	return []any{
+		alSym("if"),
+		[]any{alSym("__xa_b_mapp"), v},
+		[]any{
+			alSym("let"),
+			[]any{[]any{key, []any{alSym("lambda"), nil, nil}}},
+			[]any{
+				alSym("__xa_b_map-del"),
+				[]any{alSym("__xa_b_funcall"), alSym("__xa_b_map-put"), v, key, nil},
+				key,
+			},
+		},
+		v,
+	}
+}
+
+// Recognizes a contract snapshot wrapper tag `(cc-copy <param-sym>)` carrying the original parameter symbol.
+func xaCcCopyTagP(tag any) any {
+	return (pairp(tag) &&
+		alEq(alHead(tag), alSym("cc-copy")) &&
+		pairp(alTail(tag)) &&
+		symbolp(nth(1, tag)))
+}
+
+// Tests whether parameter name `s` is already in a small provenance list `xs`.
+func xaCcStrMemP(s any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(s, alHead(xs)) {
+		return true
+	} else {
+		return xaCcStrMemP(s, alTail(xs))
+	}
+}
+
+// Unions two parameter-provenance string lists without duplicates.
+func xaCcPsetUnion(a any, b any) any {
+	if (a == nil) {
+		return b
+	} else if (b == nil) {
+		return a
+	} else if alTruthy(xaCcStrMemP(alHead(a), b)) {
+		return xaCcPsetUnion(alTail(a), b)
+	} else {
+		return xaCcPsetUnion(alTail(a), alCons(alHead(a), b))
+	}
+}
+
+// Marks every parameter name in provenance list `ps` as potentially mutated in AVL set `mut`.
+func xaCcMutMark(ps any, mut any) any {
+	if (ps == nil) {
+		return mut
+	} else {
+		return xaCcMutMark(alTail(ps), xaAvlPut(alHead(ps), true, mut))
+	}
+}
+
+// Initializes provenance env mapping each `!T` parameter name to `(name)` and non-unique params to `nil`.
+func xaCcMutInitEnv(params any, pu any, env any) any {
+	if (params == nil) {
+		return env
+	} else {
+		nm := alStr(alHead(params))
+		u := func() any { if pairp(pu) { return alHead(pu) }; return nil }()
+		rpu := func() any { if pairp(pu) { return alTail(pu) }; return nil }()
+		return xaCcMutInitEnv(
+			alTail(params),
+			rpu,
+			xaAvlPut(nm, func() any { if alTruthy(u) { return []any{nm} }; return nil }(), env),
+		)
+	}
+}
+
+// Shadows a list of local binder symbols in provenance `env` by mapping each to `nil`.
+func xaCcMutShadowSyms(syms any, env any) any {
+	if (syms == nil) {
+		return env
+	} else {
+		return xaCcMutShadowSyms(alTail(syms), xaAvlPut(alStr(alHead(syms)), nil, env))
+	}
+}
+
+// Marks parameter provenances for every argument passed to a callee's `!T` parameter slot.
+func xaCcMutMarkCall(pvals any, pu any, mut any) any {
+	if ((pvals == nil) || (pu == nil)) {
+		return mut
+	} else {
+		mut1 := func() any { if alTruthy(alHead(pu)) { return xaCcMutMark(alHead(pvals), mut) }; return mut }()
+		return xaCcMutMarkCall(alTail(pvals), alTail(pu), mut1)
+	}
+}
+
+// Evaluates a sequence of forms in the contract mutation-provenance scan, forwarding only the final provenance.
+func xaCcMutSeq(forms any, env any, mut any, kstk any, state any) any {
+	if (forms == nil) {
+		return xaCcMutCont(nil, mut, kstk, state)
+	} else if (alTail(forms) == nil) {
+		return xaCcMutEval(alHead(forms), env, mut, kstk, state)
+	} else {
+		return xaCcMutEval(
+			alHead(forms),
+			env,
+			mut,
+			alCons([]any{alSym("seq"), alTail(forms), env}, kstk),
+			state,
+		)
+	}
+}
+
+// Starts parallel `let` provenance evaluation, binding all evaluated RHS provenances before scanning `body`.
+func xaCcMutEvalLet(bnds any, body any, oenv any, cenv any, mut any, kstk any, state any) any {
+	if (bnds == nil) {
+		return xaCcMutSeq(body, cenv, mut, kstk, state)
+	} else {
+		b0 := alHead(bnds)
+		if ((pairp(b0) == nil) || (pairp(alTail(b0)) == nil)) {
+			return xaCcMutEvalLet(alTail(bnds), body, oenv, cenv, mut, kstk, state)
+		} else {
+			return xaCcMutEval(
+				nth(1, b0),
+				oenv,
+				mut,
+				alCons([]any{alSym("let-bnd"), alStr(xaMacBndVar(b0)), alTail(bnds), body, oenv, cenv}, kstk),
+				state,
+			)
+		}
+	}
+}
+
+// Starts sequential `let*` provenance evaluation, extending `cenv` after each binding RHS.
+func xaCcMutEvalLetstar(bnds any, body any, cenv any, mut any, kstk any, state any) any {
+	if (bnds == nil) {
+		return xaCcMutSeq(body, cenv, mut, kstk, state)
+	} else {
+		b0 := alHead(bnds)
+		if ((pairp(b0) == nil) || (pairp(alTail(b0)) == nil)) {
+			return xaCcMutEvalLetstar(alTail(bnds), body, cenv, mut, kstk, state)
+		} else {
+			return xaCcMutEval(
+				nth(1, b0),
+				cenv,
+				mut,
+				alCons([]any{alSym("letstar-bnd"), alStr(xaMacBndVar(b0)), alTail(bnds), body, cenv}, kstk),
+				state,
+			)
+		}
+	}
+}
+
+// Evaluates `cond` clauses in the mutation-provenance scan, unioning all arm provenances.
+func xaCcMutEvalCond(cls any, env any, acc any, mut any, kstk any, state any) any {
+	if (cls == nil) {
+		return xaCcMutCont(acc, mut, kstk, state)
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) == nil) {
+			return xaCcMutEvalCond(alTail(cls), env, acc, mut, kstk, state)
+		} else {
+			return xaCcMutEval(
+				alHead(cl),
+				env,
+				mut,
+				alCons([]any{alSym("cond-tst"), cl, alTail(cls), env, acc}, kstk),
+				state,
+			)
+		}
+	}
+}
+
+// Evaluates `case` clauses in the mutation-provenance scan, unioning all arm provenances.
+func xaCcMutEvalCase(cls any, env any, acc any, mut any, kstk any, state any) any {
+	if (cls == nil) {
+		return xaCcMutCont(acc, mut, kstk, state)
+	} else {
+		cl := alHead(cls)
+		if ((pairp(cl) == nil) || (pairp(alTail(cl)) == nil)) {
+			return xaCcMutEvalCase(alTail(cls), env, acc, mut, kstk, state)
+		} else {
+			return xaCcMutSeq(
+				alTail(cl),
+				env,
+				mut,
+				alCons([]any{alSym("case-cl"), alTail(cls), env, acc}, kstk),
+				state,
+			)
+		}
+	}
+}
+
+// Evaluates `or` operands left-to-right in the mutation-provenance scan, unioning their provenances.
+func xaCcMutEvalOr(args any, env any, acc any, mut any, kstk any, state any) any {
+	if (args == nil) {
+		return xaCcMutCont(acc, mut, kstk, state)
+	} else {
+		return xaCcMutEval(
+			alHead(args),
+			env,
+			mut,
+			alCons([]any{alSym("or-arg"), alTail(args), env, acc}, kstk),
+			state,
+		)
+	}
+}
+
+// Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated.
+func xaCcMutFinishCall(hn any, pvals any, env any, mut any, kstk any, state any) any {
+	isBi := xaBiAliasP(hn)
+	bhn := func() any { if alTruthy(isBi) { return xaBiName(hn) }; return hn }()
+	funs := nth(0, state)
+	if ((isBi == nil) && (!(xaSbHasP(hn, env) == nil))) {
+		return xaCcMutCont(nil, mut, kstk, state)
+	} else {
+		frec := func() any {
+			if alTruthy(isBi) {
+				return nil
+			} else {
+				fh0 := xaSbGetVal(hn, funs)
+				if (fh0 == nil) {
+					return xaSbGetVal(stringDowncase(hn), funs)
+				} else {
+					return fh0
+				}
+			}
+		}()
+		if (!(frec == nil)) {
+			utbl := nth(1, state)
+			uhit := xaUqUtblGet(hn, utbl)
+			pu := func() any { if ((uhit == nil) || (alTail(uhit) == nil)) { return nil }; return alHead(alTail(uhit)) }()
+			mut1 := xaCcMutMarkCall(pvals, pu, mut)
+			return xaCcMutCont(nil, mut1, kstk, state)
+		} else {
+			tidx := xaUqUpdTargetIdx(bhn, xaListLen(pvals))
+			if (tidx >= 0) {
+				tp := nth(tidx, pvals)
+				return xaCcMutCont(tp, xaCcMutMark(tp, mut), kstk, state)
+			} else {
+				return xaCcMutCont(nil, mut, kstk, state)
+			}
+		}
+	}
+}
+
+// Explicit-stack provenance evaluator tracking which `!T` parameters reach an FBIP updater or `!T` callee slot.
+func xaCcMutEval(expr any, env any, mut any, kstk any, state any) any {
+	if ((expr == nil) || numberp(expr) || stringp(expr) || alEq(expr, true)) {
+		return xaCcMutCont(nil, mut, kstk, state)
+	} else if symbolp(expr) {
+		return xaCcMutCont(xaSbGetVal(alStr(expr), env), mut, kstk, state)
+	} else if (pairp(expr) == nil) {
+		return xaCcMutCont(nil, mut, kstk, state)
+	} else {
+		hd := alHead(expr)
+		args := alTail(expr)
+		if (symbolp(hd) == nil) {
+			return xaCcMutSeq(expr, env, mut, alCons([]any{alSym("discard-nil")}, kstk), state)
+		} else {
+			hn := alStr(hd)
+			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, "function")) {
+				return xaCcMutCont(nil, mut, kstk, state)
+			} else if alEqual(hn, "__xa_uniq") {
+				if pairp(alTail(args)) {
+					return xaCcMutEval(nth(1, args), env, mut, kstk, state)
+				} else {
+					return xaCcMutCont(nil, mut, kstk, state)
+				}
+			} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena") || alEqual(hn, "and")) {
+				return xaCcMutSeq(args, env, mut, kstk, state)
+			} else if alEqual(hn, "or") {
+				return xaCcMutEvalOr(args, env, nil, mut, kstk, state)
+			} else if alEqual(hn, "let") {
+				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
+					return xaCcMutCont(nil, mut, kstk, state)
+				} else {
+					return xaCcMutEvalLet(alHead(args), alTail(args), env, env, mut, kstk, state)
+				}
+			} else if alEqual(hn, "let*") {
+				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
+					return xaCcMutCont(nil, mut, kstk, state)
+				} else {
+					return xaCcMutEvalLetstar(alHead(args), alTail(args), env, mut, kstk, state)
+				}
+			} else if alEqual(hn, "mv-let") {
+				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
+					return xaCcMutCont(nil, mut, kstk, state)
+				} else {
+					return xaCcMutEval(
+						nth(1, args),
+						env,
+						mut,
+						alCons([]any{alSym("mvlet"), alHead(args), alTail(alTail(args)), env}, kstk),
+						state,
+					)
+				}
+			} else if alEqual(hn, "lambda") {
+				if (pairp(args) == nil) {
+					return xaCcMutCont(nil, mut, kstk, state)
+				} else {
+					lenv := xaCcMutShadowSyms(xaParamNamesList(alHead(args), nil), env)
+					return xaCcMutSeq(alTail(args), lenv, mut, alCons([]any{alSym("discard-nil")}, kstk), state)
+				}
+			} else if alEqual(hn, "__xa_while") {
+				return xaCcMutSeq(args, env, mut, alCons([]any{alSym("discard-nil")}, kstk), state)
+			} else if alEqual(hn, "__xa_setq") {
+				if pairp(alTail(args)) {
+					return xaCcMutEval(nth(1, args), env, mut, kstk, state)
+				} else {
+					return xaCcMutCont(nil, mut, kstk, state)
+				}
+			} else if alEqual(hn, "if") {
+				argc := xaListLen(args)
+				if ((argc < 2) || (argc > 3)) {
+					return xaCcMutSeq(args, env, mut, alCons([]any{alSym("discard-nil")}, kstk), state)
+				} else {
+					return xaCcMutEval(
+						alHead(args),
+						env,
+						mut,
+						alCons([]any{
+							alSym("if-thn"),
+							nth(1, args),
+							func() any { if alEqual(argc, 3) { return nth(2, args) }; return nil }(),
+							alEqual(argc, 3),
+							env,
+						}, kstk),
+						state,
+					)
+				}
+			} else if alEqual(hn, "cond") {
+				return xaCcMutEvalCond(args, env, nil, mut, kstk, state)
+			} else if alEqual(hn, "case") {
+				if (pairp(args) == nil) {
+					return xaCcMutCont(nil, mut, kstk, state)
+				} else {
+					return xaCcMutEval(
+						alHead(args),
+						env,
+						mut,
+						alCons([]any{alSym("case-key"), alTail(args), env}, kstk),
+						state,
+					)
+				}
+			} else if (alEqual(hn, "catch-return") ||
+				alEqual(hn, "return-val") ||
+				alEqual(hn, "values") ||
+				alEqual(hn, "__xa_par_run") ||
+				alEqual(hn, "__xa_future") ||
+				alEqual(hn, "__xa_par_vec") ||
+				alEqual(hn, "__xa_par_ref")) {
+				return xaCcMutSeq(args, env, mut, alCons([]any{alSym("discard-nil")}, kstk), state)
+			} else if (args == nil) {
+				return xaCcMutFinishCall(hn, nil, env, mut, kstk, state)
+			} else {
+				return xaCcMutEval(
+					alHead(args),
+					env,
+					mut,
+					alCons([]any{alSym("call-arg"), hn, nil, alTail(args), env}, kstk),
+					state,
+				)
+			}
+		}
+	}
+}
+
+// Continuation machine for `xa-cc-mut-eval`, returning `(provenance . mutated-param-set)` when `kstk` empties.
+func xaCcMutCont(pval any, mut any, kstk any, state any) any {
+	if (kstk == nil) {
+		return alCons(pval, mut)
+	} else {
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		kind := alHead(fr)
+		if alEq(kind, alSym("seq")) {
+			return xaCcMutSeq(nth(1, fr), nth(2, fr), mut, rem, state)
+		} else if alEq(kind, alSym("discard-nil")) {
+			return xaCcMutCont(nil, mut, rem, state)
+		} else if alEq(kind, alSym("let-bnd")) {
+			nenv := xaAvlPut(nth(1, fr), pval, nth(5, fr))
+			return xaCcMutEvalLet(nth(2, fr), nth(3, fr), nth(4, fr), nenv, mut, rem, state)
+		} else if alEq(kind, alSym("letstar-bnd")) {
+			nenv := xaAvlPut(nth(1, fr), pval, nth(4, fr))
+			return xaCcMutEvalLetstar(nth(2, fr), nth(3, fr), nenv, mut, rem, state)
+		} else if alEq(kind, alSym("mvlet")) {
+			nenv := xaCcMutShadowSyms(nth(1, fr), nth(3, fr))
+			return xaCcMutSeq(nth(2, fr), nenv, mut, rem, state)
+		} else if alEq(kind, alSym("if-thn")) {
+			return xaCcMutEval(
+				nth(1, fr),
+				nth(4, fr),
+				mut,
+				alCons([]any{alSym("if-els"), nth(2, fr), nth(3, fr), nth(4, fr)}, rem),
+				state,
+			)
+		} else if alEq(kind, alSym("if-els")) {
+			if alTruthy(nth(2, fr)) {
+				return xaCcMutEval(nth(1, fr), nth(3, fr), mut, alCons([]any{alSym("if-done"), pval}, rem), state)
+			} else {
+				return xaCcMutCont(pval, mut, rem, state)
+			}
+		} else if alEq(kind, alSym("if-done")) {
+			return xaCcMutCont(xaCcPsetUnion(nth(1, fr), pval), mut, rem, state)
+		} else if alEq(kind, alSym("cond-tst")) {
+			cl := nth(1, fr)
+			if pairp(alTail(cl)) {
+				return xaCcMutSeq(
+					alTail(cl),
+					nth(3, fr),
+					mut,
+					alCons([]any{alSym("cond-arm"), nth(2, fr), nth(3, fr), nth(4, fr)}, rem),
+					state,
+				)
+			} else {
+				return xaCcMutEvalCond(nth(2, fr), nth(3, fr), xaCcPsetUnion(nth(4, fr), pval), mut, rem, state)
+			}
+		} else if alEq(kind, alSym("cond-arm")) {
+			return xaCcMutEvalCond(nth(1, fr), nth(2, fr), xaCcPsetUnion(nth(3, fr), pval), mut, rem, state)
+		} else if alEq(kind, alSym("case-key")) {
+			return xaCcMutEvalCase(nth(1, fr), nth(2, fr), nil, mut, rem, state)
+		} else if alEq(kind, alSym("case-cl")) {
+			return xaCcMutEvalCase(nth(1, fr), nth(2, fr), xaCcPsetUnion(nth(3, fr), pval), mut, rem, state)
+		} else if alEq(kind, alSym("or-arg")) {
+			return xaCcMutEvalOr(nth(1, fr), nth(2, fr), xaCcPsetUnion(nth(3, fr), pval), mut, rem, state)
+		} else {
+			ndone := alCons(pval, nth(2, fr))
+			todo := nth(3, fr)
+			env := nth(4, fr)
+			if (todo == nil) {
+				return xaCcMutFinishCall(nth(1, fr), reverse(ndone), env, mut, rem, state)
+			} else {
+				return xaCcMutEval(
+					alHead(todo),
+					env,
+					mut,
+					alCons([]any{alSym("call-arg"), nth(1, fr), ndone, alTail(todo), env}, rem),
+					state,
+				)
+			}
+		}
+	}
+}
+
+// Checks whether any unique parameter appearing free in `ensures` was consumed in the body.
+func xaCcAnyConsumedFreeP(params any, pu any, dead any, free any, uid any) any {
+	if ((params == nil) || (pu == nil)) {
+		return nil
+	} else if (alTruthy(alHead(pu)) &&
+		alTruthy(xaUqDeadHasP(uid, dead)) &&
+		alTruthy(xaSbHasP(alStr(alHead(params)), free))) {
+		return true
+	} else {
+		return xaCcAnyConsumedFreeP(alTail(params), alTail(pu), dead, free, alWrap((uid + 1)))
+	}
+}
+
+// Give the body a private input when it may mutate a handle, keeping the original alive for `ensures`.
+// Non-mutating moves only rebind ownership so pointer identity `(eq result p)` is preserved.
+func xaCcCopyBind(p any, base any, copyP any) any {
+	v := alSym("__xa_cc_input")
+	borrow := []any{alSym("__xa_uniq"), nil, p, alSym("cc-borrow")}
+	input := func() any {
+		if alTruthy(copyP) {
+			return []any{
+				alSym("let"),
+				[]any{[]any{v, borrow}},
+				func() any { if alEqual(base, "map") { return xaCcCopyMap(v) }; return xaCcCopyVec(v, base) }(),
+			}
+		} else {
+			return borrow
+		}
+	}()
+	return []any{p, []any{alSym("__xa_uniq"), base, input, []any{alSym("cc-copy"), p}}}
+}
+
+// Rebind postcondition inputs as shared. Even an update in a predicate must not mutate the original
+// handle or any HAMT nodes the body retained from it.
+func xaCcSharedBinds(copies any, acc any) any {
+	if (copies == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(alHead(copies))
+		return xaCcSharedBinds(
+			alTail(copies),
+			alCons([]any{p, []any{alSym("__xa_uniq"), nil, p, alSym("cc-borrow")}}, acc),
+		)
+	}
+}
+
+// Copies only array/map values that may be mutated in place; non-mutating moves and direct returns only rebind ownership.
+// Postconditions still see the entry value and run after the body, in their original order.
+func xaCcCopyBindsLoop(params any, pu any, dead any, val any, free any, mut any, uid any, acc any) any {
+	if ((params == nil) || (pu == nil)) {
+		return reverse(acc)
+	} else {
+		p := alHead(params)
+		base := alHead(pu)
+		ps := alStr(p)
+		consumed := xaUqDeadHasP(uid, dead)
+		returned := (pairp(val) && alEq(alHead(val), alSym("uvar")) && alEqual(uid, nth(2, val)))
+		copyP := (!(xaSbHasP(ps, mut) == nil))
+		next := func() any { if (alTruthy(base) && (alTruthy(consumed) || alTruthy(returned)) && alTruthy(xaSbHasP(ps, free))) { return alCons(xaCcCopyBind(p, base, copyP), acc) }; return acc }()
+		return xaCcCopyBindsLoop(alTail(params), alTail(pu), dead, val, free, mut, alWrap((uid + 1)), next)
+	}
+}
+
+// Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
+// potential in-place mutations in the body.
+func xaCcCopyBinds(fname any, params any, pu any, enss any, body any, results any, state any) any {
+	if (pu == nil) {
+		return nil
+	} else {
+		pset := xaO2UniqParamNames(params, pu, nil)
+		bnd := xaSymSetAddList(results, nil)
+		free := alHead(xaFreeVarsLoop(xaPushExprsWith(bnd, nil, enss), pset, nil, nil))
+		if (xaCcAnyFreeP(params, pu, free) == nil) {
+			return nil
+		} else {
+			bp := xaUqBindParams(params, pu, nil, 1)
+			env := []any{alHead(bp), 0, 0, 0}
+			r := xaUqEvalSeq(
+				body,
+				env,
+				alCons(nil, nil),
+				alTail(bp),
+				nil,
+				[]any{nth(0, state), nth(1, state), nth(2, state), fname, nth(3, state)},
+			)
+			dead := nth(1, r)
+			mut := func() any { if alTruthy(xaCcAnyConsumedFreeP(params, pu, dead, free, 1)) { return alTail(xaCcMutSeq(body, xaCcMutInitEnv(params, pu, nil), nil, nil, state)) }; return nil }()
+			return xaCcCopyBindsLoop(params, pu, dead, alHead(r), free, mut, 1, nil)
+		}
+	}
+}
+
+// Skip the ownership walk when no unique parameter appears free in a postcondition.
+func xaCcAnyFreeP(params any, pu any, free any) any {
+	if ((params == nil) || (pu == nil)) {
+		return nil
+	} else if (alTruthy(alHead(pu)) && alTruthy(xaSbHasP(alStr(alHead(params)), free))) {
+		return true
+	} else {
+		return xaCcAnyFreeP(alTail(params), alTail(pu), free)
+	}
+}
+
+// Lower runtime checks without moving postcondition evaluation across the body, guards, or earlier clauses.
+func xaWrapContractsMvUq(fname any, reqs any, enss any, decs any, body any, retcnt any, copies any, runiq any) any {
 	body1 := func() any {
 		if (enss == nil) {
 			return body
 		} else {
-			bexpr := func() any { if (alTail(body) == nil) { return alHead(body) }; return alCons(alSym("let"), alCons(nil, body)) }()
+			bexpr0 := func() any { if (alTail(body) == nil) { return alHead(body) }; return alCons(alSym("let"), alCons(nil, body)) }()
 			ncap := func() any { if (retcnt > 8) { return 8 }; return retcnt }()
 			results := func() any { if (ncap <= 1) { return nil }; return xaContractResultNames(ncap, 0, nil) }()
+			input := func() any { if (copies == nil) { return bexpr0 }; return []any{alSym("let"), copies, bexpr0} }()
+			bexpr := func() any { if ((ncap <= 1) && (!(runiq == nil))) { return []any{alSym("__xa_uniq"), runiq, input} }; return input }()
 			retExpr := func() any { if (ncap <= 1) { return alSym("result") }; return alCons(alSym("values"), results) }()
-			checks := xaWrapEnsuresLoop(reverse(enss), fname, retExpr)
+			checks0 := xaWrapEnsuresLoop(reverse(enss), fname, retExpr)
+			checks := func() any { if (copies == nil) { return checks0 }; return []any{alSym("let"), xaCcSharedBinds(copies, nil), checks0} }()
 			if (ncap <= 1) {
 				return []any{[]any{alSym("let"), []any{[]any{alSym("result"), bexpr}}, checks}}
 			} else {
@@ -3655,9 +4222,14 @@ func xaWrapContractsMv(fname any, reqs any, enss any, decs any, body any, retcnt
 	}
 }
 
+// Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
+func xaWrapContractsMv(fname any, reqs any, enss any, decs any, body any, retcnt any) any {
+	return xaWrapContractsMvUq(fname, reqs, enss, decs, body, retcnt, nil, nil)
+}
+
 // Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
 func xaWrapContracts(fname any, reqs any, enss any, decs any, body any) any {
-	return xaWrapContractsMv(fname, reqs, enss, decs, body, 1)
+	return xaWrapContractsMvUq(fname, reqs, enss, decs, body, 1, nil, nil)
 }
 
 // Checks whether any typed parameter default expression contains macro/sugar forms needing expansion.
@@ -3967,6 +4539,77 @@ func xaChkUserTypeName(nm any, pfx any) any {
 	}
 }
 
+// Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.
+func xaMacShadBiP(nm any) any {
+	return xaStrIn(
+		nm,
+		"vec",
+		"vecp",
+		"vec-len",
+		"vec-ref",
+		"vec-set",
+		"eq",
+		"fx=",
+		"numberp",
+		">=",
+		"<",
+		"error",
+	)
+}
+
+// Marks a shadowed builtin name inside `stbl` so generated struct/ADT helpers emit its unshadowable `__xa_b_` alias.
+func xaMacMarkShadBi(nm any, stbl any) any {
+	if ((!(nm == nil)) && alTruthy(xaMacShadBiP(nm))) {
+		return xaAvlPut(alCat("__shad_bi:", nm), true, stbl)
+	} else {
+		return stbl
+	}
+}
+
+// Records accessor and updater names that can shadow builtins in generated helpers.
+func xaMacMarkFieldShad(owner any, fields any, isstruct any, stbl any) any {
+	if (pairp(fields) == nil) {
+		return stbl
+	} else {
+		field := xaMacFieldName(alHead(fields))
+		name := func() any { if symbolp(field) { return stringDowncase(alStr(field)) }; return nil }()
+		s1 := func() any { if (name == nil) { return stbl }; return xaMacMarkShadBi(alCat(owner, alCat("-", name)), stbl) }()
+		s2 := func() any { if (alTruthy(isstruct) && alTruthy(name)) { return xaMacMarkShadBi(alCat(owner, alCat("-with-", name)), s1) }; return s1 }()
+		return xaMacMarkFieldShad(owner, alTail(fields), isstruct, s2)
+	}
+}
+
+// Records variant constructor, predicate and accessor names that shadow generated helper builtins.
+func xaMacMarkDataShad(vars any, stbl any) any {
+	if (pairp(vars) == nil) {
+		return stbl
+	} else {
+		v := alHead(vars)
+		vs := func() any {
+			if symbolp(v) {
+				return stringDowncase(alStr(v))
+			} else if (pairp(v) && symbolp(alHead(v))) {
+				return stringDowncase(alStr(alHead(v)))
+			} else {
+				return nil
+			}
+		}()
+		s1 := xaMacMarkShadBi(vs, stbl)
+		s2 := func() any { if (vs == nil) { return s1 }; return xaMacMarkShadBi(alCat(vs, "-p"), s1) }()
+		s3 := func() any { if (alTruthy(vs) && pairp(v)) { return xaMacMarkFieldShad(vs, alTail(v), nil, s2) }; return s2 }()
+		return xaMacMarkDataShad(alTail(vars), s3)
+	}
+}
+
+// Returns the builtin symbol `nm`, or its unshadowable `__xa_b_<nm>` alias whenever user code shadows `nm`.
+func xaMacBiSym(nm any, stbl any) any {
+	if (!(xaSbHasP(alCat("__shad_bi:", nm), stbl) == nil)) {
+		return alSym(alCat("__xa_b_", nm))
+	} else {
+		return alSym(nm)
+	}
+}
+
 // Pass 1 of type collection: registers struct/data headers, cross-module metas, and generic type params for
 // mutual recursion.
 func xaMacCollectHdrs(forms any, stbl any, alltp any) any {
@@ -4015,9 +4658,17 @@ func xaMacCollectHdrs(forms any, stbl any, alltp any) any {
 						st0 := xaAvlPut(alCat("__data_base:", alStr(base)), tname, stbl)
 						st1 := xaAvlPut(alCat("__data_type:", tname), []any{tname, base, nil, ntparams, tparams, nil}, st0)
 						st2 := xaAvlPut(alCat("__typ_decl:", tname), []any{true, ntparams, tparams}, st1)
-						return xaMacCollectHdrs(alTail(forms), st2, xaStrListToAvl(tparams, alltp))
+						st3 := xaMacMarkDataShad(alTail(alTail(f)), st2)
+						return xaMacCollectHdrs(alTail(forms), st3, xaStrListToAvl(tparams, alltp))
 					}
 				}
+			} else if (alEqual(hn, "def") ||
+				alEqual(hn, "defun") ||
+				alEqual(hn, "def-") ||
+				alEqual(hn, "defun-local")) {
+				fnm := func() any { if pairp(alTail(f)) { return xaDefHdrName(nth(1, f)) }; return nil }()
+				st1 := func() any { if (fnm == nil) { return stbl }; return xaMacMarkShadBi(stringDowncase(alStr(fnm)), stbl) }()
+				return xaMacCollectHdrs(alTail(forms), st1, alltp)
 			} else if alEqual(hn, "__xa_struct_meta") {
 				nstr := nth(1, f)
 				ntparams := func() any { if (pairp(alTail(alTail(alTail(alTail(f))))) && numberp(nth(4, f))) { return nth(4, f) }; return 0 }()
@@ -4058,7 +4709,8 @@ func xaMacCollectBodies(forms any, stbl any) any {
 				_chk := xaMacStructFtypesIn(fields, stbl, tpset, nil)
 				tag := alSym(alCat("__struct_", nstr))
 				nf := xaListLen(fields)
-				return xaMacCollectBodies(alTail(forms), xaAvlPut(nstr, alCons(tag, nf), stbl))
+				st1 := xaMacMarkFieldShad(nstr, fields, true, stbl)
+				return xaMacCollectBodies(alTail(forms), xaAvlPut(nstr, alCons(tag, nf), st1))
 			} else if alEqual(hn, "data") {
 				hinfo := xaParseTypeHdr(nth(1, f), "Data error")
 				tname := nth(0, hinfo)
@@ -4133,7 +4785,7 @@ func xaMacRawI64UpdateFields(i any, count any, updated any, acc any) any {
 }
 
 // Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed ops.
-func xaMacStructFieldFns(nstr any, ptsym any, fields any, idx any, accop any, tag any, nf any, acc any) any {
+func xaMacStructFieldFns(nstr any, ptsym any, fields any, idx any, accop any, setop any, tag any, nf any, acc any) any {
 	if (fields == nil) {
 		return acc
 	} else {
@@ -4156,7 +4808,7 @@ func xaMacStructFieldFns(nstr any, ptsym any, fields any, idx any, accop any, ta
 				return []any{alSym("defun"), accsym, []any{[]any{alSym("v"), ptsym}}, []any{accop, alSym("v"), idx}}
 			}
 		}()
-		updBody := func() any { if alEq(accop, alSym("__xa_raw_i64_ref")) { return alCons(alSym("__xa_raw_i64_struct"), alCons([]any{alSym("quote"), tag}, xaMacRawI64UpdateFields(1, nf, idx, nil))) }; return []any{alSym("vec-set"), alSym("v"), idx, alSym("nv")} }()
+		updBody := func() any { if alEq(accop, alSym("__xa_raw_i64_ref")) { return alCons(alSym("__xa_raw_i64_struct"), alCons([]any{alSym("quote"), tag}, xaMacRawI64UpdateFields(1, nf, idx, nil))) }; return []any{setop, alSym("v"), idx, alSym("nv")} }()
 		updfn := func() any {
 			if alTruthy(hastyp) {
 				return []any{
@@ -4184,6 +4836,7 @@ func xaMacStructFieldFns(nstr any, ptsym any, fields any, idx any, accop any, ta
 			alTail(fields),
 			(idx + 1),
 			accop,
+			setop,
 			tag,
 			nf,
 			alCons(updfn, alCons(accfn, acc)),
@@ -4209,13 +4862,15 @@ func xaMacExpandDefstruct(form any, stbl any, acc any) any {
 	ptsym := hdr
 	isf64raw := alAnd(alEqual(ntparams, 0), func() any { return xaTypAllF64FieldsP(ftypes) })
 	isi64raw := func() any { if alTruthy(isf64raw) { return nil }; return alAnd(alEqual(ntparams, 0), func() any { return xaTypAllI64FieldsP(ftypes) }) }()
+	vrefop := xaMacBiSym("vec-ref", stbl)
+	vsetop := xaMacBiSym("vec-set", stbl)
 	accop := func() any {
 		if alTruthy(isf64raw) {
 			return alSym("__xa_raw_f64_ref")
 		} else if alTruthy(isi64raw) {
 			return alSym("__xa_raw_i64_ref")
 		} else {
-			return alSym("vec-ref")
+			return vrefop
 		}
 	}()
 	mkop := func() any {
@@ -4224,7 +4879,7 @@ func xaMacExpandDefstruct(form any, stbl any, acc any) any {
 		} else if alTruthy(isi64raw) {
 			return alSym("__xa_raw_i64_struct")
 		} else {
-			return alSym("vec")
+			return xaMacBiSym("vec", stbl)
 		}
 	}()
 	metafn := []any{alSym("__xa_struct_meta"), nstr, nf, ftypes, ntparams, rawftypes, tparams}
@@ -4236,11 +4891,11 @@ func xaMacExpandDefstruct(form any, stbl any, acc any) any {
 	mkfn := []any{alSym("defun"), mksym, mkparams, alSym("->"), ptsym, mkbody}
 	predbody := []any{
 		alSym("and"),
-		[]any{alSym("vecp"), alSym("v")},
+		[]any{xaMacBiSym("vecp", stbl), alSym("v")},
 		[]any{
 			alSym("and"),
-			[]any{alSym("fx="), []any{alSym("vec-len"), alSym("v")}, (nf + 1)},
-			[]any{alSym("eq"), []any{alSym("vec-ref"), alSym("v"), 0}, []any{alSym("quote"), tag}},
+			[]any{xaMacBiSym("fx=", stbl), []any{xaMacBiSym("vec-len", stbl), alSym("v")}, (nf + 1)},
+			[]any{xaMacBiSym("eq", stbl), []any{vrefop, alSym("v"), 0}, []any{alSym("quote"), tag}},
 		},
 	}
 	predfn := []any{alSym("defun"), predsym, []any{alSym("v")}, alSym("->"), alSym("bool"), predbody}
@@ -4250,6 +4905,7 @@ func xaMacExpandDefstruct(form any, stbl any, acc any) any {
 		fields,
 		1,
 		accop,
+		vsetop,
 		tag,
 		nf,
 		alCons(predfn, alCons(mkfn, alCons(metafn, acc))),
@@ -4257,7 +4913,7 @@ func xaMacExpandDefstruct(form any, stbl any, acc any) any {
 }
 
 // Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant.
-func xaMacDataFieldFns(vname any, tsym any, tagk any, nf any, fspecs any, idx any, tpset any, acc any) any {
+func xaMacDataFieldFns(vname any, tsym any, tagk any, nf any, fspecs any, idx any, tpset any, stbl any, acc any) any {
 	if (fspecs == nil) {
 		return acc
 	} else {
@@ -4278,27 +4934,41 @@ func xaMacDataFieldFns(vname any, tsym any, tagk any, nf any, fspecs any, idx an
 				)
 			},
 		)
+		vrefop := xaMacBiSym("vec-ref", stbl)
 		chk := []any{
 			alSym("if"),
 			[]any{
 				alSym("and"),
-				[]any{alSym("vecp"), alSym("x")},
+				[]any{xaMacBiSym("vecp", stbl), alSym("x")},
 				[]any{
 					alSym("and"),
-					[]any{alSym("fx="), []any{alSym("vec-len"), alSym("x")}, (nf + 1)},
-					[]any{alSym("eq"), []any{alSym("vec-ref"), alSym("x"), 0}, tagk},
+					[]any{xaMacBiSym("fx=", stbl), []any{xaMacBiSym("vec-len", stbl), alSym("x")}, (nf + 1)},
+					[]any{xaMacBiSym("eq", stbl), []any{vrefop, alSym("x"), 0}, tagk},
 				},
 			},
-			[]any{alSym("vec-ref"), alSym("x"), idx},
-			[]any{alSym("error"), alCat("ADT accessor tag mismatch: ", alCat(vname, alCat("-", fstr)))},
+			[]any{vrefop, alSym("x"), idx},
+			[]any{
+				alSym("__xa_b_error"),
+				alCat("ADT accessor tag mismatch: ", alCat(vname, alCat("-", fstr))),
+			},
 		}
 		accfn := func() any { if alTruthy(hastyp) { return []any{alSym("defun"), accsym, []any{[]any{alSym("x"), tsym}}, alSym("->"), rawt, chk} }; return []any{alSym("defun"), accsym, []any{[]any{alSym("x"), tsym}}, chk} }()
-		return xaMacDataFieldFns(vname, tsym, tagk, nf, alTail(fspecs), (idx + 1), tpset, alCons(accfn, acc))
+		return xaMacDataFieldFns(
+			vname,
+			tsym,
+			tagk,
+			nf,
+			alTail(fspecs),
+			(idx + 1),
+			tpset,
+			stbl,
+			alCons(accfn, acc),
+		)
 	}
 }
 
 // Generates variant constructors, `<variant>-p` predicates, and field accessors for all variants of an ADT.
-func xaMacDataExpandVars(vars any, tsym any, base any, idx any, tpset any, acc any) any {
+func xaMacDataExpandVars(vars any, tsym any, base any, idx any, tpset any, stbl any, acc any) any {
 	if (vars == nil) {
 		return acc
 	} else {
@@ -4317,7 +4987,7 @@ func xaMacDataExpandVars(vars any, tsym any, base any, idx any, tpset any, acc a
 			mkparams,
 			alSym("->"),
 			tsym,
-			alCons(alSym("vec"), alCons(tagk, fnames)),
+			alCons(xaMacBiSym("vec", stbl), alCons(tagk, fnames)),
 		}
 		vpredfn := []any{
 			alSym("defun"),
@@ -4325,18 +4995,28 @@ func xaMacDataExpandVars(vars any, tsym any, base any, idx any, tpset any, acc a
 			[]any{alSym("x")},
 			[]any{
 				alSym("if"),
-				[]any{alSym("vecp"), alSym("x")},
+				[]any{xaMacBiSym("vecp", stbl), alSym("x")},
 				[]any{
 					alSym("if"),
-					[]any{alSym("fx="), []any{alSym("vec-len"), alSym("x")}, (m + 1)},
-					[]any{alSym("eq"), []any{alSym("vec-ref"), alSym("x"), 0}, tagk},
+					[]any{xaMacBiSym("fx=", stbl), []any{xaMacBiSym("vec-len", stbl), alSym("x")}, (m + 1)},
+					[]any{xaMacBiSym("eq", stbl), []any{xaMacBiSym("vec-ref", stbl), alSym("x"), 0}, tagk},
 					nil,
 				},
 				nil,
 			},
 		}
-		acc1 := xaMacDataFieldFns(vname, tsym, tagk, m, fspecs, 1, tpset, alCons(vpredfn, alCons(mkfn, acc)))
-		return xaMacDataExpandVars(alTail(vars), tsym, base, (idx + 1), tpset, acc1)
+		acc1 := xaMacDataFieldFns(
+			vname,
+			tsym,
+			tagk,
+			m,
+			fspecs,
+			1,
+			tpset,
+			stbl,
+			alCons(vpredfn, alCons(mkfn, acc)),
+		)
+		return xaMacDataExpandVars(alTail(vars), tsym, base, (idx + 1), tpset, stbl, acc1)
 	}
 }
 
@@ -4357,26 +5037,27 @@ func xaMacExpandData(form any, stbl any, acc any) any {
 	tsym := hdr
 	predsym := alSym(alCat(tname, "-p"))
 	metafn := []any{alSym("__xa_data_meta"), tname, base, vmeta, ntparams, tparams, rawvars}
+	geop := xaMacBiSym(">=", stbl)
 	predfn := []any{
 		alSym("defun"),
 		predsym,
 		[]any{alSym("x")},
 		[]any{
 			alSym("if"),
-			[]any{alSym("vecp"), alSym("x")},
+			[]any{xaMacBiSym("vecp", stbl), alSym("x")},
 			[]any{
 				alSym("if"),
-				[]any{alSym(">="), []any{alSym("vec-len"), alSym("x")}, 1},
+				[]any{geop, []any{xaMacBiSym("vec-len", stbl), alSym("x")}, 1},
 				[]any{
 					alSym("let"),
-					[]any{[]any{alSym("__dt"), []any{alSym("vec-ref"), alSym("x"), 0}}},
+					[]any{[]any{alSym("__dt"), []any{xaMacBiSym("vec-ref", stbl), alSym("x"), 0}}},
 					[]any{
 						alSym("if"),
-						[]any{alSym("numberp"), alSym("__dt")},
+						[]any{xaMacBiSym("numberp", stbl), alSym("__dt")},
 						[]any{
 							alSym("if"),
-							[]any{alSym(">="), alSym("__dt"), base},
-							[]any{alSym("<"), alSym("__dt"), (base + nvars)},
+							[]any{geop, alSym("__dt"), base},
+							[]any{xaMacBiSym("<", stbl), alSym("__dt"), (base + nvars)},
 							nil,
 						},
 						nil,
@@ -4393,6 +5074,7 @@ func xaMacExpandData(form any, stbl any, acc any) any {
 		base,
 		0,
 		tpset,
+		stbl,
 		alCons(predfn, alCons(metafn, acc)),
 	)
 }
@@ -7044,7 +7726,7 @@ func xaMacRecvSplitAfter(rws any, pacc any) any {
 	}
 }
 
-// Emits the AST loop restoring skipped mailbox messages to the actor stash in original arrival order.
+// Emits the AST loop restoring skipped message envelopes to the actor stash in original arrival order.
 func xaMacRecvStashExpr(qsym any, sksym any) any {
 	return []any{
 		alSym("progn"),
@@ -7065,10 +7747,15 @@ func xaMacRecvStashExpr(qsym any, sksym any) any {
 	}
 }
 
-// Wraps a `recv-match` `:when` guard so skipped, peeked, and remaining stashed messages are stored in
-// `TLS[65480]` in FIFO order before evaluating `rguard`, surviving `xa-try` and `catch-return` unwinds,
-// matching `sksym` prefix positions on nested `recv` and flagging `stlsym` if the guard consumes `mgsym`.
-func xaMacRecvGuardWrap(rguard any, mgsym any, qsym any, sksym any, stlsym any, gid any) any {
+// Wraps a `recv-match` `:when` guard: installs the skipped, peeked and remaining stash envelopes in `TLS[65480]` FIFO
+// order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity.
+func xaMacRecvGuardWrap(rguard any, rsyms any, gid any) any {
+	mgsym := nth(0, rsyms)
+	qsym := nth(1, rsyms)
+	sksym := nth(2, rsyms)
+	stlsym := nth(5, rsyms)
+	q0oksym := nth(7, rsyms)
+	mesym := nth(9, rsyms)
 	g0 := xaMacGensym(gid)
 	accsym := alHead(g0)
 	g1 := xaMacGensym(alTail(g0))
@@ -7080,16 +7767,14 @@ func xaMacRecvGuardWrap(rguard any, mgsym any, qsym any, sksym any, stlsym any, 
 	g4 := xaMacGensym(alTail(g3))
 	postsym := alHead(g4)
 	g5 := xaMacGensym(alTail(g4))
-	presym := alHead(g5)
+	sfsym := alHead(g5)
 	g6 := xaMacGensym(alTail(g5))
 	cursym := alHead(g6)
 	g7 := xaMacGensym(alTail(g6))
-	fndsym := alHead(g7)
-	g8 := xaMacGensym(alTail(g7))
-	sfsym := alHead(g8)
+	nsksym := alHead(g7)
 	buildSaved := []any{
 		alSym("let"),
-		[]any{[]any{accsym, []any{alSym("__xa_b_cons"), mgsym, qsym}}, []any{tmpsym, sksym}},
+		[]any{[]any{accsym, []any{alSym("__xa_b_cons"), mesym, qsym}}, []any{tmpsym, sksym}},
 		[]any{
 			alSym("__xa_while"),
 			[]any{alSym("__xa_b_pairp"), tmpsym},
@@ -7107,97 +7792,72 @@ func xaMacRecvGuardWrap(rguard any, mgsym any, qsym any, sksym any, stlsym any, 
 	}
 	reconcile := []any{
 		alSym("let"),
-		[]any{
-			[]any{
-				sfsym,
-				[]any{
-					alSym("if"),
-					[]any{alSym("__xa_b_null"), sksym},
-					nil,
-					[]any{alSym("__xa_b_reverse"), sksym},
-				},
-			},
-			[]any{presym, nil},
-			[]any{cursym, postsym},
-			[]any{fndsym, nil},
-		},
+		[]any{[]any{sfsym, savedsym}, []any{cursym, postsym}, []any{nsksym, nil}},
+		[]any{alSym("__xa_setq"), q0oksym, nil},
 		[]any{
 			alSym("__xa_while"),
-			[]any{alSym("and"), []any{alSym("__xa_b_not"), fndsym}, []any{alSym("__xa_b_pairp"), cursym}},
+			[]any{
+				alSym("and"),
+				[]any{alSym("__xa_b_pairp"), cursym},
+				[]any{alSym("__xa_b_not"), []any{alSym("__xa_b_eq"), []any{alSym("__xa_b_car"), sfsym}, mesym}},
+			},
 			[]any{
 				alSym("if"),
-				[]any{
-					alSym("and"),
-					[]any{alSym("__xa_b_pairp"), sfsym},
-					[]any{alSym("__xa_b_eq"), []any{alSym("__xa_b_car"), cursym}, []any{alSym("__xa_b_car"), sfsym}},
-				},
+				[]any{alSym("__xa_b_eq"), []any{alSym("__xa_b_car"), cursym}, []any{alSym("__xa_b_car"), sfsym}},
 				[]any{
 					alSym("progn"),
 					[]any{
 						alSym("__xa_setq"),
-						presym,
-						[]any{alSym("__xa_b_cons"), []any{alSym("__xa_b_car"), cursym}, presym},
+						nsksym,
+						[]any{alSym("__xa_b_cons"), []any{alSym("__xa_b_car"), cursym}, nsksym},
 					},
 					[]any{alSym("__xa_setq"), cursym, []any{alSym("__xa_b_cdr"), cursym}},
 					[]any{alSym("__xa_setq"), sfsym, []any{alSym("__xa_b_cdr"), sfsym}},
 				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("__xa_b_pairp"), sfsym},
-					[]any{alSym("__xa_setq"), sfsym, []any{alSym("__xa_b_cdr"), sfsym}},
-					[]any{
-						alSym("if"),
-						[]any{alSym("__xa_b_eq"), []any{alSym("__xa_b_car"), cursym}, mgsym},
-						[]any{
-							alSym("progn"),
-							[]any{alSym("__xa_setq"), fndsym, true},
-							[]any{alSym("__xa_setq"), cursym, []any{alSym("__xa_b_cdr"), cursym}},
-						},
-						[]any{
-							alSym("progn"),
-							[]any{
-								alSym("__xa_setq"),
-								presym,
-								[]any{alSym("__xa_b_cons"), []any{alSym("__xa_b_car"), cursym}, presym},
-							},
-							[]any{alSym("__xa_setq"), cursym, []any{alSym("__xa_b_cdr"), cursym}},
-						},
-					},
-				},
+				[]any{alSym("__xa_setq"), sfsym, []any{alSym("__xa_b_cdr"), sfsym}},
 			},
 		},
+		[]any{alSym("__xa_setq"), sksym, nsksym},
 		[]any{
 			alSym("if"),
-			fndsym,
 			[]any{
-				alSym("progn"),
-				[]any{alSym("__xa_setq"), sksym, presym},
-				[]any{alSym("__xa_setq"), qsym, cursym},
+				alSym("and"),
+				[]any{alSym("__xa_b_pairp"), cursym},
+				[]any{alSym("__xa_b_eq"), []any{alSym("__xa_b_car"), cursym}, mesym},
 			},
+			[]any{alSym("__xa_setq"), qsym, []any{alSym("__xa_b_cdr"), cursym}},
 			[]any{
 				alSym("progn"),
 				[]any{alSym("__xa_setq"), stlsym, true},
-				[]any{alSym("__xa_setq"), sksym, nil},
-				[]any{alSym("__xa_setq"), qsym, postsym},
+				[]any{alSym("__xa_setq"), qsym, cursym},
 			},
 		},
 	}
 	wrapped := []any{
-		alSym("let"),
-		[]any{[]any{savedsym, buildSaved}},
-		[]any{alSym("__xa_recv_stash_put"), savedsym},
+		alSym("progn"),
+		[]any{
+			alSym("if"),
+			mesym,
+			nil,
+			[]any{alSym("__xa_setq"), mesym, []any{alSym("__xa_b_cons"), mgsym, nil}},
+		},
 		[]any{
 			alSym("let"),
-			[]any{[]any{gvsym, rguard}},
+			[]any{[]any{savedsym, buildSaved}},
+			[]any{alSym("__xa_recv_stash_put"), savedsym},
 			[]any{
 				alSym("let"),
-				[]any{[]any{postsym, []any{alSym("__xa_recv_stash_take")}}},
-				[]any{alSym("if"), []any{alSym("__xa_b_eq"), postsym, savedsym}, nil, reconcile},
+				[]any{[]any{gvsym, rguard}},
+				[]any{
+					alSym("let"),
+					[]any{[]any{postsym, []any{alSym("__xa_recv_stash_take")}}},
+					[]any{alSym("if"), []any{alSym("__xa_b_eq"), postsym, savedsym}, nil, reconcile},
+				},
+				gvsym,
 			},
-			gvsym,
 		},
 	}
-	return alCons(wrapped, alTail(g8))
+	return alCons(wrapped, alTail(g7))
 }
 
 // Checks whether any parsed `recv-match` pattern clause carries a `:when` guard.
@@ -7211,8 +7871,9 @@ func xaMacRecvHasGuardP(pcls any) any {
 	}
 }
 
-// Compiles `recv-match` arms into pattern tests that restore skipped messages, store the result, and stop the loop.
-func xaMacRecvClausesLoop(rcls any, mgsym any, qsym any, sksym any, rssym any, dnsym any, stlsym any, anyG any, allowAdt any, stbl any, gid any, acc any) any {
+// Compiles `recv-match` arms into pattern tests that restore skipped message envelopes (reusing the untouched
+// incoming stash list when matching from the MPSC queue), store the result, and stop the loop.
+func xaMacRecvClausesLoop(rcls any, rsyms any, anyG any, allowAdt any, stbl any, gid any, acc any) any {
 	if (rcls == nil) {
 		if (acc == nil) {
 			return alCons(nil, gid)
@@ -7222,6 +7883,15 @@ func xaMacRecvClausesLoop(rcls any, mgsym any, qsym any, sksym any, rssym any, d
 			return alCons(alCons(alSym("or"), acc), gid)
 		}
 	} else {
+		mgsym := nth(0, rsyms)
+		qsym := nth(1, rsyms)
+		sksym := nth(2, rsyms)
+		rssym := nth(3, rsyms)
+		dnsym := nth(4, rsyms)
+		stlsym := nth(5, rsyms)
+		q0sym := nth(6, rsyms)
+		q0oksym := nth(7, rsyms)
+		fromqsym := nth(8, rsyms)
 		cl := alHead(rcls)
 		hdr := alHead(cl)
 		pat := alHead(hdr)
@@ -7233,32 +7903,25 @@ func xaMacRecvClausesLoop(rcls any, mgsym any, qsym any, sksym any, rssym any, d
 		bexpr0 := xaMacMkProgn(rbody)
 		act := []any{
 			alSym("progn"),
-			xaMacRecvStashExpr(qsym, sksym),
+			[]any{
+				alSym("if"),
+				[]any{alSym("and"), []any{alSym("__xa_b_not"), fromqsym}, q0oksym},
+				[]any{alSym("__xa_recv_stash_put"), q0sym},
+				xaMacRecvStashExpr(qsym, sksym),
+			},
 			[]any{alSym("__xa_setq"), rssym, bexpr0},
 			[]any{alSym("__xa_setq"), dnsym, true},
 			true,
 		}
-		gw := func() any { if alTruthy(hasg) { return xaMacRecvGuardWrap(rguard0, mgsym, qsym, sksym, stlsym, gid) }; return alCons(rguard0, gid) }()
+		gw := func() any { if alTruthy(hasg) { return xaMacRecvGuardWrap(rguard0, rsyms, gid) }; return alCons(rguard0, gid) }()
 		mr := xaMacMatchClauseOne(pat, hasg, alHead(gw), act, mgsym, allowAdt, stbl, alTail(gw), nil)
 		clExpr := func() any { if alTruthy(anyG) { return []any{alSym("if"), stlsym, nil, alHead(mr)} }; return alHead(mr) }()
-		return xaMacRecvClausesLoop(
-			alTail(rcls),
-			mgsym,
-			qsym,
-			sksym,
-			rssym,
-			dnsym,
-			stlsym,
-			anyG,
-			allowAdt,
-			stbl,
-			alTail(mr),
-			alCons(clExpr, acc),
-		)
+		return xaMacRecvClausesLoop(alTail(rcls), rsyms, anyG, allowAdt, stbl, alTail(mr), alCons(clExpr, acc))
 	}
 }
 
-// Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with stash preservation and optional deadline.
+// Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop over a `TLS[65480]` stash of per-message
+// envelopes `(msg . nil)` (identity tokens that plain `recv` unwraps), with FIFO preservation and optional deadline.
 func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 	sp := xaMacRecvSplitAfter(rws, nil)
 	pcls := alHead(sp)
@@ -7274,35 +7937,31 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 	g0 := xaMacGensym(gid)
 	dlsym := alHead(g0)
 	g1 := xaMacGensym(alTail(g0))
-	qsym := alHead(g1)
+	q0sym := alHead(g1)
 	g2 := xaMacGensym(alTail(g1))
-	sksym := alHead(g2)
+	qsym := alHead(g2)
 	g3 := xaMacGensym(alTail(g2))
-	rssym := alHead(g3)
+	q0oksym := alHead(g3)
 	g4 := xaMacGensym(alTail(g3))
-	dnsym := alHead(g4)
+	fromqsym := alHead(g4)
 	g5 := xaMacGensym(alTail(g4))
-	hvsym := alHead(g5)
+	sksym := alHead(g5)
 	g6 := xaMacGensym(alTail(g5))
-	mgsym := alHead(g6)
+	rssym := alHead(g6)
 	g7 := xaMacGensym(alTail(g6))
-	gotsym := alHead(g7)
+	dnsym := alHead(g7)
 	g8 := xaMacGensym(alTail(g7))
-	stlsym := alHead(g8)
-	cr := xaMacRecvClausesLoop(
-		reverse(pcls),
-		mgsym,
-		qsym,
-		sksym,
-		rssym,
-		dnsym,
-		stlsym,
-		anyG,
-		allowAdt,
-		stbl,
-		alTail(g8),
-		nil,
-	)
+	hvsym := alHead(g8)
+	g9 := xaMacGensym(alTail(g8))
+	mgsym := alHead(g9)
+	g10 := xaMacGensym(alTail(g9))
+	gotsym := alHead(g10)
+	g11 := xaMacGensym(alTail(g10))
+	stlsym := alHead(g11)
+	g12 := xaMacGensym(alTail(g11))
+	mesym := alHead(g12)
+	rsyms := []any{mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym}
+	cr := xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, alTail(g12), nil)
 	matchExpr := alHead(cr)
 	gidF := alTail(cr)
 	ams := func() any { if alTruthy(hasafter) { return alHead(aspec) }; return nil }()
@@ -7313,9 +7972,14 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 			alSym("__xa_recv_stash_put"),
 			[]any{
 				alSym("if"),
-				[]any{alSym("__xa_b_null"), sksym},
-				nil,
-				[]any{alSym("__xa_b_reverse"), sksym},
+				q0oksym,
+				q0sym,
+				[]any{
+					alSym("if"),
+					[]any{alSym("__xa_b_null"), sksym},
+					nil,
+					[]any{alSym("__xa_b_reverse"), sksym},
+				},
 			},
 		},
 		[]any{alSym("__xa_setq"), rssym, abody},
@@ -7327,8 +7991,10 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 		[]any{alSym("__xa_b_pairp"), qsym},
 		[]any{
 			alSym("progn"),
-			[]any{alSym("__xa_setq"), mgsym, []any{alSym("__xa_b_car"), qsym}},
+			[]any{alSym("__xa_setq"), mesym, []any{alSym("__xa_b_car"), qsym}},
+			[]any{alSym("__xa_setq"), mgsym, []any{alSym("__xa_b_car"), mesym}},
 			[]any{alSym("__xa_setq"), qsym, []any{alSym("__xa_b_cdr"), qsym}},
+			[]any{alSym("__xa_setq"), fromqsym, true},
 			[]any{alSym("__xa_setq"), stlsym, nil},
 			[]any{alSym("__xa_setq"), hvsym, true},
 		},
@@ -7342,32 +8008,36 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 				[]any{
 					alSym("progn"),
 					[]any{alSym("__xa_setq"), mgsym, []any{alSym("__xa_b_cdr"), gotsym}},
+					[]any{alSym("__xa_setq"), mesym, nil},
+					[]any{alSym("__xa_setq"), fromqsym, nil},
 					[]any{alSym("__xa_setq"), stlsym, nil},
 					[]any{alSym("__xa_setq"), hvsym, true},
 				},
 			},
 		},
 	}
+	skipAct := []any{
+		alSym("progn"),
+		[]any{alSym("if"), fromqsym, nil, []any{alSym("__xa_setq"), q0oksym, nil}},
+		[]any{
+			alSym("__xa_setq"),
+			sksym,
+			[]any{
+				alSym("__xa_b_cons"),
+				[]any{alSym("if"), mesym, mesym, []any{alSym("__xa_b_cons"), mgsym, nil}},
+				sksym,
+			},
+		},
+	}
 	disp := func() any {
 		if (matchExpr == nil) {
-			return []any{alSym("__xa_setq"), sksym, []any{alSym("__xa_b_cons"), mgsym, sksym}}
+			return skipAct
 		} else {
 			return []any{
 				alSym("if"),
 				matchExpr,
 				nil,
-				func() any {
-					if alTruthy(anyG) {
-						return []any{
-							alSym("if"),
-							stlsym,
-							nil,
-							[]any{alSym("__xa_setq"), sksym, []any{alSym("__xa_b_cons"), mgsym, sksym}},
-						}
-					} else {
-						return []any{alSym("__xa_setq"), sksym, []any{alSym("__xa_b_cons"), mgsym, sksym}}
-					}
-				}(),
+				func() any { if alTruthy(anyG) { return []any{alSym("if"), stlsym, nil, skipAct} }; return skipAct }(),
 			}
 		}
 	}()
@@ -7380,16 +8050,25 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 		alSym("let"),
 		[]any{
 			[]any{dlsym, []any{alSym("__xa_recv_deadline"), ams}},
-			[]any{qsym, []any{alSym("__xa_recv_stash_take")}},
-			[]any{sksym, nil},
-			[]any{dnsym, nil},
-			[]any{rssym, nil},
-			[]any{hvsym, nil},
-			[]any{mgsym, nil},
-			[]any{stlsym, nil},
+			[]any{q0sym, []any{alSym("__xa_recv_stash_take")}},
 		},
-		wloop,
-		rssym,
+		[]any{
+			alSym("let"),
+			[]any{
+				[]any{qsym, q0sym},
+				[]any{q0oksym, true},
+				[]any{fromqsym, nil},
+				[]any{sksym, nil},
+				[]any{dnsym, nil},
+				[]any{rssym, nil},
+				[]any{hvsym, nil},
+				[]any{mgsym, nil},
+				[]any{mesym, nil},
+				[]any{stlsym, nil},
+			},
+			wloop,
+			rssym,
+		},
 	}
 	_chk := xaMacSbxChk(form, stbl)
 	return alCons(form, gidF)
@@ -13861,7 +14540,7 @@ func xaModRwDefmacroForm(f any, env any) any {
 		nfnm := func() any { if (curmod == nil) { return fnm }; return alSym(alCat(curmod, alCat("/", lowfn))) }()
 		ps := nth(2, f)
 		lex0 := xaModMacParamLex(ps, nil)
-		env2 := func() any { if (curmod == nil) { return env }; return xaModEnvMt(env) }()
+		env2 := func() any { if ((curmod == nil) && (nth(4, env) == nil) && (nth(5, env) == nil)) { return env }; return xaModEnvMt(env) }()
 		nbody := xaModRwExprsRev(alTail(alTail(alTail(f))), lex0, env2, nil)
 		return alCons(alSym("defmacro"), alCons(nfnm, alCons(ps, nbody)))
 	}
@@ -14382,7 +15061,20 @@ func xaExpandModulesWithTypesOpt(forms any, outerTypes any, partial any) any {
 	toptypes := nth(2, col)
 	topadt := nth(3, col)
 	topdefs := xaModTopDeclDefs(forms, modmap, globalDecls, nth(1, col))
-	env0 := []any{nil, topdefs, toptypes, topadt, nil, nil, modmap}
+	topmfl := func() any { if (modmap == nil) { return alCons(nil, nil) }; return xaMflModule(forms) }()
+	env0 := []any{
+		nil,
+		topdefs,
+		toptypes,
+		topadt,
+		nil,
+		nil,
+		modmap,
+		nil,
+		alTail(topmfl),
+		alHead(topmfl),
+		nil,
+	}
 	rws := xaModRwTopList(globalDecls, partial, forms, env0, nil, nil)
 	if (modmap == nil) {
 		return rws
@@ -17999,15 +18691,15 @@ func xaContractRetcntDefs(names any, funs any, declarations any, acc any) any {
 	}
 }
 
-// Wraps each deferred `ensures` function body using its converged return count so multi-value returns stay intact.
-func xaWrapPendingContractsLoop(names any, pend any, counts any, declarations any, funs any) any {
+// Wrap deferred `ensures` after all ownership signatures and return counts are known.
+func xaWrapPendingContractsLoop(names any, pend any, counts any, declarations any, state any, funs any) any {
 	if (names == nil) {
 		return funs
 	} else {
 		fname := alHead(names)
 		spec := xaSbGetVal(fname, pend)
 		if (spec == nil) {
-			return xaWrapPendingContractsLoop(alTail(names), pend, counts, declarations, funs)
+			return xaWrapPendingContractsLoop(alTail(names), pend, counts, declarations, state, funs)
 		} else {
 			frec := xaSbGetVal(fname, funs)
 			params := nth(2, frec)
@@ -18023,13 +18715,26 @@ func xaWrapPendingContractsLoop(names any, pend any, counts any, declarations an
 					return infRc
 				}
 			}()
-			wbody := xaWrapContractsMv(fname, nth(0, spec), nth(1, spec), nth(2, spec), realBody, retcnt)
+			enss := nth(1, spec)
+			results := xaContractResultNames(func() any { if (retcnt > 8) { return 8 }; return retcnt }(), 0, nil)
+			copies := xaCcCopyBinds(fname, params, nth(3, spec), enss, realBody, results, state)
+			wbody := xaWrapContractsMvUq(
+				fname,
+				nth(0, spec),
+				enss,
+				nth(2, spec),
+				realBody,
+				retcnt,
+				copies,
+				nth(4, spec),
+			)
 			nfrec := []any{nth(0, frec), nth(1, frec), params, wbody}
 			return xaWrapPendingContractsLoop(
 				alTail(names),
 				pend,
 				counts,
 				declarations,
+				state,
 				xaSbPut(fname, nfrec, funs),
 			)
 		}
@@ -18049,7 +18754,17 @@ func xaScanFinishPendingContracts(mod any) any {
 		defs := xaContractRetcntDefs(names, funs, declarations, nil)
 		seed := xaAirLFnsigsToRetmapDefs(defs, map[any]any{})
 		counts := xaAirLRetcntFpLoop(defs, seed, alWrap((xaListLen(defs) + 2)))
-		nfuns := xaWrapPendingContractsLoop(names, pend, counts, declarations, funs)
+		globs := xaCmodXcmglobs(mod)
+		utbl := xaUqBuildTbl(funs, xaCmodUtbl(mod), globs)
+		stypes := nth(1, xaCmodTyptbl(mod))
+		nfuns := xaWrapPendingContractsLoop(
+			names,
+			pend,
+			counts,
+			declarations,
+			[]any{funs, utbl, globs, stypes},
+			funs,
+		)
 		v := alTail(alTail(alTail(mod)))
 		mod1 := xaCmodWithV(mod, alPut(v, 0, nfuns))
 		return xaCmodSetCflags(
@@ -18116,13 +18831,19 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 	realBody := nth(3, cr)
 	hascon := ((!(reqs == nil)) || (!(enss == nil)) || (!(decs == nil)))
 	declRc := func() any { if alTruthy(alHead(sig)) { return xaAirLRetCountFromType(rawret) }; return nil }()
+	puniq := func() any { if alTruthy(alTail(pu)) { return alHead(pu) }; return nil }()
 	deferEns := alAnd(
 		xaCmodContractsP(mod),
 		func() any {
-			return ((!(enss == nil)) && (!(alEqual(declRc, 1))))
+			return alAnd(
+				(!(enss == nil)),
+				func() any {
+					return alOr(puniq, func() any { return (!(alEqual(declRc, 1))) })
+				},
+			)
 		},
 	)
-	body := func() any { if (alTruthy(xaCmodContractsP(mod)) && alTruthy(hascon) && (deferEns == nil)) { return xaWrapContracts(fname, reqs, enss, decs, realBody) }; return realBody }()
+	body := func() any { if (alTruthy(xaCmodContractsP(mod)) && alTruthy(hascon) && (deferEns == nil)) { return xaWrapContractsMvUq(fname, reqs, enss, decs, realBody, 1, nil, runiq) }; return realBody }()
 	arity := xaListLen(params)
 	v0 := alTail(alTail(alTail(mod)))
 	nlocs := xaScanDefunLocflag(fname, isloc, alAt(v0, 15))
@@ -18132,7 +18853,7 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 	mod0t := xaScanRecordDeclaredRetcnt(fname, alHead(sig), rawret, mod0b)
 	mod0p := xaScanRecordPendingContract(
 		fname,
-		func() any { if alTruthy(deferEns) { return []any{reqs, enss, decs} }; return nil }(),
+		func() any { if alTruthy(deferEns) { return []any{reqs, enss, decs, puniq, runiq} }; return nil }(),
 		mod0t,
 	)
 	mod0 := xaScanRecordFnmeta(fname, alCons(alTail(pu), alHead(pu)), runiq, cspec, mod0p)
@@ -21155,7 +21876,9 @@ func xaTypEval(expr any, env any, kstk any, state any) any {
 					return xaTypEval(xaTypLastExpr(args), env, kstk, state)
 				}
 			} else if alEqual(hn, "__xa_uniq") {
-				if pairp(alTail(args)) {
+				if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
+					return xaTypEval(nth(1, nth(2, args)), env, kstk, state)
+				} else if pairp(alTail(args)) {
 					return xaTypEval(nth(1, args), env, kstk, state)
 				} else {
 					return xaTypCont(0, kstk, state)
@@ -22136,10 +22859,13 @@ func xaTypChkLoop(stk any, state any) any {
 						} else if alEqual(hn, "__xa_contract_fail") {
 							return xaTypChkLoop(xaTypChkPushAll0(args, env, rem), state)
 						} else if alEqual(hn, "__xa_uniq") {
-							return xaTypChkLoop(
-								func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), env, exp}, rem) }; return rem }(),
-								state,
-							)
+							if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
+								return xaTypChkLoop(alCons([]any{nth(1, nth(2, args)), env, exp}, rem), state)
+							} else if pairp(alTail(args)) {
+								return xaTypChkLoop(alCons([]any{nth(1, args), env, exp}, rem), state)
+							} else {
+								return xaTypChkLoop(rem, state)
+							}
 						} else if alEqual(hn, "__xa_setq") {
 							return xaTypChkSetq(args, env, exp, rem, state)
 						} else {
@@ -26178,9 +26904,12 @@ func xaGtypEvalDiscardArgs(args any, env any, kstk any, state any, dyn any) any 
 	}
 }
 
-// Checks a typed uniqueness wrapper without skipping its bidirectional lambda check.
+// Checks a typed uniqueness wrapper without skipping its bidirectional lambda check, preserving
+// parameter static types across contract snapshot wrappers.
 func xaGtypEvalUniq(args any, env any, kstk any, state any, dyn any) any {
-	if (pairp(alTail(args)) &&
+	if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
+		return xaGtypEval(nth(1, nth(2, args)), env, kstk, state, dyn)
+	} else if (pairp(alTail(args)) &&
 		pairp(alTail(alTail(args))) &&
 		pairp(nth(2, args)) &&
 		alEqual(alHead(nth(2, args)), alSym("quote")) &&
@@ -35083,15 +35812,13 @@ func xaO2AdtAccBodyP(b0 any, pname any, shad any) any {
 	} else {
 		args := alTail(b0)
 		if ((!(alEqual(xaListLen(args), 3))) ||
-			(xaO2CtorAllSymsUnshadP(
-				[]any{"if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"},
-				shad,
-			) == nil)) {
+			(xaO2CtorAllSymsUnshadP([]any{"if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref"}, shad) == nil)) {
 			return nil
 		} else {
 			tst := nth(0, args)
 			thn := nth(1, args)
 			els := nth(2, args)
+			eh := func() any { if (pairp(els) && symbolp(alHead(els))) { return alStr(alHead(els)) }; return "" }()
 			return alAnd(
 				pairp(tst),
 				func() any {
@@ -35127,9 +35854,7 @@ func xaO2AdtAccBodyP(b0 any, pname any, shad any) any {
 																								func() any {
 																									return (numberp(nth(2, thn)) &&
 																										(nth(2, thn) >= 1) &&
-																										pairp(els) &&
-																										symbolp(alHead(els)) &&
-																										alEqual(alStr(alHead(els)), "error") &&
+																										(alEqual(eh, "__xa_b_error") || (alEqual(eh, "error") && (xaO2ShadowedP("error", shad) == nil))) &&
 																										alEqual(xaListLen(alTail(els)), 1) &&
 																										stringp(nth(1, els)) &&
 																										(alLen(nth(1, els)) >= 27) &&
@@ -35386,7 +36111,7 @@ func xaO2TryExpandCtorCall(hn any, args any, shad any, ctxinfo any, tenv any, cv
 						alTruthy(xaO2CtorBodyHygienicP(
 							b0,
 							params,
-							[]any{"if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"},
+							func() any { if alEqual(alStr(alHead(nth(3, b0))), "__xa_b_error") { return []any{"if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref"} }; return []any{"if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"} }(),
 							shad,
 							tenv,
 						)) &&
@@ -46591,6 +47316,7 @@ func xaUqRo1argP(hn any) any {
 		"functionp",
 		"futurep",
 		"vecp",
+		"pvecp",
 		"mapp",
 		"pidp",
 		"slicep",
@@ -46609,6 +47335,7 @@ func xaUqRo1argP(hn any) any {
 		"i32-vec-len",
 		"u8-vec-len",
 		"map-len",
+		"map-keys",
 		"i64-vec-sum",
 		"f64-vec-sum",
 		"f32-vec-sum",
@@ -46669,6 +47396,24 @@ func xaUqFreshProdType(hn any, argc any) any {
 	} else {
 		return nil
 	}
+}
+
+// Recognizes fresh-allocating SIMD builtins that only borrow their input vectors read-only.
+func xaUqFreshRoP(hn any, argc any) any {
+	return alAnd(
+		alEqual(argc, 2),
+		func() any {
+			return xaStrIn(
+				hn,
+				"f64-vec-add",
+				"f64-vec-mul",
+				"f64-vec-scale",
+				"f32-vec-add",
+				"f32-vec-scale",
+				"i32-vec-add",
+			)
+		},
+	)
 }
 
 // Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
@@ -46867,7 +47612,11 @@ func xaUqEvalForm(hn any, args any, borrowP any, env any, dead any, uid any, kst
 	if alEqual(hn, "__xa_uniq") {
 		ubase := func() any { if pairp(args) { return alHead(args) }; return nil }()
 		rhs := func() any { if pairp(alTail(args)) { return nth(1, args) }; return nil }()
-		if (ubase == nil) {
+		if alTruthy(xaCcCopyTagP(xaNthSafe(2, args))) {
+			return xaUqEval(rhs, nil, env, dead, uid, alCons([]any{alSym("ret-fresh"), ubase}, kstk), state)
+		} else if ((ubase == nil) && alEq(xaNthSafe(2, args), alSym("cc-borrow"))) {
+			return xaUqEval(rhs, true, env, dead, uid, alCons([]any{alSym("ret-shared")}, kstk), state)
+		} else if (ubase == nil) {
 			if pairp(alTail(args)) {
 				return xaUqEval(rhs, borrowP, env, dead, uid, kstk, state)
 			} else {
@@ -47366,9 +48115,11 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 			state,
 		)
 	} else {
+		isBi := xaBiAliasP(hn)
+		bhn := func() any { if alTruthy(isBi) { return xaBiName(hn) }; return hn }()
 		vars := xaUqEnvVars(env)
 		funs := nth(0, state)
-		if (!(xaSbHasP(hn, vars) == nil)) {
+		if ((isBi == nil) && (!(xaSbHasP(hn, vars) == nil))) {
 			_chk := xaUqSymReadableEnt(hn, nil, env, dead)
 			return xaUqEvalFnArgs(
 				args,
@@ -47383,9 +48134,9 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 			)
 		} else {
 			stypes := xaNthSafe(4, state)
-			if ((alEqual(hn, "map-get-or") || alEqual(hn, "get-or") || alEqual(hn, "vec-get-or")) &&
+			if ((alEqual(bhn, "map-get-or") || alEqual(bhn, "get-or") || alEqual(bhn, "vec-get-or")) &&
 				alEqual(xaListLen(args), 3) &&
-				((stypes == nil) || (xaSbGetVal(alCat(" ?user_std:", hn), stypes) == nil))) {
+				(alTruthy(isBi) || (stypes == nil) || (xaSbGetVal(alCat(" ?user_std:", bhn), stypes) == nil))) {
 				roPair := []any{nth(0, args), nth(1, args)}
 				bs := xaUqCollectRoBorrows(roPair, env, nil)
 				k1 := alCons([]any{alSym("ret-shared")}, kstk)
@@ -47395,16 +48146,20 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 					env,
 					dead,
 					uid,
-					alCons([]any{alSym("call-arg"), nil, []any{nth(2, args)}, 2, nil, hn, env}, k2),
+					alCons([]any{alSym("call-arg"), nil, []any{nth(2, args)}, 2, nil, bhn, env}, k2),
 					state,
 				)
 			} else {
 				frec := func() any {
-					fh0 := xaSbGetVal(hn, funs)
-					if (fh0 == nil) {
-						return xaSbGetVal(stringDowncase(hn), funs)
+					if alTruthy(isBi) {
+						return nil
 					} else {
-						return fh0
+						fh0 := xaSbGetVal(hn, funs)
+						if (fh0 == nil) {
+							return xaSbGetVal(stringDowncase(hn), funs)
+						} else {
+							return fh0
+						}
 					}
 				}()
 				if (!(frec == nil)) {
@@ -47415,32 +48170,36 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 					return xaUqEvalFnArgs(args, 0, pu, hn, env, dead, uid, alCons([]any{alSym("ret-fn"), ru}, kstk), state)
 				} else {
 					argc := xaListLen(args)
-					if (alEqual(hn, "error") || alEqual(hn, "__xa_b_error")) {
+					if (alEqual(bhn, "error") || alEqual(bhn, "__xa_contract_fail")) {
 						return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-err")}, kstk), state)
-					} else if ((alEqual(argc, 1) && alTruthy(xaUqRo1argP(hn))) ||
-						(alEqual(argc, 2) && alTruthy(xaUqRo2argP(hn))) ||
-						(alEqual(argc, 3) && alEqual(hn, "u8-vec-find"))) {
+					} else if ((alEqual(argc, 1) && alTruthy(xaUqRo1argP(bhn))) ||
+						(alEqual(argc, 2) && alTruthy(xaUqRo2argP(bhn))) ||
+						(alEqual(argc, 3) && alEqual(bhn, "u8-vec-find"))) {
 						return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)
 					} else {
-						tidx := xaUqUpdTargetIdx(hn, argc)
+						tidx := xaUqUpdTargetIdx(bhn, argc)
 						if (tidx >= 0) {
-							return xaUqEvalUpd(hn, args, argc, tidx, env, dead, uid, kstk, state)
+							return xaUqEvalUpd(bhn, args, argc, tidx, env, dead, uid, kstk, state)
 						} else {
-							fprod := xaUqFreshProdType(hn, argc)
+							fprod := xaUqFreshProdType(bhn, argc)
 							if (!(fprod == nil)) {
-								return xaUqEvalFnArgs(
-									args,
-									0,
-									nil,
-									nil,
-									env,
-									dead,
-									uid,
-									alCons([]any{alSym("ret-fresh"), fprod}, kstk),
-									state,
-								)
+								if alTruthy(xaUqFreshRoP(bhn, argc)) {
+									return xaUqEvalRoArgs(args, env, dead, uid, alCons([]any{alSym("ret-fresh"), fprod}, kstk), state)
+								} else {
+									return xaUqEvalFnArgs(
+										args,
+										0,
+										nil,
+										nil,
+										env,
+										dead,
+										uid,
+										alCons([]any{alSym("ret-fresh"), fprod}, kstk),
+										state,
+									)
+								}
 							} else {
-								_qchk := func() any { if ((alEqual(hn, "funcall") || alEqual(hn, "apply")) && pairp(args)) { return xaUqChkQuoteFn(alHead(args), env, state) }; return true }()
+								_qchk := func() any { if ((alEqual(bhn, "funcall") || alEqual(bhn, "apply")) && pairp(args)) { return xaUqChkQuoteFn(alHead(args), env, state) }; return true }()
 								return xaUqEvalFnArgs(
 									args,
 									0,

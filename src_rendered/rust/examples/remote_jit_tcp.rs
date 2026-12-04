@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 15 fns, 1 structs | 9 effectful]
+// [Alien pure view (rust) | 16 fns, 1 structs | 9 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -259,7 +259,7 @@ fn wait_srv_ready(ready: String, deadline: i64) -> Val {
                     let rc = head(__xar_m);
                     let _out = head(tail(__xar_m));
                     let err = head(tail(tail(__xar_m)));
-                    panic!("{}", concat("remote JIT server exited before readiness (", rc.to_string(), "): ", err));
+                    server_exit_error(rc, err)
                 } else {
                     None
                 }
@@ -309,36 +309,52 @@ fn random_port() -> Port {
     }
 }
 
-/// Runs the client only after the staged server has bound the listener.
+/// Report the launched server's exit status and stderr instead of a backend-specific client error.
+// local
+fn server_exit_error(rc: i64, err: String) -> Val {
+    panic!("{}", concat("Remote JIT server exited (rc=", rc.to_string(), "): ", err));
+}
+
+/// Runs the client only after the staged server has bound the listener, reporting early server exits cleanly.
 // local
 // !caps: (!actors !io !net !fs !exec !try)
 fn run_demo(compiler_bin: String, td: String, p1: Port, p2: Port) -> Val {
     let srv_lp = concat(td, "/srv.aln");
     let ready = concat(td, "/ready");
-    let _w = write_file(srv_lp, read_file("examples/remote_jit_tcp.aln"));
+    let _w = bytes_write_file(read_file("examples/remote_jit_tcp.aln"), srv_lp, 384);
     let _l = node_listen(2, p2);
     let _bg = spawn(spawn_srv, vec![self_(), compiler_bin, srv_lp, p1, ready]);
     let _wait = wait_srv_ready(ready, (sys_time_ns() + 10000000000));
-    let res = run_client(p1, p2);
-    let _srv_done = {
+    let attempt = xa_try(
+        (|| {
+            run_client(p1, p2)
+        })
+    );
+    {
         let __xar_msg = recv_timeout(2000); // recv-match
         match __xar_msg {
             None => {
-                None
+                None;
             }
             Some(__xar_m) => {
                 if (is_pair(__xar_m) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
-                    let _rc = head(__xar_m);
+                    let rc = head(__xar_m);
                     let _out = head(tail(__xar_m));
-                    let _err = head(tail(tail(__xar_m)));
-                    true
-                } else {
-                    None
+                    let err = head(tail(tail(__xar_m)));
+                    if (rc == 0) {
+                        None;
+                    } else {
+                        server_exit_error(rc, err);
+                    }
                 }
             }
         }
-    };
-    res
+    }
+    if al_eq(al_at(attempt, 0), sym("ok")) {
+        al_at(attempt, 1)
+    } else {
+        panic!("{}", al_at(attempt, 1));
+    }
 }
 
 /// Orchestrates the two-process demo and removes its private staging directory on success or error.
@@ -352,11 +368,13 @@ pub fn demo(compiler_bin: String) -> Val {
             run_demo(compiler_bin, td, p1, p2)
         })
     );
-    let _rm = sys_exec(vec!["/bin/rm", "-rf", "--", td], "");
-    if al_eq(al_at(res, 0), sym("ok")) {
-        al_at(res, 1)
-    } else {
+    let cleanup = sys_exec(vec!["/bin/rm", "-rf", "--", td], "");
+    if (!(al_eq(al_at(res, 0), sym("ok")))) {
         panic!("{}", al_at(res, 1));
+    } else if (!(head(cleanup) == 0)) {
+        panic!("{}", concat("Could not remove remote JIT scratch directory: ", td));
+    } else {
+        al_at(res, 1)
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 134 fns, 0 structs | 76 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 77 effectful]
 // effects: spawn=1
 package alien
 
@@ -1644,6 +1644,43 @@ func xrtRunRemoteJitElf(repoRoot any, needCd any, scriptPath any, bin any, work 
 	}
 }
 
+// Check that a server launch failure reports the child exit and leaves no staged files on either backend.
+// !caps: (!fs-ro !exec)
+func xrtExRemoteJitCleanup(repoRoot any, needCd any, scriptPath any, bin any) any {
+	td := sh.mktempDir("rjitfail")
+	if (td == nil) {
+		return []any{1, "", "remote_jit_tcp cleanup: failed to create temp dir"}
+	} else {
+		env := []any{
+			alCons("PATH", scriptPath),
+			alCons("TMPDIR", td),
+			alCons("ALIEN_NODE_BIND", "127.0.0.1"),
+			alCons("ALIEN_NODE_COOKIE", sh.randHex(24)),
+		}
+		r := xrtExecInRepo(
+			repoRoot,
+			needCd,
+			env,
+			[]any{bin, "--call", "demo", "--args", formatSexp([]any{sh.pathJoin(td, "missing-compiler")})},
+		)
+		left := sysReaddir(td)
+		cleaned := sh.rmRf(td)
+		if (!((alAt(r, 0) == 1) && alTruthy(s.contains(alAt(r, 2), "Remote JIT server exited (rc=127):")))) {
+			return []any{
+				1,
+				alAt(r, 1),
+				alCat("remote_jit_tcp cleanup: expected the server's launch failure: ", alAt(r, 2)),
+			}
+		} else if alTruthy(left) {
+			return []any{1, "", alCat("remote_jit_tcp cleanup: staging directory leaked: ", formatSexp(left))}
+		} else if (cleaned == nil) {
+			return []any{1, "", "remote_jit_tcp cleanup: failed to remove test temp dir"}
+		} else {
+			return []any{0, "", ""}
+		}
+	}
+}
+
 // Compile and run the default ELF showcase in the runner's private work directory.
 // !caps: (!fs !exec !try)
 func xrtExRemoteJit(repoRoot any, needCd any, scriptPath any, work any) any {
@@ -1659,10 +1696,11 @@ func xrtExRemoteJit(repoRoot any, needCd any, scriptPath any, work any) any {
 		return r1
 	} else {
 		r2 := xrtRunRemoteJitElf(repoRoot, needCd, scriptPath, bin, work)
+		r3 := func() any { if (alAt(r2, 0) == 0) { return xrtExRemoteJitCleanup(repoRoot, needCd, scriptPath, bin) }; return []any{0, "", ""} }()
 		return []any{
-			alAt(r2, 0),
-			xrtCombineOutput(alAt(r1, 1), alAt(r2, 1)),
-			xrtCombineOutput(alAt(r1, 2), alAt(r2, 2)),
+			func() any { if (alAt(r2, 0) == 0) { return alAt(r3, 0) }; return alAt(r2, 0) }(),
+			xrtCombineOutput(alAt(r1, 1), xrtCombineOutput(alAt(r2, 1), alAt(r3, 1))),
+			xrtCombineOutput(alAt(r1, 2), xrtCombineOutput(alAt(r2, 2), alAt(r3, 2))),
 		}
 	}
 }
@@ -1699,6 +1737,7 @@ func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any, work any) any {
 		out2 := s.rstripNl(alAt(r2, 1))
 		baseOut := xrtCombineOutput(alAt(r1, 1), alCat(out2, "\n"))
 		baseErr := xrtCombineOutput(alAt(r1, 2), alAt(r2, 2))
+		cleanup := func() any { if ((alAt(r2, 0) == 0) && alEqual(out2, want)) { return xrtExRemoteJitCleanup(repoRoot, needCd, scriptPath, bin) }; return []any{0, "", ""} }()
 		if (!(alAt(r2, 0) == 0)) {
 			return []any{alAt(r2, 0), xrtCombineOutput(alAt(r1, 1), alAt(r2, 1)), baseErr}
 		} else if (!(alEqual(out2, want))) {
@@ -1706,6 +1745,12 @@ func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any, work any) any {
 				1,
 				alCat(baseOut, "FAIL: remote_jit_tcp air-m4b unexpected output: ", out2, "\n"),
 				baseErr,
+			}
+		} else if (!(alAt(cleanup, 0) == 0)) {
+			return []any{
+				alAt(cleanup, 0),
+				xrtCombineOutput(baseOut, alAt(cleanup, 1)),
+				xrtCombineOutput(baseErr, alAt(cleanup, 2)),
 			}
 		} else {
 			cmPath := sh.pathJoin(repoRoot, "src/xa_comp_mod.aln")

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 808 fns, 0 structs | 140 effectful]
+// [Alien pure view (js) | 809 fns, 0 structs | 140 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5355,8 +5355,8 @@ function xaeDefstructFieldsLoop(nstr, fields, idx, genv, pts, cpts, rawi64) {
     const _ra = xaeChkReservedName(accsym);
     const _ru = xaeChkReservedName(updsym);
     const stpt = xaeStructPt(nstr);
-    const g1 = xaeEnvDefineGlobal(accsym, xaeMakeCloT([sym("v")], [[sym("vec-ref"), sym("v"), idx]], null, genv, String(accsym), null, null, null, [stpt], (al_truthy(rawi64) ? "i64raw" : head(pts))), genv);
-    const g2 = xaeEnvDefineGlobal(updsym, xaeMakeCloT([sym("v"), sym("nv")], [[sym("vec-set"), sym("v"), idx, sym("nv")]], null, g1, String(updsym), null, null, null, [stpt, head(cpts)], null), g1);
+    const g1 = xaeEnvDefineGlobal(accsym, xaeMakeCloT([sym("v")], [[sym("__xae_b_vec-ref"), sym("v"), idx]], null, genv, String(accsym), null, null, null, [stpt], (al_truthy(rawi64) ? "i64raw" : head(pts))), genv);
+    const g2 = xaeEnvDefineGlobal(updsym, xaeMakeCloT([sym("v"), sym("nv")], [[sym("__xae_b_vec-set"), sym("v"), idx, sym("nv")]], null, g1, String(updsym), null, null, null, [stpt, head(cpts)], null), g1);
     return xaeDefstructFieldsLoop(nstr, tail(fields), al_wrap((idx + 1n)), g2, tail(pts), tail(cpts), rawi64);
   }
 }
@@ -5389,15 +5389,15 @@ function xaeEvalDefstruct(args, genv) {
     const _rp = xaeChkReservedName(predsym);
     const smap1 = mapPut(smap0, sname, cons(tag, nf));
     const g1 = xaeGenvWithStructs(genv, smap1);
-    const g2 = xaeEnvDefineGlobal(mksym, xaeMakeCloT(fields, [cons(sym("vec"), cons([sym("quote"), tag], fields))], null, g1, String(mksym), null, null, null, xaeOptPts(cpts), null), g1);
+    const g2 = xaeEnvDefineGlobal(mksym, xaeMakeCloT(fields, [cons(sym("__xae_b_vec"), cons([sym("quote"), tag], fields))], null, g1, String(mksym), null, null, null, xaeOptPts(cpts), null), g1);
     const g3 = xaeEnvDefineGlobal(predsym, xaeMakeClo([sym("v")], [
       [
         sym("and"),
-        [sym("vecp"), sym("v")],
+        [sym("__xae_b_vecp"), sym("v")],
         [
           sym("and"),
-          [sym("fx="), [sym("vec-len"), sym("v")], al_wrap((nf + 1n))],
-          [sym("eq"), [sym("vec-ref"), sym("v"), 0n], [sym("quote"), tag]]
+          [sym("__xae_b_fx="), [sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1n))],
+          [sym("__xae_b_eq"), [sym("__xae_b_vec-ref"), sym("v"), 0n], [sym("quote"), tag]]
         ]
       ]
     ], null, g2, String(predsym)), g2);
@@ -5431,22 +5431,22 @@ function xaeDataFieldsLoop(vlow, fields, idx, nf, vtag, genv, pts, tpt) {
     const _ra = xaeChkReservedName(accsym);
     const chk = [
       sym("and"),
-      [sym("vecp"), sym("v")],
+      [sym("__xae_b_vecp"), sym("v")],
       [
         sym("and"),
-        [sym("fx="), [sym("vec-len"), sym("v")], al_wrap((nf + 1n))],
+        [sym("__xae_b_fx="), [sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1n))],
         [
           sym("and"),
-          [sym("numberp"), [sym("vec-ref"), sym("v"), 0n]],
-          [sym("fx="), [sym("vec-ref"), sym("v"), 0n], vtag]
+          [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0n]],
+          [sym("__xae_b_fx="), [sym("__xae_b_vec-ref"), sym("v"), 0n], vtag]
         ]
       ]
     ];
     const body = [
       sym("if"),
       chk,
-      [sym("vec-ref"), sym("v"), idx],
-      [sym("error"), (vlow + "-" + fstr + ": wrong variant")]
+      [sym("__xae_b_vec-ref"), sym("v"), idx],
+      [sym("__xa_b_error"), (vlow + "-" + fstr + ": wrong variant")]
     ];
     const g1 = xaeEnvDefineGlobal(accsym, xaeMakeCloT([sym("v")], [body], null, genv, String(accsym), null, null, null, [tpt], head(pts)), genv);
     return xaeDataFieldsLoop(vlow, tail(fields), al_wrap((idx + 1n)), nf, vtag, g1, tail(pts), tpt);
@@ -5497,18 +5497,18 @@ function xaeDataCommitLoop(vspecs, baseTag, k, genv, aritiesRev, tpt) {
     const _rv = xaeChkReservedName(vsym);
     const _rp = xaeChkReservedName(vpredsym);
     const g1 = xaeGenvWithStructs(genv, mapPut(xaeGenvStructs(genv), vsym, cons(vtag, nf)));
-    const g2 = xaeEnvDefineGlobal(vsym, xaeMakeCloT(fields, [cons(sym("vec"), cons(vtag, fields))], null, g1, vlow, null, null, null, xaeOptPts(fpts), null), g1);
+    const g2 = xaeEnvDefineGlobal(vsym, xaeMakeCloT(fields, [cons(sym("__xae_b_vec"), cons(vtag, fields))], null, g1, vlow, null, null, null, xaeOptPts(fpts), null), g1);
     const g3 = xaeEnvDefineGlobal(vpredsym, xaeMakeClo([sym("v")], [
       [
         sym("and"),
-        [sym("vecp"), sym("v")],
+        [sym("__xae_b_vecp"), sym("v")],
         [
           sym("and"),
-          [sym("fx="), [sym("vec-len"), sym("v")], al_wrap((nf + 1n))],
+          [sym("__xae_b_fx="), [sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1n))],
           [
             sym("and"),
-            [sym("numberp"), [sym("vec-ref"), sym("v"), 0n]],
-            [sym("fx="), [sym("vec-ref"), sym("v"), 0n], vtag]
+            [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0n]],
+            [sym("__xae_b_fx="), [sym("__xae_b_vec-ref"), sym("v"), 0n], vtag]
           ]
         ]
       ]
@@ -5553,26 +5553,26 @@ function xaeEvalData(args, genv) {
             return xaeEnvDefineGlobal(tpredsym, xaeMakeClo([sym("v")], [
               [
                 sym("and"),
-                [sym("vecp"), sym("v")],
+                [sym("__xae_b_vecp"), sym("v")],
                 [
                   sym("and"),
-                  [sym("fx>="), [sym("vec-len"), sym("v")], 1n],
+                  [sym("__xae_b_fx>="), [sym("__xae_b_vec-len"), sym("v")], 1n],
                   [
                     sym("and"),
-                    [sym("numberp"), [sym("vec-ref"), sym("v"), 0n]],
+                    [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0n]],
                     [
                       sym("let"),
-                      [[sym("idx"), [sym("fx-"), [sym("vec-ref"), sym("v"), 0n], baseTag]]],
+                      [[sym("idx"), [sym("__xae_b_fx-"), [sym("__xae_b_vec-ref"), sym("v"), 0n], baseTag]]],
                       [
                         sym("and"),
-                        [sym("fx>="), sym("idx"), 0n],
+                        [sym("__xae_b_fx>="), sym("idx"), 0n],
                         [
                           sym("and"),
-                          [sym("fx<"), sym("idx"), nv],
+                          [sym("__xae_b_fx<"), sym("idx"), nv],
                           [
-                            sym("fx="),
-                            [sym("vec-len"), sym("v")],
-                            [sym("fx+"), [sym("vec-ref"), [sym("quote"), avec], sym("idx")], 1n]
+                            sym("__xae_b_fx="),
+                            [sym("__xae_b_vec-len"), sym("v")],
+                            [sym("__xae_b_fx+"), [sym("__xae_b_vec-ref"), [sym("quote"), avec], sym("idx")], 1n]
                           ]
                         ]
                       ]
@@ -5675,40 +5675,43 @@ function xaeRecvCheckPcls(pcls, genv, isAdt) {
 }
 
 /**
- * Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
- * duplicate eq messages preserve exact FIFO order and consumed peeked messages are flagged stolen.
+ * Walks the post-guard stash `cur` against the pre-guard FIFO envelopes `sf` (which end at the peeked envelope
+ * `menv`) by envelope identity, returning `(sk-rev tail stolen)`: survivors of the skipped prefix stay tested.
  */
-function xaeRecvReconcileLoop(sf, pre, cur, msg, post) {
-  if ((!pairp(cur))) {
-    return [null, post, true];
-  } else if ((pairp(sf) && al_eq(head(cur), head(sf)))) {
-    return xaeRecvReconcileLoop(tail(sf), cons(head(cur), pre), tail(cur), msg, post);
-  } else if (pairp(sf)) {
-    return xaeRecvReconcileLoop(tail(sf), pre, cur, msg, post);
-  } else if (al_eq(head(cur), msg)) {
-    return [pre, tail(cur), null];
+function xaeRecvReconcilePrefix(sf, cur, menv, nsk) {
+  if ((pairp(cur) && (!(al_eq(head(sf), menv))))) {
+    if (al_eq(head(cur), head(sf))) {
+      return xaeRecvReconcilePrefix(tail(sf), tail(cur), menv, cons(head(cur), nsk));
+    } else {
+      return xaeRecvReconcilePrefix(tail(sf), cur, menv, nsk);
+    }
+  } else if ((pairp(cur) && al_eq(head(cur), menv))) {
+    return [nsk, tail(cur), null];
   } else {
-    return xaeRecvReconcileLoop(null, cons(head(cur), pre), tail(cur), msg, post);
-  }
-}
-
-/** Reconciles post-guard host stash against the pre-guard snapshot with an O(1) fast path when unchanged. */
-function xaeRecvReconcile(post, saved, skRev, msg, q) {
-  if (al_eq(post, saved)) {
-    return [skRev, q, null];
-  } else {
-    return xaeRecvReconcileLoop(((skRev === null) ? null : reverse(skRev)), null, post, msg, post);
+    return [nsk, cur, true];
   }
 }
 
 /**
- * Tries recv-match arms and their :when guards against one message using unboxed depth `d`, preserving
- * host TLS[65480] FIFO stash across guard unwinds and threading genv updates across falsy guards.
+ * Reconciles the post-guard host stash against the installed `saved` envelope list (O(1) when untouched), so
+ * duplicate `eq`/`equal` messages are never confused across nested receives, rebuilds or unwinds.
+ */
+function xaeRecvReconcile(post, saved, menv, skRev, q) {
+  if (al_eq(post, saved)) {
+    return [skRev, q, null];
+  } else {
+    return xaeRecvReconcilePrefix(saved, post, menv, null);
+  }
+}
+
+/**
+ * Tries recv-match arms and their :when guards against one message (envelope `menv`) using unboxed depth `d`,
+ * preserving the host TLS[65480] FIFO envelope stash across guard unwinds and threading genv updates.
  */
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
-function xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, skRev, q, d) {
+function xaeRecvMatchFirstArmD(pcls, msg, menv, lenv, genv, isAdt, skRev, q, q0ok, d) {
   if ((pcls === null)) {
-    return [null, genv, skRev, q, null];
+    return [null, genv, skRev, q, null, q0ok];
   } else {
     const sc = head(pcls);
     const pat = al_at(sc, 0n);
@@ -5717,36 +5720,40 @@ function xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, skRev, q, d) {
     const body = al_at(sc, 3n);
     const res = xaeMatchPat(xaeNormTopPat(pat, isAdt), msg, lenv, genv);
     if ((res === null)) {
-      return xaeRecvMatchFirstArmD(tail(pcls), msg, lenv, genv, isAdt, skRev, q, d);
+      return xaeRecvMatchFirstArmD(tail(pcls), msg, menv, lenv, genv, isAdt, skRev, q, q0ok, d);
     } else if ((!al_truthy(hasg))) {
-      return [cons(tail(res), body), genv, skRev, q, null];
+      return [cons(tail(res), body), genv, skRev, q, null, q0ok];
     } else {
-      const saved = xaeRevAppend(skRev, cons(msg, q));
+      const saved = xaeRevAppend(skRev, cons(menv, q));
       __xa_recv_stash_put(saved);
       const [gv, ng] = xaeEvalNtD(guard, tail(res), genv, d);
       const post = __xa_recv_stash_take();
-      const [nsk, nq, stolen] = xaeRecvReconcile(post, saved, skRev, msg, q);
+      const nq0ok = (al_eq(post, saved) ? q0ok : null);
+      const [nsk, nq, stolen] = xaeRecvReconcile(post, saved, menv, skRev, q);
       if (al_truthy(gv)) {
-        return [cons(tail(res), body), ng, nsk, nq, stolen];
+        return [cons(tail(res), body), ng, nsk, nq, stolen, nq0ok];
       } else if (al_truthy(stolen)) {
-        return [null, ng, nsk, nq, true];
+        return [null, ng, nsk, nq, true, nq0ok];
       } else {
-        return xaeRecvMatchFirstArmD(tail(pcls), msg, lenv, ng, isAdt, nsk, nq, d);
+        return xaeRecvMatchFirstArmD(tail(pcls), msg, menv, lenv, ng, isAdt, nsk, nq, nq0ok, d);
       }
     }
   }
 }
 
 /**
- * Scans host TLS[65480] stashed then newly arriving mailbox messages with explicit depth `d`, preserving
- * FIFO stash across xa-try/catch-return/guard unwinds and tail-call optimization for matched bodies.
+ * Scans host TLS[65480] stashed envelopes, then newly arriving mailbox messages (enveloped on arrival), with depth
+ * `d`, reusing the untouched incoming stash list on MPSC matches and keeping FIFO order across guard unwinds.
  */
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
-function xaeRecvMatchLoopD(pcls, isAdt, deadline, q, skRev, hasAfter, abody, lenv, genv, d) {
+function xaeRecvMatchLoopD(pcls, isAdt, deadline, q, skRev, q0st, hasAfter, abody, lenv, genv, d) {
+  const q0 = head(q0st);
+  const q0ok = tail(q0st);
   if (pairp(q)) {
-    const msg = head(q);
+    const menv = head(q);
+    const msg = head(menv);
     const nq = tail(q);
-    const [hit, ng, nsk, nq2, stolen] = xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, skRev, nq, d);
+    const [hit, ng, nsk, nq2, stolen, nq0ok] = xaeRecvMatchFirstArmD(pcls, msg, menv, lenv, genv, isAdt, skRev, nq, q0ok, d);
     if (al_truthy(hit)) {
       __xa_recv_stash_put(xaeRevAppend(nsk, nq2));
       if ((tail(hit) === null)) {
@@ -5755,12 +5762,13 @@ function xaeRecvMatchLoopD(pcls, isAdt, deadline, q, skRev, hasAfter, abody, len
         return xaeEvalSeqD(tail(hit), head(hit), ng, d);
       }
     } else {
-      return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq2, (al_truthy(stolen) ? nsk : cons(msg, nsk)), hasAfter, abody, lenv, ng, d);
+      const nq0st = (al_eq(nq0ok, q0ok) ? q0st : cons(q0, nq0ok));
+      return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq2, (al_truthy(stolen) ? nsk : cons(menv, nsk)), nq0st, hasAfter, abody, lenv, ng, d);
     }
   } else {
     const [got, ng1] = xaeRecvMboxUntil(deadline, genv);
     if ((got === null)) {
-      __xa_recv_stash_put(((skRev === null) ? null : reverse(skRev)));
+      __xa_recv_stash_put((al_truthy(q0ok) ? q0 : ((skRev === null) ? null : reverse(skRev))));
       if ((abody === null)) {
         return [null, ng1];
       } else {
@@ -5768,16 +5776,18 @@ function xaeRecvMatchLoopD(pcls, isAdt, deadline, q, skRev, hasAfter, abody, len
       }
     } else {
       const msg = tail(got);
-      const [hit, ng2, nsk, nq2, stolen] = xaeRecvMatchFirstArmD(pcls, msg, lenv, ng1, isAdt, skRev, null, d);
+      const menv = cons(msg, null);
+      const [hit, ng2, nsk, nq2, stolen, nq0ok] = xaeRecvMatchFirstArmD(pcls, msg, menv, lenv, ng1, isAdt, skRev, null, q0ok, d);
       if (al_truthy(hit)) {
-        __xa_recv_stash_put(xaeRevAppend(nsk, nq2));
+        __xa_recv_stash_put((al_truthy(nq0ok) ? q0 : xaeRevAppend(nsk, nq2)));
         if ((tail(hit) === null)) {
           return [null, ng2];
         } else {
           return xaeEvalSeqD(tail(hit), head(hit), ng2, d);
         }
       } else {
-        return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq2, (al_truthy(stolen) ? nsk : cons(msg, nsk)), hasAfter, abody, lenv, ng2, d);
+        const nq0st = ((q0ok === null) ? q0st : cons(q0, null));
+        return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq2, (al_truthy(stolen) ? nsk : cons(menv, nsk)), nq0st, hasAfter, abody, lenv, ng2, d);
       }
     }
   }
@@ -5814,7 +5824,7 @@ function xaeEvalRecvMatchD(clauses, lenv, genv, d) {
   })()));
   const abody = (al_truthy(hasAfter) ? tail(aspec) : null);
   const q = __xa_recv_stash_take();
-  return xaeRecvMatchLoopD(pcls, isAdt, deadline, q, null, hasAfter, abody, lenv, ng1, d);
+  return xaeRecvMatchLoopD(pcls, isAdt, deadline, q, null, cons(q, true), hasAfter, abody, lenv, ng1, d);
 }
 
 /** Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts. */
@@ -6555,6 +6565,23 @@ function xaeEvalSpecialD(hd, args, lenv, genv, d) {
     case sym("__xa_vec_lit"):
     {
       return [vec(...args), genv];
+    }
+    case sym("__xae_b_vec"):
+    case sym("__xae_b_vecp"):
+    case sym("__xae_b_vec-len"):
+    case sym("__xae_b_vec-ref"):
+    case sym("__xae_b_vec-set"):
+    case sym("__xae_b_eq"):
+    case sym("__xae_b_fx="):
+    case sym("__xae_b_fx>="):
+    case sym("__xae_b_fx<"):
+    case sym("__xae_b_fx-"):
+    case sym("__xae_b_fx+"):
+    case sym("__xae_b_numberp"):
+    {
+      const [argVals, ng1] = xaeEvalArgsD(args, lenv, genv, d);
+      const s = String(hd);
+      return xaeDispatchBuiltinD(stringToSymbol(al_sub(s, 8n, al_len(s))), argVals, ng1, d);
     }
     case sym("fxshl"):
     case sym("fxshr"):
@@ -7844,6 +7871,17 @@ xaeDefB(xaeBFxshl, "fxshl", fxshl, idx, idx);
 
 xaeDefB(xaeBFxshr, "fxshr", fxshr, idx, idx);
 
+/** Raises spawn's argument-list error with the improper tail's type, as both compiled runtimes report it (like apply). */
+function xaeCheckSpawnArgs(xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (pairp(xs)) {
+    return xaeCheckSpawnArgs(tail(xs));
+  } else {
+    return xaeRaise(("spawn: expected proper list, got " + xaeTypeName(xs)));
+  }
+}
+
 /** Builtin handler for spawn snapshotting callable and genv to launch a real OS-thread actor running xae-actor-entry. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeBSpawn(args, genv) {
@@ -7853,7 +7891,7 @@ function xaeBSpawn(args, genv) {
   if (((!al_truthy(functionp(fn))) || al_truthy(xaeFuturep(fn)))) {
     return xaeRaise("Not callable");
   } else {
-    xaeCheckProperList(aList, "spawn");
+    xaeCheckSpawnArgs(aList);
     xaeCheckPure(aList, "spawn");
     const fnSnap = xaeSnapFn(fn);
     const genvSnap = xaeSnapGenv(genv);
@@ -11062,7 +11100,11 @@ function xaeModRwTopList(outerTypes, forms, env, stk, acc) {
           const nfnm = ((curmod === null) ? fnm : stringToSymbol((curmod + "/" + stringDowncase(String(fnm)))));
           const ps = nth(2n, f);
           const mlex = xaeMacBindPs(ps, new Map());
-          const menv2 = ((curmod === null) ? env : xaeModEnvMt(env));
+          const menv2 = (
+            ((curmod === null) && (al_len(al_at(env, 4n)) === 0n) && (al_len(al_at(env, 5n)) === 0n))
+              ? env
+              : xaeModEnvMt(env)
+          );
           const nbody = xaeModRwExprs(tail(tail(tail(f))), mlex, menv2);
           return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc));
         }
@@ -11347,6 +11389,7 @@ function xaeExpandModulesWithPrivs(forms) {
   const modmap = al_at(col, 0n);
   const privmap = xaeModBuildPrivmapLoop(mapKeys(modmap), modmap, new Map());
   const topdefs = xaeModTopDeclDefs(forms, modmap, al_at(col, 2n), al_at(col, 1n));
+  const topmfl = ((al_len(modmap) === 0n) ? cons(new Map(), null) : xaeMflModule(forms));
   const env0 = [
     null,
     topdefs,
@@ -11356,8 +11399,8 @@ function xaeExpandModulesWithPrivs(forms) {
     new Map(),
     modmap,
     null,
-    null,
-    new Map(),
+    tail(topmfl),
+    head(topmfl),
     new Map()
   ];
   const rewritten = xaeModRwTopList(outerTypes, forms, env0, null, null);
@@ -11586,9 +11629,13 @@ function xaePvBadOpHeadP(s) {
     () => al_or(
       xaeMacXamPfxP(low),
       () => (
-        al_truthy(xaePvXaPfxP(low))
-          ? (al_bool((!(al_equal(low, "__xa_vec_lit")))) && al_bool((xaeShieldedBiAliasName(low) === null)))
-          : null
+        ((al_len(low) >= 8n) && al_equal(al_sub(low, 0n, 8n), "__xae_b_"))
+          ? true
+          : (
+            al_truthy(xaePvXaPfxP(low))
+              ? (al_bool((!(al_equal(low, "__xa_vec_lit")))) && al_bool((xaeShieldedBiAliasName(low) === null)))
+              : null
+          )
       )
     )
   );
@@ -16917,22 +16964,30 @@ function xaeTestVec() {
       true
     ], env))
       ? (
-        al_truthy(xaeAssertOk("vec-quote-fmt", xaeFormatSexp(head(xaeParseLisp("'#(1 2 #(3))"))), "'#(1 2 #(3))"))
+        al_truthy(xaeAssertErr("generated builtin is not source syntax", "(__xae_b_vec-set (vec 1) 0 9)", env))
           ? (
-            al_truthy(xaeAssertRun("vec-quote-eval", "'#(1 2 #(3))", [1n, 2n, [3n]], xaeMakeEnv()))
+            al_truthy(xaeAssertErr("macro cannot emit a generated builtin", "(defmacro bad () (list (sym \"__xae_b_vec-set\") '(vec 1) 0 9)) (bad)", env))
               ? (
-                al_truthy(xaeAssertErr("vec-oob-pos", "(vec-ref #(1 2) 2)", xaeMakeEnv()))
+                al_truthy(xaeAssertOk("vec-quote-fmt", xaeFormatSexp(head(xaeParseLisp("'#(1 2 #(3))"))), "'#(1 2 #(3))"))
                   ? (
-                    al_truthy(xaeAssertErr("vec-oob-neg", "(vec-ref #(1 2) -3)", xaeMakeEnv()))
+                    al_truthy(xaeAssertRun("vec-quote-eval", "'#(1 2 #(3))", [1n, 2n, [3n]], xaeMakeEnv()))
                       ? (
-                        al_truthy(xaeAssertErr("vec-nonvec", "(vec-ref '(1 2) 0)", xaeMakeEnv()))
+                        al_truthy(xaeAssertErr("vec-oob-pos", "(vec-ref #(1 2) 2)", xaeMakeEnv()))
                           ? (
-                            al_truthy(xaeAssertErr("vec-set-empty", "(vec-set #() 0 1)", xaeMakeEnv()))
+                            al_truthy(xaeAssertErr("vec-oob-neg", "(vec-ref #(1 2) -3)", xaeMakeEnv()))
                               ? (
-                                al_truthy(xaeAssertErr("vec-len-nonvec", "(vec-len '(1 2))", xaeMakeEnv()))
+                                al_truthy(xaeAssertErr("vec-nonvec", "(vec-ref '(1 2) 0)", xaeMakeEnv()))
                                   ? (
-                                    al_truthy(xaeAssertErr("vec-dotted", "#(1 . 2)", xaeMakeEnv()))
-                                      ? xaeAssertErr("vec-unclosed", "#(1 2", xaeMakeEnv())
+                                    al_truthy(xaeAssertErr("vec-set-empty", "(vec-set #() 0 1)", xaeMakeEnv()))
+                                      ? (
+                                        al_truthy(xaeAssertErr("vec-len-nonvec", "(vec-len '(1 2))", xaeMakeEnv()))
+                                          ? (
+                                            al_truthy(xaeAssertErr("vec-dotted", "#(1 . 2)", xaeMakeEnv()))
+                                              ? xaeAssertErr("vec-unclosed", "#(1 2", xaeMakeEnv())
+                                              : null
+                                          )
+                                          : null
+                                      )
                                       : null
                                   )
                                   : null

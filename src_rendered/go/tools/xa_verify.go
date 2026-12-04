@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 633 fns, 0 structs | 24 effectful]
+// [Alien pure view (go) | 643 fns, 0 structs | 25 effectful]
 // effects: pmap=2
 package alien
 
@@ -84,6 +84,28 @@ func alAt(v any, i int64) any {
 	default:
 		return nil
 	}
+}
+func alVecGetOr(v any, i any, d any) any {
+	xs, ok := v.([]any)
+	if !ok {
+		panic("vec-get-or: expected vec")
+	}
+	var idx int64
+	switch iv := i.(type) {
+	case int64:
+		idx = iv
+	case int:
+		idx = int64(iv)
+	default:
+		panic("vec-get-or: expected integer index")
+	}
+	if idx < 0 {
+		idx += int64(len(xs))
+	}
+	if idx < 0 || idx >= int64(len(xs)) {
+		return d
+	}
+	return xs[idx]
 }
 func alLen(v any) int64 {
 	switch x := v.(type) {
@@ -1942,30 +1964,58 @@ func xanModRwTypeList(xs any, curMod any, localTyps any, impenv any, mods any, t
 }
 
 // Rewrite symbol references across a list of expressions in module scope.
-func xanModRwExprList(xs any, curMod any, ldefs any, ltyps any, impenv any, mods any, bnd any, acc any) any {
+func xanModRwExprList(xs any, curMod any, ldefs any, ltyps any, impenv any, mods any, tparams any, bnd any, acc any) any {
 	if (xs == nil) {
 		return alCons(true, reverse(acc))
 	} else {
 		return xanLetOk(
-			(r(xanModRwExpr(alHead(xs), curMod, ldefs, ltyps, impenv, mods, bnd)))(),
-			xanModRwExprList(alTail(xs), curMod, ldefs, ltyps, impenv, mods, bnd, alCons(r, acc)),
+			(r(xanModRwExpr(alHead(xs), curMod, ldefs, ltyps, impenv, mods, tparams, bnd)))(),
+			xanModRwExprList(alTail(xs), curMod, ldefs, ltyps, impenv, mods, tparams, bnd, alCons(r, acc)),
 		)
 	}
 }
 
-// Rewrite let/let*/par-let binding RHSes and extend the local binder mask.
-func xanModRwLetBinds(binds any, curMod any, ldefs any, ltyps any, impenv any, mods any, evalBnd any, bodyBnd any, seqP any, acc any) any {
+// Parse a let/let*/par-let binding LHS as either a bare symbol or a typed `(sym type)` pair.
+func xanLetLhsParts(lhs any) any {
+	if (symbolp(lhs) && (!(lhs == nil)) && (!(alEq(lhs, true)))) {
+		return alCons(lhs, nil)
+	} else if (pairp(lhs) &&
+		(xanProperListLen(lhs) == 2) &&
+		(!(alHead(alTail(lhs)) == nil)) &&
+		symbolp(alHead(lhs)) &&
+		(!(alHead(lhs) == nil)) &&
+		(!(alEq(alHead(lhs), true)))) {
+		return alCons(alHead(lhs), alHead(alTail(lhs)))
+	} else {
+		return nil
+	}
+}
+
+// Rewrite let/let*/par-let binding RHSes and optional type annotations, extending the local binder mask.
+func xanModRwLetBinds(binds any, curMod any, ldefs any, ltyps any, impenv any, mods any, tparams any, evalBnd any, bodyBnd any, seqP any, acc any) any {
 	if (binds == nil) {
 		return alCons(true, alCons(reverse(acc), bodyBnd))
 	} else {
 		b := alHead(binds)
-		if (!(pairp(b) && (xanProperListLen(b) == 2) && symbolp(alHead(b)))) {
+		lp := func() any { if (pairp(b) && (xanProperListLen(b) == 2)) { return xanLetLhsParts(alHead(b)) }; return nil }()
+		if (lp == nil) {
 			return alCons(nil, "Module error: malformed let binding")
 		} else {
 			return xanLetOk(
-				(vr(xanModRwExpr(alHead(alTail(b)), curMod, ldefs, ltyps, impenv, mods, evalBnd)))(),
+				(nlhs(
+					func() any {
+						if (alTail(lp) == nil) {
+							return alCons(true, alHead(lp))
+						} else {
+							return xanLetOk(
+								(nty(xanModRwType(alTail(lp), curMod, ltyps, impenv, mods, tparams)))(),
+								alCons(true, []any{alHead(lp), nty}),
+							)
+						}
+					}(),
+				))(vr(xanModRwExpr(alHead(alTail(b)), curMod, ldefs, ltyps, impenv, mods, tparams, evalBnd))),
 				func() any {
-					nbnd := alPut(bodyBnd, alHead(b), true)
+					nbnd := alPut(bodyBnd, alHead(lp), true)
 					neval := func() any { if alTruthy(seqP) { return nbnd }; return evalBnd }()
 					return xanModRwLetBinds(
 						alTail(binds),
@@ -1974,10 +2024,11 @@ func xanModRwLetBinds(binds any, curMod any, ldefs any, ltyps any, impenv any, m
 						ltyps,
 						impenv,
 						mods,
+						tparams,
 						neval,
 						nbnd,
 						seqP,
-						alCons([]any{alHead(b), vr}, acc),
+						alCons([]any{nlhs, vr}, acc),
 					)
 				}(),
 			)
@@ -2094,7 +2145,7 @@ func xanModRwPatList(ps any, curMod any, ldefs any, ltyps any, impenv any, mods 
 }
 
 // Rewrite match clause patterns, :when guards, and bodies in module scope.
-func xanModRwMatchClauses(cls any, curMod any, ldefs any, ltyps any, impenv any, mods any, bnd any, acc any) any {
+func xanModRwMatchClauses(cls any, curMod any, ldefs any, ltyps any, impenv any, mods any, tparams any, bnd any, acc any) any {
 	if (cls == nil) {
 		return alCons(true, reverse(acc))
 	} else {
@@ -2104,12 +2155,22 @@ func xanModRwMatchClauses(cls any, curMod any, ldefs any, ltyps any, impenv any,
 		} else {
 			return xanLetOk(
 				(pr(xanModRwPat(alAt(sr, 1), curMod, ldefs, ltyps, impenv, mods, bnd)))(
-					g1(func() any { if alTruthy(alAt(sr, 2)) { return xanModRwExpr(alAt(sr, 3), curMod, ldefs, ltyps, impenv, mods, alTail(pr)) }; return alCons(true, nil) }()),
-					b1(xanModRwExprList(alAt(sr, 4), curMod, ldefs, ltyps, impenv, mods, alTail(pr), nil)),
+					g1(func() any { if alTruthy(alAt(sr, 2)) { return xanModRwExpr(alAt(sr, 3), curMod, ldefs, ltyps, impenv, mods, tparams, alTail(pr)) }; return alCons(true, nil) }()),
+					b1(xanModRwExprList(alAt(sr, 4), curMod, ldefs, ltyps, impenv, mods, tparams, alTail(pr), nil)),
 				),
 				func() any {
 					cl1 := func() any { if alTruthy(alAt(sr, 2)) { return alCons(alHead(pr), alCons(alSym(":when"), alCons(g1, b1))) }; return alCons(alHead(pr), b1) }()
-					return xanModRwMatchClauses(alTail(cls), curMod, ldefs, ltyps, impenv, mods, bnd, alCons(cl1, acc))
+					return xanModRwMatchClauses(
+						alTail(cls),
+						curMod,
+						ldefs,
+						ltyps,
+						impenv,
+						mods,
+						tparams,
+						bnd,
+						alCons(cl1, acc),
+					)
 				}(),
 			)
 		}
@@ -2117,7 +2178,7 @@ func xanModRwMatchClauses(cls any, curMod any, ldefs any, ltyps any, impenv any,
 }
 
 // Rewrite all test and body expressions in cond clauses within module scope.
-func xanModRwCondClauses(cls any, curMod any, ldefs any, ltyps any, impenv any, mods any, bnd any, acc any) any {
+func xanModRwCondClauses(cls any, curMod any, ldefs any, ltyps any, impenv any, mods any, tparams any, bnd any, acc any) any {
 	if (cls == nil) {
 		return alCons(true, reverse(acc))
 	} else {
@@ -2126,15 +2187,25 @@ func xanModRwCondClauses(cls any, curMod any, ldefs any, ltyps any, impenv any, 
 			return alCons(nil, "Module error: malformed cond clause")
 		} else {
 			return xanLetOk(
-				(e1(xanModRwExprList(cl, curMod, ldefs, ltyps, impenv, mods, bnd, nil)))(),
-				xanModRwCondClauses(alTail(cls), curMod, ldefs, ltyps, impenv, mods, bnd, alCons(e1, acc)),
+				(e1(xanModRwExprList(cl, curMod, ldefs, ltyps, impenv, mods, tparams, bnd, nil)))(),
+				xanModRwCondClauses(
+					alTail(cls),
+					curMod,
+					ldefs,
+					ltyps,
+					impenv,
+					mods,
+					tparams,
+					bnd,
+					alCons(e1, acc),
+				),
 			)
 		}
 	}
 }
 
 // Rewrite case branch bodies while keeping literal dispatch keys untouched.
-func xanModRwCaseClauses(cls any, curMod any, ldefs any, ltyps any, impenv any, mods any, bnd any, acc any) any {
+func xanModRwCaseClauses(cls any, curMod any, ldefs any, ltyps any, impenv any, mods any, tparams any, bnd any, acc any) any {
 	if (cls == nil) {
 		return alCons(true, reverse(acc))
 	} else {
@@ -2143,7 +2214,7 @@ func xanModRwCaseClauses(cls any, curMod any, ldefs any, ltyps any, impenv any, 
 			return alCons(nil, "Module error: malformed case clause")
 		} else {
 			return xanLetOk(
-				(e1(xanModRwExprList(alTail(cl), curMod, ldefs, ltyps, impenv, mods, bnd, nil)))(),
+				(e1(xanModRwExprList(alTail(cl), curMod, ldefs, ltyps, impenv, mods, tparams, bnd, nil)))(),
 				xanModRwCaseClauses(
 					alTail(cls),
 					curMod,
@@ -2151,6 +2222,7 @@ func xanModRwCaseClauses(cls any, curMod any, ldefs any, ltyps any, impenv any, 
 					ltyps,
 					impenv,
 					mods,
+					tparams,
 					bnd,
 					alCons(alCons(alHead(cl), e1), acc),
 				),
@@ -2160,7 +2232,7 @@ func xanModRwCaseClauses(cls any, curMod any, ldefs any, ltyps any, impenv any, 
 }
 
 // Rewrite an expression in module or top-level scope, resolving qualified/imported names and rejecting builtin shadowing.
-func xanModRwExpr(expr any, curMod any, ldefs any, ltyps any, impenv any, mods any, bnd any) any {
+func xanModRwExpr(expr any, curMod any, ldefs any, ltyps any, impenv any, mods any, tparams any, bnd any) any {
 	if symbolp(expr) {
 		return xanModRewriteSym(
 			expr,
@@ -2192,12 +2264,27 @@ func xanModRwExpr(expr any, curMod any, ldefs any, ltyps any, impenv any, mods a
 							ltyps,
 							impenv,
 							mods,
+							tparams,
 							bnd,
 							bnd,
 							alEq(hd, alSym("let*")),
 							nil,
 						),
-					))(bd(xanModRwExprList(alTail(alTail(expr)), curMod, ldefs, ltyps, impenv, mods, alTail(br), nil))),
+					))(
+						bd(
+							xanModRwExprList(
+								alTail(alTail(expr)),
+								curMod,
+								ldefs,
+								ltyps,
+								impenv,
+								mods,
+								tparams,
+								alTail(br),
+								nil,
+							),
+						),
+					),
 					alCons(true, alCons(hd, alCons(alHead(br), bd))),
 				)
 			}
@@ -2208,7 +2295,7 @@ func xanModRwExpr(expr any, curMod any, ldefs any, ltyps any, impenv any, mods a
 				return xanErrCat("Module error: malformed ", alStr(hd))
 			} else {
 				return xanLetOk(
-					(p1(xanModRwExpr(nth(2, expr), curMod, ldefs, ltyps, impenv, mods, bnd)))(
+					(p1(xanModRwExpr(nth(2, expr), curMod, ldefs, ltyps, impenv, mods, tparams, bnd)))(
 						bd(
 							xanModRwExprList(
 								alTail(alTail(alTail(expr))),
@@ -2217,6 +2304,7 @@ func xanModRwExpr(expr any, curMod any, ldefs any, ltyps any, impenv any, mods a
 								ltyps,
 								impenv,
 								mods,
+								tparams,
 								xanModBindSyms(alHead(alTail(expr)), bnd),
 								nil,
 							),
@@ -2227,7 +2315,7 @@ func xanModRwExpr(expr any, curMod any, ldefs any, ltyps any, impenv any, mods a
 			}
 		} else if alEq(hd, alSym("cond")) {
 			return xanLetOk(
-				(c1(xanModRwCondClauses(alTail(expr), curMod, ldefs, ltyps, impenv, mods, bnd, nil)))(),
+				(c1(xanModRwCondClauses(alTail(expr), curMod, ldefs, ltyps, impenv, mods, tparams, bnd, nil)))(),
 				alCons(true, alCons(alSym("cond"), c1)),
 			)
 		} else if alEq(hd, alSym("case")) {
@@ -2235,7 +2323,7 @@ func xanModRwExpr(expr any, curMod any, ldefs any, ltyps any, impenv any, mods a
 				return alCons(nil, "Module error: malformed case")
 			} else {
 				return xanLetOk(
-					(s1(xanModRwExpr(alHead(alTail(expr)), curMod, ldefs, ltyps, impenv, mods, bnd)))(c1(xanModRwCaseClauses(alTail(alTail(expr)), curMod, ldefs, ltyps, impenv, mods, bnd, nil))),
+					(s1(xanModRwExpr(alHead(alTail(expr)), curMod, ldefs, ltyps, impenv, mods, tparams, bnd)))(c1(xanModRwCaseClauses(alTail(alTail(expr)), curMod, ldefs, ltyps, impenv, mods, tparams, bnd, nil))),
 					alCons(true, alCons(alSym("case"), alCons(s1, c1))),
 				)
 			}
@@ -2244,7 +2332,21 @@ func xanModRwExpr(expr any, curMod any, ldefs any, ltyps any, impenv any, mods a
 				return alCons(nil, "Module error: malformed match")
 			} else {
 				return xanLetOk(
-					(s1(xanModRwExpr(alHead(alTail(expr)), curMod, ldefs, ltyps, impenv, mods, bnd)))(c1(xanModRwMatchClauses(alTail(alTail(expr)), curMod, ldefs, ltyps, impenv, mods, bnd, nil))),
+					(s1(xanModRwExpr(alHead(alTail(expr)), curMod, ldefs, ltyps, impenv, mods, tparams, bnd)))(
+						c1(
+							xanModRwMatchClauses(
+								alTail(alTail(expr)),
+								curMod,
+								ldefs,
+								ltyps,
+								impenv,
+								mods,
+								tparams,
+								bnd,
+								nil,
+							),
+						),
+					),
 					alCons(true, alCons(alSym("match"), alCons(s1, c1))),
 				)
 			}
@@ -2276,7 +2378,7 @@ func xanModRwExpr(expr any, curMod any, ldefs any, ltyps any, impenv any, mods a
 								)
 							}
 						}(),
-					))(a1(xanModRwExprList(alTail(expr), curMod, ldefs, ltyps, impenv, mods, bnd, nil))),
+					))(a1(xanModRwExprList(alTail(expr), curMod, ldefs, ltyps, impenv, mods, tparams, bnd, nil))),
 					alCons(true, alCons(h1, a1)),
 				)
 			}
@@ -2334,7 +2436,7 @@ func xanModRwParams(ps any, curMod any, ldefs any, ltyps any, impenv any, mods a
 				func() any {
 					nbnd := alPut(bnd, alHead(p), true)
 					return xanLetOk(
-						(pr(xanModRwExpr(nth(2, p), curMod, ldefs, ltyps, impenv, mods, nbnd)))(),
+						(pr(xanModRwExpr(nth(2, p), curMod, ldefs, ltyps, impenv, mods, tparams, nbnd)))(),
 						xanModRwParams(
 							alTail(ps),
 							curMod,
@@ -2538,6 +2640,7 @@ func xanModRwRetSpec(spec any, curMod any, ldefs any, ltyps any, impenv any, mod
 						ltyps,
 						impenv,
 						mods,
+						tparams,
 						alPut(bnd, alSym("result"), true),
 					),
 				),
@@ -2550,7 +2653,7 @@ func xanModRwRetSpec(spec any, curMod any, ldefs any, ltyps any, impenv any, mod
 }
 
 // Rewrite leading requires/ensures/decreases contract clauses and body expressions in module scope.
-func xanModRwClausesAndBody(rest any, curMod any, ldefs any, ltyps any, impenv any, mods any, bnd any, acc any) any {
+func xanModRwClausesAndBody(rest any, curMod any, ldefs any, ltyps any, impenv any, mods any, tparams any, bnd any, acc any) any {
 	if (rest == nil) {
 		return alCons(true, reverse(acc))
 	} else {
@@ -2563,7 +2666,7 @@ func xanModRwClausesAndBody(rest any, curMod any, ldefs any, ltyps any, impenv a
 				alEq(alHead(f), alSym("decreases")))) {
 			ebnd := func() any { if alEq(alHead(f), alSym("ensures")) { return alPut(bnd, alSym("result"), true) }; return bnd }()
 			return xanLetOk(
-				(er(xanModRwExprList(alTail(f), curMod, ldefs, ltyps, impenv, mods, ebnd, nil)))(),
+				(er(xanModRwExprList(alTail(f), curMod, ldefs, ltyps, impenv, mods, tparams, ebnd, nil)))(),
 				xanModRwClausesAndBody(
 					alTail(rest),
 					curMod,
@@ -2571,13 +2674,14 @@ func xanModRwClausesAndBody(rest any, curMod any, ldefs any, ltyps any, impenv a
 					ltyps,
 					impenv,
 					mods,
+					tparams,
 					bnd,
 					alCons(alCons(alHead(f), er), acc),
 				),
 			)
 		} else {
 			return xanLetOk(
-				(br(xanModRwExprList(rest, curMod, ldefs, ltyps, impenv, mods, bnd, nil)))(),
+				(br(xanModRwExprList(rest, curMod, ldefs, ltyps, impenv, mods, tparams, bnd, nil)))(),
 				alCons(true, xanRevAppend(acc, br)),
 			)
 		}
@@ -2628,7 +2732,7 @@ func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 								capTok := func() any { if alTruthy(hasCap) { return alHead(rest1) }; return nil }()
 								rest2 := func() any { if alTruthy(hasCap) { return alTail(rest1) }; return rest1 }()
 								return xanLetOk(
-									(br(xanModRwClausesAndBody(rest2, curMod, ldefs, ltyps, impenv, mods, bnd, nil)))(),
+									(br(xanModRwClausesAndBody(rest2, curMod, ldefs, ltyps, impenv, mods, tpSet, bnd, nil)))(),
 									func() any {
 										tail1 := func() any { if alTruthy(hasCap) { return alCons(capTok, br) }; return br }()
 										tail2 := func() any { if alTruthy(hasRet) { return alCons(alSym("->"), alCons(rr, tail1)) }; return tail1 }()
@@ -2697,7 +2801,7 @@ func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 					func() any {
 						lbnd := xanModBindSyms(lvars, map[any]any{})
 						return xanLetOk(
-							(lr(xanModRwExpr(nth(3, f), curMod, ldefs, ltyps, impenv, mods, lbnd)))(rr(xanModRwExpr(nth(4, f), curMod, ldefs, ltyps, impenv, mods, lbnd))),
+							(lr(xanModRwExpr(nth(3, f), curMod, ldefs, ltyps, impenv, mods, map[any]any{}, lbnd)))(rr(xanModRwExpr(nth(4, f), curMod, ldefs, ltyps, impenv, mods, map[any]any{}, lbnd))),
 							alCons(true, []any{[]any{hd, nlnm, lvars, lr, rr}}),
 						)
 					}(),
@@ -2705,7 +2809,7 @@ func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 			}
 		} else {
 			return xanLetOk(
-				(er(xanModRwExpr(f, curMod, ldefs, ltyps, impenv, mods, map[any]any{})))(),
+				(er(xanModRwExpr(f, curMod, ldefs, ltyps, impenv, mods, map[any]any{}, map[any]any{})))(),
 				alCons(true, []any{er}),
 			)
 		}
@@ -3104,12 +3208,13 @@ func xanThreadExpandBnds(bnds any, n any, used any, evalBnd any, bodyBnd any, se
 		return true, reverse(acc), n, used, bodyBnd
 	} else {
 		b := alHead(bnds)
-		if (pairp(b) && alTruthy(xanProperListP(b)) && (xanProperListLen(b) == 2) && symbolp(alHead(b))) {
+		lp := func() any { if (pairp(b) && alTruthy(xanProperListP(b)) && (xanProperListLen(b) == 2)) { return xanLetLhsParts(alHead(b)) }; return nil }()
+		if (!(lp == nil)) {
 			ok, rv, n1, u1 := xanThreadExpandExpr(alHead(alTail(b)), n, used, evalBnd)
 			if (ok == nil) {
 				return nil, rv, n1, u1, bodyBnd
 			} else {
-				nbnd := alPut(bodyBnd, alHead(b), true)
+				nbnd := alPut(bodyBnd, alHead(lp), true)
 				neval := func() any { if alTruthy(seqP) { return nbnd }; return evalBnd }()
 				return xanThreadExpandBnds(alTail(bnds), n1, u1, neval, nbnd, seqP, alCons([]any{alHead(b), rv}, acc))
 			}
@@ -4609,6 +4714,155 @@ func xanParseParams(ps any, tmap any, normAmap any, tpSet any, ctx any, seen any
 	}
 }
 
+// Resolve annotations now, retaining them on binders for the symbolic RHS check.
+func xanNormLetBinds(binds any, tmap any, normAmap any, tpSet any, ctx any, acc any) any {
+	if (binds == nil) {
+		return alCons(true, reverse(acc))
+	} else if (!pairp(binds)) {
+		return xanErrCat("Malformed let bindings in ", ctx)
+	} else {
+		b := alHead(binds)
+		lp := func() any { if (pairp(b) && (xanProperListLen(b) == 2)) { return xanLetLhsParts(alHead(b)) }; return nil }()
+		if (lp == nil) {
+			return xanErrCat("Malformed let binding in ", ctx)
+		} else {
+			return xanLetOk(
+				(nlhs(
+					func() any {
+						if symbolp(alHead(b)) {
+							return alCons(true, alHead(lp))
+						} else {
+							return xanLetOk(
+								(ty(xanResolveTypeExpr(alTail(lp), tmap, normAmap, tpSet, ctx)))(),
+								alCons(true, []any{alHead(lp), ty}),
+							)
+						}
+					}(),
+				))(nrhs(xanNormLetExpr(alHead(alTail(b)), tmap, normAmap, tpSet, ctx))),
+				xanNormLetBinds(alTail(binds), tmap, normAmap, tpSet, ctx, alCons([]any{nlhs, nrhs}, acc)),
+			)
+		}
+	}
+}
+
+// Resolve annotations on typed let/let*/par-let bindings across a list of expressions.
+func xanNormLetList(xs any, tmap any, normAmap any, tpSet any, ctx any, acc any) any {
+	if (xs == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		return xanLetOk(
+			(r(xanNormLetExpr(alHead(xs), tmap, normAmap, tpSet, ctx)))(),
+			xanNormLetList(alTail(xs), tmap, normAmap, tpSet, ctx, alCons(r, acc)),
+		)
+	}
+}
+
+// Resolve annotations on typed let bindings inside cond clauses.
+func xanNormLetCond(cls any, tmap any, normAmap any, tpSet any, ctx any, acc any) any {
+	if (cls == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) && alTruthy(xanProperListP(cl))) {
+			return xanLetOk(
+				(r(xanNormLetList(cl, tmap, normAmap, tpSet, ctx, nil)))(),
+				xanNormLetCond(alTail(cls), tmap, normAmap, tpSet, ctx, alCons(r, acc)),
+			)
+		} else {
+			return xanNormLetCond(alTail(cls), tmap, normAmap, tpSet, ctx, alCons(cl, acc))
+		}
+	}
+}
+
+// Resolve annotations on typed let bindings inside case clause bodies while preserving literal keys.
+func xanNormLetCase(cls any, tmap any, normAmap any, tpSet any, ctx any, acc any) any {
+	if (cls == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) && alTruthy(xanProperListP(cl)) && pairp(alTail(cl))) {
+			return xanLetOk(
+				(r(xanNormLetList(alTail(cl), tmap, normAmap, tpSet, ctx, nil)))(),
+				xanNormLetCase(alTail(cls), tmap, normAmap, tpSet, ctx, alCons(alCons(alHead(cl), r), acc)),
+			)
+		} else {
+			return xanNormLetCase(alTail(cls), tmap, normAmap, tpSet, ctx, alCons(cl, acc))
+		}
+	}
+}
+
+// Resolve annotations on typed let bindings inside match :when guards and clause bodies while preserving patterns.
+func xanNormLetMatch(cls any, tmap any, normAmap any, tpSet any, ctx any, acc any) any {
+	if (cls == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		cl := alHead(cls)
+		sr := xanSplitMatchClause(cl)
+		if (alAt(sr, 0) == nil) {
+			return xanNormLetMatch(alTail(cls), tmap, normAmap, tpSet, ctx, alCons(cl, acc))
+		} else {
+			return xanLetOk(
+				(ng(func() any { if alTruthy(alAt(sr, 2)) { return xanNormLetExpr(alAt(sr, 3), tmap, normAmap, tpSet, ctx) }; return alCons(true, nil) }()))(nb(xanNormLetList(alAt(sr, 4), tmap, normAmap, tpSet, ctx, nil))),
+				func() any {
+					ncl := func() any { if alTruthy(alAt(sr, 2)) { return alCons(alAt(sr, 1), alCons(alSym(":when"), alCons(ng, nb))) }; return alCons(alAt(sr, 1), nb) }()
+					return xanNormLetMatch(alTail(cls), tmap, normAmap, tpSet, ctx, alCons(ncl, acc))
+				}(),
+			)
+		}
+	}
+}
+
+// Recursively resolve typed let/let*/par-let binding annotations in an expression, skipping quotes/patterns.
+func xanNormLetExpr(expr any, tmap any, normAmap any, tpSet any, ctx any) any {
+	if (!(pairp(expr) && alTruthy(xanProperListP(expr)))) {
+		return alCons(true, expr)
+	} else {
+		hd := alHead(expr)
+		args := alTail(expr)
+		if (!symbolp(hd)) {
+			return xanNormLetList(expr, tmap, normAmap, tpSet, ctx, nil)
+		} else if (alEq(hd, alSym("quote")) || alEq(hd, alSym("__xa_vec_lit")) || alEq(hd, alSym("__xan_float"))) {
+			return alCons(true, expr)
+		} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("par-let")) || alEq(hd, alSym("let*"))) &&
+			pairp(args)) {
+			return xanLetOk(
+				(nb(xanNormLetBinds(alHead(args), tmap, normAmap, tpSet, ctx, nil)))(nbody(xanNormLetList(alTail(args), tmap, normAmap, tpSet, ctx, nil))),
+				alCons(true, alCons(hd, alCons(nb, nbody))),
+			)
+		} else if ((alEq(hd, alSym("bind")) || alEq(hd, alSym("mv-let"))) && pairp(args) && pairp(alTail(args))) {
+			return xanLetOk(
+				(np(xanNormLetExpr(alHead(alTail(args)), tmap, normAmap, tpSet, ctx)))(nbody(xanNormLetList(alTail(alTail(args)), tmap, normAmap, tpSet, ctx, nil))),
+				alCons(true, alCons(hd, alCons(alHead(args), alCons(np, nbody)))),
+			)
+		} else if (alEq(hd, alSym("cond")) && pairp(args)) {
+			return xanLetOk(
+				(nc(xanNormLetCond(args, tmap, normAmap, tpSet, ctx, nil)))(),
+				alCons(true, alCons(hd, nc)),
+			)
+		} else if (alEq(hd, alSym("case")) && pairp(args)) {
+			return xanLetOk(
+				(ns(xanNormLetExpr(alHead(args), tmap, normAmap, tpSet, ctx)))(nc(xanNormLetCase(alTail(args), tmap, normAmap, tpSet, ctx, nil))),
+				alCons(true, alCons(hd, alCons(ns, nc))),
+			)
+		} else if (alEq(hd, alSym("match")) && pairp(args)) {
+			return xanLetOk(
+				(ns(xanNormLetExpr(alHead(args), tmap, normAmap, tpSet, ctx)))(nc(xanNormLetMatch(alTail(args), tmap, normAmap, tpSet, ctx, nil))),
+				alCons(true, alCons(hd, alCons(ns, nc))),
+			)
+		} else if (alEq(hd, alSym("lambda")) && pairp(args)) {
+			return xanLetOk(
+				(nbody(xanNormLetList(alTail(args), tmap, normAmap, tpSet, ctx, nil)))(),
+				alCons(true, alCons(hd, alCons(alHead(args), nbody))),
+			)
+		} else {
+			return xanLetOk(
+				(na(xanNormLetList(args, tmap, normAmap, tpSet, ctx, nil)))(),
+				alCons(true, alCons(hd, na)),
+			)
+		}
+	}
+}
+
 // Parse contract clauses (requires / ensures / decreases) before function body
 func xanParseClauses(rest any, reqs any, ens any, decs any) any {
 	if (rest == nil) {
@@ -4795,7 +5049,14 @@ func xanParseDefun(f any, tmap any, normAmap any) any {
 								if (body == nil) {
 									return alCons(nil, alCat("Empty function body in ", alStr(nm)))
 								} else {
-									return alCons(true, []any{nm, pnames, ptypes, retTy, alAt(cinfo, 0), alAt(cinfo, 2), reqs, ens, decs, body, tps})
+									return xanLetOk(
+										(reqs1(xanNormLetList(reqs, tmap, normAmap, tpSet, alStr(nm), nil)))(
+											ens1(xanNormLetList(ens, tmap, normAmap, tpSet, alStr(nm), nil)),
+											decs1(xanNormLetList(decs, tmap, normAmap, tpSet, alStr(nm), nil)),
+											body1(xanNormLetList(body, tmap, normAmap, tpSet, alStr(nm), nil)),
+										),
+										alCons(true, []any{nm, pnames, ptypes, retTy, alAt(cinfo, 0), alAt(cinfo, 2), reqs1, ens1, decs1, body1, tps}),
+									)
 								}
 							}
 						}(),
@@ -5056,23 +5317,30 @@ func xanCollectDecls(forms any, tmap any, normAmap any, smap any, snames any, dm
 				if (!alTruthy(xanLawFormValidP(f))) {
 					return alCons(nil, "Malformed law/verify-theorem form")
 				} else {
+					lctx := alCat("law ", alStr(alHead(alTail(f))))
 					return xanLetOk(
-						(vchk(xanCheckUniqueSyms(nth(2, f), map[any]any{}, alCat("law ", alStr(alHead(alTail(f)))))))(),
-						xanCollectDecls(
-							alTail(forms),
-							tmap,
-							normAmap,
-							smap,
-							snames,
-							dmap,
-							vmap,
-							defuns,
-							fnmap,
-							alCons(f, laws),
-							effects,
-							allowed,
-							used,
+						(vchk(xanCheckUniqueSyms(nth(2, f), map[any]any{}, lctx)))(
+							nlhs(xanNormLetExpr(nth(3, f), tmap, normAmap, map[any]any{}, lctx)),
+							nrhs(xanNormLetExpr(nth(4, f), tmap, normAmap, map[any]any{}, lctx)),
 						),
+						func() any {
+							nf := []any{alHead(f), alHead(alTail(f)), nth(2, f), nlhs, nrhs}
+							return xanCollectDecls(
+								alTail(forms),
+								tmap,
+								normAmap,
+								smap,
+								snames,
+								dmap,
+								vmap,
+								defuns,
+								fnmap,
+								alCons(nf, laws),
+								effects,
+								allowed,
+								used,
+							)
+						}(),
 					)
 				}
 			} else if alEq(hd, alSym("export")) {
@@ -5814,14 +6082,11 @@ func xanAuditLetBinds(binds any, bnd any, seqP any, seen any, ctx any, allowed a
 		return xanErrCat("Malformed let bindings in ", ctx)
 	} else {
 		b := alHead(binds)
-		if (!(pairp(b) &&
-			(xanProperListLen(b) == 2) &&
-			symbolp(alHead(b)) &&
-			(!(alHead(b) == nil)) &&
-			(!(alEq(alHead(b), true))))) {
+		lp := func() any { if (pairp(b) && (xanProperListLen(b) == 2)) { return xanLetLhsParts(alHead(b)) }; return nil }()
+		if (lp == nil) {
 			return xanErrCat("Malformed let binding in ", ctx)
 		} else {
-			nm := alHead(b)
+			nm := alHead(lp)
 			if ((!alTruthy(seqP)) && alHas(seen, nm)) {
 				return alCons(nil, alCat("Duplicate binder '", alStr(nm), "' in parallel let/par-let in ", ctx))
 			} else {
@@ -6113,7 +6378,7 @@ func xanBindLetNames(bs any, bnd any) any {
 	if (bs == nil) {
 		return bnd
 	} else {
-		return xanBindLetNames(alTail(bs), alPut(bnd, alHead(alHead(bs)), true))
+		return xanBindLetNames(alTail(bs), alPut(bnd, alHead(xanLetLhsParts(alHead(alHead(bs)))), true))
 	}
 }
 
@@ -6124,7 +6389,7 @@ func xanCollectCallsBinds(bs any, fnmap any, bnd any, seqP any, acc any) any {
 	} else {
 		b := alHead(bs)
 		a1 := xanCollectCallsExpr(alHead(alTail(b)), fnmap, bnd, acc)
-		nb := func() any { if alTruthy(seqP) { return alPut(bnd, alHead(b), true) }; return bnd }()
+		nb := func() any { if alTruthy(seqP) { return alPut(bnd, alHead(xanLetLhsParts(alHead(b))), true) }; return bnd }()
 		return xanCollectCallsBinds(alTail(bs), fnmap, nb, seqP, a1)
 	}
 }
@@ -10332,8 +10597,13 @@ func xanGeSopmap(g any) any {
 	return alAt(g, 11)
 }
 
-// Clone the global VC environment with an updated non-recursive call inlining depth.
-func xanGeWithIdepth(g any, d any) any {
+// Return type parameter kinds for annotations in the current function's expressions.
+func xanGeTparams(g any) any {
+	return alVecGetOr(g, 12, nil)
+}
+
+// Change lexical type scope when entering a callee while preserving the verification context.
+func xanGeWithScope(g any, depth any, tpBind any) any {
 	return []any{
 		alAt(g, 0),
 		alAt(g, 1),
@@ -10345,8 +10615,9 @@ func xanGeWithIdepth(g any, d any) any {
 		alAt(g, 7),
 		alAt(g, 8),
 		alAt(g, 9),
-		d,
+		depth,
 		alAt(g, 11),
+		tpBind,
 	}
 }
 
@@ -11226,17 +11497,20 @@ func xanVcEvalLetBinds(binds any, outerEnv any, ests any, seqP any, genv any) an
 		return alCons(true, ests)
 	} else {
 		b := alHead(binds)
-		nm := alHead(b)
+		lp := xanLetLhsParts(alHead(b))
+		nm := alHead(lp)
+		ty := alTail(lp)
+		want := func() any { if alTruthy(ty) { return xanTypeKind(ty, xanGeSmap(genv), xanGeDmap(genv), xanGeTparams(genv)) }; return nil }()
 		rhs := alHead(alTail(b))
 		return xanLetOk(
-			(r(xanVcEvalOneBind(nm, rhs, outerEnv, ests, seqP, genv, nil)))(),
+			(_ty(func() any { if (alTruthy(ty) && (want == nil)) { return xanErrCat("Unsupported typed let binding: ", alStr(nm)) }; return alCons(true, nil) }()))(r(xanVcEvalOneBind(nm, rhs, want, outerEnv, ests, seqP, genv, nil))),
 			func() any { if (xanProperListLen(r) > 128) { return alCons(nil, "Verification failed: branch explosion limit (128) exceeded in let") }; return xanVcEvalLetBinds(alTail(binds), outerEnv, r, seqP, genv) }(),
 		)
 	}
 }
 
 // Symbolically evaluate one let/let*/par-let binding RHS across active (env . state) pairs and bind its result.
-func xanVcEvalOneBind(nm any, rhs any, outerEnv any, ests any, seqP any, genv any, acc any) any {
+func xanVcEvalOneBind(nm any, rhs any, want any, outerEnv any, ests any, seqP any, genv any, acc any) any {
 	if (ests == nil) {
 		return alCons(true, reverse(acc))
 	} else {
@@ -11245,12 +11519,34 @@ func xanVcEvalOneBind(nm any, rhs any, outerEnv any, ests any, seqP any, genv an
 		st := alTail(es)
 		evalEnv := func() any { if alTruthy(seqP) { return curEnv }; return outerEnv }()
 		return xanLetOk(
-			(er(xanVcEval(rhs, evalEnv, st, genv, nil)))(),
+			(er(
+				xanVcEval(
+					rhs,
+					evalEnv,
+					st,
+					genv,
+					func() any { if alEq(want, alSym("any")) { return nil }; return want }(),
+				),
+			))(_ty(xanVcCheckLetKinds(nm, want, er))),
 			func() any {
 				nacc := xanVcBindResults(nm, curEnv, er, acc)
-				return xanVcEvalOneBind(nm, rhs, outerEnv, alTail(ests), seqP, genv, nacc)
+				return xanVcEvalOneBind(nm, rhs, want, outerEnv, alTail(ests), seqP, genv, nacc)
 			}(),
 		)
+	}
+}
+
+// Check all RHS exit kinds without granting runtime validation that a let annotation does not perform.
+func xanVcCheckLetKinds(nm any, want any, brs any) any {
+	if ((want == nil) || alEq(want, alSym("any")) || (brs == nil)) {
+		return alCons(true, nil)
+	} else {
+		got := xanStripUtd(alAt(alHead(brs), 1))
+		if (alTruthy(xanKindCompatP(got, want)) || (pairp(got) && alEq(alHead(got), want))) {
+			return xanVcCheckLetKinds(nm, want, alTail(brs))
+		} else {
+			return alCons(nil, alCat("Type mismatch in let binding ", alStr(nm), ": expected ", alStr(want), ", got ", alStr(got)))
+		}
 	}
 }
 
@@ -14091,7 +14387,7 @@ func xanVcBuildUpdatedFields(sn any, fspecs any, tpBind any, sid any, fidx any, 
 func xanVcInstFnSig(sig any, aks any, expK any, smap any, dmap any, fname any) any {
 	fnTps := alAt(sig, 8)
 	if (fnTps == nil) {
-		return alCons(true, alCons(alAt(sig, 1), alAt(sig, 2)))
+		return alCons(true, []any{alAt(sig, 1), alAt(sig, 2), nil})
 	} else {
 		ptypes := alAt(sig, 9)
 		retTy := alAt(sig, 10)
@@ -14114,7 +14410,7 @@ func xanVcInstFnSig(sig any, aks any, expK any, smap any, dmap any, fname any) a
 					if ((alHead(pkr) == nil) || (rk == nil)) {
 						return xanErrCat("Could not instantiate polymorphic signature of ", alStr(fname))
 					} else {
-						return alCons(true, alCons(alTail(pkr), rk))
+						return alCons(true, []any{alTail(pkr), rk, tpBind})
 					}
 				}
 			}
@@ -14142,7 +14438,8 @@ func xanVcEvalFnCall(fname any, brs any, genv any, expK any, acc any) any {
 			(inst(xanVcInstFnSig(sig, aks, expK, xanGeSmap(genv), xanGeDmap(genv), fname)))(),
 			func() any {
 				pkinds := alHead(inst)
-				retK := alTail(inst)
+				retK := nth(1, inst)
+				gCall := xanGeWithScope(genv, xanGeIdepth(genv), nth(2, inst))
 				gs := xanSigParamGuards(sig)
 				resK := func() any { if alTruthy(xanSigRetBareTparamP(sig)) { return xanUtdKind(retK) }; return retK }()
 				return xanLetOk(
@@ -14163,7 +14460,7 @@ func xanVcEvalFnCall(fname any, brs any, genv any, expK any, acc any) any {
 					func() any {
 						cenv := xanVcBindCallEnv(pnames, aids, aks, pkinds, gs, map[any]any{})
 						return xanLetOk(
-							(st1(xanVcProvePredsOnSt(reqs, cenv, stA, genv, alCat("requires of ", alStr(fname)))))(),
+							(st1(xanVcProvePredsOnSt(reqs, cenv, stA, gCall, alCat("requires of ", alStr(fname)))))(),
 							func() any {
 								if alEq(fname, xanGeCurFn(genv)) {
 									return xanLetOk(
@@ -14171,7 +14468,7 @@ func xanVcEvalFnCall(fname any, brs any, genv any, expK any, acc any) any {
 											func() any {
 												if (!(xanGeCurDecs(genv) == nil)) {
 													return xanLetOk(
-														(mr(xanVcEvalMeasures(decs, cenv, st1, genv, nil)))(),
+														(mr(xanVcEvalMeasures(decs, cenv, st1, gCall, nil)))(),
 														func() any {
 															argDecs := alHead(mr)
 															s2 := alTail(mr)
@@ -14193,7 +14490,7 @@ func xanVcEvalFnCall(fname any, brs any, genv any, expK any, acc any) any {
 											s4 := func() any { if alEq(formalRetK, alSym("int")) { return xanStAssumeRange(s4a, rid, xanFxMin(), xanFxMax()) }; return s4a }()
 											ihEnv := alPut(cenv, alSym("result"), alCons(rid, resK))
 											return xanLetOk(
-												(ihr(xanVcAssumePreds(ens, ihEnv, []any{s4}, genv)))(),
+												(ihr(xanVcAssumePreds(ens, ihEnv, []any{s4}, gCall)))(),
 												xanVcEvalFnCall(
 													fname,
 													alTail(brs),
@@ -14206,7 +14503,7 @@ func xanVcEvalFnCall(fname any, brs any, genv any, expK any, acc any) any {
 									)
 								} else if ((!alTruthy(isRec)) && (xanGeIdepth(genv) < 4) && alHas(xanGeFnmap(genv), fname)) {
 									d := alGet(xanGeFnmap(genv), fname)
-									genvIn := xanGeWithIdepth(genv, alWrap((xanGeIdepth(genv) + 1)))
+									genvIn := xanGeWithScope(gCall, alWrap((xanGeIdepth(genv) + 1)), nth(2, inst))
 									return xanLetOk(
 										(ir(xanVcEvalProgn(alAt(d, 9), cenv, st1, genvIn, retK)))(),
 										xanVcEvalFnCall(
@@ -14224,7 +14521,7 @@ func xanVcEvalFnCall(fname any, brs any, genv any, expK any, acc any) any {
 									s2 := func() any { if alEq(formalRetK, alSym("int")) { return xanStAssumeRange(s2a, rid, xanFxMin(), xanFxMax()) }; return s2a }()
 									eEnv := alPut(cenv, alSym("result"), alCons(rid, resK))
 									return xanLetOk(
-										(er(xanVcAssumePreds(ens, eEnv, []any{s2}, genv)))(),
+										(er(xanVcAssumePreds(ens, eEnv, []any{s2}, gCall)))(),
 										xanVcEvalFnCall(
 											fname,
 											alTail(brs),
@@ -14346,8 +14643,9 @@ func xanVcVerifyTypedDefun(d any, sig any, smap any, dmap any, vmap any, fnmap a
 		env0 := alAt(pv, 1)
 		pids := alAt(pv, 2)
 		adtPs := alAt(pv, 3)
-		gCt := []any{smap, dmap, vmap, fnmap, tsigs, cg, nil, pids, nil, adtPs, 0, sopmap}
-		g0 := []any{smap, dmap, vmap, fnmap, tsigs, cg, nm, pids, nil, adtPs, 0, sopmap}
+		tpBind := xanBindFnTparams(alAt(sig, 8), map[any]any{})
+		gCt := []any{smap, dmap, vmap, fnmap, tsigs, cg, nil, pids, nil, adtPs, 0, sopmap, tpBind}
+		g0 := []any{smap, dmap, vmap, fnmap, tsigs, cg, nm, pids, nil, adtPs, 0, sopmap, tpBind}
 		return xanLetOk(
 			(reqSts(xanVcAssumePreds(reqs, env0, []any{st1}, gCt)))(),
 			func() any { if (reqSts == nil) { return alCons(nil, alCat("Verification error in ", alStr(nm), ": requires precondition is unsatisfiable (vacuous contract rejected)")) }; return xanVcVerifyDefunOnReqSts(d, sig, env0, reqSts, g0, gCt, decs, ens, retK, 0, 0) }(),
@@ -14390,6 +14688,7 @@ func xanVcVerifyDefunOnReqSts(d any, sig any, env0 any, reqSts any, g0 any, gCt 
 					alAt(g0, 9),
 					0,
 					alAt(g0, 11),
+					xanGeTparams(g0),
 				}
 				return xanLetOk(
 					(br(xanVcEvalProgn(alAt(d, 9), env0, stM, g1, retK)))(er(xanVcCheckEnsuresOnBrs(br, retK, ens, env0, gCt, nm, 0, 0))),
@@ -14750,7 +15049,9 @@ func xanUntypedSafetyBinds(bs any, bvars any, outBvars any, env any, outEnv any,
 		return alCons(true, alCons(outBvars, outEnv))
 	} else {
 		b := alHead(bs)
-		nm := alHead(b)
+		lp := xanLetLhsParts(alHead(b))
+		nm := alHead(lp)
+		ty := alTail(lp)
 		rhs := alHead(alTail(b))
 		curBv := func() any { if alTruthy(seqP) { return outBvars }; return bvars }()
 		curEnv := func() any { if alTruthy(seqP) { return outEnv }; return env }()
@@ -14758,9 +15059,29 @@ func xanUntypedSafetyBinds(bs any, bvars any, outBvars any, env any, outEnv any,
 			(r(xanUntypedSafetyExpr(rhs, curBv, curEnv, tsigs, vmap, sopmap, fnmap, ctx)))(),
 			func() any {
 				vi := xanUntypedConstVecInfo(rhs, curEnv)
+				want := func() any { if alTruthy(ty) { return xanTypeKind(ty, nil, nil, nil) }; return nil }()
+				got := func() any {
+					if (!(vi == nil)) {
+						return alHead(vi)
+					} else if stringp(rhs) {
+						return alSym("str")
+					} else if ((rhs == nil) || alEq(rhs, true)) {
+						return alSym("bool")
+					} else if alTruthy(xanUntypedIntConstExprP(rhs)) {
+						return alSym("int")
+					} else {
+						return nil
+					}
+				}()
 				nbv := alPut(outBvars, nm, true)
 				nenv := func() any { if (!(vi == nil)) { return alPut(outEnv, nm, vi) }; return alDel(outEnv, nm) }()
-				return xanUntypedSafetyBinds(alTail(bs), bvars, nbv, env, nenv, seqP, tsigs, vmap, sopmap, fnmap, ctx)
+				if (alTruthy(ty) &&
+					(!(alEq(want, alSym("any")) ||
+						(alTruthy(want) && alTruthy(got) && alTruthy(xanKindCompatP(got, want)))))) {
+					return alCons(nil, alCat("Cannot verify typed let binding ", alStr(nm), " in untyped ", ctx))
+				} else {
+					return xanUntypedSafetyBinds(alTail(bs), bvars, nbv, env, nenv, seqP, tsigs, vmap, sopmap, fnmap, ctx)
+				}
 			}(),
 		)
 	}
@@ -15930,8 +16251,9 @@ func xanVcProveDefunEquiv(d1 any, d2 any, sig any, smap any, dmap any, vmap any,
 	env0 := alAt(pv, 1)
 	pids := alAt(pv, 2)
 	adtPs := alAt(pv, 3)
-	gCt := []any{smap, dmap, vmap, fnmap, tsigs, cg, nil, pids, nil, adtPs, 0, sopmap}
-	gEq := []any{smap, dmap, vmap, fnmap, tsigs, cg, nil, pids, nil, adtPs, 4, sopmap}
+	tpBind := xanBindFnTparams(alAt(sig, 8), map[any]any{})
+	gCt := []any{smap, dmap, vmap, fnmap, tsigs, cg, nil, pids, nil, adtPs, 0, sopmap, tpBind}
+	gEq := []any{smap, dmap, vmap, fnmap, tsigs, cg, nil, pids, nil, adtPs, 4, sopmap, tpBind}
 	return xanLetOk(
 		(reqSts(xanVcAssumePreds(reqs, env0, []any{st1}, gCt)))(),
 		func() any { if (reqSts == nil) { return alCons(nil, alCat("Equivalence error in ", alStr(nm), ": requires precondition is unsatisfiable")) }; return xanVcProveEquivOnSts(body1, body2, env0, reqSts, gEq, retK, smap, dmap, nm, polyOk, 0, 0) }(),
@@ -17321,8 +17643,39 @@ func xanStR6SoundnessAndRegressions() any {
 	)
 }
 
-// Execute all 14 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
-// CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, R6 soundness/regressions).
+// Verify typed let/let*/par-let bindings (plain, !unique, with-arena, aliased, and module-qualified) and reject invalid let types.
+// !caps: (!io !try)
+func xanStTypedLets() any {
+	okSrc := alCat("(type Pos i64)\n", "(def (typed-id a) ((x a)) -> a (let (((y a) x)) y))\n", "(def typed-let-any () -> i64 (let (((unused any) (typed-id 1))) 0))\n", "(module tm\n", "  (export wrap-id Box)\n", "  (struct Box (v i64))\n", "  (def wrap-id ((n i64 (>= n 0))) -> (i64 (>= result 0))\n", "    (let (((a i64) n)) a)))\n", "(module tm2\n", "  (import tm)\n", "  (export gid gid-imp)\n", "  (struct a (x i64))\n", "  (def (gid a) ((v a)) -> a\n", "    (let (((y a) v)) y))\n", "  (def (gid-imp Box) ((v Box)) -> Box\n", "    (if t (let* (((y Box) v)) y) v)))\n", "(import tm)\n", "(import tm2)\n", "(def typed-let-mod-gen ((n i64)) -> (i64 (= result n))\n", "  (gid-imp (gid n)))\n", "(def typed-let-i64 ((n i64 (and (>= n 0) (<= n 1000)))) -> (i64 (>= result 1))\n", "  (let (((a Pos) (+ n 1)))\n", "    (let* (((b i64) (+ a 1)))\n", "      (par-let (((c i64) a) ((d i64) b))\n", "        (+ (wrap-id c) (- d b))))))\n", "(def arena-typed-let ((n i64 (and (>= n 1) (<= n 1024)))) -> (i64 (= result n))\n", "  (with-arena\n", "    (let* (((v0 !i64-vec) (i64-vec-make n 0))\n", "           ((v1 !i64-vec) (i64-vec-set v0 0 42)))\n", "      (i64-vec-len v1))))\n")
+	okR := xanVerifySource(okSrc)
+	badSrcs := []any{
+		"(def f () (let (((x i64) \"bad\")) 0))",
+		"(def f () -> i64 (let (((x i64) \"bad\")) 0))",
+		"(def f () -> i64 (let* (((x i64) 1) ((x str) x)) 0))",
+		"(def f () -> i64 (par-let (((x i64) 1) ((y str) 2)) x))",
+		"(def f ((n i64)) -> i64 (let (((x NoSuchType) n)) x))",
+		"(def f ((v (vec i64))) -> i64 (let (((x (!vec !vec)) v)) 0))",
+		"(def f ((n i64)) -> i64 (let (((x i64 extra) n)) x))",
+	}
+	badR := xanStAllRejected(badSrcs, 0)
+	ok := alAnd(alHead(okR), func() any { return alHead(badR) })
+	return xanStReport(
+		"typed-let-bindings",
+		ok,
+		func() any {
+			if alTruthy(ok) {
+				return alCat("typed let/let*/par-let/!unique/with-arena proved, invalid let types and RHS mismatches rejected=", alStr(alTail(badR)), "/", alStr(xanProperListLen(badSrcs)))
+			} else if (alHead(okR) == nil) {
+				return alCat("valid typed-let suite failed: ", alStr(alTail(okR)))
+			} else {
+				return alTail(badR)
+			}
+		}(),
+	)
+}
+
+// Execute all 15 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
+// CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, R6 soundness, typed let bindings).
 // !caps: (!io !try)
 func xanRunSelfTest() any {
 	t0 := sysTimeNs()
@@ -17340,6 +17693,7 @@ func xanRunSelfTest() any {
 	p12 := xanStTypesAuditSoundness()
 	p13 := xanStElseOrPatterns()
 	p14 := xanStR6SoundnessAndRegressions()
+	p15 := xanStTypedLets()
 	ok := alAnd(
 		p1,
 		func() any {
@@ -17373,7 +17727,12 @@ func xanRunSelfTest() any {
 																					return alAnd(
 																						p11,
 																						func() any {
-																							return alAnd(p12, func() any { return alAnd(p13, func() any { return p14 }) })
+																							return alAnd(
+																								p12,
+																								func() any {
+																									return alAnd(p13, func() any { return alAnd(p14, func() any { return p15 }) })
+																								},
+																							)
 																						},
 																					)
 																				},

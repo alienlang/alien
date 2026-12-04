@@ -4106,7 +4106,10 @@ def xa_acr_rt_abi_routines():
                             ]
                         ],
                         [sym("tc-store"), sym("root-stash"), sym("tl")],
-                        [sym("ret"), sym("hd")]
+                        [
+                            sym("ret"),
+                            [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hd")], 1]], 8]
+                        ]
                     ]
                 ]
             ],
@@ -4144,7 +4147,22 @@ def xa_acr_rt_abi_routines():
                                 [
                                     sym("hd"),
                                     sym("val"),
-                                    [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("st")], 1]], 8]
+                                    [
+                                        sym("load"),
+                                        sym("val"),
+                                        [
+                                            sym("i64->ptr"),
+                                            [
+                                                sym("-"),
+                                                [
+                                                    sym("val->i64"),
+                                                    [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("st")], 1]], 8]
+                                                ],
+                                                1
+                                            ]
+                                        ],
+                                        8
+                                    ]
                                 ],
                                 [
                                     sym("tl"),

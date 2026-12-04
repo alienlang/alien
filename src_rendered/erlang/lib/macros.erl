@@ -305,14 +305,17 @@ parse_adt_let(Arg1, Rest, DefC1, DefC2, Who) ->
     case (al_truthy(Hc) andalso
         (not (al_truthy(valid_fn_sym_p(C1)) andalso al_truthy(valid_fn_sym_p(C2))))) of
         true -> error((Who ++ ": invalid constructor pair " ++ format_sexp(Arg1)));
-        false -> case al_null(proper_list_p(Bnds)) of
-            true -> error((Who ++ ": bindings must be a proper list"));
-            false -> case al_null(proper_list_p(Body)) of
-                true -> error((Who ++ ": body must be a proper list"));
-                false -> case (Body =:= nil orelse Body =:= []) of
-                    true -> error((Who ++ ": expected body"));
-                    false -> _Ok = check_bnds_for(Bnds, Who),
-                    [C1, C2, Bnds, Body]
+        false -> case (al_truthy(Hc) andalso (string:lowercase(al_str(C1)) =:= string:lowercase(al_str(C2)))) of
+            true -> error((Who ++ ": constructor pair must be distinct " ++ format_sexp(Arg1)));
+            false -> case al_null(proper_list_p(Bnds)) of
+                true -> error((Who ++ ": bindings must be a proper list"));
+                false -> case al_null(proper_list_p(Body)) of
+                    true -> error((Who ++ ": body must be a proper list"));
+                    false -> case (Body =:= nil orelse Body =:= []) of
+                        true -> error((Who ++ ": expected body"));
+                        false -> _Ok = check_bnds_for(Bnds, Who),
+                        [C1, C2, Bnds, Body]
+                    end
                 end
             end
         end
@@ -436,7 +439,28 @@ valid_type_sym_p(S) ->
                                         case (not (al_at(Low, (N - 1)) == 47)) of
                                             true ->
                                                 case (al_at(Low, 0) == 33) of
-                                                    true -> (N > 1);
+                                                    true ->
+                                                        case (N > 1) of
+                                                            true ->
+                                                                begin
+                                                                    Base = al_sub(Low, 1, N),
+                                                                    P = al_try_parse_lisp(Base),
+                                                                    case (not (Base =:= "_")) of
+                                                                        true ->
+                                                                            case (not (al_at(Base, 0) == 47)) of
+                                                                                true ->
+                                                                                    case (al_at(P, 0) =:= ok) of
+                                                                                        true ->
+                                                                                            case (al_at(P, 1) =:= [al_sym(Base)]) of true -> valid_sym_p(al_sym(Base)); false -> nil end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end
+                                                                end;
+                                                            false -> nil
+                                                        end;
                                                     false -> valid_sym_p(S)
                                                 end;
                                             false -> nil
@@ -692,11 +716,17 @@ al_at(L, I) when is_list(L) ->
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
 
+al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
+al_try_parse_lisp(_) -> erlang:error(badarg).
+
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

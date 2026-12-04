@@ -40,6 +40,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
 
 export namespace macros {
   // export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
@@ -368,6 +372,8 @@ export namespace macros {
     const body = (al_truthy(hc) ? tail(rest) : rest);
     if ((al_truthy(hc) && (!(al_truthy(validFnSymP(c1)) && al_truthy(validFnSymP(c2)))))) {
       throw new Error((who + ": invalid constructor pair " + formatSexp(arg1)));
+    } else if ((al_truthy(hc) && al_equal(stringDowncase(String(c1)), stringDowncase(String(c2))))) {
+      throw new Error((who + ": constructor pair must be distinct " + formatSexp(arg1)));
     } else if ((properListP(bnds) === null)) {
       throw new Error((who + ": bindings must be a proper list"));
     } else if ((properListP(body) === null)) {
@@ -514,7 +520,31 @@ export namespace macros {
                     (!(al_at(low, 0n) === 47n))
                       ? (
                         (!(al_at(low, (n - 1n)) === 47n))
-                          ? ((al_at(low, 0n) === 33n) ? al_bool((n > 1n)) : validSymP(s))
+                          ? (
+                            (al_at(low, 0n) === 33n)
+                              ? (
+                                (n > 1n)
+                                  ? (() => {
+                                    const base = al_sub(low, 1n, n);
+                                    const p = tryParseLisp(base);
+                                    return (
+                                      (!(al_equal(base, "_")))
+                                        ? (
+                                          (!(al_at(base, 0n) === 47n))
+                                            ? (
+                                              al_eq(al_at(p, 0n), sym("ok"))
+                                                ? (al_equal(al_at(p, 1n), [stringToSymbol(base)]) ? validSymP(stringToSymbol(base)) : null)
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    );
+                                  })()
+                                  : null
+                              )
+                              : validSymP(s)
+                          )
                           : null
                       )
                       : null

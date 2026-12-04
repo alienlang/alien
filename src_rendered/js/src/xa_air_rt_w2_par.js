@@ -65,6 +65,7 @@ function xaAirRtW2pData() {
       [sym("data"), "rt_d_w2p_msg_unser", "string", "Unserializable message value\n"],
       [sym("data"), "rt_d_w2p_msg_clone_err", "string", "Thread spawn/pool error"],
       [sym("data"), "rt_d_w2p_msg_jit_spawn", "string", "spawn is not allowed inside xa-jit-call"],
+      [sym("data"), "rt_d_w2p_spawn_list", "string", "spawn: expected proper list, got "],
       [sym("data"), "rt_d_w2p_msg_net_err", "string", "Actor network error"],
       [sym("data"), "rt_d_w2p_msg_sb_fut", "string", "Cannot force pending future inside sandbox"],
       [
@@ -8299,6 +8300,15 @@ function xaAirRtW2pInternXlongRoutine() {
     [sym("attrs"), sym("noguard")],
     [
       sym("if"),
+      [sym("u>"), sym("n"), 1024n],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_w2p_sb_sym_cap"]
+      ]
+    ],
+    [
+      sym("if"),
       [sym("u<="), sym("n"), 24n],
       [
         sym("let*"),
@@ -8760,10 +8770,29 @@ function xaAirRtW2pSymRoutines() {
                       ],
                       [
                         sym("routine"),
+                        "rt_w2p_sb_sym_cap",
+                        null,
+                        sym("->"),
+                        [sym("val")],
+                        [sym("attrs"), sym("noguard"), sym("noreturn")],
+                        [sym("call-void"), "rt_sandbox_mem_err"],
+                        [sym("ret"), [null]]
+                      ],
+                      [
+                        sym("routine"),
                         "rt_w2p_s2sym_cold",
                         [[sym("s"), sym("val")], [sym("slen"), sym("i64")]],
                         sym("->"),
                         [sym("val")],
+                        [
+                          sym("if"),
+                          [sym("u>"), sym("slen"), 1024n],
+                          [
+                            sym("if"),
+                            [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+                            [sym("tailcall"), "rt_w2p_sb_sym_cap"]
+                          ]
+                        ],
                         [
                           sym("let*"),
                           [
@@ -15719,6 +15748,28 @@ function xaAirRtW2pActorRoutines() {
         [sym("!="), [sym("and"), [sym("val->i64"), sym("fn")], 7n], 4n],
         [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [null]]]
       ],
+      [
+        sym("let"),
+        [[sym("cur"), sym("i64"), [sym("val->i64"), sym("args")]]],
+        [
+          sym("while"),
+          [sym("=="), [sym("and"), sym("cur"), 7n], 1n],
+          [
+            sym("set!"),
+            sym("cur"),
+            [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1n]], 16n]]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("!="), sym("cur"), 7n],
+          [
+            sym("progn"),
+            [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_w2p_spawn_list"], sym("cur")],
+            [sym("ret"), [null]]
+          ]
+        ]
+      ],
       [sym("call-void"), "rt_w2p_reap_dead_threads"],
       [sym("call-void"), "rt_w2p_enter_multicore"],
       [sym("call"), "rt_b_string_to_symbol", [sym("data"), "rt_d_w2p_sym_ok"]],
@@ -16490,7 +16541,10 @@ function xaAirRtW2pActorRoutines() {
               ]
             ],
             [sym("tc-store"), sym("root-stash"), sym("tl")],
-            [sym("ret"), sym("hd")]
+            [
+              sym("ret"),
+              [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hd")], 1n]], 8n]
+            ]
           ]
         ]
       ],
@@ -16536,7 +16590,22 @@ function xaAirRtW2pActorRoutines() {
                 [
                   sym("hd"),
                   sym("val"),
-                  [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("st")], 1n]], 8n]
+                  [
+                    sym("load"),
+                    sym("val"),
+                    [
+                      sym("i64->ptr"),
+                      [
+                        sym("-"),
+                        [
+                          sym("val->i64"),
+                          [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("st")], 1n]], 8n]
+                        ],
+                        1n
+                      ]
+                    ],
+                    8n
+                  ]
                 ],
                 [
                   sym("tl"),
@@ -16638,6 +16707,15 @@ function xaAirRtW2pActorRoutines() {
             sym("while"),
             [sym("!="), sym("cur"), 7n],
             [sym("if"), [sym("!="), [sym("and"), sym("cur"), 7n], 1n], [sym("tailcall"), "rt_w2p_err_type_val"]],
+            [
+              sym("if"),
+              [
+                sym("!="),
+                [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1n]], 8n], 7n],
+                1n
+              ],
+              [sym("tailcall"), "rt_w2p_err_type_val"]
+            ],
             [sym("set!"), sym("cnt"), [sym("+"), sym("cnt"), 1n]],
             [sym("if"), [sym("u>"), sym("cnt"), 33554432n], [sym("tailcall"), "rt_w2p_err_type_val"]],
             [
