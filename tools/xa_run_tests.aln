@@ -203,12 +203,38 @@
       nil
       (xrt-filter-dir-files abs-dir rel-dir (sys-readdir abs-dir) pfx sfx excl nil))))
 
-;; Load runner environment variables in a single subprocess call and construct the immutable config map.
-(def xrt-build-config (argv0) (!fs-ro !exec)
-  (let* ((envm (sh/getenv-many
+;; Parse NUL-delimited /proc/self/environ into a map keeping only keys in want-set (zero forks).
+(def- xrt-parse-proc-env-loop ((buf str) (pos i64) (n i64) (want xrt-str-set) (acc (map str str))) -> (map str str)
+  (if (fx>= pos n)
+    acc
+    (let* ((nul (bytes-find-byte buf pos 0))
+           (end (if (fx< nul 0) n nul))
+           (eqp (bytes-find-byte buf pos 61)))
+      (if (and (fx> eqp pos) (fx< eqp end))
+        (let ((k (sub buf pos eqp)))
+          (if (has want k)
+            (xrt-parse-proc-env-loop buf (fx+ end 1) n want (put acc k (sub buf (fx+ eqp 1) end)))
+            (xrt-parse-proc-env-loop buf (fx+ end 1) n want acc)))
+        (xrt-parse-proc-env-loop buf (fx+ end 1) n want acc)))))
+
+;; Build a membership map from a list of environment variable names.
+(def- xrt-str-list-to-set ((xs xrt-str-list) (acc xrt-str-set)) -> xrt-str-set
+  (if (null xs) acc (xrt-str-list-to-set (cdr xs) (put acc (car xs) t))))
+
+;; Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many.
+(def- xrt-getenv-many ((names xrt-str-list)) -> (map str str) (!fs-ro !exec !try)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/environ")))))
+    (if (and (vecp r) (eq (at r 0) 'ok))
+      (let ((buf (at r 1)))
+        (xrt-parse-proc-env-loop buf 0 (len buf) (xrt-str-list-to-set names (make-map)) (make-map)))
+      (sh/getenv-many names))))
+
+;; Load runner environment variables without forking when procfs is available and construct the immutable config map.
+(def xrt-build-config (argv0) (!fs-ro !exec !try)
+  (let* ((envm (xrt-getenv-many
                  (list "HOME" "PATH" "ALIEN_TEST_JOBS" "ALIEN_DEPS_DONE"
                        "CC" "MAKE" "FULL_A64_COMPILER" "ALIEN_REPO_ROOT"
-                       "ALIEN_SCRIPT_PATH")))
+                       "ALIEN_SCRIPT_PATH" "OMP_NUM_THREADS" "OMP_THREAD_LIMIT")))
          (cur (sys-getcwd))
          (home (if (has envm "HOME") (get envm "HOME") ""))
          (base-path (if (has envm "PATH") (get envm "PATH") "/usr/bin:/bin"))
@@ -228,6 +254,8 @@
                          (fx> (len (get envm "ALIEN_DEPS_DONE")) 0)))
          (has-env-jobs (has envm "ALIEN_TEST_JOBS"))
          (env-jobs (if has-env-jobs (get envm "ALIEN_TEST_JOBS") nil))
+         (has-omp-env (or (and (has envm "OMP_NUM_THREADS") (fx> (len (get envm "OMP_NUM_THREADS")) 0))
+                          (and (has envm "OMP_THREAD_LIMIT") (fx> (len (get envm "OMP_THREAD_LIMIT")) 0))))
          (need-cd (not (equal cur repo))))
     (map "repo" repo
          "cwd" cur
@@ -241,7 +269,8 @@
          "full-a64" full-a64
          "deps-done" deps-done
          "has-env-jobs" has-env-jobs
-         "env-jobs" env-jobs)))
+         "env-jobs" env-jobs
+         "has-omp-env" has-omp-env)))
 
 ;;; ============================================================================
 ;;; Section 2: CLI Option Parsing & Strict Jobs Validation
@@ -315,13 +344,105 @@
      (cli/err (cat "ERROR: unsupported syntax '" (car args) "' (use space-separated --gc-size N / --gc-thresh N)")))
     (t (xrt-check-raw-gc-eq (cdr args)))))
 
-;; Auto-detect default parallel job count via exp.sh/nproc clamped to 1..8.
-(def xrt-detect-jobs () (!fs-ro !exec)
-  (let ((n (sh/nproc)))
+;; Parse comma-separated strictly ascending Linux CPU range tokens (e.g. "0,2-3") into inclusive (lo . hi) pairs, or nil on invalid syntax.
+(def- xrt-parse-cpu-range-list ((parts xrt-str-list) (prev-hi i64) (acc (list (pair i64 i64)))) -> (? (list (pair i64 i64)))
+  (if (null parts)
+    (if (null acc) nil (reverse acc))
+    (let* ((seg (s/trim (car parts)))
+           (dash (s/index-of seg "-")))
+      (cond
+        ((fx= (len seg) 0) nil)
+        ((fx< dash 0)
+         (if (s/digits-p seg)
+           (let ((v (string-to-number seg)))
+             (if (and (>= v 0) (<= v 65536) (> v prev-hi))
+               (xrt-parse-cpu-range-list (cdr parts) v (cons (cons v v) acc))
+               nil))
+           nil))
+        (t
+         (let ((lo-s (sub seg 0 dash))
+               (hi-s (sub seg (fx+ dash 1) (len seg))))
+           (if (and (fx> (len lo-s) 0) (fx> (len hi-s) 0) (s/digits-p lo-s) (s/digits-p hi-s))
+             (let ((lo (string-to-number lo-s))
+                   (hi (string-to-number hi-s)))
+               (if (and (>= lo 0) (>= hi lo) (<= hi 65536) (> lo prev-hi))
+                 (xrt-parse-cpu-range-list (cdr parts) hi (cons (cons lo hi) acc))
+                 nil))
+             nil)))))))
+
+;; Sum the number of CPUs covered by a list of inclusive (lo . hi) ranges.
+(def- xrt-sum-cpu-ranges ((rs (list (pair i64 i64))) (acc i64)) -> i64
+  (if (null rs)
+    acc
+    (let ((r (car rs)))
+      (xrt-sum-cpu-ranges (cdr rs) (fx+ acc (fx+ (fx- (cdr r) (car r)) 1))))))
+
+;; Count CPUs in the intersection of two sorted disjoint inclusive (lo . hi) range lists in O(|a| + |b|).
+(def- xrt-intersect-cpu-ranges ((a (list (pair i64 i64))) (b (list (pair i64 i64))) (acc i64)) -> i64
+  (if (or (null a) (null b))
+    acc
+    (let* ((ra (car a))
+           (rb (car b))
+           (alo (car ra))
+           (ahi (cdr ra))
+           (blo (car rb))
+           (bhi (cdr rb))
+           (lo (if (fx> alo blo) alo blo))
+           (hi (if (fx< ahi bhi) ahi bhi))
+           (add (if (fx<= lo hi) (fx+ (fx- hi lo) 1) 0)))
+      (if (fx<= ahi bhi)
+        (xrt-intersect-cpu-ranges (cdr a) b (fx+ acc add))
+        (xrt-intersect-cpu-ranges a (cdr b) (fx+ acc add))))))
+
+;; Extract the trimmed Cpus_allowed_list value from /proc/self/status text, or nil.
+(def- xrt-extract-cpus-allowed ((txt str)) -> (? str)
+  (let* ((key "\nCpus_allowed_list:")
+         (klen (len key))
+         (p0 (if (s/starts-with txt "Cpus_allowed_list:")
+               18
+               (let ((hit (string-find txt key 0)))
+                 (if (fx< hit 0) -1 (fx+ hit klen))))))
+    (if (fx< p0 0)
+      nil
+      (let* ((nl (bytes-find-byte txt p0 10))
+             (end (if (fx< nl 0) (len txt) nl))
+             (val (s/trim (sub txt p0 end))))
+        (if (fx> (len val) 0) val nil)))))
+
+;; Count effective affinity-allowed online CPUs via /proc/self/status Cpus_allowed_list intersected with sysfs online, or -1 if unavailable.
+(def- xrt-detect-affinity-cpus () -> i64 (!fs-ro !try)
+  (let ((rs (xa-try (lambda () -> str (read-file "/proc/self/status")))))
+    (if (not (and (vecp rs) (eq (at rs 0) 'ok)))
+      -1
+      (let ((allowed-s (xrt-extract-cpus-allowed (at rs 1))))
+        (if (null allowed-s)
+          -1
+          (let ((allowed (xrt-parse-cpu-range-list (s/split-char allowed-s ",") -1 nil)))
+            (if (null allowed)
+              -1
+              (let* ((ro (xa-try (lambda () -> str (read-file "/sys/devices/system/cpu/online"))))
+                     (online (if (and (vecp ro) (eq (at ro 0) 'ok))
+                               (let ((ot (s/trim (at ro 1))))
+                                 (if (fx> (len ot) 0)
+                                   (xrt-parse-cpu-range-list (s/split-char ot ",") -1 nil)
+                                   nil))
+                               nil)))
+                (if (not (null online))
+                  (xrt-intersect-cpu-ranges allowed online 0)
+                  (xrt-sum-cpu-ranges allowed 0))))))))))
+
+;; Auto-detect default parallel job count honoring process CPU affinity (taskset/cpuset) and OMP_* env vars, clamped to 1..8.
+(def- xrt-detect-jobs-with ((has-omp-env bool)) -> i64 (!fs-ro !exec !try)
+  (let* ((fast-n (if has-omp-env -1 (xrt-detect-affinity-cpus)))
+         (n (if (fx> fast-n 0) fast-n (sh/nproc))))
     (cond
       ((< n 1) 4)
       ((> n 8) 8)
       (t n))))
+
+;; Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8.
+(def xrt-detect-jobs () (!fs-ro !exec !try)
+  (xrt-detect-jobs-with nil))
 
 ;; Clamp a parallel worker count to the 1..16 range accepted by Alien tool --jobs flags.
 (def xrt-cap16 (n)
@@ -649,21 +770,78 @@
               (sub ln nm-start nm-end)
               nil)))))))
 
-;; Collect all column-0 top-level definition names from a list of source lines into acc.
-(def xrt-collect-def-names-lines ((lines xrt-str-list) (acc xrt-str-list)) -> xrt-str-list
-  (if (null lines)
-    acc
-    (let ((nm (xrt-extract-def-name (car lines))))
-      (xrt-collect-def-names-lines (cdr lines) (if (null nm) acc (cons nm acc))))))
+;; Test whether byte c ends a bare atom for the builtin reader (xa-std-is-delim: tab, LF, CR, space, `"`, `'`, `(`,
+;; `)`, `,`, `;`, backtick), so the duplicate-definition scanner opens literals exactly where parse-lisp does.
+(def xrt-reader-delim-p ((c i64)) -> bool
+  (or (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 32) (fx= c 34) (fx= c 39)
+      (fx= c 40) (fx= c 41) (fx= c 44) (fx= c 59) (fx= c 96)))
 
-;; Collect all column-0 top-level definition names across a list of repo-relative files via pure read-file.
-(def xrt-collect-def-names-files ((root-dir str) (rel-files xrt-str-list) (acc xrt-str-list)) -> xrt-str-list !fs-ro
+;; Test whether ln[i] exists and is byte b.
+(def xrt-byte-at-p ((ln str) (i i64) (n i64) (b i64)) -> bool
+  (and (fx< i n) (fx= (at ln i) b)))
+
+;; Advance the reader's lexical state over ln[i..n): 0 = code, 34 = inside a "string", 124 = inside a |symbol| (both
+;; span lines; a backslash escapes one byte). `at-tok` marks a token start, the only place `|` opens a symbol.
+(def xrt-lex-line-state ((ln str) (i i64) (n i64) (st i64) (at-tok bool)) -> i64
+  (if (fx>= i n)
+    st
+    (let ((c (at ln i)))
+      (cond
+        ((not (fx= st 0))
+         (cond
+           ((fx= c 92) (xrt-lex-line-state ln (fx+ i 2) n st nil))
+           ((fx= c st) (xrt-lex-line-state ln (fx+ i 1) n 0 t))
+           (t (xrt-lex-line-state ln (fx+ i 1) n st nil))))
+        ((not at-tok)
+         (if (xrt-reader-delim-p c)
+           (xrt-lex-line-state ln i n 0 t)
+           (xrt-lex-line-state ln (fx+ i 1) n 0 nil)))
+        ((fx= c 59) 0)
+        ((or (fx= c 34) (fx= c 124)) (xrt-lex-line-state ln (fx+ i 1) n c nil))
+        ((or (and (fx= c 44) (xrt-byte-at-p ln (fx+ i 1) n 64))
+             (and (fx= c 35) (xrt-byte-at-p ln (fx+ i 1) n 40)))
+         (xrt-lex-line-state ln (fx+ i 2) n 0 t))
+        ((xrt-reader-delim-p c) (xrt-lex-line-state ln (fx+ i 1) n 0 t))
+        (t (xrt-lex-line-state ln (fx+ i 1) n 0 nil))))))
+
+;; Return the lexical state after one whole line, skipping the byte walk when no byte can change it.
+(def xrt-line-end-state ((ln str) (st i64)) -> i64
+  (cond
+    ((fx= st 0)
+     (if (and (fx< (bytes-find-byte ln 0 34) 0) (fx< (bytes-find-byte ln 0 124) 0))
+       0
+       (xrt-lex-line-state ln 0 (len ln) 0 t)))
+    ((and (fx< (bytes-find-byte ln 0 st) 0) (fx< (bytes-find-byte ln 0 92) 0)) st)
+    (t (xrt-lex-line-state ln 0 (len ln) st nil))))
+
+;; Collect column-0 definition names from lines that start outside every multi-line string or |symbol| literal
+;; (embedded source payloads hold column-0 `(defun ...` text), returning (values names state-at-EOF).
+(def xrt-collect-def-names-lines ((lines xrt-str-list) (st i64) (acc xrt-str-list)) -> (values xrt-str-list i64)
+  (if (null lines)
+    (values acc st)
+    (let* ((ln (car lines))
+           (nm (if (fx= st 0) (xrt-extract-def-name ln) nil)))
+      (xrt-collect-def-names-lines (cdr lines) (xrt-line-end-state ln st) (if (null nm) acc (cons nm acc))))))
+
+;; Drop a line-0 `#!` shebang, which the builtin reader skips as a comment.
+(def xrt-drop-shebang ((lines xrt-str-list)) -> xrt-str-list
+  (if (and (not (null lines)) (s/starts-with (car lines) "#!")) (cdr lines) lines))
+
+;; Collect column-0 definition names across repo-relative files via pure read-file, returning (values names bad)
+;; where bad lists the files that end inside a string or |symbol| literal (their line states cannot be trusted).
+(def xrt-collect-def-names-files ((root-dir str) (rel-files xrt-str-list) (acc xrt-str-list) (bad xrt-str-list)) -> (values xrt-str-list xrt-str-list) !fs-ro
   (if (null rel-files)
-    acc
-    (let* ((full (sh/path-join root-dir (car rel-files)))
-           (src (if (sh/file-p full) (read-file full) ""))
-           (acc2 (xrt-collect-def-names-lines (s/split-lines src) acc)))
-      (xrt-collect-def-names-files root-dir (cdr rel-files) acc2))))
+    (values acc bad)
+    (let* ((rel (car rel-files))
+           (full (sh/path-join root-dir rel))
+           (src (if (sh/file-p full) (read-file full) "")))
+      (bind ((acc2 xrt-str-list) (st i64)) (xrt-collect-def-names-lines (xrt-drop-shebang (s/split-lines src)) 0 acc)
+        (xrt-collect-def-names-files root-dir (cdr rel-files) acc2 (if (fx= st 0) bad (cons rel bad)))))))
+
+;; Format the failure for files whose source ends inside a string or |symbol| literal.
+(def xrt-unterminated-msg ((files xrt-str-list)) -> str
+  (cat "unterminated string or |symbol| literal (duplicate-definition scan cannot trust its line state) in:\n"
+       (string-join (reverse files) "\n") "\n"))
 
 ;; Scan a sorted list of strings and return sorted unique names that appear at least twice (excluding whitelist).
 (def xrt-find-sorted-dups ((xs xrt-str-list) (prev (? str)) (prev-dup bool) (allow xrt-str-list) (acc xrt-str-list)) -> xrt-str-list
@@ -682,32 +860,34 @@
 (def xrt-dup-names-only ((names xrt-str-list)) -> xrt-str-list
   (xrt-find-sorted-dups (s/sort-strings names) nil nil (xrt-dup-defs-allow) nil))
 
-;; Check each tools/*.aln file individually for duplicate top-level definitions.
+;; Check each tools/*.aln file individually for duplicate top-level definitions and unterminated literals.
 (def xrt-dup-defs-tools-loop ((root-dir str) (files xrt-str-list) (out-rev xrt-str-list) (fail-p bool)) -> (values bool xrt-str-list) !fs-ro
   (if (null files)
     (values fail-p out-rev)
-    (let* ((rel (car files))
-           (names (xrt-collect-def-names-files root-dir (list rel) nil))
-           (dups (xrt-dup-names-only names)))
-      (if (null dups)
-        (xrt-dup-defs-tools-loop root-dir (cdr files) out-rev fail-p)
-        (let ((msg (cat "duplicate top-level definition in " rel ":\n" (string-join dups "\n") "\n")))
-          (xrt-dup-defs-tools-loop root-dir (cdr files) (cons msg out-rev) t))))))
+    (let ((rel (car files)))
+      (bind ((names xrt-str-list) (bad xrt-str-list)) (xrt-collect-def-names-files root-dir (list rel) nil nil)
+        (let* ((dups (xrt-dup-names-only names))
+               (out1 (if (null bad) out-rev (cons (xrt-unterminated-msg bad) out-rev)))
+               (out2 (if (null dups)
+                       out1
+                       (cons (cat "duplicate top-level definition in " rel ":\n" (string-join dups "\n") "\n") out1))))
+          (xrt-dup-defs-tools-loop root-dir (cdr files) out2 (or fail-p (not (null bad)) (not (null dups)))))))))
 
 ;; Check tools/*.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs.
 (def xrt-dup-defs-check ((root-dir str)) -> xrt-cmd-res !fs-ro
   (let* ((tool-files (xrt-list-matching-files root-dir "tools" "" ".aln" nil))
          (src-files (xrt-list-matching-files root-dir "src" "xa_" ".aln" "xa_compiler_all.aln")))
     (bind ((fail1 bool) (out1 xrt-str-list)) (xrt-dup-defs-tools-loop root-dir tool-files nil nil)
-      (let* ((src-names (xrt-collect-def-names-files root-dir src-files nil))
-             (src-dups (xrt-dup-names-only src-names))
-             (fail2 (or fail1 (not (null src-dups))))
-             (out2 (if (null src-dups)
-                     out1
-                     (cons (cat "duplicate top-level definition across src/xa_*.aln:\n"
-                                (string-join src-dups "\n") "\n")
-                           out1))))
-        (vec (if fail2 1 0) (bytes-concat (reverse out2)) "")))))
+      (bind ((src-names xrt-str-list) (src-bad xrt-str-list)) (xrt-collect-def-names-files root-dir src-files nil nil)
+        (let* ((src-dups (xrt-dup-names-only src-names))
+               (out1b (if (null src-bad) out1 (cons (xrt-unterminated-msg src-bad) out1)))
+               (fail2 (or fail1 (not (null src-bad)) (not (null src-dups))))
+               (out2 (if (null src-dups)
+                       out1b
+                       (cons (cat "duplicate top-level definition across src/xa_*.aln:\n"
+                                  (string-join src-dups "\n") "\n")
+                             out1b))))
+          (vec (if fail2 1 0) (bytes-concat (reverse out2)) ""))))))
 
 ;; Scan one line of bootstrap/stage0_vm.c for every `reg_builtin(vm, "<nonempty>"` registration.
 (def xrt-scan-vm-builtins-line (ln pos n have)
@@ -1410,17 +1590,50 @@
     ((> n 64) 64)
     (t n)))
 
-;; Execute a wave of jobs using the monitored OS-thread actor pool and record results in submission order.
+;; Identify known multi-second Wave 1 and example jobs so LPT scheduling dispatches them first to minimize straggler tails.
+(def- xrt-heavy-job-p ((label str)) -> bool
+  (or (equal label "air-m6-selfhost")
+      (equal label "air-m4b-selftest")
+      (equal label "air-m5b-selftest")
+      (equal label "alien-fmt --check")
+      (equal label "alien-ir-verify --self-test")
+      (equal label "cli-flag-handling")
+      (equal label "air-m3-selftest")
+      (equal label "air-m4b-jit-selftest")
+      (equal label "air-m6-features")
+      (equal label "alien-s-selftest")
+      (equal label "alien-s-num-selftest")
+      (equal label "sync-doc-links --check")
+      (equal label "stage0_vm --self-test")
+      (equal label "alien-opt --self-test")
+      (equal label "alien-render --self-test")
+      (equal label "alien-verify --self-test")
+      (equal label "example: remote_jit_tcp.aln")
+      (equal label "example: macros_demo.aln")
+      (equal label "example: tcp_actors.aln")))
+
+;; Partition indexed wave items into heavy-first LPT dispatch order while keeping original 0-based indices for deterministic replay.
+(def- xrt-prioritize-items ((items (list xrt-idx-job)) (heavy (list xrt-idx-job)) (light (list xrt-idx-job))) -> (list xrt-idx-job)
+  (if (null items)
+    (append (reverse heavy) (reverse light))
+    (let* ((it (car items))
+           (lbl (at (at it 1) 1)))
+      (if (xrt-heavy-job-p lbl)
+        (xrt-prioritize-items (cdr items) (cons it heavy) light)
+        (xrt-prioritize-items (cdr items) heavy (cons it light))))))
+
+;; Execute a wave of jobs using the monitored OS-thread actor pool with LPT dispatch and deterministic submission-order replay.
 (def xrt-run-wave-actors ((st xrt-state) max-jobs (jobs (list xrt-job))) -> xrt-state (!io !fs !exec !actors !try)
   (if (null jobs)
     st
     (let ((mj (xrt-clamp-wave-jobs max-jobs)))
       (bind ((total i64) (items (list xrt-idx-job))) (xrt-index-jobs jobs 0 nil)
-        (let* ((nw (if (fx< mj total) mj total))
+        (let* ((dispatch-items (xrt-prioritize-items items nil nil))
+               (nw (if (fx< mj total) mj total))
                (pids (xrt-spawn-workers (self) nw nil))
                (live0 (xrt-init-live pids (make-map))))
           (bind ((rem (list xrt-idx-job)) (pend i64) (active xrt-active-map))
-            (xrt-dispatch-init pids items 0 (make-map))
+            (xrt-dispatch-init pids dispatch-items 0 (make-map))
             (bind ((res-map xrt-res-map) (live-rem xrt-pid-set))
               (xrt-wave-coord-loop rem pend (make-map) active live0)
               (let ((_drain (xrt-drain-downs live-rem)))
@@ -1592,12 +1805,14 @@
       (xrt-cmd-job "sync-doc-links --check" ""
         (xrt-aln-script repo "scripts/sync-doc-links.aln" (list "--check")) env-s wd nil))))
 
-;; Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie.
-(def xrt-wave2-jobs (cfg test-config sub-jobs lean-log) !fs-ro
+;; Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
+(def xrt-wave2-jobs (cfg test-config test-jobs lean-jobs fuzz-jobs lean-log) !fs-ro
   (let* ((repo (get cfg "repo"))
          (wd (if (get cfg "need-cd") repo nil))
          (script-path (get cfg "script-path"))
-         (sj-str (str (xrt-cap16 sub-jobs)))
+         (tj-str (str (xrt-cap16 test-jobs)))
+         (lj-str (str (xrt-cap16 lean-jobs)))
+         (fj-str (str (xrt-cap16 fuzz-jobs)))
          (env-s (list (cons "PATH" script-path)))
          (env-test (list (cons "PATH" script-path)
                          (cons "XDG_CONFIG_HOME" test-config)
@@ -1605,16 +1820,16 @@
                          (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24)))))
     (list
       (xrt-cmd-job "alien-test" ""
-        (list "build/alien-test" "--jobs" sj-str "--dir" "src"
+        (list "build/alien-test" "--jobs" tj-str "--dir" "src"
               "--compiler" "build/alien-compiler" "--eval" "build/alien-eval"
               "--linker" "build/alien-link" "--cli" "build/alien")
         env-test wd nil)
       (xrt-cmd-job "alien-lean --self-test" lean-log
-        (list "build/alien-lean" "--self-test" "--jobs" sj-str) env-s wd nil)
+        (list "build/alien-lean" "--self-test" "--jobs" lj-str) env-s wd nil)
       (xrt-cmd-job "alien-fuzz --self-test --ir-verify" ""
-        (list "build/alien-fuzz" "--self-test" "--ir-verify" "--jobs" sj-str) env-s wd nil))))
+        (list "build/alien-fuzz" "--self-test" "--ir-verify" "--jobs" fj-str) env-s wd nil))))
 
-;; Run Wave 1 and Wave 2 test suites with CPU partitioning, returning updated runner state.
+;; Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
 (def xrt-do-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
   (let ((test-config (sh/mktemp-dir "alien-tcfg")))
     (if (null test-config)
@@ -1624,42 +1839,51 @@
                     (xrt-run-wave st jobs w1)
                     (xrt-run-serial-list st w1)))
              (st2 (cond
+                    ((>= jobs 6)
+                     (let* ((q (/ jobs 4))
+                            (lj (if (< q 2) 2 q))
+                            (fj lj)
+                            (r (- jobs (+ lj fj)))
+                            (tj (if (< r 2) 2 r)))
+                       (xrt-run-wave st1 3 (xrt-wave2-jobs cfg test-config tj lj fj lean-log))))
                     ((>= jobs 4)
-                     (xrt-run-wave st1 2 (xrt-wave2-jobs cfg test-config (/ jobs 2) lean-log)))
+                     (let ((sj (/ jobs 2)))
+                       (xrt-run-wave st1 2 (xrt-wave2-jobs cfg test-config sj sj sj lean-log))))
                     ((>= jobs 2)
-                     (xrt-run-wave st1 1 (xrt-wave2-jobs cfg test-config jobs lean-log)))
+                     (xrt-run-wave st1 1 (xrt-wave2-jobs cfg test-config jobs jobs jobs lean-log)))
                     (t
-                     (xrt-run-serial-list st1 (xrt-wave2-jobs cfg test-config 1 lean-log))))))
+                     (xrt-run-serial-list st1 (xrt-wave2-jobs cfg test-config 1 1 1 lean-log))))))
         (progn
           (sh/rm-rf test-config)
           st2)))))
 
-;; Build and execute the six showcase jobs inside a caller-owned private run directory.
-(def xrt-run-examples-work (st cfg work) (!io !fs !exec !try)
+;; Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+(def xrt-run-examples-work (st cfg work jobs) (!io !fs !exec !actors !try)
   (let* ((repo (get cfg "repo"))
          (need-cd (get cfg "need-cd"))
          (wd (if need-cd repo nil))
          (script-path (get cfg "script-path"))
          (env-s (list (cons "PATH" script-path)))
-         (jobs (list
-                 (xrt-cmd-job "example: hello_pure.aln" ""
-                   (list "build/alien" "--file" "examples/hello_pure.aln" "--run" "demo") env-s wd nil)
-                 (xrt-cmd-job "example: macros_demo.aln" ""
-                   (list "build/alien" "--lib-dir" "lib" "--file" "examples/macros_demo.aln" "--run" "demo")
-                   env-s wd nil)
-                 (xrt-cmd-job "example: multicore_actors.aln" ""
-                   (list "build/alien" "--file" "examples/multicore_actors.aln" "--run" "demo") env-s wd nil)
-                 (xrt-mk-job 'ex-remote-jit "example: remote_jit_tcp.aln" "" (vec repo need-cd script-path work))
-                 (xrt-mk-job 'ex-tcp-actors "example: tcp_actors.aln" "" (vec repo need-cd script-path work)))))
-    (xrt-run-serial-list st jobs)))
-
+         (ex-jobs (list
+                    (xrt-cmd-job "example: hello_pure.aln" ""
+                      (list "build/alien" "--file" "examples/hello_pure.aln" "--run" "demo") env-s wd nil)
+                    (xrt-cmd-job "example: macros_demo.aln" ""
+                      (list "build/alien" "--lib-dir" "lib" "--file" "examples/macros_demo.aln" "--run" "demo")
+                      env-s wd nil)
+                    (xrt-cmd-job "example: multicore_actors.aln" ""
+                      (list "build/alien" "--file" "examples/multicore_actors.aln" "--run" "demo") env-s wd nil)
+                    (xrt-mk-job 'ex-remote-jit "example: remote_jit_tcp.aln" "" (vec repo need-cd script-path work))
+                    (xrt-mk-job 'ex-tcp-actors "example: tcp_actors.aln" "" (vec repo need-cd script-path work)))))
+    (if (> jobs 1)
+      (xrt-run-wave st jobs ex-jobs)
+      (xrt-run-serial-list st ex-jobs))))
 
 ;; Clean example binaries on both passing and failing steps, keeping concurrent runs independent.
-(def xrt-do-examples-body (st cfg) (!io !fs !exec !try)
+(def xrt-do-examples-body (st cfg jobs) (!io !fs !exec !actors !try)
   (let ((work (sh/mktemp-dir "alien-examples")))
     (if (null work)
       (xrt-record-step st "examples workspace" "failed to create temp dir" 1 "" "")
-      (let ((out (xrt-run-examples-work st cfg work)))
+      (let ((out (xrt-run-examples-work st cfg work jobs)))
         (if (sh/rm-rf work)
           out
           (xrt-record-step out "examples workspace" (cat "could not clean " work) 1 "" ""))))))
@@ -1731,12 +1955,12 @@
       (let ((st (xrt-do-test-body (xrt-new-state nil) cfg jobs "" "")))
         (car (xrt-summary st))))))
 
-;; Run the `examples` command: deps preflight, all 6 examples, and summary.
-(def xrt-cmd-examples (cfg) (!io !fs !exec !try)
+;; Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary.
+(def xrt-cmd-examples (cfg jobs) (!io !fs !exec !actors !try)
   (let ((drc (xrt-ensure-deps cfg)))
     (if (not (fx= drc 0))
       drc
-      (let ((st (xrt-do-examples-body (xrt-new-state nil) cfg)))
+      (let ((st (xrt-do-examples-body (xrt-new-state nil) cfg jobs)))
         (car (xrt-summary st))))))
 
 ;; Run the `verify` command: deps preflight, bench/verify/run_verify, and summary.
@@ -1762,7 +1986,7 @@
           (let* ((lean-log (sh/path-join vdir "alien_lean_selftest.log"))
                  (irv-log (sh/path-join vdir "alien_ir_verify_selftest.log"))
                  (st1 (xrt-do-test-body (xrt-new-state nil) cfg jobs lean-log irv-log))
-                 (st2 (xrt-do-examples-body st1 cfg))
+                 (st2 (xrt-do-examples-body st1 cfg jobs))
                  (vargs1 (if (xrt-lean-log-reusable-p lean-log)
                            (list "--lean-selftest-log" lean-log)
                            nil))
@@ -1939,6 +2163,32 @@
              (_w7b (write-file (sh/path-join dd-src "xa_b.aln") "(def (q a) ((x a)) -> a x)\n"))
              (dd3b (xrt-dup-defs-check dd-root))
              (f14 (xrt-st-check (not (fx= (at dd3b 0) 0)) "case3b dup_defs_check missed a generic cross-module repeat in src/" f14a))
+             ;; Case 3c: column-0 `(def`/`(defun` text inside multi-line string and |symbol| literals (embedded stdlib
+             ;; payloads) is not a definition; escaped quotes and a quote inside a `;` comment keep the reader state
+             (_w7c (write-file (sh/path-join dd-src "xa_b.aln") "(def r () 2)\n"))
+             (dd-embed (cat ";; payload whose column-0 lines are string bytes\n"
+                            "(def xa-c-embed () -> str\n"
+                            "  \"(def q () 1)\n"
+                            "(defun r () \\\"x\\\")\n"
+                            "(def s () \\\"(\\\")\")\n"
+                            ";; |bar| in a comment: \"quote\n"
+                            "(def xa-c-sym () '|a\n"
+                            "(def q () 2)|)\n"
+                            "(def xa-c-after () 1)\n"))
+             (_w7d (write-file (sh/path-join dd-src "xa_c.aln") dd-embed))
+             (dd3c (xrt-dup-defs-check dd-root))
+             (f14c (xrt-st-check (fx= (at dd3c 0) 0) "case3c dup_defs_check counted text inside a multi-line literal" f14))
+             ;; Case 3d: a real repeat after the literals is still caught (the scanner left the string state)
+             (_w7e (write-file (sh/path-join dd-src "xa_c.aln") (cat dd-embed "(def q () 9)\n")))
+             (dd3d (xrt-dup-defs-check dd-root))
+             (f14d (xrt-st-check (and (not (fx= (at dd3d 0) 0)) (s/contains (at dd3d 1) "\nq\n"))
+                                 "case3d dup_defs_check missed a repeat after a multi-line literal" f14c))
+             ;; Case 3e: a file ending inside a string literal fails loudly instead of hiding its definitions
+             (_w7f (write-file (sh/path-join dd-src "xa_c.aln") "(def xa-c-bad () \"never closed\n(def q () 1)\n"))
+             (dd3e (xrt-dup-defs-check dd-root))
+             (f14e (xrt-st-check (and (not (fx= (at dd3e 0) 0)) (s/contains (at dd3e 1) "unterminated string"))
+                                 "case3e dup_defs_check accepted a file that ends inside a string literal" f14d))
+             (_w7g (write-file (sh/path-join dd-src "xa_c.aln") dd-embed))
              ;; Case 4: parallel wave (max 2 concurrent, 4 jobs -> throttling + sleep skew + order + LOG_SAVE_PATH)
              (p4-log (sh/path-join tdir "p4.log"))
              (s4a (xrt-run-wave (xrt-new-state t) 2
@@ -1952,7 +2202,7 @@
              (i4b (xrt-line-index l4 ">>> fake-p2" 0))
              (i4c (xrt-line-index l4 ">>> fake-p3" 0))
              (i4d (xrt-line-index l4 ">>> fake-p4" 0))
-             (f15 (xrt-st-check (xrt-has-pass-dur-line-p l4 "fake-p1") "case4 wave clean PASS" f14))
+             (f15 (xrt-st-check (xrt-has-pass-dur-line-p l4 "fake-p1") "case4 wave clean PASS" f14e))
              (f16 (xrt-st-check (xrt-has-prefix-line-p l4 "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump") "case4 wave ir skip" f15))
              (f17 (xrt-st-check (xrt-has-prefix-line-p l4 "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node") "case4 wave two skips" f16))
              (f18 (xrt-st-check (xrt-has-pass-dur-line-p l4 "fake-p4") "case4 wave throttled 4th job" f17))
@@ -2103,7 +2353,7 @@
                                   (jobs-res (cond
                                               ((not (null cli-jobs)) (xrt-validate-jobs cli-jobs))
                                               ((get cfg "has-env-jobs") (xrt-validate-jobs (get cfg "env-jobs")))
-                                              (t (cli/ok (xrt-detect-jobs))))))
+                                              (t (cli/ok (xrt-detect-jobs-with (get cfg "has-omp-env")))))))
                              (if (not (cli/ok-p jobs-res))
                                (progn
                                  (print-err (cdr jobs-res))
@@ -2113,7 +2363,7 @@
                                    ((equal cmd "deps") (xrt-run-deps (get cfg "repo") (get cfg "aug-path")))
                                    ((equal cmd "summary-selftest") (xrt-cmd-summary-selftest cfg))
                                    ((equal cmd "test") (xrt-cmd-test cfg jobs))
-                                   ((equal cmd "examples") (xrt-cmd-examples cfg))
+                                   ((equal cmd "examples") (xrt-cmd-examples cfg jobs))
                                    ((equal cmd "verify") (xrt-cmd-verify cfg))
                                    ((equal cmd "all") (xrt-cmd-all cfg jobs))
                                    ((equal cmd "fuzz") (xrt-cmd-fuzz cfg jobs))

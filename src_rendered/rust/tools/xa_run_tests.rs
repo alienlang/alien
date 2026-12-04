@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 76 effectful]
+// [Alien pure view (rust) | 152 fns, 0 structs | 79 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -308,22 +308,71 @@ pub fn xrt_list_matching_files(repo_root: Val, rel_dir: Val, pfx: Val, sfx: Val,
     }
 }
 
-/// Load runner environment variables in a single subprocess call and construct the immutable config map.
-// !caps: (!fs-ro !exec)
-pub fn xrt_build_config(argv0: Val) -> Val {
-    let envm = sh::getenv_many(
-        vec![
-            "HOME",
-            "PATH",
-            "ALIEN_TEST_JOBS",
-            "ALIEN_DEPS_DONE",
-            "CC",
-            "MAKE",
-            "FULL_A64_COMPILER",
-            "ALIEN_REPO_ROOT",
-            "ALIEN_SCRIPT_PATH"
-        ]
+/// Parse NUL-delimited /proc/self/environ into a map keeping only keys in want-set (zero forks).
+// local
+fn xrt_parse_proc_env_loop(buf: String, pos: i64, n: i64, want: XrtStrSet, acc: HashMap<String, String>) -> HashMap<String, String> {
+    if (pos >= n) {
+        acc
+    } else {
+        let nul = bytes_find_byte(buf, pos, 0);
+        let end = (if (nul < 0) { n } else { nul });
+        let eqp = bytes_find_byte(buf, pos, 61);
+        if ((eqp > pos) && (eqp < end)) {
+            let k = (&buf[pos..eqp] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            if want.contains_key(k) {
+                xrt_parse_proc_env_loop(buf, al_wrap((end + 1)), n, want, map_put(acc, k, (&buf[al_wrap((eqp + 1))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+            } else {
+                xrt_parse_proc_env_loop(buf, al_wrap((end + 1)), n, want, acc)
+            }
+        } else {
+            xrt_parse_proc_env_loop(buf, al_wrap((end + 1)), n, want, acc)
+        }
+    }
+}
+
+/// Build a membership map from a list of environment variable names.
+// local
+fn xrt_str_list_to_set(xs: XrtStrList, acc: XrtStrSet) -> XrtStrSet {
+    if xs.is_none() {
+        acc
+    } else {
+        xrt_str_list_to_set(tail(xs), map_put(acc, head(xs), true))
+    }
+}
+
+/// Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xrt_getenv_many(names: XrtStrList) -> HashMap<String, String> {
+    let r = xa_try(
+        (|| -> String {
+            read_file("/proc/self/environ")
+        })
     );
+    if (vecp(r) && al_eq(al_at(r, 0), sym("ok"))) {
+        let buf = al_at(r, 1);
+        xrt_parse_proc_env_loop(buf, 0, buf.len(), xrt_str_list_to_set(names, Map::new()), Map::new())
+    } else {
+        sh::getenv_many(names)
+    }
+}
+
+/// Load runner environment variables without forking when procfs is available and construct the immutable config map.
+// !caps: (!fs-ro !exec !try)
+pub fn xrt_build_config(argv0: Val) -> Val {
+    let envm = xrt_getenv_many(vec![
+        "HOME",
+        "PATH",
+        "ALIEN_TEST_JOBS",
+        "ALIEN_DEPS_DONE",
+        "CC",
+        "MAKE",
+        "FULL_A64_COMPILER",
+        "ALIEN_REPO_ROOT",
+        "ALIEN_SCRIPT_PATH",
+        "OMP_NUM_THREADS",
+        "OMP_THREAD_LIMIT"
+    ]);
     let cur = sys_getcwd();
     let home = (if envm.contains_key("HOME") { envm.get("HOME") } else { "" });
     let base_path = (if envm.contains_key("PATH") { envm.get("PATH") } else { "/usr/bin:/bin" });
@@ -343,6 +392,10 @@ pub fn xrt_build_config(argv0: Val) -> Val {
     let deps_done = (envm.contains_key("ALIEN_DEPS_DONE") && (envm.get("ALIEN_DEPS_DONE").len() > 0));
     let has_env_jobs = envm.contains_key("ALIEN_TEST_JOBS");
     let env_jobs = (if al_truthy(has_env_jobs) { envm.get("ALIEN_TEST_JOBS") } else { None });
+    let has_omp_env = (
+        (envm.contains_key("OMP_NUM_THREADS") && (envm.get("OMP_NUM_THREADS").len() > 0)) ||
+        (envm.contains_key("OMP_THREAD_LIMIT") && (envm.get("OMP_THREAD_LIMIT").len() > 0))
+    );
     let need_cd = (!(cur == repo));
     HashMap::from([
         ("repo", repo),
@@ -357,7 +410,8 @@ pub fn xrt_build_config(argv0: Val) -> Val {
         ("full-a64", full_a64),
         ("deps-done", deps_done),
         ("has-env-jobs", has_env_jobs),
-        ("env-jobs", env_jobs)
+        ("env-jobs", env_jobs),
+        ("has-omp-env", has_omp_env)
     ])
 }
 
@@ -450,10 +504,170 @@ pub fn xrt_check_raw_gc_eq(args: Val) -> Val {
     }
 }
 
-/// Auto-detect default parallel job count via exp.sh/nproc clamped to 1..8.
-// !caps: (!fs-ro !exec)
-pub fn xrt_detect_jobs() -> Val {
-    let n = sh::nproc();
+/// Parse comma-separated strictly ascending Linux CPU range tokens (e.g. "0,2-3") into inclusive (lo . hi) pairs, or nil on invalid syntax.
+// local
+fn xrt_parse_cpu_range_list(parts: XrtStrList, prev_hi: i64, acc: Vec<(i64, i64)>) -> Option<Vec<(i64, i64)>> {
+    if parts.is_none() {
+        if acc.is_none() {
+            None
+        } else {
+            reverse(acc)
+        }
+    } else {
+        let seg = s::trim(head(parts));
+        let dash = s::index_of(seg, "-");
+        if (seg.len() == 0) {
+            None
+        } else if (dash < 0) {
+            if al_truthy(s::digits_p(seg)) {
+                let v = string_to_number(seg);
+                if ((v >= 0) && (v <= 65536) && (v > prev_hi)) {
+                    xrt_parse_cpu_range_list(tail(parts), v, cons(cons(v, v), acc))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            let lo_s = (&seg[0..dash] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let hi_s = (&seg[al_wrap((dash + 1))..seg.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            if ((lo_s.len() > 0) &&
+                (hi_s.len() > 0) &&
+                al_truthy(s::digits_p(lo_s)) &&
+                al_truthy(s::digits_p(hi_s))) {
+                let lo = string_to_number(lo_s);
+                let hi = string_to_number(hi_s);
+                if ((lo >= 0) && (hi >= lo) && (hi <= 65536) && (lo > prev_hi)) {
+                    xrt_parse_cpu_range_list(tail(parts), hi, cons(cons(lo, hi), acc))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Sum the number of CPUs covered by a list of inclusive (lo . hi) ranges.
+// local
+fn xrt_sum_cpu_ranges(rs: Vec<(i64, i64)>, acc: i64) -> i64 {
+    if rs.is_none() {
+        acc
+    } else {
+        let r = head(rs);
+        xrt_sum_cpu_ranges(tail(rs), al_wrap((acc + al_wrap((al_wrap((tail(r) - head(r))) + 1)))))
+    }
+}
+
+/// Count CPUs in the intersection of two sorted disjoint inclusive (lo . hi) range lists in O(|a| + |b|).
+// local
+fn xrt_intersect_cpu_ranges(a: Vec<(i64, i64)>, b: Vec<(i64, i64)>, acc: i64) -> i64 {
+    if (a.is_none() || b.is_none()) {
+        acc
+    } else {
+        let ra = head(a);
+        let rb = head(b);
+        let alo = head(ra);
+        let ahi = tail(ra);
+        let blo = head(rb);
+        let bhi = tail(rb);
+        let lo = (if (alo > blo) { alo } else { blo });
+        let hi = (if (ahi < bhi) { ahi } else { bhi });
+        let add = (if (lo <= hi) { al_wrap((al_wrap((hi - lo)) + 1)) } else { 0 });
+        if (ahi <= bhi) {
+            xrt_intersect_cpu_ranges(tail(a), b, al_wrap((acc + add)))
+        } else {
+            xrt_intersect_cpu_ranges(a, tail(b), al_wrap((acc + add)))
+        }
+    }
+}
+
+/// Extract the trimmed Cpus_allowed_list value from /proc/self/status text, or nil.
+// local
+fn xrt_extract_cpus_allowed(txt: String) -> Option<String> {
+    let key = "\nCpus_allowed_list:";
+    let klen = key.len();
+    let p0 = if al_truthy(s::starts_with(txt, "Cpus_allowed_list:")) {
+        18
+    } else {
+        {
+            let hit = string_find(txt, key, 0);
+            if (hit < 0) {
+                -1
+            } else {
+                al_wrap((hit + klen))
+            }
+        }
+    };
+    if (p0 < 0) {
+        None
+    } else {
+        let nl = bytes_find_byte(txt, p0, 10);
+        let end = (if (nl < 0) { txt.len() } else { nl });
+        let val = s::trim((&txt[p0..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        if (val.len() > 0) {
+            val
+        } else {
+            None
+        }
+    }
+}
+
+/// Count effective affinity-allowed online CPUs via /proc/self/status Cpus_allowed_list intersected with sysfs online, or -1 if unavailable.
+// local
+// !caps: (!fs-ro !try)
+fn xrt_detect_affinity_cpus() -> i64 {
+    let rs = xa_try(
+        (|| -> String {
+            read_file("/proc/self/status")
+        })
+    );
+    if (!(vecp(rs) && al_eq(al_at(rs, 0), sym("ok")))) {
+        -1
+    } else {
+        let allowed_s = xrt_extract_cpus_allowed(al_at(rs, 1));
+        if allowed_s.is_none() {
+            -1
+        } else {
+            let allowed = xrt_parse_cpu_range_list(s::split_char(allowed_s, ","), -1, None);
+            if allowed.is_none() {
+                -1
+            } else {
+                let ro = xa_try(
+                    (|| -> String {
+                        read_file("/sys/devices/system/cpu/online")
+                    })
+                );
+                let online = if (vecp(ro) && al_eq(al_at(ro, 0), sym("ok"))) {
+                    {
+                        let ot = s::trim(al_at(ro, 1));
+                        if (ot.len() > 0) {
+                            xrt_parse_cpu_range_list(s::split_char(ot, ","), -1, None)
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if (!online.is_none()) {
+                    xrt_intersect_cpu_ranges(allowed, online, 0)
+                } else {
+                    xrt_sum_cpu_ranges(allowed, 0)
+                }
+            }
+        }
+    }
+}
+
+/// Auto-detect default parallel job count honoring process CPU affinity (taskset/cpuset) and OMP_* env vars, clamped to 1..8.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xrt_detect_jobs_with(has_omp_env: bool) -> i64 {
+    let fast_n = (if al_truthy(has_omp_env) { -1 } else { xrt_detect_affinity_cpus() });
+    let n = (if (fast_n > 0) { fast_n } else { sh::nproc() });
     if (n < 1) {
         4
     } else if (n > 8) {
@@ -461,6 +675,12 @@ pub fn xrt_detect_jobs() -> Val {
     } else {
         n
     }
+}
+
+/// Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8.
+// !caps: (!fs-ro !exec !try)
+pub fn xrt_detect_jobs() -> Val {
+    xrt_detect_jobs_with(None)
 }
 
 /// Clamp a parallel worker count to the 1..16 range accepted by Alien tool --jobs flags.
@@ -919,27 +1139,122 @@ pub fn xrt_extract_def_name(ln: String) -> Option<String> {
     }
 }
 
-/// Collect all column-0 top-level definition names from a list of source lines into acc.
-pub fn xrt_collect_def_names_lines(lines: XrtStrList, acc: XrtStrList) -> XrtStrList {
-    if lines.is_none() {
-        acc
+/// Test whether byte c ends a bare atom for the builtin reader (xa-std-is-delim: tab, LF, CR, space, `"`, `'`, `(`,
+/// `)`, `,`, `;`, backtick), so the duplicate-definition scanner opens literals exactly where parse-lisp does.
+pub fn xrt_reader_delim_p(c: i64) -> bool {
+    (
+        (c == 9) ||
+        (
+            (c == 10) ||
+            (
+                (c == 13) ||
+                (
+                    (c == 32) ||
+                    (
+                        (c == 34) ||
+                        ((c == 39) || ((c == 40) || ((c == 41) || ((c == 44) || ((c == 59) || (c == 96))))))
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Test whether ln[i] exists and is byte b.
+pub fn xrt_byte_at_p(ln: String, i: i64, n: i64, b: i64) -> bool {
+    ((i < n) && (al_at(ln, i) == b))
+}
+
+/// Advance the reader's lexical state over ln[i..n): 0 = code, 34 = inside a "string", 124 = inside a |symbol| (both
+/// span lines; a backslash escapes one byte). `at-tok` marks a token start, the only place `|` opens a symbol.
+pub fn xrt_lex_line_state(ln: String, i: i64, n: i64, st: i64, at_tok: bool) -> i64 {
+    if (i >= n) {
+        st
     } else {
-        let nm = xrt_extract_def_name(head(lines));
-        xrt_collect_def_names_lines(tail(lines), (if nm.is_none() { acc } else { cons(nm, acc) }))
+        let c = al_at(ln, i);
+        if (!(st == 0)) {
+            if (c == 92) {
+                xrt_lex_line_state(ln, al_wrap((i + 2)), n, st, None)
+            } else if (c == st) {
+                xrt_lex_line_state(ln, al_wrap((i + 1)), n, 0, true)
+            } else {
+                xrt_lex_line_state(ln, al_wrap((i + 1)), n, st, None)
+            }
+        } else if (!al_truthy(at_tok)) {
+            if al_truthy(xrt_reader_delim_p(c)) {
+                xrt_lex_line_state(ln, i, n, 0, true)
+            } else {
+                xrt_lex_line_state(ln, al_wrap((i + 1)), n, 0, None)
+            }
+        } else if (c == 59) {
+            0
+        } else if ((c == 34) || (c == 124)) {
+            xrt_lex_line_state(ln, al_wrap((i + 1)), n, c, None)
+        } else if (((c == 44) && al_truthy(xrt_byte_at_p(ln, al_wrap((i + 1)), n, 64))) ||
+            ((c == 35) && al_truthy(xrt_byte_at_p(ln, al_wrap((i + 1)), n, 40)))) {
+            xrt_lex_line_state(ln, al_wrap((i + 2)), n, 0, true)
+        } else if al_truthy(xrt_reader_delim_p(c)) {
+            xrt_lex_line_state(ln, al_wrap((i + 1)), n, 0, true)
+        } else {
+            xrt_lex_line_state(ln, al_wrap((i + 1)), n, 0, None)
+        }
     }
 }
 
-/// Collect all column-0 top-level definition names across a list of repo-relative files via pure read-file.
-// !caps: !fs-ro
-pub fn xrt_collect_def_names_files(root_dir: String, rel_files: XrtStrList, acc: XrtStrList) -> XrtStrList {
-    if rel_files.is_none() {
-        acc
+/// Return the lexical state after one whole line, skipping the byte walk when no byte can change it.
+pub fn xrt_line_end_state(ln: String, st: i64) -> i64 {
+    if (st == 0) {
+        if ((bytes_find_byte(ln, 0, 34) < 0) && (bytes_find_byte(ln, 0, 124) < 0)) {
+            0
+        } else {
+            xrt_lex_line_state(ln, 0, ln.len(), 0, true)
+        }
+    } else if ((bytes_find_byte(ln, 0, st) < 0) && (bytes_find_byte(ln, 0, 92) < 0)) {
+        st
     } else {
-        let full = sh::path_join(root_dir, head(rel_files));
-        let src = (if al_truthy(sh::file_p(full)) { read_file(full) } else { "" });
-        let acc2 = xrt_collect_def_names_lines(s::split_lines(src), acc);
-        xrt_collect_def_names_files(root_dir, tail(rel_files), acc2)
+        xrt_lex_line_state(ln, 0, ln.len(), st, None)
     }
+}
+
+/// Collect column-0 definition names from lines that start outside every multi-line string or |symbol| literal
+/// (embedded source payloads hold column-0 `(defun ...` text), returning (values names state-at-EOF).
+pub fn xrt_collect_def_names_lines(lines: XrtStrList, st: i64, acc: XrtStrList) -> (XrtStrList, i64) {
+    if lines.is_none() {
+        (acc, st)
+    } else {
+        let ln = head(lines);
+        let nm = (if (st == 0) { xrt_extract_def_name(ln) } else { None });
+        xrt_collect_def_names_lines(tail(lines), xrt_line_end_state(ln, st), (if nm.is_none() { acc } else { cons(nm, acc) }))
+    }
+}
+
+/// Drop a line-0 `#!` shebang, which the builtin reader skips as a comment.
+pub fn xrt_drop_shebang(lines: XrtStrList) -> XrtStrList {
+    if ((!lines.is_none()) && al_truthy(s::starts_with(head(lines), "#!"))) {
+        tail(lines)
+    } else {
+        lines
+    }
+}
+
+/// Collect column-0 definition names across repo-relative files via pure read-file, returning (values names bad)
+/// where bad lists the files that end inside a string or |symbol| literal (their line states cannot be trusted).
+// !caps: !fs-ro
+pub fn xrt_collect_def_names_files(root_dir: String, rel_files: XrtStrList, acc: XrtStrList, bad: XrtStrList) -> (XrtStrList, XrtStrList) {
+    if rel_files.is_none() {
+        (acc, bad)
+    } else {
+        let rel = head(rel_files);
+        let full = sh::path_join(root_dir, rel);
+        let src = (if al_truthy(sh::file_p(full)) { read_file(full) } else { "" });
+        let (acc2, st): (XrtStrList, i64) = xrt_collect_def_names_lines(xrt_drop_shebang(s::split_lines(src)), 0, acc);
+        xrt_collect_def_names_files(root_dir, tail(rel_files), acc2, (if (st == 0) { bad } else { cons(rel, bad) }))
+    }
+}
+
+/// Format the failure for files whose source ends inside a string or |symbol| literal.
+pub fn xrt_unterminated_msg(files: XrtStrList) -> String {
+    concat("unterminated string or |symbol| literal (duplicate-definition scan cannot trust its line state) in:\n", string_join(reverse(files), "\n"), "\n")
 }
 
 /// Scan a sorted list of strings and return sorted unique names that appear at least twice (excluding whitelist).
@@ -965,21 +1280,22 @@ pub fn xrt_dup_names_only(names: XrtStrList) -> XrtStrList {
     xrt_find_sorted_dups(s::sort_strings(names), None, None, xrt_dup_defs_allow(), None)
 }
 
-/// Check each tools/*.aln file individually for duplicate top-level definitions.
+/// Check each tools/*.aln file individually for duplicate top-level definitions and unterminated literals.
 // !caps: !fs-ro
 pub fn xrt_dup_defs_tools_loop(root_dir: String, files: XrtStrList, out_rev: XrtStrList, fail_p: bool) -> (bool, XrtStrList) {
     if files.is_none() {
         (fail_p, out_rev)
     } else {
         let rel = head(files);
-        let names = xrt_collect_def_names_files(root_dir, vec![rel], None);
+        let (names, bad): (XrtStrList, XrtStrList) = xrt_collect_def_names_files(root_dir, vec![rel], None, None);
         let dups = xrt_dup_names_only(names);
-        if dups.is_none() {
-            xrt_dup_defs_tools_loop(root_dir, tail(files), out_rev, fail_p)
+        let out1 = (if bad.is_none() { out_rev } else { cons(xrt_unterminated_msg(bad), out_rev) });
+        let out2 = if dups.is_none() {
+            out1
         } else {
-            let msg = concat("duplicate top-level definition in ", rel, ":\n", string_join(dups, "\n"), "\n");
-            xrt_dup_defs_tools_loop(root_dir, tail(files), cons(msg, out_rev), true)
-        }
+            cons(concat("duplicate top-level definition in ", rel, ":\n", string_join(dups, "\n"), "\n"), out1)
+        };
+        xrt_dup_defs_tools_loop(root_dir, tail(files), out2, (if al_truthy(fail_p) { fail_p } else { ((!bad.is_none()) || (!dups.is_none())) }))
     }
 }
 
@@ -989,15 +1305,16 @@ pub fn xrt_dup_defs_check(root_dir: String) -> XrtCmdRes {
     let tool_files = xrt_list_matching_files(root_dir, "tools", "", ".aln", None);
     let src_files = xrt_list_matching_files(root_dir, "src", "xa_", ".aln", "xa_compiler_all.aln");
     let (fail1, out1): (bool, XrtStrList) = xrt_dup_defs_tools_loop(root_dir, tool_files, None, None);
-    let src_names = xrt_collect_def_names_files(root_dir, src_files, None);
+    let (src_names, src_bad): (XrtStrList, XrtStrList) = xrt_collect_def_names_files(root_dir, src_files, None, None);
     let src_dups = xrt_dup_names_only(src_names);
-    let fail2 = (if al_truthy(fail1) { fail1 } else { (!src_dups.is_none()) });
+    let out1b = (if src_bad.is_none() { out1 } else { cons(xrt_unterminated_msg(src_bad), out1) });
+    let fail2 = (if al_truthy(fail1) { fail1 } else { ((!src_bad.is_none()) || (!src_dups.is_none())) });
     let out2 = if src_dups.is_none() {
-        out1
+        out1b
     } else {
         cons(
             concat("duplicate top-level definition across src/xa_*.aln:\n", string_join(src_dups, "\n"), "\n"),
-            out1
+            out1b
         )
     };
     vec![(if al_truthy(fail2) { 1 } else { 0 }), bytes_concat(reverse(out2)), ""]
@@ -1944,7 +2261,80 @@ pub fn xrt_clamp_wave_jobs(n: Val) -> i64 {
     }
 }
 
-/// Execute a wave of jobs using the monitored OS-thread actor pool and record results in submission order.
+/// Identify known multi-second Wave 1 and example jobs so LPT scheduling dispatches them first to minimize straggler tails.
+// local
+fn xrt_heavy_job_p(label: String) -> bool {
+    (
+        (label == "air-m6-selfhost") ||
+        (
+            (label == "air-m4b-selftest") ||
+            (
+                (label == "air-m5b-selftest") ||
+                (
+                    (label == "alien-fmt --check") ||
+                    (
+                        (label == "alien-ir-verify --self-test") ||
+                        (
+                            (label == "cli-flag-handling") ||
+                            (
+                                (label == "air-m3-selftest") ||
+                                (
+                                    (label == "air-m4b-jit-selftest") ||
+                                    (
+                                        (label == "air-m6-features") ||
+                                        (
+                                            (label == "alien-s-selftest") ||
+                                            (
+                                                (label == "alien-s-num-selftest") ||
+                                                (
+                                                    (label == "sync-doc-links --check") ||
+                                                    (
+                                                        (label == "stage0_vm --self-test") ||
+                                                        (
+                                                            (label == "alien-opt --self-test") ||
+                                                            (
+                                                                (label == "alien-render --self-test") ||
+                                                                (
+                                                                    (label == "alien-verify --self-test") ||
+                                                                    (
+                                                                        (label == "example: remote_jit_tcp.aln") ||
+                                                                        ((label == "example: macros_demo.aln") || (label == "example: tcp_actors.aln"))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Partition indexed wave items into heavy-first LPT dispatch order while keeping original 0-based indices for deterministic replay.
+// local
+fn xrt_prioritize_items(items: Vec<XrtIdxJob>, heavy: Vec<XrtIdxJob>, light: Vec<XrtIdxJob>) -> Vec<XrtIdxJob> {
+    if items.is_none() {
+        append(reverse(heavy), reverse(light))
+    } else {
+        let it = head(items);
+        let lbl = al_at(al_at(it, 1), 1);
+        if al_truthy(xrt_heavy_job_p(lbl)) {
+            xrt_prioritize_items(tail(items), cons(it, heavy), light)
+        } else {
+            xrt_prioritize_items(tail(items), heavy, cons(it, light))
+        }
+    }
+}
+
+/// Execute a wave of jobs using the monitored OS-thread actor pool with LPT dispatch and deterministic submission-order replay.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xrt_run_wave_actors(st: XrtState, max_jobs: Val, jobs: Vec<XrtJob>) -> XrtState {
     if jobs.is_none() {
@@ -1952,10 +2342,11 @@ pub fn xrt_run_wave_actors(st: XrtState, max_jobs: Val, jobs: Vec<XrtJob>) -> Xr
     } else {
         let mj = xrt_clamp_wave_jobs(max_jobs);
         let (total, items): (i64, Vec<XrtIdxJob>) = xrt_index_jobs(jobs, 0, None);
+        let dispatch_items = xrt_prioritize_items(items, None, None);
         let nw = (if (mj < total) { mj } else { total });
         let pids = xrt_spawn_workers(self_(), nw, None);
         let live0 = xrt_init_live(pids, Map::new());
-        let (rem, pend, active): (Vec<XrtIdxJob>, i64, XrtActiveMap) = xrt_dispatch_init(pids, items, 0, Map::new());
+        let (rem, pend, active): (Vec<XrtIdxJob>, i64, XrtActiveMap) = xrt_dispatch_init(pids, dispatch_items, 0, Map::new());
         let (res_map, live_rem): (XrtResMap, XrtPidSet) = xrt_wave_coord_loop(rem, pend, Map::new(), active, live0);
         let _drain = xrt_drain_downs(live_rem);
         xrt_record_actor_results(st, jobs, 0, res_map)
@@ -2147,13 +2538,15 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
     ]
 }
 
-/// Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie.
+/// Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
 // !caps: !fs-ro
-pub fn xrt_wave2_jobs(cfg: Val, test_config: Val, sub_jobs: Val, lean_log: Val) -> Val {
+pub fn xrt_wave2_jobs(cfg: Val, test_config: Val, test_jobs: Val, lean_jobs: Val, fuzz_jobs: Val, lean_log: Val) -> Val {
     let repo = cfg.get("repo");
     let wd = (if al_truthy(cfg.get("need-cd")) { repo } else { None });
     let script_path = cfg.get("script-path");
-    let sj_str = xrt_cap16(sub_jobs).to_string();
+    let tj_str = xrt_cap16(test_jobs).to_string();
+    let lj_str = xrt_cap16(lean_jobs).to_string();
+    let fj_str = xrt_cap16(fuzz_jobs).to_string();
     let env_s = vec![cons("PATH", script_path)];
     let env_test = vec![
         cons("PATH", script_path),
@@ -2165,7 +2558,7 @@ pub fn xrt_wave2_jobs(cfg: Val, test_config: Val, sub_jobs: Val, lean_log: Val) 
         xrt_cmd_job("alien-test", "", vec![
             "build/alien-test",
             "--jobs",
-            sj_str,
+            tj_str,
             "--dir",
             "src",
             "--compiler",
@@ -2177,12 +2570,12 @@ pub fn xrt_wave2_jobs(cfg: Val, test_config: Val, sub_jobs: Val, lean_log: Val) 
             "--cli",
             "build/alien"
         ], env_test, wd, None),
-        xrt_cmd_job("alien-lean --self-test", lean_log, vec!["build/alien-lean", "--self-test", "--jobs", sj_str], env_s, wd, None),
-        xrt_cmd_job("alien-fuzz --self-test --ir-verify", "", vec!["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", sj_str], env_s, wd, None)
+        xrt_cmd_job("alien-lean --self-test", lean_log, vec!["build/alien-lean", "--self-test", "--jobs", lj_str], env_s, wd, None),
+        xrt_cmd_job("alien-fuzz --self-test --ir-verify", "", vec!["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", fj_str], env_s, wd, None)
     ]
 }
 
-/// Run Wave 1 and Wave 2 test suites with CPU partitioning, returning updated runner state.
+/// Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xrt_do_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_log: Val) -> Val {
     let test_config = sh::mktemp_dir("alien-tcfg");
@@ -2191,38 +2584,52 @@ pub fn xrt_do_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_log: Va
     } else {
         let w1 = xrt_wave1_jobs(cfg, irv_log);
         let st1 = (if (jobs > 1) { xrt_run_wave(st, jobs, w1) } else { xrt_run_serial_list(st, w1) });
-        let st2 = (if (jobs >= 4) { xrt_run_wave(st1, 2, xrt_wave2_jobs(cfg, test_config, al_div(jobs, 2), lean_log)) } else { (if (jobs >= 2) { xrt_run_wave(st1, 1, xrt_wave2_jobs(cfg, test_config, jobs, lean_log)) } else { xrt_run_serial_list(st1, xrt_wave2_jobs(cfg, test_config, 1, lean_log)) }) });
+        let st2 = (if (jobs >= 6) { {
+            let q = al_div(jobs, 4);
+            let lj = (if (q < 2) { 2 } else { q });
+            let fj = lj;
+            let r = (jobs - (lj + fj));
+            let tj = (if (r < 2) { 2 } else { r });
+            xrt_run_wave(st1, 3, xrt_wave2_jobs(cfg, test_config, tj, lj, fj, lean_log))
+        } } else { (if (jobs >= 4) { {
+            let sj = al_div(jobs, 2);
+            xrt_run_wave(st1, 2, xrt_wave2_jobs(cfg, test_config, sj, sj, sj, lean_log))
+        } } else { (if (jobs >= 2) { xrt_run_wave(st1, 1, xrt_wave2_jobs(cfg, test_config, jobs, jobs, jobs, lean_log)) } else { xrt_run_serial_list(st1, xrt_wave2_jobs(cfg, test_config, 1, 1, 1, lean_log)) }) }) });
         sh::rm_rf(test_config);
         st2
     }
 }
 
-/// Build and execute the six showcase jobs inside a caller-owned private run directory.
-// !caps: (!io !fs !exec !try)
-pub fn xrt_run_examples_work(st: Val, cfg: Val, work: Val) -> Val {
+/// Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xrt_run_examples_work(st: Val, cfg: Val, work: Val, jobs: Val) -> Val {
     let repo = cfg.get("repo");
     let need_cd = cfg.get("need-cd");
     let wd = (if al_truthy(need_cd) { repo } else { None });
     let script_path = cfg.get("script-path");
     let env_s = vec![cons("PATH", script_path)];
-    let jobs = vec![
+    let ex_jobs = vec![
         xrt_cmd_job("example: hello_pure.aln", "", vec!["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: macros_demo.aln", "", vec!["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: multicore_actors.aln", "", vec!["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
         xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", vec![repo, need_cd, script_path, work]),
         xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", vec![repo, need_cd, script_path, work])
     ];
-    xrt_run_serial_list(st, jobs)
+    if (jobs > 1) {
+        xrt_run_wave(st, jobs, ex_jobs)
+    } else {
+        xrt_run_serial_list(st, ex_jobs)
+    }
 }
 
 /// Clean example binaries on both passing and failing steps, keeping concurrent runs independent.
-// !caps: (!io !fs !exec !try)
-pub fn xrt_do_examples_body(st: Val, cfg: Val) -> Val {
+// !caps: (!io !fs !exec !actors !try)
+pub fn xrt_do_examples_body(st: Val, cfg: Val, jobs: Val) -> Val {
     let work = sh::mktemp_dir("alien-examples");
     if work.is_none() {
         xrt_record_step(st, "examples workspace", "failed to create temp dir", 1, "", "")
     } else {
-        let out = xrt_run_examples_work(st, cfg, work);
+        let out = xrt_run_examples_work(st, cfg, work, jobs);
         if al_truthy(sh::rm_rf(work)) {
             out
         } else {
@@ -2358,14 +2765,14 @@ pub fn xrt_cmd_test(cfg: Val, jobs: Val) -> Val {
     }
 }
 
-/// Run the `examples` command: deps preflight, all 6 examples, and summary.
-// !caps: (!io !fs !exec !try)
-pub fn xrt_cmd_examples(cfg: Val) -> Val {
+/// Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xrt_cmd_examples(cfg: Val, jobs: Val) -> Val {
     let drc = xrt_ensure_deps(cfg);
     if (!(drc == 0)) {
         drc
     } else {
-        let st = xrt_do_examples_body(xrt_new_state(None), cfg);
+        let st = xrt_do_examples_body(xrt_new_state(None), cfg, jobs);
         head(xrt_summary(st))
     }
 }
@@ -2398,7 +2805,7 @@ pub fn xrt_cmd_all(cfg: Val, jobs: Val) -> Val {
             let lean_log = sh::path_join(vdir, "alien_lean_selftest.log");
             let irv_log = sh::path_join(vdir, "alien_ir_verify_selftest.log");
             let st1 = xrt_do_test_body(xrt_new_state(None), cfg, jobs, lean_log, irv_log);
-            let st2 = xrt_do_examples_body(st1, cfg);
+            let st2 = xrt_do_examples_body(st1, cfg, jobs);
             let vargs1 = if al_truthy(xrt_lean_log_reusable_p(lean_log)) {
                 vec!["--lean-selftest-log", lean_log]
             } else {
@@ -2621,6 +3028,22 @@ pub fn xrt_cmd_summary_selftest(cfg: Val) -> Val {
         let _w7b = write_file(sh::path_join(dd_src, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n");
         let dd3b = xrt_dup_defs_check(dd_root);
         let f14 = xrt_st_check((!(al_at(dd3b, 0) == 0)), "case3b dup_defs_check missed a generic cross-module repeat in src/", f14a);
+        let _w7c = write_file(sh::path_join(dd_src, "xa_b.aln"), "(def r () 2)\n");
+        let dd_embed = concat(";; payload whose column-0 lines are string bytes\n", "(def xa-c-embed () -> str\n", "  \"(def q () 1)\n", "(defun r () \\\"x\\\")\n", "(def s () \\\"(\\\")\")\n", ";; |bar| in a comment: \"quote\n", "(def xa-c-sym () '|a\n", "(def q () 2)|)\n", "(def xa-c-after () 1)\n");
+        let _w7d = write_file(sh::path_join(dd_src, "xa_c.aln"), dd_embed);
+        let dd3c = xrt_dup_defs_check(dd_root);
+        let f14c = xrt_st_check((al_at(dd3c, 0) == 0), "case3c dup_defs_check counted text inside a multi-line literal", f14);
+        let _w7e = write_file(sh::path_join(dd_src, "xa_c.aln"), concat(dd_embed, "(def q () 9)\n"));
+        let dd3d = xrt_dup_defs_check(dd_root);
+        let f14d = xrt_st_check((if (!(al_at(dd3d, 0) == 0)) { s::contains(al_at(dd3d, 1), "\nq\n") } else { None }), "case3d dup_defs_check missed a repeat after a multi-line literal", f14c);
+        let _w7f = write_file(sh::path_join(dd_src, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n");
+        let dd3e = xrt_dup_defs_check(dd_root);
+        let f14e = xrt_st_check(if (!(al_at(dd3e, 0) == 0)) {
+            s::contains(al_at(dd3e, 1), "unterminated string")
+        } else {
+            None
+        }, "case3e dup_defs_check accepted a file that ends inside a string literal", f14d);
+        let _w7g = write_file(sh::path_join(dd_src, "xa_c.aln"), dd_embed);
         let p4_log = sh::path_join(tdir, "p4.log");
         let s4a = xrt_run_wave(xrt_new_state(true), 2, vec![
             xrt_cmd_job("fake-p1", "", vec!["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], None, None, None),
@@ -2642,7 +3065,7 @@ pub fn xrt_cmd_summary_selftest(cfg: Val) -> Val {
         let i4b = xrt_line_index(l4, ">>> fake-p2", 0);
         let i4c = xrt_line_index(l4, ">>> fake-p3", 0);
         let i4d = xrt_line_index(l4, ">>> fake-p4", 0);
-        let f15 = xrt_st_check(xrt_has_pass_dur_line_p(l4, "fake-p1"), "case4 wave clean PASS", f14);
+        let f15 = xrt_st_check(xrt_has_pass_dur_line_p(l4, "fake-p1"), "case4 wave clean PASS", f14e);
         let f16 = xrt_st_check(xrt_has_prefix_line_p(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"), "case4 wave ir skip", f15);
         let f17 = xrt_st_check(xrt_has_prefix_line_p(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"), "case4 wave two skips", f16);
         let f18 = xrt_st_check(xrt_has_pass_dur_line_p(l4, "fake-p4"), "case4 wave throttled 4th job", f17);
@@ -2800,7 +3223,7 @@ pub fn xa_cli_main() -> Val {
                         } else {
                             let cfg = xrt_build_config(prog);
                             let cli_jobs = opts.get("jobs");
-                            let jobs_res = (if (!cli_jobs.is_none()) { xrt_validate_jobs(cli_jobs) } else { (if al_truthy(cfg.get("has-env-jobs")) { xrt_validate_jobs(cfg.get("env-jobs")) } else { cli::ok(xrt_detect_jobs()) }) });
+                            let jobs_res = (if (!cli_jobs.is_none()) { xrt_validate_jobs(cli_jobs) } else { (if al_truthy(cfg.get("has-env-jobs")) { xrt_validate_jobs(cfg.get("env-jobs")) } else { cli::ok(xrt_detect_jobs_with(cfg.get("has-omp-env"))) }) });
                             if (!al_truthy(cli::ok_p(jobs_res))) {
                                 print_err(tail(jobs_res));
                                 2
@@ -2813,7 +3236,7 @@ pub fn xa_cli_main() -> Val {
                                 } else if (cmd == "test") {
                                     xrt_cmd_test(cfg, jobs)
                                 } else if (cmd == "examples") {
-                                    xrt_cmd_examples(cfg)
+                                    xrt_cmd_examples(cfg, jobs)
                                 } else if (cmd == "verify") {
                                     xrt_cmd_verify(cfg)
                                 } else if (cmd == "all") {
