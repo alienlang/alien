@@ -1,0 +1,59 @@
+;;; tests/acr/t_hunt2a_kill_read_hang.aln -- Prove force_exit wakes actors blocked in acr-tcp-read -1
+;;; An actor blocked on infinite-timeout acr-tcp-read must be woken by exit-actor 'kill.
+
+(import acr_supervisor :as sup)
+(import acr_net :as net)
+
+;; Server: listens, accepts one connection, holds it open until killed.
+(def- hold-server ((parent pid)) (!io !net !actors)
+  (let ((lp (net/acr-tcp-listen 0)))
+    (if (null lp)
+      (progn (send parent (list 'err)) 'err)
+      (let ((lfd (car lp))
+            (port (cdr lp)))
+        (send parent (list 'srv-port port))
+        (let ((cfd (net/acr-tcp-accept lfd 10000)))
+          ;; Hold connection open until recv wakes us (exit signal or message).
+          (recv)
+          (if (not (null cfd)) (net/acr-tcp-close cfd) nil)
+          (net/acr-tcp-close lfd)
+          'done)))))
+
+;; Victim: connects, signals ready, then blocks on acr-tcp-read with infinite timeout.
+(def- read-victim ((parent pid) (port i64)) (!io !net !actors)
+  (let ((fd (net/acr-tcp-connect "127.0.0.1" port 3000)))
+    (if (null fd)
+      (progn (send parent (list 'err)) 'err)
+      (progn
+        (send parent (list 'ready))
+        ;; Block forever in acr-tcp-read with infinite timeout.
+        (let ((_r (net/acr-tcp-read fd 1024 -1)))
+          (net/acr-tcp-close fd)
+          'should-not-reach)))))
+
+;; Main: start server, get port, start victim, wait ready, kill victim, check down msg.
+(def xa-cli-main () -> i64 (!io !net !actors)
+  (let* ((me (self))
+         (srv (spawn hold-server (list me)))
+         (pm (recv)))
+    (if (not (and (pairp pm) (eq (car pm) 'srv-port)))
+      (progn (print-err (cat "FAIL t_hunt2a_kill_read_hang: bad srv: " (str pm))) 1)
+      (let* ((port (nth 1 pm))
+             (vic (spawn read-victim (list me port)))
+             (_mon (monitor vic))
+             ;; Wait for victim to signal ready.
+             (rm (recv)))
+        (if (not (and (pairp rm) (eq (car rm) 'ready)))
+          (progn (send srv 'stop)
+                 (print-err (cat "FAIL t_hunt2a_kill_read_hang: bad victim: " (str rm))) 1)
+          (progn
+            ;; Wait 80ms for victim to be parked in ST_WAITING_IO.
+            (recv-timeout 80)
+            (sup/exit-actor vic 'kill)
+            (let ((dm (recv-timeout 2000)))
+              (send srv 'stop)
+              (if (and (pairp dm) (eq (car dm) 'ok)
+                       (let ((ev (cdr dm)))
+                         (and (pairp ev) (eq (car ev) 'down) (eq (nth 2 ev) 'error))))
+                (progn (print "PASS t_hunt2a_kill_read_hang: force_exit woke acr-tcp-read -1") 0)
+                (progn (print-err (cat "FAIL t_hunt2a_kill_read_hang: got: " (str dm))) 1)))))))))

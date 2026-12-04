@@ -1,0 +1,2165 @@
+// [Alien pure view (js) | 94 fns, 14 structs | 37 effectful]
+// effects: spawn=4
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_int(x) { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+  if (typeof x === "bigint") return x;
+  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
+  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
+  throw new TypeError("int: unsupported operand");
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a, b) { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+// module acr_ws
+
+// export: wsconn, wsmessage, wsserver, wsopts, make-wsopts, wsopts-max-frame-bytes, wsopts-read-timeout-ms, wsopts-write-timeout-ms, wsopts-accept-poll-ms, wsmessage-kind, wsmessage-data, wsmessage-code, wsconn-path, wsconn-headers, wsconn-is-client, wsconn-max-frame-bytes, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, acr-ws-rand-bytes, acr-ws-default-opts, acr-ws-upgrade, acr-ws-serve-opts, acr-ws-serve, acr-ws-port, acr-ws-stop, acr-ws-connect-opts, acr-ws-connect, acr-ws-send-text, acr-ws-send-binary, acr-ws-send-fragment, acr-ws-ping, acr-ws-recv, acr-ws-recv-timeout, acr-ws-close
+
+// import acr_net as net
+
+// import acr_supervisor as sup
+
+/**
+ * Configuration options for WebSocket servers, upgrades, and clients.
+ * max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
+ */
+class AcrWs__WsOpts {
+  constructor(maxFrameBytes, readTimeoutMs, writeTimeoutMs, acceptPollMs) {
+    this.maxFrameBytes = maxFrameBytes;
+    this.readTimeoutMs = readTimeoutMs;
+    this.writeTimeoutMs = writeTimeoutMs;
+    this.acceptPollMs = acceptPollMs;
+    Object.freeze(this);
+  }
+}
+
+/**
+ * Full-duplex-safe actor-native WebSocket connection handle.
+ * Dedicated writer and reader actors serialize concurrent sends and buffered reads across green actors.
+ */
+class AcrWs__WsConn {
+  constructor(fd, isClient, maxFrameBytes, timeoutMs, writer, reader, path, headers) {
+    this.fd = fd;
+    this.isClient = isClient;
+    this.maxFrameBytes = maxFrameBytes;
+    this.timeoutMs = timeoutMs;
+    this.writer = writer;
+    this.reader = reader;
+    this.path = path;
+    this.headers = headers;
+    Object.freeze(this);
+  }
+}
+
+/**
+ * Decoded WebSocket message returned by acr-ws-recv / acr-ws-recv-timeout.
+ * kind is one of 'text, 'binary, 'pong, 'close, or 'error; code is status code (0 for data/pong).
+ */
+class AcrWs__WsMessage {
+  constructor(kind, data, code) {
+    this.kind = kind;
+    this.data = data;
+    this.code = code;
+    Object.freeze(this);
+  }
+}
+
+/** Running supervised WebSocket server handle. */
+class AcrWs__WsServer {
+  constructor(lfd, port, sup, reaper) {
+    this.lfd = lfd;
+    this.port = port;
+    this.sup = sup;
+    this.reaper = reaper;
+    Object.freeze(this);
+  }
+}
+
+/** Messages sent to a connection's dedicated writer actor. */
+/** @typedef {{ tag: "AcrWs__WsWriteFrame", replyTo: Pid, opcode: bigint, fin: boolean, payload: string } | { tag: "AcrWs__WsWriteClose", replyTo: Pid, code: bigint, reason: string, shutdownFd: boolean } | { tag: "AcrWs__WsWriterStop", replyTo: Pid }} AcrWs__WsWriterCmd */
+/** @param {Pid} replyTo @param {bigint} opcode @param {boolean} fin @param {string} payload @returns {AcrWs__WsWriterCmd} */
+function AcrWs__WsWriteFrame(replyTo, opcode, fin, payload) { return { tag: "AcrWs__WsWriteFrame", replyTo, opcode, fin, payload }; }
+/** @param {Pid} replyTo @param {bigint} code @param {string} reason @param {boolean} shutdownFd @returns {AcrWs__WsWriterCmd} */
+function AcrWs__WsWriteClose(replyTo, code, reason, shutdownFd) { return { tag: "AcrWs__WsWriteClose", replyTo, code, reason, shutdownFd }; }
+/** @param {Pid} replyTo @returns {AcrWs__WsWriterCmd} */
+function AcrWs__WsWriterStop(replyTo) { return { tag: "AcrWs__WsWriterStop", replyTo }; }
+
+/** Reply from writer actor confirming whether the frame/close completed, tagged with writer pid. */
+/** @typedef {{ tag: "AcrWs__WsWriteAck", from: Pid, ok: boolean, alreadyClosed: boolean }} AcrWs__WsWriterReply */
+/** @param {Pid} from @param {boolean} ok @param {boolean} alreadyClosed @returns {AcrWs__WsWriterReply} */
+function AcrWs__WsWriteAck(from, ok, alreadyClosed) { return { tag: "AcrWs__WsWriteAck", from, ok, alreadyClosed }; }
+
+/** Messages sent to a connection's dedicated reader actor. */
+/** @typedef {{ tag: "AcrWs__WsReadMsg", replyTo: Pid, timeoutMs: bigint } | { tag: "AcrWs__WsReaderDrainClose", replyTo: Pid, timeoutMs: bigint } | { tag: "AcrWs__WsReaderStop", replyTo: Pid }} AcrWs__WsReaderCmd */
+/** @param {Pid} replyTo @param {bigint} timeoutMs @returns {AcrWs__WsReaderCmd} */
+function AcrWs__WsReadMsg(replyTo, timeoutMs) { return { tag: "AcrWs__WsReadMsg", replyTo, timeoutMs }; }
+/** @param {Pid} replyTo @param {bigint} timeoutMs @returns {AcrWs__WsReaderCmd} */
+function AcrWs__WsReaderDrainClose(replyTo, timeoutMs) { return { tag: "AcrWs__WsReaderDrainClose", replyTo, timeoutMs }; }
+/** @param {Pid} replyTo @returns {AcrWs__WsReaderCmd} */
+function AcrWs__WsReaderStop(replyTo) { return { tag: "AcrWs__WsReaderStop", replyTo }; }
+
+/** Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid. */
+/** @typedef {{ tag: "AcrWs__WsReadAns", from: Pid, msg: (AcrWs__WsMessage | null) }} AcrWs__WsReaderReply */
+/** @param {Pid} from @param {(AcrWs__WsMessage | null)} msg @returns {AcrWs__WsReaderReply} */
+function AcrWs__WsReadAns(from, msg) { return { tag: "AcrWs__WsReadAns", from, msg }; }
+
+/** Internal messages handled by the WebSocket server connection reaper actor. */
+/** @typedef {{ tag: "AcrWs__WsReaperAccept", cfd: bigint } | { tag: "AcrWs__WsReaperTrack", cpid: Pid, writer: Pid, reader: Pid } | { tag: "AcrWs__WsReaperClosed", cpid: Pid } | { tag: "AcrWs__WsReaperStop", replyTo: Pid }} AcrWs__WsReaperMsg */
+/** @param {bigint} cfd @returns {AcrWs__WsReaperMsg} */
+function AcrWs__WsReaperAccept(cfd) { return { tag: "AcrWs__WsReaperAccept", cfd }; }
+/** @param {Pid} cpid @param {Pid} writer @param {Pid} reader @returns {AcrWs__WsReaperMsg} */
+function AcrWs__WsReaperTrack(cpid, writer, reader) { return { tag: "AcrWs__WsReaperTrack", cpid, writer, reader }; }
+/** @param {Pid} cpid @returns {AcrWs__WsReaperMsg} */
+function AcrWs__WsReaperClosed(cpid) { return { tag: "AcrWs__WsReaperClosed", cpid }; }
+/** @param {Pid} replyTo @returns {AcrWs__WsReaperMsg} */
+function AcrWs__WsReaperStop(replyTo) { return { tag: "AcrWs__WsReaperStop", replyTo }; }
+
+/** Tracked resource record for one active server connection actor. */
+class AcrWs__WsConnTrack {
+  constructor(cfd, writer, reader) {
+    this.cfd = cfd;
+    this.writer = writer;
+    this.reader = reader;
+    Object.freeze(this);
+  }
+}
+
+/** Result of reading one raw WebSocket frame from the buffered TCP stream. */
+/** @typedef {{ tag: "AcrWs__WsFrameOk", fin: boolean, rsv: bigint, opcode: bigint, masked: boolean, payload: string, nextBuf: string } | { tag: "AcrWs__WsFrameProtoErr", code: bigint, detail: string, nextBuf: string } | { tag: "AcrWs__WsFrameTimeout" } | { tag: "AcrWs__WsFrameEof" }} AcrWs__WsFrameRes */
+/** @param {boolean} fin @param {bigint} rsv @param {bigint} opcode @param {boolean} masked @param {string} payload @param {string} nextBuf @returns {AcrWs__WsFrameRes} */
+function AcrWs__WsFrameOk(fin, rsv, opcode, masked, payload, nextBuf) { return { tag: "AcrWs__WsFrameOk", fin, rsv, opcode, masked, payload, nextBuf }; }
+/** @param {bigint} code @param {string} detail @param {string} nextBuf @returns {AcrWs__WsFrameRes} */
+function AcrWs__WsFrameProtoErr(code, detail, nextBuf) { return { tag: "AcrWs__WsFrameProtoErr", code, detail, nextBuf }; }
+/** @returns {AcrWs__WsFrameRes} */
+function AcrWs__WsFrameTimeout() { return { tag: "AcrWs__WsFrameTimeout" }; }
+/** @returns {AcrWs__WsFrameRes} */
+function AcrWs__WsFrameEof() { return { tag: "AcrWs__WsFrameEof" }; }
+
+/** Result of reading an HTTP Upgrade header block from a socket. */
+/** @typedef {{ _tag: "AcrWs__WsHdrOk", block: string, rest: string } | { _tag: "AcrWs__WsHdrErr", tag: string, detail: string }} AcrWs__WsHdrReadRes */
+/** @param {string} block @param {string} rest @returns {AcrWs__WsHdrReadRes} */
+function AcrWs__WsHdrOk(block, rest) { return { _tag: "AcrWs__WsHdrOk", block, rest }; }
+/** @param {string} tag @param {string} detail @returns {AcrWs__WsHdrReadRes} */
+function AcrWs__WsHdrErr(tag, detail) { return { _tag: "AcrWs__WsHdrErr", tag, detail }; }
+
+/** Result of reading exact byte count from buffered TCP stream. */
+/** @typedef {{ tag: "AcrWs__WsExactOk", data: string, rest: string } | { tag: "AcrWs__WsExactTimeout" } | { tag: "AcrWs__WsExactErr" }} AcrWs__WsExactRes */
+/** @param {string} data @param {string} rest @returns {AcrWs__WsExactRes} */
+function AcrWs__WsExactOk(data, rest) { return { tag: "AcrWs__WsExactOk", data, rest }; }
+/** @returns {AcrWs__WsExactRes} */
+function AcrWs__WsExactTimeout() { return { tag: "AcrWs__WsExactTimeout" }; }
+/** @returns {AcrWs__WsExactRes} */
+function AcrWs__WsExactErr() { return { tag: "AcrWs__WsExactErr" }; }
+
+/** Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, and terminal flag. */
+class AcrWs__WsReadStep {
+  constructor(msg, nextBuf, terminal) {
+    this.msg = msg;
+    this.nextBuf = nextBuf;
+    this.terminal = terminal;
+    Object.freeze(this);
+  }
+}
+
+/** Mask a fixnum to unsigned 32 bits. */
+// local
+/** @param {bigint} x @returns {bigint} */
+function acr_ws__u32(x) {
+  return (x & 4294967295n);
+}
+
+/** Add two 32-bit words modulo 2^32. */
+// local
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
+function acr_ws__u32Plus(a, b) {
+  return (al_wrap((a + b)) & 4294967295n);
+}
+
+/** Overflow-safe 32-bit left rotation by n (1 <= n <= 31) within 61-bit signed fixnums. */
+// local
+/** @param {bigint} v @param {bigint} n @returns {bigint} */
+function acr_ws__u32Rotl(v, n) {
+  const v32 = (v & 4294967295n);
+  const rshift = al_wrap((32n - n));
+  const loMask = al_wrap((al_wrap((1n << (rshift & 63n))) - 1n));
+  return (al_wrap(((v32 & loMask) << (n & 63n))) | (v32 >> (rshift & 63n)));
+}
+
+/** Encode an unsigned 32-bit word as 4 big-endian bytes. */
+// local
+/** @param {bigint} v @returns {string} */
+function acr_ws__bytesU32Be(v) {
+  return (bytesByte(((v >> 24n) & 255n)) + bytesByte(((v >> 16n) & 255n)) + bytesByte(((v >> 8n) & 255n)) + bytesByte((v & 255n)));
+}
+
+/** Encode an unsigned 16-bit word as 2 big-endian bytes. */
+// local
+/** @param {bigint} v @returns {string} */
+function acr_ws__bytesU16Be(v) {
+  return (bytesByte(((v >> 8n) & 255n)) + bytesByte((v & 255n)));
+}
+
+/** Read an unsigned 16-bit big-endian integer from s at byte offset i. */
+// local
+/** @param {string} s @param {bigint} i @returns {bigint} */
+function acr_ws__u16BeAt(s, i) {
+  return (al_wrap((al_at(s, i) << 8n)) | al_at(s, al_wrap((i + 1n))));
+}
+
+/** Read an unsigned 32-bit big-endian integer from s at byte offset i. */
+// local
+/** @param {string} s @param {bigint} i @returns {bigint} */
+function acr_ws__u32BeAt(s, i) {
+  return (al_wrap((acr_ws__u16BeAt(s, i) << 16n)) | acr_ws__u16BeAt(s, al_wrap((i + 2n))));
+}
+
+/** Build n zero bytes tail-recursively. */
+// local
+/** @param {bigint} n @param {readonly string[]} acc @returns {string} */
+function acr_ws__zeroBytesLoop(n, acc) {
+  if ((n <= 0n)) {
+    return bytesConcat(acc);
+  } else if ((n >= 8n)) {
+    return acr_ws__zeroBytesLoop(al_wrap((n - 8n)), cons(bytesU64(0n), acc));
+  } else {
+    return acr_ws__zeroBytesLoop(0n, cons(al_sub(bytesU64(0n), 0n, n), acc));
+  }
+}
+
+/** Return a string of n zero bytes. */
+// local
+/** @param {bigint} n @returns {string} */
+function acr_ws__zeroBytes(n) {
+  return acr_ws__zeroBytesLoop(n, null);
+}
+
+/** Pad message according to RFC 3174 Section 4 (0x80, zero pad to 56 mod 64, 64-bit BE bit length). */
+// local
+/** @param {string} msg @returns {string} */
+function acr_ws__sha1Pad(msg) {
+  const ml = al_len(msg);
+  const mlBits = (ml * 8n);
+  const rem = al_mod(al_wrap((ml + 1n)), 64n);
+  const zerosNeeded = ((rem <= 56n) ? al_wrap((56n - rem)) : al_wrap((120n - rem)));
+  const hiBits = al_int(al_div(mlBits, 4294967296n));
+  const loBits = al_int(al_mod(mlBits, 4294967296n));
+  return (msg + bytesByte(128n) + acr_ws__zeroBytes(zerosNeeded) + acr_ws__bytesU32Be(hiBits) + acr_ws__bytesU32Be(loBits));
+}
+
+/** Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec. */
+// local
+/** @param {string} msg @param {bigint} off @param {bigint} tIdx @param {bigint[]} w @unique w: !i64-vec @returns {bigint[]} */
+function acr_ws__sha1Schedule(msg, off, tIdx, w) {
+  if ((tIdx >= 80n)) {
+    return w;
+  } else {
+    const word = (
+      (tIdx < 16n)
+        ? acr_ws__u32BeAt(msg, al_wrap((off + al_wrap((tIdx * 4n)))))
+        : acr_ws__u32Rotl(((al_vec_ref(w, al_wrap((tIdx - 3n))) ^ al_vec_ref(w, al_wrap((tIdx - 8n)))) ^ (al_vec_ref(w, al_wrap((tIdx - 14n))) ^ al_vec_ref(w, al_wrap((tIdx - 16n))))), 1n)
+    );
+    const w1 = i64VecSet(w, tIdx, word); // !unique
+    return acr_ws__sha1Schedule(msg, off, al_wrap((tIdx + 1n)), w1);
+  }
+}
+
+/** Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4). */
+// local
+/** @param {bigint[]} w @param {bigint} tIdx @param {bigint} a @param {bigint} b @param {bigint} c @param {bigint} d @param {bigint} e @param {bigint} h0 @param {bigint} h1 @param {bigint} h2 @param {bigint} h3 @param {bigint} h4 @returns {[bigint, bigint, bigint, bigint, bigint]} */
+function acr_ws__sha1Rounds(w, tIdx, a, b, c, d, e, h0, h1, h2, h3, h4) {
+  if ((tIdx >= 80n)) {
+    return [
+      acr_ws__u32Plus(h0, a),
+      acr_ws__u32Plus(h1, b),
+      acr_ws__u32Plus(h2, c),
+      acr_ws__u32Plus(h3, d),
+      acr_ws__u32Plus(h4, e)
+    ];
+  } else {
+    const nb = (b ^ 4294967295n);
+    const f = ((tIdx < 20n) ? ((b & c) | (nb & d)) : ((tIdx < 40n) ? ((b ^ c) ^ d) : ((tIdx < 60n) ? (((b & c) | (b & d)) | (c & d)) : ((b ^ c) ^ d))));
+    const k = ((tIdx < 20n) ? 1518500249n : ((tIdx < 40n) ? 1859775393n : ((tIdx < 60n) ? 2400959708n : 3395469782n)));
+    const temp = acr_ws__u32Plus(acr_ws__u32Plus(acr_ws__u32Plus(acr_ws__u32Rotl(a, 5n), f), acr_ws__u32Plus(e, k)), al_vec_ref(w, tIdx));
+    return acr_ws__sha1Rounds(w, al_wrap((tIdx + 1n)), temp, a, acr_ws__u32Rotl(b, 30n), c, d, h0, h1, h2, h3, h4);
+  }
+}
+
+/** Process all 64-byte blocks of padded message and emit the 20-byte big-endian digest. */
+// local
+/** @param {string} padded @param {bigint} off @param {bigint} n @param {bigint} h0 @param {bigint} h1 @param {bigint} h2 @param {bigint} h3 @param {bigint} h4 @returns {string} */
+function acr_ws__sha1Blocks(padded, off, n, h0, h1, h2, h3, h4) {
+  if ((off >= n)) {
+    return (acr_ws__bytesU32Be(h0) + acr_ws__bytesU32Be(h1) + acr_ws__bytesU32Be(h2) + acr_ws__bytesU32Be(h3) + acr_ws__bytesU32Be(h4));
+  } else {
+    const w = acr_ws__sha1Schedule(padded, off, 0n, new Array(al_idx(80n)).fill(0n));
+    const nh = acr_ws__sha1Rounds(w, 0n, h0, h1, h2, h3, h4, h0, h1, h2, h3, h4);
+    return acr_ws__sha1Blocks(padded, al_wrap((off + 64n)), n, al_at(nh, 0n), al_at(nh, 1n), al_at(nh, 2n), al_at(nh, 3n), al_at(nh, 4n));
+  }
+}
+
+/** Compute the raw 20-byte SHA-1 digest of msg (RFC 3174). */
+/** @param {string} msg @returns {string} */
+function acr_ws__acrWsSha1(msg) {
+  const padded = acr_ws__sha1Pad(msg);
+  return acr_ws__sha1Blocks(padded, 0n, al_len(padded), 1732584193n, 4023233417n, 2562383102n, 271733878n, 3285377520n);
+}
+
+/** Map a 6-bit index 0..63 to its RFC 4648 standard Base64 character byte. */
+// local
+/** @param {bigint} idx @returns {string} */
+function acr_ws__b64CharByte(idx) {
+  return bytesByte(((idx < 26n) ? al_wrap((65n + idx)) : ((idx < 52n) ? al_wrap((71n + idx)) : ((idx < 62n) ? al_wrap((idx - 4n)) : ((idx === 62n) ? 43n : 47n)))));
+}
+
+/** Encode 3-byte triplets from data[i..n) into reversed 4-char chunks. */
+// local
+/** @param {string} data @param {bigint} i @param {bigint} n @param {readonly string[]} acc @returns {string} */
+function acr_ws__b64EncLoop(data, i, n, acc) {
+  const rem = al_wrap((n - i));
+  if ((rem <= 0n)) {
+    return bytesConcat(reverse(acc));
+  } else if ((rem >= 3n)) {
+    const b0 = al_at(data, i);
+    const b1 = al_at(data, al_wrap((i + 1n)));
+    const b2 = al_at(data, al_wrap((i + 2n)));
+    const c0 = acr_ws__b64CharByte((b0 >> 2n));
+    const c1 = acr_ws__b64CharByte((al_wrap(((b0 & 3n) << 4n)) | (b1 >> 4n)));
+    const c2 = acr_ws__b64CharByte((al_wrap(((b1 & 15n) << 2n)) | (b2 >> 6n)));
+    const c3 = acr_ws__b64CharByte((b2 & 63n));
+    return acr_ws__b64EncLoop(data, al_wrap((i + 3n)), n, cons((c0 + c1 + c2 + c3), acc));
+  } else if ((rem === 2n)) {
+    const b0 = al_at(data, i);
+    const b1 = al_at(data, al_wrap((i + 1n)));
+    const c0 = acr_ws__b64CharByte((b0 >> 2n));
+    const c1 = acr_ws__b64CharByte((al_wrap(((b0 & 3n) << 4n)) | (b1 >> 4n)));
+    const c2 = acr_ws__b64CharByte(al_wrap(((b1 & 15n) << 2n)));
+    return bytesConcat(reverse(cons((c0 + c1 + c2 + "="), acc)));
+  } else {
+    const b0 = al_at(data, i);
+    const c0 = acr_ws__b64CharByte((b0 >> 2n));
+    const c1 = acr_ws__b64CharByte(al_wrap(((b0 & 3n) << 4n)));
+    return bytesConcat(reverse(cons((c0 + c1 + "=="), acc)));
+  }
+}
+
+/** Encode raw byte string data using standard RFC 4648 Base64 with '=' padding. */
+/** @param {string} data @returns {string} */
+function acr_ws__acrWsBase64Encode(data) {
+  return acr_ws__b64EncLoop(data, 0n, al_len(data), null);
+}
+
+/** Compute RFC 6455 Sec-WebSocket-Accept = Base64(SHA-1(key + GUID)). */
+/** @param {string} clientKey @returns {string} */
+function acr_ws__acrWsAcceptKey(clientKey) {
+  return acr_ws__acrWsBase64Encode(acr_ws__acrWsSha1((clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+}
+
+/** Return t if c is a valid RFC 4648 Base64 data character (A-Z, a-z, 0-9, +, /). */
+// local
+/** @param {bigint} c @returns {boolean} */
+function acr_ws__b64DataCharP(c) {
+  return (
+    (al_bool((c >= 65n)) && al_bool((c <= 90n))) ||
+    (
+      (al_bool((c >= 97n)) && al_bool((c <= 122n))) ||
+      ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || (al_bool((c === 43n)) || al_bool((c === 47n))))
+    )
+  );
+}
+
+/** Validate that s[i..end) contains only Base64 data characters. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} end @returns {boolean} */
+function acr_ws__b64CharsOkLoop(s, i, end) {
+  if ((i >= end)) {
+    return true;
+  } else if (al_truthy(acr_ws__b64DataCharP(al_at(s, i)))) {
+    return acr_ws__b64CharsOkLoop(s, al_wrap((i + 1n)), end);
+  } else {
+    return null;
+  }
+}
+
+/** Return t if c is a valid final Base64 character for 16 bytes (zero low 4 pad bits: A, Q, g, w). */
+// local
+/** @param {bigint} c @returns {boolean} */
+function acr_ws__b64Pad4CharP(c) {
+  return (
+    al_bool((c === 65n)) ||
+    (al_bool((c === 81n)) || (al_bool((c === 103n)) || al_bool((c === 119n))))
+  );
+}
+
+/** Validate an RFC 6455 Sec-WebSocket-Key: canonical Base64 of 16 bytes (24 chars ending in "[AQgw]=="). */
+// local
+/** @param {string} key @returns {boolean} */
+function acr_ws__wsValidClientKeyP(key) {
+  return (
+    (al_len(key) === 24n)
+      ? (
+        (al_at(key, 22n) === 61n)
+          ? (
+            (al_at(key, 23n) === 61n)
+              ? (al_truthy(acr_ws__b64Pad4CharP(al_at(key, 21n))) ? acr_ws__b64CharsOkLoop(key, 0n, 21n) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Constant-time byte-string equality check for Sec-WebSocket-Accept verification. */
+// local
+/** @param {string} a @param {string} b @param {bigint} i @param {bigint} n @param {bigint} diff @returns {boolean} */
+function acr_ws__bytesCtEqLoop(a, b, i, n, diff) {
+  if ((i >= n)) {
+    return al_bool((diff === 0n));
+  } else {
+    return acr_ws__bytesCtEqLoop(a, b, al_wrap((i + 1n)), n, (diff | (al_at(a, i) ^ al_at(b, i))));
+  }
+}
+
+/** Constant-time equality comparison for two byte strings. */
+// local
+/** @param {string} a @param {string} b @returns {boolean} */
+function acr_ws__bytesCtEq(a, b) {
+  const na = al_len(a);
+  const nb = al_len(b);
+  if ((!(na === nb))) {
+    return null;
+  } else {
+    return acr_ws__bytesCtEqLoop(a, b, 0n, na, 0n);
+  }
+}
+
+/** Read one fresh Linux kernel CSPRNG UUID via ACR dirty I/O pool (fails closed on error). */
+// local
+/** @caps !fs-ro @returns {string} */
+function acr_ws__kernelRandomUuid() {
+  const u = readFile("/proc/sys/kernel/random/uuid");
+  if ((al_len(u) === 37n)) {
+    return u;
+  } else {
+    throw new Error("acr_ws: could not read kernel CSPRNG UUID");
+  }
+}
+
+/** Accumulate n cryptographic random bytes in 32-byte SHA-256 blocks from fresh kernel UUIDs. */
+// local
+/** @param {bigint} rem @param {bigint} ctr @param {readonly string[]} acc @caps !fs-ro @returns {string} */
+function acr_ws__randBytesLoop(rem, ctr, acc) {
+  if ((rem <= 0n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const u0 = acr_ws__kernelRandomUuid();
+    const u1 = ((rem > 16n) ? acr_ws__kernelRandomUuid() : "");
+    const blk = sha256((u0 + ":" + u1 + ":" + String(ctr)));
+    if ((rem <= 32n)) {
+      return bytesConcat(reverse(cons(al_sub(blk, 0n, rem), acc)));
+    } else {
+      return acr_ws__randBytesLoop(al_wrap((rem - 32n)), al_wrap((ctr + 1n)), cons(blk, acc));
+    }
+  }
+}
+
+/** Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576). */
+/** @param {bigint} n @caps !fs-ro @returns {string} */
+function acr_ws__acrWsRandBytes(n) {
+  if ((n <= 0n)) {
+    return "";
+  } else if ((n > 1048576n)) {
+    throw new Error("acr_ws: acr-ws-rand-bytes n exceeds maximum");
+  } else {
+    return acr_ws__randBytesLoop(n, 0n, null);
+  }
+}
+
+/** Return t if byte b is HTTP optional whitespace (SP, HTAB, CR, LF). */
+// local
+/** @param {bigint} b @returns {boolean} */
+function acr_ws__owsByteP(b) {
+  return (
+    al_bool((b === 32n)) ||
+    (al_bool((b === 9n)) || (al_bool((b === 13n)) || al_bool((b === 10n))))
+  );
+}
+
+/** Advance index past leading HTTP optional whitespace. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function acr_ws__trimLeft(s, i, n) {
+  if (((i >= n) || (!(al_truthy(acr_ws__owsByteP(al_at(s, i))))))) {
+    return i;
+  } else {
+    return acr_ws__trimLeft(s, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Retreat index past trailing HTTP optional whitespace. */
+// local
+/** @param {string} s @param {bigint} lo @param {bigint} hi @returns {bigint} */
+function acr_ws__trimRight(s, lo, hi) {
+  if (((hi <= lo) || (!(al_truthy(acr_ws__owsByteP(al_at(s, al_wrap((hi - 1n))))))))) {
+    return hi;
+  } else {
+    return acr_ws__trimRight(s, lo, al_wrap((hi - 1n)));
+  }
+}
+
+/** Trim leading and trailing HTTP optional whitespace from s. */
+// local
+/** @param {string} s @returns {string} */
+function acr_ws__trimOws(s) {
+  const n = al_len(s);
+  const lo = acr_ws__trimLeft(s, 0n, n);
+  const hi = acr_ws__trimRight(s, lo, n);
+  if (((lo === 0n) && (hi === n))) {
+    return s;
+  } else {
+    return al_sub(s, lo, hi);
+  }
+}
+
+/** Return t if byte b is an uppercase ASCII letter. */
+// local
+/** @param {bigint} b @returns {boolean} */
+function acr_ws__asciiUpperP(b) {
+  return (al_bool((b >= 65n)) && al_bool((b <= 90n)));
+}
+
+/** Convert ASCII uppercase letters in s[i..n) to lowercase. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {readonly string[]} acc @returns {string} */
+function acr_ws__asciiLowerLoop(s, i, n, acc) {
+  if ((i >= n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const b = al_at(s, i);
+    return acr_ws__asciiLowerLoop(s, al_wrap((i + 1n)), n, cons(bytesByte((al_truthy(acr_ws__asciiUpperP(b)) ? al_wrap((b + 32n)) : b)), acc));
+  }
+}
+
+/** Convert s to ASCII lowercase. */
+// local
+/** @param {string} s @returns {string} */
+function acr_ws__asciiLower(s) {
+  return acr_ws__asciiLowerLoop(s, 0n, al_len(s), null);
+}
+
+/** Return t if s contains no SP, HTAB, CTL, or DEL bytes (safe in request-target / Host). */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function acr_ws__wireAtomLoop(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy((() => {
+    const b = al_at(s, i);
+    return (al_bool((b <= 32n)) || al_bool((b === 127n)));
+  })())) {
+    return null;
+  } else {
+    return acr_ws__wireAtomLoop(s, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Validate that s is non-empty and contains no whitespace or control bytes. */
+// local
+/** @param {string} s @returns {boolean} */
+function acr_ws__wireAtomP(s) {
+  return ((al_len(s) > 0n) ? acr_ws__wireAtomLoop(s, 0n, al_len(s)) : null);
+}
+
+/** Check whether comma-separated token list val contains token needle-lc (case-insensitive). */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} n @param {string} needleLc @returns {boolean} */
+function acr_ws__hasTokenCiLoop(s, pos, n, needleLc) {
+  if ((pos >= n)) {
+    return null;
+  } else {
+    const comma = bytesFindByte(s, pos, 44n);
+    const end = ((comma < 0n) ? n : comma);
+    const tok = acr_ws__asciiLower(acr_ws__trimOws(al_sub(s, pos, end)));
+    if (al_equal(tok, needleLc)) {
+      return true;
+    } else if ((comma < 0n)) {
+      return null;
+    } else {
+      return acr_ws__hasTokenCiLoop(s, al_wrap((comma + 1n)), n, needleLc);
+    }
+  }
+}
+
+/** Return t if comma-separated header value val contains token needle-lc. */
+// local
+/** @param {string} val @param {string} needleLc @returns {boolean} */
+function acr_ws__headerHasTokenCi(val, needleLc) {
+  return acr_ws__hasTokenCiLoop(val, 0n, al_len(val), needleLc);
+}
+
+/** Return t if byte b is a control byte other than HTAB. */
+// local
+/** @param {bigint} b @returns {boolean} */
+function acr_ws__ctlByteP(b) {
+  return ((al_bool((b < 32n)) && al_bool((!(b === 9n)))) || al_bool((b === 127n)));
+}
+
+/** Return t if s[i..n) contains no control bytes other than HTAB. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function acr_ws__noCtlLoop(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy(acr_ws__ctlByteP(al_at(s, i)))) {
+    return null;
+  } else {
+    return acr_ws__noCtlLoop(s, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Return t if every LF in s from pos onward is preceded by CR. */
+// local
+/** @param {string} s @param {bigint} pos @returns {boolean} */
+function acr_ws__lfPairedLoop(s, pos) {
+  const i = bytesFindByte(s, pos, 10n);
+  if ((i < 0n)) {
+    return true;
+  } else if (((i === 0n) || (!(al_at(s, al_wrap((i - 1n))) === 13n)))) {
+    return null;
+  } else {
+    return acr_ws__lfPairedLoop(s, al_wrap((i + 1n)));
+  }
+}
+
+/** Return t if every CR in s[pos..n) is followed by LF. */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} n @returns {boolean} */
+function acr_ws__crPairedLoop(s, pos, n) {
+  const i = bytesFindByte(s, pos, 13n);
+  if ((i < 0n)) {
+    return true;
+  } else if (((al_wrap((i + 1n)) >= n) || (!(al_at(s, al_wrap((i + 1n))) === 10n)))) {
+    return null;
+  } else {
+    return acr_ws__crPairedLoop(s, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Return t if an HTTP Upgrade header block has no NUL byte and no bare CR or bare LF. */
+// local
+/** @param {string} blk @returns {boolean} */
+function acr_ws__headFramingOkP(blk) {
+  return (
+    (bytesFindByte(blk, 0n, 0n) < 0n)
+      ? (al_truthy(acr_ws__crPairedLoop(blk, 0n, al_len(blk))) ? acr_ws__lfPairedLoop(blk, 0n) : null)
+      : null
+  );
+}
+
+/**
+ * Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
+ * Rejects obs-fold, missing colon, empty names, and control bytes in header lines.
+ */
+// local
+/** @param {string} raw @param {bigint} pos @param {bigint} n @param {ReadonlyMap<string, string>} acc @returns {(ReadonlyMap<string, string> | null)} */
+function acr_ws__parseHeadersLoop(raw, pos, n, acc) {
+  if ((pos >= n)) {
+    return acc;
+  } else {
+    const crlf = stringFind(raw, "\r\n", pos);
+    const eol = ((crlf >= 0n) ? crlf : n);
+    const nextPos = ((crlf >= 0n) ? al_wrap((crlf + 2n)) : n);
+    if ((eol === pos)) {
+      return acr_ws__parseHeadersLoop(raw, nextPos, n, acc);
+    } else {
+      const colon = bytesFindByte(raw, pos, 58n);
+      const b0 = al_at(raw, pos);
+      if (((b0 === 32n) ||
+        (b0 === 9n) ||
+        (colon <= pos) ||
+        (colon >= eol) ||
+        (!(al_truthy(acr_ws__noCtlLoop(raw, pos, eol)))))) {
+        return null;
+      } else {
+        const k = acr_ws__asciiLower(acr_ws__trimOws(al_sub(raw, pos, colon)));
+        const v = acr_ws__trimOws(al_sub(raw, al_wrap((colon + 1n)), eol));
+        const acc1 = ((al_len(k) === 0n) ? null : (acc.has(k) ? mapPut(acc, k, (acc.get(k) + ", " + v)) : mapPut(acc, k, v)));
+        if ((acc1 === null)) {
+          return null;
+        } else {
+          return acr_ws__parseHeadersLoop(raw, nextPos, n, acc1);
+        }
+      }
+    }
+  }
+}
+
+/** Read HTTP headers until "\r\n\r\n" (bounded by max-bytes), returning WsHdrReadRes. */
+// local
+/** @param {bigint} fd @param {string} buf @param {bigint} maxBytes @param {bigint} timeoutMs @param {bigint} scanFrom @caps !io @returns {AcrWs__WsHdrReadRes} */
+function acr_ws__readHttpHdrBlock(fd, buf, maxBytes, timeoutMs, scanFrom) {
+  const blen = al_len(buf);
+  if ((blen === 0n)) {
+    const want = ((maxBytes < 4096n) ? al_wrap((maxBytes + 4n)) : 4096n);
+    const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
+    if ((chunk === null)) {
+      return AcrWs__WsHdrErr(sym("timeout"), "header read timeout");
+    } else if ((al_len(chunk) === 0n)) {
+      return AcrWs__WsHdrErr(sym("eof"), "unexpected eof");
+    } else {
+      return acr_ws__readHttpHdrBlock(fd, chunk, maxBytes, timeoutMs, 0n);
+    }
+  } else {
+    const idx = stringFind(buf, "\r\n\r\n", scanFrom);
+    if ((idx >= 0n)) {
+      if ((idx > maxBytes)) {
+        return AcrWs__WsHdrErr(sym("too-large"), "header too large");
+      } else {
+        const after = al_wrap((idx + 4n));
+        return AcrWs__WsHdrOk(al_sub(buf, 0n, idx), ((after === blen) ? "" : al_sub(buf, after, blen)));
+      }
+    } else if ((blen >= al_wrap((maxBytes + 4n)))) {
+      return AcrWs__WsHdrErr(sym("too-large"), "header too large");
+    } else {
+      const rem = al_wrap((al_wrap((maxBytes + 4n)) - blen));
+      const want = ((rem < 4096n) ? rem : 4096n);
+      const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
+      if ((chunk === null)) {
+        return AcrWs__WsHdrErr(sym("timeout"), "header read timeout");
+      } else if ((al_len(chunk) === 0n)) {
+        return AcrWs__WsHdrErr(sym("eof"), "unexpected eof in headers");
+      } else {
+        const nextBuf = (buf + chunk);
+        const nextScan = ((blen > 3n) ? al_wrap((blen - 3n)) : 0n);
+        return acr_ws__readHttpHdrBlock(fd, nextBuf, maxBytes, timeoutMs, nextScan);
+      }
+    }
+  }
+}
+
+/** Read remaining bytes into reversed chunk list until at least want bytes have been gathered. */
+// local
+/** @param {bigint} fd @param {bigint} want @param {bigint} got @param {bigint} timeoutMs @param {readonly string[]} chunks @caps !io @returns {AcrWs__WsExactRes} */
+function acr_ws__readExactMore(fd, want, got, timeoutMs, chunks) {
+  if ((got >= want)) {
+    const joined = bytesConcat(reverse(chunks));
+    const jlen = al_len(joined);
+    return AcrWs__WsExactOk(al_sub(joined, 0n, want), ((jlen === want) ? "" : al_sub(joined, want, jlen)));
+  } else {
+    const rem = al_wrap((want - got));
+    const ask = ((rem < 4096n) ? 4096n : ((rem > 65536n) ? 65536n : rem));
+    const chunk = net.acrTcpReadOpt(fd, ask, timeoutMs);
+    if ((chunk === null)) {
+      if ((got === 0n)) {
+        return AcrWs__WsExactTimeout();
+      } else {
+        return AcrWs__WsExactErr();
+      }
+    } else if ((al_len(chunk) === 0n)) {
+      return AcrWs__WsExactErr();
+    } else {
+      return acr_ws__readExactMore(fd, want, al_wrap((got + al_len(chunk))), timeoutMs, cons(chunk, chunks));
+    }
+  }
+}
+
+/** Read exact want bytes from buffered TCP stream (fd + buf), preserving excess bytes in rest. */
+// local
+/** @param {bigint} fd @param {string} buf @param {bigint} want @param {bigint} timeoutMs @caps !io @returns {AcrWs__WsExactRes} */
+function acr_ws__readExactBuf(fd, buf, want, timeoutMs) {
+  const blen = al_len(buf);
+  if ((want <= 0n)) {
+    return AcrWs__WsExactOk("", buf);
+  } else if ((blen >= want)) {
+    return AcrWs__WsExactOk(al_sub(buf, 0n, want), ((blen === want) ? "" : al_sub(buf, want, blen)));
+  } else if ((blen === 0n)) {
+    return acr_ws__readExactMore(fd, want, 0n, timeoutMs, null);
+  } else {
+    return acr_ws__readExactMore(fd, want, blen, timeoutMs, [buf]);
+  }
+}
+
+/** Write complete string data to fd within timeout-ms, returning t iff every byte was sent. */
+// local
+/** @param {bigint} fd @param {string} data @param {bigint} timeoutMs @caps !io @returns {boolean} */
+function acr_ws__tcpWriteAll(fd, data, timeoutMs) {
+  const nw = net.acrTcpWriteOpt(fd, data, timeoutMs);
+  return (al_bool((!(nw === null))) && al_bool((nw === al_len(data))));
+}
+
+/** XOR payload bytes against a 4-byte masking key, processing 4 bytes per step via bytes-u32-at. */
+// local
+/** @param {string} data @param {bigint} i @param {bigint} n @param {string} mask4 @param {bigint} maskU32 @param {readonly string[]} acc @returns {string} */
+function acr_ws__xorMaskLoop(data, i, n, mask4, maskU32, acc) {
+  if ((i >= n)) {
+    return bytesConcat(reverse(acc));
+  } else if ((al_wrap((i + 4n)) <= n)) {
+    return acr_ws__xorMaskLoop(data, al_wrap((i + 4n)), n, mask4, maskU32, cons(bytesU32((bytesU32At(data, i) ^ maskU32)), acc));
+  } else {
+    return acr_ws__xorMaskLoop(data, al_wrap((i + 1n)), n, mask4, maskU32, cons(bytesByte((al_at(data, i) ^ al_at(mask4, (i & 3n)))), acc));
+  }
+}
+
+/** Apply RFC 6455 XOR masking/unmasking to data with 4-byte key mask4. */
+// local
+/** @param {string} data @param {string} mask4 @returns {string} */
+function acr_ws__wsXorMask(data, mask4) {
+  const n = al_len(data);
+  if ((n === 0n)) {
+    return "";
+  } else {
+    return acr_ws__xorMaskLoop(data, 0n, n, mask4, bytesU32At(mask4, 0n), null);
+  }
+}
+
+/** Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true). */
+// local
+/** @param {bigint} opcode @param {boolean} fin @param {boolean} maskedP @param {string} mask4 @param {string} payload @returns {string} */
+function acr_ws__encodeWsFrame(opcode, fin, maskedP, mask4, payload) {
+  const b0 = ((al_truthy(fin) ? 128n : 0n) | (opcode & 15n));
+  const plen = al_len(payload);
+  const mbit = (al_truthy(maskedP) ? 128n : 0n);
+  const lenHdr = ((plen <= 125n) ? bytesByte((mbit | plen)) : ((plen <= 65535n) ? (bytesByte((mbit | 126n)) + acr_ws__bytesU16Be(plen)) : (bytesByte((mbit | 127n)) + acr_ws__bytesU32Be((plen >> 32n)) + acr_ws__bytesU32Be((plen & 4294967295n)))));
+  const body = (al_truthy(maskedP) ? acr_ws__wsXorMask(payload, mask4) : payload);
+  if (al_truthy(maskedP)) {
+    return (bytesByte(b0) + lenHdr + mask4 + body);
+  } else {
+    return (bytesByte(b0) + lenHdr + body);
+  }
+}
+
+/** Return t if byte b is a valid RFC 3629 UTF-8 continuation byte (0x80..0xBF). */
+// local
+/** @param {bigint} b @returns {boolean} */
+function acr_ws__utf8ContP(b) {
+  return (al_bool((b >= 128n)) && al_bool((b <= 191n)));
+}
+
+/** Strictly validate s[i..n) as RFC 3629 UTF-8 (rejects invalid leads, truncations, overlongs, surrogates, >U+10FFFF). */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function acr_ws__wsValidUtf8Loop(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const b0 = al_at(s, i);
+    if ((b0 <= 127n)) {
+      return acr_ws__wsValidUtf8Loop(s, al_wrap((i + 1n)), n);
+    } else if (((b0 >= 194n) && (b0 <= 223n))) {
+      if (((al_wrap((i + 1n)) < n) && al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 1n))))))) {
+        return acr_ws__wsValidUtf8Loop(s, al_wrap((i + 2n)), n);
+      } else {
+        return null;
+      }
+    } else if ((b0 === 224n)) {
+      if (((al_wrap((i + 2n)) < n) &&
+        al_truthy((() => {
+          const b1 = al_at(s, al_wrap((i + 1n)));
+          return (al_bool((b1 >= 160n)) && al_bool((b1 <= 191n)));
+        })()) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 2n))))))) {
+        return acr_ws__wsValidUtf8Loop(s, al_wrap((i + 3n)), n);
+      } else {
+        return null;
+      }
+    } else if ((((b0 >= 225n) && (b0 <= 236n)) || ((b0 >= 238n) && (b0 <= 239n)))) {
+      if (((al_wrap((i + 2n)) < n) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 1n))))) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 2n))))))) {
+        return acr_ws__wsValidUtf8Loop(s, al_wrap((i + 3n)), n);
+      } else {
+        return null;
+      }
+    } else if ((b0 === 237n)) {
+      if (((al_wrap((i + 2n)) < n) &&
+        al_truthy((() => {
+          const b1 = al_at(s, al_wrap((i + 1n)));
+          return (al_bool((b1 >= 128n)) && al_bool((b1 <= 159n)));
+        })()) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 2n))))))) {
+        return acr_ws__wsValidUtf8Loop(s, al_wrap((i + 3n)), n);
+      } else {
+        return null;
+      }
+    } else if ((b0 === 240n)) {
+      if (((al_wrap((i + 3n)) < n) &&
+        al_truthy((() => {
+          const b1 = al_at(s, al_wrap((i + 1n)));
+          return (al_bool((b1 >= 144n)) && al_bool((b1 <= 191n)));
+        })()) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 2n))))) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 3n))))))) {
+        return acr_ws__wsValidUtf8Loop(s, al_wrap((i + 4n)), n);
+      } else {
+        return null;
+      }
+    } else if (((b0 >= 241n) && (b0 <= 243n))) {
+      if (((al_wrap((i + 3n)) < n) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 1n))))) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 2n))))) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 3n))))))) {
+        return acr_ws__wsValidUtf8Loop(s, al_wrap((i + 4n)), n);
+      } else {
+        return null;
+      }
+    } else if ((b0 === 244n)) {
+      if (((al_wrap((i + 3n)) < n) &&
+        al_truthy((() => {
+          const b1 = al_at(s, al_wrap((i + 1n)));
+          return (al_bool((b1 >= 128n)) && al_bool((b1 <= 143n)));
+        })()) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 2n))))) &&
+        al_truthy(acr_ws__utf8ContP(al_at(s, al_wrap((i + 3n))))))) {
+        return acr_ws__wsValidUtf8Loop(s, al_wrap((i + 4n)), n);
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Return t iff byte string s is valid RFC 3629 UTF-8. */
+// local
+/** @param {string} s @returns {boolean} */
+function acr_ws__wsValidUtf8P(s) {
+  return acr_ws__wsValidUtf8Loop(s, 0n, al_len(s));
+}
+
+/** Retreat cut index past any trailing UTF-8 continuation bytes so s[0..cut) stays valid UTF-8. */
+// local
+/** @param {string} s @param {bigint} cut @returns {bigint} */
+function acr_ws__utf8TruncateLoop(s, cut) {
+  if ((cut <= 0n)) {
+    return 0n;
+  } else if (al_truthy(acr_ws__utf8ContP(al_at(s, cut)))) {
+    return acr_ws__utf8TruncateLoop(s, al_wrap((cut - 1n)));
+  } else {
+    return cut;
+  }
+}
+
+/** Truncate valid UTF-8 string s to at most max-bytes on a UTF-8 code-point boundary. */
+// local
+/** @param {string} s @param {bigint} maxBytes @returns {string} */
+function acr_ws__utf8Truncate(s, maxBytes) {
+  if ((al_len(s) <= maxBytes)) {
+    return s;
+  } else {
+    return al_sub(s, 0n, acr_ws__utf8TruncateLoop(s, maxBytes));
+  }
+}
+
+/** Encode a Close frame payload (2-byte big-endian code + UTF-8 reason truncated safely to <= 123 bytes). */
+// local
+/** @param {bigint} code @param {string} reason @returns {string} */
+function acr_ws__encodeClosePayload(code, reason) {
+  if ((code <= 0n)) {
+    return "";
+  } else {
+    return (acr_ws__bytesU16Be(code) + acr_ws__utf8Truncate(reason, 123n));
+  }
+}
+
+/** Return t iff opcode is a valid RFC 6455 opcode (0, 1, 2, 8, 9, 10). */
+// local
+/** @param {bigint} op @returns {boolean} */
+function acr_ws__wsValidOpcodeP(op) {
+  return (
+    al_bool((op === 0n)) ||
+    (
+      al_bool((op === 1n)) ||
+      (
+        al_bool((op === 2n)) ||
+        (al_bool((op === 8n)) || (al_bool((op === 9n)) || al_bool((op === 10n))))
+      )
+    )
+  );
+}
+
+/** Return t iff code is a legal RFC 6455 Section 7.4.1 on-the-wire close status code. */
+// local
+/** @param {bigint} code @returns {boolean} */
+function acr_ws__wsValidCloseCodeP(code) {
+  return (
+    (al_bool((code >= 1000n)) && al_bool((code <= 1003n))) ||
+    (
+      (al_bool((code >= 1007n)) && al_bool((code <= 1011n))) ||
+      (al_bool((code >= 3000n)) && al_bool((code <= 4999n)))
+    )
+  );
+}
+
+/** Read the payload (and optional 4-byte mask) of a validated frame header, returning WsFrameRes. */
+// local
+/** @param {bigint} fd @param {string} buf @param {boolean} fin @param {bigint} rsv @param {bigint} opcode @param {boolean} masked @param {bigint} plen @param {bigint} timeoutMs @caps !io @returns {AcrWs__WsFrameRes} */
+function acr_ws__readFramePayload(fd, buf, fin, rsv, opcode, masked, plen, timeoutMs) {
+  if (al_truthy(masked)) {
+    const __xar_m = acr_ws__readExactBuf(fd, buf, 4n, timeoutMs);
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsExactOk")) {
+      const mask4 = __xar_m.data;
+      const buf1 = __xar_m.rest;
+      const __xar_m_2 = acr_ws__readExactBuf(fd, buf1, plen, timeoutMs);
+      if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrWs__WsExactOk")) {
+        const raw = __xar_m_2.data;
+        const buf2 = __xar_m_2.rest;
+        return AcrWs__WsFrameOk(fin, rsv, opcode, true, acr_ws__wsXorMask(raw, mask4), buf2);
+      }
+      return AcrWs__WsFrameEof();
+    }
+    return AcrWs__WsFrameEof();
+  } else {
+    const __xar_m = acr_ws__readExactBuf(fd, buf, plen, timeoutMs);
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsExactOk")) {
+      const raw = __xar_m.data;
+      const buf1 = __xar_m.rest;
+      return AcrWs__WsFrameOk(fin, rsv, opcode, null, raw, buf1);
+    }
+    return AcrWs__WsFrameEof();
+  }
+}
+
+/**
+ * Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
+ * Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
+ * minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
+ */
+// local
+/** @param {bigint} fd @param {string} buf @param {boolean} isClient @param {bigint} maxFrameBytes @param {bigint} timeoutMs @caps !io @returns {AcrWs__WsFrameRes} */
+function acr_ws__readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs) {
+  const __xar_m = acr_ws__readExactBuf(fd, buf, 2n, timeoutMs);
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsExactTimeout")) {
+    return AcrWs__WsFrameTimeout();
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsExactErr")) {
+    return AcrWs__WsFrameEof();
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsExactOk")) {
+    const hdr2 = __xar_m.data;
+    const buf1 = __xar_m.rest;
+    const b0 = al_at(hdr2, 0n);
+    const b1 = al_at(hdr2, 1n);
+    const fin = al_bool((!((b0 & 128n) === 0n)));
+    const rsv = (b0 & 112n);
+    const opcode = (b0 & 15n);
+    const masked = al_bool((!((b1 & 128n) === 0n)));
+    const len7 = (b1 & 127n);
+    const isCtrl = al_bool((opcode >= 8n));
+    if ((!(rsv === 0n))) {
+      return AcrWs__WsFrameProtoErr(1002n, "non-zero RSV bits", buf1);
+    } else if ((!al_truthy(acr_ws__wsValidOpcodeP(opcode)))) {
+      return AcrWs__WsFrameProtoErr(1002n, "unsupported opcode", buf1);
+    } else if ((al_truthy(isCtrl) && (!al_truthy(fin)))) {
+      return AcrWs__WsFrameProtoErr(1002n, "fragmented control frame", buf1);
+    } else if ((al_truthy(isCtrl) && (len7 > 125n))) {
+      return AcrWs__WsFrameProtoErr(1002n, "control frame payload > 125", buf1);
+    } else if (((!al_truthy(isClient)) && (!al_truthy(masked)))) {
+      return AcrWs__WsFrameProtoErr(1002n, "unmasked client frame", buf1);
+    } else if ((al_truthy(isClient) && al_truthy(masked))) {
+      return AcrWs__WsFrameProtoErr(1002n, "masked server frame", buf1);
+    } else if ((len7 <= 125n)) {
+      if ((len7 > maxFrameBytes)) {
+        return AcrWs__WsFrameProtoErr(1009n, "frame exceeds max-frame-bytes", buf1);
+      } else {
+        return acr_ws__readFramePayload(fd, buf1, fin, rsv, opcode, masked, len7, timeoutMs);
+      }
+    } else if ((len7 === 126n)) {
+      const __xar_m_2 = acr_ws__readExactBuf(fd, buf1, 2n, timeoutMs);
+      if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrWs__WsExactOk")) {
+        const ext2 = __xar_m_2.data;
+        const buf2 = __xar_m_2.rest;
+        const plen = acr_ws__u16BeAt(ext2, 0n);
+        if ((plen < 126n)) {
+          return AcrWs__WsFrameProtoErr(1002n, "non-minimal 16-bit payload length", buf2);
+        } else if ((plen > maxFrameBytes)) {
+          return AcrWs__WsFrameProtoErr(1009n, "frame exceeds max-frame-bytes", buf2);
+        } else {
+          return acr_ws__readFramePayload(fd, buf2, fin, rsv, opcode, masked, plen, timeoutMs);
+        }
+      }
+      return AcrWs__WsFrameEof();
+    } else {
+      const __xar_m_2 = acr_ws__readExactBuf(fd, buf1, 8n, timeoutMs);
+      if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrWs__WsExactOk")) {
+        const ext8 = __xar_m_2.data;
+        const buf2 = __xar_m_2.rest;
+        const hi = acr_ws__u32BeAt(ext8, 0n);
+        const lo = acr_ws__u32BeAt(ext8, 4n);
+        const maxHi = (maxFrameBytes >> 32n);
+        const maxLo = (maxFrameBytes & 4294967295n);
+        if ((!((hi & 2147483648n) === 0n))) {
+          return AcrWs__WsFrameProtoErr(1002n, "64-bit payload length has MSB set", buf2);
+        } else if (((hi === 0n) && (lo < 65536n))) {
+          return AcrWs__WsFrameProtoErr(1002n, "non-minimal 64-bit payload length", buf2);
+        } else if (((hi > maxHi) || ((hi === maxHi) && (lo > maxLo)))) {
+          return AcrWs__WsFrameProtoErr(1009n, "frame exceeds max-frame-bytes", buf2);
+        } else {
+          const plen = (al_wrap((hi << 32n)) | lo);
+          return acr_ws__readFramePayload(fd, buf2, fin, rsv, opcode, masked, plen, timeoutMs);
+        }
+      }
+      return AcrWs__WsFrameEof();
+    }
+  }
+  return null;
+}
+
+/** Synchronously request writer actor to transmit one frame, returning t on success. */
+// local
+/** @param {Pid} writer @param {bigint} opcode @param {boolean} fin @param {string} payload @caps !actors @returns {boolean} */
+function acr_ws__writerSendFrame(writer, opcode, fin, payload) {
+  const me = self();
+  send(writer, AcrWs__WsWriteFrame(me, opcode, fin, payload));
+  const __xar_msg = recvTimeout(30000n); // recv-match
+  if (__xar_msg === null) {
+    return null;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsWriteAck")) {
+      const from = __xar_m.from;
+      const ok = __xar_m.ok;
+      if (al_equal(from, writer)) {
+        return ok;
+      }
+    }
+    return null;
+  }
+}
+
+/** Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply. */
+// local
+/** @param {Pid} writer @param {bigint} code @param {string} reason @param {boolean} shutdownFd @caps !actors @returns {AcrWs__WsWriterReply} */
+function acr_ws__writerSendCloseAck(writer, code, reason, shutdownFd) {
+  const me = self();
+  send(writer, AcrWs__WsWriteClose(me, code, reason, shutdownFd));
+  const __xar_msg = recvTimeout(15000n); // recv-match
+  if (__xar_msg === null) {
+    return AcrWs__WsWriteAck(writer, null, true);
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsWriteAck")) {
+      const from = __xar_m.from;
+      const ok = __xar_m.ok;
+      const already = __xar_m.alreadyClosed;
+      if (al_equal(from, writer)) {
+        return AcrWs__WsWriteAck(from, ok, already);
+      }
+    }
+    return null;
+  }
+}
+
+/** Synchronously request writer actor to send a Close frame (at most once), returning t on success. */
+// local
+/** @param {Pid} writer @param {bigint} code @param {string} reason @param {boolean} shutdownFd @caps !actors @returns {boolean} */
+function acr_ws__writerSendClose(writer, code, reason, shutdownFd) {
+  const __xar_m = acr_ws__writerSendCloseAck(writer, code, reason, shutdownFd);
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsWriteAck")) {
+    const ok = __xar_m.ok;
+    return ok;
+  }
+  return null;
+}
+
+/** Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd. */
+// local
+/** @param {bigint} fd @param {boolean} isClient @param {bigint} writeTmo @param {boolean} closeSent @param {boolean} fdClosed @param {(Pid | null)} owner @caps (!io !fs-ro !actors) @returns {string} */
+function acr_ws__wsWriterLoop(fd, isClient, writeTmo, closeSent, fdClosed, owner) {
+  const wself = self();
+  const __xar_msg = recv(); // recv-match
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const p = head(tail(__xar_msg));
+    const reason = head(tail(tail(__xar_msg)));
+    if (((!(owner === null)) && al_equal(p, owner))) {
+      if ((al_eq(reason, sym("normal")) && (!al_truthy(fdClosed)))) {
+        net.acrTcpClose(fd);
+      }
+      return sym("owner-down");
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsWriteFrame")) {
+    const replyTo = __xar_msg.replyTo;
+    const opcode = __xar_msg.opcode;
+    const fin = __xar_msg.fin;
+    const payload = __xar_msg.payload;
+    if ((al_truthy(closeSent) || al_truthy(fdClosed))) {
+      send(replyTo, AcrWs__WsWriteAck(wself, null, true));
+      return acr_ws__wsWriterLoop(fd, isClient, writeTmo, closeSent, fdClosed, owner);
+    } else {
+      const mask4 = (al_truthy(isClient) ? acr_ws__acrWsRandBytes(4n) : "");
+      const wire = acr_ws__encodeWsFrame(opcode, fin, isClient, mask4, payload);
+      const ok = acr_ws__tcpWriteAll(fd, wire, writeTmo);
+      send(replyTo, AcrWs__WsWriteAck(wself, ok, null));
+      return acr_ws__wsWriterLoop(fd, isClient, writeTmo, closeSent, fdClosed, owner);
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsWriteClose")) {
+    const replyTo = __xar_msg.replyTo;
+    const code = __xar_msg.code;
+    const reason = __xar_msg.reason;
+    const shutdownFd = __xar_msg.shutdownFd;
+    const already = closeSent;
+    const ok = (
+      (al_truthy(closeSent) || al_truthy(fdClosed))
+        ? true
+        : (() => {
+          const payload = acr_ws__encodeClosePayload(code, reason);
+          const mask4 = (al_truthy(isClient) ? acr_ws__acrWsRandBytes(4n) : "");
+          const wire = acr_ws__encodeWsFrame(8n, true, isClient, mask4, payload);
+          return acr_ws__tcpWriteAll(fd, wire, writeTmo);
+        })()
+    );
+    const _cl = ((al_truthy(shutdownFd) && (!al_truthy(fdClosed))) ? net.acrTcpClose(fd) : null);
+    const nextClosed = (al_truthy(fdClosed) ? fdClosed : shutdownFd);
+    send(replyTo, AcrWs__WsWriteAck(wself, ok, already));
+    return acr_ws__wsWriterLoop(fd, isClient, writeTmo, true, nextClosed, owner);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsWriterStop")) {
+    const replyTo = __xar_msg.replyTo;
+    if ((!al_truthy(fdClosed))) {
+      net.acrTcpClose(fd);
+    }
+    send(replyTo, AcrWs__WsWriteAck(wself, true, true));
+    return sym("stopped");
+  }
+  return acr_ws__wsWriterLoop(fd, isClient, writeTmo, closeSent, fdClosed, owner);
+}
+
+/** Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply). */
+// local
+/** @param {bigint} fd @param {string} buf @param {boolean} isClient @param {bigint} maxFrameBytes @param {bigint} timeoutMs @param {Pid} writer @param {bigint} fragOp @param {bigint} fragLen @param {readonly string[]} fragParts @caps (!io !actors) @returns {AcrWs__WsReadStep} */
+function acr_ws__wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, fragOp, fragLen, fragParts) {
+  const __xar_m = acr_ws__readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs);
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsFrameTimeout")) {
+    if ((fragOp === 0n)) {
+      return acr_ws__makeWsreadstep(null, buf, null);
+    } else {
+      return acr_ws__makeWsreadstep(null, "", true);
+    }
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsFrameEof")) {
+    return acr_ws__makeWsreadstep(null, "", true);
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsFrameProtoErr")) {
+    const code = __xar_m.code;
+    const detail = __xar_m.detail;
+    const buf1 = __xar_m.nextBuf;
+    acr_ws__writerSendClose(writer, code, detail, null);
+    return acr_ws__makeWsreadstep(acr_ws__makeWsmessage(sym("error"), detail, code), buf1, true);
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsFrameOk")) {
+    const fin = __xar_m.fin;
+    const _rsv = __xar_m.rsv;
+    const opcode = __xar_m.opcode;
+    const _masked = __xar_m.masked;
+    const payload = __xar_m.payload;
+    const buf1 = __xar_m.nextBuf;
+    if ((opcode === 9n)) {
+      acr_ws__writerSendFrame(writer, 10n, true, payload);
+      return acr_ws__wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, fragLen, fragParts);
+    } else if ((opcode === 10n)) {
+      if ((fragOp > 0n)) {
+        return acr_ws__wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, fragLen, fragParts);
+      } else {
+        return acr_ws__makeWsreadstep(acr_ws__makeWsmessage(sym("pong"), payload, 0n), buf1, null);
+      }
+    } else if ((opcode === 8n)) {
+      const plen = al_len(payload);
+      if ((plen === 0n)) {
+        acr_ws__writerSendClose(writer, 0n, "", null);
+        return acr_ws__makeWsreadstep(acr_ws__makeWsmessage(sym("close"), "", 1005n), buf1, true);
+      } else if ((plen === 1n)) {
+        acr_ws__writerSendClose(writer, 1002n, "invalid close payload length", null);
+        return acr_ws__makeWsreadstep(
+          acr_ws__makeWsmessage(sym("error"), "invalid close payload length", 1002n),
+          buf1,
+          true
+        );
+      } else {
+        const code = acr_ws__u16BeAt(payload, 0n);
+        const reason = ((plen > 2n) ? al_sub(payload, 2n, plen) : "");
+        if ((!al_truthy(acr_ws__wsValidCloseCodeP(code)))) {
+          acr_ws__writerSendClose(writer, 1002n, "invalid close status code", null);
+          return acr_ws__makeWsreadstep(
+            acr_ws__makeWsmessage(sym("error"), "invalid close status code", 1002n),
+            buf1,
+            true
+          );
+        } else if ((!al_truthy(acr_ws__wsValidUtf8P(reason)))) {
+          acr_ws__writerSendClose(writer, 1007n, "invalid UTF-8 in close reason", null);
+          return acr_ws__makeWsreadstep(
+            acr_ws__makeWsmessage(sym("error"), "invalid UTF-8 in close reason", 1007n),
+            buf1,
+            true
+          );
+        } else {
+          acr_ws__writerSendClose(writer, code, reason, null);
+          return acr_ws__makeWsreadstep(acr_ws__makeWsmessage(sym("close"), reason, code), buf1, true);
+        }
+      }
+    } else if ((opcode === 0n)) {
+      if ((fragOp === 0n)) {
+        acr_ws__writerSendClose(writer, 1002n, "unexpected continuation frame", null);
+        return acr_ws__makeWsreadstep(
+          acr_ws__makeWsmessage(sym("error"), "unexpected continuation frame", 1002n),
+          buf1,
+          true
+        );
+      } else {
+        const nextLen = al_wrap((fragLen + al_len(payload)));
+        if ((nextLen > maxFrameBytes)) {
+          acr_ws__writerSendClose(writer, 1009n, "fragmented message exceeds max-frame-bytes", null);
+          return acr_ws__makeWsreadstep(
+            acr_ws__makeWsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009n),
+            buf1,
+            true
+          );
+        } else {
+          const parts1 = cons(payload, fragParts);
+          if (al_truthy(fin)) {
+            const full = bytesConcat(reverse(parts1));
+            if (((fragOp === 1n) && (!al_truthy(acr_ws__wsValidUtf8P(full))))) {
+              acr_ws__writerSendClose(writer, 1007n, "invalid UTF-8 in text message", null);
+              return acr_ws__makeWsreadstep(
+                acr_ws__makeWsmessage(sym("error"), "invalid UTF-8 in text message", 1007n),
+                buf1,
+                true
+              );
+            } else {
+              const kind = ((fragOp === 1n) ? sym("text") : sym("binary"));
+              return acr_ws__makeWsreadstep(acr_ws__makeWsmessage(kind, full, 0n), buf1, null);
+            }
+          } else {
+            return acr_ws__wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, nextLen, parts1);
+          }
+        }
+      }
+    } else {
+      if ((fragOp > 0n)) {
+        acr_ws__writerSendClose(writer, 1002n, "data frame interleaved in fragmented message", null);
+        return acr_ws__makeWsreadstep(
+          acr_ws__makeWsmessage(sym("error"), "data frame interleaved in fragmented message", 1002n),
+          buf1,
+          true
+        );
+      } else if (al_truthy(fin)) {
+        if (((opcode === 1n) && (!al_truthy(acr_ws__wsValidUtf8P(payload))))) {
+          acr_ws__writerSendClose(writer, 1007n, "invalid UTF-8 in text frame", null);
+          return acr_ws__makeWsreadstep(
+            acr_ws__makeWsmessage(sym("error"), "invalid UTF-8 in text frame", 1007n),
+            buf1,
+            true
+          );
+        } else {
+          const kind = ((opcode === 1n) ? sym("text") : sym("binary"));
+          return acr_ws__makeWsreadstep(acr_ws__makeWsmessage(kind, payload, 0n), buf1, null);
+        }
+      } else {
+        return acr_ws__wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, opcode, al_len(payload), [payload]);
+      }
+    }
+  }
+  return null;
+}
+
+/** Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state. */
+// local
+/** @param {bigint} fd @param {string} buf @param {boolean} isClient @param {bigint} maxFrameBytes @param {Pid} writer @param {boolean} closed @param {(Pid | null)} owner @caps (!io !actors) @returns {string} */
+function acr_ws__wsReaderLoop(fd, buf, isClient, maxFrameBytes, writer, closed, owner) {
+  const rself = self();
+  const __xar_msg = recv(); // recv-match
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const p = head(tail(__xar_msg));
+    if (((!(owner === null)) && al_equal(p, owner))) {
+      return sym("owner-down");
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReadMsg")) {
+    const replyTo = __xar_msg.replyTo;
+    const timeoutMs = __xar_msg.timeoutMs;
+    if (al_truthy(closed)) {
+      send(replyTo, AcrWs__WsReadAns(rself, null));
+      return acr_ws__wsReaderLoop(fd, "", isClient, maxFrameBytes, writer, true, owner);
+    } else {
+      const step = acr_ws__wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, 0n, 0n, null);
+      const msg = acr_ws__wsreadstepMsg(step);
+      const buf1 = acr_ws__wsreadstepNextBuf(step);
+      const isTerm = acr_ws__wsreadstepTerminal(step);
+      send(replyTo, AcrWs__WsReadAns(rself, msg));
+      return acr_ws__wsReaderLoop(fd, (al_truthy(isTerm) ? "" : buf1), isClient, maxFrameBytes, writer, isTerm, owner);
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaderDrainClose")) {
+    const replyTo = __xar_msg.replyTo;
+    const timeoutMs = __xar_msg.timeoutMs;
+    if (al_truthy(closed)) {
+      send(replyTo, AcrWs__WsReadAns(rself, null));
+      return sym("stopped");
+    } else {
+      const step = acr_ws__wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, 0n, 0n, null);
+      send(replyTo, AcrWs__WsReadAns(rself, acr_ws__wsreadstepMsg(step)));
+      return sym("stopped");
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaderStop")) {
+    const replyTo = __xar_msg.replyTo;
+    send(replyTo, AcrWs__WsReadAns(rself, null));
+    return sym("stopped");
+  }
+  return acr_ws__wsReaderLoop(fd, buf, isClient, maxFrameBytes, writer, closed, owner);
+}
+
+/** Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set). */
+// local
+/** @param {bigint} fd @param {boolean} isClient @param {AcrWs__WsOpts} opts @param {string} leftover @param {string} path @param {ReadonlyMap<string, string>} headers @param {(Pid | null)} owner @caps (!io !fs-ro !actors) @returns {AcrWs__WsConn} */
+function acr_ws__wsMakeConn(fd, isClient, opts, leftover, path, headers, owner) {
+  const maxFb = acr_ws__wsoptsMaxFrameBytes(opts);
+  const rdTmo = acr_ws__wsoptsReadTimeoutMs(opts);
+  const wrTmo = acr_ws__wsoptsWriteTimeoutMs(opts);
+  const writer = spawn(
+    (() => {
+      if ((!(owner === null))) {
+        monitor(owner);
+      }
+      return acr_ws__wsWriterLoop(fd, isClient, wrTmo, null, null, owner);
+    }),
+    null
+  );
+  const reader = spawn(
+    (() => {
+      if ((!(owner === null))) {
+        monitor(owner);
+      }
+      return acr_ws__wsReaderLoop(fd, leftover, isClient, maxFb, writer, null, owner);
+    }),
+    null
+  );
+  return acr_ws__makeWsconn(fd, isClient, maxFb, rdTmo, writer, reader, path, headers);
+}
+
+/** Return default WebSocket options (4 MiB max frame/message size, 30s read, 15s write, 200ms accept poll). */
+/** @returns {AcrWs__WsOpts} */
+function acr_ws__acrWsDefaultOpts() {
+  return acr_ws__makeWsopts(4194304n, 30000n, 15000n, 200n);
+}
+
+/** Send an HTTP error response on a failed WebSocket Upgrade handshake. */
+// local
+/** @param {bigint} fd @param {string} statusLine @param {string} body @param {bigint} tmo @caps !io @returns {boolean} */
+function acr_ws__sendUpgradeReject(fd, statusLine, body, tmo) {
+  const wire = (statusLine + "Content-Type: text/plain\r\n" + "Content-Length: " + String(al_len(body)) + "\r\n" + "Connection: close\r\n\r\n" + body);
+  return acr_ws__tcpWriteAll(fd, wire, tmo);
+}
+
+/** Validate an HTTP/1.1 Upgrade request line "GET <path> HTTP/1.1", returning (? path). */
+// local
+/** @param {string} line @returns {(string | null)} */
+function acr_ws__parseWsReqLine(line) {
+  const sp1 = bytesFindByte(line, 0n, 32n);
+  if ((sp1 <= 0n)) {
+    return null;
+  } else {
+    const sp2 = bytesFindByte(line, al_wrap((sp1 + 1n)), 32n);
+    if (((sp2 <= al_wrap((sp1 + 1n))) || (al_wrap((sp2 + 1n)) >= al_len(line)))) {
+      return null;
+    } else {
+      const method = al_sub(line, 0n, sp1);
+      const target = al_sub(line, al_wrap((sp1 + 1n)), sp2);
+      const ver = al_sub(line, al_wrap((sp2 + 1n)), al_len(line));
+      if ((al_equal(method, "GET") && al_equal(ver, "HTTP/1.1") && al_truthy(acr_ws__wireAtomP(target)))) {
+        return target;
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes. */
+// local
+/** @param {string} host @returns {boolean} */
+function acr_ws__wsValidHostP(host) {
+  const trimmed = acr_ws__trimOws(host);
+  return ((al_len(trimmed) > 0n) ? (al_equal(trimmed, host) ? acr_ws__wireAtomP(trimmed) : null) : null);
+}
+
+/** Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner. */
+// local
+/** @param {bigint} fd @param {AcrWs__WsOpts} opts @param {(Pid | null)} owner @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
+function acr_ws__wsUpgradeImpl(fd, opts, owner) {
+  const rdTmo = acr_ws__wsoptsReadTimeoutMs(opts);
+  const wrTmo = acr_ws__wsoptsWriteTimeoutMs(opts);
+  const __xar_m = acr_ws__readHttpHdrBlock(fd, "", 16384n, rdTmo, 0n);
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrWs__WsHdrErr")) {
+    return null;
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrWs__WsHdrOk")) {
+    const block = __xar_m.block;
+    const rest = __xar_m.rest;
+    const blen = al_len(block);
+    const firstCrlf = stringFind(block, "\r\n", 0n);
+    const rline = ((firstCrlf >= 0n) ? al_sub(block, 0n, firstCrlf) : block);
+    const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : blen);
+    const path = (al_truthy(acr_ws__headFramingOkP(block)) ? acr_ws__parseWsReqLine(rline) : null);
+    const hdrs = ((path === null) ? null : acr_ws__parseHeadersLoop(block, hdrStart, blen, new Map()));
+    if (((path === null) || (hdrs === null))) {
+      acr_ws__sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", wrTmo);
+      return null;
+    } else if ((!(al_equal(al_map_get_or(hdrs, "sec-websocket-version", ""), "13")))) {
+      acr_ws__sendUpgradeReject(fd, "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Unsupported WebSocket Version", wrTmo);
+      return null;
+    } else if ((!(al_truthy(acr_ws__wsValidHostP(al_map_get_or(hdrs, "host", ""))) &&
+      al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
+      al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
+      al_truthy(acr_ws__wsValidClientKeyP(al_map_get_or(hdrs, "sec-websocket-key", "")))))) {
+      acr_ws__sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Missing or Invalid WebSocket Headers", wrTmo);
+      return null;
+    } else {
+      const accept = acr_ws__acrWsAcceptKey(hdrs.get("sec-websocket-key"));
+      const resp = ("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      if ((!(al_truthy(acr_ws__tcpWriteAll(fd, resp, wrTmo))))) {
+        return null;
+      } else {
+        return acr_ws__wsMakeConn(fd, null, opts, rest, path, hdrs, owner);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Upgrade an already-accepted TCP socket fd via RFC 6455 HTTP/1.1 Upgrade handshake.
+ * Returns WsConn on success, or sends 400/426 and returns nil on invalid handshake.
+ */
+/** @param {bigint} fd @param {AcrWs__WsOpts} opts @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
+function acr_ws__acrWsUpgrade(fd, opts) {
+  return acr_ws__wsUpgradeImpl(fd, opts, null);
+}
+
+/** Validate HTTP/1.1 101 Switching Protocols response status line. */
+// local
+/** @param {string} line @returns {boolean} */
+function acr_ws__wsStatus101P(line) {
+  const sp1 = bytesFindByte(line, 0n, 32n);
+  if ((sp1 <= 0n)) {
+    return null;
+  } else {
+    const ver = al_sub(line, 0n, sp1);
+    const sp2 = bytesFindByte(line, al_wrap((sp1 + 1n)), 32n);
+    const code = (
+      (sp2 >= 0n)
+        ? al_sub(line, al_wrap((sp1 + 1n)), sp2)
+        : al_sub(line, al_wrap((sp1 + 1n)), al_len(line))
+    );
+    return (al_equal(ver, "HTTP/1.1") && al_equal(code, "101"));
+  }
+}
+
+/**
+ * Connect as a WebSocket client to host:port at path with custom WsOpts.
+ * Generates a cryptographic 16-byte Sec-WebSocket-Key and verifies 101 + Sec-WebSocket-Accept exact match.
+ */
+/** @param {string} host @param {bigint} port @param {string} path @param {AcrWs__WsOpts} opts @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
+function acr_ws__acrWsConnectOpts(host, port, path, opts) {
+  const reqPath = ((al_len(path) > 0n) ? path : "/");
+  const rdTmo = acr_ws__wsoptsReadTimeoutMs(opts);
+  const wrTmo = acr_ws__wsoptsWriteTimeoutMs(opts);
+  if ((!(al_truthy(acr_ws__wireAtomP(host)) && al_truthy(acr_ws__wireAtomP(reqPath))))) {
+    return null;
+  } else {
+    const fd = net.acrTcpConnectOpt(host, port, rdTmo);
+    if ((fd === null)) {
+      return null;
+    } else {
+      const nonce16 = acr_ws__acrWsRandBytes(16n);
+      const wsKey = acr_ws__acrWsBase64Encode(nonce16);
+      const expectedAccept = acr_ws__acrWsAcceptKey(wsKey);
+      const req = ("GET " + reqPath + " HTTP/1.1\r\n" + "Host: " + host + ":" + String(port) + "\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Key: " + wsKey + "\r\n" + "Sec-WebSocket-Version: 13\r\n\r\n");
+      if ((!(al_truthy(acr_ws__tcpWriteAll(fd, req, wrTmo))))) {
+        net.acrTcpClose(fd);
+        return null;
+      } else {
+        const __xar_m = acr_ws__readHttpHdrBlock(fd, "", 16384n, rdTmo, 0n);
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrWs__WsHdrErr")) {
+          net.acrTcpClose(fd);
+          return null;
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrWs__WsHdrOk")) {
+          const block = __xar_m.block;
+          const rest = __xar_m.rest;
+          const blen = al_len(block);
+          const firstCrlf = stringFind(block, "\r\n", 0n);
+          const sline = ((firstCrlf >= 0n) ? al_sub(block, 0n, firstCrlf) : block);
+          const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : blen);
+          const hdrs = (
+            al_truthy(acr_ws__wsStatus101P(sline))
+              ? acr_ws__parseHeadersLoop(block, hdrStart, blen, new Map())
+              : null
+          );
+          if (((!(hdrs === null)) &&
+            al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
+            al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
+            al_truthy(acr_ws__bytesCtEq(al_map_get_or(hdrs, "sec-websocket-accept", ""), expectedAccept)))) {
+            return acr_ws__wsMakeConn(fd, true, opts, rest, reqPath, hdrs, null);
+          } else {
+            net.acrTcpClose(fd);
+            return null;
+          }
+        }
+        return null;
+      }
+    }
+  }
+}
+
+/** Connect as a WebSocket client to host:port at path using default WsOpts. */
+/** @param {string} host @param {bigint} port @param {string} path @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
+function acr_ws__acrWsConnect(host, port, path) {
+  return acr_ws__acrWsConnectOpts(host, port, path, acr_ws__acrWsDefaultOpts());
+}
+
+/** Send a complete RFC 6455 text frame (opcode 0x1, FIN=1), rejecting invalid UTF-8 and returning t on success. */
+/** @param {AcrWs__WsConn} conn @param {string} text @caps !actors @returns {boolean} */
+function acr_ws__acrWsSendText(conn, text) {
+  if ((!al_truthy(acr_ws__wsValidUtf8P(text)))) {
+    return null;
+  } else {
+    return acr_ws__writerSendFrame(acr_ws__wsconnWriter(conn), 1n, true, text);
+  }
+}
+
+/** Send a complete RFC 6455 binary frame (opcode 0x2, FIN=1), returning t on success. */
+/** @param {AcrWs__WsConn} conn @param {string} data @caps !actors @returns {boolean} */
+function acr_ws__acrWsSendBinary(conn, data) {
+  return acr_ws__writerSendFrame(acr_ws__wsconnWriter(conn), 2n, true, data);
+}
+
+/** Send an individual data or continuation frame (opcode 0x0/0x1/0x2, explicit fin flag). */
+/** @param {AcrWs__WsConn} conn @param {bigint} opcode @param {boolean} fin @param {string} payload @caps !actors @returns {boolean} */
+function acr_ws__acrWsSendFragment(conn, opcode, fin, payload) {
+  if ((!((opcode === 0n) || (opcode === 1n) || (opcode === 2n)))) {
+    return null;
+  } else if (((opcode === 1n) && al_truthy(fin) && (!al_truthy(acr_ws__wsValidUtf8P(payload))))) {
+    return null;
+  } else {
+    return acr_ws__writerSendFrame(acr_ws__wsconnWriter(conn), opcode, fin, payload);
+  }
+}
+
+/** Send an RFC 6455 Ping control frame (opcode 0x9, payload <= 125 bytes), returning t on success. */
+/** @param {AcrWs__WsConn} conn @param {string} payload @caps !actors @returns {boolean} */
+function acr_ws__acrWsPing(conn, payload) {
+  if ((al_len(payload) > 125n)) {
+    return null;
+  } else {
+    return acr_ws__writerSendFrame(acr_ws__wsconnWriter(conn), 9n, true, payload);
+  }
+}
+
+/**
+ * Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
+ * Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout.
+ */
+/** @param {AcrWs__WsConn} conn @param {bigint} timeoutMs @caps !actors @returns {(AcrWs__WsMessage | null)} */
+function acr_ws__acrWsRecvTimeout(conn, timeoutMs) {
+  const me = self();
+  const reader = acr_ws__wsconnReader(conn);
+  send(reader, AcrWs__WsReadMsg(me, timeoutMs));
+  if ((timeoutMs < 0n)) {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReadAns")) {
+      const from = __xar_msg.from;
+      const msg = __xar_msg.msg;
+      if (al_equal(from, reader)) {
+        return msg;
+      }
+    }
+    return null;
+  } else {
+    const __xar_msg = recvTimeout(al_wrap((timeoutMs + 5000n))); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReadAns")) {
+        const from = __xar_m.from;
+        const msg = __xar_m.msg;
+        if (al_equal(from, reader)) {
+          return msg;
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/** Receive the next WebSocket message using the connection's configured read timeout. */
+/** @param {AcrWs__WsConn} conn @caps !actors @returns {(AcrWs__WsMessage | null)} */
+function acr_ws__acrWsRecv(conn) {
+  return acr_ws__acrWsRecvTimeout(conn, acr_ws__wsconnTimeoutMs(conn));
+}
+
+/**
+ * Perform a clean, idempotent RFC 6455 Close handshake (validating UTF-8 reason and wire close code),
+ * stop helper actors, drain monitor notices, and close fd.
+ */
+/** @param {AcrWs__WsConn} conn @param {bigint} code @param {string} reason @caps !actors @returns {boolean} */
+function acr_ws__acrWsClose(conn, code, reason) {
+  if (((!al_truthy(acr_ws__wsValidUtf8P(reason))) ||
+    ((code <= 0n) && (al_len(reason) > 0n)) ||
+    ((code > 0n) && (!al_truthy(acr_ws__wsValidCloseCodeP(code)))))) {
+    return null;
+  } else {
+    const me = self();
+    const writer = acr_ws__wsconnWriter(conn);
+    const reader = acr_ws__wsconnReader(conn);
+    monitor(writer);
+    monitor(reader);
+    send(writer, AcrWs__WsWriteClose(me, code, reason, null));
+    const wState = (() => {
+      const __xar_msg = recvTimeout(5000n); // recv-match
+      if (__xar_msg === null) {
+        return sym("timeout");
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsWriteAck")) {
+          const from = __xar_m.from;
+          const already = __xar_m.alreadyClosed;
+          if (al_equal(from, writer)) {
+            if (al_truthy(already)) {
+              return sym("already");
+            } else {
+              return sym("sent");
+            }
+          }
+        }
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          const p = head(tail(__xar_m));
+          if (al_equal(p, writer)) {
+            return sym("dead");
+          }
+        }
+        return null;
+      }
+    })();
+    if (al_eq(wState, sym("dead"))) {
+      {
+        const __xar_msg = recvTimeout(50n); // recv-match
+        if (__xar_msg === null) {
+          true;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
+            ((p) => al_equal(p, reader))(head(tail(__xar_m))))) {
+            const p = head(tail(__xar_m));
+            true;
+          }
+        }
+      }
+      return true;
+    } else {
+      if (al_eq(wState, sym("sent"))) {
+        send(reader, AcrWs__WsReaderDrainClose(me, 500n));
+      } else {
+        send(reader, AcrWs__WsReaderStop(me));
+      }
+      {
+        const __xar_msg = recvTimeout(600n); // recv-match
+        if (__xar_msg === null) {
+          null;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReadAns") &&
+            ((from) => al_equal(from, reader))(__xar_m.from))) {
+            const from = __xar_m.from;
+            true;
+          } else if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
+            ((p) => al_equal(p, reader))(head(tail(__xar_m))))) {
+            const p = head(tail(__xar_m));
+            true;
+          }
+        }
+      }
+      send(writer, AcrWs__WsWriterStop(me));
+      {
+        const __xar_msg = recvTimeout(2000n); // recv-match
+        if (__xar_msg === null) {
+          null;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsWriteAck") &&
+            ((from) => al_equal(from, writer))(__xar_m.from))) {
+            const from = __xar_m.from;
+            true;
+          } else if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
+            ((p) => al_equal(p, writer))(head(tail(__xar_m))))) {
+            const p = head(tail(__xar_m));
+            true;
+          }
+        }
+      }
+      {
+        const __xar_msg = recvTimeout(200n); // recv-match
+        if (__xar_msg === null) {
+          null;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
+            ((p) => al_equal(p, writer))(head(tail(__xar_m))))) {
+            const p = head(tail(__xar_m));
+            true;
+          }
+        }
+      }
+      {
+        const __xar_msg = recvTimeout(200n); // recv-match
+        if (__xar_msg === null) {
+          null;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
+            ((p) => al_equal(p, reader))(head(tail(__xar_m))))) {
+            const p = head(tail(__xar_m));
+            true;
+          }
+        }
+      }
+      return true;
+    }
+  }
+}
+
+/** Per-connection green actor: performs Upgrade handshake, invokes user handler, and cleans up. */
+// local
+/** @template R @param {bigint} cfd @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @param {Pid} reaper @caps (!io !fs-ro !actors !e) @returns {string} */
+function acr_ws__wsConnActor(cfd, handler, opts, reaper) {
+  const conn = acr_ws__wsUpgradeImpl(cfd, opts, self());
+  if ((conn === null)) {
+    net.acrTcpClose(cfd);
+    send(reaper, AcrWs__WsReaperClosed(self()));
+    return sym("bad-upgrade");
+  } else {
+    send(reaper, AcrWs__WsReaperTrack(self(), acr_ws__wsconnWriter(conn), acr_ws__wsconnReader(conn)));
+    handler(conn);
+    acr_ws__acrWsClose(conn, 1000n, "");
+    send(reaper, AcrWs__WsReaperClosed(self()));
+    return sym("ok");
+  }
+}
+
+/** Cleanly close socket fd and terminate helper actors when a WebSocket connection actor crashes. */
+// local
+/** @param {AcrWs__WsConnTrack} tr @caps (!io !actors) @returns {boolean} */
+function acr_ws__wsReaperCleanup(tr) {
+  const w = acr_ws__wsconntrackWriter(tr);
+  const r = acr_ws__wsconntrackReader(tr);
+  net.acrTcpClose(acr_ws__wsconntrackCfd(tr));
+  if ((!(r === null))) {
+    sup.exitActor(r, sym("kill"));
+  }
+  if ((!(w === null))) {
+    sup.exitActor(w, sym("kill"));
+  }
+  return true;
+}
+
+/** Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids. */
+// local
+/** @param {ReadonlyMap<Pid, AcrWs__WsConnTrack>} active @param {readonly Pid[]} pids @param {ReadonlyMap<Pid, boolean>} pending @caps (!io !actors) @returns {ReadonlyMap<Pid, boolean>} */
+function acr_ws__wsReaperKillAll(active, pids, pending) {
+  if ((pids === null)) {
+    return pending;
+  } else {
+    const cpid = head(pids);
+    const tr = active.get(cpid);
+    const w = acr_ws__wsconntrackWriter(tr);
+    const r = acr_ws__wsconntrackReader(tr);
+    const p1 = mapPut(pending, cpid, true);
+    const p2 = (
+      (!(r === null))
+        ? (() => {
+          monitor(r);
+          return mapPut(p1, r, true);
+        })()
+        : p1
+    );
+    const p3 = (
+      (!(w === null))
+        ? (() => {
+          monitor(w);
+          return mapPut(p2, w, true);
+        })()
+        : p2
+    );
+    net.acrTcpClose(acr_ws__wsconntrackCfd(tr));
+    sup.exitActor(cpid, sym("kill"));
+    if ((!(r === null))) {
+      sup.exitActor(r, sym("kill"));
+    }
+    if ((!(w === null))) {
+      sup.exitActor(w, sym("kill"));
+    }
+    return acr_ws__wsReaperKillAll(active, tail(pids), p3);
+  }
+}
+
+/** Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals. */
+// local
+/** @param {ReadonlyMap<Pid, boolean>} pending @param {bigint} deadlineNs @caps (!io !actors) @returns {boolean} */
+function acr_ws__wsReaperAwaitDowns(pending, deadlineNs) {
+  if ((al_len(pending) === 0n)) {
+    return true;
+  } else {
+    const remMs = al_div((deadlineNs - sysTimeNs()), 1000000n);
+    if ((remMs <= 0n)) {
+      return null;
+    } else {
+      const __xar_msg = recvTimeout(remMs); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          const p = head(tail(__xar_m));
+          return acr_ws__wsReaperAwaitDowns(((al_truthy(pidp(p)) && pending.has(p)) ? mapDel(pending, p) : pending), deadlineNs);
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReaperTrack")) {
+          const writer = __xar_m.writer;
+          const reader = __xar_m.reader;
+          monitor(reader);
+          monitor(writer);
+          sup.exitActor(reader, sym("kill"));
+          sup.exitActor(writer, sym("kill"));
+          return acr_ws__wsReaperAwaitDowns(mapPut(mapPut(pending, reader, true), writer, true), deadlineNs);
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReaperAccept")) {
+          const cfd = __xar_m.cfd;
+          net.acrTcpClose(cfd);
+          return acr_ws__wsReaperAwaitDowns(pending, deadlineNs);
+        }
+        return null;
+      }
+    }
+  }
+}
+
+/** Connection spawner & crash-cleanup reaper for supervised WebSocket servers. */
+// local
+/** @template R @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @param {Pid} reaperSelf @param {ReadonlyMap<Pid, AcrWs__WsConnTrack>} active @caps (!io !fs-ro !actors !e) @returns {string} */
+function acr_ws__wsReaperLoop(handler, opts, reaperSelf, active) {
+  const __xar_msg = recv(); // recv-match
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const cpid = head(tail(__xar_msg));
+    const reason = head(tail(tail(__xar_msg)));
+    if ((al_truthy(pidp(cpid)) && active.has(cpid))) {
+      if ((!(al_eq(reason, sym("normal"))))) {
+        acr_ws__wsReaperCleanup(active.get(cpid));
+      }
+      return acr_ws__wsReaperLoop(handler, opts, reaperSelf, mapDel(active, cpid));
+    } else {
+      return acr_ws__wsReaperLoop(handler, opts, reaperSelf, active);
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaperAccept")) {
+    const cfd = __xar_msg.cfd;
+    const cpid = spawn(
+      (() => {
+        return acr_ws__wsConnActor(cfd, handler, opts, reaperSelf);
+      }),
+      null
+    );
+    monitor(cpid);
+    return acr_ws__wsReaperLoop(handler, opts, reaperSelf, mapPut(active, cpid, acr_ws__makeWsconntrack(cfd, null, null)));
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaperTrack")) {
+    const cpid = __xar_msg.cpid;
+    const writer = __xar_msg.writer;
+    const reader = __xar_msg.reader;
+    if (active.has(cpid)) {
+      const tr = active.get(cpid);
+      return acr_ws__wsReaperLoop(handler, opts, reaperSelf, mapPut(active, cpid, acr_ws__makeWsconntrack(acr_ws__wsconntrackCfd(tr), writer, reader)));
+    } else {
+      return acr_ws__wsReaperLoop(handler, opts, reaperSelf, active);
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaperClosed")) {
+    const cpid = __xar_msg.cpid;
+    return acr_ws__wsReaperLoop(handler, opts, reaperSelf, (active.has(cpid) ? mapDel(active, cpid) : active));
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaperStop")) {
+    const replyTo = __xar_msg.replyTo;
+    {
+      const pending = acr_ws__wsReaperKillAll(active, mapKeys(active), new Map());
+      acr_ws__wsReaperAwaitDowns(pending, (sysTimeNs() + 2000000000n));
+    }
+    send(replyTo, [sym("ws-reaper-stopped"), reaperSelf]);
+    return sym("stopped");
+  }
+  return acr_ws__wsReaperLoop(handler, opts, reaperSelf, active);
+}
+
+/** Supervised TCP accept loop forwarding each accepted socket to the WebSocket reaper. */
+// local
+/** @param {bigint} lfd @param {Pid} reaper @param {bigint} pollMs @caps (!io !actors) @returns {string} */
+function acr_ws__wsAcceptLoop(lfd, reaper, pollMs) {
+  const cfd = net.acrTcpAcceptOpt(lfd, pollMs);
+  if ((!(cfd === null))) {
+    send(reaper, AcrWs__WsReaperAccept(cfd));
+  }
+  return acr_ws__wsAcceptLoop(lfd, reaper, pollMs);
+}
+
+/** Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts. */
+/** @template R @param {bigint} port @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @caps (!io !fs-ro !actors !dyn !e) @returns {(AcrWs__WsServer | null)} */
+function acr_ws__acrWsServeOpts(port, handler, opts) {
+  const lp = net.acrTcpListenOpt(port);
+  if ((lp === null)) {
+    return null;
+  } else {
+    const lfd = head(lp);
+    const boundPort = tail(lp);
+    const pollMs = acr_ws__wsoptsAcceptPollMs(opts);
+    const reaper = spawn(
+      (() => {
+        return acr_ws__wsReaperLoop(handler, opts, self(), new Map());
+      }),
+      null
+    );
+    const specs = [[sym("ws-listener"), acr_ws__wsAcceptLoop, [lfd, reaper, pollMs]]];
+    const supPid = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
+    const _ready = (() => {
+      const __xar_msg = recvTimeout(5000n); // recv-match
+      if (__xar_msg === null) {
+        return sym("timeout");
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("sup-ready")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          const p = head(tail(__xar_m));
+          if (al_equal(p, supPid)) {
+            return sym("ok");
+          }
+        }
+        return null;
+      }
+    })();
+    return acr_ws__makeWsserver(lfd, boundPort, supPid, reaper);
+  }
+}
+
+/** Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts. */
+/** @template R @param {bigint} port @param {((a0: AcrWs__WsConn) => R)} handler @caps (!io !fs-ro !actors !dyn !e) @returns {(AcrWs__WsServer | null)} */
+function acr_ws__acrWsServe(port, handler) {
+  return acr_ws__acrWsServeOpts(port, handler, acr_ws__acrWsDefaultOpts());
+}
+
+/** Return the bound TCP port number of a running WebSocket server. */
+/** @param {AcrWs__WsServer} srv @returns {bigint} */
+function acr_ws__acrWsPort(srv) {
+  return acr_ws__wsserverPort(srv);
+}
+
+/** Cleanly stop a running WebSocket server: stop supervisor, close listener socket, stop reaper. */
+/** @param {AcrWs__WsServer} srv @caps (!io !actors) @returns {boolean} */
+function acr_ws__acrWsStop(srv) {
+  const supPid = acr_ws__wsserverSup(srv);
+  const lfd = acr_ws__wsserverLfd(srv);
+  const reaper = acr_ws__wsserverReaper(srv);
+  const me = self();
+  send(supPid, [sym("stop"), me]);
+  net.acrTcpClose(lfd);
+  {
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      sym("timeout");
+    } else {
+      const __xar_m = __xar_msg[1];
+      if (((isPair(__xar_m) && (head(__xar_m) === sym("sup-stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null))) &&
+        ((p) => al_equal(p, supPid))(head(tail(__xar_m))))) {
+        const p = head(tail(__xar_m));
+        sym("ok");
+      }
+    }
+  }
+  send(reaper, AcrWs__WsReaperStop(me));
+  {
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      sym("timeout");
+    } else {
+      const __xar_m = __xar_msg[1];
+      if (((isPair(__xar_m) && (head(__xar_m) === sym("ws-reaper-stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null))) &&
+        ((p) => al_equal(p, reaper))(head(tail(__xar_m))))) {
+        const p = head(tail(__xar_m));
+        sym("ok");
+      }
+    }
+  }
+  return true;
+}
+

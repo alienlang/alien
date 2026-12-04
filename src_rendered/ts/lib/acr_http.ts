@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 91 fns, 0 structs | 30 effectful]
-// effects: spawn=3
+// [Alien pure view (ts) | 125 fns, 5 structs | 61 effectful]
+// effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -66,8 +66,10 @@ import * as net from "./acr_net";
 
 import * as sup from "./acr_supervisor";
 
+import * as tls from "./acr_tls";
+
 export namespace acr_http {
-  // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post
+  // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
   /**
    * Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
@@ -83,6 +85,47 @@ export namespace acr_http {
 
   /** Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host). */
   export type HdrState = [readonly string[], boolean, boolean, boolean, boolean];
+
+  /** Result of reading an HTTP header block over TLS 1.3 (threading latest TLSConnection). */
+  export type TlsHdrRes = { _tag: "TlsHdrOk"; conn: tls.Tlsconnection; block: string; rest: string } | { _tag: "TlsHdrErr"; conn: tls.Tlsconnection; tag: string; detail: string };
+  export function TlsHdrOk(conn: tls.Tlsconnection, block: string, rest: string): TlsHdrRes { return { _tag: "TlsHdrOk", conn, block, rest }; }
+  export function TlsHdrErr(conn: tls.Tlsconnection, tag: string, detail: string): TlsHdrRes { return { _tag: "TlsHdrErr", conn, tag, detail }; }
+
+  /** Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection). */
+  export type TlsBufRes = { tag: "TlsBufOk"; conn: tls.Tlsconnection; data: string; rest: string } | { tag: "TlsBufTooLarge"; conn: tls.Tlsconnection; detail: string } | { tag: "TlsBufErr"; conn: tls.Tlsconnection; detail: string };
+  export function TlsBufOk(conn: tls.Tlsconnection, data: string, rest: string): TlsBufRes { return { tag: "TlsBufOk", conn, data, rest }; }
+  export function TlsBufTooLarge(conn: tls.Tlsconnection, detail: string): TlsBufRes { return { tag: "TlsBufTooLarge", conn, detail }; }
+  export function TlsBufErr(conn: tls.Tlsconnection, detail: string): TlsBufRes { return { tag: "TlsBufErr", conn, detail }; }
+
+  /** Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS. */
+  export type TlsStreamCmd = { tag: "TlsStreamWrite"; replyTo: Pid; wire: string } | { tag: "TlsStreamFinish"; replyTo: Pid; wire: string } | { tag: "TlsStreamFinishAck" } | { tag: "TlsStreamCancel" };
+  export function TlsStreamWrite(replyTo: Pid, wire: string): TlsStreamCmd { return { tag: "TlsStreamWrite", replyTo, wire }; }
+  export function TlsStreamFinish(replyTo: Pid, wire: string): TlsStreamCmd { return { tag: "TlsStreamFinish", replyTo, wire }; }
+  export function TlsStreamFinishAck(): TlsStreamCmd { return { tag: "TlsStreamFinishAck" }; }
+  export function TlsStreamCancel(): TlsStreamCmd { return { tag: "TlsStreamCancel" }; }
+
+  /** Replies from the per-stream TLS writer actor. */
+  export type TlsStreamAns = { tag: "TlsStreamWriteRes"; from: Pid; ok: boolean } | { tag: "TlsStreamFinishRes"; from: Pid; ok: boolean; conn: tls.Tlsconnection | null };
+  export function TlsStreamWriteRes(from: Pid, ok: boolean): TlsStreamAns { return { tag: "TlsStreamWriteRes", from, ok }; }
+  export function TlsStreamFinishRes(from: Pid, ok: boolean, conn: tls.Tlsconnection | null): TlsStreamAns { return { tag: "TlsStreamFinishRes", from, ok, conn }; }
+
+  /** Persistent keep-alive pinned HTTPS client session (thread latest returned value per request). */
+  export interface HttpsSession {
+    readonly conn: tls.Tlsconnection;
+    readonly host: string;
+    readonly port: bigint;
+    readonly buf: string;
+  }
+
+  /** Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls. */
+  // local
+  function tlsConnFd(conn: tls.Tlsconnection): bigint {
+    const __xar_m = conn;
+    if (false) {
+      return fd;
+    }
+    return null;
+  }
 
   /**
    * Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
@@ -350,12 +393,6 @@ export namespace acr_http {
     } else {
       return intToHexLoop(n, null);
     }
-  }
-
-  /** Returns t if lowercase needle appears inside haystack (case-insensitive). */
-  // local
-  function strContainsCi(haystack: string, needleLower: string): boolean {
-    return al_bool((stringFind(asciiLower(haystack), needleLower, 0n) >= 0n));
   }
 
   /** Returns t if string s begins with prefix. */
@@ -860,6 +897,28 @@ export namespace acr_http {
     }
   }
 
+  /**
+   * Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
+   * field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+   */
+  // local
+  function parseCommonRequestHeaders(raw: string, pos: bigint, n: bigint): ReadonlyMap<string, string> | null {
+    const hostEol = stringFind(raw, "\r\n", pos);
+    if (((hostEol < al_wrap((pos + 6n))) || (!(al_truthy(stringEqAt(raw, pos, "Host: ")))))) {
+      return null;
+    } else {
+      const connPos = al_wrap((hostEol + 2n));
+      const connLen = 22n;
+      if (((n === al_wrap((connPos + connLen))) &&
+        al_truthy(stringEqAt(raw, connPos, "Connection: keep-alive")) &&
+        al_truthy(noCtlLoop(raw, al_wrap((pos + 6n)), hostEol)))) {
+        return new Map([["host", al_sub(raw, al_wrap((pos + 6n)), hostEol)], ["connection", "keep-alive"]]);
+      } else {
+        return null;
+      }
+    }
+  }
+
   /** Returns a canonical static method string when raw[lo..hi) matches a common HTTP method. */
   // local
   function internMethod(raw: string, lo: bigint, hi: bigint): string {
@@ -1213,6 +1272,278 @@ export namespace acr_http {
     }
   }
 
+  /** Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where "" means EOF. */
+  // local
+  /** @caps !io @ensures al_truthy(pair(tls.tlsconnection, str)) */
+  function tlsReadChunk(conn: tls.Tlsconnection, timeoutMs: bigint): P {
+    const rd = tls.acrTlsRead(conn, timeoutMs);
+    if ((rd === null)) {
+      return null;
+    } else if (al_eq(tail(rd), sym("eof"))) {
+      return cons(head(rd), "");
+    } else if (stringp(tail(rd))) {
+      return cons(head(rd), tail(rd));
+    } else {
+      return null;
+    }
+  }
+
+  /** Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes. */
+  // local
+  /** @caps !io */
+  function tlsReadHeaderBlock(conn: tls.Tlsconnection, buf: string, maxBytes: bigint, timeoutMs: bigint, scanFrom: bigint): TlsHdrRes {
+    const blen = al_len(buf);
+    if ((blen === 0n)) {
+      const rd = tlsReadChunk(conn, timeoutMs);
+      if ((rd === null)) {
+        return TlsHdrErr(conn, sym("timeout"), "header read timeout");
+      } else if ((al_len(tail(rd)) === 0n)) {
+        return TlsHdrErr(head(rd), sym("eof"), "clean eof");
+      } else {
+        return tlsReadHeaderBlock(head(rd), tail(rd), maxBytes, timeoutMs, 0n);
+      }
+    } else {
+      const idx = stringFind(buf, "\r\n\r\n", scanFrom);
+      if ((idx >= 0n)) {
+        if ((idx > maxBytes)) {
+          return TlsHdrErr(conn, sym("too-large"), "header too large");
+        } else {
+          const after = al_wrap((idx + 4n));
+          return TlsHdrOk(conn, al_sub(buf, 0n, idx), ((after === blen) ? "" : al_sub(buf, after, blen)));
+        }
+      } else if ((blen >= al_wrap((maxBytes + 4n)))) {
+        return TlsHdrErr(conn, sym("too-large"), "header too large");
+      } else {
+        const rd = tlsReadChunk(conn, timeoutMs);
+        if ((rd === null)) {
+          return TlsHdrErr(conn, sym("timeout"), "header read timeout");
+        } else if ((al_len(tail(rd)) === 0n)) {
+          return TlsHdrErr(head(rd), sym("eof-partial"), "unexpected eof in headers");
+        } else {
+          const nextBuf = (buf + tail(rd));
+          const nextScan = ((blen > 3n) ? al_wrap((blen - 3n)) : 0n);
+          return tlsReadHeaderBlock(head(rd), nextBuf, maxBytes, timeoutMs, nextScan);
+        }
+      }
+    }
+  }
+
+  /** Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected. */
+  // local
+  /** @caps !io */
+  function tlsReadExactLoop(conn: tls.Tlsconnection, want: bigint, got: bigint, timeoutMs: bigint, chunks: readonly string[]): TlsBufRes {
+    if ((got >= want)) {
+      const joined = bytesConcat(reverse(chunks));
+      const jlen = al_len(joined);
+      return TlsBufOk(conn, al_sub(joined, 0n, want), ((jlen === want) ? "" : al_sub(joined, want, jlen)));
+    } else {
+      const rd = tlsReadChunk(conn, timeoutMs);
+      if ((rd === null)) {
+        return TlsBufErr(conn, "unexpected eof or timeout reading body");
+      } else if ((al_len(tail(rd)) === 0n)) {
+        return TlsBufErr(head(rd), "unexpected eof reading body");
+      } else {
+        return tlsReadExactLoop(head(rd), want, al_wrap((got + al_len(tail(rd)))), timeoutMs, cons(tail(rd), chunks));
+      }
+    }
+  }
+
+  /** Reads exactly want bytes starting from buf then TLS connection conn, preserving excess bytes. */
+  // local
+  /** @caps !io */
+  function tlsReadExactBody(conn: tls.Tlsconnection, buf: string, want: bigint, timeoutMs: bigint): TlsBufRes {
+    const blen = al_len(buf);
+    if ((want <= 0n)) {
+      return TlsBufOk(conn, "", buf);
+    } else if ((blen >= want)) {
+      return TlsBufOk(conn, al_sub(buf, 0n, want), al_sub(buf, want, blen));
+    } else if ((blen === 0n)) {
+      return tlsReadExactLoop(conn, want, 0n, timeoutMs, null);
+    } else {
+      return tlsReadExactLoop(conn, want, blen, timeoutMs, [buf]);
+    }
+  }
+
+  /** Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes. */
+  // local
+  /** @caps !io */
+  function tlsReadLineCrlf(conn: tls.Tlsconnection, buf: string, maxLine: bigint, timeoutMs: bigint, scanFrom: bigint): TlsBufRes {
+    const idx = stringFind(buf, "\r\n", scanFrom);
+    if ((idx >= 0n)) {
+      if ((idx > maxLine)) {
+        return TlsBufErr(conn, "line too long");
+      } else {
+        return TlsBufOk(conn, al_sub(buf, 0n, idx), al_sub(buf, al_wrap((idx + 2n)), al_len(buf)));
+      }
+    } else {
+      const blen = al_len(buf);
+      if ((blen >= al_wrap((maxLine + 2n)))) {
+        return TlsBufErr(conn, "line too long");
+      } else {
+        const rd = tlsReadChunk(conn, timeoutMs);
+        if ((rd === null)) {
+          return TlsBufErr(conn, "unexpected eof or timeout reading line");
+        } else if ((al_len(tail(rd)) === 0n)) {
+          return TlsBufErr(head(rd), "unexpected eof reading line");
+        } else {
+          const nextBuf = ((blen === 0n) ? tail(rd) : (buf + tail(rd)));
+          const nextScan = ((blen > 1n) ? al_wrap((blen - 1n)) : 0n);
+          return tlsReadLineCrlf(head(rd), nextBuf, maxLine, timeoutMs, nextScan);
+        }
+      }
+    }
+  }
+
+  /** Consumes trailing chunked headers over TLS until an empty CRLF line. */
+  // local
+  /** @caps !io */
+  function tlsConsumeTrailers(conn: tls.Tlsconnection, buf: string, timeoutMs: bigint, maxLines: bigint): TlsBufRes {
+    if ((maxLines <= 0n)) {
+      return TlsBufErr(conn, "too many trailer lines");
+    } else {
+      const __xar_m = tlsReadLineCrlf(conn, buf, 8192n, timeoutMs, 0n);
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufErr")) {
+        const c1 = __xar_m.conn;
+        const msg = __xar_m.detail;
+        return TlsBufErr(c1, msg);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufTooLarge")) {
+        const c1 = __xar_m.conn;
+        const msg = __xar_m.detail;
+        return TlsBufTooLarge(c1, msg);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufOk")) {
+        const c1 = __xar_m.conn;
+        const line = __xar_m.data;
+        const rest = __xar_m.rest;
+        if ((al_len(line) === 0n)) {
+          return TlsBufOk(c1, "", rest);
+        } else if ((!(al_truthy(noCtlLoop(line, 0n, al_len(line)))))) {
+          return TlsBufErr(c1, "invalid trailer line");
+        } else {
+          return tlsConsumeTrailers(c1, rest, timeoutMs, al_wrap((maxLines - 1n)));
+        }
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+   * Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+   */
+  // local
+  /** @caps !io */
+  function tlsReadChunkedLoop(conn: tls.Tlsconnection, buf: string, maxBody: bigint, timeoutMs: bigint, total: bigint, parts: readonly string[]): TlsBufRes {
+    const __xar_m = tlsReadLineCrlf(conn, buf, 1024n, timeoutMs, 0n);
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufErr")) {
+      const c1 = __xar_m.conn;
+      const msg = __xar_m.detail;
+      return TlsBufErr(c1, msg);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufTooLarge")) {
+      const c1 = __xar_m.conn;
+      const msg = __xar_m.detail;
+      return TlsBufTooLarge(c1, msg);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufOk")) {
+      const c1 = __xar_m.conn;
+      const szLine = __xar_m.data;
+      const buf1 = __xar_m.rest;
+      const sz = parseHexInt(szLine);
+      if ((sz < 0n)) {
+        return TlsBufErr(c1, "invalid chunk size");
+      } else if ((sz === 0n)) {
+        const __xar_m_2 = tlsConsumeTrailers(c1, buf1, timeoutMs, 64n);
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+          const c2 = __xar_m_2.conn;
+          const msg = __xar_m_2.detail;
+          return TlsBufErr(c2, msg);
+        }
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+          const c2 = __xar_m_2.conn;
+          const msg = __xar_m_2.detail;
+          return TlsBufTooLarge(c2, msg);
+        }
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+          const c2 = __xar_m_2.conn;
+          const rest = __xar_m_2.rest;
+          return TlsBufOk(c2, bytesConcat(reverse(parts)), rest);
+        }
+        return null;
+      } else if ((sz > al_wrap((1152921504606846975n - total)))) {
+        return TlsBufErr(c1, "chunk size overflow");
+      } else if ((sz > al_wrap((maxBody - total)))) {
+        return TlsBufTooLarge(c1, "chunked body too large");
+      } else {
+        const __xar_m_2 = tlsReadExactBody(c1, buf1, sz, timeoutMs);
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+          const c2 = __xar_m_2.conn;
+          const msg = __xar_m_2.detail;
+          return TlsBufErr(c2, msg);
+        }
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+          const c2 = __xar_m_2.conn;
+          const msg = __xar_m_2.detail;
+          return TlsBufTooLarge(c2, msg);
+        }
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+          const c2 = __xar_m_2.conn;
+          const chunkData = __xar_m_2.data;
+          const buf2 = __xar_m_2.rest;
+          const __xar_m_3 = tlsReadExactBody(c2, buf2, 2n, timeoutMs);
+          if ((__xar_m_3 !== null && typeof __xar_m_3 === "object" && __xar_m_3.tag === "TlsBufErr")) {
+            const c3 = __xar_m_3.conn;
+            const msg = __xar_m_3.detail;
+            return TlsBufErr(c3, msg);
+          }
+          if ((__xar_m_3 !== null && typeof __xar_m_3 === "object" && __xar_m_3.tag === "TlsBufTooLarge")) {
+            const c3 = __xar_m_3.conn;
+            const msg = __xar_m_3.detail;
+            return TlsBufTooLarge(c3, msg);
+          }
+          if ((__xar_m_3 !== null && typeof __xar_m_3 === "object" && __xar_m_3.tag === "TlsBufOk")) {
+            const c3 = __xar_m_3.conn;
+            const crlf = __xar_m_3.data;
+            const buf3 = __xar_m_3.rest;
+            if ((!(al_equal(crlf, "\r\n")))) {
+              return TlsBufErr(c3, "missing chunk CRLF");
+            } else {
+              return tlsReadChunkedLoop(c3, buf3, maxBody, timeoutMs, al_wrap((total + sz)), cons(chunkData, parts));
+            }
+          }
+          return null;
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /** Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body. */
+  // local
+  /** @caps !io */
+  function tlsReadUntilEofLoop(conn: tls.Tlsconnection, maxBody: bigint, timeoutMs: bigint, total: bigint, chunks: readonly string[]): TlsBufRes {
+    if ((total >= maxBody)) {
+      return TlsBufTooLarge(conn, "body too large");
+    } else {
+      const rd = tlsReadChunk(conn, timeoutMs);
+      if ((rd === null)) {
+        return TlsBufErr(conn, "timeout reading body");
+      } else if ((al_len(tail(rd)) === 0n)) {
+        return TlsBufOk(head(rd), bytesConcat(reverse(chunks)), "");
+      } else {
+        const c1 = head(rd);
+        const d1 = tail(rd);
+        if ((al_wrap((total + al_len(d1))) > maxBody)) {
+          return TlsBufTooLarge(c1, "body too large");
+        } else {
+          return tlsReadUntilEofLoop(c1, maxBody, timeoutMs, al_wrap((total + al_len(d1))), cons(d1, chunks));
+        }
+      }
+    }
+  }
+
   /** Builds an HTTP response map with :status, :headers, and :body fields. */
   export function acrHttpResponse<K, U, V>(status: bigint, headers: ReadonlyMap<K, U> | null, body: string): ReadonlyMap<string, V> {
     return hrec(new Map([
@@ -1366,21 +1697,25 @@ export namespace acr_http {
   function respClosesConnP<V>(resp0: ReadonlyMap<string, V>): boolean {
     const resp = ((0n === 1n) ? sym("resp") : resp0);
     if ((resp.has(sym(":headers")) && mapp(resp.get(sym(":headers"))))) {
-      return headersClosesConnP(resp.get(sym(":headers")));
+      const hdrs = resp.get(sym(":headers"));
+      if (((al_len(hdrs) === 0n) || ((al_len(hdrs) === 1n) && hdrs.has("content-type")))) {
+        return null;
+      } else {
+        return headersClosesConnP(hdrs);
+      }
     } else {
       return null;
     }
   }
 
   /**
-   * Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
+   * Serializes a complete non-chunked HTTP/1.1 response map into a single wire string. For HEAD
    * requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
    * carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
    * response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
    */
   // local
-  /** @caps !io */
-  function writeHttpResponse<V>(fd: bigint, resp0: ReadonlyMap<string, V>, keepAlive: boolean, timeoutMs: bigint, headP: boolean): boolean {
+  function formatHttpResponseWire<V>(resp0: ReadonlyMap<string, V>, keepAlive: boolean, headP: boolean): string {
     const resp = ((0n === 1n) ? sym("resp") : resp0);
     const status = (resp.has(sym(":status")) ? resp.get(sym(":status")) : 200n);
     const hdrs = (
@@ -1395,7 +1730,16 @@ export namespace acr_http {
     const statusLine = formatStatusLine(status);
     const hlen = al_len(hdrs);
     const connHdr = (al_truthy(keepAlive) ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n");
-    const wire = ((hlen === 0n) ? (statusLine + clLine + connHdr + body) : (((hlen === 1n) && hdrs.has("content-type")) ? (statusLine + "content-type: " + sanitizeHdrStr(String(hdrs.get("content-type"))) + "\r\n" + clLine + connHdr + body) : (() => {
+    if ((hlen === 0n)) {
+      return (statusLine + clLine + connHdr + body);
+    } else if (((hlen === 1n) && hdrs.has("content-type"))) {
+      const ct = String(hdrs.get("content-type"));
+      if (al_equal(ct, "application/json; charset=utf-8")) {
+        return (statusLine + "content-type: application/json; charset=utf-8\r\n" + clLine + connHdr + body);
+      } else {
+        return (statusLine + "content-type: " + sanitizeHdrStr(ct) + "\r\n" + clLine + connHdr + body);
+      }
+    } else {
       const keepCl = (
         al_truthy(headP)
           ? headP
@@ -1414,17 +1758,119 @@ export namespace acr_http {
       );
       const parts = ((al_len(body) > 0n) ? cons(body, cons("\r\n", h3)) : cons("\r\n", h3));
       return bytesConcat(reverse(parts));
-    })()));
+    }
+  }
+
+  /** Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. */
+  // local
+  /** @caps !io */
+  function writeHttpResponse<V>(fd: bigint, resp0: ReadonlyMap<string, V>, keepAlive: boolean, timeoutMs: bigint, headP: boolean): boolean {
+    const wire = formatHttpResponseWire(resp0, keepAlive, headP);
     const nw = net.acrTcpWriteOpt(fd, wire, timeoutMs);
     return (al_bool((!(nw === null))) && al_bool((nw === al_len(wire))));
   }
 
-  /**
-   * Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately
-   * (handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps the
-   * connection alive). Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
-   */
+  /** Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3, returning updated TLSConnection or nil. */
+  // local
   /** @caps !io */
+  function tlsWriteHttpResponse<V>(conn: tls.Tlsconnection, resp0: ReadonlyMap<string, V>, keepAlive: boolean, headP: boolean): tls.Tlsconnection | null {
+    const wire = formatHttpResponseWire(resp0, keepAlive, headP);
+    return tls.acrTlsWrite(conn, wire);
+  }
+
+  /** Close a TLSConnection's underlying TCP fd directly without emitting a TLS record. */
+  // local
+  /** @caps !io */
+  function tlsCloseRawFd(conn: tls.Tlsconnection | null): boolean {
+    if ((!(conn === null))) {
+      return net.acrTcpClose(tlsConnFd(conn));
+    } else {
+      return true;
+    }
+  }
+
+  /**
+   * Per-stream TLS writer actor advancing TLSConnection sequence numbers across chunked/SSE writes.
+   * Monitors owner and honors TlsStreamCancel so timeouts or orphaned streams never leak an open TLS socket.
+   * When reaper-owned is nil, closes the raw fd on any owner exit (normal or crash); when reaper-owned is t,
+   * closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
+   */
+  // local
+  /** @caps (!io !actors) */
+  function tlsStreamWriterLoop(conn: tls.Tlsconnection | null, owner: Pid, reaperOwned: boolean): string {
+    const wself = self();
+    const __xar_msg = recv(); // recv-match
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const p = head(tail(__xar_msg));
+      const reason = head(tail(tail(__xar_msg)));
+      if (al_equal(p, owner)) {
+        if (((!al_truthy(reaperOwned)) || al_eq(reason, sym("normal")))) {
+          tlsCloseRawFd(conn);
+        }
+        return sym("owner-down");
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "TlsStreamCancel")) {
+      tlsCloseRawFd(conn);
+      return sym("cancelled");
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "TlsStreamWrite")) {
+      const replyTo = __xar_msg.replyTo;
+      const wire = __xar_msg.wire;
+      if ((conn === null)) {
+        send(replyTo, TlsStreamWriteRes(wself, null));
+        return tlsStreamWriterLoop(null, owner, reaperOwned);
+      } else {
+        const c2 = tls.acrTlsWrite(conn, wire);
+        send(replyTo, TlsStreamWriteRes(wself, al_bool((!(c2 === null)))));
+        return tlsStreamWriterLoop(c2, owner, reaperOwned);
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "TlsStreamFinish")) {
+      const replyTo = __xar_msg.replyTo;
+      const wire = __xar_msg.wire;
+      if (((conn === null) || (al_len(wire) === 0n))) {
+        tlsCloseRawFd(conn);
+        send(replyTo, TlsStreamFinishRes(wself, null, null));
+        return sym("done");
+      } else {
+        const c2 = tls.acrTlsWrite(conn, wire);
+        if ((c2 === null)) {
+          send(replyTo, TlsStreamFinishRes(wself, null, null));
+          return sym("done");
+        } else {
+          send(replyTo, TlsStreamFinishRes(wself, true, c2));
+          const __xar_msg_2 = recv(); // recv-match
+          if ((__xar_msg_2 !== null && typeof __xar_msg_2 === "object" && __xar_msg_2.tag === "TlsStreamFinishAck")) {
+            return sym("done");
+          }
+          if ((__xar_msg_2 !== null && typeof __xar_msg_2 === "object" && __xar_msg_2.tag === "TlsStreamCancel")) {
+            tlsCloseRawFd(c2);
+            return sym("cancelled");
+          }
+          if ((isPair(__xar_msg_2) && (head(__xar_msg_2) === sym("down")) && (isPair(tail(__xar_msg_2)) && true && (isPair(tail(tail(__xar_msg_2))) && true && (tail(tail(tail(__xar_msg_2))) === null))))) {
+            const p = head(tail(__xar_msg_2));
+            const reason = head(tail(tail(__xar_msg_2)));
+            if (al_equal(p, owner)) {
+              if (((!al_truthy(reaperOwned)) || al_eq(reason, sym("normal")))) {
+                tlsCloseRawFd(c2);
+              }
+              return sym("owner-down");
+            }
+          }
+          return null;
+        }
+      }
+    }
+    return tlsStreamWriterLoop(conn, owner, reaperOwned);
+  }
+
+  /**
+   * Starts a chunked HTTP/1.1 or SSE response stream on req (plain HTTP or HTTPS) or raw socket fd.
+   * Handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps
+   * the connection alive. Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+   */
+  /** @caps (!io !actors) */
   export function acrHttpStreamStart<A, K, U, V>(reqOrFd: A, status: bigint, headers: ReadonlyMap<K, U> | null): ReadonlyMap<string, V> {
     const rq = ((0n === 1n) ? sym("req") : reqOrFd);
     const isReq = mapp(rq);
@@ -1452,18 +1898,75 @@ export namespace acr_http {
         : cons((al_truthy(kaEff) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2)
     );
     const wire = bytesConcat(reverse(cons("\r\n", h3)));
-    const nw = net.acrTcpWriteOpt(fd, wire, tmo);
-    const ok = (al_bool((!(nw === null))) && al_bool((nw === al_len(wire))));
-    return hrec(new Map([
-      [sym(":fd"), fd],
-      [sym(":keep-alive"), kaEff],
-      [sym(":timeout-ms"), tmo],
-      [sym(":ok"), ok]
-    ]));
+    if ((al_truthy(isReq) && rq.has(sym(":tls-conn")))) {
+      const me = self();
+      const tlsConn = rq.get(sym(":tls-conn"));
+      const reaperOpt = (
+        (rq.has(sym(":tls-reaper")) && al_truthy(pidp(rq.get(sym(":tls-reaper")))))
+          ? rq.get(sym(":tls-reaper"))
+          : null
+      );
+      const reaperOwned = al_bool((!(reaperOpt === null)));
+      const waitMs = ((tmo > 0n) ? tmo : 15000n);
+      const wpid = spawn(
+        (() => {
+          monitor(me);
+          return tlsStreamWriterLoop(tlsConn, me, reaperOwned);
+        }),
+        null
+      );
+      const _reg = (al_truthy(reaperOwned) ? send(reaperOpt, [sym("track-writer"), wpid]) : null);
+      const _m = monitor(wpid);
+      const _s = send(wpid, TlsStreamWrite(me, wire));
+      const ok = (() => {
+        const __xar_msg = recvTimeout(waitMs); // recv-match
+        if (__xar_msg === null) {
+          send(wpid, TlsStreamCancel());
+          return null;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsStreamWriteRes")) {
+            const from = __xar_m.from;
+            const wok = __xar_m.ok;
+            if (al_equal(from, wpid)) {
+              if (al_truthy(wok)) {
+                return true;
+              } else {
+                send(wpid, TlsStreamCancel());
+                return null;
+              }
+            }
+          }
+          if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+            const p = head(tail(__xar_m));
+            if (al_equal(p, wpid)) {
+              return null;
+            }
+          }
+          return null;
+        }
+      })();
+      return hrec(new Map([
+        [sym(":fd"), fd],
+        [sym(":keep-alive"), kaEff],
+        [sym(":timeout-ms"), tmo],
+        [sym(":ok"), ok],
+        [sym(":tls-writer"), wpid]
+      ]));
+    } else {
+      const nw = net.acrTcpWriteOpt(fd, wire, tmo);
+      const ok = (al_bool((!(nw === null))) && al_bool((nw === al_len(wire))));
+      return hrec(new Map([
+        [sym(":fd"), fd],
+        [sym(":keep-alive"), kaEff],
+        [sym(":timeout-ms"), tmo],
+        [sym(":ok"), ok]
+      ]));
+    }
   }
 
-  /** Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st, returning t on success or nil on error. */
-  /** @caps !io */
+  /** Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success. */
+  /** @caps (!io !actors) */
   export function acrHttpStreamChunk<V>(st0: ReadonlyMap<string, V>, data: string): boolean {
     const st = ((0n === 1n) ? sym("stream") : st0);
     if ((!al_truthy(st.get(sym(":ok"))))) {
@@ -1473,23 +1976,127 @@ export namespace acr_http {
       if ((n === 0n)) {
         return true;
       } else {
-        const fd = st.get(sym(":fd"));
         const tmo = st.get(sym(":timeout-ms"));
         const frame = (intToHex(n) + "\r\n" + data + "\r\n");
-        const nw = net.acrTcpWriteOpt(fd, frame, tmo);
-        return (al_bool((!(nw === null))) && al_bool((nw === al_len(frame))));
+        if (st.has(sym(":tls-writer"))) {
+          const me = self();
+          const wpid = st.get(sym(":tls-writer"));
+          const waitMs = ((tmo > 0n) ? tmo : 15000n);
+          monitor(wpid);
+          send(wpid, TlsStreamWrite(me, frame));
+          const __xar_msg = recvTimeout(waitMs); // recv-match
+          if (__xar_msg === null) {
+            send(wpid, TlsStreamCancel());
+            return null;
+          } else {
+            const __xar_m = __xar_msg[1];
+            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsStreamWriteRes")) {
+              const from = __xar_m.from;
+              const wok = __xar_m.ok;
+              if (al_equal(from, wpid)) {
+                if (al_truthy(wok)) {
+                  return true;
+                } else {
+                  send(wpid, TlsStreamCancel());
+                  return null;
+                }
+              }
+            }
+            if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+              const p = head(tail(__xar_m));
+              if (al_equal(p, wpid)) {
+                return null;
+              }
+            }
+            return null;
+          }
+        } else {
+          const fd = st.get(sym(":fd"));
+          const nw = net.acrTcpWriteOpt(fd, frame, tmo);
+          return (al_bool((!(nw === null))) && al_bool((nw === al_len(frame))));
+        }
       }
     }
   }
 
   /**
-   * Finalizes a chunked HTTP/1.1 stream by writing the terminating "0\r\n\r\n" chunk.
+   * Finalizes a chunked HTTP/1.1 or HTTPS stream by writing the terminating "0\r\n\r\n" chunk.
    * Returns a streamed completion marker map so handlers can return it directly.
    */
-  /** @caps !io */
+  /** @caps (!io !actors) */
   export function acrHttpStreamEnd<U, V>(st0: ReadonlyMap<string, U>): ReadonlyMap<string, V> {
     const st = ((0n === 1n) ? sym("stream") : st0);
-    if ((!al_truthy(st.get(sym(":ok"))))) {
+    if (st.has(sym(":tls-writer"))) {
+      const me = self();
+      const wpid = st.get(sym(":tls-writer"));
+      const tmo = st.get(sym(":timeout-ms"));
+      if ((!al_truthy(st.get(sym(":ok"))))) {
+        send(wpid, TlsStreamCancel());
+        return hrec(new Map([
+          [sym(":streamed"), true],
+          [sym(":keep-alive"), null],
+          [sym(":ok"), null],
+          [sym(":tls-conn"), null]
+        ]));
+      } else {
+        const waitMs = ((tmo > 0n) ? tmo : 15000n);
+        monitor(wpid);
+        send(wpid, TlsStreamFinish(me, "0\r\n\r\n"));
+        const __xar_msg = recvTimeout(waitMs); // recv-match
+        if (__xar_msg === null) {
+          send(wpid, TlsStreamCancel());
+          return hrec(new Map([
+            [sym(":streamed"), true],
+            [sym(":keep-alive"), null],
+            [sym(":ok"), null],
+            [sym(":tls-conn"), null]
+          ]));
+        } else {
+          const __xar_m = __xar_msg[1];
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsStreamFinishRes")) {
+            const from = __xar_m.from;
+            const ok = __xar_m.ok;
+            const finalConn = __xar_m.conn;
+            if (al_equal(from, wpid)) {
+              if ((!(finalConn === null))) {
+                send(wpid, TlsStreamFinishAck());
+              }
+              {
+                const __xar_msg_2 = recvTimeout(200n); // recv-match
+                if (__xar_msg_2 === null) {
+                  null;
+                } else {
+                  const __xar_m_2 = __xar_msg_2[1];
+                  if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
+                    ((p) => al_equal(p, wpid))(head(tail(__xar_m_2))))) {
+                    const p = head(tail(__xar_m_2));
+                    true;
+                  }
+                }
+              }
+              return hrec(new Map([
+                [sym(":streamed"), true],
+                [sym(":keep-alive"), (al_truthy(ok) ? st.get(sym(":keep-alive")) : null)],
+                [sym(":ok"), ok],
+                [sym(":tls-conn"), finalConn]
+              ]));
+            }
+          }
+          if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+            const p = head(tail(__xar_m));
+            if (al_equal(p, wpid)) {
+              return hrec(new Map([
+                [sym(":streamed"), true],
+                [sym(":keep-alive"), null],
+                [sym(":ok"), null],
+                [sym(":tls-conn"), null]
+              ]));
+            }
+          }
+          return null;
+        }
+      }
+    } else if ((!al_truthy(st.get(sym(":ok"))))) {
       return hrec(new Map([[sym(":streamed"), true], [sym(":keep-alive"), null], [sym(":ok"), null]]));
     } else {
       const fd = st.get(sym(":fd"));
@@ -1578,14 +2185,19 @@ export namespace acr_http {
       const firstCrlf = stringFind(hdrBlock, "\r\n", 0n);
       const rlineEnd = ((firstCrlf >= 0n) ? firstCrlf : hblen);
       const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : hblen);
+      const commonHeaders = parseCommonRequestHeaders(hdrBlock, hdrStart, hblen);
       const rl = (
-        al_truthy(headFramingOkP(hdrBlock))
+        ((!(commonHeaders === null)) || al_truthy(headFramingOkP(hdrBlock)))
           ? parseRequestLineRange(hdrBlock, rlineEnd)
           : [sym("err"), "invalid header framing", "", "", ""]
       );
       const headers = (
         al_eq(al_at(rl, 0n), sym("ok"))
-          ? parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, true)
+          ? (
+            (commonHeaders === null)
+              ? parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, true)
+              : commonHeaders
+          )
           : null
       );
       if ((!(al_eq(al_at(rl, 0n), sym("ok"))))) {
@@ -1754,6 +2366,56 @@ export namespace acr_http {
     return sym("ok");
   }
 
+  /** Close every active connection socket (when fd >= 0) and forcefully kill its actor during server shutdown. */
+  // local
+  /** @caps (!io !actors) */
+  function reaperKillAll(active: ReadonlyMap<Pid, bigint>, pids: readonly Pid[]): boolean {
+    if ((pids === null)) {
+      return true;
+    } else {
+      const cpid = head(pids);
+      const cfd = active.get(cpid);
+      if ((cfd >= 0n)) {
+        net.acrTcpClose(cfd);
+      }
+      sup.exitActor(cpid, sym("kill"));
+      return reaperKillAll(active, tail(pids));
+    }
+  }
+
+  /** Wait for 'down from every killed plain-HTTP connection actor (or deadline), closing any late accepted sockets. */
+  // local
+  /** @caps (!io !actors) */
+  function reaperAwaitDowns(active: ReadonlyMap<Pid, bigint>, deadlineNs: bigint): boolean {
+    if ((al_len(active) === 0n)) {
+      return true;
+    } else {
+      const remMs = al_div((deadlineNs - sysTimeNs()), 1000000n);
+      if ((remMs <= 0n)) {
+        return null;
+      } else {
+        const got = recvTimeout(remMs);
+        if ((got === null)) {
+          return null;
+        } else {
+          const msg = tail(got);
+          if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
+            const cpid = nth(1n, msg);
+            return reaperAwaitDowns(((al_truthy(pidp(cpid)) && active.has(cpid)) ? mapDel(active, cpid) : active), deadlineNs);
+          } else if ((numberp(msg) && (!f64p(msg)))) {
+            net.acrTcpClose(msg);
+            return reaperAwaitDowns(active, deadlineNs);
+          } else if ((pairp(msg) && al_eq(head(msg), sym("accept")))) {
+            net.acrTcpClose(nth(1n, msg));
+            return reaperAwaitDowns(active, deadlineNs);
+          } else {
+            return reaperAwaitDowns(active, deadlineNs);
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
    * and immediately closes any client fd whose connection actor crashed before normal cleanup.
@@ -1798,6 +2460,8 @@ export namespace acr_http {
         return connReaperLoop(handler, cfg, reaperSelf, active);
       }
     } else if ((pairp(msg) && al_eq(head(msg), sym("stop")))) {
+      reaperKillAll(active, mapKeys(active));
+      reaperAwaitDowns(active, (sysTimeNs() + 2000000000n));
       send(nth(1n, msg), [sym("reaper-stopped"), reaperSelf]);
       return sym("stopped");
     } else {
@@ -1935,38 +2599,440 @@ export namespace acr_http {
   }
 
   /**
-   * Reads a final response body from buf then fd: none for HEAD/101/204/304, else chunked, Content-Length,
-   * or until EOF. Returns #(ok body rest) or #(err msg "").
+   * Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
+   * or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
    */
   // local
   /** @caps !io */
-  function readResponseBody(fd: bigint, method: string, status: bigint, headers: ReadonlyMap<string, string>, buf: string, timeoutMs: bigint): [string, string, string] {
-    const te = (headers.has("transfer-encoding") ? headers.get("transfer-encoding") : "");
-    if ((al_equal(method, "HEAD") || (status === 101n) || (status === 204n) || (status === 304n))) {
-      return [sym("ok"), "", buf];
-    } else if (((al_len(te) > 0n) && al_truthy(strContainsCi(te, "chunked")))) {
-      return readChunkedLoop(fd, buf, 16777216n, timeoutMs, 0n, null);
-    } else if (headers.has("content-length")) {
-      const cl = parseNonnegInt(headers.get("content-length"));
-      if (((cl < 0n) || (cl > 16777216n))) {
-        return [sym("err"), "invalid content-length", ""];
+  function tlsReadHttpRequest<V>(conn: tls.Tlsconnection, buf: string, cfg: ReadonlyMap<string, bigint>): [string, string, ReadonlyMap<string, V> | null, string, tls.Tlsconnection] {
+    const maxHdr = cfg.get(sym(":max-header-bytes"));
+    const maxBody = cfg.get(sym(":max-body-bytes"));
+    const rdTmo = cfg.get(sym(":read-timeout-ms"));
+    const wrTmo = cfg.get(sym(":write-timeout-ms"));
+    const __xar_m = tlsReadHeaderBlock(conn, buf, maxHdr, rdTmo, 0n);
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TlsHdrErr")) {
+      const c1 = __xar_m.conn;
+      const tag = __xar_m.tag;
+      const detail = __xar_m.detail;
+      return [tag, detail, null, "", c1];
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TlsHdrOk")) {
+      const c1 = __xar_m.conn;
+      const hdrBlock = __xar_m.block;
+      const rest0 = __xar_m.rest;
+      const hblen = al_len(hdrBlock);
+      const firstCrlf = stringFind(hdrBlock, "\r\n", 0n);
+      const rlineEnd = ((firstCrlf >= 0n) ? firstCrlf : hblen);
+      const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : hblen);
+      const rl = (
+        al_truthy(headFramingOkP(hdrBlock))
+          ? parseRequestLineRange(hdrBlock, rlineEnd)
+          : [sym("err"), "invalid header framing", "", "", ""]
+      );
+      const headers = (
+        al_eq(al_at(rl, 0n), sym("ok"))
+          ? parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, true)
+          : null
+      );
+      if ((!(al_eq(al_at(rl, 0n), sym("ok"))))) {
+        return [sym("bad-request"), al_at(rl, 1n), null, "", c1];
+      } else if ((headers === null)) {
+        return [sym("bad-request"), "invalid header field", null, "", c1];
       } else {
-        return readExactBody(fd, buf, cl, timeoutMs);
+        const method = al_at(rl, 1n);
+        const path = al_at(rl, 2n);
+        const query = al_at(rl, 3n);
+        const version = al_at(rl, 4n);
+        const ka = shouldKeepAliveP(version, headers);
+        const hasTe = al_bool(headers.has("transfer-encoding"));
+        const te = (al_truthy(hasTe) ? headers.get("transfer-encoding") : "");
+        const hasCl = al_bool(headers.has("content-length"));
+        if ((al_truthy(hasTe) && al_truthy(hasCl))) {
+          return [sym("bad-request"), "conflicting transfer-encoding and content-length", null, "", c1];
+        } else if (al_truthy(hasTe)) {
+          if ((!(al_equal(asciiLower(trimOws(te)), "chunked")))) {
+            return [sym("bad-request"), "unsupported transfer-encoding", null, "", c1];
+          } else {
+            const __xar_m_2 = tlsReadChunkedLoop(c1, rest0, maxBody, rdTmo, 0n, null);
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+              const c2 = __xar_m_2.conn;
+              const msg = __xar_m_2.detail;
+              return [sym("body-too-large"), msg, null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+              const c2 = __xar_m_2.conn;
+              const msg = __xar_m_2.detail;
+              return [sym("bad-request"), msg, null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+              const c2 = __xar_m_2.conn;
+              const body = __xar_m_2.data;
+              const rest1 = __xar_m_2.rest;
+              return [
+                sym("ok"),
+                "",
+                hrec(new Map([
+                  [sym(":method"), method],
+                  [sym(":path"), path],
+                  [sym(":query"), query],
+                  [sym(":version"), version],
+                  [sym(":headers"), headers],
+                  [sym(":body"), body],
+                  [sym(":fd"), -1n],
+                  [sym(":tls-conn"), c2],
+                  [sym(":keep-alive"), ka],
+                  [sym(":write-timeout-ms"), wrTmo]
+                ])),
+                rest1,
+                c2
+              ];
+            }
+            return null;
+          }
+        } else if (al_truthy(hasCl)) {
+          const cl = parseNonnegInt(headers.get("content-length"));
+          if ((cl < 0n)) {
+            return [sym("bad-request"), "invalid content-length", null, "", c1];
+          } else if ((cl > maxBody)) {
+            return [sym("body-too-large"), "body too large", null, "", c1];
+          } else {
+            const __xar_m_2 = tlsReadExactBody(c1, rest0, cl, rdTmo);
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+              const c2 = __xar_m_2.conn;
+              const msg = __xar_m_2.detail;
+              return [sym("body-too-large"), msg, null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+              const c2 = __xar_m_2.conn;
+              const msg = __xar_m_2.detail;
+              return [sym("bad-request"), msg, null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+              const c2 = __xar_m_2.conn;
+              const body = __xar_m_2.data;
+              const rest1 = __xar_m_2.rest;
+              return [
+                sym("ok"),
+                "",
+                hrec(new Map([
+                  [sym(":method"), method],
+                  [sym(":path"), path],
+                  [sym(":query"), query],
+                  [sym(":version"), version],
+                  [sym(":headers"), headers],
+                  [sym(":body"), body],
+                  [sym(":fd"), -1n],
+                  [sym(":tls-conn"), c2],
+                  [sym(":keep-alive"), ka],
+                  [sym(":write-timeout-ms"), wrTmo]
+                ])),
+                rest1,
+                c2
+              ];
+            }
+            return null;
+          }
+        } else {
+          return [
+            sym("ok"),
+            "",
+            hrec(new Map([
+              [sym(":method"), method],
+              [sym(":path"), path],
+              [sym(":query"), query],
+              [sym(":version"), version],
+              [sym(":headers"), headers],
+              [sym(":body"), ""],
+              [sym(":fd"), -1n],
+              [sym(":tls-conn"), c1],
+              [sym(":keep-alive"), ka],
+              [sym(":write-timeout-ms"), wrTmo]
+            ])),
+            rest0,
+            c1
+          ];
+        }
       }
-    } else if ((al_len(buf) > 0n)) {
-      return readUntilEofLoop(fd, 16777216n, timeoutMs, al_len(buf), [buf]);
+    }
+    return null;
+  }
+
+  /**
+   * Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
+   * Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
+   */
+  // local
+  /** @caps (!io !actors !dyn) */
+  function httpsConnServeLoop<V, W>(conn: tls.Tlsconnection, buf: string, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, remReqs: bigint, reaper: Pid): tls.Tlsconnection | null {
+    if ((remReqs <= 0n)) {
+      return conn;
     } else {
-      return readUntilEofLoop(fd, 16777216n, timeoutMs, 0n, null);
+      const rr = tlsReadHttpRequest(conn, buf, cfg);
+      const req0 = al_at(rr, 2n);
+      const c1 = al_at(rr, 4n);
+      if (((!(al_eq(al_at(rr, 0n), sym("ok")))) || (req0 === null))) {
+        const tag = al_at(rr, 0n);
+        if (al_eq(tag, sym("too-large"))) {
+          return tlsWriteHttpResponse(c1, acrHttpText(431n, "Request Header Fields Too Large"), null, null);
+        } else if (al_eq(tag, sym("body-too-large"))) {
+          return tlsWriteHttpResponse(c1, acrHttpText(413n, "Content Too Large"), null, null);
+        } else if (al_eq(tag, sym("bad-request"))) {
+          return tlsWriteHttpResponse(c1, acrHttpText(400n, "Bad Request"), null, null);
+        } else {
+          return c1;
+        }
+      } else {
+        const req1 = ((0n === 1n) ? sym("req") : req0);
+        const nextBuf = al_at(rr, 3n);
+        const ka = (al_truthy(req1.get(sym(":keep-alive"))) ? al_bool((remReqs > 1n)) : null);
+        const req2 = (al_eq(req1.get(sym(":keep-alive")), ka) ? req1 : mapPut(req1, sym(":keep-alive"), ka));
+        const req = mapPut(req2, sym(":tls-reaper"), reaper);
+        const headP = al_equal(req.get(sym(":method")), "HEAD");
+        const resp = ((0n === 1n) ? sym("resp") : handler(req));
+        if ((mapp(resp) && al_truthy(resp.get(sym(":streamed"))))) {
+          const c2 = (resp.has(sym(":tls-conn")) ? resp.get(sym(":tls-conn")) : null);
+          if ((al_truthy(ka) && al_truthy(resp.get(sym(":keep-alive"))) && (!(c2 === null)))) {
+            return httpsConnServeLoop(c2, nextBuf, handler, cfg, al_wrap((remReqs - 1n)), reaper);
+          } else {
+            return c2;
+          }
+        } else if (mapp(resp)) {
+          const ka2 = (al_truthy(ka) ? al_bool((!al_truthy(respClosesConnP(resp)))) : null);
+          const c2 = tlsWriteHttpResponse(c1, resp, ka2, headP);
+          if ((c2 === null)) {
+            return null;
+          } else if (al_truthy(ka2)) {
+            return httpsConnServeLoop(c2, nextBuf, handler, cfg, al_wrap((remReqs - 1n)), reaper);
+          } else {
+            return c2;
+          }
+        } else {
+          return tlsWriteHttpResponse(c1, acrHttpText(500n, "Invalid Handler Response"), null, null);
+        }
+      }
+    }
+  }
+
+  /** Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper. */
+  // local
+  /** @caps (!io !actors !dyn) */
+  function httpsConnActor<V, W>(conn: tls.Tlsconnection, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaper: Pid): string {
+    const finalConn = httpsConnServeLoop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
+    if ((!(finalConn === null))) {
+      tls.acrTlsClose(finalConn);
+    }
+    send(reaper, [sym("closed"), self()]);
+    return sym("ok");
+  }
+
+  /** Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw. */
+  // local
+  /** @caps (!io !actors) */
+  function httpsReaperAwaitDowns(active: ReadonlyMap<Pid, bigint>, deadlineNs: bigint): boolean {
+    if ((al_len(active) === 0n)) {
+      return true;
+    } else {
+      const remMs = al_div((deadlineNs - sysTimeNs()), 1000000n);
+      if ((remMs <= 0n)) {
+        return null;
+      } else {
+        const got = recvTimeout(remMs);
+        if ((got === null)) {
+          return null;
+        } else {
+          const msg = tail(got);
+          if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
+            const cpid = nth(1n, msg);
+            return httpsReaperAwaitDowns(((al_truthy(pidp(cpid)) && active.has(cpid)) ? mapDel(active, cpid) : active), deadlineNs);
+          } else if ((pairp(msg) && al_eq(head(msg), sym("accept-tls")))) {
+            net.acrTcpClose(tlsConnFd(nth(1n, msg)));
+            return httpsReaperAwaitDowns(active, deadlineNs);
+          } else {
+            return httpsReaperAwaitDowns(active, deadlineNs);
+          }
+        }
+      }
     }
   }
 
   /**
-   * Reads the final HTTP/1.1 response from buf then fd, skipping up to remaining 1xx interim responses (100,
-   * 103, ...) and keeping the bytes after each; 101 is final with no body. Returns the response map or nil.
+   * Connection spawner & crash-cleanup reaper for HTTPS connections.
+   * Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
+   */
+  // local
+  /** @caps (!io !actors !dyn) */
+  function httpsReaperLoop<V, W>(handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaperSelf: Pid, active: ReadonlyMap<Pid, bigint>): string {
+    const msg = recv();
+    if ((pairp(msg) && al_eq(head(msg), sym("accept-tls")))) {
+      const conn = nth(1n, msg);
+      const cfd = tlsConnFd(conn);
+      const cpid = spawn(
+        (() => {
+          return httpsConnActor(conn, handler, cfg, reaperSelf);
+        }),
+        null
+      );
+      monitor(cpid);
+      return httpsReaperLoop(handler, cfg, reaperSelf, mapPut(active, cpid, cfd));
+    } else if ((pairp(msg) && al_eq(head(msg), sym("track-writer")))) {
+      const wpid = nth(1n, msg);
+      monitor(wpid);
+      return httpsReaperLoop(handler, cfg, reaperSelf, mapPut(active, wpid, -1n));
+    } else if ((pairp(msg) && al_eq(head(msg), sym("closed")))) {
+      const cpid = nth(1n, msg);
+      const nextActive = (active.has(cpid) ? mapDel(active, cpid) : active);
+      return httpsReaperLoop(handler, cfg, reaperSelf, nextActive);
+    } else if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
+      const cpid = nth(1n, msg);
+      const reason = nth(2n, msg);
+      if (active.has(cpid)) {
+        const cfd = active.get(cpid);
+        if (((!(al_eq(reason, sym("normal")))) && (cfd >= 0n))) {
+          net.acrTcpClose(cfd);
+        }
+        return httpsReaperLoop(handler, cfg, reaperSelf, mapDel(active, cpid));
+      } else {
+        return httpsReaperLoop(handler, cfg, reaperSelf, active);
+      }
+    } else if ((pairp(msg) && al_eq(head(msg), sym("stop")))) {
+      reaperKillAll(active, mapKeys(active));
+      httpsReaperAwaitDowns(active, (sysTimeNs() + 2000000000n));
+      send(nth(1n, msg), [sym("reaper-stopped"), reaperSelf]);
+      return sym("stopped");
+    } else {
+      return httpsReaperLoop(handler, cfg, reaperSelf, active);
+    }
+  }
+
+  /** Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper. */
+  // local
+  /** @caps (!io !fs-ro !actors) */
+  function httpsAcceptLoopActor(lfd: bigint, certDer: string, privSeed: string, reaper: Pid, hsTmo: bigint): string {
+    const conn = tls.acrTlsAccept(lfd, certDer, privSeed, hsTmo);
+    if ((!(conn === null))) {
+      send(reaper, [sym("accept-tls"), conn]);
+    }
+    return httpsAcceptLoopActor(lfd, certDer, privSeed, reaper, hsTmo);
+  }
+
+  /** Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil. */
+  // local
+  /** @caps (!io !fs-ro !actors !dyn) */
+  function httpsStartImpl<U, V, W, X>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), certDer: string, privSeed: string, opts: ReadonlyMap<string, U> | null): ReadonlyMap<string, X> | null {
+    const lp = net.acrTcpListenOpt(port);
+    if ((lp === null)) {
+      return null;
+    } else {
+      const lfd = head(lp);
+      const boundPort = tail(lp);
+      const rdTmo = optI64(opts, sym(":read-timeout-ms"), 15000n);
+      const cfg = new Map([
+        [sym(":read-timeout-ms"), rdTmo],
+        [sym(":write-timeout-ms"), optI64(opts, sym(":write-timeout-ms"), 15000n)],
+        [sym(":max-header-bytes"), optI64(opts, sym(":max-header-bytes"), 65536n)],
+        [sym(":max-body-bytes"), optI64(opts, sym(":max-body-bytes"), 16777216n)],
+        [sym(":max-keep-alive-requests"), optI64(opts, sym(":max-keep-alive-requests"), 1000n)]
+      ]);
+      const hsTmo = optI64(opts, sym(":handshake-timeout-ms"), rdTmo);
+      const reaper = spawn(
+        (() => {
+          return httpsReaperLoop(handler, cfg, self(), new Map());
+        }),
+        null
+      );
+      const specs = [[sym("https-listener"), httpsAcceptLoopActor, [lfd, certDer, privSeed, reaper, hsTmo]]];
+      const supPid = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
+      const _ready = (() => {
+        const __xar_msg = recvTimeout(5000n); // recv-match
+        if (__xar_msg === null) {
+          return sym("timeout");
+        } else {
+          const __xar_m = __xar_msg[1];
+          if ((isPair(__xar_m) && (head(__xar_m) === sym("sup-ready")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+            const p = head(tail(__xar_m));
+            if (al_equal(p, supPid)) {
+              return sym("ok");
+            }
+          }
+          return null;
+        }
+      })();
+      return hrec(new Map([
+        [sym(":lfd"), lfd],
+        [sym(":port"), boundPort],
+        [sym(":sup"), supPid],
+        [sym(":reaper"), reaper]
+      ]));
+    }
+  }
+
+  /**
+   * Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
+   * Returned server handle works with acr-http-port and acr-http-stop.
+   */
+  /** @caps (!io !fs-ro !actors !dyn) */
+  export function acrHttpsServeOpts<U, V, W, R>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), certDer: string, privSeed: string, opts: ReadonlyMap<string, U> | null): R {
+    const srv = ((0n === 1n) ? sym("server") : httpsStartImpl(port, handler, certDer, privSeed, opts));
+    return srv;
+  }
+
+  /** Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options. */
+  /** @caps (!io !fs-ro !actors !dyn) */
+  export function acrHttpsServe<V, W, R>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), certDer: string, privSeed: string): R {
+    return acrHttpsServeOpts(port, handler, certDer, privSeed, new Map());
+  }
+
+  /** Starts a supervised HTTPS server dispatching routes via acr-http-router with custom options. */
+  /** @caps (!io !fs-ro !actors !dyn) */
+  export function acrHttpsServeRoutesOpts<E, U, R>(port: bigint, routes: readonly E[], certDer: string, privSeed: string, opts: ReadonlyMap<string, U> | null): R {
+    return acrHttpsServeOpts(port, acrHttpRouter(routes), certDer, privSeed, opts);
+  }
+
+  /** Starts a supervised HTTPS server dispatching routes via acr-http-router with default options. */
+  /** @caps (!io !fs-ro !actors !dyn) */
+  export function acrHttpsServeRoutes<E, R>(port: bigint, routes: readonly E[], certDer: string, privSeed: string): R {
+    return acrHttpsServeOpts(port, acrHttpRouter(routes), certDer, privSeed, new Map());
+  }
+
+  /**
+   * Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
+   * Suppresses Content-Length when Transfer-Encoding is already supplied.
+   */
+  // local
+  function formatHttpRequestWire<K, U>(host: string, port: bigint, method: string, reqPath: string, headers: ReadonlyMap<K, U> | null, body: string, keepAlive: boolean): string {
+    const hdrs = (mapp(headers) ? headers : new Map());
+    const reqBody = (stringp(body) ? body : "");
+    const reqLine = (method + " " + reqPath + " HTTP/1.1\r\n");
+    const ft = formatHeadersTracked(hdrs, mapKeys(hdrs), [reqLine], null, null, null, null, true, null);
+    const h1 = al_at(ft, 0n);
+    const hasCl = al_at(ft, 1n);
+    const hasConn = al_at(ft, 2n);
+    const hasTe = al_at(ft, 3n);
+    const hasHost = al_at(ft, 4n);
+    const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + host + ":" + String(port) + "\r\n"), h1));
+    const h3 = (
+      al_truthy(hasConn)
+        ? h2
+        : cons((al_truthy(keepAlive) ? "Connection: keep-alive\r\n" : "Connection: close\r\n"), h2)
+    );
+    const h4 = (
+      (al_truthy(hasCl) ||
+        al_truthy(hasTe) ||
+        ((al_len(reqBody) === 0n) && (al_equal(method, "GET") || al_equal(method, "HEAD"))))
+        ? h3
+        : cons(("Content-Length: " + String(al_len(reqBody)) + "\r\n"), h3)
+    );
+    const parts = ((al_len(reqBody) > 0n) ? cons(reqBody, cons("\r\n", h4)) : cons("\r\n", h4));
+    return bytesConcat(reverse(parts));
+  }
+
+  /**
+   * Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+   * responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
    */
   // local
   /** @caps !io */
-  function readHttpResponse<V>(fd: bigint, method: string, timeoutMs: bigint, buf: string, remaining: bigint): ReadonlyMap<string, V> | null {
+  function readHttpResponseLoop<V>(fd: bigint, buf: string, method: string, timeoutMs: bigint, rem1xx: bigint): ReadonlyMap<string, V> | null {
     const hr = readHeaderBlock(fd, buf, 65536n, timeoutMs, 0n);
     if ((!(al_eq(al_at(hr, 0n), sym("ok"))))) {
       return null;
@@ -1980,30 +3046,98 @@ export namespace acr_http {
       const sl = parseStatusLine(sline);
       if ((!(al_eq(al_at(sl, 0n), sym("ok"))))) {
         return null;
-      } else if (((al_at(sl, 2n) < 200n) && (!(al_at(sl, 2n) === 101n)))) {
-        if ((remaining > 0n)) {
-          return readHttpResponse(fd, method, timeoutMs, rest0, al_wrap((remaining - 1n)));
-        } else {
-          return null;
-        }
       } else {
+        const version = al_at(sl, 1n);
         const status = al_at(sl, 2n);
+        const reason = al_at(sl, 3n);
         const headers0 = parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, null);
         const headers = ((headers0 === null) ? new Map() : headers0);
-        const br = readResponseBody(fd, method, status, headers, rest0, timeoutMs);
-        if (al_eq(al_at(br, 0n), sym("ok"))) {
+        const hasTe = al_bool(headers.has("transfer-encoding"));
+        const te = (al_truthy(hasTe) ? headers.get("transfer-encoding") : "");
+        const hasCl = al_bool(headers.has("content-length"));
+        const isInterim = (al_bool((status >= 100n)) && (al_bool((status < 200n)) && al_bool((!(status === 101n)))));
+        const noBody = (
+          al_equal(method, "HEAD") ||
+          (al_bool((status === 101n)) || (al_bool((status === 204n)) || al_bool((status === 304n))))
+        );
+        if (al_truthy(isInterim)) {
+          if ((rem1xx <= 0n)) {
+            return null;
+          } else {
+            return readHttpResponseLoop(fd, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)));
+          }
+        } else if (al_truthy(noBody)) {
           return hrec(new Map([
             [sym(":status"), status],
-            [sym(":reason"), al_at(sl, 3n)],
-            [sym(":version"), al_at(sl, 1n)],
+            [sym(":reason"), reason],
+            [sym(":version"), version],
             [sym(":headers"), headers],
-            [sym(":body"), al_at(br, 1n)]
+            [sym(":body"), ""]
           ]));
-        } else {
+        } else if ((al_truthy(hasTe) && al_truthy(hasCl))) {
           return null;
+        } else if (al_truthy(hasTe)) {
+          if ((!(al_equal(asciiLower(trimOws(te)), "chunked")))) {
+            return null;
+          } else {
+            const br = readChunkedLoop(fd, rest0, 16777216n, timeoutMs, 0n, null);
+            if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
+              return null;
+            } else {
+              return hrec(new Map([
+                [sym(":status"), status],
+                [sym(":reason"), reason],
+                [sym(":version"), version],
+                [sym(":headers"), headers],
+                [sym(":body"), al_at(br, 1n)]
+              ]));
+            }
+          }
+        } else if (al_truthy(hasCl)) {
+          const cl = parseNonnegInt(headers.get("content-length"));
+          if (((cl < 0n) || (cl > 16777216n))) {
+            return null;
+          } else {
+            const br = readExactBody(fd, rest0, cl, timeoutMs);
+            if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
+              return null;
+            } else {
+              return hrec(new Map([
+                [sym(":status"), status],
+                [sym(":reason"), reason],
+                [sym(":version"), version],
+                [sym(":headers"), headers],
+                [sym(":body"), al_at(br, 1n)]
+              ]));
+            }
+          }
+        } else {
+          const br = (
+            (al_len(rest0) > 0n)
+              ? readUntilEofLoop(fd, 16777216n, timeoutMs, al_len(rest0), [rest0])
+              : readUntilEofLoop(fd, 16777216n, timeoutMs, 0n, null)
+          );
+          if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
+            return null;
+          } else {
+            return hrec(new Map([
+              [sym(":status"), status],
+              [sym(":reason"), reason],
+              [sym(":version"), version],
+              [sym(":headers"), headers],
+              [sym(":body"), al_at(br, 1n)]
+            ]));
+          }
         }
       }
     }
+  }
+
+  /** Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil. */
+  // local
+  /** @caps !io */
+  function readHttpResponse<V>(fd: bigint, method: string, timeoutMs: bigint): ReadonlyMap<string, V> | null {
+    return readHttpResponseLoop(fd, "", method, timeoutMs, 16n);
   }
 
   /** Validates the request target and performs the request for acr-http-request, returning the response or nil. */
@@ -2046,32 +3180,13 @@ export namespace acr_http {
     if ((fd === null)) {
       return null;
     } else {
-      const hdrs = (mapp(headers) ? headers : new Map());
-      const reqBody = (stringp(body) ? body : "");
-      const reqLine = (method + " " + reqPath + " HTTP/1.1\r\n");
-      const ft = formatHeadersTracked(hdrs, mapKeys(hdrs), [reqLine], null, null, null, null, true, null);
-      const h1 = al_at(ft, 0n);
-      const hasCl = al_at(ft, 1n);
-      const hasConn = al_at(ft, 2n);
-      const hasTe = al_at(ft, 3n);
-      const hasHost = al_at(ft, 4n);
-      const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + host + ":" + String(port) + "\r\n"), h1));
-      const h3 = (al_truthy(hasConn) ? h2 : cons("Connection: close\r\n", h2));
-      const h4 = (
-        (al_truthy(hasCl) ||
-          al_truthy(hasTe) ||
-          ((al_len(reqBody) === 0n) && (al_equal(method, "GET") || al_equal(method, "HEAD"))))
-          ? h3
-          : cons(("Content-Length: " + String(al_len(reqBody)) + "\r\n"), h3)
-      );
-      const parts = ((al_len(reqBody) > 0n) ? cons(reqBody, cons("\r\n", h4)) : cons("\r\n", h4));
-      const wire = bytesConcat(reverse(parts));
+      const wire = formatHttpRequestWire(host, port, method, reqPath, headers, body, null);
       const nw = net.acrTcpWriteOpt(fd, wire, timeoutMs);
       if (((nw === null) || (!(nw === al_len(wire))))) {
         net.acrTcpClose(fd);
         return null;
       } else {
-        const resp = readHttpResponse(fd, method, timeoutMs, "", 16n);
+        const resp = readHttpResponse(fd, method, timeoutMs);
         net.acrTcpClose(fd);
         return resp;
       }
@@ -2088,6 +3203,286 @@ export namespace acr_http {
   /** @caps !io */
   export function acrHttpPost<K, U, R>(host: string, port: bigint, path: string, headers: ReadonlyMap<K, U> | null, body: string): R {
     return acrHttpRequest(host, port, "POST", path, headers, body, 10000n);
+  }
+
+  /**
+   * Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
+   * (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+   * or #('err nil "" conn1).
+   */
+  // local
+  /** @caps !io */
+  function tlsReadHttpResponseLoop<V>(conn: tls.Tlsconnection, buf: string, method: string, timeoutMs: bigint, rem1xx: bigint): [string, ReadonlyMap<string, V> | null, string, tls.Tlsconnection] {
+    const __xar_m = tlsReadHeaderBlock(conn, buf, 65536n, timeoutMs, 0n);
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TlsHdrErr")) {
+      const c1 = __xar_m.conn;
+      return [sym("err"), null, "", c1];
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TlsHdrOk")) {
+      const c1 = __xar_m.conn;
+      const hdrBlock = __xar_m.block;
+      const rest0 = __xar_m.rest;
+      const hblen = al_len(hdrBlock);
+      const firstCrlf = stringFind(hdrBlock, "\r\n", 0n);
+      const sline = ((firstCrlf >= 0n) ? al_sub(hdrBlock, 0n, firstCrlf) : hdrBlock);
+      const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : hblen);
+      const sl = parseStatusLine(sline);
+      if ((!(al_eq(al_at(sl, 0n), sym("ok"))))) {
+        return [sym("err"), null, "", c1];
+      } else {
+        const version = al_at(sl, 1n);
+        const status = al_at(sl, 2n);
+        const reason = al_at(sl, 3n);
+        const headers0 = parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, null);
+        const headers = ((headers0 === null) ? new Map() : headers0);
+        const hasTe = al_bool(headers.has("transfer-encoding"));
+        const te = (al_truthy(hasTe) ? headers.get("transfer-encoding") : "");
+        const hasCl = al_bool(headers.has("content-length"));
+        const isInterim = (al_bool((status >= 100n)) && (al_bool((status < 200n)) && al_bool((!(status === 101n)))));
+        const noBody = (
+          al_equal(method, "HEAD") ||
+          (al_bool((status === 101n)) || (al_bool((status === 204n)) || al_bool((status === 304n))))
+        );
+        if (al_truthy(isInterim)) {
+          if ((rem1xx <= 0n)) {
+            return [sym("err"), null, "", c1];
+          } else {
+            return tlsReadHttpResponseLoop(c1, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)));
+          }
+        } else if (al_truthy(noBody)) {
+          return [
+            sym("ok"),
+            hrec(new Map([
+              [sym(":status"), status],
+              [sym(":reason"), reason],
+              [sym(":version"), version],
+              [sym(":headers"), headers],
+              [sym(":body"), ""]
+            ])),
+            rest0,
+            c1
+          ];
+        } else if ((al_truthy(hasTe) && al_truthy(hasCl))) {
+          return [sym("err"), null, "", c1];
+        } else if (al_truthy(hasTe)) {
+          if ((!(al_equal(asciiLower(trimOws(te)), "chunked")))) {
+            return [sym("err"), null, "", c1];
+          } else {
+            const __xar_m_2 = tlsReadChunkedLoop(c1, rest0, 16777216n, timeoutMs, 0n, null);
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+              const c2 = __xar_m_2.conn;
+              return [sym("err"), null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+              const c2 = __xar_m_2.conn;
+              return [sym("err"), null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+              const c2 = __xar_m_2.conn;
+              const body = __xar_m_2.data;
+              const rest1 = __xar_m_2.rest;
+              return [
+                sym("ok"),
+                hrec(new Map([
+                  [sym(":status"), status],
+                  [sym(":reason"), reason],
+                  [sym(":version"), version],
+                  [sym(":headers"), headers],
+                  [sym(":body"), body]
+                ])),
+                rest1,
+                c2
+              ];
+            }
+            return null;
+          }
+        } else if (al_truthy(hasCl)) {
+          const cl = parseNonnegInt(headers.get("content-length"));
+          if (((cl < 0n) || (cl > 16777216n))) {
+            return [sym("err"), null, "", c1];
+          } else {
+            const __xar_m_2 = tlsReadExactBody(c1, rest0, cl, timeoutMs);
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+              const c2 = __xar_m_2.conn;
+              return [sym("err"), null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+              const c2 = __xar_m_2.conn;
+              return [sym("err"), null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+              const c2 = __xar_m_2.conn;
+              const body = __xar_m_2.data;
+              const rest1 = __xar_m_2.rest;
+              return [
+                sym("ok"),
+                hrec(new Map([
+                  [sym(":status"), status],
+                  [sym(":reason"), reason],
+                  [sym(":version"), version],
+                  [sym(":headers"), headers],
+                  [sym(":body"), body]
+                ])),
+                rest1,
+                c2
+              ];
+            }
+            return null;
+          }
+        } else {
+          const br = (
+            (al_len(rest0) > 0n)
+              ? tlsReadUntilEofLoop(c1, 16777216n, timeoutMs, al_len(rest0), [rest0])
+              : tlsReadUntilEofLoop(c1, 16777216n, timeoutMs, 0n, null)
+          );
+          const __xar_m_2 = br;
+          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+            const c2 = __xar_m_2.conn;
+            return [sym("err"), null, "", c2];
+          }
+          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+            const c2 = __xar_m_2.conn;
+            return [sym("err"), null, "", c2];
+          }
+          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+            const c2 = __xar_m_2.conn;
+            const body = __xar_m_2.data;
+            const rest1 = __xar_m_2.rest;
+            return [
+              sym("ok"),
+              hrec(new Map([
+                [sym(":status"), status],
+                [sym(":reason"), reason],
+                [sym(":version"), version],
+                [sym(":headers"), headers],
+                [sym(":body"), body]
+              ])),
+              rest1,
+              c2
+            ];
+          }
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Internal implementation of acr-https-fetch-pinned returning (? (map sym v)). */
+  // local
+  /** @caps (!io !fs-ro) */
+  function httpsFetchPinnedImpl<K, U, V>(host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, expectedPub: string, timeoutMs: bigint): ReadonlyMap<string, V> | null {
+    const reqPath = ((stringp(path) && (al_len(path) > 0n)) ? path : "/");
+    if ((!(stringp(method) &&
+      al_truthy(tokenRangeP(method, 0n, al_len(method))) &&
+      al_truthy(wireAtomP(reqPath)) &&
+      al_truthy(wireAtomP(host)) &&
+      (al_len(expectedPub) === 32n)))) {
+      return null;
+    } else {
+      const conn = tls.acrTlsConnectPinned(host, port, expectedPub, timeoutMs);
+      if ((conn === null)) {
+        return null;
+      } else {
+        const wire = formatHttpRequestWire(host, port, method, reqPath, headers, body, null);
+        const c2 = tls.acrTlsWrite(conn, wire);
+        if ((c2 === null)) {
+          return null;
+        } else {
+          const rr = tlsReadHttpResponseLoop(c2, "", method, timeoutMs, 16n);
+          tls.acrTlsClose(al_at(rr, 3n));
+          if (al_eq(al_at(rr, 0n), sym("ok"))) {
+            return al_at(rr, 1n);
+          } else {
+            return null;
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Performs a one-shot pinned HTTPS/1.1 request returning the full HTTP response map or nil.
+   * Pins server identity to the 32-byte Ed25519 public key expected-pub and validates request inputs.
+   */
+  /** @caps (!io !fs-ro) */
+  export function acrHttpsFetchPinned<K, U, R>(host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, expectedPub: string, timeoutMs: bigint): R {
+    const resp = (
+      (0n === 1n)
+        ? sym("resp")
+        : httpsFetchPinnedImpl(host, port, method, path, headers, body, expectedPub, timeoutMs)
+    );
+    return resp;
+  }
+
+  /** Opens a persistent pinned TLS 1.3 HTTPS keep-alive session to host:port. */
+  /** @caps (!io !fs-ro) */
+  export function acrHttpsConnectPinned(host: string, port: bigint, expectedPub: string, timeoutMs: bigint): HttpsSession | null {
+    if ((!(al_truthy(wireAtomP(host)) && (al_len(expectedPub) === 32n)))) {
+      return null;
+    } else {
+      const conn = tls.acrTlsConnectPinned(host, port, expectedPub, timeoutMs);
+      if ((conn === null)) {
+        return null;
+      } else {
+        return makeHttpssession(conn, host, port, "");
+      }
+    }
+  }
+
+  /**
+   * Internal implementation of acr-https-session-request returning (? (pair HttpsSession (map sym v))).
+   * Always closes the session TLS connection on invalid inputs or framing/read error before returning nil.
+   */
+  // local
+  /** @caps !io */
+  function httpsSessionRequestImpl<K, U, V>(sess: HttpsSession, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): [HttpsSession, ReadonlyMap<string, V>] | null {
+    const reqPath = ((stringp(path) && (al_len(path) > 0n)) ? path : "/");
+    if ((!(stringp(method) &&
+      al_truthy(tokenRangeP(method, 0n, al_len(method))) &&
+      al_truthy(wireAtomP(reqPath))))) {
+      tls.acrTlsClose(httpssessionConn(sess));
+      return null;
+    } else {
+      const conn = httpssessionConn(sess);
+      const host = httpssessionHost(sess);
+      const port = httpssessionPort(sess);
+      const buf = httpssessionBuf(sess);
+      const wire = formatHttpRequestWire(host, port, method, reqPath, headers, body, true);
+      const c2 = tls.acrTlsWrite(conn, wire);
+      if ((c2 === null)) {
+        return null;
+      } else {
+        const rr = tlsReadHttpResponseLoop(c2, buf, method, timeoutMs, 16n);
+        const resp = al_at(rr, 1n);
+        if ((al_eq(al_at(rr, 0n), sym("ok")) && (!(resp === null)))) {
+          return cons(makeHttpssession(al_at(rr, 3n), host, port, al_at(rr, 2n)), resp);
+        } else {
+          tls.acrTlsClose(al_at(rr, 3n));
+          return null;
+        }
+      }
+    }
+  }
+
+  /**
+   * Sends one HTTP/1.1 keep-alive request on an open pinned HttpsSession.
+   * Returns (cons updated-session response-map) on success, or nil on error (closing the session socket).
+   */
+  /** @caps !io */
+  export function acrHttpsSessionRequest<K, U, R>(sess: HttpsSession, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): R {
+    const res = (
+      (0n === 1n)
+        ? sym("res")
+        : httpsSessionRequestImpl(sess, method, path, headers, body, timeoutMs)
+    );
+    return res;
+  }
+
+  /** Cleanly closes a persistent pinned HttpsSession with authenticated TLS 1.3 close_notify. */
+  /** @caps !io */
+  export function acrHttpsSessionClose(sess: HttpsSession): boolean {
+    return tls.acrTlsClose(httpssessionConn(sess));
   }
 
 }

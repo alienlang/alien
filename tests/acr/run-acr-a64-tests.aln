@@ -277,10 +277,44 @@
                      t36))
               (t38 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t37 acr-comp alien-cli "t_hunta64_guard_frame" "4" 90 verbose)
-                     t37)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t38 0))
-                     " FAIL=" (str (at t38 1)) " ==="))
-         (if (fx= (at t38 1) 0) 0 1))))))
+                     t37))
+              (t39 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t38 acr-comp alien-cli "t29_acr_ws_https" "4" 180 verbose
+                       (list "--strict-types"))
+                     t38))
+              (t40 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t39 acr-comp alien-cli "t30_acr_dist_v2" "4" 180 verbose
+                       (list "--strict-types"))
+                     t39))
+              (t41 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t40 acr-comp alien-cli "t_hunt2a_kill_io_hang" "4" 90 verbose)
+                     t40))
+              (t42 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t41 acr-comp alien-cli "t_hunt2a_kill_read_hang" "4" 90 verbose)
+                     t41))
+              (t43 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t42 acr-comp alien-cli "t_hunt2b_http_te_token" "2" 90 verbose
+                       (list "--strict-types"))
+                     t42))
+              (t44 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t43 acr-comp alien-cli "t_hunt2b_tls_empty_ca" "2" 120 verbose
+                       (list "--strict-types"))
+                     t43))
+              (t45 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t44 acr-comp alien-cli "t_hunt2b_tls_sni_crlf" "2" 90 verbose
+                       (list "--strict-types"))
+                     t44))
+              (t46 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t45 acr-comp alien-cli "t_hunt2b_tls_san_ipv6_dns" "2" 120 verbose
+                       (list "--strict-types"))
+                     t45))
+              (t47 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t46 acr-comp alien-cli "t_hunt2b_tls_chain_time" "2" 120 verbose
+                       (list "--strict-types"))
+                     t46)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t47 0))
+                     " FAIL=" (str (at t47 1)) " ==="))
+         (if (fx= (at t47 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

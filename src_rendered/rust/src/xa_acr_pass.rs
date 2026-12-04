@@ -47,6 +47,8 @@ fn xa_acr_p_rewrite_link_hook_allowlist(nm: Val) -> Val {
         "rt_acr_trap_exit"
     } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_exit_signal")) {
         "rt_acr_exit_signal"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_demonitor")) {
+        "rt_acr_demonitor"
     } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_listen")) {
         "rt_acr_tcp_listen"
     } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_accept")) {
