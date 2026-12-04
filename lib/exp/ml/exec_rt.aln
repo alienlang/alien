@@ -506,6 +506,38 @@
               (cons 'ok em)))))))
 
   ;; Copies disjoint concat regions and selects values without adding positive zeros to them.
+  ;; Pairs adjacent (ref . cols) items with CONCAT2 for one balanced binary-tree level.
+  (def- concat2-tree-pass ((items (list (pair str i64))) (rows i64)
+                           (st LowerState) (acc (list (pair str i64)))) -> (pair (list (pair str i64)) LowerState)
+    (cond
+      ((null items) (cons (reverse acc) st))
+      ((null (cdr items)) (cons (reverse (cons (car items) acc)) st))
+      (t
+       (let* ((a (car items))
+              (b (cadr items))
+              (em (emit-op st (cat "CONCAT2 " (car a) " " (car b) " " (str rows) " "
+                                   (str (cdr a)) " " (str (cdr b))))))
+         (concat2-tree-pass (cddr items) rows (cdr em) (cons (cons (car em) (fx+ (cdr a) (cdr b))) acc))))))
+
+  ;; Reduces a non-empty list of (ref . cols) items into one ref via a balanced CONCAT2 tree.
+  (def- concat2-tree-reduce ((items (list (pair str i64))) (rows i64) (st LowerState)) -> (pair str LowerState)
+    (if (null (cdr items))
+      (cons (car (car items)) st)
+      (let ((p (concat2-tree-pass items rows st nil)))
+        (concat2-tree-reduce (car p) rows (cdr p)))))
+
+  ;; Builds (ref . (ax-len * inner)) items for N-way concat.
+  (def- concat2-collect-items ((ins (list ten/Tensor)) (refs (list str)) (ax i64) (inner i64)) -> (list (pair str i64))
+    (if (null ins)
+      nil
+      (cons (cons (car refs) (fx* (list-nth-i64 (ten/tensor-shape (car ins)) ax) inner))
+            (concat2-collect-items (cdr ins) (cdr refs) ax inner))))
+
+  ;; Lowers N-way concat via a balanced CONCAT2 tree (O(N log N) memcpy, zero bool masks/where).
+  (def- lower-concat-tree ((ins (list ten/Tensor)) (in-refs (list str)) (ax i64)
+                           (rows i64) (inner i64) (st LowerState)) -> (pair str LowerState)
+    (concat2-tree-reduce (concat2-collect-items ins in-refs ax inner) rows st))
+
   (def- lower-concat-loop ((ins (list ten/Tensor))
                            (refs (list str))
                            (ax i64)
@@ -639,6 +671,85 @@
                 (cols (sh/shape-numel (list-drop-i64 (ten/tensor-shape src) idx-rank))))
            (cons 'ok (emit-op st (cat "SCATTER_ADD " (str rows) " " (str cols) " "
                                       (car in-refs) " " (car (cdr in-refs)))))))
+        ((eq op 'embedding-bag)
+         (let* ((tbl (car ins))
+                (tsh (ten/tensor-shape tbl))
+                (v (car tsh))
+                (d (list-nth-i64 tsh 1))
+                (b (car (ten/tensor-shape tn)))
+                (mode-code (car attrs))
+                (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none")))
+           (cons 'ok (emit-op st (cat "EMBEDDING_BAG " (car in-refs) " " (car (cdr in-refs)) " "
+                                      (car (cdr (cdr in-refs))) " " w-ref " "
+                                      (str v) " " (str b) " " (str d) " " (str mode-code))))))
+        ((eq op 'embedding-bag-bwd)
+         (let* ((gout (car ins))
+                (gsh (ten/tensor-shape gout))
+                (b (car gsh))
+                (d (list-nth-i64 gsh 1))
+                (v (car attrs))
+                (mode-code (car (cdr attrs)))
+                (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none")))
+           (cons 'ok (emit-op st (cat "EMBEDDING_BAG_BWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                      (car (cdr (cdr in-refs))) " " w-ref " "
+                                      (str v) " " (str b) " " (str d) " " (str mode-code))))))
+        ((eq op 'rowwise-adagrad-state)
+         (let* ((wsh (ten/tensor-shape (car ins)))
+                (v (car wsh))
+                (d (list-nth-i64 wsh 1))
+                (wd-f (format-fill-scalar 'f64 (car attrs))))
+           (if (eq (car wd-f) 'err)
+             (cons 'err (cons (cdr wd-f) st))
+             (cons 'ok (emit-op st (cat "ROWWISE_ADAGRAD_STATE " (car in-refs) " " (car (cdr in-refs)) " "
+                                        (car (cdr (cdr in-refs))) " " (str v) " " (str d) " " (cdr wd-f)))))))
+        ((eq op 'rowwise-adagrad-param)
+         (let* ((wsh (ten/tensor-shape (car ins)))
+                (v (car wsh))
+                (d (list-nth-i64 wsh 1))
+                (lr-f (format-fill-scalar 'f64 (car attrs)))
+                (wd-f (format-fill-scalar 'f64 (car (cdr attrs))))
+                (eps-f (format-fill-scalar 'f64 (car (cdr (cdr attrs))))))
+           (cond
+             ((eq (car lr-f) 'err) (cons 'err (cons (cdr lr-f) st)))
+             ((eq (car wd-f) 'err) (cons 'err (cons (cdr wd-f) st)))
+             ((eq (car eps-f) 'err) (cons 'err (cons (cdr eps-f) st)))
+             (t
+              (cons 'ok (emit-op st (cat "ROWWISE_ADAGRAD_PARAM " (car in-refs) " " (car (cdr in-refs)) " "
+                                         (car (cdr (cdr in-refs))) " " (str v) " " (str d) " "
+                                         (cdr lr-f) " " (cdr wd-f) " " (cdr eps-f))))))))
+        ((eq op 'jagged-to-padded)
+         (let* ((vsh (ten/tensor-shape (car ins)))
+                (osh (ten/tensor-shape tn))
+                (b (car osh))
+                (ml (car attrs))
+                (d (list-nth-i64 vsh 1))
+                (pv-f (format-fill-scalar dt (car (cdr attrs)))))
+           (if (eq (car pv-f) 'err)
+             (cons 'err (cons (cdr pv-f) st))
+             (cons 'ok (emit-op st (cat "JAGGED_TO_PADDED " dt-s " " (car in-refs) " " (car (cdr in-refs)) " "
+                                        (str b) " " (str ml) " " (str d) " " (cdr pv-f)))))))
+        ((eq op 'padded-to-jagged)
+         (let* ((dsh (ten/tensor-shape (car ins)))
+                (b (car dsh))
+                (ml (list-nth-i64 dsh 1))
+                (d (list-nth-i64 dsh 2))
+                (l (car attrs)))
+           (cons 'ok (emit-op st (cat "PADDED_TO_JAGGED " (car in-refs) " " (car (cdr in-refs)) " "
+                                      (str b) " " (str ml) " " (str d) " " (str l))))))
+        ((eq op 'argsort)
+         (let* ((a (car ins))
+                (ax (car attrs))
+                (desc-p (car (cdr attrs)))
+                (rr (sh/shape-reduce (ten/tensor-shape a) ax nil)))
+           (if (not (eq (car rr) 'ok))
+             (cons 'err (cons (cat "ml-run!: argsort shape error: " (cdr rr)) st))
+             (cons 'ok (emit-op st (cat "ARGSORT " (car in-refs) " "
+                                        (str (at rr 3)) " " (str (at rr 4)) " " (str (at rr 5)) " "
+                                        (if desc-p "1" "0")))))))
+        ((eq op 'bucketize)
+         (let ((right-p (car attrs)))
+           (cons 'ok (emit-op st (cat "BUCKETIZE " (car in-refs) " " (car (cdr in-refs)) " "
+                                      (if right-p "1" "0"))))))
         ((eq op 'concat)
          (let* ((axis (car attrs))
                 (first-sh (ten/tensor-shape (car ins)))
@@ -648,14 +759,18 @@
            (if (not (eq (car rr) 'ok))
              (cons 'err (cons (cat "ml-run!: concat shape error: " (cdr rr)) st))
              (let ((inner (at rr 5)))
-               (if (and (pairp (cdr ins)) (null (cddr ins)))
-                 ;; One CPU copy, with no padded outputs or mask. In particular this is the KV append path.
-                 (cons 'ok (emit-op st (cat "CONCAT2 " (car in-refs) " " (cadr in-refs) " " (str (at rr 3)) " "
-                                           (str (* (at rr 4) inner)) " "
-                                           (str (* (list-nth-i64 (ten/tensor-shape (cadr ins)) ax) inner)))))
-                 (let* ((out-n (ten/tensor-numel tn))
-                        (out-st (sh/shape-contiguous-strides (ten/tensor-shape tn))))
-                   (cons 'ok (lower-concat-loop ins in-refs ax 0 inner out-n out-st nil st))))))))
+               (cond
+                 ((and (pairp (cdr ins)) (null (cddr ins)))
+                  ;; One CPU copy, with no padded outputs or mask. In particular this is the KV append path.
+                  (cons 'ok (emit-op st (cat "CONCAT2 " (car in-refs) " " (cadr in-refs) " " (str (at rr 3)) " "
+                                            (str (* (at rr 4) inner)) " "
+                                            (str (* (list-nth-i64 (ten/tensor-shape (cadr ins)) ax) inner))))))
+                 ((pairp (cdr ins))
+                  (cons 'ok (lower-concat-tree ins in-refs ax (at rr 3) inner st)))
+                 (t
+                  (let* ((out-n (ten/tensor-numel tn))
+                         (out-st (sh/shape-contiguous-strides (ten/tensor-shape tn))))
+                    (cons 'ok (lower-concat-loop ins in-refs ax 0 inner out-n out-st nil st)))))))))
         ((eq op 'tril-mask)
          (let* ((rf-ninf (format-fill-scalar dt (num/f64-ninf)))
                 (rf-zero (format-fill-scalar dt 0.0)))

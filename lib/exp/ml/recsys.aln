@@ -21,6 +21,10 @@
           jaggedbag-counts jaggedbag-weights
           jagged-bag-from-offsets jagged-bag-from-lengths
           embedding-bag-fwd embedding-bag-collection-fwd
+          CsrBag make-csrbag csrbag-p
+          csrbag-batch-size csrbag-values csrbag-offsets csrbag-weights
+          csr-bag-from-offsets csr-bag-from-lengths
+          embedding-bag-csr-fwd
           t-clamp bce-with-logits normalized-entropy l2-normalize
           init-mlp mlp-fwd low-rank-dcn-layer-fwd
           AdagradState make-adagradstate adagradstate-p
@@ -35,6 +39,7 @@
           dlrmcfg-pooling-mode
           dlrm-triu-indices init-dlrm dlrm-interaction-fwd
           dlrm-forward-with-triu dlrm-forward dlrm-loss
+          dlrm-forward-csr dlrm-loss-csr
           EsrCfg make-esrcfg esrcfg-p
           esrcfg-embedding-dim esrcfg-tower-out-dim
           esrcfg-user-dense-dim esrcfg-item-dense-dim
@@ -43,6 +48,11 @@
           esrcfg-user-mlp-layers esrcfg-item-mlp-layers
           esrcfg-logit-scale-init esrcfg-pooling-mode
           init-esr esr-forward esr-loss
+          HstuCfg make-hstucfg hstucfg-p
+          hstucfg-d-model hstucfg-num-heads hstucfg-qk-dim hstucfg-v-dim
+          hstucfg-num-layers hstucfg-max-seq-len hstucfg-causal-p hstucfg-eps
+          init-hstu-layer hstu-layer-fwd
+          init-hstu-stack hstu-stack-fwd hstu-jagged-forward
           flatten-param-tree unflatten-param-tree
           kernel-embedding-bag-sum-f32)
 
@@ -53,6 +63,24 @@
     (bag-ids ten/Tensor)
     (counts ten/Tensor)
     (weights (? ten/Tensor)))
+
+  ;; Compact CSR bag batch descriptor backed by fused C11 EMBEDDING_BAG / EMBEDDING_BAG_BWD ops.
+  (struct CsrBag
+    (batch-size i64)
+    (values ten/Tensor)
+    (offsets ten/Tensor)
+    (weights (? ten/Tensor)))
+
+  ;; Configuration for an open-source HSTU sequential transducer (ICML 2024 generative-recommenders).
+  (struct HstuCfg
+    (d-model i64)
+    (num-heads i64)
+    (qk-dim i64)
+    (v-dim i64)
+    (num-layers i64)
+    (max-seq-len i64)
+    (causal-p bool)
+    (eps f64))
 
   ;; Optimizer state for Adagrad and RowWiseAdagrad accumulator PyTrees.
   (struct AdagradState
@@ -219,6 +247,52 @@
     (let ((n (ten/tensor-node cnts)))
       (and (eq (ten/tensor-dtype cnts) 'f32)
            (pairp n) (eq (car n) 'op) (eq (cadr n) 'fill) (f64= (car (at n 3)) 1.0))))
+
+  ;; Validates monotonic CSR offsets in [0, total-len].
+  (def- validate-csr-offsets-loop ((prev i64) (rest (list i64))) -> i64
+    (if (null rest)
+      prev
+      (let ((nxt (car rest)))
+        (if (fx< nxt prev)
+          (error "csr-bag-from-offsets: offsets must be non-decreasing")
+          (validate-csr-offsets-loop nxt (cdr rest))))))
+
+  ;; Builds a compact validated CsrBag backed by fused C11 EMBEDDING_BAG / EMBEDDING_BAG_BWD ops.
+  (def csr-bag-from-offsets ((offsets (list i64)) (values (list i64))
+                             (weights-opt (? (list f64)))) -> CsrBag
+    (cond
+      ((or (null offsets) (null (cdr offsets)))
+       (error "csr-bag-from-offsets: offsets must have length B+1 >= 2"))
+      ((not (fx= (car offsets) 0))
+       (error "csr-bag-from-offsets: first offset must be 0"))
+      (t
+       (let* ((total-len (validate-csr-offsets-loop 0 (cdr offsets)))
+              (b (fx- (len offsets) 1))
+              (val-len (len values)))
+         (cond
+           ((not (fx= total-len val-len))
+            (error "csr-bag-from-offsets: last offset must equal length of values"))
+           ((and (not (null weights-opt)) (not (fx= (len weights-opt) val-len)))
+            (error "csr-bag-from-offsets: weights length must equal values length"))
+           (t
+            (make-csrbag b
+                         (ten/tensor-from-i64-list (list val-len) values)
+                         (ten/tensor-from-i64-list (list (fx+ b 1)) offsets)
+                         (if (null weights-opt)
+                           nil
+                           (ten/tensor-from-f32-list (list val-len) weights-opt)))))))))
+
+  ;; Builds a compact validated CsrBag from per-bag lengths (length B), flat values (length L), and optional weights.
+  (def csr-bag-from-lengths ((lengths (list i64)) (values (list i64))
+                             (weights-opt (? (list f64)))) -> CsrBag
+    (csr-bag-from-offsets (lengths-to-offsets-loop lengths 0 '(0)) values weights-opt))
+
+  ;; Evaluates fused CSR EmbeddingBag forward via ops/t-embedding-bag (zero [L, D] intermediate).
+  (def embedding-bag-csr-fwd ((table ten/Tensor) (bag CsrBag) (mode sym)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype table))
+           (w0 (csrbag-weights bag))
+           (w (if (null w0) nil (cast-if-needed w0 dt))))
+      (ops/t-embedding-bag table (csrbag-values bag) (csrbag-offsets bag) w mode)))
 
   ;; Evaluates EmbeddingBag pooling (SUM or MEAN, with optional per-entry weights) with full reverse-mode AD.
   (def embedding-bag-fwd ((table ten/Tensor) (bag JaggedBag) (mode sym)) -> ten/Tensor
@@ -589,7 +663,68 @@
                     params)))
         (make-adagradstate 0 sums))))
 
-  ;; Performs one RowWiseAdagrad step (per-row mean squared gradient accumulator).
+  ;; Fused RowWiseAdagrad leaf update: validates dtype/shape invariants and uses single C11
+  ;; AVX-512F zero-row-skipping ops on non-empty 2D f32/f64 tables.
+  (def- rwa-step-leaf ((p ten/Tensor) (g ten/Tensor) (s ten/Tensor)
+                       (lr f64) (clr f64) (weight-decay f64) (eps f64)) -> (pair ten/Tensor ten/Tensor)
+    (let* ((dt (accum-dtype p))
+           (_ce (check-eps-dtype "rowwise-adagrad-step" dt eps))
+           (_lr (check-finite-dtype "rowwise-adagrad-step" "lr" dt lr))
+           (_wd (check-finite-dtype "rowwise-adagrad-step" "weight-decay" dt weight-decay))
+           (g1 (align-grad p g dt))
+           (p1 (cast-if-needed p dt))
+           (acc-sh (rowwise-acc-shape (ten/tensor-shape p1))))
+      (cond
+        ((not (equal (ten/tensor-shape s) acc-sh))
+         (error "rowwise-adagrad-step: invalid accumulator shape"))
+        ((not (float-dtype-p (ten/tensor-dtype s)))
+         (error "rowwise-adagrad-step: accumulator must have floating-point dtype"))
+        ((and (fx= (ten/tensor-rank p1) 2)
+              (fx> (cadr (ten/tensor-shape p1)) 0)
+              (or (eq dt 'f32) (eq dt 'f64)))
+         (let* ((s0 (cast-if-needed s dt))
+                (s1 (ops/t-rowwise-adagrad-state p1 g1 s0 weight-decay))
+                (p2 (ops/t-rowwise-adagrad-param p1 g1 s1 clr weight-decay eps)))
+           (cons (cast-if-needed p2 (ten/tensor-dtype p)) (cast-if-needed s1 (ten/tensor-dtype s)))))
+        (t
+         (let* ((ge (if (f64= weight-decay 0.0)
+                      g1
+                      (ops/t-add g1 (ops/t-mul (ten/tensor-full '() dt weight-decay) p1))))
+                (s1 (rowwise-accumulate s ge))
+                (std (ops/t-add (ops/t-sqrt s1) (ten/tensor-full '() dt eps)))
+                (delta (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div ge std)))
+                (p2 (ops/t-sub p1 delta)))
+           (cons (cast-if-needed p2 (ten/tensor-dtype p)) (cast-if-needed s1 (ten/tensor-dtype s))))))))
+
+  ;; Recursively updates parallel (params, grads, sums) PyTrees returning (new-params . new-sums).
+  (def- rwa-step-map-loop ((ks (list any)) (pm any) (gm any) (sm any)
+                           (lr f64) (clr f64) (wd f64) (eps f64) (np any) (ns any)) -> (pair any any)
+    (if (null ks)
+      (cons np ns)
+      (let* ((k (car ks)))
+        (if (or (not (has gm k)) (not (has sm k)))
+          (error (cat "rowwise-adagrad-step: missing grad or state key: " (str k)))
+          (let ((res (rwa-step-tree (get pm k) (get gm k) (get sm k) lr clr wd eps)))
+            (rwa-step-map-loop (cdr ks) pm gm sm lr clr wd eps (put np k (car res)) (put ns k (cdr res))))))))
+
+  ;; Dispatches PyTree leaves/maps/pairs for fused RowWiseAdagrad.
+  (def- rwa-step-tree ((p any) (g any) (s any) (lr f64) (clr f64) (wd f64) (eps f64)) -> (pair any any)
+    (cond
+      ((ten/tensor-p p) (rwa-step-leaf p g s lr clr wd eps))
+      ((mapp p)
+       (if (or (not (mapp g)) (not (mapp s)))
+         (error "rowwise-adagrad-step: PyTree structure mismatch (expected map)")
+         (rwa-step-map-loop (map-keys p) p g s lr clr wd eps (map) (map))))
+      ((pairp p)
+       (if (or (not (pairp g)) (not (pairp s)))
+         (error "rowwise-adagrad-step: PyTree structure mismatch (expected pair/list)")
+         (let ((a (rwa-step-tree (car p) (car g) (car s) lr clr wd eps))
+               (b (rwa-step-tree (cdr p) (cdr g) (cdr s) lr clr wd eps)))
+           (cons (cons (car a) (car b)) (cons (cdr a) (cdr b))))))
+      ((null p) (cons nil nil))
+      (t (error "rowwise-adagrad-step: unsupported PyTree node"))))
+
+  ;; Performs one RowWiseAdagrad step (per-row mean squared gradient accumulator, fused AVX-512F on 2D tables).
   (def rowwise-adagrad-step ((params any) (grads any) (state AdagradState)
                              (lr f64) (lr-decay f64) (weight-decay f64)
                              (eps f64)) -> (pair any AdagradState)
@@ -607,24 +742,8 @@
         (t
          (let* ((step1 (fx+ step 1))
                 (clr (f64/ lr (f64+ 1.0 (f64* (f64 step) lr-decay))))
-                (eff-grads (ag/tree-map2
-                             (lambda ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
-                               (optimizer-grad "rowwise-adagrad-step" p g lr weight-decay eps))
-                             params grads))
-                (new-sums (ag/tree-map2 rowwise-accumulate (adagradstate-sums state) eff-grads))
-                (step-delta (ag/tree-map2
-                              (lambda ((g ten/Tensor) (s1 ten/Tensor)) -> ten/Tensor
-                                (let* ((dt (ten/tensor-dtype g))
-                                       (std (ops/t-add (ops/t-sqrt s1) (ten/tensor-full '() dt eps))))
-                                  (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div g std))))
-                              eff-grads new-sums))
-                (new-params (ag/tree-map2
-                              (lambda ((p ten/Tensor) (delta ten/Tensor)) -> ten/Tensor
-                                (let* ((dt (ten/tensor-dtype delta))
-                                       (p1 (cast-if-needed p dt)))
-                                  (cast-if-needed (ops/t-sub p1 delta) (ten/tensor-dtype p))))
-                              params step-delta)))
-           (cons new-params (make-adagradstate step1 new-sums)))))))
+                (upd (rwa-step-tree params grads (adagradstate-sums state) lr clr weight-decay eps)))
+           (cons (car upd) (make-adagradstate step1 (cdr upd))))))))
 
   ;; Initializes elementwise Adagrad state with accumulators matching each parameter shape.
   (def adagrad-init ((params any) (init-acc f64)) -> AdagradState
@@ -870,6 +989,47 @@
     (dlrm-forward-with-triu cfg params dense-x bags
                             (dlrm-triu-indices (len (dlrmcfg-table-names cfg)))))
 
+  ;; Looks up and stacks sparse table embeddings from CsrBag inputs via fused EMBEDDING_BAG ops.
+  (def- dlrm-sparse-csr-loop ((sparse-params (map str ten/Tensor)) (names (list str))
+                              (bags (map str CsrBag)) (mode sym)
+                              (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null names)
+      (reverse acc)
+      (let* ((nm (car names))
+             (tbl (param-get sparse-params nm))
+             (bag (map-get-or bags nm nil)))
+        (if (null bag)
+          (error (cat "dlrm-csr: missing CsrBag input for feature: " nm))
+          (let* ((emb (embedding-bag-csr-fwd tbl bag mode))
+                 (emb3 (ten/t-unsqueeze emb 1)))
+            (dlrm-sparse-csr-loop sparse-params (cdr names) bags mode (cons emb3 acc)))))))
+
+  ;; Evaluates fused CSR DLRM forward returning logits of shape (B, out_dim).
+  (def dlrm-forward-csr ((cfg DlrmCfg) (params (map str (map str ten/Tensor)))
+                         (dense-x ten/Tensor) (bags (map str CsrBag))
+                         (triu-opt (? ten/Tensor))) -> ten/Tensor
+    (let* ((sparse-p (map-get-or params "sparse" nil))
+           (dense-p (map-get-or params "dense" nil)))
+      (if (or (null sparse-p) (null dense-p))
+        (error "dlrm-forward-csr: params must contain \"sparse\" and \"dense\" sub-maps")
+        (let* ((n-dense-layers (len (dlrmcfg-dense-arch-layers cfg)))
+               (n-over-layers (len (dlrmcfg-over-arch-layers cfg)))
+               (triu (if (null triu-opt) (dlrm-triu-indices (len (dlrmcfg-table-names cfg))) triu-opt))
+               (dense-emb (mlp-fwd dense-p "dense_arch" n-dense-layers 'relu t dense-x))
+               (sparse-list (dlrm-sparse-csr-loop sparse-p (dlrmcfg-table-names cfg)
+                                                  bags (dlrmcfg-pooling-mode cfg) '()))
+               (sparse-embs (ops/t-concat sparse-list 1))
+               (inter (dlrm-interaction-fwd dense-emb sparse-embs triu)))
+          (mlp-fwd dense-p "over_arch" n-over-layers 'relu nil inter)))))
+
+  ;; Evaluates fused CSR DLRM BCEWithLogits training loss (optional sample weights).
+  (def dlrm-loss-csr ((cfg DlrmCfg) (params (map str (map str ten/Tensor)))
+                      (dense-x ten/Tensor) (bags (map str CsrBag))
+                      (labels ten/Tensor) (weights-opt (? ten/Tensor))
+                      (triu-opt (? ten/Tensor))) -> ten/Tensor
+    (let ((logits (dlrm-forward-csr cfg params dense-x bags triu-opt)))
+      (bce-with-logits logits labels weights-opt 'mean)))
+
   ;; Evaluates DLRM BCEWithLogits training loss (optional sample weights).
   (def dlrm-loss ((cfg DlrmCfg) (params (map str (map str ten/Tensor)))
                   (dense-x ten/Tensor) (bags (map str JaggedBag))
@@ -1022,6 +1182,140 @@
   ;; Reconstructs a 2-level {"sparse": {...}, "dense": {...}} PyTree from a flat safetensors map.
   (def unflatten-param-tree ((flat (map str ten/Tensor))) -> (map str (map str ten/Tensor))
     (unflatten-loop flat (map-keys flat) (map) (map)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Open-source HSTU Sequential Transducer (ICML 2024 generative-recommenders)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates HstuCfg dimensions and hyperparameters.
+  (def- validate-hstu-cfg ((cfg HstuCfg)) -> bool
+    (cond
+      ((fx<= (hstucfg-d-model cfg) 0) (error "hstu: d-model must be positive"))
+      ((fx<= (hstucfg-num-heads cfg) 0) (error "hstu: num-heads must be positive"))
+      ((fx<= (hstucfg-qk-dim cfg) 0) (error "hstu: qk-dim must be positive"))
+      ((fx<= (hstucfg-v-dim cfg) 0) (error "hstu: v-dim must be positive"))
+      ((fx<= (hstucfg-num-layers cfg) 0) (error "hstu: num-layers must be positive"))
+      ((fx<= (hstucfg-max-seq-len cfg) 0) (error "hstu: max-seq-len must be positive"))
+      ((or (not (num/f64-finite-p (hstucfg-eps cfg))) (f64< (hstucfg-eps cfg) 0.0))
+       (error "hstu: eps must be finite and non-negative"))
+      (t t)))
+
+  ;; Initializes one HSTU layer's parameters under prefix "<prefix>.*" inside params.
+  (def init-hstu-layer ((cfg HstuCfg) (key (pair i64 i64)) (prefix str)
+                        (params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (let* ((_ (validate-hstu-cfg cfg))
+           (d (hstucfg-d-model cfg))
+           (h (hstucfg-num-heads cfg))
+           (dq (hstucfg-qk-dim cfg))
+           (dv (hstucfg-v-dim cfg))
+           (uvqk-dim (fx* h (fx+ (fx* 2 dv) (fx* 2 dq))))
+           (hdv (fx* h dv))
+           (uvqk (nn/init-linear (ph/rng-split key 0) d uvqk-dim t))
+           (outp (nn/init-linear (ph/rng-split key 1) hdv d t))
+           (p1 (put params (cat prefix ".norm1.w") (ten/tensor-ones (list d) 'f32)))
+           (p2 (put p1 (cat prefix ".norm1.b") (ten/tensor-zeros (list d) 'f32)))
+           (p3 (put p2 (cat prefix ".uvqk.w") (param-get uvqk "w")))
+           (p4 (put p3 (cat prefix ".uvqk.b") (param-get uvqk "b")))
+           (p5 (put p4 (cat prefix ".norm2.w") (ten/tensor-ones (list hdv) 'f32)))
+           (p6 (put p5 (cat prefix ".norm2.b") (ten/tensor-zeros (list hdv) 'f32)))
+           (p7 (put p6 (cat prefix ".out.w") (param-get outp "w"))))
+      (put p7 (cat prefix ".out.b") (param-get outp "b"))))
+
+  ;; Evaluates one open-source HSTU block on x of shape (B, S, D):
+  ;;   x_norm = LayerNorm(x)
+  ;;   u, v, q, k = split(SiLU(Linear(x_norm)))
+  ;;   attn = (SiLU(q @ k^T + rel_bias) * mask) / S
+  ;;   out = x + Linear(LayerNorm(attn @ v) * u)
+  (def hstu-layer-fwd ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
+                       (x ten/Tensor) (rel-bias-opt (? ten/Tensor))
+                       (attn-mask-opt (? ten/Tensor))) -> ten/Tensor
+    (let* ((_ (validate-hstu-cfg cfg))
+           (xsh (ten/tensor-shape x))
+           (dt (ten/tensor-dtype x)))
+      (cond
+        ((not (fx= (ten/tensor-rank x) 3))
+         (error "hstu-layer-fwd: input x must have rank 3 (B, S, D)"))
+        ((fx<= (nth-i64 xsh 1) 0)
+         (error "hstu-layer-fwd: sequence length S must be positive"))
+        ((not (fx= (nth-i64 xsh 2) (hstucfg-d-model cfg)))
+         (error "hstu-layer-fwd: last dim of x must match hstucfg-d-model"))
+        (t
+         (let* ((b (nth-i64 xsh 0))
+                (s (nth-i64 xsh 1))
+                (h (hstucfg-num-heads cfg))
+                (dq (hstucfg-qk-dim cfg))
+                (dv (hstucfg-v-dim cfg))
+                (hdv (fx* h dv))
+                (hdq (fx* h dq))
+                (eps (hstucfg-eps cfg))
+                (xn (ops/t-layernorm x (param-get params (cat prefix ".norm1.w"))
+                                     (param-get params (cat prefix ".norm1.b")) eps))
+                (uvqk (ops/t-silu (ops/t-linear xn (param-get params (cat prefix ".uvqk.w"))
+                                                (param-get params (cat prefix ".uvqk.b")))))
+                (u (ten/t-slice uvqk -1 0 hdv))
+                (v-raw (ten/t-slice uvqk -1 hdv (fx* 2 hdv)))
+                (q-raw (ten/t-slice uvqk -1 (fx* 2 hdv) (fx+ (fx* 2 hdv) hdq)))
+                (k-raw (ten/t-slice uvqk -1 (fx+ (fx* 2 hdv) hdq) (fx+ (fx* 2 hdv) (fx* 2 hdq))))
+                (v (ten/t-transpose (ten/t-reshape (ten/t-contiguous v-raw) (list b s h dv)) 1 2))
+                (q (ten/t-transpose (ten/t-reshape (ten/t-contiguous q-raw) (list b s h dq)) 1 2))
+                (k (ten/t-transpose (ten/t-reshape (ten/t-contiguous k-raw) (list b s h dq)) 1 2))
+                (raw-scores (ops/t-matmul q (ten/t-transpose k -2 -1)))
+                (biased (if (null rel-bias-opt) raw-scores (ops/t-add raw-scores rel-bias-opt)))
+                (silu-attn (ops/t-div (ops/t-silu biased) (ten/tensor-full '() dt (f64 s))))
+                (masked0 (if (hstucfg-causal-p cfg)
+                           (let* ((zero (ten/tensor-full '() dt 0.0))
+                                  (cm (ops/t-cast (ops/t-ge (ops/t-tril-mask s dt) zero) dt)))
+                             (ops/t-mul silu-attn cm))
+                           silu-attn))
+                (attn (if (null attn-mask-opt) masked0 (ops/t-mul masked0 attn-mask-opt)))
+                (av-4d (ops/t-matmul attn v))
+                (av (ten/t-reshape (ten/t-contiguous (ten/t-transpose av-4d 1 2)) (list b s hdv)))
+                (av-norm (ops/t-layernorm av (param-get params (cat prefix ".norm2.w"))
+                                          (param-get params (cat prefix ".norm2.b")) eps))
+                (gated (ops/t-mul av-norm u))
+                (proj (ops/t-linear gated (param-get params (cat prefix ".out.w"))
+                                    (param-get params (cat prefix ".out.b")))))
+           (ops/t-add x proj))))))
+
+  ;; Recursively initializes num-layers HSTU layers.
+  (def- init-hstu-stack-loop ((cfg HstuCfg) (key (pair i64 i64)) (prefix str)
+                              (idx i64) (n i64) (params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (fx>= idx n)
+      params
+      (let* ((lpfx (cat prefix (cat "." (str idx))))
+             (p1 (init-hstu-layer cfg (ph/rng-split key idx) lpfx params)))
+        (init-hstu-stack-loop cfg key prefix (fx+ idx 1) n p1))))
+
+  ;; Initializes an N-layer HSTU stack.
+  (def init-hstu-stack ((cfg HstuCfg) (key (pair i64 i64)) (prefix str)
+                        (params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (init-hstu-stack-loop cfg key prefix 0 (hstucfg-num-layers cfg) params))
+
+  ;; Evaluates layers idx..n-1 of an HSTU stack.
+  (def- hstu-stack-loop ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
+                         (idx i64) (n i64) (x ten/Tensor)
+                         (rel-bias-opt (? ten/Tensor)) (attn-mask-opt (? ten/Tensor))) -> ten/Tensor
+    (if (fx>= idx n)
+      x
+      (let* ((lpfx (cat prefix (cat "." (str idx))))
+             (x1 (hstu-layer-fwd cfg params lpfx x rel-bias-opt attn-mask-opt)))
+        (hstu-stack-loop cfg params prefix (fx+ idx 1) n x1 rel-bias-opt attn-mask-opt))))
+
+  ;; Evaluates an N-layer HSTU stack on padded (B, S, D) sequences.
+  (def hstu-stack-fwd ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
+                       (x ten/Tensor) (rel-bias-opt (? ten/Tensor))
+                       (attn-mask-opt (? ten/Tensor))) -> ten/Tensor
+    (hstu-stack-loop cfg params prefix 0 (hstucfg-num-layers cfg) x rel-bias-opt attn-mask-opt))
+
+  ;; Evaluates an N-layer HSTU stack end-to-end on jagged CSR sequences (L, D) via jagged_to_padded/padded_to_jagged.
+  (def hstu-jagged-forward ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
+                            (jagged-x ten/Tensor) (offsets ten/Tensor)
+                            (rel-bias-opt (? ten/Tensor)) (attn-mask-opt (? ten/Tensor))) -> ten/Tensor
+    (let* ((l (car (ten/tensor-shape jagged-x)))
+           (ml (hstucfg-max-seq-len cfg))
+           (padded (ops/t-jagged-to-padded jagged-x offsets ml 0.0))
+           (out-pad (hstu-stack-fwd cfg params prefix padded rel-bias-opt attn-mask-opt)))
+      (ops/t-padded-to-jagged out-pad offsets l)))
 
   ;; ---------------------------------------------------------------------------
   ;; Verified Alien-S-GPU kernel AST: Fused CSR EmbeddingBag SUM pooling

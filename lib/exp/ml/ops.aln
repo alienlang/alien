@@ -15,6 +15,10 @@
           t-matmul t-bmm t-linear
           t-sum t-mean t-reduce-max
           t-embedding t-scatter-add t-concat t-tril-mask
+          t-embedding-bag t-embedding-bag-bwd
+          t-rowwise-adagrad-state t-rowwise-adagrad-param
+          t-jagged-to-padded t-padded-to-jagged
+          t-argsort t-bucketize
           t-softmax t-log-softmax t-rmsnorm t-layernorm
           t-cross-entropy t-rope t-rope-offset t-causal-sdpa)
 
@@ -614,4 +618,197 @@
                     (scores (t-mul (t-matmul q kt) scale))
                     (mask (t-tril-mask s dt))
                     (weights (t-softmax (t-add scores mask) -1)))
-               (t-matmul weights v)))))))))
+               (t-matmul weights v))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused RecSys, Jagged Sequence, and Sorting/Bucketing Ops (Standard Open-Source APIs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fused CSR EmbeddingBag forward (matches torch.nn.functional.embedding_bag).
+  (def t-embedding-bag ((table ten/Tensor) (values ten/Tensor) (offsets ten/Tensor)
+                        (weights-opt (? ten/Tensor)) (mode sym)) -> ten/Tensor
+    (let* ((tsh (ten/tensor-shape table))
+           (dt (ten/tensor-dtype table))
+           (vdt (ten/tensor-dtype values))
+           (odt (ten/tensor-dtype offsets))
+           (osh (ten/tensor-shape offsets))
+           (vsh (ten/tensor-shape values)))
+      (cond
+        ((not (fx= (ten/tensor-rank table) 2))
+         (error "t-embedding-bag: table must have rank 2 (V, D)"))
+        ((not (or (eq dt 'f32) (eq dt 'f64)))
+         (error "t-embedding-bag: table must have f32 or f64 dtype"))
+        ((or (not (fx= (ten/tensor-rank values) 1)) (not (int-index-dtype-p vdt)))
+         (error "t-embedding-bag: values must be 1D i32/i64"))
+        ((or (not (fx= (ten/tensor-rank offsets) 1)) (not (int-index-dtype-p odt)) (fx< (car osh) 2))
+         (error "t-embedding-bag: offsets must be 1D i32/i64 of length B+1 >= 2"))
+        ((not (or (eq mode 'sum) (eq mode 'mean)))
+         (error "t-embedding-bag: mode must be 'sum or 'mean"))
+        ((and (not (null weights-opt)) (not (eq mode 'sum)))
+         (error "t-embedding-bag: weighted bags only support 'sum mode"))
+        ((and (not (null weights-opt))
+              (or (not (fx= (ten/tensor-rank weights-opt) 1))
+                  (not (eq (ten/tensor-dtype weights-opt) dt))
+                  (not (fx= (ten/tensor-numel weights-opt) (car vsh)))))
+         (error "t-embedding-bag: weights must be 1D matching table dtype and values length"))
+        (t
+         (let* ((b (fx- (car osh) 1))
+                (d (nth-i64 tsh 1))
+                (mode-code (if (eq mode 'sum) 0 1))
+                (ins (if (null weights-opt)
+                       (list table values offsets)
+                       (list table values offsets weights-opt))))
+           (ten/make-op-tensor 'embedding-bag dt (list b d) ins (list mode-code)))))))
+
+  ;; Fused CSR EmbeddingBag backward into (vocab-size, D).
+  (def t-embedding-bag-bwd ((grad-out ten/Tensor) (values ten/Tensor) (offsets ten/Tensor)
+                            (weights-opt (? ten/Tensor)) (vocab-size i64) (mode sym)) -> ten/Tensor
+    (let* ((gsh (ten/tensor-shape grad-out))
+           (dt (ten/tensor-dtype grad-out))
+           (vdt (ten/tensor-dtype values))
+           (odt (ten/tensor-dtype offsets))
+           (osh (ten/tensor-shape offsets)))
+      (cond
+        ((not (fx= (ten/tensor-rank grad-out) 2))
+         (error "t-embedding-bag-bwd: grad-out must have rank 2 (B, D)"))
+        ((not (or (eq dt 'f32) (eq dt 'f64)))
+         (error "t-embedding-bag-bwd: grad-out must have f32 or f64 dtype"))
+        ((or (not (fx= (ten/tensor-rank values) 1)) (not (int-index-dtype-p vdt)))
+         (error "t-embedding-bag-bwd: values must be 1D i32/i64"))
+        ((or (not (fx= (ten/tensor-rank offsets) 1)) (not (int-index-dtype-p odt))
+             (not (fx= (car osh) (fx+ (car gsh) 1))))
+         (error "t-embedding-bag-bwd: offsets must be 1D i32/i64 of length B+1"))
+        ((fx< vocab-size 0)
+         (error "t-embedding-bag-bwd: vocab-size must be non-negative"))
+        ((not (or (eq mode 'sum) (eq mode 'mean)))
+         (error "t-embedding-bag-bwd: mode must be 'sum or 'mean"))
+        ((and (not (null weights-opt)) (not (eq mode 'sum)))
+         (error "t-embedding-bag-bwd: weighted bags only support 'sum mode"))
+        ((and (not (null weights-opt))
+              (or (not (fx= (ten/tensor-rank weights-opt) 1))
+                  (not (eq (ten/tensor-dtype weights-opt) dt))
+                  (not (fx= (ten/tensor-numel weights-opt) (ten/tensor-numel values)))))
+         (error "t-embedding-bag-bwd: weights must be 1D matching grad-out dtype and values length"))
+        (t
+         (let* ((d (nth-i64 gsh 1))
+                (mode-code (if (eq mode 'sum) 0 1))
+                (ins (if (null weights-opt)
+                       (list grad-out values offsets)
+                       (list grad-out values offsets weights-opt))))
+           (ten/make-op-tensor 'embedding-bag-bwd dt (list vocab-size d) ins (list vocab-size mode-code)))))))
+
+  ;; Fused RowWiseAdagrad state update: new_sum_sq[v, 0] = sum_sq[v, 0] + mean_d((g[v,d] + wd*w[v,d])^2).
+  (def t-rowwise-adagrad-state ((weight ten/Tensor) (grad ten/Tensor) (sum-sq ten/Tensor) (wd f64)) -> ten/Tensor
+    (let* ((wsh (ten/tensor-shape weight))
+           (dt (ten/tensor-dtype weight)))
+      (cond
+        ((not (fx= (ten/tensor-rank weight) 2))
+         (error "t-rowwise-adagrad-state: weight must have rank 2 (V, D)"))
+        ((or (fx<= (car wsh) 0) (fx<= (nth-i64 wsh 1) 0))
+         (error "t-rowwise-adagrad-state: weight V and D must be positive"))
+        ((or (not (num/f64-finite-p wd)) (f64< wd 0.0))
+         (error "t-rowwise-adagrad-state: wd must be finite and non-negative"))
+        ((not (or (eq dt 'f32) (eq dt 'f64)))
+         (error "t-rowwise-adagrad-state: requires f32 or f64"))
+        ((or (not (eq (ten/tensor-dtype grad) dt)) (not (list-i64-eq (ten/tensor-shape grad) wsh)))
+         (error "t-rowwise-adagrad-state: grad must match weight dtype and shape"))
+        ((or (not (eq (ten/tensor-dtype sum-sq) dt))
+             (not (list-i64-eq (ten/tensor-shape sum-sq) (list (car wsh) 1))))
+         (error "t-rowwise-adagrad-state: sum-sq must have shape (V, 1) and matching dtype"))
+        (t
+         (ten/make-op-tensor 'rowwise-adagrad-state dt (list (car wsh) 1) (list weight grad sum-sq) (list wd))))))
+
+  ;; Fused RowWiseAdagrad parameter update: new_w = w - lr * (g + wd*w) / (sqrt(new_sum_sq) + eps).
+  (def t-rowwise-adagrad-param ((weight ten/Tensor) (grad ten/Tensor) (new-sum-sq ten/Tensor)
+                                (lr f64) (wd f64) (eps f64)) -> ten/Tensor
+    (let* ((wsh (ten/tensor-shape weight))
+           (dt (ten/tensor-dtype weight)))
+      (cond
+        ((not (fx= (ten/tensor-rank weight) 2))
+         (error "t-rowwise-adagrad-param: weight must have rank 2 (V, D)"))
+        ((or (fx<= (car wsh) 0) (fx<= (nth-i64 wsh 1) 0))
+         (error "t-rowwise-adagrad-param: weight V and D must be positive"))
+        ((or (not (num/f64-finite-p lr)) (f64< lr 0.0)
+             (not (num/f64-finite-p wd)) (f64< wd 0.0)
+             (not (num/f64-finite-p eps)) (not (f64> eps 0.0)))
+         (error "t-rowwise-adagrad-param: lr/wd must be finite non-negative and eps must be finite positive"))
+        ((not (or (eq dt 'f32) (eq dt 'f64)))
+         (error "t-rowwise-adagrad-param: requires f32 or f64"))
+        ((or (not (eq (ten/tensor-dtype grad) dt)) (not (list-i64-eq (ten/tensor-shape grad) wsh)))
+         (error "t-rowwise-adagrad-param: grad must match weight dtype and shape"))
+        ((or (not (eq (ten/tensor-dtype new-sum-sq) dt))
+             (not (list-i64-eq (ten/tensor-shape new-sum-sq) (list (car wsh) 1))))
+         (error "t-rowwise-adagrad-param: new-sum-sq must have shape (V, 1) and matching dtype"))
+        (t
+         (ten/make-op-tensor 'rowwise-adagrad-param dt wsh (list weight grad new-sum-sq) (list lr wd eps))))))
+
+  ;; Converts jagged CSR values (L, D) + offsets (B+1,) into padded dense (B, max-len, D).
+  (def t-jagged-to-padded ((values ten/Tensor) (offsets ten/Tensor) (max-len i64) (pad-val f64)) -> ten/Tensor
+    (let* ((vsh (ten/tensor-shape values))
+           (dt (ten/tensor-dtype values))
+           (osh (ten/tensor-shape offsets))
+           (odt (ten/tensor-dtype offsets)))
+      (cond
+        ((not (fx= (ten/tensor-rank values) 2))
+         (error "t-jagged-to-padded: values must have rank 2 (L, D)"))
+        ((not (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64)))
+         (error "t-jagged-to-padded: unsupported dtype"))
+        ((or (not (fx= (ten/tensor-rank offsets) 1)) (not (int-index-dtype-p odt)) (fx< (car osh) 2))
+         (error "t-jagged-to-padded: offsets must be 1D i32/i64 of length B+1 >= 2"))
+        ((fx< max-len 0)
+         (error "t-jagged-to-padded: max-len must be non-negative"))
+        ((and (or (eq dt 'i32) (eq dt 'i64)) (not (num/f64-finite-p pad-val)))
+         (error "t-jagged-to-padded: pad-val must be finite for integer dtypes"))
+        (t
+         (let ((b (fx- (car osh) 1))
+               (d (nth-i64 vsh 1)))
+           (ten/make-op-tensor 'jagged-to-padded dt (list b max-len d)
+                               (list values offsets) (list max-len pad-val)))))))
+
+  ;; Converts padded dense (B, max-len, D) + offsets (B+1,) into jagged CSR (total-len, D).
+  (def t-padded-to-jagged ((dense ten/Tensor) (offsets ten/Tensor) (total-len i64)) -> ten/Tensor
+    (let* ((dsh (ten/tensor-shape dense))
+           (dt (ten/tensor-dtype dense))
+           (osh (ten/tensor-shape offsets))
+           (odt (ten/tensor-dtype offsets)))
+      (cond
+        ((not (fx= (ten/tensor-rank dense) 3))
+         (error "t-padded-to-jagged: dense must have rank 3 (B, max-len, D)"))
+        ((not (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64)))
+         (error "t-padded-to-jagged: unsupported dtype"))
+        ((or (not (fx= (ten/tensor-rank offsets) 1)) (not (int-index-dtype-p odt))
+             (not (fx= (car osh) (fx+ (car dsh) 1))))
+         (error "t-padded-to-jagged: offsets must be 1D i32/i64 of length B+1"))
+        ((fx< total-len 0)
+         (error "t-padded-to-jagged: total-len must be non-negative"))
+        (t
+         (let ((d (nth-i64 dsh 2)))
+           (ten/make-op-tensor 'padded-to-jagged dt (list total-len d)
+                               (list dense offsets) (list total-len)))))))
+
+  ;; Stable argsort along axis returning i64 indices of identical shape (matches torch.argsort(stable=True)).
+  (def t-argsort ((x ten/Tensor) (axis i64) (descending-p bool)) -> ten/Tensor
+    (let* ((sh (ten/tensor-shape x))
+           (dt (ten/tensor-dtype x))
+           (r (ten/tensor-rank x))
+           (ax (if (fx< axis 0) (fx+ axis r) axis)))
+      (cond
+        ((not (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64)))
+         (error "t-argsort: requires f32, f64, i32, or i64"))
+        ((fx<= r 0)
+         (error "t-argsort: input must have rank >= 1"))
+        ((or (fx< ax 0) (fx>= ax r))
+         (error "t-argsort: axis out of range"))
+        (t
+         (ten/make-op-tensor 'argsort 'i64 sh (list x) (list ax descending-p))))))
+
+  ;; Binary search bucketize against sorted 1D boundaries returning i64 indices (matches torch.bucketize).
+  (def t-bucketize ((x ten/Tensor) (boundaries ten/Tensor) (right-p bool)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype x)))
+      (cond
+        ((not (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64)))
+         (error "t-bucketize: requires f32, f64, i32, or i64"))
+        ((or (not (fx= (ten/tensor-rank boundaries) 1)) (not (eq (ten/tensor-dtype boundaries) dt)))
+         (error "t-bucketize: boundaries must be 1D with matching dtype"))
+        (t
+         (ten/make-op-tensor 'bucketize 'i64 (ten/tensor-shape x) (list x boundaries) (list right-p)))))))
