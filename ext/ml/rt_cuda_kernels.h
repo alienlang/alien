@@ -605,8 +605,8 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         use_fma = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
 #endif
-        static const char KEY_PREFIX[] = "c11-v1|-O3 -ffp-contract=off -fno-fast-math|";
-        static const char KEY_FMA[] = "c11-v1|-O3 -ffp-contract=off -fno-fast-math -mfma|";
+        static const char KEY_PREFIX[] = "c11-v12|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math|";
+        static const char KEY_FMA[] = "c11-v12|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math -mfma|";
         RtSha256 ctx;
         rt_sha256_init(&ctx);
         if (use_fma) rt_sha256_update(&ctx, KEY_FMA, sizeof(KEY_FMA) - 1);
@@ -673,13 +673,18 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
             }
             if (child == 0) {
                 char *const argv_gcc[] = {
-                    "gcc", "-std=c11", "-O3", "-ffp-contract=off", "-fno-fast-math",
+                    "gcc", "-std=c11", "-O3", "-march=native",
+#if defined(__x86_64__)
+                    "-mprefer-vector-width=512",
+#endif
+                    "-ffp-contract=off", "-fno-fast-math", "-fno-math-errno", "-fno-trapping-math",
                     "-fPIC", "-shared", "-Wall", "-Wextra", "-o", tmp_so, tmp_c, "-lm",
                     use_fma ? "-mfma" : NULL, NULL
                 };
                 execvp("gcc", argv_gcc);
                 char *const argv_cc[] = {
-                    "cc", "-std=c11", "-O3", "-ffp-contract=off", "-fno-fast-math",
+                    "cc", "-std=c11", "-O3", "-march=native",
+                    "-ffp-contract=off", "-fno-fast-math", "-fno-math-errno", "-fno-trapping-math",
                     "-fPIC", "-shared", "-Wall", "-Wextra", "-o", tmp_so, tmp_c, "-lm",
                     use_fma ? "-mfma" : NULL, NULL
                 };
@@ -762,6 +767,13 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
             memcpy(&np, nsym, sizeof(np));
             if (np >= 0 && np <= RT_MAX_KERNEL_ARGS) k->cpu_nargs = np;
         }
+        k->cpu_grid_fn = NULL;
+        void *gsym = dlsym(h, "alien_kernel_grid");
+        if (gsym) {
+            AlienKernelGridFn gfn = NULL;
+            memcpy(&gfn, &gsym, sizeof(gfn));
+            k->cpu_grid_fn = gfn;
+        }
     }
 
     k->in_use = true;
@@ -782,6 +794,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
 
 typedef struct {
     AlienKernelFn fn;
+    AlienKernelGridFn grid_fn;
     uint32_t gx, gy, gz;
     uint64_t gxy;
     uint64_t total;
@@ -797,6 +810,12 @@ static void rt_cpu_launch_pool_task(void *ctx, int tid, int nthreads) {
     uint64_t start = (uint64_t)tid * base + ((uint64_t)tid < rem ? (uint64_t)tid : rem);
     uint64_t count = base + ((uint64_t)tid < rem ? 1u : 0u);
     uint64_t end = start + count;
+    if (c->gy == 1u && c->gz == 1u && c->grid_fn) {
+        if (start < end) {
+            c->grid_fn((uint32_t)start, (uint32_t)end, c->gx, 1u, 1u, c->args, c->nargs, c->err_flag);
+        }
+        return;
+    }
     uint64_t gxy = c->gxy;
     uint32_t gx = c->gx, gy = c->gy, gz = c->gz;
     for (uint64_t idx = start; idx < end; ++idx) {
@@ -985,11 +1004,28 @@ static bool rt_kernel_launch(RtState *st, int kid,
         return false;
     }
 
-    if (total == 1) {
-        k->cpu_fn(0, 0, 0, gx, gy, gz, args, (int32_t)nargs, &err_flag);
+    uint64_t bdim = (uint64_t)bx * (uint64_t)by * (uint64_t)bz;
+    uint64_t work = total * (bdim > 0 ? bdim : 1ULL);
+    if (total < 4 || work <= 131072ULL) {
+        if (gy == 1u && gz == 1u && k->cpu_grid_fn) {
+            k->cpu_grid_fn(0u, gx, gx, 1u, 1u, args, (int32_t)nargs, &err_flag);
+        } else if (gy == 1u && gz == 1u) {
+            for (uint32_t bx_i = 0u; bx_i < gx; ++bx_i) {
+                k->cpu_fn(bx_i, 0u, 0u, gx, 1u, 1u, args, (int32_t)nargs, &err_flag);
+            }
+        } else {
+            for (uint64_t idx = 0; idx < total; ++idx) {
+                uint32_t bz_i = (uint32_t)(idx / gxy);
+                uint64_t r = idx % gxy;
+                uint32_t by_i = (uint32_t)(r / (uint64_t)gx);
+                uint32_t bx_i = (uint32_t)(r % (uint64_t)gx);
+                k->cpu_fn(bx_i, by_i, bz_i, gx, gy, gz, args, (int32_t)nargs, &err_flag);
+            }
+        }
     } else {
         RtCpuLaunchPoolCtx lctx;
         lctx.fn = k->cpu_fn;
+        lctx.grid_fn = k->cpu_grid_fn;
         lctx.gx = gx;
         lctx.gy = gy;
         lctx.gz = gz;
@@ -998,7 +1034,8 @@ static bool rt_kernel_launch(RtState *st, int kid,
         lctx.args = args;
         lctx.nargs = (int32_t)nargs;
         lctx.err_flag = &err_flag;
-        int max_t = total < (uint64_t)RT_POOL_MAX_THREADS ? (int)total : RT_POOL_MAX_THREADS;
+        int cap = (work >= 262144ULL) ? RT_POOL_MAX_THREADS : 2;
+        int max_t = total < (uint64_t)cap ? (int)total : cap;
         rt_pool_run(&st->pool, max_t, rt_cpu_launch_pool_task, &lctx);
     }
 
@@ -1013,6 +1050,7 @@ static void rt_kernels_cleanup(RtState *st) {
             dlclose(st->kernels[i].dl_handle);
             st->kernels[i].dl_handle = NULL;
             st->kernels[i].cpu_fn = NULL;
+            st->kernels[i].cpu_grid_fn = NULL;
             st->kernels[i].in_use = false;
         }
     }

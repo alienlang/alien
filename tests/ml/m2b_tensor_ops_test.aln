@@ -440,7 +440,7 @@
          (lean-src (at direct 1))
          (lean (sh/find-lean)))
     (assert-eq (cat "shape.aln --verify-native: " (at r-nat 2)) 0 (at r-nat 0))
-    (assert-true "native verifier checks all five contracts" (strx/contains (at r-nat 1) "contracts=5, specs=5"))
+    (assert-true "native verifier checks all twenty-one shape contracts" (strx/contains (at r-nat 1) "contracts=21, specs=21"))
     (print "  [PASS] shape.aln --verify-native")
     (assert-eq (cat "shape.aln direct extraction: " (at direct 2)) 0 (at direct 0))
     (assert-true "direct extraction includes unpruned view definitions"
@@ -452,8 +452,8 @@
         (assert-true "full-module Lean contracts have no sorryAx"
                      (not (strx/contains (at r-kernel 1) "sorryAx")))
         (assert-eq (cat "shape.aln --verify: " (at r-lean 2)) 0 (at r-lean 0))
-        (assert-true "Lean verifier checks all five contracts without sorry"
-                     (strx/contains (at r-lean 1) "contracts=5, theorems=5, sorry=0"))
+        (assert-true "Lean verifier checks all twenty-one shape contracts without sorry"
+                     (strx/contains (at r-lean 1) "contracts=21, theorems=21, sorry=0"))
         (print "  [PASS] shape.aln full-module Lean 4 extraction and --verify"))
       (print "  [SKIP] shape.aln live kernel and --verify: lean not found"))
     t))
