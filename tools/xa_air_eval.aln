@@ -53,6 +53,12 @@
 ;; Homogeneous flat vector of arbitrary runtime or AST values.
 (type xaae-any-vec (vec any))
 
+;; Self-test case outcome #(name passed-p got-str expected-str).
+(type xaae-st-result (tuple str bool str str))
+
+;; List of recorded self-test case outcomes.
+(type xaae-st-list (list xaae-st-result))
+
 ;;; ============================================================================
 ;;; Section 1: Constants, List/Map Helpers, 61-bit & 64-bit Integer Arithmetic
 ;;; ============================================================================
@@ -298,15 +304,15 @@
 (def (xaire-list-set a) ((xs (list a)) (idx i64) (v a)) -> (list a)
   (xaire-list-set-loop xs idx v 0 nil))
 
-;; Tail-recursively checks whether every element of a list satisfies a checked unary predicate.
-(def (xaire-list-every a) ((pred (xaae-pred a)) (xs (list a))) -> bool
+;; Tail-recursively checks whether every element of a list satisfies an effect-polymorphic unary predicate.
+(def (xaire-list-every a !e) ((pred (fn (a) bool !e)) (xs (list a))) -> bool !e
   (cond
     ((null xs) t)
     ((pred (car xs)) (xaire-list-every pred (cdr xs)))
     (t nil)))
 
-;; Tail-recursively maps a checked unary function over a list, preserving element order.
-(def (xaire-list-map-loop a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+;; Tail-recursively maps an effect-polymorphic unary function over a list, preserving element order.
+(def (xaire-list-map-loop a b !e) ((f (fn (a) b !e)) (xs (list a)) (acc (list b))) -> (list b) !e
   (if (null xs)
     (reverse acc)
     (xaire-list-map-loop f (cdr xs) (cons (f (car xs)) acc))))
@@ -380,7 +386,7 @@
   (xaire-to-hex-loop (xaire-uwrap u 64) nil))
 
 ;; Normalizes an AIR symbol or string token to a non-empty identifier string (lowercasing strings).
-(def xaire-ident-str (x)
+(def xaire-ident-str ((x any)) -> (? str)
   (cond
     ((symbolp x)
      (let ((s (symbol-to-string x)))
@@ -390,7 +396,7 @@
     (t nil)))
 
 ;; Extracts a valid AIR SSA variable or parameter identifier, rejecting the reserved boolean symbol t.
-(def xaire-val-ident-str (x)
+(def xaire-val-ident-str ((x any)) -> (? str)
   (let ((s (xaire-ident-str x)))
     (if (or (null s) (equal s "t")) nil s)))
 
@@ -876,7 +882,7 @@
     (t (not (null v)))))
 
 ;; Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap).
-(def xaire-deref ((v any) (dead-gens xaae-gen-set))
+(def xaire-deref ((v any) (dead-gens xaae-gen-set)) -> (values bool any)
   (if (xaire-tag-head-p v 'xaire-aobj)
     (let ((gen (nth 1 v))
           (payload (nth 2 v)))
@@ -904,12 +910,12 @@
       (xaire-push-map-wl (cdr ks) m (cons k (cons (get m k) wl))))))
 
 ;; Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation.
-(def xaire-check-no-dead-wl ((wl xaae-any-list) (dead-gens xaae-gen-set) (agen xaae-int-map))
+(def xaire-check-no-dead-wl ((wl xaae-any-list) (dead-gens xaae-gen-set) (agen xaae-int-map)) -> (values bool any)
   (if (null wl)
     (values t nil)
     (let ((cur (car wl))
           (rem (cdr wl)))
-      (bind (ok dv) (xaire-deref cur dead-gens)
+      (bind ((ok bool) dv) (xaire-deref cur dead-gens)
         (cond
           ((null ok) (values nil dv))
           ((xaire-tag-head-p dv 'xaire-href)
@@ -939,7 +945,7 @@
     (xaire-push-zip-wl (cdr xs) (cdr ys) (cons (cons (car xs) (car ys)) wl))))
 
 ;; Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist.
-(def (xaire-push-map-cmp-wl kt vt) ((ks (list kt)) (m1 (map kt vt)) (m2 (map kt vt)) (wl (xaae-pair-list vt vt)))
+(def (xaire-push-map-cmp-wl kt vt) ((ks (list kt)) (m1 (map kt vt)) (m2 (map kt vt)) (wl (xaae-pair-list vt vt))) -> (values bool (xaae-pair-list vt vt))
   (if (null ks)
     (values t wl)
     (let ((k (car ks)))
@@ -974,8 +980,8 @@
       (xaire-href-raw-struct-fields mem addr (+ off 8) totb is-f64 (cons el acc)))))
 
 ;; Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64, BigInt) from virtual memory.
-(def xaire-deref-mem ((v any) (dead-gens xaae-gen-set) (mem xaae-mem-map))
-  (bind (ok dv) (xaire-deref v dead-gens)
+(def xaire-deref-mem ((v any) (dead-gens xaae-gen-set) (mem xaae-mem-map)) -> (values bool any)
+  (bind ((ok bool) dv) (xaire-deref v dead-gens)
     (cond
       ((null ok) (values nil dv))
       ((and (xaire-tag-head-p dv 'xaire-href) (not (null mem)))
@@ -2143,8 +2149,8 @@
 ;; Tests whether a parser result pair represents an error.
 (def xaire-err-p ((r xaae-parse-res)) -> bool (null (car r)))
 
-;; Tail-recursively maps a fallible parser function over a list, short-circuiting on the first error.
-(def (xaire-parse-map-loop a) ((parse-fn (fn (a) xaae-parse-res)) (xs (list a)) (acc xaae-any-list)) -> xaae-parse-res
+;; Tail-recursively maps an effect-polymorphic fallible parser function over a list, short-circuiting on the first error.
+(def (xaire-parse-map-loop a !e) ((parse-fn (fn (a) xaae-parse-res !e)) (xs (list a)) (acc xaae-any-list)) -> xaae-parse-res !e
   (if (null xs)
     (xaire-ok (reverse acc))
     (let ((r (parse-fn (car xs))))
@@ -2519,7 +2525,7 @@
 
 ;; Checks whether every element of a list has the 2-element shape of a switch arm.
 (def xaire-all-sw-arms-p ((xs xaae-any-list)) -> bool
-  (xaire-list-every (lambda (x) (and (pairp x) (xaire-proper-list-p x) (= (xaire-list-len x) 2))) xs))
+  (xaire-list-every (lambda ((x any)) -> bool (and (pairp x) (xaire-proper-list-p x) (= (xaire-list-len x) 2))) xs))
 
 ;; Detects grouped `((k1 b1) (k2 b2) ...)` switch-arm syntax without misclassifying a tagged `(i|sym|str ...)` operand.
 (def xaire-grouped-sw-arms-p ((r1 any)) -> bool
@@ -4955,17 +4961,17 @@
 
 ;; Checks that every element in a list is a host number.
 (def xaire-all-nums-p ((xs xaae-any-list)) -> bool
-  (xaire-list-every (lambda (x) (numberp x)) xs))
+  (xaire-list-every (lambda ((x any)) -> bool (numberp x)) xs))
 
 ;; Checks that every element in a list is a host string for string concatenation routines.
 (def xaire-all-strs-p ((xs xaae-any-list)) -> bool
-  (xaire-list-every (lambda (x) (stringp x)) xs))
+  (xaire-list-every (lambda ((x any)) -> bool (stringp x)) xs))
 
 ;; Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object.
-(def xaire-deref-list ((xs xaae-any-list) (dead-gens xaae-gen-set) (acc xaae-any-list))
+(def xaire-deref-list ((xs xaae-any-list) (dead-gens xaae-gen-set) (acc xaae-any-list)) -> (values bool any)
   (if (null xs)
     (values t (reverse acc))
-    (bind (ok dv) (xaire-deref (car xs) dead-gens)
+    (bind ((ok bool) dv) (xaire-deref (car xs) dead-gens)
       (if (null ok) (values nil dv) (xaire-deref-list (cdr xs) dead-gens (cons dv acc))))))
 
 ;; Check integer index (raw i64 or val int) and support negative indexing
@@ -8412,7 +8418,7 @@
 
 ;; Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
 ;; with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
-(def xaire-eval-module-opts ((mod xaae-any-list) (fn-name-opt any) (cli-args xaae-any-list) (fuel any) (check-facts bool) (capture-io bool)) (!io !try)
+(def xaire-eval-module-opts ((mod xaae-any-list) (fn-name-opt (? str)) (cli-args xaae-any-list) (fuel any) (check-facts bool) (capture-io bool)) -> (values xaae-any-list str) (!io !try)
   (let* ((mdata0 (nth 2 mod))
          (fmap (nth 3 mod))
          (forder (nth 4 mod))
@@ -8453,19 +8459,19 @@
 
 ;; Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
 ;; binds coerced CLI args, and starts the trampoline step loop.
-(def xaire-eval-module ((mod xaae-any-list) (fn-name-opt any) (cli-args xaae-any-list) (fuel any) (check-facts bool)) -> xaae-any-list (!io !try)
-  (bind (res _out) (xaire-eval-module-opts mod fn-name-opt cli-args fuel check-facts nil)
+(def xaire-eval-module ((mod xaae-any-list) (fn-name-opt (? str)) (cli-args xaae-any-list) (fuel any) (check-facts bool)) -> xaae-any-list (!io !try)
+  (bind ((res xaae-any-list) (_out str)) (xaire-eval-module-opts mod fn-name-opt cli-args fuel check-facts nil)
     res))
 
 ;; Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
-(def xaire-run-src ((src any) (fn-name any) (args xaae-any-list) (fuel any) (check-facts bool)) -> xaae-any-list (!io !try)
+(def xaire-run-src ((src any) (fn-name (? str)) (args xaae-any-list) (fuel any) (check-facts bool)) -> xaae-any-list (!io !try)
   (let ((mr (xaire-parse-module src)))
     (if (xaire-err-p mr)
       (list 'trap "parse" (cdr mr))
       (xaire-eval-module (cdr mr) fn-name args fuel check-facts))))
 
 ;; Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`.
-(def xaire-run-src-io ((src any) (fn-name any) (args xaae-any-list) (fuel any) (check-facts bool)) (!io !try)
+(def xaire-run-src-io ((src any) (fn-name (? str)) (args xaae-any-list) (fuel any) (check-facts bool)) -> (values xaae-any-list str) (!io !try)
   (let ((mr (xaire-parse-module src)))
     (if (xaire-err-p mr)
       (values (list 'trap "parse" (cdr mr)) "")
@@ -8489,8 +8495,8 @@
     (t (cat "(fact-fail " (cat (format-sexp (nth 1 res)) ")")))))
 
 ;; Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
-(def xaire-st-check ((name str) (src str) (fn any) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (acc xaae-any-list)) -> xaae-any-list (!io !try)
-  (bind (res _out) (xaire-run-src-io src fn args fuel chk)
+(def xaire-st-check ((name str) (src str) (fn (? str)) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (bind ((res xaae-any-list) (_out str)) (xaire-run-src-io src fn args fuel chk)
     (let* ((tag (car res))
            (pass
              (cond
@@ -8501,11 +8507,11 @@
                 (equal (nth 1 res) exp-val))
                ((eq exp-tag 'fact-fail) t)
                (t nil))))
-      (cons (list name pass (xaire-res-ok-str res) exp-val) acc))))
+      (cons (vec name pass (xaire-res-ok-str res) exp-val) acc))))
 
 ;; Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
-(def xaire-st-check-io ((name str) (src str) (fn any) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (exp-out str) (acc xaae-any-list)) -> xaae-any-list (!io !try)
-  (bind (res out) (xaire-run-src-io src fn args fuel chk)
+(def xaire-st-check-io ((name str) (src str) (fn (? str)) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (exp-out str) (acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (bind ((res xaae-any-list) (out str)) (xaire-run-src-io src fn args fuel chk)
     (let* ((tag (car res))
            (res-ok
              (cond
@@ -8517,13 +8523,13 @@
                ((eq exp-tag 'fact-fail) t)
                (t nil)))
            (pass (and res-ok (equal out exp-out))))
-      (cons (list name pass (cat (xaire-res-ok-str res) (cat " stdout=" (format-sexp out)))
-                  (cat exp-val (cat " stdout=" (format-sexp exp-out))))
+      (cons (vec name pass (cat (xaire-res-ok-str res) (cat " stdout=" (format-sexp out)))
+                 (cat exp-val (cat " stdout=" (format-sexp exp-out))))
             acc))))
 
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.
-(def xaire-run-all-self-tests () -> xaae-any-list (!io !try)
+(def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
   (let* ((acc nil)
          ;; 1. AIR-H sum-list (AIR.md §3.1)
          (m1 "(air-module m1
@@ -9991,16 +9997,16 @@
       (if (< (+ idx k) (len s)) (+ acc (* (char-code-at s (+ idx k)) mul)) acc))))
 
 ;; Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1.
-(def xaire-report-self-tests ((results xaae-any-list) (pass-cnt i64) (fail-cnt i64)) -> i64 !io
+(def xaire-report-self-tests ((results xaae-st-list) (pass-cnt i64) (fail-cnt i64)) -> i64 !io
   (if (null results)
     (progn
       (print (cat "AIR-EVAL SELF-TEST: " (cat (str pass-cnt) (cat "/" (cat (str (+ pass-cnt fail-cnt)) " passed")))))
       (if (= fail-cnt 0) 0 1))
     (let* ((r (car results))
-           (nm (nth 0 r))
-           (ok (nth 1 r))
-           (got (nth 2 r))
-           (exp (nth 3 r)))
+           (nm (at r 0))
+           (ok (at r 1))
+           (got (at r 2))
+           (exp (at r 3)))
       (if ok
         (xaire-report-self-tests (cdr results) (fx+ pass-cnt 1) fail-cnt)
         (progn
@@ -10079,7 +10085,7 @@
         (t (cons nil (cat "unknown option: " a)))))))
 
 ;; Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists.
-(def xaire-parse-cli-args-str ((s any)) -> xaae-parse-res
+(def xaire-parse-cli-args-str ((s (? str))) -> xaae-parse-res
   (if (null s)
     (xaire-ok nil)
     (let ((pr (xaire-safe-parse-lisp s)))
