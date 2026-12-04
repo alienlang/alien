@@ -497,7 +497,13 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
                                     al_equal(rt_name, "rt_b_string_eq_at") or
                                     (
                                         al_equal(rt_name, "rt_b_string_find") or
-                                        (al_equal(rt_name, "rt_b_slice_ref") or al_equal(rt_name, "rt_b_slice_eq"))
+                                        (
+                                            al_equal(rt_name, "rt_b_slice_ref") or
+                                            (
+                                                al_equal(rt_name, "rt_b_slice_eq") or
+                                                (al_equal(rt_name, "rt_b_shm_ring_attach") or al_equal(rt_name, "rt_b_shm_ring_close"))
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -798,7 +804,9 @@ def xa_be_x64_rt_fixed_arity_b(rt_name):
             al_equal(rt_name, "rt_b_sys_unlink") or
             al_equal(rt_name, "rt_b_sys_readdir") or
             al_equal(rt_name, "rt_b_slice_to_string") or
-            al_equal(rt_name, "rt_b_slice_to_symbol")):
+            al_equal(rt_name, "rt_b_slice_to_symbol") or
+            al_equal(rt_name, "rt_b_shm_ring_attach") or
+            al_equal(rt_name, "rt_b_shm_ring_close")):
             return 1
         elif (al_equal(rt_name, "rt_b_string_ref") or
             al_equal(rt_name, "rt_b_string_join") or
@@ -812,7 +820,8 @@ def xa_be_x64_rt_fixed_arity_b(rt_name):
         elif (al_equal(rt_name, "rt_b_substring") or
             al_equal(rt_name, "rt_b_string_eq_at") or
             al_equal(rt_name, "rt_b_string_find") or
-            al_equal(rt_name, "rt_b_slice")):
+            al_equal(rt_name, "rt_b_slice") or
+            al_equal(rt_name, "rt_b_shm_ring_call")):
             return 3
         elif (al_equal(rt_name, "rt_b_sys_argv") or
             al_equal(rt_name, "rt_b_sys_time_ns") or

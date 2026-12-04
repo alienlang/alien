@@ -937,6 +937,169 @@
     (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "9 benchmark output files"))
          "update-bench-docs counts charts plus Markdown files, not nine SVGs" f4b)))
 
+;; Counts non-overlapping occurrences of needle in txt from byte offset pos.
+(def count-occurrences (txt needle pos acc)
+  (let ((hit (string-find txt needle pos)))
+    (if (fx< hit 0)
+      acc
+      (count-occurrences txt needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; Copies the benchmark docs, charts, and JSON inputs into a scratch --root for update-bench-docs attacks.
+(def mk-bench-docs-root (dir) (!io !exec)
+  (let ((r (sh/exec-cmd
+             (list "/bin/sh" "-c"
+                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\"; "
+                        "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md \"$d/docs/\"; "
+                        "cp docs/assets/bench-*.svg \"$d/docs/assets/\"; cp bench/results.json \"$d/bench/\"; "
+                        "cp bench/verify/verif_results.json \"$d/bench/verify/\"")
+                   "sh" dir)
+             "")))
+    (fx= (at r 0) 0)))
+
+;; Hostile ACR results: marker, pipe, backtick, and U+FFFF metadata, partial checksum rows, and rounding-boundary metrics.
+(def hostile-conc-json ()
+  (cat "{\"meta\": {\"alien_commit\": \"abc1234\\n<!-- BENCH:CONCURRENCY_TABLE:END -->\", \"workers\": 4,"
+       " \"runs_per_cell\": 3, \"versions\": {\"go\": \"go1|x`y\", \"erlang\": \"OTP-26\\uffff\"},"
+       " \"checksum_parity_verified\": true},"
+       " \"workloads\": {\"pingpong\": {\"params\": {\"rounds\": 100000, \"hops\": 200000, \"expected_checksum\": 100000},"
+       " \"results\": {\"alien\": {\"ns_per_hop\": 999.96, \"checksum\": 100000},"
+       " \"go\": {\"ns_per_hop\": 9.96e9, \"checksum\": 100000}}},"
+       " \"churn\": {\"params\": {\"n\": 10000, \"batch\": 64, \"expected_checksum\": 150055000},"
+       " \"results\": {\"alien\": {\"us_per_actor\": 999.996, \"checksum\": 150055000}}},"
+       " \"http_ka\": {\"params\": {\"clients\": 64, \"reqs_per_client\": 200, \"expected_checksum\": 39129600},"
+       " \"results\": {\"alien\": {\"req_per_sec\": 2500000.0, \"checksum\": 39129600},"
+       " \"go\": {\"req_per_sec\": 999950.0, \"checksum\": 39129600}}}}}"))
+
+;; Renders lang:{metric, checksum} JSON members for every language in langs.
+(def conc-rows-json (langs fkey val chk acc)
+  (if (null langs)
+    (string-join (reverse acc) ", ")
+    (conc-rows-json (cdr langs) fkey val chk
+      (cons (cat "\"" (car langs) "\": {\"" fkey "\": " val ", \"checksum\": " chk "}") acc))))
+
+;; Renders one workload entry whose params pexp and all 5 language rows carry checksum chk.
+(def conc-wl-json (wkey pexp fkey val chk)
+  (cat "\"" wkey "\": {\"params\": {\"" pexp "\": " chk "}, \"results\": {"
+       (conc-rows-json (list "alien" "go" "erl" "c" "rust") fkey val chk nil) "}}"))
+
+;; Complete checksum-verified ACR results whose alien_commit carries an injected BENCH END marker.
+(def verified-conc-json ()
+  (cat "{\"meta\": {\"alien_commit\": \"abc1234\\n<!-- BENCH:CONCURRENCY_TABLE:END -->\", \"workers\": 4,"
+       " \"runs_per_cell\": 3, \"checksum_parity_verified\": true}, \"workloads\": {"
+       (string-join
+         (list (conc-wl-json "pingpong" "expected_checksum" "ns_per_hop" "100.0" "100000")
+               (conc-wl-json "ring" "expected_checksum" "ns_per_hop" "400.0" "100000")
+               (conc-wl-json "fanout" "expected_green_checksum" "elapsed_ms" "10.0" "1250025000")
+               (conc-wl-json "churn" "expected_checksum" "us_per_actor" "4.0" "150055000")
+               (conc-wl-json "http_ka" "expected_checksum" "req_per_sec" "1000.0" "39129600"))
+         ", ")
+       "}}"))
+
+;; Attacks update-bench-docs with hostile metadata, rounding-boundary metrics, and corrupted BENCH markers in scratch roots.
+(def run-bench-docs-attack-group (alien-run tdir env-base fail) (!io !fs !exec !try)
+  (let* ((bench (list alien-run "--lib-dir" "lib" "scripts/update-bench-docs.aln"))
+         (root (sh/path-join tdir "bench-docs-root"))
+         (made (mk-bench-docs-root root))
+         (_wc (write-file (sh/path-join root "bench/acr/conc_bench/results.json") (hostile-conc-json)))
+         (r1 (sh/exec-env env-base (append bench (list "--root" root "--quiet")) ""))
+         (md (sh/read-file-or (sh/path-join root "docs/benchmarks.md") ""))
+         (svg (sh/read-file-or (sh/path-join root "docs/assets/bench-concurrency.svg") ""))
+         (end-tag "<!-- BENCH:CONCURRENCY_TABLE:END -->")
+         (u-ffff (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 191))))
+         (f1 (chk (and made (fx= (at r1 0) 0)
+                       (fx= (count-occurrences md end-tag 0 0) 1)
+                       (s/contains md "| **Alien ACR** | Go | Erlang | C (")
+                       (not (s/contains md "go1|x")) (not (s/contains md "abc1234"))
+                       (not (s/contains svg u-ffff)))
+               "update-bench-docs drops unsafe metadata instead of injecting markers, pipes, or non-XML characters" fail))
+         (f2 (chk (and (s/contains svg ">1.0e10 ns<") (s/contains svg ">2.5M req/s<")
+                       (s/contains svg ">1.0M req/s<") (s/contains svg ">1,000 ns<")
+                       (s/contains svg ">1,000 us<")
+                       (not (s/contains svg "10.0e9")) (not (s/contains svg "000.0k req/s"))
+                       (not (s/contains svg "1000.0 ns")) (not (s/contains svg "1000.00 us")))
+               "update-bench-docs renormalizes rounding-boundary concurrency labels" f1))
+         (f3 (chk (and (s/contains svg "W=4 workers")
+                       (not (s/contains svg "Verified identical checksums"))
+                       (not (s/contains md "Verified bit-for-bit identical checksums")))
+               "update-bench-docs withholds the checksum-parity claim when result rows are missing" f2))
+         (r2 (sh/exec-env env-base (append bench (list "--root" root "--check" "--quiet")) ""))
+         (f4a (chk (fx= (at r2 0) 0) "update-bench-docs stays idempotent under hostile metadata" f3))
+         (root-v (sh/path-join tdir "bench-docs-verified"))
+         (made-v (mk-bench-docs-root root-v))
+         (_wv (write-file (sh/path-join root-v "bench/acr/conc_bench/results.json") (verified-conc-json)))
+         (rv1 (sh/exec-env env-base (append bench (list "--root" root-v "--quiet")) ""))
+         (rv2 (sh/exec-env env-base (append bench (list "--root" root-v "--quiet")) ""))
+         (rv3 (sh/exec-env env-base (append bench (list "--root" root-v "--check" "--quiet")) ""))
+         (md-v (sh/read-file-or (sh/path-join root-v "docs/benchmarks.md") ""))
+         (svg-v (sh/read-file-or (sh/path-join root-v "docs/assets/bench-concurrency.svg") ""))
+         (f4 (chk (and made-v (fx= (at rv1 0) 0) (fx= (at rv2 0) 0) (fx= (at rv3 0) 0)
+                       (s/contains md-v "Verified bit-for-bit identical checksums across all 5 languages")
+                       (s/contains svg-v "Verified identical checksums")
+                       (fx= (count-occurrences md-v end-tag 0 0) 1)
+                       (not (s/contains md-v "abc1234")) (not (s/contains svg-v "abc1234")))
+               "update-bench-docs keeps verified checksum notes but never interpolates an unsafe commit" f4a))
+         (cg (sh/path-join root "docs/concurrency-guide.md"))
+         (cg0 (sh/read-file-or cg ""))
+         (_w1 (write-file cg (cat cg0 "\n" end-tag "\n")))
+         (r3 (sh/exec-env env-base (append bench (list "--root" root "--check")) ""))
+         (_w2 (write-file cg (cat end-tag "\n" cg0)))
+         (r4 (sh/exec-env env-base (append bench (list "--root" root "--check")) ""))
+         (nested (s/replace-all cg0 end-tag (cat "<!-- BENCH:OTHER:START -->\n" end-tag)))
+         (_w3 (write-file cg nested))
+         (r5 (sh/exec-env env-base (append bench (list "--root" root "--quiet")) ""))
+         (f5 (chk (and (fx= (count-occurrences cg0 end-tag 0 0) 1)
+                       (fx= (at r3 0) 1) (s/contains (at r3 2) (cat "duplicate marker block " end-tag))
+                       (fx= (at r4 0) 1) (s/contains (at r4 2) (cat "stray " end-tag))
+                       (fx= (at r5 0) 1) (s/contains (at r5 2) "nested BENCH marker")
+                       (equal (sh/read-file-or cg "") nested))
+               "update-bench-docs rejects duplicate, stray, and nested BENCH markers before writing" f4))
+         (root2 (sh/path-join tdir "bench-docs-ldd"))
+         (made2 (mk-bench-docs-root root2))
+         (_wr (write-file (sh/path-join root2 "bench/results.json")
+                "{\"compile\": {\"erlang\": {\"ldd\": \"BEAM|26\"}, \"python\": {\"ldd\": \"CPython `3`\"}}}"))
+         (r6 (sh/exec-env env-base (append bench (list "--root" root2 "--quiet")) ""))
+         (md2 (sh/read-file-or (sh/path-join root2 "docs/benchmarks.md") "")))
+    (chk (and made2 (fx= (at r6 0) 0)
+              (s/contains md2 "| Erlang (`erlc`, BEAM OTP) |")
+              (s/contains md2 "| Python (CPython) |")
+              (not (s/contains md2 "BEAM|26")) (not (s/contains md2 "CPython `3`")))
+         "update-bench-docs falls back to default labels for unsafe ldd metadata" f5)))
+
+;; Builds a byte string from a list of byte values, for non-ASCII Markdown fixtures.
+(def bytes-str-loop (bs acc)
+  (if (null bs)
+    (bytes-concat (reverse acc))
+    (bytes-str-loop (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; Checks sync-doc-links anchor/path resolution against GitHub: dropped Unicode punctuation, decoded entities, and %XX links.
+(def run-sync-doc-links-parity-group (alien-run tdir env-base fail) (!io !fs !exec)
+  (let* ((sync (list alien-run "--lib-dir" "lib" "scripts/sync-doc-links.aln"))
+         (root (sh/path-join tdir "sdl-root"))
+         (_md (sh/mkdir-p (sh/path-join root "docs")))
+         (mdot (bytes-str-loop (list 194 183) nil))
+         (ndash (bytes-str-loop (list 226 128 147) nil))
+         (rocket (bytes-str-loop (list 240 159 154 128) nil))
+         (eacute (bytes-str-loop (list 195 169) nil))
+         (heads (cat "# T\n\n## Foo " mdot " Bar\n\n## Sync " ndash " Async\n\n## Emoji " rocket " Rocket\n\n"
+                     "## Caf" eacute " Menu\n\n## Foo &amp; Baz\n\n## A &lt;T&gt; B\n\n## `&amp;` code\n\n"))
+         (_wg (write-file (sh/path-join root "docs/g.md") "# G\n"))
+         (_wf (write-file (sh/path-join root "docs/my file.md") "# My File\n"))
+         (_w1 (write-file (sh/path-join root "README.md")
+                (cat heads "[a](#foo--bar) [b](#sync--async) [c](#emoji--rocket) [d](#caf%C3%A9-menu)"
+                     " [e](#foo--baz) [f](#a-t-b) [g](#amp-code) [h](docs/my%20file.md)"
+                     " [i](docs/my%20file.md#my-file)\n")))
+         (r1 (sh/exec-env env-base (append sync (list "--root" root "--check")) ""))
+         (f1 (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "Verified 9 local links"))
+               "sync-doc-links accepts GitHub anchors for punctuation, entity, and percent-encoded links" fail))
+         (_w2 (write-file (sh/path-join root "README.md")
+                (cat heads "[x](#foo-amp-baz) [y](#foo-" mdot "-bar) [z](#emoji-" rocket "-rocket)\n")))
+         (r2 (sh/exec-env env-base (append sync (list "--root" root "--check")) "")))
+    (chk (and (fx= (at r2 0) 1)
+              (s/contains (at r2 2) "bad anchor '#foo-amp-baz'")
+              (s/contains (at r2 2) (cat "bad anchor '#foo-" mdot "-bar'"))
+              (s/contains (at r2 2) (cat "bad anchor '#emoji-" rocket "-rocket'")))
+         "sync-doc-links rejects anchors that only match unrendered entities or punctuation" f1)))
+
 ;; Assemble real sources in scratch and compare the fresh output with the Makefile aggregate.
 (def- run-assemble-parity ((alien str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((dir (sh/path-join tdir "assemble"))
@@ -1338,6 +1501,8 @@
              (f30 (run-strict-dead-group alien tdir env-base f29))
              (f31 (run-air-refine-and-guard-group alien comp tdir env-base f30))
              (f32 (run-emit-air-l-regress-group alien comp air-eval tdir env-base f31))
+             (f33 (run-bench-docs-attack-group alien-run tdir env-base f32))
+             (f34 (run-sync-doc-links-parity-group alien-run tdir env-base f33))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f32 0) 0 1)))))
+        (if (fx= f34 0) 0 1)))))

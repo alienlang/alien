@@ -122,6 +122,26 @@ static void rt_plans_free_all(RtState *st) {
     }
 }
 
+/* Plan ids are (generation << RT_PLAN_SLOT_BITS) | slot, like slot handles: the
+ * 23-bit generation keeps every id a positive int, and a stale or double-freed
+ * id is refused instead of naming a plan created later in the same slot. */
+#define RT_PLAN_SLOT_BITS 8
+_Static_assert(RT_MAX_PLANS == (1 << RT_PLAN_SLOT_BITS), "plan id slot bits must cover RT_MAX_PLANS");
+
+static int rt_plan_make_id(RtState *st, int slot) {
+    st->plan_seq = (st->plan_seq + 1u) & 0x7FFFFFu;
+    if (st->plan_seq == 0u) st->plan_seq = 1u;
+    return (int)((st->plan_seq << RT_PLAN_SLOT_BITS) | (uint32_t)slot);
+}
+
+static RtCompiledPlan *rt_plan_lookup(RtState *st, int plan_id) {
+    if (plan_id <= 0) return NULL;
+    int slot = plan_id & (RT_MAX_PLANS - 1);
+    if (slot <= 0) return NULL;
+    RtCompiledPlan *pl = st->plans[slot];
+    return (pl && pl->id == plan_id) ? pl : NULL;
+}
+
 static bool rt_plan_parse_ref(const char *tok, int n_inputs, int cur_op,
                               int *last_use, RtPlanRef *out,
                               char *errbuf, size_t errsz) {
@@ -639,7 +659,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     }
     if (slot_id < 0) {
         strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "plan table full (max %d)", RT_MAX_PLANS);
+        snprintf(errbuf, errsz, "plan table full (max %d)", RT_MAX_PLANS - 1);
         return false;
     }
     char *copy = (char *)malloc(raw_len + 1);
@@ -726,7 +746,6 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         free(out_regs); free(copy); free(pl); free(ops); free(expire_head); free(expire_next); free(last_use); free(is_out);
         strcpy(errcode, "ERR_OOM"); return false;
     }
-    pl->id = slot_id;
     pl->n_inputs = (int)ni;
     pl->n_outputs = (int)no;
     pl->n_ops = (int)k;
@@ -761,8 +780,9 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     }
     free(last_use);
     free(is_out);
+    pl->id = rt_plan_make_id(st, slot_id);
     st->plans[slot_id] = pl;
-    *out_plan_id = slot_id;
+    *out_plan_id = pl->id;
     return true;
 }
 
@@ -1090,11 +1110,11 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     }
     int plan_id = 0;
     uint64_t ni = 0;
-    if (!rt_parse_int(toks[3], &plan_id) || plan_id <= 0 || plan_id >= RT_MAX_PLANS || !st->plans[plan_id]) {
+    RtCompiledPlan *pl = NULL;
+    if (!rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) {
         send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
         return;
     }
-    RtCompiledPlan *pl = st->plans[plan_id];
     if (!rt_parse_u64(toks[4], &ni) || ni > RT_PLAN_MAX_IO ||
         ni != (uint64_t)pl->n_inputs || ntoks < 6 + (int)ni) {
         send_err(fd, req_id, 0, "ERR_INVALID_ARG", "PLAN_RUN input count mismatch");

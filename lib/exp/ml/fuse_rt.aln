@@ -1223,7 +1223,10 @@
                            (b (car shape))
                            (ml (car attrs))
                            (d (list-nth-i64 vsh 1))
-                           (pv-f (format-wire-scalar dt (car (cdr attrs)))))
+                           (pv-raw (car (cdr attrs)))
+                           ;; Integer dtypes take the truncated pad (as ml-eval-pure does); the daemon rejects "-1.0" for i64.
+                           (pv (if (or (eq dt 'i32) (eq dt 'i64)) (int (to-f64 pv-raw)) pv-raw))
+                           (pv-f (format-wire-scalar dt pv)))
                       (if (eq (car pv-f) 'err)
                         (cons 'err (cons (cdr pv-f) st))
                         (cons 'ok (emit-op st (cat "JAGGED_TO_PADDED " dt-s " " (car in-refs) " " (car (cdr in-refs)) " "
