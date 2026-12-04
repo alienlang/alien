@@ -99,6 +99,18 @@ function xaAcrPRewriteLinkHook(nm: unknown): unknown {
     return "rt_acr_tcp_write";
   } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_close"))) {
     return "rt_acr_tcp_close";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp6_listen"))) {
+    return "rt_acr_tcp6_listen";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp6_connect"))) {
+    return "rt_acr_tcp6_connect";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_bind"))) {
+    return "rt_acr_udp_bind";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_send_to"))) {
+    return "rt_acr_udp_send_to";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_recv_from"))) {
+    return "rt_acr_udp_recv_from";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_close"))) {
+    return "rt_acr_udp_close";
   } else {
     return null;
   }
@@ -127,55 +139,7 @@ function xaAcrPForbiddenRtP(nm: unknown): unknown {
           al_equal(nm, "rt_b_xa_jit_sandbox") ||
           (
             al_equal(nm, "rt_b_xa_jit_sandbox_stats") ||
-            (
-              al_equal(nm, "rt_b_xa_jit_sandbox_isolated") ||
-              (
-                al_equal(nm, "rt_b_future") ||
-                (
-                  al_equal(nm, "rt_b_force") ||
-                  (
-                    al_equal(nm, "rt_b_pmap") ||
-                    (
-                      al_equal(nm, "rt_b_pmap_vec") ||
-                      (
-                        al_equal(nm, "rt_b_pfold") ||
-                        (
-                          al_equal(nm, "rt_b_par_run") ||
-                          (
-                            al_equal(nm, "rt_b_proc_spawn") ||
-                            (
-                              al_equal(nm, "rt_b_proc_write") ||
-                              (
-                                al_equal(nm, "rt_b_proc_read_line") ||
-                                (
-                                  al_equal(nm, "rt_b_proc_wait") ||
-                                  (
-                                    al_equal(nm, "rt_b_sys_exec") ||
-                                    (
-                                      al_equal(nm, "rt_b_read_line") ||
-                                      (
-                                        al_equal(nm, "rt_b_mmap_file") ||
-                                        (
-                                          al_equal(nm, "rt_b_sys_lstat") ||
-                                          (
-                                            al_equal(nm, "rt_b_sys_readlink") ||
-                                            (al_equal(nm, "rt_b_sys_getcwd") || al_equal(nm, "rt_b_sys_readdir"))
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
+            (al_equal(nm, "rt_b_xa_jit_sandbox_isolated") || al_equal(nm, "rt_b_mmap_file"))
           )
         )
       )
@@ -196,55 +160,7 @@ function xaAcrPForbiddenCloP(lbl: unknown): unknown {
           al_equal(lbl, "rt_clo_xa_jit_sandbox") ||
           (
             al_equal(lbl, "rt_clo_xa_jit_sandbox_stats") ||
-            (
-              al_equal(lbl, "rt_clo_xa_jit_sandbox_isolated") ||
-              (
-                al_equal(lbl, "rt_clo_future") ||
-                (
-                  al_equal(lbl, "rt_clo_force") ||
-                  (
-                    al_equal(lbl, "rt_clo_pmap") ||
-                    (
-                      al_equal(lbl, "rt_clo_pmap_vec") ||
-                      (
-                        al_equal(lbl, "rt_clo_pfold") ||
-                        (
-                          al_equal(lbl, "rt_clo_par_run") ||
-                          (
-                            al_equal(lbl, "rt_clo_proc_spawn") ||
-                            (
-                              al_equal(lbl, "rt_clo_proc_write") ||
-                              (
-                                al_equal(lbl, "rt_clo_proc_read_line") ||
-                                (
-                                  al_equal(lbl, "rt_clo_proc_wait") ||
-                                  (
-                                    al_equal(lbl, "rt_clo_sys_exec") ||
-                                    (
-                                      al_equal(lbl, "rt_clo_read_line") ||
-                                      (
-                                        al_equal(lbl, "rt_clo_mmap_file") ||
-                                        (
-                                          al_equal(lbl, "rt_clo_sys_lstat") ||
-                                          (
-                                            al_equal(lbl, "rt_clo_sys_readlink") ||
-                                            (al_equal(lbl, "rt_clo_sys_getcwd") || al_equal(lbl, "rt_clo_sys_readdir"))
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
+            (al_equal(lbl, "rt_clo_xa_jit_sandbox_isolated") || al_equal(lbl, "rt_clo_mmap_file"))
           )
         )
       )
@@ -265,58 +181,7 @@ function xaAcrPForbiddenBareP(nm: unknown): unknown {
           al_equal(nm, "xa-jit-sandbox") ||
           (
             al_equal(nm, "xa-jit-sandbox-stats") ||
-            (
-              al_equal(nm, "xa-jit-sandbox-isolated") ||
-              (
-                al_equal(nm, "future") ||
-                (
-                  al_equal(nm, "__xa_future") ||
-                  (
-                    al_equal(nm, "force") ||
-                    (
-                      al_equal(nm, "pmap") ||
-                      (
-                        al_equal(nm, "pmap-vec") ||
-                        (
-                          al_equal(nm, "pfold") ||
-                          (
-                            al_equal(nm, "par-run") ||
-                            (
-                              al_equal(nm, "__xa_par_run") ||
-                              (
-                                al_equal(nm, "proc-spawn") ||
-                                (
-                                  al_equal(nm, "proc-write") ||
-                                  (
-                                    al_equal(nm, "proc-read-line") ||
-                                    (
-                                      al_equal(nm, "proc-wait") ||
-                                      (
-                                        al_equal(nm, "sys-exec") ||
-                                        (
-                                          al_equal(nm, "read-line") ||
-                                          (
-                                            al_equal(nm, "mmap-file") ||
-                                            (
-                                              al_equal(nm, "sys-lstat") ||
-                                              (al_equal(nm, "sys-readlink") || (al_equal(nm, "sys-getcwd") || al_equal(nm, "sys-readdir")))
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
+            (al_equal(nm, "xa-jit-sandbox-isolated") || al_equal(nm, "mmap-file"))
           )
         )
       )
@@ -363,6 +228,26 @@ function xaAcrPRewriteActorRt(nm: unknown): unknown {
     return "rt_acr_io_sys_rename";
   } else if (al_equal(nm, "rt_b_sys_unlink")) {
     return "rt_acr_io_sys_unlink";
+  } else if (al_equal(nm, "rt_b_read_line")) {
+    return "rt_acr_io_read_line";
+  } else if (al_equal(nm, "rt_b_sys_exec")) {
+    return "rt_acr_io_sys_exec";
+  } else if (al_equal(nm, "rt_b_proc_spawn")) {
+    return "rt_acr_io_proc_spawn";
+  } else if (al_equal(nm, "rt_b_proc_write")) {
+    return "rt_acr_io_proc_write";
+  } else if (al_equal(nm, "rt_b_proc_read_line")) {
+    return "rt_acr_io_proc_read_line";
+  } else if (al_equal(nm, "rt_b_proc_wait")) {
+    return "rt_acr_io_proc_wait";
+  } else if (al_equal(nm, "rt_b_sys_lstat")) {
+    return "rt_acr_io_sys_lstat";
+  } else if (al_equal(nm, "rt_b_sys_readlink")) {
+    return "rt_acr_io_sys_readlink";
+  } else if (al_equal(nm, "rt_b_sys_getcwd")) {
+    return "rt_acr_io_sys_getcwd";
+  } else if (al_equal(nm, "rt_b_sys_readdir")) {
+    return "rt_acr_io_sys_readdir";
   } else if (al_equal(nm, "rt_b_unix_listen")) {
     return "rt_acr_unix_listen";
   } else if (al_equal(nm, "rt_b_unix_connect")) {
@@ -379,6 +264,18 @@ function xaAcrPRewriteActorRt(nm: unknown): unknown {
     return "rt_acr_unix_write_bounded";
   } else if (al_equal(nm, "rt_b_unix_close")) {
     return "rt_acr_unix_close";
+  } else if (al_equal(nm, "rt_b_future")) {
+    return "rt_acr_future";
+  } else if (al_equal(nm, "rt_b_force")) {
+    return "rt_acr_force";
+  } else if (al_equal(nm, "rt_b_pmap")) {
+    return "rt_acr_pmap";
+  } else if (al_equal(nm, "rt_b_pmap_vec")) {
+    return "rt_acr_pmap_vec";
+  } else if (al_equal(nm, "rt_b_pfold")) {
+    return "rt_acr_pfold";
+  } else if (al_equal(nm, "rt_b_par_run")) {
+    return "rt_acr_par_run";
   } else {
     return null;
   }
@@ -449,6 +346,56 @@ function xaAcrPRewriteActorClo(nm: unknown): unknown {
     al_equal(s, "rt_b_sys_unlink") ||
     al_equal(s, "rt_clo_sys_unlink"))) {
     return "__acr_b_sys_unlink";
+  } else if ((al_equal(s, "read-line") ||
+    al_equal(s, "read_line") ||
+    al_equal(s, "rt_b_read_line") ||
+    al_equal(s, "rt_clo_read_line"))) {
+    return "__acr_b_read_line";
+  } else if ((al_equal(s, "sys-exec") ||
+    al_equal(s, "sys_exec") ||
+    al_equal(s, "rt_b_sys_exec") ||
+    al_equal(s, "rt_clo_sys_exec"))) {
+    return "__acr_b_sys_exec";
+  } else if ((al_equal(s, "proc-spawn") ||
+    al_equal(s, "proc_spawn") ||
+    al_equal(s, "rt_b_proc_spawn") ||
+    al_equal(s, "rt_clo_proc_spawn"))) {
+    return "__acr_b_proc_spawn";
+  } else if ((al_equal(s, "proc-write") ||
+    al_equal(s, "proc_write") ||
+    al_equal(s, "rt_b_proc_write") ||
+    al_equal(s, "rt_clo_proc_write"))) {
+    return "__acr_b_proc_write";
+  } else if ((al_equal(s, "proc-read-line") ||
+    al_equal(s, "proc_read_line") ||
+    al_equal(s, "rt_b_proc_read_line") ||
+    al_equal(s, "rt_clo_proc_read_line"))) {
+    return "__acr_b_proc_read_line";
+  } else if ((al_equal(s, "proc-wait") ||
+    al_equal(s, "proc_wait") ||
+    al_equal(s, "rt_b_proc_wait") ||
+    al_equal(s, "rt_clo_proc_wait"))) {
+    return "__acr_b_proc_wait";
+  } else if ((al_equal(s, "sys-lstat") ||
+    al_equal(s, "sys_lstat") ||
+    al_equal(s, "rt_b_sys_lstat") ||
+    al_equal(s, "rt_clo_sys_lstat"))) {
+    return "__acr_b_sys_lstat";
+  } else if ((al_equal(s, "sys-readlink") ||
+    al_equal(s, "sys_readlink") ||
+    al_equal(s, "rt_b_sys_readlink") ||
+    al_equal(s, "rt_clo_sys_readlink"))) {
+    return "__acr_b_sys_readlink";
+  } else if ((al_equal(s, "sys-getcwd") ||
+    al_equal(s, "sys_getcwd") ||
+    al_equal(s, "rt_b_sys_getcwd") ||
+    al_equal(s, "rt_clo_sys_getcwd"))) {
+    return "__acr_b_sys_getcwd";
+  } else if ((al_equal(s, "sys-readdir") ||
+    al_equal(s, "sys_readdir") ||
+    al_equal(s, "rt_b_sys_readdir") ||
+    al_equal(s, "rt_clo_sys_readdir"))) {
+    return "__acr_b_sys_readdir";
   } else if ((al_equal(s, "unix-listen") ||
     al_equal(s, "unix_listen") ||
     al_equal(s, "rt_b_unix_listen") ||
@@ -489,6 +436,28 @@ function xaAcrPRewriteActorClo(nm: unknown): unknown {
     al_equal(s, "rt_b_unix_close") ||
     al_equal(s, "rt_clo_unix_close"))) {
     return "__acr_b_unix_close";
+  } else if ((al_equal(s, "future") ||
+    al_equal(s, "__xa_future") ||
+    al_equal(s, "rt_b_future") ||
+    al_equal(s, "rt_clo_future"))) {
+    return "__acr_b_future";
+  } else if ((al_equal(s, "force") || al_equal(s, "rt_b_force") || al_equal(s, "rt_clo_force"))) {
+    return "__acr_b_force";
+  } else if ((al_equal(s, "pmap") || al_equal(s, "rt_b_pmap") || al_equal(s, "rt_clo_pmap"))) {
+    return "__acr_b_pmap";
+  } else if ((al_equal(s, "pmap-vec") ||
+    al_equal(s, "pmap_vec") ||
+    al_equal(s, "rt_b_pmap_vec") ||
+    al_equal(s, "rt_clo_pmap_vec"))) {
+    return "__acr_b_pmap_vec";
+  } else if ((al_equal(s, "pfold") || al_equal(s, "rt_b_pfold") || al_equal(s, "rt_clo_pfold"))) {
+    return "__acr_b_pfold";
+  } else if ((al_equal(s, "par-run") ||
+    al_equal(s, "par_run") ||
+    al_equal(s, "__xa_par_run") ||
+    al_equal(s, "rt_b_par_run") ||
+    al_equal(s, "rt_clo_par_run"))) {
+    return "__acr_b_par_run";
   } else {
     return null;
   }
@@ -528,18 +497,66 @@ function xaAcrPActorStockCloP(lbl: unknown): unknown {
                               (
                                 al_equal(lbl, "rt_clo_sys_unlink") ||
                                 (
-                                  al_equal(lbl, "rt_clo_unix_listen") ||
+                                  al_equal(lbl, "rt_clo_read_line") ||
                                   (
-                                    al_equal(lbl, "rt_clo_unix_connect") ||
+                                    al_equal(lbl, "rt_clo_sys_exec") ||
                                     (
-                                      al_equal(lbl, "rt_clo_unix_accept") ||
+                                      al_equal(lbl, "rt_clo_proc_spawn") ||
                                       (
-                                        al_equal(lbl, "rt_clo_unix_read_line") ||
+                                        al_equal(lbl, "rt_clo_proc_write") ||
                                         (
-                                          al_equal(lbl, "rt_clo_unix_read_line_bounded") ||
+                                          al_equal(lbl, "rt_clo_proc_read_line") ||
                                           (
-                                            al_equal(lbl, "rt_clo_unix_write") ||
-                                            (al_equal(lbl, "rt_clo_unix_write_bounded") || al_equal(lbl, "rt_clo_unix_close"))
+                                            al_equal(lbl, "rt_clo_proc_wait") ||
+                                            (
+                                              al_equal(lbl, "rt_clo_sys_lstat") ||
+                                              (
+                                                al_equal(lbl, "rt_clo_sys_readlink") ||
+                                                (
+                                                  al_equal(lbl, "rt_clo_sys_getcwd") ||
+                                                  (
+                                                    al_equal(lbl, "rt_clo_sys_readdir") ||
+                                                    (
+                                                      al_equal(lbl, "rt_clo_unix_listen") ||
+                                                      (
+                                                        al_equal(lbl, "rt_clo_unix_connect") ||
+                                                        (
+                                                          al_equal(lbl, "rt_clo_unix_accept") ||
+                                                          (
+                                                            al_equal(lbl, "rt_clo_unix_read_line") ||
+                                                            (
+                                                              al_equal(lbl, "rt_clo_unix_read_line_bounded") ||
+                                                              (
+                                                                al_equal(lbl, "rt_clo_unix_write") ||
+                                                                (
+                                                                  al_equal(lbl, "rt_clo_unix_write_bounded") ||
+                                                                  (
+                                                                    al_equal(lbl, "rt_clo_unix_close") ||
+                                                                    (
+                                                                      al_equal(lbl, "rt_clo_future") ||
+                                                                      (
+                                                                        al_equal(lbl, "rt_clo_force") ||
+                                                                        (
+                                                                          al_equal(lbl, "rt_clo_pmap") ||
+                                                                          (
+                                                                            al_equal(lbl, "rt_clo_pmap_vec") ||
+                                                                            (al_equal(lbl, "rt_clo_pfold") || al_equal(lbl, "rt_clo_par_run"))
+                                                                          )
+                                                                        )
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
                                           )
                                         )
                                       )
@@ -1498,7 +1515,13 @@ function xaAcrStAddAcrBclos(fm: unknown): unknown {
   const __th_5 = xaSbPut("__acr_b_recv", ["rt_acr_recv", "rt_acr_clo_recv", 0n], __th_4);
   const __th_6 = xaSbPut("__acr_b_recv_timeout", ["rt_acr_recv_timeout", "rt_acr_clo_recv_timeout", 1n], __th_5);
   const __th_7 = xaSbPut("__acr_b_recv_mbox_raw", ["rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1n], __th_6);
-  return xaSbPut("__acr_b_monitor", ["rt_acr_monitor", "rt_acr_clo_monitor", 1n], __th_7);
+  const __th_8 = xaSbPut("__acr_b_monitor", ["rt_acr_monitor", "rt_acr_clo_monitor", 1n], __th_7);
+  const __th_9 = xaSbPut("__acr_b_future", ["rt_acr_future", "rt_acr_clo_future", 1n], __th_8);
+  const __th_10 = xaSbPut("__acr_b_force", ["rt_acr_force", "rt_acr_clo_force", 1n], __th_9);
+  const __th_11 = xaSbPut("__acr_b_pmap", ["rt_acr_pmap", "rt_acr_clo_pmap", 2n], __th_10);
+  const __th_12 = xaSbPut("__acr_b_pmap_vec", ["rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2n], __th_11);
+  const __th_13 = xaSbPut("__acr_b_pfold", ["rt_acr_pfold", "rt_acr_clo_pfold", 4n], __th_12);
+  return xaSbPut("__acr_b_par_run", ["rt_acr_par_run", "rt_acr_clo_par_run", 1n], __th_13);
 }
 
 /** Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed. */
@@ -1636,19 +1659,8 @@ function xaAcrStNoStockActorBclos(refs: unknown): unknown {
  */
 /** @caps (!jit !io !try) */
 export function xaAcrSelftestPass(): unknown {
-  xaAcrStExpectAuditErr("pmap", [
-    [
-      sym("def"),
-      sym("f"),
-      [sym("xs")],
-      [sym("!actors")],
-      [sym("pmap"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 1n]], sym("xs")]
-    ]
-  ]);
   xaAcrStExpectAuditErr("node-listen", [[sym("def"), sym("f"), null, [sym("!net"), sym("!actors")], [sym("node-listen"), 1n, 9000n]]]);
-  xaAcrStExpectAuditErr("read-line", [[sym("def"), sym("f"), null, [sym("!io")], [sym("read-line")]]]);
-  xaAcrStExpectAuditErr("sys-exec", [[sym("def"), sym("f"), null, [sym("!exec")], [sym("sys-exec"), [sym("list"), "/bin/true"], ""]]]);
-  xaAcrStExpectAuditErr("proc-spawn", [[sym("def"), sym("f"), null, [sym("!exec")], [sym("proc-spawn"), [sym("list"), "/bin/true"]]]]);
+  xaAcrStExpectAuditErr("mmap-file", [[sym("def"), sym("f"), null, [sym("!fs-ro")], [sym("mmap-file"), "/tmp/x"]]]);
   xaAcrStExpectAuditErr("xa-jit-call", [
     [
       sym("def"),
@@ -1663,35 +1675,25 @@ export function xaAcrSelftestPass(): unknown {
       ]
     ]
   ]);
-  xaAcrStExpectAuditErr("hclo-force", [
+  xaAcrStExpectAuditErr("hclo-mmap-file", [
     [
       sym("def"),
       sym("f"),
       null,
-      [sym("!actors"), sym("!dyn")],
-      [sym("let"), [[sym("g"), sym("force")]], sym("g")]
-    ]
-  ]);
-  xaAcrStExpectAuditErr("future-macro", [[sym("def"), sym("f"), null, [sym("!actors")], [sym("future"), 42n]]]);
-  xaAcrStExpectAuditErr("par-let-macro", [
-    [
-      sym("def"),
-      sym("f"),
-      null,
-      [sym("!actors")],
-      [sym("par-let"), [[sym("a"), 1n], [sym("b"), 2n]], [sym("+"), sym("a"), sym("b")]]
+      [sym("!fs-ro"), sym("!dyn")],
+      [sym("let"), [[sym("g"), sym("mmap-file")]], sym("g")]
     ]
   ]);
   {
     const sOk = xaAirM4bStage1User([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", true, null, null);
     const rBclo = xaTry(
       (() => {
-        return xaAcrAuditAndRewriteMod(nth(4n, sOk), nth(2n, sOk), ["rt_clo_pmap"], true);
+        return xaAcrAuditAndRewriteMod(nth(4n, sOk), nth(2n, sOk), ["rt_clo_mmap_file"], true);
       })
     );
     const badLmod = xaAirMkMod(
       "m",
-      [["d0", "sym", "rt_b_read_line"]],
+      [["d0", "sym", "rt_b_mmap_file"]],
       xaAirModFuncs(nth(4n, sOk)),
       xaAirModAttrs(nth(4n, sOk))
     );
@@ -1700,8 +1702,8 @@ export function xaAcrSelftestPass(): unknown {
         return xaAcrAuditAndRewriteMod(badLmod, nth(2n, sOk), null, true);
       })
     );
-    xaAcrStAssert(al_eq(al_at(rBclo, 0n), sym("err")), "bclo-refs0 rt_clo_pmap not rejected");
-    xaAcrStAssert(al_eq(al_at(rData, 0n), sym("err")), "lmod-data rt_b_read_line not rejected");
+    xaAcrStAssert(al_eq(al_at(rBclo, 0n), sym("err")), "bclo-refs0 rt_clo_mmap_file not rejected");
+    xaAcrStAssert(al_eq(al_at(rData, 0n), sym("err")), "lmod-data rt_b_mmap_file not rejected");
   }
   const forms = [
     [
@@ -1805,6 +1807,41 @@ export function xaAcrSelftestPass(): unknown {
           null,
           [sym("if"), [sym("fx="), sym("x"), 0n], [sym("error"), "boom"], [sym("fx+"), sym("x"), 1n]]
         ]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("par-demo"),
+      [sym("xs"), sym("v")],
+      [sym("!actors"), sym("!dyn")],
+      [
+        sym("let*"),
+        [
+          [sym("f"), [sym("future"), [sym("+"), 1n, 2n]]],
+          [sym("fv"), [sym("force"), sym("f")]],
+          [
+            sym("pl"),
+            [
+              sym("par-let"),
+              [[sym("a"), [sym("+"), 10n, 20n]], [sym("b"), [sym("+"), 30n, 40n]]],
+              [sym("+"), sym("a"), sym("b")]
+            ]
+          ],
+          [sym("m1"), [sym("pmap"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 1n]], sym("xs")]],
+          [sym("m2"), [sym("pmap-vec"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 1n]], sym("v")]],
+          [
+            sym("pf"),
+            [
+              sym("pfold"),
+              [sym("lambda"), [sym("x")], sym("x")],
+              [sym("lambda"), [sym("a"), sym("b")], [sym("+"), sym("a"), sym("b")]],
+              0n,
+              sym("xs")
+            ]
+          ],
+          [sym("pclos"), [sym("list"), sym("force")]]
+        ],
+        [sym("list"), sym("fv"), sym("pl"), sym("m1"), sym("m2"), sym("pf"), sym("pclos")]
       ]
     ],
     [

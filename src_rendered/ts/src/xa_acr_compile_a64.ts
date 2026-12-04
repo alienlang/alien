@@ -194,9 +194,15 @@ export function xaAcrA64Manifest(a64AsmIr: unknown): unknown {
       const dioForms = xaAcrCDropDioEpollForms(xaAcrDioForms(), null);
       const dioSigs = xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), null);
       return xaAcrMkManifest(
-        "xa_acr_runtime_dio_reactor_a64",
-        xaAppendFast(xaAcrRtForms(), xaAppendFast(dioForms, xaAcrReactorForms())),
-        xaAppendFast(xaAcrRtExpectedSigs(), xaAppendFast(dioSigs, xaAcrReactorExpectedSigs())),
+        "xa_acr_runtime_dio_reactor_par_a64",
+        xaAppendFast(
+          xaAcrRtForms(),
+          xaAppendFast(dioForms, xaAppendFast(xaAcrReactorForms(), xaAcrParForms()))
+        ),
+        xaAppendFast(
+          xaAcrRtExpectedSigs(),
+          xaAppendFast(dioSigs, xaAppendFast(xaAcrReactorExpectedSigs(), xaAcrParExpectedSigs()))
+        ),
         null,
         tail(lsr),
         xaAppendFast(
@@ -206,11 +212,20 @@ export function xaAcrA64Manifest(a64AsmIr: unknown): unknown {
             [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
           )
         ),
-        xaAppendFast(xaAcrRtDataIr(), xaAppendFast(xaAcrDioDataIr(), xaAcrReactorDataIr())),
-        xaAppendFast(xaAcrRtDataLabels(), xaAppendFast(xaAcrDioDataLabels(), xaAcrReactorDataLabels())),
+        xaAppendFast(
+          xaAcrRtDataIr(),
+          xaAppendFast(xaAcrDioDataIr(), xaAppendFast(xaAcrReactorDataIr(), xaAcrParDataIr()))
+        ),
+        xaAppendFast(
+          xaAcrRtDataLabels(),
+          xaAppendFast(xaAcrDioDataLabels(), xaAppendFast(xaAcrReactorDataLabels(), xaAcrParDataLabels()))
+        ),
         xaAppendFast(
           xaAcrRtRelocTargets(),
-          xaAppendFast(xaAcrDioRelocTargets(), xaAcrReactorRelocTargets())
+          xaAppendFast(
+            xaAcrDioRelocTargets(),
+            xaAppendFast(xaAcrReactorRelocTargets(), xaAcrParRelocTargets())
+          )
         )
       );
     }
@@ -760,7 +775,7 @@ export function xaAcrCompileUserFormsA64(forms: unknown, o2P: unknown, preemptP:
     const passRes = xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP);
     const lmod1 = nth(0n, passRes);
     const bcloRefs1 = nth(1n, passRes);
-    const fnLblMap = xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0)));
+    const fnLblMap = xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))));
     const a64AsmIr = xaAcrA64FullAsmIr();
     const man = xaAcrA64Manifest(a64AsmIr);
     const vr = xaAcrValidateManifest(man);

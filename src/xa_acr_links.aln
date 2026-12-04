@@ -262,23 +262,35 @@
                (dst_node i64 (shr raw_pid 32))
                (dst_local i64 (and raw_pid 4294967295))
                (my_node i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
-          (call "rt_acr_current_actor")
-          (if (!= dst_node my_node) (ret (true)))
-          (let ((target i64 (call "rt_acr_tbl_lookup" dst_local)))
-            (if (== target 0) (ret (true)))
-            (if (!= is_kill 0)
-              (progn
-                (call-void "rt_acr_otp_force_exit" target)
-                (call-void "rt_acr_desc_release" target)
-                (ret (true))))
-            (let ((trap i64 (load-acq i64 (i64->ptr target) 184)))
-              (if (== trap 0)
+          (let ((self_act i64 (call "rt_acr_current_actor")))
+            (if (!= dst_node my_node) (ret (true)))
+            (let ((target i64 (call "rt_acr_tbl_lookup" dst_local)))
+              (if (== target 0) (ret (true)))
+              (if (!= is_kill 0)
                 (progn
-                  (if (== is_norm 0) (call-void "rt_acr_otp_force_exit" target))
+                  (if (and (== target self_act) (>= (load-acq i64 (i64->ptr target) 8) 0))
+                    (progn
+                      (call-void "rt_acr_desc_release" target)
+                      (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                      (ret (true))))
+                  (call-void "rt_acr_otp_force_exit" target)
                   (call-void "rt_acr_desc_release" target)
-                  (ret (true)))))
-            ;; Release before fallible allocation/encoding; reacquire by never-reused PID.
-            (call-void "rt_acr_desc_release" target)
+                  (ret (true))))
+              (let ((trap i64 (load-acq i64 (i64->ptr target) 184)))
+                (if (== trap 0)
+                  (progn
+                    (if (== is_norm 0)
+                      (progn
+                        (if (and (== target self_act) (>= (load-acq i64 (i64->ptr target) 8) 0))
+                          (progn
+                            (call-void "rt_acr_desc_release" target)
+                            (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                            (ret (true))))
+                        (call-void "rt_acr_otp_force_exit" target)))
+                    (call-void "rt_acr_desc_release" target)
+                    (ret (true)))))
+              ;; Release before fallible allocation/encoding; reacquire by never-reused PID.
+              (call-void "rt_acr_desc_release" target)
             (let* ((sender_pid val (call "rt_acr_self"))
                    (exit_sym val (call "rt_b_string_to_symbol" (data "acr_d_sym_exit")))
                    (tail1 val (call "rt_b_cons" reason_keep (nil)))
@@ -293,7 +305,7 @@
                       (set! delivered (call "rt_acr_deliver_msg" dst enc 0))
                       (call-void "rt_acr_desc_release" dst)))
                   (if (<= delivered 0) (call-void "rt_w2p_msg_free" enc))))
-              (ret (true)))))))
+              (ret (true))))))))
 
     ;; Propagate exit signals to all actors linked to dying_act during off-stack reaping.
     ;; Unlinks peers, delivers (exit dying_pid normal|error) to trapping peers, and forces

@@ -166,9 +166,15 @@ def xa_acr_a64_manifest(a64_asm_ir):
             dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None)
             dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None)
             return xa_acr_mk_manifest(
-                "xa_acr_runtime_dio_reactor_a64",
-                xa_append_fast(xa_acr_rt_forms(), xa_append_fast(dio_forms, xa_acr_reactor_forms())),
-                xa_append_fast(xa_acr_rt_expected_sigs(), xa_append_fast(dio_sigs, xa_acr_reactor_expected_sigs())),
+                "xa_acr_runtime_dio_reactor_par_a64",
+                xa_append_fast(
+                    xa_acr_rt_forms(),
+                    xa_append_fast(dio_forms, xa_append_fast(xa_acr_reactor_forms(), xa_acr_par_forms()))
+                ),
+                xa_append_fast(
+                    xa_acr_rt_expected_sigs(),
+                    xa_append_fast(dio_sigs, xa_append_fast(xa_acr_reactor_expected_sigs(), xa_acr_par_expected_sigs()))
+                ),
                 None,
                 tail(lsr),
                 xa_append_fast(
@@ -178,14 +184,23 @@ def xa_acr_a64_manifest(a64_asm_ir):
                         [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
                     )
                 ),
-                xa_append_fast(xa_acr_rt_data_ir(), xa_append_fast(xa_acr_dio_data_ir(), xa_acr_reactor_data_ir())),
+                xa_append_fast(
+                    xa_acr_rt_data_ir(),
+                    xa_append_fast(xa_acr_dio_data_ir(), xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_par_data_ir()))
+                ),
                 xa_append_fast(
                     xa_acr_rt_data_labels(),
-                    xa_append_fast(xa_acr_dio_data_labels(), xa_acr_reactor_data_labels())
+                    xa_append_fast(
+                        xa_acr_dio_data_labels(),
+                        xa_append_fast(xa_acr_reactor_data_labels(), xa_acr_par_data_labels())
+                    )
                 ),
                 xa_append_fast(
                     xa_acr_rt_reloc_targets(),
-                    xa_append_fast(xa_acr_dio_reloc_targets(), xa_acr_reactor_reloc_targets())
+                    xa_append_fast(
+                        xa_acr_dio_reloc_targets(),
+                        xa_append_fast(xa_acr_reactor_reloc_targets(), xa_acr_par_reloc_targets())
+                    )
                 )
             )
 
@@ -651,7 +666,7 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
         pass_res = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo_refs0, preempt_p)
         lmod1 = nth(0, pass_res)
         bclo_refs1 = nth(1, pass_res)
-        fn_lbl_map = xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0)))
+        fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))))
         a64_asm_ir = xa_acr_a64_full_asm_ir()
         man = xa_acr_a64_manifest(a64_asm_ir)
         vr = xa_acr_validate_manifest(man)

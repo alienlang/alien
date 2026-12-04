@@ -1,0 +1,8 @@
+;;; Negative test: mmap-file must fail closed under --acr.
+
+(def main () (!fs-ro !io)
+  (let ((_b (mmap-file "/etc/hosts")))
+    (print "unexpected"))
+  0)
+
+(main)

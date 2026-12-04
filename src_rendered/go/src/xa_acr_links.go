@@ -839,117 +839,159 @@ func xaAcrLinksRoutines() any {
 							},
 						},
 					},
-					[]any{alSym("call"), "rt_acr_current_actor"},
-					[]any{
-						alSym("if"),
-						[]any{alSym("!="), alSym("dst_node"), alSym("my_node")},
-						[]any{alSym("ret"), []any{alSym("true")}},
-					},
 					[]any{
 						alSym("let"),
-						[]any{
-							[]any{
-								alSym("target"),
-								alSym("i64"),
-								[]any{alSym("call"), "rt_acr_tbl_lookup", alSym("dst_local")},
-							},
-						},
+						[]any{[]any{alSym("self_act"), alSym("i64"), []any{alSym("call"), "rt_acr_current_actor"}}},
 						[]any{
 							alSym("if"),
-							[]any{alSym("=="), alSym("target"), 0},
+							[]any{alSym("!="), alSym("dst_node"), alSym("my_node")},
 							[]any{alSym("ret"), []any{alSym("true")}},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("!="), alSym("is_kill"), 0},
-							[]any{
-								alSym("progn"),
-								[]any{alSym("call-void"), "rt_acr_otp_force_exit", alSym("target")},
-								[]any{alSym("call-void"), "rt_acr_desc_release", alSym("target")},
-								[]any{alSym("ret"), []any{alSym("true")}},
-							},
 						},
 						[]any{
 							alSym("let"),
 							[]any{
 								[]any{
-									alSym("trap"),
+									alSym("target"),
 									alSym("i64"),
-									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 184},
+									[]any{alSym("call"), "rt_acr_tbl_lookup", alSym("dst_local")},
 								},
 							},
 							[]any{
 								alSym("if"),
-								[]any{alSym("=="), alSym("trap"), 0},
+								[]any{alSym("=="), alSym("target"), 0},
+								[]any{alSym("ret"), []any{alSym("true")}},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), alSym("is_kill"), 0},
 								[]any{
 									alSym("progn"),
 									[]any{
 										alSym("if"),
-										[]any{alSym("=="), alSym("is_norm"), 0},
-										[]any{alSym("call-void"), "rt_acr_otp_force_exit", alSym("target")},
+										[]any{
+											alSym("and"),
+											[]any{alSym("=="), alSym("target"), alSym("self_act")},
+											[]any{
+												alSym(">="),
+												[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 8},
+												0,
+											},
+										},
+										[]any{
+											alSym("progn"),
+											[]any{alSym("call-void"), "rt_acr_desc_release", alSym("target")},
+											[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_msg_killed"}},
+											[]any{alSym("ret"), []any{alSym("true")}},
+										},
 									},
+									[]any{alSym("call-void"), "rt_acr_otp_force_exit", alSym("target")},
 									[]any{alSym("call-void"), "rt_acr_desc_release", alSym("target")},
 									[]any{alSym("ret"), []any{alSym("true")}},
 								},
 							},
-						},
-						[]any{alSym("call-void"), "rt_acr_desc_release", alSym("target")},
-						[]any{
-							alSym("let*"),
 							[]any{
-								[]any{alSym("sender_pid"), alSym("val"), []any{alSym("call"), "rt_acr_self"}},
+								alSym("let"),
 								[]any{
-									alSym("exit_sym"),
-									alSym("val"),
-									[]any{alSym("call"), "rt_b_string_to_symbol", []any{alSym("data"), "acr_d_sym_exit"}},
-								},
-								[]any{
-									alSym("tail1"),
-									alSym("val"),
-									[]any{alSym("call"), "rt_b_cons", alSym("reason_keep"), []any{nil}},
-								},
-								[]any{
-									alSym("tail2"),
-									alSym("val"),
-									[]any{alSym("call"), "rt_b_cons", alSym("sender_pid"), alSym("tail1")},
-								},
-								[]any{
-									alSym("msg_val"),
-									alSym("val"),
-									[]any{alSym("call"), "rt_b_cons", alSym("exit_sym"), alSym("tail2")},
-								},
-								[]any{alSym("enc"), alSym("i64"), []any{alSym("call"), "rt_wire_encode", alSym("msg_val"), 256}},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym("!="), alSym("enc"), 0},
-								[]any{
-									alSym("let"),
 									[]any{
-										[]any{alSym("dst"), alSym("i64"), []any{alSym("call"), "rt_acr_tbl_lookup", alSym("dst_local")}},
-										[]any{alSym("delivered"), alSym("i64"), 0},
+										alSym("trap"),
+										alSym("i64"),
+										[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 184},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("trap"), 0},
+									[]any{
+										alSym("progn"),
+										[]any{
+											alSym("if"),
+											[]any{alSym("=="), alSym("is_norm"), 0},
+											[]any{
+												alSym("progn"),
+												[]any{
+													alSym("if"),
+													[]any{
+														alSym("and"),
+														[]any{alSym("=="), alSym("target"), alSym("self_act")},
+														[]any{
+															alSym(">="),
+															[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 8},
+															0,
+														},
+													},
+													[]any{
+														alSym("progn"),
+														[]any{alSym("call-void"), "rt_acr_desc_release", alSym("target")},
+														[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_msg_killed"}},
+														[]any{alSym("ret"), []any{alSym("true")}},
+													},
+												},
+												[]any{alSym("call-void"), "rt_acr_otp_force_exit", alSym("target")},
+											},
+										},
+										[]any{alSym("call-void"), "rt_acr_desc_release", alSym("target")},
+										[]any{alSym("ret"), []any{alSym("true")}},
+									},
+								},
+							},
+							[]any{alSym("call-void"), "rt_acr_desc_release", alSym("target")},
+							[]any{
+								alSym("let*"),
+								[]any{
+									[]any{alSym("sender_pid"), alSym("val"), []any{alSym("call"), "rt_acr_self"}},
+									[]any{
+										alSym("exit_sym"),
+										alSym("val"),
+										[]any{alSym("call"), "rt_b_string_to_symbol", []any{alSym("data"), "acr_d_sym_exit"}},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), alSym("dst"), 0},
+										alSym("tail1"),
+										alSym("val"),
+										[]any{alSym("call"), "rt_b_cons", alSym("reason_keep"), []any{nil}},
+									},
+									[]any{
+										alSym("tail2"),
+										alSym("val"),
+										[]any{alSym("call"), "rt_b_cons", alSym("sender_pid"), alSym("tail1")},
+									},
+									[]any{
+										alSym("msg_val"),
+										alSym("val"),
+										[]any{alSym("call"), "rt_b_cons", alSym("exit_sym"), alSym("tail2")},
+									},
+									[]any{alSym("enc"), alSym("i64"), []any{alSym("call"), "rt_wire_encode", alSym("msg_val"), 256}},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("!="), alSym("enc"), 0},
+									[]any{
+										alSym("let"),
 										[]any{
-											alSym("progn"),
+											[]any{alSym("dst"), alSym("i64"), []any{alSym("call"), "rt_acr_tbl_lookup", alSym("dst_local")}},
+											[]any{alSym("delivered"), alSym("i64"), 0},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("!="), alSym("dst"), 0},
 											[]any{
-												alSym("set!"),
-												alSym("delivered"),
-												[]any{alSym("call"), "rt_acr_deliver_msg", alSym("dst"), alSym("enc"), 0},
+												alSym("progn"),
+												[]any{
+													alSym("set!"),
+													alSym("delivered"),
+													[]any{alSym("call"), "rt_acr_deliver_msg", alSym("dst"), alSym("enc"), 0},
+												},
+												[]any{alSym("call-void"), "rt_acr_desc_release", alSym("dst")},
 											},
-											[]any{alSym("call-void"), "rt_acr_desc_release", alSym("dst")},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("<="), alSym("delivered"), 0},
+											[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("enc")},
 										},
 									},
-									[]any{
-										alSym("if"),
-										[]any{alSym("<="), alSym("delivered"), 0},
-										[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("enc")},
-									},
 								},
+								[]any{alSym("ret"), []any{alSym("true")}},
 							},
-							[]any{alSym("ret"), []any{alSym("true")}},
 						},
 					},
 				},

@@ -64,6 +64,18 @@ fn xa_acr_p_rewrite_link_hook(nm: Val) -> Val {
         "rt_acr_tcp_write"
     } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_close")) {
         "rt_acr_tcp_close"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp6_listen")) {
+        "rt_acr_tcp6_listen"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp6_connect")) {
+        "rt_acr_tcp6_connect"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_bind")) {
+        "rt_acr_udp_bind"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_send_to")) {
+        "rt_acr_udp_send_to"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_recv_from")) {
+        "rt_acr_udp_recv_from"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_close")) {
+        "rt_acr_udp_close"
     } else {
         None
     }
@@ -94,52 +106,7 @@ fn xa_acr_p_forbidden_rt_p(nm: Val) -> Val {
                     (nm == "rt_b_xa_jit_sandbox") ||
                     (
                         (nm == "rt_b_xa_jit_sandbox_stats") ||
-                        (
-                            (nm == "rt_b_xa_jit_sandbox_isolated") ||
-                            (
-                                (nm == "rt_b_future") ||
-                                (
-                                    (nm == "rt_b_force") ||
-                                    (
-                                        (nm == "rt_b_pmap") ||
-                                        (
-                                            (nm == "rt_b_pmap_vec") ||
-                                            (
-                                                (nm == "rt_b_pfold") ||
-                                                (
-                                                    (nm == "rt_b_par_run") ||
-                                                    (
-                                                        (nm == "rt_b_proc_spawn") ||
-                                                        (
-                                                            (nm == "rt_b_proc_write") ||
-                                                            (
-                                                                (nm == "rt_b_proc_read_line") ||
-                                                                (
-                                                                    (nm == "rt_b_proc_wait") ||
-                                                                    (
-                                                                        (nm == "rt_b_sys_exec") ||
-                                                                        (
-                                                                            (nm == "rt_b_read_line") ||
-                                                                            (
-                                                                                (nm == "rt_b_mmap_file") ||
-                                                                                (
-                                                                                    (nm == "rt_b_sys_lstat") ||
-                                                                                    ((nm == "rt_b_sys_readlink") || ((nm == "rt_b_sys_getcwd") || (nm == "rt_b_sys_readdir")))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
+                        ((nm == "rt_b_xa_jit_sandbox_isolated") || (nm == "rt_b_mmap_file"))
                     )
                 )
             )
@@ -160,55 +127,7 @@ fn xa_acr_p_forbidden_clo_p(lbl: Val) -> Val {
                     (lbl == "rt_clo_xa_jit_sandbox") ||
                     (
                         (lbl == "rt_clo_xa_jit_sandbox_stats") ||
-                        (
-                            (lbl == "rt_clo_xa_jit_sandbox_isolated") ||
-                            (
-                                (lbl == "rt_clo_future") ||
-                                (
-                                    (lbl == "rt_clo_force") ||
-                                    (
-                                        (lbl == "rt_clo_pmap") ||
-                                        (
-                                            (lbl == "rt_clo_pmap_vec") ||
-                                            (
-                                                (lbl == "rt_clo_pfold") ||
-                                                (
-                                                    (lbl == "rt_clo_par_run") ||
-                                                    (
-                                                        (lbl == "rt_clo_proc_spawn") ||
-                                                        (
-                                                            (lbl == "rt_clo_proc_write") ||
-                                                            (
-                                                                (lbl == "rt_clo_proc_read_line") ||
-                                                                (
-                                                                    (lbl == "rt_clo_proc_wait") ||
-                                                                    (
-                                                                        (lbl == "rt_clo_sys_exec") ||
-                                                                        (
-                                                                            (lbl == "rt_clo_read_line") ||
-                                                                            (
-                                                                                (lbl == "rt_clo_mmap_file") ||
-                                                                                (
-                                                                                    (lbl == "rt_clo_sys_lstat") ||
-                                                                                    (
-                                                                                        (lbl == "rt_clo_sys_readlink") ||
-                                                                                        ((lbl == "rt_clo_sys_getcwd") || (lbl == "rt_clo_sys_readdir"))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
+                        ((lbl == "rt_clo_xa_jit_sandbox_isolated") || (lbl == "rt_clo_mmap_file"))
                     )
                 )
             )
@@ -227,61 +146,7 @@ fn xa_acr_p_forbidden_bare_p(nm: Val) -> Val {
                 (nm == "xa-jit-call") ||
                 (
                     (nm == "xa-jit-sandbox") ||
-                    (
-                        (nm == "xa-jit-sandbox-stats") ||
-                        (
-                            (nm == "xa-jit-sandbox-isolated") ||
-                            (
-                                (nm == "future") ||
-                                (
-                                    (nm == "__xa_future") ||
-                                    (
-                                        (nm == "force") ||
-                                        (
-                                            (nm == "pmap") ||
-                                            (
-                                                (nm == "pmap-vec") ||
-                                                (
-                                                    (nm == "pfold") ||
-                                                    (
-                                                        (nm == "par-run") ||
-                                                        (
-                                                            (nm == "__xa_par_run") ||
-                                                            (
-                                                                (nm == "proc-spawn") ||
-                                                                (
-                                                                    (nm == "proc-write") ||
-                                                                    (
-                                                                        (nm == "proc-read-line") ||
-                                                                        (
-                                                                            (nm == "proc-wait") ||
-                                                                            (
-                                                                                (nm == "sys-exec") ||
-                                                                                (
-                                                                                    (nm == "read-line") ||
-                                                                                    (
-                                                                                        (nm == "mmap-file") ||
-                                                                                        (
-                                                                                            (nm == "sys-lstat") ||
-                                                                                            ((nm == "sys-readlink") || ((nm == "sys-getcwd") || (nm == "sys-readdir")))
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                    ((nm == "xa-jit-sandbox-stats") || ((nm == "xa-jit-sandbox-isolated") || (nm == "mmap-file")))
                 )
             )
         )
@@ -331,6 +196,26 @@ fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
         "rt_acr_io_sys_rename"
     } else if (nm == "rt_b_sys_unlink") {
         "rt_acr_io_sys_unlink"
+    } else if (nm == "rt_b_read_line") {
+        "rt_acr_io_read_line"
+    } else if (nm == "rt_b_sys_exec") {
+        "rt_acr_io_sys_exec"
+    } else if (nm == "rt_b_proc_spawn") {
+        "rt_acr_io_proc_spawn"
+    } else if (nm == "rt_b_proc_write") {
+        "rt_acr_io_proc_write"
+    } else if (nm == "rt_b_proc_read_line") {
+        "rt_acr_io_proc_read_line"
+    } else if (nm == "rt_b_proc_wait") {
+        "rt_acr_io_proc_wait"
+    } else if (nm == "rt_b_sys_lstat") {
+        "rt_acr_io_sys_lstat"
+    } else if (nm == "rt_b_sys_readlink") {
+        "rt_acr_io_sys_readlink"
+    } else if (nm == "rt_b_sys_getcwd") {
+        "rt_acr_io_sys_getcwd"
+    } else if (nm == "rt_b_sys_readdir") {
+        "rt_acr_io_sys_readdir"
     } else if (nm == "rt_b_unix_listen") {
         "rt_acr_unix_listen"
     } else if (nm == "rt_b_unix_connect") {
@@ -347,6 +232,18 @@ fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
         "rt_acr_unix_write_bounded"
     } else if (nm == "rt_b_unix_close") {
         "rt_acr_unix_close"
+    } else if (nm == "rt_b_future") {
+        "rt_acr_future"
+    } else if (nm == "rt_b_force") {
+        "rt_acr_force"
+    } else if (nm == "rt_b_pmap") {
+        "rt_acr_pmap"
+    } else if (nm == "rt_b_pmap_vec") {
+        "rt_acr_pmap_vec"
+    } else if (nm == "rt_b_pfold") {
+        "rt_acr_pfold"
+    } else if (nm == "rt_b_par_run") {
+        "rt_acr_par_run"
     } else {
         None
     }
@@ -414,6 +311,53 @@ fn xa_acr_p_rewrite_actor_clo(nm: Val) -> Val {
         (s == "rt_b_sys_unlink") ||
         (s == "rt_clo_sys_unlink")) {
         "__acr_b_sys_unlink"
+    } else if ((s == "read-line") ||
+        (s == "read_line") ||
+        (s == "rt_b_read_line") ||
+        (s == "rt_clo_read_line")) {
+        "__acr_b_read_line"
+    } else if ((s == "sys-exec") || (s == "sys_exec") || (s == "rt_b_sys_exec") || (s == "rt_clo_sys_exec")) {
+        "__acr_b_sys_exec"
+    } else if ((s == "proc-spawn") ||
+        (s == "proc_spawn") ||
+        (s == "rt_b_proc_spawn") ||
+        (s == "rt_clo_proc_spawn")) {
+        "__acr_b_proc_spawn"
+    } else if ((s == "proc-write") ||
+        (s == "proc_write") ||
+        (s == "rt_b_proc_write") ||
+        (s == "rt_clo_proc_write")) {
+        "__acr_b_proc_write"
+    } else if ((s == "proc-read-line") ||
+        (s == "proc_read_line") ||
+        (s == "rt_b_proc_read_line") ||
+        (s == "rt_clo_proc_read_line")) {
+        "__acr_b_proc_read_line"
+    } else if ((s == "proc-wait") ||
+        (s == "proc_wait") ||
+        (s == "rt_b_proc_wait") ||
+        (s == "rt_clo_proc_wait")) {
+        "__acr_b_proc_wait"
+    } else if ((s == "sys-lstat") ||
+        (s == "sys_lstat") ||
+        (s == "rt_b_sys_lstat") ||
+        (s == "rt_clo_sys_lstat")) {
+        "__acr_b_sys_lstat"
+    } else if ((s == "sys-readlink") ||
+        (s == "sys_readlink") ||
+        (s == "rt_b_sys_readlink") ||
+        (s == "rt_clo_sys_readlink")) {
+        "__acr_b_sys_readlink"
+    } else if ((s == "sys-getcwd") ||
+        (s == "sys_getcwd") ||
+        (s == "rt_b_sys_getcwd") ||
+        (s == "rt_clo_sys_getcwd")) {
+        "__acr_b_sys_getcwd"
+    } else if ((s == "sys-readdir") ||
+        (s == "sys_readdir") ||
+        (s == "rt_b_sys_readdir") ||
+        (s == "rt_clo_sys_readdir")) {
+        "__acr_b_sys_readdir"
     } else if ((s == "unix-listen") ||
         (s == "unix_listen") ||
         (s == "rt_b_unix_listen") ||
@@ -454,6 +398,22 @@ fn xa_acr_p_rewrite_actor_clo(nm: Val) -> Val {
         (s == "rt_b_unix_close") ||
         (s == "rt_clo_unix_close")) {
         "__acr_b_unix_close"
+    } else if ((s == "future") || (s == "__xa_future") || (s == "rt_b_future") || (s == "rt_clo_future")) {
+        "__acr_b_future"
+    } else if ((s == "force") || (s == "rt_b_force") || (s == "rt_clo_force")) {
+        "__acr_b_force"
+    } else if ((s == "pmap") || (s == "rt_b_pmap") || (s == "rt_clo_pmap")) {
+        "__acr_b_pmap"
+    } else if ((s == "pmap-vec") || (s == "pmap_vec") || (s == "rt_b_pmap_vec") || (s == "rt_clo_pmap_vec")) {
+        "__acr_b_pmap_vec"
+    } else if ((s == "pfold") || (s == "rt_b_pfold") || (s == "rt_clo_pfold")) {
+        "__acr_b_pfold"
+    } else if ((s == "par-run") ||
+        (s == "par_run") ||
+        (s == "__xa_par_run") ||
+        (s == "rt_b_par_run") ||
+        (s == "rt_clo_par_run")) {
+        "__acr_b_par_run"
     } else {
         None
     }
@@ -493,18 +453,63 @@ fn xa_acr_p_actor_stock_clo_p(lbl: Val) -> Val {
                                                             (
                                                                 (lbl == "rt_clo_sys_unlink") ||
                                                                 (
-                                                                    (lbl == "rt_clo_unix_listen") ||
+                                                                    (lbl == "rt_clo_read_line") ||
                                                                     (
-                                                                        (lbl == "rt_clo_unix_connect") ||
+                                                                        (lbl == "rt_clo_sys_exec") ||
                                                                         (
-                                                                            (lbl == "rt_clo_unix_accept") ||
+                                                                            (lbl == "rt_clo_proc_spawn") ||
                                                                             (
-                                                                                (lbl == "rt_clo_unix_read_line") ||
+                                                                                (lbl == "rt_clo_proc_write") ||
                                                                                 (
-                                                                                    (lbl == "rt_clo_unix_read_line_bounded") ||
+                                                                                    (lbl == "rt_clo_proc_read_line") ||
                                                                                     (
-                                                                                        (lbl == "rt_clo_unix_write") ||
-                                                                                        ((lbl == "rt_clo_unix_write_bounded") || (lbl == "rt_clo_unix_close"))
+                                                                                        (lbl == "rt_clo_proc_wait") ||
+                                                                                        (
+                                                                                            (lbl == "rt_clo_sys_lstat") ||
+                                                                                            (
+                                                                                                (lbl == "rt_clo_sys_readlink") ||
+                                                                                                (
+                                                                                                    (lbl == "rt_clo_sys_getcwd") ||
+                                                                                                    (
+                                                                                                        (lbl == "rt_clo_sys_readdir") ||
+                                                                                                        (
+                                                                                                            (lbl == "rt_clo_unix_listen") ||
+                                                                                                            (
+                                                                                                                (lbl == "rt_clo_unix_connect") ||
+                                                                                                                (
+                                                                                                                    (lbl == "rt_clo_unix_accept") ||
+                                                                                                                    (
+                                                                                                                        (lbl == "rt_clo_unix_read_line") ||
+                                                                                                                        (
+                                                                                                                            (lbl == "rt_clo_unix_read_line_bounded") ||
+                                                                                                                            (
+                                                                                                                                (lbl == "rt_clo_unix_write") ||
+                                                                                                                                (
+                                                                                                                                    (lbl == "rt_clo_unix_write_bounded") ||
+                                                                                                                                    (
+                                                                                                                                        (lbl == "rt_clo_unix_close") ||
+                                                                                                                                        (
+                                                                                                                                            (lbl == "rt_clo_future") ||
+                                                                                                                                            (
+                                                                                                                                                (lbl == "rt_clo_force") ||
+                                                                                                                                                (
+                                                                                                                                                    (lbl == "rt_clo_pmap") ||
+                                                                                                                                                    ((lbl == "rt_clo_pmap_vec") || ((lbl == "rt_clo_pfold") || (lbl == "rt_clo_par_run")))
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -1479,7 +1484,13 @@ fn xa_acr_st_add_acr_bclos(fm: Val) -> Val {
         vec!["rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1],
         __th_6
     );
-    xa_sb_put("__acr_b_monitor", vec!["rt_acr_monitor", "rt_acr_clo_monitor", 1], __th_7)
+    let __th_8 = xa_sb_put("__acr_b_monitor", vec!["rt_acr_monitor", "rt_acr_clo_monitor", 1], __th_7);
+    let __th_9 = xa_sb_put("__acr_b_future", vec!["rt_acr_future", "rt_acr_clo_future", 1], __th_8);
+    let __th_10 = xa_sb_put("__acr_b_force", vec!["rt_acr_force", "rt_acr_clo_force", 1], __th_9);
+    let __th_11 = xa_sb_put("__acr_b_pmap", vec!["rt_acr_pmap", "rt_acr_clo_pmap", 2], __th_10);
+    let __th_12 = xa_sb_put("__acr_b_pmap_vec", vec!["rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2], __th_11);
+    let __th_13 = xa_sb_put("__acr_b_pfold", vec!["rt_acr_pfold", "rt_acr_clo_pfold", 4], __th_12);
+    xa_sb_put("__acr_b_par_run", vec!["rt_acr_par_run", "rt_acr_clo_par_run", 1], __th_13)
 }
 
 /// Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
@@ -1615,15 +1626,6 @@ fn xa_acr_st_no_stock_actor_bclos(refs: Val) -> Val {
 /// poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
 // !caps: (!jit !io !try)
 pub fn xa_acr_selftest_pass() -> Val {
-    xa_acr_st_expect_audit_err("pmap", vec![
-        vec![
-            sym("def"),
-            sym("f"),
-            vec![sym("xs")],
-            vec![sym("!actors")],
-            vec![sym("pmap"), vec![sym("lambda"), vec![sym("x")], vec![sym("+"), sym("x"), 1]], sym("xs")]
-        ]
-    ]);
     xa_acr_st_expect_audit_err("node-listen", vec![
         vec![
             sym("def"),
@@ -1633,25 +1635,7 @@ pub fn xa_acr_selftest_pass() -> Val {
             vec![sym("node-listen"), 1, 9000]
         ]
     ]);
-    xa_acr_st_expect_audit_err("read-line", vec![vec![sym("def"), sym("f"), None, vec![sym("!io")], vec![sym("read-line")]]]);
-    xa_acr_st_expect_audit_err("sys-exec", vec![
-        vec![
-            sym("def"),
-            sym("f"),
-            None,
-            vec![sym("!exec")],
-            vec![sym("sys-exec"), vec![sym("list"), "/bin/true"], ""]
-        ]
-    ]);
-    xa_acr_st_expect_audit_err("proc-spawn", vec![
-        vec![
-            sym("def"),
-            sym("f"),
-            None,
-            vec![sym("!exec")],
-            vec![sym("proc-spawn"), vec![sym("list"), "/bin/true"]]
-        ]
-    ]);
+    xa_acr_st_expect_audit_err("mmap-file", vec![vec![sym("def"), sym("f"), None, vec![sym("!fs-ro")], vec![sym("mmap-file"), "/tmp/x"]]]);
     xa_acr_st_expect_audit_err("xa-jit-call", vec![
         vec![
             sym("def"),
@@ -1666,23 +1650,13 @@ pub fn xa_acr_selftest_pass() -> Val {
             ]
         ]
     ]);
-    xa_acr_st_expect_audit_err("hclo-force", vec![
+    xa_acr_st_expect_audit_err("hclo-mmap-file", vec![
         vec![
             sym("def"),
             sym("f"),
             None,
-            vec![sym("!actors"), sym("!dyn")],
-            vec![sym("let"), vec![vec![sym("g"), sym("force")]], sym("g")]
-        ]
-    ]);
-    xa_acr_st_expect_audit_err("future-macro", vec![vec![sym("def"), sym("f"), None, vec![sym("!actors")], vec![sym("future"), 42]]]);
-    xa_acr_st_expect_audit_err("par-let-macro", vec![
-        vec![
-            sym("def"),
-            sym("f"),
-            None,
-            vec![sym("!actors")],
-            vec![sym("par-let"), vec![vec![sym("a"), 1], vec![sym("b"), 2]], vec![sym("+"), sym("a"), sym("b")]]
+            vec![sym("!fs-ro"), sym("!dyn")],
+            vec![sym("let"), vec![vec![sym("g"), sym("mmap-file")]], sym("g")]
         ]
     ]);
     {
@@ -1695,12 +1669,12 @@ pub fn xa_acr_selftest_pass() -> Val {
         );
         let r_bclo = xa_try(
             (|| {
-                xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), vec!["rt_clo_pmap"], true)
+                xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), vec!["rt_clo_mmap_file"], true)
             })
         );
         let bad_lmod = xa_air_mk_mod(
             "m",
-            vec![vec!["d0", "sym", "rt_b_read_line"]],
+            vec![vec!["d0", "sym", "rt_b_mmap_file"]],
             xa_air_mod_funcs(nth(4, s_ok)),
             xa_air_mod_attrs(nth(4, s_ok))
         );
@@ -1709,8 +1683,8 @@ pub fn xa_acr_selftest_pass() -> Val {
                 xa_acr_audit_and_rewrite_mod(bad_lmod, nth(2, s_ok), None, true)
             })
         );
-        xa_acr_st_assert(al_eq(al_at(r_bclo, 0), sym("err")), "bclo-refs0 rt_clo_pmap not rejected");
-        xa_acr_st_assert(al_eq(al_at(r_data, 0), sym("err")), "lmod-data rt_b_read_line not rejected");
+        xa_acr_st_assert(al_eq(al_at(r_bclo, 0), sym("err")), "bclo-refs0 rt_clo_mmap_file not rejected");
+        xa_acr_st_assert(al_eq(al_at(r_data, 0), sym("err")), "lmod-data rt_b_mmap_file not rejected");
     }
     let forms = vec![
         vec![
@@ -1819,6 +1793,47 @@ pub fn xa_acr_selftest_pass() -> Val {
                         vec![sym("fx+"), sym("x"), 1]
                     ]
                 ]
+            ]
+        ],
+        vec![
+            sym("def"),
+            sym("par-demo"),
+            vec![sym("xs"), sym("v")],
+            vec![sym("!actors"), sym("!dyn")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("f"), vec![sym("future"), vec![sym("+"), 1, 2]]],
+                    vec![sym("fv"), vec![sym("force"), sym("f")]],
+                    vec![
+                        sym("pl"),
+                        vec![
+                            sym("par-let"),
+                            vec![vec![sym("a"), vec![sym("+"), 10, 20]], vec![sym("b"), vec![sym("+"), 30, 40]]],
+                            vec![sym("+"), sym("a"), sym("b")]
+                        ]
+                    ],
+                    vec![
+                        sym("m1"),
+                        vec![sym("pmap"), vec![sym("lambda"), vec![sym("x")], vec![sym("+"), sym("x"), 1]], sym("xs")]
+                    ],
+                    vec![
+                        sym("m2"),
+                        vec![sym("pmap-vec"), vec![sym("lambda"), vec![sym("x")], vec![sym("+"), sym("x"), 1]], sym("v")]
+                    ],
+                    vec![
+                        sym("pf"),
+                        vec![
+                            sym("pfold"),
+                            vec![sym("lambda"), vec![sym("x")], sym("x")],
+                            vec![sym("lambda"), vec![sym("a"), sym("b")], vec![sym("+"), sym("a"), sym("b")]],
+                            0,
+                            sym("xs")
+                        ]
+                    ],
+                    vec![sym("pclos"), vec![sym("list"), sym("force")]]
+                ],
+                vec![sym("list"), sym("fv"), sym("pl"), sym("m1"), sym("m2"), sym("pf"), sym("pclos")]
             ]
         ],
         vec![

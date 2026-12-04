@@ -1,0 +1,107 @@
+;;; tests/acr/t19_acr_bugs_regress.aln -- Permanent regressions for ACR concurrency/CLI fixes:
+;;; 1. Concurrent acr-tcp-close unblocks actor parked in acr-tcp-accept (dup_fd cancel_key).
+;;; 2. Concurrent acr-tcp-close unblocks actor parked in acr-tcp-read.
+;;; 3. Concurrent acr-udp-close unblocks actor parked in acr-udp-recv-from.
+;;; 4. Self-targeted (exit-actor (self) 'kill) terminates immediately without running subsequent code.
+
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+
+;; Assert predicate ok or abort with label msg.
+(def assert-ok ((msg str) (ok bool)) (!io)
+  (if ok t (error (cat "t19_acr_bugs_regress FAIL: " msg))))
+
+;; Test 1: acr-tcp-close from actor B wakes actor A blocked in acr-tcp-accept.
+(def test-close-wakes-accept () (!io !actors)
+  (let* ((lr (net/acr-tcp-listen 0))
+         (lfd (car lr))
+         (parent (self))
+         (a (spawn (lambda ()
+                     (let ((r (net/acr-tcp-accept lfd 5000)))
+                       (send parent (list 'acc r))))
+                   nil)))
+    (recv-timeout 25)
+    (assert-ok "tcp-close-accept" (net/acr-tcp-close lfd))
+    (let ((got (recv-match
+                 ((list 'acc r) r)
+                 ((:after 2000) 'timeout))))
+      (assert-ok "accept-returned-nil-promptly" (null got))))
+  t)
+
+;; Test 2: acr-tcp-close from actor B wakes actor A blocked in acr-tcp-read.
+(def test-close-wakes-read () (!io !actors)
+  (let* ((lr (net/acr-tcp-listen 0))
+         (lfd (car lr))
+         (port (cdr lr))
+         (parent (self))
+         (srv (spawn (lambda ()
+                       (let ((cfd (net/acr-tcp-accept lfd 5000)))
+                         (send parent (list 'srv cfd))
+                         (recv-timeout 2000)
+                         (if (not (null cfd)) (net/acr-tcp-close cfd))))
+                     nil))
+         (cl (net/acr-tcp-connect "127.0.0.1" port 5000)))
+    (assert-ok "tcp-conn" (not (null cl)))
+    (let ((sfd (recv-match ((list 'srv f) f) ((:after 2000) nil))))
+      (assert-ok "srv-accept" (not (null sfd)))
+      (let ((reader (spawn (lambda ()
+                             (let ((r (net/acr-tcp-read cl 64 5000)))
+                               (send parent (list 'rd r))))
+                           nil)))
+        (recv-timeout 25)
+        (assert-ok "tcp-close-read" (net/acr-tcp-close cl))
+        (let ((got (recv-match
+                     ((list 'rd r) r)
+                     ((:after 2000) 'timeout))))
+          (assert-ok "read-returned-nil-promptly" (null got))))
+      (net/acr-tcp-close lfd)
+      (send srv 'done)))
+  t)
+
+;; Test 3: acr-udp-close from actor B wakes actor A blocked in acr-udp-recv-from.
+(def test-udp-close-wakes-recv () (!io !actors)
+  (let* ((ur (net/acr-udp-bind "127.0.0.1" 0))
+         (ufd (car ur))
+         (parent (self))
+         (a (spawn (lambda ()
+                     (let ((r (net/acr-udp-recv-from ufd 64 5000)))
+                       (send parent (list 'urd r))))
+                   nil)))
+    (recv-timeout 25)
+    (assert-ok "udp-close" (net/acr-udp-close ufd))
+    (let ((got (recv-match
+                 ((list 'urd r) r)
+                 ((:after 2000) 'timeout))))
+      (assert-ok "udp-recv-returned-nil-promptly" (null got))))
+  t)
+
+;; Test 4: Self-targeted (exit-actor (self) 'kill) terminates immediately without running later code.
+(def test-self-kill-immediate () (!io !actors)
+  (let* ((parent (self))
+         (victim (spawn (lambda ()
+                          (recv)
+                          (sup/exit-actor (self) 'kill)
+                          (send parent 'SURVIVED_AFTER_SELF_KILL))
+                        nil))
+         (_m (monitor victim))
+         (_g (send victim 'go))
+         (got (recv-match
+                ((list 'down p reason) :when (equal p victim) (list 'down reason))
+                ('SURVIVED_AFTER_SELF_KILL 'survived)
+                ((:after 2000) 'timeout))))
+    (assert-ok "self-kill-down"
+      (and (pairp got) (eq (nth 0 got) 'down) (eq (nth 1 got) 'error)))
+    (let ((extra (recv-timeout 30)))
+      (assert-ok "no-post-kill-msg" (null extra))))
+  t)
+
+;; Run all ACR regression checks.
+(def main () (!io !actors)
+  (test-close-wakes-accept)
+  (test-close-wakes-read)
+  (test-udp-close-wakes-recv)
+  (test-self-kill-immediate)
+  (print "PASS t19_acr_bugs_regress: close_accept=ok close_read=ok close_udp=ok self_kill=ok")
+  0)
+
+(main)
