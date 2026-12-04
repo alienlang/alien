@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 904 fns, 0 structs | 63 effectful]
+// [Alien pure view (rust) | 919 fns, 0 structs | 66 effectful]
 // effects: sys-exec=6, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1961,14 +1961,21 @@ pub fn xal_unwrap_opt_type(ty: Val, is_opt: Val) -> Val {
     }
 }
 
-/// Unwraps an explicit `(struct Name)` type wrapper to `Name`, leaving other types unchanged.
-pub fn xal_unwrap_struct_type(ty: Val) -> Val {
+/// Unwraps `(struct Name)` to `Name` only when `Name` is a declared struct or ADT in `tenv`.
+pub fn xal_unwrap_struct_type(ty: Val, tenv: Val) -> Val {
     if (pairp(ty) &&
         al_truthy(xal_proper_list_p(ty)) &&
         symbolp(head(ty)) &&
         (xal_unbang_type_str(head(ty)) == "struct") &&
         pairp(tail(ty)) &&
-        tail(tail(ty)).is_none()) {
+        tail(tail(ty)).is_none() &&
+        symbolp(head(tail(ty))) &&
+        al_truthy({
+            let nm = head(tail(ty));
+            let smap = xal_tenv_smap(tenv);
+            let dmap = xal_tenv_dmap(tenv);
+            (((!smap.is_none()) && smap.contains_key(nm)) || ((!dmap.is_none()) && dmap.contains_key(nm)))
+        })) {
         head(tail(ty))
     } else {
         ty
@@ -2403,23 +2410,22 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
         } else if ((s == "values") || (s == "tuple")) {
             (if (n >= 1) { xal_type_expr_list_eff_p(args, tmap, epset, None) } else { None })
         } else if (s == "struct") {
-            if (n == 1) {
-                if symbolp(head(args)) {
-                    if (!head(args).is_none()) {
-                        if (!(al_eq(head(args), true))) {
-                            xal_type_expr_p_with_eff(head(args), tmap, epset, None, true)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            (
+                (n == 1) &&
+                (
+                    symbolp(head(args)) &&
+                    (
+                        (!head(args).is_none()) &&
+                        (
+                            (!(al_eq(head(args), true))) &&
+                            (
+                                (!al_truthy(xal_known_type_sym_p(head(args)))) &&
+                                ((!tmap.is_none()) && (tmap.contains_key(head(args)) && (tmap.get(head(args)) == 0)))
+                            )
+                        )
+                    )
+                )
+            )
         } else if ((s == "fn") || (s == "function")) {
             if ((n == 2) || (n == 3)) {
                 if al_truthy(xal_proper_list_p(head(args))) {
@@ -5456,9 +5462,57 @@ pub fn xal_emit_prelude_body() -> Val {
             "  | [] => false\n",
             "  | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs\n",
             "end\n",
+            "@[simp] def aIsDataTagStr (s : String) : Bool :=\n",
+            "  match s.toList with\n",
+            "  | '_' :: '_' :: 'd' :: 'a' :: 't' :: 'a' :: '_' :: _ => true\n",
+            "  | _ => false\n",
+            "mutual\n",
+            "@[simp] def aHasDataTagIntCmp : AVal -> AVal -> Bool\n",
+            "  | .err s, .int _ => aIsDataTagStr s\n",
+            "  | .int _, .err s => aIsDataTagStr s\n",
+            "  | .pair a1 a2, .pair b1 b2 => aHasDataTagIntCmp a1 b1 || aHasDataTagIntCmp a2 b2\n",
+            "  | .vec xs, .vec ys => decide (xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n",
+            "  | .rawStruct _ t xs, .vec (.sym t' :: ys) => decide (t = t' ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n",
+            "  | .vec (.sym t' :: xs), .rawStruct _ t ys => decide (t' = t ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n",
+            "  | .rawStruct k1 t1 xs, .rawStruct k2 t2 ys => decide (k1 = k2 ∧ t1 = t2 ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n",
+            "  | .map xs, .map ys => aHasDataTagIntCmpMap xs ys\n",
+            "  | _, _ => false\n",
+            "@[simp] def aHasDataTagIntCmpList : List AVal -> List AVal -> Bool\n",
+            "  | [], [] => false\n",
+            "  | x :: xs, y :: ys => aHasDataTagIntCmp x y || aHasDataTagIntCmpList xs ys\n",
+            "  | _, _ => false\n",
+            "@[simp] def aHasDataTagIntCmpMap : List (AVal × AVal) -> List (AVal × AVal) -> Bool\n",
+            "  | [], _ => false\n",
+            "  | (k, v) :: rest, ys => aPairListAny (fun q => aHasDataTagIntCmp k q.1 || aHasDataTagIntCmp v q.2) ys || aHasDataTagIntCmpMap rest ys\n",
+            "end\n",
             "@[simp] def aEqual (a b : AVal) : AVal :=\n",
-            "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b) else aBool (aValEq a b)\n",
-            "@[simp] def aCaseHit (sc : AVal) (ks : List AVal) : AVal := aBool (ks.any (fun k => aValEq sc k))\n\n",
+            "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b)\n",
+            "  else if aHasDataTagIntCmp a b then aUnmodelled \"equal-data-tag\" (AVal.pair a b)\n",
+            "  else aBool (aValEq a b)\n",
+            "@[simp] def aCaseHit (sc : AVal) : List AVal -> AVal\n",
+            "  | [] => AVal.nil\n",
+            "  | k :: rest =>\n",
+            "    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled \"case-opaque\" (AVal.pair sc k)\n",
+            "    else if aValEq sc k then aTrue\n",
+            "    else aCaseHit sc rest\n",
+            "@[simp] def aPatEq (a b : AVal) : Option Bool :=\n",
+            "  if aHasNaN a || aHasNaN b || aHasDataTagIntCmp a b then none else some (aValEq a b)\n",
+            "@[simp] def aPatAnd : Option Bool -> Option Bool -> Option Bool\n",
+            "  | some false, _ => some false\n",
+            "  | some true, b => b\n",
+            "  | none, some false => some false\n",
+            "  | none, _ => none\n",
+            "@[simp] def aPatOr : Option Bool -> Option Bool -> Option Bool\n",
+            "  | some true, _ => some true\n",
+            "  | some false, b => b\n",
+            "  | none, _ => none\n",
+            "-- Selects a `match` arm from its pattern test: a decided test picks the arm or the fallthrough outright, while\n",
+            "-- an undecidable (none) test yields the kernel-opaque marker u, so BOTH the arm body and the fallthrough stay\n",
+            "-- live under `if aTruth ...` and neither side's free variables can be discarded by the model.\n",
+            "@[simp] def aPatTake : Option Bool -> AVal -> AVal\n",
+            "  | some true, _ => aTrue\n",
+            "  | some false, _ => AVal.nil\n",
+            "  | none, u => u\n\n",
             "@[simp] def aCons (h t : AVal) : AVal := AVal.pair h t\n",
             "@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil\n",
             "@[simp] def aListHeadOr : AVal -> AVal -> AVal | AVal.pair h _, _ => h | AVal.nil, d => d | _, _ => AVal.err \"list-head-or\"\n",
@@ -5563,6 +5617,11 @@ pub fn xal_emit_prelude_body() -> Val {
             "  match aVecRaw v i with\n",
             "  | AVal.err _ => aUnmodelled \"vec-ref-err\" (AVal.pair v i)\n",
             "  | x => x\n",
+            "@[simp] def aPatDataTag (sv : AVal) (tag : String) : Option Bool :=\n",
+            "  match aVecRaw sv (AVal.int 0) with\n",
+            "  | AVal.err t => if aIsDataTagStr t then some (decide (t = tag)) else some false\n",
+            "  | AVal.int _ => none\n",
+            "  | _ => some false\n",
             "@[simp] def aVecGetOr (v i d : AVal) : AVal :=\n",
             "  match v, i with\n",
             "  | AVal.err _, _ => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n",
@@ -6107,7 +6166,7 @@ pub fn xal_emit_prelude_exports() -> Val {
             "aFxSub aFxMul aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit ",
             "aFxShrLit aLt aGt aLe aGe aNumEq aFxLt aFxGt aFxLe aFxGe ",
             "aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq ",
-            "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aEqual aCaseHit aCons ",
+            "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aIsDataTagStr aHasDataTagIntCmp aHasDataTagIntCmpList aHasDataTagIntCmpMap aEqual aCaseHit aPatEq aPatAnd aPatOr aPatTake aPatDataTag aCons ",
             "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot ",
             "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP ",
             "aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList ",
@@ -6391,34 +6450,41 @@ pub fn xal_aval_pat_vec_conds(pats: Val, sv: Val, idx: Val, vmap: Val, smap: Val
     }
 }
 
-/// Disjunctively combines per-alternative Lean boolean predicates for an `(or ...)` match pattern.
+/// Combines a non-empty list of Lean `Option Bool` pattern-condition expressions using `aPatAnd`.
+pub fn xal_aval_join_pat_conds(conds: Val) -> Val {
+    xal_fold_left("aPatAnd", tail(conds), head(conds))
+}
+
+/// Disjunctively combines per-alternative Lean `Option Bool` predicates for an `(or ...)` match pattern.
 pub fn xal_aval_or_conds(alts: Val, sv: Val, vmap: Val, smap: Val, acc: Val) -> Val {
     if alts.is_none() {
         reverse(acc)
     } else {
         let cs = reverse(xal_aval_pat_conds(head(alts), sv, vmap, smap, None));
-        let cstr = (if cs.is_none() { "true" } else { concat("(", xal_join(cs, " && "), ")") });
+        let cstr = (if cs.is_none() { "(some true)" } else { xal_aval_join_pat_conds(cs) });
         xal_aval_or_conds(tail(alts), sv, vmap, smap, cons(cstr, acc))
     }
 }
 
-/// Compiles an Alien `match` pattern into Lean `Bool` predicates over the scrutinee (using `aVecRaw` for ADT tags).
+/// Compiles an Alien `match` pattern into Lean `Option Bool` predicates over the scrutinee (`none` means opaque/unmodelled).
 pub fn xal_aval_pat_conds(pat: Val, sv: Val, vmap: Val, smap: Val, acc: Val) -> Val {
     if pat.is_none() {
-        cons(concat("decide (", sv, " = AVal.nil)"), acc)
+        cons(concat("(some (decide (", sv, " = AVal.nil)))"), acc)
     } else if al_eq(pat, true) {
-        cons(concat("decide (", sv, " = aTrue)"), acc)
+        cons(concat("(some (decide (", sv, " = aTrue)))"), acc)
     } else if (numberp(pat) || stringp(pat)) {
-        cons(concat("decide (", sv, " = ", xal_emit_datum(pat), ")"), acc)
+        cons(concat("(some (decide (", sv, " = ", xal_emit_datum(pat), ")))"), acc)
+    } else if vecp(pat) {
+        cons(concat("(aPatEq ", sv, " ", xal_emit_datum(pat), ")"), acc)
     } else if symbolp(pat) {
         if al_eq(pat, sym("_")) {
             acc
         } else if ((!vmap.is_none()) && vmap.contains_key(pat) && (al_at(vmap.get(pat), 2)).is_none()) {
             let vi = vmap.get(pat);
             let tag = xal_data_tag(al_at(vi, 0), al_at(vi, 1));
-            let c0 = concat("aTruth (aVecP ", sv, ")");
-            let c1 = concat("decide (aVecLen ", sv, " = AVal.int 1)");
-            let c2 = concat("decide (aVecRaw ", sv, " (AVal.int 0) = AVal.err ", xal_lean_str(tag), ")");
+            let c0 = concat("(some (aTruth (aVecP ", sv, ")))");
+            let c1 = concat("(some (decide (aVecLen ", sv, " = AVal.int 1)))");
+            let c2 = concat("(aPatDataTag ", sv, " ", xal_lean_str(tag), ")");
             cons(c2, cons(c1, cons(c0, acc)))
         } else {
             acc
@@ -6427,55 +6493,57 @@ pub fn xal_aval_pat_conds(pat: Val, sv: Val, vmap: Val, smap: Val, acc: Val) -> 
         let hd = head(pat);
         let args = tail(pat);
         if (al_eq(hd, sym("quote")) && (xal_proper_list_len(args) == 1)) {
-            cons(concat("decide (", sv, " = ", xal_emit_datum(head(args)), ")"), acc)
+            cons(concat("(aPatEq ", sv, " ", xal_emit_datum(head(args)), ")"), acc)
+        } else if al_eq(hd, sym("__xa_vec_lit")) {
+            cons(concat("(aPatEq ", sv, " ", xal_emit_datum(pat), ")"), acc)
         } else if al_eq(hd, sym("or")) {
             if args.is_none() {
-                cons("false", acc)
+                cons("(some false)", acc)
             } else {
                 let aconds = xal_aval_or_conds(args, sv, vmap, smap, None);
-                cons(concat("(", xal_join(aconds, " || "), ")"), acc)
+                cons(xal_fold_left("aPatOr", tail(aconds), head(aconds)), acc)
             }
         } else if al_eq(hd, sym("list")) {
             xal_aval_pat_conds(xal_desugar_list_pat(args), sv, vmap, smap, acc)
         } else if (al_eq(hd, sym("cons")) && (xal_proper_list_len(args) == 2)) {
             let __th_1 = acc;
-            let __th_2 = cons(concat("aTruth (aPairp ", sv, ")"), __th_1);
+            let __th_2 = cons(concat("(some (aTruth (aPairp ", sv, ")))"), __th_1);
             let __th_3 = xal_aval_pat_conds(nth(0, args), concat("(aCar ", sv, ")"), vmap, smap, __th_2);
             xal_aval_pat_conds(nth(1, args), concat("(aCdr ", sv, ")"), vmap, smap, __th_3)
         } else if al_eq(hd, sym("vec")) {
             let k = xal_proper_list_len(args);
             let acc1 = cons(
-                concat("decide (aVecLen ", sv, " = AVal.int ", k.to_string(), ")"),
-                cons(concat("aTruth (aVecP ", sv, ")"), acc)
+                concat("(some (decide (aVecLen ", sv, " = AVal.int ", k.to_string(), ")))"),
+                cons(concat("(some (aTruth (aVecP ", sv, ")))"), acc)
             );
             xal_aval_pat_vec_conds(args, sv, 0, vmap, smap, acc1)
         } else if ((!vmap.is_none()) && vmap.contains_key(hd)) {
             let vi = vmap.get(hd);
             let k = xal_proper_list_len(al_at(vi, 2));
             if (!(xal_proper_list_len(args) == k)) {
-                cons("false", acc)
+                cons("(some false)", acc)
             } else {
                 let tag = xal_data_tag(al_at(vi, 0), al_at(vi, 1));
-                let c0 = concat("aTruth (aVecP ", sv, ")");
-                let c1 = concat("decide (aVecLen ", sv, " = AVal.int ", (al_wrap((k + 1))).to_string(), ")");
-                let c2 = concat("decide (aVecRaw ", sv, " (AVal.int 0) = AVal.err ", xal_lean_str(tag), ")");
+                let c0 = concat("(some (aTruth (aVecP ", sv, ")))");
+                let c1 = concat("(some (decide (aVecLen ", sv, " = AVal.int ", (al_wrap((k + 1))).to_string(), ")))");
+                let c2 = concat("(aPatDataTag ", sv, " ", xal_lean_str(tag), ")");
                 xal_aval_pat_vec_conds(args, sv, 1, vmap, smap, cons(c2, cons(c1, cons(c0, acc))))
             }
         } else if ((!smap.is_none()) && smap.contains_key(hd)) {
             let sr = smap.get(hd);
             let k = xal_proper_list_len(al_at(sr, 1));
             if (!(xal_proper_list_len(args) == k)) {
-                cons("false", acc)
+                cons("(some false)", acc)
             } else {
                 let gpred = xal_struct_guard_pred(hd, sr);
-                let c0 = concat("(", gpred, " ", sv, ")");
+                let c0 = concat("(some (", gpred, " ", sv, "))");
                 xal_aval_pat_vec_conds(args, sv, 1, vmap, smap, cons(c0, acc))
             }
         } else {
-            cons("false", acc)
+            cons("(some false)", acc)
         }
     } else {
-        cons("false", acc)
+        cons("(some false)", acc)
     }
 }
 
@@ -6626,6 +6694,45 @@ pub fn xal_or_pat_flat_alts(pats: Val, acc: Val) -> Val {
     }
 }
 
+/// One masked 32-bit FNV-1a mixing step; the mask keeps every intermediate inside the 61-bit fixnum range.
+pub fn xal_digest_step(h: Val, b: Val, p: Val) -> Val {
+    (al_wrap(((h ^ b) * p)) & 4294967295)
+}
+
+/// Folds every byte of `s` into four independent 32-bit lanes (distinct primes) so unrelated emitted text
+/// practically never shares a digest.
+pub fn xal_digest_bytes(s: Val, i: Val, n: Val, h0: Val, h1: Val, h2: Val, h3: Val) -> Val {
+    if (i >= n) {
+        vec![h0, h1, h2, h3]
+    } else {
+        let b = al_at(s, i);
+        xal_digest_bytes(s, al_wrap((i + 1)), n, xal_digest_step(h0, b, 16777619), xal_digest_step(h1, b, 16777639), xal_digest_step(h2, b, 16777213), xal_digest_step(h3, b, 16777259))
+    }
+}
+
+/// Digests one match arm's condition, body and fallthrough text into a short decimal tag; the three byte lengths
+/// are carried in the tag so no other fragment triple can re-associate into the same digest input.
+pub fn xal_arm_digest(cstr: Val, bstr: Val, rstr: Val) -> Val {
+    let h0 = xal_digest_bytes(cstr, 0, cstr.len(), 2166136261, 2166136287, 2166136243, 2166136301);
+    let h1 = xal_digest_bytes(bstr, 0, bstr.len(), al_at(h0, 0), al_at(h0, 1), al_at(h0, 2), al_at(h0, 3));
+    let h2 = xal_digest_bytes(rstr, 0, rstr.len(), al_at(h1, 0), al_at(h1, 1), al_at(h1, 2), al_at(h1, 3));
+    concat(cstr.len().to_string(), "-", bstr.len().to_string(), "-", rstr.len().to_string(), "-", (al_at(h2, 0)).to_string(), "-", (al_at(h2, 1)).to_string(), "-", (al_at(h2, 2)).to_string(), "-", (al_at(h2, 3)).to_string())
+}
+
+/// Builds one Lean `match` arm test: a decided pattern result picks the arm body or the fallthrough outright, while an
+/// undecidable (`none`) result keeps BOTH branches live behind the kernel-opaque `aUnmodelled` marker. Collapsing the
+/// `none` case to the marker alone would discard every free variable of the arm body, guard and fallthrough, letting
+/// the kernel prove unrelated calls equal. `dstr` is the fallthrough text folded into the digest (the emitted `rstr`
+/// may be a thunk call), so arms differing only in body or fallthrough never share one opaque condition.
+pub fn xal_match_pat_test_as(cstr: Val, bstr: Val, dstr: Val, rstr: Val) -> Val {
+    concat("(if aTruth (aPatTake ", cstr, " (aUnmodelled \"match:", xal_arm_digest(cstr, bstr, dstr), "\" __xal_m)) then ", bstr, " else ", rstr, ")")
+}
+
+/// Emits an arm test whose fallthrough text is also the digested fallthrough.
+pub fn xal_match_pat_test(cstr: Val, bstr: Val, rstr: Val) -> Val {
+    xal_match_pat_test_as(cstr, bstr, rstr, rstr)
+}
+
 /// Lowers the alternatives of a guarded `(or ...)` clause (F2): a failed pattern tries the next alternative, but the
 /// guard runs once, for the first matching alternative, and on failure calls `__xal_ofall` (the clauses after the
 /// whole `or` clause) exactly like the runtime, instead of retrying the guard on later alternatives.
@@ -6653,7 +6760,9 @@ pub fn xal_emit_or_guard_alts(alts: Val, guard: Val, body: Val, nf: Val, int_var
         if conds.is_none() {
             arm
         } else {
-            concat("(if (", xal_join(conds, " && "), ") then ", arm, " else ", xal_emit_or_guard_alts(tail(alts), guard, body, nf, int_vars, tenv, bvars), ")")
+            let cstr = xal_aval_join_pat_conds(conds);
+            let rstr = xal_emit_or_guard_alts(tail(alts), guard, body, nf, int_vars, tenv, bvars);
+            xal_match_pat_test(cstr, arm, rstr)
         }
     }
 }
@@ -6788,14 +6897,19 @@ pub fn xal_emit_match_clauses(clauses: Val, nf: Val, int_vars: Val, tenv: Val, b
                     concat("(let __xal_fall := fun (_ : Unit) => ", next_str, "; ", if conds.is_none() {
                         gbody
                     } else {
-                        concat("if (", xal_join(conds, " && "), ") then ", gbody, " else __xal_fall ()")
+                        {
+                            let cstr = xal_aval_join_pat_conds(conds);
+                            xal_match_pat_test_as(cstr, gbody, next_str, "__xal_fall ()")
+                        }
                     }, ")")
                 } else {
                     let bstr = xal_aval_wrap_binds_rev(rbnds, raw_bstr);
                     if conds.is_none() {
                         bstr
                     } else {
-                        concat("(if (", xal_join(conds, " && "), ") then ", bstr, " else ", xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt), ")")
+                        let cstr = xal_aval_join_pat_conds(conds);
+                        let rstr = xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt);
+                        xal_match_pat_test(cstr, bstr, rstr)
                     }
                 }
             }
@@ -6988,7 +7102,13 @@ pub fn xal_aval_type_pred_fn(ty: Val, tenv: Val) -> Val {
         } else if (s == "map") {
             "aIsMap"
         } else if (s == "struct") {
-            xal_aval_type_pred_fn(head(args), tenv)
+            let nm = (if pairp(args) { head(args) } else { None });
+            if (symbolp(nm) &&
+                (((!smap.is_none()) && smap.contains_key(nm)) || ((!dmap.is_none()) && dmap.contains_key(nm)))) {
+                xal_aval_type_pred_fn(nm, tenv)
+            } else {
+                None
+            }
         } else if ((!smap.is_none()) && smap.contains_key(hd)) {
             xal_struct_guard_pred(hd, smap.get(hd))
         } else if ((!dmap.is_none()) && dmap.contains_key(hd)) {
@@ -7015,7 +7135,7 @@ pub fn xal_aval_wrap_val_guard(ty: Val, val_expr: Val, body_expr: Val, tenv: Val
     let tps = (if ((!tenv.is_none()) && (tenv.len() >= 5)) { al_at(tenv, 4) } else { None });
     let u = xal_unwrap_opt_type(ty, None);
     let is_opt = head(u);
-    let inner = xal_unwrap_struct_type(tail(u));
+    let inner = xal_unwrap_struct_type(tail(u), tenv);
     let unm_fn = (if al_truthy(is_opt) { "aGuardOptUnmodelled" } else { "aGuardUnmodelled" });
     if inner.is_none() {
         body_expr
@@ -7049,7 +7169,7 @@ pub fn xal_aval_wrap_val_guard(ty: Val, val_expr: Val, body_expr: Val, tenv: Val
         let hd = head(inner);
         let args = tail(inner);
         let s = xal_unbang_type_str(head(inner));
-        if (s == "values") {
+        if ((s == "values") || (s == "struct")) {
             body_expr
         } else if (s == "tuple") {
             let n = xal_proper_list_len(args);
@@ -11863,7 +11983,22 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                                     } else {
                                         ((!al_truthy(from_or)) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data")))))
                                     };
-                                    let prev_all_syn = (if (!acc.is_none()) { xal_match_cov_complete_p(bk, syn_ctors, syn_wild, tenv) } else { None });
+                                    let prev_all_syn = if (!acc.is_none()) {
+                                        al_or(
+                                            xal_match_cov_complete_p(bk, syn_ctors, syn_wild, tenv),
+                                            || if pairp(bk) {
+                                                if al_truthy(xaln_tag_p(bk, sym("data"))) {
+                                                    xal_adt_pats_exhaustive_p(head(tail(bk)), reverse(ung_pats), tenv)
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        )
+                                    } else {
+                                        None
+                                    };
                                     if al_truthy(prev_all_syn) {
                                         cons(kres, concat("(match ", scrut_str, " with ", xal_join(reverse(acc), " "), ")"))
                                     } else if ((!cv.is_none()) && syn_ctors.contains_key(cv)) {
@@ -11922,7 +12057,25 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                             let sc2 = (if cv.is_none() { seen_ctors } else { map_put(seen_ctors, cv, true) });
                             let syc2 = (if cv.is_none() { syn_ctors } else { map_put(syn_ctors, cv, true) });
                             let su2 = (if cv.is_none() { seen_ung } else { cons(cons(cv, item), seen_ung) });
-                            xal_typed_match_clauses_with(tail(clauses), scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (if al_truthy(cov_wild) { cov_wild } else { is_wild_cov }), syc2, (if al_truthy(syn_wild) { syn_wild } else { is_wild_cov }), cons(pat, ung_pats))
+                            let prev_all_syn = if (!acc.is_none()) {
+                                al_or(
+                                    xal_match_cov_complete_p(bk, syn_ctors, syn_wild, tenv),
+                                    || if pairp(bk) {
+                                        if al_truthy(xaln_tag_p(bk, sym("data"))) {
+                                            xal_adt_pats_exhaustive_p(head(tail(bk)), reverse(ung_pats), tenv)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                )
+                            } else {
+                                None
+                            };
+                            let dup_ctor = ((!cv.is_none()) && syn_ctors.contains_key(cv));
+                            let acc2 = (if (al_truthy(prev_all_syn) || al_truthy(dup_ctor)) { acc } else { cons(arm, acc) });
+                            xal_typed_match_clauses_with(tail(clauses), scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, acc2, sc2, su2, (if al_truthy(cov_wild) { cov_wild } else { is_wild_cov }), syc2, (if al_truthy(syn_wild) { syn_wild } else { is_wild_cov }), cons(pat, ung_pats))
                         }
                     })
                 }
@@ -14830,6 +14983,78 @@ pub fn xal_pat_bool_lit_p(pat: Val) -> Val {
     }
 }
 
+/// Structural pattern heads the AVal model lowers itself; they are never ADT constructors, so an unknown-head
+/// check must not flag them.
+pub fn xal_pat_builtin_head_p(hd: Val) -> Val {
+    (
+        al_eq(hd, sym("quote")) ||
+        (
+            al_eq(hd, sym("__xa_vec_lit")) ||
+            (
+                al_eq(hd, sym("or")) ||
+                (al_eq(hd, sym("list")) || (al_eq(hd, sym("cons")) || al_eq(hd, sym("vec"))))
+            )
+        )
+    )
+}
+
+/// Validates one `match` pattern head against the declared `data` constructor table (existence and field arity),
+/// mirroring the macro expander so a source the Alien compiler refuses cannot be extracted at all.
+pub fn xal_check_one_adt_pat(pat: Val, has_adt: Val, vmap: Val, smap: Val) -> Val {
+    if vmap.is_none() {
+        cons(true, None)
+    } else if (symbolp(pat) &&
+        (!pat.is_none()) &&
+        (!(al_eq(pat, true))) &&
+        (!(al_eq(pat, sym("_")))) &&
+        (!(al_eq(pat, sym("else")))) &&
+        vmap.contains_key(pat) &&
+        (!(al_at(vmap.get(pat), 2)).is_none())) {
+        cons(
+            None,
+            concat("Lean verify error: match variant ", pat.to_string(), " expects ", (xal_proper_list_len(al_at(vmap.get(pat), 2))).to_string(), " fields, got 0")
+        )
+    } else if (pairp(pat) &&
+        al_truthy(xal_proper_list_p(pat)) &&
+        symbolp(head(pat)) &&
+        vmap.contains_key(head(pat))) {
+        let k = xal_proper_list_len(al_at(vmap.get(head(pat)), 2));
+        let got = xal_proper_list_len(tail(pat));
+        if (got == k) {
+            cons(true, None)
+        } else {
+            cons(
+                None,
+                concat("Lean verify error: match variant ", head(pat).to_string(), " expects ", k.to_string(), " fields, got ", got.to_string())
+            )
+        }
+    } else if (al_truthy(has_adt) &&
+        pairp(pat) &&
+        al_truthy(xal_proper_list_p(pat)) &&
+        symbolp(head(pat)) &&
+        (!al_truthy(xal_pat_builtin_head_p(head(pat)))) &&
+        (smap.is_none() || (!smap.contains_key(head(pat))))) {
+        cons(None, concat("Lean verify error: unknown match constructor ", head(pat).to_string()))
+    } else {
+        cons(true, None)
+    }
+}
+
+/// Audits every expanded `match` arm, including arms earlier clauses already make unreachable, so a malformed or
+/// wrong-arity constructor pattern fails closed instead of being silently dropped from the emitted Lean match.
+pub fn xal_check_adt_pat_wf(items: Val, has_adt: Val, vmap: Val, smap: Val) -> Val {
+    if items.is_none() {
+        cons(true, None)
+    } else {
+        let r = xal_check_one_adt_pat(al_at(head(items), 0), has_adt, vmap, smap);
+        if head(r).is_none() {
+            r
+        } else {
+            xal_check_adt_pat_wf(tail(items), has_adt, vmap, smap)
+        }
+    }
+}
+
 /// Identifies the parent `data` type name if a pattern matches a declared ADT constructor.
 pub fn xal_pat_adt_type(pat: Val, vmap: Val) -> Val {
     if (symbolp(pat) &&
@@ -15195,7 +15420,8 @@ pub fn xal_check_match_dups_loop(stk: Val, tenv: Val) -> Val {
                 if head(er).is_none() {
                     cons(None, "Lean verify error: malformed match clause")
                 } else {
-                    xal_let_ok((exr(xal_match_exhaust_step(tail(er), xal_match_has_adt_p(cls, vmap), None, None, None, None, None, None, None, HashMap::new(), None, true, tenv)))(), {
+                    let hadt = xal_match_has_adt_p(cls, vmap);
+                    xal_let_ok((wfr(xal_check_adt_pat_wf(tail(er), hadt, vmap, smap)))(exr(xal_match_exhaust_step(tail(er), hadt, None, None, None, None, None, None, None, HashMap::new(), None, true, tenv))), {
                         let stk1 = cons(head(tail(expr)), rem);
                         xal_let_ok((cr(xal_check_match_dups_clauses(cls, vmap, smap, stk1, tenv)))(), xal_check_match_dups_loop(cr, tenv))
                     })
@@ -15293,22 +15519,24 @@ pub fn xal_check_struct_op_names(sn: Val, fields: Val, seen_top: Val) -> Val {
     }
 }
 
-/// Checks that all ADT constructor names and their field names stay collision-free after Lean sanitization.
-pub fn xal_check_variants_sanitized(tname: Val, vs: Val, seen_vars: Val) -> Val {
+/// Checks that all ADT constructor names and their field names stay collision-free after Lean sanitization,
+/// registering each variant name in `seen-top` so collisions with `def` or struct ops fail closed.
+pub fn xal_check_variants_sanitized(tname: Val, vs: Val, seen_vars: Val, seen_top: Val) -> Val {
     if vs.is_none() {
-        cons(true, seen_vars)
+        vec![true, seen_vars, seen_top]
     } else {
         let v = head(vs);
         let vn = al_at(v, 0);
         let lv = xal_lean_variant_ident(vn);
         if seen_vars.contains_key(lv) {
             let prev = seen_vars.get(lv);
-            cons(
+            vec![
                 None,
-                concat("Lean identifier collision for data variant '", vn.to_string(), "' -> '", lv, "' (conflicts with '", tail(prev).to_string(), "' in ", head(prev).to_string(), ")")
-            )
+                concat("Lean identifier collision for data variant '", vn.to_string(), "' -> '", lv, "' (conflicts with '", tail(prev).to_string(), "' in ", head(prev).to_string(), ")"),
+                None
+            ]
         } else {
-            xal_let_ok((fr(xal_check_unique_sanitized_syms(al_at(v, 1), HashMap::new(), concat("variant ", vn.to_string(), " field"))))(), xal_check_variants_sanitized(tname, tail(vs), map_put(seen_vars, lv, cons(tname, vn))))
+            xal_let_ok_or(xal_fail_vec3, (_fr(xal_check_unique_sanitized_syms(al_at(v, 1), HashMap::new(), concat("variant ", vn.to_string(), " field"))))(top1(xal_reg_top_name(lv, concat("data variant ", vn.to_string(), " of ", tname.to_string()), seen_top, None))), xal_check_variants_sanitized(tname, tail(vs), map_put(seen_vars, lv, cons(tname, vn)), top1))
         }
     }
 }
@@ -15329,7 +15557,12 @@ pub fn xal_check_tdecls_collisions(tdecls: Val, seen_types: Val, seen_vars: Val,
             let st1 = map_put(seen_types, lt, tn);
             let top1 = map_put(seen_top, lt, concat("type ", tn.to_string()));
             if al_eq(kind, sym("data")) {
-                xal_let_ok_or(xal_fail_vec3, (vr(xal_check_variants_sanitized(tn, al_at(rec, 1), seen_vars)))(), xal_check_tdecls_collisions(tail(tdecls), st1, vr, top1))
+                let vr = xal_check_variants_sanitized(tn, al_at(rec, 1), seen_vars, top1);
+                if (al_at(vr, 0)).is_none() {
+                    vr
+                } else {
+                    xal_check_tdecls_collisions(tail(tdecls), st1, al_at(vr, 1), al_at(vr, 2))
+                }
             } else {
                 let fields = al_at(rec, 1);
                 xal_let_ok_or(xal_fail_vec3, (fr(xal_check_unique_sanitized_syms(fields, HashMap::new(), concat("struct ", tn.to_string(), " field"))))(), {
@@ -17031,7 +17264,14 @@ pub fn xal_mod_type_expr_p_with(expr: Val, env: Val, allow_bang: Val, in_arg: Va
                 if symbolp(head(args)) {
                     if (!head(args).is_none()) {
                         if (!(al_eq(head(args), true))) {
-                            xal_mod_type_expr_p_with(head(args), env, None, true)
+                            if (!al_truthy(xal_known_type_sym_p(head(args)))) {
+                                {
+                                    let ar = xal_mod_type_arity_sym(head(args), env);
+                                    ((!ar.is_none()) && (ar == 0))
+                                }
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -18685,7 +18925,7 @@ pub fn xal_mnorm_match_form(e: Val) -> Val {
 }
 
 /// Explicit-stack rewriter applying `xal-mnorm-match-form` to every `match`/`recv-match` in an expression tree;
-/// quoted data is left untouched. Returns `(t . expr)` or `(nil . err)`.
+/// quoted data and `case` clause key datum lists are left untouched. Returns `(t . expr)` or `(nil . err)`.
 pub fn xal_mnorm_eval(e: Val, kstk: Val) -> Val {
     if ((!pairp(e)) ||
         (!al_truthy(xal_proper_list_p(e))) ||
@@ -18693,6 +18933,8 @@ pub fn xal_mnorm_eval(e: Val, kstk: Val) -> Val {
         al_eq(head(e), sym("__xa_vec_lit")) ||
         al_eq(head(e), sym("quasiquote"))) {
         xal_mnorm_cont(cons(true, e), kstk)
+    } else if (al_eq(head(e), sym("case")) && pairp(tail(e))) {
+        xal_mnorm_eval(head(tail(e)), cons(vec![vec![head(e)], tail(tail(e)), true], kstk))
     } else {
         let r = if (al_eq(head(e), sym("match")) || al_eq(head(e), sym("recv-match"))) {
             xal_mnorm_match_form(e)
@@ -18702,12 +18944,12 @@ pub fn xal_mnorm_eval(e: Val, kstk: Val) -> Val {
         if head(r).is_none() {
             r
         } else {
-            xal_mnorm_eval(head(tail(r)), cons(vec![None, tail(tail(r))], kstk))
+            xal_mnorm_eval(head(tail(r)), cons(vec![None, tail(tail(r)), None], kstk))
         }
     }
 }
 
-/// Continuation step of `xal-mnorm-eval` rebuilding normalized lists bottom-up.
+/// Continuation step of `xal-mnorm-eval` rebuilding normalized lists bottom-up while keeping `case` key datums verbatim.
 pub fn xal_mnorm_cont(res: Val, kstk: Val) -> Val {
     if head(res).is_none() {
         res
@@ -18717,10 +18959,19 @@ pub fn xal_mnorm_cont(res: Val, kstk: Val) -> Val {
         let fr = head(kstk);
         let done = cons(tail(res), al_at(fr, 0));
         let todo = al_at(fr, 1);
+        let is_case = al_at(fr, 2);
         if todo.is_none() {
             xal_mnorm_cont(cons(true, reverse(done)), tail(kstk))
+        } else if al_truthy(is_case) {
+            let cl = head(todo);
+            let rem = tail(todo);
+            if (pairp(cl) && al_truthy(xal_proper_list_p(cl)) && pairp(tail(cl))) {
+                xal_mnorm_eval(head(tail(cl)), cons(vec![vec![head(cl)], tail(tail(cl)), None], cons(vec![done, rem, true], tail(kstk))))
+            } else {
+                xal_mnorm_cont(cons(true, cl), cons(vec![done, rem, true], tail(kstk)))
+            }
         } else {
-            xal_mnorm_eval(head(todo), cons(vec![done, tail(todo)], tail(kstk)))
+            xal_mnorm_eval(head(todo), cons(vec![done, tail(todo), None], tail(kstk)))
         }
     }
 }
@@ -22015,6 +22266,200 @@ pub fn xal_st_finish_r6(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, us
     }
 }
 
+/// Positive Alien source for the Wave-8 soundness and codegen suite covering all 7 fixes.
+pub fn xal_st_w8_pos_src() -> Val {
+    concat("(struct RPtW8 (x i64) (y i64))\n", "(def raw-q-direct (p) (match p ('#(__struct_rptw8 1 2) 'hit) (_ 'miss)))\n", "(def raw-q-nested (p) (match (list p) ('(#(__struct_rptw8 1 2)) 'hit) (_ 'miss)))\n", "(def raw-vl-match (p) (match p (#(__struct_rptw8 1 2) 'hit) (_ 'miss)))\n", "(def veclit-match (x) (match x (#(1 2) 'hit) (_ 'miss)))\n", "(def struct-wrap-ok ((p (struct RPtW8))) -> i64 (rptw8-x p))\n", "(def case-mnorm-ok (x) (case x ((match y (else 1)) 'hit) (else 'miss)))\n", "(def case-mnorm-body (x z) (case x ((match y (else 1)) (match z (else 'body-hit))) (else 'miss)))\n", "(data W8Opt (W8None) (W8Some (v i64)))\n", "(data W8Alt (W8AltNone))\n", "(data W8Col (W8Red) (W8Green) (W8Blue))\n", "(def w8-exhaustive-wild ((x W8Opt)) -> i64\n", "  (ensures (= result 1))\n", "  (match x ((W8None) 1) ((W8Some v) 1) (_ 999)))\n", "(def w8-col-wild ((c W8Col)) -> i64\n", "  (ensures (and (>= result 1) (<= result 3)))\n", "  (match c ((W8Red) 1) ((W8Green) 2) ((W8Blue) 3) (_ 999)))\n", "(def w8-dup-ctor ((x W8Opt)) -> i64\n", "  (ensures (or (= result 1) (= result 3)))\n", "  (match x ((W8None) 1) ((W8None) 2) ((W8Some v) 3)))\n", "(def w8-guarded-fall ((x W8Opt)) -> i64\n", "  (ensures (and (>= result 1) (<= result 3)))\n", "  (match x ((W8None) 1) ((W8Some v) :when (> v 0) 2) (_ 3)))\n", "(def w8-param-fall (x y) (match x ((W8None) 1) (_ y)))\n", "(def w8-guard-param-fall (x y) (match x ((W8Some v) :when (> v 0) v) (_ y)))\n", "(law true-w8-raw-quote () (raw-q-direct (make-rptw8 1 2)) 'hit)\n", "(law true-w8-raw-nested () (raw-q-nested (make-rptw8 1 2)) 'hit)\n", "(law true-w8-raw-veclit () (raw-vl-match (make-rptw8 1 2)) 'hit)\n", "(law true-w8-veclit () (veclit-match (vec 1 2)) 'hit)\n", "(law true-w8-struct-wrap () (struct-wrap-ok (make-rptw8 7 8)) 7)\n", "(law true-w8-case-hit () (case-mnorm-ok '(else 1)) 'hit)\n", "(law true-w8-case-miss () (case-mnorm-ok '(_ 1)) 'miss)\n", "(law true-w8-case-body () (case-mnorm-body '(else 1) 42) 'body-hit)\n", "(law true-w8-adt-eq-same () (equal (W8None) (W8None)) t)\n", "(law true-w8-adt-eq-diff-arity () (equal (W8None) (W8Some 1)) nil)\n", "(law true-w8-adt-eq-diff-tag () (equal (W8None) (W8AltNone)) nil)\n", "(law true-w8-adt-eq-nonint () (equal (W8None) (vec 'not-an-int)) nil)\n", "(law true-w8-adt-match-some () (match (W8Some 7) ((W8None) 0) ((W8Some v) v) (_ -1)) 7)\n", "(law true-w8-adt-match-diff () (match (W8AltNone) ((W8None) 1) (_ 0)) 0)\n", "(law true-w8-adt-match-sym () (match (vec 'not-an-int) ((W8None) 1) (_ 0)) 0)\n", "(law true-w8-param-hit () (w8-param-fall (W8None) 9) 1)\n", "(law true-w8-param-fall () (w8-param-fall (W8Some 3) 9) 9)\n", "(law true-w8-guard-param-hit () (w8-guard-param-fall (W8Some 3) 9) 3)\n", "(law true-w8-guard-param-fall () (w8-guard-param-fall (W8Some 0) 9) 9)\n", "(law true-w8-guard-param-miss () (w8-guard-param-fall (W8None) 9) 9)\n")
+}
+
+/// Extraction-time negative cases for Wave-8 fixes (non-struct `(struct T)` and `data` variant collisions).
+pub fn xal_st_w8_extract_negs() -> Val {
+    vec![
+        "(def f ((x (struct i64))) -> i64 1)",
+        "(def g (x) -> (struct i64) x)",
+        "(def h (x) ((lambda ((y (struct i64))) 1) x))",
+        "(def h (x) (let (((y (struct str)) x)) 1))",
+        "(def h ((x (? (struct i64)))) -> i64 1)",
+        "(def h ((x (struct UndeclaredStruct))) -> i64 1)",
+        "(type MyI i64) (def h ((x (struct MyI))) -> i64 1)",
+        "(data D (foo (x i64))) (def foo (x) (+ x 1))",
+        "(def foo (x) (+ x 1)) (data D (foo (x i64)))",
+        "(data D (foo-bar (x i64))) (def foo_bar (x) (+ x 1))",
+        "(struct Pt (x i64)) (data D (make-pt (x i64)))",
+        "(data D (pt-x (x i64))) (struct Pt (x i64))",
+        "(data W8Opt (W8None) (W8Some (v i64))) (def e1 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((NotACtor q) 3)))",
+        "(data W8Opt (W8None) (W8Some (v i64))) (def e3 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((W8Some a b c) 3)))"
+    ]
+}
+
+/// Wave-8 bogus laws that live Lean 4.36.0 must refute (rawStruct quote, `#(...)` pat, `case` mnorm, ADT tag forgery,
+/// and opaque-pattern arms that must never collapse away the arm body, guard or fallthrough free variables).
+pub fn xal_st_w8_kernel_negs() -> Val {
+    vec![
+        "(struct RPt (x i64) (y i64)) (def f (p) (match p ('#(__struct_rpt 1 2) 'hit) (_ 'miss))) (law bogus-w8-1a () (f (make-rpt 1 2)) 'miss)",
+        "(struct RPt (x i64) (y i64)) (def g (p) (match (list p) ('(#(__struct_rpt 1 2)) 'hit) (_ 'miss))) (law bogus-w8-1b () (g (make-rpt 1 2)) 'miss)",
+        "(def h (x) (match x (#(1 2) 'hit) (_ 'miss))) (law bogus-w8-3a () (h (vec 1 2)) 'miss)",
+        "(def f (x) (case x ((match y (else 1)) 'hit) (else 'miss))) (law bogus-w8-4a () (f '(else 1)) 'miss)",
+        "(def f (x) (case x ((match y (else 1)) 'hit) (else 'miss))) (law bogus-w8-4b () (f '(_ 1)) 'hit)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5a () (equal (MyNone) (vec 5301224)) nil)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5b () (equal (MyNone) (vec 5301224)) t)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5c () (equal (vec 5301224) (MyNone)) nil)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5d () (equal (list (MyNone)) (list (vec 5301224))) nil)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5e () (equal (MySome 1) (vec 5301224 1)) nil)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5f () (match (vec 5301224) ((MyNone) 1) (_ 0)) 0)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5g () (match (vec 5301224) ((MyNone) 1) (_ 0)) 1)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5h () (match (vec 5301224) (MyNone 1) (_ 0)) 0)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5i () (match (vec 5301224 7) ((MySome v) v) (_ 0)) 0)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5j () (match (MyNone) ('#(5301224) 'hit) (_ 'miss)) 'miss)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5k () (match (MyNone) (#(5301224) 'hit) (_ 'miss)) 'miss)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5l () (case (MyNone) ((#(5301224)) 'hit) (else 'miss)) 'miss)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (match x ((MyNone) 1) (_ 0))) (def g (x) (match x ((MyNone) 1) (_ 7))) (law bogus-w8-5m () (f (vec 5301224)) (g (vec 5301224)))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (match x ((MySome v) v) (_ 0))) (def g (x) (match x ((MySome v) v) (_ 7))) (law bogus-w8-5n () (f (vec 5301224 3)) (g (vec 5301224 3)))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (case x ((#(5301224)) 'hit) (else 'a))) (def g (x) (case x ((#(5301224)) 'hit) (else 'b))) (law bogus-w8-5o () (f (MyNone)) (g (MyNone)))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (match x ('#(5301224) 'hit) (_ 'a))) (def g (x) (match x ('#(5301224) 'hit) (_ 'b))) (law bogus-w8-5p () (f (MyNone)) (g (MyNone)))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (law bogus-w8-6a () (f (vec 0) 10) (f (vec 0) 20))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (law bogus-w8-6b (y1 y2) (f (vec 0) y1) (f (vec 0) y2))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MySome v) :when (> v 0) v) (_ y))) (law bogus-w8-6c (y1 y2) (f (vec 0 5) y1) (f (vec 0 5) y2))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ('#(5301224) 'hit) (_ y))) (law bogus-w8-6d (y1 y2) (f (MyNone) y1) (f (MyNone) y2))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((or (MyNone) (MySome 1)) :when (> y 0) 1) (_ y))) (law bogus-w8-6e (y1 y2) (f (vec 0) y1) (f (vec 0) y2))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (def g (x y) (match x ((MyNone) 7) (_ y))) (law bogus-w8-6f (y) (f (vec 0) y) (g (vec 0) y))"
+    ]
+}
+
+/// Writes one Lean file per Wave-8 kernel-refutation negative into `tmp-dir` for parallel verification.
+// !caps: !fs
+pub fn xal_st_w8_prep_negs(srcs: Val, tmp_dir: Val, idx: Val, use_pre: Val, jobs: Val, keys: Val) -> Val {
+    if srcs.is_none() {
+        cons(reverse(jobs), reverse(keys))
+    } else {
+        let pr = xal_parse_lisp(head(srcs));
+        if head(pr).is_none() {
+            xal_st_w8_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
+        } else {
+            let (ok, code, _dc, _lc) = xal_translate_program_opts(tail(pr), concat("W8Neg", idx.to_string()), use_pre);
+            if ok.is_none() {
+                xal_st_w8_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
+            } else {
+                let key = concat("w8_neg_", idx.to_string());
+                let path = concat(tmp_dir, "/", key, ".lean");
+                write_file(path, code);
+                xal_st_w8_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, cons(vec![key, path], jobs), cons(cons(key, path), keys))
+            }
+        }
+    }
+}
+
+/// Prepares the Wave-8 Lean 4 soundness and codegen suite (positive file, extraction rejections, and kernel negatives).
+// !caps: !fs
+pub fn xal_st_prep_w8(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
+    if lean_bin.is_none() {
+        vec![sym("skip")]
+    } else {
+        let ex_rej = xal_st_all_rejected_p(xal_st_w8_extract_negs());
+        let pres = xal_parse_lisp(xal_st_w8_pos_src());
+        if head(pres).is_none() {
+            vec![sym("done"), None, tail(pres)]
+        } else {
+            let (ok, lean_code, dcnt, _lcnt) = xal_translate_program_opts(tail(pres), "W8AuditTest", use_pre);
+            if ok.is_none() {
+                vec![sym("done"), None, concat("W8 positive suite failed to extract: ", lean_code)]
+            } else {
+                let ppath = concat(tmp_dir, "/w8_audit.lean");
+                let has_specs = if al_truthy(xal_str_contains_p(lean_code, "theorem w8_exhaustive_wild_spec")) {
+                    if al_truthy(xal_str_contains_p(lean_code, "theorem w8_col_wild_spec")) {
+                        if al_truthy(xal_str_contains_p(lean_code, "theorem w8_dup_ctor_spec")) {
+                            if al_truthy(xal_str_contains_p(lean_code, "theorem w8_guarded_fall_spec")) {
+                                if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_raw_quote")) {
+                                    if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_veclit")) {
+                                        if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_case_hit")) {
+                                            if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_param_fall")) {
+                                                xal_str_contains_p(lean_code, "theorem law_true_w8_guard_param_fall")
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let no_sorry_src = (!(al_truthy(xal_str_contains_p(lean_code, "sorry"))));
+                let nr = {
+                    write_file(ppath, lean_code);
+                    xal_st_w8_prep_negs(xal_st_w8_kernel_negs(), tmp_dir, 0, use_pre, None, None)
+                };
+                vec![
+                    sym("run"),
+                    cons(vec!["w8_audit", ppath], head(nr)),
+                    vec![ppath, dcnt, no_sorry_src, has_specs, ex_rej, tail(nr)]
+                ]
+            }
+        }
+    }
+}
+
+/// Checks live Lean 4.36.0 kernel results for the Wave-8 suite (0 sorry, 0 warnings, all negatives rejected/refuted).
+// !caps: (!io !exec)
+pub fn xal_st_finish_w8(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, use_pre: Val) -> Val {
+    let tag = al_at(prep, 0);
+    if al_eq(tag, sym("skip")) {
+        xal_st_skip("w8-soundness-and-codegen-lean4")
+    } else if al_eq(tag, sym("done")) {
+        xal_st_report("w8-soundness-and-codegen-lean4", al_at(prep, 1), al_at(prep, 2))
+    } else {
+        let st = al_at(prep, 2);
+        let ppath = al_at(st, 0);
+        let dcnt = al_at(st, 1);
+        let no_sorry_src = al_at(st, 2);
+        let has_specs = al_at(st, 3);
+        let ex_rej = al_at(st, 4);
+        let nkeys = al_at(st, 5);
+        let rx = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, "w8_audit", ppath, use_pre);
+        let rc = nth(0, rx);
+        let out = nth(1, rx);
+        let err = nth(2, rx);
+        let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
+        let no_warn = xal_st_no_warn_p(out, err);
+        let kern_ok = xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, nkeys, use_pre);
+        let pass = if (rc == 0) {
+            if al_truthy(no_sorry_src) {
+                if al_truthy(no_sorry_ax) {
+                    if al_truthy(no_warn) {
+                        (if al_truthy(has_specs) { (if al_truthy(ex_rej) { kern_ok } else { None }) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xal_st_report("w8-soundness-and-codegen-lean4", pass, if al_truthy(pass) {
+            concat("exit=0 sorry=0 warnings=0 defuns=", dcnt.to_string(), " extract_rejected=", xal_proper_list_len(xal_st_w8_extract_negs()).to_string(), " kernel_refuted=", xal_proper_list_len(nkeys).to_string())
+        } else {
+            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(no_warn) { "t" } else { "nil" }), " has_specs=", (if al_truthy(has_specs) { "t" } else { "nil" }), " extract_rejected=", (if al_truthy(ex_rej) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(kern_ok) { "t" } else { "nil" }), " err=", err, " out=", out)
+        })
+    }
+}
+
 /// Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 // !caps: (!io !fs !exec)
 pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
@@ -22041,6 +22486,7 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
         let k16 = xal_st_finish_types_audit(lean_bin, tmp_dir, xal_st_prep_types_audit(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k17 = xal_st_finish_t7_types(lean_bin, tmp_dir, xal_st_prep_t7_types(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k18 = xal_st_finish_r6(lean_bin, tmp_dir, xal_st_prep_r6(lean_bin, tmp_dir, use_pre), None, use_pre);
+        let k19 = xal_st_finish_w8(lean_bin, tmp_dir, xal_st_prep_w8(lean_bin, tmp_dir, use_pre), None, use_pre);
         if al_truthy(xal_st_callgraph_cycles()) {
             if al_truthy(k1) {
                 if al_truthy(k2) {
@@ -22057,7 +22503,11 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
                                                             if al_truthy(k13) {
                                                                 if al_truthy(k14) {
                                                                     if al_truthy(k15) {
-                                                                        (if al_truthy(k16) { (if al_truthy(k17) { k18 } else { None }) } else { None })
+                                                                        if al_truthy(k16) {
+                                                                            (if al_truthy(k17) { (if al_truthy(k18) { k19 } else { None }) } else { None })
+                                                                        } else {
+                                                                            None
+                                                                        }
                                                                     } else {
                                                                         None
                                                                     }
@@ -22132,7 +22582,8 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val) -> Va
         let p16 = xal_st_prep_types_audit(lean_bin, tmp_dir, true);
         let p17 = xal_st_prep_t7_types(lean_bin, tmp_dir, true);
         let p18 = xal_st_prep_r6(lean_bin, tmp_dir, true);
-        let all_jobs = xal_st_collect_jobs(vec![p8, p15, p9, p12, p3, p4, p7, p16, p17, p6, p2, p5, p13, p18], None);
+        let p19 = xal_st_prep_w8(lean_bin, tmp_dir, true);
+        let all_jobs = xal_st_collect_jobs(vec![p8, p15, p9, p12, p3, p4, p7, p16, p17, p19, p6, p2, p5, p13, p18], None);
         let res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, wthreads, true);
         let k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, true);
         let k3 = xal_st_finish_typed(lean_bin, tmp_dir, p3, res_map, true);
@@ -22151,6 +22602,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val) -> Va
         let k16 = xal_st_finish_types_audit(lean_bin, tmp_dir, p16, res_map, true);
         let k17 = xal_st_finish_t7_types(lean_bin, tmp_dir, p17, res_map, true);
         let k18 = xal_st_finish_r6(lean_bin, tmp_dir, p18, res_map, true);
+        let k19 = xal_st_finish_w8(lean_bin, tmp_dir, p19, res_map, true);
         if al_truthy(xal_st_callgraph_cycles()) {
             if al_truthy(k1) {
                 if al_truthy(k2) {
@@ -22167,7 +22619,11 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val) -> Va
                                                             if al_truthy(k13) {
                                                                 if al_truthy(k14) {
                                                                     if al_truthy(k15) {
-                                                                        (if al_truthy(k16) { (if al_truthy(k17) { k18 } else { None }) } else { None })
+                                                                        if al_truthy(k16) {
+                                                                            (if al_truthy(k17) { (if al_truthy(k18) { k19 } else { None }) } else { None })
+                                                                        } else {
+                                                                            None
+                                                                        }
                                                                     } else {
                                                                         None
                                                                     }
@@ -22234,14 +22690,14 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
     print(
         concat("SELF-TEST ", if al_truthy(all_ok) {
             if lean_bin.is_none() {
-                "PASSED WITH 14 SKIPPED CHECKS (lean not found)"
+                "PASSED WITH 15 SKIPPED CHECKS (lean not found)"
             } else {
                 "ALL PASSED"
             }
         } else {
             "FAILED"
         }, " in ", ms, " ms", if lean_bin.is_none() {
-            " (14 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+            " (15 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
         } else {
             ""
         })

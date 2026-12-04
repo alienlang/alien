@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1101 fns, 0 structs | 95 effectful]
+# [Alien pure view (python) | 1121 fns, 0 structs | 98 effectful]
 # effects: sys-exec=48, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1237,11 +1237,20 @@ def xar_sanitize_ident(raw, lang, kw):
                 return xar_sanitize_ident_base(raw, lang, kw)
 
 # `p/m` is a module-qualified reference only when p names a module or import alias declared by the program
-# (the keyword map built by xar-build-mangle carries "qm: <lowercase name>"). Any other name containing `/`
-# (a def, let or lambda binder such as `a/b`) is an ordinary symbol: `/` is sanitized like every other special char,
-# never turned into `a.b` / `a::b`. Without a mangling table (plain keyword map) the legacy rule applies.
-def xar_qual_prefix_ok(pfx, kw):
-    return (al_bool((not ("qm-on" in kw))) or al_bool((("qm: " + string_downcase(pfx)) in kw)))
+# (the keyword map built by xar-build-mangle carries "qm: <lowercase name>") and the whole symbol is not itself
+# a top-level declaration or one of its helpers ("tl: <lowercase name>", e.g. accessor `|m/s-x|` of struct `|m/s|`).
+# Any other name containing `/` (a def, let or lambda binder such as `a/b`) is an ordinary symbol: `/` is sanitized
+# like every other special char, never turned into `a.b` / `a::b`. Without a mangling table the legacy rule applies.
+def xar_qual_prefix_ok(raw, pfx, kw):
+    return (
+        al_bool((not al_truthy(xar_top_slash_sym_p(raw, kw)))) and
+        (al_bool((not ("qm-on" in kw))) or al_bool((("qm: " + string_downcase(pfx)) in kw)))
+    )
+
+# Test whether a whole symbol was marked as a top-level slash-bearing declaration (or a derived
+# helper of one), so splitting it at the slash would resolve it to the wrong entity.
+def xar_top_slash_sym_p(raw, kw):
+    return (al_bool((not (kw is None))) and al_bool((("tl: " + string_downcase(raw)) in kw)))
 
 # Base non-injective identifier sanitizer that splits declared `mod/member` paths and sanitizes bare
 # Lisp names.
@@ -1258,7 +1267,9 @@ def xar_sanitize_ident_base(raw, lang, kw):
                 (bytes_find_byte(raw, 0, 47) < 0))
             else xar_last_slash_loop(raw, 0, n, -1)
         )
-        if ((sl > 0) and (al_wrap((sl + 1)) < n) and al_truthy(xar_qual_prefix_ok(al_sub(raw, 0, sl), kw))):
+        if ((sl > 0) and
+            (al_wrap((sl + 1)) < n) and
+            al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw))):
             pfx = al_sub(raw, 0, sl)
             mem = al_sub(raw, al_wrap((sl + 1)), n)
             sep = ("::" if al_equal(lang, "rust") else ".")
@@ -1348,7 +1359,9 @@ def xar_ts_resolve_alias_pfx(raw, env, stbl):
             if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
             else xar_last_slash_loop(raw, 0, n, -1)
         )
-        if ((sl > 0) and (al_wrap((sl + 1)) < n)):
+        if ((sl > 0) and
+            (al_wrap((sl + 1)) < n) and
+            (not al_truthy(xar_top_slash_sym_p(raw, xar_env_kw(env))))):
             pfx = string_downcase(al_sub(raw, 0, sl))
             mem = al_sub(raw, al_wrap((sl + 1)), n)
             al = xar_env_aliases(env)
@@ -1381,18 +1394,16 @@ def xar_mod_has_def_p(mlow, syml, stbl):
         else None
     )
 
-# Check whether an inline module declares a given struct or algebraic data type.
+# Check whether an inline module declares a given struct, type alias, or algebraic data type/variant.
 def xar_mod_has_type_p(mlow, syml, stbl):
     return (
         al_bool((not (stbl is None))) and
-        (
-            al_bool((not (mlow is None))) and
-            (
-                al_bool((("__type_" + mlow + "/" + syml) in stbl)) or
-                (al_bool((("__adt_" + mlow + "/" + syml) in stbl)) or al_bool(((mlow + "/" + syml) in stbl)))
-            )
-        )
+        (al_bool((not (mlow is None))) and al_bool((("__mod_type_" + mlow + "/" + syml) in stbl)))
     )
+
+# Return true when a raw type/variant name was declared directly at top level (never a module member).
+def xar_top_type_p(raw, stbl):
+    return (al_bool((not (stbl is None))) and al_bool((("__top_type_" + string_downcase(raw)) in stbl)))
 
 # Resolve a qualified, module-local, or unqualified-imported symbol to its owning inline module and
 # bare member name.
@@ -1400,34 +1411,41 @@ def xar_resolve_mod_sym(raw, is_type, env, stbl):
     if (stbl is None):
         return (None, None)
     else:
-        n = al_len(raw)
-        sl = (
-            -1
-            if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
-            else xar_last_slash_loop(raw, 0, n, -1)
-        )
-        if ((sl > 0) and (al_wrap((sl + 1)) < n)):
-            pfx = string_downcase(al_sub(raw, 0, sl))
-            mem = al_sub(raw, al_wrap((sl + 1)), n)
-            al = xar_env_aliases(env)
-            tm = (pfx if (al is None) else al_map_get_or(al, pfx, pfx))
-            if al_truthy(xar_inline_mod_p(tm, stbl)):
-                return (tm, mem)
-            else:
-                return (None, None)
+        low = string_downcase(raw)
+        cm = xar_env_curmod(env)
+        if (al_truthy(is_type) and al_truthy(xar_mod_has_type_p(cm, low, stbl))):
+            return (cm, raw)
         else:
-            low = string_downcase(raw)
-            cm = xar_env_curmod(env)
-            hit_cm = (xar_mod_has_type_p(cm, low, stbl) if al_truthy(is_type) else xar_mod_has_def_p(cm, low, stbl))
-            if al_truthy(hit_cm):
-                return (cm, raw)
-            else:
-                uq = xar_env_unqual(env)
-                tm = (None if (uq is None) else uq.get(low))
-                if al_truthy(xar_inline_mod_p(tm, stbl)):
-                    return (tm, raw)
+            n = al_len(raw)
+            sl = (
+                -1
+                if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
+                else xar_last_slash_loop(raw, 0, n, -1)
+            )
+            if ((sl > 0) and (al_wrap((sl + 1)) < n)):
+                pfx = string_downcase(al_sub(raw, 0, sl))
+                mem = al_sub(raw, al_wrap((sl + 1)), n)
+                al = xar_env_aliases(env)
+                tm = (pfx if (al is None) else al_map_get_or(al, pfx, pfx))
+                if (al_truthy(xar_inline_mod_p(tm, stbl)) and
+                    (not al_truthy(xar_top_slash_sym_p(raw, xar_env_kw(env)))) and
+                    (not (al_truthy(is_type) and
+                        (not al_truthy(xar_mod_has_type_p(tm, string_downcase(mem), stbl))) and
+                        al_truthy(xar_top_type_p(raw, stbl))))):
+                    return (tm, mem)
                 else:
                     return (None, None)
+            else:
+                hit_cm = (xar_mod_has_type_p(cm, low, stbl) if al_truthy(is_type) else xar_mod_has_def_p(cm, low, stbl))
+                if al_truthy(hit_cm):
+                    return (cm, raw)
+                else:
+                    uq = xar_env_unqual(env)
+                    tm = (None if (uq is None) else uq.get(low))
+                    if al_truthy(xar_inline_mod_p(tm, stbl)):
+                        return (tm, raw)
+                    else:
+                        return (None, None)
 
 # Resolve a type/variant name to its collision-free PascalCase identifier, prefixing inline-module
 # types in Py/JS and honoring module-local declaration casing and colliding TS namespace aliases.
@@ -1442,34 +1460,34 @@ def xar_lookup_pascal_in(raw, env, stbl, kw, lang):
         else:
             return xar_lookup_pascal(raw, stbl, kw)
     elif al_equal(lang, "ts"):
-        tpfx, mem = xar_ts_resolve_alias_pfx(raw, env, stbl)
-        if (not (tpfx is None)):
-            al = xar_env_aliases(env)
-            sl = xar_last_slash_loop(raw, 0, al_len(raw), -1)
-            pfx_low = string_downcase(al_sub(raw, 0, sl))
-            tm = (None if (al is None) else al.get(pfx_low))
-            qlow = (string_downcase(mem) if (tm is None) else (tm + "/" + string_downcase(mem)))
-            hit = (None if (stbl is None) else stbl.get(("__pascal_" + qlow)))
-            mbase = (xar_pascal_loop(mem, 0, al_len(mem), True, None) if (hit is None) else hit)
-            return (tpfx + "." + xar_fix_ident_head(mbase, kw))
+        cm = (None if (env is None) else xar_env_curmod(env))
+        hit_cm = (
+            stbl.get(("__pascal_" + cm + "/" + string_downcase(raw)))
+            if ((not (cm is None)) and (not (stbl is None)))
+            else None
+        )
+        if (not (hit_cm is None)):
+            return xar_fix_ident_head(hit_cm, kw)
+        elif al_truthy(xar_top_type_p(raw, stbl)):
+            return xar_lookup_pascal(raw, stbl, kw)
         else:
-            cm = (None if (env is None) else xar_env_curmod(env))
-            sl = xar_last_slash_loop(raw, 0, al_len(raw), -1)
-            hit_cm = (
-                stbl.get(("__pascal_" + cm + "/" + string_downcase(raw)))
-                if ((not (cm is None)) and (sl < 0) and (not (stbl is None)))
-                else None
-            )
-            if (not (hit_cm is None)):
-                return xar_fix_ident_head(hit_cm, kw)
+            tpfx, mem = xar_ts_resolve_alias_pfx(raw, env, stbl)
+            if (not (tpfx is None)):
+                al = xar_env_aliases(env)
+                sl = xar_last_slash_loop(raw, 0, al_len(raw), -1)
+                pfx_low = string_downcase(al_sub(raw, 0, sl))
+                tm = (None if (al is None) else al.get(pfx_low))
+                qlow = (string_downcase(mem) if (tm is None) else (tm + "/" + string_downcase(mem)))
+                hit = (None if (stbl is None) else stbl.get(("__pascal_" + qlow)))
+                mbase = (xar_pascal_loop(mem, 0, al_len(mem), True, None) if (hit is None) else hit)
+                return (tpfx + "." + xar_fix_ident_head(mbase, kw))
             else:
                 return xar_lookup_pascal(raw, stbl, kw)
     else:
         cm = (None if (env is None) else xar_env_curmod(env))
-        sl = xar_last_slash_loop(raw, 0, al_len(raw), -1)
         hit_cm = (
             stbl.get(("__pascal_" + cm + "/" + string_downcase(raw)))
-            if ((not (cm is None)) and (sl < 0) and (not (stbl is None)))
+            if ((not (cm is None)) and (not (stbl is None)))
             else None
         )
         if (not (hit_cm is None)):
@@ -1478,7 +1496,7 @@ def xar_lookup_pascal_in(raw, env, stbl, kw, lang):
             return xar_lookup_pascal(raw, stbl, kw)
 
 # Look up a type or variant's collision-resolved PascalCase name in the symbol table, supporting
-# `mod/Type` paths.
+# `mod/Type` paths only when the prefix is a declared module/alias and the name is not a top-level bare type.
 def xar_lookup_pascal(raw, stbl, kw):
     n = al_len(raw)
     sl = (
@@ -1486,7 +1504,10 @@ def xar_lookup_pascal(raw, stbl, kw):
         if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
         else xar_last_slash_loop(raw, 0, n, -1)
     )
-    if ((sl > 0) and (al_wrap((sl + 1)) < n)):
+    if ((sl > 0) and
+        (al_wrap((sl + 1)) < n) and
+        al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw)) and
+        (not al_truthy(xar_top_type_p(raw, stbl)))):
         pfx = al_sub(raw, 0, sl)
         mem = al_sub(raw, al_wrap((sl + 1)), n)
         lang = xar_kw_lang_from_map(kw)
@@ -1862,12 +1883,96 @@ def xar_mark_internal(ks: XarStrList, taken: dict[Any, Any]) -> dict[Any, Any]:
     else:
         return xar_mark_internal(tail(ks), map_put(taken, head(ks), sym("internal")))
 
-# Build the per-target keyword + injective-mangling table (`qm:`, `int:`, `mg:`, `out:`) for an
-# entire parsed program.
-def xar_build_mangle(forms, lang: str) -> dict[Any, Any]:
+# Record one `tl:` mark for a slash-bearing top-level name, unless the module its prefix names
+# defines that exact member itself, so genuine `module/member` references keep splitting.
+def xar_top_slash_mark_one(nm, stbl, kw):
+    low = string_downcase(nm)
+    n = al_len(low)
+    sl = xar_last_slash_loop(low, 0, n, -1)
+    if ((sl > 0) and
+        (al_wrap((sl + 1)) < n) and
+        (not al_truthy(xar_mod_has_def_p(al_sub(low, 0, sl), al_sub(low, al_wrap((sl + 1)), n), stbl))) and
+        (not al_truthy(xar_mod_has_type_p(al_sub(low, 0, sl), al_sub(low, al_wrap((sl + 1)), n), stbl)))):
+        return map_put(kw, ("tl: " + low), True)
+    else:
+        return kw
+
+# Mark a top-level struct's field accessors and updaters (`X-field`, `X-with-field`) so they stay
+# whole names when the struct's own name contains a slash.
+def xar_top_slash_field_marks(base, fields, stbl, kw):
+    if (fields is None):
+        return kw
+    else:
+        f = string_downcase(str(head(fields)))
+        return xar_top_slash_field_marks(base, tail(fields), stbl, xar_top_slash_mark_one((base + "-with-" + f), stbl, xar_top_slash_mark_one((base + "-" + f), stbl, kw)))
+
+# Walk the symbol table and mark every slash-bearing top-level declaration plus its derived
+# `make-`/`-p`/field helpers, so `|m/s-x|` reads as an accessor of top-level `|m/s|`, not module `m`.
+def xar_top_slash_marks_loop(ks, stbl, kw):
+    if (ks is None):
+        return kw
+    else:
+        k = head(ks)
+        if ((al_len(k) > 11) and
+            al_equal(al_sub(k, 0, 11), "__top_type_") and
+            (xar_last_slash_loop(k, 11, al_len(k), -1) > 0)):
+            base = al_sub(k, 11, al_len(k))
+            kw1 = xar_top_slash_mark_one(base, stbl, kw)
+            kw2 = xar_top_slash_mark_one(("make-" + base), stbl, kw1)
+            kw3 = xar_top_slash_mark_one((base + "-p"), stbl, kw2)
+            return xar_top_slash_marks_loop(tail(ks), stbl, xar_top_slash_field_marks(base, stbl.get(base), stbl, kw3))
+        else:
+            return xar_top_slash_marks_loop(tail(ks), stbl, kw)
+
+# Seed a keyword table with the program's top-level slash-name marks before any identifier is
+# sanitized, so mangling and rendering agree on which names are module-qualified.
+def xar_top_slash_marks(stbl, kw):
+    if (stbl is None):
+        return kw
+    else:
+        return xar_top_slash_marks_loop(map_keys(stbl), stbl, kw)
+
+# Collect the raw `make-<struct>` constructor names the Rust backend synthesizes. They never appear as symbols in
+# the source, so without them the mangling table is not injective over the names actually emitted: `(struct a-b ...)`
+# beside `(struct a_b ...)`, or `(struct point ...)` beside a user `make_point` def, would collide on one `pub fn`.
+def xar_synth_ctor_names(stk, seen, acc):
+    if (stk is None):
+        return reverse(acc)
+    else:
+        f = head(stk)
+        rest = tail(stk)
+        if (not (pairp(f) and symbolp(head(f)))):
+            return xar_synth_ctor_names(rest, seen, acc)
+        elif (al_eq(head(f), sym("module")) and pairp(tail(f))):
+            return xar_synth_ctor_names(xar_append_fast(tail(tail(f)), rest), seen, acc)
+        elif ((al_eq(head(f), sym("struct")) or al_eq(head(f), sym("defstruct"))) and pairp(tail(f))):
+            _ssym, sraw, _tps = xar_split_type_hdr(head(tail(f)))
+            nm = ("make-" + sraw)
+            if (al_num_eq(al_len(sraw), 0) or (nm in seen)):
+                return xar_synth_ctor_names(rest, seen, acc)
+            else:
+                return xar_synth_ctor_names(rest, map_put(seen, nm, True), cons(nm, acc))
+        else:
+            return xar_synth_ctor_names(rest, seen, acc)
+
+# Build the seen-set of already-collected program symbols so a synthesized constructor name is never mangled twice.
+def xar_name_set(names: XarStrList, acc: XarStrSet) -> XarStrSet:
+    if (names is None):
+        return acc
+    else:
+        return xar_name_set(tail(names), map_put(acc, head(names), True))
+
+# Build the per-target keyword + injective-mangling table (`qm:`, `tl:`, `int:`, `mg:`, `out:`) for
+# an entire parsed program.
+def xar_build_mangle(forms, lang: str, stbl) -> dict[Any, Any]:
     kw00 = map_put(xar_kw_map(lang), "qm-on", True)
-    kw0 = xar_merge_map(kw00, xar_qual_mods_loop(forms, {}))
-    names = xar_collect_syms_loop([forms], {}, None)
+    kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, {})))
+    names0 = xar_collect_syms_loop([forms], {}, None)
+    names = (
+        xar_append_fast(names0, xar_synth_ctor_names(forms, xar_name_set(names0, {}), None))
+        if al_equal(lang, "rust")
+        else names0
+    )
     udefs = xar_user_defs_loop(forms, {})
     inames = xar_internal_names()
     taken0 = xar_mark_internal(map_keys(inames), xar_mangle_reserved(lang))
@@ -1901,14 +2006,20 @@ def xar_stbl_kw(stbl, lang: str) -> dict[Any, Any]:
 def xar_pascal_key_p(k: str) -> bool:
     return (al_bool((al_len(k) > 9)) and al_equal(al_sub(k, 0, 9), "__pascal_"))
 
-# Extract the unqualified lowercased type/variant name from a `__pascal_*` symbol-table key.
-def xar_pascal_ulow(k: str) -> str:
+# Extract the unqualified lowercased type/variant name from a `__pascal_*` symbol-table key,
+# preserving slashes inside top-level bare symbols while stripping inline module prefixes.
+def xar_pascal_ulow(k: str, stbl: dict[Any, Any]) -> str:
     low = al_sub(k, 9, al_len(k))
-    sl = xar_last_slash_loop(low, 0, al_len(low), -1)
-    if ((sl >= 0) and (al_wrap((sl + 1)) < al_len(low))):
-        return al_sub(low, al_wrap((sl + 1)), al_len(low))
-    else:
+    if (("__top_type_" + low) in stbl):
         return low
+    else:
+        sl = bytes_find_byte(low, 0, 47)
+        if ((sl > 0) and
+            (al_wrap((sl + 1)) < al_len(low)) and
+            al_truthy(xar_inline_mod_p(al_sub(low, 0, sl), stbl))):
+            return al_sub(low, al_wrap((sl + 1)), al_len(low))
+        else:
+            return low
 
 # Collect unique unqualified PascalCase keys and their base rendered names to detect case-folding
 # collisions.
@@ -1917,8 +2028,9 @@ def xar_pascal_collect(ks: XarStrList, stbl: dict[Any, Any], bases: dict[Any, An
         return (bases, reverse(order))
     else:
         k = head(ks)
-        if (al_truthy(xar_pascal_key_p(k)) and (not (("low: " + xar_pascal_ulow(k)) in bases))):
-            return xar_pascal_collect(tail(ks), stbl, map_put(map_put(bases, ("low: " + xar_pascal_ulow(k)), stbl.get(k)), ("all: " + stbl.get(k)), True), cons(xar_pascal_ulow(k), order))
+        if (al_truthy(xar_pascal_key_p(k)) and (not (("low: " + xar_pascal_ulow(k, stbl)) in bases))):
+            ul = xar_pascal_ulow(k, stbl)
+            return xar_pascal_collect(tail(ks), stbl, map_put(map_put(bases, ("low: " + ul), stbl.get(k)), ("all: " + stbl.get(k)), True), cons(ul, order))
         else:
             return xar_pascal_collect(tail(ks), stbl, bases, order)
 
@@ -1951,7 +2063,7 @@ def xar_pascal_apply(ks: XarStrList, stbl: dict[Any, Any], final: XarStrMap) -> 
         return stbl
     else:
         k = head(ks)
-        hit = (final.get(xar_pascal_ulow(k)) if al_truthy(xar_pascal_key_p(k)) else None)
+        hit = (final.get(xar_pascal_ulow(k, stbl)) if al_truthy(xar_pascal_key_p(k)) else None)
         return xar_pascal_apply(tail(ks), (stbl if (hit is None) else map_put(stbl, k, hit)), final)
 
 # Make PascalCase type and variant rendering injective across the whole file so distinct types never
@@ -3388,7 +3500,8 @@ def xar_prescan_data_variants(tlow, variants, stbl, cases, mod_pfx):
             vlow = string_downcase(vraw)
             pbase = xar_pascal_base_for(vraw, cases)
             key = (vlow if (mod_pfx is None) else (mod_pfx + "/" + vlow))
-            st0 = map_put(map_put(map_put(map_put(stbl, key, None), ("__adt_" + key), tlow), ("__adt_self_" + key), None), ("__pascal_" + key), pbase)
+            st00 = map_put(map_put(map_put(map_put(stbl, key, None), ("__adt_" + key), tlow), ("__adt_self_" + key), None), ("__pascal_" + key), pbase)
+            st0 = map_put(st00, (("__top_type_" if (mod_pfx is None) else "__mod_type_") + key), True)
             return xar_prescan_data_variants(tlow, tail(variants), st0, cases, mod_pfx)
         elif (pairp(v) and symbolp(head(v))):
             vraw = str(head(v))
@@ -3397,7 +3510,8 @@ def xar_prescan_data_variants(tlow, variants, stbl, cases, mod_pfx):
             fnames = xar_field_names_loop(tail(v), None)
             sflags = xar_data_self_flags(tail(v), tlow, None)
             key = (vlow if (mod_pfx is None) else (mod_pfx + "/" + vlow))
-            st0 = map_put(map_put(map_put(map_put(stbl, key, fnames), ("__adt_" + key), tlow), ("__adt_self_" + key), sflags), ("__pascal_" + key), pbase)
+            st00 = map_put(map_put(map_put(map_put(stbl, key, fnames), ("__adt_" + key), tlow), ("__adt_self_" + key), sflags), ("__pascal_" + key), pbase)
+            st0 = map_put(st00, (("__top_type_" if (mod_pfx is None) else "__mod_type_") + key), True)
             return xar_prescan_data_variants(tlow, tail(variants), st0, cases, mod_pfx)
         else:
             return xar_prescan_data_variants(tlow, tail(variants), stbl, cases, mod_pfx)
@@ -3438,7 +3552,8 @@ def xar_prescan_type_hdrs_loop(forms, stbl, cases, mod_pfx):
                 tlow = string_downcase(traw)
                 tpbase = xar_pascal_base_for(traw, cases)
                 key = (tlow if (mod_pfx is None) else (mod_pfx + "/" + tlow))
-                st0 = map_put(map_put(map_put(stbl, ("__type_" + key), True), ("__pascal_" + key), tpbase), "__has_type_alias", True)
+                st00 = map_put(map_put(map_put(stbl, ("__type_" + key), True), ("__pascal_" + key), tpbase), "__has_type_alias", True)
+                st0 = map_put(st00, (("__top_type_" if (mod_pfx is None) else "__mod_type_") + key), True)
                 st1 = (st0 if (tps is None) else map_put(st0, ("__type_tparams_" + key), tps))
                 st2 = xar_mod_put_def(st1, mod_pfx, tlow)
                 return xar_prescan_type_hdrs_loop(rem, st2, cases, mod_pfx)
@@ -3449,7 +3564,8 @@ def xar_prescan_type_hdrs_loop(forms, stbl, cases, mod_pfx):
                 slow = string_downcase(sname)
                 pbase = xar_pascal_base_for(sname, cases)
                 key = (slow if (mod_pfx is None) else (mod_pfx + "/" + slow))
-                st0 = map_put(map_put(stbl, ("__type_" + key), True), ("__pascal_" + key), pbase)
+                st00 = map_put(map_put(stbl, ("__type_" + key), True), ("__pascal_" + key), pbase)
+                st0 = map_put(st00, (("__top_type_" if (mod_pfx is None) else "__mod_type_") + key), True)
                 st1 = (
                     st0
                     if (tps is None)
@@ -3465,7 +3581,8 @@ def xar_prescan_type_hdrs_loop(forms, stbl, cases, mod_pfx):
                 tpbase = xar_pascal_base_for(traw, cases)
                 dtag = xar_data_pick_dtag(tail(tail(f)))
                 key = (tlow if (mod_pfx is None) else (mod_pfx + "/" + tlow))
-                st0 = map_put(map_put(map_put(stbl, ("__type_" + key), True), ("__adt_dtag_" + key), dtag), ("__pascal_" + key), tpbase)
+                st00 = map_put(map_put(map_put(stbl, ("__type_" + key), True), ("__adt_dtag_" + key), dtag), ("__pascal_" + key), tpbase)
+                st0 = map_put(st00, (("__top_type_" if (mod_pfx is None) else "__mod_type_") + key), True)
                 st1 = (
                     st0
                     if (tps is None)
@@ -5678,6 +5795,35 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
         vals = xar_render_expr_list(args, env, stbl, lang, None)
         return xar_fmt_delim((fn + "("), ")", vals, xar_lang_unit(lang), None, 100)
 
+# Resolve a bare variant symbol against the enclosing module, unqualified imports, and top-level ADT
+# entries, returning nil keys when the symbol names no variant.
+def xar_resolve_adt_var_bare(raw, env, stbl):
+    low = string_downcase(raw)
+    cm = (None if (env is None) else xar_env_curmod(env))
+    if ((not (cm is None)) and (("__adt_" + cm + "/" + low) in stbl)):
+        bk = (cm + "/" + low)
+        return (("__adt_" + bk), bk, raw, cm)
+    else:
+        uq = (None if (env is None) else xar_env_unqual(env))
+        tm = (None if (uq is None) else uq.get(low))
+        if ((not (tm is None)) and (("__adt_" + tm + "/" + low) in stbl)):
+            bk = (tm + "/" + low)
+            return (("__adt_" + bk), bk, raw, tm)
+        else:
+            ak = ("__adt_" + low)
+            if (ak in stbl):
+                return (ak, low, raw, None)
+            else:
+                return (None, None, raw, None)
+
+# Decide whether a slash-bearing variant symbol is a real `module/variant` reference, so a top-level
+# variant whose own name contains a slash (`|V/a|`) is never split at that slash.
+def xar_adt_var_qual_p(raw, tm, meml, stbl):
+    if al_truthy(xar_mod_has_type_p(tm, meml, stbl)):
+        return True
+    else:
+        return al_bool((not al_truthy(xar_top_type_p(raw, stbl))))
+
 # Resolve a variant constructor symbol across qualified, module-local, imported, and top-level ADT
 # entries in the symbol table.
 def xar_resolve_adt_var(raw, env, stbl):
@@ -5698,28 +5844,12 @@ def xar_resolve_adt_var(raw, env, stbl):
             tm = (pfx if (al is None) else al_map_get_or(al, pfx, pfx))
             bk = (tm + "/" + meml)
             ak = ("__adt_" + bk)
-            if (ak in stbl):
+            if ((ak in stbl) and al_truthy(xar_adt_var_qual_p(raw, tm, meml, stbl))):
                 return (ak, bk, mem, tm)
             else:
-                return (None, None, raw, None)
+                return xar_resolve_adt_var_bare(raw, env, stbl)
         else:
-            low = string_downcase(raw)
-            cm = (None if (env is None) else xar_env_curmod(env))
-            if ((not (cm is None)) and (("__adt_" + cm + "/" + low) in stbl)):
-                bk = (cm + "/" + low)
-                return (("__adt_" + bk), bk, raw, cm)
-            else:
-                uq = (None if (env is None) else xar_env_unqual(env))
-                tm = (None if (uq is None) else uq.get(low))
-                if ((not (tm is None)) and (("__adt_" + tm + "/" + low) in stbl)):
-                    bk = (tm + "/" + low)
-                    return (("__adt_" + bk), bk, raw, tm)
-                else:
-                    ak = ("__adt_" + low)
-                    if (ak in stbl):
-                        return (ak, low, raw, None)
-                    else:
-                        return (None, None, raw, None)
+            return xar_resolve_adt_var_bare(raw, env, stbl)
 
 # Test whether a call head resolves to a declared ADT variant constructor.
 def xar_adt_ctor_head_p(hn, env, stbl):
@@ -7332,13 +7462,38 @@ def xar_rust_compile_pat_in(pat, env, stbl, shared):
                 if (not (ak is None))
                 else sname
             )
-            ps, env2 = xar_rust_compile_pat_list_in(args, env, stbl, shared, None)
-            if ((not (ak is None)) and (ps is None)):
-                return (ctor, env2)
+            if ((ak is None) and al_truthy(xar_stbl_has_in_p(hn, env, stbl))):
+                return xar_rust_compile_struct_pat(sname, xar_stbl_get_fields_in(hn, env, stbl), args, env, stbl, shared, kw)
             else:
-                return ((ctor + "(" + string_join(ps, ", ") + ")"), env2)
+                ps, env2 = xar_rust_compile_pat_list_in(args, env, stbl, shared, None)
+                if ((not (ak is None)) and (ps is None)):
+                    return (ctor, env2)
+                else:
+                    return ((ctor + "(" + string_join(ps, ", ") + ")"), env2)
     else:
         return ("_", env)
+
+# Compile the `field: subpattern` items of a Rust braced struct pattern, threading lexical variable
+# allocations across sub-patterns.
+def xar_rust_struct_pat_items(fields, args, env, stbl, shared, kw, acc):
+    if ((fields is None) or (args is None)):
+        return (reverse(acc), env)
+    else:
+        ps, env2 = xar_rust_compile_pat_in(head(args), env, stbl, shared)
+        fnm = xar_sanitize_ident(str(head(fields)), "rust", kw)
+        item = (fnm if al_equal(fnm, ps) else (fnm + ": " + ps))
+        return xar_rust_struct_pat_items(tail(fields), tail(args), env2, stbl, shared, kw, cons(item, acc))
+
+# Render a declared struct as a Rust braced `Name { field: pat, .. }` pattern, since rendered Alien
+# structs are named-field structs and never tuple structs.
+def xar_rust_compile_struct_pat(sname, fields, args, env, stbl, shared, kw):
+    items, env2 = xar_rust_struct_pat_items(fields, args, env, stbl, shared, kw, None)
+    partial = al_bool((xar_proper_list_len(args) < xar_proper_list_len(fields)))
+    all = (append(items, [".."]) if al_truthy(partial) else items)
+    if (all is None):
+        return ((sname + " {}"), env2)
+    else:
+        return ((sname + " { " + string_join(all, ", ") + " }"), env2)
 
 # Compile a list of sub-patterns for Rust `match`, threading lexical variable allocations.
 def xar_rust_compile_pat_list_in(pats, env, stbl, shared, acc):
@@ -8715,7 +8870,7 @@ def xar_pascal_tparams(tparams, kw, acc):
         return xar_pascal_tparams(tail(tparams), kw, cons(xar_pascal_ident(head(tparams), kw), acc))
 
 # Render a `struct`/`defstruct` declaration as a frozen Python dataclass, frozen JS class, TS
-# interface, or Rust struct.
+# interface, or Rust struct plus its `make_*` constructor.
 def xar_render_defstruct_env(form, env, stbl, lang):
     _ssym, sname_raw, tparams = xar_split_type_hdr(head(tail(form)))
     kw = xar_env_kw(env)
@@ -8739,7 +8894,25 @@ def xar_render_defstruct_env(form, env, stbl, lang):
         return ("export interface " + cname + tgen_br + " {\n" + flines + "}\n\n")
     else:
         flines = xar_rust_struct_fields(fnames, ftypes, None)
-        return ("pub struct " + cname + tgen_br + " {\n" + flines + "}\n\n")
+        return ("pub struct " + cname + tgen_br + " {\n" + flines + "}\n\n" + xar_rust_struct_ctor(sname_raw, cname, tgen_br, fnames, ftypes, env, kw))
+
+# Format `name: Type` parameters for a Rust struct constructor, defaulting untyped fields to `Val`
+# exactly as the struct's own fields do.
+def xar_rust_ctor_params(fs, ts, acc):
+    if (fs is None):
+        return string_join(reverse(acc), ", ")
+    else:
+        ty = ("Val" if (head(ts) is None) else head(ts))
+        return xar_rust_ctor_params(tail(fs), tail(ts), cons((head(fs) + ": " + ty), acc))
+
+# Emit the Rust `make_*` struct constructor (the counterpart of the Go and Erlang ones) so rendered
+# `(make-X ...)` calls resolve, skipping it when the program defines that function itself.
+def xar_rust_struct_ctor(sname_raw, cname, tgen, fnames, ftypes, env, kw):
+    make_raw = ("make-" + sname_raw)
+    if (not (xar_env_rmap(env).get(make_raw) is None)):
+        return ""
+    else:
+        return ("pub fn " + xar_sanitize_ident(make_raw, "rust", kw) + tgen + "(" + xar_rust_ctor_params(fnames, ftypes, None) + ") -> " + cname + tgen + " {\n" + "    " + cname + " {" + ("" if (fnames is None) else (" " + string_join(fnames, ", ") + " ")) + "}\n}\n\n")
 
 # Render a top-level struct declaration using an empty scope environment backed by the symbol table.
 def xar_render_defstruct(form, stbl, lang):
@@ -11058,9 +11231,7 @@ def xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span_start, out):
             return (cons([fk, al_wrap((fidx + 1)), 0, fbound, fextra, None, 0], rem), span_start, out)
         elif ((al_eq(fk, sym("defun")) or al_eq(fk, sym("lambda"))) and
             al_num_eq(fidx, (3 if al_eq(fk, sym("defun")) else 2))):
-            if (al_num_eq(al_wrap((end - i)), 2) and
-                al_num_eq(al_at(src, i), 45) and
-                al_num_eq(al_at(src, al_wrap((i + 1))), 62)):
+            if al_equal(xar_cs_decode_sym(src, i, end), "->"):
                 return (cons([fk, al_wrap((fidx + 1)), 0, fbound, fextra, sym("ret-ty"), 0], rem), span_start, out)
             else:
                 return (cons(xar_cs_bump(fr), rem), span_start, out)
@@ -11669,7 +11840,7 @@ def xar_render_program_dispatch(forms, lang, annotate, cases, docmap):
                                         )(xar_render_top_loop_env(forms, stbl, lang, annotate, xar_env_seed_top_defs(forms, xar_env_empty_s(lang, stbl), lang), docmap, "t:", 0, None))
                                 )(xar_render_banner(stats, lang))
                         )((xar_ts_prescan_imports(forms, stbl0) if al_equal(lang, "ts") else stbl0))
-                )(xar_fix_pascal_collisions(map_put(al_at(stats, 7), ("__kw_" + lang), xar_build_mangle(forms, lang))))
+                )(xar_fix_pascal_collisions(map_put(al_at(stats, 7), ("__kw_" + lang), xar_build_mangle(forms, lang, al_at(stats, 7)))))
         )(xar_prescan_with_cases(forms, cases))
         return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
 
@@ -12003,7 +12174,9 @@ def xar_go_sanitize_ident_base(raw, kw):
             if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
             else xar_last_slash_loop(raw, 0, n, -1)
         )
-        if ((sl > 0) and (al_wrap((sl + 1)) < n) and al_truthy(xar_qual_prefix_ok(al_sub(raw, 0, sl), kw))):
+        if ((sl > 0) and
+            (al_wrap((sl + 1)) < n) and
+            al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw))):
             pfx = al_sub(raw, 0, sl)
             mem = al_sub(raw, al_wrap((sl + 1)), n)
             return (xar_go_fmt_mod_path(pfx, kw) + "." + xar_go_sanitize_ident(mem, kw))
@@ -12089,9 +12262,9 @@ def xar_go_mangle_assign(names, kw, bases, taken, ov, udefs):
             return xar_go_mangle_assign(tail(names), kw, bases, map_put(taken, cand, raw), map_put(ov, ("mg: " + raw), cand), udefs)
 
 # Build the per-program Go keyword and injective mangling map preventing symbol, builtin, and helper collisions.
-def xar_go_build_mangle(forms):
+def xar_go_build_mangle(forms, stbl):
     kw00 = map_put(xar_go_kw_map(), "qm-on", True)
-    kw0 = xar_merge_map(kw00, xar_qual_mods_loop(forms, {}))
+    kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, {})))
     names = xar_collect_syms_loop([forms], {}, None)
     bases = xar_go_mangle_bases(names, kw0, {})
     udefs = xar_go_user_defs_loop(forms, {})
@@ -12235,7 +12408,10 @@ def xar_go_lookup_pascal(raw, env, stbl, kw):
             if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
             else xar_last_slash_loop(raw, 0, n, -1)
         )
-        if ((sl > 0) and (al_wrap((sl + 1)) < n)):
+        if ((sl > 0) and
+            (al_wrap((sl + 1)) < n) and
+            al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw)) and
+            (not al_truthy(xar_top_type_p(raw, stbl)))):
             pfx = al_sub(raw, 0, sl)
             mem_2 = al_sub(raw, al_wrap((sl + 1)), n)
             low = string_downcase(raw)
@@ -15040,7 +15216,7 @@ def xar_render_go_program_full(forms, annotate, cases, docs):
                                     )(xar_fix_pascal_collisions(map_put(al_at(stats, 7), "__kw_go", kw)))
                             )(xar_go_pkg_name(sole_mod, kw))
                     )(xar_go_detect_sole_mod(forms))
-            )(xar_go_build_mangle(forms))
+            )(xar_go_build_mangle(forms, al_at(stats, 7)))
     )(xar_prescan_with_cases(forms, cases))
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
 
@@ -15505,9 +15681,9 @@ def xar_erl_collect_all_udefs(stk, acc):
             return xar_erl_collect_all_udefs(rest, acc)
 
 # Build the per-program Erlang keyword and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
-def xar_erl_build_mangle(forms):
+def xar_erl_build_mangle(forms, stbl):
     kw00 = map_put(xar_erl_kw(), "qm-on", True)
-    kw0 = xar_merge_map(kw00, xar_qual_mods_loop(forms, {}))
+    kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, {})))
     names = xar_collect_syms_loop([forms], {}, None)
     bases = xar_erl_mangle_bases(names, kw0, {})
     udefs = xar_erl_collect_all_udefs(forms, {})
@@ -15797,26 +15973,29 @@ def xar_erl_render_type_list(tys, env, stbl, tpset, acc):
 # returning `(values rendered-name is-remote)`.
 def xar_erl_resolve_type_atom(raw, env, stbl):
     kw = xar_erl_env_kw(env)
-    n = al_len(raw)
-    sl = (
-        -1
-        if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
-        else xar_last_slash_loop(raw, 0, n, -1)
-    )
-    if ((sl > 0) and (al_wrap((sl + 1)) < n) and al_truthy(xar_qual_prefix_ok(al_sub(raw, 0, sl), kw))):
-        pfx = string_downcase(al_sub(raw, 0, sl))
-        mem = al_sub(raw, al_wrap((sl + 1)), n)
-        al = xar_erl_env_aliases(env)
-        tm = (pfx if (al is None) else al_map_get_or(al, pfx, pfx))
-        if al_truthy(xar_inline_mod_p(tm, stbl)):
-            return (xar_erl_flat_fn_name(mem, tm, kw, stbl), None)
-        else:
-            return ((xar_erl_mod_atom(tm, kw) + ":" + xar_erl_atom_ident(mem, kw)), True)
+    low = string_downcase(raw)
+    cm = xar_erl_env_curmod(env)
+    if ((not (cm is None)) and al_truthy(xar_mod_has_type_p(cm, low, stbl))):
+        return (xar_erl_flat_fn_name(raw, cm, kw, stbl), None)
     else:
-        low = string_downcase(raw)
-        cm = xar_erl_env_curmod(env)
-        if ((not (cm is None)) and al_truthy(xar_mod_has_type_p(cm, low, stbl))):
-            return (xar_erl_flat_fn_name(raw, cm, kw, stbl), None)
+        n = al_len(raw)
+        sl = (
+            -1
+            if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
+            else xar_last_slash_loop(raw, 0, n, -1)
+        )
+        if ((sl > 0) and
+            (al_wrap((sl + 1)) < n) and
+            al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw)) and
+            (not al_truthy(xar_top_type_p(raw, stbl)))):
+            pfx = string_downcase(al_sub(raw, 0, sl))
+            mem = al_sub(raw, al_wrap((sl + 1)), n)
+            al = xar_erl_env_aliases(env)
+            tm = (pfx if (al is None) else al_map_get_or(al, pfx, pfx))
+            if al_truthy(xar_inline_mod_p(tm, stbl)):
+                return (xar_erl_flat_fn_name(mem, tm, kw, stbl), None)
+            else:
+                return ((xar_erl_mod_atom(tm, kw) + ":" + xar_erl_atom_ident(mem, kw)), True)
         elif al_truthy((
             lambda uq:
                 (
@@ -16009,7 +16188,9 @@ def xar_erl_resolve_call_target(raw, env, stbl):
         if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
         else xar_last_slash_loop(raw, 0, n, -1)
     )
-    if ((sl > 0) and (al_wrap((sl + 1)) < n) and al_truthy(xar_qual_prefix_ok(al_sub(raw, 0, sl), kw))):
+    if ((sl > 0) and
+        (al_wrap((sl + 1)) < n) and
+        al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw))):
         pfx = string_downcase(al_sub(raw, 0, sl))
         mem = al_sub(raw, al_wrap((sl + 1)), n)
         al = xar_erl_env_aliases(env)
@@ -16045,7 +16226,9 @@ def xar_erl_lookup_fun_entry(raw, env, stbl):
         if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
         else xar_last_slash_loop(raw, 0, n, -1)
     )
-    if ((sl > 0) and (al_wrap((sl + 1)) < n) and al_truthy(xar_qual_prefix_ok(al_sub(raw, 0, sl), kw))):
+    if ((sl > 0) and
+        (al_wrap((sl + 1)) < n) and
+        al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw))):
         pfx = string_downcase(al_sub(raw, 0, sl))
         meml = string_downcase(al_sub(raw, al_wrap((sl + 1)), n))
         al = xar_erl_env_aliases(env)
@@ -16077,7 +16260,9 @@ def xar_erl_lookup_var_macro(raw, env, stbl):
         if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
         else xar_last_slash_loop(raw, 0, n, -1)
     )
-    if ((sl > 0) and (al_wrap((sl + 1)) < n) and al_truthy(xar_qual_prefix_ok(al_sub(raw, 0, sl), kw))):
+    if ((sl > 0) and
+        (al_wrap((sl + 1)) < n) and
+        al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw))):
         pfx = string_downcase(al_sub(raw, 0, sl))
         meml = string_downcase(al_sub(raw, al_wrap((sl + 1)), n))
         al = xar_erl_env_aliases(env)
@@ -16123,7 +16308,8 @@ def xar_erl_lookup_var_def(raw, env):
 def xar_erl_adt_tag(vmem, kw):
     return xar_erl_atom_ident(vmem, kw)
 
-# Resolve struct record name atom
+# Resolve struct record name atom, keeping a top-level name whose own text contains a slash
+# (`|S/a|` -> `s_div_a`) intact instead of reading it as a `module/member` record.
 def xar_erl_struct_rec_name(raw, env, stbl):
     kw = xar_erl_env_kw(env)
     key = xar_stbl_resolve_key(raw, env, stbl)
@@ -16131,12 +16317,14 @@ def xar_erl_struct_rec_name(raw, env, stbl):
         return xar_erl_atom_ident(raw, kw)
     else:
         sl = xar_last_slash_loop(key, 0, al_len(key), -1)
-        if ((sl > 0) and (al_wrap((sl + 1)) < al_len(key))):
+        if ((sl > 0) and
+            (al_wrap((sl + 1)) < al_len(key)) and
+            al_truthy(xar_mod_has_type_p(al_sub(key, 0, sl), al_sub(key, al_wrap((sl + 1)), al_len(key)), stbl))):
             tm = al_sub(key, 0, sl)
             mem = al_sub(key, al_wrap((sl + 1)), al_len(key))
             return xar_erl_flat_fn_name(mem, tm, kw, stbl)
         else:
-            return xar_erl_atom_ident(key, kw)
+            return xar_erl_atom_ident((raw if al_equal(string_downcase(raw), key) else key), kw)
 
 # Render a quoted list as an Erlang `[...]` list literal, using `[... | Tail]` syntax on improper/dotted tails.
 def xar_erl_quote_list(xs, kw, acc):
@@ -18600,7 +18788,7 @@ def xar_render_erl_program_docs(forms, annotate, cases, docs):
                                                             )((stbl0 if (smod is None) else map_put(stbl0, "__erl_single_mod", smod)))
                                                     )(map_put(al_at(stats, 7), "__kw_erl", kw))
                                             )(xar_erl_single_mod(forms))
-                                    )(xar_erl_build_mangle(forms))
+                                    )(xar_erl_build_mangle(forms, al_at(stats, 7)))
                             )(al_at(stats, 2))
                     )(al_at(stats, 1))
             )(al_at(stats, 0))
@@ -23175,7 +23363,362 @@ def xar_st_neon_adv_12(td):
         else (err1 + " " + err2 + " " + err3)
     ))
 
-# Dispatch one numbered self-test case (1..36) in an isolated temp directory for `--st-case` worker subprocesses.
+# Render one self-test source across all seven targets, returning the views in
+# py/js/ts/rust/go/erl/compact order so one case can assert on every target at once.
+def xar_st_render_all7(src, forms):
+    py, _a1, _b1, _c1, _d1 = xar_render_program_src(src, forms, "py", None)
+    js, _a2, _b2, _c2, _d2 = xar_render_program_src(src, forms, "js", None)
+    ts, _a3, _b3, _c3, _d3 = xar_render_program_src(src, forms, "ts", None)
+    rs, _a4, _b4, _c4, _d4 = xar_render_program_src(src, forms, "rust", None)
+    go, _a5, _b5, _c5, _d5 = xar_render_program_src(src, forms, "go", None)
+    er, _a6, _b6, _c6, _d6 = xar_render_program_src(src, forms, "erl", None)
+    cp, _a7, _b7, _c7, _d7 = xar_render_compact_src(src, forms, None)
+    return [py, js, ts, rs, go, er, cp]
+
+# Live-validate the rendered views of one self-test source with python3, node, Node TS stripping,
+# rustc, gofmt and erlc, skipping only the Rust check for sources using unmodelled Rust helpers.
+# !caps: (!io !fs !exec !try)
+def xar_st_validate_all7(td, tag, rv, rust_live):
+    f_py = xar_path_join(td, (tag + ".py"))
+    f_js = xar_path_join(td, (tag + ".js"))
+    f_ts = xar_path_join(td, (tag + ".ts"))
+    f_rs = xar_path_join(td, (tag + ".rs"))
+    f_go = xar_path_join(td, (tag + ".go"))
+    write_file(f_py, al_at(rv, 0))
+    write_file(f_js, al_at(rv, 1))
+    write_file(f_ts, al_at(rv, 2))
+    write_file(f_rs, al_at(rv, 3))
+    write_file(f_go, al_at(rv, 4))
+    okp, ep = xar_validate_py(f_py)
+    okj, ej = xar_validate_js(f_js)
+    okt, et = xar_validate_ts(f_ts)
+    okr, er = (xar_validate_rust(f_rs, td) if al_truthy(rust_live) else (True, "SKIPPED-BY-CASE"))
+    okg, eg = xar_validate_go(f_go)
+    oke, ee = xar_st_check_erl_str(td, al_at(rv, 5))
+    xar_safe_unlink(f_py)
+    xar_safe_unlink(f_js)
+    xar_safe_unlink(f_ts)
+    xar_safe_unlink(f_rs)
+    xar_safe_unlink(f_go)
+    return ((
+        (
+            (((oke if al_truthy(okg) else None) if al_truthy(okr) else None) if al_truthy(okt) else None)
+            if al_truthy(okj)
+            else None
+        )
+        if al_truthy(okp)
+        else None
+    ), (tag + ": py=" + xar_okstr(okp, ep) + " js=" + xar_okstr(okj, ej) + " ts=" + xar_okstr(okt, et) + " rs=" + xar_okstr(okr, er) + " go=" + xar_okstr(okg, eg) + " erl=" + xar_okstr(oke, ee)))
+
+# Assert that the rendered views of the bar-escaped slash struct/ADT reproducer name the right
+# struct record, enum and variants on every target (AdvRev-B R1 regression).
+def xar_st_w8_slash_adt_ok(rv):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            xar_has_all(al_at(rv, 6), "(struct |S/a| (x i64))", "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))", "(|make-S/a| 10)")
+                                            if (not al_truthy(xar_str_contains_p(al_at(rv, 5), "{a, Y}")))
+                                            else None
+                                        )
+                                        if (not al_truthy(xar_str_contains_p(al_at(rv, 5), "#s__a{")))
+                                        else None
+                                    )
+                                    if al_truthy(xar_has_all(al_at(rv, 5), "-record(s_div_a, {x})", "#s_div_a{x = X}", "{v_div_a, Y}", "{w_div_a, Z}", "make_s_div_a(10)"))
+                                    else None
+                                )
+                                if al_truthy(xar_has_all(al_at(rv, 4), "type SDivA struct", "type VDivA struct", "type WDivA struct"))
+                                else None
+                            )
+                            if (not al_truthy(xar_str_contains_p(al_at(rv, 3), "SDivA(x)")))
+                            else None
+                        )
+                        if (not al_truthy(xar_str_contains_p(al_at(rv, 3), "VDivDDivA")))
+                        else None
+                    )
+                    if al_truthy(xar_has_all(al_at(rv, 3), "pub struct SDivA", "pub enum DDivA", "pub fn make_s_div_a", "SDivA { x }", "DDivA::VDivA(y)", "DDivA::WDivA(z)"))
+                    else None
+                )
+                if al_truthy(xar_has_all(al_at(rv, 2), "export interface SDivA", "export type DDivA =", "tag: \"WDivA\""))
+                else None
+            )
+            if al_truthy(xar_has_all(al_at(rv, 1), "class SDivA", "tag: \"VDivA\"", "tag: \"WDivA\""))
+            else None
+        )
+        if al_truthy(xar_has_all(al_at(rv, 0), "class SDivA:", "class VDivA:", "class WDivA:", "DDivA = VDivA | WDivA"))
+        else None
+    )
+
+# Assert that top-level slash names coexisting with a same-named `(module m ...)` resolve to the
+# top-level entity while genuine module members keep their module qualification (AdvRev-B R1b).
+def xar_st_w8_slash_mod_ok(rv, rva):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        al_bool((not al_truthy(xar_str_contains_p(al_at(rva, 5), "m__s_x"))))
+                                        if al_truthy(xar_has_all(al_at(rva, 5), "m_div_s_x(#m_div_s{x = Val}) -> Val.", "m_div_s_x(make_m_div_s(6))", "m__foo()"))
+                                        else None
+                                    )
+                                    if (not al_truthy(xar_str_contains_p(al_at(rva, 3), "m::s_x")))
+                                    else None
+                                )
+                                if al_truthy(xar_has_all(al_at(rva, 3), "m_div_s_x(make_m_div_s(6))", "m::foo()"))
+                                else None
+                            )
+                            if (not al_truthy(xar_str_contains_p(al_at(rva, 0), "m__s_x")))
+                            else None
+                        )
+                        if al_truthy(xar_has_all(al_at(rva, 0), "m_div_s_p(make_m_div_s(5))", "m_div_s_x(make_m_div_s(6))", "m__foo()"))
+                        else None
+                    )
+                    if al_truthy(xar_has_all(al_at(rv, 5), "-record(m_div_s, {x})", "#m_div_s{x = X}", "{m_div_v, Y}", "m__foo()"))
+                    else None
+                )
+                if (not al_truthy(xar_str_contains_p(al_at(rv, 3), "MDivMDivD")))
+                else None
+            )
+            if al_truthy(xar_has_all(al_at(rv, 3), "pub struct MDivS", "MDivD::MDivV", "m::foo()"))
+            else None
+        )
+        if al_truthy(xar_has_all(al_at(rv, 0), "class M__MyStruct:", "class MDivS:", "m__foo()"))
+        else None
+    )
+
+# Rust `make-<struct>` constructors are synthesized rather than declared, so they must pass through the same
+# injective mangling as source names: two structs differing only in `-` vs `_`, and a user `make_x` def beside
+# `(struct x ...)`, must render as distinct `pub fn`s that `rustc` accepts (W8-Rev-BugTools-Merge R3).
+# !caps: (!io !fs !exec !try)
+def xar_st_w8_ctor_mangle(td):
+    s4 = ("(struct a-b (x i64))\n" + "(struct a_b (y i64))\n" + "(def main () -> i64 42)\n")
+    s5 = ("(struct point (x i64))\n" + "(def make_point () -> i64 1)\n" + "(def main () -> i64 (make_point))\n")
+    p4 = xar_parse_lisp(s4)
+    p5 = xar_parse_lisp(s5)
+    if ((head(p4) is None) or (head(p5) is None)):
+        return [None, "parse error in w8 ctor-mangle case"]
+    else:
+        r4, _a4, _b4, _c4, _d4 = xar_render_program_src(s4, tail(p4), "rust", None)
+        r5, _a5, _b5, _c5, _d5 = xar_render_program_src(s5, tail(p5), "rust", None)
+        f4 = xar_path_join(td, "w8_ctor4.rs")
+        f5 = xar_path_join(td, "w8_ctor5.rs")
+        write_file(f4, r4)
+        write_file(f5, r5)
+        ok4, e4 = xar_validate_rust(f4, td)
+        ok5, e5 = xar_validate_rust(f5, td)
+        xar_safe_unlink(f4)
+        xar_safe_unlink(f5)
+        names_ok = (
+            xar_has_all(r5, "pub fn make_point_2(x: i64) -> Point", "pub fn make_point() -> i64")
+            if al_truthy(xar_has_all(r4, "pub fn make_a_b(x: i64) -> AB", "pub fn make_a_b_2(y: i64) -> AB2"))
+            else None
+        )
+        ok = ((names_ok if al_truthy(ok5) else None) if al_truthy(ok4) else None)
+        return [
+            ok,
+            ("ctor-dash-underscore=" + xar_okstr(ok4, e4) + " ctor-vs-userdef=" + xar_okstr(ok5, e5) + " distinct_names=" + ("t" if al_truthy(names_ok) else "nil"))
+        ]
+
+# Verify bar-escaped slash type/struct names across all 7 targets plus module-qualified types and compact `|->|` return types.
+# !caps: (!io !fs !exec !try)
+def xar_st_w8_bug_render(td):
+    s1 = "(type |T/a| (? i64))\n(struct |S/a| (x i64))\n(def main () -> i64 42)\n"
+    s1m = ("(module m\n" + "  (export MyStruct)\n" + "  (struct MyStruct (v i64)))\n" + "(import m)\n" + "(type |m/a| (? i64))\n" + "(def take-s ((s m/MyStruct)) -> i64 1)\n" + "(def main () -> i64 42)\n")
+    s2 = ("(type (map-get a) (list a))\n" + "(def f ((x (map-get i64))) |->| (map-get i64) x)\n" + "(def g () -> (fn ((map-get i64)) (map-get i64))\n" + "  (lambda ((x (map-get i64))) |->| (map-get i64) x))\n" + "(def main () -> i64 (car (f (list 42))))\n")
+    s3 = ("(struct |S/a| (x i64))\n" + "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))\n" + "(def f ((s |S/a|) (d |D/a|)) -> i64\n" + "  (+ (match s ((|S/a| x) x))\n" + "     (match d ((|V/a| y) y) ((|W/a| z) z))))\n" + "(def main () -> i64 (f (|make-S/a| 10) (|W/a| 20)))\n")
+    s3m = ("(module m\n" + "  (export MyStruct foo)\n" + "  (struct MyStruct (v i64))\n" + "  (def foo () -> i64 7))\n" + "(import m)\n" + "(struct |m/s| (x i64))\n" + "(data |m/D| (|m/V| (y i64)))\n" + "(def use-m ((s |m/s|) (d |m/D|)) -> i64\n" + "  (+ (match s ((|m/s| x) x)) (match d ((|m/V| y) y)) (m/foo)))\n" + "(def main () -> i64 (use-m (|make-m/s| 1) (|m/V| 3)))\n")
+    s3a = ("(struct |m/s| (x i64))\n" + "(module m\n" + "  (export foo)\n" + "  (def foo () -> i64 7))\n" + "(import m)\n" + "(def g () -> i64 (if (|m/s-p| (|make-m/s| 5)) (|m/s-x| (|make-m/s| 6)) (m/foo)))\n" + "(def main () -> i64 (g))\n")
+    p1 = xar_parse_lisp(s1)
+    p1m = xar_parse_lisp(s1m)
+    p2 = xar_parse_lisp(s2)
+    p3 = xar_parse_lisp(s3)
+    p3m = xar_parse_lisp(s3m)
+    p3a = xar_parse_lisp(s3a)
+    if ((head(p1) is None) or
+        (head(p1m) is None) or
+        (head(p2) is None) or
+        (head(p3) is None) or
+        (head(p3m) is None) or
+        (head(p3a) is None)):
+        return xar_st_report("w8-bug-render", None, "parse error in w8-bug-render self-test")
+    else:
+        r1_py, _a1, _b1, _c1, _d1 = xar_render_program_src(s1, tail(p1), "py", None)
+        r1_js, _a2, _b2, _c2, _d2 = xar_render_program_src(s1, tail(p1), "js", None)
+        r1_ts, _a3, _b3, _c3, _d3 = xar_render_program_src(s1, tail(p1), "ts", None)
+        r1_rs, _a4, _b4, _c4, _d4 = xar_render_program_src(s1, tail(p1), "rust", None)
+        r1_go, _a5, _b5, _c5, _d5 = xar_render_program_src(s1, tail(p1), "go", None)
+        r1_er, _a6, _b6, _c6, _d6 = xar_render_program_src(s1, tail(p1), "erl", None)
+        r1m_py, _e1, _f1, _g1, _h1 = xar_render_program_src(s1m, tail(p1m), "py", None)
+        r1m_ts, _e2, _f2, _g2, _h2 = xar_render_program_src(s1m, tail(p1m), "ts", None)
+        r1m_rs, _e3, _f3, _g3, _h3 = xar_render_program_src(s1m, tail(p1m), "rust", None)
+        r1m_go, _e4, _f4, _g4, _h4 = xar_render_program_src(s1m, tail(p1m), "go", None)
+        r2_cmp, _i1, _i2, _i3, _i4 = xar_render_compact_src(s2, tail(p2), None)
+        f_py = xar_path_join(td, "w8_r1.py")
+        f_js = xar_path_join(td, "w8_r1.js")
+        f_ts = xar_path_join(td, "w8_r1.ts")
+        f_rs = xar_path_join(td, "w8_r1.rs")
+        f_go = xar_path_join(td, "w8_r1.go")
+        fm_ts = xar_path_join(td, "w8_r1m.ts")
+        fm_rs = xar_path_join(td, "w8_r1m.rs")
+        fm_go = xar_path_join(td, "w8_r1m.go")
+        write_file(f_py, r1_py)
+        write_file(f_js, r1_js)
+        write_file(f_ts, r1_ts)
+        write_file(f_rs, r1_rs)
+        write_file(f_go, r1_go)
+        write_file(fm_ts, r1m_ts)
+        write_file(fm_rs, r1m_rs)
+        write_file(fm_go, r1m_go)
+        okp, ep = xar_validate_py(f_py)
+        okj, ej = xar_validate_js(f_js)
+        okt, et = xar_validate_ts(f_ts)
+        okr, er = xar_validate_rust(f_rs, td)
+        okg, eg = xar_validate_go(f_go)
+        oke, ee = xar_st_check_erl_str(td, r1_er)
+        okmt, emt = xar_validate_ts(fm_ts)
+        okmr, emr = xar_validate_rust(fm_rs, td)
+        okmg, emg = xar_validate_go(fm_go)
+        xar_safe_unlink(f_py)
+        xar_safe_unlink(f_js)
+        xar_safe_unlink(f_ts)
+        xar_safe_unlink(f_rs)
+        xar_safe_unlink(f_go)
+        xar_safe_unlink(fm_ts)
+        xar_safe_unlink(fm_rs)
+        xar_safe_unlink(fm_go)
+        rv3 = xar_st_render_all7(s3, tail(p3))
+        rv3m = xar_st_render_all7(s3m, tail(p3m))
+        rv3a = xar_st_render_all7(s3a, tail(p3a))
+        ok3, e3 = xar_st_validate_all7(td, "w8_s3", rv3, True)
+        ok3m, e3m = xar_st_validate_all7(td, "w8_s3m", rv3m, True)
+        ok3a, e3a = xar_st_validate_all7(td, "w8_s3a", rv3a, None)
+        t1_ok = (
+            (
+                (
+                    (
+                        (
+                            (
+                                al_bool((not al_truthy(xar_str_contains_p(r1_py, "t.TDivA")))) and
+                                (
+                                    al_bool((not al_truthy(xar_str_contains_p(r1_rs, "t::TDivA")))) and
+                                    al_bool((not al_truthy(xar_str_contains_p(r1_go, "t.TDivA"))))
+                                )
+                            )
+                            if al_truthy(xar_has_all(r1_go, "type TDivA =", "type SDivA struct"))
+                            else None
+                        )
+                        if al_truthy(xar_has_all(r1_rs, "pub type TDivA =", "pub struct SDivA"))
+                        else None
+                    )
+                    if al_truthy(xar_has_all(r1_ts, "export type TDivA =", "export interface SDivA"))
+                    else None
+                )
+                if al_truthy(xar_has_all(r1_js, "TDivA", "class SDivA"))
+                else None
+            )
+            if al_truthy(xar_has_all(r1_py, "type TDivA =", "class SDivA:"))
+            else None
+        )
+        tm_ok = (
+            (
+                (
+                    xar_has_all(r1m_go, "type MDivA =", "M__MyStruct")
+                    if al_truthy(xar_has_all(r1m_rs, "pub type MDivA =", "m::MyStruct"))
+                    else None
+                )
+                if al_truthy(xar_has_all(r1m_ts, "export type MDivA =", "m.MyStruct"))
+                else None
+            )
+            if al_truthy(xar_has_all(r1m_py, "type MDivA =", "M__MyStruct"))
+            else None
+        )
+        c2_ok = (
+            al_bool((not al_truthy(xar_str_contains_p(r2_cmp, "(get i64)"))))
+            if al_truthy(xar_has_all(r2_cmp, "(def f ((x (map-get i64))) |->| (map-get i64) x)", "(lambda ((x (map-get i64))) |->| (map-get i64) x)"))
+            else None
+        )
+        sa_ok = xar_st_w8_slash_adt_ok(rv3)
+        sm_ok = xar_st_w8_slash_mod_ok(rv3m, rv3a)
+        cm = xar_st_w8_ctor_mangle(td)
+        cm_ok = al_at(cm, 0)
+        all_ok = (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    ((cm_ok if al_truthy(sm_ok) else None) if al_truthy(sa_ok) else None)
+                                                                    if al_truthy(ok3a)
+                                                                    else None
+                                                                )
+                                                                if al_truthy(ok3m)
+                                                                else None
+                                                            )
+                                                            if al_truthy(ok3)
+                                                            else None
+                                                        )
+                                                        if al_truthy(c2_ok)
+                                                        else None
+                                                    )
+                                                    if al_truthy(tm_ok)
+                                                    else None
+                                                )
+                                                if al_truthy(t1_ok)
+                                                else None
+                                            )
+                                            if al_truthy(okmg)
+                                            else None
+                                        )
+                                        if al_truthy(okmr)
+                                        else None
+                                    )
+                                    if al_truthy(okmt)
+                                    else None
+                                )
+                                if al_truthy(oke)
+                                else None
+                            )
+                            if al_truthy(okg)
+                            else None
+                        )
+                        if al_truthy(okr)
+                        else None
+                    )
+                    if al_truthy(okt)
+                    else None
+                )
+                if al_truthy(okj)
+                else None
+            )
+            if al_truthy(okp)
+            else None
+        )
+        return xar_st_report("w8-bug-render", all_ok, (
+            "bar-escaped slash types, slash struct/ADT match patterns, slash-vs-module names across all 7 targets, compact |->| def/lambda and injectively mangled synthesized Rust make-* constructors ok"
+            if al_truthy(all_ok)
+            else ("py=" + xar_okstr(okp, ep) + " js=" + xar_okstr(okj, ej) + " ts=" + xar_okstr(okt, et) + " rs=" + xar_okstr(okr, er) + " go=" + xar_okstr(okg, eg) + " erl=" + xar_okstr(oke, ee) + " mts=" + xar_okstr(okmt, emt) + " mrs=" + xar_okstr(okmr, emr) + " mgo=" + xar_okstr(okmg, emg) + " t1=" + ("t" if al_truthy(t1_ok) else "nil") + " tm=" + ("t" if al_truthy(tm_ok) else "nil") + " c2=" + ("t" if al_truthy(c2_ok) else "nil") + " [" + e3 + "] [" + e3m + "] [" + e3a + "]" + " sa=" + ("t" if al_truthy(sa_ok) else "nil") + " sm=" + ("t" if al_truthy(sm_ok) else "nil") + " [" + al_at(cm, 1) + "]")
+        ))
+
+# Dispatch one numbered self-test case (1..37) in an isolated temp directory for `--st-case` worker subprocesses.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_one(idx, td):
     __xar_case_k = idx
@@ -23251,6 +23794,8 @@ def xar_st_run_one(idx, td):
         return xar_st_neon_r1_r17(td)
     elif al_equal(__xar_case_k, 36):
         return xar_st_neon_adv_12(td)
+    elif al_equal(__xar_case_k, 37):
+        return xar_st_w8_bug_render(td)
     else:
         return None
 
@@ -23373,6 +23918,7 @@ def xar_run_self_test():
             15,
             35,
             36,
+            37,
             32,
             33,
             34,
@@ -23410,7 +23956,7 @@ def xar_run_self_test():
         pids = xar_st_spawn_workers(self(), self_exe, td, 6, None)
         rem, pend, active = xar_st_dispatch_init(pids, order, 0, {})
         rmap = xar_st_pool_loop(rem, pend, 6, {}, active)
-        all_ok, nskip = xar_st_collect(1, 36, td, rmap, True, 0)
+        all_ok, nskip = xar_st_collect(1, 37, td, rmap, True, 0)
         ms = xar_format_ms((sys_time_ns() - t0))
         print(("SUMMARY: " + ("all checks PASS" if al_truthy(all_ok) else "FAIL present") + "; SKIP=" + str(nskip) + " optional-tool checks skipped (not counted as PASS)"))
         xar_rm_temp_dir(td)
@@ -23592,8 +24138,8 @@ def xa_cli_main():
             return xar_err(("invalid --st-case index: " + sidx))
         else:
             idx = al_int(sidx)
-            if ((idx < 1) or (idx > 36)):
-                return xar_err(("invalid --st-case index (expected 1..36): " + sidx))
+            if ((idx < 1) or (idx > 37)):
+                return xar_err(("invalid --st-case index (expected 1..37): " + sidx))
             elif al_truthy(xar_st_run_one(idx, nth(2, args))):
                 return 0
             else:

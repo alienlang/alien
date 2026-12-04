@@ -1202,7 +1202,7 @@ def xaf_verify_lean_oracle(cfg: XafzCfg, td: str, case_id: str, lp: str, native_
             has_case = xaf_contains(lsrc, "aCaseHit")
             has_fhelp = xaf_contains(lsrc, "def f_help")
             case_lem = (
-                ("\nprivate theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n" + "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n" + "      match sc with\n" + "      | .int k => FuzzCheck.aBool (decide (k = y))\n" + "      | _ => FuzzCheck.AVal.nil := by\n" + "  cases sc <;> simp [FuzzCheck.aCaseHit, FuzzCheck.aValEq, FuzzCheck.aBool]\n")
+                ("\n-- Mirrors the hardened `aCaseHit` fold: a NaN or data-tag/int comparison against the key is\n" + "-- kernel-opaque, and only a decided comparison collapses to a boolean hit.\n" + "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n" + "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n" + "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n" + "         FuzzCheck.aUnmodelled \"case-opaque\" (FuzzCheck.AVal.pair sc (FuzzCheck.AVal.int y))\n" + "       else FuzzCheck.aBool (FuzzCheck.aValEq sc (FuzzCheck.AVal.int y))) := by\n" + "  simp [FuzzCheck.aCaseHit, FuzzCheck.aBool]\n")
                 if al_truthy(has_case)
                 else ""
             )
@@ -1218,7 +1218,7 @@ def xaf_verify_lean_oracle(cfg: XafzCfg, td: str, case_id: str, lp: str, native_
             )
             lhs = ("FuzzCheck.fuzz_main_typed" if al_truthy(has_typed) else ("FuzzCheck.fuzz_main 100" if al_truthy(has_fuel) else "FuzzCheck.fuzz_main"))
             rhs = (lint if al_truthy(has_typed) else (".int " + lint))
-            thm = (case_lem + "\n-- Differential fuzz oracle\n" + "theorem oracle_match : " + lhs + " = " + rhs + " := " + tactic + "\n" + "#print axioms oracle_match\n")
+            thm = (case_lem + "\n-- Differential fuzz oracle\n" + "set_option linter.unusedSimpArgs false in\n" + "theorem oracle_match : " + lhs + " = " + rhs + " := " + tactic + "\n" + "#print axioms oracle_match\n")
             full_lean = (lsrc + thm)
             if al_truthy(xaf_contains(full_lean, "sorry")):
                 return (case_id + " generated Lean file contains sorry")

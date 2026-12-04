@@ -3710,6 +3710,13 @@ func xafCollectScopeDefs(items any, topdefs any, mcnts any) (any, any) {
 				t1 := func() any { if (dn == nil) { return topdefs }; return alPut(alPut(topdefs, dn, true), alCat(dn, "-p"), true) }()
 				t2 := xafAddDataTopdefs(alTail(alTail(xs)), t1)
 				return xafCollectScopeDefs(alTail(items), t2, mcnts)
+			} else if (alEqual(hn, "type") && pairp(alTail(xs))) {
+				tn := xafTypeHdrName(xafItemNode(alHead(alTail(xs))))
+				return xafCollectScopeDefs(
+					alTail(items),
+					func() any { if (tn == nil) { return topdefs }; return alPut(topdefs, tn, true) }(),
+					mcnts,
+				)
 			} else {
 				return xafCollectScopeDefs(alTail(items), topdefs, mcnts)
 			}
@@ -4136,19 +4143,20 @@ func xafT2ValidateLetBnds(bitems any, pset any, gsScope any, seqP any, used any,
 	}
 }
 
-// Verify that a list of CST items inside a Tier-2 `lambda` return-type header contains no unquotes, splices, quasiquotes, or gensyms.
-func xafT2StaticTypeItemsOkP(items any) any {
+// Verify that a list of CST items inside a Tier-2 `lambda` return-type header is static and module-safe.
+func xafT2StaticTypeItemsOkP(items any, fctx any) any {
 	if (items == nil) {
 		return true
-	} else if alTruthy(xafT2StaticTypeOkP(xafItemNode(alHead(items)))) {
-		return xafT2StaticTypeItemsOkP(alTail(items))
+	} else if alTruthy(xafT2StaticTypeOkP(xafItemNode(alHead(items)), fctx)) {
+		return xafT2StaticTypeItemsOkP(alTail(items), fctx)
 	} else {
 		return nil
 	}
 }
 
-// Verify that a Tier-2 template `lambda` return-type CST node is purely static (no `,`, `,@`, `` ` ``, or `x#`).
-func xafT2StaticTypeOkP(nd any) any {
+// Verify that a Tier-2 template `lambda` return-type CST node is purely static (no `,`, `,@`, `` ` ``,
+// or `x#`) and contains no module-unsafe type symbol that macro expansion could qualify differently.
+func xafT2StaticTypeOkP(nd any, fctx any) any {
 	if (!(xafUnqInner(nd) == nil)) {
 		return nil
 	} else if alTruthy(xafIsUnqSpliceP(nd)) {
@@ -4160,14 +4168,18 @@ func xafT2StaticTypeOkP(nd any) any {
 	} else if alEq(alAt(nd, 0), alSym("quote")) {
 		return nil
 	} else if alEq(alAt(nd, 0), alSym("atom")) {
-		return true
+		if alTruthy(xafIsSymNode(nd)) {
+			return (!(alTruthy(xafTmplSymModUnsafeP(alAt(nd, 2), fctx))))
+		} else {
+			return true
+		}
 	} else if (alEq(alAt(nd, 0), alSym("list")) || alEq(alAt(nd, 0), alSym("vec"))) {
-		return xafT2StaticTypeItemsOkP(alAt(nd, 1))
+		return xafT2StaticTypeItemsOkP(alAt(nd, 1), fctx)
 	} else if alEq(alAt(nd, 0), alSym("dot")) {
 		return alAnd(
-			xafT2StaticTypeItemsOkP(alAt(nd, 1)),
+			xafT2StaticTypeItemsOkP(alAt(nd, 1), fctx),
 			func() any {
-				return xafT2StaticTypeOkP(xafItemNode(alAt(nd, 2)))
+				return xafT2StaticTypeOkP(xafItemNode(alAt(nd, 2)), fctx)
 			},
 		)
 	} else {
@@ -4388,7 +4400,7 @@ func xafT2ValidateTmpl(nd any, pset any, gsScope any, used any, fctx any) any {
 						return alValues(nil, nil)
 					} else {
 						lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
-						if (!alTruthy(xafT2StaticTypeItemsOkP(lhdr))) {
+						if (!(alTruthy(xafT2StaticTypeItemsOkP(lhdr, fctx)))) {
 							return alValues(nil, nil)
 						} else {
 							return xafT2ValidateItems(lbody, pset, gs2, up, fctx)
@@ -10965,6 +10977,26 @@ func xafRunWaveT7SelfTests() any {
 			"(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n",
 			allFold,
 		),
+		xafStUnchanged(
+			"w8-fmt1-lambda-ret-mod-local-struct-no-fold",
+			"(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> Box (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p Box) (q Box)) -> Box\n    (funcall (lambda (x) -> Box (if (> x 0) p q)) 1)))\n",
+			allFold,
+		),
+		xafStUnchanged(
+			"w8-fmt1-lambda-ret-compound-mod-local-no-fold",
+			"(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> (? (list Box)) (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p (? (list Box))) (q (? (list Box)))) -> (? (list Box))\n    (funcall (lambda (x) -> (? (list Box)) (if (> x 0) p q)) 1)))\n",
+			allFold,
+		),
+		xafStUnchanged(
+			"w8-fmt2-type-alias-mod-local-no-fold",
+			"(module m\n  (export run)\n  (type MyTy str)\n  (defmacro mk (b)\n    `(lambda ((x MyTy)) (if (null x) ,b x)))\n  (def (run MyTy) ((p MyTy) (q MyTy)) -> MyTy\n    (funcall (lambda ((x MyTy)) (if (null x) q x)) p)))\n",
+			allFold,
+		),
+		xafStUnchanged(
+			"w8-fmt2-generic-type-alias-mod-local-no-fold",
+			"(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n",
+			allFold,
+		),
 	)
 }
 
@@ -11402,7 +11434,7 @@ func xafRunSelfTest() any {
 		xafRunWaveT7SelfTests(),
 	)
 	if alTruthy(ok) {
-		print("[PASS] alien-fmt self-test: 177/177 cases passed")
+		print("[PASS] alien-fmt self-test: 181/181 cases passed")
 		return 0
 	} else {
 		print("[FAIL] alien-fmt self-test failed")

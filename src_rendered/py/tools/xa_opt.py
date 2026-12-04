@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 665 fns, 0 structs | 68 effectful]
+# [Alien pure view (python) | 671 fns, 0 structs | 69 effectful]
 # effects: sys-exec=26
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -154,11 +154,12 @@ type XaoSymSet = dict[str, bool]
 # Unique linear builder for symbol sets.
 type XaoUniqSymSet = dict[str, bool]
 
-# Lexical/top-level shadow set holding symbols including `t` (statically `bool`).
-type XaoShadowSet = dict[Any, bool]
+# Lexical/top-level shadow set: key present means the name is not the builtin; value `t` marks a genuine value
+# binding, `'type` a struct/ADT type name that names no runtime value (referencing it traps).
+type XaoShadowSet = dict[Any, Any]
 
-# Unique linear builder for lexical/top-level shadow sets.
-type XaoUniqShadowSet = dict[Any, bool]
+# Unique linear builder for lexical/top-level shadow sets (same `t` vs `'type` value convention).
+type XaoUniqShadowSet = dict[Any, Any]
 
 # Set of integer node/class IDs (reduced markers, visited extraction classes).
 type XaoIntSet = dict[int, bool]
@@ -4331,10 +4332,13 @@ def xao_total_expr_list_p(args, shadow, int_vars):
     else:
         return None
 
-# Conservatively prove that an expression terminates without trapping (safe to drop or reorder).
+# Conservatively prove that an expression terminates without trapping and references only in-scope variables (safe to drop or reorder).
 def xao_total_expr_p(expr, shadow, int_vars):
     if (not pairp(expr)):
-        return True
+        if (symbolp(expr) and (not al_eq(expr, True)) and (not (expr is None))):
+            return (al_eq(al_map_get_or(shadow, expr, None), True) or al_bool((expr in int_vars)))
+        else:
+            return True
     elif (not (symbolp(head(expr)) and al_truthy(xao_proper_list_p(expr)))):
         return None
     else:
@@ -7277,7 +7281,31 @@ def xao_optimize_expr_rec_k(expr, laws, max_iters, node_cap, impure_fns, shadow,
                 psh = xao_shadow_add_params(params, shadow)
                 piv0 = xao_intvars_del_params(params, int_vars)
                 piv = xao_drop_setq_iv_list(body, has_setq, piv0)
-                obody, ok, chg, certs = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, psh, piv, has_setq, epset, None, None, True, None)
+                obody0, ok, chg0, certs0 = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, psh, piv, has_setq, epset, None, None, True, None)
+                hijack = (
+                    (
+                        al_bool((rpre is None)) and
+                        (
+                            pairp(obody0) and
+                            (
+                                symbolp(head(obody0)) and
+                                (
+                                    al_equal(string_downcase(str(head(obody0))), "->") and
+                                    al_bool((not (symbolp(head(body)) and al_equal(string_downcase(str(head(body))), "->"))))
+                                )
+                            )
+                        )
+                    )
+                    if al_truthy(chg0)
+                    else None
+                )
+                obody = (cons(head(body), tail(obody0)) if al_truthy(hijack) else obody0)
+                chg = (
+                    (al_bool((not al_truthy(hijack))) or al_bool((not al_equal(obody, body))))
+                    if al_truthy(chg0)
+                    else None
+                )
+                certs = ((cons(None, tail(certs0)) if al_truthy(chg) else None) if al_truthy(hijack) else certs0)
                 return ((cons(sym("lambda"), cons(params, xao_append_fast(rpre, obody))) if al_truthy(chg) else expr), None, ok, chg, ([sym("opaque"), certs] if al_truthy(chg) else None))
         elif (al_eq(hd, sym("mv-let")) or al_eq(hd, sym("bind"))):
             if (not ((xao_proper_list_len(expr) >= 4) and
@@ -7369,6 +7397,21 @@ def xao_put_sym_both(acc: XaoUniqShadowSet, s) -> XaoUniqShadowSet:
         st = str(s)
         low = string_downcase(st)
         return map_put(map_put(acc, s, True), string_to_symbol(low), True)
+
+# Insert a struct/ADT type name as a type-only shadow entry: it shadows the builtin op but names no runtime value,
+# so an existing value binding `t` (a def, defvar or variant of the same name) is never downgraded to `'type`.
+def xao_put_sym_type(acc: XaoUniqShadowSet, s) -> XaoUniqShadowSet:
+    if (not symbolp(s)):
+        return acc
+    else:
+        low = string_to_symbol(string_downcase(str(s)))
+        sv = al_map_get_or(acc, s, None)
+        m1: XaoUniqShadowSet = (acc if al_eq(sv, True) else map_put(acc, s, sym("type")))
+        lv = al_map_get_or(m1, low, None)
+        if al_eq(lv, True):
+            return m1
+        else:
+            return map_put(m1, low, sym("type"))
 
 # Add auto-generated struct accessor (S-field) and updater (S-with-field) names to the top-level shadow map.
 def xao_shadow_struct_fields(sn: str, fields: list[Any], acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
@@ -7570,7 +7613,7 @@ def xao_collect_top_shadow(forms: list[Any], acc: XaoUniqShadowSet) -> XaoUniqSh
                     sn = str(sn_sym)
                     tpset = xao_tparams_set(xao_type_hdr_tparams(head(tail(f))), {})
                     fields = xao_extract_struct_fields_with(tail(tail(f)), tpset)
-                    m1: XaoUniqShadowSet = xao_put_sym_both(acc, sn_sym)
+                    m1: XaoUniqShadowSet = xao_put_sym_type(acc, sn_sym)
                     m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol(("make-" + sn)))
                     m3: XaoUniqShadowSet = xao_put_sym_both(m2, string_to_symbol((sn + "-p")))
                     m4: XaoUniqShadowSet = xao_shadow_struct_fields(sn, fields, m3)
@@ -7581,7 +7624,7 @@ def xao_collect_top_shadow(forms: list[Any], acc: XaoUniqShadowSet) -> XaoUniqSh
                     return xao_collect_top_shadow(tail(forms), acc)
                 else:
                     tn = str(tn_sym)
-                    m1: XaoUniqShadowSet = xao_put_sym_both(acc, tn_sym)
+                    m1: XaoUniqShadowSet = xao_put_sym_type(acc, tn_sym)
                     m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol((tn + "-p")))
                     m3: XaoUniqShadowSet = (
                         xao_shadow_data_variants(tail(tail(f)), m2)
@@ -7592,19 +7635,20 @@ def xao_collect_top_shadow(forms: list[Any], acc: XaoUniqShadowSet) -> XaoUniqSh
             elif (al_eq(hd, sym("module")) and symbolp(head(tail(f)))):
                 mpfx = string_downcase(str(head(tail(f))))
                 sub = xao_collect_top_shadow(tail(tail(f)), {})
-                acc1: XaoUniqShadowSet = xao_shadow_prefix_all(map_keys(sub), mpfx, acc)
+                acc1: XaoUniqShadowSet = xao_shadow_prefix_all(map_keys(sub), sub, mpfx, acc)
                 return xao_collect_top_shadow(tail(forms), acc1)
             else:
                 return xao_collect_top_shadow(tail(forms), acc)
 
 # Add module-qualified (mod/sym) entries for every symbol exported or defined inside a module.
-def xao_shadow_prefix_all(ks: list[Any], mpfx: str, acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
+# Each entry keeps its source kind, so a module's type names stay type-only rather than becoming value bindings.
+def xao_shadow_prefix_all(ks: list[Any], sub, mpfx: str, acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
     if (ks is None):
         return acc
     else:
         s = head(ks)
         q = string_to_symbol((mpfx + "/" + string_downcase(str(s))))
-        return xao_shadow_prefix_all(tail(ks), mpfx, map_put(acc, q, True))
+        return xao_shadow_prefix_all(tail(ks), sub, mpfx, map_put(acc, q, (sym("type") if al_eq(al_map_get_or(sub, s, None), sym("type")) else True)))
 
 # Copy all entries from one map into another over an explicit key list.
 def xao_shadow_merge_loop[K, V](ks: list[K], src: dict[K, V], dst: dict[K, V]) -> dict[K, V]:
@@ -7668,6 +7712,40 @@ def xao_append_syms_to_map(xs: list[Any], acc: XaoShadowSet) -> XaoShadowSet:
     else:
         return xao_append_syms_to_map(tail(xs), acc)
 
+# Re-kind one explicit export/import name against the defining module's own shadow map, so a struct/ADT type name
+# stays type-only ('type) and everything else keeps its value binding (t).
+def xao_export_kind(s, own):
+    if (al_eq(al_map_get_or(own, s, None), sym("type")) or
+        al_eq(al_map_get_or(own, string_to_symbol(string_downcase(str(s))), None), sym("type"))):
+        return sym("type")
+    else:
+        return True
+
+# Carry each key of an explicit (export ...) map over at the kind the module body actually defines it with.
+def xao_rekind_exports_loop(ks: list[Any], own, acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        return xao_rekind_exports_loop(tail(ks), own, map_put(acc, k, xao_export_kind(k, own)))
+
+# Project an explicit module export map onto the module body's definition kinds: an exported struct/ADT type name
+# names no runtime value, so importers must not treat it as a bound value.
+def xao_rekind_exports(exps, own) -> XaoShadowSet:
+    return xao_rekind_exports_loop(map_keys(exps), own, {})
+
+# Insert an (import ... :only (...)) name list into a shadow map, taking each name's kind from the module's export
+# table so a type-only export never becomes a bound value at the import site.
+def xao_append_only_syms(xs: list[Any], emap, acc: XaoShadowSet) -> XaoShadowSet:
+    if (xs is None):
+        return acc
+    elif symbolp(head(xs)):
+        s = head(xs)
+        kind = (True if (emap is None) else xao_export_kind(s, emap))
+        return xao_append_only_syms(tail(xs), emap, map_put(map_put(acc, s, kind), string_to_symbol(string_downcase(str(s))), kind))
+    else:
+        return xao_append_only_syms(tail(xs), emap, acc)
+
 # Collect per-module exported symbol sets while applying imports in modules without an explicit export list.
 def xao_collect_mod_exports_with_imps(forms: list[Any], acc: XaoModExports) -> XaoModExports:
     if (forms is None):
@@ -7681,7 +7759,7 @@ def xao_collect_mod_exports_with_imps(forms: list[Any], acc: XaoModExports) -> X
             mname = string_downcase(str(head(tail(f))))
             er = xao_collect_mod_body_exps(tail(tail(f)), {}, None)
             emap = (
-                tail(er)
+                xao_rekind_exports(tail(er), xao_collect_top_shadow(tail(tail(f)), {}))
                 if al_truthy(head(er))
                 else xao_apply_imports_in_body(tail(tail(f)), acc, xao_collect_top_shadow(tail(tail(f)), {}))
             )
@@ -7711,7 +7789,7 @@ def xao_collect_ext_mod_exports(ext_forms: list[Any], mname: str, mod_exps: XaoM
     else:
         er = xao_collect_mod_body_exps(ext_forms, {}, None)
         emap = (
-            tail(er)
+            xao_rekind_exports(tail(er), xao_collect_top_shadow(ext_forms, {}))
             if al_truthy(head(er))
             else xao_apply_imports_in_body(ext_forms, me1, xao_collect_top_shadow(ext_forms, {}))
         )
@@ -7729,7 +7807,8 @@ def xao_collect_mod_exports(forms: list[Any], acc: XaoModExports) -> XaoModExpor
             symbolp(head(tail(f)))):
             mname = string_downcase(str(head(tail(f))))
             er = xao_collect_mod_body_exps(tail(tail(f)), {}, None)
-            emap = (tail(er) if al_truthy(head(er)) else xao_collect_top_shadow(tail(tail(f)), {}))
+            own = xao_collect_top_shadow(tail(tail(f)), {})
+            emap = (xao_rekind_exports(tail(er), own) if al_truthy(head(er)) else own)
             return xao_collect_mod_exports(tail(forms), map_put(acc, mname, emap))
         else:
             return xao_collect_mod_exports(tail(forms), acc)
@@ -7871,7 +7950,7 @@ def xao_apply_import_shadow(imp_form, mod_exps: XaoModExports, shadow: XaoShadow
         elif (not (alias is None)):
             return shadow
         elif al_truthy(has_only):
-            return xao_append_syms_to_map(only_list, shadow)
+            return xao_append_only_syms(only_list, mod_exps.get(mname), shadow)
         else:
             emap = mod_exps.get(mname)
             if (emap is None):
@@ -7973,14 +8052,15 @@ def xao_cert_shadow_keys() -> list[Any]:
         sym("progn")
     ]
 
-# Retain only keys from `ks` that appear in shadow map `sh` when building a minimal certificate shadow map.
+# Retain only keys from `ks` that appear in shadow map `sh` when building a minimal certificate shadow map,
+# carrying each key's kind (`t` value binding vs `'type`) across unchanged.
 def xao_narrow_cert_shadow_loop(ks: list[Any], sh: XaoShadowSet, acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
     if (ks is None):
         return acc
     else:
         k = head(ks)
         if (k in sh):
-            return xao_narrow_cert_shadow_loop(tail(ks), sh, map_put(acc, k, True))
+            return xao_narrow_cert_shadow_loop(tail(ks), sh, map_put(acc, k, al_map_get_or(sh, k, True)))
         else:
             return xao_narrow_cert_shadow_loop(tail(ks), sh, acc)
 
@@ -9192,9 +9272,10 @@ def xao_emit_cert_ctx_hole(op, args, idx, vmap, ctr):
 
 # Emit a Lean 4 tactic proof for one equational rewrite step, wrapping nested edits in congrArg.
 def xao_emit_cert_one_step(sfrom, sto, srule, sdir, vmap, shadow, int_vars, law_map, ctr):
+    vshadow = xao_shadow_add_syms(map_keys(vmap), shadow)
     if al_equal(sfrom, sto):
         return ("rfl", ctr)
-    elif al_truthy(xao_verify_root_step_k(sfrom, sto, srule, sdir, law_map, None, shadow, int_vars, sym("untyped"))):
+    elif al_truthy(xao_verify_root_step_k(sfrom, sto, srule, sdir, law_map, None, vshadow, int_vars, sym("untyped"))):
         return (xao_emit_cert_root_step(srule, sdir, law_map), ctr)
     elif (not (pairp(sfrom) and pairp(sto))):
         return ("rfl", ctr)
@@ -9207,7 +9288,7 @@ def xao_emit_cert_one_step(sfrom, sto, srule, sdir, vmap, shadow, int_vars, law_
             return ("rfl", ctr)
         else:
             ctx_s, c1 = xao_emit_cert_ctx_hole(op, a1, didx, vmap, ctr)
-            sub_t, c2 = xao_emit_cert_one_step(nth(didx, a1), nth(didx, a2), srule, sdir, vmap, shadow, int_vars, law_map, c1)
+            sub_t, c2 = xao_emit_cert_one_step(nth(didx, a1), nth(didx, a2), srule, sdir, vmap, vshadow, int_vars, law_map, c1)
             return (("exact congrArg (fun _xa_hole => " + ctx_s + ") (by " + sub_t + ")"), c2)
 
 # Accumulate Eq.trans prefixes in order, sharing one closing parenthesis per preceding step.
@@ -9500,6 +9581,7 @@ def xao_emit_lean_proof_text_core(crecs, laws):
             "-- Kernel-checked in Lean 4 against AlienOptRules (complete proof, Init only).\n",
             "import alien_opt_rules\n",
             "open AlienOptRules\n\n",
+            "set_option linter.unusedVariables false\n\n",
             "namespace AlienOptCert\n\n",
             "def usedLaws : List String :=\n",
             "  ",
@@ -9548,7 +9630,7 @@ def xao_st_test_custom_laws(base_laws, tmp_dir):
         return xao_st_report("custom-laws-load", None, tail(lres))
     else:
         merged = xao_append_fast(base_laws, tail(lres))
-        ok1 = xao_st_check_opt("custom-law-dir", [sym("+"), [sym("sq"), sym("n")], [sym("sq"), sym("n")]], [sym("fxshl"), [sym("sq"), sym("n")], 1], merged)
+        ok1 = xao_st_check_opt("custom-law-dir", [sym("let"), [[sym("n"), 5]], [sym("+"), [sym("sq"), sym("n")], [sym("sq"), sym("n")]]], [sym("let"), [[sym("n"), 5]], [sym("fxshl"), [sym("sq"), sym("n")], 1]], merged)
         ok2 = xao_st_check_opt("custom-law-bidi", [sym("comb"), [sym("comb"), sym("a"), sym("zero")], sym("b")], [sym("comb"), sym("a"), sym("b")], merged)
         sh_res = xao_parse_law_forms([[sym("law"), sym("add-zero-r"), [sym("x")], [sym("+"), sym("x"), 0], 999]])
         cf_res = xao_parse_law_forms([[sym("law"), sym("const-fold"), [sym("x")], [sym("+"), sym("x"), 0], 999]])
@@ -10415,10 +10497,18 @@ def xao_st_test_sprint234(laws):
         else None
     )
     t1 = xao_st_report("sp234-27vecs-and-purity", vec_ops_ok, "27 packed vecs + with-arena/recv-match/module/cap purity checks ok")
-    t2 = xao_st_check_opt("sp234-pred-if-same", [sym("if"), sym("c"), [sym("f32-vecp"), sym("x")], [sym("f32-vecp"), sym("x")]], [sym("f32-vecp"), sym("x")], laws)
+    t2 = xao_st_check_opt("sp234-pred-if-same", [
+        sym("let"),
+        [[sym("c"), 1]],
+        [sym("if"), sym("c"), [sym("f32-vecp"), sym("x")], [sym("f32-vecp"), sym("x")]]
+    ], [sym("let"), [[sym("c"), 1]], [sym("f32-vecp"), sym("x")]], laws)
     t3 = (
         (
-            xao_st_check_opt("sp234-partial-vec-ifsame-opt", [sym("if"), sym("c"), [sym("f32-vec-ref"), sym("v"), 0], [sym("f32-vec-ref"), sym("v"), 0]], [sym("f32-vec-ref"), sym("v"), 0], laws)
+            xao_st_check_opt("sp234-partial-vec-ifsame-opt", [
+                sym("let"),
+                [[sym("c"), 1]],
+                [sym("if"), sym("c"), [sym("f32-vec-ref"), sym("v"), 0], [sym("f32-vec-ref"), sym("v"), 0]]
+            ], [sym("let"), [[sym("c"), 1]], [sym("f32-vec-ref"), sym("v"), 0]], laws)
             if al_truthy(xao_st_check_opt("sp234-partial-vec-carcons-guarded", [sym("car"), [sym("cons"), 1, [sym("f32-vec-ref"), sym("v"), 0]]], [sym("car"), [sym("cons"), 1, [sym("f32-vec-ref"), sym("v"), 0]]], laws))
             else None
         )
@@ -10793,7 +10883,7 @@ def xao_st_test_reader_parity(laws):
     cp = xao_rc_corpus_path()
     e2 = (None if (cp is None) else xao_rc_check(read_file(cp)))
     r1 = xao_st_check_text("bar-symbols-kept-in-print-back", "(def f (u) (list '|;| |a b| '|nil| '|12| '|1.5| '|\"| '|)| (+ u 1000)))", "(def f (u) (list '|;| |a b| '|nil| '|12| '|1.5| '|\"| '|)| (+ u 1000)))\n", laws)
-    r2 = xao_st_check_text("bar-symbols-and-floats-with-opt", "(def f (u) (+ u 0) '|;| (if c 1.5 1.5) |a b| -0.0 '(a . b))", "(def f (u) (+ u 0) '|;| 1.5 |a b| -0.0 '(a . b))\n", laws)
+    r2 = xao_st_check_text("bar-symbols-and-floats-with-opt", "(def f (u c) (+ u 0) '|;| (if c 1.5 1.5) |a b| -0.0 '(a . b))", "(def f (u c) (+ u 0) '|;| 1.5 |a b| -0.0 '(a . b))\n", laws)
     ok = (al_bool((e1 is None)) and al_bool((e2 is None)))
     if (cp is None):
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
@@ -11600,42 +11690,66 @@ def xao_st_test_w2c(laws, tmp_dir):
                                                             ], laws))
                                                             else None
                                                         )
-                                                        if al_truthy(xao_st_check_opt("w2c-try-parse-lisp-ifsame", [sym("if"), sym("c"), [sym("try-parse-lisp"), sym("s")], [sym("try-parse-lisp"), sym("s")]], [sym("try-parse-lisp"), sym("s")], laws))
+                                                        if al_truthy(xao_st_check_opt("w2c-try-parse-lisp-ifsame", [
+                                                            sym("let"),
+                                                            [[sym("c"), 1]],
+                                                            [sym("if"), sym("c"), [sym("try-parse-lisp"), sym("s")], [sym("try-parse-lisp"), sym("s")]]
+                                                        ], [sym("let"), [[sym("c"), 1]], [sym("try-parse-lisp"), sym("s")]], laws))
                                                         else None
                                                     )
-                                                    if al_truthy(xao_st_check_opt("w2c-list-head-or-ifsame", [sym("if"), sym("c"), [sym("list-head-or"), sym("xs"), 0], [sym("list-head-or"), sym("xs"), 0]], [sym("list-head-or"), sym("xs"), 0], laws))
+                                                    if al_truthy(xao_st_check_opt("w2c-list-head-or-ifsame", [
+                                                        sym("let"),
+                                                        [[sym("c"), 1]],
+                                                        [sym("if"), sym("c"), [sym("list-head-or"), sym("xs"), 0], [sym("list-head-or"), sym("xs"), 0]]
+                                                    ], [sym("let"), [[sym("c"), 1]], [sym("list-head-or"), sym("xs"), 0]], laws))
                                                     else None
                                                 )
                                                 if al_truthy(xao_st_check_opt("w2c-pvec-get-or-ifsame", [
-                                                    sym("if"),
-                                                    sym("c"),
-                                                    [sym("pvec-get-or"), sym("pv"), sym("i"), 0],
-                                                    [sym("pvec-get-or"), sym("pv"), sym("i"), 0]
-                                                ], [sym("pvec-get-or"), sym("pv"), sym("i"), 0], laws))
+                                                    sym("let"),
+                                                    [[sym("c"), 1]],
+                                                    [
+                                                        sym("if"),
+                                                        sym("c"),
+                                                        [sym("pvec-get-or"), sym("pv"), sym("i"), 0],
+                                                        [sym("pvec-get-or"), sym("pv"), sym("i"), 0]
+                                                    ]
+                                                ], [sym("let"), [[sym("c"), 1]], [sym("pvec-get-or"), sym("pv"), sym("i"), 0]], laws))
                                                 else None
                                             )
                                             if al_truthy(xao_st_check_opt("w2c-vec-get-or-ifsame", [
-                                                sym("if"),
-                                                sym("c"),
-                                                [sym("vec-get-or"), sym("v"), sym("i"), 0],
-                                                [sym("vec-get-or"), sym("v"), sym("i"), 0]
-                                            ], [sym("vec-get-or"), sym("v"), sym("i"), 0], laws))
+                                                sym("let"),
+                                                [[sym("c"), 1]],
+                                                [
+                                                    sym("if"),
+                                                    sym("c"),
+                                                    [sym("vec-get-or"), sym("v"), sym("i"), 0],
+                                                    [sym("vec-get-or"), sym("v"), sym("i"), 0]
+                                                ]
+                                            ], [sym("let"), [[sym("c"), 1]], [sym("vec-get-or"), sym("v"), sym("i"), 0]], laws))
                                             else None
                                         )
                                         if al_truthy(xao_st_check_opt("w2c-get-or-ifsame", [
-                                            sym("if"),
-                                            sym("c"),
-                                            [sym("get-or"), sym("m"), sym("k"), 0],
-                                            [sym("get-or"), sym("m"), sym("k"), 0]
-                                        ], [sym("get-or"), sym("m"), sym("k"), 0], laws))
+                                            sym("let"),
+                                            [[sym("c"), 1]],
+                                            [
+                                                sym("if"),
+                                                sym("c"),
+                                                [sym("get-or"), sym("m"), sym("k"), 0],
+                                                [sym("get-or"), sym("m"), sym("k"), 0]
+                                            ]
+                                        ], [sym("let"), [[sym("c"), 1]], [sym("get-or"), sym("m"), sym("k"), 0]], laws))
                                         else None
                                     )
                                     if al_truthy(xao_st_check_opt("w2c-map-get-or-ifsame", [
-                                        sym("if"),
-                                        sym("c"),
-                                        [sym("map-get-or"), sym("m"), sym("k"), 0],
-                                        [sym("map-get-or"), sym("m"), sym("k"), 0]
-                                    ], [sym("map-get-or"), sym("m"), sym("k"), 0], laws))
+                                        sym("let"),
+                                        [[sym("c"), 1]],
+                                        [
+                                            sym("if"),
+                                            sym("c"),
+                                            [sym("map-get-or"), sym("m"), sym("k"), 0],
+                                            [sym("map-get-or"), sym("m"), sym("k"), 0]
+                                        ]
+                                    ], [sym("let"), [[sym("c"), 1]], [sym("map-get-or"), sym("m"), sym("k"), 0]], laws))
                                     else None
                                 )
                                 if al_truthy(xao_st_kept("w2c-try-parse-lisp-carcons-kept", [sym("car"), [sym("cons"), 1, [sym("try-parse-lisp"), sym("s")]]], laws))
@@ -11695,7 +11809,7 @@ def xao_st_test_w2c(laws, tmp_dir):
             (
                 (
                     xao_st_report("w2c-m1-custom-drop-total-add-ok", m1_add_ok, "custom dropping law drops provably total (+ a 1) on i64 param")
-                    if al_truthy(xao_st_check_opt("w2c-m1-custom-drop-lit-ok", [sym("keep-first"), sym("x"), 42], sym("x"), drop_laws))
+                    if al_truthy(xao_st_check_opt("w2c-m1-custom-drop-lit-ok", [sym("let"), [[sym("x"), 1]], [sym("keep-first"), sym("x"), 42]], [sym("let"), [[sym("x"), 1]], sym("x")], drop_laws))
                     else None
                 )
                 if al_truthy(xao_st_kept("w2c-m1-custom-drop-try-parse-kept", [sym("keep-first"), sym("x"), [sym("try-parse-lisp"), sym("s")]], drop_laws))
@@ -14069,6 +14183,121 @@ def xao_st_test_opt_e2e(laws, tmp_dir):
             else tail(r)
         ))
 
+# Self-test W8 optimizer regressions: lambda arrow hijack guard, Lean unusedVariables option, unbound if-same
+# condition, and struct/ADT type names that shadow a builtin without naming any runtime value.
+# !caps: (!io !fs !try)
+def xao_st_test_w8_fixes(laws, tmp_dir):
+    lam_src1 = "(def f ((-> i64) (str i64)) (funcall (lambda () (if t -> ->) str 42)))"
+    lam_src2 = "(def f ((-> i64) (i64 i64)) (!io !dyn) (let ((list (lambda (v) (print v) (cons v nil)))) (funcall (lambda () (if t -> ->) (list i64) (list 1)))))"
+    lam_src3 = "(def f ((-> i64) (str i64) (n i64)) (funcall (lambda () (if t -> ->) str (fx+ n 0))))"
+    lam_exp3 = [
+        [
+            sym("def"),
+            sym("f"),
+            [[sym("->"), sym("i64")], [sym("str"), sym("i64")], [sym("n"), sym("i64")]],
+            [
+                sym("funcall"),
+                [sym("lambda"), None, [sym("if"), True, sym("->"), sym("->")], sym("str"), sym("n")]
+            ]
+        ]
+    ]
+    r1 = (
+        (
+            xao_st_check_prog("w8-opt1-lambda-arrow-tail-opt", lam_src3, lam_exp3, laws)
+            if al_truthy(xao_st_kept_guarded("w8-opt1-lambda-arrow-drop-call", lam_src2, tmp_dir, laws))
+            else None
+        )
+        if al_truthy(xao_st_kept_guarded("w8-opt1-lambda-arrow-hijack", lam_src1, tmp_dir, laws))
+        else None
+    )
+    unused_src = "(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 0))\n(def f ((x (? i64)) (n i64)) -> i64 (fx+ n 0))\n"
+    unused_p = xao_parse_program(unused_src)
+    unused_lean = (
+        (
+            lambda _of, sv, cr:
+                (
+                    xao_emit_lean_proof_text(cr, laws)
+                    if (al_num_eq(al_at(sv, 1), 2) and al_num_eq(al_at(sv, 2), 2))
+                    else ""
+                )
+        )(*(xao_optimize_program_guarded(tail(unused_p), laws, 4, 250, True, tmp_dir)))
+        if al_truthy(head(unused_p))
+        else ""
+    )
+    r2 = xao_st_report("w8-opt2-lean-unused-vars-option", (
+        (
+            xao_str_contains_p(unused_lean, "theorem opt_f_sound")
+            if al_truthy(xao_str_contains_p(unused_lean, "theorem opt_eff_f_sound"))
+            else None
+        )
+        if al_truthy(xao_str_contains_p(unused_lean, "set_option linter.unusedVariables false"))
+        else None
+    ), "Lean cert emits set_option linter.unusedVariables false for unused params")
+    undef_src1 = "(def f () -> i64 (if undefined-var 42 42))"
+    undef_src2 = "(def f () -> i64 (if (numberp undefined-var) 42 42))"
+    bound_src = "(def f ((c bool)) -> i64 (if c 42 42))"
+    bound_exp = [[sym("def"), sym("f"), [[sym("c"), sym("bool")]], sym("->"), sym("i64"), 42]]
+    r3 = (
+        (
+            xao_st_check_prog("w8-opt3-if-same-bound-var", bound_src, bound_exp, laws)
+            if al_truthy(xao_st_kept_guarded("w8-opt3-if-same-undef-in-pred", undef_src2, tmp_dir, laws))
+            else None
+        )
+        if al_truthy(xao_st_kept_guarded("w8-opt3-if-same-undef-var", undef_src1, tmp_dir, laws))
+        else None
+    )
+    ty_src1 = "(struct Pt (x i64))\n(def f () -> i64 (if Pt 1 1))"
+    ty_src2 = "(data Opt (None) (Some (v i64)))\n(def f () -> i64 (if (numberp Opt) 1 1))"
+    ty_src3 = "(module Q (struct Pt (x i64)))\n(def f () -> i64 (if q/Pt 1 1))"
+    ty_src4 = "(module M (export Pt) (struct Pt (x i64)) (def h (x) x))\n(import M)\n(def f () -> i64 (if Pt 1 1))"
+    ty_src5 = "(module M (struct Pt (x i64)) (def h (x) x))\n(import M :only (Pt))\n(def f () -> i64 (if Pt 1 1))"
+    bnd_src1 = "(struct Pt (x i64))\n(def f (Pt) -> i64 (if Pt 1 1))"
+    bnd_exp1 = [
+        [sym("struct"), sym("pt"), [sym("x"), sym("i64")]],
+        [sym("def"), sym("f"), [sym("pt")], sym("->"), sym("i64"), 1]
+    ]
+    bnd_src2 = "(data Opt (None) (Some (v i64)))\n(def f () -> i64 (if None 1 1))"
+    bnd_exp2 = [
+        [sym("data"), sym("opt"), [sym("none")], [sym("some"), [sym("v"), sym("i64")]]],
+        [sym("def"), sym("f"), None, sym("->"), sym("i64"), 1]
+    ]
+    bnd_src3 = "(module M (export h) (def h () 1))\n(import M)\n(def f () -> i64 (if h 1 1))"
+    bnd_exp3 = [
+        [sym("module"), sym("m"), [sym("export"), sym("h")], [sym("def"), sym("h"), None, 1]],
+        [sym("import"), sym("m")],
+        [sym("def"), sym("f"), None, sym("->"), sym("i64"), 1]
+    ]
+    r4 = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                xao_st_check_guarded("w8-opt4-exported-defun-bound", bnd_src3, bnd_exp3, 1, tmp_dir, laws)
+                                if al_truthy(xao_st_check_prog("w8-opt4-data-variant-bound", bnd_src2, bnd_exp2, laws))
+                                else None
+                            )
+                            if al_truthy(xao_st_check_prog("w8-opt4-struct-param-bound", bnd_src1, bnd_exp1, laws))
+                            else None
+                        )
+                        if al_truthy(xao_st_kept_guarded("w8-opt4-only-imported-type-name", ty_src5, tmp_dir, laws))
+                        else None
+                    )
+                    if al_truthy(xao_st_kept_guarded("w8-opt4-exported-type-name", ty_src4, tmp_dir, laws))
+                    else None
+                )
+                if al_truthy(xao_st_kept_guarded("w8-opt4-mod-qualified-type-name", ty_src3, tmp_dir, laws))
+                else None
+            )
+            if al_truthy(xao_st_kept_guarded("w8-opt4-if-same-data-type-name-in-pred", ty_src2, tmp_dir, laws))
+            else None
+        )
+        if al_truthy(xao_st_kept_guarded("w8-opt4-if-same-struct-type-name", ty_src1, tmp_dir, laws))
+        else None
+    )
+    return (((r4 if al_truthy(r3) else None) if al_truthy(r2) else None) if al_truthy(r1) else None)
+
 # Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 # !caps: (!io !fs !exec !try)
 def xao_run_self_test_in(tmp_dir):
@@ -14101,7 +14330,11 @@ def xao_run_self_test_in(tmp_dir):
             sym("i64"),
             sym("y")
         ]
-    ], laws), xao_st_check_opt("strength-reduce-8", [sym("fx*"), sym("x"), 8], [sym("fxshl"), sym("x"), 3], laws), xao_st_check_opt("strength-reduce-4-l", [sym("fx*"), 4, sym("x")], [sym("fxshl"), sym("x"), 2], laws), xao_st_check_opt("dead-branch-same", [sym("if"), sym("c"), [sym("+"), sym("a"), sym("b")], [sym("+"), sym("a"), sym("b")]], [sym("+"), sym("a"), sym("b")], laws), xao_st_check_opt("dead-branch-const", [sym("if"), True, 1, [sym("if"), None, 2, 3]], 1, laws), xao_st_check_prog("keep-reverse-copies", "(def f (a b) (reverse (reverse (list a b))))", [
+    ], laws), xao_st_check_opt("strength-reduce-8", [sym("fx*"), sym("x"), 8], [sym("fxshl"), sym("x"), 3], laws), xao_st_check_opt("strength-reduce-4-l", [sym("fx*"), 4, sym("x")], [sym("fxshl"), sym("x"), 2], laws), xao_st_check_opt("dead-branch-same", [
+        sym("let"),
+        [[sym("c"), 1]],
+        [sym("if"), sym("c"), [sym("+"), sym("a"), sym("b")], [sym("+"), sym("a"), sym("b")]]
+    ], [sym("let"), [[sym("c"), 1]], [sym("+"), sym("a"), sym("b")]], laws), xao_st_check_opt("dead-branch-const", [sym("if"), True, 1, [sym("if"), None, 2, 3]], 1, laws), xao_st_check_prog("keep-reverse-copies", "(def f (a b) (reverse (reverse (list a b))))", [
         [
             sym("def"),
             sym("f"),
@@ -14196,7 +14429,7 @@ def xao_run_self_test_in(tmp_dir):
             [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]],
             [sym("match"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0]]]
         ]
-    ], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), xao_st_test_n07_import_soundness(laws, tmp_dir), xao_st_test_t7(laws, tmp_dir), xao_st_test_syntax_slots(laws, tmp_dir), xao_st_test_macro_guard_2(laws, tmp_dir), xao_st_test_redteam_fixes(laws, tmp_dir), xao_st_test_r2_fixes(laws, tmp_dir), xao_st_test_r3_root(laws, tmp_dir), xao_st_test_opt_e2e(laws, tmp_dir), xao_st_test_opt_e2e_lean(laws, tmp_dir), (
+    ], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), xao_st_test_n07_import_soundness(laws, tmp_dir), xao_st_test_t7(laws, tmp_dir), xao_st_test_syntax_slots(laws, tmp_dir), xao_st_test_macro_guard_2(laws, tmp_dir), xao_st_test_redteam_fixes(laws, tmp_dir), xao_st_test_r2_fixes(laws, tmp_dir), xao_st_test_r3_root(laws, tmp_dir), xao_st_test_opt_e2e(laws, tmp_dir), xao_st_test_opt_e2e_lean(laws, tmp_dir), xao_st_test_w8_fixes(laws, tmp_dir), (
         lambda bad_ver:
             (print(("  [" + ("PASS" if (bad_ver is None) else "FAIL") + "] thread-last-verify-reject")), al_bool((bad_ver is None)))[-1]
     )(xao_verify_one_step_ctx([sym("->>"), 5, [sym("-"), sym("x"), 0]], [sym("->>"), 5, sym("x")], "sub_zero_r", 0, xao_build_law_map(laws), {}, {}, map_put({}, sym("x"), True))))
