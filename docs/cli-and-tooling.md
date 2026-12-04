@@ -33,7 +33,7 @@ Alien lets you dial static checking, build latency, and optimization intensity a
 | **2. Warm daemon AOT** | `--fast` (`-O1` / `-O2` / `--shake` / `--caps` / `--no-typecheck` / `--strict-types`) | Warm `AF_UNIX` RPC, no compiler start-up | Full static checking by default, or per-request `--no-typecheck` / `--strict-types` in the `compile-v2` RPC | Zero-fork standalone static ELF64 emitted by the persistent pure-Alien daemon |
 | **3. Default `-O1` AOT + full gradual typing** | `alien --file app.aln` *(default `-O1`)* | Sub-second cold | Full unification typechecking: `(? T)` + flow narrowing, `(tuple ...)`, `(future T)`, `(values ...)` + typed `bind`/`lambda`, effect-polymorphic `(fn ... !e)`, parameterized containers, generic `struct`/`data`, `(def (name a b) ...)`, and `(type ...)` aliases | Native ELF64 through the full AIR optimizer, with full runtime safety guards and zero libc |
 | **4. Release `-O2` & `--strict-types`** | `alien --file app.aln -O2 --strict-types` | Sub-second cold | `--strict-types` rejects unannotated user defs, explicit `any`/`t`, bare containers/generics/`fn`/`future`, and unconstrained untyped lambdas; full static typing enables type-assumed guard elision | `-O2` AST rewrites (CSE, SRA, BCE, inlining), FBIP in-place reuse, known-closure specialization, and running GC-slot counts *(with `-O2 --no-typecheck`, type-assumed guard elision is conservatively disabled so runtime safety and `-O1 == -O2` guard parity hold)* |
-| **5. Proof-carrying opt & formal verification** | `--opt` + `--check-contracts` + `--verify-native` / `--verify` *(composable with `--strict-types`)* | `~4–6 ms` extract + prover | Mandatory full static checking (always rejects `--no-typecheck`; composes cleanly with `--strict-types`); E-graph 53 certified laws, runtime/static contracts, and mechanized Lean 4 proofs (`0 sorry`) | Certified pure code with kernel-checked theorems (`--verify`) or zero-dependency native proofs (`--verify-native`) |
+| **5. Contracts & formal verification** | `--check-contracts` for runtime checks; `--verify-native` or `--verify` for static proofs (optional `--opt` and `--strict-types`) | `~4–6 ms` extract + prover | Mandatory static typechecking for proofs; `--verify-native` rejects `--check-contracts` | Runtime contract guards, zero-dependency native proofs (`--verify-native`), or Lean 4 kernel-checked theorems (`--verify`) |
 
 ---
 
@@ -53,8 +53,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make assemble` | Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 29 modules in `COMPILER_MODULES` (`~14 ms`). Run after editing any compiler module. |
 | `make test` | Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-exp` ([`lib/exp/`](../lib/exp/)), `alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`, and the AIR, runtime, and backend self-tests via `build/alien-runner`. Auto-generates a random `ALIEN_NODE_COOKIE` for TCP actor phases. |
 | `make test-exp` | Runs the [`lib/exp/`](../lib/exp/) package and scripting test suites ([`./tests/run_exp_pkg_test.aln`](../tests/run_exp_pkg_test.aln) `all`, 35 checks) at `-O1`, `-O2`, and GC64K, plus Lean 4 extraction of [`exp.path`](api-reference.md#exppath-libexppathaln). |
-| `make test-acr` | Runs the [92-check strict x86-64 ACR suite](../tests/acr/run-acr-tests.aln), including green-actor scheduling, supervision, structured parallelism, HTTP/SSE, UDP/IPv6/DNS, non-blocking I/O, stock parity, fail-closed CLI rejections, and scale. |
-| `make test-acr-a64` | Runs the [22-check AArch64 ACR suite](../tests/acr/run-acr-a64-tests.aln). The Make target expects `/usr/local/bin/qemu-aarch64`; pass `--qemu <path>` to the runner when installed elsewhere. |
+| `make test-acr` | Runs the [119-check strict x86-64 ACR suite](../tests/acr/run-acr-tests.aln), including green-actor scheduling, supervision, structured parallelism, HTTP/SSE, UDP/IPv6/DNS, non-blocking I/O, distributed nodes, TLS 1.3/HTTPS, stock parity, fail-closed CLI rejections, and scale. |
+| `make test-acr-a64` | Runs the [29-check AArch64 ACR suite](../tests/acr/run-acr-a64-tests.aln). The Make target expects `/usr/local/bin/qemu-aarch64`; pass `--qemu <path>` to the runner when installed elsewhere. |
 | `make bench-acr` | Runs the head-to-head [ACR vs. stock OS-thread benchmarks](../bench/acr/run_acr_bench.aln). Requires GNU `/usr/bin/time` and a host that can create at least 1,001 OS threads for the stock fan-out arm. |
 | `make check` | Runs the consolidated full verification gate (`test` + `examples` + `verify` in one run with zero duplicate work). |
 | `make fuzz` | Runs the pure-Alien differential fuzzer (`alien-fuzz`) with the live Lean 4 oracle. |
@@ -295,6 +295,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - Explicit `any` or `t` in user signatures, `struct`/`data` fields, `(type ...)` targets, and inline `let`/`bind`/`lambda` annotations.
   - Bare unparameterized containers, function/future types, or generic user types (`vec`, `vector`, `list`, `map`, `pair`, `pvec`, `fn`, `function`, `future`, `tuple`, or bare generic `struct`/`data` names like `Option`).
   - Unconstrained untyped `lambda` parameters (an untyped parameter on `lambda` is allowed only when constrained by a concrete expected `(fn (E ...) R)` context).
+- **Import and macro limitations**: The check also covers imported runtime definitions, not just the entry point. Most experimental modules still use gradual types; a strict entry point cannot import them unchanged. In cold compilation, user macros can currently hit a strict-type error in the generated macro expansion helpers before the expanded user code is checked.
 - **Conflict with `--no-typecheck`**: Combining `--strict-types` and `--no-typecheck` is always an error (`--strict-types cannot be combined with --no-typecheck`) across `alien`, `alien-run`, and `alien-compiler`.
 - **Supported modes**:
   - AOT `--file` and `--aln-manifest` (`-O1` and `-O2`) on both targets (`x86-64-linux` and `aarch64-linux`)
@@ -305,7 +306,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **Rejected modes (fail closed)**:
   - `--no-typecheck` (mutually exclusive)
   - `--xao-cache` / `--auto-xao`
-  - Source/tooling utilities: `--render`, `--fmt` (`--fmt-in-place`/`--fmt-check`), `--expand-macros` (`--macroexpand`), `--setup-git-diff`, `--reader-self-test`, standalone `--assemble`
+  - Source/tooling utilities: `--lean`, `--render`, `--fmt` (`--fmt-in-place`/`--fmt-check`), `--expand-macros` (`--macroexpand`), `--setup-git-diff`, `--reader-self-test`, standalone `--assemble`
   - Daemon lifecycle commands: `--daemon-start`, `--daemon-stop`, `--daemon-status` *(pass `--strict-types` per request on `--fast` or `--eval-fast` instead)*
 
 ### Common Recipes

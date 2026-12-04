@@ -11599,7 +11599,10 @@
                                       (145 (if (and (fx= (nth 3 o0) r) (not (fx= (nth 2 o0) r)))
                                              (list 145 (nth 1 o0) (nth 2 o0) s)
                                              nil))
-                                      ((17 71 79 92)
+                                      (17 (if (and (fx= (nth 2 o0) r) (not (fx= s 11)))
+                                            (list 17 (nth 1 o0) s)
+                                            nil))
+                                      ((71 79 92)
                                        (if (fx= (nth 2 o0) r) (list o0-op (nth 1 o0) s) nil))
                                       ((81 95 97 106 111 114 121 126 127 134 171)
                                        (if (fx= (nth 2 o0) r) (list o0-op (nth 1 o0) s (nth 3 o0)) nil))
@@ -15072,6 +15075,42 @@
                    (list 3 8 0 7)
                    (list 1 0 11)
                    (list 21))))
+         ;; (a2) Copy-prop into mov-ripr (17) must NEVER rewrite source to r11 (far-JIT invariant).
+         (p2-ripr-mv11
+           (xa-be-x64-liveness-opt
+             (list (list 0 "xfn_ripr_mv11")
+                   (list 4 11 42)
+                   (list 1 8 11)
+                   (list 17 "ext_g" 8)
+                   (list 21))))
+         (p2-ripr-chain11
+           (xa-be-x64-liveness-opt
+             (list (list 0 "xfn_ripr_chain11")
+                   (list 4 11 42)
+                   (list 1 9 11)
+                   (list 15 10 "ext_g")
+                   (list 3 10 0 9)
+                   (list 21))))
+         (p2-ripr-jc
+           (list (put (put (map) "xfn_ripr_mv11" t) "xfn_ripr_chain11" t)
+                 (put (map) "ext_g" 140737488355328)
+                 4194304))
+         (p2-ripr-jit-mv (xa-be-x64-jit-rw-loop p2-ripr-mv11 p2-ripr-jc 0 (map) nil nil))
+         (p2-ripr-jit-ch (xa-be-x64-jit-rw-loop p2-ripr-chain11 p2-ripr-jc 0 (map) nil nil))
+         ;; (a3) setcc+movzx+cmp-0+jccs with live r keeps setcc+movzx and folds cmp-0+jccs.
+         (p2-setcc-live
+           (xa-be-x64-liveness-opt
+             (list (list 0 "xfn_setcc_live")
+                   (list 22 7 6)
+                   (list 140 "l" 8)
+                   (list 141 8)
+                   (list 10 8 0)
+                   (list 6 "e" 10)
+                   (list 1 0 8)
+                   (list 21)
+                   (list 0 10)
+                   (list 14 0 8 5)
+                   (list 21))))
          ;; (b) Indexed rbp store (45), overlapping rbp store (3), and lea-sib rbp escape (148) must invalidate slot-m.
          (p2-sib-st
            (xa-be-x64-peephole
@@ -15127,8 +15166,16 @@
                 (xa-be-x64-ir-has-exact-op-p p2-boom5 (list 148 0 8 8 0 0))
                 ;; jmp-s (8) records its edge so mismatched copy-m at join 30 is NOT wrongly inherited.
                 (xa-be-x64-ir-has-exact-op-p p2-jmps (list 1 0 1))
-                ;; Soundness regressions: no mov-ripr when r11 live; no stale slot-m reloads; rbp SIB index guarded.
+                ;; Soundness regressions: no mov-ripr when r11 live or from r11; no stale slot-m reloads; rbp SIB index guarded.
                 (not (xa-be-x64-ir-has-op-p p2-ripr-r11 17))
+                (not (xa-be-x64-ir-has-exact-op-p p2-ripr-mv11 (list 17 "ext_g" 11)))
+                (not (xa-be-x64-ir-has-exact-op-p p2-ripr-chain11 (list 17 "ext_g" 11)))
+                (pairp (nth 0 p2-ripr-jit-mv))
+                (pairp (nth 0 p2-ripr-jit-ch))
+                (xa-be-x64-ir-has-exact-op-p p2-setcc-live (list 140 "l" 8))
+                (xa-be-x64-ir-has-exact-op-p p2-setcc-live (list 141 8))
+                (xa-be-x64-ir-has-exact-op-p p2-setcc-live (list 6 "ge" 10))
+                (not (xa-be-x64-ir-has-op-p p2-setcc-live 10))
                 (xa-be-x64-ir-has-exact-op-p p2-sib-st (list 2 0 5 -16))
                 (xa-be-x64-ir-has-exact-op-p p2-ovl-st (list 2 0 5 -16))
                 (xa-be-x64-ir-has-exact-op-p p2-sib-esc (list 2 0 5 -16))

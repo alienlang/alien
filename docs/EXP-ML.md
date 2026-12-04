@@ -31,6 +31,14 @@ Modern ML stacks are split across Python (model authoring and orchestration), C+
 - **Skip vs Mandatory Gate Rule**: On minimal developer hosts lacking an optional tool (e.g. `ptxas` or ASan), the standalone ML runner prints `[SKIP] <check>: <tool> not found`. A `[SKIP]` is **never** counted as passing a mandatory release/progression gate: advancing past M1b requires `ptxas` to actually run and pass (available on `devvm49050`), advancing past M2a requires ASan/UBSan to actually run and pass, and claiming physical CUDA certification requires a real GPU run.
 - **Honest Graduation Caveat**: Today's `ext/ml/` daemon preserves core Alien's static zero-libc ELF64 invariant. Any future in-process `!ffi` / `dlopen` core hook would deliberately opt out of static zero-libc ELF64 for binaries that enable it.
 
+### 1.2 Live CUDA Execution (M6)
+
+M6 adds CUDA execution for supported tensor operations, device selection, a per-session CUDA stream, and a cuBLAS fast path for `f32`/`f64` matmul. Supported tensor matmul falls back to generated PTX when cuBLAS is unavailable. The runtime loads CUDA libraries dynamically; building the Alien compiler or the CPU daemon does not require the CUDA SDK.
+
+- In Alien, `(rt/rt-start rt-bin "cuda")` uses the daemon's default device (`ALIEN_ML_DEVICE_ID`, then ordinal `0`), and `(rt/rt-start-device rt-bin "cuda" 1)` explicitly selects visible ordinal `1`. Both return `(ok . session)` or `(err . message)`. Use `"auto"` when CPU fallback is acceptable, or `"cuda"` when you need startup to fail if CUDA is unavailable.
+- `(rt/rt-info sess)` returns `(ok . fields)` with string keys and values such as `backend`, `device_id`, `sm_arch`, and `cublas_calls`, or `(err . message)` on RPC failure. See the [GPU runbook](ML-GUIDE.md#turnkey-nvidia-gpu-runbook-sm_80) for the training flags and telemetry.
+- The `m6` test section exercises simulation, PTX interpretation, and mocked driver/BLAS behavior. The `cuda` section is a separate fail-closed certification gate and requires physical hardware.
+
 ---
 
 ## 2. Architecture Overview
@@ -233,7 +241,7 @@ Every control frame is a single newline-terminated ASCII line (no `\r`/`\n`, bou
    - `BLOB_ACK <blob-id>` -> `OK <req-id>` (daemon unlinks blob after Alien `mmap-file` completes)
    - `CKPT_SAVE <dir-or-path> <manifest-blob-id>` / `CKPT_LOAD <path>` (daemon reads/writes `.safetensors` directly without GC heap copies)
 3. **Batch Execution**:
-   - `BATCH_RUN <batch-blob-id-or-inline-sexp> :donate (<h...>) :outputs (<node-idx...>)` -> `OK <req-id> <out-handle...>`
+   - The shipped wire call is `BATCH_RUN <blob-id>` -> `OK <req-id> <out-handle...>`. The client encodes the batch, donation list and output registers in that blob. Use `xrt/ml-run!` rather than assembling its wire payload by hand.
    - Strided descriptors inside `BATCH_RUN` explicitly carry `(handle dtype offset (shape...) (strides...))` so views never rely on `(ptr, len)` alone.
 4. **Core Compute Ops (callable inside `BATCH_RUN` or standalone)**:
    - `COPY_STRIDED` (supports source AND destination offsets/strides for views, slices, concat, padding), `GEMM`, `BMM`, `EW_UNARY`, `EW_BINARY` (incl. comparisons), `EW_TERNARY` (`where`), `CAST`, `FILL`, `ARANGE`, `REDUCE_AXIS` (`sum`/`max`), `GATHER`, `SCATTER_ADD`
@@ -289,7 +297,7 @@ Every control frame is a single newline-terminated ASCII line (no `\r`/`\n`, bou
 Every HAMT map in `autograd.aln` and `graph.aln` is keyed **strictly** by the 120-bit node ID `(pair id-lo id-hi)` (never hashing `Tensor`/`TraceNode` values, never using heap `eq`):
 
 1. **Invocation-Scoped `TagLeaf` Identity (Zero Globals, Higher-Order & Sibling Safe)**:
-   - `(value-and-grad loss-fn params :tag opt-tag)` computes a fresh deterministic invocation tag:
+   - `(ag/value-and-grad loss-fn params)` uses the default tag; `(ag/value-and-grad-tagged loss-fn params tag-string)` uses an explicit tag. Both return `(loss . grad-tree)`. Each call computes a deterministic invocation tag:
      `trace-tag = hash120("vag", opt-tag-or-default, canonical-primal-leaf-ids...)`
      (combining the IDs of all explicit primal leaves in `params`, plus any user-supplied `:tag`).
    - Each parameter leaf is wrapped in a transparent **`TagLeaf(primal, canonical-path, trace-tag)`** node with:
@@ -309,11 +317,11 @@ Every HAMT map in `autograd.aln` and `graph.aln` is keyed **strictly** by the 12
 
 ### 6.3 Static Graph Capture & Sound Kernel Fusion (`graph.aln`, `fuse.aln`)
 
-- **Explicit Capture & Cache Contract (`ml-compile`)**:
-  - `(ml-compile 'graph-id version fn example-specs)` traces `fn` with symbolic zero-storage `SymbolTensor`s.
-  - **No hidden stale captures**: Realized `RtHandle`s and dynamic host scalars (e.g. `lr`) MUST be passed as explicit graph inputs; encountering an unregistered realized `RtHandle` inside a traced graph raises an explicit compile error (`ml-compile: captured realized handle must be passed as explicit input`).
-  - Cache key is `(graph-id, version, input-shapes, input-dtypes, static-attrs)`.
-  - **Honest control-flow contract**: Extracting a scalar from a `SymbolTensor` via any `exp.ml` API (`ml-item`, `to-list`, `ml-argmax-int`) raises `ml-compile: data-dependent control flow on symbolic tensor`. Because raw Alien `(if tensor ...)` treats any struct as truthy without calling a tensor API, `ml-compile` explicitly documents this limitation (and recommends `ml-where` for tensor conditionals).
+- **Explicit Capture & Cache Contract (`ml-capture`, `ml-compile-plan`)**:
+  - `(gr/ml-capture "graph-id" version fn input-specs nil)` calls `fn` with a list of symbolic tensors and returns `(ok . graph)` or `(err . message)` for graph validation failures. Each input spec is a list of name string, dtype symbol, and shape list. `(fuse-rt/ml-compile-plan sess "graph-id" version fn input-specs nil)` also plans fusion and loads the kernels for `sess`. Set the final argument to `t` only to opt in to fast math.
+  - **No hidden stale captures**: Pass tensors and changing scalars (as scalar tensors) through explicit graph inputs. Capturing an unregistered realized tensor returns `(err . "ml-compile: captured realized handle must be passed as explicit input")`.
+  - The capture key includes the graph name, version, input specifications, and fast-math setting. Change the version when closed-over constants or function semantics change.
+  - **Control flow**: `ml-eval-pure` cannot evaluate a symbolic tensor. Raw Alien `(if tensor ...)` tests the struct as truthy, not its data; use `(ops/t-where condition yes no)` for elementwise tensor conditionals.
 - **Observable Trap & IEEE-Sound Rewrites (`graph.aln`)**:
   - Only traps on nodes **reachable from realized outputs** are guaranteed observable; unreachable dead ops may be pruned (except `Collective` nodes, which are never pruned!).
   - CSE via 120-bit IDs (excluding `Collective` nodes); algebraic identities preserve IEEE-754 signed zeros and NaNs by default (`transpose(transpose(x, p1), p2) -> x` only when `p2 == inv(p1)`, contiguous `reshape` collapse; `x + 0.0 -> x` / `x * 1.0 -> x` only under explicit `:fast-math t`).
@@ -333,7 +341,7 @@ Every HAMT map in `autograd.aln` and `graph.aln` is keyed **strictly** by the 12
   - Pure `--caps none` layers: `Linear`, `Embedding`, `RMSNorm`, `LayerNorm`, `SwiGLU`, `RoPE`, `CausalSDPA` / `MultiHeadAttention`, `TransformerBlock`, `MiniGPT` (verified human-readable via `alien --render py`).
 - **Optimizers (`lib/exp/ml/optim.aln`)**:
   - `SGD` (momentum + weight decay), `AdamW` (decoupled weight decay, bias correction, `step` in immutable `AdamState`), cosine warmup LR, and distributed-aware `clip-grad-norm` (sums replicated parameter norms once + `all-reduce`s sharded parameter norms across `tp-pg`/`fsdp-pg`, never double-counting replicated params!).
-  - Executes `(ml-run! session (list loss new-params new-opt) :donate (append (tree-leaves params) (tree-leaves opt)))`.
+  - Realize outputs with `(xrt/ml-run! sess outputs donated)`, where `outputs` and `donated` are flat lists of tensors (or `nil` for no donations). Returns `(ok . realized-tensors)` in output order or `(err . message)`. Flatten optimizer and parameter PyTrees explicitly, as in the [MiniGPT guide example](../examples/ml/guide/guide_01_minigpt.aln).
 - **Strict Checkpointing (`lib/exp/ml/ckpt.aln`)**:
   - **Weight Interchange (`.safetensors`)**: Custom duplicate-key-rejecting JSON header parser (never relying on `exp.json`'s silent overwrite!), permits optional `"__metadata__"` string-to-string map (also duplicate-key checked), caps header size (`<= 64 MiB`), rank (`<= 8`), and tensor count, validates dtype strings (`F32`, `F64`, `BF16`, `F16`, `I32`, `I64`), checked shape products, non-overlapping exact byte offsets covering the data region, handles unaligned byte offsets safely via `memcpy`, and publishes atomically via temp file + `fsync` + `rename`. Executed directly in `alien-ml-rt` for large models.
   - **Resumable Training Checkpoints**: Writes immutable generation directory `ckpt-<step>/` containing `weights.safetensors`, `optim.safetensors`, and `meta.json` (`step`, `rng-key`, `data-offset`, schema version), `fsync`s all files and the directory, then atomically updates `latest.manifest` via temp + `fsync` + `rename` (distinguishing atomic reader visibility from crash durability).
@@ -344,15 +352,19 @@ Every HAMT map in `autograd.aln` and `graph.aln` is keyed **strictly** by the 12
 
 ### 8.1 Effect-Ordered Collectives, Auth & Failure Model
 
-```lisp
-(dist-init! session pg-id rank world-size master-host master-port
-            :backend 'auto :auth-token token :timeout-ms 30000)
-(dist-barrier! session pg-id)                               ; explicit effectful op (never pruned)
-(dist-all-reduce pg-id token tensor :op 'sum :phase 'fwd)   ; returns (pair out-tensor next-token)
-(dist-all-gather pg-id token tensor :axis 0 :phase 'fwd)
-(dist-reduce-scatter pg-id token tensor :op 'sum :axis 0 :phase 'bwd)
-(dist-broadcast pg-id token tensor :src 0 :phase 'fwd)
-```
+The shipped [`exp.ml.dist`](../lib/exp/ml/dist.aln) API runs collectives explicitly against a runtime session. The [two-rank guide example](../examples/ml/guide/guide_05_distributed.aln) builds its own CPU daemon and runs the TCP path; see the [GPU runbook](ML-GUIDE.md#turnkey-nvidia-gpu-runbook-sm_80) for the NCCL path.
+
+| Alien call (after `(import exp.ml.dist :as dist)`) | Success payload (`cdr` of the result) |
+| :--- | :--- |
+| `(dist/dist-init! sess pg-id rank world-size "tcp" host port auth-token timeout-ms)` | `DistGroup` (`"nccl"` selects NCCL) |
+| `(dist/dist-barrier! pg seq)` | `next-seq` |
+| `(dist/dist-all-reduce! pg seq tensor 'sum)` | `(out-tensor . next-seq)` |
+| `(dist/dist-all-gather! pg seq tensor 0)` | `(out-tensor . next-seq)`; only axis `0` is supported |
+| `(dist/dist-reduce-scatter! pg seq tensor 'sum)` | `(out-tensor . next-seq)`; a flat local shard |
+| `(dist/dist-broadcast! pg seq tensor src-rank)` | `(out-tensor . next-seq)` |
+| `(dist/dist-destroy! pg)` | Daemon acknowledgement |
+
+These functions return `(ok . payload)` or `(err . message)`. Thread the returned sequence number, rather than assuming each call advances it by one: `dist-all-gather!` issues a size all-reduce before the gather. The token and phase notation below describes the design, not keyword arguments accepted by these functions.
 
 - **Effect-Token Ordering (No CSE / Pruning / Reordering Bugs)**:
   - Every collective takes and returns an explicit causal `dist-token` per `pg-id` plus a `:phase` tag (`'fwd` / `'bwd`) and monotonic `(pg-id, seq-num)` independent of local storage handles.

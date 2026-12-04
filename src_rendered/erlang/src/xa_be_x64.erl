@@ -21056,7 +21056,11 @@ xa_be_x64_lv_rewrite_blk(RevInsts, Live, Out, OutLives, LblToBid, LiveInM, CallA
                                                 true -> [145, al_nth(1, O0), al_nth(2, O0), S_1];
                                                 false -> nil
                                             end;
-                                            AlCase_7 when AlCase_7 =:= 17; AlCase_7 =:= 71; AlCase_7 =:= 79; AlCase_7 =:= 92 -> case (al_nth(2, O0) =:= R_4) of
+                                            17 -> case ((al_nth(2, O0) =:= R_4) andalso (not (S_1 =:= 11))) of
+                                                true -> [17, al_nth(1, O0), S_1];
+                                                false -> nil
+                                            end;
+                                            AlCase_7 when AlCase_7 =:= 71; AlCase_7 =:= 79; AlCase_7 =:= 92 -> case (al_nth(2, O0) =:= R_4) of
                                                 true -> [O0Op, al_nth(1, O0), S_1];
                                                 false -> nil
                                             end;
@@ -26850,6 +26854,30 @@ xa_be_x64_selftest() ->
         nil
     ),
     P2RiprR11 = xa_be_x64_liveness_opt([[0, "xfn_ripr_r11"], [4, 11, 99], [15, 8, "ext_g"], [3, 8, 0, 7], [1, 0, 11], [21]]),
+    P2RiprMv11 = xa_be_x64_liveness_opt([[0, "xfn_ripr_mv11"], [4, 11, 42], [1, 8, 11], [17, "ext_g", 8], [21]]),
+    P2RiprChain11 = xa_be_x64_liveness_opt([[0, "xfn_ripr_chain11"], [4, 11, 42], [1, 9, 11], [15, 10, "ext_g"], [3, 10, 0, 9], [21]]),
+    P2RiprJc = [
+        al_put(al_put(#{}, "xfn_ripr_mv11", true), "xfn_ripr_chain11", true),
+        al_put(#{}, "ext_g", 140737488355328),
+        4194304
+    ],
+    P2RiprJitMv = xa_be_x64_jit_rw_loop(P2RiprMv11, P2RiprJc, 0, #{}, nil, nil),
+    P2RiprJitCh = xa_be_x64_jit_rw_loop(P2RiprChain11, P2RiprJc, 0, #{}, nil, nil),
+    P2SetccLive = xa_be_x64_liveness_opt(
+        [
+            [0, "xfn_setcc_live"],
+            [22, 7, 6],
+            [140, "l", 8],
+            [141, 8],
+            [10, 8, 0],
+            [6, "e", 10],
+            [1, 0, 8],
+            [21],
+            [0, 10],
+            [14, 0, 8, 5],
+            [21]
+        ]
+    ),
     P2SibSt = xa_be_x64_peephole(
         [[0, "xfn_sib_st"], [3, 5, -16, 7], [45, 5, 8, 6, -16], [2, 0, 5, -16], [21]],
         SxSpFr,
@@ -26918,15 +26946,47 @@ xa_be_x64_selftest() ->
                                                                                                                                                                                                 true ->
                                                                                                                                                                                                     case (not al_truthy(xa_be_x64_ir_has_op_p(P2RiprR11, 17))) of
                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(P2SibSt, [2, 0, 5, -16])) of
+                                                                                                                                                                                                            case (not al_truthy(xa_be_x64_ir_has_exact_op_p(P2RiprMv11, [17, "ext_g", 11]))) of
                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(P2OvlSt, [2, 0, 5, -16])) of
+                                                                                                                                                                                                                    case (not al_truthy(xa_be_x64_ir_has_exact_op_p(P2RiprChain11, [17, "ext_g", 11]))) of
                                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(P2SibEsc, [2, 0, 5, -16])) of
+                                                                                                                                                                                                                            case al_pairp(al_nth(0, P2RiprJitMv)) of
                                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                                    case al_null(xa_be_x64_peep_fold_lea_load([14, 8, 5, -16], [148, 8, 7, 8, 0, 0])) of
+                                                                                                                                                                                                                                    case al_pairp(al_nth(0, P2RiprJitCh)) of
                                                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                                                            xa_be_x64_ins_rbp_below_p([148, 8, 7, 5, 0, -16], -8);
+                                                                                                                                                                                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(P2SetccLive, [140, "l", 8])) of
+                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(P2SetccLive, [141, 8])) of
+                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(P2SetccLive, [6, "ge", 10])) of
+                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                    case (not al_truthy(xa_be_x64_ir_has_op_p(P2SetccLive, 10))) of
+                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(P2SibSt, [2, 0, 5, -16])) of
+                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(P2OvlSt, [2, 0, 5, -16])) of
+                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(P2SibEsc, [2, 0, 5, -16])) of
+                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                    case al_null(xa_be_x64_peep_fold_lea_load([14, 8, 5, -16], [148, 8, 7, 8, 0, 0])) of
+                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                            xa_be_x64_ins_rbp_below_p([148, 8, 7, 5, 0, -16], -8);
+                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                            end;
                                                                                                                                                                                                                                         false -> nil
                                                                                                                                                                                                                                     end;
                                                                                                                                                                                                                                 false -> nil

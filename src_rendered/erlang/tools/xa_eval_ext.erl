@@ -2899,7 +2899,6 @@ xae_match_pat(Pat, Val, Lenv, Genv) ->
                                             false -> case ((is_tuple(Val) andalso element(1, Val) =:= al_vec) andalso
                                                 (not al_truthy(xae_raw_struct_p(Val))) andalso
                                                 (al_len(Val) =:= 1) andalso
-                                                is_number(al_at(Val, 0)) andalso
                                                 (al_at(Val, 0) =:= Vtag)) of
                                                 true -> al_cons(true, Lenv);
                                                 false -> nil
@@ -5888,11 +5887,7 @@ xae_data_fields_loop(Vlow, Fields, Idx, Nf, Vtag, Genv, Pts, Tpt) ->
                 [
                     'and',
                     ['__xae_b_fx=', ['__xae_b_vec-len', v], al_wrap((Nf + 1))],
-                    [
-                        'and',
-                        ['__xae_b_numberp', ['__xae_b_vec-ref', v, 0]],
-                        ['__xae_b_fx=', ['__xae_b_vec-ref', v, 0], Vtag]
-                    ]
+                    ['__xae_b_eq', ['__xae_b_vec-ref', v, 0], Vtag]
                 ]
             ],
             Body = [
@@ -6034,11 +6029,7 @@ xae_data_commit_loop(Vspecs, BaseTag, K, Genv, AritiesRev, Tpt) ->
                             [
                                 'and',
                                 ['__xae_b_fx=', ['__xae_b_vec-len', v], al_wrap((Nf + 1))],
-                                [
-                                    'and',
-                                    ['__xae_b_numberp', ['__xae_b_vec-ref', v, 0]],
-                                    ['__xae_b_fx=', ['__xae_b_vec-ref', v, 0], Vtag]
-                                ]
+                                ['__xae_b_eq', ['__xae_b_vec-ref', v, 0], Vtag]
                             ]
                         ]
                     ],
@@ -6103,18 +6094,22 @@ xae_eval_data(Args, Genv) ->
                                                 'and',
                                                 ['__xae_b_fx>=', ['__xae_b_vec-len', v], 1],
                                                 [
-                                                    'and',
-                                                    ['__xae_b_numberp', ['__xae_b_vec-ref', v, 0]],
+                                                    'let',
+                                                    [[tg, ['__xae_b_vec-ref', v, 0]]],
                                                     [
-                                                        'let',
-                                                        [[idx, ['__xae_b_fx-', ['__xae_b_vec-ref', v, 0], BaseTag]]],
+                                                        'and',
+                                                        ['__xae_b_numberp', tg],
                                                         [
                                                             'and',
-                                                            ['__xae_b_fx>=', idx, 0],
+                                                            ['__xae_b_>=', tg, BaseTag],
                                                             [
                                                                 'and',
-                                                                ['__xae_b_fx<', idx, Nv],
-                                                                ['__xae_b_fx=', ['__xae_b_vec-len', v], ['__xae_b_fx+', ['__xae_b_vec-ref', [quote, Avec], idx], 1]]
+                                                                ['__xae_b_<', tg, al_wrap((BaseTag + Nv))],
+                                                                [
+                                                                    '__xae_b_fx=',
+                                                                    ['__xae_b_vec-len', v],
+                                                                    ['__xae_b_fx+', ['__xae_b_vec-ref', [quote, Avec], ['__xae_b_fx-', tg, BaseTag]], 1]
+                                                                ]
                                                             ]
                                                         ]
                                                     ]
@@ -7077,7 +7072,7 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
         module -> xae_raise("Module error: module must be at top level");
         import -> xae_raise("Module error: import must be at top level");
         '__xa_vec_lit' -> {values, al_apply(vec, Args), Genv};
-        AlCase_6 when AlCase_6 =:= '__xae_b_vec'; AlCase_6 =:= '__xae_b_vecp'; AlCase_6 =:= '__xae_b_vec-len'; AlCase_6 =:= '__xae_b_vec-ref'; AlCase_6 =:= '__xae_b_vec-set'; AlCase_6 =:= '__xae_b_eq'; AlCase_6 =:= '__xae_b_fx='; AlCase_6 =:= '__xae_b_fx>='; AlCase_6 =:= '__xae_b_fx<'; AlCase_6 =:= '__xae_b_fx-'; AlCase_6 =:= '__xae_b_fx+'; AlCase_6 =:= '__xae_b_numberp' -> {values, ArgVals, Ng1_38} = xae_eval_args_d(Args, Lenv, Genv, D),
+        AlCase_6 when AlCase_6 =:= '__xae_b_vec'; AlCase_6 =:= '__xae_b_vecp'; AlCase_6 =:= '__xae_b_vec-len'; AlCase_6 =:= '__xae_b_vec-ref'; AlCase_6 =:= '__xae_b_vec-set'; AlCase_6 =:= '__xae_b_eq'; AlCase_6 =:= '__xae_b_fx='; AlCase_6 =:= '__xae_b_fx>='; AlCase_6 =:= '__xae_b_fx<'; AlCase_6 =:= '__xae_b_fx-'; AlCase_6 =:= '__xae_b_fx+'; AlCase_6 =:= '__xae_b_>='; AlCase_6 =:= '__xae_b_<'; AlCase_6 =:= '__xae_b_numberp' -> {values, ArgVals, Ng1_38} = xae_eval_args_d(Args, Lenv, Genv, D),
         S = al_str(Hd),
         xae_dispatch_builtin_d(al_sym(al_sub(S, 8, al_len(S))), ArgVals, Ng1_38, D);
         AlCase_7 when AlCase_7 =:= fxshl; AlCase_7 =:= fxshr -> case ((is_list(Args) andalso Args =/= []) andalso

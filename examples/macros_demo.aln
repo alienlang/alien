@@ -12,7 +12,11 @@
 
 ;; Map associating string keys with 64-bit integer scores for lookup demos.
 (type ScoreMap (map str i64))
+
+;; Nullable score used by the nil-short-circuiting macro examples.
 (type OptScore (? i64))
+
+;; Fixed-shape card pairing an entry label with its normalized score.
 (type ScoreCard (tuple str i64))
 
 ;; Nominal integer wrapper generated via `newtype` to demonstrate type-safe score values.

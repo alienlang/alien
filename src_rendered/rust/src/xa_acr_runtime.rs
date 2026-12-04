@@ -2300,7 +2300,7 @@ fn xa_acr_rt_sched_routines() -> Val {
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("while"),
-                vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 216], 0],
+                vec![sym("=="), vec![sym("xchg"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 216, 0], 0],
                 vec![
                     sym("if"),
                     vec![sym("<"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 8], 0],
@@ -4806,11 +4806,7 @@ fn xa_acr_rt_abi_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("!="), sym("dst_node"), sym("my_node")],
-                            vec![
-                                sym("progn"),
-                                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_msg_net_err"]],
-                                vec![sym("ret"), vec![None]]
-                            ]
+                            vec![sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
                         ],
                         vec![
                             sym("let*"),

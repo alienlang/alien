@@ -1541,7 +1541,7 @@ xa_acr_rt_sched_routines() ->
             [attrs, noguard],
             [
                 while,
-                ['==', ['load-acq', i64, ['i64->ptr', act], 216], 0],
+                ['==', [xchg, i64, ['i64->ptr', act], 216, 0], 0],
                 [
                     'if',
                     ['<', [load, i64, ['i64->ptr', act], 8], 0],
@@ -2972,11 +2972,7 @@ xa_acr_rt_abi_routines() ->
                             [dst_local, i64, ['and', raw_pid, 4294967295]],
                             [my_node, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0]]
                         ],
-                        [
-                            'if',
-                            ['!=', dst_node, my_node],
-                            [progn, ['call-void', "rt_fatal_str", [data, "acr_d_msg_net_err"]], [ret, [nil]]]
-                        ],
+                        ['if', ['!=', dst_node, my_node], [tailcall, "rt_acr_node_send_remote", raw_pid, dst_node, msg]],
                         [
                             'let*',
                             [

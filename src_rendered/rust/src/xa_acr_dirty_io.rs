@@ -3713,7 +3713,10 @@ fn xa_acr_dio_pool_routines() -> Val {
                             sym("let"),
                             vec![vec![sym("act"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 8]]],
                             vec![sym("call-void"), "rt_acr_dio_exec_job", sym("job")],
-                            vec![sym("call-void"), "rt_acr_wake_from_io", sym("act")]
+                            vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 208, 1],
+                            vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 120, 1],
+                            vec![sym("call-void"), "rt_acr_wake_from_io", sym("act")],
+                            vec![sym("call-void"), "rt_acr_desc_release", sym("act")]
                         ]
                     ]
                 ]
@@ -3875,6 +3878,7 @@ fn xa_acr_dio_pool_routines() -> Val {
             vec![sym("call-void"), "rt_acr_dio_ensure"],
             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 0, 0],
             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 8, sym("act")],
+            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 120, 0],
             vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 216, 0],
             vec![
                 sym("let"),
@@ -3907,7 +3911,11 @@ fn xa_acr_dio_pool_routines() -> Val {
                 vec![sym("call-void"), "rt_spin_unlock", sym("qlk")],
                 vec![sym("sys-void"), sym("futex"), sym("qft"), 129, 1, 0, 0, 0]
             ],
-            vec![sym("call-void"), "rt_acr_park_wait_io", sym("act")]
+            vec![
+                sym("while"),
+                vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 120], 0],
+                vec![sym("call-void"), "rt_acr_park_wait_io", sym("act")]
+            ]
         ]
     ]
 }

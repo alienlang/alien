@@ -276,7 +276,7 @@ Use this table as a mental translation (run `build/alien --file app.aln --render
 |---|---|---|---|
 | `(vec T)`, `(list T)`, `(pvec T)` | `readonly T[]` | `Vec<T>` | `List AVal` / `AVal` (`pvec` guarded) |
 | `(map K V)`, `(pair A B)` | `ReadonlyMap<K, V>`, `[A, B]` | `HashMap<K, V>`, `(A, B)` | Pure finite map / pair in `AVal` |
-| `(? T)` | `T \| null` (flow-narrowed in `if`/`cond`/`and`/`or`) | `Option<T>` (`!s.is_none()` narrowing) | Nullable `AVal` (`nil` or guarded `T`) |
+| `(? T)` | `T \| null` (flow-narrowed in `if`/`cond`/`and`/`or`) | `Option<T>` (extract with `if let Some(value) = s`) | Nullable `AVal` (`nil` or guarded `T`) |
 | `(tuple T1 T2 ...)` | `[T1, T2, ...]` | `(T1, T2, ...)` (erased to `vec` of len `N`) | `AVal.vec` with exact length `N` guard |
 | `(values T1 T2 ...)` + `(bind ((a T1) (b T2)) ...)` | `[T1, T2, ...]`, `const [a, b]: [T1, T2] = ...` | `(T1, T2, ...)`, `let (a, b): (T1, T2) = ...` | Direct `bind` destructuring with `AVal` guards |
 | `(lambda ((x T1)) -> T2 ...)` | `(x: T1): T2 => { ... }` | `\|x: T1\| -> T2 { ... }` | Pure closure with `AVal` param/return guards |
@@ -291,7 +291,7 @@ Use this table as a mental translation (run `build/alien --file app.aln --render
 | `(!vec T)`, `(!map K V)` | `/** @unique ... */ readonly T[]` | Move-only `mut v: Vec<T>` (vs `&Vec<T>` borrows) | Pure value semantics (uniqueness is representation-only) |
 | `(x i64 (> x 0)) -> (i64 (>= result 0))` | Runtime guards (`if (!(x > 0)) throw ...`) | `debug_assert!(x > 0)` / `debug_assert!(result >= 0)` | Proved propositions (`(_h_req : x > 0) ... result >= 0`) |
 
-Note that `alien-render --lang ts` maps Alien's arbitrary-precision integers (`i64`) to `bigint` and `f64` to `number`.
+Note that `alien-render --lang ts` uses `bigint` for Alien integers and `number` for `f64`. This representation does not widen a compiled Alien `i64` guard: guarded `i64` values must fit a signed 61-bit fixnum. Leave genuinely arbitrary-precision payloads gradual rather than adding an `i64` annotation that would reject them.
 
 ### Live Rendered Examples (`alien-render`)
 
@@ -340,147 +340,77 @@ build/alien --file t7_showcase.aln --strict-types --run main
 # => 37
 ```
 
-**Live TypeScript output (`build/alien-render --file t7_showcase.aln --lang ts`, semantics helper prelude omitted):**
+`alien-render` produces source views for code review, not interchangeable runnable programs. To inspect the live views, run:
+
+```bash
+build/alien-render --file t7_showcase.aln --lang ts
+build/alien-render --file t7_showcase.aln --lang rust
+```
+
+These runnable translations implement the same example without relying on renderer helper functions. Neither TypeScript nor Rust checks Alien's callback capability sets.
+
+**TypeScript** (save as `t7_showcase.mts` and run `node t7_showcase.mts` with Node.js 24):
 
 ```ts
-export type Option<A> = { tag: "None" } | { tag: "Some"; val: A };
-export function None<A>(): Option<A> { return { tag: "None" }; }
-export function Some<A>(val: A): Option<A> { return { tag: "Some", val }; }
+type Option<A> = { tag: "None" } | { tag: "Some"; val: A };
 
-/** Effect-polymorphic map over Option (pure or effectful without !dyn). */
-/** @caps !e */
-export function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B> {
-  const __xar_m = o;
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
-    return None();
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
-    const v = __xar_m.val;
-    return Some(f(v));
-  } else {
-    return null;
-  }
+function optionMap<A, B>(o: Option<A>, f: (x: A) => B): Option<B> {
+  return o.tag === "Some" ? { tag: "Some", val: f(o.val) } : o;
 }
 
-/** Statically checked multiple return values. */
-export function divmod(a: bigint, b: bigint): [bigint, bigint] {
-  return [al_div(a, b), al_mod(a, b)];
+function divmod(a: bigint, b: bigint): [bigint, bigint] {
+  return [a / b, a % b];
 }
 
-/** Nullable return (? T) with flow-sensitive narrowing. */
-export function findLabel(id: bigint): string | null {
-  if ((id > 0n)) {
-    return "ok";
-  } else {
-    return null;
-  }
+function findLabel(id: bigint): string | null {
+  return id > 0n ? "ok" : null;
 }
 
-export function labelLen(s: string | null): bigint {
-  if ((!(s === null))) {
-    return al_len(s);
-  } else {
-    return 0n;
-  }
+function labelLen(s: string | null): bigint {
+  return s === null ? 0n : BigInt(new TextEncoder().encode(s).length);
 }
 
-/** Fixed-arity heterogeneous tuple + parameterized (future T). */
-export function buildSummary(n: bigint): [bigint, string, Promise<bigint>] {
-  return [n, "sum", future((n + 10n))];
+function buildSummary(n: bigint): [bigint, string, Promise<bigint>] {
+  return [n, "sum", Promise.resolve().then(() => n + 10n)];
 }
 
-export function main(): bigint {
-  const [q, r]: [bigint, bigint] = divmod(23n, 5n);
-  const dbl = ((x: bigint): bigint => {
-  return (x * 2n);
-});
-  const mapped = optionMap(Some(q), dbl);
-  const v = (() => {
-  const __xar_m = mapped;
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
-    return 0n;
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
-    const n = __xar_m.val;
-    return n;
-  } else {
-    return null;
-  }
-})();
-  const rec = buildSummary((v + r));
-  const fut = al_at(rec, -1n);
-  return (al_at(rec, 0n) + (al_len(al_at(rec, 1n)) + (force(fut) + labelLen(findLabel(1n)))));
-}
+const [q, r] = divmod(23n, 5n);
+const mapped = optionMap({ tag: "Some", val: q }, (x: bigint): bigint => x * 2n);
+const [n, label, future] = buildSummary((mapped.tag === "Some" ? mapped.val : 0n) + r);
+console.log(String(n + labelLen(label) + (await future) + labelLen(findLabel(1n))));
+// 37
 ```
 
-**Live Rust output (`build/alien-render --file t7_showcase.aln --lang rust`, semantics helper prelude omitted):**
+**Rust** (save as `t7_showcase.rs`, then compile with `rustc t7_showcase.rs` and run `./t7_showcase`):
 
 ```rust
-#[derive(Debug, Clone, PartialEq)]
-pub enum Option<A> {
-    None,
-    Some(A),
+use std::thread::{self, JoinHandle};
+
+fn divmod(a: i64, b: i64) -> (i64, i64) {
+    (a / b, a % b)
 }
 
-/// Effect-polymorphic map over Option (pure or effectful without !dyn).
-// !caps: !e
-pub fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B> {
-    match o {
-        Option::None => {
-            Option::None
-        }
-        Option::Some(v) => {
-            Option::Some(f(v))
-        }
-    }
+fn find_label(id: i64) -> Option<&'static str> {
+    if id > 0 { Some("ok") } else { None }
 }
 
-/// Statically checked multiple return values.
-pub fn divmod(a: i64, b: i64) -> (i64, i64) {
-    (al_div(a, b), al_mod(a, b))
+fn label_len(s: Option<&str>) -> i64 {
+    s.map_or(0, |text| text.len() as i64)
 }
 
-/// Nullable return (? T) with flow-sensitive narrowing.
-pub fn find_label(id: i64) -> Option<String> {
-    if (id > 0) {
-        "ok"
-    } else {
-        None
-    }
+fn build_summary(n: i64) -> (i64, &'static str, JoinHandle<i64>) {
+    (n, "sum", thread::spawn(move || n + 10))
 }
 
-pub fn label_len(s: Option<String>) -> i64 {
-    if (!s.is_none()) {
-        s.len()
-    } else {
-        0
-    }
-}
-
-/// Fixed-arity heterogeneous tuple + parameterized (future T).
-pub fn build_summary(n: i64) -> (i64, String, Future<i64>) {
-    vec![n, "sum", future((n + 10))]
-}
-
-pub fn main() -> i64 {
-    let (q, r): (i64, i64) = divmod(23, 5);
-    let dbl = (|x: i64| -> i64 {
-    (x * 2)
-});
-    let mapped = option_map(Option::Some(q), dbl);
-    let v = {
-    match mapped {
-        Option::None => {
-            0
-        }
-        Option::Some(n) => {
-            n
-        }
-    }
-};
-    let rec = build_summary((v + r));
-    let fut = al_at(rec, -1);
-    (al_at(rec, 0) + ((al_at(rec, 1)).len() + (force(fut) + label_len(find_label(1)))))
+fn main() {
+    let (q, r) = divmod(23, 5);
+    let mapped = Some(q).map(|x: i64| -> i64 { x * 2 });
+    let (n, label, future) = build_summary(mapped.unwrap_or(0) + r);
+    println!("{}", n + label_len(Some(label)) + future.join().unwrap() + label_len(find_label(1)));
 }
 ```
+
+`--lean` does not extract this full showcase: the pure verification model does not model futures or calls through function parameters via `(f x)`. The tuple and nullable examples below can be extracted separately.
 
 ### Parameterized Built-In Containers
 
@@ -685,19 +615,39 @@ Function values can be annotated with parameter types, return type, and an optio
 (def run-pure ((f (fn (i64) i64 !pure)) (x i64)) -> i64
   (f x))
 
+(def pure-inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-demo () -> i64
+  (match (option-map (Some (run-pure pure-inc 4)) pure-inc)
+    (None 0)
+    ((Some v) v)))
+```
+
+Save this as `effects.aln` and run the pure instantiation first:
+
+```bash
+build/alien --file effects.aln --strict-types --caps none --run pure-demo
+# => 6
+```
+
+Then append the following definitions to the same file. Declaring `!io` anywhere in the module requires `io` in its cap mask, even when the chosen entry point is pure.
+
+```lisp
 (def run-io ((f (fn (i64) i64 !io)) (x i64)) -> i64 !io
   (f x))
-
-(def pure-inc ((x i64)) -> i64 (+ x 1))
 
 (def log-inc ((x i64)) -> i64 !io
   (progn (print x) (+ x 10)))
 
-(def pure-demo () -> (Option i64)
-  (option-map (Some (run-pure pure-inc 4)) pure-inc))   ; pure, passes --caps none
+(def io-demo () -> i64 !io
+  (match (option-map (Some (run-io log-inc 4)) log-inc)
+    (None 0)
+    ((Some v) v)))
+```
 
-(def io-demo () -> (Option i64) !io
-  (option-map (Some (run-io log-inc 4)) log-inc))       ; requires !io, zero !dyn
+```bash
+build/alien --file effects.aln --strict-types --caps io --run io-demo
+# => 4, 14, 24 (one value per line)
 ```
 
 ### Parameterized Futures (`(future T)`)
@@ -1038,7 +988,8 @@ For typed, composable error handling, import the standard modules with `--lib-di
   - Combinators: `option-unwrap-or`, `option-map`, `option-and-then`, `option-or`, `result-unwrap-or`, `result-map`, `result-map-err`, `result-and-then`, `result-to-option`, `option-to-result`.
   - Safe container lookups & wrappers: `map-get-opt`, `vec-get-opt`, `pvec-get-opt`, `list-head-opt`, `from-try` (adapts `#(ok v)` / `#(err msg)` into `Result`), and `parse-lisp-result`.
 - **Effectful [`lib/result_io.aln`](../lib/result_io.aln)** (separated so pure callers of [`lib/result.aln`](../lib/result.aln) stay `--caps none`; see [API Reference: `result_io`](api-reference.md#result_io-libresult_ioaln-effectful-try--fs--exec-macros)):
-  - All five wrappers are **macros** (`try-result`, `try-read-file` needing `!fs-ro !try`, `try-mmap-file` needing `!fs-ro !try`, `try-write-file` needing `!fs-rw !try`, and `try-sys-exec` needing `!exec !try`) expanding directly over `xa-try` with typed bindings. Because the module compiles to zero functions, `(import result_io)` works under any `--caps` mask and each expansion's capabilities are checked against the caller (as macros, they are not first-class function values).
+  - `try-result` is an effect-polymorphic function. Importing its module requires `--caps try` or a superset. A direct call propagates the thunk's effects without `!dyn`; storing the wrapper itself as a function value requires `!dyn`.
+  - `try-read-file` and `try-mmap-file` (`!fs-ro !try`), `try-write-file` (`!fs-rw !try`), and `try-sys-exec` (`!exec !try`) are macros with typed bindings. Their filesystem and execution capabilities are checked at the expansion site, not on import.
 - **Hygienic propagation macros ([`lib/macros.aln`](../lib/macros.aln))**:
   - [`let-result`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) and [`let-some`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) short-circuit on `Err` / `None` using `result/Ok`/`result/Err` and `result/Some`/`result/None` by default, or accept an explicit leading constructor pair `(let-result (MyOk MyErr) ...)` / `(let-some (MySome MyNone) ...)` for custom or module-local ADTs.
   - [`let-ok`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) propagates tuple/vector pairs `(cons 'ok v)` / `(cons t v)` / `#(ok v)` vs. `(cons 'err e)` / `(cons nil e)` / `#(err e)`.

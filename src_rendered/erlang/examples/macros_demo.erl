@@ -6,8 +6,10 @@
 %% Map associating string keys with 64-bit integer scores for lookup demos.
 -type scoremap() :: #{string() => integer()}.
 
+%% Nullable score used by the nil-short-circuiting macro examples.
 -type optscore() :: integer() | nil.
 
+%% Fixed-shape card pairing an entry label with its normalized score.
 -type scorecard() :: {string(), integer()}.
 
 %% Increments a number by 1; used as a bare-symbol step in some-> demos.
