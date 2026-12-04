@@ -231,6 +231,8 @@ static const char RT_CUDA_RECSYS_PTX[] =
     "  ld.shared.f32 %f4, [s_g2]; cvt.rn.f32.s32 %f5, %r0; div.rn.f32 %f4, %f4, %f5;\n"
     "  cvt.s64.s32 %rd5, %r7; shl.b64 %rd6, %rd5, 2; add.u64 %rd7, %rd1, %rd6;\n"
     "  ld.global.f32 %f6, [%rd7]; add.f32 %f6, %f6, %f4;\n"
+    "  // every thread must read the old accumulator before thread 0 overwrites it\n"
+    "  bar.sync 0;\n"
     "  setp.eq.s32 %p2, %r3, 0; @%p2 st.global.f32 [%rd7], %f6;\n"
     "  @!%p1 bra L_END;\n"
     "  sqrt.rn.f32 %f7, %f6; add.f32 %f7, %f7, %f1; div.rn.f32 %f8, %f0, %f7;\n"
@@ -459,7 +461,8 @@ static const char RT_CUDA_RECSYS_PTX[] =
     "  ld.param.f32 %f0, [p_lr]; ld.param.f32 %f1, [p_beta1]; ld.param.f32 %f2, [p_beta2];\n"
     "  ld.param.f32 %f3, [p_eps]; ld.param.f32 %f4, [p_wd]; ld.param.s32 %rs0, [p_coupled];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd6, %r3; setp.ge.u64 %p0, %rd6, %rd5; @%p0 bra L_END;\n"
+    "  mul.wide.u32 %rd6, %r0, %r1; cvt.u64.u32 %rd7, %r2; add.u64 %rd6, %rd6, %rd7;\n"
+    "  setp.ge.u64 %p0, %rd6, %rd5; @%p0 bra L_END;\n"
     "  ld.global.f32 %f5, [%rd4]; ld.global.f32 %f6, [%rd4 + 4];\n"
     "  shl.b64 %rd7, %rd6, 2;\n"
     "  add.u64 %rd8, %rd0, %rd7;  ld.global.f32 %f7, [%rd8];\n"
@@ -535,7 +538,8 @@ static const char RT_CUDA_RECSYS_PTX[] =
     "  .reg .pred %p0; .reg .u32 %r<4>; .reg .u64 %rd<6>;\n"
     "  ld.param.u64 %rd0, [p_dst]; ld.param.u64 %rd1, [p_val]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3; setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 3; add.u64 %rd5, %rd0, %rd4; st.global.u64 [%rd5], %rd1;\n"
     "L_END: ret;\n"
     "}\n";
@@ -590,16 +594,53 @@ static unsigned int rt_next_pow2_u32(unsigned int x) {
     return p;
 }
 
+/* The fused kernels index with 32-bit signed math and read caller-sized buffers, so
+ * every extent is validated host-side (64-bit, overflow-checked) before launch. */
+static bool rt_recsys_bad(char *errcode, char *errbuf, size_t errsz, const char *msg) {
+    strcpy(errcode, "ERR_INVALID_ARG");
+    snprintf(errbuf, errsz, "%s", msg);
+    return false;
+}
+
+/* Returns a*b, or -1 when either factor is negative or the product overflows int64. */
+static int64_t rt_recsys_mul(int64_t a, int64_t b) {
+    int64_t r = 0;
+    if (a < 0 || b < 0 || __builtin_mul_overflow(a, b, &r)) return -1;
+    return r;
+}
+
+/* True iff s is a CUDA slot of dtype dt holding at least need (>= 0) elements. */
+static bool rt_recsys_slot_ok(const RtSlot *s, RtDtype dt, int64_t need) {
+    return s && s->is_cuda && s->dtype == dt && need >= 0 && s->numel >= need;
+}
+
+/* True iff 0 <= v and v plus one block of thread ids (<= 1024) still fits the kernels'
+ * 32-bit signed index math. */
+static bool rt_recsys_fits_i32(int64_t v) {
+    return v >= 0 && v <= (int64_t)INT32_MAX - 1024;
+}
+
+/* Number of 1D blocks of bx threads covering n >= 0 items (n bounded by INT32_MAX). */
+static unsigned int rt_recsys_grid(int64_t n, unsigned int bx) {
+    return (unsigned int)((n + (int64_t)bx - 1) / (int64_t)bx);
+}
+
 static bool rt_recsys_tbe_fwd(RtState *st, RtSlot *tables, RtSlot *row_offs,
                               RtSlot *indices, RtSlot *offsets, RtSlot *out,
                               int32_t B, int32_t T, int32_t D, int32_t out_F,
                               int32_t out_f_off, int32_t mode_mean,
                               char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!tables || !row_offs || !indices || !offsets || !out ||
-        !tables->is_cuda || !row_offs->is_cuda || !indices->is_cuda || !offsets->is_cuda || !out->is_cuda ||
-        B <= 0 || T <= 0 || D <= 0 || D > 1024) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad TBE_FWD args"); return false;
+    if (B <= 0 || T <= 0 || T > 65535 || D <= 0 || D > 1024 || out_f_off < 0 || out_F <= 0 ||
+        (int64_t)out_f_off + T > out_F) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad TBE_FWD dims");
+    }
+    int64_t tb1 = rt_recsys_mul(T, B) + 1, bf = rt_recsys_mul(B, out_F);
+    if (tb1 <= 0 || !rt_recsys_fits_i32(tb1) || bf < 0 || !rt_recsys_fits_i32(bf) ||
+        !rt_recsys_slot_ok(tables, DT_F32, D) || !rt_recsys_slot_ok(row_offs, DT_I64, T) ||
+        !rt_recsys_slot_ok(indices, DT_I32, 0) || !rt_recsys_slot_ok(offsets, DT_I32, tb1) ||
+        !rt_recsys_slot_ok(out, DT_F32, rt_recsys_mul(bf, D))) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad TBE_FWD buffers (dtype/size)");
     }
     CUdeviceptr p0 = tables->dev_ptr, p1 = row_offs->dev_ptr, p2 = indices->dev_ptr,
                 p3 = offsets->dev_ptr, p4 = out->dev_ptr;
@@ -623,10 +664,26 @@ static bool rt_recsys_tbe_bwd_adagrad(RtState *st, RtSlot *tables, RtSlot *row_a
                                       float lr, float eps,
                                       char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!tables || !row_acc || !row_offs || !indices || !offsets || !dout ||
-        !ht_keys || !ht_slots || !active_rows || !active_cnt || !nnz_slot || !active_grads ||
-        B <= 0 || T <= 0 || D <= 0 || D > 256 || ht_cap < 2 || (ht_cap & (ht_cap - 1)) != 0 || max_active <= 0) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad TBE_BWD_ADAGRAD args"); return false;
+    if (B <= 0 || T <= 0 || T > 65535 || D <= 0 || D > 256 || out_f_off < 0 || out_F <= 0 ||
+        (int64_t)out_f_off + T > out_F ||
+        ht_cap < 2 || (ht_cap & (ht_cap - 1)) != 0 || max_active <= 0) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad TBE_BWD_ADAGRAD dims");
+    }
+    int64_t tb1 = rt_recsys_mul(T, B) + 1, bf = rt_recsys_mul(B, out_F);
+    int64_t nnz_cap = indices ? indices->numel : -1;
+    /* The CAS-insert probe only terminates while an empty bucket remains, and the
+     * active-row counter can reach the number of distinct rows (<= nnz). */
+    if (tb1 <= 0 || !rt_recsys_fits_i32(tb1) || bf < 0 || !rt_recsys_fits_i32(bf) ||
+        !rt_recsys_slot_ok(indices, DT_I32, 0) || (int64_t)ht_cap <= nnz_cap || max_active < nnz_cap ||
+        !rt_recsys_slot_ok(tables, DT_F32, D) || tables->numel / D > (int64_t)INT32_MAX - 1 ||
+        !rt_recsys_slot_ok(row_acc, DT_F32, tables->numel / D) ||
+        !rt_recsys_slot_ok(row_offs, DT_I64, T) || !rt_recsys_slot_ok(offsets, DT_I32, tb1) ||
+        !rt_recsys_slot_ok(dout, DT_F32, rt_recsys_mul(bf, D)) ||
+        !rt_recsys_slot_ok(ht_keys, DT_I32, ht_cap) || !rt_recsys_slot_ok(ht_slots, DT_I32, ht_cap) ||
+        !rt_recsys_slot_ok(active_rows, DT_I32, max_active) || !rt_recsys_slot_ok(active_cnt, DT_I32, 1) ||
+        !rt_recsys_slot_ok(nnz_slot, DT_I32, nnz_cap) ||
+        !rt_recsys_slot_ok(active_grads, DT_F32, rt_recsys_mul(max_active, D))) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad TBE_BWD_ADAGRAD buffers (dtype/size/ht_cap > nnz/max_active >= nnz)");
     }
     int32_t mask = ht_cap - 1;
     CUdeviceptr pt = tables->dev_ptr, pa = row_acc->dev_ptr, pro = row_offs->dev_ptr,
@@ -637,7 +694,7 @@ static bool rt_recsys_tbe_bwd_adagrad(RtState *st, RtSlot *tables, RtSlot *row_a
     /* 1. Clear hash table + active_cnt */
     {
         void *p[4] = { &phk, &phs, &pac, &ht_cap };
-        unsigned int gx = (unsigned int)((ht_cap + 255) / 256);
+        unsigned int gx = rt_recsys_grid(ht_cap, 256u);
         r = st->cu.cuLaunchKernel(st->cu.fn_tbe_ht_clear, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, p, NULL);
         if (r != CUDA_SUCCESS) goto fail;
         st->cuda_launches++;
@@ -645,7 +702,7 @@ static bool rt_recsys_tbe_bwd_adagrad(RtState *st, RtSlot *tables, RtSlot *row_a
     /* 2. Pass 1: CAS-insert unique active global rows (deadlock-free) */
     {
         void *p[10] = { &pro, &pi, &po, &phk, &phs, &par, &pac, &B, &T, &mask };
-        unsigned int gx = (unsigned int)((B * T + 127) / 128);
+        unsigned int gx = rt_recsys_grid(tb1 - 1, 128u);
         r = st->cu.cuLaunchKernel(st->cu.fn_tbe_dedup_insert, gx, 1u, 1u, 128u, 1u, 1u, 0, st->cu.stream, p, NULL);
         if (r != CUDA_SUCCESS) goto fail;
         st->cuda_launches++;
@@ -653,7 +710,7 @@ static bool rt_recsys_tbe_bwd_adagrad(RtState *st, RtSlot *tables, RtSlot *row_a
     /* 3. Pass 2: Lookup nnz_slot[k] from populated hash table */
     {
         void *p[9] = { &pro, &pi, &po, &phk, &phs, &pns, &B, &T, &mask };
-        unsigned int gx = (unsigned int)((B * T + 127) / 128);
+        unsigned int gx = rt_recsys_grid(tb1 - 1, 128u);
         r = st->cu.cuLaunchKernel(st->cu.fn_tbe_dedup_lookup, gx, 1u, 1u, 128u, 1u, 1u, 0, st->cu.stream, p, NULL);
         if (r != CUDA_SUCCESS) goto fail;
         st->cuda_launches++;
@@ -694,8 +751,12 @@ static bool rt_recsys_interact_fwd(RtState *st, RtSlot *all_f, RtSlot *pair_i, R
                                    int32_t B, int32_t F, int32_t D, int32_t P,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!all_f || !pair_i || !pair_j || !out || B <= 0 || F <= 0 || D <= 0 || P < 0) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad DLRM_INTERACT_FWD args"); return false;
+    int64_t fd = rt_recsys_mul(F, D), dp = (int64_t)D + P;
+    if (B <= 0 || F <= 0 || D <= 0 || P < 0 || !rt_recsys_fits_i32(fd) || !rt_recsys_fits_i32(dp) ||
+        !rt_recsys_slot_ok(all_f, DT_F32, rt_recsys_mul(B, fd)) ||
+        !rt_recsys_slot_ok(pair_i, DT_I32, P) || !rt_recsys_slot_ok(pair_j, DT_I32, P) ||
+        !rt_recsys_slot_ok(out, DT_F32, rt_recsys_mul(B, dp))) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad DLRM_INTERACT_FWD args (dims/dtype/size)");
     }
     CUdeviceptr p0 = all_f->dev_ptr, p1 = pair_i->dev_ptr, p2 = pair_j->dev_ptr, p3 = out->dev_ptr;
     void *params[8] = { &p0, &p1, &p2, &p3, &B, &F, &D, &P };
@@ -710,8 +771,14 @@ static bool rt_recsys_interact_bwd(RtState *st, RtSlot *all_f, RtSlot *dout, RtS
                                    int32_t B, int32_t F, int32_t D, int32_t P,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!all_f || !dout || !d_all_f || B <= 0 || F <= 0 || D <= 0 || D > 1024 || P < 0) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad DLRM_INTERACT_BWD args"); return false;
+    /* The backward kernel recomputes pair indices in canonical (i < j) row-major order. */
+    int64_t fd = rt_recsys_mul(F, D), dp = (int64_t)D + P;
+    if (B <= 0 || F <= 0 || F > 65535 || D <= 0 || D > 1024 || (int64_t)P != (int64_t)F * (F - 1) / 2 ||
+        !rt_recsys_fits_i32(fd) || !rt_recsys_fits_i32(dp) ||
+        !rt_recsys_slot_ok(all_f, DT_F32, rt_recsys_mul(B, fd)) ||
+        !rt_recsys_slot_ok(dout, DT_F32, rt_recsys_mul(B, dp)) ||
+        !rt_recsys_slot_ok(d_all_f, DT_F32, rt_recsys_mul(B, fd))) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad DLRM_INTERACT_BWD args (dims/P/dtype/size)");
     }
     CUdeviceptr p0 = all_f->dev_ptr, p1 = dout->dev_ptr, p2 = d_all_f->dev_ptr;
     void *params[7] = { &p0, &p1, &p2, &B, &F, &D, &P };
@@ -726,13 +793,14 @@ static bool rt_recsys_bias_relu_fwd(RtState *st, RtSlot *x, RtSlot *bias, RtSlot
                                     int32_t B, int32_t C, int32_t do_relu,
                                     char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!x || !bias || !out || B <= 0 || C <= 0) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad BIAS_RELU_FWD args"); return false;
+    int64_t bc = rt_recsys_mul(B, C);
+    if (B <= 0 || C <= 0 || !rt_recsys_fits_i32(bc) || !rt_recsys_slot_ok(x, DT_F32, bc) ||
+        !rt_recsys_slot_ok(bias, DT_F32, C) || !rt_recsys_slot_ok(out, DT_F32, bc)) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad BIAS_RELU_FWD args (dims/dtype/size)");
     }
     CUdeviceptr p0 = x->dev_ptr, p1 = bias->dev_ptr, p2 = out->dev_ptr;
     void *params[6] = { &p0, &p1, &p2, &B, &C, &do_relu };
-    unsigned int total = (unsigned int)(B * C);
-    unsigned int gx = (total + 255u) / 256u;
+    unsigned int gx = rt_recsys_grid(bc, 256u);
     CUresult r = st->cu.cuLaunchKernel(st->cu.fn_bias_relu_fwd, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "BIAS_RELU_FWD failed: %d", r); return false; }
     st->cuda_launches++;
@@ -743,8 +811,11 @@ static bool rt_recsys_relu_bias_bwd(RtState *st, RtSlot *y, RtSlot *dy, RtSlot *
                                     int32_t B, int32_t C, int32_t do_relu,
                                     char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!y || !dy || !dx || !dbias || B <= 0 || C <= 0) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad RELU_BIAS_BWD args"); return false;
+    int64_t bc = rt_recsys_mul(B, C);
+    if (B <= 0 || C <= 0 || !rt_recsys_fits_i32(bc) || !rt_recsys_slot_ok(y, DT_F32, bc) ||
+        !rt_recsys_slot_ok(dy, DT_F32, bc) || !rt_recsys_slot_ok(dx, DT_F32, bc) ||
+        !rt_recsys_slot_ok(dbias, DT_F32, C)) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad RELU_BIAS_BWD args (dims/dtype/size)");
     }
     CUdeviceptr p0 = y->dev_ptr, p1 = dy->dev_ptr, p2 = dx->dev_ptr, p3 = dbias->dev_ptr;
     void *params[7] = { &p0, &p1, &p2, &p3, &B, &C, &do_relu };
@@ -760,15 +831,17 @@ static bool rt_recsys_bce_fwd_bwd(RtState *st, RtSlot *logits, RtSlot *labels,
                                   int32_t B, float pos_weight,
                                   char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!logits || !labels || !dlogits || !loss_out || B <= 0) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad BCE_FWD_BWD args"); return false;
+    if (B <= 0 || !rt_recsys_fits_i32(B) || !rt_recsys_slot_ok(logits, DT_F32, B) ||
+        !rt_recsys_slot_ok(labels, DT_F32, B) ||
+        !rt_recsys_slot_ok(dlogits, DT_F32, B) || !rt_recsys_slot_ok(loss_out, DT_F32, 1)) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad BCE_FWD_BWD args (dims/dtype/size)");
     }
     if (st->cu.cuMemsetD32Async(loss_out->dev_ptr, 0, 1, st->cu.stream) != CUDA_SUCCESS) {
         strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "BCE_FWD_BWD zero loss failed"); return false;
     }
     CUdeviceptr p0 = logits->dev_ptr, p1 = labels->dev_ptr, p2 = dlogits->dev_ptr, p3 = loss_out->dev_ptr;
     void *params[6] = { &p0, &p1, &p2, &p3, &B, &pos_weight };
-    unsigned int gx = (unsigned int)((B + 255) / 256);
+    unsigned int gx = rt_recsys_grid(B, 256u);
     CUresult r = st->cu.cuLaunchKernel(st->cu.fn_bce_fwd_bwd, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "BCE_FWD_BWD failed: %d", r); return false; }
     st->cuda_launches++;
@@ -780,13 +853,15 @@ static bool rt_recsys_hinge_fwd_bwd(RtState *st, RtSlot *logits, RtSlot *labels,
                                     int32_t B, float inv_pairs,
                                     char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!logits || !labels || !sess_ids || !dlogits || !loss_out || B <= 0) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad HINGE_FWD_BWD args"); return false;
+    if (B <= 0 || !rt_recsys_fits_i32(B) || !rt_recsys_slot_ok(logits, DT_F32, B) ||
+        !rt_recsys_slot_ok(labels, DT_F32, B) || !rt_recsys_slot_ok(sess_ids, DT_I32, B) || !rt_recsys_slot_ok(dlogits, DT_F32, B) ||
+        !rt_recsys_slot_ok(loss_out, DT_F32, 1)) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad HINGE_FWD_BWD args (dims/dtype/size)");
     }
     CUdeviceptr p0 = logits->dev_ptr, p1 = labels->dev_ptr, p2 = sess_ids->dev_ptr,
                 p3 = dlogits->dev_ptr, p4 = loss_out->dev_ptr;
     void *params[7] = { &p0, &p1, &p2, &p3, &p4, &B, &inv_pairs };
-    unsigned int gx = (unsigned int)((B + 255) / 256);
+    unsigned int gx = rt_recsys_grid(B, 256u);
     CUresult r = st->cu.cuLaunchKernel(st->cu.fn_hinge_fwd_bwd, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "HINGE_FWD_BWD failed: %d", r); return false; }
     st->cuda_launches++;
@@ -796,8 +871,8 @@ static bool rt_recsys_hinge_fwd_bwd(RtState *st, RtSlot *logits, RtSlot *labels,
 static bool rt_recsys_adam_advance(RtState *st, RtSlot *step_buf, float beta1, float beta2,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!step_buf || !step_buf->is_cuda || step_buf->numel < 4) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad ADAM_ADVANCE args"); return false;
+    if (!rt_recsys_slot_ok(step_buf, DT_F32, 4)) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad ADAM_ADVANCE args (step_buf must be f32[4])");
     }
     CUdeviceptr p0 = step_buf->dev_ptr;
     void *params[3] = { &p0, &beta1, &beta2 };
@@ -812,10 +887,12 @@ static bool rt_recsys_adam_step(RtState *st, RtSlot *param, RtSlot *grad, RtSlot
                                 float eps, float wd, int32_t coupled,
                                 char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!param || !grad || !m || !v || !step_buf ||
-        param->numel != grad->numel || param->numel != m->numel || param->numel != v->numel ||
-        param->dtype != DT_F32 || step_buf->numel < 4) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad ADAM_STEP args"); return false;
+    if (!param || !rt_recsys_slot_ok(param, DT_F32, 0) ||
+        !rt_recsys_slot_ok(grad, DT_F32, param->numel) || grad->numel != param->numel ||
+        !rt_recsys_slot_ok(m, DT_F32, param->numel) || m->numel != param->numel ||
+        !rt_recsys_slot_ok(v, DT_F32, param->numel) || v->numel != param->numel ||
+        !rt_recsys_slot_ok(step_buf, DT_F32, 4)) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad ADAM_STEP args (dtype/size)");
     }
     if (param->numel == 0) return true;
     uint64_t n = (uint64_t)param->numel;
@@ -832,13 +909,14 @@ static bool rt_recsys_copy_slice(RtState *st, bool to_3d, RtSlot *src, RtSlot *d
                                  int32_t B, int32_t F, int32_t D, int32_t fidx,
                                  char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
-    if (!src || !dst || B <= 0 || F <= 0 || D <= 0 || fidx < 0 || fidx >= F) {
-        strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad COPY_SLICE args"); return false;
+    int64_t bd = rt_recsys_mul(B, D), bfd = rt_recsys_mul(bd, F);
+    if (B <= 0 || F <= 0 || D <= 0 || fidx < 0 || fidx >= F || !rt_recsys_fits_i32(bfd) ||
+        !rt_recsys_slot_ok(src, DT_F32, to_3d ? bd : bfd) || !rt_recsys_slot_ok(dst, DT_F32, to_3d ? bfd : bd)) {
+        return rt_recsys_bad(errcode, errbuf, errsz, "bad COPY_SLICE args (dims/dtype/size)");
     }
     CUdeviceptr p0 = src->dev_ptr, p1 = dst->dev_ptr;
     void *params[6] = { &p0, &p1, &B, &F, &D, &fidx };
-    unsigned int total = (unsigned int)(B * D);
-    unsigned int gx = (total + 255u) / 256u;
+    unsigned int gx = rt_recsys_grid(bd, 256u);
     CUfunction fn = to_3d ? st->cu.fn_copy_2d_to_3d : st->cu.fn_copy_3d_to_2d;
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "COPY_SLICE failed: %d", r); return false; }
@@ -1058,10 +1136,17 @@ static int rt_cuda_ext_try_dispatch(RtState *st, const char *verb, char **toks, 
         if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return -1;
         RtSlot *src = rt_ext_slot(st, toks[3]);
         RtSlot *dst = rt_ext_slot(st, toks[4]);
-        if (!src || !dst || B <= 0 || w <= 0) { strcpy(errcode, "ERR_INVALID_ARG"); return -1; }
+        int64_t bss = rt_recsys_mul(B, ss), bds = rt_recsys_mul(B, ds), bw = rt_recsys_mul(B, w);
+        /* dst[b, doff + c] = src[b, so + c] stays inside row b of each [B, stride] buffer. */
+        if (B <= 0 || w <= 0 || so < 0 || doff < 0 || (int64_t)so + w > ss || (int64_t)doff + w > ds ||
+            !rt_recsys_fits_i32(bss) || !rt_recsys_fits_i32(bds) || !rt_recsys_fits_i32(bw) ||
+            !rt_recsys_slot_ok(src, DT_F32, bss) || !rt_recsys_slot_ok(dst, DT_F32, bds)) {
+            rt_recsys_bad(errcode, errbuf, errsz, "bad COPY_2D_SLICE args (dims/dtype/size)");
+            return -1;
+        }
         CUdeviceptr p0 = src->dev_ptr, p1 = dst->dev_ptr;
         void *params[8] = { &p0, &p1, &B, &ss, &so, &ds, &doff, &w };
-        unsigned int gx = (unsigned int)((B * w + 255) / 256);
+        unsigned int gx = rt_recsys_grid(bw, 256u);
         CUresult r = st->cu.cuLaunchKernel(st->cu.fn_copy_2d_slice, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
         if (r != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "COPY_2D_SLICE failed: %d", r); return -1; }
         st->cuda_launches++;

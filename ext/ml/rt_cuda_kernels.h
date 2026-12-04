@@ -257,6 +257,16 @@ static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
 
     if (st->cu.loaded) {
+        if (st->cu.is_capturing && st->cu.cuStreamEndCapture) {
+            /* Abandon an unfinished capture so the stream can be synced and memory freed. */
+            CUgraph partial = NULL;
+            if (st->cu.cuStreamEndCapture(st->cu.stream, &partial) == CUDA_SUCCESS && partial &&
+                st->cu.cuGraphDestroy) {
+                st->cu.cuGraphDestroy(partial);
+            }
+            st->cu.is_capturing = false;
+            st->cu.capturing_serial = 0;
+        }
         if (st->cu.stream) (void)rt_cuda_sync(st);
         rt_cublas_shutdown(st);
 
@@ -332,6 +342,21 @@ static void rt_cuda_shutdown(RtState *st) {
     st->is_cuda = false;
 }
 
+/* Appends a device buffer to CUDA Graph gid's pinned list (released on CGRAPH_FREE).
+ * When the list cannot grow the buffer is deliberately leaked: the graph may still
+ * write through it, so neither freeing nor recycling it would be safe. */
+static void rt_cgraph_pin_dev(RtState *st, int gid, CUdeviceptr ptr, size_t alloc_bytes) {
+    if (gid <= 0 || gid >= RT_MAX_CGRAPHS || ptr == 0) return;
+    RtCudaGraph *cg = &st->cgraphs[gid];
+    CudaPoolEntry *pp = (CudaPoolEntry *)realloc(cg->pinned_pool,
+                                                 (size_t)(cg->n_pinned_pool + 1) * sizeof(CudaPoolEntry));
+    if (!pp) return;
+    cg->pinned_pool = pp;
+    cg->pinned_pool[cg->n_pinned_pool].alloc_bytes = alloc_bytes;
+    cg->pinned_pool[cg->n_pinned_pool].dev_ptr = ptr;
+    cg->n_pinned_pool++;
+}
+
 static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc) {
     size_t alloc = rt_cuda_align_alloc(nbytes);
     for (int i = 0; i < st->cu_pool_len; ++i) {
@@ -348,6 +373,8 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
     }
     CUdeviceptr p = 0;
     if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS) {
+        /* Synchronizing or freeing during stream capture would invalidate it. */
+        if (st->cu.is_capturing) return false;
         if (st->cu_pool_len > 0) {
             if (rt_cuda_sync(st) != CUDA_SUCCESS) return false;
             for (int i = 0; i < st->cu_pool_len; ++i) {
@@ -370,6 +397,11 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
 
 static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
     if (ptr == 0) return;
+    if (st->cu_pool_len >= RT_MAX_POOL && st->cu.is_capturing) {
+        /* No sync/cuMemFree mid-capture; the buffer may be a captured node's operand. */
+        rt_cgraph_pin_dev(st, st->cu.capturing_gid, ptr, alloc_bytes);
+        return;
+    }
     if (st->cu_pool_len < RT_MAX_POOL) {
         st->cu_pool[st->cu_pool_len].alloc_bytes = alloc_bytes;
         st->cu_pool[st->cu_pool_len].dev_ptr = ptr;
@@ -1012,6 +1044,12 @@ static bool rt_kernel_launch(RtState *st, int kid,
 
         CUdeviceptr err_dev = 0;
         size_t err_alloc = 0;
+        if (checked && st->cu.is_capturing) {
+            /* A checked launch synchronizes and reads back its error flag. */
+            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "checked kernel launches cannot be CUDA-Graph captured");
+            return false;
+        }
         if (checked) {
             if (!rt_cuda_alloc_dev(st, sizeof(uint32_t), &err_dev, &err_alloc) ||
                 st->cu.cuMemsetD32Async(err_dev, 0, 1, st->cu.stream) != CUDA_SUCCESS) {
@@ -1114,6 +1152,11 @@ static void rt_kernels_cleanup(RtState *st) {
 
 /* -------------------------------------------------------------------------
  * Built-in PTX 7.0 Half-Precision (bf16/f16) Cast & Strided-Copy Kernels
+ *
+ * Global thread indices are formed in 64 bits (mul.wide.u32): 2-byte tensors
+ * under RT_MAX_SLOT_BYTES can hold 2^33 elements, past a 32-bit index. f64
+ * narrowing rounds once like rt_f64_to_f16/rt_f64_to_bf16: f16 converts
+ * directly; bf16 (no sm_80 f64 source) rounds to f32 by round-to-odd first.
  * ------------------------------------------------------------------------- */
 
 static const char RT_CUDA_HALF_PTX[] =
@@ -1125,7 +1168,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 2; add.u64 %rd5, %rd0, %rd4; ld.global.f32 %f0, [%rd5];\n"
     "  cvt.rn.bf16.f32 %h0, %f0;\n"
@@ -1136,7 +1179,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<8>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
     "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16;\n"
@@ -1147,7 +1190,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 2; add.u64 %rd5, %rd0, %rd4; ld.global.f32 %f0, [%rd5];\n"
     "  cvt.rn.f16.f32 %h0, %f0;\n"
@@ -1158,7 +1201,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
     "  cvt.f32.f16 %f0, %h0;\n"
@@ -1169,10 +1212,11 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f64 %fd<2>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 3; add.u64 %rd5, %rd0, %rd4; ld.global.f64 %fd0, [%rd5];\n"
-    "  cvt.rn.f32.f64 %f0, %fd0; cvt.rn.bf16.f32 %h0, %f0;\n"
+    "  cvt.rz.f32.f64 %f0, %fd0; cvt.f64.f32 %fd1, %f0; setp.neu.f64 %p1, %fd1, %fd0;\n"
+    "  mov.b32 %r3, %f0; @%p1 or.b32 %r3, %r3, 1; mov.b32 %f0, %r3; cvt.rn.bf16.f32 %h0, %f0;\n"
     "  shl.b64 %rd6, %rd3, 1; add.u64 %rd7, %rd1, %rd6; st.global.u16 [%rd7], %h0;\n"
     "L_END: ret;\n"
     "}\n"
@@ -1180,7 +1224,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .f64 %fd<2>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
     "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16; mov.b32 %f0, %r5; cvt.f64.f32 %fd0, %f0;\n"
@@ -1191,10 +1235,10 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f64 %fd<2>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 3; add.u64 %rd5, %rd0, %rd4; ld.global.f64 %fd0, [%rd5];\n"
-    "  cvt.rn.f32.f64 %f0, %fd0; cvt.rn.f16.f32 %h0, %f0;\n"
+    "  cvt.rn.f16.f64 %h0, %fd0;\n"
     "  shl.b64 %rd6, %rd3, 1; add.u64 %rd7, %rd1, %rd6; st.global.u16 [%rd7], %h0;\n"
     "L_END: ret;\n"
     "}\n"
@@ -1202,7 +1246,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .f64 %fd<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
     "  cvt.f32.f16 %f0, %h0; cvt.f64.f32 %fd0, %f0;\n"
@@ -1213,7 +1257,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .u16 %h<2>; .reg .b16 %hb<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
     "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16; mov.b32 %f0, %r5; cvt.rn.f16.f32 %hb0, %f0;\n"
@@ -1224,7 +1268,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
     "  cvt.f32.f16 %f0, %h0; cvt.rn.bf16.f32 %h1, %f0;\n"
@@ -1235,7 +1279,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
     "  add.u64 %rd7, %rd1, %rd4; st.global.u16 [%rd7], %h0;\n"
@@ -1250,7 +1294,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  ld.param.s64 %sd0, [p_in_off]; ld.param.s64 %sd1, [p_out_off]; ld.param.s32 %rs0, [p_rank];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  mul.wide.u32 %rd3, %r0, %r1; cvt.u64.u32 %rd4, %r2; add.u64 %rd3, %rd3, %rd4;\n"
     "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
     "  mov.s64 %sd2, %rd3; mov.s64 %sd3, %sd0; mov.s64 %sd4, %sd1; sub.s32 %rs1, %rs0, 1;\n"
     "L_LOOP:\n"
@@ -1369,6 +1413,8 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA half copy_strided rank/numel");
         return false;
     }
+    /* Mirrors rt_op_copy_strided: exact overflow-checked bounds proof before any
+     * allocation, and zeroed output elements the strided copy does not cover. */
     int64_t iter_n = 1;
     int64_t dims[8] = {0}, ist[8] = {0}, ost[8] = {0};
     for (int d = 0; d < rank; ++d) {
@@ -1386,38 +1432,61 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
             return false;
         }
     }
+    if (iter_n > out_numel) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided shape exceeds out_numel");
+        return false;
+    }
+    if (iter_n > 0) {
+        int64_t in_min = in_off, in_max = in_off, out_min = out_off, out_max = out_off;
+        for (int d = 0; d < rank; ++d) {
+            int64_t span = dims[d] - 1;
+            if (span <= 0) continue;
+            int64_t di = 0, do_ = 0;
+            bool ovf = __builtin_mul_overflow(span, ist[d], &di) ||
+                       __builtin_mul_overflow(span, ost[d], &do_) ||
+                       (di < 0 ? __builtin_add_overflow(in_min, di, &in_min)
+                               : __builtin_add_overflow(in_max, di, &in_max)) ||
+                       (do_ < 0 ? __builtin_add_overflow(out_min, do_, &out_min)
+                                : __builtin_add_overflow(out_max, do_, &out_max));
+            if (ovf) {
+                if (errcode) strcpy(errcode, "ERR_BOUNDS");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided index overflow");
+                return false;
+            }
+        }
+        if (in_min < 0 || in_max >= src->numel || out_min < 0 || out_max >= out_numel) {
+            if (errcode) strcpy(errcode, "ERR_BOUNDS");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided index out of bounds");
+            return false;
+        }
+    }
+    bool out_contig = true;
+    int64_t expect_stride = 1;
+    for (int d = rank - 1; d >= 0; --d) {
+        if (dims[d] > 1) {
+            if (ost[d] != expect_stride) out_contig = false;
+            expect_stride *= dims[d];
+        }
+    }
+    bool full_overwrite = out_contig && out_off == 0 && iter_n == out_numel;
     if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
     int out_slot = rt_alloc_slot(st, src->dtype, out_numel, out_h, errbuf, errsz);
     if (out_slot < 0) {
         if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
         return false;
     }
-    if (iter_n == 0) return true;
-    /* Validate min/max index bounds against src->numel and out_numel before launching. */
-    int64_t in_min = in_off, in_max = in_off, out_min = out_off, out_max = out_off;
-    for (int d = 0; d < rank; ++d) {
-        int64_t span = dims[d] - 1;
-        if (span > 0) {
-            int64_t di = 0, do_ = 0;
-            if (__builtin_mul_overflow(span, ist[d], &di) ||
-                __builtin_mul_overflow(span, ost[d], &do_)) {
-                rt_free_slot_idx(st, out_slot);
-                *out_h = 0;
-                if (errcode) strcpy(errcode, "ERR_BOUNDS");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided stride overflow");
-                return false;
-            }
-            if (di < 0) in_min += di; else in_max += di;
-            if (do_ < 0) out_min += do_; else out_max += do_;
-        }
-    }
-    if (in_min < 0 || in_max >= src->numel || out_min < 0 || out_max >= out_numel) {
+    /* CUDA slot allocation never zero-fills (the CPU path does), so clear the gaps. */
+    if (!full_overwrite && st->slots[out_slot].nbytes > 0 &&
+        st->cu.cuMemsetD8Async(st->slots[out_slot].dev_ptr, 0, st->slots[out_slot].nbytes,
+                               st->cu.stream) != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
-        if (errcode) strcpy(errcode, "ERR_BOUNDS");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided index out of bounds");
+        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half copy_strided zero-fill failed");
         return false;
     }
+    if (iter_n == 0) return true;
     uint64_t n = (uint64_t)iter_n;
     CUdeviceptr in_p = src->dev_ptr;
     CUdeviceptr out_p = st->slots[out_slot].dev_ptr;

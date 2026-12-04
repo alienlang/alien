@@ -183,6 +183,9 @@ typedef struct {
     bool is_capturing;
     bool is_mock;
     int capturing_gid;
+    /* Serial of the active capture (0 = none); buffers allocated under it stay graph-owned. */
+    uint32_t capturing_serial;
+    uint32_t next_cgraph_serial;
     /* Built-in PTX 7.0 half-precision (bf16/f16) cast & strided-copy kernels */
     CUmodule half_mod;
     CUfunction fn_f32_to_bf16;
@@ -230,6 +233,7 @@ typedef struct {
 typedef struct {
     bool in_use;
     CUgraphExec exec;
+    uint32_t serial;
     /* Scratch VRAM buffers owned by this graph while live, returned to cu_pool on CGRAPH_FREE */
     int n_pinned_pool;
     CudaPoolEntry *pinned_pool;
@@ -313,6 +317,9 @@ typedef struct {
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
+    /* Serial of the CUDA Graph capture that allocated dev_ptr (0 = none): a live graph
+     * keeps writing through it on replay, so freeing the slot hands the buffer to the graph. */
+    uint32_t cg_serial;
 } RtSlot;
 
 typedef struct {

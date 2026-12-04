@@ -792,6 +792,16 @@ GUIDE_06_OK
 
 Notice `active_handles=0`: no handles existed before the example entered the epoch, and it exports none. `rt/with-ml-epoch` retires non-exported handles created by its body; it does not retire handles from outer epochs. On CUDA, reusable buffers go back to the session's stream-ordered pool.
 
+### 2.5 CUDA Graph Capture and Replay (`exp.ml.cuda_graph`)
+
+`cg-begin!` / `cg-end!` / `cg-run!` / `cg-free!` wrap the daemon's `CGRAPH_*` verbs: work issued between `cg-begin!` and `cg-end!` is recorded (not executed) and replayed by each `cg-run!`. The capture contract:
+
+- Capture runs in CUDA's relaxed mode, so allocations that miss the pool may `cuMemAlloc` mid-capture. Buffers allocated during a capture stay owned by that graph after you free their handles, and return to the pool only on `cg-free!`, so a replay can never overwrite a tensor allocated later.
+- Tensors created before `cg-begin!` (weights, inputs) are referenced by address: keep them alive while you replay.
+- Verbs that would synchronize, read back or free mid-capture are refused with `ERR_INVALID_ARG` and leave the session and the capture healthy: `SYNC`, `DOWNLOAD` / `DOWNLOAD_INLINE`, `CGRAPH_FREE`, `DIST_*`, checked kernel launches, and uploads larger than 1 KiB (smaller uploads are recorded as memset nodes). Upload such data before `cg-begin!`.
+
+The mock driver in `ext/ml/mock_libcuda.c` models these rules (recorded nodes, replay, and capture invalidation on forbidden calls), and `tests/ml/m9_cgraph_ptx_audit_test.aln` exercises them.
+
 ---
 
 ## Track 3: For Distributed Systems Engineers

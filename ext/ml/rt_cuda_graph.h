@@ -14,6 +14,35 @@ static bool rt_cgraph_supported(const RtState *st) {
            st->cu.cuGraphExecDestroy && st->cu.cuGraphDestroy;
 }
 
+/* True iff an nbytes upload can be captured as stream-ordered memset nodes. Larger
+ * uploads would need the legacy-stream cuMemcpyHtoD, which invalidates the capture. */
+static bool rt_cuda_upload_capturable(size_t nbytes) {
+    return nbytes == 0 || ((nbytes % 4) == 0 && nbytes <= 1024) || nbytes <= 256;
+}
+
+/* True iff verb synchronizes or reads back the stream (or frees a graph), which CUDA
+ * forbids mid-capture; such verbs are refused instead of poisoning the session. */
+static bool rt_cgraph_verb_forbidden(const char *verb) {
+    return strcmp(verb, "SYNC") == 0 || strcmp(verb, "DOWNLOAD") == 0 ||
+           strcmp(verb, "DOWNLOAD_INLINE") == 0 || strcmp(verb, "CGRAPH_FREE") == 0 ||
+           strncmp(verb, "DIST_", 5) == 0;
+}
+
+/* Hands a freed slot buffer allocated during capture serial to its live, instantiated
+ * graph so no later allocation can alias memory the graph writes on replay. Returns
+ * false when no such graph exists (the caller recycles the buffer normally). */
+static bool rt_cgraph_adopt_dev(RtState *st, uint32_t serial, CUdeviceptr ptr, size_t alloc_bytes) {
+    if (serial == 0 || ptr == 0) return false;
+    for (int g = 1; g < RT_MAX_CGRAPHS; ++g) {
+        RtCudaGraph *cg = &st->cgraphs[g];
+        if (cg->in_use && cg->exec && cg->serial == serial) {
+            rt_cgraph_pin_dev(st, g, ptr, alloc_bytes);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Stream-ordered HtoD helper for small constant uploads during CUDA Graph capture. */
 static CUresult rt_cuda_upload_bytes_cap_safe(RtState *st, CUdeviceptr dst,
                                               const void *src, size_t nbytes) {
@@ -85,18 +114,24 @@ static bool rt_cgraph_begin(RtState *st, char *errcode, char *errbuf, size_t err
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA sync before graph capture failed");
         return false;
     }
-    CUresult r = st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    /* RELAXED: capture-time pool misses must be able to cuMemAlloc, which the THREAD_LOCAL
+     * and GLOBAL modes prohibit as a potentially unsafe call. */
+    CUresult r = st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_RELAXED);
     if (r != CUDA_SUCCESS) {
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamBeginCapture_v2 failed: %d", r);
         return false;
     }
+    uint32_t serial = ++st->cu.next_cgraph_serial;
+    if (serial == 0) serial = ++st->cu.next_cgraph_serial;
     st->cgraphs[gid].in_use = true;
     st->cgraphs[gid].exec = NULL;
+    st->cgraphs[gid].serial = serial;
     st->cgraphs[gid].pinned_pool = NULL;
     st->cgraphs[gid].n_pinned_pool = 0;
     st->cu.is_capturing = true;
     st->cu.capturing_gid = gid;
+    st->cu.capturing_serial = serial;
     return true;
 }
 
@@ -111,7 +146,10 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     CUresult r = st->cu.cuStreamEndCapture(st->cu.stream, &graph);
     st->cu.is_capturing = false;
     st->cu.capturing_gid = 0;
+    st->cu.capturing_serial = 0;
     if (r != CUDA_SUCCESS || !graph) {
+        /* No graph will replay: buffers pinned mid-capture go back to the allocator. */
+        rt_cgraph_release_pinned_pool(st, gid);
         st->cgraphs[gid].in_use = false;
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamEndCapture failed: %d", r);
@@ -121,6 +159,7 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     r = st->cu.cuGraphInstantiateWithFlags(&exec, graph, 0ULL);
     st->cu.cuGraphDestroy(graph);
     if (r != CUDA_SUCCESS || !exec) {
+        rt_cgraph_release_pinned_pool(st, gid);
         st->cgraphs[gid].in_use = false;
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuGraphInstantiateWithFlags failed: %d", r);
@@ -128,23 +167,20 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     }
     st->cgraphs[gid].exec = exec;
     /* Move current cu_pool scratch entries into this graph's exclusive ownership so no
-     * subsequent allocation can alias scratch VRAM referenced by the captured graph. */
-    if (st->cu_pool_len > 0) {
-        CudaPoolEntry *pp = (CudaPoolEntry *)malloc((size_t)st->cu_pool_len * sizeof(CudaPoolEntry));
-        if (pp) {
-            memcpy(pp, st->cu_pool, (size_t)st->cu_pool_len * sizeof(CudaPoolEntry));
-            st->cgraphs[gid].pinned_pool = pp;
-            st->cgraphs[gid].n_pinned_pool = st->cu_pool_len;
-            st->cu_pool_len = 0;
-            st->cu_pool_bytes = 0;
-        }
+     * subsequent allocation can alias scratch VRAM referenced by the captured graph
+     * (capture-allocated slots freed later are adopted via rt_cgraph_adopt_dev). */
+    for (int i = 0; i < st->cu_pool_len; ++i) {
+        rt_cgraph_pin_dev(st, gid, st->cu_pool[i].dev_ptr, st->cu_pool[i].alloc_bytes);
     }
+    st->cu_pool_len = 0;
+    st->cu_pool_bytes = 0;
     return gid;
 }
 
 static bool rt_cgraph_run(RtState *st, int gid, bool do_sync, int repeat,
                           char *errcode, char *errbuf, size_t errsz) {
-    if (!rt_cgraph_supported(st) || gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].in_use) {
+    if (!rt_cgraph_supported(st) || gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].in_use ||
+        !st->cgraphs[gid].exec) {
         if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid CUDA Graph id: %d", gid);
         return false;
@@ -188,12 +224,18 @@ static bool rt_cgraph_run(RtState *st, int gid, bool do_sync, int repeat,
 }
 
 static bool rt_cgraph_free(RtState *st, int gid, char *errcode, char *errbuf, size_t errsz) {
-    if (gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].in_use) {
+    if (gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].in_use || !st->cgraphs[gid].exec) {
         if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid CUDA Graph id: %d", gid);
         return false;
     }
-    if (st->cu.loaded && st->cu.stream && !st->poisoned && !st->cu.is_capturing) {
+    if (st->cu.is_capturing) {
+        /* Freeing would cuMemFree mid-capture or discard the graph being captured. */
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cannot free a CUDA Graph during capture");
+        return false;
+    }
+    if (st->cu.loaded && st->cu.stream && !st->poisoned) {
         (void)rt_cuda_sync(st);
     }
     if (st->cgraphs[gid].exec && st->cu.cuGraphExecDestroy) {
