@@ -1,0 +1,1 @@
+COMPILE-ERROR: Non-exhaustive match on opt: missing variant some

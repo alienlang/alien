@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 641 fns, 0 structs | 169 effectful]
-// effects: sys-exec=32, spawn=7, pmap=2
+// [Alien pure view (go) | 657 fns, 0 structs | 176 effectful]
+// effects: sys-exec=33, spawn=7, pmap=2
 package alien
 
 // Alien semantics helpers used below
@@ -10510,20 +10510,166 @@ func xalXifSdNeedsRefineP(self int64, rec []any, ictx []any) bool {
 	return xalXifSdNeedsRefineLoop(alAt(rec, 1), alAt(rec, 2), self, alAt(ictx, 1))
 }
 
-// Plan interface phase 2: for each unit whose own struct/data metas reference a sibling trigger, reuse the cached
-// refined interface keyed by its header key + sibling meta items, or queue an 'iface job carrying the items.
-// Returns (values jobs plan) where plan is a list of (idx . ('hit . text)) / (idx . ('miss . path)).
+// Polynomial ADT name hash mod 100000 seeded with 7, mirroring the compiler's xa-data-str-hash over the name bytes.
+func xalDbaseHash(s string, i int64, n int64, acc int64) int64 {
+	if (i >= n) {
+		return acc
+	} else {
+		return xalDbaseHash(s, alWrap((i + 1)), n, alMod(alWrap((alWrap((acc * 31)) + alAt(s, i))), 100000))
+	}
+}
+
+// First free 64-tag slot base at or after hash slot `h` (wrapping), mirroring xa-data-alloc-base-loop; -1 if exhausted.
+func xalDbaseAlloc(h int64, cnt int64, taken XalIdxSet) int64 {
+	if (cnt >= 100000) {
+		return -1
+	} else {
+		base := alWrap((1000 + alWrap((h * 64))))
+		if alHas(taken, base) {
+			return xalDbaseAlloc(alMod(alWrap((h + 1)), 100000), alWrap((cnt + 1)), taken)
+		} else {
+			return base
+		}
+	}
+}
+
+// (name . base) of an XIF1 `__xa_data_meta` metadata text, or nil for any other meta.
+func xalDbaseMetaNb(m string) any {
+	if (!(alTruthy(stringEqAt(m, 0, "(__xa_data_meta")))) {
+		return nil
+	} else {
+		r := tryParseLisp(m)
+		if (!(alEq(alAt(r, 0), alSym("ok")))) {
+			return nil
+		} else {
+			fs := alAt(r, 1)
+			f := func() any { if pairp(fs) { return alHead(fs) }; return nil }()
+			if (pairp(f) &&
+				pairp(alTail(f)) &&
+				pairp(alTail(alTail(f))) &&
+				stringp(nth(1, f)) &&
+				numberp(nth(2, f))) {
+				return alCons(nth(1, f), nth(2, f))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Allocate one unit's data metas (declaration order) against the bases already taken; returns
+// (vec taken pin-items-rev mismatch) where mismatch is true when any allocated base differs from the interface's.
+func xalDbaseUnit(metas XalStrList, taken XalIdxSet, items XalStrList, mismatch bool) []any {
+	if (metas == nil) {
+		return []any{taken, items, mismatch}
+	} else {
+		nb := xalDbaseMetaNb(alHead(metas))
+		if (nb == nil) {
+			return xalDbaseUnit(alTail(metas), taken, items, mismatch)
+		} else {
+			nm := stringDowncase(alHead(nb))
+			cb := xalDbaseAlloc(xalDbaseHash(nm, 0, alLen(nm), 7), 0, taken)
+			return xalDbaseUnit(
+				alTail(metas),
+				alPut(taken, cb, true),
+				alCons(alCat("(xif-meta (__xa_data_base ", formatSexp(nm), " ", alStr(cb), "))"), items),
+				alOr(mismatch, func() any { return (!(alEqual(cb, alTail(nb)))) }),
+			)
+		}
+	}
+}
+
+// Replay the whole-program tag-base allocation over units 0..n-1 in manifest order; a unit whose isolated interface
+// bases differ gets pins for ALL its data types.
+func xalDbasePinsLoop(i int64, n int64, imap XalIdxVecMap, taken XalIdxSet, pins XalIdxStrMap) XalIdxStrMap {
+	if (i >= n) {
+		return pins
+	} else {
+		rec := alGet(imap, i)
+		r := xalDbaseUnit(
+			func() any { if (rec == nil) { return nil }; return alAt(rec, 1) }(),
+			taken,
+			nil,
+			nil,
+		)
+		return xalDbasePinsLoop(
+			alWrap((i + 1)),
+			n,
+			imap,
+			alAt(r, 0),
+			func() any { if alTruthy(alAt(r, 2)) { return alPut(pins, i, stringJoin(reverse(alAt(r, 1)), " ")) }; return pins }(),
+		)
+	}
+}
+
+// Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items for every unit whose phase-1 interface bases
+// are not the whole-program ones (empty map in the common no-collision case).
+func xalDbasePins(imap XalIdxVecMap, n int64) XalIdxStrMap {
+	return xalDbasePinsLoop(0, n, imap, map[any]any{}, map[any]any{})
+}
+
+// Splice pin items into a "(item ...)\n" interface item list (creating the list when it is empty).
+func xalXifItemsWithPins(txt string, pin string) string {
+	if (alLen(pin) == 0) {
+		return txt
+	} else if (alLen(txt) == 0) {
+		return alCat("(", pin, ")\n")
+	} else {
+		return alCat(alSub(txt, 0, alWrap((alLen(txt) - 2))), " ", pin, ")\n")
+	}
+}
+
+// Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
+func xalXifWithPins(ictx []any, pins XalIdxStrMap) []any {
+	return []any{alAt(ictx, 0), alAt(ictx, 1), alAt(ictx, 2), alAt(ictx, 3), alAt(ictx, 4), pins}
+}
+
+// Pin items of unit `idx` from an interface context ("" when the context carries none).
+func xalXifPinFor(ictx []any, idx int64) string {
+	pm := alVecGetOr(ictx, 5, nil)
+	if (pm == nil) {
+		return ""
+	} else {
+		return alMapGetOr(pm, idx, "")
+	}
+}
+
+// Plan one interface re-derivation round. Mode 'pin re-derives every pinned unit from its pins alone (its isolated
+// phase-1 interface with whole-program ADT tag bases, never sibling metas); mode 'rest re-derives every unit whose
+// struct/data metas reference a sibling trigger with the sibling metas of `ictx`, plus its pins when pinned. Cached
+// refined interfaces are keyed by the header key + items, else an 'iface job carries the items. Returns
+// (values jobs plan), plan a list of (idx . ('hit . text)) / (idx . ('miss . path)).
 // !caps: (!fs-ro !try)
-func xalXifRefinePlan(idx any, imap any, ictx any, sums any, origPaths any, paths any, hashes any, sizes any, compKey any, cacheDir any, compilerBin any, secret any, srcMap any, jobs any, plan any) (any, any) {
+func xalXifRefinePlan(idx any, mode any, pins any, imap any, ictx any, sums any, origPaths any, paths any, hashes any, sizes any, compKey any, cacheDir any, compilerBin any, secret any, srcMap any, jobs any, plan any) (any, any) {
 	if (paths == nil) {
 		return reverse(jobs), reverse(plan)
 	} else {
 		rec := alGet(imap, idx)
 		sum := alHead(sums)
-		items := func() any { if (alTruthy(rec) && alTruthy(xalXifSdNeedsRefineP(idx, rec, ictx))) { return xalXifMetaTextFor(idx, alAt(sum, 5), alAt(sum, 10), alAt(sum, 6), ictx) }; return "" }()
+		pin := alMapGetOr(pins, idx, "")
+		sib := func() any {
+			if ((!(alEq(mode, alSym("pin")))) &&
+				alTruthy(rec) &&
+				alTruthy(xalXifSdNeedsRefineP(idx, rec, ictx))) {
+				return xalXifMetaTextFor(idx, alAt(sum, 5), alAt(sum, 10), alAt(sum, 6), ictx)
+			} else {
+				return ""
+			}
+		}()
+		items := func() any {
+			if alEq(mode, alSym("pin")) {
+				return xalXifItemsWithPins("", pin)
+			} else if (alLen(sib) == 0) {
+				return ""
+			} else {
+				return xalXifItemsWithPins(sib, pin)
+			}
+		}()
 		if (alLen(items) == 0) {
 			return xalXifRefinePlan(
 				alWrap((idx + 1)),
+				mode,
+				pins,
 				imap,
 				ictx,
 				alTail(sums),
@@ -10550,6 +10696,8 @@ func xalXifRefinePlan(idx any, imap any, ictx any, sums any, origPaths any, path
 			if alTruthy(txt) {
 				return xalXifRefinePlan(
 					alWrap((idx + 1)),
+					mode,
+					pins,
 					imap,
 					ictx,
 					alTail(sums),
@@ -10568,6 +10716,8 @@ func xalXifRefinePlan(idx any, imap any, ictx any, sums any, origPaths any, path
 			} else {
 				return xalXifRefinePlan(
 					alWrap((idx + 1)),
+					mode,
+					pins,
 					imap,
 					ictx,
 					alTail(sums),
@@ -10619,13 +10769,13 @@ func xalXifRefineLoad(plan any, imap any, secret any) (any, any) {
 	}
 }
 
-// Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
-// aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
-// the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity.
+// Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
 // !caps: (!io !fs !exec !actors !try)
-func xalXifRefine(imap any, ictx any, sums any, origPaths any, paths any, hashes any, sizes any, compKey any, cacheDir any, compilerBin any, secret any, srcMap any, nw any) (any, any) {
+func xalXifRefineRound(mode any, pins any, imap any, ictx any, sums any, origPaths any, paths any, hashes any, sizes any, compKey any, cacheDir any, compilerBin any, secret any, srcMap any, nw any) (any, any) {
 	jobs, plan := xalXifRefinePlan(
 	0,
+	mode,
+	pins,
 	imap,
 	ictx,
 	sums,
@@ -10649,6 +10799,74 @@ func xalXifRefine(imap any, ictx any, sums any, origPaths any, paths any, hashes
 			return nil, jerr
 		} else {
 			return xalXifRefineLoad(plan, imap, secret)
+		}
+	}
+}
+
+// Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
+// aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
+// the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity. When some
+// unit's isolated ADT tag bases are not the whole-program ones, a pins-only round first gives every unit its
+// whole-program bases, so the sibling refinement round (and every object compile) never sees a colliding base.
+// !caps: (!io !fs !exec !actors !try)
+func xalXifRefine(imap any, ictx any, sums any, origPaths any, paths any, hashes any, sizes any, compKey any, cacheDir any, compilerBin any, secret any, srcMap any, nw any) (any, any) {
+	pins := xalDbasePins(imap, xalListLen(paths))
+	if (alLen(pins) == 0) {
+		return xalXifRefineRound(
+			alSym("rest"),
+			pins,
+			imap,
+			ictx,
+			sums,
+			origPaths,
+			paths,
+			hashes,
+			sizes,
+			compKey,
+			cacheDir,
+			compilerBin,
+			secret,
+			srcMap,
+			nw,
+		)
+	} else {
+		imap1, perr := xalXifRefineRound(
+	alSym("pin"),
+	pins,
+	imap,
+	ictx,
+	sums,
+	origPaths,
+	paths,
+	hashes,
+	sizes,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	srcMap,
+	nw,
+)
+		if alTruthy(perr) {
+			return nil, perr
+		} else {
+			return xalXifRefineRound(
+				alSym("rest"),
+				pins,
+				imap1,
+				xalXifContext(imap1, xalListLen(paths), map[any]any{}),
+				sums,
+				origPaths,
+				paths,
+				hashes,
+				sizes,
+				compKey,
+				cacheDir,
+				compilerBin,
+				secret,
+				srcMap,
+				nw,
+			)
 		}
 	}
 }
@@ -11835,7 +12053,7 @@ func xalPlanUserObjs(origPaths any, paths any, hashes any, sizes any, sums any, 
 		}()
 		selfrec := alGet(alAt(ictx, 0), idx)
 		exts := xalSortByCarStr(xalXifDropSelf(extsRaw, xalXifSelfNames(alAt(selfrec, 2), map[any]any{}), nil))
-		extBytes := alCat(xalFormatExterns(exts), xalXifTextFor(idx, cbin, pbin, ibin, ictx))
+		extBytes := alCat(xalFormatExterns(exts), xalXifItemsWithPins(xalXifTextFor(idx, cbin, pbin, ibin, ictx), xalXifPinFor(ictx, idx)))
 		keyParts := func() any { if (alLen(globalDeclsH16) == 0) { return []any{compilerKey, "xif3", objId, srcH16, extBytes} }; return []any{compilerKey, "xif3", objId, srcH16, extBytes, globalDeclsH16} }()
 		key16 := xalHash16Multi(keyParts)
 		rawStem := xalStripExt(xalPathBasename(origPath))
@@ -13197,7 +13415,10 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 							if alTruthy(rerr) {
 								return []any{nil, nil, 0, 0, rerr, nil}
 							} else {
-								ictx := xalXifContext(imap, nUser, xalStdlibOverrides(sums, gmap0, map[any]any{}))
+								ictx := xalXifWithPins(
+									xalXifContext(imap, nUser, xalStdlibOverrides(sums, gmap0, map[any]any{})),
+									xalDbasePins(imap0, nUser),
+								)
 								gmap := xalXifSeedGmap(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), gmap1)
 								raws0 := func() any {
 									m0 := func() any { if alTruthy(rtRaw) { return alPut(map[any]any{}, rtX2, rtRaw) }; return map[any]any{} }()
@@ -16959,13 +17180,15 @@ func xalStXifWriteUnits(td string, sources XalStrList, i int64, paths XalStrList
 	}
 }
 
-// Run one manifest through each listed native target and check the value or specific build error.
+// Run one manifest through each target and check the value `main` prints or the specific build error. An
+// aarch64-linux binary runs under `qemu`; with `qemu` "" it is only built (the caller reports the run as [SKIP]).
 // !caps: (!io !fs !exec !actors !try)
-func xalStXifBackends(td string, comp string, man string, targets XalStrList, want string, bad bool) any {
+func xalStXifBackends(td string, comp string, man string, targets XalStrList, want string, bad bool, qemu string) any {
 	if (targets == nil) {
 		return nil
 	} else {
 		target := alHead(targets)
+		a64 := alEqual(target, "aarch64-linux")
 		out := xalPathJoin(td, alCat(target, ".elf"))
 		cache := xalPathJoin(td, alCat("cache-", target))
 		_stats, err := xalBuildManifestTarget(man, out, comp, cache, alCons(0, 180224), target)
@@ -16978,8 +17201,13 @@ func xalStXifBackends(td string, comp string, man string, targets XalStrList, wa
 				}
 			} else if alTruthy(err) {
 				return err
+			} else if (alTruthy(a64) && alEqual(qemu, "")) {
+				return nil
 			} else {
-				r := sysExec([]any{out, "--call", "main"}, "")
+				r := sysExec(
+					func() any { if alTruthy(a64) { return []any{qemu, out, "--call", "main"} }; return []any{out, "--call", "main"} }(),
+					"",
+				)
 				if ((alHead(r) == 0) && alEqual(alHead(alTail(r)), alCat(want, "\n"))) {
 					return nil
 				} else {
@@ -16990,14 +17218,14 @@ func xalStXifBackends(td string, comp string, man string, targets XalStrList, wa
 		if alTruthy(problem) {
 			return alCat(target, ": ", problem)
 		} else {
-			return xalStXifBackends(td, comp, man, alTail(targets), want, bad)
+			return xalStXifBackends(td, comp, man, alTail(targets), want, bad, qemu)
 		}
 	}
 }
 
-// Exercise the real XIF1/XAO7 stages in an isolated manifest and cache.
+// Exercise the real XIF1/XAO7 stages in an isolated manifest and cache on `targets` (AArch64 runs under `qemu`).
 // !caps: (!io !fs !exec !actors !try)
-func xalStXifBuild(comp string, label string, sources XalStrList, want string, bad bool) any {
+func xalStXifBuildOn(comp string, label string, sources XalStrList, want string, bad bool, targets XalStrList, qemu string) any {
 	td, tempErr := xalMktempDir("xa_xif_test")
 	if alTruthy(tempErr) {
 		return tempErr
@@ -17005,13 +17233,70 @@ func xalStXifBuild(comp string, label string, sources XalStrList, want string, b
 		man := xalPathJoin(td, "test.manifest")
 		paths := xalStXifWriteUnits(td, sources, 0, nil)
 		_w := bytesWriteFile(bytesConcat(paths), man, 384)
-		problem := xalStXifBackends(td, comp, man, []any{"x86_64-linux"}, want, bad)
+		problem := xalStXifBackends(td, comp, man, targets, want, bad, qemu)
 		xalRmTempDir(td)
 		if alTruthy(problem) {
 			return alCat(label, ": ", problem)
 		} else {
 			return nil
 		}
+	}
+}
+
+// Exercise the real XIF1/XAO7 stages in an isolated manifest and cache on x86-64 AIR.
+// !caps: (!io !fs !exec !actors !try)
+func xalStXifBuild(comp string, label string, sources XalStrList, want string, bad bool) any {
+	return xalStXifBuildOn(comp, label, sources, want, bad, []any{"x86_64-linux"}, "")
+}
+
+// First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "".
+// !caps: !fs-ro
+func xalStWhichIn(nm string, dirs XalStrList) string {
+	if (dirs == nil) {
+		return ""
+	} else {
+		p := alCat(alHead(dirs), "/", nm)
+		st := sysStat(p)
+		if (alTruthy(st) && (!(alTruthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0))) {
+			return p
+		} else {
+			return xalStWhichIn(nm, alTail(dirs))
+		}
+	}
+}
+
+// Probe `$HOME/.local/bin/<nm>` for an optional tool only when it and that directory are owned by the user and not
+// group- (unless the user's own group) or world-writable; "" otherwise.
+// !caps: !exec
+func xalStWhichLocal(nm string) string {
+	shCmd := "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac"
+	ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", nm}, "")
+	if (alHead(ex) == 0) {
+		return alHead(alTail(ex))
+	} else {
+		return ""
+	}
+}
+
+// Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent.
+// !caps: (!fs-ro !exec)
+func xalStWhich(nm string) string {
+	p := xalStWhichIn(nm, []any{"/usr/bin", "/bin", "/usr/local/bin"})
+	if alEqual(p, "") {
+		return xalStWhichLocal(nm)
+	} else {
+		return p
+	}
+}
+
+// Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent.
+// !caps: (!fs-ro !exec)
+func xalStFindQemu() string {
+	q := xalStWhich("qemu-aarch64")
+	if alEqual(q, "") {
+		return xalStWhich("qemu-aarch64-static")
+	} else {
+		return q
 	}
 }
 
@@ -17156,15 +17441,60 @@ func xalStXifResolution(comp string) any {
 																											nil,
 																										),
 																										func() any {
-																											return xalStXifBuild(
-																												comp,
-																												"genuine 2-field module import collision still rejected",
-																												[]any{
-																													"(module a (export wrap-real) (def wrap-real () 99))\n         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x real)) (def call-a () (wrap-real)))",
-																													"(def main () (list (b/wrap-x (b/make-wrap 2.5 1)) (b/call-a)))",
+																											return alOr(
+																												xalStXifBuild(
+																													comp,
+																													"genuine 2-field module import collision still rejected",
+																													[]any{
+																														"(module a (export wrap-real) (def wrap-real () 99))\n         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x real)) (def call-a () (wrap-real)))",
+																														"(def main () (list (b/wrap-x (b/make-wrap 2.5 1)) (b/call-a)))",
+																													},
+																													"conflicts with local definition in b",
+																													true,
+																												),
+																												func() any {
+																													return alOr(
+																														xalStXifBuild(
+																															comp,
+																															"cross-unit effect-poly direct effectful fn arg",
+																															[]any{
+																																"(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))",
+																																"(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))",
+																																"(def main () -> i64 !io (mh/apply1 mio/bump-io 41))",
+																															},
+																															"42",
+																															nil,
+																														),
+																														func() any {
+																															return alOr(
+																																xalStXifBuild(
+																																	comp,
+																																	"cross-unit effect-poly missing caller cap rejected",
+																																	[]any{
+																																		"(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))",
+																																		"(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))",
+																																		"(def main () -> i64 (mh/apply1 mio/bump-io 41))",
+																																	},
+																																	"requires !io",
+																																	true,
+																																),
+																																func() any {
+																																	return xalStXifBuild(
+																																		comp,
+																																		"untyped cross-unit multiple values",
+																																		[]any{
+																																			"(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))\n         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))",
+																																			"(def fwd () (two)) (def spin-b (n) (spin-a n))",
+																																			"(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))",
+																																		},
+																																		"((1 2) (1 2) (5 6 7) done)",
+																																		nil,
+																																	)
+																																},
+																															)
+																														},
+																													)
 																												},
-																												"conflicts with local definition in b",
-																												true,
 																											)
 																										},
 																									)
@@ -17183,6 +17513,102 @@ func xalStXifResolution(comp string) any {
 												},
 											)
 										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
+// taa/tguh share hash slot 23117, tab/tgui slot 23118 and tac slot 23119, so later units' isolated bases are pinned to
+// the whole-program ones and sibling metas must carry the pinned bases when a pinned unit is refined or compiled.
+// !caps: (!io !fs !exec !actors !try)
+func xalStXifAdtBases(comp string, qemu string) any {
+	tgts := []any{"x86_64-linux", "aarch64-linux"}
+	return alOr(
+		xalStXifBuildOn(
+			comp,
+			"whole-program ADT tag bases across colliding units",
+			[]any{
+				"(data Taa (A1) (A2 (x i64)))",
+				"(data Tguh (G1) (G2 (y i64))) (def mk-g2 (n) (G2 n)) (def tg (v) (match v ((G1) 'g1) ((G2 y) (list 'g2 y)) (_ 'other)))",
+				"(def ta (v) (match v ((A1) 'a1) ((A2 x) (list 'a2 x)) (_ 'other))) (data Tab (B1) (B2 (z i64)))",
+				"(def main () (list (A2 1) (mk-g2 2) (B2 3) (ta (mk-g2 4)) (tg (A2 5)) (tg (B2 6)) (taa-p (mk-g2 7)) (tab-p (B2 8))))",
+			},
+			"(#(1480489 1) #(1480553 2) #(1480617 3) other other other nil t)",
+			nil,
+			tgts,
+			qemu,
+		),
+		func() any {
+			return alOr(
+				xalStXifBuildOn(
+					comp,
+					"pinned ADT field naming a sibling isolated at its pinned base",
+					[]any{
+						"(data Taa (A1) (A2 (x i64)))",
+						"(data Tguh (G1) (G2 (b Tab))) (def tg (v) (match v ((G1) 'g1) ((G2 b) (list 'g2 (tab-p b))) (_ 'other)))",
+						"(data Tab (B1) (B2 (z i64)))",
+						"(def main () (list (A2 1) (G2 (B2 2)) (B2 3) (tg (G2 (B1))) (tg (B2 4)) (taa-p (G1)) (tguh-p (B1)) (tab-p (G2 (B1)))\n             (match (G2 (B2 5)) ((G2 (B2 z)) z) (_ 0))))",
+					},
+					"(#(1480489 1) #(1480553 #(1480617 2)) #(1480617 3) (g2 t) other nil nil nil 5)",
+					nil,
+					tgts,
+					qemu,
+				),
+				func() any {
+					return alOr(
+						xalStXifBuildOn(
+							comp,
+							"pinned ADT field naming a generic sibling",
+							[]any{
+								"(data Taa (A1) (A2 (x i64)))",
+								"(data Tguh (G1) (G2 (b (Tab i64)))) (def tg ((v Tguh)) (match v ((G1) 'g1) ((G2 (B2 z)) (list 'g2 z)) ((G2 b) (list 'g2b (tab-p b)))))",
+								"(data (Tab a) (B1) (B2 (z a)))",
+								"(def main () (list (G2 (B2 2)) (B2 3) (tg (G2 (B2 4))) (tg (G2 (B1))) (tg (G1)) (tab-p (G1)) (tguh-p (B1)) (taa-p (G1))))",
+							},
+							"(#(1480553 #(1480617 2)) #(1480617 3) (g2 4) (g2b t) g1 nil nil nil)",
+							nil,
+							tgts,
+							qemu,
+						),
+						func() any {
+							return alOr(
+								xalStXifBuildOn(
+									comp,
+									"pinned ADT fields naming two siblings isolated at one base",
+									[]any{
+										"(data Taa (A1) (A2 (x i64)))",
+										"(data Tguh (G1) (G2 (y i64)))",
+										"(data Tab (B1 (a Taa) (g Tguh)) (B2)) (def tb (v) (match v ((B1 a g) (list (taa-p a) (tguh-p g) (tguh-p a))) ((B2) 'b2) (_ 'other)))",
+										"(def main () (list (A2 1) (G2 2) (B1 (A1) (G2 3)) (tb (B1 (A2 4) (G1))) (tb (G2 5)) (tb (B2)) (taa-p (G1)) (tguh-p (A1))\n             (match (B1 (A2 6) (G2 7)) ((B1 (A2 x) (G2 y)) (list x y)) (_ 0))))",
+									},
+									"(#(1480489 1) #(1480553 2) #(1480616 #(1480488) #(1480553 3)) (t t nil) other b2 nil nil (6 7))",
+									nil,
+									tgts,
+									qemu,
+								),
+								func() any {
+									return xalStXifBuildOn(
+										comp,
+										"mutual and chained colliding ADTs across units",
+										[]any{
+											"(data Taa (A1) (A2 (i Tgui)))",
+											"(data Tguh (G1) (G2 (b Tab))) (def tg (v) (match v ((G1) 'g1) ((G2 b) (list 'g2 (tab-p b))) (_ 'other)))",
+											"(data Tab (B1) (B2 (g Tguh)) (B3 (c Tac)))\n           (def tb (v) (match v ((B1) 'b1) ((B2 g) (list 'b2 (tguh-p g))) ((B3 c) (list 'b3 (tac-p c))) (_ 'other)))",
+											"(data Tac (C1 (a Taa)) (C2))",
+											"(data Tgui (I1) (I2 (c Tac))) (def ti (v) (match v ((I1) 'i1) ((I2 c) (list 'i2 (tac-p c))) (_ 'other)))",
+											"(def main () (list (A2 (I2 (C2))) (G2 (B2 (G1))) (B3 (C1 (A1))) (I1) (tg (B1)) (tg (G2 (B3 (C2)))) (tb (G2 (B1)))\n             (tb (B2 (G1))) (tb (B3 (C2))) (ti (C2)) (ti (I2 (C1 (A1)))) (taa-p (I1)) (tab-p (G1)) (tac-p (I1)) (tgui-p (B1))\n             (match (A2 (I2 (C1 (A2 (I1))))) ((A2 (I2 (C1 (A2 (I1))))) 'deep) (_ 'flat))))",
+										},
+										"(#(1480489 #(1480745 #(1480681))) #(1480553 #(1480617 #(1480552))) #(1480618 #(1480680 #(1480488))) #(1480744) other (g2 t) other (b2 t) (b3 t) other (i2 t) nil nil nil nil deep)",
+										nil,
+										tgts,
+										qemu,
 									)
 								},
 							)
@@ -17217,12 +17643,24 @@ func xalRunSelfTestAll(comp string) (any, any) {
 		} else if ((!(alEqual(comp, ""))) && (sysStat(comp) == nil)) {
 			return alCat("Compiler not found: ", comp)
 		} else if ((!(alEqual(comp, ""))) || alTruthy(sysStat("build/alien-compiler"))) {
-			err := xalStXifResolution(func() any { if alEqual(comp, "") { return "build/alien-compiler" }; return comp }())
+			c := func() any { if alEqual(comp, "") { return "build/alien-compiler" }; return comp }()
+			err := xalStXifResolution(c)
 			if alTruthy(err) {
 				return err
 			} else {
-				print("[PASS] XIF field resolution, Wave-2 aliases, and reserved names (x86-64 AIR)")
-				return nil
+				_p := print("[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)")
+				qemu := xalStFindQemu()
+				aerr := xalStXifAdtBases(c, qemu)
+				if alTruthy(aerr) {
+					return aerr
+				} else if alEqual(qemu, "") {
+					print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)")
+					print("[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found")
+					return nil
+				} else {
+					print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
+					return nil
+				}
 			}
 		} else {
 			print("[SKIP] XIF integration: build/alien-compiler not found; pass --compiler")

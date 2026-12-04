@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; With a type alias present, alias expansion keeps a 4-element parameter spec intact so it is still rejected.
+(type myint i64)
+(def f ((x myint (> x 0) 99)) x)
+(def main () (f 1))

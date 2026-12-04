@@ -579,7 +579,7 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
     }
     int slot = rt_alloc_slot(st, dt, numel, out_h, errbuf, errsz);
     if (slot < 0) {
-        strcpy(errcode, "ERR_OOM");
+        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
         return false;
     }
     if (numel == 0) {
@@ -641,7 +641,7 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         if (r != CUDA_SUCCESS) {
             rt_free_slot_idx(st, slot);
             *out_h = 0;
-            strcpy(errcode, "ERR_CUDA");
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
             snprintf(errbuf, errsz, "CUDA stream fill failed: %d", r);
             return false;
         }
@@ -682,7 +682,7 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         if (r != CUDA_SUCCESS) {
             rt_free_slot_idx(st, slot);
             *out_h = 0;
-            strcpy(errcode, "ERR_CUDA");
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
             snprintf(errbuf, errsz, "cuMemcpyHtoD_v2 fill failed: %d", r);
             return false;
         }
@@ -827,13 +827,13 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             }
             int out_slot = rt_alloc_slot(st, sa->dtype, mn, out_h, errbuf, errsz);
             if (out_slot < 0) {
-                strcpy(errcode, "ERR_OOM");
+                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
                 return false;
             }
             if (!rt_cublas_gemm(st, sa, sb, &st->slots[out_slot], M, N, K, ta != 0, tb != 0, errbuf, errsz)) {
                 rt_free_slot_idx(st, out_slot);
                 *out_h = 0;
-                strcpy(errcode, "ERR_CUDA");
+                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
                 return false;
             }
             return true;
@@ -880,13 +880,13 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             }
             int out_slot = rt_alloc_slot(st, sa->dtype, bmn, out_h, errbuf, errsz);
             if (out_slot < 0) {
-                strcpy(errcode, "ERR_OOM");
+                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
                 return false;
             }
             if (!rt_cublas_bmm(st, sa, sb, &st->slots[out_slot], B, M, N, K, ta != 0, tb != 0, errbuf, errsz)) {
                 rt_free_slot_idx(st, out_slot);
                 *out_h = 0;
-                strcpy(errcode, "ERR_CUDA");
+                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
                 return false;
             }
             return true;
@@ -1282,12 +1282,17 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
             }
         }
     }
-    if (ev_start) st->cu.cuEventDestroy_v2(ev_start);
-    if (ev_stop) st->cu.cuEventDestroy_v2(ev_stop);
+    if (ev_start) { st->cu.cuEventDestroy_v2(ev_start); ev_start = NULL; }
+    if (ev_stop) { st->cu.cuEventDestroy_v2(ev_stop); ev_stop = NULL; }
 
     /* Invalidate all donated handles (bumps gen++) */
     for (uint64_t d = 0; d < nd; ++d) {
         rt_free_slot_idx(st, rt_handle_slot(donate_h[d]));
+    }
+    if (st->poisoned) {
+        failed_at = (int)k;
+        strcpy(errbuf, "cuStreamSynchronize failed freeing donated handles");
+        goto batch_failed;
     }
 
     /* Set owner_epoch = st->epoch_depth on outputs and format response */
@@ -1420,6 +1425,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
                 freed++;
             }
         }
+        if (st->poisoned) {
+            send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize failed during epoch_pop");
+            return true;
+        }
         char payload[32];
         snprintf(payload, sizeof(payload), "%d", freed);
         send_ok(fd, req_id, payload);
@@ -1436,6 +1445,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         rt_free_slot_idx(st, rt_handle_slot(h));
+        if (st->poisoned) {
+            send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize failed during free");
+            return true;
+        }
         send_ok(fd, req_id, NULL);
         return true;
     }
@@ -1501,7 +1514,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         int slot = rt_alloc_slot(st, dt, numel, &h, errbuf, sizeof(errbuf));
         if (slot < 0) {
             free(data);
-            send_err(fd, req_id, 0, "ERR_OOM", errbuf);
+            send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", errbuf);
             return true;
         }
         RtSlot *s = &st->slots[slot];
@@ -1511,7 +1524,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
                 if (r != CUDA_SUCCESS) {
                     free(data);
                     rt_free_slot_idx(st, slot);
-                    send_err(fd, req_id, 0, "ERR_CUDA", "cuMemcpyHtoD_v2 failed");
+                    send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA",
+                             "cuMemcpyHtoD_v2 failed");
                     return true;
                 }
             } else {
@@ -1878,7 +1892,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
         uint64_t out_h = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
         if (!exec_compute_op(st, toks + 2, ntoks - 2, false, NULL, 0, &out_h, errcode, errbuf, sizeof(errbuf))) {
-            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL");
+            send_err(fd, req_id, 0, code, errbuf);
             return true;
         }
         char payload[64];

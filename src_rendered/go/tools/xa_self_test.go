@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 637 fns, 0 structs | 309 effectful]
+// [Alien pure view (go) | 639 fns, 0 structs | 311 effectful]
 // effects: sys-exec=113, spawn=14, io=2
 package alien
 
@@ -17552,6 +17552,213 @@ func xatP17ovrCase(linkerBin any, comp any, xd any, tag any, units any, failP an
 	}
 }
 
+// Builds one multi-unit program through the CLI route (`alien --aln-manifest M --xao-cache D --run main`, which
+// drives alien-link), expecting the build to fail with `want` (fail-p) or the run to print output containing it.
+// !caps: (!fs !exec)
+func xatO4r9CliXaoCase(cliBin any, comp any, linkerBin any, xd any, tag any, units any, failP any, want any) any {
+	cd := xatPathJoin(xd, tag)
+	_d := sysMkdir(cd)
+	man := xatPathJoin(cd, "manifest")
+	_m := writeFile(man, xatP17ovrWrite(cd, units, ""))
+	argv := []any{
+		cliBin,
+		"--aln-manifest",
+		man,
+		"--xao-cache",
+		xatPathJoin(cd, "xc"),
+		"--compiler",
+		comp,
+		"--xao-linker",
+		linkerBin,
+		"--run",
+		"main",
+	}
+	label := alCat("Phase17A-cli-xao-", tag)
+	if alTruthy(failP) {
+		return xatExpectFailTokens(argv, []any{want}, label)
+	} else {
+		ok, out, _err := xatExecCheck(argv, "", label)
+		if (ok == nil) {
+			return out
+		} else if alTruthy(xatContains(out, want)) {
+			return nil
+		} else {
+			return alCat(label, " expected output containing '", want, "', got: ", xatTrunc(out, 200))
+		}
+	}
+}
+
+// XAO shape preservation: module expansion (with or without a defmacro prelude) and type-alias expansion keep
+// malformed parameter specs, typed let binders, field specs and dotted return types verbatim, so alien-link and
+// `alien --xao-cache` reject them with the whole-program diagnostics instead of linking or crashing.
+// !caps: (!fs !exec)
+func xatCheckO4r9Xao(cliBin any, comp any, linkerBin any, td any) any {
+	xd := xatPathJoin(td, "o4r9_xao")
+	mac := "(defmacro twice (x) `(* 2 ,x))\n"
+	sysMkdir(xd)
+	return xatFirstErr(
+		[]any{
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-mm-param-no-type",
+				[]any{alCons("u1.aln", alCat(mac, "(module m (export f) (def f ((x)) x))\n(import m)\n(def main () (twice (f 1)))\n"))},
+				true,
+				"Invalid parameter specification",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-mm-param-dotted",
+				[]any{alCons("u1.aln", alCat(mac, "(module m (export f) (def f ((x i64 . 3)) x))\n(import m)\n(def main () (twice (f 1)))\n"))},
+				true,
+				"Malformed expression: improper argument list",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-mod-param-extra",
+				[]any{alCons("u1.aln", "(module m (export f) (def f ((x i64 (> x 0) 99)) x))\n(import m)\n(def main () (f 1))\n")},
+				true,
+				"Invalid parameter specification",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-mm-let-binder",
+				[]any{alCons("u1.aln", alCat(mac, "(module m (export g) (def g (y) (let (((x) y)) x)))\n(import m)\n(def main () (twice (g 1)))\n"))},
+				true,
+				"Invalid typed binding in let/let*",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-alias-param-extra",
+				[]any{
+					alCons("u1.aln", "(type myint i64)\n(def f ((x myint (> x 0) 99)) x)\n"),
+					alCons("u2.aln", "(def main () (f 1))\n"),
+				},
+				true,
+				"Invalid parameter specification",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-alias-struct-extra",
+				[]any{
+					alCons("u1.aln", "(type myint i64)\n(struct s (a myint) (f i64 99))\n"),
+					alCons("u2.aln", "(def main () 1)\n"),
+				},
+				true,
+				"Struct error: invalid field specification in s",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-mod-ret-dotted",
+				[]any{alCons("u1.aln", "(module m (export f) (def f () -> (i64 . 1) 1))\n(import m)\n(def main () (f))\n")},
+				true,
+				"Type error: invalid type expression (i64 . 1)",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-ret-dotted",
+				[]any{alCons("u1.aln", "(def f () -> (i64 . 1) 1)\n"), alCons("u2.aln", "(def main () (f))\n")},
+				true,
+				"Type error: invalid type expression (i64 . 1)",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-mm-data-dotted",
+				[]any{alCons("u1.aln", alCat(mac, "(module m (export dd V) (data dd (V (f i64 . 2))))\n(import m)\n(def main () (twice 1))\n"))},
+				true,
+				"Data error: invalid field specification in m/dd/m/v",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-mac-struct-dotted",
+				[]any{alCons("u1.aln", alCat(mac, "(struct s (f . i64))\n(def main () (twice 1))\n"))},
+				true,
+				"Struct error: malformed field list in s",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-mm-ok",
+				[]any{alCons("u1.aln", alCat(mac, "(module m (export f) (def f ((x i64 (> x 0))) -> i64 x))\n(import m)\n(def main () (twice (f 21)))\n"))},
+				nil,
+				"42",
+			),
+			xatP17ovrCase(
+				linkerBin,
+				comp,
+				xd,
+				"o4r9-alias-ok",
+				[]any{
+					alCons("u1.aln", "(type myint i64)\n(struct s (a myint) (b i64))\n(def f ((x myint (> x 0))) -> myint (let (((y myint) x)) y))\n"),
+					alCons("u2.aln", "(def main () (+ (f 2) (s-b (make-s 1 40))))\n"),
+				},
+				nil,
+				"42",
+			),
+			xatO4r9CliXaoCase(
+				cliBin,
+				comp,
+				linkerBin,
+				xd,
+				"o4r9-cli-mm-param-no-type",
+				[]any{alCons("u1.aln", alCat(mac, "(module m (export f) (def f ((x)) x))\n(import m)\n(def main () (twice (f 1)))\n"))},
+				true,
+				"Invalid parameter specification",
+			),
+			xatO4r9CliXaoCase(
+				cliBin,
+				comp,
+				linkerBin,
+				xd,
+				"o4r9-cli-mod-ret-dotted",
+				[]any{alCons("u1.aln", "(module m (export f) (def f () -> (i64 . 1) 1))\n(import m)\n(def main () (f))\n")},
+				true,
+				"Type error: invalid type expression (i64 . 1)",
+			),
+			xatO4r9CliXaoCase(
+				cliBin,
+				comp,
+				linkerBin,
+				xd,
+				"o4r9-cli-alias-let-binder",
+				[]any{alCons("u1.aln", "(type myint i64)\n(def g (y) (let (((x myint 7) y)) x))\n(def main () (g 1))\n")},
+				true,
+				"Invalid typed binding in let/let*",
+			),
+			xatO4r9CliXaoCase(
+				cliBin,
+				comp,
+				linkerBin,
+				xd,
+				"o4r9-cli-mm-ok",
+				[]any{alCons("u1.aln", alCat(mac, "(module m (export f) (def f ((x i64 (> x 0))) -> i64 x))\n(import m)\n(def main () (twice (f 21)))\n"))},
+				nil,
+				"42",
+			),
+		},
+	)
+}
+
 // Phase 17A XAO stdlib-override and transitive-alias checks: a sibling's user `vec-get-or`/`map-get-or`/`get-or`
 // (typed or not) is never borrowed like the builtin (U4), and a `!T` alias from a third unit expands in stubs (U7).
 // !caps: (!fs !exec)
@@ -18633,13 +18840,14 @@ func xatRunPhase17(cfg any, td any) any {
 			xatCheckP17aXaoXif2(linkerBin, comp, td),
 			xatCheckP17NeonLib(cfg, cliBin, comp, td),
 			xatCheckP16b(comp, td),
+			xatCheckO4r9Xao(cliBin, comp, linkerBin, td),
 			xatCheckP16c(cliBin, comp, linkerBin, td),
 			xatCheckP16d(cliBin, comp, td),
 			xatCheckP16e(cliBin, comp, td),
 		},
 	)
 	if (e == nil) {
-		print(alCat("  [PASS] Phase 17 (", alStr(xatMsSince(t0)), " ms): ", "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+", "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+", "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg) OK"))
+		print(alCat("  [PASS] Phase 17 (", alStr(xatMsSince(t0)), " ms): ", "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+", "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+", "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK"))
 		return nil
 	} else {
 		return e
@@ -22093,7 +22301,7 @@ func xatP21XaoAndLibMacrosRun(cfg any, td any) any {
 	_wlb2 := writeFile(libBad2, "(import macros)\n(def f () (if-let (macros/when 1) 1 0))\n")
 	_wl16 := writeFile(
 		libLp16,
-		alCat("(import macros)\n", "(import result)\n", "(newtype UserId i64)\n", "(newtype Price f64 amount)\n", "(newtype (Tagged a) a)\n", "(newtype Scores (vec i64))\n", "(data MyRes (MOk (v i64)) (MErr (e str)))\n", "(data MyOpt (MSome (v i64)) MNone)\n", "(def add-uid ((u UserId) (d i64)) -> UserId (make-userid (+ (userid-val u) d)))\n", "(def test-lib16 ()\n", "  (let* ((u (add-uid (make-userid 40) 2))\n", "         (p (make-price 3.5))\n", "         (tg (make-tagged \"hi\"))\n", "         (sc (make-scores (vec 10 20)))\n", "         (r-ok (let-result ((a (Ok 10)) (b (Ok (+ a 5)))) (Ok (* a b))))\n", "         (r-err (let-result ((a (Ok 10)) (_ (Err \"stop\")) (b (error \"never\"))) (Ok b)))\n", "         (r-cust (let-result (MOk MErr) ((a (MOk 3)) (b (MOk (+ a 4)))) (MOk (+ a b))))\n", "         (o-ok (let-some ((a (Some 6)) (b (Some (+ a 1)))) (Some (* a b))))\n", "         (o-no (let-some ((a (Some 6)) (_ (None)) (b (error \"never\"))) (Some b)))\n", "         (o-cust (let-some (MSome MNone) ((a (MSome 9)) (b (MSome (+ a 1)))) (MSome (+ a b))))\n", "         (d1 (do-with option-and-then ((a (Some 3)) (_ (Some 99)) (b (Some (+ a 4)))) (Some (* a b))))\n", "         (d2 (let ((my-b option-and-then)) (do-with my-b ((my-b (Some 10)) (y (Some (+ my-b 5)))) (Some (+ my-b y)))))\n", "         (d3 (do-with (lambda (o k) (option-and-then o k)) ((x (Some 7))) (Some (+ x 1))))\n", "         (d4 (do-with (lambda (o k) (error \"not-called\")) () (Some 123))))\n", "    (list (userid-p u) (userid-val u) (price-amount p) (tagged-val tg) (at (scores-val sc) 1)\n", "          (result-unwrap-or r-ok 0) (match r-err ((Ok _) \"ok\") ((Err e) e))\n", "          (match r-cust ((MOk v) v) ((MErr _) 0))\n", "          (option-unwrap-or o-ok 0) (none-p o-no) (match o-cust ((MSome v) v) (MNone 0))\n", "          (option-unwrap-or d1 0) (option-unwrap-or d2 0) (option-unwrap-or d3 0) (option-unwrap-or d4 0))))\n"),
+		alCat("(import macros)\n", "(import result)\n", "(newtype UserId i64)\n", "(newtype Price f64 amount)\n", "(newtype (Tagged a) a)\n", "(newtype Scores (vec i64))\n", "(data MyRes (MOk (v i64)) (MErr (e str)))\n", "(data MyOpt (MSome (v i64)) MNone)\n", "(def add-uid ((u UserId) (d i64)) -> UserId (make-userid (+ (userid-val u) d)))\n", "(def test-lib16 ()\n", "  (let* ((u (add-uid (make-userid 40) 2))\n", "         (p (make-price 3.5))\n", "         (tg (make-tagged \"hi\"))\n", "         (sc (make-scores (vec 10 20)))\n", "         (r-ok (let-result ((a (Ok 10)) (b (Ok (+ a 5)))) (Ok (* a b))))\n", "         (r-err (let-result ((a (Ok 10)) (_ (Err \"stop\")) (b (error \"never\"))) (Ok b)))\n", "         (r-cust (let-result (MOk MErr) ((a (MOk 3)) (b (MOk (+ a 4)))) (MOk (+ a b))))\n", "         (o-ok (let-some ((a (Some 6)) (b (Some (+ a 1)))) (Some (* a b))))\n", "         (o-no (let-some ((a (Some 6)) (_ (None)) (b (error \"never\"))) (Some b)))\n", "         (o-cust (let-some (MSome MNone) ((a (MSome 9)) (b (MSome (+ a 1)))) (MSome (+ a b))))\n", "         (d1 (do-with option-and-then ((a (Some 3)) (_ (Some 99)) (b (Some (+ a 4)))) (Some (* a b))))\n", "         (d2 (let ((my-b option-and-then)) (do-with my-b ((my-b (Some 10)) (y (Some (+ my-b 5)))) (Some (+ my-b y)))))\n", "         (d3 (do-with (lambda (o k) (option-and-then o k)) ((x (Some 7))) (Some (+ x 1))))\n", "         (d4 (do-with (lambda (o k) (error \"not-called\")) () (Some 123)))\n", "         (r-under (let ((_ 90)) (let-result ((_ (Ok 0)) (next (Ok (+ _ 7)))) (Ok (+ _ next)))))\n", "         (o-under (let ((_ 91)) (let-some (MSome MNone) ((_ (MSome 4)) (next (MSome (+ _ 1)))) (MSome (+ _ next))))))\n", "    (list (userid-p u) (userid-val u) (price-amount p) (tagged-val tg) (at (scores-val sc) 1)\n", "          (result-unwrap-or r-ok 0) (match r-err ((Ok _) \"ok\") ((Err e) e))\n", "          (match r-cust ((MOk v) v) ((MErr _) 0))\n", "          (option-unwrap-or o-ok 0) (none-p o-no) (match o-cust ((MSome v) v) (MNone 0))\n", "          (option-unwrap-or d1 0) (option-unwrap-or d2 0) (option-unwrap-or d3 0) (option-unwrap-or d4 0)\n", "          (ok-val r-under) (match o-under ((MSome v) v) (MNone 0)))))\n"),
 	)
 	_wlb3 := writeFile(
 		libBad3,
@@ -22190,7 +22398,7 @@ func xatP21XaoAndLibMacrosRun(cfg any, td any) any {
 							),
 							xatExpectOkTokens(
 								[]any{cli, "--compiler", comp, "--lib-dir", libd, "--file", libLp16, "--run", "test-lib16"},
-								[]any{"(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"},
+								[]any{"(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"},
 								"Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O1",
 							),
 							xatExpectOkTokens(
@@ -22206,7 +22414,7 @@ func xatP21XaoAndLibMacrosRun(cfg any, td any) any {
 									"--run",
 									"test-lib16",
 								},
-								[]any{"(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"},
+								[]any{"(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"},
 								"Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O2",
 							),
 							func() any {
@@ -22227,7 +22435,7 @@ func xatP21XaoAndLibMacrosRun(cfg any, td any) any {
 											"--run",
 											"test-lib16",
 										},
-										[]any{"(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"},
+										[]any{"(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"},
 										"Phase21 lib/macros.aln newtype/let-result/let-some/do-with aarch64",
 									)
 								}

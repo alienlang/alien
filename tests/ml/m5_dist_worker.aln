@@ -581,6 +581,31 @@
     (write-file out-path (format-sexp (list 'ok y-v dw1-v db1-v dw2-v db2-v)))
     t))
 
+;; Runs a 2-rank TCP collective under a rank-0 post-preflight fault and records follow-up barrier status.
+(def mode-fault-post-preflight! (sess rank world port token timeout op out-path) (!io !fs !fs-ro !net !try)
+  (let* ((pg (assert-ok "post-preflight dist-init!"
+               (rt/rt-dist-init sess 0 rank world "tcp" "127.0.0.1" port token timeout)))
+         (numel (if (equal op "allgather") 40 8))
+         (val (if (fx= rank 0) 1.0 10.0))
+         (h (assert-ok "post-preflight fill" (rt/rt-fill sess "f32" numel val)))
+         (t0 (sys-time-ns))
+         (res (cond
+                ((equal op "allreduce") (rt/rt-dist-allreduce sess pg 1 "sum" h))
+                ((equal op "allgather") (rt/rt-dist-allgather sess pg 1 h))
+                ((equal op "reducescatter") (rt/rt-dist-reducescatter sess pg 1 "sum" h))
+                ((equal op "broadcast") (rt/rt-dist-broadcast sess pg 1 0 h))
+                (t (error (cat "unknown fault-post-preflight op: " op)))))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (bar-res (if (fx= rank 0) (rt/rt-dist-barrier sess pg 2) (cons 'ok t)))
+         (_fo (if (eq (car res) 'ok) (rt/rt-free sess (cdr res)) nil))
+         (_fh (rt/rt-free sess h))
+         (_dd (rt/rt-dist-destroy sess pg)))
+    (write-file out-path
+      (format-sexp (list 'res (car res) (if (eq (car res) 'err) (cdr res) "ok")
+                         (car bar-res) (if (eq (car bar-res) 'err) (cdr bar-res) "ok")
+                         dt-ms)))
+    t))
+
 ;; Entry point dispatching worker mode from CLI flags.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((args (cdr (sys-argv)))
@@ -590,11 +615,13 @@
          (port (strx/parse-int-strict (cli-get args "--port" "29100")))
          (port2 (strx/parse-int-strict (cli-get args "--port2" "29200")))
          (rt-bin (cli-get args "--rt" ""))
+         (backend (cli-get args "--backend" "cpu"))
+         (op (cli-get args "--op" "allreduce"))
          (out-path (cli-get args "--out" ""))
          (token (cli-get args "--token" "m5_tok"))
          (timeout (strx/parse-int-strict (cli-get args "--timeout" "15000")))
          (steps (strx/parse-int-strict (cli-get args "--steps" "3")))
-         (sess (assert-ok "worker rt-start" (rt/rt-start rt-bin "cpu")))
+         (sess (assert-ok "worker rt-start" (rt/rt-start rt-bin backend)))
          (tr (xa-try
                (lambda ()
                  (cond
@@ -608,6 +635,8 @@
                     (mode-fault-schedule! sess rank world port token timeout out-path))
                    ((equal mode "fault-rank-drop")
                     (mode-fault-rank-drop! sess rank world port token timeout out-path))
+                   ((equal mode "fault-post-preflight")
+                    (mode-fault-post-preflight! sess rank world port token timeout op out-path))
                    ((equal mode "zero1")
                     (mode-zero1! sess rank world port token timeout steps out-path))
                    ((equal mode "zero1-tiny")

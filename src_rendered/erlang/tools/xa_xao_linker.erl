@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 641 fns, 0 structs | 169 effectful]
-% effects: sys-exec=32, spawn=7, pmap=2
+% [Alien pure view (erlang) | 657 fns, 0 structs | 176 effectful]
+% effects: sys-exec=33, spawn=7, pmap=2
 -module(alien_mod).
--export([xal_min2/2, xal_max2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_read_str_at/2, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_str_cmp_byte_loop/4, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_read_regular/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_read_plan_objects_par/3, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_sh_me_script/0, xal_pgsafe_defs_script/0, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_resolve_cache_secret/0, xal_output_staging/1, xal_rm_empty_stage/1, xal_publish_elf/2, xal_publish_elf_with_stage/3, xal_hex_ch/1, xal_u32_hex8/1, xal_hex_bytes_loop/4, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_bytes_hex_loop/4, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_parse_cdata_ref/3, xal_pack_exports_loop/5, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_cdata_off_map/2, xal_pack_btbl_field/5, xal_pack_btbl_loop/4, xal_build_obj_full/17, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_btbl_field_end/5, xal_validate_btbl_bin/4, xal_decode_xao2/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_btbl_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_btbl_args/3, xal_check_btbl_field_bounds/6, xal_check_exports_bounds/4, xal_check_btbl_bounds/4, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_pruned_refs_loop/6, xal_pack_imports_loop/3, xal_sig_scanner_ver/0, xal_sig_entry_hash/1, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_forms/4, xal_dup_scan_files/3, xal_dup_parse/1, xal_dup_extract_defs/2, xal_dup_skip_str/3, xal_dup_skip_bar/3, xal_dup_fast_loop/8, xal_dup_defs_for_src/1, xal_dup_worker_loop/1, xal_spawn_dup_workers/3, xal_dup_pool_loop/4, xal_dup_merge_one/4, xal_dup_merge_all/5, xal_dup_scan_srcs_seq/5, xal_manifest_dup_err_with_srcs/3, xal_manifest_dup_err_par/2, xal_manifest_dup_err/1, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_ehdr/1, xal_pack_phdr_align/6, xal_pack_phdr/5, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_collect_top_syms/3, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/4, xal_a64_outside_thresh/2, xal_a64_text_vas_loop/5, xal_a64_scan_obj_rels/9, xal_a64_scan_objs/7, xal_a64_scan_inits/7, xal_collect_a64_veneers/7, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/4, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/5, xal_collect_exps_obj/9, xal_exports_term_bytes/1, xal_collect_exps_all/8, xal_collect_exps_fast/3, xal_read_btbl_va_or_sym/5, xal_obj_barrier_va/5, xal_collect_btbl_bin/8, xal_collect_btbl_exp_fallback/7, xal_collect_btbl_all/8, xal_collect_btbl_fast/5, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/9, xal_build_exps_slow/5, xal_collect_ext_btbl_bin/7, xal_collect_ext_btbl_all/5, xal_build_btbl_slow_bin/8, xal_build_btbl_slow_exp/8, xal_build_btbl_slow_all/9, xal_build_btbl_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/12, xal_patch_text_a64_loop/14, xal_patch_cdata_loop/10, xal_patch_job_text/9, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_sum_patch_work/2, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/5, xal_check_obj_uniq_rels/6, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/6, xal_check_obj_cap_rels/7, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh_staged/6, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects_staged/5, xal_link_xao_objects/4, xal_link_emit_elf64/1, xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_seq_fstats/3, xal_hash_all_sources_with_srcs/2, xal_hash_all_sources/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_run_scan_seq/2, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_run_scan_misses/2, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/2, xal_compile_one_xao_nt/7, xal_compile_one_xao/6, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_load_xao2_seq/4, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_compiler_cache_key/2, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_bad_rel_segs_p/4, xal_valid_plan_path_p/2, xal_dec_plan_paths/6, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_proper_list_p/1, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/6, xal_xif_parse/1, xal_xif_path/3, xal_prescan_delim_p/1, xal_prescan_atom_end/3, xal_iface_head_kw_p/1, xal_unit_may_have_iface_loop/5, xal_unit_may_have_iface_p/1, xal_xif_push_tok/2, xal_iface_hdr_loop/8, xal_iface_header_key/2, xal_xif_collect_loop_with/12, xal_xif_collect_loop/11, xal_xif_load_all/4, xal_xif_str_in_list/2, xal_xif_has_sib_idx/2, xal_xif_syms_hit_sib/4, xal_xif_last_slash/4, xal_xif_struct_ctor_name/1, xal_xif_find_ctor2_stub/2, xal_xif_one_field_hit_sib/5, xal_xif_sd_meta_needs_p/4, xal_xif_sd_needs_refine_loop/4, xal_xif_sd_needs_refine_p/3, xal_xif_refine_plan/15, xal_xif_refine_load/3, xal_xif_refine/13, xal_ensure_ifaces/9, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_dup_metas/4, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/3, xal_stdlib_overrides/3, xal_stdlib_overrides_bin/5, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_trig_idxs/2, xal_xif_scan_cands/7, xal_xif_scan_meta_trigs/6, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_text_syms/1, xal_xif_syms_loop/2, xal_xif_closure_seed/5, xal_xif_closure_idxs/5, xal_xif_closure_add/5, xal_xif_meta_closure/4, xal_xif_ustd_scan/5, xal_xif_ustd_items/2, xal_xif_mods_for/5, xal_xif_meta_text_for/5, xal_xif_text_for/5, xal_xif_drop_self/3, xal_collect_global_decls_h16/3, xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_may_have_defmacro_p/1, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/4, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path/5, xal_xme_collect_loop/13, xal_xme_load_fstats/5, xal_prepare_macro_fstats_with/8, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_finish_build/6, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1, xal_preflight_build/2, xal_build_manifest_target/6, xal_build_manifest/5, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/19, xal_run_miss_build/19, xal_ensure_cached_compiler_snap/3, xal_run_miss_with_compiler/20, xal_build_manifest_private/5, xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/6, xal_st_xif_build/5, xal_st_xif_resolution/1, xal_run_self_test_all/1, xal_usage_line/0, xal_help_arg_p/1, xa_cli_main/0]).
+-export([xal_min2/2, xal_max2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_read_str_at/2, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_str_cmp_byte_loop/4, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_read_regular/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_read_plan_objects_par/3, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_sh_me_script/0, xal_pgsafe_defs_script/0, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_resolve_cache_secret/0, xal_output_staging/1, xal_rm_empty_stage/1, xal_publish_elf/2, xal_publish_elf_with_stage/3, xal_hex_ch/1, xal_u32_hex8/1, xal_hex_bytes_loop/4, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_bytes_hex_loop/4, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_parse_cdata_ref/3, xal_pack_exports_loop/5, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_cdata_off_map/2, xal_pack_btbl_field/5, xal_pack_btbl_loop/4, xal_build_obj_full/17, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_btbl_field_end/5, xal_validate_btbl_bin/4, xal_decode_xao2/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_btbl_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_btbl_args/3, xal_check_btbl_field_bounds/6, xal_check_exports_bounds/4, xal_check_btbl_bounds/4, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_pruned_refs_loop/6, xal_pack_imports_loop/3, xal_sig_scanner_ver/0, xal_sig_entry_hash/1, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_forms/4, xal_dup_scan_files/3, xal_dup_parse/1, xal_dup_extract_defs/2, xal_dup_skip_str/3, xal_dup_skip_bar/3, xal_dup_fast_loop/8, xal_dup_defs_for_src/1, xal_dup_worker_loop/1, xal_spawn_dup_workers/3, xal_dup_pool_loop/4, xal_dup_merge_one/4, xal_dup_merge_all/5, xal_dup_scan_srcs_seq/5, xal_manifest_dup_err_with_srcs/3, xal_manifest_dup_err_par/2, xal_manifest_dup_err/1, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_ehdr/1, xal_pack_phdr_align/6, xal_pack_phdr/5, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_collect_top_syms/3, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/4, xal_a64_outside_thresh/2, xal_a64_text_vas_loop/5, xal_a64_scan_obj_rels/9, xal_a64_scan_objs/7, xal_a64_scan_inits/7, xal_collect_a64_veneers/7, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/4, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/5, xal_collect_exps_obj/9, xal_exports_term_bytes/1, xal_collect_exps_all/8, xal_collect_exps_fast/3, xal_read_btbl_va_or_sym/5, xal_obj_barrier_va/5, xal_collect_btbl_bin/8, xal_collect_btbl_exp_fallback/7, xal_collect_btbl_all/8, xal_collect_btbl_fast/5, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/9, xal_build_exps_slow/5, xal_collect_ext_btbl_bin/7, xal_collect_ext_btbl_all/5, xal_build_btbl_slow_bin/8, xal_build_btbl_slow_exp/8, xal_build_btbl_slow_all/9, xal_build_btbl_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/12, xal_patch_text_a64_loop/14, xal_patch_cdata_loop/10, xal_patch_job_text/9, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_sum_patch_work/2, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/5, xal_check_obj_uniq_rels/6, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/6, xal_check_obj_cap_rels/7, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh_staged/6, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects_staged/5, xal_link_xao_objects/4, xal_link_emit_elf64/1, xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_seq_fstats/3, xal_hash_all_sources_with_srcs/2, xal_hash_all_sources/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_run_scan_seq/2, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_run_scan_misses/2, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/2, xal_compile_one_xao_nt/7, xal_compile_one_xao/6, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_load_xao2_seq/4, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_compiler_cache_key/2, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_bad_rel_segs_p/4, xal_valid_plan_path_p/2, xal_dec_plan_paths/6, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_proper_list_p/1, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/6, xal_xif_parse/1, xal_xif_path/3, xal_prescan_delim_p/1, xal_prescan_atom_end/3, xal_iface_head_kw_p/1, xal_unit_may_have_iface_loop/5, xal_unit_may_have_iface_p/1, xal_xif_push_tok/2, xal_iface_hdr_loop/8, xal_iface_header_key/2, xal_xif_collect_loop_with/12, xal_xif_collect_loop/11, xal_xif_load_all/4, xal_xif_str_in_list/2, xal_xif_has_sib_idx/2, xal_xif_syms_hit_sib/4, xal_xif_last_slash/4, xal_xif_struct_ctor_name/1, xal_xif_find_ctor2_stub/2, xal_xif_one_field_hit_sib/5, xal_xif_sd_meta_needs_p/4, xal_xif_sd_needs_refine_loop/4, xal_xif_sd_needs_refine_p/3, xal_dbase_hash/4, xal_dbase_alloc/3, xal_dbase_meta_nb/1, xal_dbase_unit/4, xal_dbase_pins_loop/5, xal_dbase_pins/2, xal_xif_items_with_pins/2, xal_xif_with_pins/2, xal_xif_pin_for/2, xal_xif_refine_plan/17, xal_xif_refine_load/3, xal_xif_refine_round/15, xal_xif_refine/13, xal_ensure_ifaces/9, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_dup_metas/4, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/3, xal_stdlib_overrides/3, xal_stdlib_overrides_bin/5, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_trig_idxs/2, xal_xif_scan_cands/7, xal_xif_scan_meta_trigs/6, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_text_syms/1, xal_xif_syms_loop/2, xal_xif_closure_seed/5, xal_xif_closure_idxs/5, xal_xif_closure_add/5, xal_xif_meta_closure/4, xal_xif_ustd_scan/5, xal_xif_ustd_items/2, xal_xif_mods_for/5, xal_xif_meta_text_for/5, xal_xif_text_for/5, xal_xif_drop_self/3, xal_collect_global_decls_h16/3, xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_may_have_defmacro_p/1, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/4, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path/5, xal_xme_collect_loop/13, xal_xme_load_fstats/5, xal_prepare_macro_fstats_with/8, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_finish_build/6, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1, xal_preflight_build/2, xal_build_manifest_target/6, xal_build_manifest/5, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/19, xal_run_miss_build/19, xal_ensure_cached_compiler_snap/3, xal_run_miss_with_compiler/20, xal_build_manifest_private/5, xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_adt_bases/2, xal_run_self_test_all/1, xal_usage_line/0, xal_help_arg_p/1, xa_cli_main/0]).
 -export_type([xal_strlist/0, xal_intlist/0, xal_veclist/0, xal_intmap/0, xal_strset/0, xal_vecmap/0, xal_idxintmap/0, xal_idxset/0, xal_idxstrmap/0, xal_idxvecmap/0, xal_uniqstrset/0, xal_uniqintmap/0, xal_uniqvecmap/0, xal_uniqanymap/0, xal_ownermaskmap/0, xal_uniqownermaskmap/0, xal_strpair/0, xal_strintpair/0, xal_intstrpair/0, xal_intpair/0, xal_idxobjpair/0, xal_stranypair/0, xal_strv256/0]).
 
 -type xal_strlist() :: list(string()).
@@ -11092,24 +11092,171 @@ xal_xif_sd_needs_refine_loop(Metas, Sigs, Self, Tmap) ->
 xal_xif_sd_needs_refine_p(Self, Rec, Ictx) ->
     xal_xif_sd_needs_refine_loop(al_at(Rec, 1), al_at(Rec, 2), Self, al_at(Ictx, 1)).
 
-%% Plan interface phase 2: for each unit whose own struct/data metas reference a sibling trigger, reuse the cached
-%% refined interface keyed by its header key + sibling meta items, or queue an 'iface job carrying the items.
-%% Returns (values jobs plan) where plan is a list of (idx . ('hit . text)) / (idx . ('miss . path)).
+%% Polynomial ADT name hash mod 100000 seeded with 7, mirroring the compiler's xa-data-str-hash over the name bytes.
+% -spec xal_dbase_hash(string(), integer(), integer(), integer()) -> integer().
+xal_dbase_hash(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false -> xal_dbase_hash(S, al_wrap((I + 1)), N, al_mod(al_wrap((al_wrap((Acc * 31)) + al_at(S, I))), 100000))
+    end.
+
+%% First free 64-tag slot base at or after hash slot `h` (wrapping), mirroring xa-data-alloc-base-loop; -1 if exhausted.
+% -spec xal_dbase_alloc(integer(), integer(), xal_idxset()) -> integer().
+xal_dbase_alloc(H, Cnt, Taken) ->
+    case (Cnt >= 100000) of
+        true -> -1;
+        false ->
+            Base = al_wrap((1000 + al_wrap((H * 64)))),
+            case maps:is_key(Base, Taken) of
+                true -> xal_dbase_alloc(al_mod(al_wrap((H + 1)), 100000), al_wrap((Cnt + 1)), Taken);
+                false -> Base
+            end
+    end.
+
+%% (name . base) of an XIF1 `__xa_data_meta` metadata text, or nil for any other meta.
+% -spec xal_dbase_meta_nb(string()) -> any().
+xal_dbase_meta_nb(M) ->
+    case (not al_truthy(string_eq_at(M, 0, "(__xa_data_meta"))) of
+        true -> nil;
+        false ->
+            R = al_try_parse_lisp(M),
+            case (not (al_at(R, 0) =:= ok)) of
+                true -> nil;
+                false ->
+                    Fs = al_at(R, 1),
+                    F = case (is_list(Fs) andalso Fs =/= []) of
+                        true -> al_car(Fs);
+                        false -> nil
+                    end,
+                    case ((is_list(F) andalso F =/= []) andalso
+                        al_pairp(al_cdr(F)) andalso
+                        al_pairp(al_cdr(al_cdr(F))) andalso
+                        is_list(al_nth(1, F)) andalso
+                        is_number(al_nth(2, F))) of
+                        true -> al_cons(al_nth(1, F), al_nth(2, F));
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Allocate one unit's data metas (declaration order) against the bases already taken; returns
+%% (vec taken pin-items-rev mismatch) where mismatch is true when any allocated base differs from the interface's.
+% -spec xal_dbase_unit(xal_strlist(), xal_idxset(), xal_strlist(), boolean()) -> list().
+xal_dbase_unit(Metas, Taken, Items, Mismatch) ->
+    case (Metas =:= nil orelse Metas =:= []) of
+        true -> al_vec([Taken, Items, Mismatch]);
+        false ->
+            Nb = xal_dbase_meta_nb(al_car(Metas)),
+            case (Nb =:= nil orelse Nb =:= []) of
+                true -> xal_dbase_unit(al_cdr(Metas), Taken, Items, Mismatch);
+                false ->
+                    Nm = string:lowercase(al_car(Nb)),
+                    Cb = xal_dbase_alloc(xal_dbase_hash(Nm, 0, al_len(Nm), 7), 0, Taken),
+                    xal_dbase_unit(
+                        al_cdr(Metas),
+                        al_put(Taken, Cb, true),
+                        al_cons(("(xif-meta (__xa_data_base " ++ format_sexp(Nm) ++ " " ++ al_str(Cb) ++ "))"), Items),
+                        case Mismatch of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                (not (Cb =:= al_cdr(Nb)))
+                        end
+                    )
+            end
+    end.
+
+%% Replay the whole-program tag-base allocation over units 0..n-1 in manifest order; a unit whose isolated interface
+%% bases differ gets pins for ALL its data types.
+% -spec xal_dbase_pins_loop(integer(), integer(), xal_idxvecmap(), xal_idxset(), xal_idxstrmap()) -> xal_idxstrmap().
+xal_dbase_pins_loop(I, N, Imap, Taken, Pins) ->
+    case (I >= N) of
+        true -> Pins;
+        false ->
+            Rec = maps:get(I, Imap, nil),
+            R = xal_dbase_unit(
+                case (Rec =:= nil orelse Rec =:= []) of
+                    true -> nil;
+                    false -> al_at(Rec, 1)
+                end,
+                Taken,
+                nil,
+                nil
+            ),
+            xal_dbase_pins_loop(
+                al_wrap((I + 1)),
+                N,
+                Imap,
+                al_at(R, 0),
+                case al_truthy(al_at(R, 2)) of
+                    true -> al_put(Pins, I, string_join(lists:reverse(al_at(R, 1)), " "));
+                    false -> Pins
+                end
+            )
+    end.
+
+%% Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items for every unit whose phase-1 interface bases
+%% are not the whole-program ones (empty map in the common no-collision case).
+% -spec xal_dbase_pins(xal_idxvecmap(), integer()) -> xal_idxstrmap().
+xal_dbase_pins(Imap, N) ->
+    xal_dbase_pins_loop(0, N, Imap, #{}, #{}).
+
+%% Splice pin items into a "(item ...)\n" interface item list (creating the list when it is empty).
+% -spec xal_xif_items_with_pins(string(), string()) -> string().
+xal_xif_items_with_pins(Txt, Pin) ->
+    case (al_len(Pin) =:= 0) of
+        true -> Txt;
+        false -> case (al_len(Txt) =:= 0) of
+            true -> ("(" ++ Pin ++ ")\n");
+            false -> (al_sub(Txt, 0, al_wrap((al_len(Txt) - 2))) ++ " " ++ Pin ++ ")\n")
+        end
+    end.
+
+%% Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
+% -spec xal_xif_with_pins(list(), xal_idxstrmap()) -> list().
+xal_xif_with_pins(Ictx, Pins) ->
+    al_vec([al_at(Ictx, 0), al_at(Ictx, 1), al_at(Ictx, 2), al_at(Ictx, 3), al_at(Ictx, 4), Pins]).
+
+%% Pin items of unit `idx` from an interface context ("" when the context carries none).
+% -spec xal_xif_pin_for(list(), integer()) -> string().
+xal_xif_pin_for(Ictx, Idx) ->
+    Pm = al_vec_get_or(Ictx, 5, nil),
+    case (Pm =:= nil orelse Pm =:= []) of
+        true -> "";
+        false -> al_map_get_or(Pm, Idx, "")
+    end.
+
+%% Plan one interface re-derivation round. Mode 'pin re-derives every pinned unit from its pins alone (its isolated
+%% phase-1 interface with whole-program ADT tag bases, never sibling metas); mode 'rest re-derives every unit whose
+%% struct/data metas reference a sibling trigger with the sibling metas of `ictx`, plus its pins when pinned. Cached
+%% refined interfaces are keyed by the header key + items, else an 'iface job carries the items. Returns
+%% (values jobs plan), plan a list of (idx . ('hit . text)) / (idx . ('miss . path)).
 % !caps: (!fs-ro !try)
-xal_xif_refine_plan(Idx, Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, CompKey, CacheDir, CompilerBin, Secret, SrcMap, Jobs, Plan) ->
+xal_xif_refine_plan(Idx, Mode, Pins, Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, CompKey, CacheDir, CompilerBin, Secret, SrcMap, Jobs, Plan) ->
     case (Paths =:= nil orelse Paths =:= []) of
         true -> {values, lists:reverse(Jobs), lists:reverse(Plan)};
         false ->
             Rec = maps:get(Idx, Imap, nil),
             Sum = al_car(Sums),
-            Items = case (al_truthy(Rec) andalso al_truthy(xal_xif_sd_needs_refine_p(Idx, Rec, Ictx))) of
+            Pin = al_map_get_or(Pins, Idx, ""),
+            Sib = case ((not (Mode =:= pin)) andalso
+                al_truthy(Rec) andalso
+                al_truthy(xal_xif_sd_needs_refine_p(Idx, Rec, Ictx))) of
                 true -> xal_xif_meta_text_for(Idx, al_at(Sum, 5), al_at(Sum, 10), al_at(Sum, 6), Ictx);
                 false -> ""
+            end,
+            Items = case (Mode =:= pin) of
+                true -> xal_xif_items_with_pins("", Pin);
+                false -> case (al_len(Sib) =:= 0) of
+                    true -> "";
+                    false -> xal_xif_items_with_pins(Sib, Pin)
+                end
             end,
             case (al_len(Items) =:= 0) of
                 true ->
                     xal_xif_refine_plan(
                         al_wrap((Idx + 1)),
+                        Mode,
+                        Pins,
                         Imap,
                         Ictx,
                         al_cdr(Sums),
@@ -11143,6 +11290,8 @@ xal_xif_refine_plan(Idx, Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, Comp
                         true ->
                             xal_xif_refine_plan(
                                 al_wrap((Idx + 1)),
+                                Mode,
+                                Pins,
                                 Imap,
                                 Ictx,
                                 al_cdr(Sums),
@@ -11161,6 +11310,8 @@ xal_xif_refine_plan(Idx, Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, Comp
                         false ->
                             xal_xif_refine_plan(
                                 al_wrap((Idx + 1)),
+                                Mode,
+                                Pins,
                                 Imap,
                                 Ictx,
                                 al_cdr(Sums),
@@ -11212,13 +11363,13 @@ xal_xif_refine_load(Plan, Imap, Secret) ->
             end
     end.
 
-%% Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
-%% aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
-%% the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity.
+%% Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
 % !caps: (!io !fs !exec !actors !try)
-xal_xif_refine(Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, CompKey, CacheDir, CompilerBin, Secret, SrcMap, Nw) ->
+xal_xif_refine_round(Mode, Pins, Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, CompKey, CacheDir, CompilerBin, Secret, SrcMap, Nw) ->
     {values, Jobs, Plan} = xal_xif_refine_plan(
         0,
+        Mode,
+        Pins,
         Imap,
         Ictx,
         Sums,
@@ -11241,6 +11392,74 @@ xal_xif_refine(Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, CompKey, Cache
             case al_truthy(Jerr) of
                 true -> {values, nil, Jerr};
                 false -> xal_xif_refine_load(Plan, Imap, Secret)
+            end
+    end.
+
+%% Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
+%% aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
+%% the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity. When some
+%% unit's isolated ADT tag bases are not the whole-program ones, a pins-only round first gives every unit its
+%% whole-program bases, so the sibling refinement round (and every object compile) never sees a colliding base.
+% !caps: (!io !fs !exec !actors !try)
+xal_xif_refine(Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, CompKey, CacheDir, CompilerBin, Secret, SrcMap, Nw) ->
+    Pins = xal_dbase_pins(Imap, xal_list_len(Paths)),
+    case (al_len(Pins) =:= 0) of
+        true ->
+            xal_xif_refine_round(
+                rest,
+                Pins,
+                Imap,
+                Ictx,
+                Sums,
+                OrigPaths,
+                Paths,
+                Hashes,
+                Sizes,
+                CompKey,
+                CacheDir,
+                CompilerBin,
+                Secret,
+                SrcMap,
+                Nw
+            );
+        false ->
+            {values, Imap1, Perr} = xal_xif_refine_round(
+                pin,
+                Pins,
+                Imap,
+                Ictx,
+                Sums,
+                OrigPaths,
+                Paths,
+                Hashes,
+                Sizes,
+                CompKey,
+                CacheDir,
+                CompilerBin,
+                Secret,
+                SrcMap,
+                Nw
+            ),
+            case al_truthy(Perr) of
+                true -> {values, nil, Perr};
+                false ->
+                    xal_xif_refine_round(
+                        rest,
+                        Pins,
+                        Imap1,
+                        xal_xif_context(Imap1, xal_list_len(Paths), #{}),
+                        Sums,
+                        OrigPaths,
+                        Paths,
+                        Hashes,
+                        Sizes,
+                        CompKey,
+                        CacheDir,
+                        CompilerBin,
+                        Secret,
+                        SrcMap,
+                        Nw
+                    )
             end
     end.
 
@@ -12467,7 +12686,7 @@ xal_plan_user_objs(OrigPaths, Paths, Hashes, Sizes, Sums, Idx, CompilerBin, Comp
             end,
             Selfrec = maps:get(Idx, al_at(Ictx, 0), nil),
             Exts = xal_sort_by_car_str(xal_xif_drop_self(ExtsRaw, xal_xif_self_names(al_at(Selfrec, 2), #{}), nil)),
-            ExtBytes = (xal_format_externs(Exts) ++ xal_xif_text_for(Idx, Cbin, Pbin, Ibin, Ictx)),
+            ExtBytes = (xal_format_externs(Exts) ++ xal_xif_items_with_pins(xal_xif_text_for(Idx, Cbin, Pbin, Ibin, Ictx), xal_xif_pin_for(Ictx, Idx))),
             KeyParts = case (al_len(GlobalDeclsH16) =:= 0) of
                 true -> [CompilerKey, "xif3", ObjId, SrcH16, ExtBytes];
                 false -> [CompilerKey, "xif3", ObjId, SrcH16, ExtBytes, GlobalDeclsH16]
@@ -13914,7 +14133,10 @@ xal_incr_pipeline(UserPaths, Fstats, SrcMap, RtX2, RtHit, RtRaw, RtSeqJob, Manif
                                                     case al_truthy(Rerr) of
                                                         true -> al_vec([nil, nil, 0, 0, Rerr, nil]);
                                                         false ->
-                                                            Ictx = xal_xif_context(Imap, NUser, xal_stdlib_overrides(Sums, Gmap0, #{})),
+                                                            Ictx = xal_xif_with_pins(
+                                                                xal_xif_context(Imap, NUser, xal_stdlib_overrides(Sums, Gmap0, #{})),
+                                                                xal_dbase_pins(Imap0, NUser)
+                                                            ),
                                                             Gmap = xal_xif_seed_gmap(maps:keys(al_at(Ictx, 2)), al_at(Ictx, 2), Gmap1),
                                                             Raws0 = begin
                                                                 M0 = case al_truthy(RtRaw) of
@@ -17747,14 +17969,16 @@ xal_st_xif_write_units(Td, Sources, I, Paths) ->
             xal_st_xif_write_units(Td, al_cdr(Sources), al_wrap((I + 1)), al_cons((Path ++ "\n"), Paths))
     end.
 
-%% Run one manifest through each listed native target and check the value or specific build error.
+%% Run one manifest through each target and check the value `main` prints or the specific build error. An
+%% aarch64-linux binary runs under `qemu`; with `qemu` "" it is only built (the caller reports the run as [SKIP]).
 % !caps: (!io !fs !exec !actors !try)
-% -spec xal_st_xif_backends(string(), string(), string(), xal_strlist(), string(), boolean()) -> any().
-xal_st_xif_backends(Td, Comp, Man, Targets, Want, Bad) ->
+% -spec xal_st_xif_backends(string(), string(), string(), xal_strlist(), string(), boolean(), string()) -> any().
+xal_st_xif_backends(Td, Comp, Man, Targets, Want, Bad, Qemu) ->
     case (Targets =:= nil orelse Targets =:= []) of
         true -> nil;
         false ->
             Target = al_car(Targets),
+            A64 = (Target =:= "aarch64-linux"),
             Out = xal_path_join(Td, (Target ++ ".elf")),
             Cache = xal_path_join(Td, ("cache-" ++ Target)),
             {values, _Stats, Err} = xal_build_manifest_target(Man, Out, Comp, Cache, al_cons(0, 180224), Target),
@@ -17765,23 +17989,32 @@ xal_st_xif_backends(Td, Comp, Man, Targets, Want, Bad) ->
                 end;
                 false -> case al_truthy(Err) of
                     true -> Err;
-                    false -> R = sys_exec([Out, "--call", "main"], ""),
-                    case ((al_car(R) =:= 0) andalso (al_car(al_cdr(R)) =:= (Want ++ "\n"))) of
+                    false -> case (al_truthy(A64) andalso (Qemu =:= "")) of
                         true -> nil;
-                        false -> ("expected " ++ Want ++ ", got " ++ al_car(al_cdr(R)) ++ al_nth(2, R))
+                        false -> R = sys_exec(
+                            case al_truthy(A64) of
+                                true -> [Qemu, Out, "--call", "main"];
+                                false -> [Out, "--call", "main"]
+                            end,
+                            ""
+                        ),
+                        case ((al_car(R) =:= 0) andalso (al_car(al_cdr(R)) =:= (Want ++ "\n"))) of
+                            true -> nil;
+                            false -> ("expected " ++ Want ++ ", got " ++ al_car(al_cdr(R)) ++ al_nth(2, R))
+                        end
                     end
                 end
             end,
             case al_truthy(Problem) of
                 true -> (Target ++ ": " ++ Problem);
-                false -> xal_st_xif_backends(Td, Comp, Man, al_cdr(Targets), Want, Bad)
+                false -> xal_st_xif_backends(Td, Comp, Man, al_cdr(Targets), Want, Bad, Qemu)
             end
     end.
 
-%% Exercise the real XIF1/XAO7 stages in an isolated manifest and cache.
+%% Exercise the real XIF1/XAO7 stages in an isolated manifest and cache on `targets` (AArch64 runs under `qemu`).
 % !caps: (!io !fs !exec !actors !try)
-% -spec xal_st_xif_build(string(), string(), xal_strlist(), string(), boolean()) -> any().
-xal_st_xif_build(Comp, Label, Sources, Want, Bad) ->
+% -spec xal_st_xif_build_on(string(), string(), xal_strlist(), string(), boolean(), xal_strlist(), string()) -> any().
+xal_st_xif_build_on(Comp, Label, Sources, Want, Bad, Targets, Qemu) ->
     {values, Td, TempErr} = xal_mktemp_dir("xa_xif_test"),
     case al_truthy(TempErr) of
         true -> TempErr;
@@ -17789,12 +18022,67 @@ xal_st_xif_build(Comp, Label, Sources, Want, Bad) ->
             Man = xal_path_join(Td, "test.manifest"),
             Paths = xal_st_xif_write_units(Td, Sources, 0, nil),
             _W = bytes_write_file(bytes_concat(Paths), Man, 384),
-            Problem = xal_st_xif_backends(Td, Comp, Man, ["x86_64-linux"], Want, Bad),
+            Problem = xal_st_xif_backends(Td, Comp, Man, Targets, Want, Bad, Qemu),
             xal_rm_temp_dir(Td),
             case al_truthy(Problem) of
                 true -> (Label ++ ": " ++ Problem);
                 false -> nil
             end
+    end.
+
+%% Exercise the real XIF1/XAO7 stages in an isolated manifest and cache on x86-64 AIR.
+% !caps: (!io !fs !exec !actors !try)
+% -spec xal_st_xif_build(string(), string(), xal_strlist(), string(), boolean()) -> any().
+xal_st_xif_build(Comp, Label, Sources, Want, Bad) ->
+    xal_st_xif_build_on(Comp, Label, Sources, Want, Bad, ["x86_64-linux"], "").
+
+%% First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "".
+% !caps: !fs-ro
+% -spec xal_st_which_in(string(), xal_strlist()) -> string().
+xal_st_which_in(Nm, Dirs) ->
+    case (Dirs =:= nil orelse Dirs =:= []) of
+        true -> "";
+        false ->
+            P = (al_car(Dirs) ++ "/" ++ Nm),
+            St = sys_stat(P),
+            case (al_truthy(St) andalso
+                (not al_truthy(al_nth(3, St))) andalso
+                (not ((al_nth(2, St) band 73) =:= 0))) of
+                true -> P;
+                false -> xal_st_which_in(Nm, al_cdr(Dirs))
+            end
+    end.
+
+%% Probe `$HOME/.local/bin/<nm>` for an optional tool only when it and that directory are owned by the user and not
+%% group- (unless the user's own group) or world-writable; "" otherwise.
+% !caps: !exec
+% -spec xal_st_which_local(string()) -> string().
+xal_st_which_local(Nm) ->
+    ShCmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac",
+    Ex = sys_exec(["/bin/sh", "-c", ShCmd, "_", Nm], ""),
+    case (al_car(Ex) =:= 0) of
+        true -> al_car(al_cdr(Ex));
+        false -> ""
+    end.
+
+%% Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent.
+% !caps: (!fs-ro !exec)
+% -spec xal_st_which(string()) -> string().
+xal_st_which(Nm) ->
+    P = xal_st_which_in(Nm, ["/usr/bin", "/bin", "/usr/local/bin"]),
+    case (P =:= "") of
+        true -> xal_st_which_local(Nm);
+        false -> P
+    end.
+
+%% Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent.
+% !caps: (!fs-ro !exec)
+% -spec xal_st_find_qemu() -> string().
+xal_st_find_qemu() ->
+    Q = xal_st_which("qemu-aarch64"),
+    case (Q =:= "") of
+        true -> xal_st_which("qemu-aarch64-static");
+        false -> Q
     end.
 
 %% Cover provisional fields, late Wave-2 activation, reserved twin defs/structs/ADTs/macros, and module flattening.
@@ -17936,7 +18224,7 @@ xal_st_xif_resolution(Comp) ->
                                                                                                     ) of
                                                                                                         AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
                                                                                                         _ ->
-                                                                                                            xal_st_xif_build(
+                                                                                                            case xal_st_xif_build(
                                                                                                                 Comp,
                                                                                                                 "genuine 2-field module import collision still rejected",
                                                                                                                 [
@@ -17945,7 +18233,49 @@ xal_st_xif_resolution(Comp) ->
                                                                                                                 ],
                                                                                                                 "conflicts with local definition in b",
                                                                                                                 true
-                                                                                                            )
+                                                                                                            ) of
+                                                                                                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                                                _ ->
+                                                                                                                    case xal_st_xif_build(
+                                                                                                                        Comp,
+                                                                                                                        "cross-unit effect-poly direct effectful fn arg",
+                                                                                                                        [
+                                                                                                                            "(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))",
+                                                                                                                            "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))",
+                                                                                                                            "(def main () -> i64 !io (mh/apply1 mio/bump-io 41))"
+                                                                                                                        ],
+                                                                                                                        "42",
+                                                                                                                        nil
+                                                                                                                    ) of
+                                                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                                                        _ ->
+                                                                                                                            case xal_st_xif_build(
+                                                                                                                                Comp,
+                                                                                                                                "cross-unit effect-poly missing caller cap rejected",
+                                                                                                                                [
+                                                                                                                                    "(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))",
+                                                                                                                                    "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))",
+                                                                                                                                    "(def main () -> i64 (mh/apply1 mio/bump-io 41))"
+                                                                                                                                ],
+                                                                                                                                "requires !io",
+                                                                                                                                true
+                                                                                                                            ) of
+                                                                                                                                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                                                                                _ ->
+                                                                                                                                    xal_st_xif_build(
+                                                                                                                                        Comp,
+                                                                                                                                        "untyped cross-unit multiple values",
+                                                                                                                                        [
+                                                                                                                                            "(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))\n         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))",
+                                                                                                                                            "(def fwd () (two)) (def spin-b (n) (spin-a n))",
+                                                                                                                                            "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))"
+                                                                                                                                        ],
+                                                                                                                                        "((1 2) (1 2) (5 6 7) done)",
+                                                                                                                                        nil
+                                                                                                                                    )
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
                                                                                                     end
                                                                                             end
                                                                                     end
@@ -17955,6 +18285,98 @@ xal_st_xif_resolution(Comp) ->
                                                     end
                                             end
                                     end
+                            end
+                    end
+            end
+    end.
+
+%% Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
+%% taa/tguh share hash slot 23117, tab/tgui slot 23118 and tac slot 23119, so later units' isolated bases are pinned to
+%% the whole-program ones and sibling metas must carry the pinned bases when a pinned unit is refined or compiled.
+% !caps: (!io !fs !exec !actors !try)
+% -spec xal_st_xif_adt_bases(string(), string()) -> any().
+xal_st_xif_adt_bases(Comp, Qemu) ->
+    Tgts = ["x86_64-linux", "aarch64-linux"],
+    case xal_st_xif_build_on(
+        Comp,
+        "whole-program ADT tag bases across colliding units",
+        [
+            "(data Taa (A1) (A2 (x i64)))",
+            "(data Tguh (G1) (G2 (y i64))) (def mk-g2 (n) (G2 n)) (def tg (v) (match v ((G1) 'g1) ((G2 y) (list 'g2 y)) (_ 'other)))",
+            "(def ta (v) (match v ((A1) 'a1) ((A2 x) (list 'a2 x)) (_ 'other))) (data Tab (B1) (B2 (z i64)))",
+            "(def main () (list (A2 1) (mk-g2 2) (B2 3) (ta (mk-g2 4)) (tg (A2 5)) (tg (B2 6)) (taa-p (mk-g2 7)) (tab-p (B2 8))))"
+        ],
+        "(#(1480489 1) #(1480553 2) #(1480617 3) other other other nil t)",
+        nil,
+        Tgts,
+        Qemu
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xal_st_xif_build_on(
+                Comp,
+                "pinned ADT field naming a sibling isolated at its pinned base",
+                [
+                    "(data Taa (A1) (A2 (x i64)))",
+                    "(data Tguh (G1) (G2 (b Tab))) (def tg (v) (match v ((G1) 'g1) ((G2 b) (list 'g2 (tab-p b))) (_ 'other)))",
+                    "(data Tab (B1) (B2 (z i64)))",
+                    "(def main () (list (A2 1) (G2 (B2 2)) (B2 3) (tg (G2 (B1))) (tg (B2 4)) (taa-p (G1)) (tguh-p (B1)) (tab-p (G2 (B1)))\n             (match (G2 (B2 5)) ((G2 (B2 z)) z) (_ 0))))"
+                ],
+                "(#(1480489 1) #(1480553 #(1480617 2)) #(1480617 3) (g2 t) other nil nil nil 5)",
+                nil,
+                Tgts,
+                Qemu
+            ) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xal_st_xif_build_on(
+                        Comp,
+                        "pinned ADT field naming a generic sibling",
+                        [
+                            "(data Taa (A1) (A2 (x i64)))",
+                            "(data Tguh (G1) (G2 (b (Tab i64)))) (def tg ((v Tguh)) (match v ((G1) 'g1) ((G2 (B2 z)) (list 'g2 z)) ((G2 b) (list 'g2b (tab-p b)))))",
+                            "(data (Tab a) (B1) (B2 (z a)))",
+                            "(def main () (list (G2 (B2 2)) (B2 3) (tg (G2 (B2 4))) (tg (G2 (B1))) (tg (G1)) (tab-p (G1)) (tguh-p (B1)) (taa-p (G1))))"
+                        ],
+                        "(#(1480553 #(1480617 2)) #(1480617 3) (g2 4) (g2b t) g1 nil nil nil)",
+                        nil,
+                        Tgts,
+                        Qemu
+                    ) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case xal_st_xif_build_on(
+                                Comp,
+                                "pinned ADT fields naming two siblings isolated at one base",
+                                [
+                                    "(data Taa (A1) (A2 (x i64)))",
+                                    "(data Tguh (G1) (G2 (y i64)))",
+                                    "(data Tab (B1 (a Taa) (g Tguh)) (B2)) (def tb (v) (match v ((B1 a g) (list (taa-p a) (tguh-p g) (tguh-p a))) ((B2) 'b2) (_ 'other)))",
+                                    "(def main () (list (A2 1) (G2 2) (B1 (A1) (G2 3)) (tb (B1 (A2 4) (G1))) (tb (G2 5)) (tb (B2)) (taa-p (G1)) (tguh-p (A1))\n             (match (B1 (A2 6) (G2 7)) ((B1 (A2 x) (G2 y)) (list x y)) (_ 0))))"
+                                ],
+                                "(#(1480489 1) #(1480553 2) #(1480616 #(1480488) #(1480553 3)) (t t nil) other b2 nil nil (6 7))",
+                                nil,
+                                Tgts,
+                                Qemu
+                            ) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    xal_st_xif_build_on(
+                                        Comp,
+                                        "mutual and chained colliding ADTs across units",
+                                        [
+                                            "(data Taa (A1) (A2 (i Tgui)))",
+                                            "(data Tguh (G1) (G2 (b Tab))) (def tg (v) (match v ((G1) 'g1) ((G2 b) (list 'g2 (tab-p b))) (_ 'other)))",
+                                            "(data Tab (B1) (B2 (g Tguh)) (B3 (c Tac)))\n           (def tb (v) (match v ((B1) 'b1) ((B2 g) (list 'b2 (tguh-p g))) ((B3 c) (list 'b3 (tac-p c))) (_ 'other)))",
+                                            "(data Tac (C1 (a Taa)) (C2))",
+                                            "(data Tgui (I1) (I2 (c Tac))) (def ti (v) (match v ((I1) 'i1) ((I2 c) (list 'i2 (tac-p c))) (_ 'other)))",
+                                            "(def main () (list (A2 (I2 (C2))) (G2 (B2 (G1))) (B3 (C1 (A1))) (I1) (tg (B1)) (tg (G2 (B3 (C2)))) (tb (G2 (B1)))\n             (tb (B2 (G1))) (tb (B3 (C2))) (ti (C2)) (ti (I2 (C1 (A1)))) (taa-p (I1)) (tab-p (G1)) (tac-p (I1)) (tgui-p (B1))\n             (match (A2 (I2 (C1 (A2 (I1))))) ((A2 (I2 (C1 (A2 (I1))))) 'deep) (_ 'flat))))"
+                                        ],
+                                        "(#(1480489 #(1480745 #(1480681))) #(1480553 #(1480617 #(1480552))) #(1480618 #(1480680 #(1480488))) #(1480744) other (g2 t) other (b2 t) (b3 t) other (i2 t) nil nil nil nil deep)",
+                                        nil,
+                                        Tgts,
+                                        Qemu
+                                    )
                             end
                     end
             end
@@ -17997,17 +18419,27 @@ xal_run_self_test_all(Comp) ->
         false -> case ((not (Comp =:= "")) andalso al_null(sys_stat(Comp))) of
             true -> ("Compiler not found: " ++ Comp);
             false -> case ((not (Comp =:= "")) orelse al_truthy(sys_stat("build/alien-compiler"))) of
-                true -> Err = xal_st_xif_resolution(
-                    case (Comp =:= "") of
-                        true -> "build/alien-compiler";
-                        false -> Comp
-                    end
-                ),
+                true -> C = case (Comp =:= "") of
+                    true -> "build/alien-compiler";
+                    false -> Comp
+                end,
+                Err = xal_st_xif_resolution(C),
                 case al_truthy(Err) of
                     true -> Err;
                     false ->
-                        print("[PASS] XIF field resolution, Wave-2 aliases, and reserved names (x86-64 AIR)"),
-                        nil
+                        _P = print("[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)"),
+                        Qemu = xal_st_find_qemu(),
+                        Aerr = xal_st_xif_adt_bases(C, Qemu),
+                        case al_truthy(Aerr) of
+                            true -> Aerr;
+                            false -> case (Qemu =:= "") of
+                                true -> print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)"),
+                                print("[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found"),
+                                nil;
+                                false -> print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)"),
+                                nil
+                            end
+                        end
                 end;
                 false -> print("[SKIP] XIF integration: build/alien-compiler not found; pass --compiler"),
                 nil

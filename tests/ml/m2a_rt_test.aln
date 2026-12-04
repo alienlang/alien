@@ -798,6 +798,24 @@
     (let ((msg (assert-raw-err "binary bytes are not valid batch text"
                  (rt/rt-raw-rpc sess (cat "V1 9011 BATCH_RUN " (nth 2 parts))))))
       (assert-true "malformed batch rejected during parsing" (strx/contains msg "ERR_PARSE"))))
+  ;; Reject negative COPY_STRIDED shape dim after a zero dim, strict i64 parsing, and verify CPU FILL u8 parity.
+  (let* ((h-cs (assert-ok "fill for copy_strided neg-dim" (rt/rt-fill sess "f32" 4 1.0)))
+         (cs-msg (assert-raw-err "COPY_STRIDED rejects negative dim after 0"
+                   (rt/rt-raw-rpc sess (cat "V1 9012 COPY_STRIDED " (str h-cs) " 2 0 0,-5 1,1 0 0 1,1"))))
+         (ws-msg (assert-raw-err "rt_parse_i64 rejects vertical tab"
+                   (rt/rt-raw-rpc sess (cat "V1 9013 FILL f32 " (bytes-byte 11) "4 0"))))
+         (plus-msg (assert-raw-err "rt_parse_i64 rejects leading plus"
+                     (rt/rt-raw-rpc sess "V1 9014 FILL f32 +4 0")))
+         (h-u8 (assert-ok "CPU FILL u8 parity" (rt/rt-fill sess "u8" 4 7)))
+         (u8-raw (assert-ok "download CPU FILL u8" (rt/rt-download-bytes sess h-u8))))
+    (assert-true "COPY_STRIDED neg-dim returns BAD_ARG" (strx/contains cs-msg "BAD_ARG"))
+    (assert-true "vertical tab int returns ERR_PARSE" (strx/contains ws-msg "ERR_PARSE"))
+    (assert-true "leading plus int returns ERR_PARSE" (strx/contains plus-msg "ERR_PARSE"))
+    (assert-eq "CPU FILL u8 byte length" 4 (len u8-raw))
+    (assert-eq "CPU FILL u8 byte 0" 7 (byte u8-raw 0))
+    (assert-eq "CPU FILL u8 byte 3" 7 (byte u8-raw 3))
+    (assert-ok "free h-u8" (rt/rt-free sess h-u8))
+    (assert-ok "free h-cs" (rt/rt-free sess h-cs)))
   (assert-ok "ping after protocol fuzz" (rt/rt-ping sess))
   ;; 3. Stale handle and freed handle rejection (ERR_STALE_HANDLE)
   (let ((h-tmp (assert-ok "upload temp handle" (upload-f32 sess (list 1.0 2.0)))))
@@ -851,6 +869,19 @@
       (assert-ok "download first result" (rt/rt-download-f32 sess (nth 1 outs))) 1.0e-6 1.0e-6)
     (assert-ok "free last output" (rt/rt-free sess (car outs)))
     (assert-ok "free first output" (rt/rt-free sess (nth 1 outs))))
+  ;; Wrapped 64-bit register index is rejected and mid-batch DIV_ZERO rolls back provisional handles.
+  (assert-err-substr "u64-wrapped batch register index rejected"
+    (rt/rt-batch-run sess nil '(0) (list "FILL f32 1 0x3f800000" "EW_UNARY neg r:4294967296"))
+    "ERR_INVALID_ARG")
+  (let* ((info-b0 (assert-ok "info before mid-batch DIV_ZERO" (rt/rt-info sess)))
+         (n-b0 (info-get-int "active_handles before DIV_ZERO" info-b0 "active_handles")))
+    (assert-err-substr "mid-batch DIV_ZERO fails cleanly"
+      (rt/rt-batch-run sess nil '(2)
+        (list "FILL i32 4 0" "EW_BINARY add r:0 r:0" "EW_BINARY div r:1 r:0"))
+      "DIV_ZERO")
+    (let* ((info-b1 (assert-ok "info after mid-batch DIV_ZERO" (rt/rt-info sess)))
+           (n-b1 (info-get-int "active_handles after DIV_ZERO" info-b1 "active_handles")))
+      (assert-eq "mid-batch DIV_ZERO leaks zero handles" n-b0 n-b1)))
   ;; 5b. Cross-epoch donation (parent handle donated inside child with-ml-epoch, exported back)
   (let* ((hp (assert-ok "upload parent epoch" (upload-f32 sess (list 2.0 3.0 4.0))))
          (hchild (assert-ok "cross-epoch with-ml-epoch"

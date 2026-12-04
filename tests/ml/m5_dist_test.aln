@@ -405,7 +405,68 @@
   (assert-dist-parse-err "DIST_BROADCAST rejects an out-of-range source rank"
     (rt/rt-dist-broadcast sess 0 1 2147483648 h))
   (assert-dist-parse-err "DIST_DESTROY rejects an out-of-range pg_id"
-    (rt/rt-dist-destroy sess -2147483649)))
+    (rt/rt-dist-destroy sess -2147483649))
+  (let* ((r-ws (assert-ok "raw ws parse" (rt/rt-raw-rpc sess (cat "V1 7701 DIST_DESTROY " (bytes-byte 11) "0"))))
+         (r-plus (assert-ok "raw plus parse" (rt/rt-raw-rpc sess "V1 7702 DIST_DESTROY +0"))))
+    (assert-true "DIST_DESTROY rejects vertical tab" (strx/contains r-ws "ERR_PARSE"))
+    (assert-true "DIST_DESTROY rejects leading plus" (strx/contains r-plus "ERR_PARSE"))))
+
+;; Writes an executable launcher script configuring mock CUDA and optional fault env vars.
+(def build-mock-cuda-dist-launcher! (tmpdir name rt-bin cuda-so fault-env) (!fs !exec)
+  (let* ((launcher (sh/path-join tmpdir (cat name ".sh")))
+         (extra (if (fx> (len fault-env) 0) (cat " " fault-env "=1") ""))
+         (body (cat "#!/bin/sh\nexec /usr/bin/env ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB="
+                    cuda-so extra " " rt-bin " \"$@\"\n"))
+         (_w (write-file launcher body))
+         (ch (sh/exec-cmd (list "/bin/chmod" "+x" launcher) "")))
+    (assert-eq (cat "chmod " name) 0 (at ch 0))
+    launcher))
+
+;; Runs one 2-rank TCP post-preflight fault case and verifies both ranks abort immediately without corruption.
+(def run-post-preflight-case! (worker-bin launch0 launch1 tmpdir op port exp-r0-code) (!io !fs-ro !exec)
+  (let* ((out0 (sh/path-join tmpdir (cat "pp_" op "_r0.sexp")))
+         (out1 (sh/path-join tmpdir (cat "pp_" op "_r1.sexp")))
+         (p0 (proc-spawn (list worker-bin "--call" "main" "--" "--mode" "fault-post-preflight"
+                               "--rank" "0" "--world" "2" "--port" (str port)
+                               "--rt" launch0 "--backend" "cuda" "--op" op
+                               "--out" out0 "--token" "pp_tok" "--timeout" "3000")))
+         (p1 (proc-spawn (list worker-bin "--call" "main" "--" "--mode" "fault-post-preflight"
+                               "--rank" "1" "--world" "2" "--port" (str port)
+                               "--rt" launch1 "--backend" "cuda" "--op" op
+                               "--out" out1 "--token" "pp_tok" "--timeout" "3000")))
+         (rc0 (proc-wait p0))
+         (rc1 (proc-wait p1))
+         (_rc0 (assert-eq (cat op " pp r0 rc") 0 rc0))
+         (_rc1 (assert-eq (cat op " pp r1 rc") 0 rc1))
+         (s0 (car (parse-lisp (read-file out0))))
+         (s1 (car (parse-lisp (read-file out1)))))
+    (assert-eq (cat op " r0 fails") 'err (nth 1 s0))
+    (assert-true (cat op " r0 error code " exp-r0-code ", got " (nth 2 s0))
+                 (strx/contains (nth 2 s0) exp-r0-code))
+    (assert-eq (cat op " r0 follow-up barrier rejected") 'err (nth 3 s0))
+    (assert-true (cat op " r0 follow-up barrier reports ERR_DIST_GROUP_ABORTED, got " (nth 4 s0))
+                 (strx/contains (nth 4 s0) "ERR_DIST_GROUP_ABORTED"))
+    (assert-eq (cat op " r1 aborts instead of returning corrupted OK") 'err (nth 1 s1))
+    (assert-true (cat op " r1 reports ERR_DIST_GROUP_ABORTED, got " (nth 2 s1))
+                 (strx/contains (nth 2 s1) "ERR_DIST_GROUP_ABORTED"))
+    (assert-true (cat op " r1 fails fast (< 1500ms), got " (str (nth 5 s1))) (fx< (nth 5 s1) 1500))
+    t))
+
+;; Verifies post-preflight local errors abort TCP collectives and close ring sockets on all four ops.
+(def test-post-preflight-abort! (worker-bin rt-bin tmpdir base-port) (!io !fs !fs-ro !exec)
+  (let* ((cuda-so (sh/path-join tmpdir "mock_libcuda_m5.so"))
+         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                "-fPIC" "-shared" "-o" cuda-so "ext/ml/mock_libcuda.c") ""))
+         (_ok (assert-eq (cat "build mock_libcuda for m5: " (at cc 2)) 0 (at cc 0)))
+         (l-ok (build-mock-cuda-dist-launcher! tmpdir "m5_cuda_ok" rt-bin cuda-so ""))
+         (l-dtoh (build-mock-cuda-dist-launcher! tmpdir "m5_cuda_dtoh" rt-bin cuda-so "ALIEN_ML_MOCK_CUDA_FAIL_DTOH"))
+         (l-oom (build-mock-cuda-dist-launcher! tmpdir "m5_cuda_oom" rt-bin cuda-so "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC")))
+    (run-post-preflight-case! worker-bin l-dtoh l-ok tmpdir "allreduce" base-port "ERR_CUDA")
+    (run-post-preflight-case! worker-bin l-oom l-ok tmpdir "allgather" (fx+ base-port 1) "ERR_OOM")
+    (run-post-preflight-case! worker-bin l-dtoh l-ok tmpdir "reducescatter" (fx+ base-port 2) "ERR_CUDA")
+    (run-post-preflight-case! worker-bin l-dtoh l-ok tmpdir "broadcast" (fx+ base-port 3) "ERR_CUDA")
+    (print "  [OK] Post-preflight TCP fault aborts group and wakes peer without corruption (4 collectives)")
+    t))
 
 ;; Runs Gate M5a-4 mock libnccl.so ABI sequence verification.
 (def test-mock-nccl-abi! (tmpdir rt-bin mock-so port) (!io !fs !fs-ro !net !exec !try)
@@ -427,6 +488,11 @@
                         (r2 (assert-ok "nccl allgather" (dist/dist-all-gather! pg (cdr r1) t-in 0)))
                         (r3 (assert-ok "nccl reducescatter" (dist/dist-reduce-scatter! pg (cdr r2) t-in 'sum)))
                         (r4 (assert-ok "nccl broadcast" (dist/dist-broadcast! pg (cdr r3) t-in 0)))
+                        (h-bool (assert-ok "nccl bool fill" (rt/rt-fill sess "bool" 4 1)))
+                        (rb-ar (rt/rt-dist-allreduce sess (dist/distgroup-pg-id pg) 10 "sum" h-bool))
+                        (_chk-b (assert-true "nccl rejects bool dtype"
+                                  (and (pairp rb-ar) (eq (car rb-ar) 'err) (strx/contains (cdr rb-ar) "ERR_INVALID_ARG"))))
+                        (_fb (assert-ok "free bool handle" (rt/rt-free sess h-bool)))
                         (_fr (free-tensor-list! sess (list t-in (car r1) (car r2) (car r3) (car r4))))
                         (_dd (assert-ok "nccl dist-destroy" (dist/dist-destroy! pg))))
                    t))))
@@ -809,6 +875,7 @@
                                    (test-ddp-minigpt! sess worker-bin rt-bin tmpdir 4 (fx+ base-port 2))
                                    (test-edge-cases! worker-bin rt-bin tmpdir (fx+ base-port 4))
                                    (test-faults! worker-bin rt-bin tmpdir (fx+ base-port 6))
+                                   (test-post-preflight-abort! worker-bin rt-bin tmpdir (fx+ base-port 34))
                                    (test-mock-nccl-abi! tmpdir rt-bin mock-so (fx+ base-port 14))
                                    (print "[Gate M5b] ZeRO-1, FSDP, 1D TP, 2x2 DPxTP & Whole-Stack Showcase...")
                                    (test-zero1! sess worker-bin rt-bin tmpdir (fx+ base-port 16))

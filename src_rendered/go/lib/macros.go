@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 28 fns, 0 structs | 0 effectful]
 package macros
 
 // Alien semantics helpers used below
@@ -463,7 +463,7 @@ func expandLetResult(bnds any, body any, rgs any, idx any, okCtor any, errCtor a
 				alSym("match"),
 				rsym,
 				[]any{[]any{errCtor, alSym("_")}, rsym},
-				[]any{[]any{okCtor, var_}, rest},
+				adtLetSuccessArm(okCtor, var_, rsym, rest),
 			},
 		}
 	}
@@ -483,7 +483,12 @@ func expandLetSome(bnds any, body any, ogs any, idx any, someCtor any, noneCtor 
 		return []any{
 			alSym("let"),
 			[]any{[]any{osym, expr}},
-			[]any{alSym("match"), osym, []any{[]any{noneCtor}, osym}, []any{[]any{someCtor, var_}, rest}},
+			[]any{
+				alSym("match"),
+				osym,
+				[]any{[]any{noneCtor}, osym},
+				adtLetSuccessArm(someCtor, var_, osym, rest),
+			},
 		}
 	}
 }
@@ -862,6 +867,17 @@ func doWith(bindFn any, bindings any, body ...any) any {
 				expandDoWith(bfsym, bindings, body, alQuasiquote(alSym("d#")), 0),
 			}
 		}
+	}
+}
+
+// Emits the success arm, binding '_' lexically instead of treating it as a match wildcard.
+// local
+func adtLetSuccessArm(ctor any, var_ any, scrutinee any, rest any) any {
+	if alEq(var_, alSym("_")) {
+		payload := alSym(alCat(alStr(scrutinee), "_value"))
+		return []any{[]any{ctor, payload}, []any{alSym("let"), []any{[]any{var_, payload}}, rest}}
+	} else {
+		return []any{[]any{ctor, var_}, rest}
 	}
 }
 

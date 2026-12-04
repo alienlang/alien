@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,eval
 ;; Without a declared instantiation, a recursive generic's type-parameter field stays open even when every
 ;; constructor arm names Color.
 (data Color Red Blue)
