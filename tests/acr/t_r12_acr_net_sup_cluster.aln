@@ -212,7 +212,15 @@
          (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
               question bad-aaaa))))))
 
-;; Run one mock DNS server transaction for mode (optionally prepending stray spoofed packets).
+;; Send n spoofed UDP datagrams from a separate local socket to target-ip:target-port.
+(def- send-udp-spoof-loop ((fd i64) (ip str) (port i64) (rem i64)) -> bool !io
+  (if (fx<= rem 0)
+    t
+    (progn
+      (net/acr-udp-send-to-opt fd ip port "spoofed-unrelated-port-pkt" 1000)
+      (send-udp-spoof-loop fd ip port (fx- rem 1)))))
+
+;; Run one mock DNS server transaction for mode (optionally prepending stray or unrelated-port flood packets).
 (def- run-dns-case ((sfd i64) (sport i64) (host str) (srv-ip str) (qtype i64) (tmo i64) (mode sym) (pre-stray i64)) -> (list str) (!io !actors)
   (let ((me (self)))
     (spawn (lambda ()
@@ -223,12 +231,20 @@
                         (pip (car (cdr rec)))
                         (pport (car (cdr (cdr rec))))
                         (rep (build-dns-scenario req mode)))
-                   ;; Optionally send stray wrong-txid packets first to verify dns-recv-loop ignores them.
-                   (if (fx> pre-stray 0)
-                     (let ((bad-txid (cat (u16-be (fxand (fx+ (byte req 0) 1) 255)) (sub rep 2 (len rep)))))
-                       (net/acr-udp-send-to-opt sfd pip pport bad-txid 2000)
-                       (net/acr-udp-send-to-opt sfd pip pport "short" 2000))
-                     nil)
+                   ;; pre-stray = 2: stray wrong-txid from server; pre-stray = 300: unrelated-port spoof flood (>256).
+                   (cond
+                     ((fx>= pre-stray 100)
+                      (let ((sp (net/acr-udp-bind-opt "127.0.0.1" 0)))
+                        (if (null sp)
+                          nil
+                          (progn
+                            (send-udp-spoof-loop (car sp) pip pport pre-stray)
+                            (net/acr-udp-close (car sp))))))
+                     ((fx> pre-stray 0)
+                      (let ((bad-txid (cat (u16-be (fxand (fx+ (byte req 0) 1) 255)) (sub rep 2 (len rep)))))
+                        (net/acr-udp-send-to-opt sfd pip pport bad-txid 2000)
+                        (net/acr-udp-send-to-opt sfd pip pport "short" 2000)))
+                     (t nil))
                    (net/acr-udp-send-to-opt sfd pip pport rep 2000)
                    (send me (list 'dns-srv-ok mode))))))
            nil)
@@ -252,6 +268,10 @@
         ;; Positive cases
         (assert-ok "dns-valid-multihop-ns-ar"
           (equal (run-dns-case sfd sport "service.alien.test" "127.0.0.1" 1 5000 'valid-multihop-ns-ar 2)
+                 (list "198.51.100.10" "198.51.100.20")))
+        ;; 300 spoofed datagrams from an unrelated port must NOT exhaust the server stray-packet cap (256)
+        (assert-ok "dns-survive-unrelated-port-flood"
+          (equal (run-dns-case sfd sport "service.alien.test" "127.0.0.1" 1 5000 'valid-multihop-ns-ar 300)
                  (list "198.51.100.10" "198.51.100.20")))
         (assert-ok "dns-valid-mixed-case-q"
           (equal (run-dns-case sfd sport "service.alien.test" "localhost" 1 5000 'valid-mixed-case-q 0)
@@ -542,7 +562,14 @@
     (spawn (lambda () (recv-timeout ms) (send me 'r12-slept)) nil)
     (recv-match ('r12-slept t) ((:after (fx+ ms 5000)) nil))))
 
-;; Raw TLS server that replies either with slow 1-byte records ('slowloris) or trailing garbage ('trailing).
+;; Send each byte of s in its own 1-byte encrypted TLS record to exercise partial-header & multi-chunk reassembly.
+(def- send-byte-by-byte ((conn tls/TLSConnection) (s str) (i i64) (n i64)) -> (? tls/TLSConnection) !io
+  (if (fx>= i n)
+    conn
+    (let ((c2 (tls/acr-tls-write conn (sub s i (fx+ i 1)))))
+      (if (null c2) nil (send-byte-by-byte c2 s (fx+ i 1) n)))))
+
+;; Raw TLS server that replies with 'slowloris, 'trailing, or 'split-1b (1-byte records across header+body).
 (def- raw-tls-adversary ((lfd i64) (cert-der str) (seed str) (mode sym) (parent pid)) -> bool (!io !fs-ro !actors)
   (let ((conn (tls/acr-tls-accept lfd cert-der seed 5000)))
     (if (null conn)
@@ -551,20 +578,28 @@
         (if (or (null rd) (eq (cdr rd) 'eof))
           (progn (tls/acr-tls-close conn) (send parent (list 'adv-done mode nil)) nil)
           (let ((c1 (car rd)))
-            (if (eq mode 'trailing)
-              (let* ((valid-reply (cat (u32-be 2) "OK"))
-                     (c2 (tls/acr-tls-write c1 (cat valid-reply "EXTRA"))))
-                (if (not (null c2)) (tls/acr-tls-close c2) nil)
-                (send parent (list 'adv-done mode t))
-                t)
-              ;; slowloris: advertise a 10-byte payload, drip 1 byte every 70ms (exceeds 180ms total budget).
-              (let ((c2 (tls/acr-tls-write c1 (u32-be 10))))
-                (if (null c2)
-                  (progn (send parent (list 'adv-done mode t)) t)
-                  (let ((fin (drip-bytes c2 10 70)))
-                    (if (not (null fin)) (tls/acr-tls-close fin) nil)
-                    (send parent (list 'adv-done mode t))
-                    t))))))))))
+            (cond
+              ((eq mode 'trailing)
+               (let* ((valid-reply (cat (u32-be 2) "OK"))
+                      (c2 (tls/acr-tls-write c1 (cat valid-reply "EXTRA"))))
+                 (if (not (null c2)) (tls/acr-tls-close c2) nil)
+                 (send parent (list 'adv-done mode t))
+                 t))
+              ((eq mode 'split-1b)
+               (let* ((frame (cat (u32-be 5) "SPLIT"))
+                      (c2 (send-byte-by-byte c1 frame 0 (len frame))))
+                 (if (not (null c2)) (tls/acr-tls-close c2) nil)
+                 (send parent (list 'adv-done mode t))
+                 t))
+              (t
+               ;; slowloris: advertise a 10-byte payload, drip 1 byte every 70ms (exceeds 180ms total budget).
+               (let ((c2 (tls/acr-tls-write c1 (u32-be 10))))
+                 (if (null c2)
+                   (progn (send parent (list 'adv-done mode t)) t)
+                   (let ((fin (drip-bytes c2 10 70)))
+                     (if (not (null fin)) (tls/acr-tls-close fin) nil)
+                     (send parent (list 'adv-done mode t))
+                     t)))))))))))
 
 ;; Drip rem 1-byte encrypted TLS records spaced by delay-ms until peer closes or rem reaches 0.
 (def- drip-bytes ((conn tls/TLSConnection) (rem i64) (delay-ms i64)) -> (? tls/TLSConnection) (!io !actors)
@@ -611,7 +646,24 @@
        (cluster-echo-worker))
       (t (cluster-echo-worker)))))
 
-;; Child Node 2 helper: connects to Node 1, registers named worker, then exits on command.
+;; Child Node 2 command loop supporting repeated cluster-connect and clean shutdown.
+(def- peer2-cmd-loop ((c2 cluster/ClusterNode) (p1 i64) (reg1-lid i64) (w pid)) -> i64 (!net !actors !dyn)
+  (let ((m (recv-timeout 15000)))
+    (if (null m)
+      (progn (send w 'quit) (cluster/cluster-stop c2) 2)
+      (let ((cmd (cdr m)))
+        (cond
+          ((eq cmd 'peer2-exit)
+           (send w 'quit)
+           (cluster/cluster-stop c2)
+           0)
+          ((and (pairp cmd) (eq (car cmd) 'peer2-reconnect) (pairp (cdr cmd)))
+           (let ((ok (cluster/cluster-connect c2 1 "127.0.0.1" p1 (make-pid 1 reg1-lid))))
+             (send (car (cdr cmd)) (list 'peer2-reconn-res ok))
+             (peer2-cmd-loop c2 p1 reg1-lid w)))
+          (t (peer2-cmd-loop c2 p1 reg1-lid w)))))))
+
+;; Child Node 2 helper: connects to Node 1, registers named worker, handles repeat-connect and exit commands.
 (def- run-peer2 ((p1 i64) (p2 i64) (reg1-lid i64) (svc-name str)) -> i64 (!io !net !actors !try !dyn)
   (let* ((c2p (cluster-start-retry 2 p2 16))
          (c2 (car c2p))
@@ -620,10 +672,7 @@
          (w (spawn cluster-echo-worker nil))
          (_r (assert-ok "peer2-register" (cluster/cluster-register c2 svc-name w))))
     (send (make-pid 1 1) (list 'peer2-up svc-name w (self)))
-    (let ((done (recv-match ('peer2-exit t) ((:after 15000) nil))))
-      (send w 'quit)
-      (cluster/cluster-stop c2)
-      (if done 0 2))))
+    (peer2-cmd-loop c2 p1 reg1-lid w)))
 
 ;; Execute Phase 3: TLS framing, accept-loop DoS survival, registry resilience & stale-peer reconnection.
 (def- test-phase3-cluster ((exe str)) -> bool (!io !fs-ro !net !exec !actors !try !dyn)
@@ -643,33 +692,62 @@
         (assert-raises "tls-listen-bad-port"
           (lambda () (cluster/cluster-tls-listen 70000 cert-der seed (lambda ((s str)) s))))
 
-        ;; 3B. tls-accept-loop survives 15 rapid garbage TCP probes and still serves small/empty/multi-record RPCs
+        ;; 3B. tls-accept-loop survives 15 rapid garbage TCP probes, an idle TCP client never blocks
+        ;;     new pinned TLS clients (<500ms x64) or cluster-tls-stop (<500ms), and small/empty/multi-record RPCs work
         (let* ((srv (cluster/cluster-tls-listen 0 cert-der seed (lambda ((req str)) -> str (cat "R12:" req))))
                (tport (cluster/cluster-tls-port srv)))
           (assert-ok "tls-garbage-probes-sent" (send-garbage-probes tport 15))
-          (let ((conn (cluster/cluster-tls-connect-pinned "127.0.0.1" tport pub 5000)))
-            (if (null conn)
-              (progn (cluster/cluster-tls-stop srv) (error "t_r12: tls server died after garbage probes"))
-              (let ((r1 (cluster/cluster-tls-send conn "hello" 5000)))
-                (if (null r1)
-                  (progn (cluster/cluster-tls-stop srv) (error "t_r12: tls rpc1 failed"))
-                  (progn
-                    (assert-ok "tls-rpc-small" (equal (cdr r1) "R12:hello"))
-                    (let ((r2 (cluster/cluster-tls-send (car r1) "" 5000)))
-                      (if (null r2)
-                        (progn (cluster/cluster-tls-stop srv) (error "t_r12: tls rpc2 failed"))
-                        (progn
-                          (assert-ok "tls-rpc-empty" (equal (cdr r2) "R12:"))
-                          (let* ((big (cat (dbl-str "ABCD" 13) "Z"))
-                                 (r3 (cluster/cluster-tls-send (car r2) big 10000)))
-                            (if (null r3)
-                              (progn (cluster/cluster-tls-stop srv) (error "t_r12: tls rpc3 failed"))
-                              (progn
-                                (assert-ok "tls-rpc-multirecord" (equal (cdr r3) (cat "R12:" big)))
-                                (cluster/cluster-tls-close (car r3))))))))))
-                (cluster/cluster-tls-stop srv)))))
+          ;; Open an idle raw TCP socket (sends 0 bytes, stays open during real TLS RPC AND cluster-tls-stop!)
+          (let ((idle-fd (net/acr-tcp-connect-opt "127.0.0.1" tport 2000)))
+            (assert-ok "tls-idle-tcp-connected" (not (null idle-fd)))
+            (recv-timeout 25)
+            (let* ((t-conn0 (sys-time-ns))
+                   (conn (cluster/cluster-tls-connect-pinned "127.0.0.1" tport pub 5000)))
+              (if (null conn)
+                (progn
+                  (if (not (null idle-fd)) (net/acr-tcp-close idle-fd) nil)
+                  (cluster/cluster-tls-stop srv)
+                  (error "t_r12: tls server blocked or died after idle/garbage clients"))
+                (let ((r1 (cluster/cluster-tls-send conn "hello" 5000))
+                      (conn-ms (fx/ (fx- (sys-time-ns) t-conn0) 1000000)))
+                  (if (null r1)
+                    (progn
+                      (if (not (null idle-fd)) (net/acr-tcp-close idle-fd) nil)
+                      (cluster/cluster-tls-stop srv)
+                      (error "t_r12: tls rpc1 failed"))
+                    (progn
+                      (assert-ok (cat "tls-unblocked-by-idle-ms=" (str conn-ms)) (fx< conn-ms 1500))
+                      (assert-ok "tls-rpc-small" (equal (cdr r1) "R12:hello"))
+                      (let ((r2 (cluster/cluster-tls-send (car r1) "" 5000)))
+                        (if (null r2)
+                          (progn
+                            (if (not (null idle-fd)) (net/acr-tcp-close idle-fd) nil)
+                            (cluster/cluster-tls-stop srv)
+                            (error "t_r12: tls rpc2 failed"))
+                          (progn
+                            (assert-ok "tls-rpc-empty" (equal (cdr r2) "R12:"))
+                            (let* ((big (cat (dbl-str "ABCD" 13) "Z"))
+                                   (r3 (cluster/cluster-tls-send (car r2) big 10000)))
+                              (if (null r3)
+                                (progn
+                                  (if (not (null idle-fd)) (net/acr-tcp-close idle-fd) nil)
+                                  (cluster/cluster-tls-stop srv)
+                                  (error "t_r12: tls rpc3 failed"))
+                                (progn
+                                  (assert-ok "tls-rpc-multirecord" (equal (cdr r3) (cat "R12:" big)))
+                                  (cluster/cluster-tls-close (car r3))))))))))
+                  ;; Stop listener WHILE idle-fd is STILL open: cluster-tls-stop must finish promptly (<500ms)!
+                  (let* ((t-stop0 (sys-time-ns))
+                         (st-ok (cluster/cluster-tls-stop srv))
+                         (stop-ms (fx/ (fx- (sys-time-ns) t-stop0) 1000000))
+                         (post-conn (net/acr-tcp-connect-opt "127.0.0.1" tport 300)))
+                    (if (not (null idle-fd)) (net/acr-tcp-close idle-fd) nil)
+                    (if (not (null post-conn)) (net/acr-tcp-close post-conn) nil)
+                    (assert-ok "tls-stop-returned-true" st-ok)
+                    (assert-ok (cat "tls-stop-prompt-with-idle-ms=" (str stop-ms)) (fx< stop-ms 500))
+                    (assert-ok "tls-port-closed-after-stop" (null post-conn))))))))
 
-        ;; 3C. Trailing unsolicited bytes rejected & Slow-Loris cumulative deadline enforced
+        ;; 3C. Trailing unsolicited bytes, combined >64 empty records, & Slow-Loris cumulative deadline
         (let ((lp (net/acr-tcp-listen-opt 0)))
           (if (null lp)
             (error "t_r12: raw tls listen failed")
@@ -683,6 +761,16 @@
                   (assert-ok "tls-reject-trailing-bytes" (null (cluster/cluster-tls-send ct "hi" 5000)))))
               (assert-ok "adv-trailing-done"
                 (recv-match ((list 'adv-done 'trailing ok) ok) ((:after 5000) nil)))
+              ;; 1-byte-per-record split header+body reassembly exercises partial-header + rem-empty handoff
+              (spawn (lambda () (raw-tls-adversary lfd cert-der seed 'split-1b me)) nil)
+              (let ((ce (cluster/cluster-tls-connect-pinned "127.0.0.1" lport pub 5000)))
+                (if (null ce)
+                  (progn (net/acr-tcp-close lfd) (error "t_r12: split-1b connect failed"))
+                  (let ((rs (cluster/cluster-tls-send ce "sp" 5000)))
+                    (assert-ok "tls-split-1b-ok" (and (not (null rs)) (equal (cdr rs) "SPLIT")))
+                    (if (not (null rs)) (cluster/cluster-tls-close (car rs)) nil))))
+              (assert-ok "adv-split-1b-done"
+                (recv-match ((list 'adv-done 'split-1b ok) ok) ((:after 5000) nil)))
               ;; Slow-Loris scenario: 180ms total budget vs 10 x 70ms = 700ms drip
               (spawn (lambda () (raw-tls-adversary lfd cert-der seed 'slowloris me)) nil)
               (let ((cs (cluster/cluster-tls-connect-pinned "127.0.0.1" lport pub 5000)))
@@ -697,7 +785,8 @@
                 (recv-match ((list 'adv-done 'slowloris ok) ok) ((:after 5000) nil)))
               (net/acr-tcp-close lfd))))
 
-        ;; 3D. Cluster registry malformed-message survival, self-connect rejection, and stale-peer reconnect
+        ;; 3D. Cluster registry malformed-message / BigInt / improper-alist survival,
+        ;;     repeated cluster-connect (0 :noconnection), forged peer-hello rejection, and stale-peer reconnect
         (let* ((base (fx+ 29000 (fxand (fxshr (sys-time-ns) 8) 1023)))
                (c1p (cluster-start-retry 1 base 16))
                (c1 (car c1p))
@@ -705,33 +794,43 @@
                (reg1 (cluster/cluster-reg-pid c1))
                (reg1-lid (find-local-id 1 reg1 1 64))
                (pfx (self-exec-prefix exe))
-               (cookie "acr_r12_cluster_cookie_0123456789abcdef"))
+               (cookie "acr_r12_cluster_cookie_0123456789abcdef")
+               (huge-id (* 1000000000000000 100000000)))
           (assert-ok "reg1-lid-ok" (fx> reg1-lid 0))
-          ;; Send malformed messages directly to reg1: must NOT crash registry actor!
+          ;; Send malformed messages, improper alist tails, and BigInt node/port/ref values directly to reg1!
           (send reg1 'garbage-atom)
           (send reg1 (list 'cmd-register))
           (send reg1 (list 'cmd-register me 123 'not-a-pid))
           (send reg1 (list 'cmd-whereis me))
           (send reg1 (list 'peer-hello 2))
           (send reg1 (list 'peer-hello 1 "127.0.0.1" p1 reg1 nil me))
+          (send reg1 (list 'peer-hello 2 "127.0.0.1" 0 reg1 (cons (list "x" me) 5) me))
+          (send reg1 (list 'peer-hello 99 "127.0.0.1" p1 (make-pid 99 1) (list (list "self-hijack" me)) me))
+          (send reg1 (list 'peer-hello huge-id "127.0.0.1" 12345 reg1 nil me))
+          (send reg1 (list 'peer-hello 2 "127.0.0.1" huge-id reg1 nil me))
           (send reg1 (list 'peer-hello-ack 2))
+          (send reg1 (list 'peer-hello-ack 2 reg1 (cons 1 2) me))
+          (send reg1 (list 'peer-hello-ack huge-id reg1 nil me))
+          (send reg1 (list 'cmd-add-peer me huge-id "127.0.0.1" 12345 reg1))
           (send reg1 (list 'peer-reg 999 "not-a-pid"))
           (send reg1 (list 'peer-unreg))
           (send reg1 (list ':DOWN))
+          (send reg1 (list ':DOWN huge-id me 'error))
           (send reg1 (list 'down))
-          ;; Self-connect must return nil cleanly
+          ;; Self-connect & bad port must return nil cleanly
           (assert-ok "cluster-reject-self-connect"
             (null (cluster/cluster-connect c1 1 "127.0.0.1" p1 reg1)))
           (assert-ok "cluster-reject-bad-port"
             (null (cluster/cluster-connect c1 2 "127.0.0.1" 0 reg1)))
-          ;; Registry still alive and functional after malformed traffic!
+          ;; Registry still alive and unpoisoned after all malformed/BigInt/improper-alist traffic!
+          (assert-ok "reg-no-self-hijack" (null (cluster/cluster-whereis c1 "self-hijack")))
           (let ((loc (spawn cluster-echo-worker nil)))
             (assert-ok "reg-alive-register" (cluster/cluster-register c1 "local-ok" loc))
             (assert-ok "reg-alive-whereis" (equal (cluster/cluster-whereis c1 "local-ok") loc))
             (assert-ok "reg-alive-unreg" (cluster/cluster-unregister c1 "local-ok"))
             (send loc 'quit))
-          ;; Stale-peer reconnect: spawn Node 2 incarnation #1, then immediately spawn Node 2 incarnation #2
-          ;; on a new port while incarnation #1 exits (even if stale peer entry still exists on Node 1!).
+          ;; Live peer tests: repeated cluster-connect (0 :noconnection), forged peer-hello hijack rejection,
+          ;; and genuine stale-peer reconnect after incarnation #1 exits!
           (let* ((cmd-a (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" cookie) "ALIEN_ACR_WORKERS=1")
                           (append pfx (list "--peer2" (str p1) (str (fx+ p1 1)) (str reg1-lid) "svc-inc1"))))
                  (ha (proc-spawn cmd-a))
@@ -740,10 +839,29 @@
                            ((:after 15000) nil))))
             (if (null info-a)
               (error "t_r12: peer2 incarnation 1 failed to start")
-              (let ((wa (at info-a 0))
-                    (pa (at info-a 1)))
-                (assert-ok "peer2-inc1-visible" (wait-whereis-eq c1 "svc-inc1" wa 80))
-                ;; Stop incarnation 1 and immediately launch incarnation 2 on a different port with same node-id 2!
+              (let* ((wa (at info-a 0))
+                     (pa (at info-a 1))
+                     (_v1 (assert-ok "peer2-inc1-visible" (wait-whereis-eq c1 "svc-inc1" wa 80)))
+                     (ref-live (monitor wa)))
+                (assert-ok "live-mon-ref-pos" (and (numberp ref-live) (fx> ref-live 0)))
+                ;; 1. Repeated cluster-connect from live Node 2 must succeed with ZERO :noconnection!
+                (send pa (list 'peer2-reconnect me))
+                (assert-ok "repeat-connect-ok"
+                  (recv-match ((list 'peer2-reconn-res ok) ok) ((:after 5000) nil)))
+                ;; 2. Forged peer-hello targeting live Node 2 (different fake port/reg) & forged ack MUST be rejected!
+                (send reg1 (list 'peer-hello 2 "127.0.0.1" (fx+ p1 9) (make-pid 2 999) (list (list "hijacked" me)) me))
+                (send reg1 (list 'peer-hello-ack 2 (make-pid 99 9) (list (list "ack-poison" me)) me))
+                ;; Wait 150ms and verify ref-live did NOT receive :noconnection and no poisoned name appeared!
+                (let ((spurious (recv-match
+                                  ((list ':DOWN r _p _reason) :when (fx= r ref-live) 'flushed)
+                                  ((:after 150) 'alive))))
+                  (assert-ok "repeat-and-forge-zero-noconnection" (eq spurious 'alive)))
+                (assert-ok "forged-hello-no-poison" (null (cluster/cluster-whereis c1 "hijacked")))
+                (assert-ok "forged-ack-no-poison" (null (cluster/cluster-whereis c1 "ack-poison")))
+                (send wa (list 'ping me))
+                (assert-ok "live-worker-still-responds" (recv-match ('pong t) ((:after 5000) nil)))
+                (cluster/demonitor ref-live)
+                ;; 3. Stop incarnation 1 and immediately launch incarnation 2 on a different port with same node-id 2!
                 (send pa 'peer2-exit)
                 (let* ((cmd-b (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" cookie) "ALIEN_ACR_WORKERS=1")
                                 (append pfx (list "--peer2" (str p1) (str (fx+ p1 5)) (str reg1-lid) "svc-inc2"))))
