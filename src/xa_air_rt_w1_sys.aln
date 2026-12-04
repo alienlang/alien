@@ -2647,7 +2647,8 @@
         (ret (if (and (!= rb 0) (== rb ns)) 1 0))))
 
     ;; Leave the old-gen region ring: unmap the spare region and the unused tail of the current region above the
-    ;; logical old-gen end oe (when os != 0), leaving a plain [os, oe) old-gen mapping and old-alt empty.
+    ;; logical old-gen end oe (when os != 0), zeroing the retained free tail [old-bump, te) so plain-old-gen
+    ;; callers (rt_old_alloc / rt_w2s_alloc_old_large) never observe stale words from an earlier ring cycle.
     (routine "rt_w1s_ring_leave" ((os i64) (oe i64)) -> ()
       (attrs noguard)
       (let* ((rs i64 (tc-load old-alt-start))
@@ -2659,9 +2660,12 @@
         (tc-store old-alt-end 0)
         (sys-void munmap sb rr)
         (if (!= os 0)
-          (let ((te i64 (and (+ oe 4095) -4096)))
+          (let ((te i64 (and (+ oe 4095) -4096))
+                (ob i64 (tc-load old-bump)))
             (if (u< te (+ os rr))
-              (sys-void munmap te (- (+ os rr) te)))))))
+              (sys-void munmap te (- (+ os rr) te)))
+            (if (and (u>= ob os) (u< ob te))
+              (memset (i64->ptr ob) (trunc i8 0) (- te ob)))))))
 
     (routine "rt_gc_grow_for" ((nbytes i64)) -> ()
       (attrs noguard)
@@ -3335,6 +3339,7 @@
              (pp ptr (i64->ptr p)))
         (store i64 pp 0 (or (shl totb 8) 16))
         (store i64 pp 8 nbytes)
+        (store i64 pp (- totb 8) 0)
         (store i8 pp (+ 16 nbytes) (trunc i8 0))
         (ret (i64->val (or p 2)))))
 

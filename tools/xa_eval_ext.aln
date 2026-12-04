@@ -5298,12 +5298,12 @@
     ((xae-has-nan-p (get m (car ks))) t)
     (t (xae-host-map-vals-have-nan-p m (cdr ks)))))
 
-;; Looks up non-NaN key k in a host map m with raw-struct-vs-vec structural key parity, returning default on miss.
+;; Looks up key k in a host map m, probing the host map first for AOT depth-error parity before raw-struct fallback.
 (def xae-host-map-get-eq ((m map) k default (plain bool))
   (let ((hit (get-or m k xae-unbound-sentinel)))
     (cond
       ((not (eq hit xae-unbound-sentinel)) hit)
-      (plain default)
+      ((or plain (xae-has-nan-p k)) default)
       ((xae-raw-struct-p k)
        (let ((h2 (get-or m (xae-raw-struct-inner k) xae-unbound-sentinel)))
          (if (not (eq h2 xae-unbound-sentinel))
@@ -5314,11 +5314,9 @@
          (if found (get m (cdr found)) default)))
       (t default))))
 
-;; Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec and IEEE NaN key parity.
+;; Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec, IEEE NaN, and AOT depth-error parity.
 (def xae-map-get-eq (m k default (plain bool))
-  (if (xae-has-nan-p k)
-    default
-    (xae-host-map-get-eq (if (xae-nan-map-p m) (xae-nan-map-base m) m) k default plain)))
+  (xae-host-map-get-eq (if (xae-nan-map-p m) (xae-nan-map-base m) m) k default plain))
 
 ;; Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs).
 (def xae-map-has-eq (m k (plain bool)) -> bool
@@ -5354,33 +5352,31 @@
      (xae-make-nan-map (xae-host-map-put-eq m k v plain) nil))
     (t (xae-host-map-put-eq m k v plain))))
 
-;; Removes any key structurally equal to non-NaN key k from host map m.
+;; Removes any key structurally equal to key k from host map m, probing the host map first for AOT depth-error parity.
 (def xae-host-map-del-eq ((m map) k (plain bool)) -> map
-  (cond
-    ((or plain (not (or (pairp k) (vecp k) (mapp k)))) (del m k))
-    ((has m k) (del m k))
-    ((xae-raw-struct-p k)
-     (let ((iv (xae-raw-struct-inner k)))
-       (if (has m iv) (del m iv) m)))
-    ((or (vecp k) (pairp k) (mapp k))
-     (let ((found (xae-map-find-eq-key m k (map-keys m))))
-       (if found (del m (cdr found)) m)))
-    (t m)))
+  (let ((nm (del m k)))
+    (cond
+      ((not (eq nm m)) nm)
+      ((or plain (not (or (pairp k) (vecp k) (mapp k))) (xae-has-nan-p k)) m)
+      ((xae-raw-struct-p k)
+       (let ((iv (xae-raw-struct-inner k)))
+         (if (has m iv) (del m iv) m)))
+      (t
+       (let ((found (xae-map-find-eq-key m k (map-keys m))))
+         (if found (del m (cdr found)) m))))))
 
 ;; Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain.
 (def xae-map-del-eq (m k (plain bool))
-  (cond
-    ((xae-has-nan-p k) m)
-    ((xae-nan-map-p m)
-     (let* ((base (xae-nan-map-base m))
-            (entries (xae-nan-map-entries m))
-            (nbase (xae-host-map-del-eq base k plain)))
-       (cond
-         ((eq nbase base) m)
-         ((or (not (null entries)) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
-          (xae-make-nan-map nbase entries))
-         (t nbase))))
-    (t (xae-host-map-del-eq m k plain))))
+  (if (xae-nan-map-p m)
+    (let* ((base (xae-nan-map-base m))
+           (entries (xae-nan-map-entries m))
+           (nbase (xae-host-map-del-eq base k plain)))
+      (cond
+        ((eq nbase base) m)
+        ((or (not (null entries)) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
+         (xae-make-nan-map nbase entries))
+        (t nbase)))
+    (xae-host-map-del-eq m k plain)))
 
 ;; Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key.
 (def xae-push-eq-map ((ma map) (mb map) (ks (list any)) (nd i64) (stk (list any)) (plain bool))
@@ -5873,12 +5869,20 @@
 ;; Deletes a key, retaining NaN-key behavior and raw-key equivalence when applicable.
 (def- xae-b-map-del (args (genv vec))
   (xae-arity2 args "map-del")
-  (xae-map-del-eq (xae-expect-map (car args) "map-del") (cadr args) (xae-genv-plain-maps-p genv)))
+  (let ((m (xae-expect-map (car args) "map-del"))
+        (k (cadr args)))
+    (if (and (not (xae-nan-map-p m)) (xae-genv-plain-maps-p genv))
+      (del m k)
+      (xae-map-del-eq m k (xae-genv-plain-maps-p genv)))))
 
 ;; Distinguishes a stored nil from a missing key in either map representation.
 (def- xae-b-map-has (args (genv vec)) -> bool
   (xae-arity2 args "map-has")
-  (xae-map-has-eq (xae-expect-map (car args) "map-has") (cadr args) (xae-genv-plain-maps-p genv)))
+  (let ((m (xae-expect-map (car args) "map-has"))
+        (k (cadr args)))
+    (if (and (not (xae-nan-map-p m)) (xae-genv-plain-maps-p genv))
+      (has m k)
+      (xae-map-has-eq m k (xae-genv-plain-maps-p genv)))))
 (xae-def-b xae-b-map-len "map-len" xae-map-len-val map)
 ;; Tests whether a key value contains any nested raw-struct wrapper (DAG-safe via an eq-identity table).
 (def xae-val-has-raw-loop ((stk (list any)) (seen map)) -> bool
@@ -12394,9 +12398,11 @@
   (let ((m (car args))
         (k (cadr args))
         (default (nth 2 args)))
-    (if (not (xae-mapp m))
-      (xae-raise-nonl "map-get-or: expected map")
-      (xae-map-get-eq m k default (xae-genv-plain-maps-p genv)))))
+    (cond
+      ((not (xae-mapp m)) (xae-raise-nonl "map-get-or: expected map"))
+      ((and (not (xae-nan-map-p m)) (xae-genv-plain-maps-p genv))
+       (get-or m k default))
+      (t (xae-map-get-eq m k default (xae-genv-plain-maps-p genv))))))
 
 ;; Builtin handler for 3-arg vec-get-or supporting negative indices and returning default when out of bounds.
 (def xae-b-vec-get-or (args genv)

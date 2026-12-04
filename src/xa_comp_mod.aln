@@ -7807,6 +7807,73 @@
     (xa-air-attach-prof-fids-loop (cdr funcs) funs top-fn
       (cons (xa-air-attach-prof-fid-one (car funcs) funs top-fn) acc))))
 
+;; Pre-intern a single AIR value operand (symbol, string, or non-fixnum BigInt, plus nested `blk-ref`/`sw-arm` args) into `mod`.
+(def xa-air-preintern-val-op (op mod)
+  (if (not (pairp op))
+    mod
+    (let ((tag (car op)))
+      (cond
+        ((eq tag 'imm-sym)
+         (let ((low (string-downcase (str (nth 1 op)))))
+           (if (equal low "t") mod (cdr (xa-cmod-intern-sym low mod)))))
+        ((eq tag 'imm-str)
+         (let ((s (nth 1 op)))
+           (if (and (stringp s) (fx> (len s) 0)) (cdr (xa-cmod-intern-str s mod)) mod)))
+        ((eq tag 'imm-i)
+         (let ((n (nth 1 op)))
+           (if (and (numberp n) (not (xa-fixnum-fits n))) (cdr (xa-cmod-intern-big (number-to-string n) mod)) mod)))
+        ((eq tag 'blk-ref) (xa-air-preintern-val-ops (nth 2 op) mod))
+        ((eq tag 'sw-arm)
+         (let ((br (nth 2 op)))
+           (if (and (pairp br) (eq (car br) 'blk-ref)) (xa-air-preintern-val-ops (nth 2 br) mod) mod)))
+        (t mod)))))
+
+;; Pre-intern value operands from an AIR operand list into `mod` before parallel workers fork.
+(def xa-air-preintern-val-ops (ops mod)
+  (if (null ops)
+    mod
+    (xa-air-preintern-val-ops (cdr ops) (xa-air-preintern-val-op (car ops) mod))))
+
+;; Select only value-position operands of an AIR instruction or terminator (skipping non-value callee/global/kind symbols).
+(def xa-air-preintern-op-val-args (op args)
+  (cond
+    ((or (equal op "h.const") (equal op "l.const") (equal op "l.mov") (equal op "ret")
+         (equal op "h.eq") (equal op "h.neq") (equal op "h.list.cons") (equal op "h.vec.new")
+         (equal op "h.map.get") (equal op "h.map.put") (equal op "h.map.has") (equal op "h.map.del")
+         (equal op "h.map.put.reuse") (equal op "jump") (equal op "br") (equal op "switch") (equal op "h.case"))
+     args)
+    ((or (equal op "call") (equal op "call.u") (equal op "call.rt")
+         (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt")
+         (equal op "h.clo.new") (equal op "h.global.set"))
+     (if (pairp args) (cdr args) nil))
+    (t nil)))
+
+;; Pre-intern direct constant operands across a block's instruction vector into `mod`.
+(def xa-air-preintern-insts (insts i n mod)
+  (if (fx>= i n)
+    mod
+    (let* ((ins (vec-ref insts i))
+           (vargs (xa-air-preintern-op-val-args (xa-air-inst-op ins) (xa-air-inst-args ins))))
+      (xa-air-preintern-insts insts (fx+ i 1) n (if (null vargs) mod (xa-air-preintern-val-ops vargs mod))))))
+
+;; Pre-intern direct constant operands across a function's basic blocks into `mod`.
+(def xa-air-preintern-blks (blks i n mod)
+  (if (fx>= i n)
+    mod
+    (let* ((blk (vec-ref blks i))
+           (insts (xa-air-blk-insts blk))
+           (mod1 (xa-air-preintern-insts insts 0 (vec-len insts) mod))
+           (term (xa-air-blk-term blk))
+           (targs (if (null term) nil (xa-air-preintern-op-val-args (xa-air-term-op term) (xa-air-term-args term)))))
+      (xa-air-preintern-blks blks (fx+ i 1) n (if (null targs) mod1 (xa-air-preintern-val-ops targs mod1))))))
+
+;; Pre-intern direct symbol, string, and BigInt immediate operands across `fns` so parallel workers share one canonical label.
+(def xa-air-preintern-fns (fns mod)
+  (if (null fns)
+    mod
+    (let ((blks (xa-air-fn-blocks (car fns))))
+      (xa-air-preintern-fns (cdr fns) (xa-air-preintern-blks blks 0 (vec-len blks) mod)))))
+
 ;; Pre-intern AIR module strings, symbols, and bignums into `cmod` before parallel x86-64 codegen workers fork.
 (def xa-air-preintern-data-loop (items mod)
   (if (null items)
@@ -8187,7 +8254,7 @@
 (def xa-air-par-compile-fns (funcs mod-data fn-lbl-map data-map cmod fast-ra-p sst0)
   (let ((n-air-fns (xa-list-len funcs)))
     (if (and (>= n-air-fns 48) (null (xa-cmod-sandbox-p cmod)))
-      (let* ((cmodp (xa-air-preintern-data-loop mod-data cmod))
+      (let* ((cmodp (xa-air-preintern-fns funcs (xa-air-preintern-data-loop mod-data cmod)))
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
              (nworkers 8)
              (id0 (xa-cmod-xcmid cmodp))
@@ -12137,7 +12204,7 @@
          (cmod0b (xa-air-emit-lam-clos hfuncs fn-lbl-map top-fn cmod0))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (data-kinds (xa-air-h2l-build-data-kinds mod-data (map)))
-         (cmodp (xa-air-preintern-data-loop mod-data cmod0b))
+         (cmodp (xa-air-preintern-fns hfuncs (xa-air-preintern-data-loop mod-data cmod0b)))
          (f-sp (xa-air-split-top-fn hfuncs top-fn (xa-cmod-xcmfuns cmodp) nil nil))
          (u-hfns (car f-sp))
          (top-hfns (cdr f-sp))
