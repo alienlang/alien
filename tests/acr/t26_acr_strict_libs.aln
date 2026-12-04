@@ -26,7 +26,7 @@
     (http/acr-http-response 200 (map "x-route" "api") (cat "api:" (get req ':path)))))
 
 ;; Chunked streaming handler writing three chunks.
-(def- (handle-stream v w) ((req (map sym v))) -> (map sym w) !io
+(def- (handle-stream v w) ((req (map sym v))) -> (map sym w) (!io !actors)
   (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
     (http/acr-http-stream-chunk st "a")
     (http/acr-http-stream-chunk st "bb")

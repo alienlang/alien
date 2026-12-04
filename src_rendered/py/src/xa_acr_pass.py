@@ -75,6 +75,8 @@ def xa_acr_p_rewrite_link_hook_allowlist(nm):
         return "rt_acr_trap_exit"
     elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_exit_signal")):
         return "rt_acr_exit_signal"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_demonitor")):
+        return "rt_acr_demonitor"
     elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_listen")):
         return "rt_acr_tcp_listen"
     elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_accept")):

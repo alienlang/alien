@@ -1,0 +1,67 @@
+;;; tests/acr/t_hunt2b_tls_san_ipv6_dns.aln -- Digit-leading DNS wildcards and IPv6 iPAddress SAN support
+
+(import acr_tls :as tls)
+
+;; Abort with a diagnostic message when ok is false.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_hunt2b_tls_san_ipv6_dns FAIL: " label))))
+
+;; Read OpenSSL's ephemeral listening port announcement.
+(def- server-port ((proc i64) (remaining i64)) -> i64 !exec
+  (if (fx= remaining 0)
+    (error "t_hunt2b_tls_san_ipv6_dns FAIL: OpenSSL readiness timeout")
+    (let ((line (proc-read-line proc))
+          (prefix "ACCEPT 127.0.0.1:"))
+      (cond
+        ((null line) (error "t_hunt2b_tls_san_ipv6_dns FAIL: OpenSSL exited"))
+        ((fx= (string-find line prefix 0) 0) (int (sub line (len prefix) (len line))))
+        (t (server-port proc (fx- remaining 1)))))))
+
+;; Run one OpenSSL server and return whether acr-tls-connect-ca succeeds for sni.
+(def- connect-s ((dir str) (sni str)) -> bool (!io !fs-ro !exec)
+  (let* ((args (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_server"
+                 "-accept" "127.0.0.1:0"
+                 "-cert" (cat dir "/leaf.pem") "-key" (cat dir "/leaf.key")
+                 "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256" "-naccept" "1" "-www"))
+         (srv (proc-spawn args))
+         (port (server-port srv 12))
+         (conn (tls/acr-tls-connect-ca "127.0.0.1" port sni (cat dir "/root.pem"))))
+    (if (not (null conn)) (tls/acr-tls-close conn) nil)
+    (proc-wait srv)
+    (not (null conn))))
+
+;; Verify RFC 1123 digit-leading wildcards and IPv6 iPAddress SAN verification against OpenSSL.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (assert-ok "digit-leading DNS wildcard 1password.example.com"
+    (tls/acr-tls-hostname-match "1password.example.com" (list "*.example.com") "" t))
+  (assert-ok "digit-leading DNS wildcard 0.pool.ntp.org"
+    (tls/acr-tls-hostname-match "0.pool.ntp.org" (list "*.pool.ntp.org") "" t))
+  (assert-ok "IPv4 literal still rejected by wildcard"
+    (not (tls/acr-tls-hostname-match "127.0.0.1" (list "*.0.0.1") "" t)))
+  (assert-ok "IPv6 literal rejected by wildcard"
+    (not (tls/acr-tls-hostname-match "::1" (list "*:1") "" t)))
+  (let ((avail (sys-exec (list "/bin/sh" "-c"
+                  "test -x /usr/bin/openssl && test -x /usr/bin/timeout && test -x /usr/bin/mktemp") "")))
+    (if (not (fx= (car avail) 0))
+      (print "[SKIP] t_hunt2b_tls_san_ipv6_dns OpenSSL check: openssl/timeout/mktemp not found")
+      (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/acr-tls-ipv6.XXXXXXXX") ""))
+             (line (nth 1 mk))
+             (dir (sub line 0 (fx- (len line) 1)))
+             (cmd (cat "set -e; "
+                    "openssl ecparam -name prime256v1 -genkey -noout -out " dir "/root.key; "
+                    "openssl req -new -x509 -key " dir "/root.key -out " dir "/root.pem -days 5 -sha256"
+                    " -subj /CN=IPv6-Root -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign; "
+                    "openssl ecparam -name prime256v1 -genkey -noout -out " dir "/leaf.key; "
+                    "openssl req -new -key " dir "/leaf.key -out " dir "/leaf.csr -subj /CN=ipv6-leaf; "
+                    "printf 'subjectAltName=IP:127.0.0.1,IP:::1,IP:2001:db8::1\\nbasicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature\\n' > " dir "/leaf.ext; "
+                    "openssl x509 -req -in " dir "/leaf.csr -CA " dir "/root.pem -CAkey " dir "/root.key"
+                    " -CAcreateserial -out " dir "/leaf.pem -days 2 -sha256 -extfile " dir "/leaf.ext")))
+        (assert-ok "generate IPv6 SAN cert" (fx= (car (sys-exec (list "/bin/sh" "-c" cmd) "")) 0))
+        (assert-ok "IPv4 SAN 127.0.0.1" (connect-s dir "127.0.0.1"))
+        (assert-ok "IPv6 SAN ::1" (connect-s dir "::1"))
+        (assert-ok "IPv6 SAN expanded 0:0:0:0:0:0:0:1" (connect-s dir "0:0:0:0:0:0:0:1"))
+        (assert-ok "IPv6 SAN mixed-case 2001:DB8::1" (connect-s dir "2001:DB8::1"))
+        (assert-ok "IPv6 SAN mismatch ::2 rejected" (not (connect-s dir "::2")))
+        (sys-exec (list "/bin/rm" "-rf" dir) ""))))
+  (print "PASS t_hunt2b_tls_san_ipv6_dns")
+  0)
