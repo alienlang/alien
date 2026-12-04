@@ -467,7 +467,7 @@ static void dist_reduce_inplace(void *dst, const void *src, int64_t n, RtDtype d
         float *d = (float *)dst;
         const float *s = (const float *)src;
         if (red_op == 2) {
-            for (int64_t i = 0; i < n; ++i) if (s[i] > d[i] || isnan(s[i])) d[i] = s[i];
+            for (int64_t i = 0; i < n; ++i) d[i] = rt_max_f32(d[i], s[i]);
         } else {
             for (int64_t i = 0; i < n; ++i) d[i] += s[i];
         }
@@ -475,7 +475,7 @@ static void dist_reduce_inplace(void *dst, const void *src, int64_t n, RtDtype d
         double *d = (double *)dst;
         const double *s = (const double *)src;
         if (red_op == 2) {
-            for (int64_t i = 0; i < n; ++i) if (s[i] > d[i] || isnan(s[i])) d[i] = s[i];
+            for (int64_t i = 0; i < n; ++i) d[i] = rt_max_f64(d[i], s[i]);
         } else {
             for (int64_t i = 0; i < n; ++i) d[i] += s[i];
         }
@@ -495,6 +495,59 @@ static void dist_reduce_inplace(void *dst, const void *src, int64_t n, RtDtype d
         } else {
             for (int64_t i = 0; i < n; ++i) d[i] = (int64_t)((uint64_t)d[i] + (uint64_t)s[i]);
         }
+    } else if (dt == DT_F16) {
+        uint16_t *d = (uint16_t *)dst;
+        const uint16_t *s = (const uint16_t *)src;
+        if (red_op == 2) {
+            for (int64_t i = 0; i < n; ++i) {
+                d[i] = rt_f32_to_f16(rt_max_f32(rt_f16_to_f32(d[i]), rt_f16_to_f32(s[i])));
+            }
+        } else {
+            for (int64_t i = 0; i < n; ++i) {
+                float dv = rt_f16_to_f32(d[i]);
+                float sv = rt_f16_to_f32(s[i]);
+                d[i] = rt_f32_to_f16(dv + sv);
+            }
+        }
+    } else if (dt == DT_BF16) {
+        uint16_t *d = (uint16_t *)dst;
+        const uint16_t *s = (const uint16_t *)src;
+        if (red_op == 2) {
+            for (int64_t i = 0; i < n; ++i) {
+                d[i] = rt_f32_to_bf16(rt_max_f32(rt_bf16_to_f32(d[i]), rt_bf16_to_f32(s[i])));
+            }
+        } else {
+            for (int64_t i = 0; i < n; ++i) {
+                float dv = rt_bf16_to_f32(d[i]);
+                float sv = rt_bf16_to_f32(s[i]);
+                d[i] = rt_f32_to_bf16(dv + sv);
+            }
+        }
+    }
+}
+
+static void dist_lowp_to_f32(const void *src, float *dst, int64_t n, RtDtype dt) {
+    const uint16_t *s = (const uint16_t *)src;
+    if (dt == DT_F16) {
+        for (int64_t i = 0; i < n; ++i) dst[i] = rt_f16_to_f32(s[i]);
+    } else {
+        for (int64_t i = 0; i < n; ++i) dst[i] = rt_bf16_to_f32(s[i]);
+    }
+}
+
+static void dist_f32_to_lowp(const float *src, void *dst, int64_t n, RtDtype dt, int div_w) {
+    uint16_t *d = (uint16_t *)dst;
+    float denom = (div_w > 1) ? (float)div_w : 1.0f;
+    if (dt == DT_F16) {
+        for (int64_t i = 0; i < n; ++i) {
+            float v = (div_w > 1) ? (src[i] / denom) : src[i];
+            d[i] = rt_f32_to_f16(v);
+        }
+    } else {
+        for (int64_t i = 0; i < n; ++i) {
+            float v = (div_w > 1) ? (src[i] / denom) : src[i];
+            d[i] = rt_f32_to_bf16(v);
+        }
     }
 }
 
@@ -502,18 +555,30 @@ static void dist_scale_mean_inplace(void *dst, int64_t n, RtDtype dt, int W) {
     if (n <= 0 || W <= 1) return;
     if (dt == DT_F32) {
         float *d = (float *)dst;
-        float inv = 1.0f / (float)W;
-        for (int64_t i = 0; i < n; ++i) d[i] *= inv;
+        float denom = (float)W;
+        for (int64_t i = 0; i < n; ++i) d[i] /= denom;
     } else if (dt == DT_F64) {
         double *d = (double *)dst;
-        double inv = 1.0 / (double)W;
-        for (int64_t i = 0; i < n; ++i) d[i] *= inv;
+        double denom = (double)W;
+        for (int64_t i = 0; i < n; ++i) d[i] /= denom;
     } else if (dt == DT_I32) {
         int32_t *d = (int32_t *)dst;
         for (int64_t i = 0; i < n; ++i) d[i] /= (int32_t)W;
     } else if (dt == DT_I64) {
         int64_t *d = (int64_t *)dst;
         for (int64_t i = 0; i < n; ++i) d[i] /= (int64_t)W;
+    } else if (dt == DT_F16) {
+        uint16_t *d = (uint16_t *)dst;
+        float denom = (float)W;
+        for (int64_t i = 0; i < n; ++i) {
+            d[i] = rt_f32_to_f16(rt_f16_to_f32(d[i]) / denom);
+        }
+    } else if (dt == DT_BF16) {
+        uint16_t *d = (uint16_t *)dst;
+        float denom = (float)W;
+        for (int64_t i = 0; i < n; ++i) {
+            d[i] = rt_f32_to_bf16(rt_bf16_to_f32(d[i]) / denom);
+        }
     }
 }
 
@@ -676,6 +741,14 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "unknown dist backend: %s", backend);
         return false;
+    }
+    if (is_nccl && (!st || !st->is_cuda)) {
+        const char *allow_mock = getenv("ALIEN_ML_ALLOW_MOCK");
+        if (!allow_mock || strcmp(allow_mock, "1") != 0) {
+            strcpy(errcode, "ERR_NO_CUDA");
+            snprintf(errbuf, errsz, "nccl transport requires --backend cuda");
+            return false;
+        }
     }
 
     RtDistGroup *pg = &g_dist_groups[pg_id];
@@ -1075,7 +1148,9 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
         return false;
     }
     if (!pg->is_nccl &&
-        in->dtype != DT_F32 && in->dtype != DT_F64 && in->dtype != DT_I32 && in->dtype != DT_I64) {
+        in->dtype != DT_F32 && in->dtype != DT_F64 &&
+        in->dtype != DT_I32 && in->dtype != DT_I64 &&
+        in->dtype != DT_F16 && in->dtype != DT_BF16) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "unsupported dtype for allreduce");
         return false;
@@ -1139,45 +1214,99 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
     int r = pg->rank;
     if (W >= 2 && in->numel > 0) {
         int64_t max_chunk = (in->numel / (int64_t)W) + ((in->numel % (int64_t)W) ? 1 : 0);
-        size_t tmp_bytes = 0;
-        if (__builtin_mul_overflow((size_t)max_chunk, es, &tmp_bytes)) {
-            free(buf);
-            rt_free_slot_idx(st, out_slot);
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "tmp size overflow");
-            return false;
-        }
-        uint8_t *tmp = (uint8_t *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
-        if (!tmp) {
-            free(buf);
-            rt_free_slot_idx(st, out_slot);
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "tmp alloc failed");
-            return false;
-        }
-        /* Phase 1: Reduce-Scatter (W-1 steps) -> rank r holds reduced chunk r */
-        for (int s = 0; s < W - 1; ++s) {
-            int sc = (r - s - 1 + W * 2) % W;
-            int rc = (r - s - 2 + W * 2) % W;
-            int64_t ss = dist_chunk_start(in->numel, sc, W);
-            int64_t se = dist_chunk_end(in->numel, sc, W);
-            int64_t rs = dist_chunk_start(in->numel, rc, W);
-            int64_t re = dist_chunk_end(in->numel, rc, W);
-            bool timed_out = false;
-            if (!dist_ring_sendrecv(pg->send_fd, buf + (size_t)ss * es, (size_t)(se - ss) * es,
-                                    pg->recv_fd, tmp, (size_t)(re - rs) * es,
-                                    deadline, &timed_out)) {
-                pg->aborted = true;
-                free(tmp);
+        bool is_lowp = (in->dtype == DT_F16 || in->dtype == DT_BF16);
+        if (is_lowp) {
+            size_t f32_bytes = 0, tmp_bytes = 0;
+            if (__builtin_mul_overflow((size_t)in->numel, sizeof(float), &f32_bytes) ||
+                __builtin_mul_overflow((size_t)max_chunk, sizeof(float), &tmp_bytes)) {
                 free(buf);
                 rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
-                snprintf(errbuf, errsz, "allreduce phase 1 failed");
+                strcpy(errcode, "ERR_OOM");
+                snprintf(errbuf, errsz, "f32 accumulator size overflow");
                 return false;
             }
-            dist_reduce_inplace(buf + (size_t)rs * es, tmp, re - rs, in->dtype, red_op);
+            float *f32_acc = (float *)malloc(f32_bytes > 0 ? f32_bytes : 1);
+            float *tmp_f32 = (float *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
+            if (!f32_acc || !tmp_f32) {
+                free(tmp_f32);
+                free(f32_acc);
+                free(buf);
+                rt_free_slot_idx(st, out_slot);
+                strcpy(errcode, "ERR_OOM");
+                snprintf(errbuf, errsz, "f32 accumulator alloc failed");
+                return false;
+            }
+            dist_lowp_to_f32(buf, f32_acc, in->numel, in->dtype);
+            /* Phase 1: Reduce-Scatter (W-1 steps) in FP32 -> rank r holds reduced chunk r */
+            for (int s = 0; s < W - 1; ++s) {
+                int sc = (r - s - 1 + W * 2) % W;
+                int rc = (r - s - 2 + W * 2) % W;
+                int64_t ss = dist_chunk_start(in->numel, sc, W);
+                int64_t se = dist_chunk_end(in->numel, sc, W);
+                int64_t rs = dist_chunk_start(in->numel, rc, W);
+                int64_t re = dist_chunk_end(in->numel, rc, W);
+                bool timed_out = false;
+                if (!dist_ring_sendrecv(pg->send_fd, f32_acc + ss, (size_t)(se - ss) * sizeof(float),
+                                        pg->recv_fd, tmp_f32, (size_t)(re - rs) * sizeof(float),
+                                        deadline, &timed_out)) {
+                    pg->aborted = true;
+                    free(tmp_f32);
+                    free(f32_acc);
+                    free(buf);
+                    rt_free_slot_idx(st, out_slot);
+                    strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
+                    snprintf(errbuf, errsz, "allreduce phase 1 failed");
+                    return false;
+                }
+                dist_reduce_inplace(f32_acc + rs, tmp_f32, re - rs, DT_F32, red_op);
+            }
+            int64_t my_start = dist_chunk_start(in->numel, r, W);
+            int64_t my_end = dist_chunk_end(in->numel, r, W);
+            dist_f32_to_lowp(f32_acc + my_start, buf + (size_t)my_start * es,
+                             my_end - my_start, in->dtype, (red_op == 1) ? W : 1);
+            free(tmp_f32);
+            free(f32_acc);
+        } else {
+            size_t tmp_bytes = 0;
+            if (__builtin_mul_overflow((size_t)max_chunk, es, &tmp_bytes)) {
+                free(buf);
+                rt_free_slot_idx(st, out_slot);
+                strcpy(errcode, "ERR_OOM");
+                snprintf(errbuf, errsz, "tmp size overflow");
+                return false;
+            }
+            uint8_t *tmp = (uint8_t *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
+            if (!tmp) {
+                free(buf);
+                rt_free_slot_idx(st, out_slot);
+                strcpy(errcode, "ERR_OOM");
+                snprintf(errbuf, errsz, "tmp alloc failed");
+                return false;
+            }
+            /* Phase 1: Reduce-Scatter (W-1 steps) -> rank r holds reduced chunk r */
+            for (int s = 0; s < W - 1; ++s) {
+                int sc = (r - s - 1 + W * 2) % W;
+                int rc = (r - s - 2 + W * 2) % W;
+                int64_t ss = dist_chunk_start(in->numel, sc, W);
+                int64_t se = dist_chunk_end(in->numel, sc, W);
+                int64_t rs = dist_chunk_start(in->numel, rc, W);
+                int64_t re = dist_chunk_end(in->numel, rc, W);
+                bool timed_out = false;
+                if (!dist_ring_sendrecv(pg->send_fd, buf + (size_t)ss * es, (size_t)(se - ss) * es,
+                                        pg->recv_fd, tmp, (size_t)(re - rs) * es,
+                                        deadline, &timed_out)) {
+                    pg->aborted = true;
+                    free(tmp);
+                    free(buf);
+                    rt_free_slot_idx(st, out_slot);
+                    strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
+                    snprintf(errbuf, errsz, "allreduce phase 1 failed");
+                    return false;
+                }
+                dist_reduce_inplace(buf + (size_t)rs * es, tmp, re - rs, in->dtype, red_op);
+            }
+            free(tmp);
         }
-        free(tmp);
         /* Phase 2: All-Gather (W-1 steps) */
         for (int s = 0; s < W - 1; ++s) {
             int sc = (r - s + W * 2) % W;
@@ -1198,7 +1327,7 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
                 return false;
             }
         }
-        if (red_op == 1) {
+        if (red_op == 1 && !is_lowp) {
             dist_scale_mean_inplace(buf, in->numel, in->dtype, W);
         }
     }
@@ -1356,7 +1485,9 @@ static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const
         return false;
     }
     if (!pg->is_nccl &&
-        in->dtype != DT_F32 && in->dtype != DT_F64 && in->dtype != DT_I32 && in->dtype != DT_I64) {
+        in->dtype != DT_F32 && in->dtype != DT_F64 &&
+        in->dtype != DT_I32 && in->dtype != DT_I64 &&
+        in->dtype != DT_F16 && in->dtype != DT_BF16) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "unsupported dtype for reducescatter");
         return false;
@@ -1429,46 +1560,97 @@ static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const
 
     if (W >= 2 && in->numel > 0) {
         int64_t max_chunk = (in->numel / (int64_t)W) + ((in->numel % (int64_t)W) ? 1 : 0);
-        size_t tmp_bytes = 0;
-        if (__builtin_mul_overflow((size_t)max_chunk, es, &tmp_bytes)) {
-            free(buf);
-            rt_free_slot_idx(st, out_slot);
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "tmp size overflow");
-            return false;
-        }
-        uint8_t *tmp = (uint8_t *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
-        if (!tmp) {
-            free(buf);
-            rt_free_slot_idx(st, out_slot);
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "tmp alloc failed");
-            return false;
-        }
-        for (int s = 0; s < W - 1; ++s) {
-            int sc = (r - s - 1 + W * 2) % W;
-            int rc = (r - s - 2 + W * 2) % W;
-            int64_t ss = dist_chunk_start(in->numel, sc, W);
-            int64_t se = dist_chunk_end(in->numel, sc, W);
-            int64_t rs = dist_chunk_start(in->numel, rc, W);
-            int64_t re = dist_chunk_end(in->numel, rc, W);
-            bool timed_out = false;
-            if (!dist_ring_sendrecv(pg->send_fd, buf + (size_t)ss * es, (size_t)(se - ss) * es,
-                                    pg->recv_fd, tmp, (size_t)(re - rs) * es,
-                                    deadline, &timed_out)) {
-                pg->aborted = true;
-                free(tmp);
+        bool is_lowp = (in->dtype == DT_F16 || in->dtype == DT_BF16);
+        if (is_lowp) {
+            size_t f32_bytes = 0, tmp_bytes = 0;
+            if (__builtin_mul_overflow((size_t)in->numel, sizeof(float), &f32_bytes) ||
+                __builtin_mul_overflow((size_t)max_chunk, sizeof(float), &tmp_bytes)) {
                 free(buf);
                 rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
-                snprintf(errbuf, errsz, "reducescatter ring step failed");
+                strcpy(errcode, "ERR_OOM");
+                snprintf(errbuf, errsz, "f32 accumulator size overflow");
                 return false;
             }
-            dist_reduce_inplace(buf + (size_t)rs * es, tmp, re - rs, in->dtype, red_op);
-        }
-        free(tmp);
-        if (red_op == 1) {
-            dist_scale_mean_inplace(buf + (size_t)my_start * es, my_numel, in->dtype, W);
+            float *f32_acc = (float *)malloc(f32_bytes > 0 ? f32_bytes : 1);
+            float *tmp_f32 = (float *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
+            if (!f32_acc || !tmp_f32) {
+                free(tmp_f32);
+                free(f32_acc);
+                free(buf);
+                rt_free_slot_idx(st, out_slot);
+                strcpy(errcode, "ERR_OOM");
+                snprintf(errbuf, errsz, "f32 accumulator alloc failed");
+                return false;
+            }
+            dist_lowp_to_f32(buf, f32_acc, in->numel, in->dtype);
+            for (int s = 0; s < W - 1; ++s) {
+                int sc = (r - s - 1 + W * 2) % W;
+                int rc = (r - s - 2 + W * 2) % W;
+                int64_t ss = dist_chunk_start(in->numel, sc, W);
+                int64_t se = dist_chunk_end(in->numel, sc, W);
+                int64_t rs = dist_chunk_start(in->numel, rc, W);
+                int64_t re = dist_chunk_end(in->numel, rc, W);
+                bool timed_out = false;
+                if (!dist_ring_sendrecv(pg->send_fd, f32_acc + ss, (size_t)(se - ss) * sizeof(float),
+                                        pg->recv_fd, tmp_f32, (size_t)(re - rs) * sizeof(float),
+                                        deadline, &timed_out)) {
+                    pg->aborted = true;
+                    free(tmp_f32);
+                    free(f32_acc);
+                    free(buf);
+                    rt_free_slot_idx(st, out_slot);
+                    strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
+                    snprintf(errbuf, errsz, "reducescatter ring step failed");
+                    return false;
+                }
+                dist_reduce_inplace(f32_acc + rs, tmp_f32, re - rs, DT_F32, red_op);
+            }
+            dist_f32_to_lowp(f32_acc + my_start, buf + (size_t)my_start * es,
+                             my_numel, in->dtype, (red_op == 1) ? W : 1);
+            free(tmp_f32);
+            free(f32_acc);
+        } else {
+            size_t tmp_bytes = 0;
+            if (__builtin_mul_overflow((size_t)max_chunk, es, &tmp_bytes)) {
+                free(buf);
+                rt_free_slot_idx(st, out_slot);
+                strcpy(errcode, "ERR_OOM");
+                snprintf(errbuf, errsz, "tmp size overflow");
+                return false;
+            }
+            uint8_t *tmp = (uint8_t *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
+            if (!tmp) {
+                free(buf);
+                rt_free_slot_idx(st, out_slot);
+                strcpy(errcode, "ERR_OOM");
+                snprintf(errbuf, errsz, "tmp alloc failed");
+                return false;
+            }
+            for (int s = 0; s < W - 1; ++s) {
+                int sc = (r - s - 1 + W * 2) % W;
+                int rc = (r - s - 2 + W * 2) % W;
+                int64_t ss = dist_chunk_start(in->numel, sc, W);
+                int64_t se = dist_chunk_end(in->numel, sc, W);
+                int64_t rs = dist_chunk_start(in->numel, rc, W);
+                int64_t re = dist_chunk_end(in->numel, rc, W);
+                bool timed_out = false;
+                if (!dist_ring_sendrecv(pg->send_fd, buf + (size_t)ss * es, (size_t)(se - ss) * es,
+                                        pg->recv_fd, tmp, (size_t)(re - rs) * es,
+                                        deadline, &timed_out)) {
+                    pg->aborted = true;
+                    free(tmp);
+                    free(buf);
+                    rt_free_slot_idx(st, out_slot);
+                    strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
+                    snprintf(errbuf, errsz, "reducescatter ring step failed");
+                    return false;
+                }
+                dist_reduce_inplace(buf + (size_t)rs * es, tmp, re - rs, in->dtype, red_op);
+            }
+            free(tmp);
+            if (red_op == 1) {
+                dist_scale_mean_inplace(buf + (size_t)my_start * es, my_numel, in->dtype, W);
+            }
         }
     }
 

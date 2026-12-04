@@ -1,0 +1,236 @@
+;;; lib/exp/ml/bpe.aln -- Pure GPT-2-style byte-level BPE tokenizer
+;;;
+;;; 100% pure (--caps none). Implements byte-level vocabularies (256 raw bytes
+;;; plus ordered merge pairs and special tokens), BPE merge training directly
+;;; from a corpus string, priority-ordered BPE encoding, and lossless UTF-8
+;;; byte reconstruction.
+
+(module exp.ml.bpe
+  (export BpeTokenizer make-bpetokenizer bpetokenizer-p
+          bpetokenizer-vocab bpetokenizer-inv-vocab bpetokenizer-merges
+          bpetokenizer-eos-id bpetokenizer-bos-id
+          bpe-vocab-size
+          bpe-make-byte-tokenizer bpe-make-byte-tokenizer-with-specials
+          bpe-train bpe-encode bpe-decode)
+
+  ;; Byte-level BPE tokenizer holding forward/inverse vocabularies, merge ranks, and special IDs.
+  (struct BpeTokenizer
+    (vocab (map str i64))
+    (inv-vocab (map i64 str))
+    (merges (map (pair i64 i64) i64))
+    (eos-id i64)
+    (bos-id i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal byte and merge helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Populates the initial 256 single-byte vocabulary entries (IDs 0..255).
+  (def- init-byte-vocab-loop ((b i64) (vocab (map str i64)) (inv (map i64 str)))
+    -> (pair (map str i64) (map i64 str))
+    (if (fx>= b 256)
+      (cons vocab inv)
+      (let ((bs (bytes-byte b)))
+        (init-byte-vocab-loop (fx+ b 1) (put vocab bs b) (put inv b bs)))))
+
+  ;; Applies ordered merge pairs (a . b) assigning token ID 256 + rank and recording rank.
+  (def- apply-merges-init-loop ((pairs (list (pair i64 i64)))
+                                (rank i64)
+                                (vocab (map str i64))
+                                (inv (map i64 str))
+                                (merges-map (map (pair i64 i64) i64)))
+    -> (list any)
+    (if (null pairs)
+      (list vocab inv merges-map (fx+ 256 rank))
+      (let* ((p (car pairs))
+             (a (car p))
+             (b (cdr p))
+             (sa (map-get-or inv a nil))
+             (sb (map-get-or inv b nil)))
+        (cond
+          ((or (null sa) (null sb))
+           (error (cat "bpe: merge references unknown token id in pair ("
+                       (str a) " . " (str b) ")")))
+          ((has merges-map p)
+           (error (cat "bpe: duplicate merge pair (" (str a) " . " (str b) ")")))
+          (t
+           (let* ((new-id (fx+ 256 rank))
+                  (merged-bytes (cat sa sb)))
+             (apply-merges-init-loop (cdr pairs)
+                                     (fx+ rank 1)
+                                     (put vocab merged-bytes new-id)
+                                     (put inv new-id merged-bytes)
+                                     (put merges-map p rank))))))))
+
+  ;; Registers special token strings starting at next-id and returns updated maps and EOS ID.
+  (def- add-specials-loop ((specials (list str))
+                           (next-id i64)
+                           (vocab (map str i64))
+                           (inv (map i64 str))
+                           (eos-id i64))
+    -> (list any)
+    (if (null specials)
+      (list vocab inv eos-id)
+      (let ((sp (car specials)))
+        (if (has vocab sp)
+          (error (cat "bpe: duplicate or already-existing special token: " sp))
+          (let ((next-eos (if (or (equal sp "<|endoftext|>") (fx< eos-id 0))
+                            next-id
+                            eos-id)))
+            (add-specials-loop (cdr specials)
+                               (fx+ next-id 1)
+                               (put vocab sp next-id)
+                               (put inv next-id sp)
+                               next-eos))))))
+
+  ;; Converts string s into a list of raw byte token IDs in 0..255.
+  (def- str-to-bytes-loop ((s str) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0)
+      acc
+      (str-to-bytes-loop s (fx- i 1) (cons (byte s i) acc))))
+
+  ;; Converts string s into a list of raw byte IDs in 0..255 preserving byte order.
+  (def- str-to-byte-ids ((s str)) -> (list i64)
+    (str-to-bytes-loop s (fx- (len s) 1) nil))
+
+  ;; Replaces all non-overlapping left-to-right occurrences of (a, b) in ids with new-id.
+  (def- replace-pair-loop ((ids (list i64)) (a i64) (b i64) (new-id i64) (acc (list i64)))
+    -> (list i64)
+    (cond
+      ((null ids) (reverse acc))
+      ((null (cdr ids)) (reverse (cons (car ids) acc)))
+      ((and (fx= (car ids) a) (fx= (car (cdr ids)) b))
+       (replace-pair-loop (cdr (cdr ids)) a b new-id (cons new-id acc)))
+      (t
+       (replace-pair-loop (cdr ids) a b new-id (cons (car ids) acc)))))
+
+  ;; Counts frequencies of all adjacent token ID pairs in ids.
+  (def- count-pairs-loop ((ids (list i64)) (counts (map (pair i64 i64) i64)))
+    -> (map (pair i64 i64) i64)
+    (if (or (null ids) (null (cdr ids)))
+      counts
+      (let* ((p (cons (car ids) (car (cdr ids))))
+             (prev (map-get-or counts p 0)))
+        (count-pairs-loop (cdr ids) (put counts p (fx+ prev 1))))))
+
+  ;; Returns t iff pair p1 is lexicographically smaller than pair p2 for deterministic tie-breaking.
+  (def- pair-lt-p ((p1 (pair i64 i64)) (p2 (pair i64 i64))) -> bool
+    (or (fx< (car p1) (car p2))
+        (and (fx= (car p1) (car p2))
+             (fx< (cdr p1) (cdr p2)))))
+
+  ;; Selects the highest-frequency pair from counts keys, breaking ties deterministically.
+  (def- select-best-pair-loop ((ks (list (pair i64 i64)))
+                               (counts (map (pair i64 i64) i64))
+                               (best-pair any)
+                               (best-cnt i64))
+    -> (pair any i64)
+    (if (null ks)
+      (cons best-pair best-cnt)
+      (let* ((p (car ks))
+             (c (get counts p))
+             (better (or (fx> c best-cnt)
+                         (and (fx= c best-cnt)
+                              (not (null best-pair))
+                              (pair-lt-p p best-pair)))))
+        (if better
+          (select-best-pair-loop (cdr ks) counts p c)
+          (select-best-pair-loop (cdr ks) counts best-pair best-cnt)))))
+
+  ;; Iteratively learns up to num-merges BPE merges from token sequence ids.
+  (def- train-merges-loop ((ids (list i64))
+                           (step i64)
+                           (num-merges i64)
+                           (merges-rev (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (or (fx>= step num-merges) (null ids) (null (cdr ids)))
+      (reverse merges-rev)
+      (let* ((counts (count-pairs-loop ids (map)))
+             (best (select-best-pair-loop (map-keys counts) counts nil 0))
+             (best-pair (car best))
+             (best-cnt (cdr best)))
+        (if (or (null best-pair) (fx< best-cnt 2))
+          (reverse merges-rev)
+          (let* ((new-id (fx+ 256 step))
+                 (next-ids (replace-pair-loop ids (car best-pair) (cdr best-pair) new-id nil)))
+            (train-merges-loop next-ids (fx+ step 1) num-merges (cons best-pair merges-rev)))))))
+
+  ;; Finds the adjacent pair in ids present in merges-map with the lowest merge rank.
+  (def- find-best-merge-loop ((ids (list i64))
+                              (merges-map (map (pair i64 i64) i64))
+                              (best-pair any)
+                              (best-rank i64))
+    -> (pair any i64)
+    (if (or (null ids) (null (cdr ids)))
+      (cons best-pair best-rank)
+      (let* ((p (cons (car ids) (car (cdr ids))))
+             (rk (map-get-or merges-map p -1)))
+        (if (and (fx>= rk 0) (or (fx< best-rank 0) (fx< rk best-rank)))
+          (find-best-merge-loop (cdr ids) merges-map p rk)
+          (find-best-merge-loop (cdr ids) merges-map best-pair best-rank)))))
+
+  ;; Iteratively merges the highest-priority (lowest-rank) adjacent pair until no merge applies.
+  (def- encode-merge-loop ((ids (list i64)) (merges-map (map (pair i64 i64) i64))) -> (list i64)
+    (if (or (null ids) (null (cdr ids)))
+      ids
+      (let* ((best (find-best-merge-loop ids merges-map nil -1))
+             (bp (car best))
+             (br (cdr best)))
+        (if (or (null bp) (fx< br 0))
+          ids
+          (let ((merged (replace-pair-loop ids (car bp) (cdr bp) (fx+ 256 br) nil)))
+            (encode-merge-loop merged merges-map))))))
+
+  ;; Looks up each token ID in inv-vocab and collects decoded byte strings in reverse.
+  (def- decode-loop ((ids (list i64)) (inv (map i64 str)) (acc (list str))) -> str
+    (if (null ids)
+      (string-join (reverse acc) "")
+      (let* ((tid (car ids))
+             (chunk (map-get-or inv tid nil)))
+        (if (null chunk)
+          (error (cat "bpe-decode: unknown token id " (str tid)))
+          (decode-loop (cdr ids) inv (cons chunk acc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public BPE tokenizer API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the total vocabulary size (256 bytes + merges + special tokens).
+  (def bpe-vocab-size ((tok BpeTokenizer)) -> i64
+    (length (map-keys (bpetokenizer-inv-vocab tok))))
+
+  ;; Builds a byte-level BPE tokenizer from ordered merge pairs and custom special token strings.
+  (def bpe-make-byte-tokenizer-with-specials ((merges (list (pair i64 i64)))
+                                              (specials (list str))) -> BpeTokenizer
+    (let* ((base (init-byte-vocab-loop 0 (map) (map)))
+           (after-merges (apply-merges-init-loop merges 0 (car base) (cdr base) (map)))
+           (v1 (car after-merges))
+           (inv1 (car (cdr after-merges)))
+           (mmap (car (cdr (cdr after-merges))))
+           (next-id (car (cdr (cdr (cdr after-merges)))))
+           (after-sp (add-specials-loop specials next-id v1 inv1 -1))
+           (v2 (car after-sp))
+           (inv2 (car (cdr after-sp)))
+           (eos-id (car (cdr (cdr after-sp)))))
+      (make-bpetokenizer v2 inv2 mmap eos-id eos-id)))
+
+  ;; Builds a byte-level BPE tokenizer with 256 bytes, ordered merge pairs, and <|endoftext|>.
+  (def bpe-make-byte-tokenizer ((merges (list (pair i64 i64)))) -> BpeTokenizer
+    (bpe-make-byte-tokenizer-with-specials merges (list "<|endoftext|>")))
+
+  ;; Trains a byte-level BPE tokenizer directly on corpus-str learning up to num-merges merges.
+  (def bpe-train ((corpus-str str) (num-merges i64)) -> BpeTokenizer
+    (if (fx< num-merges 0)
+      (error "bpe-train: num-merges must be non-negative")
+      (let* ((init-ids (str-to-byte-ids corpus-str))
+             (learned-merges (train-merges-loop init-ids 0 num-merges nil)))
+        (bpe-make-byte-tokenizer learned-merges))))
+
+  ;; Encodes text into a list of BPE token IDs by iteratively applying lowest-rank merges.
+  (def bpe-encode ((tok BpeTokenizer) (text str)) -> (list i64)
+    (let ((init-ids (str-to-byte-ids text)))
+      (encode-merge-loop init-ids (bpetokenizer-merges tok))))
+
+  ;; Losslessly decodes a list of BPE token IDs back into the exact UTF-8 byte string.
+  (def bpe-decode ((tok BpeTokenizer) (ids (list i64))) -> str
+    (decode-loop ids (bpetokenizer-inv-vocab tok) nil)))

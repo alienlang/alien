@@ -114,6 +114,29 @@
            (split-byte-strict-loop s sep (fx+ i 1) (fx+ i 1) n (cons part acc)))))
       (t (split-byte-strict-loop s sep (fx+ i 1) start n acc))))
 
+  ;; Splits instruction argument string s on top-level commas (outside '{...}'), rejecting empty slots or unbalanced braces.
+  (def- split-args-strict-loop ((s str) (i i64) (start i64) (n i64) (depth i64) (acc (list str))) -> (pair sym any)
+    (cond
+      ((fx>= i n)
+       (if (not (fx= depth 0))
+         (err (cat "unbalanced braces in operands: " s))
+         (let ((part (trim-str (sub s start n))))
+           (if (fx= (len part) 0)
+             (err (cat "empty comma-separated element in: " s))
+             (ok (reverse (cons part acc)))))))
+      ((fx= (byte s i) 123)
+       (split-args-strict-loop s (fx+ i 1) start n (fx+ depth 1) acc))
+      ((fx= (byte s i) 125)
+       (if (fx<= depth 0)
+         (err (cat "unmatched '}' in operands: " s))
+         (split-args-strict-loop s (fx+ i 1) start n (fx- depth 1) acc)))
+      ((and (fx= (byte s i) 44) (fx= depth 0))
+       (let ((part (trim-str (sub s start i))))
+         (if (fx= (len part) 0)
+           (err (cat "empty comma-separated element in: " s))
+           (split-args-strict-loop s (fx+ i 1) (fx+ i 1) n depth (cons part acc)))))
+      (t (split-args-strict-loop s (fx+ i 1) start n depth acc))))
+
   ;; Splits string s on whitespace into tokens.
   (def- split-ws-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
     (let ((lo (skip-ws-fwd s i n)))
@@ -246,6 +269,8 @@
       ((equal s ".f64") (ok 'f64))
       ((equal s ".b32") (ok 'b32))
       ((equal s ".b64") (ok 'b64))
+      ((equal s ".b16") (ok 'b16))
+      ((equal s ".u16") (ok 'u16))
       ((equal s ".b8") (ok 'b8))
       ((equal s ".u8") (ok 'u8))
       (t (err (cat "unknown PTX type: " s)))))
@@ -519,12 +544,32 @@
             (body-pass1-loop rest smem-rev smem-map smem-off
                              rslot rmap rtys-rev lmap (fx+ pc 1) (cons line raw-rev)))))))
 
+  ;; Verifies every parsed element of a brace-enclosed vector operand is a register.
+  (def- check-reg-vec-elems ((elems (list any))) -> bool
+    (cond
+      ((null elems) t)
+      ((eq (car (car elems)) 'reg) (check-reg-vec-elems (cdr elems)))
+      (t nil)))
+
   ;; Parses one PTX operand string into a tagged operand list.
   (def- parse-operand ((raw str) (rmap any) (smem-map any) (lmap any) (pmap any) (allow-label bool)) -> (pair sym any)
     (let* ((s (trim-str raw))
            (n (len s)))
       (cond
         ((fx= n 0) (err "empty operand"))
+        ((and (fx>= n 2) (fx= (byte s 0) 123) (fx= (byte s (fx- n 1)) 125))
+         (let* ((inner (trim-str (sub s 1 (fx- n 1))))
+                (pr (if (fx= (len inner) 0)
+                      (err (cat "empty register vector operand: " s))
+                      (split-byte-strict-loop inner 44 0 0 (len inner) nil))))
+           (if (not (ok-p pr))
+             pr
+             (let ((er (parse-operands-loop (cdr pr) rmap smem-map lmap pmap nil nil)))
+               (cond
+                 ((not (ok-p er)) er)
+                 ((not (check-reg-vec-elems (cdr er)))
+                  (err (cat "register vector contains non-register operand: " s)))
+                 (t (ok (list 'reg-vec (cdr er)))))))))
         ((and (fx>= n 2) (fx= (byte s 0) 91) (fx= (byte s (fx- n 1)) 93))
          (let ((inner (trim-str (sub s 1 (fx- n 1)))))
            (cond
@@ -607,7 +652,7 @@
                        (arg-str (trim-str (sub body op-end bn)))
                        (arg-res (if (fx= (len arg-str) 0)
                                   (ok nil)
-                                  (split-byte-strict-loop arg-str 44 0 0 (len arg-str) nil))))
+                                  (split-args-strict-loop arg-str 0 0 (len arg-str) 0 nil))))
                   (cond
                     ((fx= (len op) 0) (err (cat "missing opcode in instruction: " line)))
                     ((not (ok-p arg-res)) arg-res)

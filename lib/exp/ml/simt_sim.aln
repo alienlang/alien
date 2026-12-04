@@ -325,6 +325,14 @@
       ((eq op 'log2-approx)
         (let ((r (mp/log2 a)))
           (if (eq ty 'f32) (num/f32-round r) r)))
+      ((eq op 'f32-to-bf16-u32)
+        (bc/bf16-to-bits (num/f32-round a)))
+      ((eq op 'bf16-u32-to-f32)
+        (num/f32-round (bc/bits-to-bf16 (fxand a 65535))))
+      ((eq op 'f32-to-f16-u32)
+        (bc/f16-to-bits (num/f32-round a)))
+      ((eq op 'f16-u32-to-f32)
+        (num/f32-round (bc/bits-to-f16 (fxand a 65535))))
       (t a)))
 
   ;; Evaluates a comparison operator on two values of operand type op-ty, returning 0 or 1.
@@ -1140,6 +1148,126 @@
   (def- zero-mask ((bdim i64)) -> any
     (pvec-fill-loop bdim 0 (pvec-empty)))
 
+  ;; Copies global slice sname[gidx] to shared array aname[sidx] across active lanes with bounds and race checks.
+  (def- cp-async-lanes-loop ((ctx SimCtx) (st BlkState) (mask any) (aname str) (ty sym)
+                              (vsi any) (sname str) (vgi any) (tid i64) (bdim i64)) -> (pair sym any)
+    (cond
+      ((fx>= tid bdim) (cons 'ok st))
+      ((fx= (pvec-ref mask tid) 0)
+       (cp-async-lanes-loop ctx st mask aname ty vsi sname vgi (fx+ tid 1) bdim))
+      (t
+       (let* ((sidx (pvec-ref vsi tid))
+              (gidx-u64 (pvec-ref vgi tid))
+              (arr (get (blkstate-smem st) aname))
+              (scnt (smemarr-count arr))
+              (bid (get (simctx-param-bid ctx) sname))
+              (blen (pvec-len (get (blkstate-gbufs st) bid)))
+              (gidx-opt (num/u64-to-fixnum-opt gidx-u64)))
+         (if (or (fx< sidx 0) (fx>= sidx scnt)
+                 (null gidx-opt) (fx< (cdr gidx-opt) 0) (fx>= (cdr gidx-opt) blen))
+           (cp-async-lanes-loop ctx (blkstate-with-err-flag st 1) mask aname ty vsi sname vgi (fx+ tid 1) bdim)
+           (let ((rl (global-load ctx st tid sname ty gidx-u64)))
+             (if (eq (car rl) 'err)
+               rl
+               (let ((rs (shared-store (cdr (cdr rl)) tid aname sidx (car (cdr rl)))))
+                 (if (eq (car rs) 'err)
+                   rs
+                   (cp-async-lanes-loop ctx (cdr rs) mask aname ty vsi sname vgi (fx+ tid 1) bdim))))))))))
+
+  ;; Evaluates a list of expressions lockstep across active lanes, returning (ok (vals-list . st)).
+  (def- eval-expr-list-lockstep ((ctx SimCtx) (st BlkState) (mask any) (act-cnt i64)
+                                 (es (list any)) (acc (list any))) -> (pair sym any)
+    (if (null es)
+      (cons 'ok (cons (reverse acc) st))
+      (let ((r (eval-expr-lockstep ctx st mask act-cnt (car es))))
+        (if (eq (car r) 'err)
+          r
+          (eval-expr-list-lockstep ctx (cdr (cdr r)) mask act-cnt (cdr es)
+                                   (cons (car (cdr r)) acc))))))
+
+  ;; Decodes the low 16 bits of u32 word w as bf16 rounded to f32.
+  (def- bf16-lo ((w i64)) -> f64
+    (num/f32-round (bc/bits-to-bf16 (fxand w 65535))))
+
+  ;; Decodes the high 16 bits of u32 word w as bf16 rounded to f32.
+  (def- bf16-hi ((w i64)) -> f64
+    (num/f32-round (bc/bits-to-bf16 (fxand (fxshr w 16) 65535))))
+
+  ;; Assembles the 16x16 BF16 A matrix (decoded to f32) from warp lane fragments a0..a3.
+  (def- mma-assemble-a ((a0 any) (a1 any) (a2 any) (a3 any) (wbase i64) (lane i64) (mat any)) -> any
+    (if (fx>= lane 32)
+      mat
+      (let* ((tid (fx+ wbase lane))
+             (g (fxshr lane 2))
+             (t2 (fxshl (fxand lane 3) 1))
+             (v0 (pvec-ref a0 tid))
+             (v1 (pvec-ref a1 tid))
+             (v2 (pvec-ref a2 tid))
+             (v3 (pvec-ref a3 tid))
+             (r0 (fxshl g 4))
+             (r1 (fxshl (fx+ g 8) 4))
+             (m1 (pvec-set (pvec-set mat (fx+ r0 t2) (bf16-lo v0)) (fx+ r0 (fx+ t2 1)) (bf16-hi v0)))
+             (m2 (pvec-set (pvec-set m1 (fx+ r1 t2) (bf16-lo v1)) (fx+ r1 (fx+ t2 1)) (bf16-hi v1)))
+             (m3 (pvec-set (pvec-set m2 (fx+ r0 (fx+ t2 8)) (bf16-lo v2)) (fx+ r0 (fx+ t2 9)) (bf16-hi v2)))
+             (m4 (pvec-set (pvec-set m3 (fx+ r1 (fx+ t2 8)) (bf16-lo v3)) (fx+ r1 (fx+ t2 9)) (bf16-hi v3))))
+        (mma-assemble-a a0 a1 a2 a3 wbase (fx+ lane 1) m4))))
+
+  ;; Assembles the 16x8 BF16 B matrix (decoded to f32, stored row-major [k*8+n]) from warp lane fragments b0..b1.
+  (def- mma-assemble-b ((b0 any) (b1 any) (wbase i64) (lane i64) (mat any)) -> any
+    (if (fx>= lane 32)
+      mat
+      (let* ((tid (fx+ wbase lane))
+             (g (fxshr lane 2))
+             (t2 (fxshl (fxand lane 3) 1))
+             (v0 (pvec-ref b0 tid))
+             (v1 (pvec-ref b1 tid))
+             (m1 (pvec-set (pvec-set mat (fx+ (fxshl t2 3) g) (bf16-lo v0))
+                           (fx+ (fxshl (fx+ t2 1) 3) g) (bf16-hi v0)))
+             (m2 (pvec-set (pvec-set m1 (fx+ (fxshl (fx+ t2 8) 3) g) (bf16-lo v1))
+                           (fx+ (fxshl (fx+ t2 9) 3) g) (bf16-hi v1))))
+        (mma-assemble-b b0 b1 wbase (fx+ lane 1) m2))))
+
+  ;; Computes acc + sum_{k=0..15} A[row, k] * B[k, col] using exact f32-fma in k=0..15 order.
+  (def- mma-dot16 ((mat-a any) (mat-b any) (row i64) (col i64) (k i64) (acc f64)) -> f64
+    (if (fx>= k 16)
+      acc
+      (let ((av (pvec-ref mat-a (fx+ (fxshl row 4) k)))
+            (bv (pvec-ref mat-b (fx+ (fxshl k 3) col))))
+        (mma-dot16 mat-a mat-b row col (fx+ k 1) (bc/f32-fma av bv acc)))))
+
+  ;; Writes MMA m16n8k16 outputs d0..d3 for all 32 lanes of warp wbase into lanes.
+  (def- mma-scatter-warp ((mat-a any) (mat-b any) (c0 any) (c1 any) (c2 any) (c3 any)
+                          (dvars (list str)) (lanes any) (wbase i64) (lane i64)) -> any
+    (if (fx>= lane 32)
+      lanes
+      (let* ((tid (fx+ wbase lane))
+             (g (fxshr lane 2))
+             (t2 (fxshl (fxand lane 3) 1))
+             (d0 (mma-dot16 mat-a mat-b g t2 0 (pvec-ref c0 tid)))
+             (d1 (mma-dot16 mat-a mat-b g (fx+ t2 1) 0 (pvec-ref c1 tid)))
+             (d2 (mma-dot16 mat-a mat-b (fx+ g 8) t2 0 (pvec-ref c2 tid)))
+             (d3 (mma-dot16 mat-a mat-b (fx+ g 8) (fx+ t2 1) 0 (pvec-ref c3 tid)))
+             (env0 (pvec-ref lanes tid))
+             (env1 (put (put (put (put env0 (nth 0 dvars) d0)
+                                  (nth 1 dvars) d1)
+                             (nth 2 dvars) d2)
+                        (nth 3 dvars) d3)))
+        (mma-scatter-warp mat-a mat-b c0 c1 c2 c3 dvars (pvec-set lanes tid env1) wbase (fx+ lane 1)))))
+
+  ;; Executes warp-level m16n8k16 BF16 MMA across all warps in the block.
+  (def- mma-exec-warps ((a-vals (list any)) (b-vals (list any)) (c-vals (list any))
+                        (dvars (list str)) (lanes any) (wbase i64) (bdim i64)) -> any
+    (if (fx>= wbase bdim)
+      lanes
+      (let* ((mat-a (mma-assemble-a (nth 0 a-vals) (nth 1 a-vals) (nth 2 a-vals) (nth 3 a-vals)
+                                    wbase 0 (pvec-fill-loop 256 0.0 (pvec-empty))))
+             (mat-b (mma-assemble-b (nth 0 b-vals) (nth 1 b-vals)
+                                    wbase 0 (pvec-fill-loop 128 0.0 (pvec-empty))))
+             (lanes1 (mma-scatter-warp mat-a mat-b
+                                       (nth 0 c-vals) (nth 1 c-vals) (nth 2 c-vals) (nth 3 c-vals)
+                                       dvars lanes wbase 0)))
+        (mma-exec-warps a-vals b-vals c-vals dvars lanes1 (fx+ wbase 32) bdim))))
+
   ;; Executes a single IR statement, returning (cons 'ok (list st2 mask2 act-cnt2)) or (cons 'err msg).
   (def- exec-stmt ((ctx SimCtx) (st BlkState) (mask any) (act-cnt i64) (s any)) -> (pair sym any)
     (if (fx= act-cnt 0)
@@ -1196,6 +1324,46 @@
                           (if (eq (car ra) 'err)
                             ra
                             (cons 'ok (list (cdr (cdr ra)) mask act-cnt)))))))))
+              ((eq tag 's-cp-async)
+                (let ((rsi (eval-expr-lockstep ctx st0 mask act-cnt (nth 3 s))))
+                  (if (eq (car rsi) 'err)
+                    rsi
+                    (let ((rgi (eval-expr-lockstep ctx (cdr (cdr rsi)) mask act-cnt (nth 5 s))))
+                      (if (eq (car rgi) 'err)
+                        rgi
+                        (let ((rc (cp-async-lanes-loop ctx (cdr (cdr rgi)) mask (nth 1 s) (nth 2 s)
+                                                       (car (cdr rsi)) (nth 4 s) (car (cdr rgi)) 0 bdim)))
+                          (if (eq (car rc) 'err)
+                            rc
+                            (cons 'ok (list (cdr rc) mask act-cnt)))))))))
+              ((eq tag 's-cp-async-commit)
+                (if (not (fx= act-cnt bdim))
+                  (cons 'err "divergent cp-async-commit")
+                  (cons 'ok (list st0 mask act-cnt))))
+              ((eq tag 's-cp-async-wait)
+                (if (not (fx= act-cnt bdim))
+                  (cons 'err "divergent cp-async-wait")
+                  (cons 'ok (list st0 mask act-cnt))))
+              ((eq tag 's-mma-m16n8k16)
+                (cond
+                  ((not (fx= act-cnt bdim))
+                    (cons 'err "divergent mma-bf16-m16n8k16!"))
+                  ((not (fx= (fxmod bdim 32) 0))
+                    (cons 'err "mma-bf16-m16n8k16! requires block size multiple of 32"))
+                  (t
+                    (let ((ra (eval-expr-list-lockstep ctx st0 mask act-cnt (nth 1 s) nil)))
+                      (if (eq (car ra) 'err)
+                        ra
+                        (let ((rb (eval-expr-list-lockstep ctx (cdr (cdr ra)) mask act-cnt (nth 2 s) nil)))
+                          (if (eq (car rb) 'err)
+                            rb
+                            (let ((rc (eval-expr-list-lockstep ctx (cdr (cdr rb)) mask act-cnt (nth 3 s) nil)))
+                              (if (eq (car rc) 'err)
+                                rc
+                                (let* ((st1 (cdr (cdr rc)))
+                                       (lanes2 (mma-exec-warps (car (cdr ra)) (car (cdr rb)) (car (cdr rc))
+                                                               (nth 4 s) (blkstate-lanes st1) 0 bdim)))
+                                  (cons 'ok (list (blkstate-with-lanes st1 lanes2) mask act-cnt))))))))))))
               ((eq tag 's-sync)
                 (if (not (fx= act-cnt bdim))
                   (cons 'err "divergent sync-threads")

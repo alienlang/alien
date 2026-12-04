@@ -41,7 +41,9 @@
           cuda-op-gather-kernel
           cuda-op-scatter-add-kernel
           cuda-op-gemm-kernel
-          cuda-op-bmm-kernel)
+          cuda-op-bmm-kernel
+          cuda-op-bf16-round-kernel
+          cuda-op-f16-round-kernel)
 
   ;; ---------------------------------------------------------------------------
   ;; Block size constants, grid launch helpers, and dtype/op predicates
@@ -269,7 +271,7 @@
                           (scaled f64 (* ex_x inv_ln2))
                           (k i32 (cast i32 (if (>= scaled 0.0) (+ scaled 0.5) (- scaled 0.5))))
                           (kf f64 (cast f64 k))
-                          (r f64 (- (- ex_x (* kf ln2_hi)) (* kf ln2_lo)))
+                          (r f64 (fma kf -1.9082149292705877e-10 (fma kf -0.6931471803691238 ex_x)))
                           (p f64 (fma r
                                    (fma r
                                      (fma r
@@ -395,8 +397,8 @@
                                    1.0))
                        (ln_m f64 (* (* 2.0 u) poly))
                        (ef f64 (cast f64 lg_e)))
-                  (set! lg_out (+ (* ef 0.6931471803691238)
-                                  (+ (* ef 1.9082149292705877e-10) ln_m))))))
+                  (set! lg_out (fma ef 0.6931471803691238
+                                    (fma ef 1.9082149292705877e-10 ln_m))))))
         (list 'let*
               (list (list 'lg_x 'f64 arg)
                     '(lg_out f64 0.0))
@@ -415,9 +417,9 @@
 
   ;; Builds an Alien-S-GPU expression computing sin(arg) or cos(arg) via pi/2 Cody-Waite reduction and Horner polynomial.
   (def- trig-expr ((dt sym) (is-cos bool) (arg any)) -> any
-    (let* ((pio2-1 (if (eq dt 'f32) 1.5703125 1.5707963267341256))
-           (pio2-2 (if (eq dt 'f32) 0.0004837512969970703 6.077100506303966e-11))
-           (pio2-3 (if (eq dt 'f32) 7.549789948768648e-8 2.0222662487959506e-21))
+    (let* ((npio2-1 (if (eq dt 'f32) -1.5703125 -1.5707963267341256))
+           (npio2-2 (if (eq dt 'f32) -0.0004837512969970703 -6.077100506303966e-11))
+           (npio2-3 (if (eq dt 'f32) -7.549789948768648e-8 -2.0222662487959506e-21))
            (max-arg (if (eq dt 'f32) 1000000.0 100000000.0))
            (sin-poly
              (if (eq dt 'f32)
@@ -478,11 +480,9 @@
                                     '(tr_k i32 (cast i32 (if (>= tr_s 0.0) (+ tr_s 0.5) (- tr_s 0.5))))
                                     (list 'tr_kf dt (list 'cast dt 'tr_k))
                                     (list 'tr_r dt
-                                          (list '-
-                                                (list '-
-                                                      (list '- 'tr_x (list '* 'tr_kf pio2-1))
-                                                      (list '* 'tr_kf pio2-2))
-                                                (list '* 'tr_kf pio2-3)))
+                                          (list 'fma 'tr_kf npio2-3
+                                                (list 'fma 'tr_kf npio2-2
+                                                      (list 'fma 'tr_kf npio2-1 'tr_x))))
                                     (list 'tr_r2 dt '(* tr_r tr_r))
                                     (list 'tr_sin dt sin-poly)
                                     (list 'tr_cos dt cos-poly)
@@ -523,7 +523,7 @@
       ((eq op 'gelu)
        (list 'let*
              (list (list 'gl_az dt (list '* (list 'abs x) 0.7071067811865475))
-                   (list 'gl_t dt '(/ 1.0 (+ 1.0 (* 0.3275911 gl_az))))
+                   (list 'gl_t dt '(/ 1.0 (fma 0.3275911 gl_az 1.0)))
                    (list 'gl_p dt
                          '(* gl_t (fma gl_t
                                     (fma gl_t
@@ -835,8 +835,9 @@
                       (list 'if '(and (< idx total) (> inner (cast i64 0)))
                             (list 'let*
                                   '((o i64 (/ idx inner))
-                                    (i i64 (% idx inner))
-                                    (base i64 (+ (* (* o axis_len) inner) i)))
+                                    (o_inner i64 (* o inner))
+                                    (i i64 (- idx o_inner))
+                                    (base i64 (+ (* o_inner axis_len) i)))
                                   reduce-body))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -941,27 +942,38 @@
 
   ;; Builds the tiled 16x16 matrix multiplication body shared by GEMM and BMM.
   (def- make-tiled-gemm-body ((dt sym) (ta bool) (tb bool) (batched bool)) -> any
-    (let* ((a-off-expr (if ta '(+ (* a_col m) row) '(+ (* row k) a_col)))
-           (b-off-expr (if tb '(+ (* col k) b_row) '(+ (* b_row n) col)))
-           (c-off-expr '(+ (* row n) col))
-           (a-idx-expr (if batched (list '+ 'a_base a-off-expr) a-off-expr))
-           (b-idx-expr (if batched (list '+ 'b_base b-off-expr) b-off-expr))
-           (c-idx-expr (if batched (list '+ 'c_base c-off-expr) c-off-expr))
+    (let* ((a-row-base-expr
+             (cond
+               (ta (if batched '(+ a_base row) 'row))
+               (batched '(+ a_base (* row k)))
+               (t '(* row k))))
+           (b-col-base-expr
+             (cond
+               (tb (if batched '(+ b_base (* col k)) '(* col k)))
+               (batched '(+ b_base col))
+               (t 'col)))
+           (c-idx-expr (if batched '(+ c_base (+ (* row n) col)) '(+ (* row n) col)))
+           (a-idx-expr (if ta '(+ a_row_base (* a_col m)) '(+ a_row_base a_col)))
+           (b-idx-expr (if tb '(+ b_col_base b_row) '(+ b_col_base (* b_row n))))
            (core-body
              (list 'let*
                    (list '(tx i32 (tid-x))
                          '(ty i32 (tid-y))
-                         '(sidx i32 (+ (* ty 16) tx))
+                         '(ty16 i32 (* ty 16))
+                         '(sidx i32 (+ ty16 tx))
                          '(row i64 (+ (* (cast i64 (bid-y)) (cast i64 16)) (cast i64 ty)))
                          '(col i64 (+ (* (cast i64 (bid-x)) (cast i64 16)) (cast i64 tx)))
+                         (list 'a_row_base 'i64 a-row-base-expr)
+                         (list 'b_col_base 'i64 b-col-base-expr)
                          '(num_tiles i64 (div-ceil k (cast i64 16)))
                          '(tile i64 (cast i64 0))
                          (list 'zero dt 0.0)
                          (list 'acc dt 0.0))
                    (list 'while '(< tile num_tiles)
                          (list 'let*
-                               (list '(a_col i64 (+ (* tile (cast i64 16)) (cast i64 tx)))
-                                     '(b_row i64 (+ (* tile (cast i64 16)) (cast i64 ty)))
+                               (list '(tile_k i64 (* tile (cast i64 16)))
+                                     '(a_col i64 (+ tile_k (cast i64 tx)))
+                                     '(b_row i64 (+ tile_k (cast i64 ty)))
                                      (list 'a_val dt 'zero)
                                      (list 'b_val dt 'zero))
                                (list 'if '(< row m)
@@ -975,7 +987,7 @@
                                '(sync-threads)
                                '(let ((kk i32 0))
                                   (while (< kk 16)
-                                    (set! acc (fma (shared-at as (+ (* ty 16) kk))
+                                    (set! acc (fma (shared-at as (+ ty16 kk))
                                                    (shared-at bs (+ (* kk 16) tx))
                                                    acc))
                                     (set! kk (+ kk 1))))
@@ -1028,4 +1040,30 @@
                       '(k i64))
                 (list ':block '(16 16 1)
                       ':smem (list (list 'as dt 256) (list 'bs dt 256)))
-                (make-tiled-gemm-body dt ta-b tb-b t)))))))
+                (make-tiled-gemm-body dt ta-b tb-b t))))))
+
+  ;; Builds and verifies a 1D f32 -> bf16 -> f32 round-trip kernel using PTX bf16 conversion ops.
+  (def cuda-op-bf16-round-kernel () -> ir/GirKernel
+    (compile-and-verify
+      (list 'def-kernel 'cuda_op_bf16_round_f32
+            '((in (slice f32 global))
+              (out (slice f32 global mut))
+              (n i64))
+            '(:block (64 1 1))
+            (list 'let (list (list 'i 'i64 (tid-1d-expr)))
+                  '(if (< i n)
+                     (let ((bits u32 (f32-to-bf16-u32 (at in i))))
+                       (put! out i (bf16-u32-to-f32 bits))))))))
+
+  ;; Builds and verifies a 1D f32 -> f16 -> f32 round-trip kernel using PTX f16 conversion ops.
+  (def cuda-op-f16-round-kernel () -> ir/GirKernel
+    (compile-and-verify
+      (list 'def-kernel 'cuda_op_f16_round_f32
+            '((in (slice f32 global))
+              (out (slice f32 global mut))
+              (n i64))
+            '(:block (64 1 1))
+            (list 'let (list (list 'i 'i64 (tid-1d-expr)))
+                  '(if (< i n)
+                     (let ((bits u32 (f32-to-f16-u32 (at in i))))
+                       (put! out i (f16-u32-to-f32 bits)))))))))
