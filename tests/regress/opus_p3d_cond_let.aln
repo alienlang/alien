@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; `let`/`let*`/`progn` in test position branch on their final form: bindings run once in order, the scoped names and
+;; refinements stay inside, nested and empty forms keep their values, and errors raised by bindings propagate unchanged.
+(def- hide (x) (car (list x)))
+(def- t-let (x) (if (let ((y (hide x))) (pairp y)) (car x) 'no))
+(def- t-letstar (x)
+  (cond
+    ((let* ((a (hide x)) (b (if (pairp a) (cdr a) nil))) (and (pairp b) (fx= (car b) 2))) 'two)
+    ((let ((a 1) (b (hide x))) (and (numberp b) (> b a))) 'big)
+    (t 'other)))
+(def- t-progn (x) (if (progn (hide 1) (hide 2) (null x)) 'nil-arm 'non-nil))
+(def- t-empty (x)
+  (list (if (let () (pairp x)) 'p 'np) (if (progn) 'yes 'no) (if (let* () x) 'some 'none)))
+(def- t-shadow (x) (let ((y 10)) (if (let ((y (hide x))) (fx= y 3)) (list 'inner y) (list 'outer y))))
+(def- t-nested (x) (if (let ((a (hide x))) (let* ((b (fx+ a 1)) (c (fx* b 2))) (progn (fx> c 10)))) 'gt 'le))
+(def- t-err (x) (!try) (xa-try (lambda () (if (let ((y (car (hide x)))) (pairp y)) 'pair 'atom))))
+(def- t-and (x) (and (pairp x) (let ((h (car x))) (stringp h)) (let* ((t2 (cdr x))) (null t2))))
+(def- t-loop (xs n) (if (let ((p (pairp xs))) (and p (fx< n 50))) (t-loop (cdr xs) (fx+ n 1)) n))
+(def- t-when (x) (if (let* ((a (hide x)) (b (list a a))) (equal (car b) 4)) (list 'four x) nil))
+(def main () (!try)
+  (list (t-let (list 1 2)) (t-let 5) (t-letstar (list 1 2)) (t-letstar 7) (t-letstar "s") (t-progn nil) (t-progn 1)
+        (t-empty (list 1)) (t-empty 2) (t-shadow 3) (t-shadow 4) (t-nested 5) (t-nested 4) (t-err (list (list 1)))
+        (t-err (list 1)) (t-err 9) (t-and (list "a")) (t-and (list 1)) (t-and (list "a" 2)) (t-loop (list 1 2 3) 0)
+        (t-when 4) (t-when 5)))
