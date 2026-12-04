@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 692 fns, 0 structs | 193 effectful]
+// [Alien pure view (go) | 693 fns, 0 structs | 193 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 package alien
 
@@ -420,11 +420,22 @@ func xalReadSliceAt(buf string, pos int64, rlen int64, what string) string {
 	return xalSliceOpt(buf, pos, alWrap((pos + rlen)))
 }
 
-// Read a u32-length-prefixed string at pos and return the string plus the next byte offset.
+// Decode a length-prefixed string and its next offset, checking both fields against one buffer length.
+// local
 func xalReadStrAt(buf string, pos int64) (any, any) {
-	slen := xalReadU32At(buf, pos)
-	s0 := alWrap((pos + 4))
-	return xalReadSliceAt(buf, s0, slen, "string"), alWrap((s0 + slen))
+	n := alLen(buf)
+	if ((pos < 0) || (pos > alWrap((n - 4)))) {
+		panic("Truncated or malformed binary u32")
+	} else {
+		slen := bytesU32At(buf, pos)
+		s0 := alWrap((pos + 4))
+		if ((slen > 268435456) || (slen > alWrap((n - s0)))) {
+			panic("Truncated or malformed binary string")
+		} else {
+			s1 := alWrap((s0 + slen))
+			return func() any { if (slen == 0) { return "" }; return alSub(buf, s0, s1) }(), s1
+		}
+	}
 }
 
 // 2-level 256-way vector (O(1) lookup, <= 2KB stack for any size!)
@@ -1357,29 +1368,36 @@ func xalU32Hex8(u int64) string {
 	)
 }
 
-// Tail-recursively hex-encode a raw byte string into lowercase ASCII hex.
-func xalHexBytesLoop(d string, i int64, n int64, acc XalStrList) string {
+// Pack one byte's two lowercase hex digits into a little-endian 16-bit word.
+// local
+func xalHexPairWord(b int64) int64 {
+	digits := "0123456789abcdef"
+	hi := alAt(digits, alShr(b, 4))
+	lo := alAt(digits, (b & 15))
+	return (hi | alWrap(alShl(lo, 8)))
+}
+
+// Encode pairs of digest bytes with a single string allocation per four hex digits.
+// local
+func xalDigestHexLoop(d string, i int64, n int64, acc XalStrList) string {
 	if (i >= n) {
 		return bytesConcat(reverse(acc))
 	} else {
-		b := alAt(d, i)
-		return xalHexBytesLoop(
-			d,
-			alWrap((i + 1)),
-			n,
-			alCons(xalHexCh((b & 15)), alCons(xalHexCh((alShr(b, 4) & 15)), acc)),
-		)
+		a := xalHexPairWord(alAt(d, i))
+		b := xalHexPairWord(alAt(d, alWrap((i + 1))))
+		four := bytesU32((a | alWrap(alShl(b, 16))))
+		return xalDigestHexLoop(d, alWrap((i + 2)), n, alCons(four, acc))
 	}
 }
 
 // Compute the full 64-character lowercase SHA-256 hex digest of a byte string.
 func xalHash16(s string) string {
-	return xalHexBytesLoop(sha256(s), 0, 32, nil)
+	return xalDigestHexLoop(sha256(s), 0, 32, nil)
 }
 
 // Return the 8-hex-char prefix of a string's SHA-256 digest for compact artifact naming.
 func xalHash8(s string) string {
-	return alSub(xalHash16(s), 0, 8)
+	return xalDigestHexLoop(sha256(s), 0, 4, nil)
 }
 
 // SHA-256 over an unambiguous (u64 length-prefixed) encoding of the parts.
@@ -1396,25 +1414,9 @@ func xalHash16Multi(xs XalStrList) string {
 	return xalHash16MultiLoop(xs, nil)
 }
 
-// Tail-recursively encode arbitrary raw digest bytes into lowercase hex characters.
-func xalBytesHexLoop(b string, i int64, n int64, acc XalStrList) string {
-	if (i >= n) {
-		return bytesConcat(reverse(acc))
-	} else {
-		v := alAt(b, i)
-		return xalBytesHexLoop(
-			b,
-			alWrap((i + 1)),
-			n,
-			alCons(xalHexCh((v & 15)), alCons(xalHexCh((alShr(v, 4) & 15)), acc)),
-		)
-	}
-}
-
 // Hash a string with SHA-256 and return its lowercase hex digest.
 func xalSha256Hex(s string) string {
-	d := sha256(s)
-	return xalBytesHexLoop(d, 0, alLen(d), nil)
+	return xalHash16(s)
 }
 
 // Encode a list of strings with '<len>:<bytes>\n' framing for unambiguous multi-part hashing.
@@ -9209,58 +9211,56 @@ func xalHasNulP(s string, i int64, n int64) bool {
 	}
 }
 
-// Reject empty, '.', or '..' path segments when validating paths stored in the plan cache.
-func xalBadRelSegsP(s string, i int64, n int64, segStart int64) bool {
-	if (i >= n) {
-		seg := alSub(s, segStart, n)
-		return ((alLen(seg) == 0) || alEqual(seg, ".") || alEqual(seg, ".."))
-	} else if (alAt(s, i) == 47) {
-		seg := alSub(s, segStart, i)
-		if ((alLen(seg) == 0) || alEqual(seg, ".") || alEqual(seg, "..")) {
-			return true
-		} else {
-			return xalBadRelSegsP(s, alWrap((i + 1)), n, alWrap((i + 1)))
-		}
+// Compare a segment by length and bytes so validation never copies the path.
+// local
+func xalBadPlanSegmentP(s string, start int64, end int64) bool {
+	width := alWrap((end - start))
+	return ((width == 0) ||
+		((width <= 2) &&
+			(alAt(s, start) == 46) &&
+			((width == 1) || (alAt(s, alWrap((start + 1))) == 46))))
+}
+
+// Reject empty, '.', or '..' path segments by jumping from separator to separator.
+// local
+func xalBadRelSegsP(s string, n int64, start int64) bool {
+	slash := bytesFindByte(s, start, 47)
+	if (slash < 0) {
+		return xalBadPlanSegmentP(s, start, n)
 	} else {
-		return xalBadRelSegsP(s, alWrap((i + 1)), n, segStart)
+		return alOr(
+			xalBadPlanSegmentP(s, start, slash),
+			func() any {
+				return xalBadRelSegsP(s, n, alWrap((slash + 1)))
+			},
+		)
 	}
 }
 
-// Verify every path decoded from _plan_v2.bin stays directly inside cache-dir with no traversal or NUL bytes.
+// Validate plan paths without building a prefix or copying the basename out of the packed path.
+// local
 func xalValidPlanPathP(p string, cacheDir string) bool {
 	pn := alLen(p)
-	if ((pn == 0) || alTruthy(xalHasNulP(p, 0, pn))) {
+	cn := alLen(cacheDir)
+	if ((pn == 0) || (bytesFindByte(p, 0, 0) >= 0)) {
 		return nil
+	} else if ((cn == 0) || alEqual(cacheDir, ".")) {
+		return (!(alTruthy(xalBadRelSegsP(p, pn, 0))))
 	} else {
-		isDot := ((alLen(cacheDir) == 0) || alEqual(cacheDir, "."))
-		pfx := func() any {
-			if alTruthy(isDot) {
-				return ""
-			} else if (alAt(cacheDir, alWrap((alLen(cacheDir) - 1))) == 47) {
-				return cacheDir
-			} else {
-				return alCat(cacheDir, "/")
-			}
-		}()
-		plen := alLen(pfx)
-		if alTruthy(isDot) {
-			return ((!(alAt(p, 0) == 47)) && (!(alTruthy(xalBadRelSegsP(p, 0, pn, 0)))))
-		} else {
-			return alAnd(
-				(pn > plen),
-				func() any {
-					return alAnd(
-						stringEqAt(p, 0, pfx),
-						func() any {
-							return func() any {
-								rel := alSub(p, plen, pn)
-								return ((stringFind(rel, "/", 0) < 0) && (!(alTruthy(xalBadRelSegsP(rel, 0, alLen(rel), 0)))))
-							}()
-						},
-					)
-				},
-			)
-		}
+		start := func() any { if (alAt(cacheDir, alWrap((cn - 1))) == 47) { return cn }; return alWrap((cn + 1)) }()
+		return alAnd(
+			(start < pn),
+			func() any {
+				return alAnd(
+					stringEqAt(p, 0, cacheDir),
+					func() any {
+						return ((alAt(p, alWrap((start - 1))) == 47) &&
+							(bytesFindByte(p, start, 47) < 0) &&
+							(!(alTruthy(xalBadPlanSegmentP(p, start, pn)))))
+					},
+				)
+			},
+		)
 	}
 }
 
@@ -16393,8 +16393,22 @@ func xalStCacheChecks1() any {
 	mCur := xalDecSigEntries(bCur, 8, alLen(bCur), 1, map[any]any{})
 	pStale := xalPrepSources([]any{"m/a.aln"}, fa, mStale, nil, nil, map[any]any{}, nil)
 	pCur := xalPrepSources([]any{"m/a.aln"}, fa, mCur, nil, nil, map[any]any{}, nil)
-	if (!(alEqual(xalHash16("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))) {
-		return "cache self-test: xal-hash16 is not SHA-256"
+	if (!(alEqual(xalHash16("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") &&
+		alEqual(xalSha256Hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") &&
+		alEqual(xalHash8("abc"), "ba7816bf"))) {
+		return "cache self-test: unexpected SHA-256 hex encoding"
+	} else if (!(alTruthy(xalValidPlanPathP("/cache/object.xao2", "/cache")) &&
+		alTruthy(xalValidPlanPathP("/cache/.object", "/cache/")) &&
+		alTruthy(xalValidPlanPathP("nested/object.xao2", ".")) &&
+		(!(alTruthy(xalValidPlanPathP("/cache2/object.xao2", "/cache")))) &&
+		(!(alTruthy(xalValidPlanPathP("/cache/nested/object.xao2", "/cache")))) &&
+		(!(alTruthy(xalValidPlanPathP("/cache/..", "/cache/")))) &&
+		(!(alTruthy(xalValidPlanPathP("/cache/", "/cache")))) &&
+		(!(alTruthy(xalValidPlanPathP("/object.xao2", ".")))) &&
+		(!(alTruthy(xalValidPlanPathP("nested//object.xao2", ".")))) &&
+		(!(alTruthy(xalValidPlanPathP("nested/", ".")))) &&
+		(!(alTruthy(xalValidPlanPathP(alCat("object", bytesByte(0)), ".")))))) {
+		return "cache self-test: plan path validation mismatch"
 	} else if (!alTruthy(xalStHexOkP(k1))) {
 		return "cache self-test: manifest key is not a 256-bit hex digest"
 	} else if alEqual(k1, k2) {

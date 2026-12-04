@@ -41,6 +41,12 @@ static inline bool rt_is_std_dtype(RtDtype dt) {
            dt == DT_BOOL || dt == DT_U8;
 }
 
+/* True for the integer-like dtypes (including bool) that cast with modular rules. */
+static inline bool rt_is_int_dtype(RtDtype dt) {
+    return dt == DT_I32 || dt == DT_U32 || dt == DT_I64 || dt == DT_U64 ||
+           dt == DT_BOOL || dt == DT_U8;
+}
+
 static inline float rt_max_f32(float a, float b) {
     return (isnan(a) || isnan(b)) ? (float)NAN :
         (a > b ? a : (b > a ? b : ((signbit(a) && !signbit(b)) ? b : a)));
@@ -279,13 +285,83 @@ static inline double rt_eval_unary_f64(RtUnaryOp uop, double x) {
         case UOP_TANH:    return tanh(x);
         case UOP_SIGMOID: return x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
         case UOP_RELU:    return isnan(x) ? x : (x > 0.0 ? x : 0.0);
-        case UOP_SILU:    return x * (x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x))));
-        case UOP_GELU:    return (x < -2.0) ? (0.5 * x * erfc(-x * INV_SQRT2))
+        /* silu(-inf) and gelu(-inf) are the limit 0.0 (-inf * 0 would be NaN). */
+        case UOP_SILU:    if (isinf(x)) return x > 0.0 ? x : 0.0;
+                          return x * (x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x))));
+        case UOP_GELU:    if (isinf(x)) return x > 0.0 ? x : 0.0;
+                          return (x < -2.0) ? (0.5 * x * erfc(-x * INV_SQRT2))
                                             : (0.5 * x * (1.0 + erf(x * INV_SQRT2)));
         case UOP_SIN:     return sin(x);
         case UOP_COS:     return cos(x);
     }
     return 0.0;
+}
+
+/* Integer neg/abs/relu in native integer arithmetic: no f64 round trip drops
+ * i64/u64 bits above 2^53, and results wrap modulo 2^w (bool results test != 0)
+ * exactly like ml-eval-pure, so u8 neg(5) == 251 rather than a saturated 0. */
+static void rt_int_unary(RtUnaryOp uop, const RtSlot *in, RtSlot *out, int64_t n) {
+    switch (in->dtype) {
+        case DT_I32: {
+            const int32_t *ip = (const int32_t *)in->host_ptr;
+            int32_t *op_p = (int32_t *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) {
+                int32_t x = ip[i];
+                int32_t nx = (int32_t)(0u - (uint32_t)x);
+                op_p[i] = uop == UOP_NEG ? nx : (uop == UOP_ABS ? (x < 0 ? nx : x) : (x > 0 ? x : 0));
+            }
+            break;
+        }
+        case DT_I64: {
+            const int64_t *ip = (const int64_t *)in->host_ptr;
+            int64_t *op_p = (int64_t *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) {
+                int64_t x = ip[i];
+                int64_t nx = (int64_t)(UINT64_C(0) - (uint64_t)x);
+                op_p[i] = uop == UOP_NEG ? nx : (uop == UOP_ABS ? (x < 0 ? nx : x) : (x > 0 ? x : 0));
+            }
+            break;
+        }
+        case DT_U32: {
+            const uint32_t *ip = (const uint32_t *)in->host_ptr;
+            uint32_t *op_p = (uint32_t *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) op_p[i] = uop == UOP_NEG ? 0u - ip[i] : ip[i];
+            break;
+        }
+        case DT_U64: {
+            const uint64_t *ip = (const uint64_t *)in->host_ptr;
+            uint64_t *op_p = (uint64_t *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) op_p[i] = uop == UOP_NEG ? UINT64_C(0) - ip[i] : ip[i];
+            break;
+        }
+        case DT_U8: {
+            const uint8_t *ip = (const uint8_t *)in->host_ptr;
+            uint8_t *op_p = (uint8_t *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) op_p[i] = uop == UOP_NEG ? (uint8_t)(0u - ip[i]) : ip[i];
+            break;
+        }
+        default: {
+            const uint8_t *ip = (const uint8_t *)in->host_ptr;
+            uint8_t *op_p = (uint8_t *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) op_p[i] = (uint8_t)(ip[i] != 0 ? 1 : 0);
+            break;
+        }
+    }
+}
+
+/* Scalar f32 SiLU/GELU (vector-lane fallbacks and tails). Infinite inputs take the
+ * limits (silu(-inf) == gelu(-inf) == 0, +inf -> +inf) instead of -inf * 0 == NaN. */
+static inline float rt_silu_f32(float x) {
+    if (isinf(x)) return x > 0.0f ? x : 0.0f;
+    float s = x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
+    return x * s;
+}
+
+static inline float rt_gelu_f32(float x) {
+    static const float INV_SQRT2_F = 0.7071067811865475f;
+    if (isinf(x)) return x > 0.0f ? x : 0.0f;
+    return (x < -2.0f) ? (0.5f * x * erfcf(-x * INV_SQRT2_F))
+                       : (0.5f * x * (1.0f + erff(x * INV_SQRT2_F)));
 }
 
 static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64_t *out_h,
@@ -401,10 +477,15 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                 __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
                 __m512i vsign_mask = _mm512_set1_epi32((int)0x80000000u);
                 __m512 vlim = _mm512_set1_ps(10.0f);
-                __m512 vtiny = _mm512_set1_ps(1.0e-3f);
+                /* Below 1/16, (1 - e) / (1 + e) cancels badly; the odd Taylor polynomial
+                 * x * (1 + x^2 * (-1/3 + x^2 * (2/15 - x^2 * 17/315))) is accurate to well
+                 * under 1 ULP there and keeps tanh(-0.0f) == -0.0f. */
+                __m512 vtiny = _mm512_set1_ps(0.0625f);
                 __m512 vm2 = _mm512_set1_ps(-2.0f);
                 __m512 vone = _mm512_set1_ps(1.0f);
-                __m512 vm_third = _mm512_set1_ps(-1.0f / 3.0f);
+                __m512 vc3 = _mm512_set1_ps(-1.0f / 3.0f);
+                __m512 vc5 = _mm512_set1_ps(2.0f / 15.0f);
+                __m512 vc7 = _mm512_set1_ps(17.0f / 315.0f);
                 for (; i + 16 <= n; i += 16) {
                     __m512 vx = _mm512_loadu_ps(ip + i);
                     __m512i vxi = _mm512_castps_si512(vx);
@@ -418,8 +499,10 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                         __mmask16 sm = _mm512_cmp_ps_mask(ax, vtiny, _CMP_LT_OQ);
                         if (__builtin_expect(sm != 0, 0)) {
                             __m512 x2 = _mm512_mul_ps(vx, vx);
-                            __m512 poly = _mm512_mul_ps(vx, _mm512_add_ps(vone, _mm512_mul_ps(x2, vm_third)));
-                            res = _mm512_mask_mov_ps(res, sm, poly);
+                            __m512 q = _mm512_sub_ps(vc5, _mm512_mul_ps(x2, vc7));
+                            q = _mm512_add_ps(vc3, _mm512_mul_ps(x2, q));
+                            q = _mm512_add_ps(vone, _mm512_mul_ps(x2, q));
+                            res = _mm512_mask_mov_ps(res, sm, _mm512_mul_ps(vx, q));
                         }
                         _mm512_storeu_ps(op_p + i, res);
                     } else {
@@ -479,24 +562,16 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                         __m512 s = _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv));
                         _mm512_storeu_ps(op_p + i, _mm512_mul_ps(vx, s));
                     } else {
-                        for (int64_t j = 0; j < 16; ++j) {
-                            float x = ip[i + j];
-                            float s = x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
-                            op_p[i + j] = x * s;
-                        }
+                        for (int64_t j = 0; j < 16; ++j) op_p[i + j] = rt_silu_f32(ip[i + j]);
                     }
                 }
 #endif
-                for (; i < n; ++i) {
-                    float x = ip[i];
-                    float s = x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
-                    op_p[i] = x * s;
-                }
+                for (; i < n; ++i) op_p[i] = rt_silu_f32(ip[i]);
                 break;
             }
             case UOP_GELU: {
-                static const float INV_SQRT2_F = 0.7071067811865475f;
 #if defined(__AVX512F__)
+                static const float INV_SQRT2_F = 0.7071067811865475f;
                 __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
                 __m512 vlim = _mm512_set1_ps(12.0f);
                 __m512 vzero = _mm512_setzero_ps();
@@ -528,19 +603,11 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                         __m512 factor = _mm512_mask_mov_ps(_mm512_sub_ps(vtwo, erfc_y), neg, erfc_y);
                         _mm512_storeu_ps(op_p + i, _mm512_mul_ps(_mm512_mul_ps(vhalf, vx), factor));
                     } else {
-                        for (int64_t j = 0; j < 16; ++j) {
-                            float x = ip[i + j];
-                            op_p[i + j] = (x < -2.0f) ? (0.5f * x * erfcf(-x * INV_SQRT2_F))
-                                                      : (0.5f * x * (1.0f + erff(x * INV_SQRT2_F)));
-                        }
+                        for (int64_t j = 0; j < 16; ++j) op_p[i + j] = rt_gelu_f32(ip[i + j]);
                     }
                 }
 #endif
-                for (; i < n; ++i) {
-                    float x = ip[i];
-                    op_p[i] = (x < -2.0f) ? (0.5f * x * erfcf(-x * INV_SQRT2_F))
-                                          : (0.5f * x * (1.0f + erff(x * INV_SQRT2_F)));
-                }
+                for (; i < n; ++i) op_p[i] = rt_gelu_f32(ip[i]);
                 break;
             }
             case UOP_SIN:
@@ -584,6 +651,8 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
         uint16_t *op_p = (uint16_t *)out->host_ptr;
         for (int64_t i = 0; i < n; ++i)
             op_p[i] = rt_f32_to_bf16((float)rt_eval_unary_f64(uop, (double)rt_bf16_to_f32(ip[i])));
+    } else if (uop == UOP_NEG || uop == UOP_ABS || uop == UOP_RELU) {
+        rt_int_unary(uop, in, out, n);
     } else {
         for (int64_t i = 0; i < n; ++i) rt_set_f64(out, i, rt_eval_unary_f64(uop, rt_get_f64(in, i)));
     }
@@ -1116,11 +1185,21 @@ static bool rt_op_cast(RtState *st, RtDtype dst_dt, const RtSlot *in, uint64_t *
         const uint16_t *ip = (const uint16_t *)in->host_ptr;
         uint16_t *op_p = (uint16_t *)out->host_ptr;
         for (int64_t i = 0; i < n; ++i) op_p[i] = rt_f32_to_f16(rt_bf16_to_f32(ip[i]));
+    } else if (rt_is_int_dtype(in->dtype) && rt_is_int_dtype(dst_dt)) {
+        /* Integer-to-integer casts wrap modulo 2^w for every source width (bool
+         * targets test != 0), matching C conversions and ml-eval-pure. */
+        bool src_bool = in->dtype == DT_BOOL;
+        for (int64_t i = 0; i < n; ++i) {
+            uint64_t v = rt_get_u64(in, i);
+            rt_set_u64(out, i, src_bool ? (uint64_t)(v != 0) : v);
+        }
     } else if (in->dtype == DT_U64) {
         for (int64_t i = 0; i < n; ++i) rt_set_u64(out, i, rt_get_u64(in, i));
     } else if (in->dtype == DT_I64) {
         for (int64_t i = 0; i < n; ++i) rt_set_i64(out, i, rt_get_i64(in, i));
     } else {
+        /* Float-to-integer casts truncate toward zero and saturate (NaN -> 0); the
+         * remaining integer-to-float casts are exact in f64 and round once. */
         for (int64_t i = 0; i < n; ++i) rt_set_f64(out, i, rt_get_f64(in, i));
     }
     return true;
@@ -1440,6 +1519,16 @@ static bool rt_op_concat2(RtState *st, const RtSlot *a, const RtSlot *b,
 }
 
 /* 8 & 9. GEMM and BMM */
+/* Transposes dst[c * rows + r] = src[r * ld + c], reading each source row
+ * contiguously so the strided side is the small cache-resident pack buffer. */
+static inline void rt_pack_transpose_f64(const double * __restrict__ src, int64_t ld,
+                                         double * __restrict__ dst, int64_t rows, int64_t cols) {
+    for (int64_t r = 0; r < rows; ++r) {
+        const double *srow = src + r * ld;
+        for (int64_t c = 0; c < cols; ++c) dst[c * rows + r] = srow[c];
+    }
+}
+
 #if defined(__AVX2__)
 /* Transpose one full 8-by-8 panel from contiguous input rows. This is a
  * bitwise shuffle, independent of the accumulator's floating-point rules. */
@@ -1473,18 +1562,20 @@ static inline void rt_store_transpose8_f32(float *dst, int64_t ld, const __m256 
 /* Pack strided input as contiguous transposed rows, without touching tile tails. */
 static inline void rt_pack_transpose_f32(const float * __restrict__ src, int64_t ld,
                                          float * __restrict__ dst, int64_t rows, int64_t cols) {
-    int64_t r = 0;
-    for (; r + 8 <= rows; r += 8) {
-        int64_t c = 0;
-        for (; c + 8 <= cols; c += 8) {
+    /* Explicit block bounds let the compiler see that the remainder loops are empty
+     * for multiple-of-8 extents (else GCC -O3 warns about out-of-bounds iterations). */
+    const int64_t rows8 = rows & ~(int64_t)7;
+    const int64_t cols8 = cols & ~(int64_t)7;
+    for (int64_t r = 0; r < rows8; r += 8) {
+        for (int64_t c = 0; c < cols8; c += 8) {
             __m256 v[8];
             for (int i = 0; i < 8; ++i) v[i] = _mm256_loadu_ps(src + (r + i) * ld + c);
             rt_store_transpose8_f32(dst + c * rows + r, rows, v);
         }
-        for (; c < cols; ++c)
+        for (int64_t c = cols8; c < cols; ++c)
             for (int i = 0; i < 8; ++i) dst[c * rows + r + i] = src[(r + i) * ld + c];
     }
-    for (; r < rows; ++r)
+    for (int64_t r = rows8; r < rows; ++r)
         for (int64_t c = 0; c < cols; ++c) dst[c * rows + r] = src[r * ld + c];
 }
 #endif
@@ -1854,19 +1945,24 @@ static void rt_gemm_f32_panel32_avx512(const float * __restrict__ Ablk, int64_t 
     }
 }
 
-static void rt_gemm_f32_range(const float *A, const float *B, float *C,
-                              int64_t M, int64_t N, int64_t K,
-                              bool trans_a, bool trans_b,
-                              int64_t m_start, int64_t m_end) {
-    if (m_start >= m_end || N <= 0 || K <= 0) return;
+/* Computes rows [m_start, m_end) x columns [n_start, n_end) of C, initializing them on the
+ * first K block (f32 outputs are not pre-zeroed). Full 32-column panels and the narrower
+ * tail both accumulate each element in ascending K order with separate multiply and add,
+ * so any column partition is bit-identical. */
+static void rt_gemm_f32_tile(const float *A, const float *B, float *C,
+                             int64_t M, int64_t N, int64_t K,
+                             bool trans_a, bool trans_b,
+                             int64_t m_start, int64_t m_end,
+                             int64_t n_start, int64_t n_end) {
+    if (m_start >= m_end || n_start >= n_end || K <= 0) return;
     enum { MC = 64, KC = 128, NR = 32 };
     _Alignas(64) float packA[MC * KC];
     _Alignas(64) float packB[KC * NR];
     for (int64_t pc = 0; pc < K; pc += KC) {
         int64_t kc = (K - pc < KC) ? (K - pc) : KC;
         bool first_k = (pc == 0);
-        int64_t jc = 0;
-        for (; jc + NR <= N; jc += NR) {
+        int64_t jc = n_start;
+        for (; jc + NR <= n_end; jc += NR) {
             if (!trans_b) {
                 for (int64_t k = 0; k < kc; ++k) {
                     const float *src = B + (pc + k) * N + jc;
@@ -1874,12 +1970,9 @@ static void rt_gemm_f32_range(const float *A, const float *B, float *C,
                     _mm512_store_ps(packB + k * NR + 16, _mm512_loadu_ps(src + 16));
                 }
             } else {
-                for (int64_t k = 0; k < kc; ++k) {
-                    float *dst = packB + k * NR;
-                    for (int64_t j = 0; j < NR; ++j) {
-                        dst[j] = B[(jc + j) * K + (pc + k)];
-                    }
-                }
+                /* 8x8 register transposes read each B^T row contiguously; a scalar
+                 * k-outer gather here made x @ W^T decode ~5x slower than AVX2. */
+                rt_pack_transpose_f32(B + jc * K + pc, K, packB, NR, kc);
             }
             for (int64_t ic = m_start; ic < m_end; ic += MC) {
                 int64_t mc = (m_end - ic < MC) ? (m_end - ic) : MC;
@@ -1889,32 +1982,22 @@ static void rt_gemm_f32_range(const float *A, const float *B, float *C,
                     Ablk = A + ic * K + pc;
                     lda = K;
                 } else {
-                    for (int64_t i = 0; i < mc; ++i) {
-                        float *dst = packA + i * kc;
-                        for (int64_t k = 0; k < kc; ++k) {
-                            dst[k] = A[(pc + k) * M + (ic + i)];
-                        }
-                    }
+                    rt_pack_transpose_f32(A + pc * M + ic, M, packA, kc, mc);
                     Ablk = packA;
                     lda = kc;
                 }
                 rt_gemm_f32_panel32_avx512(Ablk, lda, packB, C + ic * N + jc, N, mc, kc, first_k);
             }
         }
-        if (jc < N) {
-            int64_t nc = N - jc;
+        if (jc < n_end) {
+            int64_t nc = n_end - jc;
             const float *Bblk;
             int64_t ldb;
             if (!trans_b) {
                 Bblk = B + pc * N + jc;
                 ldb = N;
             } else {
-                for (int64_t k = 0; k < kc; ++k) {
-                    float *dst = packB + k * nc;
-                    for (int64_t j = 0; j < nc; ++j) {
-                        dst[j] = B[(jc + j) * K + (pc + k)];
-                    }
-                }
+                rt_pack_transpose_f32(B + jc * K + pc, K, packB, nc, kc);
                 Bblk = packB;
                 ldb = nc;
             }
@@ -1926,12 +2009,7 @@ static void rt_gemm_f32_range(const float *A, const float *B, float *C,
                     Ablk = A + ic * K + pc;
                     lda = K;
                 } else {
-                    for (int64_t i = 0; i < mc; ++i) {
-                        float *dst = packA + i * kc;
-                        for (int64_t k = 0; k < kc; ++k) {
-                            dst[k] = A[(pc + k) * M + (ic + i)];
-                        }
-                    }
+                    rt_pack_transpose_f32(A + pc * M + ic, M, packA, kc, mc);
                     Ablk = packA;
                     lda = kc;
                 }
@@ -2085,30 +2163,27 @@ static void rt_gemm_f64_kernel_avx512(const double * __restrict__ Ablk, int64_t 
     }
 }
 
-static void rt_gemm_f64_range(const double *A, const double *B, double *C,
-                              int64_t M, int64_t N, int64_t K,
-                              bool trans_a, bool trans_b,
-                              int64_t m_start, int64_t m_end) {
-    if (m_start >= m_end || N <= 0 || K <= 0) return;
+/* f64 counterpart of rt_gemm_f32_tile over rows [m_start, m_end) and columns [n_start, n_end). */
+static void rt_gemm_f64_tile(const double *A, const double *B, double *C,
+                             int64_t M, int64_t N, int64_t K,
+                             bool trans_a, bool trans_b,
+                             int64_t m_start, int64_t m_end,
+                             int64_t n_start, int64_t n_end) {
+    if (m_start >= m_end || n_start >= n_end || K <= 0) return;
     enum { MC = 32, KC = 64, NC = 64 };
     _Alignas(64) double packA[MC * KC];
     _Alignas(64) double packB[KC * NC];
     for (int64_t pc = 0; pc < K; pc += KC) {
         int64_t kc = (K - pc < KC) ? (K - pc) : KC;
-        for (int64_t jc = 0; jc < N; jc += NC) {
-            int64_t nc = (N - jc < NC) ? (N - jc) : NC;
+        for (int64_t jc = n_start; jc < n_end; jc += NC) {
+            int64_t nc = (n_end - jc < NC) ? (n_end - jc) : NC;
             const double *Bblk;
             int64_t ldb;
             if (!trans_b) {
                 Bblk = B + pc * N + jc;
                 ldb = N;
             } else {
-                for (int64_t k = 0; k < kc; ++k) {
-                    double *dst = packB + k * nc;
-                    for (int64_t j = 0; j < nc; ++j) {
-                        dst[j] = B[(jc + j) * K + (pc + k)];
-                    }
-                }
+                rt_pack_transpose_f64(B + jc * K + pc, K, packB, nc, kc);
                 Bblk = packB;
                 ldb = nc;
             }
@@ -2120,12 +2195,7 @@ static void rt_gemm_f64_range(const double *A, const double *B, double *C,
                     Ablk = A + ic * K + pc;
                     lda = K;
                 } else {
-                    for (int64_t i = 0; i < mc; ++i) {
-                        double *dst = packA + i * kc;
-                        for (int64_t k = 0; k < kc; ++k) {
-                            dst[k] = A[(pc + k) * M + (ic + i)];
-                        }
-                    }
+                    rt_pack_transpose_f64(A + pc * M + ic, M, packA, kc, mc);
                     Ablk = packA;
                     lda = kc;
                 }
@@ -2248,19 +2318,24 @@ static void rt_gemm_f32_kernel_avx2(const float * __restrict__ Ablk, int64_t lda
     }
 }
 
-static void rt_gemm_f32_range(const float *A, const float *B, float *C,
-                              int64_t M, int64_t N, int64_t K,
-                              bool trans_a, bool trans_b,
-                              int64_t m_start, int64_t m_end) {
-    if (m_start >= m_end || N <= 0 || K <= 0) return;
-    memset(C + m_start * N, 0, (size_t)(m_end - m_start) * (size_t)N * sizeof(float));
+/* Computes C[m_start:m_end, n_start:n_end]. f32 GEMM outputs are not pre-zeroed, so the
+ * tile clears only its own columns first; every element accumulates in ascending K order,
+ * so any row or column partition is bit-identical. */
+static void rt_gemm_f32_tile(const float *A, const float *B, float *C,
+                             int64_t M, int64_t N, int64_t K,
+                             bool trans_a, bool trans_b,
+                             int64_t m_start, int64_t m_end,
+                             int64_t n_start, int64_t n_end) {
+    if (m_start >= m_end || n_start >= n_end || K <= 0) return;
+    for (int64_t m = m_start; m < m_end; ++m)
+        memset(C + m * N + n_start, 0, (size_t)(n_end - n_start) * sizeof(float));
     enum { MC = 64, KC = 64, NC = 64 };
     float packA[MC * KC];
     float packB[KC * NC];
     for (int64_t pc = 0; pc < K; pc += KC) {
         int64_t kc = (K - pc < KC) ? (K - pc) : KC;
-        for (int64_t jc = 0; jc < N; jc += NC) {
-            int64_t nc = (N - jc < NC) ? (N - jc) : NC;
+        for (int64_t jc = n_start; jc < n_end; jc += NC) {
+            int64_t nc = (n_end - jc < NC) ? (n_end - jc) : NC;
             const float *Bblk;
             int64_t ldb;
             if (!trans_b) {
@@ -2402,30 +2477,27 @@ static void rt_gemm_f64_kernel_avx2(const double * __restrict__ Ablk, int64_t ld
     }
 }
 
-static void rt_gemm_f64_range(const double *A, const double *B, double *C,
-                              int64_t M, int64_t N, int64_t K,
-                              bool trans_a, bool trans_b,
-                              int64_t m_start, int64_t m_end) {
-    if (m_start >= m_end || N <= 0 || K <= 0) return;
+/* f64 counterpart of rt_gemm_f32_tile with the same ascending-K element order. */
+static void rt_gemm_f64_tile(const double *A, const double *B, double *C,
+                             int64_t M, int64_t N, int64_t K,
+                             bool trans_a, bool trans_b,
+                             int64_t m_start, int64_t m_end,
+                             int64_t n_start, int64_t n_end) {
+    if (m_start >= m_end || n_start >= n_end || K <= 0) return;
     enum { MC = 32, KC = 64, NC = 32 };
     double packA[MC * KC];
     double packB[KC * NC];
     for (int64_t pc = 0; pc < K; pc += KC) {
         int64_t kc = (K - pc < KC) ? (K - pc) : KC;
-        for (int64_t jc = 0; jc < N; jc += NC) {
-            int64_t nc = (N - jc < NC) ? (N - jc) : NC;
+        for (int64_t jc = n_start; jc < n_end; jc += NC) {
+            int64_t nc = (n_end - jc < NC) ? (n_end - jc) : NC;
             const double *Bblk;
             int64_t ldb;
             if (!trans_b) {
                 Bblk = B + pc * N + jc;
                 ldb = N;
             } else {
-                for (int64_t k = 0; k < kc; ++k) {
-                    double *dst = packB + k * nc;
-                    for (int64_t j = 0; j < nc; ++j) {
-                        dst[j] = B[(jc + j) * K + (pc + k)];
-                    }
-                }
+                rt_pack_transpose_f64(B + jc * K + pc, K, packB, nc, kc);
                 Bblk = packB;
                 ldb = nc;
             }
@@ -2437,12 +2509,7 @@ static void rt_gemm_f64_range(const double *A, const double *B, double *C,
                     Ablk = A + ic * K + pc;
                     lda = K;
                 } else {
-                    for (int64_t i = 0; i < mc; ++i) {
-                        double *dst = packA + i * kc;
-                        for (int64_t k = 0; k < kc; ++k) {
-                            dst[k] = A[(pc + k) * M + (ic + i)];
-                        }
-                    }
+                    rt_pack_transpose_f64(A + pc * M + ic, M, packA, kc, mc);
                     Ablk = packA;
                     lda = kc;
                 }
@@ -2452,24 +2519,28 @@ static void rt_gemm_f64_range(const double *A, const double *B, double *C,
     }
 }
 #else
-static void rt_gemm_f32_range(const float *A, const float *B, float *C,
-                              int64_t M, int64_t N, int64_t K,
-                              bool trans_a, bool trans_b,
-                              int64_t m_start, int64_t m_end) {
-    if (m_start >= m_end || N <= 0 || K <= 0) return;
+/* Portable tile kernels: each element still accumulates in ascending K order. f32
+ * outputs are not pre-zeroed, so the accumulating path clears only its own columns. */
+static void rt_gemm_f32_tile(const float *A, const float *B, float *C,
+                             int64_t M, int64_t N, int64_t K,
+                             bool trans_a, bool trans_b,
+                             int64_t m_start, int64_t m_end,
+                             int64_t n_start, int64_t n_end) {
+    if (m_start >= m_end || n_start >= n_end || K <= 0) return;
     if (!trans_b) {
-        memset(C + m_start * N, 0, (size_t)(m_end - m_start) * (size_t)N * sizeof(float));
+        for (int64_t m = m_start; m < m_end; ++m)
+            memset(C + m * N + n_start, 0, (size_t)(n_end - n_start) * sizeof(float));
         for (int64_t m = m_start; m < m_end; ++m) {
             float *cm = C + m * N;
             for (int64_t k = 0; k < K; ++k) {
                 float av = trans_a ? A[k * M + m] : A[m * K + k];
                 const float *bk = B + k * N;
-                for (int64_t n = 0; n < N; ++n) cm[n] += av * bk[n];
+                for (int64_t n = n_start; n < n_end; ++n) cm[n] += av * bk[n];
             }
         }
     } else {
         for (int64_t m = m_start; m < m_end; ++m) {
-            for (int64_t n = 0; n < N; ++n) {
+            for (int64_t n = n_start; n < n_end; ++n) {
                 const float *bn = B + n * K;
                 float acc = 0.0f;
                 if (!trans_a) {
@@ -2484,22 +2555,23 @@ static void rt_gemm_f32_range(const float *A, const float *B, float *C,
     }
 }
 
-static void rt_gemm_f64_range(const double *A, const double *B, double *C,
-                              int64_t M, int64_t N, int64_t K,
-                              bool trans_a, bool trans_b,
-                              int64_t m_start, int64_t m_end) {
+static void rt_gemm_f64_tile(const double *A, const double *B, double *C,
+                             int64_t M, int64_t N, int64_t K,
+                             bool trans_a, bool trans_b,
+                             int64_t m_start, int64_t m_end,
+                             int64_t n_start, int64_t n_end) {
     if (!trans_b) {
         for (int64_t m = m_start; m < m_end; ++m) {
             double *cm = C + m * N;
             for (int64_t k = 0; k < K; ++k) {
                 double av = trans_a ? A[k * M + m] : A[m * K + k];
                 const double *bk = B + k * N;
-                for (int64_t n = 0; n < N; ++n) cm[n] += av * bk[n];
+                for (int64_t n = n_start; n < n_end; ++n) cm[n] += av * bk[n];
             }
         }
     } else {
         for (int64_t m = m_start; m < m_end; ++m) {
-            for (int64_t n = 0; n < N; ++n) {
+            for (int64_t n = n_start; n < n_end; ++n) {
                 const double *bn = B + n * K;
                 double acc = 0.0;
                 if (!trans_a) {
@@ -2514,6 +2586,20 @@ static void rt_gemm_f64_range(const double *A, const double *B, double *C,
     }
 }
 #endif
+
+static void rt_gemm_f32_range(const float *A, const float *B, float *C,
+                              int64_t M, int64_t N, int64_t K,
+                              bool trans_a, bool trans_b,
+                              int64_t m_start, int64_t m_end) {
+    rt_gemm_f32_tile(A, B, C, M, N, K, trans_a, trans_b, m_start, m_end, 0, N);
+}
+
+static void rt_gemm_f64_range(const double *A, const double *B, double *C,
+                              int64_t M, int64_t N, int64_t K,
+                              bool trans_a, bool trans_b,
+                              int64_t m_start, int64_t m_end) {
+    rt_gemm_f64_tile(A, B, C, M, N, K, trans_a, trans_b, m_start, m_end, 0, N);
+}
 
 static void rt_gemm_f32(const float *A, const float *B, float *C,
                         int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
@@ -2675,14 +2761,19 @@ static inline void rt_store_half(uint16_t * __restrict__ dst, const float * __re
 }
 
 /* Packing amortizes half-to-float conversions over a tile. Keep the FP32
- * accumulators across all K panels and narrow each result exactly once. */
-static inline void rt_gemm_half_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
-                                      int64_t m, int64_t n, int64_t k,
-                                      bool ta, bool tb, bool bf16,
-                                      int64_t m_start, int64_t m_end) {
-    if (m_start >= m_end || n <= 0) return;
+ * accumulators across all K panels and narrow each result exactly once.
+ * Both paths widen exactly, accumulate each element in ascending K order and
+ * narrow it once with the same rounding, so any row or column partition of C
+ * produces bit-identical outputs. */
+static inline void rt_gemm_half_tile(const uint16_t *a, const uint16_t *b, uint16_t *c,
+                                     int64_t m, int64_t n, int64_t k,
+                                     bool ta, bool tb, bool bf16,
+                                     int64_t m_start, int64_t m_end,
+                                     int64_t n_start, int64_t n_end) {
+    if (m_start >= m_end || n_start >= n_end) return;
     if (k <= 0) {
-        memset(c + m_start * n, 0, (size_t)((m_end - m_start) * n) * sizeof(*c));
+        for (int64_t i = m_start; i < m_end; ++i)
+            memset(c + i * n + n_start, 0, (size_t)(n_end - n_start) * sizeof(*c));
         return;
     }
 #if defined(__AVX2__) && defined(__F16C__)
@@ -2694,7 +2785,7 @@ static inline void rt_gemm_half_range(const uint16_t *a, const uint16_t *b, uint
 #endif
     if ((!narrow_rows_fast && m_end - m_start < 4) || n < 8 || k < 8) {
         for (int64_t i = m_start; i < m_end; ++i) {
-            for (int64_t j = 0; j < n; ++j) {
+            for (int64_t j = n_start; j < n_end; ++j) {
                 float acc = 0.0f;
                 for (int64_t p = 0; p < k; ++p) {
                     float av = rt_half_decode(ta ? a[p * m + i] : a[i * k + p], bf16);
@@ -2712,8 +2803,8 @@ static inline void rt_gemm_half_range(const uint16_t *a, const uint16_t *b, uint
     _Alignas(64) float acc[TM * TN];
     for (int64_t i = m_start; i < m_end; ) {
         int64_t mc = m_end - i < TM ? m_end - i : TM;
-        for (int64_t j = 0; j < n; ) {
-            int64_t nc = n - j < TN ? n - j : TN;
+        for (int64_t j = n_start; j < n_end; ) {
+            int64_t nc = n_end - j < TN ? n_end - j : TN;
             memset(acc, 0, (size_t)(mc * nc) * sizeof(float));
             for (int64_t p = 0; p < k; ) {
                 int64_t kc = k - p < TK ? k - p : TK;
@@ -2735,14 +2826,45 @@ static inline void rt_gemm_half_range(const uint16_t *a, const uint16_t *b, uint
 static void rt_gemm_f16_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
                               int64_t m, int64_t n, int64_t k, bool ta, bool tb,
                               int64_t m_start, int64_t m_end) {
-    rt_gemm_half_range(a, b, c, m, n, k, ta, tb, false, m_start, m_end);
+    rt_gemm_half_tile(a, b, c, m, n, k, ta, tb, false, m_start, m_end, 0, n);
 }
 
 static void rt_gemm_bf16_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
                                int64_t m, int64_t n, int64_t k, bool ta, bool tb,
                                int64_t m_start, int64_t m_end) {
-    rt_gemm_half_range(a, b, c, m, n, k, ta, tb, true, m_start, m_end);
+    rt_gemm_half_tile(a, b, c, m, n, k, ta, tb, true, m_start, m_end, 0, n);
 }
+
+/* Computes one row-and-column block of C for any supported GEMM dtype. */
+static void rt_gemm_block(RtDtype dt, const void *A, const void *B, void *C,
+                          int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b,
+                          int64_t m0, int64_t m1, int64_t n0, int64_t n1) {
+    if (dt == DT_F32)
+        rt_gemm_f32_tile((const float *)A, (const float *)B, (float *)C,
+                         M, N, K, trans_a, trans_b, m0, m1, n0, n1);
+    else if (dt == DT_F64)
+        rt_gemm_f64_tile((const double *)A, (const double *)B, (double *)C,
+                         M, N, K, trans_a, trans_b, m0, m1, n0, n1);
+    else
+        rt_gemm_half_tile((const uint16_t *)A, (const uint16_t *)B, (uint16_t *)C,
+                          M, N, K, trans_a, trans_b, dt == DT_BF16, m0, m1, n0, n1);
+}
+
+/* Decode-shaped products (M below this) always shard columns: one autoregressive
+ * token row would otherwise run on a single core. Skinny products with
+ * M * RT_GEMM_NSPLIT_ASPECT <= N shard columns too, because a row shard makes
+ * every worker re-stream all of B while a column shard re-reads only A. */
+#ifndef RT_GEMM_NSPLIT_MAX_M
+#define RT_GEMM_NSPLIT_MAX_M 4
+#endif
+#ifndef RT_GEMM_NSPLIT_ASPECT
+#define RT_GEMM_NSPLIT_ASPECT 4
+#endif
+/* Minimum multiply-accumulates before a row- or column-sharded GEMM (or a B >= 2
+ * BMM) wakes the pool; smaller products run on the calling thread (8b4dea5). */
+#ifndef RT_GEMM_POOL_MIN_WORK
+#define RT_GEMM_POOL_MIN_WORK 4194304.0
+#endif
 
 typedef struct {
     RtDtype dtype;
@@ -2751,29 +2873,68 @@ typedef struct {
     void *C;
     int64_t M, N, K;
     bool trans_a, trans_b;
+    int64_t n_unit; /* > 0: shard columns in whole units of n_unit; 0: shard rows */
 } RtGemmPoolCtx;
+
+/* Column shard granularity: one 32-column f32 panel (two AVX2 strips), one f64
+ * vector pair, and a 32-column half tile, so shard edges never split a SIMD strip. */
+static inline int64_t rt_gemm_n_unit(RtDtype dt) {
+    return dt == DT_F64 ? 16 : 32;
+}
 
 static void rt_gemm_pool_task(void *ctx, int tid, int nthreads) {
     RtGemmPoolCtx *c = (RtGemmPoolCtx *)ctx;
-    int64_t chunk = (c->M + nthreads - 1) / nthreads;
-    if (c->M >= 8 * (int64_t)nthreads) chunk = (chunk + 7) & ~7LL;
-    else if (c->M >= 4 * (int64_t)nthreads) chunk = (chunk + 3) & ~3LL;
-    int64_t m0 = (int64_t)tid * chunk;
-    int64_t m1 = m0 + chunk;
-    if (m0 >= c->M) return;
-    if (m1 > c->M) m1 = c->M;
-    if (c->dtype == DT_F32)
-        rt_gemm_f32_range((const float *)c->A, (const float *)c->B, (float *)c->C,
-                          c->M, c->N, c->K, c->trans_a, c->trans_b, m0, m1);
-    else if (c->dtype == DT_F64)
-        rt_gemm_f64_range((const double *)c->A, (const double *)c->B, (double *)c->C,
-                          c->M, c->N, c->K, c->trans_a, c->trans_b, m0, m1);
-    else if (c->dtype == DT_F16)
-        rt_gemm_f16_range((const uint16_t *)c->A, (const uint16_t *)c->B, (uint16_t *)c->C,
-                          c->M, c->N, c->K, c->trans_a, c->trans_b, m0, m1);
-    else
-        rt_gemm_bf16_range((const uint16_t *)c->A, (const uint16_t *)c->B, (uint16_t *)c->C,
-                           c->M, c->N, c->K, c->trans_a, c->trans_b, m0, m1);
+    int64_t m0 = 0, m1 = c->M, n0 = 0, n1 = c->N;
+    if (c->n_unit > 0) {
+        /* Balanced whole-unit column shards; each worker owns n0..n1 of every row. */
+        int64_t units = (c->N + c->n_unit - 1) / c->n_unit;
+        int64_t base = units / nthreads, rem = units % nthreads;
+        int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
+        int64_t u1 = u0 + base + (tid < rem ? 1 : 0);
+        n0 = u0 * c->n_unit;
+        n1 = u1 * c->n_unit;
+        if (n1 > c->N) n1 = c->N;
+        if (n0 >= n1) return;
+    } else {
+        int64_t chunk = (c->M + nthreads - 1) / nthreads;
+        if (c->M >= 8 * (int64_t)nthreads) chunk = (chunk + 7) & ~7LL;
+        else if (c->M >= 4 * (int64_t)nthreads) chunk = (chunk + 3) & ~3LL;
+        m0 = (int64_t)tid * chunk;
+        m1 = m0 + chunk;
+        if (m0 >= c->M) return;
+        if (m1 > c->M) m1 = c->M;
+    }
+    rt_gemm_block(c->dtype, c->A, c->B, c->C, c->M, c->N, c->K, c->trans_a, c->trans_b,
+                  m0, m1, n0, n1);
+}
+
+/* Runs one dense GEMM into zeroed C, sharding columns for decode-shaped or skinny
+ * products and rows otherwise. Every element accumulates in ascending K order on
+ * exactly one worker, so the result is bit-identical for any thread count. */
+static void rt_gemm_run(RtState *st, RtDtype dt, const void *A, const void *B, void *C,
+                        int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
+    double work = (double)M * (double)N * (double)K;
+    if (work >= RT_GEMM_POOL_MIN_WORK) {
+        RtGemmPoolCtx gctx = { dt, A, B, C, M, N, K, trans_a, trans_b, 0 };
+        bool skinny = M < RT_GEMM_NSPLIT_MAX_M ||
+                      (double)M * (double)RT_GEMM_NSPLIT_ASPECT <= (double)N;
+        if (skinny) {
+            int64_t unit = rt_gemm_n_unit(dt);
+            int64_t units = (N + unit - 1) / unit;
+            int64_t nt = units < RT_POOL_MAX_THREADS ? units : RT_POOL_MAX_THREADS;
+            if (nt >= 2) {
+                gctx.n_unit = unit;
+                rt_pool_run(&st->pool, (int)nt, rt_gemm_pool_task, &gctx);
+                return;
+            }
+        }
+        if (M >= 2) {
+            int max_t = M < RT_POOL_MAX_THREADS ? (int)M : RT_POOL_MAX_THREADS;
+            rt_pool_run(&st->pool, max_t, rt_gemm_pool_task, &gctx);
+            return;
+        }
+    }
+    rt_gemm_block(dt, A, B, C, M, N, K, trans_a, trans_b, 0, M, 0, N);
 }
 
 /* Dedicated M == 1 FP32 GEMV kernel over column slice [n0, n1) without packing B. */
@@ -2951,13 +3112,38 @@ typedef struct {
 
 static void rt_gemv_f32_pool_task(void *ctx, int tid, int nthreads) {
     RtGemvF32PoolCtx *c = (RtGemvF32PoolCtx *)ctx;
-    int64_t chunk = (c->N + nthreads - 1) / nthreads;
-    if (c->N >= 16 * (int64_t)nthreads) chunk = (chunk + 15) & ~15LL;
-    int64_t n0 = (int64_t)tid * chunk;
-    int64_t n1 = n0 + chunk;
-    if (n0 >= c->N) return;
+    /* Split only at 16-column boundaries, preserving the same SIMD reduction
+     * groups as the whole-row kernel (including the 4-column transposed path). */
+    const int64_t unit = 16;
+    int64_t units = (c->N + unit - 1) / unit;
+    int64_t base = units / nthreads, rem = units % nthreads;
+    int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
+    int64_t n0 = u0 * unit;
+    int64_t n1 = (u0 + base + (tid < rem ? 1 : 0)) * unit;
     if (n1 > c->N) n1 = c->N;
+    if (n0 >= n1) return;
     rt_gemv_f32_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, n0, n1);
+}
+
+/* Runs one GEMM into C: f32 M == 1 products take the dedicated column-sharded GEMV
+ * (every column on one worker, so thread-count invariant); everything else goes
+ * through rt_gemm_run. Shared by GEMM and single-batch BMM so both agree bit for bit. */
+static void rt_gemm_dispatch(RtState *st, RtDtype dt, const void *A, const void *B, void *C,
+                             int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
+    if (dt == DT_F32 && M == 1) {
+        if (N >= 64 && (double)N * (double)K >= 131072.0) {
+            RtGemvF32PoolCtx vctx = {
+                (const float *)A, (const float *)B, (float *)C, N, K, trans_b
+            };
+            int64_t strips = (N + 15) / 16;
+            int max_t = strips < RT_POOL_MAX_THREADS ? (int)strips : RT_POOL_MAX_THREADS;
+            rt_pool_run(&st->pool, max_t, rt_gemv_f32_pool_task, &vctx);
+        } else {
+            rt_gemv_f32_nrange((const float *)A, (const float *)B, (float *)C, N, K, trans_b, 0, N);
+        }
+        return;
+    }
+    rt_gemm_run(st, dt, A, B, C, M, N, K, trans_a, trans_b);
 }
 
 static bool rt_op_gemm(RtState *st, const RtSlot *a, const RtSlot *b,
@@ -2980,41 +3166,7 @@ static bool rt_op_gemm(RtState *st, const RtSlot *a, const RtSlot *b,
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
     if (mn == 0 || K == 0) return true;
-    if (a->dtype == DT_F32 && M == 1) {
-        if (N >= 64 && (double)N * (double)K >= 131072.0) {
-            RtGemvF32PoolCtx vctx = {
-                (const float *)a->host_ptr, (const float *)b->host_ptr,
-                (float *)out->host_ptr, N, K, trans_b
-            };
-            int64_t strips = (N + 15) / 16;
-            int max_t = strips < RT_POOL_MAX_THREADS ? (int)strips : RT_POOL_MAX_THREADS;
-            rt_pool_run(&st->pool, max_t, rt_gemv_f32_pool_task, &vctx);
-        } else {
-            rt_gemv_f32_nrange((const float *)a->host_ptr, (const float *)b->host_ptr,
-                               (float *)out->host_ptr, N, K, trans_b, 0, N);
-        }
-        return true;
-    }
-    if (M >= 2 && (double)M * (double)N * (double)K >= 4194304.0) {
-        RtGemmPoolCtx gctx = {
-            a->dtype, a->host_ptr, b->host_ptr, out->host_ptr,
-            M, N, K, trans_a, trans_b
-        };
-        int max_t = M < RT_POOL_MAX_THREADS ? (int)M : RT_POOL_MAX_THREADS;
-        rt_pool_run(&st->pool, max_t, rt_gemm_pool_task, &gctx);
-    } else if (a->dtype == DT_F32) {
-        rt_gemm_f32((const float *)a->host_ptr, (const float *)b->host_ptr,
-                    (float *)out->host_ptr, M, N, K, trans_a, trans_b);
-    } else if (a->dtype == DT_F64) {
-        rt_gemm_f64((const double *)a->host_ptr, (const double *)b->host_ptr,
-                    (double *)out->host_ptr, M, N, K, trans_a, trans_b);
-    } else if (a->dtype == DT_F16) {
-        rt_gemm_f16_range((const uint16_t *)a->host_ptr, (const uint16_t *)b->host_ptr,
-                          (uint16_t *)out->host_ptr, M, N, K, trans_a, trans_b, 0, M);
-    } else {
-        rt_gemm_bf16_range((const uint16_t *)a->host_ptr, (const uint16_t *)b->host_ptr,
-                           (uint16_t *)out->host_ptr, M, N, K, trans_a, trans_b, 0, M);
-    }
+    rt_gemm_dispatch(st, a->dtype, a->host_ptr, b->host_ptr, out->host_ptr, M, N, K, trans_a, trans_b);
     return true;
 }
 
@@ -3091,7 +3243,12 @@ static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
     if (bmn == 0 || K == 0) return true;
-    if (B >= 2 && (double)B * (double)M * (double)N * (double)K >= 4194304.0) {
+    if (B == 1) {
+        /* A single batch is a plain GEMM; reuse its GEMV, row or column sharding. */
+        rt_gemm_dispatch(st, a->dtype, a->host_ptr, b->host_ptr, out->host_ptr, M, N, K, trans_a, trans_b);
+        return true;
+    }
+    if (B >= 2 && (double)B * (double)M * (double)N * (double)K >= RT_GEMM_POOL_MIN_WORK) {
         RtBmmPoolCtx bctx = {
             a->dtype, a->host_ptr, b->host_ptr, out->host_ptr,
             B, M, N, K, mk, kn, mn, trans_a, trans_b

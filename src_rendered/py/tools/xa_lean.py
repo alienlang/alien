@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 942 fns, 0 structs | 69 effectful]
+# [Alien pure view (python) | 944 fns, 0 structs | 66 effectful]
 # effects: sys-exec=6, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5600,9 +5600,12 @@ def xal_emit_prelude_body():
             "  match x with\n",
             "  | AVal.nil => v\n",
             "  | _ => aUnmodelled tag (AVal.pair x v)\n",
-            "opaque aIsPid (v : AVal) : Bool\n",
+            "-- Keep unknown runtime predicates kernel-stuck through the same unmodelled primitive as unknown values.\n",
+            "-- Distinct fixed tags keep predicate results independent of other unmodelled operations.\n",
+            "def aIsPid (v : AVal) : Bool := aTruth (aUnmodelled \"__xal_pid_test\" v)\n",
             "@[simp] theorem aTruth_if_true_nil (b : Bool) : (match (if b = true then aTrue else AVal.nil) with | AVal.nil => false | _ => true) = b := by cases b <;> rfl\n",
-            "opaque aIsUnmodelledTag (tag : String) (v : AVal) : Bool\n",
+            "def aIsUnmodelledTag (tag : String) (v : AVal) : Bool :=\n",
+            "  aTruth (aUnmodelled \"__xal_tag_test\" (AVal.pair (AVal.str tag) v))\n",
             "@[simp] def aIsBoolMember : AVal -> Bool\n",
             "  | AVal.nil => true\n",
             "  | AVal.sym \"t\" => true\n",
@@ -17660,6 +17663,22 @@ def xal_check_untyped_req_calls(defuns, tsigs, reqs):
                 ("Lean verify error: untyped function '" + str(al_at(head(defuns), 0)) + "' calls or references '" + str(hit) + "' which has requires; add type annotations to the caller so the precondition is checked")
             )
 
+# Reject precondition-bearing references in laws: their AVal backend has no call-site proof arguments.
+# local
+def xal_check_law_req_calls(laws: list[Any], reqs: dict[str, bool]) -> tuple[bool, Any]:
+    if (laws is None):
+        return cons(True, None)
+    else:
+        law = head(laws)
+        hit = xal_find_req_mention([nth(3, law), nth(4, law)], reqs)
+        if (hit is None):
+            return xal_check_law_req_calls(tail(laws), reqs)
+        else:
+            return cons(
+                None,
+                ("Lean verify error: law '" + str(nth(1, law)) + "' calls or references '" + str(hit) + "' which has requires; use a typed ensures instead")
+            )
+
 # Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
 def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, use_pre):
     cg = xal_build_callgraph_loop(defuns, def_map, {})
@@ -17692,7 +17711,7 @@ def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, u
                 rq = (
                     cons(True, None)
                     if al_num_eq(al_len(reqs), 0)
-                    else xal_check_untyped_req_calls(defuns, al_at(wrap_t_res, 2), reqs)
+                    else xal_let_ok((_r(xal_check_law_req_calls(laws, reqs)))(), xal_check_untyped_req_calls(defuns, al_at(wrap_t_res, 2), reqs))
                 )
                 if (head(rq) is None):
                     return [None, tail(rq), 0, 0]
@@ -17865,6 +17884,7 @@ def xal_st_all_parse_fail_p(srcs: XalStrList) -> bool:
 # !caps: !io
 def xal_st_purity_reject():
     bad_srcs = [
+        "(def r12-bound ((x i64)) -> i64 (requires (> x 0)) 7) (verify-theorem out-of-domain () (r12-bound 0) 7)",
         "(def bad-map (make-map) (map))",
         "(def map-put (m k v) !io (print k)) (def bad-map () (map 'a 1))",
         "(def bad-key (m k) (get m k))",
@@ -19113,10 +19133,11 @@ def xal_st_digits_back(s, j):
 
 # Parses every `<file>:<line>:<col>: error` diagnostic in Lean output into a list of 1-based error line numbers.
 def xal_st_err_lines_loop(out, i, n, acc):
-    if (al_wrap((i + 7)) > n):
+    j = string_find(out, ": error", i)
+    if (j < 0):
         return reverse(acc)
-    elif al_equal(al_sub(out, i, al_wrap((i + 7))), ": error"):
-        cend = al_wrap((i - 1))
+    else:
+        cend = al_wrap((j - 1))
         cstart = xal_st_digits_back(out, cend)
         lend = al_wrap((cstart - 1))
         lstart = xal_st_digits_back(out, lend)
@@ -19133,12 +19154,10 @@ def xal_st_err_lines_loop(out, i, n, acc):
                 )
             )
         )
-        return xal_st_err_lines_loop(out, al_wrap((i + 7)), n, cons(
+        return xal_st_err_lines_loop(out, al_wrap((j + 7)), n, cons(
             (al_int(al_sub(out, al_wrap((lstart + 1)), al_wrap((lend + 1)))) if al_truthy(ok) else -1),
             acc
         ))
-    else:
-        return xal_st_err_lines_loop(out, al_wrap((i + 1)), n, acc)
 
 # Extracts all 1-based line numbers carrying `: error` diagnostics from Lean kernel output.
 def xal_st_err_lines(out):
@@ -19165,12 +19184,11 @@ def xal_st_seq_lines(start, n, acc):
 # constructor, parse error, failed instance, ill-typed statement) -- those would "refute" the old value vacuously.
 # Finds the byte offset of the next `: error` marker in Lean output to slice per-diagnostic chunks.
 def xal_st_next_err(out, i, n):
-    if (al_wrap((i + 7)) > n):
+    j = string_find(out, ": error", i)
+    if (j < 0):
         return n
-    elif al_equal(al_sub(out, i, al_wrap((i + 7))), ": error"):
-        return i
     else:
-        return xal_st_next_err(out, al_wrap((i + 1)), n)
+        return j
 
 # Reports whether a diagnostic chunk contains any substring from a list of error-pattern markers.
 def xal_st_any_contains_p(hay, needles):
@@ -20070,27 +20088,82 @@ def xal_st_ta_kernel_negs():
         "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"
     ]
 
-# Writes one Lean file per kernel negative -> (cons jobs keys); a key is nil when the source failed to extract
-# (the finish step requires every kernel negative to reach, and be refuted by, the kernel).
-# !caps: !fs
-def xal_st_ta_prep_negs(srcs, tmp_dir, idx, use_pre, jobs, keys):
-    if (srcs is None):
-        return cons(reverse(jobs), reverse(keys))
+# Emit a few independently extracted negatives under distinct namespaces with a single prelude import.
+# Record half-open source line spans; a missing extraction invalidates the batch, not a kernel result.
+# local
+def xal_st_neg_chunk(srcs: list[str], prefix: str, idx: int, remaining: int, line: int, texts: list[str], spans: list[tuple[int, int]]) -> list[Any] | None:
+    if ((srcs is None) or al_num_eq(remaining, 0)):
+        return [srcs, idx, bytes_concat(reverse(texts)), reverse(spans)]
     else:
         pr = xal_parse_lisp(head(srcs))
         if (head(pr) is None):
-            return xal_st_ta_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
+            return None
         else:
-            ok, code, _dc, _lc = xal_translate_program_opts(tail(pr), ("TaNeg" + str(idx)), use_pre)
-            if (ok is None):
-                return xal_st_ta_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
+            ok, code, _dc, _lc = xal_translate_program_opts(tail(pr), (prefix + str(idx)), True)
+            start = (string_find(code, "namespace ", 0) if al_truthy(ok) else -1)
+            if (start < 0):
+                return None
             else:
-                key = ("types_audit_neg" + str(idx))
-                path = (tmp_dir + "/" + key + ".lean")
-                write_file(path, code)
-                return xal_st_ta_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, cons([key, path], jobs), cons(cons(key, path), keys))
+                text = (al_sub(code, start, al_len(code)) + "\n")
+                next = xal_st_count_nl(text, 0, al_len(text), line)
+                return xal_st_neg_chunk(tail(srcs), prefix, al_wrap((idx + 1)), al_wrap((remaining - 1)), next, cons(text, texts), cons(cons(line, next), spans))
 
-# Did the kernel refute every kernel negative with a genuine proof failure (not a parse or elaboration error)?
+# Write bounded batches so Lean starts and imports fewer times without serializing all kernel negatives.
+# local
+# !caps: !fs
+def xal_st_prep_neg_batches(srcs: list[str], tmp_dir: str, prefix: str, idx: int, jobs: list[list[str]], keys: list[Any]) -> tuple[list[Any], list[Any]]:
+    if (srcs is None):
+        return cons(reverse(jobs), reverse(keys))
+    else:
+        chunk = xal_st_neg_chunk(srcs, prefix, idx, 6, 3, None, None)
+        if (chunk is None):
+            return cons(None, [None])
+        else:
+            key = (prefix + str(idx))
+            path = (tmp_dir + "/" + key + ".lean")
+            write_file(path, ("import AlienPrelude\n\n" + al_at(chunk, 2)))
+            return xal_st_prep_neg_batches(al_at(chunk, 0), tmp_dir, prefix, al_at(chunk, 1), cons([key, path], jobs), cons([key, path, al_at(chunk, 3)], keys))
+
+# Find the negative to which a diagnostic belongs; return nil for spurious or unlocated errors.
+# local
+def xal_st_error_span(line: int, spans: list[tuple[int, int]]) -> int | None:
+    if (spans is None):
+        return None
+    elif (line < caar(spans)):
+        return None
+    elif (line < cdar(spans)):
+        return caar(spans)
+    else:
+        return xal_st_error_span(line, tail(spans))
+
+# Require at least one error in every snippet and reject errors outside the generated negative programs.
+# local
+def xal_st_error_spans_exact_p(lines: list[int], spans: list[tuple[int, int]], seen: dict[int, bool]) -> bool:
+    if (lines is None):
+        return al_bool(al_num_eq(al_len(seen), xal_proper_list_len(spans)))
+    else:
+        span = xal_st_error_span(head(lines), spans)
+        return (
+            xal_st_error_spans_exact_p(tail(lines), spans, map_put(seen, span, True))
+            if (not (span is None))
+            else None
+        )
+
+# A batch passes only when Lean actually refutes each program with proof errors, not parse or type errors.
+# local
+def xal_st_neg_batch_ok_p(rx, spans: list[tuple[int, int]]) -> bool:
+    out = (nth(1, rx) + "\n" + nth(2, rx))
+    return (
+        (
+            xal_st_err_kinds_ok(out)
+            if al_truthy(xal_st_error_spans_exact_p(xal_st_err_lines(out), spans, {}))
+            else None
+        )
+        if al_num_eq(head(rx), 1)
+        else None
+    )
+
+# Use the same refutation gate for parallel worker results and direct serial execution.
 # !caps: !exec
 def xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, keys, use_pre):
     if (keys is None):
@@ -20099,24 +20172,15 @@ def xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, keys, use_pre):
         return None
     else:
         kp = head(keys)
-        rx = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, head(kp), tail(kp), use_pre)
-        all = (nth(1, rx) + "\n" + nth(2, rx))
+        rx = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, al_at(kp, 0), al_at(kp, 1), use_pre)
         return (
-            (
-                (
-                    xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, tail(keys), use_pre)
-                    if al_truthy(xal_st_err_kinds_ok(all))
-                    else None
-                )
-                if al_truthy(xal_str_contains_p(all, "error"))
-                else None
-            )
-            if (not al_num_eq(nth(0, rx), 0))
+            xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, tail(keys), use_pre)
+            if al_truthy(xal_st_neg_batch_ok_p(rx, al_at(kp, 2)))
             else None
         )
 
-# Prepares the types-audit soundness suite: the positive Lean file, one file per kernel negative, and the
-# extraction-time rejection check.
+# Prepares the types-audit soundness suite: the positive Lean file, span-checked kernel-negative batches,
+# and the extraction-time rejection check.
 # !caps: !fs
 def xal_st_prep_types_audit(lean_bin, tmp_dir, use_pre):
     if (lean_bin is None):
@@ -20246,7 +20310,7 @@ def xal_st_prep_types_audit(lean_bin, tmp_dir, use_pre):
                     else None
                 )
                 no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(lean_code, "sorry"))))
-                nr = (write_file(ppath, lean_code), xal_st_ta_prep_negs(xal_st_ta_kernel_negs(), tmp_dir, 0, use_pre, None, None))[-1]
+                nr = (write_file(ppath, lean_code), xal_st_prep_neg_batches(xal_st_ta_kernel_negs(), tmp_dir, "TaNeg", 0, None, None))[-1]
                 return [
                     sym("run"),
                     cons(["types_audit", ppath], head(nr)),
@@ -20290,7 +20354,7 @@ def xal_st_finish_types_audit(lean_bin, tmp_dir, prep, res_map, use_pre):
             else None
         )
         return xal_st_report("types-audit-v01-v10-lean4", pass_, (
-            ("exit=0 sorry=0 defuns=" + str(dcnt) + " extract_rejected=" + str(xal_proper_list_len(xal_st_ta_extract_negs())) + " kernel_refuted=" + str(xal_proper_list_len(nkeys)))
+            ("exit=0 sorry=0 defuns=" + str(dcnt) + " extract_rejected=" + str(xal_proper_list_len(xal_st_ta_extract_negs())) + " kernel_refuted=" + str(xal_proper_list_len(xal_st_ta_kernel_negs())))
             if al_truthy(pass_)
             else ("rc=" + str(rc) + " has_specs=" + ("t" if al_truthy(has_specs) else "nil") + " extract_rejected=" + ("t" if al_truthy(ex_rej) else "nil") + " kernel_refuted=" + ("t" if al_truthy(kern_ok) else "nil") + " err=" + err + " out=" + out)
         ))
@@ -20436,25 +20500,6 @@ def xal_st_t7_kernel_negs():
         "(struct RPt (x i64) (y i64)) (law bogus-r12-raw-match () (equal (match (vec '__struct_rpt 1 2) ((RPt x y) (+ x y)) (_ -1)) 3) t)"
     ]
 
-# Writes one Lean file per T7 kernel-refutation negative -> `(cons jobs keys)` for parallel kernel checking.
-# !caps: !fs
-def xal_st_t7_prep_negs(srcs, tmp_dir, idx, use_pre, jobs, keys):
-    if (srcs is None):
-        return cons(reverse(jobs), reverse(keys))
-    else:
-        pr = xal_parse_lisp(head(srcs))
-        if (head(pr) is None):
-            return xal_st_t7_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
-        else:
-            ok, code, _dc, _lc = xal_translate_program_opts(tail(pr), ("T7Neg" + str(idx)), use_pre)
-            if (ok is None):
-                return xal_st_t7_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
-            else:
-                key = ("t7_neg_" + str(idx))
-                path = (tmp_dir + "/" + key + ".lean")
-                write_file(path, code)
-                return xal_st_t7_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, cons([key, path], jobs), cons(cons(key, path), keys))
-
 # Prepares the T7 typing & effect parity self-test: checks extraction rejections, positive Lean file, and kernel negatives.
 # !caps: !fs
 def xal_st_prep_t7_types(lean_bin, tmp_dir, use_pre):
@@ -20478,7 +20523,7 @@ def xal_st_prep_t7_types(lean_bin, tmp_dir, use_pre):
             no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full, "sorry"))))
             no_eff_io = al_bool((not al_truthy(xal_str_contains_p(lean_code, "def eff_io_e"))))
             no_spawn = al_bool((not al_truthy(xal_str_contains_p(lean_code, "def spawn_job"))))
-            nr = (write_file(p, full), xal_st_t7_prep_negs(xal_st_t7_kernel_negs(), tmp_dir, 0, use_pre, None, None))[-1]
+            nr = (write_file(p, full), xal_st_prep_neg_batches(xal_st_t7_kernel_negs(), tmp_dir, "T7Neg", 0, None, None))[-1]
             return [
                 sym("run"),
                 cons(["t7_parity", p], head(nr)),
@@ -20530,7 +20575,7 @@ def xal_st_finish_t7_types(lean_bin, tmp_dir, prep, res_map, use_pre):
             else None
         )
         return xal_st_report("t7-types-parity-lean4", pass_, (
-            ("exit=0 sorry=0 warnings=0 defuns=" + str(dcnt) + " rejected=" + str(rej_cnt) + " kernel_refuted=" + str(xal_proper_list_len(nkeys)))
+            ("exit=0 sorry=0 warnings=0 defuns=" + str(dcnt) + " rejected=" + str(rej_cnt) + " kernel_refuted=" + str(xal_proper_list_len(xal_st_t7_kernel_negs())))
             if al_truthy(pass_)
             else ("rc=" + str(rc) + " warn_ok=" + ("t" if al_truthy(no_warn) else "nil") + " no_eff_io=" + ("t" if al_truthy(no_eff_io) else "nil") + " no_spawn=" + ("t" if al_truthy(no_spawn) else "nil") + " kernel_refuted=" + ("t" if al_truthy(kern_ok) else "nil") + " err=" + err + " out=" + out)
         ))
@@ -20682,25 +20727,6 @@ def xal_st_w8_kernel_negs():
         "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (def g (x y) (match x ((MyNone) 7) (_ y))) (law bogus-w8-6f (y) (f (vec 0) y) (g (vec 0) y))"
     ]
 
-# Writes one Lean file per Wave-8 kernel-refutation negative into `tmp-dir` for parallel verification.
-# !caps: !fs
-def xal_st_w8_prep_negs(srcs, tmp_dir, idx, use_pre, jobs, keys):
-    if (srcs is None):
-        return cons(reverse(jobs), reverse(keys))
-    else:
-        pr = xal_parse_lisp(head(srcs))
-        if (head(pr) is None):
-            return xal_st_w8_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
-        else:
-            ok, code, _dc, _lc = xal_translate_program_opts(tail(pr), ("W8Neg" + str(idx)), use_pre)
-            if (ok is None):
-                return xal_st_w8_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
-            else:
-                key = ("w8_neg_" + str(idx))
-                path = (tmp_dir + "/" + key + ".lean")
-                write_file(path, code)
-                return xal_st_w8_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, cons([key, path], jobs), cons(cons(key, path), keys))
-
 # Prepares the Wave-8 Lean 4 soundness and codegen suite (positive file, extraction rejections, and kernel negatives).
 # !caps: !fs
 def xal_st_prep_w8(lean_bin, tmp_dir, use_pre):
@@ -20751,7 +20777,7 @@ def xal_st_prep_w8(lean_bin, tmp_dir, use_pre):
                     else None
                 )
                 no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(lean_code, "sorry"))))
-                nr = (write_file(ppath, lean_code), xal_st_w8_prep_negs(xal_st_w8_kernel_negs(), tmp_dir, 0, use_pre, None, None))[-1]
+                nr = (write_file(ppath, lean_code), xal_st_prep_neg_batches(xal_st_w8_kernel_negs(), tmp_dir, "W8Neg", 0, None, None))[-1]
                 return [
                     sym("run"),
                     cons(["w8_audit", ppath], head(nr)),
@@ -20799,7 +20825,7 @@ def xal_st_finish_w8(lean_bin, tmp_dir, prep, res_map, use_pre):
             else None
         )
         return xal_st_report("w8-soundness-and-codegen-lean4", pass_, (
-            ("exit=0 sorry=0 warnings=0 defuns=" + str(dcnt) + " extract_rejected=" + str(xal_proper_list_len(xal_st_w8_extract_negs())) + " kernel_refuted=" + str(xal_proper_list_len(nkeys)))
+            ("exit=0 sorry=0 warnings=0 defuns=" + str(dcnt) + " extract_rejected=" + str(xal_proper_list_len(xal_st_w8_extract_negs())) + " kernel_refuted=" + str(xal_proper_list_len(xal_st_w8_kernel_negs())))
             if al_truthy(pass_)
             else ("rc=" + str(rc) + " warn_ok=" + ("t" if al_truthy(no_warn) else "nil") + " has_specs=" + ("t" if al_truthy(has_specs) else "nil") + " extract_rejected=" + ("t" if al_truthy(ex_rej) else "nil") + " kernel_refuted=" + ("t" if al_truthy(kern_ok) else "nil") + " err=" + err + " out=" + out)
         ))
@@ -20951,25 +20977,6 @@ def xal_st_t9a_kernel_negs():
         "(law bogus-pidp-no-struct-leak (p) (if (pidp p) (if (numberp p) 1 0) 0) 0)"
     ]
 
-# Writes one Lean file per Wave-T9A kernel-refutation negative into `tmp-dir` for parallel verification.
-# !caps: !fs
-def xal_st_t9a_prep_negs(srcs, tmp_dir, idx, use_pre, jobs, keys):
-    if (srcs is None):
-        return cons(reverse(jobs), reverse(keys))
-    else:
-        pr = xal_parse_lisp(head(srcs))
-        if (head(pr) is None):
-            return xal_st_t9a_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
-        else:
-            ok, code, _dc, _lc = xal_translate_program_opts(tail(pr), ("T9ANeg" + str(idx)), use_pre)
-            if (ok is None):
-                return xal_st_t9a_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
-            else:
-                key = ("t9a_neg_" + str(idx))
-                path = (tmp_dir + "/" + key + ".lean")
-                write_file(path, code)
-                return xal_st_t9a_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, cons([key, path], jobs), cons(cons(key, path), keys))
-
 # Prepares the Wave-T9A `(pid M)`, `(or ...)`, and `&rest` parity self-test (positive file, rejections, and kernel negatives).
 # !caps: !fs
 def xal_st_prep_t9a_types(lean_bin, tmp_dir, use_pre):
@@ -21039,7 +21046,7 @@ def xal_st_prep_t9a_types(lean_bin, tmp_dir, use_pre):
                 )
             )
             no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(lean_code, "sorry"))))
-            nr = (write_file(p, lean_code), xal_st_t9a_prep_negs(xal_st_t9a_kernel_negs(), tmp_dir, 0, use_pre, None, None))[-1]
+            nr = (write_file(p, lean_code), xal_st_prep_neg_batches(xal_st_t9a_kernel_negs(), tmp_dir, "T9ANeg", 0, None, None))[-1]
             return [
                 sym("run"),
                 cons(["t9a_parity", p], head(nr)),
@@ -21088,7 +21095,7 @@ def xal_st_finish_t9a_types(lean_bin, tmp_dir, prep, res_map, use_pre):
             else None
         )
         return xal_st_report("t9a-types-parity-lean4", pass_, (
-            ("exit=0 sorry=0 warnings=0 defuns=" + str(dcnt) + " rejected=" + str(rej_cnt) + " kernel_refuted=" + str(xal_proper_list_len(nkeys)))
+            ("exit=0 sorry=0 warnings=0 defuns=" + str(dcnt) + " rejected=" + str(rej_cnt) + " kernel_refuted=" + str(xal_proper_list_len(xal_st_t9a_kernel_negs())))
             if al_truthy(pass_)
             else ("rc=" + str(rc) + " warn_ok=" + ("t" if al_truthy(no_warn) else "nil") + " has_model=" + ("t" if al_truthy(has_model) else "nil") + " no_eff_rest=" + ("t" if al_truthy(no_eff_rest) else "nil") + " kernel_refuted=" + ("t" if al_truthy(kern_ok) else "nil") + " err=" + err + " out=" + out)
         ))

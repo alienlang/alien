@@ -4957,7 +4957,7 @@
   (if (null drs)
     (if (and (null t1) (null t2) (null t3))
       nil
-      (xao-append-fast (reverse t1) (xao-append-fast (reverse t2) (reverse t3))))
+      (xao-rev-append t1 (xao-rev-append t2 (reverse t3))))
     (let* ((dr (car drs))
            (tier (at dr 1))
            (hits (xao-ematch-rule-dir dr empty-env eg shadow)))
@@ -5780,7 +5780,8 @@
 
 ;; E-graph optimization under root class `k` and effect/alias context `tctx`.
 (def xao-egraph-optimize-single-k-ctx (expr laws max-iters node-cap impure-fns shadow int-vars k tctx)
-  (if (or (not (pairp expr))
+  (if (or (fx<= max-iters 0) (fx<= node-cap 0)
+          (not (pairp expr))
           (not (symbolp (car expr)))
           (not (xao-proper-list-p expr))
           (xao-special-opaque-head-p (car expr))
@@ -9904,7 +9905,7 @@
 
 ;; Self-test review round 3: the declared-return root exception (cancel-demo in plain and Lean-cert mode, no exception
 ;; without a plain matching return type or below the root), trivial dropped if branches, and the run_verify live module.
-(def xao-st-test-r3-root (laws tmp-dir) (!io !fs !exec !try)
+(def xao-st-test-r3-root (laws tmp-dir rules-result) (!io !fs !exec !try)
   (let* ((cd-src "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))")
          (cd-exp '((def cancel-demo ((x i64) (y i64)) -> i64 x)))
          (cd-p (xao-parse-program cd-src))
@@ -9972,7 +9973,7 @@
         "run_verify live module: rewritten=6 verified=6 with all 8 required theorems and a direct fx closure guard")
       (if (fx= (len oc-lean) 0)
         (xao-st-report "r3-live-module-lean-kernel" nil "no certificate emitted")
-        (xao-st-lean-kernel-check-named "r3-live-module-lean-kernel" oc-lean tmp-dir)))))
+        (xao-st-lean-kernel-check-named "r3-live-module-lean-kernel" oc-lean tmp-dir rules-result)))))
 
 ;; Locate a trusted Lean 4 executable like alien-verify does (PATH hit, else an owner-verified ~/.local or ~/.elan
 ;; install); nil when absent.
@@ -9991,39 +9992,43 @@
                  nil)))
     (if (and (not (null cand)) (xao-regular-file-p cand)) cand nil)))
 
-;; Kernel-check an emitted certificate with lean against the checkout's alien_opt_rules.lean ([SKIP] without lean or
-;; the rules file): build the rules olean in tmp-dir, then require exit 0 and no sorry.
-(def xao-st-lean-kernel-check (lean-txt tmp-dir) (!io !fs !exec !try)
-  (xao-st-lean-kernel-check-named "opt-e2e-lean-kernel" lean-txt tmp-dir))
-
-;; xao-st-lean-kernel-check reporting under a given test name (each call uses its own scratch subdirectory).
-(def xao-st-lean-kernel-check-named (name lean-txt tmp-dir) (!io !fs !exec !try)
+;; Compile the trusted rule module once in private self-test scratch; never reuse a persistent .olean.
+(def- xao-st-prepare-lean ((tmp-dir str)) -> vec (!fs !exec)
   (let ((lean (xao-st-probe-lean))
         (rules (xao-st-rules-file)))
     (cond
-      ((null lean) (progn (print (cat "[SKIP] " name ": lean not found")) t))
-      ((null rules) (progn (print (cat "[SKIP] " name ": bench/verify/alien_opt_rules.lean not found")) t))
+      ((null lean) (vec 'skip "lean not found"))
+      ((null rules) (vec 'skip "bench/verify/alien_opt_rules.lean not found"))
       (t
-       (let* ((ldir (xao-path-join tmp-dir (cat "leanchk-" name)))
-              (_m (sys-mkdir ldir))
-              (rl (xao-path-join ldir "alien_opt_rules.lean"))
-              (_w1 (write-file rl (read-file rules)))
-              (c1 (sys-exec (list lean "-R" ldir "-o" (xao-path-join ldir "alien_opt_rules.olean") rl) ""))
-              (cp (xao-path-join ldir "cert.lean"))
-              (_w2 (write-file cp lean-txt))
-              (c2 (if (fx= (car c1) 0)
-                    (sys-exec (list "/bin/sh" "-c" "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"" "sh" ldir lean cp) "")
-                    c1))
-              (out (nth 1 c2))
-              (ok (and (fx= (car c1) 0) (fx= (car c2) 0) (not (xao-str-contains-p out "sorry")))))
+       (let* ((rl (xao-path-join tmp-dir "alien_opt_rules.lean"))
+              (_w (write-file rl (read-file rules)))
+              (r (sys-exec (list lean "-R" tmp-dir "-o" (xao-path-join tmp-dir "alien_opt_rules.olean") rl) ""))
+              (diag (cat (nth 1 r) (nth 2 r))))
+         (if (and (fx= (car r) 0) (not (xao-str-contains-p diag "sorry")))
+           (vec 'ok lean)
+           (vec 'fail (cat "Lean rule module: " (str (car r)) " " diag))))))))
+
+;; Kernel-check each independently emitted certificate against the same verified rules, without recompiling them.
+(def- xao-st-lean-kernel-check-named ((name str) (lean-txt str) (tmp-dir str) (rules-result vec)) -> bool (!io !fs !exec)
+  (let ((status (at rules-result 0))
+        (detail (at rules-result 1)))
+    (cond
+      ((eq status 'skip) (progn (print (cat "[SKIP] " name ": " detail)) t))
+      ((not (eq status 'ok)) (xao-st-report name nil detail))
+      (t
+       (let* ((cp (xao-path-join tmp-dir (cat name ".lean")))
+              (_w (write-file cp lean-txt))
+              (r (sys-exec (list "/bin/sh" "-c" "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"" "sh" tmp-dir detail cp) ""))
+              (diag (cat (nth 1 r) (nth 2 r)))
+              (ok (and (fx= (car r) 0) (not (xao-str-contains-p diag "sorry")))))
          (xao-st-report name ok
            (if ok
              "Lean-mode certificate kernel-checked (exit 0, no sorry)"
-             (cat "lean exit " (str (car c1)) "/" (str (car c2)) " " (if (fx< (len out) 300) out (sub out 0 300))))))))))
+             (cat "lean exit " (str (car r)) " " (if (fx< (len diag) 300) diag (sub diag 0 300))))))))))
 
 ;; E2E parity in Lean-certificate mode: the cert-mode output compiles and runs like the original, the type-narrowing
 ;; cases get no theorem, and the certificate kernel-checks with lean when it is installed.
-(def xao-st-test-opt-e2e-lean (laws tmp-dir) (!io !fs !exec !try)
+(def xao-st-test-opt-e2e-lean (laws tmp-dir rules-result) (!io !fs !exec !try)
   (let ((comp (xao-resolve-compiler)))
     (if (null comp)
       (xao-st-report "opt-e2e-lean-parity" nil "alien-compiler binary not found")
@@ -10062,7 +10067,7 @@
               (and (xao-st-report "opt-e2e-lean-parity" ok
                      (cat "cert-mode rewritten=" (str (at sv 1)) " verified=" (str (at sv 2))
                           (if par " parity=EXACT" " parity=MISMATCH") (if thm "" " theorems=WRONG")))
-                   (xao-st-lean-kernel-check lean-txt tmp-dir)))))))))
+                   (xao-st-lean-kernel-check-named "opt-e2e-lean-kernel" lean-txt tmp-dir rules-result)))))))))
 
 ;; E2E parity for one program: compile the source and its guarded-optimized print-back with the sibling compiler, run
 ;; main in both, and require the same compile and run exit codes and the same output.
@@ -10589,6 +10594,7 @@
 (def xao-run-self-test-in (tmp-dir) (!io !fs !exec !try)
   (let* ((t0 (sys-time-ns))
          (laws (xao-builtin-laws))
+         (rules-result (xao-st-prepare-lean tmp-dir))
          (all-ok
            (xao-all-pass
              (xao-st-check-prog "greedy-trap-factor"
@@ -10655,9 +10661,9 @@
              (xao-st-test-macro-guard-2 laws tmp-dir)
              (xao-st-test-redteam-fixes laws tmp-dir)
              (xao-st-test-r2-fixes laws tmp-dir)
-             (xao-st-test-r3-root laws tmp-dir)
+             (xao-st-test-r3-root laws tmp-dir rules-result)
              (xao-st-test-opt-e2e laws tmp-dir)
-             (xao-st-test-opt-e2e-lean laws tmp-dir)
+             (xao-st-test-opt-e2e-lean laws tmp-dir rules-result)
              (xao-st-test-w8-fixes laws tmp-dir)
              (xao-st-test-t9a laws tmp-dir)
              (let ((bad-ver (xao-verify-one-step-ctx

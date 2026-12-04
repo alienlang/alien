@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 692 fns, 0 structs | 193 effectful]
+# [Alien pure view (python) | 693 fns, 0 structs | 193 effectful]
 # effects: sys-exec=37, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -241,11 +241,20 @@ def xal_read_slice_at(buf: str, pos: int, rlen: int, what: str) -> str:
     xal_check_range(buf, pos, rlen, what)
     return xal_slice_opt(buf, pos, al_wrap((pos + rlen)))
 
-# Read a u32-length-prefixed string at pos and return the string plus the next byte offset.
+# Decode a length-prefixed string and its next offset, checking both fields against one buffer length.
+# local
 def xal_read_str_at(buf: str, pos: int):
-    slen = xal_read_u32_at(buf, pos)
-    s0 = al_wrap((pos + 4))
-    return (xal_read_slice_at(buf, s0, slen, "string"), al_wrap((s0 + slen)))
+    n = al_len(buf)
+    if ((pos < 0) or (pos > al_wrap((n - 4)))):
+        raise RuntimeError("Truncated or malformed binary u32")
+    else:
+        slen = bytes_u32_at(buf, pos)
+        s0 = al_wrap((pos + 4))
+        if ((slen > 268435456) or (slen > al_wrap((n - s0)))):
+            raise RuntimeError("Truncated or malformed binary string")
+        else:
+            s1 = al_wrap((s0 + slen))
+            return (("" if al_num_eq(slen, 0) else al_sub(buf, s0, s1)), s1)
 
 # 2-level 256-way vector (O(1) lookup, <= 2KB stack for any size!)
 # Split up to remaining elements off the front of a list for 256-way vector chunking.
@@ -982,21 +991,32 @@ def xal_u32_hex8(u: int) -> str:
         ]
     )
 
-# Tail-recursively hex-encode a raw byte string into lowercase ASCII hex.
-def xal_hex_bytes_loop(d: str, i: int, n: int, acc: XalStrList) -> str:
+# Pack one byte's two lowercase hex digits into a little-endian 16-bit word.
+# local
+def xal_hex_pair_word(b: int) -> int:
+    digits = "0123456789abcdef"
+    hi = al_at(digits, (b >> 4))
+    lo = al_at(digits, (b & 15))
+    return (hi | al_wrap((lo << 8)))
+
+# Encode pairs of digest bytes with a single string allocation per four hex digits.
+# local
+def xal_digest_hex_loop(d: str, i: int, n: int, acc: XalStrList) -> str:
     if (i >= n):
         return bytes_concat(reverse(acc))
     else:
-        b = al_at(d, i)
-        return xal_hex_bytes_loop(d, al_wrap((i + 1)), n, cons(xal_hex_ch((b & 15)), cons(xal_hex_ch(((b >> 4) & 15)), acc)))
+        a = xal_hex_pair_word(al_at(d, i))
+        b = xal_hex_pair_word(al_at(d, al_wrap((i + 1))))
+        four = bytes_u32((a | al_wrap((b << 16))))
+        return xal_digest_hex_loop(d, al_wrap((i + 2)), n, cons(four, acc))
 
 # Compute the full 64-character lowercase SHA-256 hex digest of a byte string.
 def xal_hash16(s: str) -> str:
-    return xal_hex_bytes_loop(sha256(s), 0, 32, None)
+    return xal_digest_hex_loop(sha256(s), 0, 32, None)
 
 # Return the 8-hex-char prefix of a string's SHA-256 digest for compact artifact naming.
 def xal_hash8(s: str) -> str:
-    return al_sub(xal_hash16(s), 0, 8)
+    return xal_digest_hex_loop(sha256(s), 0, 4, None)
 
 # SHA-256 over an unambiguous (u64 length-prefixed) encoding of the parts.
 def xal_hash16_multi_loop(xs: XalStrList, acc: XalStrList) -> str:
@@ -1009,18 +1029,9 @@ def xal_hash16_multi_loop(xs: XalStrList, acc: XalStrList) -> str:
 def xal_hash16_multi(xs: XalStrList) -> str:
     return xal_hash16_multi_loop(xs, None)
 
-# Tail-recursively encode arbitrary raw digest bytes into lowercase hex characters.
-def xal_bytes_hex_loop(b: str, i: int, n: int, acc: XalStrList) -> str:
-    if (i >= n):
-        return bytes_concat(reverse(acc))
-    else:
-        v = al_at(b, i)
-        return xal_bytes_hex_loop(b, al_wrap((i + 1)), n, cons(xal_hex_ch((v & 15)), cons(xal_hex_ch(((v >> 4) & 15)), acc)))
-
 # Hash a string with SHA-256 and return its lowercase hex digest.
 def xal_sha256_hex(s: str) -> str:
-    d = sha256(s)
-    return xal_bytes_hex_loop(d, 0, al_len(d), None)
+    return xal_hash16(s)
 
 # Encode a list of strings with '<len>:<bytes>\n' framing for unambiguous multi-part hashing.
 def xal_frame_parts_loop(xs: XalStrList, acc: XalStrList) -> str:
@@ -6878,50 +6889,59 @@ def xal_has_nul_p(s: str, i: int, n: int) -> bool:
     else:
         return xal_has_nul_p(s, al_wrap((i + 1)), n)
 
-# Reject empty, '.', or '..' path segments when validating paths stored in the plan cache.
-def xal_bad_rel_segs_p(s: str, i: int, n: int, seg_start: int) -> bool:
-    if (i >= n):
-        seg = al_sub(s, seg_start, n)
-        return (al_bool(al_num_eq(al_len(seg), 0)) or (al_equal(seg, ".") or al_equal(seg, "..")))
-    elif al_num_eq(al_at(s, i), 47):
-        seg = al_sub(s, seg_start, i)
-        if (al_num_eq(al_len(seg), 0) or al_equal(seg, ".") or al_equal(seg, "..")):
-            return True
-        else:
-            return xal_bad_rel_segs_p(s, al_wrap((i + 1)), n, al_wrap((i + 1)))
-    else:
-        return xal_bad_rel_segs_p(s, al_wrap((i + 1)), n, seg_start)
+# Compare a segment by length and bytes so validation never copies the path.
+# local
+def xal_bad_plan_segment_p(s: str, start: int, end: int) -> bool:
+    width = al_wrap((end - start))
+    return (
+        al_bool(al_num_eq(width, 0)) or
+        (
+            al_bool((width <= 2)) and
+            (
+                al_bool(al_num_eq(al_at(s, start), 46)) and
+                (al_bool(al_num_eq(width, 1)) or al_bool(al_num_eq(al_at(s, al_wrap((start + 1))), 46)))
+            )
+        )
+    )
 
-# Verify every path decoded from _plan_v2.bin stays directly inside cache-dir with no traversal or NUL bytes.
+# Reject empty, '.', or '..' path segments by jumping from separator to separator.
+# local
+def xal_bad_rel_segs_p(s: str, n: int, start: int) -> bool:
+    slash = bytes_find_byte(s, start, 47)
+    if (slash < 0):
+        return xal_bad_plan_segment_p(s, start, n)
+    else:
+        return al_or(
+            xal_bad_plan_segment_p(s, start, slash),
+            lambda: xal_bad_rel_segs_p(s, n, al_wrap((slash + 1)))
+        )
+
+# Validate plan paths without building a prefix or copying the basename out of the packed path.
+# local
 def xal_valid_plan_path_p(p: str, cache_dir: str) -> bool:
     pn = al_len(p)
-    if (al_num_eq(pn, 0) or al_truthy(xal_has_nul_p(p, 0, pn))):
+    cn = al_len(cache_dir)
+    if (al_num_eq(pn, 0) or (bytes_find_byte(p, 0, 0) >= 0)):
         return None
+    elif (al_num_eq(cn, 0) or al_equal(cache_dir, ".")):
+        return al_bool((not al_truthy(xal_bad_rel_segs_p(p, pn, 0))))
     else:
-        is_dot = (al_bool(al_num_eq(al_len(cache_dir), 0)) or al_equal(cache_dir, "."))
-        pfx = ("" if al_truthy(is_dot) else (cache_dir if al_num_eq(al_at(cache_dir, al_wrap((al_len(cache_dir) - 1))), 47) else (cache_dir + "/")))
-        plen = al_len(pfx)
-        if al_truthy(is_dot):
-            return (
-                al_bool((not al_num_eq(al_at(p, 0), 47))) and
-                al_bool((not al_truthy(xal_bad_rel_segs_p(p, 0, pn, 0))))
-            )
-        else:
-            return (
+        start = (cn if al_num_eq(al_at(cache_dir, al_wrap((cn - 1))), 47) else al_wrap((cn + 1)))
+        return (
+            (
                 (
+                    al_bool(al_num_eq(al_at(p, al_wrap((start - 1))), 47)) and
                     (
-                        lambda rel:
-                            (
-                                al_bool((string_find(rel, "/", 0) < 0)) and
-                                al_bool((not al_truthy(xal_bad_rel_segs_p(rel, 0, al_len(rel), 0))))
-                            )
-                    )(al_sub(p, plen, pn))
-                    if al_truthy(string_eq_at(p, 0, pfx))
-                    else None
+                        al_bool((bytes_find_byte(p, start, 47) < 0)) and
+                        al_bool((not al_truthy(xal_bad_plan_segment_p(p, start, pn))))
+                    )
                 )
-                if (pn > plen)
+                if al_truthy(string_eq_at(p, 0, cache_dir))
                 else None
             )
+            if (start < pn)
+            else None
+        )
 
 # Decode and validate each object path, reporting a cache miss if any path lies outside cache-dir
 # (e.g. after moving or copying a cache directory) or is absent/inaccessible. Reuses the stat size
@@ -12198,8 +12218,22 @@ def xal_st_cache_checks_1():
     m_cur = xal_dec_sig_entries(b_cur, 8, al_len(b_cur), 1, {})
     p_stale = xal_prep_sources(["m/a.aln"], fa, m_stale, None, None, {}, None)
     p_cur = xal_prep_sources(["m/a.aln"], fa, m_cur, None, None, {}, None)
-    if (not al_equal(xal_hash16("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")):
-        return "cache self-test: xal-hash16 is not SHA-256"
+    if (not (al_equal(xal_hash16("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") and
+        al_equal(xal_sha256_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") and
+        al_equal(xal_hash8("abc"), "ba7816bf"))):
+        return "cache self-test: unexpected SHA-256 hex encoding"
+    elif (not (al_truthy(xal_valid_plan_path_p("/cache/object.xao2", "/cache")) and
+        al_truthy(xal_valid_plan_path_p("/cache/.object", "/cache/")) and
+        al_truthy(xal_valid_plan_path_p("nested/object.xao2", ".")) and
+        (not al_truthy(xal_valid_plan_path_p("/cache2/object.xao2", "/cache"))) and
+        (not al_truthy(xal_valid_plan_path_p("/cache/nested/object.xao2", "/cache"))) and
+        (not al_truthy(xal_valid_plan_path_p("/cache/..", "/cache/"))) and
+        (not al_truthy(xal_valid_plan_path_p("/cache/", "/cache"))) and
+        (not al_truthy(xal_valid_plan_path_p("/object.xao2", "."))) and
+        (not al_truthy(xal_valid_plan_path_p("nested//object.xao2", "."))) and
+        (not al_truthy(xal_valid_plan_path_p("nested/", "."))) and
+        (not al_truthy(xal_valid_plan_path_p(("object" + bytes_byte(0)), "."))))):
+        return "cache self-test: plan path validation mismatch"
     elif (not al_truthy(xal_st_hex_ok_p(k1))):
         return "cache self-test: manifest key is not a 256-bit hex digest"
     elif al_equal(k1, k2):
