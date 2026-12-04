@@ -901,7 +901,7 @@
           (check-autotune-cands-loop (cdr xs) arch-s (or saw-filtered is-bc)))))))
 
 ;; Run real ptxas -v + nvdisasm auto-tuner on sm_80 and sm_90 + verify SHFL SASS on RMSNorm.
-(def test-real-ptxas-nvdisasm-autotuner ((tmpdir str) (rms-ptx-80 str)) -> bool (!io !fs !fs-ro !exec)
+(def test-real-ptxas-nvdisasm-autotuner ((tmpdir str) (rms-ptx-80 str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((ptxas-probe (ta/resolve-cuda-tool "ptxas"))
         (nvdisasm-probe (ta/resolve-cuda-tool "nvdisasm")))
     (if (null ptxas-probe)
@@ -933,10 +933,20 @@
         ;; Also verify RMSNorm ptxas spills and (when nvdisasm is present) SHFL SASS!
         (let* ((ptxas-bin (ta/autotuneresult-ptxas-bin res-80))
                (nvdisasm-bin (if has-nvdisasm (ta/autotuneresult-nvdisasm-bin res-80) nil))
+               (quoted-dir (sh/path-join tmpdir "path with space & 'quote'"))
+               (_dir (assert-true "create quoted ptxas directory" (sh/mkdir-p quoted-dir)))
                (rms-meas (assert-ok "ptxas+nvdisasm rmsnorm"
-                                    (ta/compile-and-measure-ptxas ptxas-bin nvdisasm-bin tmpdir 'sm_80 "rmsnorm_silu" rms-ptx-80)))
+                                    (ta/compile-and-measure-ptxas ptxas-bin nvdisasm-bin quoted-dir 'sm_80 "rmsnorm/silu" rms-ptx-80)))
+               (second (assert-ok "ptxas repeated label"
+                                  (ta/compile-and-measure-ptxas ptxas-bin nil quoted-dir 'sm_80 "rmsnorm/silu" rms-ptx-80)))
                (rms-ps (nth 0 rms-meas))
                (rms-ss (nth 1 rms-meas)))
+          (assert-true "same label produces separate cubins" (not (equal (nth 2 rms-meas) (nth 2 second))))
+          (assert-true "both cubins are retained" (and (sh/file-p (nth 2 rms-meas)) (sh/file-p (nth 2 second))))
+          (if (sh/exec-p "/usr/bin/true")
+            (assert-eq "exit zero without telemetry is not a measurement" 'err
+              (car (ta/compile-and-measure-ptxas "/usr/bin/true" nil quoted-dir 'sm_80 "bare-success" rms-ptx-80)))
+            (print "  [SKIP] ptxas telemetry fail-closed check: /usr/bin/true not found"))
           (assert-eq "rmsnorm 0 spill stores" 0 (ta/ptxasstats-spill-stores rms-ps))
           (assert-eq "rmsnorm 0 spill loads" 0 (ta/ptxasstats-spill-loads rms-ps))
           (if has-nvdisasm
@@ -1043,6 +1053,7 @@
   ;; 6c. f64 (words == 2) bank-conflict padding & flash-attn-fwd dimension validation
   (assert-eq "f64 stride 16 optimal pad == 1" 1 (tr/smem-optimal-pad 16 'f64 1))
   (assert-eq "f64 stride 17 optimal pad == 0" 0 (tr/smem-optimal-pad 17 'f64 1))
+  (assert-eq "minimum pad above 32 still eliminates the conflict" 35 (tr/smem-optimal-pad 16 'f32 34))
   (let ((bad-fa (tr/compile-tile-kernel (tr/tile-flash-attn-fwd nil) (tr/make-tileoptconfig 0 4 8 1 1 0 nil t 1))))
     (assert-eq "flash-attn br<=0 returns err" 'err (car bad-fa)))
   (print "  [OK] M8-6: Regressions passed (unfused==fused epilogue bit-exact, 4-subp occ=20/62.5%, f64 pad, flash-attn validation)")
@@ -1051,6 +1062,188 @@
 ;; ---------------------------------------------------------------------------
 ;; Main entry point
 ;; ---------------------------------------------------------------------------
+
+;; Checks real offset/mask semantics against expected values and rejects incomplete TV evidence.
+(def test-masked-tile-tv () -> bool !io
+  (let* ((spec (tr/make-tile-spec-from-ast 'masked-shift
+                 '((x (slice f32 global)) (out (slice f32 global mut)) (aux (slice f32 global mut)) (n i32) (delta i64))
+                 '(BLOCK_N)
+                 '((tl-let ((pid (tl-program-id 0))
+                            (i (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+                            (j (tl-sub i 1))
+                            (lim (tl-add (tl-sub n 1) delta))
+                            (v (tl-load x (j) :mask (and (>= j 0) (< j lim)) :other 7.0)))
+                     (tl-store out (i) v :mask (and (< i lim) (!= i 2)))
+                     (tl-store aux (i) v :mask (< i lim))))))
+         (cfg (tr/make-tileoptconfig 1 4 1 1 1 0 nil nil 1))
+         (grid (tr/tile-1d-grid 5 cfg))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 2.0 3.0 4.0 5.0)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 5 -99.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 5 -99.0))
+                     (sim/sim-arg-scalar 'i32 5)
+                     (sim/sim-arg-scalar 'i64 1)))
+         (eqv (assert-ok "masked tile TV" (tr/verify-tile-opt-equiv spec cfg grid args '("aux" "out") 0.0 'sm_80 100000)))
+         (sim-res (assert-ok "masked tile sim" (sim/sim-launch (tr/tileequivresult-k-opt eqv) grid args 100000)))
+         (outs (cadr sim-res)))
+    (assert-f32-bits-eq "masked shift with untouched lane" '(7.0 1.0 -99.0 3.0 4.0)
+      (sim/buf-f32-to-list (get-out-buf "masked shift" outs "out")))
+    (assert-f32-bits-eq "masked load :other and odd grid tail" '(7.0 1.0 2.0 3.0 4.0)
+      (sim/buf-f32-to-list (get-out-buf "masked shift" outs "aux")))
+    (assert-eq "TV rejects omitted outputs" 'err
+      (car (tr/verify-tile-opt-equiv spec cfg grid args '("out") 0.0 'sm_80 100000)))
+    (assert-eq "TV rejects duplicated outputs" 'err
+      (car (tr/verify-tile-opt-equiv spec cfg grid args '("out" "aux" "aux") 0.0 'sm_80 100000)))
+    (assert-eq "TV rejects a NaN tolerance" 'err
+      (car (tr/verify-tile-opt-equiv spec cfg grid args '("out" "aux") (num/f64-nan) 'sm_80 100000)))
+    (let* ((nan-arg (sim/sim-arg-slice 'f32 (sim/buf-f32-make 5 (num/f64-nan))))
+           (nan-args (cons nan-arg (cdr args)))
+           (bad (tr/verify-tile-opt-equiv spec cfg grid nan-args '("out" "aux") 0.0 'sm_80 100000)))
+      (assert-eq "TV rejects matching NaNs" 'err (car bad))
+      (assert-contains "TV NaN diagnostic" (cdr bad) "non-finite diff"))
+    (assert-eq "grid ceil-div avoids fixnum overflow" '(536870913 1 1)
+      (tr/tile-1d-grid 1152921504606846975 (tr/tileoptconfig-with-block-n cfg 2147483647)))
+    (assert-eq "matmul rejects oversized tiles before multiplying dimensions" 'err
+      (car (tr/compile-tile-kernel (tr/tile-fused-matmul-epilogue)
+             (tr/tileoptconfig-with-block-k cfg 1152921504606846975))))
+    (let ((unsupported (tr/make-tile-spec-from-ast 'bad-tile (tr/tilespec-params spec) '(BLOCK_N)
+                         '((tl-store out ((tl-arange 0 BLOCK_N)) 1.0 :unknown t)))))
+      (assert-eq "generic tile rejects unknown memory options" 'err
+        (car (tr/compile-tile-kernel unsupported cfg))))
+    (let* ((body '((tl-store out ((tl-arange 0 BLOCK_N)) 1.0 :mask (< (tl-arange 0 BLOCK_N) limit))))
+           (float-index (tr/make-tile-spec-from-ast 'float-index '((out (slice f32 global mut)) (n i32) (limit f32)) '(BLOCK_N) body))
+           (bool-index (tr/make-tile-spec-from-ast 'bool-index '((out (slice f32 global mut)) (n i32) (limit bool)) '(BLOCK_N) body)))
+      (assert-eq "generic mask cannot truncate a float bound" 'err (car (tr/compile-tile-kernel float-index cfg)))
+      (assert-eq "generic mask cannot reinterpret a boolean bound" 'err (car (tr/compile-tile-kernel bool-index cfg))))
+    (print "  [OK] Masked tile address, scalar types, and tail semantics; complete finite TV evidence")
+    t))
+
+;; Verifies that only structured ptxas telemetry contributes to aggregate resource counts.
+(def- test-ptxas-telemetry () -> bool
+  (let* ((raw (cat "ptxas warning : diagnostic mentions 1 registers and 0 bytes spill stores\n"
+                   "ptxas info    : Function properties for entry_a\n"
+                   "    16 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+                   "ptxas info    : Used 20 registers, used 1 barriers, 256 bytes smem, 360 bytes cmem[0]\n"
+                   "ptxas info    : Function properties for entry_b\n"
+                   "\t32 bytes stack frame, 8 bytes spill stores, 4 bytes spill loads\n"
+                   "ptxas info    : Used 40 registers, used 2 barriers, 4096 bytes smem, 368 bytes cmem[0]\n"))
+         (stats (ta/parse-ptxas-verbose raw))
+         (unpaired (ta/parse-ptxas-verbose (cat raw "ptxas info : Function properties for entry_c\n")))
+         (zero-regs (ta/parse-ptxas-verbose
+                      (cat "ptxas info : Function properties for entry_a\n"
+                           "  0 bytes stack frame, 1 bytes spill stores, 0 bytes spill loads\n"
+                           "ptxas info : Used 0 registers\n"))))
+    (assert-eq "ptxas max registers ignores warning" 40 (ta/ptxasstats-regs stats))
+    (assert-eq "ptxas max shared memory" 4096 (ta/ptxasstats-smem-bytes stats))
+    (assert-eq "ptxas sums stack across functions" 48 (ta/ptxasstats-stack-bytes stats))
+    (assert-eq "ptxas includes later spill stores" 8 (ta/ptxasstats-spill-stores stats))
+    (assert-eq "ptxas includes later spill loads" 4 (ta/ptxasstats-spill-loads stats))
+    (assert-eq "ptxas max barriers" 2 (ta/ptxasstats-barriers stats))
+    (assert-eq "ptxas max constant memory" 368 (ta/ptxasstats-cmem-bytes stats))
+    (assert-eq "ptxas retains raw log" raw (ta/ptxasstats-raw-log stats))
+    (assert-eq "ptxas rejects missing function continuation" 0 (ta/ptxasstats-regs unpaired))
+    (assert-eq "ptxas rejects nonpositive register telemetry" 0 (ta/ptxasstats-spill-stores zero-regs))
+    t))
+
+;; Exercises CUDA lookup without executing any of the temporary path fixtures.
+(def- test-cuda-root-trust ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cuda-root (sh/path-join tmpdir "test CUDA"))
+         (bin (sh/path-join cuda-root "bin"))
+         (tool (sh/path-join bin "ptxas"))
+         (loopback (sh/path-join tmpdir "cuda-link"))
+         (_mk (assert-true "CUDA fixture directories" (sh/mkdir-p bin)))
+         (_wr (assert-true "CUDA fixture file" (sh/write-atomic tool "lookup fixture\n" 448))))
+    (assert-eq "safe CUDA root resolves" (sh/realpath-existing tool) (ta/resolve-cuda-tool-in-root "ptxas" cuda-root))
+    (assert-eq "CUDA root rejects parent segments" nil (ta/resolve-cuda-tool-in-root "ptxas" (cat cuda-root "/../test CUDA")))
+    (assert-eq "CUDA root rejects line breaks" nil (ta/resolve-cuda-tool-in-root "ptxas" (cat cuda-root "\n")))
+    (assert-eq "CUDA resolver allowlists names" nil (ta/resolve-cuda-tool-in-root "other" cuda-root))
+    (let ((ln-bin (sh/sys-which "ln")))
+      (if (null ln-bin)
+        (print "  [SKIP] CUDA symlink checks: ln not found")
+        (let ((r (sh/exec-cmd (list ln-bin "-s" "--" cuda-root loopback) "")))
+          (assert-eq "CUDA fixture symlink" 0 (at r 0))
+          (assert-eq "safe symlink root resolves canonically" (sh/realpath-existing tool) (ta/resolve-cuda-tool-in-root "ptxas" loopback)))))
+    (assert-true "CUDA fixture makes root writable" (sh/chmod 511 cuda-root))
+    (assert-eq "CUDA root rejects a writable ancestor" nil (ta/resolve-cuda-tool-in-root "ptxas" cuda-root))
+    (assert-eq "CUDA root rejects a writable symlink target" nil (ta/resolve-cuda-tool-in-root "ptxas" loopback))
+    (assert-true "CUDA fixture restores root mode" (sh/chmod 448 cuda-root))
+    (assert-true "CUDA fixture makes executable writable" (sh/chmod 511 tool))
+    (assert-eq "CUDA root rejects a writable executable" nil (ta/resolve-cuda-tool-in-root "ptxas" cuda-root))
+    (print "  [OK] CUDA lookup checks ownership and permissions without running fixtures")
+    t))
+
+;; Checks the row policy directly because ordinary TV deliberately rejects non-finite values.
+(def- assert-score-edge-values ((label str) (expect (list any)) (got (list any))) -> bool
+  (cond
+    ((null expect) (assert-true (cat label " length") (null got)))
+    ((null got) (error (cat label ": missing output")))
+    (t
+     (let ((e (car expect)) (v (car got)))
+       (assert-true label (if (eq e 'nan) (num/f64-nan-p v) (f64= e v)))
+       (assert-score-edge-values label (cdr expect) (cdr got))))))
+
+;; Requires both execution models and both assembly targets to agree on scored rows.
+(def- check-score-kernel ((tmpdir str) (spec tr/TileSpec) (cfg tr/TileOptConfig) (grid (list i64))
+                           (args (list any)) (expect (list any)) (expect-lse (list any)))
+  -> bool (!io !fs !fs-ro !exec)
+  (let* ((k (car (assert-ok "score edge compile" (tr/compile-tile-kernel spec cfg))))
+         (sr (assert-ok "score edge sim" (sim/sim-launch k grid args 1500000)))
+         (a80 (assert-ok "score edge sm_80" (pe/emit-ptx k 'sm_80)))
+         (a90 (assert-ok "score edge sm_90" (pe/emit-ptx k 'sm_90)))
+         (r80 (assert-ok "score edge PTX sm_80" (pi/ptx-launch-for-kernel a80 k grid args 1500000)))
+         (r90 (assert-ok "score edge PTX sm_90" (pi/ptx-launch-for-kernel a90 k grid args 1500000)))
+         (ptxas (ta/resolve-cuda-tool "ptxas")))
+    (assert-eq "score edge sim checked launch" 0 (car sr))
+    (assert-eq "score edge PTX checked launch sm_80" 0 (car r80))
+    (assert-eq "score edge PTX checked launch sm_90" 0 (car r90))
+    (assert-score-edge-values "score edge sim output" expect (sim/buf-f32-to-list (get (cadr sr) "out")))
+    (assert-score-edge-values "score edge PTX sm_80 output" expect (sim/buf-f32-to-list (get (cadr r80) "out")))
+    (assert-score-edge-values "score edge PTX sm_90 output" expect (sim/buf-f32-to-list (get (cadr r90) "out")))
+    (if (null expect-lse) nil
+      (progn
+        (assert-score-edge-values "score edge sim LSE" expect-lse (sim/buf-f32-to-list (get (cadr sr) "lse")))
+        (assert-score-edge-values "score edge PTX sm_80 LSE" expect-lse (sim/buf-f32-to-list (get (cadr r80) "lse")))
+        (assert-score-edge-values "score edge PTX sm_90 LSE" expect-lse (sim/buf-f32-to-list (get (cadr r90) "lse")))))
+    (if (null ptxas)
+      (print "  [SKIP] non-finite score kernel assembly: ptxas not found")
+      (let* ((s80 (car (assert-ok "score edge assemble sm_80"
+                         (ta/compile-and-measure-ptxas ptxas nil tmpdir 'sm_80 (tr/tilespec-name spec) a80))))
+             (s90 (car (assert-ok "score edge assemble sm_90"
+                         (ta/compile-and-measure-ptxas ptxas nil tmpdir 'sm_90 (tr/tilespec-name spec) a90)))))
+        (assert-eq "score edge sm_80 zero spill stores" 0 (ta/ptxasstats-spill-stores s80))
+        (assert-eq "score edge sm_80 zero spill loads" 0 (ta/ptxasstats-spill-loads s80))
+        (assert-eq "score edge sm_90 zero spill stores" 0 (ta/ptxasstats-spill-stores s90))
+        (assert-eq "score edge sm_90 zero spill loads" 0 (ta/ptxasstats-spill-loads s90))))
+    t))
+
+;; Covers aligned shared-memory limits and extended-real softmax/online attention semantics.
+(def- test-tile-score-and-smem-edges ((tmpdir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((mm (tr/compile-tile-kernel (tr/tile-fused-matmul-epilogue)
+               (tr/make-tileoptconfig 1 4095 3 32 1 0 nil t 1)))
+         (fa (tr/compile-tile-kernel (tr/tile-flash-attn-fwd nil)
+               (tr/make-tileoptconfig 1 2047 3 1 1 0 nil t 1)))
+         (inf (num/f64-inf))
+         (ninf (num/f64-ninf))
+         (nan (num/f64-nan))
+         (third (num/f32-round (f64/ 1.0 3.0))))
+    (assert-eq "matmul rejects aligned shared memory over budget" 'err (car mm))
+    (assert-contains "matmul aligned capacity diagnosis" (cdr mm) "shared memory exceeds")
+    (assert-eq "FlashAttention rejects aligned shared memory over budget" 'err (car fa))
+    (assert-contains "FlashAttention aligned capacity diagnosis" (cdr fa) "shared memory exceeds")
+    (check-score-kernel tmpdir (tr/tile-softmax-online) (tr/make-tileoptconfig 1 32 1 2 1 0 nil t 1) '(3 1 1)
+      (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list ninf ninf ninf inf 0.0 inf 1.0 nan ninf)))
+            (sim/sim-arg-slice 'f32 (sim/buf-f32-make 9 -1.0))
+            (sim/sim-arg-scalar 'i32 3) (sim/sim-arg-scalar 'i32 3))
+      (list third third third 0.5 0.0 0.5 'nan 'nan 'nan) nil)
+    (check-score-kernel tmpdir (tr/tile-flash-attn-fwd nil) (tr/make-tileoptconfig 1 2 1 1 2 1 nil t 1) '(2 3 1)
+      (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 1.0))
+            (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list inf inf ninf ninf nan 1.0)))
+            (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(2.0 4.0 2.0 4.0 2.0 4.0)))
+            (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 -1.0))
+            (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 -1.0))
+            (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'f32 1.0))
+      '(3.0 3.0 3.0 3.0 nan nan) (list inf inf ninf ninf 'nan 'nan))
+    (print "  [OK] Aligned SMEM budgets and infinity/NaN row semantics")
+    t))
 
 ;; Run the complete M8 Certifying Triton-Like Tile DSL & Auto-Tuner verification suite.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
@@ -1071,9 +1264,13 @@
                 (print "M8-4: cpu_emit native execution parity on alien-ml-rt...")
                 (test-cpu-emit-parity tmpdir mm-info rms-info sm-info fa-info)
                 (print "M8-5: Real ptxas -v + nvdisasm Occupancy & Spill Auto-Tuner (sm_80 & sm_90)...")
+                (test-ptxas-telemetry)
+                (test-cuda-root-trust tmpdir)
                 (test-real-ptxas-nvdisasm-autotuner tmpdir (nth 1 rms-info))
                 (print "M8-6: Review Regressions (unfused epilogue, 4-subp occupancy, f64 pad, flash-attn validation)...")
                 (test-review-regressions)
+                (test-masked-tile-tv)
+                (test-tile-score-and-smem-edges tmpdir)
                 0)))))
     (sh/rm-rf tmpdir)
     (if (and (vecp run-res) (eq (at run-res 0) 'ok))
