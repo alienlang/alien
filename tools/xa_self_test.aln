@@ -665,6 +665,7 @@
           "f64-vec-len" "f64-vec-ref" "f64-vec-add" "f64-vec-mul" "f64-vec-scale" "f64-vec-sum" "f64-vec-axpy" "f64-vec-set"
           "f64" "f64->int" "f64->str" "f64p" "f64+" "f64-" "f64*" "f64/" "f64sqrt" "f64<" "f64>" "f64="
           "mmap-file" "xa-try" "xa-jit-sandbox" "xa-jit-sandbox-stats"
+          "bytes-byte" "bytes-u32" "bytes-u64" "bytes-concat"
           "pmap" "pmap-vec" "pfold" "force" "futurep"))
 
 ;; Natively provided, never evaluated by the Stage-0 VM (daemon / JIT / sockets / fs / binary XAO7); must NOT be in the VM list.
@@ -698,26 +699,49 @@
 (def xat-is-type-head (hd)
   (eq hd 'type))
 
-;; Validate that a generic header tail is a proper list of distinct non-reserved symbol type parameters.
-(def xat-tparams-valid-p (tps seen)
+;; Validate that a `!`-prefixed effect parameter has a non-empty suffix not colliding with builtin caps or unique bases.
+(def xat-eff-param-valid-p (nm)
+  (if (or (fx<= (len nm) 1) (not (fx= (at nm 0) 33)))
+    nil
+    (let ((suf (sub nm 1 (len nm))))
+      (not (or (equal suf "io") (equal suf "fs") (equal suf "fs-ro") (equal suf "fs-rw")
+               (equal suf "net") (equal suf "exec") (equal suf "actors") (equal suf "jit")
+               (equal suf "try") (equal suf "dyn") (equal suf "pure")
+               (equal suf "vec") (equal suf "map") (equal suf "i64-vec") (equal suf "f64-vec")
+               (equal suf "f32-vec") (equal suf "i32-vec") (equal suf "u8-vec"))))))
+
+;; Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters.
+(def xat-tparams-valid-p (tps seen allow-eff)
   (cond
     ((null tps) t)
     ((and (pairp tps) (not (null (car tps))) (symbolp (car tps)))
      (let ((nm (string-downcase (str (car tps)))))
-       (if (or (equal nm "t") (has seen nm))
-         nil
-         (xat-tparams-valid-p (cdr tps) (put seen nm t)))))
+       (cond
+         ((or (equal nm "t") (has seen nm)) nil)
+         ((and (fx> (len nm) 0) (fx= (at nm 0) 33))
+          (if (and allow-eff (xat-eff-param-valid-p nm))
+            (xat-tparams-valid-p (cdr tps) (put seen nm t) allow-eff)
+            nil))
+         (t (xat-tparams-valid-p (cdr tps) (put seen nm t) allow-eff)))))
     (t nil)))
 
-;; Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, or nil if invalid.
-(def xat-def-hdr-sym (hdr)
+;; Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars when enabled.
+(def xat-hdr-sym (hdr allow-eff)
   (cond
     ((and (not (null hdr)) (symbolp hdr) (not (equal (string-downcase (str hdr)) "t"))) hdr)
     ((and (pairp hdr) (not (null (car hdr))) (symbolp (car hdr))
           (not (equal (string-downcase (str (car hdr))) "t"))
-          (pairp (cdr hdr)) (xat-tparams-valid-p (cdr hdr) (map)))
+          (pairp (cdr hdr)) (xat-tparams-valid-p (cdr hdr) (map) allow-eff))
      (car hdr))
     (t nil)))
+
+;; Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters.
+(def xat-def-hdr-sym (hdr)
+  (xat-hdr-sym hdr t))
+
+;; Extract the defined symbol from a `type`/`struct`/`data` header, rejecting `!`-prefixed parameters.
+(def xat-type-hdr-sym (hdr)
+  (xat-hdr-sym hdr nil))
 
 ;; Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
 (def xat-hdr-tparams-map-loop (tps acc)
@@ -745,6 +769,7 @@
            (equal s "map") (equal s "!map") (equal s "slice")
            (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")
            (equal s "pid") (equal s "bytes") (equal s "fn") (equal s "function")
+           (equal s "?") (equal s "tuple") (equal s "future") (equal s "values")
            (has tpset s) (has tdecls s))))
     (t nil)))
 
@@ -798,6 +823,29 @@
      (car lhs))
     (t nil)))
 
+;; Check whether a type annotation carries a `!` uniqueness prefix (symbol, string, or parameterized `(!vec T)`).
+(def xat-type-is-unique-p (typ)
+  (cond
+    ((symbolp typ) (let ((s (str typ))) (and (fx> (len s) 0) (fx= (at s 0) 33))))
+    ((stringp typ) (and (fx> (len typ) 0) (fx= (at typ 0) 33)))
+    ((pairp typ)
+     (let ((hd (car typ)))
+       (cond
+         ((symbolp hd) (let ((s (str hd))) (and (fx> (len s) 0) (fx= (at s 0) 33))))
+         ((stringp hd) (and (fx> (len hd) 0) (fx= (at hd 0) 33)))
+         (t nil))))
+    (t nil)))
+
+;; Extract the bound variable symbol from a bare `x` or typed `(x Type)` lambda/bind spec, rejecting `!` unique types.
+(def xat-lam-bind-sym (spec)
+  (cond
+    ((and (not (null spec)) (symbolp spec)) spec)
+    ((and (pairp spec) (not (null (car spec))) (symbolp (car spec))
+          (pairp (cdr spec)) (null (cddr spec))
+          (not (xat-type-is-unique-p (cadr spec))))
+     (car spec))
+    (t nil)))
+
 ;; Strip an optional `-> ReturnType` annotation from a `lambda` body form list.
 (def xat-lambda-body (rest)
   (if (and (pairp rest) (symbolp (car rest))
@@ -817,6 +865,15 @@
         rest))
     rest))
 
+;; Verify every element of a parenthesized capability clause is a `!`-prefixed symbol in a proper list.
+(def xat-eff-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (symbolp (car xs))
+          (let ((s (str (car xs)))) (and (fx> (len s) 0) (fx= (at s 0) 33))))
+     (xat-eff-list-p (cdr xs)))
+    (t nil)))
+
 ;; Strip an optional `!cap` or `(!cap ...)` annotation before auditing a function body.
 (def xat-strip-cap (rest)
   (if (and (pairp rest) (pairp (cdr rest)))
@@ -824,8 +881,7 @@
       (cond
         ((and (symbolp c0) (let ((s (str c0))) (and (fx> (len s) 0) (fx= (at s 0) 33))))
          (cdr rest))
-        ((and (pairp c0) (symbolp (car c0))
-              (let ((s (str (car c0)))) (and (fx> (len s) 0) (fx= (at s 0) 33))))
+        ((and (pairp c0) (xat-eff-list-p c0))
          (cdr rest))
         (t rest)))
     rest))
@@ -856,7 +912,7 @@
                  (xat-collect-arities-loop (cdr forms) (put arities nm ar) (cons nm names) tdecls))
                (xat-collect-arities-loop (cdr forms) arities names tdecls))))
           ((and (xat-is-struct-head (car f)) (pairp (cdr f)))
-           (let ((hsym (xat-def-hdr-sym (cadr f))))
+           (let ((hsym (xat-type-hdr-sym (cadr f))))
              (if (not (null hsym))
                (let* ((nstr (string-downcase (str hsym)))
                       (tpset (xat-hdr-tparams-map (cadr f)))
@@ -879,12 +935,12 @@
       (if (and (pairp f) (symbolp (car f)))
         (cond
           ((and (xat-is-type-head (car f)) (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f))))
-           (let ((hsym (xat-def-hdr-sym (cadr f))))
+           (let ((hsym (xat-type-hdr-sym (cadr f))))
              (if (not (null hsym))
                (xat-collect-type-names-loop (cdr forms) (cons (string-downcase (str hsym)) acc))
                (xat-collect-type-names-loop (cdr forms) acc))))
           ((and (xat-is-struct-head (car f)) (pairp (cdr f)))
-           (let ((hsym (xat-def-hdr-sym (cadr f))))
+           (let ((hsym (xat-type-hdr-sym (cadr f))))
              (if (not (null hsym))
                (xat-collect-type-names-loop (cdr forms) (cons (string-downcase (str hsym)) acc))
                (xat-collect-type-names-loop (cdr forms) acc))))
@@ -971,17 +1027,35 @@
         (xat-audit-case-push (cdr cls) bmap (xat-push-same-bound (cdr cl) bmap stk))
         (xat-audit-case-push (cdr cls) bmap stk)))))
 
-;; Validate and bind target variable names of a `mv-let`/`bind` form.
-(def xat-audit-mv-vars (vars bmap fn issues)
+;; Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope.
+(def xat-audit-lam-params (params bmap seen fn issues)
+  (cond
+    ((null params) (values bmap issues))
+    ((null (pairp params)) (values bmap (cons (cat fn ":bad_lambda") issues)))
+    (t
+     (let ((ps (xat-lam-bind-sym (car params))))
+       (if (null ps)
+         (xat-audit-lam-params (cdr params) bmap seen fn (cons (cat fn ":bad_lambda") issues))
+         (let ((pnm (str ps)))
+           (if (has seen pnm)
+             (xat-audit-lam-params (cdr params) bmap seen fn (cons (cat fn ":bad_lambda") issues))
+             (xat-audit-lam-params (cdr params) (put bmap pnm t) (put seen pnm t) fn issues))))))))
+
+;; Validate and bind bare or typed `(var Type)` target variable names of a `mv-let`/`bind` form.
+(def xat-audit-mv-vars (vars bmap seen fn issues)
   (cond
     ((null vars) (values bmap issues))
     ((null (pairp vars)) (values bmap (cons (cat fn ":bad_mv_let") issues)))
-    ((null (symbolp (car vars)))
-     (xat-audit-mv-vars (cdr vars) bmap fn
-       (cons (cat fn ":bad_mv_let") issues)))
     (t
-     (xat-audit-mv-vars (cdr vars)
-       (put bmap (str (car vars)) t) fn issues))))
+     (let ((vs (xat-lam-bind-sym (car vars))))
+       (if (null vs)
+         (xat-audit-mv-vars (cdr vars) bmap seen fn
+           (cons (cat fn ":bad_mv_let") issues))
+         (let ((vnm (str vs)))
+           (if (has seen vnm)
+             (xat-audit-mv-vars (cdr vars) bmap seen fn
+               (cons (cat fn ":bad_mv_let") issues))
+             (xat-audit-mv-vars (cdr vars) (put bmap vnm t) (put seen vnm t) fn issues))))))))
 
 ;; Reject special forms that cannot legally appear as `->>` thread steps during static auditing.
 (def xat-thread-bad-head-p (h)
@@ -1124,7 +1198,7 @@
                           (not (xat-proper-list-p (cddr args))))
                     (xat-audit-walk fn rem arities builtins specials
                       (cons (cat fn ":bad_mv_let") issues))
-                    (bind (nb iss1) (xat-audit-mv-vars (car args) bound fn issues)
+                    (bind (nb iss1) (xat-audit-mv-vars (car args) bound (map) fn issues)
                       (xat-audit-walk fn (cons (cons (cadr args) bound)
                                                (xat-push-same-bound (cddr args) nb rem))
                                       arities builtins specials iss1))))
@@ -1132,9 +1206,18 @@
                   (if (or (null (pairp args)) (null (pairp (cdr args))) (not (xat-proper-list-p (cdr args))))
                     (xat-audit-walk fn rem arities builtins specials
                       (cons (cat fn ":bad_lambda") issues))
-                    (bind (nb iss1) (xat-audit-params (car args) bound fn issues)
-                      (xat-audit-walk fn (xat-push-same-bound (xat-lambda-body (cdr args)) nb rem)
-                                      arities builtins specials iss1))))
+                    (bind (nb iss1) (xat-audit-lam-params (car args) bound (map) fn issues)
+                      (let* ((rest (cdr args))
+                             (has-arrow (and (pairp rest) (symbolp (car rest))
+                                             (equal (str (car rest)) "->")
+                                             (pairp (cdr rest)))))
+                        (if (and has-arrow
+                                 (or (null (pairp (cddr rest)))
+                                     (xat-type-is-unique-p (cadr rest))))
+                          (xat-audit-walk fn rem arities builtins specials
+                            (cons (cat fn ":bad_lambda") iss1))
+                          (xat-audit-walk fn (xat-push-same-bound (xat-lambda-body rest) nb rem)
+                                          arities builtins specials iss1))))))
                  ((equal h "cond")
                   (xat-audit-walk fn (xat-audit-cond-push args bound rem)
                                   arities builtins specials issues))
@@ -1192,9 +1275,17 @@
                      (xat-static-audit-loop (cdr forms) arities builtins specials iss1)))))))
           ((xat-is-type-head (car f))
            (if (and (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f)))
-                    (not (null (xat-def-hdr-sym (cadr f)))))
+                    (not (null (xat-type-hdr-sym (cadr f)))))
              (xat-static-audit-loop (cdr forms) arities builtins specials issues)
              (xat-static-audit-loop (cdr forms) arities builtins specials (cons "type:bad_decl" issues))))
+          ((xat-is-struct-head (car f))
+           (if (and (pairp (cdr f)) (not (null (xat-type-hdr-sym (cadr f)))))
+             (xat-static-audit-loop (cdr forms) arities builtins specials issues)
+             (xat-static-audit-loop (cdr forms) arities builtins specials (cons "struct:bad_hdr" issues))))
+          ((eq (car f) 'data)
+           (if (and (pairp (cdr f)) (not (null (xat-type-hdr-sym (cadr f)))))
+             (xat-static-audit-loop (cdr forms) arities builtins specials issues)
+             (xat-static-audit-loop (cdr forms) arities builtins specials (cons "data:bad_hdr" issues))))
           (t
            (xat-static-audit-loop (cdr forms) arities builtins specials issues)))
         (xat-static-audit-loop (cdr forms) arities builtins specials issues)))))
@@ -1623,6 +1714,103 @@
                     ((null (has tool-scan "xa-coll")) "missed generic def in tools collision scanner")
                     (t nil)))))))))))
 
+;; Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
+(def xat-phase0-t7-selfcheck ()
+  (let* ((ok-src
+           (cat
+             "(type xa-OptInt (? i64))\n"
+             "(type xa-PairIS (tuple i64 str))\n"
+             "(type xa-FutInt (future i64))\n"
+             "(type xa-MvIS (values i64 str))\n"
+             "(struct xa-s-opt (v ?))\n"
+             "(struct xa-s-tup (v tuple))\n"
+             "(struct xa-s-fut (v future))\n"
+             "(struct xa-s-val (v values))\n"
+             "(def (xa-t7-poly a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x))\n"
+             "(def (xa-t7-poly2 a !e) ((x a) (f (fn (a) a !e))) -> a (!io !e) (funcall f x))\n"
+             "(def xa-t7-tail-bind ((x i64)) -> i64\n"
+             "  (if (fx<= x 0) 0 (bind ((a i64)) (values (fx- x 1)) (xa-t7-tail-bind a))))\n"
+             "(def xa-t7-use ((o (? i64)) (p (tuple i64 str)) (fut (future i64))) -> (values i64 str)\n"
+             "  (let ((inc (lambda ((n i64) d) -> i64 (+ n d)))\n"
+             "        (so (make-xa-s-opt o))\n"
+             "        (st (make-xa-s-tup p))\n"
+             "        (sf (make-xa-s-fut fut))\n"
+             "        (sv (make-xa-s-val (values 1 2))))\n"
+             "    (bind ((a i64) (b str)) (values (funcall inc (if (null o) 0 o) (at p 0)) (at p 1))\n"
+             "      (mv-let ((k i64) s) (values (+ a (force fut)) b)\n"
+             "        (let ((_keep (list so st sf sv)))\n"
+             "          (values (xa-t7-poly k inc) s))))))\n"))
+         (ok-forms (xa-std-parse-lisp ok-src))
+         (ok-tnames (xat-collect-type-names-loop ok-forms nil))
+         (ok-tdecls (xat-map-put-list (map) ok-tnames))
+         (bad-tr-forms
+           (xa-std-parse-lisp
+             (cat
+               "(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n"
+               "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n"
+               "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n")))
+         (bad-st-forms
+           (xa-std-parse-lisp
+             (cat
+               "(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n"
+               "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n"
+               "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n"
+               "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n"
+               "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n"
+               "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n"
+               "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n"
+               "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n"
+               "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n"
+               "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n"
+               "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n"
+               "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n"
+               "(type (xa-t7-bad-te !e) i64)\n"
+               "(struct (xa-t7-bad-se !e) (x i64))\n"
+               "(data (xa-t7-bad-de !e) (xa-c i64))\n")))
+         (bad-cap-forms (xa-std-parse-lisp "(def (xa-t7-bad-cap !io) ((x i64)) x)\n"))
+         (bad-uniq-forms (xa-std-parse-lisp "(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n"))
+         (bad-empty-forms (xa-std-parse-lisp "(def (xa-t7-bad-empty !) ((x i64)) x)\n")))
+    (bind (ok-ar ok-names) (xat-collect-arities-loop ok-forms (map) nil ok-tdecls)
+      (bind (bs-ar _bs-names) (xat-collect-arities-loop bad-st-forms (map) nil (map))
+        (let ((ok-iss (xat-static-audit ok-forms ok-ar))
+              (ok-tr (xat-audit-tail-rec ok-forms))
+              (ok-ns (xat-append-list (xat-check-ns-loop ok-names nil) (xat-check-type-ns-loop ok-tnames nil)))
+              (btr (xat-audit-tail-rec bad-tr-forms))
+              (bst (xat-static-audit bad-st-forms bs-ar))
+              (bcap (xat-static-audit bad-cap-forms (map)))
+              (buniq (xat-static-audit bad-uniq-forms (map)))
+              (bemp (xat-static-audit bad-empty-forms (map))))
+          (cond
+            ((not (null ok-iss)) (cat "t7 positive static issues: " (string-join ok-iss ", ")))
+            ((not (null ok-tr)) (cat "t7 positive false non-tail: " (car ok-tr)))
+            ((not (null ok-ns)) (cat "t7 positive false ns: " (car ok-ns)))
+            ((or (null (member "xa-t7-nt-lam" btr))
+                 (null (member "xa-t7-nt-bind1" btr))
+                 (null (member "xa-t7-nt-bind2" btr)))
+             "t7 missed non-tail self-rec in typed lambda or bind")
+            ((or (null (member "xa-t7-ub-lam:unbound:z" bst))
+                 (null (member "xa-t7-ub-bind:unbound:w" bst))
+                 (null (member "xa-t7-bad-cl:unbound:missing-v" bst)))
+             "t7 missed unbound var in typed lambda, bind, or malformed cap list")
+            ((or (null (member "xa-t7-bad-lu:bad_lambda" bst))
+                 (null (member "xa-t7-bad-lup:bad_lambda" bst))
+                 (null (member "xa-t7-bad-lus:bad_lambda" bst))
+                 (null (member "xa-t7-bad-lret:bad_lambda" bst))
+                 (null (member "xa-t7-bad-ldup:bad_lambda" bst))
+                 (null (member "xa-t7-bad-lnb:bad_lambda" bst))
+                 (null (member "xa-t7-bad-bu:bad_mv_let" bst))
+                 (null (member "xa-t7-bad-bus:bad_mv_let" bst))
+                 (null (member "xa-t7-bad-bd:bad_mv_let" bst)))
+             "t7 missed invalid typed lambda or bind form")
+            ((or (null (member "def:bad_hdr" bcap))
+                 (null (member "def:bad_hdr" buniq))
+                 (null (member "def:bad_hdr" bemp))
+                 (null (member "type:bad_decl" bst))
+                 (null (member "struct:bad_hdr" bst))
+                 (null (member "data:bad_hdr" bst)))
+             "t7 missed invalid effect/type parameter header")
+            (t nil)))))))
+
 ;; Phase 0: verify 34-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 (def xat-run-phase0 (cfg) (!io !fs-ro !exec)
   (let* ((t0 (sys-time-ns))
@@ -1683,12 +1871,15 @@
                    (xat-scan-siblings-loop tools-dir entries (map) 0)
                    (let ((dups (xat-find-collisions-loop names sib-map nil))
                          (w12-sc (xat-phase0-wave12-selfcheck))
+                         (t7-sc (xat-phase0-t7-selfcheck))
                          (ms (xat-ms-since t0)))
                      (cond
                        ((not (null dups))
                         (cat "Phase 0 tools/src name collision: " (car dups)))
                        ((not (null w12-sc))
                         (cat "Phase 0 Wave 1+2 auditor self-check: " w12-sc))
+                       ((not (null t7-sc))
+                        (cat "Phase 0 Wave T7 auditor self-check: " t7-sc))
                        ((not (null (xat-objdump-selfcheck)))
                         (cat "Phase 0 objdump sanity self-check: " (xat-objdump-selfcheck)))
                        ((not (null (xat-check-std-embed-parity dir)))
@@ -11299,7 +11490,7 @@
                  (list "p16a_rej_or" "(def f ((v !vec)) (let ((w (or v nil))) (put v 0 999)))\n" nil (list "Uniqueness error") "Phase16A-rej-or-borrow")
                  (list "p16a_rej_funcall" "(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (let ((s (vec 1 2)) (g mut-u)) (funcall g s)))\n" nil (list "Uniqueness error") "Phase16A-rej-funcall")
                  (list "p16a_rej_apply" "(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (apply mut-u (list (vec 1 2))))\n" nil (list "Uniqueness error") "Phase16A-rej-apply")
-                 (list "p16a_rej_lam" "(def f () (lambda ((v !vec)) (at v 0)))\n" nil (list "typed parameters are not supported") "Phase16A-rej-lambda-uniq"))))))))))
+                 (list "p16a_rej_lam" "(def f () (lambda ((v !vec)) (at v 0)))\n" nil (list "not supported in lambda/bind") "Phase16A-rej-lambda-uniq"))))))))))
 
 ;; Return the Phase 17B `with-arena` fixture (200-iter bump reset, 280-round GC64K evacuation, depth 64/65, catch-return 1709/1710, weak-sym intern).
 (def xat-p16b-pure-src ()

@@ -83,9 +83,9 @@
      (list 1 4 5) (list 19 5) (list 21)))
 
 ;; Return a 2-value failure tuple for xav-bind-ok error-chaining.
-(def xav-fail2 ((msg str)) (values nil msg))
+(def xav-fail2 ((msg str)) -> (values bool str) (values nil msg))
 ;; Return a 3-value failure tuple for xav-bind-ok error-chaining.
-(def xav-fail3 ((msg str)) (values nil nil msg))
+(def xav-fail3 ((msg str)) -> (values bool any str) (values nil nil msg))
 
 ;; Write text to stdout without duplicating a trailing newline.
 (def xav-write-stdout ((s str)) !io
@@ -122,22 +122,22 @@
 (def (xav-append-fast a) ((xs (list a)) (ys (list a))) -> (list a)
   (xav-rev-append (reverse xs) ys))
 
-;; Return true if every element of a list satisfies a checked predicate.
-(def (xav-list-all-p a) ((pred (xai-pred a)) (xs (list a))) -> bool
+;; Return true if every element of a list satisfies an effect-polymorphic predicate.
+(def (xav-list-all-p a !e) ((pred (fn (a) bool !e)) (xs (list a))) -> bool !e
   (cond
     ((null xs) t)
     ((pred (car xs)) (xav-list-all-p pred (cdr xs)))
     (t nil)))
 
-;; Return true if any element of a list satisfies a checked predicate.
-(def (xav-list-any-p a) ((pred (xai-pred a)) (xs (list a))) -> bool
+;; Return true if any element of a list satisfies an effect-polymorphic predicate.
+(def (xav-list-any-p a !e) ((pred (fn (a) bool !e)) (xs (list a))) -> bool !e
   (cond
     ((null xs) nil)
     ((pred (car xs)) t)
     (t (xav-list-any-p pred (cdr xs)))))
 
-;; Left-fold a list using a checked accumulator step function.
-(def (xav-list-fold a b) ((f (fn (b a) b)) (acc b) (xs (list a))) -> b
+;; Left-fold a list using an effect-polymorphic accumulator step function.
+(def (xav-list-fold a b !e) ((f (fn (b a) b !e)) (acc b) (xs (list a))) -> b !e
   (if (null xs)
     acc
     (xav-list-fold f (f acc (car xs)) (cdr xs))))
@@ -297,7 +297,7 @@
          (not (fx= (fxand (nth 2 st) 73) 0)))))
 
 ;; Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
-(def xav-resolve-tool ((name str)) (!fs-ro !exec)
+(def xav-resolve-tool ((name str)) -> (? str) (!fs-ro !exec)
   (cond
     ((xav-executable-p (cat "/usr/bin/" name)) (cat "/usr/bin/" name))
     ((xav-executable-p (cat "/bin/" name)) (cat "/bin/" name))
@@ -321,13 +321,13 @@
       (cons nil "failed to create private temporary directory"))))
 
 ;; Recursively delete an absolute scratch directory after verification completes.
-(def xav-rm-rf (td) !exec
+(def xav-rm-rf ((td (? str))) !exec
   (if (and (not (null td)) (fx> (len td) 0) (fx= (at td 0) 47))
     (sys-exec (list "/bin/rm" "-rf" "--" td) "")
     nil))
 
 ;; Run a subprocess via sys-exec and flag signal crashes or non-zero exits with truncated diagnostics.
-(def xav-run-cmd ((argv xai-str-list) (label str)) !exec
+(def xav-run-cmd ((argv xai-str-list) (label str)) -> (values bool str) !exec
   (let* ((res (sys-exec argv ""))
          (rc (nth 0 res))
          (out (nth 1 res))
@@ -517,7 +517,7 @@
           (xav-scan-str-esc s bs n start nil))))))
 
 ;; Parse a short decimal integer slice directly into a fixnum without intermediate substrings.
-(def xav-scan-fixnum ((s str) (idx i64) (end i64) (acc i64))
+(def xav-scan-fixnum ((s str) (idx i64) (end i64) (acc i64)) -> (? i64)
   (if (fx>= idx end)
     acc
     (let ((cc (at s idx)))
@@ -526,7 +526,7 @@
         nil))))
 
 ;; Intern a symbol slice case-insensitively using a slice-keyed cache to avoid duplicate allocations.
-(def xav-intern-sym ((s str) (idx i64) (end i64) (symtab xai-sym-cache))
+(def xav-intern-sym ((s str) (idx i64) (end i64) (symtab xai-sym-cache)) -> (values sym xai-sym-cache)
   (let* ((sl (slice s idx end))
          (hit (get symtab sl)))
     (if hit
@@ -536,7 +536,7 @@
         (values sy (put symtab sl sy))))))
 
 ;; Decode an unquoted S-expression atom slice into a fixnum, bigint, nil, t, or interned symbol.
-(def xav-parse-atom-slice ((s str) (idx i64) (end i64) (symtab xai-sym-cache))
+(def xav-parse-atom-slice ((s str) (idx i64) (end i64) (symtab xai-sym-cache)) -> (values any xai-sym-cache)
   (let* ((nlen (fx- end idx))
          (c0 (at s idx)))
     (cond
@@ -712,11 +712,11 @@
 
 ;; Populate a HAMT membership set from a list of keys via checked higher-order fold.
 (def (xav-build-set-loop k) ((xs (list k)) (m (map k bool))) -> (map k bool)
-  (xav-list-fold (lambda (acc x) (put acc x t)) m xs))
+  (xav-list-fold (lambda ((acc (map k bool)) (x k)) -> (map k bool) (put acc x t)) m xs))
 
 ;; Map a list of keys to a shared value via checked higher-order fold.
 (def (xav-build-mask-map-loop k v) ((xs (list k)) (mask v) (m (map k v))) -> (map k v)
-  (xav-list-fold (lambda (acc x) (put acc x mask)) m xs))
+  (xav-list-fold (lambda ((acc (map k v)) (x k)) -> (map k v) (put acc x mask)) m xs))
 
 ;; Identifies the checked signed integer unboxers whose result stays raw in rax.
 (def xav-rt-i64-unbox-p (tgt)
@@ -882,7 +882,7 @@
     lbl))
 
 ;; Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-(def xav-call-clobber-masks (lbl (rt-tbls list) (fn-mv-min xai-str-int-map))
+(def xav-call-clobber-masks (lbl (rt-tbls list) (fn-mv-min xai-str-int-map)) -> (values i64 i64 i64 i64)
   (let ((rax-only (nth 1 rt-tbls))
         (cca-set (nth 2 rt-tbls))
         (xmm-pres (nth 3 rt-tbls))
@@ -1345,7 +1345,7 @@
       (xav-min-tail-mv-loop (cdr tcs) cur acc2))))
 
 ;; Run one relaxation pass propagating minimum MV return counts across interprocedural tail calls.
-(def xav-mv-fixpt-pass ((names xai-str-list) (info (map str (pair i64 xai-str-list))) (cur xai-str-int-map) (changed bool))
+(def xav-mv-fixpt-pass ((names xai-str-list) (info (map str (pair i64 xai-str-list))) (cur xai-str-int-map) (changed bool)) -> (values xai-str-int-map bool)
   (if (null names)
     (values cur changed)
     (let* ((fn (car names))
@@ -1360,7 +1360,7 @@
 (def xav-mv-fixpt-loop ((names xai-str-list) (info (map str (pair i64 xai-str-list))) (cur xai-str-int-map) (iters i64)) -> xai-str-int-map
   (if (fx<= iters 0)
     cur
-    (bind (cur2 ch) (xav-mv-fixpt-pass names info cur nil)
+    (bind ((cur2 xai-str-int-map) (ch bool)) (xav-mv-fixpt-pass names info cur nil)
       (if (null ch) cur2 (xav-mv-fixpt-loop names info cur2 (fx- iters 1))))))
 
 ;; Compute each function's statically guaranteed minimum MV return count (1..4) for Analysis 5.
@@ -5334,18 +5334,18 @@
 
 ;; Mark every parameter name in `ps` in a lookup set (used to identify entry function parameters).
 (def xav-air-p1-add-param-ptrs-all ((ps xai-str-pair-list) (m xai-str-set)) -> xai-str-set
-  (xav-list-fold (lambda (acc p) (put acc (car p) t)) m ps))
+  (xav-list-fold (lambda ((acc xai-str-set) (p xai-str-pair)) -> xai-str-set (put acc (car p) t)) m ps))
 
 ;; Initialize an SSA metadata map (`def-blk` or `def-pos`) with a uniform value `val` for all function parameters.
 (def (xav-air-init-fp-map k a v) ((ps (list (pair k a))) (val v) (m (map k v))) -> (map k v)
-  (xav-list-fold (lambda (acc p) (put acc (car p) val)) m ps))
+  (xav-list-fold (lambda ((acc (map k v)) (p (pair k a))) -> (map k v) (put acc (car p) val)) m ps))
 
 ;; Seed the SSA value-type map with the declared types of all function parameters.
 (def xav-air-init-fp-ty ((ps xai-str-pair-list) (m xai-str-str-map)) -> xai-str-str-map
-  (xav-list-fold (lambda (acc p) (put acc (car p) (cdr p))) m ps))
+  (xav-list-fold (lambda ((acc xai-str-str-map) (p xai-str-pair)) -> xai-str-str-map (put acc (car p) (cdr p))) m ps))
 
 ;; Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails.
-(def xav-air-scan-mod-items ((items any) (fns list) (fn-eff-map xai-str-set))
+(def xav-air-scan-mod-items ((items any) (fns list) (fn-eff-map xai-str-set)) -> (values bool list xai-str-set (? str))
   (cond
     ((null items)
      (values t (reverse fns) fn-eff-map nil))
@@ -5367,7 +5367,7 @@
          (xav-air-scan-mod-items (cdr items) fns fn-eff-map))))))
 
 ;; Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions.
-(def xav-air-verify-fns-loop ((fns list) (fn-eff-map xai-str-set) (cnt i64))
+(def xav-air-verify-fns-loop ((fns list) (fn-eff-map xai-str-set) (cnt i64)) -> (values bool str i64)
   (if (null fns)
     (values t "OK" cnt)
     (bind (ok err) (xav-air-verify-fn-form (car fns) fn-eff-map)
@@ -5737,18 +5737,18 @@
 ;; Check whether a stack write spanning `[lo, hi)` overlaps any 8-byte slot holding a saved callee-saved register.
 (def xav-amir-soffs-overlap-p ((ks xai-int-list) (soffs xai-int-int-map) (lo i64) (hi i64)) -> bool
   (xav-list-any-p
-    (lambda (k)
+    (lambda ((k i64)) -> bool
       (let ((off (get soffs k)))
         (and (fx< lo (fx+ off 8)) (fx> hi off))))
     ks))
 
 ;; True if any saved callee-saved slot [rbp+off..off+8) lies below nrsp (i.e. off < nrsp + 8).
 (def xav-amir-soffs-popped-p ((ks xai-int-list) (soffs xai-int-int-map) (nrsp-rbp i64)) -> bool
-  (xav-list-any-p (lambda (k) (fx< (get soffs k) nrsp-rbp)) ks))
+  (xav-list-any-p (lambda ((k i64)) -> bool (fx< (get soffs k) nrsp-rbp)) ks))
 
 ;; Compare every key in `ks` for identical saved-register stack offsets across two `soffs` maps.
 (def xav-amir-soffs-eq-loop ((ks xai-int-list) (a xai-int-int-map) (b xai-int-int-map)) -> bool
-  (xav-list-all-p (lambda (k) (and (has b k) (fx= (get a k) (get b k)))) ks))
+  (xav-list-all-p (lambda ((k i64)) -> bool (and (has b k) (fx= (get a k) (get b k)))) ks))
 
 ;; Return true when two callee-saved register offset maps have identical entries.
 (def xav-amir-soffs-eq-p ((a xai-int-int-map) (b xai-int-int-map)) -> bool
@@ -5769,7 +5769,7 @@
        (xav-amir-soffs-eq-p (nth 7 s1) (nth 7 s2))))
 
 ;; Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
-(def xav-amir-st-merge ((old list) (new list) (fn-name str) (blk i64))
+(def xav-amir-st-merge ((old list) (new list) (fn-name str) (blk i64)) -> (values bool any)
   (let ((rsp1 (nth 0 old)) (rsp2 (nth 0 new))
         (ns1 (nth 1 old))  (ns2 (nth 1 new))
         (fl1 (nth 2 old))  (fl2 (nth 2 new)))
@@ -6786,10 +6786,10 @@
   (xav-verify-air-form-rt form (xav-make-rt-tables)))
 
 ;; Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables.
-(def xav-verify-air-file-rt ((air-path str) (rt-tbls list)) (!fs-ro !try)
+(def xav-verify-air-file-rt ((air-path str) (rt-tbls list)) -> (values bool str i64 i64 i64) (!fs-ro !try)
   (if (not (xav-file-exists-p air-path))
     (values nil (cat "AIR file not found: " air-path) 0 0 0)
-    (let ((rf (xa-try (lambda () (read-file air-path)))))
+    (let ((rf (xa-try (lambda () -> str (read-file air-path)))))
       (if (not (and (vecp rf) (eq (at rf 0) 'ok)))
         (values nil (cat "AIR parse error in " air-path ": " (str (at rf 1))) 0 0 0)
         (let ((pr (try-parse-lisp (at rf 1))))
@@ -6801,7 +6801,7 @@
                 (xav-verify-air-form-rt (car forms) rt-tbls)))))))))
 
 ;; Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
-(def xav-verify-air-file ((air-path str)) (!fs-ro !try)
+(def xav-verify-air-file ((air-path str)) -> (values bool str i64 i64 i64) (!fs-ro !try)
   (xav-verify-air-file-rt air-path (xav-make-rt-tables)))
 
 ;; Dump `-O2` AIR-H/AIR-L/MIR (running GC slot counts, xa-be-x64-gcd) for one source and verify it with pre-built
@@ -7451,9 +7451,9 @@
       (t (vec nil (cat "unknown self-test job kind: " (str kind)))))))
 
 ;; Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
-(def xav-st-run-one (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try)
+(def xav-st-run-one (job (comp str) (td str) (rt-tbls list) verbose) -> vec (!fs !exec !try)
   (let* ((kind (at job 0))
-         (tr (xa-try (lambda () (xav-st-run-one-raw job comp td rt-tbls verbose)))))
+         (tr (xa-try (lambda () -> vec (xav-st-run-one-raw job comp td rt-tbls verbose)))))
     (if (and (vecp tr) (eq (at tr 0) 'ok))
       (at tr 1)
       (xav-st-crash-res kind (cat "verifier exception: " (str (at tr 1)))))))
@@ -7482,7 +7482,7 @@
   (if (null pids) m (xav-st-init-live (cdr pids) (put m (car pids) t))))
 
 ;; Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers.
-(def xav-st-dispatch-init (pids jobs (pend i64) active) !actors
+(def xav-st-dispatch-init ((pids (list pid)) (jobs list) (pend i64) (active (map pid vec))) -> (values list i64 (map pid vec)) !actors
   (cond
     ((null pids) (values jobs pend active))
     ((null jobs)
