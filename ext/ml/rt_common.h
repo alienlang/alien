@@ -37,6 +37,7 @@
 #define RT_MAX_KERNEL_ARGS 64
 #define RT_MAX_BLOBS 2048
 #define RT_MAX_KERNELS 512
+#define RT_MAX_PLANS 256
 #define RT_MAX_POOL 2048
 #define RT_HOST_POOL_MAX 256
 #define RT_HOST_POOL_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
@@ -358,6 +359,8 @@ typedef struct {
     void *ptr;
 } HostPoolEntry;
 
+typedef struct RtCompiledPlan RtCompiledPlan;
+
 typedef struct {
     bool is_cuda;
     bool poisoned;
@@ -399,6 +402,7 @@ typedef struct {
     RtBlob blobs[RT_MAX_BLOBS];
     RtKernel kernels[RT_MAX_KERNELS];
     RtCudaGraph cgraphs[RT_MAX_CGRAPHS];
+    RtCompiledPlan *plans[RT_MAX_PLANS];
 } RtState;
 
 static inline size_t rt_dtype_size(RtDtype dt) {
