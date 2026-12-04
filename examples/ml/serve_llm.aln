@@ -1,0 +1,144 @@
+;;; examples/ml/serve_llm.aln -- Supervised green-actor HTTP/1.1 + SSE LLM server
+;;; with OpenAI-subset endpoints. Self-test mode tests HTTP routing and codec.
+;;;
+;;; Compile with: build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run main
+;;; Self-test: ... --run main -- --self-test
+
+(import acr_http :as http)
+(import exp.str :as strx)
+(import exp.sjson :as j)
+(import exp.sse :as sse)
+(import exp.ml.num :as num)
+(import exp.ml.sampling :as samp)
+(import exp.ml.infer_openai :as oai)
+
+;; ---------------------------------------------------------------------------
+;; HTTP route handlers
+;; ---------------------------------------------------------------------------
+
+;; Handles GET /health returning 200 ok JSON.
+(def- handle-health ((req map)) -> map
+  (http/acr-http-json 200 (oai/format-health-json "ok" 0 0 0 0 0)))
+
+;; Handles GET /v1/models returning the model list.
+(def- handle-models ((req map) (model-name str)) -> map
+  (http/acr-http-json 200 (oai/format-models-json (list model-name) 0)))
+
+;; Handles POST /v1/chat/completions returning a stub completion.
+(def- handle-chat ((req map) (model-name str)) -> map (!io !actors)
+  (let* ((body (get req ':body))
+         (rp (oai/parse-chat-request body model-name nil)))
+    (if (not (and (pairp rp) (eq (car rp) 'ok)))
+      (http/acr-http-json 400 (oai/format-error-json (str (cdr rp)) "invalid_request_error" ""))
+      (let* ((oai-req (cdr rp))
+             (stream (oai/openaireq-stream oai-req)))
+        (if stream
+          ;; Streaming SSE response
+          (let* ((st (http/acr-http-stream-start req 200
+                   (map "content-type" "text/event-stream; charset=utf-8"
+                        "cache-control" "no-cache")))
+                 (chunk (oai/format-chat-sse-chunk "chatcmpl-1" 0 model-name nil "hello" nil))
+                 (_c1 (http/acr-http-stream-chunk st (cat "data: " chunk "\n\n")))
+                 (done-chunk (oai/format-chat-sse-chunk "chatcmpl-1" 0 model-name nil nil "stop"))
+                 (_c2 (http/acr-http-stream-chunk st (cat "data: " done-chunk "\n\n")))
+                 (_cd (http/acr-http-stream-chunk st (oai/format-sse-done))))
+            (http/acr-http-stream-end st))
+          ;; Non-streaming response
+          (http/acr-http-json 200
+            (oai/format-chat-response-json "chatcmpl-1" 0 model-name "hello" "stop" 1 1)))))))
+
+;; Handles POST /v1/completions returning a stub completion.
+(def- handle-completions ((req map) (model-name str)) -> map
+  (let* ((body (get req ':body))
+         (rp (oai/parse-completions-request body model-name nil)))
+    (if (not (and (pairp rp) (eq (car rp) 'ok)))
+      (http/acr-http-json 400 (oai/format-error-json (str (cdr rp)) "invalid_request_error" ""))
+      (http/acr-http-json 200
+        (oai/format-completions-response-json "cmpl-1" 0 model-name "hello" "stop" 1 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Server setup
+;; ---------------------------------------------------------------------------
+
+;; Builds the HTTP router with all endpoints, dispatching by path.
+(def- make-handler ((model-name str)) (!io !actors !dyn)
+  (lambda ((req map)) -> map
+    (let* ((method (get req ':method))
+           (path (get req ':path)))
+      (cond
+        ((and (equal method "GET") (equal path "/health"))
+         (handle-health req))
+        ((and (equal method "GET") (equal path "/v1/models"))
+         (handle-models req model-name))
+        ((and (equal method "POST") (equal path "/v1/chat/completions"))
+         (handle-chat req model-name))
+        ((and (equal method "POST") (equal path "/v1/completions"))
+         (handle-completions req model-name))
+        (t (http/acr-http-text 404 "Not Found"))))))
+
+;; ---------------------------------------------------------------------------
+;; Self-test mode
+;; ---------------------------------------------------------------------------
+
+;; Asserts condition is truthy.
+(def- assert-st ((name str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "SELF-TEST FAILED: " name))))
+
+;; Runs the self-test suite on an ephemeral port.
+(def- run-self-test! () -> i64 (!io !fs !net !actors !exec !try !dyn)
+  (print "serve_llm --self-test: starting HTTP/SSE server on ephemeral port...")
+  (let* ((handler (make-handler "test-model"))
+         (srv (http/acr-http-start 0 handler (map ':read-timeout-ms 5000)))
+         (port (http/acr-http-port srv)))
+    (print (cat "  listening on port " (str port)))
+    ;; Test /health
+    (let ((r1 (http/acr-http-get "127.0.0.1" port "/health")))
+      (assert-st "health 200" (and (mapp r1) (fx= (get r1 ':status) 200)))
+      (print "  [OK] /health"))
+    ;; Test /v1/models
+    (let ((r2 (http/acr-http-get "127.0.0.1" port "/v1/models")))
+      (assert-st "models 200" (and (mapp r2) (fx= (get r2 ':status) 200)
+                                    (strx/contains (get r2 ':body) "test-model")))
+      (print "  [OK] /v1/models"))
+    ;; Test /v1/completions (non-streaming)
+    (let ((r3 (http/acr-http-post "127.0.0.1" port "/v1/completions"
+                (map "Content-Type" "application/json")
+                "{\"model\":\"test-model\",\"prompt\":\"hi\",\"max_tokens\":5}")))
+      (assert-st "completions 200" (and (mapp r3) (fx= (get r3 ':status) 200)))
+      (print "  [OK] /v1/completions (non-streaming)"))
+    ;; Test /v1/chat/completions (non-streaming)
+    (let ((r4 (http/acr-http-post "127.0.0.1" port "/v1/chat/completions"
+                (map "Content-Type" "application/json")
+                "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":5}")))
+      (assert-st "chat 200" (and (mapp r4) (fx= (get r4 ':status) 200)
+                                  (strx/contains (get r4 ':body) "hello")))
+      (print "  [OK] /v1/chat/completions (non-streaming)"))
+    ;; Test /v1/chat/completions (streaming SSE)
+    (let ((r5 (http/acr-http-post "127.0.0.1" port "/v1/chat/completions"
+                (map "Content-Type" "application/json")
+                "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":5,\"stream\":true}")))
+      (assert-st "stream 200" (and (mapp r5) (fx= (get r5 ':status) 200)))
+      (let ((body (get r5 ':body)))
+        (assert-st "SSE body contains DONE" (strx/contains body "[DONE]"))
+        (print "  [OK] /v1/chat/completions (streaming SSE)")))
+    ;; Test hostile 400 (bad JSON)
+    (let ((r6 (http/acr-http-post "127.0.0.1" port "/v1/chat/completions"
+                (map "Content-Type" "application/json") "{bad json}")))
+      (assert-st "bad json 400" (and (mapp r6) (fx= (get r6 ':status) 400)))
+      (print "  [OK] hostile 400 (bad JSON)"))
+    ;; Clean shutdown
+    (http/acr-http-stop srv)
+    (print "SERVE_LLM_SELF_TEST_PASSED")
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; ACR entrypoint: always runs self-test for now.
+(def xa-cli-main () -> i64 (!io !fs !net !actors !exec !try !dyn)
+  (run-self-test!))
+
+;; Returns t iff s appears in string list.
+(def- member-str ((s str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal s (car xs)) t) (t (member-str s (cdr xs)))))
