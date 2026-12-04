@@ -2,12 +2,12 @@
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Searches in native code and treats absence as the end of the encoded text.
-(def xa-std-find-special (raw needle idx lim)
+(def xa-std-find-special ((raw str) (needle str) (idx i64) (lim i64)) -> i64
   (let ((hit (string-find raw needle idx)))
     (if (fx< hit 0) lim hit)))
 
 ;; Merges the two placeholder streams, keeping one pending hit per stream to scan each byte at most twice.
-(def xa-std-expand-loop (raw idx lim lp rp left right acc)
+(def xa-std-expand-loop ((raw str) (idx i64) (lim i64) (lp str) (rp str) (left i64) (right i64) (acc list)) -> str
   (let* ((open (fx< left right))
          (pos (if open left right))
          (out (if (fx< idx pos) (cons (sub raw idx pos) acc) acc)))
@@ -19,7 +19,7 @@
           (xa-std-expand-loop raw next lim lp rp left (xa-std-find-special raw "$" next lim) (cons rp out)))))))
 
 ;; Encoded stdlib part 1 (sexp formatter, 88-column pretty-printer, lexer, and reader) chunked for balanced joining.
-(def xa-std-embedded-chunks ()
+(def xa-std-embedded-chunks () -> str
   (->> nil
     (cons
       "`defun xa-std-lparen `$ `string-ref \"`$\" 0$$\n\n`defun xa-std-rparen `$ `string-ref \"`$\" 1$$\n\n`defun xa-std-join-pass `xs acc$\n  `if `null xs$\n    `reverse acc$\n    `if `null `cdr xs$$\n      `reverse `cons `car xs$ acc$$\n      `let ``m `string-append `car xs$ `nth 1")
@@ -38,13 +38,13 @@
     (cons
       "$$$\n\n`defun")
     (cons
-      " xa-std-collect-list `cur acc$\n  `if `pairp cur$ `xa-std-collect-list `cdr cur$ `cons `car cur$ acc$$ `cons acc cur$$$\n\n`defun xa-std-push-rev-elems `relems stk$\n  `if `null relems$\n    stk\n    `let ``itm `car relems$$\n          `nxt `cdr relems$$$\n      `if `null nxt$\n        `cons `cons 1 itm$ stk$\n        `xa-std-pu")
+      " xa-std-collect-list `cur acc$\n  `if `pairp cur$ `xa-std-collect-list `cdr cur$ `cons `car cur$ acc$$ `values acc cur$$$\n\n`defun xa-std-push-rev-elems `relems stk$\n  `if `null relems$\n    stk\n    `let ``itm `car relems$$\n          `nxt `cdr relems$$$\n      `if `null nxt$\n        `cons `cons 1 itm$ stk$\n        `xa-std-pu")
     (cons
-      "sh-rev-elems nxt `cons `cons 2 itm$ stk$$$$$$\n\n`defun xa-std-fmt-pair `item stk out lp rp$\n  `if `xa-std-is-quote-form item$\n    `xa-std-fmt-loop `cons `cons 1 `nth 1 item$$ stk$ `cons \"'\" out$ lp rp$\n    `let ``col `xa-std-c")
+      "sh-rev-elems nxt `cons `cons 2 itm$ stk$$$$$$\n\n`defun xa-std-fmt-pair `item stk out lp rp$\n  `if `xa-std-is-quote-form item$\n    `xa-std-fmt-loop `cons `cons 1 `nth 1 item$$ stk$ `cons \"'\" out$ lp rp$\n    `mv-let `relems tail$ `xa-std-c")
     (cons
-      "ollect-list item nil$$$\n      `let ``relems `car col$$$\n        `let ``tail `cdr col$$$\n          `let ``s1 `cons `cons 0 rp$ stk$$$\n            `let ``s2 `xa-std-fmt-pair-tail tail s1$$$\n              `let ``s3 `xa-std-push-rev-elems relems s2$$$\n                `xa-std-fmt-loop s3 `cons lp out$ lp")
+      "ollect-list item nil$\n      `let ``s1 `cons `cons 0 rp$ stk$$$\n        `let ``s2 `xa-std-fmt-pair-tail tail s1$$$\n          `let ``s3 `xa-std-push-rev-elems relems s2$$$\n            `xa-std-fmt-loop s3 `cons lp out$ lp")
     (cons
-      " rp$$$$$$$$$\n\n`defun xa-std-fmt-pair-tail `tail stk$\n  `if `null tail$ stk `let ``s1 `cons `cons 1 tail$ stk$$$ `cons `cons 0 \" . \"$ s1$$$$\n\n`defun xa-std-fmt-loop `stk out lp rp$\n  `if `null stk$\n    `xa-std-join-rev out$\n    `let ``top `car stk$$$\n      `let ``rem `cdr stk$$$\n        `let ``tag `c")
+      " rp$$$$$$$\n\n`defun xa-std-fmt-pair-tail `tail stk$\n  `if `null tail$ stk `let ``s1 `cons `cons 1 tail$ stk$$$ `cons `cons 0 \" . \"$ s1$$$$\n\n`defun xa-std-fmt-loop `stk out lp rp$\n  `if `null stk$\n    `xa-std-join-rev out$\n    `let ``top `car stk$$$\n      `let ``rem `cdr stk$$$\n        `let ``tag `c")
     (cons
       "ar top$$$\n          `let ``item `cdr top$$$\n            `let ``out `if `fx= tag 2$ `cons \" \" out$ out$$$\n              `if `fx= tag 0$\n              `xa-std-fmt-loop rem `cons item out$ lp rp$\n              `if `null item$\n                `xa-std-fmt-loop rem `cons \"nil\" out$ lp rp$\n                `if `symbolp item$\n ")
     (cons
@@ -110,19 +110,19 @@
     (cons
       "al ch \"t\"$\n      \"\\t\"\n      `if `equal ch \"r\"$ \"\\r\" `if `equal ch \"\\\"\"$ \"\\\"\" `if `equal ch \"\\\\\"$ \"\\\\\" ch$$$$$$\n\n`defun xa-std-scan-run `s idx n term$\n  `if `fx>= idx n$\n    idx\n    `let ``cc `char-code-at s idx$$$\n      `if `or `fx= cc term$ `fx= cc 92$$ idx `xa-std-scan-run s `f")
     (cons
-      "x+ idx 1$ n term$$$$$\n\n`defun xa-std-scan-str `s idx n acc term$\n  `let ``e `xa-std-scan-run s idx n term$$$\n    `let ``acc2 `if `> e idx$ `cons `substring s idx e$ acc$ acc$$$\n      `if `>= `+ e 1$ n$\n        `if `and `< e n$ `equal `char-code-at s e$ term$$\n          `cons `+ e")
+      "x+ idx 1$ n term$$$$$\n\n`defun xa-std-scan-str `s idx n acc term$\n  `let ``e `xa-std-scan-run s idx n term$$$\n    `let ``acc2 `if `> e idx$ `cons `substring s idx e$ acc$ acc$$$\n      `if `>= `+ e 1$ n$\n        `if `and `< e n$ `equal `char-code-at s e$ term$$\n          `values `+ e")
     (cons
-      " 1$ `xa-std-join-rev acc2$$\n          `cons nil ")
+      " 1$ `xa-std-join-rev acc2$$\n          `values nil ")
     (cons
-      "`if `equal term 34$ \"Unterminated string literal\" \"Unterminated |symbol|\"$$$\n        `if `equal `char-code-at s e$ term$\n          `cons `+ e 1$ `xa-std-join-rev acc2$$\n          `xa-std-scan-str-esc s e n acc2 term$$$$$$\n\n`defun xa-std-scan-str-esc `s idx n acc term$\n  `let ``nxtch `string-ref")
+      "`if `equal term 34$ \"Unterminated string literal\" \"Unterminated |symbol|\"$$$\n        `if `equal `char-code-at s e$ term$\n          `values `+ e 1$ `xa-std-join-rev acc2$$\n          `xa-std-scan-str-esc s e n acc2 term$$$$$$\n\n`defun xa-std-scan-str-esc `s idx n acc term$\n  `let ``nxtch `string-ref")
     (cons
-      " s `+ idx 1$$$$\n    `let ``rep `xa-std-unesc nxtch$$$ `xa-std-scan-str s `+ idx 2$ n `cons rep acc$ term$$$$\n\n`defun xa-std-unclosed-token `term$\n  `cons nil `if `fx= term 34$ \"Unterminated string literal\" \"Unterminated |symbol|\"$$$\n\n`defun xa-std-tok-loop `s idx n msg$\n  `if `fx>= idx n$\n    `vec 'err msg$\n    `let ``")
+      " s `+ idx 1$$$$\n    `let ``rep `xa-std-unesc nxtch$$$ `xa-std-scan-str s `+ idx 2$ n `cons rep acc$ term$$$$\n\n`defun xa-std-unclosed-token `term$\n  `values nil `if `fx= term 34$ \"Unterminated string literal\" \"Unterminated |symbol|\"$$$\n\n`defun xa-std-tok-loop `s idx n msg$\n  `if `fx>= idx n$\n    `vec 'err msg$\n    `let ``")
     (cons
-      "cc `char-code-at s idx$$\n          `next `fx+ idx 1$$$\n      `cond\n        ``fx= cc 59$ `xa-std-tok-loop s `xa-std-skip-comment s next n$ n msg$$\n        ``or `fx= cc 34$ `fx= cc 124$$\n         `let ``tok `xa-std-read-delimited s next n cc$$$\n           `if `null `car tok$$ `vec 'err `cdr tok$$ `xa-std-tok-loop s `car ")
+      "cc `char-code-at s idx$$\n          `next `fx+ idx 1$$$\n      `cond\n        ``fx= cc 59$ `xa-std-tok-loop s `xa-std-skip-comment s next n$ n msg$$\n        ``or `fx= cc 34$ `fx= cc 124$$\n         `mv-let `nidx sv$ `xa-std-read-delimited s next n cc$\n           `if `null nidx$ `vec 'err sv$ `xa-std-tok-loop s ")
     (cons
-      "tok$ n msg$$$$\n        ``and `fx= cc 44$ `fx< next n$ `fx= `char-code-at s next$ 64$$\n         `xa-std-tok-loop s `fx+ next 1$ n msg$$\n        ``xa-std-is-delim cc$ `xa-std-tok-loop s next n msg$$\n        `t `xa-std-tok-loop s `xa-std-scan-atom s next n$ n msg$$$$$$\n\n`defun xa-std-tok-comment `s idx n$\n  `let ``end `xa")
+      "nidx n msg$$$$\n        ``and `fx= cc 44$ `fx< next n$ `fx= `char-code-at s next$ 64$$\n         `xa-std-tok-loop s `fx+ next 1$ n msg$$\n        ``xa-std-is-delim cc$ `xa-std-tok-loop s next n msg$$\n        `t `xa-std-tok-loop s `xa-std-scan-atom s next n$ n msg$$$$$$\n\n`defun xa-std-tok-comment `s idx n$\n  `let ``end `xa")
     (cons
-      "-std-skip-comment s idx n$$$ `if `fx< end n$ `fx+ end 1$ n$$$\n\n`defun xa-std-read-delimited `s idx n term$\n  `let ``end `xa-std-scan-run s idx n term$$$\n    `cond\n      ``fx>= end n$ `xa-std-unclosed-token term$$\n      ``fx= `char-code-at s end$ term$ `cons `fx+ end 1$ `sub s idx end$$$\n      ``fx>= `fx+ end 1$ n$ `xa-")
+      "-std-skip-comment s idx n$$$ `if `fx< end n$ `fx+ end 1$ n$$$\n\n`defun xa-std-read-delimited `s idx n term$\n  `let ``end `xa-std-scan-run s idx n term$$$\n    `cond\n      ``fx>= end n$ `xa-std-unclosed-token term$$\n      ``fx= `char-code-at s end$ term$ `values `fx+ end 1$ `sub s idx end$$$\n      ``fx>= `fx+ end 1$ n$ `xa-")
     (cons
       "std-unclosed-token term$$\n      `t `xa-std-scan-str-esc s end n `if `fx> end idx$ `list `sub s idx end$$ nil$ term$$$$$\n\n`defun xa-std-tok-str `s idx n$ `xa-std-read-delimited s idx n 34$$\n\n`defun xa-std-tok-bar `s idx n$ `xa-std-read-delimited s idx n 124$$\n\n`defun xa-std-all-di")
     (cons
@@ -150,9 +150,9 @@
     (cons
       "defun xa-std-attach `val s idx n items pfx kind parents$\n  `let ``v `if `null pfx$ val `xa-std-wrap-quotes `xa-std-undot val$ pfx$$$$\n    `xa-std-parse-loop s idx n `cons v items$ nil kind parents$$$\n\n`defun xa-std-parse-end `items pfx parents$\n  `if `or `not `null parents$$ `not `null pfx$$$\n    `vec 'err \"Unclosed '`")
     (cons
-      "' or '#`' or dangling quote\"$\n    `vec 'ok `xa-std-fix-dots items nil$$$$\n\n`defun xa-std-parse-delimited `s idx n items pfx kind parents cc$\n  `let ``tok `if `fx= cc 124$ `xa-std-tok-bar s idx n$ `xa-std-tok-str s idx n$$$$\n    `if `null `car tok$$\n      `vec 'err `cdr tok$$\n      `xa-std-attach `if `fx= cc 124$ `sym `")
+      "' or '#`' or dangling quote\"$\n    `vec 'ok `xa-std-fix-dots items nil$$$$\n\n`defun xa-std-parse-delimited `s idx n items pfx kind parents cc$\n  `mv-let `nidx sv$ `xa-std-read-delimited s idx n cc$\n    `if `null nidx$\n      `vec 'err sv$\n      `xa-std-attach `if `fx= cc 124$ `sym sv$ sv$ s nidx n items pfx kind parents")
     (cons
-      "cdr tok$$ `cdr tok$$ s `car tok$ n items pfx kind parents$$$$\n\n`defun xa-std-parse-loop `s idx n items pfx kind parents$\n  `let ``idx `bytes-skip-ws s idx$$$\n  `if `fx>= idx n$\n    `xa-std-parse-end items pfx parents$\n    `let ``cc `char-code-at s idx$$\n          `next `fx+ idx 1$$$\n      `cond\n        ``fx= cc 40$\n   ")
+      "$$$$\n\n`defun xa-std-parse-loop `s idx n items pfx kind parents$\n  `let ``idx `bytes-skip-ws s idx$$$\n  `if `fx>= idx n$\n    `xa-std-parse-end items pfx parents$\n    `let ``cc `char-code-at s idx$$\n          `next `fx+ idx 1$$$\n      `cond\n        ``fx= cc 40$\n   ")
     (cons
       "      `xa-std-parse-loop s next n nil nil 1 `cons `cons `cons kind items$ pfx$ parents$$$\n        ``fx= cc 41$ `xa-std-parse-rparen s next n items pfx kind parents$$\n        ``fx= cc 59$ `xa-std-parse-loop s `xa-std-skip-comment s next n$ n items pfx kind parents$$\n        ``and `fx= cc 35$ `fx< next n$ `fx= `char-code")
     (cons
@@ -172,7 +172,7 @@
     xa-std-join-rev))
 
 ;; Encoded stdlib part 2 (canonical map-key ordering, persistent vectors, and remaining helpers).
-(def xa-std-pvec-chunks ()
+(def xa-std-pvec-chunks () -> str
   (->> nil
     (cons
       "f `fx= c 35$\n        `if `xa-std-f64v-name-p s$\n          11\n          `if `and `fx>= n 10$ `equal `substring s 0 10$ \"#<f32-vec:\"$$\n            12\n            `if `and `fx>= n 10$ `equal `substring s 0 10$ \"#<i32-vec:\"$$\n              13\n              `if `and `fx>= n 9$ `equal ")
@@ -355,15 +355,15 @@
     (cons
       "-std-sym-needs-bar s$ `xa-std-sym-bar-esc s 0 `string-length s$ `list \"|\"$$ s$$\n\n`defun xa-std-pow `b n acc$\n  `if `<= n 0$\n    acc\n    `if `equal `mod n 2$ 1$\n      `xa-std-pow `* b b$ `/ n 2$ `* acc b$$\n      `xa-std-pow `* b b$ `/ n 2$ acc$$$$\n\n`defun xa-std-f-two64 `$ `f64* `f64 4294967296$ `f64")
     (cons
-      " 4294967296$$$\n\n`defun xa-std-bitlen-lo `n acc$\n  `if `< n 1$ acc `xa-std-bitlen-lo `/ n 2$ `+ acc 1$$$$\n\n`defun xa-std-bitlen `n acc p64$\n  `if `>= n p64$ `xa-std-bitlen `/ n p64$ `+ acc 64$ p64$ `xa-std-bitlen-lo n acc$$$\n\n`defun xa-std-nd-scaled `num den k$\n  `if `>= k 0$\n    `cons `* num `xa-std")
+      " 4294967296$$$\n\n`defun xa-std-bitlen-lo `n acc$\n  `if `< n 1$ acc `xa-std-bitlen-lo `/ n 2$ `+ acc 1$$$$\n\n`defun xa-std-bitlen `n acc p64$\n  `if `>= n p64$ `xa-std-bitlen `/ n p64$ `+ acc 64$ p64$ `xa-std-bitlen-lo n acc$$$\n\n`defun xa-std-nd-scaled `num den k$\n  `if `>= k 0$\n    `values `* num `xa-std")
     (cons
-      "-pow 2 k 1$$ den$\n    `cons num `* den `xa-std-pow 2 `- 0 k$ 1$$$$$\n\n`defun xa-std-f64-ldexp `x k$\n  `if `>= k 64$\n    `xa-std-f64-ldexp `f64/ x `xa-std-f-two64$$ `- k 64$$\n    `if `>= k 1$\n      `xa-std-f64-ldexp `f64/ x `f64 2$$ `- k 1$$\n      `if `<= k -64$\n        `xa-std-f64-ldexp `f64* x `xa-s")
+      "-pow 2 k 1$$ den$\n    `values num `* den `xa-std-pow 2 `- 0 k$ 1$$$$$\n\n`defun xa-std-f64-ldexp `x k$\n  `if `>= k 64$\n    `xa-std-f64-ldexp `f64/ x `xa-std-f-two64$$ `- k 64$$\n    `if `>= k 1$\n      `xa-std-f64-ldexp `f64/ x `f64 2$$ `- k 1$$\n      `if `<= k -64$\n        `xa-std-f64-ldexp `f64* x `xa-s")
     (cons
       "td-f-two64$$ `+ k 64$$\n        `if `<= k -1$ `xa-std-f64-ldexp `f64* x `f64 2$$ `+ k 1$$ x$$$$$\n\n`defun xa-std-f64-build `q k neg$\n  `let ``x `if `> `- `xa-std-bitlen-lo q 0$ k$ 1024$ `f64 \"inf\"$ `xa-std-f64-ldexp `f64 q$ k$$$$\n    `if neg `f64* x `f64 -1$$ x$$$\n\n`defun xa-std-f64-round `num den k n")
     (cons
-      "eg$\n  `let ``nd `xa-std-nd-scaled num den k$$$\n    `let ``nn `car nd$$$\n      `let ``dd `cdr nd$$$\n        `let ``q `/ nn dd$$$\n          `let ``r2 `* `mod nn dd$ 2$$$\n            `xa-std-f64-build\n              `if `> r2 dd$ `+ q 1$ `if `< r2 dd$ q `if `equal `mod q 2$ 1$ `+ q 1$ q$$$\n             ")
+      "eg$\n  `mv-let `nn dd$ `xa-std-nd-scaled num den k$\n    `let ``q `/ nn dd$$$\n      `let ``r2 `* `mod nn dd$ 2$$$\n        `xa-std-f64-build\n          `if `> r2 dd$ `+ q 1$ `if `< r2 dd$ q `if `equal `mod q 2$ 1$ `+ q 1$ q$$$\n         ")
     (cons
-      " k\n              neg$$$$$$$\n\n`defun xa-std-f64-from-ratio `num den neg$\n  `let ``p64 `xa-std-pow 2 64 1$$$\n    `let ``k0 `- 52 `- `xa-std-bitlen num 0 p64$ `xa-std-bitlen den 0 p64$$$$$\n      `let ``nd `xa-std-nd-scaled num den k0$$$\n        `let ``k1 `if `< `/ `car nd$ `cdr nd$$ 4503599627370496$ `")
+      " k\n          neg$$$$$\n\n`defun xa-std-f64-from-ratio `num den neg$\n  `let ``p64 `xa-std-pow 2 64 1$$$\n    `let ``k0 `- 52 `- `xa-std-bitlen num 0 p64$ `xa-std-bitlen den 0 p64$$$$$\n      `mv-let `nn dd$ `xa-std-nd-scaled num den k0$\n        `let ``k1 `if `< `/ nn dd$ 4503599627370496$ `")
     (cons
       "+ k0 1$ k0$$$\n          `xa-std-f64-round num den `if `> k1 1074$ 1074 k1$ neg$$$$$$\n\n`defun xa-std-f64-conv `d e l neg$\n  `if `>= `+ `- l 1$ e$ 309$\n    `if neg `f64 \"-inf\"$ `f64 \"inf\"$$\n    `if `<= `+ l e$ -326$\n      `if neg `f64* `f64 0$ `f64 -1$$ `f64 0$$\n      `if `>= e 0$\n        `xa-std-f64-")
     (cons
@@ -387,7 +387,7 @@
     xa-std-join-rev))
 
 ;; Concatenates both encoded stdlib halves and expands placeholder delimiters into full stdlib source text.
-(def xa-std-embedded-text ()
+(def xa-std-embedded-text () -> str
   (let* ((raw (cat (xa-std-embedded-chunks) (xa-std-pvec-chunks)))
          (lp (xa-std-lparen))
          (rp (xa-std-rparen))
@@ -398,5 +398,5 @@
       nil)))
 
 ;; Parses the expanded embedded stdlib source into S-expressions for standalone ELF64/XAO linking.
-(def xa-std-embedded-forms ()
+(def xa-std-embedded-forms () -> list
   (xa-std-parse-lisp (xa-std-embedded-text)))

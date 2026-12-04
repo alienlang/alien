@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; CRITICAL-1: effectful builtin escaping through effect-polymorphic callback must require !dyn.
+(def (id-eff a !e) ((f (fn () a !e))) -> a !e
+  (f))
+
+(def leak () -> fn !io
+  (id-eff (lambda () print)))
+
+(def main () -> i64 !io
+  (let ((_ (leak))) 0))

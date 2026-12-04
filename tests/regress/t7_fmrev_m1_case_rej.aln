@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; MEDIUM-1: non-exhaustive case implicit nil fallthrough must be rejected for non-nullable return types.
+(def bad-case ((x i64)) -> i64
+  (case x
+    (1 42)))
+
+(def main () -> i64
+  (bad-case 2))

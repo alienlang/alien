@@ -256,8 +256,29 @@
       (jcc "a" "rt_err_i64raw_ovf")
       (label lok))))
 
-;; Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, vectors, structs, and ADTs.
-(def xa-emit-type-guard-core (pt reg scr scr2 lok allowbig mod acc)
+;; Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+(def xa-tg-parse-uint-loop (s i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((c (char-code-at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (xa-tg-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        nil))))
+
+;; Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+(def xa-tg-parse-uint (s)
+  (if (and (stringp s) (fx> (len s) 0))
+    (xa-tg-parse-uint-loop s 0 (len s) 0)
+    nil))
+
+;; Strip one or more leading `"opt:"` prefixes from a normalized optional runtime type string.
+(def xa-tg-strip-opt-pfx (s)
+  (if (and (stringp s) (>= (len s) 5) (equal (sub s 0 4) "opt:"))
+    (xa-tg-strip-opt-pfx (sub s 4 (len s)))
+    s))
+
+;; Non-optional runtime type guard emitter for fixnums, raw i64s, primitives, futures, tuples, vectors, structs, and ADTs.
+(def xa-emit-type-guard-nonopt (pt reg scr scr2 lok allowbig mod acc)
   (cond
     ((or (null pt) (equal pt 0) (equal pt "bool")) acc)
     ((equal pt 1)
@@ -284,6 +305,7 @@
     ((equal pt "map") (xa-emit-tg-box-sub reg scr 168 acc))
     ((equal pt "slice") (xa-emit-tg-box-sub reg scr 200 acc))
     ((equal pt "pid") (xa-emit-tg-box-sub reg scr 72 acc))
+    ((equal pt "future") (xa-emit-tg-box-sub reg scr 176 acc))
     ((equal pt "vec")
      (xa-asm acc
        (xa-emit-tg-tag reg scr 5)
@@ -297,8 +319,30 @@
        (jcc "ne" "rt_err_type")
        (label lok)))
     ((equal pt "pvec") (xa-emit-tg-pvec reg scr scr2 lok mod acc))
+    ((and (stringp pt) (>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
+     (let ((n (xa-tg-parse-uint (sub pt 4 (len pt)))))
+       (if (null n)
+         acc
+         (xa-asm acc
+           (xa-emit-tg-box-sub reg scr 104)
+           (mov-rm scr reg 3)
+           (cmp-ri scr n)
+           (jcc "ne" "rt_err_type")))))
     ((stringp pt) (xa-emit-tg-struct reg scr scr2 pt mod acc))
     (t acc)))
+
+;; Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, futures, tuples, optionals, vectors, structs, and ADTs.
+(def xa-emit-type-guard-core (pt reg scr scr2 lok allowbig mod acc)
+  (if (and (stringp pt) (>= (len pt) 5) (equal (sub pt 0 4) "opt:"))
+    (let ((inner (xa-tg-strip-opt-pfx pt)))
+      (if (or (equal inner "") (equal inner "any") (equal inner "bool"))
+        acc
+        (let* ((inner-pt (if (equal inner "i64") 1 inner))
+               (inner-lok (if (stringp lok) (cat lok "o") (fx+ lok 536870912)))
+               (b1 (xa-asm acc (cmp-ri reg 7) (jcc "e" lok)))
+               (b2 (xa-emit-type-guard-nonopt inner-pt reg scr scr2 inner-lok nil mod b1)))
+          (xa-asm b2 (label lok)))))
+    (xa-emit-type-guard-nonopt pt reg scr scr2 lok allowbig mod acc)))
 
 ;; Emit a labeled runtime type guard for a single function parameter at entry, choosing non-clobbering scratch registers.
 (def xa-emit-param-type-guard (pt reg idx flbl allowbig mod acc)
@@ -1660,7 +1704,7 @@
 (def xa-cli-val-flag-p (a)
   (xa-str-in a
     "--call" "--args" "--arg" "--int-arg" "--file-arg" "--file-arg2"
-    "--aln-file-arg" "--aln-manifest" "--out" "--out-elf" "--out-elf-hex"
+    "--aln-file-arg" "--aln-manifest" "--out" "--out-elf" "--out-elf-hex" "--out-elf-raw"
     "--jit-aln" "--gc-size" "--gc-thresh" "-s" "--bench"
     "--repl-init" "--repl-step" "--repl-reply" "--turn-sep" "--script-file"))
 
@@ -1689,21 +1733,78 @@
       (xa-cli-no-typecheck-loop (cdr (vec-ref r 1)))
       nil)))
 
-;; Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5.
+;; Scan an argv tail (excluding `argv[0]`) before `--` for `--strict-types`, skipping values of value-taking flags.
+(def xa-cli-strict-types-loop (argv)
+  (if (null (pairp argv))
+    nil
+    (let ((a (car argv)))
+      (cond
+        ((equal a "--") nil)
+        ((equal a "--strict-types") t)
+        ((xa-cli-val-flag-p a)
+         (let ((rest (cdr argv)))
+           (if (pairp rest) (xa-cli-strict-types-loop (cdr rest)) nil)))
+        (t (xa-cli-strict-types-loop (cdr argv)))))))
+
+;; Check the live compiler process argv (skipping `argv[0]`) for `--strict-types` directly (safe inside sandbox compile mode 1).
+(def xa-cli-strict-types-direct-p () !io
+  (let ((av (sys-argv)))
+    (if (pairp av) (xa-cli-strict-types-loop (cdr av)) nil)))
+
+;; Check the compiler process argv (skipping `argv[0]`) for `--strict-types`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
+(def xa-cli-strict-types-p () (!io !try)
+  (let ((r (xa-try (lambda () (sys-argv)))))
+    (if (and (eq (vec-ref r 0) 'ok) (pairp (vec-ref r 1)))
+      (xa-cli-strict-types-loop (cdr (vec-ref r 1)))
+      nil)))
+
+;; Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5 and slot 7 (`pend`).
+(def xa-cflags-with-tc (cflags no-tc strict-tc)
+  (let ((pend (xa-nth-safe 7 cflags)))
+    (cond
+      ((and (null no-tc) (null strict-tc)) cflags)
+      ((null strict-tc)
+       (if (null pend)
+         (list (xa-nth-safe 0 cflags)
+               (xa-nth-safe 1 cflags)
+               (xa-nth-safe 2 cflags)
+               (xa-nth-safe 3 cflags)
+               (xa-nth-safe 4 cflags)
+               (xa-nth-safe 5 cflags)
+               t)
+         (list (xa-nth-safe 0 cflags)
+               (xa-nth-safe 1 cflags)
+               (xa-nth-safe 2 cflags)
+               (xa-nth-safe 3 cflags)
+               (xa-nth-safe 4 cflags)
+               (xa-nth-safe 5 cflags)
+               t
+               pend)))
+      (t
+       (list (xa-nth-safe 0 cflags)
+             (xa-nth-safe 1 cflags)
+             (xa-nth-safe 2 cflags)
+             (xa-nth-safe 3 cflags)
+             (xa-nth-safe 4 cflags)
+             (xa-nth-safe 5 cflags)
+             (not (null no-tc))
+             pend
+             t)))))
+
+;; Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5, slot 7 (`pend`), and slot 8 (`strict-tc`).
 (def xa-cflags-with-no-tc (cflags no-tc)
   (if (null no-tc)
     cflags
-    (list (xa-nth-safe 0 cflags)
-          (xa-nth-safe 1 cflags)
-          (xa-nth-safe 2 cflags)
-          (xa-nth-safe 3 cflags)
-          (xa-nth-safe 4 cflags)
-          (xa-nth-safe 5 cflags)
-          t)))
+    (xa-cflags-with-tc cflags t (xa-nth-safe 8 cflags))))
 
 ;; Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 (def xa-cmod-no-typecheck-p (mod)
   (not (null (xa-nth-safe 6 (xa-cmod-cflags mod)))))
+
+;; Report whether strict static type checking is enabled on `mod` (`cflags` slot 8 = `strict-tc`, unless `no-tc` is set).
+(def xa-cmod-strict-types-p (mod)
+  (let ((cf (xa-cmod-cflags mod)))
+    (and (null (xa-nth-safe 6 cf)) (not (null (xa-nth-safe 8 cf))))))
 
 ;; Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
 (def xa-trace-cache-retcounts (mod)
@@ -1711,10 +1812,12 @@
     mod
     (let ((cf (xa-cmod-cflags mod)))
       (xa-cmod-set-cflags mod
-        (xa-cflags-with-no-tc
+        (xa-cflags-with-tc
           (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf)
-                (xa-trace-retcounts mod) (xa-nth-safe 5 cf))
-          (xa-nth-safe 6 cf))))))
+                (xa-trace-retcounts mod) (xa-nth-safe 5 cf)
+                nil (xa-nth-safe 7 cf))
+          (xa-nth-safe 6 cf)
+          (xa-nth-safe 8 cf))))))
 
 ;; Query the number of return value lanes a traced function can produce (1 for scalar, or inferred MV capacity).
 (def xa-trace-retcnt (name params body mod)
@@ -2761,8 +2864,9 @@
   (let* ((uforms (xa-expand-user-macros forms))
          (pforms (xa-prep-forms uforms))
          (no-tc (xa-cli-no-typecheck-p))
+         (strict-tc (xa-cli-strict-types-p))
          (mod0a (xa-cmod-new))
-         (mod0 (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
+         (mod0 (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
          (mod1 (xa-scan-top-loop-pre pforms mod0))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)) shk))
          (mod1f (xa-infer-fixparams mod1s))
@@ -3299,7 +3403,9 @@
 
 ;; Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
 (def xa-compile-stream-opts3 (forms pfx shk prof pure o2 cflags) (!jit !io !try)
-  (let ((cf (xa-cflags-with-no-tc cflags (or (xa-nth-safe 6 cflags) (xa-cli-no-typecheck-p)))))
+  (let ((cf (xa-cflags-with-tc cflags
+              (or (xa-nth-safe 6 cflags) (xa-cli-no-typecheck-p))
+              (or (xa-nth-safe 8 cflags) (xa-cli-strict-types-p)))))
     (xa-compile-stream-opts3-core (xa-expand-user-macros forms) pfx shk prof pure o2 cf)))
 
 ;; Compile pre-macro-expanded forms into a streaming ELF/JIT image with full option flags.
@@ -3406,7 +3512,7 @@
 ;; Compile trusted `tools/xa_eval_ext.aln` into a packed ELF64 image with host `TLS[65480]` stash ops enabled.
 (def xa-compile-to-elf-eval (forms) (!jit !io !try)
   (let* ((pfx (xa-rt-stream-prefix))
-         (cf (xa-cflags-with-no-tc nil (xa-cli-no-typecheck-p))))
+         (cf (xa-cflags-with-tc nil (xa-cli-no-typecheck-p) (xa-cli-strict-types-p))))
     (xa-compile-stream-opts3-core-opts (xa-expand-user-macros-opts forms t) pfx nil nil nil nil cf t)))
 
 ;; Compile forms at `-O1` with tree-shaking enabled into a packed ELF64 image.
@@ -3503,8 +3609,9 @@
              (uforms (xa-expand-user-macros forms))
              (mforms (xa-prep-forms-with uforms (xa-forms-use-std-p (list uforms))))
              (no-tc (xa-cli-no-typecheck-p))
+             (strict-tc (xa-cli-strict-types-p))
              (mod0a (xa-cmod-new))
-             (mod0 (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
+             (mod0 (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
              (mod1 (xa-scan-top-loop-pre mforms mod0))
              (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
              (mod1f (xa-infer-fixparams mod1s))
@@ -3622,7 +3729,7 @@
              (_nstd (xa-sb-check-no-std-redef expanded))
              (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
              (cspec (xa-sandbox-caps-spec caps))
-             (cf (xa-cflags-with-no-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p)))
+             (cf (xa-cflags-with-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p) (xa-cli-strict-types-direct-p)))
              (mod0a (xa-cmod-new))
              (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
              (mod1 (xa-scan-top-loop pforms mod0))
@@ -4606,8 +4713,9 @@
          (mforms (xa-expand-program-if forms0 ifm))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
+         (strict-tc (xa-cli-strict-types-p))
          (mod0a (xa-cmod-new))
-         (mod0b (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
+         (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid ifitems ifm mod0e))
@@ -4933,8 +5041,9 @@
          (mforms (xa-expand-program-if forms0 ifm))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
+         (strict-tc (xa-cli-strict-types-p))
          (mod0a (xa-cmod-new))
-         (mod0b (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
+         (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid ifitems ifm mod0e))
@@ -5220,8 +5329,11 @@
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
          (mforms (xa-expand-program-if forms0 ifm))
          (_pchk (xa-check-pure-syntax mforms))
+         (no-tc (xa-cli-no-typecheck-p))
+         (strict-tc (xa-cli-strict-types-p))
          (mod0a (xa-cmod-new))
-         (mod0 (xa-cmod-upd mod0a :objpfx objid))
+         (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
+         (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid ifitems ifm mod0e))
          (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
@@ -5440,11 +5552,46 @@
       (cond
         ((and (symbolp t0) (or (equal (string-downcase (str t0)) "values")
                                (equal (string-downcase (str t0)) "fn")
-                               (equal (string-downcase (str t0)) "struct")))
+                               (equal (string-downcase (str t0)) "struct")
+                               (equal (string-downcase (str t0)) "?")
+                               (equal (string-downcase (str t0)) "tuple")
+                               (equal (string-downcase (str t0)) "future")))
          rawret)
         ((or ment-res (xa-ret-pred-head-p p0)) t0)
         (t rawret)))
     rawret))
+
+;; Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars.
+(def xa-xif-hdr-tpset (ps acc)
+  (if (null (pairp ps))
+    acc
+    (let ((p (car ps)))
+      (if (and (symbolp p) (null (xa-sym-bang-p p)))
+        (xa-xif-hdr-tpset (cdr ps) (xa-avl-put (string-downcase (str p)) t acc))
+        (xa-xif-hdr-tpset (cdr ps) acc)))))
+
+;; Test whether a generic function header tail declares any `!e` effect variable.
+(def xa-xif-hdr-has-effvar-p (ps)
+  (cond
+    ((null (pairp ps)) nil)
+    ((xa-sym-bang-p (car ps)) t)
+    (t (xa-xif-hdr-has-effvar-p (cdr ps)))))
+
+;; Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
+(def xa-xif-raw-has-fn-eff-p (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "fn")
+              (pairp (cdr x)) (pairp (cdr (cdr x))) (pairp (cdr (cdr (cdr x))))
+              (let ((ef (nth 3 x)))
+                (or (xa-sym-bang-p ef) (and (pairp ef) (xa-sym-bang-p (car ef))))))
+         t)
+        ((pairp x)
+         (xa-xif-raw-has-fn-eff-p (cons (car x) (cons (cdr x) rem))))
+        (t (xa-xif-raw-has-fn-eff-p rem))))))
 
 ;; Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
 (def xa-xif-esc-line-rep (c)
@@ -5467,21 +5614,32 @@
 (def xa-xif-esc-line (s)
   (xa-xif-esc-line-loop s 0 (len s) 0 nil))
 
-;; Format a typed, generic, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+;; Format a typed, generic, unique-annotated, effect-polymorphic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
 ;; without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
 (def xa-xif-sig-line (f stypes isgen)
   (let* ((hdr (nth 1 f))
          (isgenfn (pairp hdr))
-         (hinfo (if isgenfn (xa-parse-type-hdr hdr "Function error") nil))
-         (fname (if isgenfn (nth 0 hinfo) (string-downcase (str hdr))))
-         (fntpset (if isgenfn (xa-str-list-to-avl (nth 2 hinfo) nil) nil))
+         (hdn (xa-def-hdr-name hdr))
+         (fname (if (symbolp hdn) (string-downcase (str hdn)) (string-downcase (str hdr))))
+         (fntpset (if isgenfn (xa-xif-hdr-tpset (cdr hdr) nil) nil))
          (params (nth 2 f))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
          (hasret (car sig))
-         (rawret (if hasret (xa-xif-strip-ret-ref (nth 1 sig) fntpset) nil)))
+         (rawret (if hasret (xa-xif-strip-ret-ref (nth 1 sig) fntpset) nil))
+         (hascap (nth 2 sig))
+         (rawcap (nth 3 sig)))
     (if (or isgen isgenfn hasret (xa-xif-params-typed-p params))
       (let* ((sp (xa-xif-strip-params params nil))
-             (stub (if hasret (list 'def hdr sp '-> rawret nil) (list 'def hdr sp nil))))
+             (pts (xa-xif-param-raw-types sp nil))
+             (rawtypes (if hasret (cons rawret pts) pts))
+             (keep-cap (and hascap
+                            (or (and isgenfn (xa-xif-hdr-has-effvar-p (cdr hdr)))
+                                (xa-xif-raw-has-fn-eff-p rawtypes))))
+             (stub (cond
+                     ((and hasret keep-cap) (list 'def hdr sp '-> rawret rawcap nil))
+                     (hasret (list 'def hdr sp '-> rawret nil))
+                     (keep-cap (list 'def hdr sp rawcap nil))
+                     (t (list 'def hdr sp nil)))))
         (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-list-len params))
           (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n")))
       nil)))
@@ -5565,7 +5723,7 @@
     (reverse acc)
     (xa-xif-strip-forms (cdr forms) (cons (xa-xif-strip-def (car forms)) acc))))
 
-;; Replace a `def`/`defun` body with `nil` while preserving its parameter list and return-type arrow for fast XIF extraction.
+;; Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction.
 (def xa-xif-strip-def (f)
   (if (and (pairp f) (symbolp (car f)))
     (let ((hn (string-downcase (str (car f)))))
@@ -5574,9 +5732,14 @@
          (if (and (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f)))))
            (let* ((tail (cdr (cdr (cdr f))))
                   (sig (xa-split-defun-sig tail)))
-             (if (car sig)
-               (list (car f) (nth 1 f) (nth 2 f) '-> (nth 1 sig) nil)
-               (list (car f) (nth 1 f) (nth 2 f) nil)))
+             (cond
+               ((and (car sig) (nth 2 sig))
+                (list (car f) (nth 1 f) (nth 2 f) '-> (nth 1 sig) (nth 3 sig) nil))
+               ((car sig)
+                (list (car f) (nth 1 f) (nth 2 f) '-> (nth 1 sig) nil))
+               ((nth 2 sig)
+                (list (car f) (nth 1 f) (nth 2 f) (nth 3 sig) nil))
+               (t (list (car f) (nth 1 f) (nth 2 f) nil))))
            f))
         ((and (equal hn "module") (pairp (cdr f)))
          (cons (car f) (cons (nth 1 f) (xa-xif-strip-forms (cdr (cdr f)) nil))))
@@ -5669,10 +5832,12 @@
                   (equal hs "map") (equal hs "!map")
                   (equal hs "pair")
                   (equal hs "slice")
-                  (equal hs "fn"))
+                  (equal hs "fn")
+                  (equal hs "?")
+                  (equal hs "tuple")
+                  (equal hs "future")
+                  (equal hs "values"))
               t)
-             ((equal hs "values")
-              (xa-xif-raw-has-param-p (xa-rev-prepend (cdr x) rem) stypes))
              ((equal hs "struct")
               (xa-xif-raw-has-param-p rem stypes))
              (t
@@ -5733,9 +5898,11 @@
          (stypes (if (null tt0) nil (car (cdr tt0))))
          (hdr (if (pairp (cdr stub)) (nth 1 stub) nil))
          (isgenfn (pairp hdr))
-         (hinfo (if isgenfn (xa-parse-type-hdr hdr "Function error") nil))
+         (hinfo (if isgenfn (xa-parse-fn-hdr hdr "Function error") nil))
          (fntps (if isgenfn (nth 2 hinfo) nil))
-         (fntpset (if isgenfn (xa-str-list-to-avl fntps nil) nil))
+         (fneff (if isgenfn (nth 3 hinfo) nil))
+         (fntpset (if (null fntps) nil (xa-str-list-to-avl fntps nil)))
+         (effset (if (null fneff) nil (xa-str-list-to-avl fneff nil)))
          (rawparams (nth 2 stub))
          (pu (xa-parse-param-uniques rawparams nil nil))
          (params (xa-xif-sanitize-params rawparams stypes fntpset name nil))
@@ -5751,12 +5918,17 @@
                   ((symbolp hdr) (str hdr))
                   (t name)))
          (rawptypes (nth 4 pr))
-         (need-gen (or isgenfn (xa-xif-raw-has-param-p (if ret-ok (cons rawret rawptypes) rawptypes) stypes)))
+         (_effok (xa-validate-fn-type-effs (if ret-ok (cons rawret rawptypes) rawptypes) effset))
+         (cres (if (nth 2 sig) (xa-parse-fn-cap-spec-in (nth 3 sig) effset) nil))
+         (fneffdecl (if (null cres) nil (nth 1 cres)))
+         (need-gen (or isgenfn (not (null fneff)) (not (null fneffdecl)) (xa-xif-raw-has-param-p (if ret-ok (cons rawret rawptypes) rawptypes) stypes)))
          (mod1 (xa-xif-record-xu name (car pu) (xa-scan-record-fnmeta sname (cons (cdr pu) (car pu)) runiq nil mod)))
          (mod2 (xa-xif-put-extft name (nth 1 pr) rtype (nth 2 pr) mod1))
          (mod3 (if (equal sname name) mod2 (xa-xif-put-extft sname (nth 1 pr) rtype (nth 2 pr) mod2)))
-         (mod4 (xa-xif-record-gfn name rawptypes rawret ret-ok fntps need-gen mod3)))
-    (if (equal sname name) mod4 (xa-xif-record-gfn sname rawptypes rawret ret-ok fntps need-gen mod4))))
+         (mod4 (xa-xif-record-gfn name rawptypes rawret ret-ok fntps need-gen mod3))
+         (mod5 (if (equal sname name) mod4 (xa-xif-record-gfn sname rawptypes rawret ret-ok fntps need-gen mod4)))
+         (mod6 (xa-scan-record-fneff name fneff fneffdecl mod5)))
+    (if (equal sname name) mod6 (xa-scan-record-fneff sname fneff fneffdecl mod6))))
 
 ;; Wrapper registering a single `xif-sig` stub without sibling type-alias metas.
 (def xa-xif-apply-sig (name stub mod)
@@ -5988,26 +6160,30 @@
          (contracts (nth 7 req))
          (trace-fn (nth 8 req))
          (prof (nth 10 req))
-         (no-tc (not (null (xa-nth-safe 13 req))))
+         (tc-raw (xa-nth-safe 13 req))
+         (strict-tc (eq tc-raw 'strict))
+         (no-tc (and (not strict-tc) (not (null tc-raw))))
          (cspec (if (null caps) nil (xa-parse-caps-spec caps)))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
          (cflags0
            (if (or contracts (not (null cspec)) (not (null tfn)))
              (list contracts cspec nil tfn)
              nil))
-         (cflags (xa-cflags-with-no-tc cflags0 no-tc))
+         (cflags (xa-cflags-with-tc cflags0 no-tc strict-tc))
          (packed (xa-compile-stream-opts3-pre forms pfx shk prof pure o2 cflags))
          (_ (xa-write-elf-raw out-path packed)))
     (cat "OK " (cat (str (car packed)) "\n"))))
 
 ;; Compile pre-macro-expanded forms for an `air-m4b` daemon request through the portable M4b pipeline (request caps,
-;; shake, -O2, contracts, trace and `--no-typecheck`, as the cold `alien --backend air-m4b` build) and write the ELF.
+;; shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien --backend air-m4b` build) and write the ELF.
 (def xa-uxd-handle-compile-air (forms req) (!jit !try !fs)
   (let* ((caps (nth 3 req))
          (trace-fn (nth 8 req))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
+         (tc-raw (xa-nth-safe 13 req))
+         (tc-mode (cond ((eq tc-raw 'strict) 'strict) ((not (null tc-raw)) t) (t nil)))
          (cmod (xa-air-prep-cmod-tc forms (if (null caps) "all" caps) (nth 4 req) (nth 10 req) (nth 5 req) (nth 6 req)
-                 (nth 7 req) tfn t (not (null (xa-nth-safe 13 req))) t))
+                 (nth 7 req) tfn t tc-mode t))
          (packed (xa-compile-air-m4b-cmod-elf cmod (nth 10 req)))
          (_ (xa-write-elf-raw (nth 2 req) packed)))
     (cat "OK " (cat (str (car packed)) "\n"))))
@@ -6036,7 +6212,7 @@
              (_ (xa-uxd-reply-close cfd (if (equal (at res 0) 'ok) (at res 1) (xa-uxd-err-line (at res 1))))))
         (list p)))))
 
-;; Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional `no-tc`).
+;; Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
 (def xa-uxd-eval-parse (req)
   (let ((rlen (xa-list-len req)))
     (if (and (not (equal rlen 7)) (not (equal rlen 8)))
@@ -6047,7 +6223,8 @@
              (caps (nth 4 req))
              (mb-raw (nth 5 req))
              (ms-raw (nth 6 req))
-             (no-tc (not (null (xa-nth-safe 7 req)))))
+             (tc-raw (xa-nth-safe 7 req))
+             (tc-mode (cond ((eq tc-raw 'strict) 'strict) ((not (null tc-raw)) t) (t nil))))
         (cond
           ((null (stringp fn-name)) (cons nil "bad eval fn name"))
           ((null (xa-uxd-eval-caps-ok-p caps))
@@ -6061,7 +6238,7 @@
                             nil
                             (let ((ap (xa-std-parse-lisp args-raw))) (if (null ap) nil (car ap))))
                           args-raw)))
-             (cons t (list forms fn-name args (if (null caps) "none" caps) max-bytes max-steps no-tc)))))))))
+             (cons t (list forms fn-name args (if (null caps) "none" caps) max-bytes max-steps tc-mode)))))))))
 
 ;; Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
 (def xa-uxd-run-eval (line) !jit
@@ -6084,21 +6261,31 @@
 (def xa-uxd-eval-worker () (!io !jit)
   (xa-uxd-run-eval (read-line)))
 
-;; Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to check whether its optional 8th element requests `--no-typecheck`.
-(def xa-uxd-eval-no-tc-p ((line str)) -> bool
+;; Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
+(def xa-uxd-eval-tc-mode ((line str))
   (let ((pres (xa-std-parse-lisp-try line)))
     (if (not (eq (at pres 0) 'ok))
       nil
       (let ((parsed (at pres 1)))
         (if (and (pairp (car parsed)) (null (cdr parsed)) (eq (car (car parsed)) 'eval))
-          (not (null (xa-nth-safe 7 (car parsed))))
+          (let ((v (xa-nth-safe 7 (car parsed))))
+            (cond ((eq v 'strict) 'strict) ((not (null v)) t) (t nil)))
           nil)))))
+
+;; Inspect a raw daemon `(eval ...)` wire line to check whether its optional 8th element requests `--no-typecheck`.
+(def xa-uxd-eval-no-tc-p ((line str)) -> bool
+  (eq (xa-uxd-eval-tc-mode line) t))
 
 ;; Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 (def xa-uxd-handle-eval (cfd (line str)) (!exec !net)
-  (let* ((cmd (if (xa-uxd-eval-no-tc-p line)
-                "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker"
-                "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"))
+  (let* ((tcm (xa-uxd-eval-tc-mode line))
+         (cmd (cond
+                ((eq tcm 'strict)
+                 "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --strict-types --call xa-uxd-eval-worker")
+                ((not (null tcm))
+                 "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker")
+                (t
+                 "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker")))
          (res (sys-exec (list "/bin/sh" "-c" cmd) (cat line "\n")))
          (out (cadr res)))
     (if (and (equal (car res) 0) (> (len out) 0) (<= (len out) 262144))
@@ -6430,7 +6617,8 @@
   (let* ((uforms (xa-expand-user-macros forms))
          (pforms (xa-prep-forms uforms))
          (no-tc (xa-cli-no-typecheck-p))
-         (cflags (xa-cflags-with-no-tc nil no-tc))
+         (strict-tc (xa-cli-strict-types-p))
+         (cflags (xa-cflags-with-tc nil no-tc strict-tc))
          (mod0a (xa-cmod-new))
          (xcmo2 (if (or o2 (not (null cflags))) (list o2 nil nil cflags) nil))
          (mod0 (xa-cmod-upd mod0a :o2 xcmo2))
@@ -9409,14 +9597,16 @@
      (let ((s (if (stringp errs) errs (str errs))))
        (if (equal acc "") s (xa-cat3 acc "; " s))))))
 
-;; Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool) for AIR def reconstruction.
+;; Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool/pvec/future/tup/opt) for AIR def reconstruction.
 (def xa-air-type-code-to-sym (tc)
   (cond
-    ((or (null tc) (equal tc 0) (equal tc "bool") (equal tc "pvec")) nil)
+    ((or (null tc) (equal tc 0) (equal tc "bool") (equal tc "pvec") (equal tc "future")) nil)
     ((equal tc 1) 'i64)
     ((stringp tc)
      (if (or (and (>= (len tc) 7) (equal (sub tc 0 7) "struct:"))
-             (and (>= (len tc) 4) (equal (sub tc 0 4) "adt:")))
+             (and (>= (len tc) 4) (equal (sub tc 0 4) "adt:"))
+             (and (>= (len tc) 5) (equal (sub tc 0 4) "tup:"))
+             (and (>= (len tc) 5) (equal (sub tc 0 4) "opt:")))
        nil
        (sym tc)))
     (t nil)))
@@ -9732,18 +9922,28 @@
 
 ;; Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 (def xa-air-prep-cmod-opts (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p) (!jit !io !try)
-  (xa-air-prep-cmod-tc forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-cli-no-typecheck-p) nil))
+  (let* ((no-tc (xa-cli-no-typecheck-p))
+         (strict-tc (xa-cli-strict-types-p))
+         (tc-mode (cond
+                    ((and no-tc strict-tc)
+                     (error "CLI error: --strict-types cannot be combined with --no-typecheck"))
+                    (no-tc t)
+                    (strict-tc 'strict)
+                    (t nil))))
+    (xa-air-prep-cmod-tc forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode nil)))
 
-;; `xa-air-prep-cmod-opts` with an explicit `no-tc` instead of the process argv `--no-typecheck` (so it needs no `!io`)
-;; and `pre-p` for forms whose user macros are already expanded: the warm daemon passes both per request.
-(def xa-air-prep-cmod-tc (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p no-tc pre-p) (!jit !try)
+;; `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
+;; instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
+(def xa-air-prep-cmod-tc (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
          (cflags0
            (if (or contracts (not (null cspec)) (not (null tfn)))
              (list contracts cspec nil tfn)
              nil))
-         (cflags (xa-cflags-with-no-tc cflags0 no-tc))
+         (strict-tc (eq tc-mode 'strict))
+         (no-tc (and (not strict-tc) (not (null tc-mode))))
+         (cflags (xa-cflags-with-tc cflags0 no-tc strict-tc))
          (uforms (if pre-p forms (xa-expand-user-macros forms)))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms no-std-hooks-p has-user-std))
