@@ -6,6 +6,7 @@
 
 (module exp.ml.optim
   (import exp.ml.math_pure :as mp)
+  (import exp.ml.num :as num)
   (import exp.ml.tensor :as ten)
   (import exp.ml.ops :as ops)
   (import exp.ml.autograd :as ag)
@@ -39,11 +40,13 @@
   (def- float-dtype-p ((dt sym)) -> bool
     (or (eq dt 'f32) (eq dt 'f64) (eq dt 'f16) (eq dt 'bf16)))
 
-  ;; Casts gradient tensor g to match param tensor p's dtype when both are float, else errors on mismatch.
+  ;; Casts compatible floating gradients to parameter dtype without permitting accidental broadcasting.
   (def- cast-grad-to-param ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
     (let ((pdt (ten/tensor-dtype p))
           (gdt (ten/tensor-dtype g)))
       (cond
+        ((not (equal (ten/tensor-shape p) (ten/tensor-shape g)))
+         (error "optim: parameter and gradient shapes do not match"))
         ((eq pdt gdt) g)
         ((and (float-dtype-p pdt) (float-dtype-p gdt)) (ops/t-cast g pdt))
         (t (error "optim: parameter and gradient dtypes do not match")))))
@@ -75,7 +78,7 @@
     (let* ((step (sgdstate-step state)))
       (cond
         ((fx< step 0) (error "sgd-step: step must be non-negative"))
-        ((f64< lr 0.0) (error "sgd-step: lr must be non-negative"))
+        ((not (num/f64-ge lr 0.0)) (error "sgd-step: lr must be non-negative"))
         (t
          (let* ((step1 (fx+ step 1))
                 (bufs (sgdstate-bufs state))
@@ -120,7 +123,7 @@
     (let* ((step (adamstate-step state)))
       (cond
         ((fx< step 0) (error "adamw-step: step must be non-negative"))
-        ((f64< lr 0.0) (error "adamw-step: lr must be non-negative"))
+        ((not (num/f64-ge lr 0.0)) (error "adamw-step: lr must be non-negative"))
         ((or (f64< beta1 0.0) (not (f64< beta1 1.0)))
          (error "adamw-step: beta1 must be in [0.0, 1.0)"))
         ((or (f64< beta2 0.0) (not (f64< beta2 1.0)))
