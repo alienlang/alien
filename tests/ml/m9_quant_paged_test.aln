@@ -2,8 +2,8 @@
 ;;; Sanitizer Hardening, and Certifying Triton PTX Kernel Test Suite.
 ;;;
 ;;; Verifies:
-;;;   1. All 5 C11 daemon builds compile with 0 warnings (-Wall -Wextra -Werror):
-;;;      gcc -O3 -march=native, gcc -O2, gcc -O2 -mavx2, clang.par ASan+UBSan, clang.par TSan.
+;;;   1. All 7 C11 daemon builds compile with 0 warnings (-Wall -Wextra -Werror):
+;;;      GCC native, baseline, AVX2, AVX-512F-only, AVX-512 VNNI without DQ, clang.par ASan+UBSan and TSan.
 ;;;   2. Cross-SIMD parity (ALIEN_ML_QGEMM_IMPL=scalar|avx2|avx512) for q8_0, q8_vnni
 ;;;      (bit-exact across tiers + multi-chunk K > 16384 + < 2.5e-2 rel L2 vs FP32),
 ;;;      and q4_g32/g64/g128 (< 1e-4 vs A @ dequant^T + hostile nibble 0 decode + bias).
@@ -28,6 +28,8 @@
 (import exp.ml.math_pure :as mp)
 (import exp.ml.bin_codec :as bc)
 (import exp.ml.simt_sim :as sim)
+(import exp.ml.ptx_emit :as pe)
+(import exp.ml.ptx_interp :as pi)
 (import exp.ml.cpu_emit :as ce)
 (import exp.ml.runtime :as rt)
 (import exp.ml.quant :as qnt)
@@ -454,7 +456,7 @@
     (ref-attn-out-dims (car es) (cdr es) v 0 d nil)))
 
 ;; ---------------------------------------------------------------------------
-;; Test 1: All 5 C11 Daemon Builds (0 Warnings under -Wall -Wextra -Werror)
+;; Test 1: C11 Daemon Builds (0 Warnings under -Wall -Wextra -Werror)
 ;; ---------------------------------------------------------------------------
 
 ;; Compiles alien_ml_rt.c with given argv and asserts exit code 0 with 0 warnings.
@@ -476,8 +478,8 @@
       wrapper
       (error (cat "chmod failed for wrapper " wrapper)))))
 
-;; Compiles all 5 required C11 runtime builds with -Wall -Wextra -Werror.
-(def- test-all-5-c11-builds! ((tmpdir str)) -> (list str) (!io !fs-ro !exec)
+;; Compiles the runtime across SIMD tiers, including AVX-512F-only and VNNI without DQ.
+(def- test-rt-builds! ((tmpdir str)) -> (list str) (!io !fs-ro !exec)
   (let* ((gcc-opt (sh/which "gcc"))
          (gcc (if (null gcc-opt) (error "gcc not found") gcc-opt))
          (clang-par "/usr/local/fbcode/platform010/bin/clang.par")
@@ -486,7 +488,9 @@
          (b-o2 (sh/path-join tmpdir "rt_o2"))
          (b-avx2 (sh/path-join tmpdir "rt_avx2"))
          (b-asan (sh/path-join tmpdir "rt_asan"))
-         (b-tsan (sh/path-join tmpdir "rt_tsan")))
+         (b-tsan (sh/path-join tmpdir "rt_tsan"))
+         (b-vnni (sh/path-join tmpdir "rt_vnni_no_dq"))
+         (b-avx512f (sh/path-join tmpdir "rt_avx512f_only")))
     (build-rt-variant! "gcc -O3 -march=native"
       (list gcc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
             "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" b-native "-pthread" "-ldl" "-lm")
@@ -510,8 +514,18 @@
             "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
             "ext/ml/alien_ml_rt.c" "-o" b-tsan "-pthread" "-ldl" "-lm")
       b-tsan)
-    (print "  [OK] M9-1: All 5 C11 builds compiled with 0 warnings (-Wall -Wextra -Werror)")
-    (list b-native b-o2 b-avx2 b-asan b-tsan)))
+    (build-rt-variant! "gcc -O2 AVX-512 VNNI without AVX-512DQ"
+      (list gcc "-std=c11" "-O2" "-mavx512f" "-mavx512bw" "-mavx512vnni" "-mno-avx512dq"
+            "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+            "ext/ml/alien_ml_rt.c" "-o" b-vnni "-pthread" "-ldl" "-lm")
+      b-vnni)
+    (build-rt-variant! "gcc -O2 AVX-512F-only"
+      (list gcc "-std=c11" "-O2" "-mavx512f" "-mno-avx512dq" "-mno-avx512bw" "-mno-avx512vl" "-mno-avx512vnni"
+            "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+            "ext/ml/alien_ml_rt.c" "-o" b-avx512f "-pthread" "-ldl" "-lm")
+      b-avx512f)
+    (print "  [OK] M9-1: All 7 C11 builds compiled with 0 warnings (-Wall -Wextra -Werror)")
+    (list b-native b-o2 b-avx2 b-asan b-tsan b-vnni)))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 2: Cross-SIMD Parity (scalar | avx2 | avx512) for q8_0, q8_vnni, q4_g*
@@ -1317,11 +1331,8 @@
     t))
 
 ;; Verifies tile-q8-gemv, tile-q4-gemv, and tile-paged-attn-decode across 3-way TV + ptxas sm_80/sm_90.
-(def- test-certifying-triton-ptx! ((tmpdir str) (b-native str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((ptxas-bin "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
-         (has-ptxas (sh/file-p ptxas-bin))
-         (_pchk (assert-true (cat "CUDA 13.3 ptxas exists at " ptxas-bin) has-ptxas))
-         (sess (assert-ok "triton rt start" (rt/rt-start b-native "cpu")))
+(def- test-certifying-triton-ptx! ((tmpdir str) (b-native str) (ptxas-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "triton rt start" (rt/rt-start b-native "cpu")))
          (res
           (xa-try
             (lambda ()
@@ -1532,7 +1543,8 @@
 (def- quant-edge-lane ((i i64) (width i64) (qmax i64)) -> i64
   (let ((g (fx/ i width)) (j (fxmod i width)))
     (cond
-      ((fx< g 2) 0)
+      ((fx= g 0) 0)
+      ((fx= g 1) (if (fx= j 0) 1 0))
       ((fx= j 0) qmax)
       ((fx= j 1) (fx- 0 qmax))
       ((or (fx= g 3) (fx= g 5))
@@ -1572,7 +1584,7 @@
     (assert-eq "packed footprint" (fx+ nbytes 24) (qnt/quantweight-weight-bytes qw))
     (check-quant-edge-bytes raw width qmax 0 nbytes)
     (assert-f32-bits-eq "edge scales"
-      (list 1.0 1.0 (f64/ (bc/bits-to-f32 2139095039) (f64 qmax)) 1.0 (bc/bits-to-f32 2) 3.0)
+      (list 1.0 (bc/bits-to-f32 1) (f64/ (bc/bits-to-f32 2139095039) (f64 qmax)) 1.0 (bc/bits-to-f32 2) 3.0)
       (f32-vec->list sc))
     (assert-ok "free edge pack" (qnt/quant-free-weight! sess qw))
     (assert-ok "free edge source" (rt/rt-free sess h))
@@ -1640,6 +1652,321 @@
       (error (cat "quant edges failed: " (format-sexp r))))))
 
 ;; ---------------------------------------------------------------------------
+;; Numerical boundary regressions
+;; ---------------------------------------------------------------------------
+
+;; Builds a zero-padded f32 row for numerical boundary checks.
+(def- repeat-f64 ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (repeat-f64 (fx- n 1) v (cons v acc))))
+
+;; Builds a zero-padded packed word row for GEMV boundary checks.
+(def- repeat-i64 ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-i64 (fx- n 1) v (cons v acc))))
+
+;; Repeats a row to construct a flat row-major tensor.
+(def- repeat-rows ((n i64) (row (list f64)) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (repeat-rows (fx- n 1) row (append row acc))))
+
+;; Places the supplied first elements at lane zero of each zero-padded row.
+(def- padded-rows ((firsts (list f64)) (d i64)) -> (list f64)
+  (if (null firsts)
+    nil
+    (cons (car firsts) (repeat-f64 (fx- d 1) 0.0 (padded-rows (cdr firsts) d)))))
+
+;; A nonzero subnormal in the last SIMD lane must not be mistaken for an all-zero row.
+(def- test-subnormal-quant! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((k 64) (n 9)
+         (tiny (bc/bits-to-f32 1))
+         (tiny-row (repeat-f64 (fx- k 1) 0.0 (list tiny)))
+         (unit-row (repeat-f64 (fx- k 1) 0.0 (list 1.0)))
+         (wh (assert-ok "upload subnormal K=64" (up-f32! sess tiny-row)))
+         (qh (assert-ok "pack subnormal q8" (qnt/quantize-weight! sess 'q8_0 wh 1 k)))
+         (w4 (assert-ok "upload subnormal q4" (up-f32! sess (cons tiny (repeat-f64 31 0.0 nil)))))
+         (q4 (assert-ok "pack subnormal q4" (qnt/quantize-weight! sess 'q4_g32 w4 1 32)))
+         (unit (assert-ok "upload unit" (up-f32! sess unit-row)))
+         (w (assert-ok "upload VNNI rows" (up-f32! sess (repeat-rows n unit-row nil))))
+         (wv (assert-ok "pack VNNI rows" (qnt/quantize-weight! sess 'q8_vnni w n k)))
+         (a5 (assert-ok "upload five subnormal rows" (up-f32! sess (repeat-rows 5 tiny-row nil))))
+         (y (assert-ok "matmul with subnormal weight" (qnt/quant-linear! sess 'q8_0 unit 1 qh 0)))
+         (z (assert-ok "VNNI decode with subnormal activation" (qnt/quant-linear! sess 'q8_vnni wh 1 wv 0)))
+         (z5 (assert-ok "VNNI prefill with subnormal activation" (qnt/quant-linear! sess 'q8_vnni a5 5 wv 0)))
+         (pack4 (assert-ok "download packed Q4" (rt/rt-download-bytes sess (qnt/quantweight-w-handle q4))))
+         (scale4 (assert-ok "download Q4 scale" (rt/rt-download-f32 sess (qnt/quantweight-s-handle q4))))
+         (ydata (assert-ok "download subnormal weight result" (rt/rt-download-f32 sess y)))
+         (zdata (assert-ok "download VNNI decode result" (rt/rt-download-f32 sess z)))
+         (z5data (assert-ok "download VNNI prefill result" (rt/rt-download-f32 sess z5))))
+    (assert-eq "Q4 min subnormal low nibble is +1" 137 (byte pack4 0))
+    (assert-eq "Q4 min subnormal scale" 1 (bc/f32-to-bits (at scale4 0)))
+    (assert-eq "Q8 min subnormal weight survives" 1 (bc/f32-to-bits (at ydata 0)))
+    (assert-f32-bits-eq "VNNI min subnormal decode" (repeat-f64 n tiny nil) (f32-vec->list zdata))
+    (assert-f32-bits-eq "VNNI min subnormal prefill" (repeat-f64 (fx* 5 n) tiny nil) (f32-vec->list z5data))
+    (assert-ok "free tiny q8" (qnt/quant-free-weight! sess qh))
+    (assert-ok "free tiny q4" (qnt/quant-free-weight! sess q4))
+    (assert-ok "free unit VNNI" (qnt/quant-free-weight! sess wv))
+    (free-hs-loop! sess (list wh w4 unit w a5 y z z5))))
+
+;; M=5,N=9 reaches both AVX-512 tiles and their row/column tails. For Q4 cancellation,
+;; two groups overflow the f32 sum before two opposite groups bring it back into range.
+(def- test-wide-quant! ((sess rt/RtSession) (scheme sym) (width i64) (cancel-p bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((big (num/f32-round 3.4e38))
+         (neg (f64- 0.0 big))
+         (half (f64* big 0.5))
+         (nhalf (f64- 0.0 half))
+         (k (if cancel-p (fx* 4 width) width))
+         (ap (padded-rows (if cancel-p (list big big big big) (list big)) width))
+         (an (padded-rows (if cancel-p (list neg neg neg neg) (list neg)) width))
+         (wp (padded-rows (if cancel-p (list 1.0 1.0 -1.0 -0.5) (list 0.5)) width))
+         (wn (padded-rows (if cancel-p (list -1.0 -1.0 1.0 0.5) (list -0.5)) width))
+         (ep (repeat-rows 4 (list half nhalf) (list half)))
+         (en (repeat-rows 4 (list nhalf half) (list nhalf)))
+         (x (assert-ok "upload wide activations" (up-f32! sess (repeat-rows 2 (append ap an) ap))))
+         (w (assert-ok "upload wide weight rows" (up-f32! sess (repeat-rows 4 (append wp wn) wp))))
+         (qw (assert-ok "quantize wide weight rows" (qnt/quantize-weight! sess scheme w 9 k)))
+         (y (assert-ok "execute wide quantized matmul" (qnt/quant-linear! sess scheme x 5 qw 0)))
+         (ys (f32-vec->list (assert-ok "download wide quantized matmul" (rt/rt-download-f32 sess y)))))
+    (assert-true (cat "finite scaled output for " (str scheme) " K=" (str k))
+                 (f64< (max-abs-diff (repeat-rows 2 (append ep en) ep) ys) 2.0e31))
+    (assert-ok "free wide quantized weights" (qnt/quant-free-weight! sess qw))
+    (free-hs-loop! sess (list x w y))))
+
+;; Validates and frees one odd-head-dimension paged result from the supplied block table.
+(def- check-paged-boundary! ((sess rt/RtSession) (label str) (q i64) (kp i64) (vp i64)
+                             (blocks (list i64)) (qlen i64) (causal-p bool)
+                             (scale f64) (expected (list f64))) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((bt (assert-ok "boundary block table" (up-i32! sess blocks)))
+         (ql (assert-ok "boundary query length" (up-i32! sess (list qlen))))
+         (sl (assert-ok "boundary sequence length" (up-i32! sess (list (length blocks)))))
+         (out (assert-ok label (rt/rt-paged-attn! sess q kp vp bt ql sl 1 1 1 (length blocks) causal-p scale)))
+         (ys (f32-vec->list (assert-ok label (rt/rt-download-f32 sess out)))))
+    (assert-f32-bits-eq label expected ys)
+    (free-hs-loop! sess (list bt ql sl out))))
+
+;; Checks masked logits, repeated physical pages, and finite values near the f32 limit.
+(def- test-paged-boundaries! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((big (num/f32-round 3.4e38))
+         (neg-big (f64- 0.0 big))
+         (kp (assert-ok "boundary K pool" (rt/rt-kv-pool-alloc! sess 'f32 4 1 1 3)))
+         (vp (assert-ok "boundary V pool" (rt/rt-kv-pool-alloc! sess 'f32 4 1 1 3)))
+         (keys (assert-ok "boundary K values"
+                          (up-f32! sess (list (num/f64-ninf) 0.0 0.0 0.0 0.0 0.0 big 0.0 0.0 (f64* big 0.5) 0.0 0.0))))
+         (vals (assert-ok "boundary V values"
+                          (up-f32! sess (list 9.0 9.0 9.0 4.0 5.0 6.0 big neg-big big 1.0 2.0 3.0))))
+         (sm (assert-ok "boundary slot map" (up-i32! sess (list 0 0 1 0 2 0 3 0))))
+         (q (assert-ok "boundary query" (up-f32! sess (list 1.0 0.0 0.0))))
+         (q2 (assert-ok "boundary two queries" (up-f32! sess (list 1.0 0.0 0.0 1.0 0.0 0.0))))
+         (qb (assert-ok "boundary large query" (up-f32! sess (list big 0.0 0.0))))
+         (qn (assert-ok "boundary NaN query" (up-f32! sess (list (num/f64-nan) 0.0 0.0))))
+         (bt (assert-ok "boundary validation block" (up-i32! sess (list 1))))
+         (one (assert-ok "boundary length 1" (up-i32! sess (list 1))))
+         (zero (assert-ok "boundary length 0" (up-i32! sess (list 0)))))
+    (assert-ok "write boundary K/V" (rt/rt-kv-pool-apply! sess kp vp 0 0 keys vals sm 4))
+    (assert-err-code "native zero sequence length"
+      (rt/rt-paged-attn! sess q kp vp bt one zero 1 1 1 1 t 1.0) "BAD_ARGS")
+    (assert-err-code "native negative attention scale"
+      (rt/rt-paged-attn! sess q kp vp bt one one 1 1 1 1 t -1.0) "BAD_ARGS")
+    (assert-err-code "native NaN attention scale"
+      (rt/rt-paged-attn! sess q kp vp bt one one 1 1 1 1 t (num/f64-nan)) "NON_FINITE")
+    (check-paged-boundary! sess "single-key attention" q kp vp (list 1) 1 t 1.0 (list 4.0 5.0 6.0))
+    (let* ((out (assert-ok "native NaN score" (rt/rt-paged-attn! sess qn kp vp bt one one 1 1 1 1 t 1.0)))
+           (ys (assert-ok "download native NaN score" (rt/rt-download-f32 sess out))))
+      (assert-true "NaN first logit is not a valid softmax row"
+                   (and (num/f64-nan-p (at ys 0)) (num/f64-nan-p (at ys 1)) (num/f64-nan-p (at ys 2))))
+      (assert-ok "free NaN score output" (rt/rt-free sess out)))
+    (check-paged-boundary! sess "all scores masked" q kp vp (list 0 0) 1 t 1.0 (list 0.0 0.0 0.0))
+    (check-paged-boundary! sess "cached prefix with repeated page" q2 kp vp (list 0 0 1) 2 t 1.0
+                           (list 0.0 0.0 0.0 4.0 5.0 6.0))
+    (check-paged-boundary! sess "non-causal sees unmasked suffix" q2 kp vp (list 0 0 1) 2 nil 1.0
+                           (list 4.0 5.0 6.0 4.0 5.0 6.0))
+    (check-paged-boundary! sess "finite softmax despite V sum overflow" q kp vp (list 2 2) 1 t 1.0
+                           (list big neg-big big))
+    (check-paged-boundary! sess "finite QK products before scaling" qb kp vp (list 2 3) 1 t 1.0e-38
+                           (list big neg-big big))
+    (free-hs-loop! sess (list kp vp keys vals sm q q2 qb qn bt one zero))))
+
+;; Requires NaN where expected and bit equality for every other output lane.
+(def- assert-f32-or-nan ((label str) (expected (list f64)) (ys (list f64)) (i i64)) -> bool
+  (cond
+    ((and (null expected) (null ys)) t)
+    ((or (null expected) (null ys)) (error (cat label ": length mismatch")))
+    (t
+     (let ((a (car expected)) (b (car ys)))
+       (assert-true (cat label " lane " (str i) ": expected " (str a) ", got " (str b))
+                    (if (num/f64-nan-p a) (num/f64-nan-p b) (fx= (bc/f32-to-bits a) (bc/f32-to-bits b))))
+       (assert-f32-or-nan label (cdr expected) (cdr ys) (fx+ i 1))))))
+
+;; Maps consecutively generated K/V tokens to all slots in their physical pages.
+(def- boundary-slot-map ((n i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0)
+    acc
+    (let ((i (fx- n 1)))
+      (boundary-slot-map i s (cons (fx/ i s) (cons (fxmod i s) acc))))))
+
+;; Checks one decode row from full pages, with exact or tolerance-based expectations.
+(def- check-paged-fast-boundary! ((sess rt/RtSession) (label str) (q i64) (kp i64) (vp i64) (ql i64)
+                                  (blocks (list i64)) (s i64) (nh i64) (nkv i64) (scale f64)
+                                  (expected (list f64)) (tol f64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((bt (assert-ok "fast boundary table" (up-i32! sess blocks)))
+         (sl (assert-ok "fast boundary sequence length" (up-i32! sess (list (fx* s (length blocks))))))
+         (out (assert-ok label (rt/rt-paged-attn! sess q kp vp bt ql sl 1 nh nkv (length blocks) t scale)))
+         (ys (f32-vec->list (assert-ok label (rt/rt-download-f32 sess out)))))
+    (if (f64= tol 0.0)
+      (assert-f32-or-nan label expected ys 0)
+      (assert-true label (f64< (max-abs-diff expected ys) tol)))
+    (free-hs-loop! sess (list bt sl out))))
+
+;; Drives the register-tiled, fused GQA4, and heap-scratch paths with the same numerical boundaries.
+(def- test-paged-fast-boundaries! ((sess rt/RtSession) (d i64) (nh i64) (nkv i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((s 16) (pages 5) (tokens (fx* s pages)) (rows (fx* s nkv)) (half-rows (fx/ rows 2)) (out-n (fx* nh d))
+         (nan (num/f64-nan)) (ninf (num/f64-ninf)) (inf (num/f64-inf))
+         (big (num/f32-round 3.4e38)) (dot-val (num/f32-round 2.0e20))
+         (scale (num/f32-round 1.0e-40))
+         (logit (f64* (f64* dot-val dot-val) scale))
+         (want-pos (f64/ 4.0 (f64+ 1.0 (mp/exp logit))))
+         (want-neg (f64/ 4.0 (f64+ 1.0 (mp/exp (f64- 0.0 logit)))))
+         (tag (cat " D=" (str d) " H=" (str nh) "/" (str nkv)))
+         (zeros (repeat-f64 out-n 0.0 nil))
+         (fours (repeat-f64 out-n 4.0 nil))
+         (kp (assert-ok "fast K pool" (rt/rt-kv-pool-alloc! sess 'f32 pages nkv s d)))
+         (vp (assert-ok "fast V pool" (rt/rt-kv-pool-alloc! sess 'f32 pages nkv s d)))
+         (keys (assert-ok "fast boundary keys"
+                 (up-f32! sess
+                   (padded-rows (append (repeat-f64 rows ninf nil) (repeat-f64 rows 0.0 nil)
+                                         (repeat-f64 rows dot-val nil) (repeat-f64 half-rows (f64- 0.0 dot-val) nil)
+                                         (repeat-f64 (fx+ half-rows rows) 0.0 nil)) d))))
+         (vals (assert-ok "fast boundary values"
+                 (up-f32! sess (append (repeat-rows rows (cons inf (repeat-f64 (fx- d 1) nan nil)) nil)
+                                       (repeat-f64 (fx* rows d) 4.0 nil)
+                                       (repeat-f64 (fx* (fx+ rows half-rows) d) 0.0 nil)
+                                       (repeat-f64 (fx* half-rows d) 4.0 nil)
+                                       (repeat-f64 (fx* rows d) big nil)))))
+         (sm (assert-ok "fast slot map" (up-i32! sess (boundary-slot-map tokens s nil))))
+         (q (assert-ok "fast unit queries" (up-f32! sess (padded-rows (repeat-f64 nh 1.0 nil) d))))
+         (qb (assert-ok "fast large queries" (up-f32! sess (padded-rows (repeat-f64 nh dot-val nil) d))))
+         (qn (assert-ok "fast mixed NaN queries"
+               (up-f32! sess (padded-rows (cons nan (repeat-f64 (fx- nh 1) 1.0 nil)) d))))
+         (ql (assert-ok "fast boundary query length" (up-i32! sess (list 1)))))
+    (assert-ok "write fast K/V pages" (rt/rt-kv-pool-apply! sess kp vp 0 0 keys vals sm tokens))
+    (check-paged-fast-boundary! sess (cat "all scores masked" tag) q kp vp ql (list 0) s nh nkv 1.0 zeros 0.0)
+    (check-paged-fast-boundary! sess (cat "masked NaN/Inf V" tag) q kp vp ql (list 0 1) s nh nkv 1.0 fours 0.0)
+    (check-paged-fast-boundary! sess (cat "V sum overflow" tag) q kp vp ql (list 4) s nh nkv 1.0
+                               (repeat-f64 out-n big nil) 0.0)
+    (check-paged-fast-boundary! sess (cat "positive QK overflow" tag) qb kp vp ql (list 1 2) s nh nkv scale
+                               (repeat-f64 out-n want-pos nil) 1.0e-5)
+    (check-paged-fast-boundary! sess (cat "negative QK overflow below finite block max" tag) qb kp vp ql
+                               (list 3) s nh nkv scale (repeat-f64 out-n want-neg nil) 1.0e-5)
+    (check-paged-fast-boundary! sess (cat "NaN isolated to one head" tag) qn kp vp ql (list 1 1) s nh nkv 1.0
+                               (repeat-f64 d nan (repeat-f64 (fx- out-n d) 4.0 nil)) 0.0)
+    (free-hs-loop! sess (list kp vp keys vals sm q qb qn ql))))
+
+;; Verifies that the final padded word of each Q8 row contributes only live lanes.
+(def- test-q8-ptx-tail! ((tmpdir str) (ptxas-bin str) (k i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((n 2)
+         (row-words (fx/ (fx+ k 3) 4))
+         (last-shift (fx* (fxmod (fx- k 1) 4) 8))
+         (last-word (fx- 2139062143 (fxshl 127 last-shift)))
+         (zeros (repeat-i64 (fx- row-words 1) 0 nil))
+         (wdata (append (append zeros (list (fxor last-word (fxshl 1 last-shift))))
+                        (append zeros (list (fxor last-word (fxshl 2 last-shift))))))
+         (xdata (append (repeat-f64 (fx- k 1) 0.0 nil) (list 2.0)))
+         (cfg (tr/make-tileoptconfig 1 1 32 1 2 1 nil t 1))
+         (grid (tr/tile-row-grid n))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list xdata))
+                     (sim/sim-arg-slice 'u32 (buf-u32-from-list wdata))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list -0.5 0.25)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                     (sim/sim-arg-scalar 'i32 n) (sim/sim-arg-scalar 'i32 k)))
+         (label (cat "q8_tail_" (str k)))
+         (eq-80 (assert-ok label (tr/verify-tile-opt-equiv (tr/tile-q8-gemv) cfg grid args (list "out") 0.0 'sm_80 2000000)))
+         (eq-90 (assert-ok label (tr/verify-tile-opt-equiv (tr/tile-q8-gemv) cfg grid args (list "out") 0.0 'sm_90 2000000)))
+         (r (assert-ok label (sim/sim-launch (tr/tileequivresult-k-opt eq-80) grid args 2000000))))
+    (assert-f32-bits-eq label (list -1.0 1.0) (sim/buf-f32-to-list (get (cadr r) "out")))
+    (check-ptxas-arch! ptxas-bin tmpdir label (tr/tileequivresult-ptx-opt eq-80) 'sm_80)
+    (check-ptxas-arch! ptxas-bin tmpdir label (tr/tileequivresult-ptx-opt eq-90) 'sm_90)))
+
+;; Rejects unaligned or incomplete Q4 groups without reading or modifying a buffer.
+(def- test-q4-ptx-invalid-group! ((k i64) (gsz i64)) -> bool
+  (let* ((cfg (tr/make-tileoptconfig 1 1 32 1 2 1 nil t 1))
+         (grid (tr/tile-row-grid 1))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make k 1.0))
+                     (sim/sim-arg-slice 'u32 (buf-u32-from-list (repeat-i64 (fx/ k 8) 2576980377 nil)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 1.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 99.0))
+                     (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 k)
+                     (sim/sim-arg-scalar 'i32 gsz)))
+         (label (cat "invalid Q4 K=" (str k) " G=" (str gsz)))
+         (eqv (assert-ok label (tr/verify-tile-opt-equiv (tr/tile-q4-gemv) cfg grid args (list "out") 0.0 'sm_80 2000000)))
+         (r (assert-ok label (sim/sim-launch (tr/tileequivresult-k-opt eqv) grid args 2000000))))
+    (assert-f32-bits-eq label (list 99.0) (sim/buf-f32-to-list (get (cadr r) "out")))))
+
+;; Checks actual output from each engine; NaN payloads need not match across engines.
+(def- check-paged-tile-boundary ((label str) (r (list any))) -> bool
+  (let ((nan (num/f64-nan)))
+    (assert-eq (cat label " error flag") 0 (car r))
+    (assert-f32-or-nan label (list 0.0 7.0 nan nan) (sim/buf-f32-to-list (get (cadr r) "out")) 0)))
+
+;; Runs the boundary kernel in the PTX interpreter and checks ptxas register spills.
+(def- check-paged-tile-ptx! ((tmpdir str) (ptxas-bin str) (arch sym) (k any)
+                              (grid (list i64)) (args (list any))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((label (cat "paged boundary ptx_interp " (str arch)))
+         (ptx-src (assert-ok label (pe/emit-ptx k arch)))
+         (r (assert-ok label (pi/ptx-launch-for-kernel ptx-src k grid args 2000000))))
+    (check-paged-tile-boundary label r)
+    (check-ptxas-arch! ptxas-bin tmpdir "paged_mask_and_nan_scores" ptx-src arch)))
+
+;; Distinguishes all-masked rows, masked NaN V, NaN on the first score, and NaN after a finite score.
+(def- test-paged-ptx-boundaries! ((tmpdir str) (ptxas-bin str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cfg (tr/make-tileoptconfig 1 1 1 1 2 1 nil t 1))
+         (grid (tr/tile-paged-decode-grid 4 1))
+         (ninf (num/f64-ninf)) (nan (num/f64-nan))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list 1.0 1.0 nan 1.0)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list ninf ninf 0.0 nan)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list nan 9.0 7.0 8.0)))
+                     (sim/sim-arg-slice 'i32 (buf-i32-from-list (list 0 1 -1 0 1 2 2 -1 -1 2 3 -1)))
+                     (sim/sim-arg-slice 'i32 (buf-i32-from-list (list 2 3 1 2)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 99.0))
+                     (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 1)
+                     (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 1)
+                     (sim/sim-arg-scalar 'i32 3) (sim/sim-arg-scalar 'f32 1.0)))
+         (label "paged boundary simt_sim")
+         (k (car (assert-ok label (tr/compile-tile-kernel (tr/tile-paged-attn-decode) cfg))))
+         (r (assert-ok label (sim/sim-launch k grid args 2000000))))
+    (check-paged-tile-boundary label r)
+    (check-paged-tile-ptx! tmpdir ptxas-bin 'sm_80 k grid args)
+    (check-paged-tile-ptx! tmpdir ptxas-bin 'sm_90 k grid args)
+    (print "  [OK] M9-6: Masked and NaN scores match expectations in SIMT and PTX; sm_80/sm_90 zero spills")
+    t))
+
+;; Runs each added CPU numerical check in a clean runtime session.
+(def- test-runtime-boundaries! ((tmpdir str) (bin str) (impl str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  ;; One worker keeps all nine columns together for the 4x4, 4x2, and 1x4 tiles,
+  ;; and schedules 8/2 GQA by KV head rather than by Q head.
+  (let* ((log (sh/path-join tmpdir (cat tag "-boundary.log")))
+         (wrapper (make-env-wrapper! (sh/path-join tmpdir (cat tag "-boundary.sh")) bin impl 1 log))
+         (sess (assert-ok "boundary rt start" (rt/rt-start wrapper "cpu")))
+         (res (xa-try (lambda ()
+                        (test-subnormal-quant! sess)
+                        (test-wide-quant! sess 'q8_0 33 nil)
+                        (test-wide-quant! sess 'q4_g32 32 nil)
+                        (test-wide-quant! sess 'q4_g64 64 nil)
+                        (test-wide-quant! sess 'q4_g128 128 nil)
+                        (test-wide-quant! sess 'q4_g32 32 t)
+                        (test-wide-quant! sess 'q4_g64 64 t)
+                        (test-wide-quant! sess 'q4_g128 128 t)
+                        (test-paged-boundaries! sess)
+                        (test-paged-fast-boundaries! sess 64 1 1)
+                        (test-paged-fast-boundaries! sess 128 1 1)
+                        (test-paged-fast-boundaries! sess 64 8 2)
+                        (test-paged-fast-boundaries! sess 128 8 2)
+                        (test-paged-fast-boundaries! sess 320 1 1)
+                        (assert-zero-handles! "boundary" sess))))
+         (_st (assert-ok "boundary rt stop" (rt/rt-stop sess))))
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (progn
+        (print (cat "  [OK] M9-2: Numerical boundaries (" tag ") and zero live handles"))
+        t)
+      (error (cat "runtime numerical boundary checks failed (" tag "): " (format-sexp res))))))
+
+;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -1650,16 +1977,26 @@
          (run-res
           (xa-try
             (lambda ()
-              (print "M9-1: Compiling all 5 C11 alien_ml_rt builds (-Wall -Wextra -Werror)...")
-              (let* ((bins (test-all-5-c11-builds! tmpdir))
+              (print "M9-1: Compiling 7 C11 alien_ml_rt variants (-Wall -Wextra -Werror)...")
+              (let* ((bins (test-rt-builds! tmpdir))
                      (b-native (nth 0 bins))
                      (b-asan (nth 3 bins))
-                     (b-tsan (nth 4 bins)))
+                     (b-tsan (nth 4 bins))
+                     (ptxas-env (sh/getenv "ALIEN_ML_PTXAS"))
+                     (ptxas-bin (if (and (stringp ptxas-env) (fx> (len ptxas-env) 0))
+                                  ptxas-env
+                                  (ta/resolve-cuda-tool "ptxas"))))
                 (print "M9-2: Cross-SIMD parity (scalar | avx2 | avx512) for q8_0, q8_vnni, q4_g32/g64/g128...")
                 (test-cross-simd-qgemm! tmpdir b-native)
                 (test-quant-decode-pure)
                 (test-quant-edges! b-native)
                 (print "  [OK] M9-2: Quantization edge bits and cleanup passed")
+                (test-runtime-boundaries! tmpdir (nth 1 bins) "scalar" "scalar")
+                (test-runtime-boundaries! tmpdir (nth 2 bins) "avx2" "avx2")
+                (test-runtime-boundaries! tmpdir b-native "avx512" "native")
+                (if (strx/contains (sh/read-file-or "/proc/cpuinfo" "") " avx512_vnni ")
+                  (test-runtime-boundaries! tmpdir (nth 5 bins) "avx512" "rt_vnni_no_dq")
+                  (print "  [SKIP] rt_vnni_no_dq execution: host does not advertise AVX-512 VNNI"))
                 (print "M9-3: Compact 2-layer Llama logit cosine similarity (FP32 vs q8_0, q8_vnni, q4_g32)...")
                 (test-llama-logit-cosine! b-native)
                 (print "M9-4: PAGED_ATTN vs dense attention (ragged, GQA, CoW, -1 pad, D=320, BATCH_INLINE)...")
@@ -1668,7 +2005,15 @@
                 (test-hostile-asan-fuzz! tmpdir b-asan)
                 (test-tsan-concurrency! tmpdir b-tsan)
                 (print "M9-6: Certifying Triton PTX (tile-q8-gemv, tile-q4-gemv, tile-paged-attn-decode)...")
-                (test-certifying-triton-ptx! tmpdir b-native)
+                (assert-true "ptxas is required" (and (stringp ptxas-bin) (sh/exec-p ptxas-bin)))
+                (test-certifying-triton-ptx! tmpdir b-native ptxas-bin)
+                (test-q8-ptx-tail! tmpdir ptxas-bin 1)
+                (test-q8-ptx-tail! tmpdir ptxas-bin 31)
+                (test-q8-ptx-tail! tmpdir ptxas-bin 33)
+                (test-q4-ptx-invalid-group! 32 0)
+                (test-q4-ptx-invalid-group! 32 4)
+                (test-q4-ptx-invalid-group! 40 32)
+                (test-paged-ptx-boundaries! tmpdir ptxas-bin)
                 0)))))
     (sh/rm-rf tmpdir)
     (if (and (vecp run-res) (eq (at run-res 0) 'ok))

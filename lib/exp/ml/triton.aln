@@ -1510,8 +1510,8 @@
              (err (cat "tile-q8-gemv shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
              (let* ((red-stmts (build-block-reduce 'p-acc 'row-sum 'add num-warps 'sred))
                     (x-load-expr (if use-smem
-                                   '(shared-at sx (+ (* (- widx w-start) 4) r))
-                                   '(at x (cast i64 (+ (* widx 4) r)))))
+                                   '(shared-at sx (- j kt))
+                                   '(at x (cast i64 j))))
                 (compute-chunk
                  (list 'if '(< row n)
                    (list 'let '((widx i32 (+ w-start tid)))
@@ -1519,13 +1519,15 @@
                        (list 'let '((word u32 (at qw-u32 (+ row-w-off (cast i64 widx))))
                                     (r i32 0))
                          (list 'while '(< r 4)
-                           (list 'let*
-                             (list '(sh u32 (cast u32 (* r 8)))
-                                   '(bu u32 (bit-and (shr word sh) (cast u32 255)))
-                                   '(bi i32 (cast i32 bu))
-                                   '(sq i32 (if (>= bi 128) (- bi 256) bi))
-                                   (list 'xv 'f32 x-load-expr))
-                             '(set! p-acc (fma xv (cast f32 sq) p-acc)))
+                           (list 'let '((j i32 (+ (* widx 4) r)))
+                             (list 'if '(< j end-k)
+                               (list 'let*
+                                 (list '(sh u32 (cast u32 (* r 8)))
+                                       '(bu u32 (bit-and (shr word sh) (cast u32 255)))
+                                       '(bi i32 (cast i32 bu))
+                                       '(sq i32 (if (>= bi 128) (- bi 256) bi))
+                                       (list 'xv 'f32 x-load-expr))
+                                 '(set! p-acc (fma xv (cast f32 sq) p-acc)))))
                            '(set! r (+ r 1))))
                        (list 'set! 'widx (list '+ 'widx block-threads))))))
                 (chunk-body
@@ -1548,7 +1550,7 @@
                                  '(tid i32 (tid-x))
                                  '(lane i32 (lane-id))
                                  '(warp-id i32 (warp-id))
-                                 '(k4 i32 (/ k 4))
+                                 '(k4 i32 (+ (/ k 4) (if (= (% k 4) 0) 0 1)))
                                  '(row-w-off i64 (* (cast i64 row) (cast i64 k4)))
                                  '(p-acc f32 0.0)
                                  '(row-sum f32 0.0)
@@ -1558,12 +1560,11 @@
                                (list 'while '(< kt k)
                                  (cons 'let*
                                        (cons
-                                         (list (list 'end-k 'i32 (list 'min 'k (list '+ 'kt bk)))
-                                               '(chunk-k i32 (- end-k kt))
+                                         (list (list 'chunk-k 'i32 (list 'min '(- k kt) bk))
+                                               '(end-k i32 (+ kt chunk-k))
                                                '(w-start i32 (/ kt 4))
-                                               '(w-end i32 (/ end-k 4)))
-                                         chunk-body))
-                                 (list 'set! 'kt (list '+ 'kt bk))))
+                                               '(w-end i32 (+ (/ end-k 4) (if (= (% end-k 4) 0) 0 1))))
+                                         (append chunk-body (list '(set! kt end-k)))))))
                              (append
                                red-stmts
                                (list
@@ -1674,7 +1675,10 @@
                                  '(lane i32 (lane-id))
                                  '(warp-id i32 (warp-id))
                                  '(k8 i32 (/ k 8))
-                                 '(ng i32 (/ k group-size))
+                                 '(valid-group bool (if (and (> group-size 0) (= (% group-size 8) 0))
+                                                      (and (>= k 0) (= (% k group-size) 0))
+                                                      (= 0 1)))
+                                 '(ng i32 (if valid-group (/ k group-size) 0))
                                  '(row-w-off i64 (* (cast i64 row) (cast i64 k8)))
                                  '(row-s-off i64 (* (cast i64 row) (cast i64 ng)))
                                  '(p-acc f32 0.0)
@@ -1682,19 +1686,18 @@
                                  '(kt i32 0))
                            (append
                              (list
-                               (list 'while '(< kt k)
+                               (list 'while '(and valid-group (< kt k))
                                  (cons 'let*
                                        (cons
-                                         (list (list 'end-k 'i32 (list 'min 'k (list '+ 'kt bk)))
-                                               '(chunk-k i32 (- end-k kt))
+                                         (list (list 'chunk-k 'i32 (list 'min '(- k kt) bk))
+                                               '(end-k i32 (+ kt chunk-k))
                                                '(w-start i32 (/ kt 8))
                                                '(w-end i32 (/ end-k 8)))
-                                         chunk-body))
-                                 (list 'set! 'kt (list '+ 'kt bk))))
+                                         (append chunk-body (list '(set! kt end-k)))))))
                              (append
                                red-stmts
                                (list
-                                 '(if (and (< row n) (= tid 0))
+                                 '(if (and valid-group (and (< row n) (= tid 0)))
                                     (put! out (cast i64 row) row-sum)))))))))
                 (passes
                  (append
@@ -1799,21 +1802,22 @@
                        red-stmts
                        (append
                          (list
-                           (list 'let*
-                             (list '(s f32 (* dot scale))
-                                   '(empty-p bool (= kp 0))
-                                   '(m-new f32 (if empty-p s (max m-i s)))
-                                   '(alpha f32 (if empty-p 0.0 (exp2-approx (* (- m-i m-new) log2e))))
-                                   '(p f32 (if empty-p 1.0 (exp2-approx (* (- s m-new) log2e))))
-                                   '(l-new f32 (if empty-p 1.0 (fma l-i alpha p)))
-                                   '(d-o i32 tid))
-                             (list 'while '(< d-o head-dim)
-                               (list 'let (list (list 'vv 'f32 v-read-e))
-                                 '(shared-put! so d-o
-                                               (if empty-p vv (fma (shared-at so d-o) alpha (* p vv)))))
-                               (list 'set! 'd-o (list '+ 'd-o block-threads)))
-                             '(set! m-i m-new)
-                             '(set! l-i l-new)))
+                           (list 'let '((s f32 (* dot scale)))
+                             (list 'if '(not (< s -3.4028234663852886e38))
+                               (list 'let*
+                                 (list '(empty-p bool (= l-i 0.0))
+                                       '(m-new f32 (if empty-p s (max m-i s)))
+                                       '(alpha f32 (if empty-p 0.0 (if (= m-i m-new) 1.0 (exp2-approx (* (- m-i m-new) log2e)))))
+                                       '(p f32 (if (= s m-new) 1.0 (exp2-approx (* (- s m-new) log2e))))
+                                       '(l-new f32 (fma l-i alpha p))
+                                       '(d-o i32 tid))
+                                 (list 'while '(< d-o head-dim)
+                                   (list 'let (list (list 'vv 'f32 v-read-e))
+                                     '(shared-put! so d-o
+                                                   (if empty-p vv (fma (shared-at so d-o) alpha (* p vv)))))
+                                   (list 'set! 'd-o (list '+ 'd-o block-threads)))
+                                 '(set! m-i m-new)
+                                 '(set! l-i l-new)))))
                          (if use-smem-kv (list '(sync-threads)) nil))))))
                 (kname-sym (sym (tilespec-name spec)))
                 (ast
@@ -1857,7 +1861,7 @@
                                            kp-step-stmts))
                                    '(set! kp (+ kp 1)))
                                  '(sync-threads)
-                                 (list 'if '(> l-i 0.0)
+                                 (list 'if '(not (= l-i 0.0))
                                    (list 'let '((inv-l f32 (/ 1.0 l-i))
                                                 (d-out i32 tid))
                                      (list 'while '(< d-out head-dim)
@@ -2098,7 +2102,8 @@
           '(tl-store out (pid-bh offs-m offs-d) (tl-div acc l-i) :mask (< offs-m seq-len))
           '(tl-store lse (pid-bh offs-m) (tl-add m-i (tl-log l-i)) :mask (< offs-m seq-len))))))
 
-  ;; Built-in TileSpec for 32-bit word-packed W8A32 GEMV (4 int8 weights per u32 word).
+  ;; Built-in W8A32 GEMV. Pad each packed weight row to ceil(K / 4) u32 words.
+  ;; Padding bytes in the final word are ignored, and the activation row has exactly K elements.
   (def tile-q8-gemv () -> TileSpec
     (make-tile-spec-from-ast
       'tile-q8-gemv
@@ -2119,7 +2124,8 @@
           (tl-let ((sc (tl-load scales (row) :mask (< row n) :other 1.0)))
             (tl-store out (row) (tl-mul acc sc) :mask (< row n)))))))
 
-  ;; Built-in TileSpec for 32-bit word-packed groupwise W4A32 GEMV (8 int4 nibbles per u32 word).
+  ;; Built-in W4A32 GEMV with a fixed nibble zero-point of 8.
+  ;; Requires positive, word-aligned groups dividing K; invalid shapes leave out untouched.
   (def tile-q4-gemv () -> TileSpec
     (make-tile-spec-from-ast
       'tile-q4-gemv
