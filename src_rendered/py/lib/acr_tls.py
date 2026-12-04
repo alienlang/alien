@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 285 fns, 6 structs | 46 effectful]
+# [Alien pure view (python) | 292 fns, 6 structs | 46 effectful]
 # effects: spawn=2
 from __future__ import annotations
 from dataclasses import dataclass
@@ -309,28 +309,20 @@ def acr_tls__hostname_ip_literal(s: str) -> bool:
         )
     )
 
-# Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
+# Match one RFC 6125 DNS identity (exact or single left-most wildcard), rejecting IP literals and NULs.
 # local
-def acr_tls__hostname_pattern_match(host: str, pattern: str) -> bool:
+def acr_tls__hostname_dns_pattern_match(host: str, pattern: str) -> bool:
     if (al_num_eq(al_len(host), 0) or
         al_num_eq(al_len(pattern), 0) or
         (bytes_find_byte(host, 0, 0) >= 0) or
-        (bytes_find_byte(pattern, 0, 0) >= 0)):
+        (bytes_find_byte(pattern, 0, 0) >= 0) or
+        al_truthy(acr_tls__hostname_ip_literal(host)) or
+        al_truthy(acr_tls__hostname_ip_literal(pattern))):
         return None
-    elif (not (acr_tls__parse_ipv6_bytes(host) is None)):
-        hb = acr_tls__parse_ipv6_bytes(host)
-        pb = acr_tls__parse_ipv6_bytes(pattern)
-        return (al_bool((not (hb is None))) and (al_bool((not (pb is None))) and al_equal(hb, pb)))
-    elif (not (acr_tls__parse_ipv4_bytes(host) is None)):
-        hb = acr_tls__parse_ipv4_bytes(host)
-        pb = acr_tls__parse_ipv4_bytes(pattern)
-        return (al_bool((not (hb is None))) and (al_bool((not (pb is None))) and al_equal(hb, pb)))
     elif (not ((al_len(pattern) > 2) and
         al_num_eq(al_at(pattern, 0), 42) and
         al_num_eq(al_at(pattern, 1), 46))):
         return acr_tls__dns_equal(host, pattern)
-    elif al_truthy(acr_tls__hostname_ip_literal(host)):
-        return None
     else:
         suffix = al_sub(pattern, 1, al_len(pattern))
         dot2 = bytes_find_byte(suffix, 1, 46)
@@ -349,20 +341,71 @@ def acr_tls__hostname_pattern_match(host: str, pattern: str) -> bool:
             else None
         )
 
+# Match one IPv4 or IPv6 literal against a presented iPAddress SAN string.
+# local
+def acr_tls__hostname_ip_pattern_match(host: str, pattern: str) -> bool:
+    if (al_num_eq(al_len(host), 0) or
+        al_num_eq(al_len(pattern), 0) or
+        (bytes_find_byte(host, 0, 0) >= 0) or
+        (bytes_find_byte(pattern, 0, 0) >= 0)):
+        return None
+    elif (not (acr_tls__parse_ipv6_bytes(host) is None)):
+        hb = acr_tls__parse_ipv6_bytes(host)
+        pb = acr_tls__parse_ipv6_bytes(pattern)
+        return (al_bool((not (hb is None))) and (al_bool((not (pb is None))) and al_equal(hb, pb)))
+    elif (not (acr_tls__parse_ipv4_bytes(host) is None)):
+        hb = acr_tls__parse_ipv4_bytes(host)
+        pb = acr_tls__parse_ipv4_bytes(pattern)
+        return (al_bool((not (hb is None))) and (al_bool((not (pb is None))) and al_equal(hb, pb)))
+    else:
+        return None
+
+# Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
+# local
+def acr_tls__hostname_pattern_match(host: str, pattern: str) -> bool:
+    if al_truthy(acr_tls__hostname_ip_literal(host)):
+        return acr_tls__hostname_ip_pattern_match(host, pattern)
+    else:
+        return acr_tls__hostname_dns_pattern_match(host, pattern)
+
+# Match an endpoint against typed SAN dNSName and iPAddress lists per RFC 6125 section 6.4.4.
+# local
+def acr_tls__x509_endpoint_match(host: str, san_dns: list[str], san_ips: list[str], common_name: str, san_present: bool) -> bool:
+    if al_truthy(acr_tls__hostname_ip_literal(host)):
+        return acr_tls__hostname_ip_any_match(host, san_ips)
+    elif al_truthy(san_present):
+        return acr_tls__hostname_dns_any_match(host, san_dns)
+    else:
+        return acr_tls__hostname_dns_pattern_match(host, common_name)
+
 # Match a host against SAN identities, falling back to CN only when SAN is absent.
 def acr_tls__acr_tls_hostname_match(host: str, san_names: list[str], common_name: str, san_present: bool) -> bool:
-    if al_truthy(san_present):
-        return acr_tls__hostname_any_match(host, san_names)
+    if al_truthy(acr_tls__hostname_ip_literal(host)):
+        return (acr_tls__hostname_ip_any_match(host, san_names) if al_truthy(san_present) else None)
+    elif al_truthy(san_present):
+        return acr_tls__hostname_dns_any_match(host, san_names)
     else:
-        return acr_tls__hostname_pattern_match(host, common_name)
+        return acr_tls__hostname_dns_pattern_match(host, common_name)
 
-# Match a host against any presented SAN identity.
+# Match a DNS host against any presented dNSName SAN identity.
 # local
-def acr_tls__hostname_any_match(host: str, names: list[str]) -> bool:
+def acr_tls__hostname_dns_any_match(host: str, names: list[str]) -> bool:
     return (
         al_or(
-            acr_tls__hostname_pattern_match(host, head(names)),
-            lambda: acr_tls__hostname_any_match(host, tail(names))
+            acr_tls__hostname_dns_pattern_match(host, head(names)),
+            lambda: acr_tls__hostname_dns_any_match(host, tail(names))
+        )
+        if (not (names is None))
+        else None
+    )
+
+# Match an IP literal against any presented iPAddress SAN identity.
+# local
+def acr_tls__hostname_ip_any_match(host: str, names: list[str]) -> bool:
+    return (
+        al_or(
+            acr_tls__hostname_ip_pattern_match(host, head(names)),
+            lambda: acr_tls__hostname_ip_any_match(host, tail(names))
         )
         if (not (names is None))
         else None
@@ -2939,12 +2982,15 @@ class AcrTls__X509PublicKey:
 # Parsed extension state accumulated while walking an Extensions sequence.
 @dataclass(frozen=True)
 class AcrTls__X509Extensions:
-    san_names: list[str]
+    san_dns_names: list[str]
+    san_ip_names: list[str]
     san_present: bool
     is_ca: bool
     path_len: int
     key_usage_present: bool
     key_cert_sign: bool
+    digital_signature: bool
+    eku_server_auth: bool
 
 # Parsed certificate fields required by path and endpoint validation.
 @dataclass(frozen=True)
@@ -2958,12 +3004,15 @@ class AcrTls__X509Certificate:
     not_before: int
     not_after: int
     common_name: str
-    san_names: list[str]
+    san_dns_names: list[str]
+    san_ip_names: list[str]
     san_present: bool
     is_ca: bool
     path_len: int
     key_usage_present: bool
     key_cert_sign: bool
+    digital_signature: bool
+    eku_server_auth: bool
     public_key: AcrTls__X509PublicKey
 
 # Compare an OID value against its compact DER value octets.
@@ -3025,6 +3074,7 @@ def acr_tls__x509_parse_spki(buf: str, spki: list[int]) -> AcrTls__X509PublicKey
         (bits is None) or
         (not al_num_eq(nth(0, alg), 48)) or
         (not al_num_eq(nth(0, bits), 3)) or
+        (nth(2, bits) <= nth(1, bits)) or
         (not al_num_eq(al_at(buf, nth(1, bits)), 0)) or
         (not al_num_eq(nth(3, bits), nth(2, spki)))):
         return None
@@ -3077,13 +3127,12 @@ def acr_tls__x509_parse_rsa_key(wire: str) -> AcrTls__X509PublicKey | None:
             n_len = al_wrap((nth(2, nt) - n_start_2))
             if ((e is None) or
                 (not al_num_eq(nth(0, nt), 2)) or
-                al_num_eq(nth(1, nt), nth(2, nt)) or
-                (not al_num_eq(al_at(wire, nth(1, nt)), 0)) or
-                (not al_num_eq((al_at(wire, n_start_2) & 128), 128)) or
-                al_num_eq(al_wrap((nth(2, nt) - nth(1, nt))), 1) or
-                al_num_eq((al_at(wire, al_wrap((nth(1, nt) + 1))) & 128), 0) or
                 (n_len < 256) or
                 (n_len > 512) or
+                (al_wrap((nth(2, nt) - nth(1, nt))) <= 1) or
+                (not al_num_eq(al_at(wire, nth(1, nt)), 0)) or
+                (not al_num_eq((al_at(wire, n_start_2) & 128), 128)) or
+                al_num_eq((al_at(wire, al_wrap((nth(1, nt) + 1))) & 128), 0) or
                 (e <= 1) or
                 al_num_eq((e & 1), 0)):
                 return None
@@ -3208,35 +3257,73 @@ def acr_tls__x509_name_cn(buf: str, name: list[int], off: int) -> str:
                 else:
                     return acr_tls__x509_name_cn(buf, name, nth(3, setv))
 
-# Default extension state: SANs, SAN-presence, CA, pathLen, KU-presence and keyCertSign.
+# Default extension state: DNS/IP SANs, SAN-presence, CA, pathLen, KU, keyCertSign, digitalSignature, EKU.
 # local
 def acr_tls__x509_extension_defaults() -> AcrTls__X509Extensions:
-    return acr_tls__make_x509extensions(None, None, None, -1, None, None)
+    return acr_tls__make_x509extensions(None, None, None, None, -1, None, None, None, True)
 
-# Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER.
+# Decode dNSName and IPv4/IPv6 iPAddress GeneralNames into typed lists, or nil on malformed SAN DER.
 # local
-def acr_tls__x509_san_loop(buf: str, off: int, end: int, acc: list[str]) -> tuple[bool, list[str]] | None:
+def acr_tls__x509_san_loop(buf: str, off: int, end: int, dns_acc: list[str], ip_acc: list[str]) -> tuple[list[str], list[str]] | None:
     if al_num_eq(off, end):
-        return cons(True, reverse(acc))
+        return cons(reverse(dns_acc), reverse(ip_acc))
     else:
         name = acr_tls__der_read_tlv(buf, off, end)
         if (name is None):
             return None
         elif al_num_eq(nth(0, name), 130):
-            return acr_tls__x509_san_loop(buf, nth(3, name), end, cons(al_sub(buf, nth(1, name), nth(2, name)), acc))
+            return acr_tls__x509_san_loop(buf, nth(3, name), end, cons(al_sub(buf, nth(1, name), nth(2, name)), dns_acc), ip_acc)
         elif al_num_eq(nth(0, name), 135):
             n = al_wrap((nth(2, name) - nth(1, name)))
             if al_num_eq(n, 4):
-                return acr_tls__x509_san_loop(buf, nth(3, name), end, cons(
+                return acr_tls__x509_san_loop(buf, nth(3, name), end, dns_acc, cons(
                     (str(al_at(buf, nth(1, name))) + "." + str(al_at(buf, al_wrap((nth(1, name) + 1)))) + "." + str(al_at(buf, al_wrap((nth(1, name) + 2)))) + "." + str(al_at(buf, al_wrap((nth(1, name) + 3))))),
-                    acc
+                    ip_acc
                 ))
             elif al_num_eq(n, 16):
-                return acr_tls__x509_san_loop(buf, nth(3, name), end, cons(acr_tls__format_ipv6_hex(al_sub(buf, nth(1, name), nth(2, name)), 0, None), acc))
+                return acr_tls__x509_san_loop(buf, nth(3, name), end, dns_acc, cons(acr_tls__format_ipv6_hex(al_sub(buf, nth(1, name), nth(2, name)), 0, None), ip_acc))
             else:
                 return None
         else:
-            return acr_tls__x509_san_loop(buf, nth(3, name), end, acc)
+            return acr_tls__x509_san_loop(buf, nth(3, name), end, dns_acc, ip_acc)
+
+# Validate X.690 DER OID value octets: non-empty, terminated, no leading 0x80 subidentifier padding.
+# local
+def acr_tls__der_oid_valid_loop(buf: str, off: int, end: int, at_start: bool) -> bool:
+    if (off >= end):
+        return at_start
+    else:
+        b = al_at(buf, off)
+        if (al_truthy(at_start) and al_num_eq(b, 128)):
+            return None
+        elif (b >= 128):
+            return acr_tls__der_oid_valid_loop(buf, al_wrap((off + 1)), end, None)
+        else:
+            return acr_tls__der_oid_valid_loop(buf, al_wrap((off + 1)), end, True)
+
+# Validate all EKU OID TLVs in a SEQUENCE and return (cons t has-server-auth), or nil on malformed DER.
+# local
+def acr_tls__x509_eku_walk(buf: str, off: int, end: int, found: bool) -> tuple[bool, bool] | None:
+    if (off >= end):
+        return cons(True, found)
+    else:
+        tlv = acr_tls__der_read_tlv(buf, off, end)
+        if ((tlv is None) or
+            (not al_num_eq(nth(0, tlv), 6)) or
+            (nth(1, tlv) >= nth(2, tlv)) or
+            (not al_truthy(acr_tls__der_oid_valid_loop(buf, nth(1, tlv), nth(2, tlv), True)))):
+            return None
+        else:
+            ov = al_sub(buf, nth(1, tlv), nth(2, tlv))
+            hit = (
+                found
+                if al_truthy(found)
+                else (
+                    al_equal(ov, (bytes_byte(43) + bytes_byte(6) + bytes_byte(1) + bytes_byte(5) + bytes_byte(5) + bytes_byte(7) + bytes_byte(3) + bytes_byte(1))) or
+                    al_equal(ov, (bytes_byte(85) + bytes_byte(29) + bytes_byte(37) + bytes_byte(0)))
+                )
+            )
+            return acr_tls__x509_eku_walk(buf, nth(3, tlv), end, hit)
 
 # Apply one recognized X.509 extension to the path-validation state.
 # local
@@ -3259,35 +3346,75 @@ def acr_tls__x509_apply_extension(buf: str, ext: list[int], state: AcrTls__X509E
             if ((seq is None) or (not al_num_eq(nth(0, seq), 48)) or (not al_num_eq(nth(3, seq), inner_end))):
                 return None
             else:
-                parsed = acr_tls__x509_san_loop(buf, nth(1, seq), nth(2, seq), None)
+                parsed = acr_tls__x509_san_loop(buf, nth(1, seq), nth(2, seq), None, None)
                 if (parsed is None):
                     return None
                 else:
                     return acr_tls__make_x509extensions(
+                        head(parsed),
                         tail(parsed),
                         True,
                         acr_tls__x509extensions_is_ca(state),
                         acr_tls__x509extensions_path_len(state),
                         acr_tls__x509extensions_key_usage_present(state),
-                        acr_tls__x509extensions_key_cert_sign(state)
+                        acr_tls__x509extensions_key_cert_sign(state),
+                        acr_tls__x509extensions_digital_signature(state),
+                        acr_tls__x509extensions_eku_server_auth(state)
                     )
         elif al_equal(ov, (bytes_byte(85) + bytes_byte(29) + bytes_byte(19))):
             return acr_tls__x509_parse_basic_constraints(buf, inner_start, inner_end, state)
+        elif al_equal(ov, (bytes_byte(85) + bytes_byte(29) + bytes_byte(30))):
+            return None
         elif al_equal(ov, (bytes_byte(85) + bytes_byte(29) + bytes_byte(15))):
             bits = acr_tls__der_read_tlv(buf, inner_start, inner_end)
             if ((bits is None) or
                 (not al_num_eq(nth(0, bits), 3)) or
+                (not al_num_eq(nth(3, bits), inner_end)) or
                 (al_wrap((nth(2, bits) - nth(1, bits))) < 2)):
                 return None
             else:
-                return acr_tls__make_x509extensions(
-                    acr_tls__x509extensions_san_names(state),
-                    acr_tls__x509extensions_san_present(state),
-                    acr_tls__x509extensions_is_ca(state),
-                    acr_tls__x509extensions_path_len(state),
-                    True,
-                    al_bool((not al_num_eq((al_at(buf, al_wrap((nth(1, bits) + 1))) & 4), 0)))
-                )
+                unused = al_at(buf, nth(1, bits))
+                last = al_at(buf, al_wrap((nth(2, bits) - 1)))
+                b0 = al_at(buf, al_wrap((nth(1, bits) + 1)))
+                if ((unused > 7) or
+                    (not al_num_eq((last & al_wrap((al_wrap((1 << (unused & 63))) - 1))), 0)) or
+                    al_num_eq((last & al_wrap((1 << (unused & 63)))), 0)):
+                    return None
+                else:
+                    return acr_tls__make_x509extensions(
+                        acr_tls__x509extensions_san_dns_names(state),
+                        acr_tls__x509extensions_san_ip_names(state),
+                        acr_tls__x509extensions_san_present(state),
+                        acr_tls__x509extensions_is_ca(state),
+                        acr_tls__x509extensions_path_len(state),
+                        True,
+                        al_bool((not al_num_eq((b0 & 4), 0))),
+                        al_bool((not al_num_eq((b0 & 128), 0))),
+                        acr_tls__x509extensions_eku_server_auth(state)
+                    )
+        elif al_equal(ov, (bytes_byte(85) + bytes_byte(29) + bytes_byte(37))):
+            seq = acr_tls__der_read_tlv(buf, inner_start, inner_end)
+            if ((seq is None) or
+                (not al_num_eq(nth(0, seq), 48)) or
+                (not al_num_eq(nth(3, seq), inner_end)) or
+                (nth(1, seq) >= nth(2, seq))):
+                return None
+            else:
+                ek = acr_tls__x509_eku_walk(buf, nth(1, seq), nth(2, seq), None)
+                if (ek is None):
+                    return None
+                else:
+                    return acr_tls__make_x509extensions(
+                        acr_tls__x509extensions_san_dns_names(state),
+                        acr_tls__x509extensions_san_ip_names(state),
+                        acr_tls__x509extensions_san_present(state),
+                        acr_tls__x509extensions_is_ca(state),
+                        acr_tls__x509extensions_path_len(state),
+                        acr_tls__x509extensions_key_usage_present(state),
+                        acr_tls__x509extensions_key_cert_sign(state),
+                        acr_tls__x509extensions_digital_signature(state),
+                        tail(ek)
+                    )
         elif al_truthy(critical):
             return None
         else:
@@ -3323,12 +3450,15 @@ def acr_tls__x509_parse_basic_constraints(buf: str, start: int, end: int, state:
             return None
         else:
             return acr_tls__make_x509extensions(
-                acr_tls__x509extensions_san_names(state),
+                acr_tls__x509extensions_san_dns_names(state),
+                acr_tls__x509extensions_san_ip_names(state),
                 acr_tls__x509extensions_san_present(state),
                 ca,
                 (-1 if (pt is None) else al_int(pv)),
                 acr_tls__x509extensions_key_usage_present(state),
-                acr_tls__x509extensions_key_cert_sign(state)
+                acr_tls__x509extensions_key_cert_sign(state),
+                acr_tls__x509extensions_digital_signature(state),
+                acr_tls__x509extensions_eku_server_auth(state)
             )
 
 # Walk the Extensions SEQUENCE and reject duplicates.
@@ -3391,6 +3521,7 @@ def acr_tls__x509_parse_certificate(der: str) -> AcrTls__X509Certificate | None:
             (not al_num_eq(nth(0, tbs), 48)) or
             (not al_num_eq(nth(0, outer_alg), 48)) or
             (not al_num_eq(nth(0, sigbits), 3)) or
+            (nth(2, sigbits) <= nth(1, sigbits)) or
             (not al_num_eq(nth(3, sigbits), nth(2, cert))) or
             (not al_num_eq(al_at(der, nth(1, sigbits)), 0))):
             return None
@@ -3444,12 +3575,15 @@ def acr_tls__x509_parse_certificate(der: str) -> AcrTls__X509Certificate | None:
                         nb_sec,
                         na_sec,
                         acr_tls__x509_name_cn(der, subject, nth(1, subject)),
-                        acr_tls__x509extensions_san_names(ext),
+                        acr_tls__x509extensions_san_dns_names(ext),
+                        acr_tls__x509extensions_san_ip_names(ext),
                         acr_tls__x509extensions_san_present(ext),
                         acr_tls__x509extensions_is_ca(ext),
                         acr_tls__x509extensions_path_len(ext),
                         acr_tls__x509extensions_key_usage_present(ext),
                         acr_tls__x509extensions_key_cert_sign(ext),
+                        acr_tls__x509extensions_digital_signature(ext),
+                        acr_tls__x509extensions_eku_server_auth(ext),
                         key
                     )
 
@@ -3617,7 +3751,8 @@ def acr_tls__x509_try_roots(cert: AcrTls__X509Certificate, roots: list[AcrTls__X
 def acr_tls__x509_try_intermediates(cert: AcrTls__X509Certificate, cands: list[AcrTls__X509Certificate], all_inter: list[AcrTls__X509Certificate], roots: list[AcrTls__X509Certificate], now: int, ca_below: int, depth: int) -> bool:
     if (cands is None):
         return None
-    elif (al_truthy(acr_tls__x509_issuer_signs_cert(cert, head(cands), now, ca_below)) and
+    elif (al_truthy(acr_tls__x509certificate_eku_server_auth(head(cands))) and
+        al_truthy(acr_tls__x509_issuer_signs_cert(cert, head(cands), now, ca_below)) and
         al_truthy(acr_tls__x509_validate_path_loop(head(cands), all_inter, roots, now, al_wrap((ca_below + 1)), al_wrap((depth + 1))))):
         return True
     else:
@@ -3634,7 +3769,20 @@ def acr_tls__x509_validate_path_loop(cert: AcrTls__X509Certificate, intermediate
             lambda: acr_tls__x509_try_intermediates(cert, intermediates, intermediates, roots, now, ca_below, depth)
         )
 
-# Validate endpoint identity, validity and its path to one PEM trust anchor.
+# Require leaf digitalSignature when keyUsage is present and EKU serverAuth when EKU is present.
+# local
+def acr_tls__x509_leaf_usage_ok(cert: AcrTls__X509Certificate) -> bool:
+    return (
+        acr_tls__x509certificate_eku_server_auth(cert)
+        if al_truthy((
+            True
+            if (not al_truthy(acr_tls__x509certificate_key_usage_present(cert)))
+            else acr_tls__x509certificate_digital_signature(cert)
+        ))
+        else None
+    )
+
+# Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor.
 # local
 def acr_tls__x509_validate_chain(chain: list[AcrTls__X509Certificate], roots: list[AcrTls__X509Certificate], hostname: str, now: int) -> bool:
     return (
@@ -3645,8 +3793,12 @@ def acr_tls__x509_validate_chain(chain: list[AcrTls__X509Certificate], roots: li
                         (
                             (
                                 (
-                                    acr_tls__x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0)
-                                    if al_truthy(acr_tls__acr_tls_hostname_match(hostname, acr_tls__x509certificate_san_names(leaf), acr_tls__x509certificate_common_name(leaf), acr_tls__x509certificate_san_present(leaf)))
+                                    (
+                                        acr_tls__x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0)
+                                        if al_truthy(acr_tls__x509_endpoint_match(hostname, acr_tls__x509certificate_san_dns_names(leaf), acr_tls__x509certificate_san_ip_names(leaf), acr_tls__x509certificate_common_name(leaf), acr_tls__x509certificate_san_present(leaf)))
+                                        else None
+                                    )
+                                    if al_truthy(acr_tls__x509_leaf_usage_ok(leaf))
                                     else None
                                 )
                                 if (now <= acr_tls__x509certificate_not_after(leaf))

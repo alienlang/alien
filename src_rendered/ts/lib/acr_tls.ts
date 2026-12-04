@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 285 fns, 6 structs | 46 effectful]
+// [Alien pure view (ts) | 292 fns, 6 structs | 46 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -360,26 +360,18 @@ export namespace acr_tls {
     );
   }
 
-  /** Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names. */
+  /** Match one RFC 6125 DNS identity (exact or single left-most wildcard), rejecting IP literals and NULs. */
   // local
-  function hostnamePatternMatch(host: string, pattern: string): boolean {
+  function hostnameDnsPatternMatch(host: string, pattern: string): boolean {
     if (((al_len(host) === 0n) ||
       (al_len(pattern) === 0n) ||
       (bytesFindByte(host, 0n, 0n) >= 0n) ||
-      (bytesFindByte(pattern, 0n, 0n) >= 0n))) {
+      (bytesFindByte(pattern, 0n, 0n) >= 0n) ||
+      al_truthy(hostnameIpLiteral(host)) ||
+      al_truthy(hostnameIpLiteral(pattern)))) {
       return null;
-    } else if ((!(parseIpv6Bytes(host) === null))) {
-      const hb = parseIpv6Bytes(host);
-      const pb = parseIpv6Bytes(pattern);
-      return (al_bool((!(hb === null))) && (al_bool((!(pb === null))) && al_equal(hb, pb)));
-    } else if ((!(parseIpv4Bytes(host) === null))) {
-      const hb = parseIpv4Bytes(host);
-      const pb = parseIpv4Bytes(pattern);
-      return (al_bool((!(hb === null))) && (al_bool((!(pb === null))) && al_equal(hb, pb)));
     } else if ((!((al_len(pattern) > 2n) && (al_at(pattern, 0n) === 42n) && (al_at(pattern, 1n) === 46n)))) {
       return dnsEqual(host, pattern);
-    } else if (al_truthy(hostnameIpLiteral(host))) {
-      return null;
     } else {
       const suffix = al_sub(pattern, 1n, al_len(pattern));
       const dot2 = bytesFindByte(suffix, 1n, 46n);
@@ -400,21 +392,76 @@ export namespace acr_tls {
     }
   }
 
-  /** Match a host against SAN identities, falling back to CN only when SAN is absent. */
-  export function acrTlsHostnameMatch(host: string, sanNames: readonly string[], commonName: string, sanPresent: boolean): boolean {
-    if (al_truthy(sanPresent)) {
-      return hostnameAnyMatch(host, sanNames);
+  /** Match one IPv4 or IPv6 literal against a presented iPAddress SAN string. */
+  // local
+  function hostnameIpPatternMatch(host: string, pattern: string): boolean {
+    if (((al_len(host) === 0n) ||
+      (al_len(pattern) === 0n) ||
+      (bytesFindByte(host, 0n, 0n) >= 0n) ||
+      (bytesFindByte(pattern, 0n, 0n) >= 0n))) {
+      return null;
+    } else if ((!(parseIpv6Bytes(host) === null))) {
+      const hb = parseIpv6Bytes(host);
+      const pb = parseIpv6Bytes(pattern);
+      return (al_bool((!(hb === null))) && (al_bool((!(pb === null))) && al_equal(hb, pb)));
+    } else if ((!(parseIpv4Bytes(host) === null))) {
+      const hb = parseIpv4Bytes(host);
+      const pb = parseIpv4Bytes(pattern);
+      return (al_bool((!(hb === null))) && (al_bool((!(pb === null))) && al_equal(hb, pb)));
     } else {
-      return hostnamePatternMatch(host, commonName);
+      return null;
     }
   }
 
-  /** Match a host against any presented SAN identity. */
+  /** Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names. */
   // local
-  function hostnameAnyMatch(host: string, names: readonly string[]): boolean {
+  function hostnamePatternMatch(host: string, pattern: string): boolean {
+    if (al_truthy(hostnameIpLiteral(host))) {
+      return hostnameIpPatternMatch(host, pattern);
+    } else {
+      return hostnameDnsPatternMatch(host, pattern);
+    }
+  }
+
+  /** Match an endpoint against typed SAN dNSName and iPAddress lists per RFC 6125 section 6.4.4. */
+  // local
+  function x509EndpointMatch(host: string, sanDns: readonly string[], sanIps: readonly string[], commonName: string, sanPresent: boolean): boolean {
+    if (al_truthy(hostnameIpLiteral(host))) {
+      return hostnameIpAnyMatch(host, sanIps);
+    } else if (al_truthy(sanPresent)) {
+      return hostnameDnsAnyMatch(host, sanDns);
+    } else {
+      return hostnameDnsPatternMatch(host, commonName);
+    }
+  }
+
+  /** Match a host against SAN identities, falling back to CN only when SAN is absent. */
+  export function acrTlsHostnameMatch(host: string, sanNames: readonly string[], commonName: string, sanPresent: boolean): boolean {
+    if (al_truthy(hostnameIpLiteral(host))) {
+      return (al_truthy(sanPresent) ? hostnameIpAnyMatch(host, sanNames) : null);
+    } else if (al_truthy(sanPresent)) {
+      return hostnameDnsAnyMatch(host, sanNames);
+    } else {
+      return hostnameDnsPatternMatch(host, commonName);
+    }
+  }
+
+  /** Match a DNS host against any presented dNSName SAN identity. */
+  // local
+  function hostnameDnsAnyMatch(host: string, names: readonly string[]): boolean {
     return (
       (!(names === null))
-        ? al_or(hostnamePatternMatch(host, head(names)), () => hostnameAnyMatch(host, tail(names)))
+        ? al_or(hostnameDnsPatternMatch(host, head(names)), () => hostnameDnsAnyMatch(host, tail(names)))
+        : null
+    );
+  }
+
+  /** Match an IP literal against any presented iPAddress SAN identity. */
+  // local
+  function hostnameIpAnyMatch(host: string, names: readonly string[]): boolean {
+    return (
+      (!(names === null))
+        ? al_or(hostnameIpPatternMatch(host, head(names)), () => hostnameIpAnyMatch(host, tail(names)))
         : null
     );
   }
@@ -3298,12 +3345,15 @@ export namespace acr_tls {
 
   /** Parsed extension state accumulated while walking an Extensions sequence. */
   export interface X509Extensions {
-    readonly sanNames: readonly string[];
+    readonly sanDnsNames: readonly string[];
+    readonly sanIpNames: readonly string[];
     readonly sanPresent: boolean;
     readonly isCa: boolean;
     readonly pathLen: bigint;
     readonly keyUsagePresent: boolean;
     readonly keyCertSign: boolean;
+    readonly digitalSignature: boolean;
+    readonly ekuServerAuth: boolean;
   }
 
   /** Parsed certificate fields required by path and endpoint validation. */
@@ -3317,12 +3367,15 @@ export namespace acr_tls {
     readonly notBefore: bigint;
     readonly notAfter: bigint;
     readonly commonName: string;
-    readonly sanNames: readonly string[];
+    readonly sanDnsNames: readonly string[];
+    readonly sanIpNames: readonly string[];
     readonly sanPresent: boolean;
     readonly isCa: boolean;
     readonly pathLen: bigint;
     readonly keyUsagePresent: boolean;
     readonly keyCertSign: boolean;
+    readonly digitalSignature: boolean;
+    readonly ekuServerAuth: boolean;
     readonly publicKey: X509PublicKey;
   }
 
@@ -3391,6 +3444,7 @@ export namespace acr_tls {
       (bits === null) ||
       (!(nth(0n, alg) === 48n)) ||
       (!(nth(0n, bits) === 3n)) ||
+      (nth(2n, bits) <= nth(1n, bits)) ||
       (!(al_at(buf, nth(1n, bits)) === 0n)) ||
       (!(nth(3n, bits) === nth(2n, spki))))) {
       return null;
@@ -3443,13 +3497,12 @@ export namespace acr_tls {
         const nLen = al_wrap((nth(2n, nt) - nStart_2));
         if (((e === null) ||
           (!(nth(0n, nt) === 2n)) ||
-          (nth(1n, nt) === nth(2n, nt)) ||
-          (!(al_at(wire, nth(1n, nt)) === 0n)) ||
-          (!((al_at(wire, nStart_2) & 128n) === 128n)) ||
-          (al_wrap((nth(2n, nt) - nth(1n, nt))) === 1n) ||
-          ((al_at(wire, al_wrap((nth(1n, nt) + 1n))) & 128n) === 0n) ||
           (nLen < 256n) ||
           (nLen > 512n) ||
+          (al_wrap((nth(2n, nt) - nth(1n, nt))) <= 1n) ||
+          (!(al_at(wire, nth(1n, nt)) === 0n)) ||
+          (!((al_at(wire, nStart_2) & 128n) === 128n)) ||
+          ((al_at(wire, al_wrap((nth(1n, nt) + 1n))) & 128n) === 0n) ||
           (e <= 1n) ||
           ((e & 1n) === 0n))) {
           return null;
@@ -3598,37 +3651,81 @@ export namespace acr_tls {
     }
   }
 
-  /** Default extension state: SANs, SAN-presence, CA, pathLen, KU-presence and keyCertSign. */
+  /** Default extension state: DNS/IP SANs, SAN-presence, CA, pathLen, KU, keyCertSign, digitalSignature, EKU. */
   // local
   function x509ExtensionDefaults(): X509Extensions {
-    return makeX509extensions(null, null, null, -1n, null, null);
+    return makeX509extensions(null, null, null, null, -1n, null, null, null, true);
   }
 
-  /** Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER. */
+  /** Decode dNSName and IPv4/IPv6 iPAddress GeneralNames into typed lists, or nil on malformed SAN DER. */
   // local
-  function x509SanLoop(buf: string, off: bigint, end: bigint, acc: readonly string[]): [boolean, readonly string[]] | null {
+  function x509SanLoop(buf: string, off: bigint, end: bigint, dnsAcc: readonly string[], ipAcc: readonly string[]): [readonly string[], readonly string[]] | null {
     if ((off === end)) {
-      return cons(true, reverse(acc));
+      return cons(reverse(dnsAcc), reverse(ipAcc));
     } else {
       const name = derReadTlv(buf, off, end);
       if ((name === null)) {
         return null;
       } else if ((nth(0n, name) === 130n)) {
-        return x509SanLoop(buf, nth(3n, name), end, cons(al_sub(buf, nth(1n, name), nth(2n, name)), acc));
+        return x509SanLoop(buf, nth(3n, name), end, cons(al_sub(buf, nth(1n, name), nth(2n, name)), dnsAcc), ipAcc);
       } else if ((nth(0n, name) === 135n)) {
         const n = al_wrap((nth(2n, name) - nth(1n, name)));
         if ((n === 4n)) {
-          return x509SanLoop(buf, nth(3n, name), end, cons(
+          return x509SanLoop(buf, nth(3n, name), end, dnsAcc, cons(
             (String(al_at(buf, nth(1n, name))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 1n)))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 2n)))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 3n))))),
-            acc
+            ipAcc
           ));
         } else if ((n === 16n)) {
-          return x509SanLoop(buf, nth(3n, name), end, cons(formatIpv6Hex(al_sub(buf, nth(1n, name), nth(2n, name)), 0n, null), acc));
+          return x509SanLoop(buf, nth(3n, name), end, dnsAcc, cons(formatIpv6Hex(al_sub(buf, nth(1n, name), nth(2n, name)), 0n, null), ipAcc));
         } else {
           return null;
         }
       } else {
-        return x509SanLoop(buf, nth(3n, name), end, acc);
+        return x509SanLoop(buf, nth(3n, name), end, dnsAcc, ipAcc);
+      }
+    }
+  }
+
+  /** Validate X.690 DER OID value octets: non-empty, terminated, no leading 0x80 subidentifier padding. */
+  // local
+  function derOidValidLoop(buf: string, off: bigint, end: bigint, atStart: boolean): boolean {
+    if ((off >= end)) {
+      return atStart;
+    } else {
+      const b = al_at(buf, off);
+      if ((al_truthy(atStart) && (b === 128n))) {
+        return null;
+      } else if ((b >= 128n)) {
+        return derOidValidLoop(buf, al_wrap((off + 1n)), end, null);
+      } else {
+        return derOidValidLoop(buf, al_wrap((off + 1n)), end, true);
+      }
+    }
+  }
+
+  /** Validate all EKU OID TLVs in a SEQUENCE and return (cons t has-server-auth), or nil on malformed DER. */
+  // local
+  function x509EkuWalk(buf: string, off: bigint, end: bigint, found: boolean): [boolean, boolean] | null {
+    if ((off >= end)) {
+      return cons(true, found);
+    } else {
+      const tlv = derReadTlv(buf, off, end);
+      if (((tlv === null) ||
+        (!(nth(0n, tlv) === 6n)) ||
+        (nth(1n, tlv) >= nth(2n, tlv)) ||
+        (!(al_truthy(derOidValidLoop(buf, nth(1n, tlv), nth(2n, tlv), true)))))) {
+        return null;
+      } else {
+        const ov = al_sub(buf, nth(1n, tlv), nth(2n, tlv));
+        const hit = (
+          al_truthy(found)
+            ? found
+            : (
+              al_equal(ov, (bytesByte(43n) + bytesByte(6n) + bytesByte(1n) + bytesByte(5n) + bytesByte(5n) + bytesByte(7n) + bytesByte(3n) + bytesByte(1n))) ||
+              al_equal(ov, (bytesByte(85n) + bytesByte(29n) + bytesByte(37n) + bytesByte(0n)))
+            )
+        );
+        return x509EkuWalk(buf, nth(3n, tlv), end, hit);
       }
     }
   }
@@ -3654,37 +3751,80 @@ export namespace acr_tls {
         if (((seq === null) || (!(nth(0n, seq) === 48n)) || (!(nth(3n, seq) === innerEnd)))) {
           return null;
         } else {
-          const parsed = x509SanLoop(buf, nth(1n, seq), nth(2n, seq), null);
+          const parsed = x509SanLoop(buf, nth(1n, seq), nth(2n, seq), null, null);
           if ((parsed === null)) {
             return null;
           } else {
             return makeX509extensions(
+              head(parsed),
               tail(parsed),
               true,
               x509extensionsIsCa(state),
               x509extensionsPathLen(state),
               x509extensionsKeyUsagePresent(state),
-              x509extensionsKeyCertSign(state)
+              x509extensionsKeyCertSign(state),
+              x509extensionsDigitalSignature(state),
+              x509extensionsEkuServerAuth(state)
             );
           }
         }
       } else if (al_equal(ov, (bytesByte(85n) + bytesByte(29n) + bytesByte(19n)))) {
         return x509ParseBasicConstraints(buf, innerStart, innerEnd, state);
+      } else if (al_equal(ov, (bytesByte(85n) + bytesByte(29n) + bytesByte(30n)))) {
+        return null;
       } else if (al_equal(ov, (bytesByte(85n) + bytesByte(29n) + bytesByte(15n)))) {
         const bits = derReadTlv(buf, innerStart, innerEnd);
         if (((bits === null) ||
           (!(nth(0n, bits) === 3n)) ||
+          (!(nth(3n, bits) === innerEnd)) ||
           (al_wrap((nth(2n, bits) - nth(1n, bits))) < 2n))) {
           return null;
         } else {
-          return makeX509extensions(
-            x509extensionsSanNames(state),
-            x509extensionsSanPresent(state),
-            x509extensionsIsCa(state),
-            x509extensionsPathLen(state),
-            true,
-            al_bool((!((al_at(buf, al_wrap((nth(1n, bits) + 1n))) & 4n) === 0n)))
-          );
+          const unused = al_at(buf, nth(1n, bits));
+          const last = al_at(buf, al_wrap((nth(2n, bits) - 1n)));
+          const b0 = al_at(buf, al_wrap((nth(1n, bits) + 1n)));
+          if (((unused > 7n) ||
+            (!((last & al_wrap((al_wrap((1n << (unused & 63n))) - 1n))) === 0n)) ||
+            ((last & al_wrap((1n << (unused & 63n)))) === 0n))) {
+            return null;
+          } else {
+            return makeX509extensions(
+              x509extensionsSanDnsNames(state),
+              x509extensionsSanIpNames(state),
+              x509extensionsSanPresent(state),
+              x509extensionsIsCa(state),
+              x509extensionsPathLen(state),
+              true,
+              al_bool((!((b0 & 4n) === 0n))),
+              al_bool((!((b0 & 128n) === 0n))),
+              x509extensionsEkuServerAuth(state)
+            );
+          }
+        }
+      } else if (al_equal(ov, (bytesByte(85n) + bytesByte(29n) + bytesByte(37n)))) {
+        const seq = derReadTlv(buf, innerStart, innerEnd);
+        if (((seq === null) ||
+          (!(nth(0n, seq) === 48n)) ||
+          (!(nth(3n, seq) === innerEnd)) ||
+          (nth(1n, seq) >= nth(2n, seq)))) {
+          return null;
+        } else {
+          const ek = x509EkuWalk(buf, nth(1n, seq), nth(2n, seq), null);
+          if ((ek === null)) {
+            return null;
+          } else {
+            return makeX509extensions(
+              x509extensionsSanDnsNames(state),
+              x509extensionsSanIpNames(state),
+              x509extensionsSanPresent(state),
+              x509extensionsIsCa(state),
+              x509extensionsPathLen(state),
+              x509extensionsKeyUsagePresent(state),
+              x509extensionsKeyCertSign(state),
+              x509extensionsDigitalSignature(state),
+              tail(ek)
+            );
+          }
         }
       } else if (al_truthy(critical)) {
         return null;
@@ -3719,12 +3859,15 @@ export namespace acr_tls {
         return null;
       } else {
         return makeX509extensions(
-          x509extensionsSanNames(state),
+          x509extensionsSanDnsNames(state),
+          x509extensionsSanIpNames(state),
           x509extensionsSanPresent(state),
           ca,
           ((pt === null) ? -1n : al_int(pv)),
           x509extensionsKeyUsagePresent(state),
-          x509extensionsKeyCertSign(state)
+          x509extensionsKeyCertSign(state),
+          x509extensionsDigitalSignature(state),
+          x509extensionsEkuServerAuth(state)
         );
       }
     }
@@ -3796,6 +3939,7 @@ export namespace acr_tls {
         (!(nth(0n, tbs) === 48n)) ||
         (!(nth(0n, outerAlg) === 48n)) ||
         (!(nth(0n, sigbits) === 3n)) ||
+        (nth(2n, sigbits) <= nth(1n, sigbits)) ||
         (!(nth(3n, sigbits) === nth(2n, cert))) ||
         (!(al_at(der, nth(1n, sigbits)) === 0n)))) {
         return null;
@@ -3849,12 +3993,15 @@ export namespace acr_tls {
               nbSec,
               naSec,
               x509NameCn(der, subject, nth(1n, subject)),
-              x509extensionsSanNames(ext),
+              x509extensionsSanDnsNames(ext),
+              x509extensionsSanIpNames(ext),
               x509extensionsSanPresent(ext),
               x509extensionsIsCa(ext),
               x509extensionsPathLen(ext),
               x509extensionsKeyUsagePresent(ext),
               x509extensionsKeyCertSign(ext),
+              x509extensionsDigitalSignature(ext),
+              x509extensionsEkuServerAuth(ext),
               key
             );
           }
@@ -4043,7 +4190,8 @@ export namespace acr_tls {
   function x509TryIntermediates(cert: X509Certificate, cands: readonly X509Certificate[], allInter: readonly X509Certificate[], roots: readonly X509Certificate[], now: bigint, caBelow: bigint, depth: bigint): boolean {
     if ((cands === null)) {
       return null;
-    } else if ((al_truthy(x509IssuerSignsCert(cert, head(cands), now, caBelow)) &&
+    } else if ((al_truthy(x509certificateEkuServerAuth(head(cands))) &&
+      al_truthy(x509IssuerSignsCert(cert, head(cands), now, caBelow)) &&
       al_truthy(x509ValidatePathLoop(head(cands), allInter, roots, now, al_wrap((caBelow + 1n)), al_wrap((depth + 1n)))))) {
       return true;
     } else {
@@ -4064,7 +4212,21 @@ export namespace acr_tls {
     }
   }
 
-  /** Validate endpoint identity, validity and its path to one PEM trust anchor. */
+  /** Require leaf digitalSignature when keyUsage is present and EKU serverAuth when EKU is present. */
+  // local
+  function x509LeafUsageOk(cert: X509Certificate): boolean {
+    return (
+      al_truthy((
+        (!al_truthy(x509certificateKeyUsagePresent(cert)))
+          ? true
+          : x509certificateDigitalSignature(cert)
+      ))
+        ? x509certificateEkuServerAuth(cert)
+        : null
+    );
+  }
+
+  /** Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor. */
   // local
   function x509ValidateChain(chain: readonly X509Certificate[], roots: readonly X509Certificate[], hostname: string, now: bigint): boolean {
     return (
@@ -4080,8 +4242,12 @@ export namespace acr_tls {
                       ? (
                         (now <= x509certificateNotAfter(leaf))
                           ? (
-                            al_truthy(acrTlsHostnameMatch(hostname, x509certificateSanNames(leaf), x509certificateCommonName(leaf), x509certificateSanPresent(leaf)))
-                              ? x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n)
+                            al_truthy(x509LeafUsageOk(leaf))
+                              ? (
+                                al_truthy(x509EndpointMatch(hostname, x509certificateSanDnsNames(leaf), x509certificateSanIpNames(leaf), x509certificateCommonName(leaf), x509certificateSanPresent(leaf)))
+                                  ? x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n)
+                                  : null
+                              )
                               : null
                           )
                           : null

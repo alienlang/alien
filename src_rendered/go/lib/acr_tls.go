@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 285 fns, 6 structs | 46 effectful]
+// [Alien pure view (go) | 292 fns, 6 structs | 46 effectful]
 // effects: spawn=2
 package acr_tls
 
@@ -459,26 +459,18 @@ func hostnameIpLiteral(s string) bool {
 		(!(parseIpv6Bytes(s) == nil)))
 }
 
-// Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
+// Match one RFC 6125 DNS identity (exact or single left-most wildcard), rejecting IP literals and NULs.
 // local
-func hostnamePatternMatch(host string, pattern string) bool {
+func hostnameDnsPatternMatch(host string, pattern string) bool {
 	if ((alLen(host) == 0) ||
 		(alLen(pattern) == 0) ||
 		(bytesFindByte(host, 0, 0) >= 0) ||
-		(bytesFindByte(pattern, 0, 0) >= 0)) {
+		(bytesFindByte(pattern, 0, 0) >= 0) ||
+		alTruthy(hostnameIpLiteral(host)) ||
+		alTruthy(hostnameIpLiteral(pattern))) {
 		return nil
-	} else if (!(parseIpv6Bytes(host) == nil)) {
-		hb := parseIpv6Bytes(host)
-		pb := parseIpv6Bytes(pattern)
-		return ((!(hb == nil)) && (!(pb == nil)) && alEqual(hb, pb))
-	} else if (!(parseIpv4Bytes(host) == nil)) {
-		hb := parseIpv4Bytes(host)
-		pb := parseIpv4Bytes(pattern)
-		return ((!(hb == nil)) && (!(pb == nil)) && alEqual(hb, pb))
 	} else if (!((alLen(pattern) > 2) && (alAt(pattern, 0) == 42) && (alAt(pattern, 1) == 46))) {
 		return dnsEqual(host, pattern)
-	} else if alTruthy(hostnameIpLiteral(host)) {
-		return nil
 	} else {
 		suffix := alSub(pattern, 1, alLen(pattern))
 		dot2 := bytesFindByte(suffix, 1, 46)
@@ -502,25 +494,86 @@ func hostnamePatternMatch(host string, pattern string) bool {
 	}
 }
 
-// Match a host against SAN identities, falling back to CN only when SAN is absent.
-func acrTlsHostnameMatch(host string, sanNames []string, commonName string, sanPresent bool) bool {
-	if alTruthy(sanPresent) {
-		return hostnameAnyMatch(host, sanNames)
+// Match one IPv4 or IPv6 literal against a presented iPAddress SAN string.
+// local
+func hostnameIpPatternMatch(host string, pattern string) bool {
+	if ((alLen(host) == 0) ||
+		(alLen(pattern) == 0) ||
+		(bytesFindByte(host, 0, 0) >= 0) ||
+		(bytesFindByte(pattern, 0, 0) >= 0)) {
+		return nil
+	} else if (!(parseIpv6Bytes(host) == nil)) {
+		hb := parseIpv6Bytes(host)
+		pb := parseIpv6Bytes(pattern)
+		return ((!(hb == nil)) && (!(pb == nil)) && alEqual(hb, pb))
+	} else if (!(parseIpv4Bytes(host) == nil)) {
+		hb := parseIpv4Bytes(host)
+		pb := parseIpv4Bytes(pattern)
+		return ((!(hb == nil)) && (!(pb == nil)) && alEqual(hb, pb))
 	} else {
-		return hostnamePatternMatch(host, commonName)
+		return nil
 	}
 }
 
-// Match a host against any presented SAN identity.
+// Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
 // local
-func hostnameAnyMatch(host string, names []string) bool {
+func hostnamePatternMatch(host string, pattern string) bool {
+	if alTruthy(hostnameIpLiteral(host)) {
+		return hostnameIpPatternMatch(host, pattern)
+	} else {
+		return hostnameDnsPatternMatch(host, pattern)
+	}
+}
+
+// Match an endpoint against typed SAN dNSName and iPAddress lists per RFC 6125 section 6.4.4.
+// local
+func x509EndpointMatch(host string, sanDns []string, sanIps []string, commonName string, sanPresent bool) bool {
+	if alTruthy(hostnameIpLiteral(host)) {
+		return hostnameIpAnyMatch(host, sanIps)
+	} else if alTruthy(sanPresent) {
+		return hostnameDnsAnyMatch(host, sanDns)
+	} else {
+		return hostnameDnsPatternMatch(host, commonName)
+	}
+}
+
+// Match a host against SAN identities, falling back to CN only when SAN is absent.
+func acrTlsHostnameMatch(host string, sanNames []string, commonName string, sanPresent bool) bool {
+	if alTruthy(hostnameIpLiteral(host)) {
+		return alAnd(sanPresent, func() any { return hostnameIpAnyMatch(host, sanNames) })
+	} else if alTruthy(sanPresent) {
+		return hostnameDnsAnyMatch(host, sanNames)
+	} else {
+		return hostnameDnsPatternMatch(host, commonName)
+	}
+}
+
+// Match a DNS host against any presented dNSName SAN identity.
+// local
+func hostnameDnsAnyMatch(host string, names []string) bool {
 	return alAnd(
 		(!(names == nil)),
 		func() any {
 			return alOr(
-				hostnamePatternMatch(host, alHead(names)),
+				hostnameDnsPatternMatch(host, alHead(names)),
 				func() any {
-					return hostnameAnyMatch(host, alTail(names))
+					return hostnameDnsAnyMatch(host, alTail(names))
+				},
+			)
+		},
+	)
+}
+
+// Match an IP literal against any presented iPAddress SAN identity.
+// local
+func hostnameIpAnyMatch(host string, names []string) bool {
+	return alAnd(
+		(!(names == nil)),
+		func() any {
+			return alOr(
+				hostnameIpPatternMatch(host, alHead(names)),
+				func() any {
+					return hostnameIpAnyMatch(host, alTail(names))
 				},
 			)
 		},
@@ -3552,16 +3605,19 @@ func makeX509publickey(kind AlSym, key string, exponent int64) X509PublicKey {
 
 // Parsed extension state accumulated while walking an Extensions sequence.
 type X509Extensions struct {
-	SanNames []string
+	SanDnsNames []string
+	SanIpNames []string
 	SanPresent bool
 	IsCa bool
 	PathLen int64
 	KeyUsagePresent bool
 	KeyCertSign bool
+	DigitalSignature bool
+	EkuServerAuth bool
 }
 
-func makeX509extensions(sanNames []string, sanPresent bool, isCa bool, pathLen int64, keyUsagePresent bool, keyCertSign bool) X509Extensions {
-	return X509Extensions{SanNames: sanNames, SanPresent: sanPresent, IsCa: isCa, PathLen: pathLen, KeyUsagePresent: keyUsagePresent, KeyCertSign: keyCertSign}
+func makeX509extensions(sanDnsNames []string, sanIpNames []string, sanPresent bool, isCa bool, pathLen int64, keyUsagePresent bool, keyCertSign bool, digitalSignature bool, ekuServerAuth bool) X509Extensions {
+	return X509Extensions{SanDnsNames: sanDnsNames, SanIpNames: sanIpNames, SanPresent: sanPresent, IsCa: isCa, PathLen: pathLen, KeyUsagePresent: keyUsagePresent, KeyCertSign: keyCertSign, DigitalSignature: digitalSignature, EkuServerAuth: ekuServerAuth}
 }
 
 // Parsed certificate fields required by path and endpoint validation.
@@ -3575,17 +3631,20 @@ type X509Certificate struct {
 	NotBefore int64
 	NotAfter int64
 	CommonName string
-	SanNames []string
+	SanDnsNames []string
+	SanIpNames []string
 	SanPresent bool
 	IsCa bool
 	PathLen int64
 	KeyUsagePresent bool
 	KeyCertSign bool
+	DigitalSignature bool
+	EkuServerAuth bool
 	PublicKey X509PublicKey
 }
 
-func makeX509certificate(der string, tbs string, sigAlg AlSym, signature string, issuer string, subject string, notBefore int64, notAfter int64, commonName string, sanNames []string, sanPresent bool, isCa bool, pathLen int64, keyUsagePresent bool, keyCertSign bool, publicKey X509PublicKey) X509Certificate {
-	return X509Certificate{Der: der, Tbs: tbs, SigAlg: sigAlg, Signature: signature, Issuer: issuer, Subject: subject, NotBefore: notBefore, NotAfter: notAfter, CommonName: commonName, SanNames: sanNames, SanPresent: sanPresent, IsCa: isCa, PathLen: pathLen, KeyUsagePresent: keyUsagePresent, KeyCertSign: keyCertSign, PublicKey: publicKey}
+func makeX509certificate(der string, tbs string, sigAlg AlSym, signature string, issuer string, subject string, notBefore int64, notAfter int64, commonName string, sanDnsNames []string, sanIpNames []string, sanPresent bool, isCa bool, pathLen int64, keyUsagePresent bool, keyCertSign bool, digitalSignature bool, ekuServerAuth bool, publicKey X509PublicKey) X509Certificate {
+	return X509Certificate{Der: der, Tbs: tbs, SigAlg: sigAlg, Signature: signature, Issuer: issuer, Subject: subject, NotBefore: notBefore, NotAfter: notAfter, CommonName: commonName, SanDnsNames: sanDnsNames, SanIpNames: sanIpNames, SanPresent: sanPresent, IsCa: isCa, PathLen: pathLen, KeyUsagePresent: keyUsagePresent, KeyCertSign: keyCertSign, DigitalSignature: digitalSignature, EkuServerAuth: ekuServerAuth, PublicKey: publicKey}
 }
 
 // Compare an OID value against its compact DER value octets.
@@ -3653,6 +3712,7 @@ func x509ParseSpki(buf string, spki []int64) *X509PublicKey {
 		(bits == nil) ||
 		(!(nth(0, alg) == 48)) ||
 		(!(nth(0, bits) == 3)) ||
+		(nth(2, bits) <= nth(1, bits)) ||
 		(!(alAt(buf, nth(1, bits)) == 0)) ||
 		(!(nth(3, bits) == nth(2, spki)))) {
 		return nil
@@ -3709,13 +3769,12 @@ func x509ParseRsaKey(wire string) *X509PublicKey {
 			nLen := alWrap((nth(2, nt) - nStart_2))
 			if ((e == nil) ||
 				(!(nth(0, nt) == 2)) ||
-				(nth(1, nt) == nth(2, nt)) ||
-				(!(alAt(wire, nth(1, nt)) == 0)) ||
-				(!((alAt(wire, nStart_2) & 128) == 128)) ||
-				(alWrap((nth(2, nt) - nth(1, nt))) == 1) ||
-				((alAt(wire, alWrap((nth(1, nt) + 1))) & 128) == 0) ||
 				(nLen < 256) ||
 				(nLen > 512) ||
+				(alWrap((nth(2, nt) - nth(1, nt))) <= 1) ||
+				(!(alAt(wire, nth(1, nt)) == 0)) ||
+				(!((alAt(wire, nStart_2) & 128) == 128)) ||
+				((alAt(wire, alWrap((nth(1, nt) + 1))) & 128) == 0) ||
 				(e <= 1) ||
 				((e & 1) == 0)) {
 				return nil
@@ -3880,23 +3939,29 @@ func x509NameCn(buf string, name []int64, off int64) string {
 	}
 }
 
-// Default extension state: SANs, SAN-presence, CA, pathLen, KU-presence and keyCertSign.
+// Default extension state: DNS/IP SANs, SAN-presence, CA, pathLen, KU, keyCertSign, digitalSignature, EKU.
 // local
 func x509ExtensionDefaults() X509Extensions {
-	return makeX509extensions(nil, nil, nil, -1, nil, nil)
+	return makeX509extensions(nil, nil, nil, nil, -1, nil, nil, nil, true)
 }
 
-// Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER.
+// Decode dNSName and IPv4/IPv6 iPAddress GeneralNames into typed lists, or nil on malformed SAN DER.
 // local
-func x509SanLoop(buf string, off int64, end int64, acc []string) *struct{ Head bool; Tail []string } {
+func x509SanLoop(buf string, off int64, end int64, dnsAcc []string, ipAcc []string) *struct{ Head []string; Tail []string } {
 	if (off == end) {
-		return alCons(true, reverse(acc))
+		return alCons(reverse(dnsAcc), reverse(ipAcc))
 	} else {
 		name := derReadTlv(buf, off, end)
 		if (name == nil) {
 			return nil
 		} else if (nth(0, name) == 130) {
-			return x509SanLoop(buf, nth(3, name), end, alCons(alSub(buf, nth(1, name), nth(2, name)), acc))
+			return x509SanLoop(
+				buf,
+				nth(3, name),
+				end,
+				alCons(alSub(buf, nth(1, name), nth(2, name)), dnsAcc),
+				ipAcc,
+			)
 		} else if (nth(0, name) == 135) {
 			n := alWrap((nth(2, name) - nth(1, name)))
 			if (n == 4) {
@@ -3904,20 +3969,65 @@ func x509SanLoop(buf string, off int64, end int64, acc []string) *struct{ Head b
 					buf,
 					nth(3, name),
 					end,
-					alCons(alCat(alStr(alAt(buf, nth(1, name))), ".", alStr(alAt(buf, alWrap((nth(1, name) + 1)))), ".", alStr(alAt(buf, alWrap((nth(1, name) + 2)))), ".", alStr(alAt(buf, alWrap((nth(1, name) + 3))))), acc),
+					dnsAcc,
+					alCons(alCat(alStr(alAt(buf, nth(1, name))), ".", alStr(alAt(buf, alWrap((nth(1, name) + 1)))), ".", alStr(alAt(buf, alWrap((nth(1, name) + 2)))), ".", alStr(alAt(buf, alWrap((nth(1, name) + 3))))), ipAcc),
 				)
 			} else if (n == 16) {
 				return x509SanLoop(
 					buf,
 					nth(3, name),
 					end,
-					alCons(formatIpv6Hex(alSub(buf, nth(1, name), nth(2, name)), 0, nil), acc),
+					dnsAcc,
+					alCons(formatIpv6Hex(alSub(buf, nth(1, name), nth(2, name)), 0, nil), ipAcc),
 				)
 			} else {
 				return nil
 			}
 		} else {
-			return x509SanLoop(buf, nth(3, name), end, acc)
+			return x509SanLoop(buf, nth(3, name), end, dnsAcc, ipAcc)
+		}
+	}
+}
+
+// Validate X.690 DER OID value octets: non-empty, terminated, no leading 0x80 subidentifier padding.
+// local
+func derOidValidLoop(buf string, off int64, end int64, atStart bool) bool {
+	if (off >= end) {
+		return atStart
+	} else {
+		b := alAt(buf, off)
+		if (alTruthy(atStart) && (b == 128)) {
+			return nil
+		} else if (b >= 128) {
+			return derOidValidLoop(buf, alWrap((off + 1)), end, nil)
+		} else {
+			return derOidValidLoop(buf, alWrap((off + 1)), end, true)
+		}
+	}
+}
+
+// Validate all EKU OID TLVs in a SEQUENCE and return (cons t has-server-auth), or nil on malformed DER.
+// local
+func x509EkuWalk(buf string, off int64, end int64, found bool) *struct{ Head bool; Tail bool } {
+	if (off >= end) {
+		return alCons(true, found)
+	} else {
+		tlv := derReadTlv(buf, off, end)
+		if ((tlv == nil) ||
+			(!(nth(0, tlv) == 6)) ||
+			(nth(1, tlv) >= nth(2, tlv)) ||
+			(!(alTruthy(derOidValidLoop(buf, nth(1, tlv), nth(2, tlv), true))))) {
+			return nil
+		} else {
+			ov := alSub(buf, nth(1, tlv), nth(2, tlv))
+			hit := alOr(
+				found,
+				func() any {
+					return (alEqual(ov, alCat(bytesByte(43), bytesByte(6), bytesByte(1), bytesByte(5), bytesByte(5), bytesByte(7), bytesByte(3), bytesByte(1))) ||
+						alEqual(ov, alCat(bytesByte(85), bytesByte(29), bytesByte(37), bytesByte(0))))
+				},
+			)
+			return x509EkuWalk(buf, nth(3, tlv), end, hit)
 		}
 	}
 }
@@ -3940,35 +4050,80 @@ func x509ApplyExtension(buf string, ext []int64, state X509Extensions) *X509Exte
 			if ((seq == nil) || (!(nth(0, seq) == 48)) || (!(nth(3, seq) == innerEnd))) {
 				return nil
 			} else {
-				parsed := x509SanLoop(buf, nth(1, seq), nth(2, seq), nil)
+				parsed := x509SanLoop(buf, nth(1, seq), nth(2, seq), nil, nil)
 				if (parsed == nil) {
 					return nil
 				} else {
 					return makeX509extensions(
+						alHead(parsed),
 						alTail(parsed),
 						true,
 						x509extensionsIsCa(state),
 						x509extensionsPathLen(state),
 						x509extensionsKeyUsagePresent(state),
 						x509extensionsKeyCertSign(state),
+						x509extensionsDigitalSignature(state),
+						x509extensionsEkuServerAuth(state),
 					)
 				}
 			}
 		} else if alEqual(ov, alCat(bytesByte(85), bytesByte(29), bytesByte(19))) {
 			return x509ParseBasicConstraints(buf, innerStart, innerEnd, state)
+		} else if alEqual(ov, alCat(bytesByte(85), bytesByte(29), bytesByte(30))) {
+			return nil
 		} else if alEqual(ov, alCat(bytesByte(85), bytesByte(29), bytesByte(15))) {
 			bits := derReadTlv(buf, innerStart, innerEnd)
-			if ((bits == nil) || (!(nth(0, bits) == 3)) || (alWrap((nth(2, bits) - nth(1, bits))) < 2)) {
+			if ((bits == nil) ||
+				(!(nth(0, bits) == 3)) ||
+				(!(nth(3, bits) == innerEnd)) ||
+				(alWrap((nth(2, bits) - nth(1, bits))) < 2)) {
 				return nil
 			} else {
-				return makeX509extensions(
-					x509extensionsSanNames(state),
-					x509extensionsSanPresent(state),
-					x509extensionsIsCa(state),
-					x509extensionsPathLen(state),
-					true,
-					(!((alAt(buf, alWrap((nth(1, bits) + 1))) & 4) == 0)),
-				)
+				unused := alAt(buf, nth(1, bits))
+				last := alAt(buf, alWrap((nth(2, bits) - 1)))
+				b0 := alAt(buf, alWrap((nth(1, bits) + 1)))
+				if ((unused > 7) ||
+					(!((last & alWrap((alWrap(alShl(1, unused)) - 1))) == 0)) ||
+					((last & alWrap(alShl(1, unused))) == 0)) {
+					return nil
+				} else {
+					return makeX509extensions(
+						x509extensionsSanDnsNames(state),
+						x509extensionsSanIpNames(state),
+						x509extensionsSanPresent(state),
+						x509extensionsIsCa(state),
+						x509extensionsPathLen(state),
+						true,
+						(!((b0 & 4) == 0)),
+						(!((b0 & 128) == 0)),
+						x509extensionsEkuServerAuth(state),
+					)
+				}
+			}
+		} else if alEqual(ov, alCat(bytesByte(85), bytesByte(29), bytesByte(37))) {
+			seq := derReadTlv(buf, innerStart, innerEnd)
+			if ((seq == nil) ||
+				(!(nth(0, seq) == 48)) ||
+				(!(nth(3, seq) == innerEnd)) ||
+				(nth(1, seq) >= nth(2, seq))) {
+				return nil
+			} else {
+				ek := x509EkuWalk(buf, nth(1, seq), nth(2, seq), nil)
+				if (ek == nil) {
+					return nil
+				} else {
+					return makeX509extensions(
+						x509extensionsSanDnsNames(state),
+						x509extensionsSanIpNames(state),
+						x509extensionsSanPresent(state),
+						x509extensionsIsCa(state),
+						x509extensionsPathLen(state),
+						x509extensionsKeyUsagePresent(state),
+						x509extensionsKeyCertSign(state),
+						x509extensionsDigitalSignature(state),
+						alTail(ek),
+					)
+				}
 			}
 		} else if alTruthy(critical) {
 			return nil
@@ -3997,12 +4152,15 @@ func x509ParseBasicConstraints(buf string, start int64, end int64, state X509Ext
 			return nil
 		} else {
 			return makeX509extensions(
-				x509extensionsSanNames(state),
+				x509extensionsSanDnsNames(state),
+				x509extensionsSanIpNames(state),
 				x509extensionsSanPresent(state),
 				ca,
 				func() any { if (pt == nil) { return -1 }; return alInt(pv) }(),
 				x509extensionsKeyUsagePresent(state),
 				x509extensionsKeyCertSign(state),
+				x509extensionsDigitalSignature(state),
+				x509extensionsEkuServerAuth(state),
 			)
 		}
 	}
@@ -4074,6 +4232,7 @@ func x509ParseCertificate(der string) *X509Certificate {
 			(!(nth(0, tbs) == 48)) ||
 			(!(nth(0, outerAlg) == 48)) ||
 			(!(nth(0, sigbits) == 3)) ||
+			(nth(2, sigbits) <= nth(1, sigbits)) ||
 			(!(nth(3, sigbits) == nth(2, cert))) ||
 			(!(alAt(der, nth(1, sigbits)) == 0))) {
 			return nil
@@ -4127,12 +4286,15 @@ func x509ParseCertificate(der string) *X509Certificate {
 						nbSec,
 						naSec,
 						x509NameCn(der, subject, nth(1, subject)),
-						x509extensionsSanNames(ext),
+						x509extensionsSanDnsNames(ext),
+						x509extensionsSanIpNames(ext),
 						x509extensionsSanPresent(ext),
 						x509extensionsIsCa(ext),
 						x509extensionsPathLen(ext),
 						x509extensionsKeyUsagePresent(ext),
 						x509extensionsKeyCertSign(ext),
+						x509extensionsDigitalSignature(ext),
+						x509extensionsEkuServerAuth(ext),
 						key,
 					)
 				}
@@ -4326,7 +4488,8 @@ func x509TryRoots(cert X509Certificate, roots []X509Certificate, now int64, caBe
 func x509TryIntermediates(cert X509Certificate, cands []X509Certificate, allInter []X509Certificate, roots []X509Certificate, now int64, caBelow int64, depth int64) bool {
 	if (cands == nil) {
 		return nil
-	} else if (alTruthy(x509IssuerSignsCert(cert, alHead(cands), now, caBelow)) &&
+	} else if (alTruthy(x509certificateEkuServerAuth(alHead(cands))) &&
+		alTruthy(x509IssuerSignsCert(cert, alHead(cands), now, caBelow)) &&
 		alTruthy(x509ValidatePathLoop(
 			alHead(cands),
 			allInter,
@@ -4356,7 +4519,23 @@ func x509ValidatePathLoop(cert X509Certificate, intermediates []X509Certificate,
 	}
 }
 
-// Validate endpoint identity, validity and its path to one PEM trust anchor.
+// Require leaf digitalSignature when keyUsage is present and EKU serverAuth when EKU is present.
+// local
+func x509LeafUsageOk(cert X509Certificate) bool {
+	return alAnd(
+		alOr(
+			(!alTruthy(x509certificateKeyUsagePresent(cert))),
+			func() any {
+				return x509certificateDigitalSignature(cert)
+			},
+		),
+		func() any {
+			return x509certificateEkuServerAuth(cert)
+		},
+	)
+}
+
+// Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor.
 // local
 func x509ValidateChain(chain []X509Certificate, roots []X509Certificate, hostname string, now int64) bool {
 	return alAnd(
@@ -4377,14 +4556,20 @@ func x509ValidateChain(chain []X509Certificate, roots []X509Certificate, hostnam
 											(now <= x509certificateNotAfter(leaf)),
 											func() any {
 												return alAnd(
-													acrTlsHostnameMatch(
-														hostname,
-														x509certificateSanNames(leaf),
-														x509certificateCommonName(leaf),
-														x509certificateSanPresent(leaf),
-													),
+													x509LeafUsageOk(leaf),
 													func() any {
-														return x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0)
+														return alAnd(
+															x509EndpointMatch(
+																hostname,
+																x509certificateSanDnsNames(leaf),
+																x509certificateSanIpNames(leaf),
+																x509certificateCommonName(leaf),
+																x509certificateSanPresent(leaf),
+															),
+															func() any {
+																return x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0)
+															},
+														)
 													},
 												)
 											},
