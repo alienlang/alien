@@ -427,7 +427,7 @@
                   (if (eq (car ro) 'err)
                     ro
                     (let* ((opair (cdr ro))
-                           (final-sk (car opair))
+                           (final-sk (put (car opair) "__runtime:session-dir" (rt/rtsession-dir sess)))
                            (final-kids (reverse (cdr opair))))
                       (cons 'ok (make-compiledgraph plan final-sk final-kids))))))))))))
 
@@ -535,16 +535,16 @@
        (cons 'err "ml-exec-compiled!: input tensor count mismatch"))
       (t
        (let* ((sp (car specs))
-              (t (car ts))
+              (x (car ts))
               (exp-dt (car (cdr sp)))
               (exp-sh (car (cdr (cdr sp)))))
          (cond
-           ((not (eq (ten/tensor-dtype t) exp-dt))
+           ((not (eq (ten/tensor-dtype x) exp-dt))
             (cons 'err (cat "ml-exec-compiled!: input " (str idx) " dtype mismatch: expected "
-                            (str exp-dt) " got " (str (ten/tensor-dtype t)))))
-           ((not (equal (ten/tensor-shape t) exp-sh))
+                            (str exp-dt) " got " (str (ten/tensor-dtype x)))))
+           ((not (equal (ten/tensor-shape x) exp-sh))
             (cons 'err (cat "ml-exec-compiled!: input " (str idx) " shape mismatch: expected "
-                            (str exp-sh) " got " (str (ten/tensor-shape t)))))
+                            (str exp-sh) " got " (str (ten/tensor-shape x)))))
            (t (validate-inputs-loop (cdr specs) (cdr ts) (fx+ idx 1))))))))
 
   ;; Extracts rt-handle integers from donate-tensors list.
@@ -1658,7 +1658,10 @@
                           (donate-tensors (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
     (let* ((plan (compiledgraph-plan cg))
            (g (fu/fusedplan-graph plan))
-           (rv (validate-inputs-loop (gr/mlgraph-input-specs g) input-tensors 0)))
+           (owner (map-get-or (compiledgraph-step-kids cg) "__runtime:session-dir" ""))
+           (rv (if (equal owner (rt/rtsession-dir sess))
+                 (validate-inputs-loop (gr/mlgraph-input-specs g) input-tensors 0)
+                 (cons 'err "ml-exec-compiled!: graph was not compiled for this runtime session"))))
       (if (eq (car rv) 'err)
         rv
         (let ((rd (collect-donate-handles donate-tensors nil)))

@@ -94,19 +94,19 @@
     (and (ten/tensor-is-rt-p x) (ten/tensor-contiguous-p x) (fx= (ten/tensor-offset x) 0)
          (equal (ten/tensor-node x) '(const))))
 
-  ;; Ensures tensor t has a contiguous runtime handle, returning (ok . (handle . owned-p)).
-  (def- ensure-rt-handle! ((sess rt/RtSession) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+  ;; Ensures tensor x has a contiguous runtime handle, returning (ok . (handle . owned-p)).
+  (def- ensure-rt-handle! ((sess rt/RtSession) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
     (cond
-      ((full-rt-handle-p t)
-       (cons 'ok (cons (ten/tensor-rt-handle t) nil)))
-      ((ten/tensor-is-pure-p t)
-       (let* ((ct (if (ten/tensor-contiguous-p t) t (ten/t-contiguous t)))
+      ((full-rt-handle-p x)
+       (cons 'ok (cons (ten/tensor-rt-handle x) nil)))
+      ((ten/tensor-is-pure-p x)
+       (let* ((ct (if (ten/tensor-contiguous-p x) x (ten/t-contiguous x)))
               (r (ex/ml-upload-tensor! sess ct)))
          (if (eq (car r) 'err)
            r
            (cons 'ok (cons (ten/tensor-rt-handle (cdr r)) t)))))
       (t
-       (let* ((r (ex/ml-run! sess (list (ten/t-contiguous t)) nil)))
+       (let* ((r (ex/ml-run! sess (list (ten/t-contiguous x)) nil)))
          (if (eq (car r) 'err)
            r
            (let ((rt-t (car (cdr r))))
@@ -1044,37 +1044,39 @@
   (def- rebuild-tree-from-leaves ((tree any) (leaves (list ten/Tensor))) -> any
     (car (rebuild-tree-step tree leaves)))
 
-  ;; Clips replicated and TP-sharded gradients by global L2 norm without double-counting replicated norms.
+  ;; Rejects invalid limits before collectives and clips without double-counting replicated norms.
   (def tp-clip-grad-norm! ((tp-pg DistGroup) (seq i64) (rep-grads any)
                            (sharded-grads any) (max-norm f64)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((sess (distgroup-sess tp-pg))
-           (rep-r (sum-sq-leaves! sess (ag/tree-leaves rep-grads) 0.0)))
-      (if (eq (car rep-r) 'err)
-        rep-r
-        (let* ((rep-sq (cdr rep-r))
-               (sh-r (sum-sq-leaves! sess (ag/tree-leaves sharded-grads) 0.0)))
-          (if (eq (car sh-r) 'err)
-            sh-r
-            (let* ((sh-sq-local (cdr sh-r))
-                   (sh-t (ten/tensor-from-f64-list '(1) (list sh-sq-local)))
-                   (ar (dist-all-reduce! tp-pg seq sh-t 'sum)))
-              (if (eq (car ar) 'err)
-                ar
-                (let* ((sh-sum-t (car (cdr ar)))
-                       (seq1 (cdr (cdr ar)))
-                       (sh-sum-r (tensor-to-scalar-f64! sess sh-sum-t))
-                       (_d53 (free-tensor! sess sh-sum-t)))
-                  (if (eq (car sh-sum-r) 'err)
-                    sh-sum-r
-                    (let* ((total-norm (f64sqrt (f64+ rep-sq (cdr sh-sum-r))))
-                           (scale (if (f64> total-norm max-norm)
-                                    (f64/ max-norm (f64+ total-norm 1e-12))
-                                    1.0))
-                           (cr-r (scale-tree-rt! sess rep-grads scale)))
-                      (if (eq (car cr-r) 'err)
-                        cr-r
-                        (let ((cs-r (scale-tree-rt! sess sharded-grads scale)))
-                          (if (eq (car cs-r) 'err)
-                            (let ((_d54 (free-tensor-list! sess (ag/tree-leaves (cdr cr-r)))))
-                              cs-r)
-                            (cons 'ok (list (cdr cr-r) (cdr cs-r) total-norm seq1))))))))))))))))
+    (if (or (num/f64-nan-p max-norm) (f64< max-norm 0.0))
+      (cons 'err "tp-clip-grad-norm!: max-norm must be non-negative")
+      (let* ((sess (distgroup-sess tp-pg))
+             (rep-r (sum-sq-leaves! sess (ag/tree-leaves rep-grads) 0.0)))
+        (if (eq (car rep-r) 'err)
+          rep-r
+          (let* ((rep-sq (cdr rep-r))
+                 (sh-r (sum-sq-leaves! sess (ag/tree-leaves sharded-grads) 0.0)))
+            (if (eq (car sh-r) 'err)
+              sh-r
+              (let* ((sh-sq-local (cdr sh-r))
+                     (sh-t (ten/tensor-from-f64-list '(1) (list sh-sq-local)))
+                     (ar (dist-all-reduce! tp-pg seq sh-t 'sum)))
+                (if (eq (car ar) 'err)
+                  ar
+                  (let* ((sh-sum-t (car (cdr ar)))
+                         (seq1 (cdr (cdr ar)))
+                         (sh-sum-r (tensor-to-scalar-f64! sess sh-sum-t))
+                         (_d53 (free-tensor! sess sh-sum-t)))
+                    (if (eq (car sh-sum-r) 'err)
+                      sh-sum-r
+                      (let* ((total-norm (f64sqrt (f64+ rep-sq (cdr sh-sum-r))))
+                             (scale (if (f64> total-norm max-norm)
+                                      (f64/ max-norm (f64+ total-norm 1e-12))
+                                      1.0))
+                             (cr-r (scale-tree-rt! sess rep-grads scale)))
+                        (if (eq (car cr-r) 'err)
+                          cr-r
+                          (let ((cs-r (scale-tree-rt! sess sharded-grads scale)))
+                            (if (eq (car cs-r) 'err)
+                              (let ((_d54 (free-tensor-list! sess (ag/tree-leaves (cdr cr-r)))))
+                                cs-r)
+                              (cons 'ok (list (cdr cr-r) (cdr cs-r) total-norm seq1)))))))))))))))))
