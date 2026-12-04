@@ -6934,6 +6934,43 @@ xa_air_rt_w2p_pool_routines() ->
                 ],
                 [
                     'if',
+                    [
+                        'and',
+                        ['==', sub, 104],
+                        ['==', [load, i64, ['i64->ptr', ['-', ['val->i64', comb], 4]], 8], ['sym-addr', "rt_b_add"]]
+                    ],
+                    [
+                        progn,
+                        [
+                            while,
+                            ['<', i, hi],
+                            [
+                                'let*',
+                                [
+                                    [el, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', xs], 5]], i, 8, 16]],
+                                    [mv, val, ['call-clo', map_fn, el]],
+                                    [aw, i64, ['val->i64', acc]],
+                                    [mw, i64, ['val->i64', mv]]
+                                ],
+                                [
+                                    'if',
+                                    ['==', ['and', ['or', aw, mw], 7], 0],
+                                    [
+                                        'let-mv',
+                                        [[sw, i64], [ov, b1]],
+                                        ['add-ovf', aw, mw],
+                                        ['if', ov, ['set!', acc, ['call-clo', comb, acc, mv]], ['set!', acc, ['i64->val', sw]]]
+                                    ],
+                                    ['set!', acc, ['call-clo', comb, acc, mv]]
+                                ]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ],
+                        [ret, acc]
+                    ]
+                ],
+                [
+                    'if',
                     ['==', sub, 104],
                     [
                         while,

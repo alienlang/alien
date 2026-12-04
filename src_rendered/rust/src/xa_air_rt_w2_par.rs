@@ -11312,6 +11312,68 @@ pub fn xa_air_rt_w2p_pool_routines() -> Val {
                 ],
                 vec![
                     sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("=="), sym("sub"), 104],
+                        vec![
+                            sym("=="),
+                            vec![
+                                sym("load"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("comb")], 4]],
+                                8
+                            ],
+                            vec![sym("sym-addr"), "rt_b_add"]
+                        ]
+                    ],
+                    vec![
+                        sym("progn"),
+                        vec![
+                            sym("while"),
+                            vec![sym("<"), sym("i"), sym("hi")],
+                            vec![
+                                sym("let*"),
+                                vec![
+                                    vec![
+                                        sym("el"),
+                                        sym("val"),
+                                        vec![
+                                            sym("loadx"),
+                                            sym("val"),
+                                            vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("xs")], 5]],
+                                            sym("i"),
+                                            8,
+                                            16
+                                        ]
+                                    ],
+                                    vec![sym("mv"), sym("val"), vec![sym("call-clo"), sym("map_fn"), sym("el")]],
+                                    vec![sym("aw"), sym("i64"), vec![sym("val->i64"), sym("acc")]],
+                                    vec![sym("mw"), sym("i64"), vec![sym("val->i64"), sym("mv")]]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), vec![sym("and"), vec![sym("or"), sym("aw"), sym("mw")], 7], 0],
+                                    vec![
+                                        sym("let-mv"),
+                                        vec![vec![sym("sw"), sym("i64")], vec![sym("ov"), sym("b1")]],
+                                        vec![sym("add-ovf"), sym("aw"), sym("mw")],
+                                        vec![
+                                            sym("if"),
+                                            sym("ov"),
+                                            vec![sym("set!"), sym("acc"), vec![sym("call-clo"), sym("comb"), sym("acc"), sym("mv")]],
+                                            vec![sym("set!"), sym("acc"), vec![sym("i64->val"), sym("sw")]]
+                                        ]
+                                    ],
+                                    vec![sym("set!"), sym("acc"), vec![sym("call-clo"), sym("comb"), sym("acc"), sym("mv")]]
+                                ]
+                            ],
+                            vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                        ],
+                        vec![sym("ret"), sym("acc")]
+                    ]
+                ],
+                vec![
+                    sym("if"),
                     vec![sym("=="), sym("sub"), 104],
                     vec![
                         sym("while"),
