@@ -687,23 +687,23 @@
 ;; whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
 (def- xa-acr-cfg-step-jtbl (op ins jst)
   (cond
-    ;; (15 reg lbl): lea-rip into reg; recognize xjtbl_* table base load.
+    ;; (15 reg lbl): lea-rip into reg; recognize xjtbl_* table base load and preserve its table label.
     ((fx= op 15)
      (let ((r (nth 1 ins))
            (lbl (nth 2 ins)))
-       (if (xa-acr-p-starts-with-p lbl "xjtbl_") (cons 'lea r) nil)))
+       (if (xa-acr-p-starts-with-p lbl "xjtbl_") (list 'lea r lbl) nil)))
     ;; (44 dst base idx): mov-rx64 loading target address from [base + idx*8].
     ((fx= op 44)
      (let ((dst (nth 1 ins))
            (base (nth 2 ins)))
-       (if (and (pairp jst) (eq (car jst) 'lea) (fx= (cdr jst) dst) (fx= (cdr jst) base))
-         (cons 'loaded dst)
+       (if (and (pairp jst) (eq (car jst) 'lea) (fx= (nth 1 jst) dst) (fx= (nth 1 jst) base))
+         (list 'loaded dst (nth 2 jst))
          nil)))
     ;; (2 dst 5 off): mov-rm restoring a temp register from [rbp + off] without clobbering jtbl reg.
     ((fx= op 2)
      (let ((dst (nth 1 ins))
            (base (nth 2 ins)))
-       (if (and (pairp jst) (eq (car jst) 'loaded) (fx= base 5) (not (fx= (cdr jst) dst)))
+       (if (and (pairp jst) (eq (car jst) 'loaded) (fx= base 5) (not (fx= (nth 1 jst) dst)))
          jst
          nil)))
     (t nil)))
@@ -766,8 +766,9 @@
         ;; Opcode 60 (jmp-r): either verified switch jump table or indirect external tail-jump.
         ((fx= op 60)
          (let* ((r (nth 1 ins))
-                (is-jtbl (and (pairp jst) (fx= (cdr jst) r)))
-                (blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil (if is-jtbl 'jtbl 'jmp-r) r nil lbls-rev)))
+                (is-jtbl (and (pairp jst) (eq (car jst) 'loaded) (fx= (nth 1 jst) r)))
+                (blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil (if is-jtbl 'jtbl 'jmp-r)
+                       (if is-jtbl (nth 2 jst) r) nil lbls-rev)))
            (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
         ;; Any other instruction.
         (t
@@ -809,8 +810,32 @@
 (def- xa-acr-cfg-add-succ (dst succs)
   (if (xa-air-v-in-list-p dst succs) succs (cons dst succs)))
 
+;; Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each xjtbl_* label
+;; to its list of target label strings for exact post-RA x86-64 jump-table CFG verification.
+(def xa-acr-extract-jtbls (cur stop-tail tgts acc)
+  (if (or (null cur) (eq cur stop-tail))
+    acc
+    (let* ((it (car cur))
+           (op (if (and (pairp it) (numberp (car it))) (car it) -1)))
+      (cond
+        ((and (fx= op 47) (pairp (cdr it)) (stringp (nth 1 it)))
+         (xa-acr-extract-jtbls (cdr cur) stop-tail (cons (nth 1 it) tgts) acc))
+        ((and (fx= op 0) (pairp (cdr it)) (stringp (nth 1 it)) (xa-acr-p-starts-with-p (nth 1 it) "xjtbl_"))
+         (xa-acr-extract-jtbls (cdr cur) stop-tail nil (xa-sb-put (nth 1 it) tgts acc)))
+        (t
+         (xa-acr-extract-jtbls (cdr cur) stop-tail nil acc))))))
+
+;; Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets.
+(def- xa-acr-cfg-resolve-jtbl-tgts (tgts lbl-map fn-name tlbl acc)
+  (if (null tgts)
+    (reverse acc)
+    (let ((hit (xa-sb-get (car tgts) lbl-map)))
+      (if (null hit)
+        (error (xa-cat4 "acr-cfg: jump table " tlbl " references unknown label in " fn-name))
+        (xa-acr-cfg-resolve-jtbl-tgts (cdr tgts) lbl-map fn-name tlbl (xa-acr-cfg-add-succ (cdr hit) acc))))))
+
 ;; Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
-(def- xa-acr-cfg-resolve (raw-vec i nb lbl-map fn-name ic-acc sc-acc ex-acc)
+(def- xa-acr-cfg-resolve (raw-vec i nb lbl-map jtbl-map fn-name ic-acc sc-acc ex-acc)
   (if (fx>= i nb)
     (list (xa-air-list-to-vec (reverse ic-acc))
           (xa-air-list-to-vec (reverse sc-acc))
@@ -834,16 +859,26 @@
                         (cons s0 nil))
                        (t (cons s0 targ)))))
                   ((eq tkind 'jtbl)
-                   ;; Wire exact local switch trampolines (xjta_..xjtd_); orphan coverage is checked below.
-                   (let* ((loc (xa-acr-cfg-scan-local-jtbl raw-vec next-bid nb nil))
-                          (tgts (if (not (null loc)) loc (xa-acr-cfg-all-jtbl-targets raw-vec 0 nb nil))))
-                     (if (null tgts)
-                       (error (cat "acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " fn-name))
-                       (cons tgts nil))))
+                   ;; Wire exact .data jump-table targets when jtbl-map is supplied, else local xjta_..xjtd_ fallback.
+                   (let ((jhit (if (null jtbl-map) nil (xa-sb-get targ jtbl-map))))
+                     (cond
+                       ((not (null jhit))
+                        (let ((tgts (xa-acr-cfg-resolve-jtbl-tgts (cdr jhit) lbl-map fn-name (str targ) nil)))
+                          (if (null tgts)
+                            (error (cat "acr-cfg: empty jump table " (cat (str targ) (cat " in " fn-name))))
+                            (cons tgts nil))))
+                       ((not (null jtbl-map))
+                        (error (xa-cat4 "acr-cfg: jump table " (str targ) " missing from .data metadata in " fn-name)))
+                       (t
+                        (let* ((loc (xa-acr-cfg-scan-local-jtbl raw-vec next-bid nb nil))
+                               (tgts (if (not (null loc)) loc (xa-acr-cfg-all-jtbl-targets raw-vec 0 nb nil))))
+                          (if (null tgts)
+                            (error (cat "acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " fn-name))
+                            (cons tgts nil)))))))
                   ((eq tkind 'jmp-r)
                    (cons nil (cat "jmp-r:" (str targ))))
                   (t (cons s0 nil)))))
-      (xa-acr-cfg-resolve raw-vec (fx+ i 1) nb lbl-map fn-name
+      (xa-acr-cfg-resolve raw-vec (fx+ i 1) nb lbl-map jtbl-map fn-name
         (cons icnt ic-acc) (cons (car res) sc-acc) (cons (cdr res) ex-acc)))))
 
 ;; Mark every target in succs as having at least one incoming CFG edge.
@@ -947,9 +982,9 @@
            (nbest (if (fx> du best) du best)))
       (xa-acr-cfg-longest-path (cdr rtopo) icnt-v succs-v (xa-sb-put u du dp) nbest))))
 
-;; Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
-;; external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
-(def xa-acr-verify-post-ra-cfg (fn-name ir-list)
+;; Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
+;; poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+(def xa-acr-verify-post-ra-cfg-opts (fn-name ir-list jtbl-map)
   (let ((insts (xa-norm-insts ir-list)))
     (if (null insts)
       (error (cat "acr-cfg: empty IR for " fn-name))
@@ -960,7 +995,7 @@
              (nb (len raw-vec)))
         (if (fx<= nb 0)
           (error (cat "acr-cfg: no machine blocks for " fn-name))
-          (let* ((rr (xa-acr-cfg-resolve raw-vec 0 nb lbl-map fn-name nil nil nil))
+          (let* ((rr (xa-acr-cfg-resolve raw-vec 0 nb lbl-map jtbl-map fn-name nil nil nil))
                  (icnt-v (nth 0 rr))
                  (succs-v (nth 1 rr))
                  (ext-v (nth 2 rr))
@@ -973,6 +1008,10 @@
             (if (fx> mx 100000)
               (error (xa-cat4 "acr-cfg: straight-line non-poll bound exceeded in " fn-name " max=" (str mx)))
               (cons t mx))))))))
+
+;; Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
+(def xa-acr-verify-post-ra-cfg (fn-name ir-list)
+  (xa-acr-verify-post-ra-cfg-opts fn-name ir-list nil))
 
 ;;; ============================================================================
 ;;; 6. Self-Test Suite (xa-acr-selftest-pass)
@@ -1056,12 +1095,14 @@
     (cons cnt max-np)
     (let* ((fn (car fns))
            (fname (xa-air-fn-name fn))
+           (old-data (xa-cmod-xcmdata cmod))
            (cr (xa-be-x64-compile-fn fn fn-lbl-map data-map cmod nil)))
       (if (xa-air-err-p cr)
         (error (xa-cat4 "acr-pass-selftest: x64 compile failed for " fname ": " (cdr cr)))
         (let* ((ir (nth 0 (cdr cr)))
                (ncmod (nth 1 (cdr cr)))
-               (vr (xa-acr-verify-post-ra-cfg fname ir)))
+               (jtbl-map (xa-acr-extract-jtbls (xa-cmod-xcmdata ncmod) old-data nil (map)))
+               (vr (xa-acr-verify-post-ra-cfg-opts fname ir jtbl-map)))
           (if (or (null (car vr)) (fx<= (cdr vr) 0))
             (error (cat "acr-pass-selftest: bad CFG verifier result for " fname))
             (xa-acr-st-compile-and-verify (cdr fns) fn-lbl-map data-map ncmod

@@ -49,6 +49,10 @@ pub fn xa_acr_rt_data_ir() -> Val {
                 quad_data(2000),
                 label("acr_stack_bytes"),
                 quad_data(262144),
+                label("acr_max_frame"),
+                quad_data(0),
+                label("acr_guard_bytes"),
+                quad_data(36864),
                 label("acr_max_live"),
                 quad_data(100000),
                 label("acr_max_mbox"),
@@ -102,6 +106,8 @@ pub fn xa_acr_rt_data_labels() -> Val {
         "acr_nworkers",
         "acr_slice_budget",
         "acr_stack_bytes",
+        "acr_max_frame",
+        "acr_guard_bytes",
         "acr_max_live",
         "acr_max_mbox",
         "acr_workers_ptr",
@@ -2691,9 +2697,23 @@ fn xa_acr_rt_sched_routines() -> Val {
                             ]
                         ],
                         vec![
+                            sym("mframe"),
+                            sym("i64"),
+                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_max_frame"]], 0]
+                        ],
+                        vec![
+                            sym("guard_bytes"),
+                            sym("i64"),
+                            vec![sym("+"), 266240, vec![sym("and"), vec![sym("+"), sym("mframe"), 4095], -4096]]
+                        ],
+                        vec![
                             sym("stk_bytes"),
                             sym("i64"),
-                            vec![sym("and"), vec![sym("+"), vec![sym("*"), sym("stk_kb"), 1024], 4095], -4096]
+                            vec![
+                                sym("+"),
+                                vec![sym("and"), vec![sym("+"), vec![sym("*"), sym("stk_kb"), 1024], 4095], -4096],
+                                sym("guard_bytes")
+                            ]
                         ],
                         vec![
                             sym("max_live"),
@@ -2807,6 +2827,13 @@ fn xa_acr_rt_sched_routines() -> Val {
                         vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_stack_bytes"]],
                         0,
                         sym("stk_bytes")
+                    ],
+                    vec![
+                        sym("store-rel"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_guard_bytes"]],
+                        0,
+                        sym("guard_bytes")
                     ],
                     vec![
                         sym("store-rel"),
@@ -4190,7 +4217,12 @@ fn xa_acr_rt_abi_routines() -> Val {
                                     vec![
                                         sym("guard_off"),
                                         sym("i64"),
-                                        vec![sym("if"), vec![sym(">="), sym("stk_bytes"), 131072], 32768, 12288]
+                                        vec![
+                                            sym("load-acq"),
+                                            sym("i64"),
+                                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_guard_bytes"]],
+                                            0
+                                        ]
                                     ],
                                     vec![sym("stk"), sym("i64"), 0],
                                     vec![sym("tc"), sym("i64"), 0],

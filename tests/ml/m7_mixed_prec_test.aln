@@ -791,6 +791,96 @@
                 (t (round-half dt (if (f64> a b) a b))))))
       (cons v (pure-half-reduce2 dt op (cdr xs) (cdr ys))))))
 
+;; Builds a mock CUDA launcher with one injected fault env var for TCP post-preflight abort testing.
+(def- build-mock-cuda-fault-launcher! ((tmpdir str) (name str) (rt-bin str) (cuda-so str) (fault-env str))
+  -> str (!fs !fs-ro !exec !try)
+  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
+         (bin-path (sh/path-join tmpdir name))
+         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
+                   "#include <stdlib.h>\n"
+                   "#include <unistd.h>\n"
+                   "int main(int argc, char **argv) {\n"
+                   "    (void)argc;\n"
+                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
+                   "    setenv(\"" fault-env "\", \"1\", 1);\n"
+                   "    argv[0] = \"" rt-bin "\";\n"
+                   "    execv(\"" rt-bin "\", argv);\n"
+                   "    return 127;\n"
+                   "}\n"))
+         (_wr (sh/write-atomic c-path src 384))
+         (res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
+    (assert-true (cat "build " name " failed: " (at res 2)) (fx= (at res 0) 0))
+    bin-path))
+
+;; Verifies that a post-preflight local fault aborts the TCP ring instead of leaving stale payload bytes.
+(def- check-tcp-post-preflight-abort! ((tmpdir str) (rt-bin str) (cuda-so str)
+                                      (name str) (fault-env str) (op sym)) -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((me (self))
+         (port (pick-free-port!))
+         (launcher (build-mock-cuda-fault-launcher! tmpdir name rt-bin cuda-so fault-env))
+         (_p0 (spawn
+                (lambda ()
+                  (let* ((rs (rt/rt-start launcher "cuda")))
+                    (if (eq (car rs) 'err)
+                      (send me (list 'r0-err (cdr rs)))
+                      (let* ((sess (cdr rs))
+                             (tr (xa-try
+                                   (lambda ()
+                                     (assert-ok "r0 dist-init"
+                                       (rt/rt-dist-init sess 0 0 2 "tcp" "127.0.0.1" port "m7_abort_tok" 4000))
+                                     (let* ((h (assert-ok "r0 fill" (rt/rt-fill sess 'f32 40 1.0)))
+                                            (r1 (if (eq op 'allgather)
+                                                  (rt/rt-dist-allgather sess 0 1 h)
+                                                  (rt/rt-dist-allreduce sess 0 1 "sum" h)))
+                                            (r2 (rt/rt-dist-barrier sess 0 2)))
+                                       (assert-ok "r0 free" (rt/rt-free sess h))
+                                       (assert-ok "r0 dist-destroy" (rt/rt-dist-destroy sess 0))
+                                       (list r1 r2)))))
+                             (_st (rt/rt-stop sess)))
+                        (if (eq (at tr 0) 'ok)
+                          (send me (list 'r0-ok (at tr 1)))
+                          (send me (list 'r0-err (str (at tr 1)))))))))
+                nil))
+         (_p1 (spawn
+                (lambda ()
+                  (let* ((rs (rt/rt-start rt-bin "cpu")))
+                    (if (eq (car rs) 'err)
+                      (send me (list 'r1-err (cdr rs)))
+                      (let* ((sess (cdr rs))
+                             (tr (xa-try
+                                   (lambda ()
+                                     (assert-ok "r1 dist-init"
+                                       (rt/rt-dist-init sess 0 1 2 "tcp" "127.0.0.1" port "m7_abort_tok" 4000))
+                                     (let* ((h (assert-ok "r1 fill" (rt/rt-fill sess 'f32 40 2.0)))
+                                            (r1 (if (eq op 'allgather)
+                                                  (rt/rt-dist-allgather sess 0 1 h)
+                                                  (rt/rt-dist-allreduce sess 0 1 "sum" h))))
+                                       (assert-ok "r1 free" (rt/rt-free sess h))
+                                       (assert-ok "r1 dist-destroy" (rt/rt-dist-destroy sess 0))
+                                       r1))))
+                             (_st (rt/rt-stop sess)))
+                        (if (eq (at tr 0) 'ok)
+                          (send me (list 'r1-ok (at tr 1)))
+                          (send me (list 'r1-err (str (at tr 1)))))))))
+                nil))
+         (a (recv))
+         (b (recv))
+         (m0 (if (or (eq (car a) 'r0-ok) (eq (car a) 'r0-err)) a b))
+         (m1 (if (or (eq (car a) 'r1-ok) (eq (car a) 'r1-err)) a b)))
+    (assert-eq (cat name " rank 0 ran cleanly") 'r0-ok (car m0))
+    (assert-eq (cat name " rank 1 ran cleanly") 'r1-ok (car m1))
+    (let* ((r0-pair (cadr m0))
+           (r0-first (nth 0 r0-pair))
+           (r0-next (nth 1 r0-pair))
+           (r1-res (cadr m1)))
+      (assert-true (cat name " rank 0 first collective failed") (eq (car r0-first) 'err))
+      (assert-true (cat name " rank 0 follow-up barrier sees ERR_DIST_GROUP_ABORTED: " (str r0-next))
+        (and (eq (car r0-next) 'err) (strx/contains (str (cdr r0-next)) "ERR_DIST_GROUP_ABORTED")))
+      (assert-true (cat name " rank 1 sees abort instead of silent success: " (str r1-res))
+        (and (eq (car r1-res) 'err) (strx/contains (str (cdr r1-res)) "ERR_DIST_GROUP_ABORTED"))))
+    t))
+
 ;; Runs Gate M7-5: 2-rank TCP and 2-rank mock-NCCL bf16/f16 allreduce parity.
 (def test-gate-m7-5-dist-half! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !actors !try)
   (print "[Gate M7-5] 2-rank TCP & mock-NCCL DT_BF16/DT_F16 allreduce parity...")
@@ -857,6 +947,11 @@
     (let ((log-txt (read-file nccl-log)))
       (assert-true "nccl log has bf16 allreduce (datatype=9)" (strx/contains log-txt "ncclAllReduce count=4 datatype=9 op=0"))
       (assert-true "nccl log has f16 allreduce (datatype=6)" (strx/contains log-txt "ncclAllReduce count=4 datatype=6 op=0"))))
+  ;; 5c. Post-preflight TCP ring fault must abort the process group on both ranks (zero stream corruption)
+  (let ((cuda-so (sh/path-join tmpdir "mock_libcuda_m7_5c.so")))
+    (build-mock-so! cuda-so "ext/ml/mock_libcuda.c")
+    (check-tcp-post-preflight-abort! tmpdir rt-bin cuda-so "mock_tcp_dtoh_abort" "ALIEN_ML_MOCK_CUDA_FAIL_DTOH" 'allreduce)
+    (check-tcp-post-preflight-abort! tmpdir rt-bin cuda-so "mock_tcp_oom_abort" "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC" 'allgather))
   (print "  [OK] Gate M7-5 passed")
   t)
 

@@ -1,0 +1,47 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-1 R10 bug #1: a typed `cond` ending in an unshadowed `(else ...)` or `(otherwise ...)` catch-all closes every
+;; path, so no implicit `nil` fallthrough is checked against the declared return type (legacy mono checker).
+
+;; Boxed i64 point returned through an `else` catch-all below.
+(struct o1r10-pt (x i64) (y i64))
+
+;; i64 return through an `else` catch-all.
+(def clamp0 ((x i64)) -> i64
+  (cond
+    ((fx< x 0) 0)
+    (else x)))
+
+;; str return through an `otherwise` catch-all.
+(def sign-name ((x i64)) -> str
+  (cond
+    ((fx< x 0) "neg")
+    ((fx= x 0) "zero")
+    (otherwise "pos")))
+
+;; f64 return through `else` after an f64 test.
+(def fabs ((x f64)) -> f64
+  (cond
+    ((f64< x 0.0) (f64- 0.0 x))
+    (else x)))
+
+;; Struct return through `else`.
+(def mk-pt ((x i64)) -> o1r10-pt
+  (cond
+    ((fx< x 0) (make-o1r10-pt 0 0))
+    (else (make-o1r10-pt x (fx+ x 1)))))
+
+;; `else` with a multi-expression body and a typed let binding of a nested cond.
+(def nested ((x i64)) -> i64
+  (let (((y i64) (cond ((fx< x 10) 1) (else 2))))
+    (cond
+      ((fx= y 1) (fx* x 10))
+      (else (fx+ x y) (fx- x y)))))
+
+;; Typed lambda whose body ends in `else`.
+(def lam-else ((x i64)) -> i64
+  (funcall (lambda ((v i64)) -> i64 (cond ((fx< v 0) (fx- 0 v)) (else v))) x))
+
+;; Collects every typed `else`/`otherwise` result.
+(def main ()
+  (list (clamp0 -3) (clamp0 5) (sign-name -1) (sign-name 0) (sign-name 9) (fabs -2.5) (fabs 1.5)
+        (o1r10-pt-y (mk-pt -1)) (o1r10-pt-y (mk-pt 4)) (nested 3) (nested 12) (lam-else -7) (lam-else 8)))

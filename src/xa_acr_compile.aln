@@ -75,51 +75,94 @@
     (xa-peephole-for-mod ir-list cmod)))
 
 ;; Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy.
-(def- xa-acr-c-verify-user-ir (fname ir-list preempt-p)
+(def- xa-acr-c-verify-user-ir (fname ir-list jtbl-map preempt-p)
   (if (null preempt-p)
     t
-    (let ((vr (xa-acr-verify-post-ra-cfg fname ir-list)))
+    (let ((vr (xa-acr-verify-post-ra-cfg-opts fname ir-list jtbl-map)))
       (if (and (pairp vr) (car vr))
         t
         (error (cat "acr-compile: post-RA CFG verification failed in " fname))))))
 
+;; Conservative upper bound on the stack bytes one compiled x86-64 function claims below its entry rsp: the return
+;; address plus every push / push-i, `sub rsp, +k`, `add rsp, -k`, `lea rsp, [rsp - k]`, and 16 bytes for `and rsp`.
+;; Sizes the green-stack guard margin so no guarded entry can step a frame over the guard page (rt_acr_ensure_sched).
+(def- xa-acr-c-frame-bytes (ir-list acc)
+  (if (null ir-list)
+    acc
+    (let* ((ins (car ir-list))
+           (op (if (pairp ins) (car ins) -1))
+           (add (cond
+                  ((or (equal op 18) (equal op 20)) 8)
+                  ((and (equal op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (> (nth 2 ins) 0)) (nth 2 ins))
+                  ((and (equal op 11) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (< (nth 2 ins) 0)) (- 0 (nth 2 ins)))
+                  ((and (equal op 14) (equal (nth 1 ins) 4) (equal (nth 2 ins) 4)
+                        (numberp (nth 3 ins)) (< (nth 3 ins) 0))
+                   (- 0 (nth 3 ins)))
+                  ((and (equal op 31) (equal (nth 1 ins) 4)) 16)
+                  (t 0))))
+      (xa-acr-c-frame-bytes (cdr ir-list) (+ acc add)))))
+
+;; Larger of the running maximum frame claim `mf` and the claim of one compiled function IR list.
+(def- xa-acr-c-max-frame (mf ir-list)
+  (let ((fb (xa-acr-c-frame-bytes ir-list 8)))
+    (if (> fb mf) fb mf)))
+
 ;; Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-;; peephole-optimize, and stream into sst.
-(def- xa-acr-c-compile-user-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p sst)
+;; peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
+(def- xa-acr-c-compile-user-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p sst mf)
   (if (null funcs)
-    (cons cmod sst)
+    (list cmod sst mf)
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn))
+           (old-data (xa-cmod-xcmdata cmod))
            (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
                (ir-list (nth 0 payload))
                (new-cmod (nth 1 payload))
-               (opt (xa-acr-c-peephole ir-list new-cmod o2-p)))
-          (xa-acr-c-verify-user-ir fname opt preempt-p)
+               (opt (xa-acr-c-peephole ir-list new-cmod o2-p))
+               (jtbl-map (if preempt-p
+                           (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
+                           nil)))
+          (xa-acr-c-verify-user-ir fname opt jtbl-map preempt-p)
           (xa-acr-c-compile-user-fns (cdr funcs) fn-lbl-map data-map
             (xa-cmod-upd new-cmod :code nil) o2-p preempt-p
-            (xa-stream-add-fn-ir opt 4194304 sst)))))))
+            (xa-stream-add-fn-ir opt 4194304 sst) (xa-acr-c-max-frame mf opt)))))))
 
 ;; Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-;; and collect peepholed IR lists while accumulating interned literals in cmod.
-(def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p acc)
+;; and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
+(def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p acc mf)
   (if (null funcs)
-    (cons cmod (reverse acc))
+    (list cmod (reverse acc) mf)
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn))
+           (old-data (xa-cmod-xcmdata cmod))
            (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
                (ir-list (nth 0 payload))
                (new-cmod (nth 1 payload))
-               (opt (xa-acr-c-peephole ir-list new-cmod o2-p)))
-          (xa-acr-c-verify-user-ir fname opt preempt-p)
+               (opt (xa-acr-c-peephole ir-list new-cmod o2-p))
+               (jtbl-map (if preempt-p
+                           (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
+                           nil)))
+          (xa-acr-c-verify-user-ir fname opt jtbl-map preempt-p)
           (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map
             (xa-cmod-upd new-cmod :code nil) o2-p preempt-p
-            (cons opt acc)))))))
+            (cons opt acc) (xa-acr-c-max-frame mf opt)))))))
+
+;; Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
+;; label or its quad is missing (the runtime would otherwise size the guard margin for a zero-byte frame).
+(def- xa-acr-c-patch-max-frame (xs mf acc)
+  (cond
+    ((null xs) (error "acr-compile: acr_max_frame missing from the ACR runtime .data"))
+    ((and (pairp (car xs)) (equal (car (car xs)) 0) (equal (nth 1 (car xs)) "acr_max_frame"))
+     (if (and (pairp (cdr xs)) (pairp (car (cdr xs))) (equal (car (car (cdr xs))) 46))
+       (xa-append-fast (reverse acc) (cons (car xs) (cons (list 46 mf) (cdr (cdr xs)))))
+       (error "acr-compile: acr_max_frame is not followed by a quad")))
+    (t (xa-acr-c-patch-max-frame (cdr xs) mf (cons (car xs) acc)))))
 
 ;;; ============================================================================
 ;;; 3. Full ACR Compilation Pipeline (Trusted Bundled Manifest Only)
@@ -245,18 +288,21 @@
                       (sst-opt (if (null asm-norm) sst-opt0 (xa-stream-add-ir asm-norm 4194304 sst-opt0)))
                       ;; Stage 3: compile user functions (split top-init), verify post-RA CFG, emit init & ELF.
                       (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod-opt) nil nil))
-                      (fpr (xa-acr-c-compile-user-fns (car f-sp) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt))
-                      (cmod1 (xa-cmod-upd (car fpr) :code nil))
-                      (sst3 (cdr fpr))
-                      (tpr (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod1 o2-p preempt-p nil))
-                      (ipr (xa-air-m4b-compile-init-program (car tpr) top-fn sst3))
+                      (fpr (xa-acr-c-compile-user-fns (car f-sp) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt 0))
+                      (cmod1 (xa-cmod-upd (nth 0 fpr) :code nil))
+                      (sst3 (nth 1 fpr))
+                      (tpr (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod1 o2-p preempt-p nil (nth 2 fpr)))
+                      (ipr (xa-air-m4b-compile-init-program (nth 0 tpr) top-fn sst3))
                       (modf (car ipr))
-                      (sstf (xa-air-stream-irs (cdr tpr) (cdr ipr)))
+                      (sstf (xa-air-stream-irs (nth 1 tpr) (cdr ipr)))
                       (bclo-refs-f (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf)))
                       (rtdata0 (xa-air-m4b-rt-data-opts bclo-refs-f nil))
+                      ;; The green-stack guard margin covers the largest compiled user frame (top-init included).
+                      (mf (nth 2 tpr))
                       (rtdata (if (null data-norm)
                                 rtdata0
-                                (xa-append-fast rtdata0 (cons (list (xa-op-id "align8")) data-norm))))
+                                (xa-append-fast rtdata0
+                                  (cons (list (xa-op-id "align8")) (xa-acr-c-patch-max-frame data-norm mf nil)))))
                       (udata (xa-build-user-data modf)))
                  (xa-stream-finish-elf-opts sstf rtdata udata 0 nil))))))))))
 
@@ -280,7 +326,39 @@
 (def- xa-acr-c-show-selftest (res) !io
   (print (if (stringp res) res (str res))))
 
-;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass).
+;; True when the quad right after (label lbl) in normalized .data xs holds exactly v.
+(def- xa-acr-c-quad-after-p (xs lbl v)
+  (cond
+    ((or (null xs) (null (cdr xs))) nil)
+    ((and (equal (car (car xs)) 0) (equal (nth 1 (car xs)) lbl))
+     (and (equal (car (car (cdr xs))) 46) (equal (nth 1 (car (cdr xs))) v)))
+    (t (xa-acr-c-quad-after-p (cdr xs) lbl v))))
+
+;; Self-test the green-stack frame accounting behind the guard margin: pushes, `sub rsp, +k`, `add rsp, -k`,
+;; `lea rsp, [rsp - k]`, `and rsp`, ignoring positive stack restores, running max, and fail-closed .data patching.
+(def xa-acr-selftest-frame-guard () (!try)
+  (let* ((ir (list (list 0 "xfn_fg") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                   (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 20 7) (list 12 4 4096)
+                   (list 11 4 -64) (list 11 4 64) (list 14 4 4 -128) (list 14 4 4 128)
+                   (list 31 4 -16) (list 9 "rt_acr_poll") (list 1 4 5) (list 19 5) (list 21)))
+         (fb (xa-acr-c-frame-bytes ir 8))
+         (mf (xa-acr-c-max-frame (xa-acr-c-max-frame 0 ir) (list (list 21))))
+         (dn (xa-norm-insts (xa-acr-rt-data-ir)))
+         (pd (xa-acr-c-patch-max-frame dn 12345 nil))
+         (miss (xa-try (lambda () (xa-acr-c-patch-max-frame (list (list 0 "acr_other") (list 46 0)) 1 nil)))))
+    (cond
+      ((not (equal fb 4344)) (error (cat "acr-frame-guard-selftest: frame bytes " (str fb) " != 4344")))
+      ((not (equal mf 4344)) (error (cat "acr-frame-guard-selftest: max frame " (str mf) " != 4344")))
+      ((not (xa-acr-c-quad-after-p pd "acr_max_frame" 12345))
+       (error "acr-frame-guard-selftest: acr_max_frame was not patched"))
+      ((not (equal (xa-list-len pd) (xa-list-len dn)))
+       (error "acr-frame-guard-selftest: patch changed the .data length"))
+      ((and (vecp miss) (eq (at miss 0) 'ok))
+       (error "acr-frame-guard-selftest: missing acr_max_frame label accepted"))
+      (t "acr-frame-guard-selftest ok (frame=4344, patch + fail-closed)"))))
+
+;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
+;; par, and the green-stack frame-guard accounting).
 (def xa-acr-selftest-all () (!jit !io !try)
   (let* ((r1 (xa-acr-selftest-manifest))
          (_1 (xa-acr-c-show-selftest r1))
@@ -295,5 +373,7 @@
          (r6 (xa-acr-selftest-pass))
          (_6 (xa-acr-c-show-selftest r6))
          (r7 (xa-acr-selftest-par))
-         (_7 (xa-acr-c-show-selftest r7)))
-    "acr-selftest-all ok (7/7)"))
+         (_7 (xa-acr-c-show-selftest r7))
+         (r8 (xa-acr-selftest-frame-guard))
+         (_8 (xa-acr-c-show-selftest r8)))
+    "acr-selftest-all ok (8/8)"))

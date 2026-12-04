@@ -218,12 +218,62 @@
   (def bpe-make-byte-tokenizer ((merges (list (pair i64 i64)))) -> BpeTokenizer
     (bpe-make-byte-tokenizer-with-specials merges (list "<|endoftext|>")))
 
+  ;; Splits corpus-str on sep into non-empty raw byte-ID chunks so special tokens are never merged.
+  (def- split-corpus-chunks ((s str) (sep str) (pos i64) (acc (list (list i64)))) -> (list (list i64))
+    (let ((n (len s))
+          (sep-len (len sep)))
+      (if (fx>= pos n)
+        (reverse acc)
+        (let ((hit (string-find s sep pos)))
+          (if (fx< hit 0)
+            (reverse (cons (str-to-byte-ids (sub s pos n)) acc))
+            (let ((next-acc (if (fx> hit pos)
+                              (cons (str-to-byte-ids (sub s pos hit)) acc)
+                              acc)))
+              (split-corpus-chunks s sep (fx+ hit sep-len) next-acc)))))))
+
+  ;; Counts adjacent token-ID pairs across every chunk without crossing chunk boundaries.
+  (def- count-pairs-chunks ((chunks (list (list i64))) (counts (map (pair i64 i64) i64)))
+    -> (map (pair i64 i64) i64)
+    (if (null chunks)
+      counts
+      (count-pairs-chunks (cdr chunks) (count-pairs-loop (car chunks) counts))))
+
+  ;; Replaces all non-overlapping occurrences of (a, b) with new-id within each chunk.
+  (def- replace-pair-chunks ((chunks (list (list i64))) (a i64) (b i64) (new-id i64)
+                             (acc (list (list i64)))) -> (list (list i64))
+    (if (null chunks)
+      (reverse acc)
+      (replace-pair-chunks (cdr chunks) a b new-id
+                           (cons (replace-pair-loop (car chunks) a b new-id nil) acc))))
+
+  ;; Iteratively learns up to num-merges BPE merges across disjoint document chunks.
+  (def- train-merges-chunks-loop ((chunks (list (list i64)))
+                                  (step i64)
+                                  (num-merges i64)
+                                  (merges-rev (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (or (fx>= step num-merges) (null chunks))
+      (reverse merges-rev)
+      (let* ((counts (count-pairs-chunks chunks (map)))
+             (best (select-best-pair-loop (map-keys counts) counts nil 0))
+             (best-pair (car best))
+             (best-cnt (cdr best)))
+        (if (or (null best-pair) (fx< best-cnt 2))
+          (reverse merges-rev)
+          (let* ((new-id (fx+ 256 step))
+                 (next-chunks (replace-pair-chunks chunks (car best-pair) (cdr best-pair) new-id nil)))
+            (train-merges-chunks-loop next-chunks (fx+ step 1) num-merges (cons best-pair merges-rev)))))))
+
   ;; Trains a byte-level BPE tokenizer directly on corpus-str learning up to num-merges merges.
   (def bpe-train ((corpus-str str) (num-merges i64)) -> BpeTokenizer
     (if (fx< num-merges 0)
       (error "bpe-train: num-merges must be non-negative")
-      (let* ((init-ids (str-to-byte-ids corpus-str))
-             (learned-merges (train-merges-loop init-ids 0 num-merges nil)))
+      (let ((learned-merges
+              (if (fx< (string-find corpus-str "<|endoftext|>" 0) 0)
+                (train-merges-loop (str-to-byte-ids corpus-str) 0 num-merges nil)
+                (train-merges-chunks-loop (split-corpus-chunks corpus-str "<|endoftext|>" 0 nil)
+                                          0 num-merges nil))))
         (bpe-make-byte-tokenizer learned-merges))))
 
   ;; Encodes text into a list of BPE token IDs by iteratively applying lowest-rank merges.

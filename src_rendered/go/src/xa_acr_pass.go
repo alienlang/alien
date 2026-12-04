@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 63 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 66 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1184,22 +1184,22 @@ func xaAcrCfgStepJtbl(op any, ins any, jst any) any {
 		r := nth(1, ins)
 		lbl := nth(2, ins)
 		if alTruthy(xaAcrPStartsWithP(lbl, "xjtbl_")) {
-			return alCons(alSym("lea"), r)
+			return []any{alSym("lea"), r, lbl}
 		} else {
 			return nil
 		}
 	} else if (op == 44) {
 		dst := nth(1, ins)
 		base := nth(2, ins)
-		if (pairp(jst) && alEq(alHead(jst), alSym("lea")) && (alTail(jst) == dst) && (alTail(jst) == base)) {
-			return alCons(alSym("loaded"), dst)
+		if (pairp(jst) && alEq(alHead(jst), alSym("lea")) && (nth(1, jst) == dst) && (nth(1, jst) == base)) {
+			return []any{alSym("loaded"), dst, nth(2, jst)}
 		} else {
 			return nil
 		}
 	} else if (op == 2) {
 		dst := nth(1, ins)
 		base := nth(2, ins)
-		if (pairp(jst) && alEq(alHead(jst), alSym("loaded")) && (base == 5) && (!(alTail(jst) == dst))) {
+		if (pairp(jst) && alEq(alHead(jst), alSym("loaded")) && (base == 5) && (!(nth(1, jst) == dst))) {
 			return jst
 		} else {
 			return nil
@@ -1267,13 +1267,13 @@ func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, 
 			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
 		} else if (op == 60) {
 			r := nth(1, ins)
-			isJtbl := (pairp(jst) && (alTail(jst) == r))
+			isJtbl := (pairp(jst) && alEq(alHead(jst), alSym("loaded")) && (nth(1, jst) == r))
 			blk := xaAcrCfgMkRaw(
 				bid,
 				alWrap((icnt + 1)),
 				nil,
 				func() any { if alTruthy(isJtbl) { return alSym("jtbl") }; return alSym("jmp-r") }(),
-				r,
+				func() any { if alTruthy(isJtbl) { return nth(2, jst) }; return r }(),
 				nil,
 				lblsRev,
 			)
@@ -1349,9 +1349,45 @@ func xaAcrCfgAddSucc(dst any, succs any) any {
 	}
 }
 
+// Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each xjtbl_* label
+// to its list of target label strings for exact post-RA x86-64 jump-table CFG verification.
+func xaAcrExtractJtbls(cur any, stopTail any, tgts any, acc any) any {
+	if ((cur == nil) || alEq(cur, stopTail)) {
+		return acc
+	} else {
+		it := alHead(cur)
+		op := func() any { if (pairp(it) && numberp(alHead(it))) { return alHead(it) }; return -1 }()
+		if ((op == 47) && pairp(alTail(it)) && stringp(nth(1, it))) {
+			return xaAcrExtractJtbls(alTail(cur), stopTail, alCons(nth(1, it), tgts), acc)
+		} else if ((op == 0) &&
+			pairp(alTail(it)) &&
+			stringp(nth(1, it)) &&
+			alTruthy(xaAcrPStartsWithP(nth(1, it), "xjtbl_"))) {
+			return xaAcrExtractJtbls(alTail(cur), stopTail, nil, xaSbPut(nth(1, it), tgts, acc))
+		} else {
+			return xaAcrExtractJtbls(alTail(cur), stopTail, nil, acc)
+		}
+	}
+}
+
+// Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets.
+// local
+func xaAcrCfgResolveJtblTgts(tgts any, lblMap any, fnName any, tlbl any, acc any) any {
+	if (tgts == nil) {
+		return reverse(acc)
+	} else {
+		hit := xaSbGet(alHead(tgts), lblMap)
+		if (hit == nil) {
+			panic(xaCat4("acr-cfg: jump table ", tlbl, " references unknown label in ", fnName))
+		} else {
+			return xaAcrCfgResolveJtblTgts(alTail(tgts), lblMap, fnName, tlbl, xaAcrCfgAddSucc(alTail(hit), acc))
+		}
+	}
+}
+
 // Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
 // local
-func xaAcrCfgResolve(rawVec any, i any, nb any, lblMap any, fnName any, icAcc any, scAcc any, exAcc any) any {
+func xaAcrCfgResolve(rawVec any, i any, nb any, lblMap any, jtblMap any, fnName any, icAcc any, scAcc any, exAcc any) any {
 	if (i >= nb) {
 		return []any{
 			xaAirListToVec(reverse(icAcc)),
@@ -1380,12 +1416,24 @@ func xaAcrCfgResolve(rawVec any, i any, nb any, lblMap any, fnName any, icAcc an
 					return alCons(s0, targ)
 				}
 			} else if alEq(tkind, alSym("jtbl")) {
-				loc := xaAcrCfgScanLocalJtbl(rawVec, nextBid, nb, nil)
-				tgts := func() any { if (!(loc == nil)) { return loc }; return xaAcrCfgAllJtblTargets(rawVec, 0, nb, nil) }()
-				if (tgts == nil) {
-					panic(alCat("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in ", fnName))
+				jhit := func() any { if (jtblMap == nil) { return nil }; return xaSbGet(targ, jtblMap) }()
+				if (!(jhit == nil)) {
+					tgts := xaAcrCfgResolveJtblTgts(alTail(jhit), lblMap, fnName, alStr(targ), nil)
+					if (tgts == nil) {
+						panic(alCat("acr-cfg: empty jump table ", alCat(alStr(targ), alCat(" in ", fnName))))
+					} else {
+						return alCons(tgts, nil)
+					}
+				} else if (!(jtblMap == nil)) {
+					panic(xaCat4("acr-cfg: jump table ", alStr(targ), " missing from .data metadata in ", fnName))
 				} else {
-					return alCons(tgts, nil)
+					loc := xaAcrCfgScanLocalJtbl(rawVec, nextBid, nb, nil)
+					tgts := func() any { if (!(loc == nil)) { return loc }; return xaAcrCfgAllJtblTargets(rawVec, 0, nb, nil) }()
+					if (tgts == nil) {
+						panic(alCat("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in ", fnName))
+					} else {
+						return alCons(tgts, nil)
+					}
 				}
 			} else if alEq(tkind, alSym("jmp-r")) {
 				return alCons(nil, alCat("jmp-r:", alStr(targ)))
@@ -1398,6 +1446,7 @@ func xaAcrCfgResolve(rawVec any, i any, nb any, lblMap any, fnName any, icAcc an
 			alWrap((i + 1)),
 			nb,
 			lblMap,
+			jtblMap,
 			fnName,
 			alCons(icnt, icAcc),
 			alCons(alHead(res), scAcc),
@@ -1559,9 +1608,9 @@ func xaAcrCfgLongestPath(rtopo any, icntV any, succsV any, dp any, best any) any
 	}
 }
 
-// Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
-// external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
-func xaAcrVerifyPostRaCfg(fnName any, irList any) any {
+// Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
+// poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+func xaAcrVerifyPostRaCfgOpts(fnName any, irList any, jtblMap any) any {
 	insts := xaNormInsts(irList)
 	if (insts == nil) {
 		panic(alCat("acr-cfg: empty IR for ", fnName))
@@ -1574,7 +1623,7 @@ func xaAcrVerifyPostRaCfg(fnName any, irList any) any {
 		if (nb <= 0) {
 			panic(alCat("acr-cfg: no machine blocks for ", fnName))
 		} else {
-			rr := xaAcrCfgResolve(rawVec, 0, nb, lblMap, fnName, nil, nil, nil)
+			rr := xaAcrCfgResolve(rawVec, 0, nb, lblMap, jtblMap, fnName, nil, nil, nil)
 			icntV := nth(0, rr)
 			succsV := nth(1, rr)
 			extV := nth(2, rr)
@@ -1591,6 +1640,11 @@ func xaAcrVerifyPostRaCfg(fnName any, irList any) any {
 			}
 		}
 	}
+}
+
+// Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
+func xaAcrVerifyPostRaCfg(fnName any, irList any) any {
+	return xaAcrVerifyPostRaCfgOpts(fnName, irList, nil)
 }
 
 // Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests.
@@ -1717,13 +1771,15 @@ func xaAcrStCompileAndVerify(fns any, fnLblMap any, dataMap any, cmod any, cnt a
 	} else {
 		fn := alHead(fns)
 		fname := xaAirFnName(fn)
+		oldData := xaCmodXcmdata(cmod)
 		cr := xaBeX64CompileFn(fn, fnLblMap, dataMap, cmod, nil)
 		if alTruthy(xaAirErrP(cr)) {
 			panic(xaCat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", alTail(cr)))
 		} else {
 			ir := nth(0, alTail(cr))
 			ncmod := nth(1, alTail(cr))
-			vr := xaAcrVerifyPostRaCfg(fname, ir)
+			jtblMap := xaAcrExtractJtbls(xaCmodXcmdata(ncmod), oldData, nil, map[any]any{})
+			vr := xaAcrVerifyPostRaCfgOpts(fname, ir, jtblMap)
 			if ((alHead(vr) == nil) || (alTail(vr) <= 0)) {
 				panic(alCat("acr-pass-selftest: bad CFG verifier result for ", fname))
 			} else {

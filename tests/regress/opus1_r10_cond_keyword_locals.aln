@@ -1,0 +1,34 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-1 R10 bug #1 runtime parity: `t`, `else` and `otherwise` are catch-alls only while unbound; as locals they are
+;; tested like any variable (nil falls through, non-nil runs the clause), and empty catch-all clauses return `t`.
+
+;; Locals named after the catch-all keywords, bound to `nil`.
+(def nil-kw (x)
+  (let ((t nil)
+        (else nil)
+        (otherwise nil))
+    (list (cond ((fx< x 0) 'neg) (t 'took-t))
+          (cond ((fx< x 0) 'neg) (else 'took-else))
+          (cond ((fx< x 0) 'neg) (otherwise 'took-otherwise)))))
+
+;; Locals named after the catch-all keywords, bound to non-nil values (returned by test-only clauses).
+(def val-kw (x)
+  (let ((t 7)
+        (else "e")
+        (otherwise 'o))
+    (list (cond ((fx< x 0) 'neg) (t t))
+          (cond ((fx< x 0) 'neg) (else))
+          (cond ((fx< x 0) 'neg) (otherwise)))))
+
+;; Unbound catch-alls, including empty clause bodies and clauses after the catch-all.
+(def free-kw (x)
+  (list (cond ((fx< x 0) 'neg) (t 'kt))
+        (cond ((fx< x 0) 'neg) (else 'ke))
+        (cond ((fx< x 0) 'neg) (otherwise 'ko))
+        (cond ((fx< x 0) 'neg) (else))
+        (cond ((fx< x 0) 'neg) (otherwise))
+        (cond (else 'first) ((fx< x 0) 'never))))
+
+;; Collects every result.
+(def main ()
+  (list (nil-kw -1) (nil-kw 1) (val-kw 1) (free-kw -1) (free-kw 1)))

@@ -1,9 +1,11 @@
-// [Alien pure view (ts) | 20 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 25 fns, 0 structs | 7 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -14,6 +16,26 @@ function al_equal(a: any, b: any): any { // equal: structural; returns true or n
     return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
   return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -116,11 +138,11 @@ function xaAcrCPeephole(irList: unknown, cmod: unknown, o2P: unknown): unknown {
 
 /** Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy. */
 // local
-function xaAcrCVerifyUserIr(fname: unknown, irList: unknown, preemptP: unknown): unknown {
+function xaAcrCVerifyUserIr(fname: unknown, irList: unknown, jtblMap: unknown, preemptP: unknown): unknown {
   if ((preemptP === null)) {
     return true;
   } else {
-    const vr = xaAcrVerifyPostRaCfg(fname, irList);
+    const vr = xaAcrVerifyPostRaCfgOpts(fname, irList, jtblMap);
     if ((pairp(vr) && al_truthy(head(vr)))) {
       return true;
     } else {
@@ -130,16 +152,55 @@ function xaAcrCVerifyUserIr(fname: unknown, irList: unknown, preemptP: unknown):
 }
 
 /**
- * Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
- * peephole-optimize, and stream into sst.
+ * Conservative upper bound on the stack bytes one compiled x86-64 function claims below its entry rsp: the return
+ * address plus every push / push-i, `sub rsp, +k`, `add rsp, -k`, `lea rsp, [rsp - k]`, and 16 bytes for `and rsp`.
+ * Sizes the green-stack guard margin so no guarded entry can step a frame over the guard page (rt_acr_ensure_sched).
  */
 // local
-function xaAcrCCompileUserFns(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, o2P: unknown, preemptP: unknown, sst: unknown): unknown {
+function xaAcrCFrameBytes(irList: unknown, acc: unknown): unknown {
+  if ((irList === null)) {
+    return acc;
+  } else {
+    const ins = head(irList);
+    const op = (pairp(ins) ? head(ins) : -1n);
+    const add = ((al_equal(op, 18n) || al_equal(op, 20n)) ? 8n : ((al_equal(op, 12n) &&
+      al_equal(nth(1n, ins), 4n) &&
+      numberp(nth(2n, ins)) &&
+      (nth(2n, ins) > 0n)) ? nth(2n, ins) : ((al_equal(op, 11n) &&
+      al_equal(nth(1n, ins), 4n) &&
+      numberp(nth(2n, ins)) &&
+      (nth(2n, ins) < 0n)) ? (0n - nth(2n, ins)) : ((al_equal(op, 14n) &&
+      al_equal(nth(1n, ins), 4n) &&
+      al_equal(nth(2n, ins), 4n) &&
+      numberp(nth(3n, ins)) &&
+      (nth(3n, ins) < 0n)) ? (0n - nth(3n, ins)) : ((al_equal(op, 31n) && al_equal(nth(1n, ins), 4n)) ? 16n : 0n)))));
+    return xaAcrCFrameBytes(tail(irList), (acc + add));
+  }
+}
+
+/** Larger of the running maximum frame claim `mf` and the claim of one compiled function IR list. */
+// local
+function xaAcrCMaxFrame(mf: unknown, irList: unknown): unknown {
+  const fb = xaAcrCFrameBytes(irList, 8n);
+  if ((fb > mf)) {
+    return fb;
+  } else {
+    return mf;
+  }
+}
+
+/**
+ * Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
+ * peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
+ */
+// local
+function xaAcrCCompileUserFns(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, o2P: unknown, preemptP: unknown, sst: unknown, mf: unknown): unknown {
   if ((funcs === null)) {
-    return cons(cmod, sst);
+    return [cmod, sst, mf];
   } else {
     const afn = head(funcs);
     const fname = xaAirFnName(afn);
+    const oldData = xaCmodXcmdata(cmod);
     const res = xaBeX64CompileFn(afn, fnLblMap, dataMap, cmod, null);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
@@ -148,23 +209,29 @@ function xaAcrCCompileUserFns(funcs: unknown, fnLblMap: unknown, dataMap: unknow
       const irList = nth(0n, payload);
       const newCmod = nth(1n, payload);
       const opt = xaAcrCPeephole(irList, newCmod, o2P);
-      xaAcrCVerifyUserIr(fname, opt, preemptP);
-      return xaAcrCCompileUserFns(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newCmod, _code, null), o2P, preemptP, xaStreamAddFnIr(opt, 4194304n, sst));
+      const jtblMap = (
+        al_truthy(preemptP)
+          ? xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map())
+          : null
+      );
+      xaAcrCVerifyUserIr(fname, opt, jtblMap, preemptP);
+      return xaAcrCCompileUserFns(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newCmod, _code, null), o2P, preemptP, xaStreamAddFnIr(opt, 4194304n, sst), xaAcrCMaxFrame(mf, opt));
     }
   }
 }
 
 /**
  * Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
- * and collect peepholed IR lists while accumulating interned literals in cmod.
+ * and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
  */
 // local
-function xaAcrCCompileTopFns(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, o2P: unknown, preemptP: unknown, acc: unknown): unknown {
+function xaAcrCCompileTopFns(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, o2P: unknown, preemptP: unknown, acc: unknown, mf: unknown): unknown {
   if ((funcs === null)) {
-    return cons(cmod, reverse(acc));
+    return [cmod, reverse(acc), mf];
   } else {
     const afn = head(funcs);
     const fname = xaAirFnName(afn);
+    const oldData = xaCmodXcmdata(cmod);
     const res = xaBeX64CompileFn(afn, fnLblMap, dataMap, cmod, null);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
@@ -173,9 +240,35 @@ function xaAcrCCompileTopFns(funcs: unknown, fnLblMap: unknown, dataMap: unknown
       const irList = nth(0n, payload);
       const newCmod = nth(1n, payload);
       const opt = xaAcrCPeephole(irList, newCmod, o2P);
-      xaAcrCVerifyUserIr(fname, opt, preemptP);
-      return xaAcrCCompileTopFns(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newCmod, _code, null), o2P, preemptP, cons(opt, acc));
+      const jtblMap = (
+        al_truthy(preemptP)
+          ? xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map())
+          : null
+      );
+      xaAcrCVerifyUserIr(fname, opt, jtblMap, preemptP);
+      return xaAcrCCompileTopFns(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newCmod, _code, null), o2P, preemptP, cons(opt, acc), xaAcrCMaxFrame(mf, opt));
     }
+  }
+}
+
+/**
+ * Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
+ * label or its quad is missing (the runtime would otherwise size the guard margin for a zero-byte frame).
+ */
+// local
+function xaAcrCPatchMaxFrame(xs: unknown, mf: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    throw new Error("acr-compile: acr_max_frame missing from the ACR runtime .data");
+  } else if ((pairp(head(xs)) &&
+    al_equal(head(head(xs)), 0n) &&
+    al_equal(nth(1n, head(xs)), "acr_max_frame"))) {
+    if ((pairp(tail(xs)) && pairp(head(tail(xs))) && al_equal(head(head(tail(xs))), 46n))) {
+      return xaAppendFast(reverse(acc), cons(head(xs), cons([46n, mf], tail(tail(xs)))));
+    } else {
+      throw new Error("acr-compile: acr_max_frame is not followed by a quad");
+    }
+  } else {
+    return xaAcrCPatchMaxFrame(tail(xs), mf, cons(head(xs), acc));
   }
 }
 
@@ -325,16 +418,21 @@ function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown):
         const sstOpt0 = tail(opr);
         const sstOpt = ((asmNorm === null) ? sstOpt0 : xaStreamAddIr(asmNorm, 4194304n, sstOpt0));
         const fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmodOpt), null, null);
-        const fpr = xaAcrCCompileUserFns(head(fSp), fnLblMap, dataMap, cmodOpt, o2P, preemptP, sstOpt);
-        const cmod1 = xaCmodUpd(head(fpr), _code, null);
-        const sst3 = tail(fpr);
-        const tpr = xaAcrCCompileTopFns(tail(fSp), fnLblMap, dataMap, cmod1, o2P, preemptP, null);
-        const ipr = xaAirM4bCompileInitProgram(head(tpr), topFn, sst3);
+        const fpr = xaAcrCCompileUserFns(head(fSp), fnLblMap, dataMap, cmodOpt, o2P, preemptP, sstOpt, 0n);
+        const cmod1 = xaCmodUpd(nth(0n, fpr), _code, null);
+        const sst3 = nth(1n, fpr);
+        const tpr = xaAcrCCompileTopFns(tail(fSp), fnLblMap, dataMap, cmod1, o2P, preemptP, null, nth(2n, fpr));
+        const ipr = xaAirM4bCompileInitProgram(nth(0n, tpr), topFn, sst3);
         const modf = head(ipr);
-        const sstf = xaAirStreamIrs(tail(tpr), tail(ipr));
+        const sstf = xaAirStreamIrs(nth(1n, tpr), tail(ipr));
         const bcloRefsF = xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf));
         const rtdata0 = xaAirM4bRtDataOpts(bcloRefsF, null);
-        const rtdata = ((dataNorm === null) ? rtdata0 : xaAppendFast(rtdata0, cons([xaOpId("align8")], dataNorm)));
+        const mf = nth(2n, tpr);
+        const rtdata = (
+          (dataNorm === null)
+            ? rtdata0
+            : xaAppendFast(rtdata0, cons([xaOpId("align8")], xaAcrCPatchMaxFrame(dataNorm, mf, null)))
+        );
         const udata = xaBuildUserData(modf);
         return xaStreamFinishElfOpts(sstf, rtdata, udata, 0n, null);
       }
@@ -367,7 +465,73 @@ function xaAcrCShowSelftest(res: unknown): unknown {
   return print((stringp(res) ? res : String(res)));
 }
 
-/** Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass). */
+/** True when the quad right after (label lbl) in normalized .data xs holds exactly v. */
+// local
+function xaAcrCQuadAfterP(xs: unknown, lbl: unknown, v: unknown): unknown {
+  if (((xs === null) || (tail(xs) === null))) {
+    return null;
+  } else if ((al_equal(head(head(xs)), 0n) && al_equal(nth(1n, head(xs)), lbl))) {
+    return (al_equal(head(head(tail(xs))), 46n) && al_equal(nth(1n, head(tail(xs))), v));
+  } else {
+    return xaAcrCQuadAfterP(tail(xs), lbl, v);
+  }
+}
+
+/**
+ * Self-test the green-stack frame accounting behind the guard margin: pushes, `sub rsp, +k`, `add rsp, -k`,
+ * `lea rsp, [rsp - k]`, `and rsp`, ignoring positive stack restores, running max, and fail-closed .data patching.
+ */
+/** @caps (!try) */
+export function xaAcrSelftestFrameGuard(): unknown {
+  const ir = [
+    [0n, "xfn_fg"],
+    [70n, 11n, 504n],
+    [22n, 4n, 11n],
+    [5n, "be", "rt_sb_stack_err"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 3n],
+    [18n, 3n],
+    [20n, 7n],
+    [12n, 4n, 4096n],
+    [11n, 4n, -64n],
+    [11n, 4n, 64n],
+    [14n, 4n, 4n, -128n],
+    [14n, 4n, 4n, 128n],
+    [31n, 4n, -16n],
+    [9n, "rt_acr_poll"],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const fb = xaAcrCFrameBytes(ir, 8n);
+  const mf = xaAcrCMaxFrame(xaAcrCMaxFrame(0n, ir), [[21n]]);
+  const dn = xaNormInsts(xaAcrRtDataIr());
+  const pd = xaAcrCPatchMaxFrame(dn, 12345n, null);
+  const miss = xaTry(
+    (() => {
+      return xaAcrCPatchMaxFrame([[0n, "acr_other"], [46n, 0n]], 1n, null);
+    })
+  );
+  if ((!(al_equal(fb, 4344n)))) {
+    throw new Error(("acr-frame-guard-selftest: frame bytes " + String(fb) + " != 4344"));
+  } else if ((!(al_equal(mf, 4344n)))) {
+    throw new Error(("acr-frame-guard-selftest: max frame " + String(mf) + " != 4344"));
+  } else if ((!(al_truthy(xaAcrCQuadAfterP(pd, "acr_max_frame", 12345n))))) {
+    throw new Error("acr-frame-guard-selftest: acr_max_frame was not patched");
+  } else if ((!(al_equal(xaListLen(pd), xaListLen(dn))))) {
+    throw new Error("acr-frame-guard-selftest: patch changed the .data length");
+  } else if ((vecp(miss) && al_eq(al_at(miss, 0n), sym("ok")))) {
+    throw new Error("acr-frame-guard-selftest: missing acr_max_frame label accepted");
+  } else {
+    return "acr-frame-guard-selftest ok (frame=4344, patch + fail-closed)";
+  }
+}
+
+/**
+ * Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
+ * par, and the green-stack frame-guard accounting).
+ */
 /** @caps (!jit !io !try) */
 export function xaAcrSelftestAll(): unknown {
   const r1 = xaAcrSelftestManifest();
@@ -384,6 +548,8 @@ export function xaAcrSelftestAll(): unknown {
   const _6 = xaAcrCShowSelftest(r6);
   const r7 = xaAcrSelftestPar();
   const _7 = xaAcrCShowSelftest(r7);
-  return "acr-selftest-all ok (7/7)";
+  const r8 = xaAcrSelftestFrameGuard();
+  const _8 = xaAcrCShowSelftest(r8);
+  return "acr-selftest-all ok (8/8)";
 }
 

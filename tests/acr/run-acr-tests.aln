@@ -139,12 +139,16 @@
      (let ((t1 (run-one-model-tier tly alien-run stock-comp stock-cli nil)))
        (run-one-model-tier t1 alien-run stock-comp stock-cli t)))))
 
-;; Run one compiled ACR fixture under a worker count (and stress flags for t03), recording pass/fail and stdout.
+;; Run one compiled ACR fixture under a worker count (stress flags for t03, the 64 KiB minimum stack for
+;; t15_small_stack_deep_equal and W=1 cells of t16_guard_headroom), recording pass/fail and stdout.
 (def- run-acr-matrix-cell ((tly Tally) (name str) (tier str) (bin str) (workers i64) (budget1-p bool) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
-  (let* ((env0 (list (cons "ALIEN_ACR_WORKERS" (str workers))))
-         (env (if budget1-p (cons (cons "ALIEN_ACR_BUDGET" "1") env0) env0))
+  (let* ((small-stack-p (or (equal name "t15_small_stack_deep_equal")
+                            (and (equal name "t16_guard_headroom") (fx= workers 1))))
+         (env0 (list (cons "ALIEN_ACR_WORKERS" (str workers))))
+         (env1 (if small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0) env0))
+         (env (if budget1-p (cons (cons "ALIEN_ACR_BUDGET" "1") env1) env1))
          (args (if budget1-p (list "--gc-size" "65536") nil))
-         (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1 GC64K" "") "]"))
+         (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1 GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
          (key (cat name ":" tier ":" (str workers)))
          (res (run-fixture-bin bin args env 60))
          (rc (at res 0))
@@ -433,12 +437,15 @@
                                   "t07_multicore_mn_scale"
                                   "t09_work_stealing"
                                   "t10_pool_fsgsbase_churn"
-                                  "t11_dirty_io_nonblocking"))
+                                  "t11_dirty_io_nonblocking"
+                                  "t15_small_stack_deep_equal"
+                                  "t16_guard_headroom"))
              (parity-fixtures (list "t01_basic_ping_pong"
                                     "t03_forced_budget1_stress"
                                     "t04_recv_match_timers"
                                     "t05_monitor_crash_isolation"
-                                    "t06_first_class_bclos"))
+                                    "t06_first_class_bclos"
+                                    "t15_small_stack_deep_equal"))
              (neg-fixtures (list "t08_reject_mmap_file"
                                  "t08_reject_jit"))
              (lib-fixtures (list "t12_links_supervisor"

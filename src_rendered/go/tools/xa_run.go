@@ -3304,7 +3304,7 @@ func xarPrintHelp() int64 {
 	print("  --strict-types        Require explicit type annotations on all top-level defs and reject implicit any")
 	print("  -O2, --O2, --o2       Compile script with -O2 optimization")
 	print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap")
-	print("  --self-test           Run built-in 23-check self-test suite")
+	print("  --self-test           Run the built-in self-test suite")
 	print("  -h, --help            Print usage and exit 0")
 	return 0
 }
@@ -3396,16 +3396,17 @@ func xarParseArgsLoop(args XarStrList, opts XarOpts) XarResult {
 	}
 }
 
-// Record one self-test check result, printing [PASS] or [FAIL] and incrementing pass/fail counters.
+// Number each check from both counters so adding a check cannot duplicate or skip a diagnostic ID.
 // !caps: !io
 func xarStRecord(ok bool, name string, detail string, st []int64) []int64 {
 	passed := alVecGetOr(st, 0, 0)
 	failed := alVecGetOr(st, 1, 0)
+	label := alCat(alStr(alWrap((alWrap((passed + failed)) + 1))), ". ", name)
 	if alTruthy(ok) {
-		print(alCat("[PASS] ", name, func() any { if (alLen(detail) > 0) { return alCat(" (", detail, ")") }; return "" }()))
+		print(alCat("[PASS] ", label, func() any { if (alLen(detail) > 0) { return alCat(" (", detail, ")") }; return "" }()))
 		return []any{alWrap((passed + 1)), failed}
 	} else {
-		print(alCat("[FAIL] ", name, func() any { if (alLen(detail) > 0) { return alCat(": ", detail) }; return "" }()))
+		print(alCat("[FAIL] ", label, func() any { if (alLen(detail) > 0) { return alCat(": ", detail) }; return "" }()))
 		return []any{passed, alWrap((failed + 1))}
 	}
 }
@@ -3531,7 +3532,7 @@ func xarStInoNlink(path string) string {
 	}
 }
 
-// Run self-test checks 16..21 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
+// Check filesystem, tool discovery, script path, and environment invariants after the core runner checks.
 // !caps: (!io !fs !exec !try)
 func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarStrList, work string, cacheDir string, fastScript string, st0 []int64) []int64 {
 	mi1 := alCat("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n", "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n", "102 100 0:80 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n")
@@ -3554,7 +3555,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	)
 	st15 := xarStRecord(
 		ok15,
-		"16. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
+		"mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
 		func() any { if alTruthy(ok15) { return "5 over-mount cases verified" }; return "over-mount bypassed" }(),
 		st0,
 	)
@@ -3643,7 +3644,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	)
 	st16 := xarStRecord(
 		ok16,
-		"17. cache fast path enforces nlink == 1 on sentinel/binary/sidecar",
+		"cache fast path enforces nlink == 1 on sentinel/binary/sidecar",
 		func() any { if alTruthy(ok16) { return "hardlinks rejected & replaced" }; return alCat(in1, " -> ", in2, " -> ", in3, " / ", sh3, " -> ", sh4) }(),
 		st15,
 	)
@@ -3671,7 +3672,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 		alEqual(xarRealpath(rpGoodCh), rpDirC))
 	st17 := xarStRecord(
 		ok17,
-		"18. xar-realpath preserves trailing '/' on symlink targets",
+		"xar-realpath preserves trailing '/' on symlink targets",
 		func() any { if alTruthy(ok17) { return "file/ -> nil, dir/ -> dir" }; return "trailing-slash mismatch" }(),
 		st16,
 	)
@@ -3680,7 +3681,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	ok18 := (alVecGetOr(r18, 0, 1) == 0)
 	st18 := xarStRecord(
 		ok18,
-		"19. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)",
+		"no untrusted CWD ./build/ tool or ./lib/ fallback (F3)",
 		func() any { if alTruthy(ok18) { return "CWD hijack & lib injection blocked" }; return alCat("rc=", alStr(alVecGetOr(r18, 0, -1)), " ", alVecGetOr(r18, 2, "")) }(),
 		st17,
 	)
@@ -3689,7 +3690,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	ok19 := (alVecGetOr(r19, 0, 1) == 0)
 	st19 := xarStRecord(
 		ok19,
-		"20. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)",
+		"compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)",
 		func() any { if alTruthy(ok19) { return "same-size/mtime swap caused cache miss" }; return alCat("rc=", alStr(alVecGetOr(r19, 0, -1))) }(),
 		st18,
 	)
@@ -3698,7 +3699,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	ok20 := (alVecGetOr(r20, 0, 1) == 0)
 	st20 := xarStRecord(
 		ok20,
-		"21. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)",
+		"stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)",
 		func() any { if alTruthy(ok20) { return "ALIEN_SCRIPT_PATH=UNSET" }; return alCat("rc=", alStr(alVecGetOr(r20, 0, -1)), " ", alVecGetOr(r20, 2, "")) }(),
 		st19,
 	)
@@ -3707,7 +3708,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	ok21 := (alVecGetOr(r21, 0, 1) == 0)
 	st21 := xarStRecord(
 		ok21,
-		"21. BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]",
+		"BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]",
 		func() any { if alTruthy(ok21) { return "mktemp/0700/exec-ok hardened" }; return alCat("rc=", alStr(alVecGetOr(r21, 0, -1)), " ", alVecGetOr(r21, 2, "")) }(),
 		st20,
 	)
@@ -3716,7 +3717,7 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	ok22 := (alVecGetOr(r22, 0, 1) == 0)
 	st22 := xarStRecord(
 		ok22,
-		"22. SHELLOPTS=xtrace does not pollute stderr on '=' cache paths",
+		"SHELLOPTS=xtrace does not pollute stderr on '=' cache paths",
 		func() any { if alTruthy(ok22) { return "stderr clean on '=' cache path" }; return alCat("rc=", alStr(alVecGetOr(r22, 0, -1)), " ", alVecGetOr(r22, 2, "")) }(),
 		st21,
 	)
@@ -3758,7 +3759,7 @@ func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 [
 	)
 	st10 := xarStRecord(
 		ok10,
-		"10. --caps static isolation (pure ok, !io rejected under none)",
+		"--caps static isolation (pure ok, !io rejected under none)",
 		alCat("pure=", alStr(alVecGetOr(r10Pure, 0, -1)), ", io/none=", alStr(alVecGetOr(r10Io, 0, -1)), ", io/io=", alStr(alVecGetOr(r10IoOk, 0, -1))),
 		st0,
 	)
@@ -3793,7 +3794,7 @@ func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 [
 	)
 	st11 := xarStRecord(
 		ok11,
-		"11. --check-contracts catches requires & ensures violations",
+		"--check-contracts catches requires & ensures violations",
 		alCat("ok=", alStr(alVecGetOr(r11Ok, 0, -1)), ", req=", alStr(alVecGetOr(r11Req, 0, -1)), ", ens=", alStr(alVecGetOr(r11Ens, 0, -1))),
 		st10,
 	)
@@ -3861,7 +3862,7 @@ func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 [
 	)
 	st12 := xarStRecord(
 		ok12,
-		"12. distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast",
+		"distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast",
 		func() any { if alTruthy(ok12) { return "6 distinct 0700/0600 entries" }; return "cache key collision or build error" }(),
 		st11,
 	)
@@ -3885,7 +3886,7 @@ func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 [
 		(alVecGetOr(r13Warm, 3, 0) < 50000000))
 	st13 := xarStRecord(
 		ok13,
-		"13. fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH",
+		"fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH",
 		alCat("cold=", xarFormatMs(alVecGetOr(r13Cold, 3, 0)), "ms, warm=", xarFormatMs(alVecGetOr(r13Warm, 3, 0)), "ms"),
 		st12,
 	)
@@ -3994,7 +3995,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 			)
 			st1 := xarStRecord(
 				ok1,
-				"1. cold compile + transitive --lib-dir import",
+				"cold compile + transitive --lib-dir import",
 				alCat("cold=", xarFormatMs(alVecGetOr(r1, 3, 0)), "ms"),
 				[]any{0, 0},
 			)
@@ -4007,7 +4008,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				(alVecGetOr(r2, 3, 0) < alVecGetOr(r1, 3, 0)))
 			st2 := xarStRecord(
 				ok2,
-				"2. warm cache hit (reused + faster)",
+				"warm cache hit (reused + faster)",
 				alCat("warm=", xarFormatMs(alVecGetOr(r2, 3, 0)), "ms vs cold=", xarFormatMs(alVecGetOr(r1, 3, 0)), "ms"),
 				st1,
 			)
@@ -4023,7 +4024,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				(!(alEqual(bin3, bin1))))
 			st3 := xarStRecord(
 				ok3,
-				"3. cache invalidation on script change",
+				"cache invalidation on script change",
 				func() any { if alTruthy(ok3) { return "new cache key" }; return alCat("out=", alVecGetOr(r3, 1, "")) }(),
 				st2,
 			)
@@ -4036,7 +4037,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				(!(alEqual(bin4, bin3))))
 			st4 := xarStRecord(
 				ok4,
-				"4. cache invalidation on transitive module change",
+				"cache invalidation on transitive module change",
 				func() any { if alTruthy(ok4) { return "new cache key" }; return alCat("out=", alVecGetOr(r4, 1, "")) }(),
 				st3,
 			)
@@ -4053,7 +4054,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				alEqual(alVecGetOr(r5b, 1, ""), "(\"--help\")\n"))
 			st5 := xarStRecord(
 				ok5,
-				"5. verbatim argument forwarding (--help/--unknown/--)",
+				"verbatim argument forwarding (--help/--unknown/--)",
 				func() any { if alTruthy(ok5) { return "forwarded exact" }; return alCat("out=", alVecGetOr(r5a, 1, "")) }(),
 				st4,
 			)
@@ -4067,7 +4068,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				(alVecGetOr(e42, 0, 0) == 42))
 			st6 := xarStRecord(
 				ok6,
-				"6. exact exit code propagation (0, 1, 2, 42)",
+				"exact exit code propagation (0, 1, 2, 42)",
 				alCat(alStr(alVecGetOr(e0, 0, -1)), ",", alStr(alVecGetOr(e1, 0, -1)), ",", alStr(alVecGetOr(e2, 0, -1)), ",", alStr(alVecGetOr(e42, 0, -1))),
 				st5,
 			)
@@ -4081,7 +4082,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				(alVecGetOr(bad7, 0, 0) == 2))
 			st7 := xarStRecord(
 				ok7,
-				"7. --build-only direct exec + --no-cache conflict (rc=2)",
+				"--build-only direct exec + --no-cache conflict (rc=2)",
 				func() any { if alTruthy(ok7) { return "verified" }; return alCat("rc=", alStr(alVecGetOr(b7, 0, -1)), "/", alStr(alVecGetOr(d7, 0, -1)), "/", alStr(alVecGetOr(bad7, 0, -1))) }(),
 				st6,
 			)
@@ -4151,7 +4152,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 			)
 			st8 := xarStRecord(
 				ok8,
-				"8. --no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup",
+				"--no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup",
 				alCat("leftover=", alStr(left8a), ",", alStr(left8b), ",", alStr(left8c)),
 				st7,
 			)
@@ -4349,7 +4350,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 			)
 			st9 := xarStRecord(
 				ok9,
-				"9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)",
+				"cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)",
 				alCat("rc=", alStr(alVecGetOr(r9a, 0, -1)), "/", alStr(alVecGetOr(r9c, 0, -1)), "/", alStr(alVecGetOr(r9e, 0, -1)), "/", alStr(alVecGetOr(r9g, 0, -1)), "/", alStr(alVecGetOr(r9h, 0, -1)), "/", alStr(alVecGetOr(r9i, 0, -1)), ", target-entries=", alStr(tgtCnt)),
 				st8,
 			)
@@ -4414,7 +4415,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 			)
 			st14 := xarStRecord(
 				ok14,
-				"14. --no-typecheck bypass + cache key separation",
+				"--no-typecheck bypass + cache key separation",
 				func() any { if alTruthy(ok14) { return "distinct cache keys" }; return alCat("rc=", alStr(alVecGetOr(r14a, 0, -1)), "/", alStr(alVecGetOr(r14b, 0, -1)), "/", alStr(alVecGetOr(r14c, 0, -1))) }(),
 				st13,
 			)
@@ -4484,7 +4485,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 			)
 			st15s := xarStRecord(
 				ok15s,
-				"15. --strict-types flag parsing, --no-typecheck conflict, and distinct cache key",
+				"--strict-types flag parsing, --no-typecheck conflict, and distinct cache key",
 				func() any { if alTruthy(ok15s) { return "3 distinct tc/no-tc/strict cache keys" }; return alCat("cf=", alStr(alVecGetOr(r15Cf, 0, -1)), " run=", alStr(alVecGetOr(r15Run, 0, -1))) }(),
 				st14,
 			)

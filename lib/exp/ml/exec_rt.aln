@@ -133,12 +133,13 @@
   ;; Host <-> Device typed vector conversion and upload/download
   ;; ---------------------------------------------------------------------------
 
-  ;; Copies a list of f64 into an affine !f32-vec.
-  (def- list->f32-vec-loop ((xs (list any)) (v !f32-vec) (i i64)) -> !f32-vec
-    (if (null xs)
-      v
-      (let (((v1 !f32-vec) (put v i (to-f64 (car xs)))))
-        (list->f32-vec-loop (cdr xs) v1 (fx+ i 1)))))
+  ;; Packs f32 lanes directly into byte strings, limiting the number of live per-lane objects.
+  (def- pack-f32-list-bytes ((xs (list any)) (n i64) (words (list str)) (chunks (list str))) -> str
+    (cond
+      ((null xs) (bytes-concat (reverse (cons (bytes-concat (reverse words)) chunks))))
+      ((fx= n 256) (pack-f32-list-bytes xs 0 nil (cons (bytes-concat (reverse words)) chunks)))
+      (t (pack-f32-list-bytes (cdr xs) (fx+ n 1)
+           (cons (bytes-u32 (bc/f32-to-bits (to-f64 (car xs)))) words) chunks))))
 
   ;; Converts a list of numeric/bool values to a list of f64.
   (def- list->f64-list-loop ((xs (list any)) (acc (list f64))) -> (list f64)
@@ -225,8 +226,7 @@
                  ((eq dt 'bf16)
                   (rt/rt-upload-bf16 sess (list->f64-list-loop vals nil)))
                  ((eq dt 'f32)
-                  (let (((v !f32-vec) (f32-vec-make n 0.0)))
-                    (rt/rt-upload-f32 sess (list->f32-vec-loop vals v 0))))
+                  (rt/rt-upload-bytes sess 'f32 n (pack-f32-list-bytes vals 0 nil nil)))
                  ((eq dt 'f64)
                   (rt/rt-upload-f64 sess (f64-vec-from-list (list->f64-list-loop vals nil))))
                  ((eq dt 'i32)
@@ -488,7 +488,7 @@
                    (em (emit-op st line)))
               (cons 'ok em)))))))
 
-  ;; Lowers concat inputs into zero-padded COPY_STRIDED partials and combines them with add/max.
+  ;; Copies disjoint concat regions and selects values without adding positive zeros to them.
   (def- lower-concat-loop ((ins (list ten/Tensor))
                            (refs (list str))
                            (ax i64)
@@ -496,25 +496,29 @@
                            (inner i64)
                            (out-numel i64)
                            (out-strides (list i64))
-                           (comb-op str)
                            (acc-ref (? str))
                            (st LowerState)) -> (pair str LowerState)
     (if (null ins)
       (cons (if (null acc-ref) "" acc-ref) st)
-      (let* ((cur-t (car ins))
-             (cur-ref (car refs))
-             (in-sh (ten/tensor-shape cur-t))
-             (in-st (sh/shape-contiguous-strides in-sh))
+      (let* ((cur (car ins))
+             (in-sh (ten/tensor-shape cur))
+             (in-n (ten/tensor-numel cur))
              (ax-len (list-nth-i64 in-sh ax))
-             (out-off (fx* cum-ax inner))
-             (line (fmt-copy-strided cur-ref 0 in-sh in-st out-numel out-off out-strides))
-             (em1 (emit-op st line))
-             (part-ref (car em1))
-             (st1 (cdr em1)))
-        (if (null acc-ref)
-          (lower-concat-loop (cdr ins) (cdr refs) ax (fx+ cum-ax ax-len) inner out-numel out-strides comb-op part-ref st1)
-          (let* ((em2 (emit-op st1 (cat "EW_BINARY " comb-op " " acc-ref " " part-ref))))
-            (lower-concat-loop (cdr ins) (cdr refs) ax (fx+ cum-ax ax-len) inner out-numel out-strides comb-op (car em2) (cdr em2)))))))
+             (rest (cdr ins))
+             (combined
+               ;; Emit one empty output handle only when every input is empty.
+               (if (and (fx= in-n 0) (or acc-ref rest))
+                 (cons acc-ref st)
+                 (let* ((in-st (sh/shape-contiguous-strides in-sh))
+                        (out-off (if (fx= in-n 0) 0 (fx* cum-ax inner)))
+                        (part (emit-op st (fmt-copy-strided (car refs) 0 in-sh in-st out-numel out-off out-strides))))
+                   (if (null acc-ref)
+                     part
+                     (let* ((ones (emit-op (cdr part) (cat "FILL bool " (str in-n) " 1")))
+                            (mask (emit-op (cdr ones) (fmt-copy-strided (car ones) 0 in-sh in-st out-numel out-off out-strides))))
+                       (emit-op (cdr mask) (cat "EW_TERNARY where " (car mask) " " (car part) " " acc-ref))))))))
+        (lower-concat-loop rest (cdr refs) ax (fx+ cum-ax ax-len) inner out-numel out-strides
+                           (car combined) (cdr combined)))))
 
   ;; Lowers a single op node on already-lowered contiguous input refs.
   (def- lower-op-node ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str)) (attrs any) (st LowerState)) -> (pair sym any)
@@ -628,9 +632,8 @@
              (cons 'err (cons (cat "ml-run!: concat shape error: " (cdr rr)) st))
              (let* ((inner (car (cdr (cdr (cdr (cdr (cdr rr)))))))
                     (out-n (ten/tensor-numel tn))
-                    (out-st (sh/shape-contiguous-strides (ten/tensor-shape tn)))
-                    (comb-op (if (eq dt 'bool) "max" "add")))
-               (cons 'ok (lower-concat-loop ins in-refs ax 0 inner out-n out-st comb-op nil st))))))
+                    (out-st (sh/shape-contiguous-strides (ten/tensor-shape tn))))
+               (cons 'ok (lower-concat-loop ins in-refs ax 0 inner out-n out-st nil st))))))
         ((eq op 'tril-mask)
          (let* ((rf-ninf (format-fill-scalar dt (num/f64-ninf)))
                 (rf-zero (format-fill-scalar dt 0.0)))
