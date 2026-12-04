@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|verify [--cert <path>]|cuda] (default: all)
-;;;   m0..m8  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m9|verify [--cert <path>]|cuda] (default: all)
+;;;   m0..m9  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
 ;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8 suites -> JSON cert)
 ;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
 
@@ -633,6 +633,51 @@
         "M8_BUG_SWARM_R2_ALL_PASSED"
         (ml-modes)))))
 
+;; Return Alien source probing pure --caps none compilation and evaluation of exp.ml.recsys.
+(def m9-pure-probe-src () -> str
+  (cat "(import exp.ml.philox :as ph)\n"
+       "(import exp.ml.tensor :as ten)\n"
+       "(import exp.ml.recsys :as rec)\n"
+       "(def main () -> str\n"
+       "  (let* ((cfg (rec/make-dlrmcfg 4 4 '(\"t0\" \"t1\") '(8 6) '(4) '(8 1) 'sum))\n"
+       "         (p (rec/init-dlrm cfg (ph/rng-key 1 2)))\n"
+       "         (dx (ten/tensor-ones '(2 4) 'f32))\n"
+       "         (b0 (rec/jagged-bag-from-offsets '(0 1 3) '(0 2 5) nil))\n"
+       "         (b1 (rec/jagged-bag-from-offsets '(0 2 2) '(1 4) nil))\n"
+       "         (bags (put (put (make-map) \"t0\" b0) \"t1\" b1))\n"
+       "         (y (ten/ml-eval-pure (rec/dlrm-forward cfg p dx bags))))\n"
+       "    (if (equal (ten/tensor-shape y) '(2 1))\n"
+       "      \"M9_PURE_CAPS_NONE_OK\"\n"
+       "      (error \"m9 pure probe failed\"))))\n"))
+
+;; Run the M9 suite: --caps none purity probe for exp.ml.recsys, PyTorch-parity DLRM/ESR/PTX tests, and train_dlrm example.
+(def run-m9 (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
+  (let* ((probe-path (sh/path-join tmp-dir "m9_pure_probe.aln"))
+         (wr (sh/write-atomic probe-path (m9-pure-probe-src) 384)))
+    (->>
+      (if (not wr)
+        (progn
+          (print (cat "[FAIL] m9 pure probe write failed: " probe-path))
+          (tally-fail tally))
+        (run-marker-check repo-dir
+          "m9 pure --caps none (exp.ml.recsys)"
+          (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
+          nil
+          "M9_PURE_CAPS_NONE_OK"
+          tally))
+      (run-modes repo-dir
+        alien
+        "m9_recsys_dlrm_test"
+        "tests/ml/m9_recsys_dlrm_test.aln"
+        nil
+        "M9_RECSYS_DLRM_OK"
+        (ml-modes))
+      (run-marker-check repo-dir
+        "m9 example (examples/ml/train_dlrm.aln)"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/train_dlrm.aln" "--run" "main")
+        nil
+        "TRAIN_DLRM_OK"))))
+
 ;; Return the canonical list of all 5 formal ML modules verified by the turnkey verify target.
 (def verify-formal-modules () -> (list str)
   (list "lib/exp/ml/shape.aln"
@@ -1016,18 +1061,21 @@
                   t9))
            (t11 (if (or all-p (equal section "m7"))
                   (run-m7 repo-dir alien tmp-dir t10)
-                  t10)))
-      (if (or all-p (equal section "m8"))
-        (run-m8 repo-dir alien tmp-dir t11)
-        t11))))
+                  t10))
+           (t12 (if (or all-p (equal section "m8"))
+                  (run-m8 repo-dir alien tmp-dir t11)
+                  t11)))
+      (if (or all-p (equal section "m9"))
+        (run-m9 repo-dir alien tmp-dir t12)
+        t12))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|verify [--cert <path>]|cuda]")
+  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m9|verify [--cert <path>]|cuda]")
 
 ;; Parse CLI arguments into (vec kind section cert-path), where kind is 'help, 'run, or 'err.
 (def parse-cli-args (args)
-  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "cuda")))
+  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m9" "cuda")))
     (cond
       ((null args) (vec 'run "all" ""))
       ((or (equal (car args) "-h") (equal (car args) "--help")) (vec 'help "" ""))
@@ -1055,7 +1103,7 @@
       ((eq kind 'help)
        (progn
          (print (usage-str))
-         (print "  m0..m8  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
+         (print "  m0..m9  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
          (print "  verify  Turnkey Full-Stack Verification Certificate [--cert <path>] (default: /tmp/alien_ml_verify_cert.json)")
          (print "  cuda    Live physical NVIDIA GPU silicon certification (--require-gpu)")
          0))
