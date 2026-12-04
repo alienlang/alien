@@ -594,10 +594,10 @@
         (values nil nil)
         (xal-collect-plan-raws res-map (fx+ i 1) n (cons raw acc))))))
 
-;; Authenticate all plan .xao2 files in parallel across workers when workers > 1 and >= 16 objects, else sequentially.
-(def xal-read-plan-objects-par (key paths workers) (!fs-ro !actors !try)
+;; Authenticate every plan object. Only dispatch actors when count and byte volume justify copying results.
+(def- xal-read-plan-objects-par ((key str) (paths xal-StrList) (workers i64) (parallel-work bool)) (!fs-ro !actors !try)
   (let ((n (xal-list-len paths)))
-    (if (or (fx<= workers 1) (fx< n 16))
+    (if (or (not parallel-work) (fx<= workers 1) (fx< n 16))
       (xal-read-plan-objects key paths nil)
       (let* ((jobs (xal-mk-idx-path-jobs paths 0 nil))
              (nw (xal-min2 workers n))
@@ -4880,7 +4880,7 @@
                (src (xal-read-input p)))
           (if (null src)
             (values nil nil (cat "Cannot read source file: " p))
-            (let* ((ntot (fx+ tot-sz sz))
+            (let* ((ntot (fx+ tot-sz (len src)))
                    (nsmap (if (and (not (null src-map)) (fx<= ntot 4194304))
                             (put src-map idx src)
                             nil)))
@@ -4891,10 +4891,20 @@
   (bind (fstats _sm err) (xal-hash-seq-fstats-srcs paths idx acc nil 0)
     (values fstats err)))
 
-;; Content-hash all manifest source files (retaining an in-memory src-map for <= 4 MiB sequential manifests).
+;; Estimate source work without reading bytes; an inconclusive stat keeps the existing parallel path.
+(def- xal-source-work-at-least-p ((paths xal-StrList) (remaining i64)) -> bool (!fs-ro !try)
+  (if (null paths)
+    nil
+    (let ((st (xal-stat-quiet (car paths))))
+      (if (or (null st) (>= (car st) remaining))
+        t
+        (xal-source-work-at-least-p (cdr paths) (fx- remaining (car st)))))))
+
+;; Keep low-volume sources in RAM to avoid reading and hashing them again after a plan miss.
 (def xal-hash-all-sources-with-srcs ((paths xal-StrList) (workers i64)) (!fs-ro !actors !try)
   (let ((n (xal-list-len paths)))
-    (if (or (fx<= workers 1) (fx< n 16))
+    (if (or (fx<= workers 1) (fx< n 16)
+            (and (fx<= n 64) (not (xal-source-work-at-least-p paths 1048576))))
       (xal-hash-seq-fstats-srcs paths 0 nil (map) 0)
       (let* ((nw (xal-min2 workers n))
              (bvec (xal-split-batches-loop paths 0 nw (xal-make-nil-vec-loop nw nil))))
@@ -5469,19 +5479,23 @@
                  (and (fx< (string-find rel "/" 0) 0)
                       (not (xal-bad-rel-segs-p rel 0 (len rel) 0))))))))))
 
-;; Decode and path-validate all .xao2 paths from an XPL2 plan blob, reporting a miss if any file is absent.
-(def xal-dec-plan-paths ((buf str) (pos i64) (n i64) (rem i64) (cache-dir str) (acc xal-StrList)) !fs-ro
+;; Decode and validate each object path. Reuse the existence stat to estimate authentication work.
+;; The capped estimate changes only scheduling; the reader still authenticates the bytes it reads.
+(def- xal-dec-plan-paths ((buf str) (pos i64) (n i64) (rem i64) (cache-dir str) (acc xal-StrList) (bytes-left i64)) !fs-ro
   (cond
     ((fx<= rem 0)
-     (if (fx= pos n) (values (reverse acc) t) (error "Trailing bytes in _plan_v2.bin")))
+     (if (fx= pos n) (values (reverse acc) t (fx= bytes-left 0)) (error "Trailing bytes in _plan_v2.bin")))
     ((fx>= pos n) (error "Truncated _plan_v2.bin"))
     (t
      (bind (p np) (xal-read-str-at buf pos)
-       (cond
-         ((not (xal-valid-plan-path-p p cache-dir))
-          (error (cat "Unsafe path in _plan_v2.bin: " p)))
-         ((null (sys-stat p)) (values nil nil))
-         (t (xal-dec-plan-paths buf np n (fx- rem 1) cache-dir (cons p acc))))))))
+       (if (not (xal-valid-plan-path-p p cache-dir))
+         (error (cat "Unsafe path in _plan_v2.bin: " p))
+         (let ((st (sys-stat p)))
+           (if (null st)
+             (values nil nil nil)
+             (let* ((size (car st))
+                    (left (if (>= size bytes-left) 0 (fx- bytes-left size))))
+               (xal-dec-plan-paths buf np n (fx- rem 1) cache-dir (cons p acc) left)))))))))
 
 ;; Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification in parallel.
 (def xal-try-load-plan-par (key plan-path mkey cache-dir workers) (!fs-ro !actors !try)
@@ -5499,10 +5513,11 @@
                 (cnt (xal-read-u32-at buf 72)))
             (if (or (fx< cnt 0) (fx> cnt 1000000))
               (error "Invalid _plan_v2.bin entry count")
-              (bind (paths ok) (xal-dec-plan-paths buf 76 (len buf) cnt cache-dir nil)
+              (bind (paths ok parallel-work)
+                  (xal-dec-plan-paths buf 76 (len buf) cnt cache-dir nil 4194304)
                 (if (not ok)
                   (values nil nil nil nil)
-                  (bind (raws authentic) (xal-read-plan-objects-par key paths workers)
+                  (bind (raws authentic) (xal-read-plan-objects-par key paths workers parallel-work)
                     (if authentic
                       (values t inc-std paths raws)
                       (values nil nil nil nil)))))))))))))
@@ -5523,7 +5538,8 @@
                 (cnt (xal-read-u32-at buf 72)))
             (if (or (fx< cnt 0) (fx> cnt 1000000))
               (error "Invalid _plan_v2.bin entry count")
-              (bind (paths ok) (xal-dec-plan-paths buf 76 (len buf) cnt cache-dir nil)
+              (bind (paths ok _parallel-work)
+                  (xal-dec-plan-paths buf 76 (len buf) cnt cache-dir nil 0)
                 (if (not ok)
                   (values nil nil nil nil)
                   (bind (raws authentic) (xal-read-plan-objects key paths nil)
@@ -6902,12 +6918,14 @@
         ((and prev-delim (xal-mac-match-at-p s i n)) t)
         (t (xal-may-have-defmacro-loop s (fx+ i 1) n nil))))))
 
-;; Fast prescan deciding whether a source unit may declare a defmacro requiring cross-file macro expansion.
-(def xal-may-have-defmacro-p (s) -> bool
-  (if (null s)
-    nil
-    (let ((n (len s)))
-      (xal-may-have-defmacro-loop s (xal-skip-shebang s n) n t))))
+;; Rule out ordinary macro-free units with native byte search before the exact lexical scan.
+;; A vertical bar keeps the slow path: escapes can spell defmacro without that byte substring.
+(def- xal-may-have-defmacro-p ((s (? str))) -> bool
+  (and s
+       (or (fx>= (bytes-find-byte s 0 124) 0)
+           (fx>= (string-find (string-downcase s) "defmacro" 0) 0))
+       (let ((n (len s)))
+         (xal-may-have-defmacro-loop s (xal-skip-shebang s n) n t))))
 
 ;; Check all TOCTOU-verified manifest sources (reusing in-memory src-map when present) to see if any unit contains a defmacro.
 (def xal-any-has-defmacro-loop-with (fstats src-map) (!fs-ro !try)
@@ -10571,6 +10589,12 @@
       (list "(defmacro xa-pvec-len (x) 999)"
         "(def main () (xa-pvec-len (pvec-empty)))")
       "reserved name" t)
+    (xal-st-xif-build comp "cross-unit macro with mixed-case head"
+      (list "(DeFmAcRo inc1 (x) `(+ ,x 1))" "(def main () (inc1 41))")
+      "42" nil)
+    (xal-st-xif-build comp "cross-unit macro with escaped head"
+      (list "(|def\\macro| inc1 (x) `(+ ,x 1))" "(def main () (inc1 41))")
+      "42" nil)
     (xal-st-xif-build comp "module field and macro prelude"
       (list "(type Real f64)"
         "(module gm (export Wrap make-wrap wrap-x) (struct Wrap (x Real)))"

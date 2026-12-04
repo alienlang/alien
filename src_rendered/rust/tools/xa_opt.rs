@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 671 fns, 0 structs | 69 effectful]
+// [Alien pure view (rust) | 674 fns, 0 structs | 69 effectful]
 // effects: sys-exec=26
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6034,13 +6034,33 @@ pub fn xao_canon_args_loop(args: XaoIntList, uf: XaoIntMap, acc: XaoIntList) -> 
     }
 }
 
-/// Canonicalize an e-node's child IDs for hash-cons lookup.
+/// Canonicalize common unary and binary nodes in one root pass; retain the original key if nothing changes.
 pub fn xao_canon_enode(enode: Val, uf: XaoIntMap) -> Val {
-    if al_eq(head(enode), sym("leaf")) {
+    if (al_eq(head(enode), sym("leaf")) || (uf.len() == 0)) {
         enode
     } else {
         let args = head(tail(tail(enode)));
-        if ((uf.len() == 0) || al_truthy(xao_canon_args_same_p(args, uf))) {
+        if args.is_none() {
+            enode
+        } else if tail(args).is_none() {
+            let a = head(args);
+            let r = xao_find(a, uf);
+            if (a == r) {
+                enode
+            } else {
+                vec![sym("app"), head(tail(enode)), vec![r]]
+            }
+        } else if tail(tail(args)).is_none() {
+            let a = head(args);
+            let b = head(tail(args));
+            let ra = xao_find(a, uf);
+            let rb = xao_find(b, uf);
+            if ((a == ra) && (b == rb)) {
+                enode
+            } else {
+                vec![sym("app"), head(tail(enode)), vec![ra, rb]]
+            }
+        } else if al_truthy(xao_canon_args_same_p(args, uf)) {
             enode
         } else {
             vec![sym("app"), head(tail(enode)), xao_canon_args_loop(args, uf, None)]
@@ -6505,10 +6525,14 @@ pub fn xao_ematch_pat(pat: Val, cid: i64, env: XaoSymIntMap, eg: Vec<Val>) -> Ve
     } else if al_eq(tag, sym("plit")) {
         xao_ematch_plit(tail(pat), cid, env, eg)
     } else if al_eq(tag, sym("papp")) {
-        let op = nth(1, pat);
-        let pargs = nth(2, pat);
+        let op = head(tail(pat));
+        let pargs = head(tail(tail(pat)));
         let nids = al_map_get_or(xao_eg_classes(eg), cid, None);
-        xao_ematch_app_nids(op, pargs, xao_proper_list_len(pargs), nids, env, eg, None)
+        if nids.is_none() {
+            None
+        } else {
+            xao_ematch_app_nids(op, pargs, xao_proper_list_len(pargs), nids, env, eg, None)
+        }
     } else {
         None
     }
@@ -7348,10 +7372,11 @@ pub fn xao_cost_relax_all(all_ckeys: XaoIntList, ckeys: XaoIntList, nids: XaoInt
     if (!cur_args.is_none()) {
         let rc = xao_find(head(cur_args), uf);
         let cost = al_at(costs, al_wrap((rc * 2)));
-        if (cost < 0) {
+        let sum_2 = al_wrap((cur_acc + cost));
+        if ((cost < 0) || (sum_2 < 0)) {
             xao_cost_relax_all(all_ckeys, ckeys, nids, cid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
         } else {
-            xao_cost_relax_all(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), al_wrap((cur_acc + cost)), cls, costs, uf, rawtbl, red, chg, lim)
+            xao_cost_relax_all(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), sum_2, cls, costs, uf, rawtbl, red, chg, lim)
         }
     } else if (cur_acc >= 0) {
         let slot = al_wrap((cid * 2));
@@ -7388,10 +7413,11 @@ pub fn xao_cost_relax_sparse(all_ckeys: XaoIntList, ckeys: XaoIntList, nids: Xao
     if (!cur_args.is_none()) {
         let rc = xao_find(head(cur_args), uf);
         let entry = costs.get(rc);
-        if entry.is_none() {
+        let sum_2 = (if entry.is_none() { -1 } else { al_wrap((cur_acc + head(entry))) });
+        if (sum_2 < 0) {
             xao_cost_relax_sparse(all_ckeys, ckeys, nids, cid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
         } else {
-            xao_cost_relax_sparse(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), al_wrap((cur_acc + head(entry))), cls, costs, uf, rawtbl, red, chg, lim)
+            xao_cost_relax_sparse(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), sum_2, cls, costs, uf, rawtbl, red, chg, lim)
         }
     } else if (cur_acc >= 0) {
         let cur = costs.get(cid);
@@ -7599,21 +7625,23 @@ pub fn xao_lift_arg_steps(op: Val, rev_prefix: Val, suffix: Val, steps: Val, acc
     }
 }
 
-/// Recursively explain and lift argument-by-argument differences across a congruence proof edge.
-pub fn xao_expand_cong_args(op: Val, a_rem: Val, b_rem: Val, rev_prefix: Val, adj: Val, rawtbl: Val, depth: Val, acc: Val) -> Val {
+/// Lift only changed arguments, carrying a reversed output list so each lifted step is appended once.
+pub fn xao_expand_cong_args(op: Val, a_rem: Val, b_rem: Val, rev_prefix: Val, adj: Val, rawtbl: Val, depth: Val, rev_steps: Val) -> Val {
     if (a_rem.is_none() || b_rem.is_none()) {
-        acc
+        reverse(rev_steps)
     } else {
         let ai = head(a_rem);
         let bi = head(b_rem);
         let tail_a = tail(a_rem);
         let tail_b = tail(b_rem);
         let sub = xao_explain_nodes(ai, bi, adj, rawtbl, al_wrap((depth - 1)));
-        let suffix = xao_exprs_of_nids(tail_a, rawtbl, None);
-        let lifted = (if sub.is_none() { None } else { xao_lift_arg_steps(op, rev_prefix, suffix, sub, None) });
-        let nacc = (if lifted.is_none() { acc } else { xao_append_fast(acc, lifted) });
+        let next = if sub.is_none() {
+            rev_steps
+        } else {
+            xao_rev_append(xao_lift_arg_steps(op, rev_prefix, xao_exprs_of_nids(tail_a, rawtbl, None), sub, None), rev_steps)
+        };
         let bexpr = xao_nd_expr(rawtbl.get(bi));
-        xao_expand_cong_args(op, tail_a, tail_b, cons(bexpr, rev_prefix), adj, rawtbl, depth, nacc)
+        xao_expand_cong_args(op, tail_a, tail_b, cons(bexpr, rev_prefix), adj, rawtbl, depth, next)
     }
 }
 
@@ -7647,15 +7675,14 @@ pub fn xao_expand_one_edge(fwd_p: Val, edge: Val, adj: Val, rawtbl: Val, depth: 
     }
 }
 
-/// Flatten a BFS path of proof edges into a linear sequence of concrete rewrite steps.
-pub fn xao_expand_path(path: Val, adj: Val, rawtbl: Val, depth: Val, acc: Val) -> Val {
+/// Flatten proof edges in order without re-copying the accumulated prefix on each edge.
+pub fn xao_expand_path(path: Val, adj: Val, rawtbl: Val, depth: Val, rev_steps: Val) -> Val {
     if path.is_none() {
-        acc
+        reverse(rev_steps)
     } else {
         let rec = head(path);
         let sub = xao_expand_one_edge(head(rec), tail(rec), adj, rawtbl, depth);
-        let nacc = (if sub.is_none() { acc } else { xao_append_fast(acc, sub) });
-        xao_expand_path(tail(path), adj, rawtbl, depth, nacc)
+        xao_expand_path(tail(path), adj, rawtbl, depth, xao_rev_append(sub, rev_steps))
     }
 }
 
@@ -7879,6 +7906,41 @@ pub fn xao_keep_vec_tag(hd: Val, args: Val, oargs: Val) -> Val {
     }
 }
 
+/// Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
+/// The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
+// local
+fn xao_cost10_member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, best: i64) -> i64 {
+    if nids.is_none() {
+        best
+    } else {
+        let nid = head(nids);
+        if (((best >= 0) && (nid >= best)) || red.contains_key(nid)) {
+            xao_cost10_member(tail(nids), raw, red, best)
+        } else {
+            let enode = xao_nd_enode(raw.get(nid));
+            xao_cost10_member(tail(nids), raw, red, if (al_eq(head(enode), sym("leaf")) ||
+                    (head(tail(tail(enode))).is_none() &&
+                        (al_eq(head(tail(enode)), sym("fxshl")) || al_eq(head(tail(enode)), sym("fxshr"))))) {
+                nid
+            } else {
+                best
+            })
+        }
+    }
+}
+
+/// Resolve the known lower bound without a whole-graph table; otherwise use normal cycle-safe extraction.
+// local
+fn xao_extract_root(root_nid: i64, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet) -> (i64, Vec<Val>) {
+    let cid = xao_find(root_nid, xao_eg_uf(eg));
+    let best = xao_cost10_member(xao_eg_classes(eg).get(cid), xao_eg_raw(eg), xao_eg_reduced(eg), -1);
+    if (best >= 0) {
+        (best, eg)
+    } else {
+        xao_extract_best(cid, xao_compute_costs(eg), eg, HashMap::new(), impure_fns, shadow)
+    }
+}
+
 /// Run proof-carrying e-graph saturation on a single expression (with opaque subforms already optimized)
 /// Returns (values opt-expr steps verified-p changed-p)
 pub fn xao_egraph_optimize_single(expr: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, shadow: Val, int_vars: Val) -> Val {
@@ -7907,9 +7969,7 @@ pub fn xao_egraph_optimize_single_k(expr: Val, laws: Val, max_iters: Val, node_c
                 if xao_eg_pedges(eg2).is_none() {
                     None
                 } else {
-                    let costs = xao_compute_costs(eg2);
-                    let root_cid = xao_find(root_nid, xao_eg_uf(eg2));
-                    let (best_nid, eg3) = xao_extract_best(root_cid, costs, eg2, HashMap::new(), impure_fns, shadow);
+                    let (best_nid, eg3) = xao_extract_root(root_nid, eg2, impure_fns, shadow);
                     let nd = xao_eg_raw(eg3).get(best_nid);
                     if nd.is_none() {
                         None
@@ -11656,6 +11716,19 @@ pub fn xao_st_test_macro_guard_and_laws(laws: Val) -> Val {
     }
 }
 
+/// Reject overflowing aggregate costs in both extraction tables, even if a later addition would wrap back positive.
+// local
+fn xao_st_extraction_cost_overflow() -> bool {
+    let max_cost = 1152921504606846975;
+    let args = vec![0, 0];
+    let slots: Vec<i64> = vec![-1; (4) as usize]; // !unique
+    let slots_2: Vec<i64> = map_put(slots, 0, max_cost); // !unique
+    let sparse: XaoUniqSparseCosts = map_put(HashMap::new(), 0, cons(max_cost, 0));
+    let d = xao_cost_relax_all(None, None, None, 1, 1, args, 10, HashMap::new(), slots_2, HashMap::new(), HashMap::new(), HashMap::new(), None, 1);
+    let s = xao_cost_relax_sparse(None, None, None, 1, 1, args, 10, HashMap::new(), sparse, HashMap::new(), HashMap::new(), HashMap::new(), None, 1);
+    ((xao_cost_best_nid(d, 1) == -1) && (!s.contains_key(1)))
+}
+
 /// Self-test verifying Lean 4 certificate emission, strict evalLet, hygiene, zero sorry/axiom, and uncertifiable cond revert.
 // !caps: !io
 pub fn xao_st_test_emit_lean_proof(laws: Val) -> Val {
@@ -11711,7 +11784,11 @@ pub fn xao_st_test_emit_lean_proof(laws: Val) -> Val {
                                         if al_truthy(has_slet) {
                                             if al_truthy(has_hy) {
                                                 if al_truthy(has_ax) {
-                                                    (if al_truthy(no_sorry) { cond_reverted } else { None })
+                                                    if al_truthy(no_sorry) {
+                                                        (if al_truthy(cond_reverted) { xao_st_extraction_cost_overflow() } else { None })
+                                                    } else {
+                                                        None
+                                                    }
                                                 } else {
                                                     None
                                                 }

@@ -2598,11 +2598,12 @@ export function xatStdDefNames(forms: unknown, acc: unknown): unknown {
   }
 }
 
-/** Return the first element of one name list absent from another for set-parity checks. */
-export function xatFirstMissing(xs: unknown, ys: unknown): unknown {
+/** Find the first name absent from the indexed side of the embedded-stdlib parity check. */
+// local
+function xatFirstMissing(xs: readonly string[], ys: ReadonlyMap<string, boolean>): string | null {
   if ((xs === null)) {
     return null;
-  } else if ((member(head(xs), ys) === null)) {
+  } else if ((!ys.has(head(xs)))) {
     return head(xs);
   } else {
     return xatFirstMissing(tail(xs), ys);
@@ -2623,8 +2624,8 @@ export function xatCheckStdEmbedParity(dir: unknown): unknown {
     const dec = xatDecodeEmb(raw, 0n, al_len(raw), bytesFindByte(raw, 0n, 96n), bytesFindByte(raw, 0n, 36n), null);
     const en = xatStdDefNames(xaStdParseLisp(dec), null);
     const sn = xatStdDefNames(srcForms, null);
-    const m1 = xatFirstMissing(en, sn);
-    const m2 = xatFirstMissing(sn, en);
+    const m1 = xatFirstMissing(en, xatMapPutList(new Map(), sn));
+    const m2 = ((m1 === null) ? xatFirstMissing(sn, xatMapPutList(new Map(), en)) : null);
     if (al_truthy(m1)) {
       return ("Phase 0 embedded-stdlib parity: " + m1 + " is in xa_stdlib_embed.aln but missing from xa_stdlib.aln");
     } else if (al_truthy(m2)) {
@@ -2868,6 +2869,12 @@ export function xatRunPhase0(cfg: unknown): unknown {
           const dups = xatFindCollisionsLoop(names, sibMap, null);
           const w12Sc = xatPhase0Wave12Selfcheck();
           const t7Sc = xatPhase0T7Selfcheck();
+          const objErr = ((al_truthy(dups) || al_truthy(w12Sc) || al_truthy(t7Sc)) ? null : xatObjdumpSelfcheck());
+          const embedErr = (
+            (al_truthy(dups) || al_truthy(w12Sc) || al_truthy(t7Sc) || al_truthy(objErr))
+              ? null
+              : xatCheckStdEmbedParity(dir)
+          );
           const ms = xatMsSince(t0);
           if ((!(dups === null))) {
             return ("Phase 0 tools/src name collision: " + head(dups));
@@ -2875,10 +2882,10 @@ export function xatRunPhase0(cfg: unknown): unknown {
             return ("Phase 0 Wave 1+2 auditor self-check: " + w12Sc);
           } else if ((!(t7Sc === null))) {
             return ("Phase 0 Wave T7 auditor self-check: " + t7Sc);
-          } else if ((!(xatObjdumpSelfcheck() === null))) {
-            return ("Phase 0 objdump sanity self-check: " + xatObjdumpSelfcheck());
-          } else if ((!(xatCheckStdEmbedParity(dir) === null))) {
-            return xatCheckStdEmbedParity(dir);
+          } else if (al_truthy(objErr)) {
+            return ("Phase 0 objdump sanity self-check: " + objErr);
+          } else if (al_truthy(embedErr)) {
+            return embedErr;
           } else if ((fcnt < 8n)) {
             return ("Phase 0 tools scan found only " + String(fcnt) + " tools/*.aln files (expected >= 8) in " + toolsDir);
           } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 738 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 741 fns, 0 structs | 27 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9887,9 +9887,51 @@ pub fn xan_s_collect_tids_loop(i: Val, n: Val, acc: Val) -> Val {
     }
 }
 
+/// Find an exact opposing coefficient vector in a short hypothesis prefix. A miss still goes to full search.
+// local
+fn xan_s_quick_opposite(hyps: Vec<Val>, idx: i64, cs: Vec<Val>, threshold: Val) -> Option<i64> {
+    if (hyps.is_none() || (idx > 32)) {
+        None
+    } else if ((caar(hyps) > threshold) && (cdar(hyps) == cs)) {
+        idx
+    } else {
+        xan_s_quick_opposite(tail(hyps), al_wrap((idx + 1)), cs, threshold)
+    }
+}
+
+/// Build a plain CG certificate for a constant contradiction or two exact opposing inequalities.
+/// Bank indices are in input order; the unmodified kernel replays all arithmetic and checks the conclusion.
+// local
+fn xan_s_quick_cg(hyps: Vec<Val>) -> Val {
+    if hyps.is_none() {
+        None
+    } else {
+        let h = head(hyps);
+        if tail(h).is_none() {
+            if (head(h) > 0) {
+                vec![sym("cg"), None, 0]
+            } else {
+                None
+            }
+        } else if tail(hyps).is_none() {
+            None
+        } else {
+            let idx = xan_s_quick_opposite(tail(hyps), 1, xan_lin_neg_coeffs(tail(h), None), (0 - head(h)));
+            if idx.is_none() {
+                None
+            } else {
+                vec![sym("cg"), vec![vec![sym("comb"), vec![cons(0, 1), cons(idx, 1)]]], xan_proper_list_len(hyps)]
+            }
+        }
+    }
+}
+
 /// Attempt a pure LIA refutation using precomputed nonlinear metadata and return the certificate only if the kernel checker verifies it.
 pub fn xan_s_prove_lia_only_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Val, nl_info: Val) -> Val {
-    let cert = xan_s_refute_lia_ex(hyps_le, hyps_teq, all_tids, terms, None, nl_info, 0);
+    let cert = al_or(
+        xan_s_quick_cg(hyps_le),
+        || xan_s_refute_lia_ex(hyps_le, hyps_teq, all_tids, terms, None, nl_info, 0)
+    );
     if ((!cert.is_none()) &&
         al_truthy(xan_k_check_refutation(hyps_le, hyps_teq, None, terms, cert, 0))) {
         cert
@@ -10164,11 +10206,18 @@ pub fn xan_prove_refutation_core(hyps_le: Val, hyps_teq: Val, hyps_tne: Val, nex
     }
 }
 
-/// Run the EUF+LIA+NL refutation prover inside a scratch arena so temporary solver structures are reclaimed immediately after proof generation.
+/// Run the refutation prover in a scratch arena, avoiding graph construction for a direct CG contradiction.
 pub fn xan_prove_refutation(hyps_le: Val, hyps_teq: Val, hyps_tne: Val, next_id: Val, terms: Val) -> Val {
     {
         // with-arena
-        xan_prove_refutation_core(hyps_le, hyps_teq, hyps_tne, next_id, terms)
+        let cert = xan_s_quick_cg(hyps_le);
+        if cert.is_none() {
+            xan_prove_refutation_core(hyps_le, hyps_teq, hyps_tne, next_id, terms)
+        } else if al_truthy(xan_k_check_refutation(hyps_le, hyps_teq, hyps_tne, terms, cert, 0)) {
+            cons(sym("ok"), cert)
+        } else {
+            cons(sym("kernel-err"), "Internal kernel rejection on direct CG certificate")
+        }
     }
 }
 
@@ -16903,6 +16952,34 @@ pub fn xan_st_all_rejected(srcs: XanStrList, idx: i64) -> XanResPair {
     }
 }
 
+/// Assert that the direct CG candidate shares the kernel's exact arithmetic and indexing.
+// local
+fn xan_st_direct_cg() -> bool {
+    let big = 1152921504606846976;
+    let h1 = cons(big, vec![cons(0, 1), cons(1, -2)]);
+    let h2 = cons((1 - big), vec![cons(0, -1), cons(1, 2)]);
+    let zero_sum = cons((0 - big), tail(h2));
+    let hyps = vec![h1, xan_lin_const(0), h2];
+    let cert = xan_s_quick_cg(hyps);
+    if (!cert.is_none()) {
+        if al_truthy(xan_k_check_refutation(hyps, None, None, HashMap::new(), cert, 0)) {
+            if (xan_s_quick_cg(vec![h1, zero_sum])).is_none() {
+                if (!(al_truthy(xan_k_check_refutation(vec![h1, xan_lin_const(0), zero_sum], None, None, HashMap::new(), cert, 0)))) {
+                    xan_k_check_refutation(vec![xan_lin_const(big)], None, None, HashMap::new(), xan_s_quick_cg(vec![xan_lin_const(big)]), 0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
 // local
 fn xan_st_solver_keys() -> bool {
@@ -16920,7 +16997,11 @@ fn xan_st_solver_keys() -> bool {
                         if (xan_s_cs_opposite_key(xan_s_cs_key(nonunit)) == vec![cons(0, -1152921504606846976)]) {
                             if (xan_s_cs_opposite_key(xan_s_cs_key(mixed)) == vec![cons(0, 1), cons(1, -1)]) {
                                 if al_eq(head(first), 1) {
-                                    xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)
+                                    if al_truthy(xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)) {
+                                        xan_st_direct_cg()
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }

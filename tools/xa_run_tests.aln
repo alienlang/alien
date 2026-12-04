@@ -496,7 +496,11 @@
   (let* ((_sv (xrt-save-log log-save combined rc))
          (st1 (xrt-emit-line st (cat ">>> " label)))
          (st2 (xrt-emit-output st1 combined))
-         (skips (tk/skip-scan combined))
+         ;; Neither skip format can occur without one of these literal markers.
+         (skips (if (or (fx>= (string-find combined "[SKIP]" 0) 0)
+                        (fx>= (string-find combined "elf_vs_gas=SKIPPED(" 0) 0))
+                  (tk/skip-scan combined)
+                  nil))
          (nsk (length skips))
          (dur-sfx (if (fx> (len dur-str) 0)
                     (cat " (" dur-str ")")
@@ -1268,16 +1272,24 @@
       (xrt-jobs-to-sh-specs (cdr jobs)
         (cons (vec (at j 1) (at pay 0) (at pay 1) (at pay 2) (at pay 3)) acc)))))
 
-;; Replay submission-ordered exp.sh/run-parallel results #(id rc out err ms) against original jobs into state.
+;; Replay ordered subprocess results; missing or mismatched records must never turn into a passing wave.
 (def xrt-record-sh-results ((st xrt-state) (jobs (list xrt-job)) results) -> xrt-state (!io !fs !try)
-  (if (or (null jobs) (null results))
-    st
-    (let* ((j (car jobs))
-           (r (car results))
-           (comb (xrt-combine-output (at r 2) (at r 3)))
-           (sec-str (cat (str (/ (at r 4) 1000)) "s"))
-           (st2 (xrt-record-step st (at j 1) comb (at r 1) sec-str (at j 2))))
-      (xrt-record-sh-results st2 (cdr jobs) (cdr results)))))
+  (cond
+    ((null jobs)
+     (if (null results) st (xrt-record-step st "unexpected extra wave result" "" 1 "" "")))
+    (t
+     (let* ((j (car jobs))
+            (label (at j 1))
+            (r (car results))
+            (st2 (cond
+                   ((null results) (xrt-record-step st label "[FAIL] wave job produced no result\n" 1 "" (at j 2)))
+                   ((not (equal (at r 0) label))
+                    (xrt-record-step st label "[FAIL] wave result does not match its job\n" 1 "" (at j 2)))
+                   (t
+                    (let ((comb (xrt-combine-output (at r 2) (at r 3)))
+                          (sec-str (cat (str (/ (at r 4) 1000)) "s")))
+                      (xrt-record-step st label comb (at r 1) sec-str (at j 2)))))))
+       (xrt-record-sh-results st2 (cdr jobs) (cdr results))))))
 
 ;; OS-thread worker actor loop executing heterogeneous wave jobs until receiving a nil shutdown sentinel.
 (def xrt-wave-worker-loop ((parent pid)) (!io !fs !exec !actors !try)
@@ -2018,10 +2030,18 @@
                                      (fx= (xrt-cap16 3) 3)
                                      (fx= (xrt-cap16 0) 1)
                                      (fx= (xrt-cap16 -5) 1))
-                                "case7 cap16 broken" f36)))
+                                "case7 cap16 broken" f36))
+             (probe-jobs (list (xrt-cmd-job "expected" "" nil nil nil nil)))
+             (probe-results (list (vec "wrong" 0 "" "" 0)))
+             (probe-state (xrt-new-state t))
+             (f38 (xrt-st-check
+                    (and (fx= (car (xrt-summary (xrt-record-sh-results probe-state probe-jobs nil))) 1)
+                         (fx= (car (xrt-summary (xrt-record-sh-results probe-state probe-jobs probe-results))) 1)
+                         (fx= (car (xrt-summary (xrt-record-sh-results probe-state nil probe-results))) 1))
+                    "case8 missing, mismatched, or extra results must fail" f37)))
         (progn
           (sh/rm-rf tdir)
-          (if (fx= f37 0)
+          (if (fx= f38 0)
             (progn
               (print "[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)")
               0)

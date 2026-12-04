@@ -2558,11 +2558,12 @@ pub fn xat_std_def_names(forms: Val, acc: Val) -> Val {
     }
 }
 
-/// Return the first element of one name list absent from another for set-parity checks.
-pub fn xat_first_missing(xs: Val, ys: Val) -> Val {
+/// Find the first name absent from the indexed side of the embedded-stdlib parity check.
+// local
+fn xat_first_missing(xs: Vec<String>, ys: HashMap<String, bool>) -> Option<String> {
     if xs.is_none() {
         None
-    } else if (member(head(xs), ys)).is_none() {
+    } else if (!ys.contains_key(head(xs))) {
         head(xs)
     } else {
         xat_first_missing(tail(xs), ys)
@@ -2583,8 +2584,8 @@ pub fn xat_check_std_embed_parity(dir: Val) -> Val {
         let dec = xat_decode_emb(raw, 0, raw.len(), bytes_find_byte(raw, 0, 96), bytes_find_byte(raw, 0, 36), None);
         let en = xat_std_def_names(xa_std_parse_lisp(dec), None);
         let sn = xat_std_def_names(src_forms, None);
-        let m1 = xat_first_missing(en, sn);
-        let m2 = xat_first_missing(sn, en);
+        let m1 = xat_first_missing(en, xat_map_put_list(HashMap::new(), sn));
+        let m2 = (if m1.is_none() { xat_first_missing(sn, xat_map_put_list(HashMap::new(), en)) } else { None });
         if al_truthy(m1) {
             concat("Phase 0 embedded-stdlib parity: ", m1, " is in xa_stdlib_embed.aln but missing from xa_stdlib.aln")
         } else if al_truthy(m2) {
@@ -2831,6 +2832,16 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                     let dups = xat_find_collisions_loop(names, sib_map, None);
                     let w12_sc = xat_phase0_wave12_selfcheck();
                     let t7_sc = xat_phase0_t7_selfcheck();
+                    let obj_err = if (al_truthy(dups) || al_truthy(w12_sc) || al_truthy(t7_sc)) {
+                        None
+                    } else {
+                        xat_objdump_selfcheck()
+                    };
+                    let embed_err = if (al_truthy(dups) || al_truthy(w12_sc) || al_truthy(t7_sc) || al_truthy(obj_err)) {
+                        None
+                    } else {
+                        xat_check_std_embed_parity(dir)
+                    };
                     let ms = xat_ms_since(t0);
                     if (!dups.is_none()) {
                         concat("Phase 0 tools/src name collision: ", head(dups))
@@ -2838,10 +2849,10 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                         concat("Phase 0 Wave 1+2 auditor self-check: ", w12_sc)
                     } else if (!t7_sc.is_none()) {
                         concat("Phase 0 Wave T7 auditor self-check: ", t7_sc)
-                    } else if (!xat_objdump_selfcheck().is_none()) {
-                        concat("Phase 0 objdump sanity self-check: ", xat_objdump_selfcheck())
-                    } else if (!xat_check_std_embed_parity(dir).is_none()) {
-                        xat_check_std_embed_parity(dir)
+                    } else if al_truthy(obj_err) {
+                        concat("Phase 0 objdump sanity self-check: ", obj_err)
+                    } else if al_truthy(embed_err) {
+                        embed_err
                     } else if (fcnt < 8) {
                         concat("Phase 0 tools scan found only ", fcnt.to_string(), " tools/*.aln files (expected >= 8) in ", tools_dir)
                     } else {
@@ -10453,7 +10464,7 @@ pub fn xat_sec_toolchain_a1(comp: Val, td: Val) -> Val {
     let lp = xat_path_join(td, "a1.aln");
     let bp = xat_path_join(td, "a1_elf");
     let _m = sys_mkdir(evil);
-    let _p = xat_sec_toolchain_planted(xat_path_join(evil, "true"), "#!/bin/sh\n: > planted_marker\nexit 7\n");
+    let _p_2 = xat_sec_toolchain_planted(xat_path_join(evil, "true"), "#!/bin/sh\n: > planted_marker\nexit 7\n");
     let _w = write_file(
         lp,
         string_join(
@@ -10527,7 +10538,7 @@ pub fn xat_sec_toolchain_a3(cli_bin: Val, td: Val) -> Val {
     let d = xat_path_join(td, "a3");
     let _m1 = sys_mkdir(d);
     let _m2 = sys_mkdir(xat_path_join(d, "rel"));
-    let _p = xat_sec_toolchain_planted(xat_path_join(xat_path_join(d, "rel"), "alien-render"), "#!/bin/sh\nexit 0\n");
+    let _p_2 = xat_sec_toolchain_planted(xat_path_join(xat_path_join(d, "rel"), "alien-render"), "#!/bin/sh\nexit 0\n");
     let script = "cli=$(readlink -f \"$1\") && cd \"$2\" && \"$cli\" --setup-git-diff py --dry-run --json --render-bin rel/alien-render";
     let res = sys_exec(vec!["/bin/sh", "-c", script, "_", cli_bin, d], "");
     let out = head(tail(res));
@@ -10664,7 +10675,7 @@ pub fn xat_sec_toolchain_a7(cli_bin: Val, td: Val) -> Val {
     let d = xat_path_join(td, "a7");
     let _m = sys_mkdir(d);
     let _w = write_file(xat_path_join(d, "h.aln"), "(def d () 7)\n");
-    let _p = xat_sec_toolchain_planted(xat_path_join(d, "alien-compiler"), "#!/bin/sh\n: > \"${0%/*}/pwned_symlink_compiler\"\nexit 1\n");
+    let _p_2 = xat_sec_toolchain_planted(xat_path_join(d, "alien-compiler"), "#!/bin/sh\n: > \"${0%/*}/pwned_symlink_compiler\"\nexit 1\n");
     let script = "cli=$(readlink -f \"$1\") && ln -s \"$cli\" \"$2/alien\" && PATH=/usr/bin:/bin \"$2/alien\" --file \"$2/h.aln\" --run d";
     let r1 = sys_exec(vec!["/bin/sh", "-c", script, "_", cli_bin, d], "");
     let m1 = xat_stat_exists(xat_path_join(d, "pwned_symlink_compiler"));
@@ -19995,7 +20006,7 @@ pub fn xat_rg_finish_specs(specs: Val, res_map: Val, qemu: Val, npass: Val, errs
             let dmodes = xat_rg_display_modes(modes, qemu);
             let res = xat_rg_collect_case_modes(name, dmodes, res_map, None, None);
             let e = head(res);
-            let _p = xat_rg_print_lines(tail(res));
+            let _p_2 = xat_rg_print_lines(tail(res));
             if e.is_none() {
                 xat_rg_finish_specs(tail(specs), res_map, qemu, al_wrap((npass + 1)), errs)
             } else {

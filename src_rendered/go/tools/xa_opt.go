@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 671 fns, 0 structs | 69 effectful]
+// [Alien pure view (go) | 674 fns, 0 structs | 69 effectful]
 // effects: sys-exec=26
 package alien
 
@@ -6268,13 +6268,33 @@ func xaoCanonArgsLoop(args XaoIntList, uf XaoIntMap, acc XaoIntList) XaoIntList 
 	}
 }
 
-// Canonicalize an e-node's child IDs for hash-cons lookup.
+// Canonicalize common unary and binary nodes in one root pass; retain the original key if nothing changes.
 func xaoCanonEnode(enode any, uf XaoIntMap) any {
-	if alEq(alHead(enode), alSym("leaf")) {
+	if (alEq(alHead(enode), alSym("leaf")) || (alLen(uf) == 0)) {
 		return enode
 	} else {
 		args := alHead(alTail(alTail(enode)))
-		if ((alLen(uf) == 0) || alTruthy(xaoCanonArgsSameP(args, uf))) {
+		if (args == nil) {
+			return enode
+		} else if (alTail(args) == nil) {
+			a := alHead(args)
+			r := xaoFind(a, uf)
+			if (a == r) {
+				return enode
+			} else {
+				return []any{alSym("app"), alHead(alTail(enode)), []any{r}}
+			}
+		} else if (alTail(alTail(args)) == nil) {
+			a := alHead(args)
+			b := alHead(alTail(args))
+			ra := xaoFind(a, uf)
+			rb := xaoFind(b, uf)
+			if ((a == ra) && (b == rb)) {
+				return enode
+			} else {
+				return []any{alSym("app"), alHead(alTail(enode)), []any{ra, rb}}
+			}
+		} else if alTruthy(xaoCanonArgsSameP(args, uf)) {
 			return enode
 		} else {
 			return []any{alSym("app"), alHead(alTail(enode)), xaoCanonArgsLoop(args, uf, nil)}
@@ -6747,10 +6767,14 @@ func xaoEmatchPat(pat any, cid int64, env XaoSymIntMap, eg []any) []XaoSymIntMap
 	} else if alEq(tag, alSym("plit")) {
 		return xaoEmatchPlit(alTail(pat), cid, env, eg)
 	} else if alEq(tag, alSym("papp")) {
-		op := nth(1, pat)
-		pargs := nth(2, pat)
+		op := alHead(alTail(pat))
+		pargs := alHead(alTail(alTail(pat)))
 		nids := alMapGetOr(xaoEgClasses(eg), cid, nil)
-		return xaoEmatchAppNids(op, pargs, xaoProperListLen(pargs), nids, env, eg, nil)
+		if (nids == nil) {
+			return nil
+		} else {
+			return xaoEmatchAppNids(op, pargs, xaoProperListLen(pargs), nids, env, eg, nil)
+		}
 	} else {
 		return nil
 	}
@@ -7746,7 +7770,8 @@ func xaoCostRelaxAll(allCkeys XaoIntList, ckeys XaoIntList, nids XaoIntList, cid
 	if (!(curArgs == nil)) {
 		rc := xaoFind(alHead(curArgs), uf)
 		cost := alAt(costs, alWrap((rc * 2)))
-		if (cost < 0) {
+		sum := alWrap((curAcc + cost))
+		if ((cost < 0) || (sum < 0)) {
 			return xaoCostRelaxAll(allCkeys, ckeys, nids, cid, 0, nil, -1, cls, costs, uf, rawtbl, red, chg, lim)
 		} else {
 			return xaoCostRelaxAll(
@@ -7756,7 +7781,7 @@ func xaoCostRelaxAll(allCkeys XaoIntList, ckeys XaoIntList, nids XaoIntList, cid
 				cid,
 				curNid,
 				alTail(curArgs),
-				alWrap((curAcc + cost)),
+				sum,
 				cls,
 				costs,
 				uf,
@@ -7876,7 +7901,8 @@ func xaoCostRelaxSparse(allCkeys XaoIntList, ckeys XaoIntList, nids XaoIntList, 
 	if (!(curArgs == nil)) {
 		rc := xaoFind(alHead(curArgs), uf)
 		entry := alGet(costs, rc)
-		if (entry == nil) {
+		sum := func() any { if (entry == nil) { return -1 }; return alWrap((curAcc + alHead(entry))) }()
+		if (sum < 0) {
 			return xaoCostRelaxSparse(
 				allCkeys,
 				ckeys,
@@ -7901,7 +7927,7 @@ func xaoCostRelaxSparse(allCkeys XaoIntList, ckeys XaoIntList, nids XaoIntList, 
 				cid,
 				curNid,
 				alTail(curArgs),
-				alWrap((curAcc + alHead(entry))),
+				sum,
 				cls,
 				costs,
 				uf,
@@ -8213,21 +8239,28 @@ func xaoLiftArgSteps(op any, revPrefix any, suffix any, steps any, acc any) any 
 	}
 }
 
-// Recursively explain and lift argument-by-argument differences across a congruence proof edge.
-func xaoExpandCongArgs(op any, aRem any, bRem any, revPrefix any, adj any, rawtbl any, depth any, acc any) any {
+// Lift only changed arguments, carrying a reversed output list so each lifted step is appended once.
+func xaoExpandCongArgs(op any, aRem any, bRem any, revPrefix any, adj any, rawtbl any, depth any, revSteps any) any {
 	if ((aRem == nil) || (bRem == nil)) {
-		return acc
+		return reverse(revSteps)
 	} else {
 		ai := alHead(aRem)
 		bi := alHead(bRem)
 		tailA := alTail(aRem)
 		tailB := alTail(bRem)
 		sub := xaoExplainNodes(ai, bi, adj, rawtbl, alWrap((depth - 1)))
-		suffix := xaoExprsOfNids(tailA, rawtbl, nil)
-		lifted := func() any { if (sub == nil) { return nil }; return xaoLiftArgSteps(op, revPrefix, suffix, sub, nil) }()
-		nacc := func() any { if (lifted == nil) { return acc }; return xaoAppendFast(acc, lifted) }()
+		next := func() any {
+			if (sub == nil) {
+				return revSteps
+			} else {
+				return xaoRevAppend(
+					xaoLiftArgSteps(op, revPrefix, xaoExprsOfNids(tailA, rawtbl, nil), sub, nil),
+					revSteps,
+				)
+			}
+		}()
 		bexpr := xaoNdExpr(alGet(rawtbl, bi))
-		return xaoExpandCongArgs(op, tailA, tailB, alCons(bexpr, revPrefix), adj, rawtbl, depth, nacc)
+		return xaoExpandCongArgs(op, tailA, tailB, alCons(bexpr, revPrefix), adj, rawtbl, depth, next)
 	}
 }
 
@@ -8261,15 +8294,14 @@ func xaoExpandOneEdge(fwdP any, edge any, adj any, rawtbl any, depth any) any {
 	}
 }
 
-// Flatten a BFS path of proof edges into a linear sequence of concrete rewrite steps.
-func xaoExpandPath(path any, adj any, rawtbl any, depth any, acc any) any {
+// Flatten proof edges in order without re-copying the accumulated prefix on each edge.
+func xaoExpandPath(path any, adj any, rawtbl any, depth any, revSteps any) any {
 	if (path == nil) {
-		return acc
+		return reverse(revSteps)
 	} else {
 		rec := alHead(path)
 		sub := xaoExpandOneEdge(alHead(rec), alTail(rec), adj, rawtbl, depth)
-		nacc := func() any { if (sub == nil) { return acc }; return xaoAppendFast(acc, sub) }()
-		return xaoExpandPath(alTail(path), adj, rawtbl, depth, nacc)
+		return xaoExpandPath(alTail(path), adj, rawtbl, depth, xaoRevAppend(sub, revSteps))
 	}
 }
 
@@ -8501,6 +8533,48 @@ func xaoKeepVecTag(hd any, args any, oargs any) any {
 	}
 }
 
+// Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
+// The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
+// local
+func xaoCost10Member(nids XaoIntList, raw XaoRawTable, red XaoIntSet, best int64) int64 {
+	if (nids == nil) {
+		return best
+	} else {
+		nid := alHead(nids)
+		if (((best >= 0) && (nid >= best)) || alHas(red, nid)) {
+			return xaoCost10Member(alTail(nids), raw, red, best)
+		} else {
+			enode := xaoNdEnode(alGet(raw, nid))
+			return xaoCost10Member(
+				alTail(nids),
+				raw,
+				red,
+				func() any {
+					if (alEq(alHead(enode), alSym("leaf")) ||
+						((alHead(alTail(alTail(enode))) == nil) &&
+							(alEq(alHead(alTail(enode)), alSym("fxshl")) || alEq(alHead(alTail(enode)), alSym("fxshr"))))) {
+						return nid
+					} else {
+						return best
+					}
+				}(),
+			)
+		}
+	}
+}
+
+// Resolve the known lower bound without a whole-graph table; otherwise use normal cycle-safe extraction.
+// local
+func xaoExtractRoot(rootNid int64, eg []any, impureFns any, shadow XaoShadowSet) (int64, []any) {
+	cid := xaoFind(rootNid, xaoEgUf(eg))
+	best := xaoCost10Member(alGet(xaoEgClasses(eg), cid), xaoEgRaw(eg), xaoEgReduced(eg), -1)
+	if (best >= 0) {
+		return best, eg
+	} else {
+		return xaoExtractBest(cid, xaoComputeCosts(eg), eg, map[any]any{}, impureFns, shadow)
+	}
+}
+
 // Run proof-carrying e-graph saturation on a single expression (with opaque subforms already optimized)
 // Returns (values opt-expr steps verified-p changed-p)
 func xaoEgraphOptimizeSingle(expr any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any) any {
@@ -8540,9 +8614,7 @@ func xaoEgraphOptimizeSingleK(expr any, laws any, maxIters any, nodeCap any, imp
 				if (xaoEgPedges(eg2) == nil) {
 					return nil
 				} else {
-					costs := xaoComputeCosts(eg2)
-					rootCid := xaoFind(rootNid, xaoEgUf(eg2))
-					bestNid, eg3 := xaoExtractBest(rootCid, costs, eg2, map[any]any{}, impureFns, shadow)
+					bestNid, eg3 := xaoExtractRoot(rootNid, eg2, impureFns, shadow)
 					nd := alGet(xaoEgRaw(eg3), bestNid)
 					if (nd == nil) {
 						return nil
@@ -13754,6 +13826,49 @@ func xaoStTestMacroGuardAndLaws(laws any) any {
 	)
 }
 
+// Reject overflowing aggregate costs in both extraction tables, even if a later addition would wrap back positive.
+// local
+func xaoStExtractionCostOverflow() bool {
+	maxCost := 1152921504606846975
+	args := []any{0, 0}
+	var slots []int64 = i64VecMake(4, -1) // !unique
+	var slots_2 []int64 = alPut(slots, 0, maxCost) // !unique
+	var sparse XaoUniqSparseCosts = alPut(map[any]any{}, 0, alCons(maxCost, 0))
+	d := xaoCostRelaxAll(
+		nil,
+		nil,
+		nil,
+		1,
+		1,
+		args,
+		10,
+		map[any]any{},
+		slots_2,
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		nil,
+		1,
+	)
+	s := xaoCostRelaxSparse(
+		nil,
+		nil,
+		nil,
+		1,
+		1,
+		args,
+		10,
+		map[any]any{},
+		sparse,
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		nil,
+		1,
+	)
+	return ((xaoCostBestNid(d, 1) == -1) && (!(alHas(s, 1))))
+}
+
 // Self-test verifying Lean 4 certificate emission, strict evalLet, hygiene, zero sorry/axiom, and uncertifiable cond revert.
 // !caps: !io
 func xaoStTestEmitLeanProof(laws any) any {
@@ -13829,7 +13944,17 @@ func xaoStTestEmitLeanProof(laws any) any {
 																				return alAnd(
 																					hasHy,
 																					func() any {
-																						return alAnd(hasAx, func() any { return alAnd(noSorry, func() any { return condReverted }) })
+																						return alAnd(
+																							hasAx,
+																							func() any {
+																								return alAnd(
+																									noSorry,
+																									func() any {
+																										return alAnd(condReverted, func() any { return xaoStExtractionCostOverflow() })
+																									},
+																								)
+																							},
+																						)
 																					},
 																				)
 																			},
