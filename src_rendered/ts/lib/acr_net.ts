@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 65 fns, 0 structs | 31 effectful]
+// [Alien pure view (ts) | 70 fns, 0 structs | 31 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -969,10 +969,93 @@ export namespace acr_net {
     }
   }
 
-  /**
-   * Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-   * Wait for a matching DNS response from server-ip:server-port until deadline-ns.
-   */
+  /** Parse one hexadecimal value in s[pos..end) into an i64. */
+  // local
+  function dnsParseHexVal(s: string, pos: bigint, end: bigint, acc: bigint): bigint {
+    if ((pos >= end)) {
+      return acc;
+    } else {
+      const c = al_at(s, pos);
+      const d = (((c >= 48n) && (c <= 57n)) ? al_wrap((c - 48n)) : (((c >= 97n) && (c <= 102n)) ? al_wrap((c - 87n)) : al_wrap((c - 55n))));
+      return dnsParseHexVal(s, al_wrap((pos + 1n)), end, (al_wrap((acc << 4n)) | d));
+    }
+  }
+
+  /** Prepend n zero 16-bit words onto acc. */
+  // local
+  function dnsPrependZeros(n: bigint, acc: readonly bigint[]): readonly bigint[] {
+    if ((n <= 0n)) {
+      return acc;
+    } else {
+      return dnsPrependZeros(al_wrap((n - 1n)), cons(0n, acc));
+    }
+  }
+
+  /** Parse a dotted-decimal IPv4 tail starting at pos into two 16-bit big-endian words. */
+  // local
+  function dnsParseIpv4Words(s: string, pos: bigint, n: bigint): readonly bigint[] {
+    const r0 = ipv4ParseOct(s, pos, n, 0n, 0n);
+    const r1 = ipv4ParseOct(s, al_wrap((head(r0) + 1n)), n, 0n, 0n);
+    const r2 = ipv4ParseOct(s, al_wrap((head(r1) + 1n)), n, 0n, 0n);
+    const r3 = ipv4ParseOct(s, al_wrap((head(r2) + 1n)), n, 0n, 0n);
+    return [(al_wrap((tail(r0) << 8n)) | tail(r1)), (al_wrap((tail(r2) << 8n)) | tail(r3))];
+  }
+
+  /** Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev). */
+  // local
+  function dnsParseIpv6Groups(s: string, pos: bigint, n: bigint, inTail: boolean, head_2: readonly bigint[], tail_2: readonly bigint[]): unknown {
+    if ((pos >= n)) {
+      return cons(head_2, tail_2);
+    } else {
+      const r = ipv6ScanHex(s, pos, n, 0n);
+      const npos = head(r);
+      if (((npos < n) && (al_at(s, npos) === 46n))) {
+        const ws = dnsParseIpv4Words(s, pos, n);
+        const w0 = nth(0n, ws);
+        const w1 = nth(1n, ws);
+        if (al_truthy(inTail)) {
+          return cons(head_2, cons(w1, cons(w0, tail_2)));
+        } else {
+          return cons(cons(w1, cons(w0, head_2)), tail_2);
+        }
+      } else {
+        const w = dnsParseHexVal(s, pos, npos, 0n);
+        const head1 = (al_truthy(inTail) ? head_2 : cons(w, head_2));
+        const tail1 = (al_truthy(inTail) ? cons(w, tail_2) : tail_2);
+        if ((npos >= n)) {
+          return cons(head1, tail1);
+        } else if (((al_wrap((npos + 1n)) < n) && (al_at(s, al_wrap((npos + 1n))) === 58n))) {
+          return dnsParseIpv6Groups(s, al_wrap((npos + 2n)), n, true, head1, tail1);
+        } else {
+          return dnsParseIpv6Groups(s, al_wrap((npos + 1n)), n, inTail, head1, tail1);
+        }
+      }
+    }
+  }
+
+  /** Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6. */
+  // local
+  function dnsCanonicalIp(ip: string): string {
+    if ((!al_truthy(ipv6LiteralP(ip)))) {
+      return ip;
+    } else {
+      const n = al_len(ip);
+      const startsDc = (al_bool((n >= 2n)) && (al_bool((al_at(ip, 0n) === 58n)) && al_bool((al_at(ip, 1n) === 58n))));
+      const parsed = (
+        al_truthy(startsDc)
+          ? dnsParseIpv6Groups(ip, 2n, n, true, null, null)
+          : dnsParseIpv6Groups(ip, 0n, n, null, null, null)
+      );
+      const head_2 = reverse(head(parsed));
+      const tail_2 = reverse(tail(parsed));
+      const zcnt = al_wrap((8n - al_wrap((al_len(head_2) + al_len(tail_2)))));
+      const ws = append(head_2, dnsPrependZeros(zcnt, tail_2));
+      const br = dnsIpv6BestRun(ws, 0n, -1n, 0n, -1n, 0n);
+      return dnsFmtIpv6Loop(ws, 0n, head(br), tail(br), null);
+    }
+  }
+
+  /** Receive loop on UDP fd waiting for a matching DNS response before deadline-ns. */
   // local
   /** @caps !io */
   function dnsRecvLoop(fd: bigint, txid: bigint, qtype: bigint, serverIp: string, serverPort: bigint, deadlineNs: bigint): readonly string[] {
@@ -1017,6 +1100,7 @@ export namespace acr_net {
     if ((pkt === null)) {
       return null;
     } else {
+      const canonSrv = dnsCanonicalIp(serverIp);
       const bindHost = (al_truthy(ipv6LiteralP(serverIp)) ? "::" : "0.0.0.0");
       const bp = acrUdpBind(bindHost, 0n);
       if ((bp === null)) {
@@ -1028,7 +1112,7 @@ export namespace acr_net {
           acrUdpClose(fd);
           return null;
         } else {
-          const res = dnsRecvLoop(fd, txid, qtype, serverIp, serverPort, al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n)))));
+          const res = dnsRecvLoop(fd, txid, qtype, canonSrv, serverPort, al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n)))));
           acrUdpClose(fd);
           return res;
         }

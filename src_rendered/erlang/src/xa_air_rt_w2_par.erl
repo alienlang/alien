@@ -195,11 +195,74 @@ xa_air_rt_w2p_lock_codec_routines() ->
                 'let*',
                 [
                     [sz, i64, ['if', ['<=', nbytes, 0], 8, ['and', ['+', nbytes, 7], -8]]],
-                    [tc, i64, ['tc-load', base]]
+                    [tc, i64, ['tc-load', base]],
+                    [sb, i64, [load, i64, ['i64->ptr', ['+', tc, 320]], 0]]
                 ],
                 [
                     'if',
-                    ['==', [load, i64, ['i64->ptr', ['+', tc, 320]], 0], 2],
+                    ['and', ['!=', sb, 2], ['u<=', sz, 4096]],
+                    [
+                        'let',
+                        [
+                            [tp, i64, [load, i64, ['i64->ptr', ['+', tc, 69936]], 0]],
+                            [te, i64, [load, i64, ['i64->ptr', ['+', tc, 69944]], 0]]
+                        ],
+                        [
+                            'if',
+                            ['and', ['u<=', tp, te], ['u<=', sz, ['-', te, tp]]],
+                            [progn, [store, i64, ['i64->ptr', ['+', tc, 69936]], 0, ['+', tp, sz]], [ret, tp]]
+                        ],
+                        [
+                            'let*',
+                            [
+                                [laddr, i64, ['sym-addr', "rt_perm_lock"]],
+                                [lp, ptr, ['i64->ptr', laddr]],
+                                [tlp, ptr, ['i64->ptr', ['+', tc, 432]]]
+                            ],
+                            ['if', ['!=', [xchg, i64, lp, 0, 1], 0], ['call-void', "rt_spin_lock", laddr]],
+                            [store, i64, tlp, 0, ['or', [load, i64, tlp, 0], 1]],
+                            [
+                                'let*',
+                                [
+                                    [pp_addr, ptr, ['i64->ptr', ['sym-addr', "rt_perm_ptr"]]],
+                                    [pe_addr, ptr, ['i64->ptr', ['sym-addr', "rt_perm_end"]]],
+                                    [p, i64, [load, i64, pp_addr, 0]],
+                                    [pend, i64, [load, i64, pe_addr, 0]]
+                                ],
+                                [
+                                    'if',
+                                    ['u>', ['+', p, 32768], pend],
+                                    [
+                                        'let',
+                                        [[m, i64, [sys, mmap, 0, 8388608, 3, 34, -1, 0]]],
+                                        [
+                                            'if',
+                                            ['or', ['<=', m, 0], ['u>', m, -4096]],
+                                            [
+                                                progn,
+                                                [store, i64, tlp, 0, ['and', [load, i64, tlp, 0], -2]],
+                                                ['store-rel', i64, lp, 0, 0],
+                                                [ret, 0]
+                                            ]
+                                        ],
+                                        ['set!', p, m],
+                                        ['set!', pend, ['+', m, 8388608]],
+                                        [store, i64, pe_addr, 0, pend]
+                                    ]
+                                ],
+                                [store, i64, pp_addr, 0, ['+', p, 32768]],
+                                [store, i64, tlp, 0, ['and', [load, i64, tlp, 0], -2]],
+                                ['store-rel', i64, lp, 0, 0],
+                                [store, i64, ['i64->ptr', ['+', tc, 69936]], 0, ['+', p, sz]],
+                                [store, i64, ['i64->ptr', ['+', tc, 69944]], 0, ['+', p, 32768]],
+                                [ret, p]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['==', sb, 2],
                     [
                         'let*',
                         [
@@ -332,23 +395,22 @@ xa_air_rt_w2p_lock_codec_routines() ->
         ],
         [
             routine,
-            "rt_w2p_sym_find_bucket",
-            [[bkt, i64], [src_bytes, i64], [slen, i64], [h, i64], [downcase_src, i64]],
+            "rt_w2p_sym_find_range",
+            [[cur_in, i64], [stop, i64], [src_bytes, i64], [slen, i64], [h, i64], [downcase_src, i64]],
             '->',
             [val],
             [attrs, noguard],
             [
-                'let*',
+                'let',
                 [
-                    [bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
                     [m80, i64, -9187201950435737472],
                     [c3f, i64, 4557430888798830399],
                     [c25, i64, 2676586395008836901],
-                    [cur, i64, ['load-acq', i64, ['i64->ptr', ['+', bkts, [shl, bkt, 3]]], 0]]
+                    [cur, i64, cur_in]
                 ],
                 [
                     while,
-                    ['!=', cur, 0],
+                    ['and', ['!=', cur, 0], ['!=', cur, stop]],
                     [
                         'if',
                         ['==', [load, i64, ['i64->ptr', cur], 16], h],
@@ -424,6 +486,22 @@ xa_air_rt_w2p_lock_codec_routines() ->
                     ['set!', cur, ['load-acq', i64, ['i64->ptr', cur], 24]]
                 ],
                 [ret, [nil]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_sym_find_bucket",
+            [[bkt, i64], [src_bytes, i64], [slen, i64], [h, i64], [downcase_src, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
+                    [cur, i64, ['load-acq', i64, ['i64->ptr', ['+', bkts, [shl, bkt, 3]]], 0]]
+                ],
+                [tailcall, "rt_w2p_sym_find_range", cur, 0, src_bytes, slen, h, downcase_src]
             ]
         ],
         [
@@ -532,52 +610,65 @@ xa_air_rt_w2p_lock_codec_routines() ->
                 'if',
                 ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_multicore_active"]], 0], 0],
                 [
-                    'let',
-                    [[slk, i64, ['sym-addr', "rt_sym_lock"]]],
-                    ['call-void', "rt_spin_lock", slk],
-                    ['call-void', "rt_w2p_tc_lock_set", 2],
+                    'let*',
                     [
-                        'let',
-                        [[found, val, [call, "rt_w2p_sym_find_bucket", bkt, buf, n, h, 1]]],
+                        [bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
+                        [slot_a, i64, ['+', bkts, [shl, bkt, 3]]],
+                        [head0, i64, ['load-acq', i64, ['i64->ptr', slot_a], 0]]
+                    ],
+                    [
+                        'if',
+                        ['!=', head0, 0],
                         [
-                            'if',
-                            ['!=', ['val->i64', found], 7],
-                            [progn, ['call-void', "rt_w2p_tc_lock_clr", 2], ['call-void', "rt_spin_unlock", slk], [ret, found]]
+                            'let',
+                            [[found, val, [call, "rt_w2p_sym_find_range", head0, 0, buf, n, h, 1]]],
+                            ['if', ['!=', ['val->i64', found], 7], [ret, found]]
+                        ]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [stot, i64, ['and', ['+', ['+', 16, n], 8], -8]],
+                            [np, i64, [call, "rt_perm_alloc", ['+', 32, stot]]]
                         ],
+                        ['if', ['==', np, 0], [ret, [nil]]],
                         [
-                            'let*',
+                            'let',
+                            [[sp, i64, ['+', np, 32]]],
+                            [store, i64, ['i64->ptr', sp], 0, ['or', [shl, stot, 8], 16]],
+                            [store, i64, ['i64->ptr', sp], 8, n],
+                            ['call-void', "rt_w2p_copy_lower", ['+', sp, 16], buf, n],
+                            [store, i8, ['i64->ptr', ['+', sp, 16]], n, [trunc, i8, 0]],
+                            [store, i64, ['i64->ptr', np], 0, 8216],
+                            [store, val, ['i64->ptr', np], 8, ['i64->val', ['or', sp, 2]]],
+                            [store, i64, ['i64->ptr', np], 16, h],
                             [
-                                [stot, i64, ['and', ['+', ['+', 16, n], 8], -8]],
-                                [np, i64, [call, "rt_perm_alloc", ['+', 32, stot]]]
-                            ],
-                            [
-                                'if',
-                                ['==', np, 0],
-                                [progn, ['call-void', "rt_w2p_tc_lock_clr", 2], ['call-void', "rt_spin_unlock", slk], [ret, [nil]]]
-                            ],
-                            [
-                                'let*',
+                                'let',
+                                [[head, i64, head0], [checked, i64, head0]],
                                 [
-                                    [sp, i64, ['+', np, 32]],
-                                    [spp, ptr, ['i64->ptr', sp]],
-                                    [npp, ptr, ['i64->ptr', np]],
-                                    [bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
-                                    [slot_a, i64, ['+', bkts, [shl, bkt, 3]]],
-                                    [head, i64, [load, i64, ['i64->ptr', slot_a], 0]]
-                                ],
-                                [store, i64, spp, 0, ['or', [shl, stot, 8], 16]],
-                                [store, i64, spp, 8, n],
-                                ['call-void', "rt_w2p_copy_lower", ['+', sp, 16], buf, n],
-                                [store, i8, ['i64->ptr', ['+', sp, 16]], n, [trunc, i8, 0]],
-                                [store, i64, npp, 0, 8216],
-                                [store, val, npp, 8, ['i64->val', ['or', sp, 2]]],
-                                [store, i64, npp, 16, h],
-                                [store, i64, npp, 24, head],
-                                ['store-rel', i64, ['i64->ptr', slot_a], 0, np],
-                                ['call-void', "rt_w2p_tc_lock_clr", 2],
-                                ['call-void', "rt_spin_unlock", slk],
-                                [ret, ['i64->val', ['or', np, 3]]]
-                            ]
+                                    while,
+                                    ['==', 1, 1],
+                                    [
+                                        'if',
+                                        ['!=', head, checked],
+                                        [
+                                            'let',
+                                            [[f2, val, [call, "rt_w2p_sym_find_range", head, checked, buf, n, h, 1]]],
+                                            ['if', ['!=', ['val->i64', f2], 7], [ret, f2]],
+                                            ['set!', checked, head]
+                                        ]
+                                    ],
+                                    [store, i64, ['i64->ptr', np], 24, head],
+                                    [
+                                        'let-mv',
+                                        [[old, i64], [ok, b1]],
+                                        [cas, i64, ['i64->ptr', slot_a], 0, head, np],
+                                        ['if', ok, [ret, ['i64->val', ['or', np, 3]]]],
+                                        ['set!', head, old]
+                                    ]
+                                ]
+                            ],
+                            [ret, [nil]]
                         ]
                     ]
                 ]
@@ -1132,6 +1223,48 @@ xa_air_rt_w2p_lock_codec_routines() ->
                             ]
                         ],
                         ['store-rel', i64, lkp, 0, 0],
+                        [
+                            'let',
+                            [[bm, i64, [sys, mmap, 0, 65536, 3, 34, -1, 0]]],
+                            [
+                                'if',
+                                ['and', ['>', bm, 0], ['u<=', bm, -4096]],
+                                [
+                                    progn,
+                                    [
+                                        'let',
+                                        [[k, i64, 1]],
+                                        [
+                                            while,
+                                            ['<', k, 15],
+                                            [store, i64, ['i64->ptr', ['+', bm, [shl, k, 12]]], 0, ['+', bm, [shl, ['+', k, 1], 12]]],
+                                            ['set!', k, ['+', k, 1]]
+                                        ]
+                                    ],
+                                    ['if', ['!=', [xchg, i64, lkp, 0, 1], 0], ['call-void', "rt_spin_lock", lk]],
+                                    [
+                                        'let',
+                                        [[cnt, i64, [load, i64, cnt_a, 0]]],
+                                        [
+                                            'if',
+                                            ['<', ['+', cnt, 15], 256],
+                                            [
+                                                progn,
+                                                [store, i64, ['i64->ptr', ['+', bm, 61440]], 0, [load, i64, hd_a, 0]],
+                                                [store, i64, hd_a, 0, ['+', bm, 4096]],
+                                                [store, i64, cnt_a, 0, ['+', cnt, 15]],
+                                                ['store-rel', i64, lkp, 0, 0]
+                                            ],
+                                            [progn, ['store-rel', i64, lkp, 0, 0], ['sys-void', munmap, ['+', bm, 4096], 61440]]
+                                        ]
+                                    ],
+                                    [store, i64, ['i64->ptr', bm], 0, 0],
+                                    [store, i64, ['i64->ptr', bm], 8, 4096],
+                                    [store, i64, ['i64->ptr', bm], 16, 0],
+                                    [ret, bm]
+                                ]
+                            ]
+                        ],
                         ['set!', need, 4096]
                     ]
                 ],
@@ -4850,6 +4983,62 @@ xa_air_rt_w2p_lock_codec_routines() ->
                                 [store, i64, mp, 32, vtotb],
                                 [store, i64, mp, 40, 0],
                                 [ret, msg1, 0]
+                            ]
+                        ]
+                    ],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['==', vtg, 5],
+                            ['==', vsub, 104],
+                            ['==', ['and', vhdr, 1799], 0],
+                            ['u>=', vtotb, 16],
+                            ['u<=', vtotb, 4048]
+                        ],
+                        [
+                            'let*',
+                            [[vlen, i64, [load, i64, ['i64->ptr', vobj], 8]], [fe, i64, ['+', 16, [shl, vlen, 3]]]],
+                            [
+                                'if',
+                                ['u<=', fe, vtotb],
+                                [
+                                    'let',
+                                    [[f, i64, 16], [all_imm, i64, 1]],
+                                    [
+                                        while,
+                                        ['u<', f, fe],
+                                        [
+                                            'let',
+                                            [[el, i64, [load, i64, ['i64->ptr', vobj], f]]],
+                                            [
+                                                'if',
+                                                ['not', ['or', ['==', ['and', el, 7], 0], ['and', ['>=', el, 0], ['==', ['and', el, 3], 3]]]],
+                                                [progn, ['set!', all_imm, 0], [break]]
+                                            ]
+                                        ],
+                                        ['set!', f, ['+', f, 8]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['!=', all_imm, 0],
+                                        [
+                                            'let',
+                                            [[msg2, i64, [call, "rt_w2p_msg_alloc", ['+', 24, vtotb]]]],
+                                            ['if', ['==', msg2, 0], [ret, 0, 2]],
+                                            [
+                                                'let',
+                                                [[mp, ptr, ['i64->ptr', msg2]]],
+                                                [memcpy, ['i64->ptr', ['+', msg2, 48]], ['i64->ptr', vobj], vtotb],
+                                                [store, i64, mp, 16, ['+', 24, vtotb]],
+                                                [store, i64, mp, 24, ['or', vtg, -9223372036854775808]],
+                                                [store, i64, mp, 32, vtotb],
+                                                [store, i64, mp, 40, 0],
+                                                [ret, msg2, 0]
+                                            ]
+                                        ]
+                                    ]
+                                ]
                             ]
                         ]
                     ]
