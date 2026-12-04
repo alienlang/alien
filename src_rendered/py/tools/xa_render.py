@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1288 fns, 0 structs | 101 effectful]
+# [Alien pure view (python) | 1290 fns, 0 structs | 101 effectful]
 # effects: sys-exec=49, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -579,9 +579,18 @@ def xar_find_non_ascii_tail(s, i, n):
     else:
         return xar_find_non_ascii_tail(s, al_wrap((i + 1)), n)
 
-# Tail-recursively pass valid UTF-8 spans through verbatim while escaping every ill-formed byte and
-# stripping raw NUL bytes that break host parsers such as Python.
-def xar_fix_bytes_loop(s, i, n, seg, lang, acc):
+# Find the next NUL once per span; n is the sentinel when no more remain.
+# local
+def xar_find_nul(s: str, i: int, n: int) -> int:
+    p = bytes_find_byte(s, i, 0)
+    if (p < 0):
+        return n
+    else:
+        return p
+
+# Preserve valid UTF-8, escaping malformed bytes and replacing raw NULs without rescanning the suffix.
+# local
+def xar_fix_bytes_loop(s: str, i: int, n: int, seg: int, nul: int, lang: str, acc: XarStrList) -> str:
     if (i >= n):
         if ((acc is None) and al_num_eq(seg, 0)):
             return s
@@ -590,30 +599,27 @@ def xar_fix_bytes_loop(s, i, n, seg, lang, acc):
     else:
         c = al_at(s, i)
         if al_num_eq(c, 0):
-            return xar_fix_bytes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), lang, cons("?", (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)))
+            next = al_wrap((i + 1))
+            return xar_fix_bytes_loop(s, next, n, next, xar_find_nul(s, next, n), lang, cons("?", (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)))
         elif (c < 128):
-            p_hi = xar_find_non_ascii(s, al_wrap((i + 1)), n)
-            p_nul = bytes_find_byte(s, al_wrap((i + 1)), 0)
-            nxt = (p_nul if ((p_nul >= 0) and (p_nul < p_hi)) else p_hi)
-            return xar_fix_bytes_loop(s, nxt, n, seg, lang, acc)
+            return xar_fix_bytes_loop(s, xar_find_non_ascii(s, al_wrap((i + 1)), nul), n, seg, nul, lang, acc)
         else:
             k = xar_utf8_seq_len(s, i, n)
             if (k > 0):
-                return xar_fix_bytes_loop(s, al_wrap((i + k)), n, seg, lang, acc)
+                return xar_fix_bytes_loop(s, al_wrap((i + k)), n, seg, nul, lang, acc)
             else:
-                return xar_fix_bytes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), lang, cons(xar_bad_byte_esc(c, lang), (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)))
+                return xar_fix_bytes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), nul, lang, cons(xar_bad_byte_esc(c, lang), (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)))
 
 # Sanitize rendered target source so every non-UTF-8 byte becomes a valid host escape sequence and
 # zero raw NUL bytes remain.
-def xar_fix_bytes(s, lang):
+def xar_fix_bytes(s: str, lang: str) -> str:
     n = al_len(s)
-    p_hi = xar_find_non_ascii(s, 0, n)
-    p_nul = bytes_find_byte(s, 0, 0)
-    p = (p_nul if ((p_nul >= 0) and (p_nul < p_hi)) else p_hi)
+    nul = xar_find_nul(s, 0, n)
+    p = xar_find_non_ascii(s, 0, nul)
     if (p >= n):
         return s
     else:
-        return xar_fix_bytes_loop(s, p, n, 0, lang, None)
+        return xar_fix_bytes_loop(s, p, n, 0, nul, lang, None)
 
 # Tail-recursively populate a unique map-backed membership set from a list of keys.
 # !unique: m: (!map a bool), -> (!map a bool)
@@ -753,40 +759,6 @@ def xar_skip_ws(s, idx, n):
     else:
         return p
 
-# Decode a single backslash-escaped character inside an Alien string literal.
-def xar_unesc_char(ncc, s, idx1):
-    __xar_case_k = ncc
-    if al_equal(__xar_case_k, 110):
-        return "\n"
-    elif al_equal(__xar_case_k, 116):
-        return "\t"
-    elif al_equal(__xar_case_k, 114):
-        return "\r"
-    elif al_equal(__xar_case_k, 34):
-        return "\""
-    elif al_equal(__xar_case_k, 92):
-        return "\\"
-    else:
-        return string_ref(s, idx1)
-
-# Slow-path string literal scanner handling backslash escapes after a `\` is encountered.
-def xar_scan_str_esc(s, idx, n, seg_start, acc):
-    if (idx >= n):
-        return cons(None, "unterminated string literal")
-    else:
-        cc = al_at(s, idx)
-        if al_num_eq(cc, 34):
-            acc2 = (cons(al_sub(s, seg_start, idx), acc) if (idx > seg_start) else acc)
-            return cons(True, cons(al_wrap((idx + 1)), bytes_concat(reverse(acc2))))
-        elif (al_num_eq(cc, 92) and (al_wrap((idx + 1)) < n)):
-            acc2 = (cons(al_sub(s, seg_start, idx), acc) if (idx > seg_start) else acc)
-            idx1 = al_wrap((idx + 1))
-            rep = xar_unesc_char(al_at(s, idx1), s, idx1)
-            nxt = al_wrap((idx + 2))
-            return xar_scan_str_esc(s, nxt, n, nxt, cons(rep, acc2))
-        else:
-            return xar_scan_str_esc(s, al_wrap((idx + 1)), n, seg_start, acc)
-
 # Locate the first backslash before a closing quote, or return -1 when the string needs no
 # unescaping.
 def xar_find_bs_before(s, idx, end):
@@ -796,18 +768,6 @@ def xar_find_bs_before(s, idx, end):
         return idx
     else:
         return xar_find_bs_before(s, al_wrap((idx + 1)), end)
-
-# Fast-path string literal scanner that slices directly when no backslash precedes the closing quote.
-def xar_scan_str_fast(s, start, n):
-    q = bytes_find_byte(s, start, 34)
-    if (q < 0):
-        return cons(None, "unterminated string literal")
-    else:
-        bs = xar_find_bs_before(s, start, q)
-        if (bs < 0):
-            return cons(True, cons(al_wrap((q + 1)), al_sub(s, start, q)))
-        else:
-            return xar_scan_str_esc(s, bs, n, start, None)
 
 # |...| raw-text token scanner for the span-preserving rewriters below: at a token start `|` the token runs to the matching
 # unescaped `|` (backslash escapes the next byte), exactly like the compiler's reader; elsewhere `|` is an ordinary atom byte.
@@ -1659,30 +1619,34 @@ def xar_env_lookup(sym_2, env, lang):
 def xar_env_lookup_str(raw, env, lang):
     return xar_env_lookup_in(raw, env, None, lang)
 
-# Depth-first worklist walk collecting every unique symbol in first-occurrence order for
-# deterministic injective mangling.
-def xar_collect_syms_loop(stk, seen, acc):
-    if (stk is None):
-        return reverse(acc)
-    else:
-        x = head(stk)
-        rest = tail(stk)
-        if (x is None):
-            return xar_collect_syms_loop(rest, seen, acc)
-        elif al_eq(x, True):
-            return xar_collect_syms_loop(rest, seen, acc)
-        elif symbolp(x):
-            nm = str(x)
-            if (nm in seen):
-                return xar_collect_syms_loop(rest, seen, acc)
-            else:
-                return xar_collect_syms_loop(rest, map_put(seen, nm, True), cons(nm, acc))
-        elif pairp(x):
-            return xar_collect_syms_loop(cons(head(x), cons(tail(x), rest)), seen, acc)
-        elif vecp(x):
-            return xar_collect_syms_loop(xar_append_fast(xar_vec_to_list(x), rest), seen, acc)
+# Exclude the reader's two distinguished constants from identifier mangling.
+# local
+def xar_mangle_symbol_p(x) -> bool:
+    return (symbolp(x) and (al_bool((not (x is None))) and al_bool((not al_eq(x, True)))))
+
+# Walk list spines directly, saving a continuation only for a compound child with remaining siblings.
+# local
+# !unique: seen: (!map any bool)
+def xar_collect_syms(x, stk: list[Any], seen: dict[Any, bool], acc: XarStrList) -> XarStrList:
+    if pairp(x):
+        head_2 = head(x)
+        tail_2 = tail(x)
+        if (pairp(head_2) or vecp(head_2)):
+            return xar_collect_syms(head_2, (stk if (tail_2 is None) else cons(tail_2, stk)), seen, acc)
+        elif (al_truthy(xar_mangle_symbol_p(head_2)) and (not (head_2 in seen))):
+            return xar_collect_syms(tail_2, stk, map_put(seen, head_2, True), cons(str(head_2), acc))
         else:
-            return xar_collect_syms_loop(rest, seen, acc)
+            return xar_collect_syms(tail_2, stk, seen, acc)
+    elif vecp(x):
+        return xar_collect_syms(xar_vec_to_list(x), stk, seen, acc)
+    else:
+        found = (al_bool((not (x in seen))) if al_truthy(xar_mangle_symbol_p(x)) else None)
+        if (stk is None):
+            return reverse((cons(str(x), acc) if al_truthy(found) else acc))
+        elif al_truthy(found):
+            return xar_collect_syms(head(stk), tail(stk), map_put(seen, x, True), cons(str(x), acc))
+        else:
+            return xar_collect_syms(head(stk), tail(stk), seen, acc)
 
 # Precompute the set of all base-sanitized identifiers so fresh `_N` suffixes never collide with
 # another symbol's base.
@@ -1967,7 +1931,7 @@ def xar_name_set(names: XarStrList, acc: XarStrSet) -> XarStrSet:
 def xar_build_mangle(forms, lang: str, stbl) -> dict[Any, Any]:
     kw00 = map_put(xar_kw_map(lang), "qm-on", True)
     kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, {})))
-    names0 = xar_collect_syms_loop([forms], {}, None)
+    names0 = xar_collect_syms(forms, None, {}, None)
     names = (
         xar_append_fast(names0, xar_synth_ctor_names(forms, xar_name_set(names0, {}), None))
         if al_equal(lang, "rust")
@@ -3129,9 +3093,16 @@ def xar_data_self_flags(fields, tlow, acc):
         )
         return xar_data_self_flags(tail(fields), tlow, cons(is_self, acc))
 
+# Record the original spelling only for tokens that contribute to the casing map.
+# local
+def xar_decl_case_put(src: str, start: int, end: int, cases: dict[Any, Any]) -> dict[Any, Any]:
+    tok = al_sub(src, start, end)
+    return map_put(cases, string_downcase(tok), tok)
+
 # Single-pass raw-source scanner capturing original declaration casing of `data`, `struct`, and
 # variant names before reader case-folding.
-def xar_scan_decl_cases_loop(src, idx, n, depth, kind, inmod, quoted, cases):
+# local
+def xar_scan_decl_cases_loop(src: str, idx: int, n: int, depth: int, kind: int, inmod: bool, quoted: bool, cases: dict[Any, Any]) -> dict[Any, Any]:
     p = xar_skip_ws(src, idx, n)
     if (p >= n):
         return cases
@@ -3142,16 +3113,13 @@ def xar_scan_decl_cases_loop(src, idx, n, depth, kind, inmod, quoted, cases):
         if al_num_eq(cc, 39):
             return xar_scan_decl_cases_loop(src, al_wrap((p + 1)), n, depth, kind, inmod, (True if al_num_eq(depth, 0) else quoted), cases)
         elif al_num_eq(cc, 34):
-            sr = xar_scan_str_fast(src, al_wrap((p + 1)), n)
-            if (head(sr) is None):
-                return cases
-            else:
-                nkind = (
-                    0
-                    if (al_num_eq(depth, d_top) and (al_num_eq(kind, 1) or al_num_eq(kind, 2) or al_num_eq(kind, 3)))
-                    else kind
-                )
-                return xar_scan_decl_cases_loop(src, head(tail(sr)), n, depth, nkind, inmod, None, cases)
+            end = xar_cs_skip_str(src, al_wrap((p + 1)), n)
+            nkind = (
+                0
+                if (al_num_eq(depth, d_top) and (al_num_eq(kind, 1) or al_num_eq(kind, 2) or al_num_eq(kind, 3)))
+                else kind
+            )
+            return xar_scan_decl_cases_loop(src, end, n, depth, nkind, inmod, None, cases)
         elif (al_num_eq(cc, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
             nkind = (0 if al_num_eq(depth, 0) else (6 if (al_num_eq(depth, d_top) and al_num_eq(kind, 4)) else (0 if (al_num_eq(depth, d_top) and (al_num_eq(kind, 1) or al_num_eq(kind, 2) or al_num_eq(kind, 3))) else kind)))
             return xar_scan_decl_cases_loop(src, al_wrap((p + 2)), n, al_wrap((depth + 1)), nkind, inmod, None, cases)
@@ -3171,25 +3139,24 @@ def xar_scan_decl_cases_loop(src, idx, n, depth, kind, inmod, quoted, cases):
         else:
             end0 = xar_atom_end(src, p, n, p)
             end = (al_wrap((p + 1)) if (end0 <= p) else end0)
-            tok = al_sub(src, p, end)
-            low = string_downcase(tok)
             if (al_num_eq(depth, d_top) and al_num_eq(kind, 1)):
+                low = string_downcase(al_sub(src, p, end))
                 nk = (2 if al_equal(low, "data") else (3 if (al_equal(low, "struct") or al_equal(low, "defstruct") or al_equal(low, "type")) else (10 if (al_num_eq(depth, 1) and al_equal(low, "module")) else 0)))
                 return xar_scan_decl_cases_loop(src, end, n, depth, nk, inmod, None, cases)
             elif (al_num_eq(depth, 1) and al_num_eq(kind, 10)):
                 return xar_scan_decl_cases_loop(src, end, n, depth, 11, True, None, cases)
             elif (al_num_eq(depth, d_top) and al_num_eq(kind, 2)):
-                return xar_scan_decl_cases_loop(src, end, n, depth, 4, inmod, None, map_put(cases, low, tok))
+                return xar_scan_decl_cases_loop(src, end, n, depth, 4, inmod, None, xar_decl_case_put(src, p, end, cases))
             elif (al_num_eq(depth, d_top) and al_num_eq(kind, 3)):
-                return xar_scan_decl_cases_loop(src, end, n, depth, 0, inmod, None, map_put(cases, low, tok))
+                return xar_scan_decl_cases_loop(src, end, n, depth, 0, inmod, None, xar_decl_case_put(src, p, end, cases))
             elif (al_num_eq(depth, d_hdr) and al_num_eq(kind, 7)):
-                return xar_scan_decl_cases_loop(src, end, n, depth, 9, inmod, None, map_put(cases, low, tok))
+                return xar_scan_decl_cases_loop(src, end, n, depth, 9, inmod, None, xar_decl_case_put(src, p, end, cases))
             elif (al_num_eq(depth, d_hdr) and al_num_eq(kind, 8)):
-                return xar_scan_decl_cases_loop(src, end, n, depth, 0, inmod, None, map_put(cases, low, tok))
+                return xar_scan_decl_cases_loop(src, end, n, depth, 0, inmod, None, xar_decl_case_put(src, p, end, cases))
             elif (al_num_eq(depth, d_top) and al_num_eq(kind, 4)):
-                return xar_scan_decl_cases_loop(src, end, n, depth, 4, inmod, None, map_put(cases, low, tok))
+                return xar_scan_decl_cases_loop(src, end, n, depth, 4, inmod, None, xar_decl_case_put(src, p, end, cases))
             elif (al_num_eq(depth, d_hdr) and al_num_eq(kind, 5)):
-                return xar_scan_decl_cases_loop(src, end, n, depth, 6, inmod, None, map_put(cases, low, tok))
+                return xar_scan_decl_cases_loop(src, end, n, depth, 6, inmod, None, xar_decl_case_put(src, p, end, cases))
             else:
                 return xar_scan_decl_cases_loop(src, end, n, depth, kind, inmod, None, cases)
 
@@ -11662,8 +11629,9 @@ def xar_mnorm_match_form(e, vars, lang):
     else:
         return e
 
-# Explicit-stack rewriter applying `xar-mnorm-match-form` to every `match`/`recv-match`; quoted data untouched.
-def xar_mnorm_eval(e, vars, lang, kstk):
+# Walk proper lists in depth-first order, retaining the original spine unless a descendant changed.
+# local
+def xar_mnorm_eval(e, vars: dict[Any, Any], lang: str, kstk: list[list[Any]]):
     if ((not pairp(e)) or
         (not al_truthy(xar_proper_list_p(e))) or
         al_eq(head(e), sym("quote")) or
@@ -11671,25 +11639,44 @@ def xar_mnorm_eval(e, vars, lang, kstk):
         al_eq(head(e), sym("quasiquote"))):
         return xar_mnorm_cont(e, vars, lang, kstk)
     else:
-        e2 = (
+        forms = (
             xar_mnorm_match_form(e, vars, lang)
             if (al_eq(head(e), sym("match")) or al_eq(head(e), sym("recv-match")))
             else e
         )
-        return xar_mnorm_eval(head(e2), vars, lang, cons([None, tail(e2)], kstk))
+        return xar_mnorm_items(forms, forms, None, vars, lang, kstk)
 
-# Continuation step of `xar-mnorm-eval` rebuilding normalized lists bottom-up.
-def xar_mnorm_cont(val, vars, lang, kstk):
+# Visit only compound children; atoms never need match normalization or a continuation frame.
+# local
+def xar_mnorm_items(forms, rest, edits: list[tuple[Any, Any]], vars: dict[Any, Any], lang: str, kstk: list[list[Any]]):
+    if (rest is None):
+        return xar_mnorm_cont((forms if (edits is None) else xar_mnorm_patch(forms, reverse(edits), None)), vars, lang, kstk)
+    elif pairp(head(rest)):
+        return xar_mnorm_eval(head(rest), vars, lang, cons([forms, rest, edits], kstk))
+    else:
+        return xar_mnorm_items(forms, tail(rest), edits, vars, lang, kstk)
+
+# Record just the changed child and the identity of its original list cell.
+# local
+def xar_mnorm_cont(val, vars: dict[Any, Any], lang: str, kstk: list[list[Any]]):
     if (kstk is None):
         return val
     else:
         fr = head(kstk)
-        done = cons(val, al_at(fr, 0))
-        todo = al_at(fr, 1)
-        if (todo is None):
-            return xar_mnorm_cont(reverse(done), vars, lang, tail(kstk))
-        else:
-            return xar_mnorm_eval(head(todo), vars, lang, cons([done, tail(todo)], tail(kstk)))
+        cell = al_at(fr, 1)
+        edits = al_at(fr, 2)
+        next = (edits if al_eq(val, head(cell)) else cons(cons(cell, val), edits))
+        return xar_mnorm_items(al_at(fr, 0), tail(cell), next, vars, lang, tail(kstk))
+
+# Rebuild through the last edited cell, sharing the untouched suffix with the input.
+# local
+def xar_mnorm_patch(forms, edits: list[tuple[Any, Any]], acc: list[Any]):
+    if (edits is None):
+        return xar_rev_append(acc, forms)
+    elif al_eq(forms, caar(edits)):
+        return xar_mnorm_patch(tail(forms), tail(edits), cons(cdar(edits), acc))
+    else:
+        return xar_mnorm_patch(tail(forms), edits, cons(head(forms), acc))
 
 # Normalizes every match clause pattern of a program before rendering it in `lang`.
 def xar_mnorm_forms(forms, lang):
@@ -12267,7 +12254,7 @@ def xar_go_mangle_assign(names, kw, bases, taken, ov, udefs):
 def xar_go_build_mangle(forms, stbl):
     kw00 = map_put(xar_go_kw_map(), "qm-on", True)
     kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, {})))
-    names = xar_collect_syms_loop([forms], {}, None)
+    names = xar_collect_syms(forms, None, {}, None)
     bases = xar_go_mangle_bases(names, kw0, {})
     udefs = xar_go_user_defs_loop(forms, {})
     inames = xar_go_internal_names()
@@ -15686,7 +15673,7 @@ def xar_erl_collect_all_udefs(stk, acc):
 def xar_erl_build_mangle(forms, stbl):
     kw00 = map_put(xar_erl_kw(), "qm-on", True)
     kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, {})))
-    names = xar_collect_syms_loop([forms], {}, None)
+    names = xar_collect_syms(forms, None, {}, None)
     bases = xar_erl_mangle_bases(names, kw0, {})
     udefs = xar_erl_collect_all_udefs(forms, {})
     bifs = xar_erl_bifs()
@@ -19196,7 +19183,7 @@ def xar_cpp_mangle_assign(names, kw, bases, taken, ov, udefs):
 def xar_cpp_build_mangle(forms):
     kw00 = map_put(xar_cpp_kw_map(), "qm-on", True)
     kw0 = xar_merge_map(kw00, xar_qual_mods_loop(forms, {}))
-    names = xar_collect_syms_loop([forms], {}, None)
+    names = xar_collect_syms(forms, None, {}, None)
     bases = xar_cpp_mangle_bases(names, kw0, {})
     udefs = xar_cpp_user_defs_loop(forms, {})
     inames = xar_cpp_internal_names()

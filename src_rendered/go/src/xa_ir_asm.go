@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 354 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 355 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6118,7 +6118,8 @@ func xaEncAluriRaw(op any, dst any, imm any, acc any) any {
 	}
 }
 
-// Assembler pass 1: walk an IR stream computing exact section size and recording label virtual addresses.
+// Assembler pass 1: walk numeric IR computing exact section size and recording label addresses.
+// Return nil on a symbolic opcode so callers with mixed input can normalize and retry.
 func xaPass1Loop(insts any, pos any, vbase any, tbl any) any {
 	if (insts == nil) {
 		return alCons(pos, tbl)
@@ -6139,8 +6140,25 @@ func xaPass1Loop(insts any, pos any, vbase any, tbl any) any {
 		case 50:
 			return xaPass1Loop(rest, alWrap((pos + xaAlign8Pad(pos))), vbase, tbl)
 		default:
-			return xaPass1Loop(rest, alWrap((pos + xaInstSize(ins, pos))), vbase, tbl)
+			if numberp(op) {
+				return xaPass1Loop(rest, alWrap((pos + xaInstSize(ins, pos))), vbase, tbl)
+			} else {
+				return nil
+			}
 		}
+	}
+}
+
+// Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
+// position and label table, returning `(numeric-insts size . labels)` for pass 2.
+// local
+func xaPass1Data(insts any, pos any, vbase any, tbl any) any {
+	p1 := xaPass1Loop(insts, pos, vbase, tbl)
+	if (p1 == nil) {
+		norm := xaNormInstsLoop(insts, nil)
+		return alCons(norm, xaPass1Loop(norm, pos, vbase, tbl))
+	} else {
+		return alCons(insts, p1)
 	}
 }
 
@@ -7731,15 +7749,15 @@ func xaStreamFinishElfOpts(sst any, rtdata any, udata any, bsssize any, noteDesc
 	codeend := alHead(sst)
 	tbl1 := nth(1, sst)
 	codeacc := nth(2, sst)
-	rtnorm := xaNormInsts(rtdata)
-	unorm := xaNormInsts(udata)
 	dataoff := xaPageAlign(codeend)
 	datavaddr := (vbase + dataoff)
-	p1rd := xaPass1Loop(rtnorm, 0, datavaddr, tbl1)
-	rtdsz := alHead(p1rd)
-	p1ud := xaPass1Loop(unorm, rtdsz, datavaddr, alTail(p1rd))
-	datasz := alHead(p1ud)
-	tbl2 := alTail(p1ud)
+	prd := xaPass1Data(rtdata, 0, datavaddr, tbl1)
+	rtnorm := alHead(prd)
+	rtdsz := alHead(alTail(prd))
+	pud := xaPass1Data(udata, rtdsz, datavaddr, alTail(alTail(prd)))
+	unorm := alHead(pud)
+	datasz := alHead(alTail(pud))
+	tbl2 := alTail(alTail(pud))
 	bsspad := xaAlign8Pad(datasz)
 	bssvaddr := ((datavaddr + datasz) + bsspad)
 	tbl3 := xaLblPut("xa_bss_base", bssvaddr, tbl2)

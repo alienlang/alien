@@ -1931,28 +1931,49 @@ func xarImportAtP(s string, i int64, n int64) bool {
 		(xarAsciiTolower(alAt(s, alWrap((i + 5)))) == 116))
 }
 
-// Conservative prescan for any potential import form or '|'/'\' escape that requires full parsing.
-func xarMayHaveImportLoop(s string, i int64, n int64) bool {
-	if (i >= n) {
-		return nil
-	} else if alTruthy(xarImportAtP(s, i, n)) {
-		return true
-	} else if (alAt(s, i) == 124) {
-		return true
-	} else if (alAt(s, i) == 92) {
-		return true
-	} else {
-		return xarMayHaveImportLoop(s, alWrap((i + 1)), n)
-	}
+// Probe only possible initial bytes of a mixed-case import token, skipping intervening bytes natively.
+// local
+func xarFindImportLoop(s string, i int64, n int64, initial int64) bool {
+	p := bytesFindByte(s, i, initial)
+	return alAnd(
+		(p >= 0),
+		func() any {
+			return alAnd(
+				(alWrap((p + 6)) <= n),
+				func() any {
+					return alOr(
+						xarImportAtP(s, p, n),
+						func() any {
+							return xarFindImportLoop(s, alWrap((p + 1)), n, initial)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
-// Return true if source text could contain an (import ...) form and needs AST import scanning.
+// Fall back to AST scanning on any case of `import` or a possible escaped symbol.
 func xarMayHaveImportP(s any) bool {
-	if (s == nil) {
-		return nil
-	} else {
-		return xarMayHaveImportLoop(s, 0, alLen(s))
-	}
+	return alAnd(
+		(!(s == nil)),
+		func() any {
+			return alOr(
+				(bytesFindByte(s, 0, 124) >= 0),
+				func() any {
+					return alOr(
+						(bytesFindByte(s, 0, 92) >= 0),
+						func() any {
+							return func() any {
+								n := alLen(s)
+								return alOr(xarFindImportLoop(s, 0, n, 105), func() any { return xarFindImportLoop(s, 0, n, 73) })
+							}()
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Check whether a byte is a valid leading character of a module segment (letter or underscore).
