@@ -155,7 +155,9 @@ xa_air_rt_w1s_data() ->
     [data, "rt_d_w1s_fl_sbw", "string", "--sandbox-worker"],
     [data, "rt_d_w1s_fl_compd", "string", "--compile-daemon"],
     [data, "rt_d_w1s_fl_notc", "string", "--no-typecheck"],
-    [data, "rt_d_w1s_fl_strict", "string", "--strict-types"]
+    [data, "rt_d_w1s_fl_strict", "string", "--strict-types"],
+    [data, "rt_d_w1s_env_syncexit", "string", "ALIEN_SYNC_EXIT="],
+    [data, "rt_d_w1s_env_noprefault", "string", "ALIEN_NO_PREFAULT="]
 ]).
 
 %% Returns Wave 1 System closure allocation, funcall/apply (with >1030-arg streaming fast paths),
@@ -1245,7 +1247,12 @@ xa_air_rt_w1s_gc_arena_routines() ->
                 [[tab, i64, [sys, mmap, 0, 131072, 3, 34, -1, 0]]],
                 ['if', ['<=', tab, 0], [ret, tab]],
                 [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab],
-                [ret, [call, "rt_w1s_map_nursery", sz]]
+                [
+                    'let',
+                    [[nb, i64, [call, "rt_w1s_map_nursery", sz]]],
+                    ['if', ['>', nb, 0], ['call-void', "rt_w1s_prefault_init", nb, sz]],
+                    [ret, nb]
+                ]
             ]
         ],
         [
@@ -6521,7 +6528,12 @@ xa_air_rt_w1s_gc_arena_routines() ->
             [
                 'if',
                 ['!=', [call, "rt_w1s_promote_init_prefix"], 0],
-                [progn, [store, i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0, 1], [ret]]
+                [
+                    progn,
+                    [store, i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0, 1],
+                    ['call-void', "rt_w1s_prefault_nursery"],
+                    [ret]
+                ]
             ],
             [
                 'let*',
@@ -7136,6 +7148,53 @@ xa_air_rt_w1s_os_io_routines() ->
                     ]
                 ],
                 [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_out_oflags",
+            [[sb, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['==', sb, 2], [ret, 526913]],
+            [impl, [linux, [ret, 524353]], [portable, [ret, 524865]]]
+        ],
+        [
+            routine,
+            "rt_w1s_trunc_tail",
+            [[fd, i64], [n, i64], [wrc, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    linux,
+                    [
+                        'if',
+                        ['!=', wrc, 0],
+                        [
+                            'let',
+                            [[zrc, i64, -4]],
+                            [while, ['==', zrc, -4], ['set!', zrc, [sys, ftruncate, fd, 0]]],
+                            [ret, wrc]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[rc, i64, -4]],
+                        [while, ['==', rc, -4], ['set!', rc, [sys, ftruncate, fd, n]]],
+                        ['if', ['==', rc, 0], [ret, 0]]
+                    ],
+                    [
+                        'let*',
+                        [[st, ptr, [alloca, 48]], [src, i64, [call, "rt_w1s_stat_fd", fd, st]]],
+                        ['if', ['and', ['>=', src, 0], ['!=', ['and', [load, i64, st, 0], 61440], 32768]], [ret, 0]],
+                        [ret, -1]
+                    ]
+                ],
+                [portable, [ret, wrc]]
             ]
         ],
         [
@@ -8289,7 +8348,7 @@ xa_air_rt_w1s_os_io_routines() ->
                             'let*',
                             [
                                 [sb, i64, ['tc-load', sandbox]],
-                                [oflags, i64, ['+', 524865, ['if', ['==', sb, 2], 2048, 0]]],
+                                [oflags, i64, [call, "rt_w1s_out_oflags", sb]],
                                 [fd, i64, [sys, openat, -100, ['+', ['-', ['val->i64', path], 2], 16], oflags, 493]]
                             ],
                             [
@@ -8323,6 +8382,11 @@ xa_air_rt_w1s_os_io_routines() ->
                             [
                                 'let',
                                 [[wrc, i64, [call, "rt_w1s_write_all_chk", fd, buf, tsz]]],
+                                [
+                                    'if',
+                                    ['==', ['and', oflags, 512], 0],
+                                    ['set!', wrc, [call, "rt_w1s_trunc_tail", fd, ['if', ['==', wrc, 0], tsz, 0], wrc]]
+                                ],
                                 ['if', ['==', wrc, 0], ['sys-void', fchmod, fd, 493]],
                                 ['sys-void', close, fd],
                                 ['sys-void', munmap, buf, msz],
@@ -9425,6 +9489,7 @@ xa_air_rt_w1s_unix_routines() ->
             '->',
             [val],
             ['call-void', "rt_w1s_ux_sb_chk"],
+            ['call-void', "rt_w1s_helper_reap", 100],
             [
                 'let',
                 [[hw, i64, ['val->i64', h]]],
@@ -12563,12 +12628,14 @@ xa_air_rt_w1s_cli_routines() ->
                 [
                     'let',
                     [[pfx, val, [call, "rt_apply_list", pfx_clo, [nil]]]],
+                    ['call-void', "rt_w1s_helper_reap", 100],
                     [
                         while,
                         ['==', 1, 1],
                         [
                             'let',
                             [[line, val, [call, "rt_b_read_line"]]],
+                            ['call-void', "rt_w1s_helper_reap", 0],
                             ['if', ['==', ['val->i64', line], 7], [break]],
                             [
                                 'let*',
@@ -12724,6 +12791,382 @@ xa_air_rt_w1s_cli_routines() ->
         ],
         [
             routine,
+            "rt_w1s_env_flag1",
+            [[pfx, val], [plen, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[envp, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_envp"]], 0]], [idx, i64, 0]],
+                ['if', ['==', envp, 0], [ret, 0]],
+                [
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'let',
+                        [[ent, i64, [loadx, i64, ['i64->ptr', envp], idx, 8, 0]]],
+                        ['if', ['==', ent, 0], [break]],
+                        ['if', ['!=', [call, "rt_cli_env_prefix_eq1", ent, pfx, plen], 0], [ret, 1]],
+                        ['set!', idx, ['+', idx, 1]]
+                    ]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_helper_spawn",
+            [[kind, i64], [start, i64], ['end', i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    static,
+                    ['if', ['and', ['==', kind, 1], ['u>=', start, 'end']], [ret, -1]],
+                    [
+                        'let',
+                        [[m, i64, [sys, mmap, 0, 131072, 3, 34, -1, 0]]],
+                        ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, -1]],
+                        [
+                            'let*',
+                            [
+                                [stk, i64, ['and', ['+', m, 65535], -65536]],
+                                [tail, i64, ['-', ['+', m, 131072], ['+', stk, 65536]]],
+                                [sp, i64, ['+', stk, 65464]]
+                            ],
+                            ['if', ['u>', stk, m], ['sys-void', munmap, m, ['-', stk, m]]],
+                            ['if', ['>', tail, 0], ['sys-void', munmap, ['+', stk, 65536], tail]],
+                            [impl, [aarch64, ['set!', sp, ['+', stk, 65472]]]],
+                            [store, i64, ['i64->ptr', sp], 0, [sys, getpid]],
+                            [store, i64, ['i64->ptr', sp], 8, kind],
+                            [store, i64, ['i64->ptr', sp], 16, start],
+                            [store, i64, ['i64->ptr', sp], 24, 'end'],
+                            [
+                                'let',
+                                [[pid, i64, [call, "rt_w1s_helper_fork", sp]]],
+                                ['if', ['<', pid, 0], ['sys-void', munmap, stk, 65536]],
+                                [ret, pid]
+                            ]
+                        ]
+                    ]
+                ],
+                [portable, [ret, -1]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_helper_fork",
+            [[sp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    static,
+                    [
+                        'let',
+                        [[pid, i64, [sys, clone, 256, sp, 0, 0, 0]]],
+                        ['if', ['==', pid, 0], [tailcall, "rt_w1s_helper_main"]],
+                        [ret, pid]
+                    ]
+                ],
+                [portable, [ret, -1]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_helper_reap",
+            [[wait_ms, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    static,
+                    [
+                        'let',
+                        [[ts, ptr, [alloca, 16]], [n, i64, 0], [waited, i64, 0]],
+                        [store, i64, ts, 0, 0],
+                        [store, i64, ts, 8, 1000000],
+                        [
+                            while,
+                            ['<', n, 64],
+                            [
+                                'let',
+                                [[rc, i64, [sys, wait4, -1, 0, 2147483649, 0]]],
+                                [
+                                    'if',
+                                    ['>', rc, 0],
+                                    ['set!', n, ['+', n, 1]],
+                                    [
+                                        progn,
+                                        ['if', ['or', ['!=', rc, 0], ['>=', waited, wait_ms]], [break]],
+                                        ['sys-void', nanosleep, ['ptr->i64', ts], 0],
+                                        ['set!', waited, ['+', waited, 1]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                [portable, [ret]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_helper_exit",
+            [[stk, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noreturn],
+            [
+                impl,
+                [static, ['sys-void', munmap, stk, 65536], ['sys-void', exit, 0], [ret, 0]],
+                [portable, [ret, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_helper_fault",
+            [[sig, i64], [info, i64], [uc, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noreturn],
+            [
+                impl,
+                [
+                    static,
+                    [
+                        'let',
+                        [[pad, ptr, [alloca, 16]]],
+                        [store, i64, pad, 0, sig],
+                        [tailcall, "rt_w1s_helper_exit", ['and', ['fp-get'], -65536]]
+                    ]
+                ],
+                [portable, [ret, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_helper_main",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, noreturn],
+            [
+                impl,
+                [
+                    static,
+                    [
+                        'let',
+                        [[ts, ptr, [alloca, 16]], [sa, ptr, [alloca, 32]], [mb, i64, ['+', ['fp-get'], 8]], [sig, i64, 1]],
+                        [impl, [aarch64, ['set!', mb, ['+', ['fp-get'], 16]]]],
+                        [
+                            'if',
+                            ['<', [sys, close_range, 0, 4294967295, 0], 0],
+                            [
+                                'let',
+                                [[fd, i64, 0]],
+                                [while, ['<=', fd, 1024], ['sys-void', close, fd], ['set!', fd, ['+', fd, 1]]]
+                            ]
+                        ],
+                        [store, i64, sa, 0, 1],
+                        [store, i64, sa, 8, 0],
+                        [store, i64, sa, 16, 0],
+                        [store, i64, sa, 24, 0],
+                        [
+                            while,
+                            ['<=', sig, 31],
+                            [
+                                'if',
+                                ['and', ['!=', sig, 7], ['!=', sig, 9], ['!=', sig, 11], ['!=', sig, 19]],
+                                ['sys-void', rt_sigaction, sig, ['ptr->i64', sa], 0, 8]
+                            ],
+                            ['set!', sig, ['+', sig, 1]]
+                        ],
+                        [store, i64, sa, 0, ['sym-addr', "rt_w1s_helper_fault"]],
+                        [store, i64, sa, 8, 67108864],
+                        [store, i64, sa, 16, ['sym-addr', "rt_w1s_helper_fault"]],
+                        ['sys-void', rt_sigaction, 11, ['ptr->i64', sa], 0, 8],
+                        ['sys-void', rt_sigaction, 7, ['ptr->i64', sa], 0, 8],
+                        [
+                            'let',
+                            [
+                                [ppid, i64, [load, i64, ['i64->ptr', mb], 0]],
+                                [kind, i64, [load, i64, ['i64->ptr', mb], 8]],
+                                [p, i64, [load, i64, ['i64->ptr', mb], 16]],
+                                ['end', i64, [load, i64, ['i64->ptr', mb], 24]],
+                                [n, i64, 0]
+                            ],
+                            [
+                                'if',
+                                ['==', kind, 1],
+                                [
+                                    while,
+                                    ['u<', p, 'end'],
+                                    ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0], 0], [break]],
+                                    ['if', ['and', ['==', ['and', p, 1048575], 0], ['!=', [sys, getppid], ppid]], [break]],
+                                    ['let-mv', [[old, i64], [ok, b1]], [cas, i64, ['i64->ptr', p], 0, 0, 0], ['set!', n, ['+', n, 1]]],
+                                    ['set!', p, ['+', p, 4096]]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['==', kind, 2],
+                                [
+                                    progn,
+                                    [store, i64, ts, 0, 0],
+                                    [store, i64, ts, 8, 100000],
+                                    [
+                                        while,
+                                        ['and', ['<', n, 20000], ['==', [sys, getppid], ppid]],
+                                        ['sys-void', nanosleep, ['ptr->i64', ts], 0],
+                                        ['set!', n, ['+', n, 1]]
+                                    ],
+                                    [store, i64, ts, 8, 2000000],
+                                    ['sys-void', nanosleep, ['ptr->i64', ts], 0]
+                                ]
+                            ],
+                            [tailcall, "rt_w1s_helper_exit", ['and', mb, -65536]]
+                        ]
+                    ]
+                ],
+                [portable, [ret, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_init_code_span",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[span, i64, ['-', ['sym-addr', "rt_static_roots_start"], ['sym-addr', "xa_init_program"]]]],
+                [ret, ['if', ['and', ['u>=', span, 2097152], ['u<', span, 268435456]], span, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_prefault_init",
+            [[base, i64], [sz, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [span, i64, [call, "rt_w1s_init_code_span"]],
+                    [re, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', span, 0],
+                        ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0], base],
+                        ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]
+                    ],
+                    [ret]
+                ],
+                ['if', ['!=', [call, "rt_w1s_env_flag1", [data, "rt_d_w1s_env_noprefault"], 18], 0], [ret]],
+                [
+                    'let*',
+                    [
+                        [start, i64, ['+', base, 524288]],
+                        [end0, i64, ['+', base, ['+', ['+', span, [shr, span, 1]], sz]]],
+                        [end1, i64, ['if', ['u<', end0, re], end0, re]],
+                        ['end', i64, ['if', ['u<', ['+', start, 67108864], end1], ['+', start, 67108864], end1]]
+                    ],
+                    ['if', ['u>=', start, 'end'], [ret]],
+                    ['let', [['_pid', i64, [call, "rt_w1s_helper_spawn", 1, start, 'end']]], [ret]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_prefault_nursery",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'if',
+                [
+                    'or',
+                    ['u<', ['tc-load', 'gc-bytes-alloc'], 4194304],
+                    ['!=', [call, "rt_w1s_init_code_span"], 0],
+                    ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0],
+                    ['==', ['tc-load', sandbox], 2],
+                    ['!=', ['tc-load', 'non-main'], 0]
+                ],
+                [ret]
+            ],
+            ['if', ['!=', [call, "rt_w1s_env_flag1", [data, "rt_d_w1s_env_noprefault"], 18], 0], [ret]],
+            [
+                'let*',
+                [
+                    [start, i64, ['+', ['tc-load', 'nursery-start'], 262144]],
+                    [ne, i64, ['tc-load', 'nursery-end']],
+                    ['end', i64, ['if', ['u<', ['+', start, 67108864], ne], ['+', start, 67108864], ne]],
+                    ['_pid', i64, [call, "rt_w1s_helper_spawn", 1, start, 'end']]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_exit_detach",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'if',
+                [
+                    'or',
+                    ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0],
+                    ['==', ['tc-load', sandbox], 2],
+                    ['!=', ['tc-load', 'non-main'], 0]
+                ],
+                [ret]
+            ],
+            [
+                'let*',
+                [
+                    [ns, i64, ['tc-load', 'nursery-start']],
+                    [cur, i64, ['hp-get']],
+                    [
+                        used,
+                        i64,
+                        [
+                            '+',
+                            ['tc-load', 'gc-bytes-alloc'],
+                            ['if', ['and', ['!=', ns, 0], ['u>', cur, ns]], ['-', cur, ns], 0]
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['u<', used, 4194304],
+                        ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_multicore_active"]], 0], 0]
+                    ],
+                    [ret]
+                ]
+            ],
+            ['if', ['!=', [call, "rt_w1s_env_flag1", [data, "rt_d_w1s_env_syncexit"], 16], 0], [ret]],
+            ['let', [['_pid', i64, [call, "rt_w1s_helper_spawn", 2, 0, 0]]], [ret]]
+        ],
+        [
+            routine,
             "rt_cli_emit_result",
             [[res, val], [raw_flag, i64], [out_cstr, i64], [outelf_cstr, i64], [outelfhex_cstr, i64]],
             '->',
@@ -12737,13 +13180,19 @@ xa_air_rt_w1s_cli_routines() ->
                     [
                         'if',
                         ['==', tg, 1],
-                        ['let', [['_w', val, [call, "rt_b_write_elf_raw", path, res]]], [ret]],
+                        [
+                            'let',
+                            [['_w', val, [call, "rt_b_write_elf_raw", path, res]]],
+                            ['call-void', "rt_w1s_exit_detach"],
+                            [ret]
+                        ],
                         [
                             'if',
                             ['==', tg, 2],
                             [
                                 'let',
                                 [['_w', val, [call, "rt_b_bytes_write_file", res, path, ['fix-word', [shl, 493, 3]]]]],
+                                ['call-void', "rt_w1s_exit_detach"],
                                 [ret]
                             ],
                             [progn, ['call-void', "rt_err_type"], [ret]]
@@ -12758,6 +13207,7 @@ xa_air_rt_w1s_cli_routines() ->
                     'let',
                     [[path, val, [call, "rt_w1s_str_from_cstr", outelfhex_cstr]]],
                     ['call-void', "rt_cli_write_elf_hex", path, res],
+                    ['call-void', "rt_w1s_exit_detach"],
                     [ret]
                 ]
             ],
