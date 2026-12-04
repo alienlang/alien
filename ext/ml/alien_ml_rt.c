@@ -81,6 +81,10 @@ static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h
         snprintf(errbuf, errsz, "buffer byte size overflow");
         return -1;
     }
+    if (nbytes > RT_MAX_SLOT_BYTES) {
+        snprintf(errbuf, errsz, "buffer byte size exceeds limit");
+        return -1;
+    }
     /* Pick a recycled slot first; otherwise claim the next untouched one. */
     int slot = st->free_slot_head ? st->free_slot_head : st->last_new_slot + 1;
     if (slot >= RT_MAX_SLOTS) {

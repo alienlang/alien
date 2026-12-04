@@ -1,11 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|cuda] (default: all)
-;;;   m0..m7  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|verify [--cert <path>]|cuda] (default: all)
+;;;   m0..m8  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
+;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8 suites -> JSON cert)
 ;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.sjson :as j)
 
 ;; Return a non-empty environment variable value or nil when unset or empty.
 (def env-nonempty-nil (name) !exec
@@ -539,6 +541,427 @@
         "GPT2_LORA_DEMO_OK"
         (ml-modes)))))
 
+;; Build a pure --caps none probe source importing all M8 pure modules (shape, verify_num, verify_pytree, verify_gpu, gpu_bank_check).
+(def m8-pure-probe-src () -> str
+  (cat "(import exp.ml.shape :as shape)\n"
+       "(import exp.ml.verify_num :as vnum)\n"
+       "(import exp.ml.verify_pytree :as vpt)\n"
+       "(import exp.ml.verify_gpu :as vgpu)\n"
+       "(import exp.ml.gpu_bank_check :as gbc)\n"
+       "(import exp.ml.gpu_fe :as fe)\n"
+       "(import exp.ml.kernels :as k)\n\n"
+       ";; Smoke-test pure --caps none compilation of M8 verification modules.\n"
+       "(def main () -> str\n"
+       "  (let* ((s-ok (fx= (shape/broadcast-dim-rule 1 16) 16))\n"
+       "         (n-ok (fx= (vnum/f16-roundtrip 15360) 15360))\n"
+       "         (p-ok (fx= (vpt/slot-donate 0 1) 2))\n"
+       "         (g-ok (fx= (vgpu/bar-uniform-depth-safe 0) 1))\n"
+       "         (pk (fe/parse-kernel (k/kernel-tiled-matmul-f32)))\n"
+       "         (bk (if (eq (car pk) 'ok) (gbc/analyze-kernel-smem-banks (cdr pk)) pk))\n"
+       "         (b-ok (and (eq (car bk) 'ok) (fx= (get (cdr bk) \"oob-count\") 0))))\n"
+       "    (if (and s-ok n-ok p-ok g-ok b-ok)\n"
+       "      \"M8_PURE_CAPS_NONE_OK\"\n"
+       "      (error \"m8 pure probe failed\"))))\n"))
+
+;; Run the M8 suite: --caps none purity probes on all M8 pure modules plus M8 verification tests across all modes.
+(def run-m8 (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
+  (let* ((probe-path (sh/path-join tmp-dir "m8_pure_probe.aln"))
+         (wr (sh/write-atomic probe-path (m8-pure-probe-src) 384)))
+    (->>
+      (if (not wr)
+        (progn
+          (print (cat "[FAIL] m8 pure probe write failed: " probe-path))
+          (tally-fail tally))
+        (run-marker-check repo-dir
+          "m8 pure --caps none (shape + verify_num + verify_pytree + verify_gpu + gpu_bank_check)"
+          (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
+          nil
+          "M8_PURE_CAPS_NONE_OK"
+          tally))
+      (run-marker-check repo-dir
+        "m8 pure --verify-native --caps none (verify_fusion_laws)"
+        (list alien "--verify-native" "--file" "lib/exp/ml/verify_fusion_laws.aln" "--json")
+        nil
+        "\"pure\":true,\"caps\":\"none\"")
+      (run-modes repo-dir
+        alien
+        "m8_formal_proofs_test"
+        "tests/ml/m8_formal_proofs_test.aln"
+        nil
+        "M8_FORMAL_PROOFS_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m8_diff_verify_test"
+        "tests/ml/m8_diff_verify_test.aln"
+        nil
+        "M8_DIFF_VERIFY_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m8_rt_hardening_test"
+        "tests/ml/m8_rt_hardening_test.aln"
+        nil
+        "M8_RT_HARDENING_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m8_llama_test"
+        "tests/ml/m8_llama_test.aln"
+        nil
+        "M8_LLAMA_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m8_triton_dsl_test"
+        "tests/ml/m8_triton_dsl_test.aln"
+        nil
+        "M8_TRITON_DSL_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m8_bug_swarm_r1_test"
+        "tests/ml/m8_bug_swarm_r1_test.aln"
+        nil
+        "M8_BUG_SWARM_R1_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m8_bug_swarm_r2_test"
+        "tests/ml/m8_bug_swarm_r2_test.aln"
+        nil
+        "M8_BUG_SWARM_R2_ALL_PASSED"
+        (ml-modes)))))
+
+;; Return the canonical list of all 5 formal ML modules verified by the turnkey verify target.
+(def verify-formal-modules () -> (list str)
+  (list "lib/exp/ml/shape.aln"
+        "lib/exp/ml/verify_num.aln"
+        "lib/exp/ml/verify_pytree.aln"
+        "lib/exp/ml/verify_gpu.aln"
+        "lib/exp/ml/verify_fusion_laws.aln"))
+
+;; Build env-pairs ensuring $HOME/.local/bin (Lean 4 / elan) is on PATH when present.
+(def verify-env-pairs () (!fs-ro !exec)
+  (let* ((home (sh/getenv "HOME"))
+         (local-bin (if (and (stringp home) (fx> (len home) 0))
+                      (sh/path-join home ".local/bin")
+                      ""))
+         (cur-path (sh/getenv "PATH")))
+    (if (and (fx> (len local-bin) 0) (sh/dir-p local-bin))
+      (cond
+        ((or (null cur-path) (not (stringp cur-path)) (fx= (len cur-path) 0))
+         (list (cons "PATH" local-bin)))
+        ((s/contains cur-path local-bin) nil)
+        (t (list (cons "PATH" (cat local-bin ":" cur-path)))))
+      nil)))
+
+;; Find the last non-empty JSON object line in stdout and decode it via exp.sjson.
+(def- decode-json-from-lines ((lines (list str)))
+  (if (null lines)
+    (cons 'err "no JSON object line in output")
+    (let ((ln (s/trim (car lines))))
+      (if (and (fx> (len ln) 0) (s/starts-with ln "{"))
+        (j/decode ln)
+        (decode-json-from-lines (cdr lines))))))
+
+;; Decode the JSON payload emitted by alien --verify-native --json or --verify --json.
+(def decode-verify-json (stdout-str)
+  (decode-json-from-lines (reverse (s/split-lines stdout-str))))
+
+;; Run both --verify-native --json and --verify --json (Lean 4) on one formal module.
+(def verify-one-formal-module (repo-dir alien env-pairs rel-file tally) (!io !exec)
+  (let* ((t0 (sys-time-ns))
+         (n-res (sh/exec-in-dir repo-dir env-pairs (list alien "--verify-native" "--file" rel-file "--json") ""))
+         (n-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (n-rc (at n-res 0))
+         (n-dec (decode-verify-json (at n-res 1)))
+         (n-map (if (eq (car n-dec) 'ok) (cdr n-dec) (map)))
+         (n-ok (and (fx= n-rc 0) (eq (car n-dec) 'ok) (j/jget-bool n-map "ok" nil)))
+         (t1 (sys-time-ns))
+         (l-res (sh/exec-in-dir repo-dir env-pairs (list alien "--verify" "--file" rel-file "--json") ""))
+         (l-ms (fx/ (fx- (sys-time-ns) t1) 1000000))
+         (l-rc (at l-res 0))
+         (l-dec (decode-verify-json (at l-res 1)))
+         (l-map (if (eq (car l-dec) 'ok) (cdr l-dec) (map)))
+         (lean-exit (j/jget-int l-map "lean_exit" -1))
+         (sorry-cnt (j/jget-int l-map "sorry" -1))
+         (l-ok (and (fx= l-rc 0)
+                    (eq (car l-dec) 'ok)
+                    (j/jget-bool l-map "ok" nil)
+                    (fx= lean-exit 0)
+                    (fx= sorry-cnt 0)))
+         (contracts (j/jget-int n-map "contracts" (j/jget-int l-map "contracts" 0)))
+         (specs (j/jget-int n-map "specs" contracts))
+         (laws (j/jget-int n-map "laws" 0))
+         (vcs (j/jget-int n-map "vcs" 0))
+         (kcerts (j/jget-int n-map "kernel_certs" 0))
+         (theorems (j/jget-int l-map "theorems" 0))
+         (lean-lines (j/jget-int l-map "lean_lines" 0))
+         (pure-p (and (j/jget-bool n-map "pure" nil) (j/jget-bool l-map "pure" nil)))
+         (caps-str (j/jget-str n-map "caps" (j/jget-str l-map "caps" "unknown")))
+         (sha (j/jget-str n-map "source_sha256" (j/jget-str l-map "source_sha256" "")))
+         (both-ok (and n-ok l-ok))
+         (status (if both-ok "PASS" "FAIL"))
+         (t-native (if n-ok (tally-pass tally) (tally-fail tally)))
+         (t-both (if l-ok (tally-pass t-native) (tally-fail t-native)))
+         (mod-rec (map "file" rel-file
+                       "status" status
+                       "source_sha256" sha
+                       "pure" (j/json-bool pure-p)
+                       "caps" caps-str
+                       "native_ok" (j/json-bool n-ok)
+                       "lean_ok" (j/json-bool l-ok)
+                       "lean_exit" lean-exit
+                       "contracts" contracts
+                       "specs" specs
+                       "laws" laws
+                       "theorems" theorems
+                       "sorry" sorry-cnt
+                       "vcs" vcs
+                       "kernel_certs" kcerts
+                       "lean_lines" lean-lines
+                       "native_ms" n-ms
+                       "lean_ms" l-ms)))
+    (if both-ok
+      (print (cat "[PASS] formal " rel-file
+                  " (contracts=" (str contracts)
+                  ", theorems=" (str theorems)
+                  ", sorry=" (str sorry-cnt)
+                  ", vcs=" (str vcs)
+                  ", certs=" (str kcerts)
+                  ", native=" (str n-ms) "ms, lean=" (str l-ms) "ms)"))
+      (progn
+        (print (cat "[FAIL] formal " rel-file
+                    " (native-rc=" (str n-rc) ", lean-rc=" (str l-rc)
+                    ", lean-exit=" (str lean-exit) ", sorry=" (str sorry-cnt) ")"))
+        (if (not n-ok) (print (s/rstrip-nl (cat (at n-res 1) "\n" (at n-res 2)))) nil)
+        (if (not l-ok) (print (s/rstrip-nl (cat (at l-res 1) "\n" (at l-res 2)))) nil)))
+    (cons mod-rec t-both)))
+
+;; Verify all formal ML modules sequentially and return (list mod-recs tally).
+(def- verify-formal-loop (repo-dir alien env-pairs files acc tally) (!io !exec)
+  (if (null files)
+    (list (reverse acc) tally)
+    (let ((r (verify-one-formal-module repo-dir alien env-pairs (car files) tally)))
+      (verify-formal-loop repo-dir alien env-pairs (cdr files) (cons (car r) acc) (cdr r)))))
+
+;; Sum an integer field across a list of JSON object maps.
+(def- sum-map-int ((recs (list any)) (key str) (acc i64)) -> i64
+  (if (null recs)
+    acc
+    (sum-map-int (cdr recs) key (fx+ acc (j/jget-int (car recs) key 0)))))
+
+;; Return t iff every map in recs has string field key equal to expected.
+(def- all-map-str-eq ((recs (list any)) (key str) (expected str)) -> bool
+  (if (null recs)
+    t
+    (and (equal (j/jget-str (car recs) key "") expected)
+         (all-map-str-eq (cdr recs) key expected))))
+
+;; Return t iff every map in recs has JSON boolean field key equal to true.
+(def- all-map-bool-true ((recs (list any)) (key str)) -> bool
+  (if (null recs)
+    t
+    (and (j/jget-bool (car recs) key nil)
+         (all-map-bool-true (cdr recs) key))))
+
+;; Find the first map in recs whose "file" field equals target, or return an empty map.
+(def- find-mod-rec ((recs (list any)) (target str))
+  (cond
+    ((null recs) (map))
+    ((equal (j/jget-str (car recs) "file" "") target) (car recs))
+    (t (find-mod-rec (cdr recs) target))))
+
+;; Run one verification test suite under -O1 (or skip if optional and absent), returning (cons suite-map tally).
+(def run-verify-suite (repo-dir alien env-pairs name rel-file marker optional-p tally) (!io !fs-ro !exec)
+  (let ((exists-p (sh/file-p (sh/path-join repo-dir rel-file))))
+    (if (not exists-p)
+      (if optional-p
+        (progn
+          (print (cat "[SKIP] " name " (" rel-file " not present)"))
+          (cons (map "name" name
+                     "file" rel-file
+                     "mode" "-O1"
+                     "present" (j/json-bool nil)
+                     "status" "SKIP"
+                     "exit_code" 0
+                     "ms" 0
+                     "marker" marker)
+                (tally-skip tally)))
+        (progn
+          (print (cat "[FAIL] " name " (" rel-file " missing)"))
+          (cons (map "name" name
+                     "file" rel-file
+                     "mode" "-O1"
+                     "present" (j/json-bool nil)
+                     "status" "FAIL"
+                     "exit_code" -1
+                     "ms" 0
+                     "marker" marker)
+                (tally-fail tally))))
+      (let* ((start (sys-time-ns))
+             (argv (list alien "-O1" "--lib-dir" "lib" "--file" rel-file "--run" "main"))
+             (res (sh/exec-in-dir repo-dir env-pairs argv ""))
+             (ms (fx/ (fx- (sys-time-ns) start) 1000000))
+             (rc (at res 0))
+             (out (cat (at res 1) "\n" (at res 2)))
+             (ok (and (fx= rc 0) (s/contains out marker)))
+             (status (if ok "PASS" "FAIL"))
+             (t2 (if ok (tally-pass tally) (tally-fail tally))))
+        (if ok
+          (print (cat "[PASS] " name " -O1 (" (str ms) " ms)"))
+          (progn
+            (print (cat "[FAIL] " name " -O1 (" (str ms) " ms): rc=" (str rc)))
+            (if (fx> (len out) 1) (print (s/rstrip-nl out)) nil)))
+        (cons (map "name" name
+                   "file" rel-file
+                   "mode" "-O1"
+                   "present" (j/json-bool t)
+                   "status" status
+                   "exit_code" rc
+                   "ms" ms
+                   "marker" marker)
+              t2)))))
+
+;; Run turnkey Full-Stack Verification Certificate target, write JSON cert via exp.sjson, and print summary table.
+(def run-verify (repo-dir alien cert-path) (!io !fs !fs-ro !exec !try)
+  (let* ((start (sys-time-ns))
+         (env-pairs (verify-env-pairs))
+         (formal-files (verify-formal-modules))
+         (_h (print "=== Stage 1: Formal Proofs (--verify-native + Lean 4 --verify, 0 sorry) ==="))
+         (f-res (verify-formal-loop repo-dir alien env-pairs formal-files nil (tally-init)))
+         (mod-recs (car f-res))
+         (t1 (cadr f-res))
+         (_h2 (print "=== Stage 2: M8 Verification & Hardening Suites (-O1) ==="))
+         (s-fp (run-verify-suite repo-dir alien env-pairs
+                 "m8_formal_proofs_test" "tests/ml/m8_formal_proofs_test.aln"
+                 "M8_FORMAL_PROOFS_ALL_PASSED" nil t1))
+         (s-dv (run-verify-suite repo-dir alien env-pairs
+                 "m8_diff_verify_test" "tests/ml/m8_diff_verify_test.aln"
+                 "M8_DIFF_VERIFY_ALL_PASSED" nil (cdr s-fp)))
+         (s-rt (run-verify-suite repo-dir alien env-pairs
+                 "m8_rt_hardening_test" "tests/ml/m8_rt_hardening_test.aln"
+                 "M8_RT_HARDENING_ALL_PASSED" nil (cdr s-dv)))
+         (tally (cdr s-rt))
+         (tot-ms (fx/ (fx- (sys-time-ns) start) 1000000))
+         (tot-contracts (sum-map-int mod-recs "contracts" 0))
+         (tot-specs (sum-map-int mod-recs "specs" 0))
+         (tot-laws (sum-map-int mod-recs "laws" 0))
+         (tot-theorems (sum-map-int mod-recs "theorems" 0))
+         (tot-sorry (sum-map-int mod-recs "sorry" 0))
+         (tot-vcs (sum-map-int mod-recs "vcs" 0))
+         (tot-kcerts (sum-map-int mod-recs "kernel_certs" 0))
+         (tot-lean-lines (sum-map-int mod-recs "lean_lines" 0))
+         (formal-all-ok (all-map-str-eq mod-recs "status" "PASS"))
+         (all-pure-p (all-map-bool-true mod-recs "pure"))
+         (zero-sorry-p (and formal-all-ok (fx= tot-sorry 0)))
+         (formal-status (if formal-all-ok "PASS" "FAIL"))
+         (fp-rec (car s-fp))
+         (dv-rec (car s-dv))
+         (rt-rec (car s-rt))
+         (fp-status (j/jget-str fp-rec "status" "FAIL"))
+         (dv-status (j/jget-str dv-rec "status" "FAIL"))
+         (dv-present (j/jget-bool dv-rec "present" nil))
+         (rt-status (j/jget-str rt-rec "status" "FAIL"))
+         (fl-rec (find-mod-rec mod-recs "lib/exp/ml/verify_fusion_laws.aln"))
+         (fl-status (if (and (equal (j/jget-str fl-rec "status" "FAIL") "PASS")
+                             dv-present
+                             (equal dv-status "PASS"))
+                      "PASS"
+                      "FAIL"))
+         (p-cnt (at tally 0))
+         (f-cnt (at tally 1))
+         (s-cnt (at tally 2))
+         (overall (if (fx= f-cnt 0) "PASS" "FAIL"))
+         (cert-map
+           (map "schema_version" 1
+                "certificate" "alien-ml-full-stack-verification-v1"
+                "status" overall
+                "cert_path" cert-path
+                "alien_bin" alien
+                "repo_dir" repo-dir
+                "total_ms" tot-ms
+                "formal_verification"
+                (map "status" formal-status
+                     "modules_count" (len mod-recs)
+                     "total_contracts" tot-contracts
+                     "total_specs" tot-specs
+                     "total_laws" tot-laws
+                     "total_theorems" tot-theorems
+                     "total_sorry" tot-sorry
+                     "zero_sorry" (j/json-bool zero-sorry-p)
+                     "all_pure" (j/json-bool all-pure-p)
+                     "total_vcs" tot-vcs
+                     "total_kernel_certs" tot-kcerts
+                     "total_lean_lines" tot-lean-lines
+                     "modules" (apply vec mod-recs))
+                "layers"
+                (map "formal_theorems_and_vcs"
+                     (map "status" formal-status
+                          "modules" (len mod-recs)
+                          "contracts" tot-contracts
+                          "theorems" tot-theorems
+                          "sorry" tot-sorry
+                          "vcs" tot-vcs
+                          "kernel_certs" tot-kcerts)
+                     "bank_conflict_and_oob_check"
+                     (map "status" fp-status
+                          "suite" "m8_formal_proofs_test"
+                          "scope" "32-bank SMEM conflict, OOB bounds, divergent barrier, f16/bf16 C11 parity")
+                     "gpu_ptx_c11_diff_4way"
+                     (map "status" dv-status
+                          "present" (j/json-bool dv-present)
+                          "suite" "m8_diff_verify_test"
+                          "scope" "4-way GPU/SIMT/PTX/C11 differential equivalence")
+                     "fusion_equivalence"
+                     (map "status" fl-status
+                          "laws" (j/jget-int fl-rec "laws" 0)
+                          "theorems" (j/jget-int fl-rec "theorems" 0)
+                          "sorry" (j/jget-int fl-rec "sorry" -1)
+                          "diff_suite_status" dv-status)
+                     "autograd_gradcheck"
+                     (map "status" dv-status
+                          "present" (j/json-bool dv-present)
+                          "suite" "m8_diff_verify_test"
+                          "scope" "finite-difference & reverse-mode autograd gradcheck")
+                     "runtime_hardening"
+                     (map "status" rt-status
+                          "suite" "m8_rt_hardening_test"
+                          "scope" "TSan, ASan+UBSan, protocol & safetensors fuzzing, distributed DST"))
+                "suites" (vec fp-rec dv-rec rt-rec)
+                "summary"
+                (map "passed" p-cnt
+                     "failed" f-cnt
+                     "skipped" s-cnt
+                     "status" overall)))
+         (cert-json (cat (j/encode-pretty cert-map) "\n"))
+         (cert-dir (sh/dirname cert-path))
+         (_mkd (if (and (stringp cert-dir) (fx> (len cert-dir) 0) (not (sh/dir-p cert-dir)))
+                 (sh/mkdir-p cert-dir)
+                 t))
+         (wrote-ok (sh/write-atomic cert-path cert-json 420))
+         (final-tally (if wrote-ok tally (tally-fail tally))))
+    (print "")
+    (print "=== Full-Stack ML Verification Certificate Summary ===")
+    (print "+--------------------------------+--------+---------------------------------------------------------+")
+    (print "| Layer                          | Status | Details                                                 |")
+    (print "+--------------------------------+--------+---------------------------------------------------------+")
+    (print (cat "| Formal Proofs & VCs (5 mods)   | " formal-status "   | "
+                (str tot-theorems) " thms, " (str tot-sorry) " sorry, "
+                (str tot-vcs) " VCs, " (str tot-kcerts) " certs"))
+    (print (cat "| Bank-Conflict & OOB Check      | " fp-status "   | m8_formal_proofs_test (32-bank + OOB + f16/bf16 C11)"))
+    (print (cat "| 4-Way GPU/PTX/C11 Diff         | " dv-status "   | m8_diff_verify_test (present=" (if dv-present "true" "false") ")"))
+    (print (cat "| Fusion Equivalence             | " fl-status "   | " (str (j/jget-int fl-rec "laws" 0)) " laws, "
+                (str (j/jget-int fl-rec "theorems" 0)) " thms, diff=" dv-status))
+    (print (cat "| Autograd Gradcheck             | " dv-status "   | m8_diff_verify_test (present=" (if dv-present "true" "false") ")"))
+    (print (cat "| Runtime Hardening & DST        | " rt-status "   | TSan + ASan/UBSan + proto/safetensors fuzz + DST"))
+    (print "+--------------------------------+--------+---------------------------------------------------------+")
+    (if wrote-ok
+      (print (cat "Certificate written: " cert-path " (status=" overall ", " (str tot-ms) " ms)"))
+      (print-err (cat "[FAIL] Failed to write verification certificate: " cert-path)))
+    final-tally))
+
 ;; Compile and run m6_cuda_cert_test with --require-gpu for live NVIDIA GPU silicon certification.
 (def run-cuda (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
   (let* ((bin-path (sh/path-join tmp-dir "m6_cuda_cert_bin"))
@@ -590,24 +1013,55 @@
                  t8))
            (t10 (if (or all-p (equal section "m6"))
                   (run-m6 repo-dir alien tmp-dir t9)
-                  t9)))
-      (if (or all-p (equal section "m7"))
-        (run-m7 repo-dir alien tmp-dir t10)
-        t10))))
+                  t9))
+           (t11 (if (or all-p (equal section "m7"))
+                  (run-m7 repo-dir alien tmp-dir t10)
+                  t10)))
+      (if (or all-p (equal section "m8"))
+        (run-m8 repo-dir alien tmp-dir t11)
+        t11))))
+
+;; Print CLI usage string to stdout or stderr.
+(def usage-str () -> str
+  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|verify [--cert <path>]|cuda]")
+
+;; Parse CLI arguments into (vec kind section cert-path), where kind is 'help, 'run, or 'err.
+(def parse-cli-args (args)
+  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "cuda")))
+    (cond
+      ((null args) (vec 'run "all" ""))
+      ((or (equal (car args) "-h") (equal (car args) "--help")) (vec 'help "" ""))
+      ((equal (car args) "verify")
+       (let ((rest (cdr args)))
+         (cond
+           ((null rest) (vec 'run "verify" "/tmp/alien_ml_verify_cert.json"))
+           ((and (equal (car rest) "--cert")
+                 (pairp (cdr rest))
+                 (null (cddr rest))
+                 (fx> (len (cadr rest)) 0))
+            (vec 'run "verify" (cadr rest)))
+           (t (vec 'err "" "")))))
+      ((and (null (cdr args)) (member (car args) valid-sections))
+       (vec 'run (car args) ""))
+      (t (vec 'err "" "")))))
 
 ;; Entry point parsing CLI arguments, running selected ML suites, and returning exit status 0 iff zero failures.
 (def xa-cli-main () (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv)))
-         (section (if (pairp args) (car args) "all")))
+  (let* ((parsed (parse-cli-args (cdr (sys-argv))))
+         (kind (at parsed 0))
+         (section (at parsed 1))
+         (cert-path (at parsed 2)))
     (cond
-      ((or (equal section "-h") (equal section "--help"))
+      ((eq kind 'help)
        (progn
-         (print "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|cuda]")
+         (print (usage-str))
+         (print "  m0..m8  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
+         (print "  verify  Turnkey Full-Stack Verification Certificate [--cert <path>] (default: /tmp/alien_ml_verify_cert.json)")
+         (print "  cuda    Live physical NVIDIA GPU silicon certification (--require-gpu)")
          0))
-      ((or (and (pairp args) (not (null (cdr args))))
-           (not (member section (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "cuda"))))
+      ((eq kind 'err)
        (progn
-         (print-err "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|cuda]")
+         (print-err (usage-str))
          2))
       (t
        (let ((repo-dir (resolve-repo-dir)))
@@ -626,7 +1080,9 @@
                      (print-err "Error: failed to create temporary directory")
                      1)
                    (let* ((_h (print (cat "=== Running exp.ml test suites (" section ") with " alien " ===")))
-                          (tally (run-section repo-dir alien tmp-dir section))
+                          (tally (if (equal section "verify")
+                                   (run-verify repo-dir alien cert-path)
+                                   (run-section repo-dir alien tmp-dir section)))
                           (_rm (sh/rm-rf tmp-dir))
                           (p-cnt (at tally 0))
                           (f-cnt (at tally 1))
