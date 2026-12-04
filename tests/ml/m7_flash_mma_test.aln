@@ -921,6 +921,20 @@
                         bh seq-len br bc d scale)
     t))
 
+;; Preserve valid 48 KiB layouts, while rejecting actual overflow and keeping odd strides compact.
+(def- test-flash-smem-limits () -> bool !try
+  (let* ((fwd (parse-and-verify "fwd fits without padding" (fa/flash-attn-fwd-kernel 32 32 96 nil)))
+         (bwd (parse-and-verify "causal bwd fits without padding" (fa/flash-attn-bwd-kernel 64 8 76 t)))
+         (odd (parse-and-verify "odd head dimension needs no padding" (fa/flash-attn-fwd-kernel 4 5 7 t)))
+         (too-big (assert-ok "parse oversized fwd" (fe/parse-kernel (fa/flash-attn-fwd-kernel 32 32 97 nil))))
+         (wrapped (xa-try (lambda () (fa/flash-attn-fwd-kernel 4 4 576460752303423489 nil)))))
+    (assert-eq "fwd SMEM at limit" 49152 (ir/gir-smem-bytes fwd))
+    (assert-eq "bwd SMEM at limit" 49152 (ir/gir-smem-bytes bwd))
+    (assert-eq "odd head dim SMEM" 504 (ir/gir-smem-bytes odd))
+    (assert-eq "oversized kernel rejected" 'err (car (gv/verify-kernel too-big)))
+    (assert-eq "wrapping tile size rejected before AST construction" 'err (at wrapped 0))
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -935,13 +949,14 @@
               (print "M7b-1: BF16/F16 conversion ops (ptx_interp == simt_sim == bin_codec)...")
               (test-flash-large-negative)
               (test-flash-leading-neg-inf)
+              (test-flash-smem-limits)
               ;; Odd tile sizes exercise barrier participation by lanes outside the final tile.
               (let* ((spec-cvt (test-cvt-ops))
                      (bh 2)
                      (seq-len 7)
                      (br 3)
                      (bc 5)
-                     (d 8)
+                     (d 7)
                      (scale (mp/rsqrt (f64 d)))
                      (n-elem (fx* (fx* bh seq-len) d))
                      (q-list (gen-f32-list n-elem 11 1.0))

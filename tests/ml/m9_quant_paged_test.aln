@@ -1454,6 +1454,24 @@
       t
       (error (cat "test-certifying-triton-ptx! failed: " (format-sexp res))))))
 
+;; Builds a Foundation-only runtime and runs the native inner-kernel regressions.
+(def- test-perf-r2! ((tmpdir str)) -> bool (!io !exec)
+  (let* ((cc "/usr/local/fbcode/platform010/bin/clang.par")
+         (bin (sh/path-join tmpdir "rt_perf_r2_test"))
+         (b-foundation (sh/path-join tmpdir "rt_avx512f.o"))
+         (_f (build-rt-variant! "AVX-512F-only runtime"
+                (list cc "-std=c11" "-O1" "-mavx512f" "-mno-avx512dq" "-Wall" "-Wextra" "-Werror"
+                      "-c" "ext/ml/alien_ml_rt.c" "-o" b-foundation)
+                b-foundation))
+         (_native (build-rt-variant! "PERF-R2 native regressions"
+                     (list cc "-std=c11" "-O1" "-march=native" "-Wall" "-Wextra" "-Werror"
+                           "tests/ml/rt_perf_r2_test.c" "-o" bin "-pthread" "-ldl" "-lm")
+                     bin))
+         (res (sh/exec-cmd (list bin) "")))
+    (if (fx= (at res 0) 0)
+      t
+      (error (cat "PERF-R2 native regressions failed: " (at res 2))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
@@ -1481,6 +1499,8 @@
                 (test-tsan-concurrency! tmpdir b-tsan)
                 (print "M9-6: Certifying Triton PTX (tile-q8-gemv, tile-q4-gemv, tile-paged-attn-decode)...")
                 (test-certifying-triton-ptx! tmpdir b-native)
+                (test-perf-r2! tmpdir)
+                (print "  [OK] PERF-R2: AVX-512F build and SIMD edge regressions passed")
                 0)))))
     (sh/rm-rf tmpdir)
     (if (and (vecp run-res) (eq (at run-res 0) 'ok))
