@@ -1027,7 +1027,11 @@ def xa_acr_rt_sched_routines():
                             [sym("call-void"), "rt_spin_unlock", sym("mlk")],
                             [
                                 sym("if"),
-                                [sym("!="), sym("need_wake"), 0],
+                                [
+                                    sym("and"),
+                                    [sym("!="), sym("need_wake"), 0],
+                                    [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 176], 0]
+                                ],
                                 [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
                             ],
                             [
@@ -1886,7 +1890,11 @@ def xa_acr_rt_sched_routines():
                             [sym("call-void"), "rt_spin_unlock", sym("mlk")],
                             [
                                 sym("if"),
-                                [sym("!="), sym("need_wake"), 0],
+                                [
+                                    sym("and"),
+                                    [sym("!="), sym("need_wake"), 0],
+                                    [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 176], 0]
+                                ],
                                 [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
                             ],
                             [
@@ -3554,7 +3562,11 @@ def xa_acr_rt_abi_routines():
                                                 ],
                                                 [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("w")], 32, 1],
                                                 [sym("call-void"), "rt_spin_unlock", sym("w")],
-                                                [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32], 129, 1, 0, 0, 0],
+                                                [
+                                                    sym("if"),
+                                                    [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 176], 0],
+                                                    [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
+                                                ],
                                                 [
                                                     sym("if"),
                                                     [sym("!="), sym("wake_peer"), 0],
