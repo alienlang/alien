@@ -1,0 +1,65 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R15: alien-eval map builtins must stay linear and DAG-safe without raw structs. b7397a0 ran the raw-struct
+;; key rescan on every compound-key miss (quadratic inserts, and the >25 min rt_hamt_deep_key_prefix_collision hang)
+;; and its 64-entry eq-table buckets re-expanded deep shape-identical DAGs exponentially in the NaN key/value walk.
+
+;; Builds a shared binary cons DAG of depth n whose 2^n tree expansion exposes any re-expanded shared node.
+(def- mk-dag ((n i64) leaf)
+  (if (fx= n 0)
+    leaf
+    (let ((s (mk-dag (fx- n 1) leaf)))
+      (cons s s))))
+
+;; Walks n car links down a shared cons DAG to recover its leaf.
+(def- walk-dag ((n i64) x)
+  (if (fx= n 0) x (walk-dag (fx- n 1) (car x))))
+
+;; Inserts n distinct two-slot vec keys (each insert used to rescan every existing key for raw structs).
+(def- ins-loop ((i i64) (n i64) m)
+  (if (fx>= i n) m (ins-loop (fx+ i 1) n (map-put m (vec i (fx* i 3)) i))))
+
+;; Counts absent compound keys that map-has or map-del wrongly report present (each miss used to rescan every key).
+(def- miss-loop (m (i i64) (n i64) (bad i64))
+  (if (fx>= i n)
+    bad
+    (let ((k (vec (fx+ i 1000000) 0)))
+      (miss-loop m (fx+ i 1) n
+        (if (or (map-has m k) (not (fx= (len (map-del m k)) (len m)))) (fx+ bad 1) bad)))))
+
+;; Accumulates n values under one key with the cons-onto-previous idiom (each put used to rescan the whole list).
+(def- grp-loop ((i i64) (n i64) m)
+  (if (fx>= i n) m (grp-loop (fx+ i 1) n (map-put m 'k (cons i (map-get m 'k))))))
+
+;; Adds n integer entries to a map that already holds a NaN value (each put used to rescan every value).
+(def- nan-fill-loop ((i i64) (n i64) m)
+  (if (fx>= i n) m (nan-fill-loop (fx+ i 1) n (map-put m i i))))
+
+;; Checks DAG map values and keys of depth 200 (NaN-free and NaN-leaf) through put/get/has/del/map-keys.
+(def- check-dags ()
+  (let* ((d (mk-dag 200 1))
+         (df (mk-dag 200 (f64 1.5)))
+         (dn (mk-dag 200 (f64/ (f64 0) (f64 0))))
+         (mv (map-put (map-put (make-map) 'dag d) 'fdag df))
+         (mk (map-put (make-map) df 'fkey))
+         (mn (map-put (make-map) 'nan-dag dn)))
+    (list (len mv) (eq (map-get mv 'fdag) df) (walk-dag 200 (map-get mv 'dag))
+          (len (map-del mv 'dag)) (map-get mk df) (map-has mk df) (len (map-keys mk))
+          (len mn) (eq (map-get mn 'nan-dag) dn) (map-has mn 'nan-dag) (equal mn mn))))
+
+;; Checks that a map holding one NaN value stops being NaN-carrying (equal to itself) exactly when that value is
+;; overwritten or deleted, while unrelated puts and deletes keep it NaN-carrying.
+(def- check-nan-values ()
+  (let* ((nan (f64/ (f64 0) (f64 0)))
+         (m1 (nan-fill-loop 0 3000 (map-put (make-map) 'nan nan)))
+         (m2 (map-put m1 'nan 0))
+         (m3 (map-del m1 'nan))
+         (m4 (map-del (map-put m1 7 8) 9)))
+    (list (len m1) (equal m1 m1) (equal m2 m2) (equal m3 m3) (equal m4 m4) (len m3) (map-get m2 2999))))
+
+;; Entry point: 20000 compound keys, 2000 compound misses, 20000-step accumulation, DAGs, and NaN value tracking.
+(def main ()
+  (let* ((n 20000)
+         (m (ins-loop 0 n (make-map)))
+         (g (map-get (grp-loop 0 n (make-map)) 'k)))
+    (list (len m) (map-get m (vec 7 21)) (map-has m (vec 7 22)) (miss-loop m 0 2000 0)
+          (len g) (car g) (check-dags) (check-nan-values))))

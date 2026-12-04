@@ -528,6 +528,7 @@
                                  "t21_tc_lifetime_stress"
                                  "t24_acr_kill_handles_http_regress"
                                  "t25_reactor_dio_handoff" "t26_acr_dist_hook_audit"
+                                 "t31_acr_kill_untrappable"
                                  "t_huntlib_http"
                                  "t_hunta64_guard_frame"
                                  "t_hunt2a_kill_io_hang"
@@ -550,7 +551,9 @@
                                     "t_hunt2b_tls_sni_crlf"
                                     "t_hunt2b_tls_san_ipv6_dns"
                                     "t_hunt2b_tls_chain_time"
-                                    "t_hunt4c_x509_usage"))
+                                    "t_hunt4c_x509_usage"
+                                    "t_opus3r15_ws_http"
+                                    "t_opus3r15_cluster_dist"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
              (t1 (run-stage-selftests t0 acr-comp stock-cli work-dir verbose))

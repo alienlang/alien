@@ -1079,38 +1079,68 @@
     ((mapp x) (xae-hmix 8 (len x)))
     (t (xae-hmix 9 (xae-shape-code x)))))
 
-;; Fresh eq-identity table: a host map from O(1) node hashes to (count . entries) buckets. Replaces the old
-;; flat 1024-entry seen/memo lists whose hard cap made DAGs behind >1024 earlier nodes blow up exponentially.
+;; Fresh eq-identity table: a host map from O(1) node hashes to #(pin-n pins rec-n recs) buckets. Each bucket pins
+;; its first 64 entries forever and keeps a newest-first recency list (trimmed from 128 back to 64), so probes stay
+;; bounded on long runs of shape-identical cells while deep shape-identical DAGs (whose levels all share one bucket)
+;; keep the nodes the walk is about to revisit instead of re-expanding them exponentially.
 (def xae-eqt-new () -> map (map))
 
-;; Tests pointer-identity membership of node x in an eq-identity set table in O(1) bucket probes.
-(def xae-eqt-has ((tab map) x) -> bool
-  (let ((b (get-or tab (xae-node-hash x) nil)))
-    (and (not (null b)) (xae-memq x (cdr b)))))
+;; Returns the eq position of x in xs, or -1 when absent.
+(def- xae-eqt-pos (x (xs (list any)) (i i64)) -> i64
+  (cond
+    ((null xs) -1)
+    ((eq x (car xs)) i)
+    (t (xae-eqt-pos x (cdr xs) (fx+ i 1)))))
 
-;; Adds node x to an eq-identity set table, never dropping an existing entry and capping one bucket at 64
-;; so a long run of shape-identical (and therefore unshared) list cells cannot make probes quadratic.
-(def xae-eqt-add ((tab map) x) -> map
+;; Returns the first n elements of xs in order (all of xs when shorter).
+(def- xae-eqt-take ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (xae-eqt-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Pushes entry e onto a bucket's newest-first recency list, trimming it back to its 64 newest entries at 128.
+(def- xae-eqt-push-rec ((b vec) e) -> vec
+  (let ((rn (at b 2)))
+    (if (fx>= rn 127)
+      (vec (at b 0) (at b 1) 64 (cons e (xae-eqt-take (at b 3) 63 nil)))
+      (vec (at b 0) (at b 1) (fx+ rn 1) (cons e (at b 3))))))
+
+;; Adds entry e (a node, or a (node . value) memo pair) to bucket b (nil when absent): pinned while the bucket has
+;; fewer than 64 pinned entries, otherwise pushed onto its recency list.
+(def- xae-eqt-bucket-add (b e) -> vec
+  (cond
+    ((null b) (vec 1 (list e) 0 nil))
+    ((fx< (at b 0) 64) (vec (fx+ (at b 0) 1) (cons e (at b 1)) (at b 2) (at b 3)))
+    (t (xae-eqt-push-rec b e))))
+
+;; Visits node x in an eq-identity set table, returning (values seen-before table'). A first visit records x; a revisit
+;; found deep in the recency list re-pushes x to its front, so the nodes a DAG walk keeps returning to stay resident.
+(def xae-eqt-visit ((tab map) x)
   (let* ((h (xae-node-hash x))
          (b (get-or tab h nil)))
     (cond
-      ((null b) (put tab h (cons 1 (list x))))
-      ((fx>= (car b) 64) tab)
-      (t (put tab h (cons (fx+ (car b) 1) (cons x (cdr b))))))))
+      ((null b) (values nil (put tab h (vec 1 (list x) 0 nil))))
+      ((xae-memq x (at b 1)) (values t tab))
+      (t
+       (let ((p (xae-eqt-pos x (at b 3) 0)))
+         (cond
+           ((fx< p 0) (values nil (put tab h (xae-eqt-bucket-add b x))))
+           ((fx< p 16) (values t tab))
+           (t (values t (put tab h (xae-eqt-push-rec b x))))))))))
 
 ;; Looks up the memoized (node . value) entry for x by pointer identity in an eq-identity memo table, or nil.
 (def xae-eqt-get ((tab map) x)
   (let ((b (get-or tab (xae-node-hash x) nil)))
-    (if (null b) nil (xae-assq x (cdr b)))))
+    (if (null b)
+      nil
+      (let ((e (xae-assq x (at b 1))))
+        (if (null e) (xae-assq x (at b 3)) e)))))
 
-;; Records a (node . value) memo entry, never dropping an existing entry and capping one bucket at 64.
+;; Records a (node . value) memo entry (pinned or recent, as for set entries). Post-order memo writers insert a node
+;; right after its children, so the entries a DAG walk revisits next sit at the front of the recency list.
 (def xae-eqt-put ((tab map) x v) -> map
-  (let* ((h (xae-node-hash x))
-         (b (get-or tab h nil)))
-    (cond
-      ((null b) (put tab h (cons 1 (list (cons x v)))))
-      ((fx>= (car b) 64) tab)
-      (t (put tab h (cons (fx+ (car b) 1) (cons (cons x v) (cdr b))))))))
+  (let ((h (xae-node-hash x)))
+    (put tab h (xae-eqt-bucket-add (get-or tab h nil) (cons x v)))))
 
 ;; Pushes vector elements onto an iterative work stack.
 (def (xae-push-vec-work a) ((v (vec a)) (idx i64) (stk (list a))) -> (list a)
@@ -1146,28 +1176,62 @@
         ((xae-futurep item)
          nil)
         ((or (pairp item) (vecp item) (mapp item))
-         (if (xae-eqt-has seen item)
-           (xae-pure-loop rem seen)
-           (let ((ns (xae-eqt-add seen item)))
-             (cond
-               ((pairp item)
-                (xae-pure-loop (cons (car item) (cons (cdr item) rem)) ns))
-               ((xae-raw-struct-p item)
-                (xae-pure-loop (cons (xae-raw-struct-inner item) rem) ns))
-               ((xae-nan-map-p item)
-                (let* ((base (xae-nan-map-base item))
-                       (s1 (xae-push-entries-work (xae-nan-map-entries item) rem))
-                       (s2 (xae-push-map-work base (map-keys base) s1)))
-                  (xae-pure-loop s2 ns)))
-               ((vecp item)
-                (xae-pure-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
-               (t
-                (xae-pure-loop (xae-push-map-work item (map-keys item) rem) ns))))))
+         (bind (hit ns) (xae-eqt-visit seen item)
+           (cond
+             (hit (xae-pure-loop rem ns))
+             ((pairp item)
+              (xae-pure-loop (cons (car item) (cons (cdr item) rem)) ns))
+             ((xae-raw-struct-p item)
+              (xae-pure-loop (cons (xae-raw-struct-inner item) rem) ns))
+             ((xae-nan-map-p item)
+              (let* ((base (xae-nan-map-base item))
+                     (s1 (xae-push-entries-work (xae-nan-map-entries item) rem))
+                     (s2 (xae-push-map-work base (map-keys base) s1)))
+                (xae-pure-loop s2 ns)))
+             ((vecp item)
+              (xae-pure-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
+             (t
+              (xae-pure-loop (xae-push-map-work item (map-keys item) rem) ns)))))
         (t nil)))))
+
+;; Container-plus-slot budget for the identity-table-free fast walks: trees below it never build an eq-identity table,
+;; while a shared DAG wastes at most this many steps before its exact eq-table walk.
+(def- xae-walk-budget () -> i64 65536)
+
+;; Budgeted identity-table-free purity walk: returns 1 (pure), 0 (impure), or -1 once the expanded containers and
+;; their slots exceed `budget` (a large tree or a shared DAG takes the eq-table walk).
+(def- xae-pure-fast ((stk (list any)) (budget i64)) -> i64
+  (if (null stk)
+    1
+    (let ((item (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (null item) (numberp item) (stringp item) (symbolp item) (pidp item)
+             (f64p item) (slicep item) (i64-vecp item) (f64-vecp item) (f32-vecp item)
+             (i32-vecp item) (u8-vecp item))
+         (xae-pure-fast rem budget))
+        ((xae-futurep item) 0)
+        ((not (or (pairp item) (vecp item) (mapp item))) 0)
+        ((fx<= budget 0) -1)
+        ((pairp item) (xae-pure-fast (cons (car item) (cons (cdr item) rem)) (fx- budget 1)))
+        ((xae-raw-struct-p item) (xae-pure-fast (cons (xae-raw-struct-inner item) rem) (fx- budget 1)))
+        ((xae-nan-map-p item)
+         (let* ((base (xae-nan-map-base item))
+                (ents (xae-nan-map-entries item))
+                (s1 (xae-push-entries-work ents rem)))
+           (xae-pure-fast (xae-push-map-work base (map-keys base) s1)
+                          (fx- budget (fx+ 1 (fx* 2 (fx+ (len base) (length ents))))))))
+        ((vecp item)
+         (xae-pure-fast (xae-push-vec-work item (fx- (len item) 1) rem) (fx- budget (fx+ (len item) 1))))
+        (t
+         (xae-pure-fast (xae-push-map-work item (map-keys item) rem) (fx- budget (fx+ 1 (fx* 2 (len item))))))))))
 
 ;; Returns true iff a value and all nested containers are pure immutable values safe to send across actors.
 (def xae-is-pure-p (val) -> bool
-  (xae-pure-loop (list val) (xae-eqt-new)))
+  (let ((r (xae-pure-fast (list val) (xae-walk-budget))))
+    (if (fx< r 0)
+      (xae-pure-loop (list val) (xae-eqt-new))
+      (fx= r 1))))
 
 ;; Enforces pure immutability for actor message sends and spawn args, raising a descriptive error on failure.
 (def xae-check-pure (val (who str))
@@ -1184,22 +1248,41 @@
       (cond
         ((or (xae-raw-struct-p item) (xae-nan-map-p item)) t)
         ((or (pairp item) (vecp item) (mapp item))
-         (if (xae-eqt-has seen item)
-           (xae-wire-needs-pack-loop rem seen)
-           (let ((ns (xae-eqt-add seen item)))
-             (cond
-               ((vecp item)
-                (xae-wire-needs-pack-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
-               ((pairp item)
-                (xae-wire-needs-pack-loop (cons (car item) (cons (cdr item) rem)) ns))
-               (t
-                (xae-wire-needs-pack-loop (xae-push-map-work item (map-keys item) rem) ns))))))
+         (bind (hit ns) (xae-eqt-visit seen item)
+           (cond
+             (hit (xae-wire-needs-pack-loop rem ns))
+             ((vecp item)
+              (xae-wire-needs-pack-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
+             ((pairp item)
+              (xae-wire-needs-pack-loop (cons (car item) (cons (cdr item) rem)) ns))
+             (t
+              (xae-wire-needs-pack-loop (xae-push-map-work item (map-keys item) rem) ns)))))
         (t (xae-wire-needs-pack-loop rem seen))))))
+
+;; Budgeted identity-table-free wrapper walk: returns 1 (raw-struct or nan-map found), 0 (none), or -1 once the
+;; expanded containers and their slots exceed `budget` (a large tree or a shared DAG takes the eq-table walk).
+(def- xae-needs-pack-fast ((stk (list any)) (budget i64)) -> i64
+  (if (null stk)
+    0
+    (let ((item (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (xae-raw-struct-p item) (xae-nan-map-p item)) 1)
+        ((not (or (pairp item) (vecp item) (mapp item))) (xae-needs-pack-fast rem budget))
+        ((fx<= budget 0) -1)
+        ((vecp item)
+         (xae-needs-pack-fast (xae-push-vec-work item (fx- (len item) 1) rem) (fx- budget (fx+ (len item) 1))))
+        ((pairp item) (xae-needs-pack-fast (cons (car item) (cons (cdr item) rem)) (fx- budget 1)))
+        (t
+         (xae-needs-pack-fast (xae-push-map-work item (map-keys item) rem) (fx- budget (fx+ 1 (fx* 2 (len item))))))))))
 
 ;; Checks whether an actor payload needs DAG wire packing (raw-structs, nan-maps, or top-level wire marker collision).
 (def xae-wire-needs-pack-p (val) -> bool
   (or (and (vecp val) (fx= (len val) 3) (eq (at val 0) '__xae_wire_dag))
-      (xae-wire-needs-pack-loop (list val) (xae-eqt-new))))
+      (let ((r (xae-needs-pack-fast (list val) (xae-walk-budget))))
+        (if (fx< r 0)
+          (xae-wire-needs-pack-loop (list val) (xae-eqt-new))
+          (fx= r 1)))))
 
 ;; Pops n slots off the post-order output stack, returning them in original child order plus the rest of the stack.
 (def xae-wp-take ((n i64) (out (list any)) (acc (list any)))
@@ -1737,14 +1820,14 @@
           (rm (if (pairp mvals) (cdr mvals) nil)))
       (xae-bind-mv-vars (cdr vars) rm (cons (cons (car vars) v) lenv)))))
 
-;; Checks whether a case key equals any datum in a clause's datum list.
-(def xae-case-match-list (key datums)
+;; Checks whether a case key equals any datum in a clause's datum list (plain-map mode skips raw-struct key scans).
+(def xae-case-match-list (key datums (plain bool))
   (cond
     ((null datums) nil)
     ((pairp datums)
-     (if (xae-equal key (car datums))
+     (if (xae-equal-mode key (car datums) plain)
        t
-       (xae-case-match-list key (cdr datums))))
+       (xae-case-match-list key (cdr datums) plain)))
     (t (xae-raise "Malformed case datum list"))))
 
 ;; Validates that a case clause datum list is a proper list before matching.
@@ -2181,16 +2264,16 @@
                 (t nil)))
             (cons t (cons (cons pat val) lenv)))))))
     ((not (pairp pat))
-     (if (xae-equal val pat) (cons t lenv) nil))
+     (if (xae-equal-mode val pat (xae-genv-plain-maps-p genv)) (cons t lenv) nil))
     (t
      (let ((hd (car pat))
            (pargs (cdr pat)))
        (cond
          ((not (symbolp hd)) (xae-raise "match: invalid pattern"))
          ((eq hd 'quote)
-          (if (and (pairp pargs) (xae-equal val (car pargs))) (cons t lenv) nil))
+          (if (and (pairp pargs) (xae-equal-mode val (car pargs) (xae-genv-plain-maps-p genv))) (cons t lenv) nil))
          ((eq hd '__xa_vec_lit)
-          (if (xae-equal val (apply vec pargs)) (cons t lenv) nil))
+          (if (xae-equal-mode val (apply vec pargs) (xae-genv-plain-maps-p genv)) (cons t lenv) nil))
          ((eq hd 'list)
           (xae-match-list-elems pargs val lenv genv))
          ((eq hd 'cons)
@@ -4889,9 +4972,9 @@
                 (hit (cond
                        ((or (eq chd 'else) (eq chd 't)) t)
                        ((xae-case-float-key-p chd) (xae-raise "Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)"))
-                       ((pairp chd) (xae-case-match-list key (xae-case-check-datums chd)))
+                       ((pairp chd) (xae-case-match-list key (xae-case-check-datums chd) (xae-genv-plain-maps-p genv)))
                        ((null chd) nil)
-                       (t (xae-equal key chd)))))
+                       (t (xae-equal-mode key chd (xae-genv-plain-maps-p genv))))))
            (if hit
              (if (null cbody)
                (values nil genv)
@@ -5253,7 +5336,7 @@
 (def xae-map-find-eq-key-loop ((m map) k (k-has-raw bool) (ks (list any)))
   (cond
     ((null ks) nil)
-    ((and (or k-has-raw (xae-val-has-raw-loop (list (car ks)) (xae-eqt-new)))
+    ((and (or k-has-raw (xae-vals-have-raw-p (list (car ks))))
           (xae-equal (car ks) k))
      (cons t (car ks)))
     (t (xae-map-find-eq-key-loop m k k-has-raw (cdr ks)))))
@@ -5262,8 +5345,8 @@
 (def xae-map-find-eq-key ((m map) k (ks (list any)))
   (if (null ks)
     nil
-    (let ((k-raw (xae-val-has-raw-loop (list k) (xae-eqt-new))))
-      (if (or k-raw (xae-val-has-raw-loop ks (xae-eqt-new)))
+    (let ((k-raw (xae-vals-have-raw-p (list k))))
+      (if (or k-raw (xae-vals-have-raw-p ks))
         (xae-map-find-eq-key-loop m k k-raw ks)
         nil))))
 
@@ -5281,50 +5364,77 @@
     ((let ((x (f32-vec-ref v i))) (not (f64= x x))) t)
     (t (xae-f32-vec-has-nan-p v (fx+ i 1) n))))
 
-;; Iteratively tests whether a value graph contains any IEEE NaN (DAG-safe via an eq-identity table).
-(def- xae-has-nan-loop ((stk (list any)) (seen map)) -> bool
+;; Iteratively tests whether a value graph contains any IEEE NaN, treating the node eq to `clean` (known NaN-free) as a
+;; leaf (DAG-safe via an eq-identity table, which also keeps shared f64/f32 vectors from being rescanned).
+(def- xae-has-nan-loop ((stk (list any)) (seen map) clean) -> bool
   (if (null stk)
     nil
     (let ((item (car stk))
           (rem (cdr stk)))
       (cond
         ((f64p item)
-         (if (not (f64= item item)) t (xae-has-nan-loop rem seen)))
+         (if (not (f64= item item)) t (xae-has-nan-loop rem seen clean)))
         ((xae-nan-map-p item) t)
-        ((f64-vecp item)
-         (if (xae-f64-vec-has-nan-p item 0 (f64-vec-len item))
-           t
-           (xae-has-nan-loop rem seen)))
-        ((f32-vecp item)
-         (if (xae-f32-vec-has-nan-p item 0 (f32-vec-len item))
-           t
-           (xae-has-nan-loop rem seen)))
-        ((xae-raw-struct-p item)
-         (if (xae-eqt-has seen item)
-           (xae-has-nan-loop rem seen)
-           (xae-has-nan-loop (cons (xae-raw-struct-inner item) rem) (xae-eqt-add seen item))))
-        ((or (pairp item) (vecp item))
-         (if (xae-eqt-has seen item)
-           (xae-has-nan-loop rem seen)
-           (let ((ns (xae-eqt-add seen item)))
-             (if (pairp item)
-               (xae-has-nan-loop (cons (car item) (cons (cdr item) rem)) ns)
-               (xae-has-nan-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns)))))
-        (t (xae-has-nan-loop rem seen))))))
+        ((eq item clean) (xae-has-nan-loop rem seen clean))
+        ((or (pairp item) (vecp item) (f64-vecp item) (f32-vecp item))
+         (bind (hit ns) (xae-eqt-visit seen item)
+           (cond
+             (hit (xae-has-nan-loop rem ns clean))
+             ((pairp item) (xae-has-nan-loop (cons (car item) (cons (cdr item) rem)) ns clean))
+             ((xae-raw-struct-p item) (xae-has-nan-loop (cons (xae-raw-struct-inner item) rem) ns clean))
+             ((vecp item) (xae-has-nan-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns clean))
+             ((f64-vecp item)
+              (if (xae-f64-vec-has-nan-p item 0 (f64-vec-len item)) t (xae-has-nan-loop rem ns clean)))
+             (t
+              (if (xae-f32-vec-has-nan-p item 0 (f32-vec-len item)) t (xae-has-nan-loop rem ns clean))))))
+        (t (xae-has-nan-loop rem seen clean))))))
 
-;; The root of the walk has no pending siblings. Peel unary spines without building an identity table;
-;; a real fork still uses the DAG-aware worklist so repeated branches are not expanded exponentially.
-(def- xae-has-nan-p (v) -> bool
+;; Budgeted identity-table-free NaN walk for the common small key/value (the node eq to `clean` counts as NaN-free):
+;; returns 1 (NaN found), 0 (none), or -1 once the expanded containers and their slots exceed `budget`, since a large
+;; tree or a shared DAG then takes the eq-table walk.
+(def- xae-has-nan-fast ((stk (list any)) (budget i64) clean) -> i64
+  (if (null stk)
+    0
+    (let ((item (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((f64p item) (if (f64= item item) (xae-has-nan-fast rem budget clean) 1))
+        ((xae-nan-map-p item) 1)
+        ((or (eq item clean) (not (or (pairp item) (vecp item) (f64-vecp item) (f32-vecp item))))
+         (xae-has-nan-fast rem budget clean))
+        ((fx<= budget 0) -1)
+        ((pairp item) (xae-has-nan-fast (cons (car item) (cons (cdr item) rem)) (fx- budget 1) clean))
+        ((xae-raw-struct-p item) (xae-has-nan-fast (cons (xae-raw-struct-inner item) rem) (fx- budget 1) clean))
+        ((vecp item)
+         (xae-has-nan-fast (xae-push-vec-work item (fx- (len item) 1) rem) (fx- budget (fx+ (len item) 1)) clean))
+        ((f64-vecp item)
+         (let ((n (f64-vec-len item)))
+           (if (xae-f64-vec-has-nan-p item 0 n) 1 (xae-has-nan-fast rem (fx- budget (fx+ n 1)) clean))))
+        (t
+         (let ((n (f32-vec-len item)))
+           (if (xae-f32-vec-has-nan-p item 0 n) 1 (xae-has-nan-fast rem (fx- budget (fx+ n 1)) clean))))))))
+
+;; Tests whether v contains any IEEE NaN, skipping the subgraph eq to `clean` (a value already stored in a host map,
+;; NaN-free by the nan-map invariant) and peeling unary spines, so `(put m k (cons x (get m k)))` stays linear.
+(def- xae-has-nan-except-p (v clean) -> bool
   (cond
     ((or (null v) (numberp v) (symbolp v) (stringp v) (pidp v) (slicep v) (mapp v)
-         (i64-vecp v) (i32-vecp v) (u8-vecp v) (functionp v))
+         (i64-vecp v) (i32-vecp v) (u8-vecp v) (functionp v) (eq v clean))
      nil)
     ((f64p v) (not (f64= v v)))
-    ((and (pairp v) (null (cdr v))) (xae-has-nan-p (car v)))
-    ((and (vecp v) (fx= (len v) 1)) (xae-has-nan-p (at v 0)))
-    ((and (vecp v) (fx= (len v) 2) (numberp (at v 1))) (xae-has-nan-p (at v 0)))
     ((xae-nan-map-p v) t)
-    (t (xae-has-nan-loop (list v) (xae-eqt-new)))))
+    ((and (pairp v) (null (cdr v))) (xae-has-nan-except-p (car v) clean))
+    ((and (vecp v) (fx= (len v) 1)) (xae-has-nan-except-p (at v 0) clean))
+    ((and (vecp v) (fx= (len v) 2) (numberp (at v 1))) (xae-has-nan-except-p (at v 0) clean))
+    (t
+     (let ((r (xae-has-nan-fast (list v) (xae-walk-budget) clean)))
+       (if (fx< r 0)
+         (xae-has-nan-loop (list v) (xae-eqt-new) clean)
+         (fx= r 1))))))
+
+;; Fast-path check for whether a value contains any IEEE NaN (O(1) for non-float scalars, plain host maps, and nan-maps).
+(def- xae-has-nan-p (v) -> bool
+  (xae-has-nan-except-p v xae-unbound-sentinel))
 
 ;; Checks whether any value in host map m contains an IEEE NaN (base keys are guaranteed NaN-free).
 (def xae-host-map-vals-have-nan-p ((m map) (ks (list any))) -> bool
@@ -5373,6 +5483,7 @@
     (t (put m k v))))
 
 ;; Inserts k -> v into map m, maintaining the invariant that a map is a nan-map iff it contains any NaN key or value.
+;; A value-only nan-map rescans its values only when the put replaced a NaN-carrying value (the only way to lose one).
 (def xae-map-put-eq (m k v (plain bool))
   (cond
     ((xae-has-nan-p k)
@@ -5380,12 +5491,16 @@
        (xae-make-nan-map (xae-nan-map-base m) (cons (cons k v) (xae-nan-map-entries m)))
        (xae-make-nan-map m (list (cons k v)))))
     ((xae-nan-map-p m)
-     (let* ((nbase (xae-host-map-put-eq (xae-nan-map-base m) k v plain))
+     (let* ((base (xae-nan-map-base m))
+            (nbase (xae-host-map-put-eq base k v plain))
             (entries (xae-nan-map-entries m)))
-       (if (or (not (null entries)) (xae-has-nan-p v) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
+       (if (or (not (null entries))
+               (xae-has-nan-p v)
+               (not (xae-has-nan-p (xae-host-map-get-eq base k nil plain)))
+               (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
          (xae-make-nan-map nbase entries)
          nbase)))
-    ((xae-has-nan-p v)
+    ((xae-has-nan-except-p v (get-or m k xae-unbound-sentinel))
      (xae-make-nan-map (xae-host-map-put-eq m k v plain) nil))
     (t (xae-host-map-put-eq m k v plain))))
 
@@ -5402,7 +5517,8 @@
        (if found (del m (cdr found)) m)))
     (t m)))
 
-;; Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain.
+;; Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain (its
+;; values are rescanned only when the removed value carried a NaN).
 (def xae-map-del-eq (m k (plain bool))
   (cond
     ((xae-has-nan-p k) m)
@@ -5412,7 +5528,9 @@
             (nbase (xae-host-map-del-eq base k plain)))
        (cond
          ((eq nbase base) m)
-         ((or (not (null entries)) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
+         ((or (not (null entries))
+              (not (xae-has-nan-p (xae-host-map-get-eq base k nil plain)))
+              (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
           (xae-make-nan-map nbase entries))
          (t nbase))))
     (t (xae-host-map-del-eq m k plain))))
@@ -5567,22 +5685,29 @@
            (string-ref seq ridx))))
       (t (if (< idx 0) nil (xae-nth-walk idx seq))))))
 
-;; Tail-recursively searches an alist using xae-equal, skipping non-pair entries for AOT parity.
-(def xae-assoc-loop (k xs)
+;; Tail-recursively searches an alist using xae-equal-mode, skipping non-pair entries for AOT parity.
+(def xae-assoc-loop (k xs (plain bool))
   (cond
     ((not (pairp xs)) nil)
-    ((and (pairp (car xs)) (xae-equal (caar xs) k)) (car xs))
-    (t (xae-assoc-loop k (cdr xs)))))
+    ((and (pairp (car xs)) (xae-equal-mode (caar xs) k plain)) (car xs))
+    (t (xae-assoc-loop k (cdr xs) plain))))
 
-;; Tail-recursively searches a list tail for an element matching k via xae-equal, tolerating non-list tails.
-(def xae-member-loop (k xs)
+;; Tail-recursively searches a list tail for an element matching k via xae-equal-mode, tolerating non-list tails.
+(def xae-member-loop (k xs (plain bool))
   (cond
     ((not (pairp xs)) nil)
-    ((xae-equal (car xs) k) xs)
-    (t (xae-member-loop k (cdr xs)))))
+    ((xae-equal-mode (car xs) k plain) xs)
+    (t (xae-member-loop k (cdr xs) plain))))
 
-(xae-def-b xae-b-assoc "assoc" xae-assoc-loop any any)
-(xae-def-b xae-b-member "member" xae-member-loop any any)
+;; Builtin handler for assoc honoring certified plain-map mode in nested structural equality.
+(def xae-b-assoc (args genv)
+  (xae-arity2 args "assoc")
+  (xae-assoc-loop (car args) (cadr args) (xae-genv-plain-maps-p genv)))
+
+;; Builtin handler for member honoring certified plain-map mode in nested structural equality.
+(def xae-b-member (args genv)
+  (xae-arity2 args "member")
+  (xae-member-loop (car args) (cadr args) (xae-genv-plain-maps-p genv)))
 
 ;; --- 8b. Arbitrary-Precision Arithmetic & Comparisons ---
 
@@ -5924,19 +6049,49 @@
       (cond
         ((xae-raw-struct-p item) t)
         ((or (pairp item) (vecp item) (mapp item))
-         (if (xae-eqt-has seen item)
-           (xae-val-has-raw-loop rem seen)
-           (let ((ns (xae-eqt-add seen item)))
-             (cond
-               ((xae-nan-map-p item)
-                (let* ((base (xae-nan-map-base item))
-                       (s1 (xae-push-entries-work (xae-nan-map-entries item) rem))
-                       (s2 (xae-push-map-work base (map-keys base) s1)))
-                  (xae-val-has-raw-loop s2 ns)))
-               ((pairp item) (xae-val-has-raw-loop (cons (car item) (cons (cdr item) rem)) ns))
-               ((vecp item) (xae-val-has-raw-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
-               (t (xae-val-has-raw-loop (xae-push-map-work item (map-keys item) rem) ns))))))
+         (bind (hit ns) (xae-eqt-visit seen item)
+           (cond
+             (hit (xae-val-has-raw-loop rem ns))
+             ((xae-nan-map-p item)
+              (let* ((base (xae-nan-map-base item))
+                     (s1 (xae-push-entries-work (xae-nan-map-entries item) rem))
+                     (s2 (xae-push-map-work base (map-keys base) s1)))
+                (xae-val-has-raw-loop s2 ns)))
+             ((pairp item) (xae-val-has-raw-loop (cons (car item) (cons (cdr item) rem)) ns))
+             ((vecp item) (xae-val-has-raw-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
+             (t (xae-val-has-raw-loop (xae-push-map-work item (map-keys item) rem) ns)))))
         (t (xae-val-has-raw-loop rem seen))))))
+
+;; Budgeted identity-table-free raw-struct walk: returns 1 (raw struct found), 0 (none), or -1 once the expanded
+;; containers and their slots exceed `budget` (a large tree or a shared DAG takes the eq-table walk).
+(def- xae-has-raw-fast ((stk (list any)) (budget i64)) -> i64
+  (if (null stk)
+    0
+    (let ((item (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((xae-raw-struct-p item) 1)
+        ((not (or (pairp item) (vecp item) (mapp item))) (xae-has-raw-fast rem budget))
+        ((fx<= budget 0) -1)
+        ((xae-nan-map-p item)
+         (let* ((base (xae-nan-map-base item))
+                (ents (xae-nan-map-entries item))
+                (s1 (xae-push-entries-work ents rem)))
+           (xae-has-raw-fast (xae-push-map-work base (map-keys base) s1)
+                             (fx- budget (fx+ 1 (fx* 2 (fx+ (len base) (length ents))))))))
+        ((pairp item) (xae-has-raw-fast (cons (car item) (cons (cdr item) rem)) (fx- budget 1)))
+        ((vecp item)
+         (xae-has-raw-fast (xae-push-vec-work item (fx- (len item) 1) rem) (fx- budget (fx+ (len item) 1))))
+        (t
+         (xae-has-raw-fast (xae-push-map-work item (map-keys item) rem) (fx- budget (fx+ 1 (fx* 2 (len item))))))))))
+
+;; Tests whether any value on the initial work stack contains a raw-struct wrapper: a budgeted plain walk answers the
+;; common small key, and larger or shared graphs fall back to the DAG-safe eq-identity walk.
+(def xae-vals-have-raw-p ((stk (list any))) -> bool
+  (let ((r (xae-has-raw-fast stk (xae-walk-budget))))
+    (if (fx< r 0)
+      (xae-val-has-raw-loop stk (xae-eqt-new))
+      (fx= r 1))))
 
 ;; Recursively unwraps raw-struct wrappers inside a vector for canonical map-keys sorting (DAG-safe).
 (def xae-unwrap-raw-vec ((v vec) (i i64) (n i64) (acc (list any)) (memo map))
@@ -6046,7 +6201,7 @@
         ks
         (xae-raw-ms-loop (xae-raw-singles (xae-deco-keys-loop ks nil) nil))))
     (let ((ks (map-keys m)))
-      (if (or plain (null ks) (null (cdr ks)) (not (xae-val-has-raw-loop ks (xae-eqt-new))))
+      (if (or plain (null ks) (null (cdr ks)) (not (xae-vals-have-raw-p ks)))
         ks
         (xae-raw-ms-loop (xae-raw-singles (xae-deco-keys-loop ks nil) nil))))))
 

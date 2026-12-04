@@ -19,8 +19,10 @@ Modes:
   o1     xa-compile-air-m4b-elf-packed (x86-64 -O1), run `bin --call main`
   o2     xa-compile-air-m4b-elf-o2 (x86-64 -O2), run `bin --call main`
   gc64k  the -O1 binary run with `--gc-size 65536 --call main`
-  eval   build/alien-eval --eval-file NAME.aln --call main; for COMPILE-ERROR
-         cases the evaluator must reject the program (rc != 0) with <substring>
+  eval   build/alien-eval --eval-file NAME.aln --call main, bounded at 60 s under
+         `/usr/bin/timeout -k 5 60` when available (so an evaluator hang fails with a
+         timeout instead of stalling Phase 23); for COMPILE-ERROR cases the evaluator
+         must reject the program (rc != 0) with <substring>
   a64    --target aarch64-linux (xa-compile-air-a64-to-elf-packed), run as
          `qemu-aarch64 bin --call main`, mirroring the header's x86-64 modes: a
          header with gc64k also runs that binary with `--gc-size 65536`, and one

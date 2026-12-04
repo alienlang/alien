@@ -369,10 +369,21 @@
               (t53 (run-a64-hook-negatives t52 acr-comp work-dir (a64-hook-negative-cases)))
               (w1-64k (list (cons "ALIEN_ACR_WORKERS" "1") (cons "ALIEN_ACR_STACK_KB" "64")))
               (t54 (run-a64-case t53 acr-comp qemu work-dir "t27_large_frame_stack_guard" "O1" o1 nil w1-64k 90 verbose))
-              (t55 (run-a64-case t54 acr-comp qemu work-dir "t27_large_frame_stack_guard" "O2" o2 nil w1-64k 90 verbose)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t55 0))
-                     " FAIL=" (str (at t55 1)) " ==="))
-         (if (fx= (at t55 1) 0) 0 1))))))
+              (t55 (run-a64-case t54 acr-comp qemu work-dir "t27_large_frame_stack_guard" "O2" o2 nil w1-64k 90 verbose))
+              (t56 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t55 acr-comp alien-cli "t31_acr_kill_untrappable" "4" 120 verbose)
+                     t55))
+              (t57 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t56 acr-comp alien-cli "t_opus3r15_ws_http" "4" 180 verbose
+                       (list "--strict-types"))
+                     t56))
+              (t58 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t57 acr-comp alien-cli "t_opus3r15_cluster_dist" "4" 180 verbose
+                       (list "--strict-types"))
+                     t57)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t58 0))
+                     " FAIL=" (str (at t58 1)) " ==="))
+         (if (fx= (at t58 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

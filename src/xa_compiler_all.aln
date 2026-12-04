@@ -176457,8 +176457,11 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (if (== target 0) (ret (true)))
               (if (!= is_kill 0)
                 (progn
+                  ;; A green actor killing itself is force-exited as well (act+192 = 2), so rt_acr_xa_try
+                  ;; cannot trap the raise below and the actor reports an abnormal exit.
                   (if (and (== target self_act) (>= (load-acq i64 (i64->ptr target) 8) 0))
                     (progn
+                      (store-rel i64 (i64->ptr target) 192 2)
                       (call-void "rt_acr_desc_release" target)
                       (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
                       (ret (true))))
@@ -176472,6 +176475,7 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                       (progn
                         (if (and (== target self_act) (>= (load-acq i64 (i64->ptr target) 8) 0))
                           (progn
+                            (store-rel i64 (i64->ptr target) 192 2)
                             (call-void "rt_acr_desc_release" target)
                             (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
                             (ret (true))))
@@ -176496,6 +176500,7 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                         (if (== is_norm 0)
                           (if (and (== dst self_act) (>= (load-acq i64 (i64->ptr dst) 8) 0))
                             (progn
+                              (store-rel i64 (i64->ptr dst) 192 2)
                               (call-void "rt_w2p_msg_free" enc)
                               (set! enc 0)
                               (call-void "rt_acr_desc_release" dst)
@@ -176884,7 +176889,9 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (call-void "rt_spin_unlock" lk)))
 
     ;; Linearizably attach a remote watcher to live local actor target_lid under target.mbox_lock -> acr_rwatch_lock.
-    ;; Enforces deduplication on (watcher_node, watcher_lid, ref) and hard caps (4096/peer conn, 16384 global).
+    ;; Deduplicates only an exact repeat on the same connection (conn, target_lid, watcher_node, watcher_lid, ref):
+    ;; a stale entry on another connection (a restarted node's half-open old link) or a rogue peer replaying the
+    ;; same (node, lid, ref) can never swallow a fresh MON_REQ. Hard caps: 4096 per peer conn, 16384 global.
     ;; Returns: 1 = attached (+1 ref on conn), 2 = duplicate (already tracked), 0 = target dead/missing, -1 = quota/OOM.
     (routine "rt_acr_rwatch_attach" ((target_lid i64) (remote_pid i64) (watcher_node i64) (watcher_lid i64) (ref i64) (conn i64)) -> (i64)
       (attrs noguard)
@@ -176912,7 +176919,9 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                 (let ((cur i64 (load i64 (i64->ptr rhd) 0)))
                   (while (!= cur 0)
                     (let ((cp ptr (i64->ptr cur)))
-                      (if (and (== (load i64 cp 24) watcher_node)
+                      (if (and (== (load i64 cp 48) conn)
+                               (== (load i64 cp 8) target_lid)
+                               (== (load i64 cp 24) watcher_node)
                                (== (load i64 cp 32) watcher_lid)
                                (== (load i64 cp 40) ref))
                         (progn (set! dup 1) (break))))
@@ -177226,7 +177235,8 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (xa-rt-data-bclo "rt_acr_clo_recv" "rt_acr_recv" 0)
       (xa-rt-data-bclo "rt_acr_clo_recv_timeout" "rt_acr_recv_timeout" 1)
       (xa-rt-data-bclo "rt_acr_clo_recv_mbox_raw" "rt_acr_recv_mbox_raw" 1)
-      (xa-rt-data-bclo "rt_acr_clo_monitor" "rt_acr_monitor" 1))))
+      (xa-rt-data-bclo "rt_acr_clo_monitor" "rt_acr_monitor" 1)
+      (xa-rt-data-bclo "rt_acr_clo_xa_try" "rt_acr_xa_try" 1))))
 
 ;; Return the exact list of static .data labels defined by xa-acr-rt-data-ir.
 (def xa-acr-rt-data-labels ()
@@ -177243,12 +177253,12 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     "acr_conn_fl_lock" "acr_conn_fl_head"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
-    "rt_acr_clo_recv_timeout" "rt_acr_clo_recv_mbox_raw" "rt_acr_clo_monitor"))
+    "rt_acr_clo_recv_timeout" "rt_acr_clo_recv_mbox_raw" "rt_acr_clo_monitor" "rt_acr_clo_xa_try"))
 
 ;; Return the exact quad-label relocation targets referenced by xa-acr-rt-data-ir.
 (def xa-acr-rt-reloc-targets ()
   (list "rt_acr_self" "rt_acr_spawn" "rt_acr_send" "rt_acr_recv"
-    "rt_acr_recv_timeout" "rt_acr_recv_mbox_raw" "rt_acr_monitor" "rt_acr_apply_list_entry"))
+    "rt_acr_recv_timeout" "rt_acr_recv_mbox_raw" "rt_acr_monitor" "rt_acr_apply_list_entry" "rt_acr_xa_try"))
 
 ;;; ============================================================================
 ;;; 3. Handwritten x86-64 IR: rt_acr_poll Fast Path + Context Switch Stubs
@@ -179106,6 +179116,20 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (if (== rc 0)
                 (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)))
             (ret (fix-word (shl ref 3)))))))
+
+    ;; (xa-try thunk) for user code under ACR: rt_b_xa_try, except that once the calling green actor was
+    ;; force-exited (act+192 == 2: an untrappable 'kill, or an abnormal exit signal it does not trap) the catch
+    ;; never hands control back to user code. Whatever the thunk returned or raised (the kill itself, or an
+    ;; error a parked operation raised after it), it re-raises the kill so the unwind reaches the actor entry.
+    (routine "rt_acr_xa_try" ((thunk val)) -> (val)
+      (let ((res val (call-rt "rt_b_xa_try" thunk)))
+        (let* ((tc i64 (tc-load base))
+               (act i64 (load i64 (i64->ptr (+ tc 122888)) 0)))
+          (if (and (!= act 0) (== (load-acq i64 (i64->ptr act) 192) 2))
+            (progn
+              (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+              (ret (nil))))
+          (ret res))))
    ))
 
 ;; Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
@@ -179156,7 +179180,8 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (list "rt_acr_recv" nil (list "val"))
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
-      (list "rt_acr_monitor" (list "val") (list "val")))
+      (list "rt_acr_monitor" (list "val") (list "val"))
+      (list "rt_acr_xa_try" (list "val") (list "val")))
     (xa-acr-links-expected-sigs)))
 
 ;;; ============================================================================
@@ -179185,7 +179210,8 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     (xa-sb-put "__acr_b_recv" (list "rt_acr_recv" "rt_acr_clo_recv" 0))
     (xa-sb-put "__acr_b_recv_timeout" (list "rt_acr_recv_timeout" "rt_acr_clo_recv_timeout" 1))
     (xa-sb-put "__acr_b_recv_mbox_raw" (list "rt_acr_recv_mbox_raw" "rt_acr_clo_recv_mbox_raw" 1))
-    (xa-sb-put "__acr_b_monitor" (list "rt_acr_monitor" "rt_acr_clo_monitor" 1))))
+    (xa-sb-put "__acr_b_monitor" (list "rt_acr_monitor" "rt_acr_clo_monitor" 1))
+    (xa-sb-put "__acr_b_xa_try" (list "rt_acr_xa_try" "rt_acr_clo_xa_try" 1))))
 
 ;; Verify ACR runtime manifest validation, bclo map entries, live Alien-S v2 lowering,
 ;; handwritten ASM root signature checking, and stock privileged AIR verification.
@@ -186108,6 +186134,7 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ((equal nm "rt_b_par_run") "rt_acr_par_run")
     ((equal nm "rt_b_node_listen") "rt_acr_node_listen")
     ((equal nm "rt_b_node_connect") "rt_acr_node_connect")
+    ((equal nm "rt_b_xa_try") "rt_acr_xa_try")
     (t nil)))
 
 ;; Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
@@ -186232,6 +186259,8 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       ((or (equal s "node-connect") (equal s "node_connect")
            (equal s "rt_b_node_connect") (equal s "rt_clo_node_connect"))
        "__acr_b_node_connect")
+      ((or (equal s "xa-try") (equal s "xa_try") (equal s "rt_b_xa_try") (equal s "rt_clo_xa_try"))
+       "__acr_b_xa_try")
       (t nil))))
 
 ;; Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*.
@@ -186276,7 +186305,8 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (equal lbl "rt_clo_pfold")
       (equal lbl "rt_clo_par_run")
       (equal lbl "rt_clo_node_listen")
-      (equal lbl "rt_clo_node_connect")))
+      (equal lbl "rt_clo_node_connect")
+      (equal lbl "rt_clo_xa_try")))
 
 ;; Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
 (def- xa-acr-p-forbidden-hclo-p (nm user-fns)
@@ -187134,7 +187164,8 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     (xa-sb-put "__acr_b_pfold" (list "rt_acr_pfold" "rt_acr_clo_pfold" 4))
     (xa-sb-put "__acr_b_par_run" (list "rt_acr_par_run" "rt_acr_clo_par_run" 1))
     (xa-sb-put "__acr_b_node_listen" (list "rt_acr_node_listen" "rt_acr_clo_node_listen" 2))
-    (xa-sb-put "__acr_b_node_connect" (list "rt_acr_node_connect" "rt_acr_clo_node_connect" 3))))
+    (xa-sb-put "__acr_b_node_connect" (list "rt_acr_node_connect" "rt_acr_clo_node_connect" 3))
+    (xa-sb-put "__acr_b_xa_try" (list "rt_acr_xa_try" "rt_acr_clo_xa_try" 1))))
 
 ;; Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
 (def- xa-acr-st-expect-audit-err (label forms) (!jit !io !try)

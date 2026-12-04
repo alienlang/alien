@@ -1,0 +1,371 @@
+;;; tests/acr/t_opus3r15_cluster_dist.aln -- Round 15 hardening regressions for lib/acr_cluster.aln and
+;;; the Dist ACR v2 remote-watch table (src/xa_acr_links.aln rt_acr_rwatch_attach).
+;;; Built by run-acr-tests.aln with --acr --strict-types (O1/O2, W=1/W=4) and by run-acr-a64-tests.aln.
+;;; Exercises:
+;;;   1. Cluster TLS listener: an idle TCP peer that never sends a ClientHello no longer blocks every
+;;;      other tunnel, and a burst of failed (garbage) handshakes no longer stops the accept loop forever.
+;;;   2. Registry calls are tagged: a late reply left by an earlier timed-out call (or any stray reply)
+;;;      can never answer a later call with another name's pid; stale tagged replies are drained.
+;;;   3. The registry keeps serving while a peer-hello back-connect to a silent host is in flight.
+;;;   4. Malformed local or peer messages (non-pid targets/reply-to, non-string names) never kill it.
+;;;   5. Re-registering a name to the same local pid no longer adds a permanent monitor every time.
+;;;   6. MON_REQ dedup is scoped to one connection and target: a stale entry from a restarted node's old
+;;;      connection, or a rogue peer replaying (node, lid, ref), can never swallow a fresh remote monitor.
+
+(import acr_cluster :as cluster)
+(import acr_net :as net)
+(import acr_tls :as tls)
+
+;; Abort with a labelled diagnostic unless ok holds.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok
+    t
+    (error (cat "t_opus3r15_cluster_dist FAIL: " label))))
+
+;; Unwrap a nullable value or abort with a labelled diagnostic.
+(def- (require-val v) ((label str) (val (? v))) -> v
+  (if (null val)
+    (error (cat "t_opus3r15_cluster_dist FAIL (nil): " label))
+    val))
+
+;; Cookie shared by the parent launcher and the child (also used by the raw ALNODE02 clients).
+(def- test-cookie () -> str
+  "acr_opus3r15_cluster_cookie_0123456789abcdef")
+
+;; Return t if exe is an AArch64 ELF (byte 18 = EM_AARCH64): the QEMU-emulated run, which skips the
+;; architecture-independent 400000-call re-registration leak phase that is too slow under emulation.
+(def- a64-exe-p ((exe str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file exe)))))
+    (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
+         (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183))))
+
+;; Build the argv prefix that re-executes this binary (through qemu-aarch64 for AArch64 ELFs).
+(def- self-exec-prefix ((exe str)) -> (list str) (!fs-ro !try)
+  (if (a64-exe-p exe)
+    (list "/usr/local/bin/qemu-aarch64" exe)
+    (list exe)))
+
+;; Read remaining stdout lines from a child process handle until EOF.
+(def- drain-proc-loop ((h i64) (acc str)) -> str (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (if (null ln)
+      acc
+      (drain-proc-loop h (cat acc ln "\n")))))
+
+;; Worker that waits for any message and then exits normally.
+(def- worker () -> sym !actors
+  (recv)
+  'done)
+
+;; Find the local actor id of target on node nid by scanning [cur, limit] (-1 if absent).
+(def- find-local-id ((nid i64) (target pid) (cur i64) (limit i64)) -> i64 !net
+  (cond
+    ((fx> cur limit) -1)
+    ((equal (make-pid nid cur) target) cur)
+    (t (find-local-id nid target (fx+ cur 1) limit))))
+
+;; Read exactly want bytes from TCP handle fd within timeout-ms, returning the bytes or nil.
+(def- tcp-read-exact ((fd i64) (want i64) (timeout-ms i64) (acc str)) -> (? str) !io
+  (if (fx>= (len acc) want)
+    (sub acc 0 want)
+    (let ((chunk (net/acr-tcp-read-opt fd (fx- want (len acc)) timeout-ms)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        nil
+        (tcp-read-exact fd want timeout-ms (cat acc chunk))))))
+
+;; Authenticate as an ALNODE02 client to host:port, returning the connected fd or nil.
+(def- alnode-client-connect ((host str) (port i64) (cookie str)) -> (? i64) !io
+  (let ((fd (net/acr-tcp-connect-opt host port 5000)))
+    (if (null fd)
+      nil
+      (let ((g (tcp-read-exact fd 40 5000 "")))
+        (if (or (null g) (not (equal (sub g 0 8) "ALNODE02")))
+          (progn (net/acr-tcp-close fd) nil)
+          (let* ((ns (sub g 8 40))
+                 (nc "0123456789abcdef0123456789abcdef")
+                 (cmac (hmac-sha256 cookie (cat "ALNODE-C" ns nc)))
+                 (w1 (net/acr-tcp-write-opt fd (cat nc cmac) 5000)))
+            (if (or (null w1) (not (fx= w1 64)))
+              (progn (net/acr-tcp-close fd) nil)
+              (let ((smac (tcp-read-exact fd 32 5000 "")))
+                (if (or (null smac) (not (equal smac (hmac-sha256 cookie (cat "ALNODE-S" nc ns)))))
+                  (progn (net/acr-tcp-close fd) nil)
+                  fd)))))))))
+
+;; Build a 44-byte ACR_CTRL_MON_REQ frame (tag 0x80000001) for raw-pid from (watcher node, lid, ref).
+(def- mon-req-frame ((raw-pid i64) (wn i64) (wl i64) (ref i64)) -> str
+  (cat (bytes-u32 2147483649) (bytes-u64 raw-pid) (bytes-u64 wn) (bytes-u64 wl) (bytes-u64 ref) (bytes-u64 0)))
+
+;; RSS of this process in kB (from /proc/self/status).
+(def- rss-kb () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+    (if (not (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))))
+      0
+      (let* ((s (at r 1))
+             (i (string-find s "VmRSS:" 0))
+             (j (if (fx< i 0) -1 (string-find s " kB" i))))
+        (if (or (fx< i 0) (fx< j 0)) 0 (parse-dec-loop s (fx+ i 6) j 0))))))
+
+;; Parse the decimal digits of s[i..n), skipping spaces and tabs.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        (parse-dec-loop s (fx+ i 1) n acc)))))
+
+;; Parse a decimal string into an i64.
+(def- parse-dec ((s str)) -> i64
+  (parse-dec-loop s 0 (len s) 0))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1: cluster TLS listener availability
+;; ---------------------------------------------------------------------------
+
+;; Open k TCP connections to port that each send non-TLS garbage and close.
+(def- garbage-conns ((port i64) (k i64)) -> bool !io
+  (if (fx<= k 0)
+    t
+    (let ((fd (require-val "garbage-connect" (net/acr-tcp-connect-opt "127.0.0.1" port 5000))))
+      (net/acr-tcp-write-opt fd "GARBAGE-NOT-A-CLIENT-HELLO\r\n\r\n" 5000)
+      (net/acr-tcp-close fd)
+      (garbage-conns port (fx- k 1)))))
+
+;; Open a pinned tunnel to port and run one RPC, returning t iff the echo came back.
+(def- tunnel-rpc-ok ((port i64) (pub str) (payload str)) -> bool (!io !fs-ro)
+  (let ((c (cluster/cluster-tls-connect-pinned "127.0.0.1" port pub 4000)))
+    (if (null c)
+      nil
+      (let ((r (cluster/cluster-tls-send c payload 4000)))
+        (if (null r)
+          nil
+          (progn
+            (cluster/cluster-tls-close (car r))
+            (equal (cdr r) (cat "OK:" payload))))))))
+
+;; Run phase 1.
+(def- run-phase-tls () -> i64 (!io !fs-ro !actors !try !dyn)
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (seed (cdr cp))
+         (pub (require-val "tls-pub" (tls/acr-tls-cert-pubkey cert-der)))
+         (lst (cluster/cluster-tls-listen 0 cert-der seed (lambda ((req str)) -> str (cat "OK:" req))))
+         (port (cluster/cluster-tls-port lst))
+         (idle1 (require-val "idle1" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+         (idle2 (require-val "idle2" (net/acr-tcp-connect-opt "127.0.0.1" port 5000))))
+    (recv-timeout 100)
+    (assert-ok "tls-tunnel-with-idle-peers" (tunnel-rpc-ok port pub "idle"))
+    (garbage-conns port 20)
+    (recv-timeout 300)
+    (assert-ok "tls-tunnel-after-20-failed-handshakes" (tunnel-rpc-ok port pub "garbage"))
+    (net/acr-tcp-close idle1)
+    (net/acr-tcp-close idle2)
+    (cluster/cluster-tls-stop lst)
+    2))
+
+;; ---------------------------------------------------------------------------
+;; Phases 2-6: registry and remote-watch hardening on one cluster node
+;; ---------------------------------------------------------------------------
+
+;; Start cluster node 1 on port (retrying +3 on bind collision), returning (cons node bound-port).
+(def- cluster-start-retry ((port i64) (tries i64)) -> (pair cluster/ClusterNode i64) (!net !actors !try !dyn)
+  (let ((r (xa-try (lambda () (cluster/cluster-start 1 port)))))
+    (cond
+      ((and (vecp r) (eq (at r 0) 'ok)) (cons (at r 1) port))
+      ((fx> tries 1) (cluster-start-retry (fx+ port 3) (fx- tries 1)))
+      (t (cons (cluster/cluster-start 1 port) port)))))
+
+;; Phase 2: stray and stale replies never answer a later call; stale tagged replies get drained.
+(def- run-phase-replies ((c cluster/ClusterNode) (a pid) (b pid)) -> i64 (!actors !dyn)
+  (let ((me (self)))
+    (send me (list 'whereis-reply a))
+    (send me (list 'whereis-reply a me))
+    (assert-ok "whereis-b-not-stale-a" (equal (cluster/cluster-whereis c "b") b))
+    (send me (list 'unreg-ok t))
+    (send me (list 'unreg-ok t me))
+    (assert-ok "unregister-missing-not-stale-t" (not (cluster/cluster-unregister c "no-such-name")))
+    (send me (list 'reg-ok nil))
+    (send me (list 'reg-ok nil me))
+    (assert-ok "register-not-stale-nil" (cluster/cluster-register c "b2" b))
+    (assert-ok "whereis-b2" (equal (cluster/cluster-whereis c "b2") b))
+    (let ((left (recv-match
+                  ((list 'whereis-reply _p _t) 'leftover)
+                  ((list 'unreg-ok _p _t) 'leftover)
+                  ((list 'reg-ok _p _t) 'leftover)
+                  ((:after 0) 'clean))))
+      (assert-ok "stale-tagged-replies-drained" (eq left 'clean)))
+    5))
+
+;; Phase 3: a peer-hello whose back-connect stalls (silent listener) does not stall registry calls.
+(def- run-phase-responsive ((c cluster/ClusterNode) (a pid)) -> i64 (!io !net !actors !try !dyn)
+  (let* ((silent (require-val "silent-listen" (net/acr-tcp-listen 0)))
+         (sport (cdr silent))
+         (reg (cluster/cluster-reg-pid c))
+         (me (self)))
+    (send reg (list 'peer-hello 77 "127.0.0.1" sport me nil me me))
+    (send reg (list 'peer-hello 78 "127.0.0.1" sport me nil me me))
+    (let* ((t0 (sys-time-ns))
+           (w (cluster/cluster-whereis c "a"))
+           (ms (/ (- (sys-time-ns) t0) 1000000)))
+      (assert-ok "whereis-during-back-connect" (equal w a))
+      (assert-ok (cat "whereis-during-back-connect-fast-" (str ms) "ms") (fx< ms 2500)))
+    1))
+
+;; Phase 4: malformed local/peer messages are dropped without killing the registry.
+(def- run-phase-malformed ((c cluster/ClusterNode) (a pid)) -> i64 (!actors !dyn)
+  (let ((reg (cluster/cluster-reg-pid c))
+        (me (self)))
+    (monitor reg)
+    (send reg (list 'peer-reg "x" 42))
+    (send reg (list 'peer-reg 42 me))
+    (send reg (list 'peer-unreg 42 me))
+    (send reg (list 'cmd-register me 42 me me))
+    (send reg (list 'cmd-register me "y" "not-a-pid" me))
+    (send reg (list 'cmd-whereis 5 "a" me))
+    (send reg (list 'cmd-nodes "bad-reply-to" me))
+    (send reg (list 'cmd-unregister 42 99 me))
+    (send reg (list 'cmd-add-peer me "nid" 5 6 me))
+    (send reg (list 'peer-hello "nid" "h" 1 me nil me me))
+    (send reg (list 'peer-hello 5 "h" 1 42 nil nil nil))
+    (send reg (list 'peer-hello-ack 1 2 'not-a-list 42 nil))
+    (send reg (list 'peer-hello-ready "nid" 42 nil nil nil))
+    (send reg (list 'down 42 'normal))
+    (send reg (cons 'cmd-whereis 7))
+    (send reg 'just-a-symbol)
+    (assert-ok "registry-alive-after-malformed" (equal (cluster/cluster-whereis c "a") a))
+    (let ((d (recv-match
+               ((list 'down p _reason) :when (equal p reg) 'dead)
+               ((:after 300) 'alive))))
+      (assert-ok "registry-not-down" (eq d 'alive)))
+    (let ((y (recv-match
+               ((list 'reg-ok ok _t) :when (null ok) 'rejected)
+               ((:after 1000) 'no-reply))))
+      (assert-ok "register-non-string-name-rejected" (eq y 'rejected)))
+    3))
+
+;; Register name -> target k times.
+(def- register-n ((c cluster/ClusterNode) (name str) (target pid) (k i64)) -> bool (!actors !dyn)
+  (if (fx<= k 0)
+    t
+    (progn
+      (cluster/cluster-register c name target)
+      (register-n c name target (fx- k 1)))))
+
+;; Phase 5: re-registering the same local pid keeps a single monitor (no permanent 16-byte node per call).
+;; Returns the RSS growth in kB over 250000 re-registrations (after a 150000-call warm-up; it may be
+;; negative when freed memory returns to the kernel), or 0 when skipped under emulation.
+(def- run-phase-monitor-leak ((c cluster/ClusterNode) (a pid) (emulated bool)) -> i64 (!io !fs-ro !actors !try !dyn)
+  (if emulated
+    0
+    (let* ((_w (register-n c "same" a 150000))
+           (rss0 (rss-kb))
+           (_m (register-n c "same" a 250000))
+           (rss1 (rss-kb)))
+      ;; The leak cost one permanent 16-byte monitor node per call: about 3900 kB over this window.
+      (assert-ok (cat "reregister-no-monitor-leak-" (str (fx- rss1 rss0)) "kB") (fx< (fx- rss1 rss0) 2000))
+      (assert-ok "reregister-whereis" (equal (cluster/cluster-whereis c "same") a))
+      (fx- rss1 rss0))))
+
+;; Wait for one 44-byte MON_DOWN frame on fd and check its tag, target lid, ref and reason code.
+(def- expect-mon-down ((label str) (fd i64) (lid i64) (ref i64) (reason i64)) -> bool !io
+  (let ((f (tcp-read-exact fd 44 5000 "")))
+    (assert-ok (cat label "-received") (not (null f)))
+    (let ((fr (require-val label f)))
+      (assert-ok (cat label "-tag") (fx= (bytes-u32-at fr 0) 2147483650))
+      (assert-ok (cat label "-target") (fx= (fxand (bytes-u64-at fr 4) 4294967295) lid))
+      (assert-ok (cat label "-ref") (fx= (bytes-u64-at fr 20) ref))
+      (assert-ok (cat label "-reason-" (str (bytes-u64-at fr 28))) (fx= (bytes-u64-at fr 28) reason)))))
+
+;; In-order barrier on one node connection: a MON_REQ for a never-spawned lid is answered with noproc
+;; only after every earlier frame on that connection was handled, so the real MON_REQs are attached.
+(def- mon-barrier ((label str) (fd i64) (ref i64)) -> bool !io
+  (let ((ghost 4294967294))
+    (net/acr-tcp-write-opt fd (mon-req-frame (fxor (fxshl 1 32) ghost) 5 1 ref) 5000)
+    (expect-mon-down label fd ghost ref 2)))
+
+;; Phase 6: remote-watch dedup is per (connection, target, watcher node, watcher lid, ref).
+(def- run-phase-rwatch ((port i64)) -> i64 (!io !net !actors !dyn)
+  (let* ((cookie (test-cookie))
+         (t1 (spawn worker nil))
+         (t2 (spawn worker nil))
+         (t3 (spawn worker nil))
+         (t4 (spawn worker nil))
+         (l1 (find-local-id 1 t1 1 1000000))
+         (l2 (find-local-id 1 t2 1 1000000))
+         (l3 (find-local-id 1 t3 1 1000000))
+         (l4 (find-local-id 1 t4 1 1000000))
+         (base (fxshl 1 32))
+         (r1 (require-val "rw-r1" (alnode-client-connect "127.0.0.1" port cookie)))
+         (r2 (require-val "rw-r2" (alnode-client-connect "127.0.0.1" port cookie)))
+         (r3 (require-val "rw-r3" (alnode-client-connect "127.0.0.1" port cookie)))
+         (r4 (require-val "rw-r4" (alnode-client-connect "127.0.0.1" port cookie)))
+         (r5 (require-val "rw-r5" (alnode-client-connect "127.0.0.1" port cookie))))
+    (assert-ok "rw-lids" (and (fx> l1 0) (fx> l2 0) (fx> l3 0) (fx> l4 0)))
+    ;; Same (node 5, lid 7, ref 42) for different targets on two connections (rogue replay).
+    (net/acr-tcp-write-opt r1 (mon-req-frame (fxor base l1) 5 7 42) 5000)
+    (mon-barrier "rw-barrier-r1" r1 901)
+    (net/acr-tcp-write-opt r2 (mon-req-frame (fxor base l2) 5 7 42) 5000)
+    (mon-barrier "rw-barrier-r2" r2 902)
+    ;; Same target and (node 5, lid 9, ref 43) on two connections (restarted node, stale old link).
+    (net/acr-tcp-write-opt r3 (mon-req-frame (fxor base l3) 5 9 43) 5000)
+    (mon-barrier "rw-barrier-r3" r3 903)
+    (net/acr-tcp-write-opt r4 (mon-req-frame (fxor base l3) 5 9 43) 5000)
+    (mon-barrier "rw-barrier-r4" r4 904)
+    ;; An exact repeat on one connection is still deduplicated (one MON_DOWN).
+    (net/acr-tcp-write-opt r5 (mon-req-frame (fxor base l4) 5 11 50) 5000)
+    (net/acr-tcp-write-opt r5 (mon-req-frame (fxor base l4) 5 11 50) 5000)
+    (mon-barrier "rw-barrier-r5" r5 905)
+    (send t2 'go)
+    (expect-mon-down "rw-second-conn-other-target" r2 l2 42 0)
+    (send t3 'go)
+    (expect-mon-down "rw-same-target-first-conn" r3 l3 43 0)
+    (expect-mon-down "rw-same-target-second-conn" r4 l3 43 0)
+    (send t4 'go)
+    (expect-mon-down "rw-exact-repeat-once" r5 l4 50 0)
+    (assert-ok "rw-exact-repeat-no-second-down" (null (tcp-read-exact r5 44 400 "")))
+    (send t1 'go)
+    (expect-mon-down "rw-first-conn" r1 l1 42 0)
+    (net/acr-tcp-close r1)
+    (net/acr-tcp-close r2)
+    (net/acr-tcp-close r3)
+    (net/acr-tcp-close r4)
+    (net/acr-tcp-close r5)
+    5))
+
+;; Child process: run every phase and print the PASS line.
+(def- run-child ((exe str)) -> i64 (!io !fs-ro !net !actors !try !dyn)
+  (let* ((p1 (run-phase-tls))
+         (base (fx+ 29000 (fxand (fxshr (sys-time-ns) 8) 1023)))
+         (cp (cluster-start-retry base 16))
+         (c (car cp))
+         (port (cdr cp))
+         (a (spawn worker nil))
+         (b (spawn worker nil))
+         (_ra (assert-ok "register-a" (cluster/cluster-register c "a" a)))
+         (_rb (assert-ok "register-b" (cluster/cluster-register c "b" b)))
+         (p2 (run-phase-replies c a b))
+         (p3 (run-phase-responsive c a))
+         (p4 (run-phase-malformed c a))
+         (emulated (a64-exe-p exe))
+         (p5 (run-phase-monitor-leak c a emulated))
+         (p6 (run-phase-rwatch port)))
+    (cluster/cluster-stop c)
+    (print (cat "PASS t_opus3r15_cluster_dist: tls=" (str p1) " replies=" (str p2) " responsive=" (str p3)
+                " malformed=" (str p4) " monleak=" (if emulated "skip-emulated" (cat (str p5) "kB")) " rwatch=" (str p6)))
+    0))
+
+;; Entry point: re-execute as the child with ALIEN_NODE_COOKIE set, relaying its output and exit code.
+(def xa-cli-main () -> i64 (!io !fs-ro !net !exec !actors !try !dyn)
+  (let* ((argv (sys-argv))
+         (exe (nth 0 argv))
+         (mode (if (fx> (len argv) 1) (nth 1 argv) "")))
+    (if (equal mode "--child")
+      (run-child exe)
+      (let* ((cmd (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" (test-cookie)))
+                    (append (self-exec-prefix exe) (list "--child"))))
+             (h (proc-spawn cmd))
+             (out (drain-proc-loop h ""))
+             (rc (proc-wait h)))
+        (if (fx> (len out) 0) (print out) nil)
+        rc))))
