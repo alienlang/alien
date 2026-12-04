@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 985 fns, 0 structs | 141 effectful]
+// [Alien pure view (go) | 989 fns, 0 structs | 141 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -408,6 +408,29 @@ func xaeMakeCloT(params any, body any, lenv XaeLenv, genv []any, name any, reqs 
 		ptypes,
 		rt,
 		xaeCloFlags(reqs, ens, decs, ptypes, rt),
+	}
+	return func() any {
+		return desc
+	}
+}
+
+// Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
+// code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
+func xaeMakeLamClo(params any, body any, lenv XaeLenv, genv []any, ptypes any, rt any) XaeCallable {
+	f0 := xaeCloFlags(nil, nil, nil, ptypes, rt)
+	desc := []any{
+		alSym("xae-clo"),
+		params,
+		body,
+		lenv,
+		genv,
+		"<lambda>",
+		nil,
+		nil,
+		nil,
+		ptypes,
+		rt,
+		func() any { if (ptypes == nil) { return f0 }; return (f0 | 8) }(),
 	}
 	return func() any {
 		return desc
@@ -2863,7 +2886,11 @@ func xaeApplyTailD(fn any, argVals any, genv any, d int64) any {
 				hasRt := (!((flags & 4) == 0))
 				callLenv := xaeBindParamsFast(params, argVals, clenv, cname)
 				if (!((flags & 2) == 0)) {
-					xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname)
+					if ((flags & 8) == 0) {
+						xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname)
+					} else {
+						xaeCheckLamPtypes(params, ptypes, argVals, xaeGenvStructs(useGenv))
+					}
 				}
 				if (((chkCtr == nil) || ((flags & 1) == 0)) && alTruthy(sameEnv)) {
 					if alTruthy(hasRt) {
@@ -4586,6 +4613,7 @@ func xaeValidateExprTypes(expr any, smap any, tpset any, effset any) any {
 					if alTruthy(hasRet) {
 						if (pairp(alTail(after)) && pairp(alTail(alTail(after)))) {
 							xaeValidateTypeNobang(alHead(alTail(after)), smap, tpset, effset)
+							xaeCheckRetValuesArity(alHead(alTail(after)), smap, tpset)
 							return xaeValidateExprsTypes(alTail(alTail(after)), smap, tpset, effset)
 						} else {
 							return xaeRaise("lambda -> requires return type and body")
@@ -4599,9 +4627,20 @@ func xaeValidateExprTypes(expr any, smap any, tpset any, effset any) any {
 			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
 				if pairp(args) {
 					xaeParseLambdaBindParams(alHead(args), hn, smap, tpset, effset)
+					if (xaeProperListLenLoop(alHead(args), 0) > 8) {
+						xaeRaise("air-lower: mv-let/bind exceeds max 8 values")
+					} else {
+						_ = true
+					}
 					return xaeValidateExprsTypes(alTail(args), smap, tpset, effset)
 				} else {
 					return true
+				}
+			} else if alEqual(hn, "values") {
+				if (xaeProperListLenLoop(args, 0) > 8) {
+					return xaeRaise("values: more than 8 return values not supported")
+				} else {
+					return xaeValidateExprsTypes(args, smap, tpset, effset)
 				}
 			} else if alEqual(hn, "case") {
 				if pairp(args) {
@@ -5543,13 +5582,14 @@ func xaeTypeOkP(pt any, v any, smap any) any {
 	}
 }
 
-// Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors.
+// Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
+// plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
 func xaeCheckPtypes(pts any, vals any, smap any, cname any) any {
 	if ((pts == nil) || (vals == nil)) {
 		return true
 	} else if alTruthy(xaeTypeOkP(alHead(pts), alHead(vals), smap)) {
 		return xaeCheckPtypes(alTail(pts), alTail(vals), smap, cname)
-	} else if (alEqual(alHead(pts), 1) || alEqual(alHead(pts), "opt:i64")) {
+	} else if alEqual(alHead(pts), 1) {
 		if (numberp(alHead(vals)) && (!f64p(alHead(vals)))) {
 			return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
 		} else {
@@ -5564,6 +5604,35 @@ func xaeCheckPtypes(pts any, vals any, smap any, cname any) any {
 	} else {
 		return xaeRaise("Runtime type error")
 	}
+}
+
+// Checks a typed lambda's arguments: any failure raises compiled code's newline-free
+// "Type error: lambda parameter <name> failed runtime type check".
+func xaeCheckLamPtypes(names any, pts any, vals any, smap any) any {
+	if ((pts == nil) || (vals == nil) || (!pairp(names))) {
+		return true
+	} else if alTruthy(xaeTypeOkP(alHead(pts), alHead(vals), smap)) {
+		return xaeCheckLamPtypes(alTail(names), alTail(pts), alTail(vals), smap)
+	} else {
+		return xaeRaiseNonl(alCat("Type error: lambda parameter ", alStr(alHead(names)), " failed runtime type check"))
+	}
+}
+
+// Compiled lambdas support at most 8 return values: reject a lambda's `-> (values ...)` return type (after alias expansion)
+// with more slots at load time like the compiler, also in code that never runs (a def's declared type is not limited).
+func xaeCheckRetValuesArity(typ any, smap any, tpset any) any {
+	x := xaeExpandType(typ, smap, tpset, map[any]any{}, map[any]any{})
+	if (alTruthy(xaeValuesTypeP(x)) && (xaeProperListLenLoop(alTail(x), 0) > 8)) {
+		return xaeRaise("values: more than 8 return values not supported")
+	} else {
+		return true
+	}
+}
+
+// Recognizes a typed lambda's return marker (lamrt . pt), or (lamrt1 . pt) for a one-slot -> (values T): compiled lambdas
+// report their own return-guard failures ("lambda return failed", resp. "lambda return slot 0 failed").
+func xaeLamrtP(pt any) bool {
+	return (pairp(pt) && (alEq(alHead(pt), alSym("lamrt")) || alEq(alHead(pt), alSym("lamrt1"))))
 }
 
 // Recognizes a multi-value lambda return descriptor (mv pt0 pt1 ...), distinct from (struct-name . __dtype:name) pairs.
@@ -5581,7 +5650,7 @@ func xaeCheckMvSlots(pts any, mvals any, idx int64, smap any) any {
 		if alTruthy(xaeTypeOkP(alHead(pts), v, smap)) {
 			return xaeCheckMvSlots(alTail(pts), rest, alWrap((idx + 1)), smap)
 		} else {
-			return xaeRaise(alCat("Type error: lambda return slot ", alStr(idx), " failed runtime type check"))
+			return xaeRaiseNonl(alCat("Type error: lambda return slot ", alStr(idx), " failed runtime type check"))
 		}
 	}
 }
@@ -5592,7 +5661,23 @@ func xaeCheckRets(pend any, v any, smap any, cname any) any {
 		return v
 	} else {
 		pt := alHead(pend)
-		if alTruthy(xaeMvPtP(pt)) {
+		if alTruthy(xaeLamrtP(pt)) {
+			ipt := alTail(pt)
+			if alTruthy(xaeMvPtP(ipt)) {
+				mvals := func() any { if alTruthy(xaeMvp(v)) { return alTail(v) }; return []any{v} }()
+				xaeCheckMvSlots(alTail(ipt), mvals, 0, smap)
+				return xaeCheckRets(alTail(pend), v, smap, cname)
+			} else {
+				sv := xaeSingle(v)
+				if alTruthy(xaeTypeOkP(ipt, sv, smap)) {
+					return xaeCheckRets(alTail(pend), sv, smap, cname)
+				} else if alEq(alHead(pt), alSym("lamrt1")) {
+					return xaeRaiseNonl("Type error: lambda return slot 0 failed runtime type check")
+				} else {
+					return xaeRaiseNonl("Type error: lambda return failed runtime type check")
+				}
+			}
+		} else if alTruthy(xaeMvPtP(pt)) {
 			mvals := func() any { if alTruthy(xaeMvp(v)) { return alTail(v) }; return []any{v} }()
 			xaeCheckMvSlots(alTail(pt), mvals, 0, smap)
 			return xaeCheckRets(alTail(pend), v, smap, cname)
@@ -7089,10 +7174,29 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			hasRet := (pairp(after) && symbolp(alHead(after)) && alEqual(stringDowncase(alStr(alHead(after))), "->"))
 			rawret := func() any { if alTruthy(hasRet) { return func() any { if (pairp(alTail(after)) && pairp(alTail(alTail(after)))) { return alHead(alTail(after)) }; return xaeRaise("lambda -> requires return type and body") }() }; return nil }()
 			_rchk := func() any { if alTruthy(hasRet) { return xaeValidateTypeNobang(rawret, smap, tpset, effset) }; return true }()
+			_mvchk := func() any { if alTruthy(hasRet) { return xaeCheckRetValuesArity(rawret, smap, tpset) }; return true }()
 			body := func() any { if alTruthy(hasRet) { return alTail(alTail(after)) }; return after }()
 			ptypes := xaeOptPts(xaeParamsPtypes(alHead(args), tpset, smap))
-			rt := func() any { if alTruthy(hasRet) { return xaeLamRetMarker(rawret, tpset, smap) }; return nil }()
-			return alValues(xaeMakeCloT(params, body, lenv, genv, "<lambda>", nil, nil, nil, ptypes, rt), genv)
+			rt0 := func() any { if alTruthy(hasRet) { return xaeLamRetMarker(rawret, tpset, smap) }; return nil }()
+			xret := func() any { if alTruthy(hasRet) { return xaeExpandType(rawret, smap, tpset, map[any]any{}, map[any]any{}) }; return nil }()
+			slot1 := alAnd(
+				xaeValuesTypeP(xret),
+				func() any {
+					return (pairp(alTail(xret)) && (alTail(alTail(xret)) == nil))
+				},
+			)
+			rt := func() any {
+				if (rt0 == nil) {
+					return rt0
+				} else if alTruthy(slot1) {
+					return alCons(alSym("lamrt1"), rt0)
+				} else if alEqual(rt0, "any") {
+					return rt0
+				} else {
+					return alCons(alSym("lamrt"), rt0)
+				}
+			}()
+			return alValues(xaeMakeLamClo(params, body, lenv, genv, ptypes, rt), genv)
 		}
 	case alSym("let*"):
 		if ((!pairp(args)) || (!pairp(alTail(args)))) {
@@ -23857,7 +23961,7 @@ func xaeParityT7Types() any {
 																																																																				xaeAssertErrMsg(
 																																																																					"t7-typed-lambda-param-guard",
 																																																																					"(let ((f (lambda ((x i64)) -> i64 (+ x 1)))) (f \"bad\"))",
-																																																																					"Type error: expected i64",
+																																																																					"Type error: lambda parameter x failed runtime type check",
 																																																																					xaeMakeEnv(),
 																																																																				),
 																																																																				func() any {
@@ -23865,7 +23969,7 @@ func xaeParityT7Types() any {
 																																																																						xaeAssertErrMsg(
 																																																																							"t7-typed-lambda-ret-guard",
 																																																																							"(let ((f (lambda (x) -> i64 x))) (f \"bad\"))",
-																																																																							"Type error: expected i64",
+																																																																							"Type error: lambda return failed runtime type check",
 																																																																							xaeMakeEnv(),
 																																																																						),
 																																																																						func() any {
@@ -24038,7 +24142,7 @@ func xaeParityT7Types() any {
 																																																																																																																				xaeAssertErrMsg(
 																																																																																																																					"t7-h1-lam-mv-1slot-bad",
 																																																																																																																					"(def mk (x) (funcall (lambda () -> (values i64) x)))\n       (mk \"bad\")",
-																																																																																																																					"Type error: expected i64",
+																																																																																																																					"Type error: lambda return slot 0 failed runtime type check",
 																																																																																																																					xaeMakeEnv(),
 																																																																																																																				),
 																																																																																																																				func() any {
@@ -24118,7 +24222,7 @@ func xaeParityT7Types() any {
 																																																																																																																																								xaeAssertErrMsg(
 																																																																																																																																									"t7-l2-opt-i64-param-bigint-ovf",
 																																																																																																																																									"(def f ((x (? i64))) -> (? i64) x)\n       (f 2000000000000000000)",
-																																																																																																																																									"i64 overflow:",
+																																																																																																																																									"Runtime type error",
 																																																																																																																																									xaeMakeEnv(),
 																																																																																																																																								),
 																																																																																																																																								func() any {
@@ -24134,7 +24238,7 @@ func xaeParityT7Types() any {
 																																																																																																																																												xaeAssertErrMsg(
 																																																																																																																																													"t7-l2-opt-i64-param-non-int",
 																																																																																																																																													"(def f ((x (? i64))) -> (? i64) x)\n       (f \"bad\")",
-																																																																																																																																													"Type error: expected i64, got string",
+																																																																																																																																													"Runtime type error",
 																																																																																																																																													xaeMakeEnv(),
 																																																																																																																																												),
 																																																																																																																																												func() any {
@@ -24563,6 +24667,19 @@ func xaeCliEvalFile(path any, callFn any, argsStr any, rawFlag any, contracts bo
 		} else if (callFn == nil) {
 			xaePrintResult(loadVal, rawFlag)
 			return 0
+		} else if alHas(xaeGenvBindings(env1), alSym("xa-cli-main")) {
+			callR := xaeTryCall(env1, "xa-cli-main", nil)
+			if (!alTruthy(alHead(callR))) {
+				print("LispError:", alTail(callR))
+				return 1
+			} else {
+				v := alTail(callR)
+				if (numberp(v) && (v >= -1152921504606846976) && (v <= 1152921504606846975)) {
+					return (v & 255)
+				} else {
+					return 0
+				}
+			}
 		} else {
 			parsedA := func() any { if (argsStr == nil) { return alCons(true, nil) }; return xaeTryParseArgs(argsStr) }()
 			if (!alTruthy(alHead(parsedA))) {

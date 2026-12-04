@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 441 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 467 fns, 0 structs | 27 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1560,11 +1560,11 @@ pub fn xaire_reify_mem_loop(mode: Symbol, v: Val, stk: XaaeAnyList, mem: XaaeMem
                 xaire_reify_mem_loop(sym("enter"), head(items), cons(vec![sym("vec-items"), tail(items), None], stk), mem)
             }
         } else if mapp(v) {
-            let ks = map_keys(v);
-            if ks.is_none() {
+            let kvs = xaire_map_plain_pairs(v);
+            if kvs.is_none() {
                 xaire_reify_mem_loop(sym("ret"), HashMap::new(), stk, mem)
             } else {
-                xaire_reify_mem_loop(sym("enter"), head(ks), cons(vec![sym("map-kvs"), tail(ks), v, sym("key"), head(ks), None], stk), mem)
+                xaire_reify_mem_loop(sym("enter"), head(head(kvs)), cons(vec![sym("map-kvs"), tail(kvs), None, sym("key"), tail(head(kvs)), None], stk), mem)
             }
         } else {
             xaire_reify_mem_loop(sym("ret"), v, stk, mem)
@@ -1600,28 +1600,319 @@ pub fn xaire_reify_mem_loop(mode: Symbol, v: Val, stk: XaaeAnyList, mem: XaaeMem
         } else if al_eq(ftag, sym("list-tail")) {
             xaire_reify_mem_loop(sym("ret"), xaire_rt_append_prefix(nth(1, fr), v), rest, mem)
         } else {
-            let rem_ks = nth(1, fr);
-            let orig_m = nth(2, fr);
+            let rem_kvs = nth(1, fr);
             let phase = nth(3, fr);
             let slot = nth(4, fr);
             let rpairs = nth(5, fr);
             if al_eq(phase, sym("key")) {
-                xaire_reify_mem_loop(sym("enter"), orig_m.get(slot), cons(vec![sym("map-kvs"), rem_ks, orig_m, sym("val"), v, rpairs], rest), mem)
+                xaire_reify_mem_loop(sym("enter"), slot, cons(vec![sym("map-kvs"), rem_kvs, None, sym("val"), v, rpairs], rest), mem)
             } else {
                 let np = cons(cons(slot, v), rpairs);
-                if rem_ks.is_none() {
-                    xaire_reify_mem_loop(sym("ret"), map_from_pairs(reverse(np)), rest, mem)
+                if rem_kvs.is_none() {
+                    xaire_reify_mem_loop(sym("ret"), xaire_map_from_reified(np, HashMap::new()), rest, mem)
                 } else {
-                    xaire_reify_mem_loop(sym("enter"), head(rem_ks), cons(vec![sym("map-kvs"), tail(rem_ks), orig_m, sym("key"), head(rem_ks), np], rest), mem)
+                    xaire_reify_mem_loop(sym("enter"), head(head(rem_kvs)), cons(vec![sym("map-kvs"), tail(rem_kvs), None, sym("key"), tail(head(rem_kvs)), np], rest), mem)
                 }
             }
         }
     }
 }
 
+/// Host map of reified (key . value) entries; a key containing NaN gets its own entry with its value kept in the map's
+/// registry (as xaire-map-put-key does), so displaying the reified map still shows it.
+pub fn xaire_map_from_reified(ps: XaaePairList<Val, Val>, m: XaaeEnvMap) -> XaaeEnvMap {
+    if ps.is_none() {
+        m
+    } else {
+        let k = head(head(ps));
+        let v = tail(head(ps));
+        xaire_map_from_reified(tail(ps), if (k == k) {
+            map_put(m, k, v)
+        } else {
+            map_put(map_put(m, k, xaire_mkv_tag), xaire_nanreg_key(), cons(vec![xaire_mkv_tag, k, v, k], xaire_map_nanreg(m)))
+        })
+    }
+}
+
 /// Converts AIR-L heap hrefs (pairs, vecs, raw structs, boxed f64, BigInt) and arena wrappers into host values iteratively.
 pub fn xaire_reify_mem_val(v: Val, mem: XaaeMemMap) -> Val {
     xaire_reify_mem_loop(sym("enter"), v, None, mem)
+}
+
+/// Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href or an arena wrapper through
+/// pairs, vectors or maps; such keys need a canonical form because host `equal` would compare their addresses/generations.
+pub fn xaire_key_canon_loop(wl: XaaeAnyList, top: bool) -> bool {
+    if wl.is_none() {
+        None
+    } else {
+        let v = head(wl);
+        let rem = tail(wl);
+        if al_truthy(xaire_tag_head_p(v, sym("xaire-href"))) {
+            true
+        } else if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
+            if al_truthy(top) {
+                xaire_key_canon_loop(cons(nth(2, v), rem), None)
+            } else {
+                true
+            }
+        } else if (pairp(v) && (!al_truthy(xaire_raw_p(v))) && (!al_truthy(xaire_special_val_p(v)))) {
+            xaire_key_canon_loop(cons(head(v), cons(tail(v), rem)), None)
+        } else if vecp(v) {
+            xaire_key_canon_loop(append(xaire_vec_to_list(v), rem), None)
+        } else if mapp(v) {
+            xaire_key_canon_loop(xaire_push_map_wl(map_keys(v), v, rem), None)
+        } else {
+            xaire_key_canon_loop(rem, None)
+        }
+    }
+}
+
+/// Canonical host map key: a key reaching AIR-L heap hrefs (raw structs, pairs, vecs, boxed f64, BigInt) is reified to a
+/// host value, so lookups use the same structural `equal` (and map-keys the same order) as native code and alien-eval
+/// instead of the virtual address of one particular copy; other keys are used as-is.
+pub fn xaire_map_key(dk: Val, mem: XaaeMemMap) -> Val {
+    if ((!mem.is_none()) && al_truthy(xaire_key_canon_loop(vec![dk], true))) {
+        xaire_reify_mem_val(dk, mem)
+    } else {
+        dk
+    }
+}
+
+/// Unforgeable private tag of a map entry stored under a canonical key: #(tag original-key value), or
+/// #(tag original-key value canonical-key) for an entry whose key contains NaN (see xaire-map-put-key).
+pub fn xaire_mkv_tag(x: Val) -> Val {
+    x
+}
+
+/// True when a stored map value is a canonical-key entry box.
+pub fn xaire_mkv_p(v: Val) -> bool {
+    (vecp(v) && ((v.len() >= 3) && ((v.len() <= 4) && al_eq(al_at(v, 0), xaire_mkv_tag))))
+}
+
+/// Stored map value -> program value (unboxing a canonical-key entry).
+pub fn xaire_mkv_val(v: Val) -> Val {
+    if al_truthy(xaire_mkv_p(v)) {
+        al_at(v, 2)
+    } else {
+        v
+    }
+}
+
+/// Stored map key/value -> the key object the program inserted (raw-struct hrefs stay usable by accessors).
+pub fn xaire_mkv_key(k: Val, v: Val) -> Val {
+    if al_truthy(xaire_mkv_p(v)) {
+        al_at(v, 1)
+    } else {
+        k
+    }
+}
+
+/// Host key of a map's NaN-key registry: it holds a private host closure, so no program key is ever equal to it.
+pub fn xaire_nanreg_key() -> Val {
+    vec![xaire_mkv_tag, sym("nanreg")]
+}
+
+/// True for the registry key in a host key list.
+pub fn xaire_nanreg_key_p(k: Val) -> bool {
+    (vecp(k) && ((k.len() == 2) && al_eq(al_at(k, 0), xaire_mkv_tag)))
+}
+
+/// The NaN-key entry boxes #(tag original-key value canonical-key) of a host map (nil when it has none).
+pub fn xaire_map_nanreg(m: XaaeEnvMap) -> XaaeAnyList {
+    al_map_get_or(m, xaire_nanreg_key(), None)
+}
+
+/// Insert KEY -> VAL with structural key semantics. A key needing canonicalization is stored under its reified form with
+/// the value boxed together with the original key object, so map-keys returns what the program put. A key containing
+/// NaN never equals itself, so (exactly as natively) each such put adds an entry that no get/has/del can find; its host
+/// entry only orders it among the keys, and its data lives in the map's registry, matched back by xaire-map-entries.
+pub fn xaire_map_put_key(m: XaaeEnvMap, k: Val, v: Val, mem: XaaeMemMap) -> XaaeEnvMap {
+    let ck = xaire_map_key(k, mem);
+    if (!(ck == ck)) {
+        map_put(map_put(m, ck, xaire_mkv_tag), xaire_nanreg_key(), cons(vec![xaire_mkv_tag, k, v, ck], xaire_map_nanreg(m)))
+    } else if al_eq(ck, k) {
+        map_put(m, k, v)
+    } else {
+        map_put(m, ck, vec![xaire_mkv_tag, k, v])
+    }
+}
+
+/// Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent).
+pub fn xaire_map_get_key(m: XaaeEnvMap, k: Val, mem: XaaeMemMap) -> Val {
+    xaire_mkv_val(m.get(xaire_map_key(k, mem)))
+}
+
+/// Number of program entries of a host map (the NaN-key registry is not one).
+pub fn xaire_map_count(m: XaaeEnvMap) -> i64 {
+    if m.contains_key(xaire_nanreg_key()) {
+        (m.len() - 1)
+    } else {
+        m.len()
+    }
+}
+
+/// Merge two host maps like map-merge: NaN-key entries never collide, so both registries survive.
+pub fn xaire_map_merge(a: XaaeEnvMap, b: XaaeEnvMap) -> XaaeEnvMap {
+    let ra = xaire_map_nanreg(a);
+    let rb = xaire_map_nanreg(b);
+    let m = map_merge(a, b);
+    if (ra.is_none() || rb.is_none()) {
+        m
+    } else {
+        map_put(m, xaire_nanreg_key(), append(rb, ra))
+    }
+}
+
+/// Element-wise equality of two f64-vec or f32-vec values treating two NaNs as equal.
+pub fn xaire_fvec_nan_eq_p(a: Val, b: Val, i: i64, n: i64, is_f32: bool) -> bool {
+    if (i >= n) {
+        true
+    } else {
+        let x = (if al_truthy(is_f32) { al_vec_ref(a, i) } else { al_vec_ref(a, i) });
+        let y = (if al_truthy(is_f32) { al_vec_ref(b, i) } else { al_vec_ref(b, i) });
+        if ((al_truthy(xaire_f64_nan_p(x)) && al_truthy(xaire_f64_nan_p(y))) || (x == y)) {
+            xaire_fvec_nan_eq_p(a, b, (i + 1), n, is_f32)
+        } else {
+            None
+        }
+    }
+}
+
+/// Structural equality treating two NaNs as equal (worklist of pairs), used to match a NaN host key to its registry box.
+pub fn xaire_nan_equal_wl(wl: XaaePairList<Val, Val>) -> bool {
+    if wl.is_none() {
+        true
+    } else {
+        let a = head(head(wl));
+        let b = tail(head(wl));
+        let rem = tail(wl);
+        if (f64p(a) && f64p(b)) {
+            if ((al_truthy(xaire_f64_nan_p(a)) && al_truthy(xaire_f64_nan_p(b))) || (a == b)) {
+                xaire_nan_equal_wl(rem)
+            } else {
+                None
+            }
+        } else if (pairp(a) && pairp(b)) {
+            xaire_nan_equal_wl(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rem)))
+        } else if (vecp(a) && vecp(b)) {
+            if (a.len() == b.len()) {
+                xaire_nan_equal_wl(xaire_push_zip_wl(xaire_vec_to_list(a), xaire_vec_to_list(b), rem))
+            } else {
+                None
+            }
+        } else if (mapp(a) && mapp(b)) {
+            if (xaire_map_count(a) == xaire_map_count(b)) {
+                xaire_nan_equal_wl(xaire_push_zip_wl(xaire_map_plain_pairs(a), xaire_map_plain_pairs(b), rem))
+            } else {
+                None
+            }
+        } else if (f64_vecp(a) && f64_vecp(b)) {
+            if ((a.len() == b.len()) && al_truthy(xaire_fvec_nan_eq_p(a, b, 0, a.len(), None))) {
+                xaire_nan_equal_wl(rem)
+            } else {
+                None
+            }
+        } else if (f32_vecp(a) && f32_vecp(b)) {
+            if ((a.len() == b.len()) && al_truthy(xaire_fvec_nan_eq_p(a, b, 0, a.len(), true))) {
+                xaire_nan_equal_wl(rem)
+            } else {
+                None
+            }
+        } else if (a == b) {
+            xaire_nan_equal_wl(rem)
+        } else {
+            None
+        }
+    }
+}
+
+/// Remove and return the first registry box whose canonical key matches CK up to NaN: (values box rest-of-registry).
+pub fn xaire_nanreg_take(reg: XaaeAnyList, ck: Val, acc: XaaeAnyList) -> Val {
+    if reg.is_none() {
+        (None, reverse(acc))
+    } else if al_truthy(xaire_nan_equal_wl(vec![cons(al_at(head(reg), 3), ck)])) {
+        (head(reg), append(reverse(acc), tail(reg)))
+    } else {
+        xaire_nanreg_take(tail(reg), ck, cons(head(reg), acc))
+    }
+}
+
+/// (host-key . stored-value) entries of a host map in its (canonical, native-matching) key order, without the registry;
+/// each NaN key takes one matching registry box (entries with equal-up-to-NaN keys are indistinguishable natively).
+pub fn xaire_map_entries_loop(ks: XaaeAnyList, m: XaaeEnvMap, reg: XaaeAnyList, acc: XaaePairList<Val, Val>) -> XaaePairList<Val, Val> {
+    if ks.is_none() {
+        reverse(acc)
+    } else if al_truthy(xaire_nanreg_key_p(head(ks))) {
+        xaire_map_entries_loop(tail(ks), m, reg, acc)
+    } else if (head(ks) == head(ks)) {
+        xaire_map_entries_loop(tail(ks), m, reg, cons(cons(head(ks), m.get(head(ks))), acc))
+    } else {
+        let (box_, reg1) = xaire_nanreg_take(reg, head(ks), None);
+        xaire_map_entries_loop(tail(ks), m, reg1, cons(cons(head(ks), box_), acc))
+    }
+}
+
+/// All program entries of a host map as (host-key . stored-value), in key order.
+pub fn xaire_map_entries(m: XaaeEnvMap) -> XaaePairList<Val, Val> {
+    xaire_map_entries_loop(map_keys(m), m, xaire_map_nanreg(m), None)
+}
+
+/// Original key objects of a host map in its (canonical, native-matching) key order.
+pub fn xaire_map_orig_keys(m: XaaeEnvMap) -> XaaeAnyList {
+    xaire_entries_orig_keys(xaire_map_entries(m), None)
+}
+
+/// Original key objects of host-map entries.
+pub fn xaire_entries_orig_keys(es: XaaePairList<Val, Val>, acc: XaaeAnyList) -> XaaeAnyList {
+    if es.is_none() {
+        reverse(acc)
+    } else {
+        xaire_entries_orig_keys(tail(es), cons(xaire_mkv_key(head(head(es)), tail(head(es))), acc))
+    }
+}
+
+/// True when any stored value of the map is a canonical-key entry box.
+pub fn xaire_map_has_mkv_p(ks: XaaeAnyList, m: XaaeEnvMap) -> bool {
+    if ks.is_none() {
+        None
+    } else if al_truthy(xaire_mkv_p(m.get(head(ks)))) {
+        true
+    } else {
+        xaire_map_has_mkv_p(tail(ks), m)
+    }
+}
+
+/// Rebuild a host map with canonical-key entry boxes replaced by their values and no registry (for printing, equality
+/// and reification, where the canonical key prints and compares exactly like the original object).
+pub fn xaire_map_plain(m: XaaeEnvMap) -> XaaeEnvMap {
+    if ((!m.contains_key(xaire_nanreg_key())) && (!(al_truthy(xaire_map_has_mkv_p(map_keys(m), m))))) {
+        m
+    } else {
+        xaire_plain_from_entries(xaire_map_entries(m), HashMap::new())
+    }
+}
+
+/// Host map of (host-key -> program-value) from entries (a NaN key is re-added as its own entry, as natively).
+pub fn xaire_plain_from_entries(es: XaaePairList<Val, Val>, acc: XaaeEnvMap) -> XaaeEnvMap {
+    if es.is_none() {
+        acc
+    } else {
+        xaire_plain_from_entries(tail(es), map_put(acc, head(head(es)), xaire_mkv_val(tail(head(es)))))
+    }
+}
+
+/// (canonical-key . program-value) pairs of a host map in key order, unboxing canonical-key entries.
+pub fn xaire_map_plain_pairs(m: XaaeEnvMap) -> XaaePairList<Val, Val> {
+    xaire_entries_plain_pairs(xaire_map_entries(m), None)
+}
+
+/// (host-key . program-value) pairs of host-map entries.
+pub fn xaire_entries_plain_pairs(es: XaaePairList<Val, Val>, acc: XaaePairList<Val, Val>) -> XaaePairList<Val, Val> {
+    if es.is_none() {
+        reverse(acc)
+    } else {
+        xaire_entries_plain_pairs(tail(es), cons(cons(head(head(es)), xaire_mkv_val(tail(head(es)))), acc))
+    }
 }
 
 /// Reifies a list of return values from virtual memory before finalizing interpreter output.
@@ -1802,10 +2093,10 @@ pub fn xaire_deep_equal_wl(wl: XaaePairList<Val, Val>, dead_gens: XaaeGenSet, me
                     (true, None)
                 }
             } else if (mapp(dx) && mapp(dy)) {
-                if (!(dx.len() == dy.len())) {
+                if (!(xaire_map_count(dx) == xaire_map_count(dy))) {
                     (true, None)
                 } else {
-                    let (okm, nwl) = xaire_push_map_cmp_wl(map_keys(dx), dx, dy, rem);
+                    let (okm, nwl) = xaire_push_map_cmp_wl(map_keys(xaire_map_plain(dx)), xaire_map_plain(dx), xaire_map_plain(dy), rem);
                     if okm.is_none() {
                         (true, None)
                     } else {
@@ -2164,7 +2455,7 @@ pub fn xaire_fmt_loop(stk: XaaeFmtStk, out: XaaeStrList) -> String {
             if ks.is_none() {
                 xaire_fmt_loop(rem, cons("#{}", out))
             } else {
-                let kvs = xaire_evac_map_pairs(ks, item, None);
+                let kvs = xaire_map_plain_pairs(item);
                 xaire_fmt_loop(xaire_push_map_fmt_rev(reverse(kvs), cons(cons(0, "}"), rem)), cons("#{", out))
             }
         } else if f64p(item) {
@@ -2505,7 +2796,7 @@ pub fn xaire_val_len(v: Val, dead_gens: XaaeGenSet) -> Val {
     } else if stringp(dv) {
         (true, dv.len())
     } else if mapp(dv) {
-        (true, dv.len())
+        (true, xaire_map_count(dv))
     } else if f64_vecp(dv) {
         (true, dv.len())
     } else if f32_vecp(dv) {
@@ -5908,7 +6199,7 @@ pub fn xaire_rt_sequence(rname: String, vals: XaaeAnyList, dgen: XaaeGenSet, mem
                 } else if al_truthy(slicep(v)) {
                     (true, vec![v.len()])
                 } else if mapp(v) {
-                    (true, vec![v.len()])
+                    (true, vec![xaire_map_count(v)])
                 } else if (hkm == 168) {
                     xaire_call_rt("rt_b_map_len", vals, st)
                 } else if ((hkm == 56) || (hkm == 88) || (hkm == 136) || (hkm == 184) || (hkm == 248)) {
@@ -6103,7 +6394,7 @@ pub fn xaire_rt_map_op(rname: String, vals: XaaeAnyList, dgen: XaaeGenSet, agen:
         } else if (!mapp(m)) {
             (None, vec![sym("trap"), "type", "Expected map\n"])
         } else if al_truthy(keys_p) {
-            (true, vec![xaire_wrap_arena(map_keys(m), astk)])
+            (true, vec![xaire_wrap_arena(xaire_map_orig_keys(m), astk)])
         } else {
             let (ok2, k) = xaire_deref_mem(nth(1, vals), dgen, mem);
             if ok2.is_none() {
@@ -6112,12 +6403,12 @@ pub fn xaire_rt_map_op(rname: String, vals: XaaeAnyList, dgen: XaaeGenSet, agen:
                 if (!mapp(k)) {
                     (None, vec![sym("trap"), "type", "Expected map\n"])
                 } else {
-                    (true, vec![xaire_wrap_arena(map_merge(m, k), astk)])
+                    (true, vec![xaire_wrap_arena(xaire_map_merge(m, k), astk)])
                 }
             } else {
                 let (ok3, err) = xaire_check_no_dead_wl(vec![nth(1, vals)], dgen, agen);
                 if al_truthy(ok3) {
-                    (true, vec![xaire_wrap_arena(map_del(m, k), astk)])
+                    (true, vec![xaire_wrap_arena(map_del(m, xaire_map_key(k, mem)), astk)])
                 } else {
                     (None, err)
                 }
@@ -6146,7 +6437,7 @@ pub fn xaire_rt_map_pairs(xs: Val, m: XaaeEnvMap, dgen: XaaeGenSet, agen: XaaeIn
             } else {
                 let (okk, key) = xaire_deref_mem(head(entry), dgen, mem);
                 if al_truthy(okk) {
-                    xaire_rt_map_pairs(tail(v), map_put(m, key, tail(entry)), dgen, agen, mem, astk)
+                    xaire_rt_map_pairs(tail(v), xaire_map_put_key(m, key, tail(entry), mem), dgen, agen, mem, astk)
                 } else {
                     (None, key)
                 }
@@ -6313,7 +6604,7 @@ pub fn xaire_reify_sexp_loop(mode: Symbol, v: Val, stk: XaaeAnyList, has_raw: bo
             if okm.is_none() {
                 (None, err, None)
             } else {
-                xaire_reify_sexp_loop(sym("ret"), dv, stk, has_raw, mem, dgen, agen)
+                xaire_reify_sexp_loop(sym("ret"), xaire_map_plain(dv), stk, has_raw, mem, dgen, agen)
             }
         } else {
             xaire_reify_sexp_loop(sym("ret"), dv, stk, has_raw, mem, dgen, agen)
@@ -7251,7 +7542,7 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
             if okm.is_none() {
                 (None, dm)
             } else if mapp(dm) {
-                (true, vec![dm.len()])
+                (true, vec![xaire_map_count(dm)])
             } else if (al_truthy(xaire_tag_head_p(dm, sym("xaire-href"))) && (nth(2, dm) == 5)) {
                 let addr = nth(1, dm);
                 let kind = xaire_href_hdr_kind(addr, mem);
@@ -7284,7 +7575,7 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
                     } else if (!mapp(dm)) {
                         (None, vec![sym("trap"), "type", concat(rname, " expects map")])
                     } else {
-                        (true, vec![dm.get(dk)])
+                        (true, vec![xaire_map_get_key(dm, dk, mem)])
                     }
                 }
             }
@@ -7309,7 +7600,7 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
                     if okd2.is_none() {
                         (None, dk)
                     } else {
-                        (true, vec![(if dm.contains_key(dk) { true } else { None })])
+                        (true, vec![(if dm.contains_key(xaire_map_key(dk, mem)) { true } else { None })])
                     }
                 }
             }
@@ -7332,7 +7623,7 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
                     } else if (!mapp(dm)) {
                         (None, vec![sym("trap"), "type", concat(rname, " expects map")])
                     } else {
-                        (true, vec![xaire_wrap_arena(map_put(dm, dk, nth(2, vals)), astk)])
+                        (true, vec![xaire_wrap_arena(xaire_map_put_key(dm, dk, nth(2, vals), mem), astk)])
                     }
                 }
             }
@@ -7396,7 +7687,7 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
                 if oks.is_none() {
                     (None, rinfo)
                 } else {
-                    (true, vec![dm.get((&(nth(0, rinfo))[nth(1, rinfo)..nth(2, rinfo)] /* approximate: byte-string sub, panics off a UTF-8 boundary */))])
+                    (true, vec![xaire_mkv_val(dm.get((&(nth(0, rinfo))[nth(1, rinfo)..nth(2, rinfo)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))])
                 }
             }
         } else {
@@ -7441,7 +7732,7 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
                     if ok2.is_none() {
                         (None, dk)
                     } else {
-                        (true, vec![xaire_wrap_arena(map_put(coll, dk, nth(2, vals)), astk)])
+                        (true, vec![xaire_wrap_arena(xaire_map_put_key(coll, dk, nth(2, vals), mem), astk)])
                     }
                 }
             } else if vecp(coll) {
@@ -7825,9 +8116,9 @@ pub fn xaire_host_load_shortcut(op: String, mty: Val, base: Val, off: Val, dgen:
         } else if (stringp(dv) && (mty == "i64") && (off >= 14) && ((off - 14) < dv.len())) {
             (true, xaire_mk_i64(xaire_str_word(dv, (off - 14), 0, 1, 0)))
         } else if (mapp(dv) && (off == 3)) {
-            (true, xaire_mk_i64(dv.len()))
+            (true, xaire_mk_i64(xaire_map_count(dv)))
         } else if (mapp(dv) && (off == 11)) {
-            if (dv.len() == 0) {
+            if (xaire_map_count(dv) == 0) {
                 (true, None)
             } else {
                 (true, vec![sym("xaire-hamt-fallback")])
@@ -10975,7 +11266,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                         } else if (!mapp(dm)) {
                             (None, vec![sym("trap"), "type", "h.map.get expects map"])
                         } else {
-                            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![dm.get(dk)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_map_get_key(dm, dk, mem)], env, facts, chkf, dgen, mem, nth(1, fn_));
                             if ok2.is_none() {
                                 (None, nenv)
                             } else {
@@ -11008,7 +11299,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                         } else if (!mapp(dm)) {
                             (None, vec![sym("trap"), "type", concat(op, " expects map")])
                         } else {
-                            let res = xaire_wrap_arena(map_put(dm, dk, nth(2, vals)), astk);
+                            let res = xaire_wrap_arena(xaire_map_put_key(dm, dk, nth(2, vals), mem), astk);
                             let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
                             if ok2.is_none() {
                                 (None, nenv)

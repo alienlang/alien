@@ -11637,6 +11637,62 @@
                             (list linker-bin "--manifest" dbad-man "--out-elf" dbad-elf "--compiler" comp "--cache-dir" cd4 "--workers" "1")
                             (list "Link error") "Phase16C-xao-dyn-pure-ind"))))))))))))))
 
+;; Phase 17C XAO typed-effect check (Wave-T7 L-1): a top-level effectful function passed to another unit's typed-effect
+;; `(fn ... !e)` parameter, or used as a cross-unit `spawn` target, is charged to its caller and links without !dyn like a
+;; whole-program build; a pure caller still fails to compile, and an unsearchable --cache-dir is a clean diagnostic.
+(def xat-check-p16c-xao-targ (linker-bin comp td) (!fs !exec)
+  (if (or (null linker-bin) (equal linker-bin "") (null (xat-stat-exists linker-bin)))
+    nil
+    (let* ((xd (xat-path-join td "p16c_xao_targ"))
+           (ua (xat-path-join xd "ua.aln"))
+           (ub (xat-path-join xd "ub.aln"))
+           (uc (xat-path-join xd "uc.aln"))
+           (up (xat-path-join xd "up.aln"))
+           (us (xat-path-join xd "us.aln"))
+           (ok-man (xat-path-join xd "ok.manifest"))
+           (pure-man (xat-path-join xd "pure.manifest"))
+           (sp-man (xat-path-join xd "spawn.manifest"))
+           (np (xat-path-join xd "noperm")))
+      (sys-mkdir xd)
+      (write-file ua "(def (apply-it !e) ((f (fn () i64 !e))) -> i64 !e (f))\n")
+      (write-file ub
+        (cat "(def io-th () -> i64 !io (progn (print \"IO-TH-RAN\") 7))\n"
+             "(def wk (parent) (!io !actors) (progn (print \"WK-RAN\") (send parent 5)))\n"))
+      (write-file uc
+        (cat "(def io-th2 () -> i64 !io (progn (print \"IO-TH2-RAN\") 8))\n"
+             "(def main-t () -> i64 !io (+ (apply-it io-th) (apply-it io-th2)))\n"))
+      (write-file up "(def main-p () -> i64 (apply-it io-th))\n")
+      (write-file us
+        (cat "(def wk2 (parent) (!io !actors) (progn (print \"WK2-RAN\") (send parent 6)))\n"
+             "(def main-s () (!io !actors) (let ((a (spawn wk (list (self)))) (va (recv-match (x x))) (b (spawn wk2 (list (self)))) (vb (recv-match (y y)))) (+ va vb)))\n"))
+      (write-file ok-man (cat ua "\n" ub "\n" uc "\n"))
+      (write-file pure-man (cat ua "\n" ub "\n" up "\n"))
+      (write-file sp-man (cat ub "\n" us "\n"))
+      (let* ((link (lambda (man elf cdir) (list linker-bin "--manifest" man "--out-elf" elf "--compiler" comp "--cache-dir" cdir "--workers" "1")))
+             (ok-elf (xat-path-join xd "ok_elf"))
+             (sp-elf (xat-path-join xd "sp_elf"))
+             (e1 (xat-expect-ok-tokens (funcall link ok-man ok-elf (xat-path-join xd "c1")) (list "Built") "Phase16C-xao-targ-link"))
+             (e2 (if e1 e1 (xat-expect-ok-tokens (list ok-elf "--call" "main-t") (list "IO-TH-RAN" "IO-TH2-RAN" "15") "Phase16C-xao-targ-run")))
+             (e3 (if e2 e2 (xat-expect-fail-tokens (funcall link pure-man (xat-path-join xd "pure_elf") (xat-path-join xd "c2")) (list "Capability error" "requires !io") "Phase16C-xao-targ-pure-rej")))
+             (e4 (if e3 e3 (xat-expect-ok-tokens (funcall link sp-man sp-elf (xat-path-join xd "c3")) (list "Built") "Phase16C-xao-spawn-link")))
+             (e5 (if e4 e4 (xat-expect-ok-tokens (list sp-elf "--call" "main-s") (list "WK-RAN" "WK2-RAN" "11") "Phase16C-xao-spawn-run"))))
+        (if e5
+          e5
+          (progn
+            (sys-mkdir np)
+            (sys-exec (list "/bin/chmod" "000" np) "")
+            (let* ((probe (sys-exec (list "/bin/sh" "-c" "ls -- \"$1\" >/dev/null 2>&1" "_" np) ""))
+                   (res (if (fx= (car probe) 0) nil (sys-exec (funcall link ok-man (xat-path-join xd "np_elf") np) "")))
+                   (comb (if (null res) "" (cat (cadr res) (nth 2 res)))))
+              (sys-exec (list "/bin/chmod" "700" np) "")
+              (cond
+                ((null res) nil)
+                ((fx= (car res) 0) "Phase16C-xao-noperm-cache: link into an unsearchable --cache-dir succeeded")
+                ((or (fx< (string-find comb "Cannot access XAO cache directory" 0) 0)
+                     (fx>= (string-find comb "Backtrace" 0) 0))
+                 (cat "Phase16C-xao-noperm-cache: expected a clean cache-access diagnostic, got: " (xat-trunc comb 200)))
+                (t nil)))))))))
+
 ;; Phase 17C: verify pure-by-default `!caps`/`!dyn` builds, 23 static capability/purity/escape rejects, and cross-module XAO capability checks.
 (def xat-check-p16c (cli-bin comp linker-bin td) (!fs !exec)
   (let* ((f-in (xat-path-join td "p16c_in.txt"))
@@ -11710,7 +11766,8 @@
                                     (list "p16c_rej_fc_spawn" "(def mk () (!io !dyn) (lambda () (print 1)))\n(def run-fs (f) !actors (funcall spawn f nil))\n(def main () (!io !actors !dyn) (run-fs (mk)))\n" nil (list "Capability error") "Phase16C-rej-fc-spawn")))))
                       (if (not (null erej))
                         erej
-                        (xat-check-p16c-xao linker-bin comp td)))))))))))))
+                        (let ((ex (xat-check-p16c-xao linker-bin comp td)))
+                          (if (not (null ex)) ex (xat-check-p16c-xao-targ linker-bin comp td)))))))))))))))
 
 ;; Phase 17D: verify selective `recv-match` (`:when` guards, `:after 0`/25ms real wait, FIFO preservation, ADT patterns) under `--caps actors`.
 (def xat-check-p16d (cli-bin comp td) (!io !fs !exec)
