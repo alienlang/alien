@@ -118,6 +118,8 @@
     (data "rt_d_w1s_fl_compd" "string" "--compile-daemon")
     (data "rt_d_w1s_fl_notc" "string" "--no-typecheck")
     (data "rt_d_w1s_fl_strict" "string" "--strict-types")
+    (data "rt_d_w1s_env_syncexit" "string" "ALIEN_SYNC_EXIT=")
+    (data "rt_d_w1s_env_noprefault" "string" "ALIEN_NO_PREFAULT=")
    )))
 
 ;;; ============================================================================
@@ -706,7 +708,8 @@
 
     ;; Main-thread heap setup for _start (before the stack limit is set and before any allocation or interning): seeds
     ;; rt_hash_seed from getrandom (with non-zero deterministic fallback), maps the 16384-bucket symbol table, whose
-    ;; address rt_sym_buckets holds (demand-zero pages, so it costs no file size), then maps the nursery of sz bytes.
+    ;; address rt_sym_buckets holds (demand-zero pages, so it costs no file size), then maps the nursery of sz bytes
+    ;; and, for a large init program, starts its background prefault (rt_w1s_prefault_init).
     (routine "rt_w1s_init_heap" ((sz i64)) -> (i64)
       (attrs noguard)
       (let ((sbuf ptr (alloca 8)))
@@ -718,7 +721,10 @@
         (if (<= tab 0)
           (ret tab))
         (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 tab)
-        (ret (call "rt_w1s_map_nursery" sz))))
+        (let ((nb i64 (call "rt_w1s_map_nursery" sz)))
+          (if (> nb 0)
+            (call-void "rt_w1s_prefault_init" nb sz))
+          (ret nb))))
 
     ;; rt_alloc_slow hook: bumping to end address `need` overflowed the young space. While a with-arena frame is open
     ;; outside the sandbox and this thread's nursery is the base of the reservation (heap limit == nursery-end), raise
@@ -3179,6 +3185,7 @@
       (if (!= (call "rt_w1s_promote_init_prefix") 0)
         (progn
           (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1)
+          (call-void "rt_w1s_prefault_nursery")
           (ret)))
       (let* ((tc i64 (tc-load base))
              (ns i64 (tc-load nursery-start))
@@ -3479,6 +3486,43 @@
               (ret -1))
             (set! off (+ off rc))))
         (ret 0)))
+
+    ;; Open flags for an ELF output (rt_b_write_elf_raw). On Linux outside sandboxes the file is rewritten in place
+    ;; without O_TRUNC (O_WRONLY | O_CREAT | O_CLOEXEC) and rt_w1s_trunc_tail cuts its old tail afterwards: truncating
+    ;; a non-empty file to zero arms the btrfs/ext4/XFS flush-on-close, a synchronous writeback of the whole output on the
+    ;; exit path whenever an existing output is rebuilt. Sandboxes keep O_TRUNC | O_NONBLOCK; other OS targets keep O_TRUNC.
+    (routine "rt_w1s_out_oflags" ((sb i64)) -> (i64)
+      (attrs noguard)
+      (if (== sb 2)
+        (ret 526913))
+      (impl
+        (linux (ret 524353))
+        (portable (ret 524865))))
+
+    ;; Cut an output file rewritten without O_TRUNC (rt_b_write_elf_raw) to its new length n and return the final write
+    ;; status: after a failed write (wrc != 0) the file is emptied best-effort, as O_TRUNC would have left it, and wrc is
+    ;; returned; else 0, or -1 when a regular file cannot be cut. Pipes and devices take no truncation and need no cut.
+    ;; ftruncate is retried on EINTR. Linux only: other targets keep O_TRUNC (rt_w1s_out_oflags) and just get wrc back.
+    (routine "rt_w1s_trunc_tail" ((fd i64) (n i64) (wrc i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (linux
+          (if (!= wrc 0)
+            (let ((zrc i64 -4))
+              (while (== zrc -4)
+                (set! zrc (sys ftruncate fd 0)))
+              (ret wrc)))
+          (let ((rc i64 -4))
+            (while (== rc -4)
+              (set! rc (sys ftruncate fd n)))
+            (if (== rc 0)
+              (ret 0)))
+          (let* ((st ptr (alloca 48))
+                 (src i64 (call "rt_w1s_stat_fd" fd st)))
+            (if (and (>= src 0) (!= (and (load i64 st 0) 61440) 32768))
+              (ret 0))
+            (ret -1)))
+        (portable (ret wrc))))
 
     (routine "rt_w1s_mmap_anon" ((nbytes i64) (noreserve i64)) -> (i64)
       (attrs noguard)
@@ -4067,7 +4111,8 @@
             (if (!= (call "rt_w1s_unpack_chunks" buf tail (+ buf tsz)) 0)
               (progn (sys-void munmap buf msz) (call-void "rt_w1s_io_err") (ret (nil))))
             (let* ((sb i64 (tc-load sandbox))
-                   (oflags i64 (+ 524865 (if (== sb 2) 2048 0)))
+                   ;; Without O_TRUNC (Linux outside sandboxes) the old tail is cut after the write (rt_w1s_out_oflags).
+                   (oflags i64 (call "rt_w1s_out_oflags" sb))
                    (fd i64 (sys openat -100 (+ (- (val->i64 path) 2) 16) oflags 493)))
               (if (< fd 0)
                 (progn (sys-void munmap buf msz) (call-void "rt_w1s_io_err") (ret (nil))))
@@ -4078,6 +4123,8 @@
                   (if (or (< src 0) (!= (and mode 61440) 32768))
                     (progn (sys-void close fd) (sys-void munmap buf msz) (call-void "rt_w1s_io_err") (ret (nil))))))
               (let ((wrc i64 (call "rt_w1s_write_all_chk" fd buf tsz)))
+                (if (== (and oflags 512) 0)
+                  (set! wrc (call "rt_w1s_trunc_tail" fd (if (== wrc 0) tsz 0) wrc)))
                 (if (== wrc 0)
                   (sys-void fchmod fd 493))
                 (sys-void close fd)
@@ -4649,6 +4696,7 @@
 
     (routine "rt_b_unix_accept" ((h val)) -> (val)
       (call-void "rt_w1s_ux_sb_chk")
+      (call-void "rt_w1s_helper_reap" 100)
       (let ((hw i64 (val->i64 h)))
         (if (!= (and hw 7) 0)
           (progn (call-void "rt_err_not_num") (ret (nil))))
@@ -6234,8 +6282,10 @@
         (if (or (== (val->i64 pfx_clo) 0) (== (val->i64 comp_clo) 0))
           (progn (call-void "rt_fatal_str" (data "rt_d_w1s_bad_call")) (ret)))
         (let ((pfx val (call "rt_apply_list" pfx_clo (nil))))
+          (call-void "rt_w1s_helper_reap" 100)
           (while (== 1 1)
             (let ((line val (call "rt_b_read_line")))
+              (call-void "rt_w1s_helper_reap" 0)
               (if (== (val->i64 line) 7) (break))
               (let* ((lobj i64 (- (val->i64 line) 2))
                      (slen i64 (load i64 (i64->ptr lobj) 8)))
@@ -6301,20 +6351,280 @@
           (let ((_wr val (call "rt_b_bytes_write_file" raw path (fix-word (shl 493 3)))))
             (ret)))))
 
+    ;; 1 when the environment holds exactly NAME=1, given pfx = the string "NAME=" of plen bytes, else 0.
+    (routine "rt_w1s_env_flag1" ((pfx val) (plen i64)) -> (i64)
+      (attrs noguard)
+      (let ((envp i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
+            (idx i64 0))
+        (if (== envp 0)
+          (ret 0))
+        (while (== 1 1)
+          (let ((ent i64 (loadx i64 (i64->ptr envp) idx 8 0)))
+            (if (== ent 0)
+              (break))
+            (if (!= (call "rt_cli_env_prefix_eq1" ent pfx plen) 0)
+              (ret 1))
+            (set! idx (+ idx 1))))
+        (ret 0)))
+
+    ;; Spawn a memory helper process (kind 1 = nursery prefault over [start, end), kind 2 = exit teardown) on a private
+    ;; 64 KiB stack aligned to 64 KiB (mapped as 128 KiB and trimmed), so every helper frame can find the mapping and the
+    ;; helper unmaps it itself on exit (rt_w1s_helper_exit). The entry stack pointer (72 bytes below the top, 8 mod 16 as
+    ;; after a call, on x86-64; 64 bytes below, 16-byte aligned as AArch64 requires, there) holds the mailbox: [0] this
+    ;; process's pid, [8] kind, [16] start, [24] end. Returns the helper pid, or a negative value: no helper for an empty
+    ;; kind-1 range, outside standalone Linux binaries (Apple PAL and library builds), or when mmap or clone fails
+    ;; (qemu-user, seccomp).
+    (routine "rt_w1s_helper_spawn" ((kind i64) (start i64) (end i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (static
+          (if (and (== kind 1) (u>= start end))
+            (ret -1))
+          (let ((m i64 (sys mmap 0 131072 3 34 -1 0)))
+            (if (or (<= m 0) (u> m -4096))
+              (ret -1))
+            (let* ((stk i64 (and (+ m 65535) -65536))
+                   (tail i64 (- (+ m 131072) (+ stk 65536)))
+                   (sp i64 (+ stk 65464)))
+              (if (u> stk m)
+                (sys-void munmap m (- stk m)))
+              (if (> tail 0)
+                (sys-void munmap (+ stk 65536) tail))
+              (impl
+                (aarch64 (set! sp (+ stk 65472))))
+              (store i64 (i64->ptr sp) 0 (sys getpid))
+              (store i64 (i64->ptr sp) 8 kind)
+              (store i64 (i64->ptr sp) 16 start)
+              (store i64 (i64->ptr sp) 24 end)
+              (let ((pid i64 (call "rt_w1s_helper_fork" sp)))
+                (if (< pid 0)
+                  (sys-void munmap stk 65536))
+                (ret pid)))))
+        (portable (ret -1))))
+
+    ;; Clone the helper process (CLONE_VM only: private descriptor table and signal handler copies, no exit signal)
+    ;; onto the fresh stack sp. Frameless by construction (nothing is called and nothing is live across the syscall),
+    ;; so the child, which resumes here on sp with the parent's other registers, never touches the parent's stack: it
+    ;; jumps straight to rt_w1s_helper_main. Returns the helper pid, or -errno (-1 outside standalone Linux binaries).
+    (routine "rt_w1s_helper_fork" ((sp i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (static
+          (let ((pid i64 (sys clone 256 sp 0 0 0)))
+            (if (== pid 0)
+              (tailcall "rt_w1s_helper_main"))
+            (ret pid)))
+        (portable (ret -1))))
+
+    ;; Reap exited memory helpers: wait4(-1, __WCLONE | WNOHANG) sees only clone children without an exit signal (every
+    ;; other child the runtime creates exits with SIGCHLD), and each helper unmaps its own stack before exiting. While a
+    ;; helper still runs (wait4 returns 0) this polls every millisecond for up to wait_ms; with no helper left wait4 fails
+    ;; with ECHILD at once. Long-lived hosts (the compile daemon, unix-accept servers) call this before blocking, so the
+    ;; startup prefault helper (bounded work: at most a 64 MiB window) never lingers as a zombie child.
+    (routine "rt_w1s_helper_reap" ((wait_ms i64)) -> ()
+      (attrs noguard)
+      (impl
+        (static
+          (let ((ts ptr (alloca 16))
+                (n i64 0)
+                (waited i64 0))
+            (store i64 ts 0 0)
+            (store i64 ts 8 1000000)
+            (while (< n 64)
+              (let ((rc i64 (sys wait4 -1 0 2147483649 0)))
+                (if (> rc 0)
+                  (set! n (+ n 1))
+                  (progn
+                    (if (or (!= rc 0) (>= waited wait_ms))
+                      (break))
+                    (sys-void nanosleep (ptr->i64 ts) 0)
+                    (set! waited (+ waited 1))))))))
+        (portable (ret))))
+
+    ;; A helper's last step: unmap its own 64 KiB stack (stk) and exit. Frameless by construction (no call and no stack
+    ;; access between the two syscalls), so nothing touches the stack once it is gone. Standalone Linux binaries only.
+    (routine "rt_w1s_helper_exit" ((stk i64)) -> (i64)
+      (attrs noguard noreturn)
+      (impl
+        (static
+          (sys-void munmap stk 65536)
+          (sys-void exit 0)
+          (ret 0))
+        (portable (ret 0))))
+
+    ;; Helper fault handler: a SIGSEGV/SIGBUS in a helper (a prefault racing the munmap of its range) ends it through
+    ;; rt_w1s_helper_exit. The kernel runs it on the 64 KiB-aligned helper stack, so its own frame (kept by the alloca;
+    ;; the interrupted rbp is not trusted) locates the mapping.
+    (routine "rt_w1s_helper_fault" ((sig i64) (info i64) (uc i64)) -> (i64)
+      (attrs noguard noreturn)
+      (impl
+        (static
+          (let ((pad ptr (alloca 16)))
+            (store i64 pad 0 sig)
+            (tailcall "rt_w1s_helper_exit" (and (fp-get) -65536))))
+        (portable (ret 0))))
+
+    ;; Body of the helper process rt_w1s_helper_spawn starts: it shares the parent's address space but never uses the
+    ;; heap or the TC. The mailbox is at this routine's entry stack pointer (frame pointer + 8 on x86-64, + 16 on
+    ;; AArch64; the allocas keep the frame). It closes its private descriptor copies (pipe readers see EOF as soon as
+    ;; the parent exits), ignores async signals (a process-group SIGINT/SIGTERM/SIGQUIT neither kills it mid-step nor
+    ;; dumps a second core of the shared address space; it follows the parent's exit on its own) and turns SIGSEGV/SIGBUS
+    ;; into a quiet exit, then:
+    ;;  - kind 1: write-faults every page of [start, end) with a value-preserving CAS(0, 0), so the main thread finds
+    ;;    its fresh nursery populated; it stops early once the parent is gone or the with-arena reservation was released
+    ;;    (rt_nur_rsv_base == 0; the fault handler covers the race with that munmap).
+    ;;  - kind 2: polls getppid until it is reparented away from the parent's thread group (every parent thread exiting
+    ;;    or gone; capped at about 2 s), then sleeps 2 ms more so exiting parent threads drop their mm references: as the
+    ;;    address space's last user its exit runs the kernel teardown off the parent's wait path.
+    ;; Either way it ends in rt_w1s_helper_exit, which unmaps its stack. Standalone Linux binaries only.
+    (routine "rt_w1s_helper_main" () -> (i64)
+      (attrs noguard noreturn)
+      (impl
+        (static
+          (let ((ts ptr (alloca 16))
+                (sa ptr (alloca 32))
+                (mb i64 (+ (fp-get) 8))
+                (sig i64 1))
+            (impl
+              (aarch64 (set! mb (+ (fp-get) 16))))
+            (if (< (sys close_range 0 4294967295 0) 0)
+              (let ((fd i64 0))
+                (while (<= fd 1024)
+                  (sys-void close fd)
+                  (set! fd (+ fd 1)))))
+            ;; struct sigaction {handler, flags, restorer, mask}: SIG_IGN for every async signal but KILL/STOP and BUS/SEGV.
+            (store i64 sa 0 1)
+            (store i64 sa 8 0)
+            (store i64 sa 16 0)
+            (store i64 sa 24 0)
+            (while (<= sig 31)
+              (if (and (!= sig 7) (!= sig 9) (!= sig 11) (!= sig 19))
+                (sys-void rt_sigaction sig (ptr->i64 sa) 0 8))
+              (set! sig (+ sig 1)))
+            ;; SIGSEGV/SIGBUS: flags = SA_RESTORER; the handler never returns.
+            (store i64 sa 0 (sym-addr "rt_w1s_helper_fault"))
+            (store i64 sa 8 67108864)
+            (store i64 sa 16 (sym-addr "rt_w1s_helper_fault"))
+            (sys-void rt_sigaction 11 (ptr->i64 sa) 0 8)
+            (sys-void rt_sigaction 7 (ptr->i64 sa) 0 8)
+            (let ((ppid i64 (load i64 (i64->ptr mb) 0))
+                  (kind i64 (load i64 (i64->ptr mb) 8))
+                  (p i64 (load i64 (i64->ptr mb) 16))
+                  (end i64 (load i64 (i64->ptr mb) 24))
+                  (n i64 0))
+              (if (== kind 1)
+                (while (u< p end)
+                  (if (== (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0) 0)
+                    (break))
+                  (if (and (== (and p 1048575) 0) (!= (sys getppid) ppid))
+                    (break))
+                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr p) 0 0 0)
+                    (set! n (+ n 1)))
+                  (set! p (+ p 4096))))
+              (if (== kind 2)
+                (progn
+                  (store i64 ts 0 0)
+                  (store i64 ts 8 100000)
+                  (while (and (< n 20000) (== (sys getppid) ppid))
+                    (sys-void nanosleep (ptr->i64 ts) 0)
+                    (set! n (+ n 1)))
+                  (store i64 ts 8 2000000)
+                  (sys-void nanosleep (ptr->i64 ts) 0)))
+              (tailcall "rt_w1s_helper_exit" (and mb -65536)))))
+        (portable (ret 0))))
+
+    ;; Code bytes from xa_init_program (the last AOT code: quoted-constant construction, then top-level code) to
+    ;; rt_static_roots_start (the first runtime data label, which opens the data segment the M4b ELF writer places right
+    ;; after the code). The init program allocates about 1.5 heap bytes per code byte (a 24-byte pair per 16-byte cons
+    ;; call). 0 unless the span is a plausible 2 MiB .. 256 MiB, so other layouts simply skip the init-time prefault.
+    (routine "rt_w1s_init_code_span" () -> (i64)
+      (attrs noguard)
+      (let ((span i64 (- (sym-addr "rt_static_roots_start") (sym-addr "xa_init_program"))))
+        (ret (if (and (u>= span 2097152) (u< span 268435456)) span 0))))
+
+    ;; Init-time nursery prefault, from rt_w1s_init_heap before any allocation: when the init program is large
+    ;; (rt_w1s_init_code_span), a kind-1 helper write-faults the with-arena reservation from 512 KiB past its base
+    ;; (the main thread fills those first pages itself) through the predicted init prefix (1.5 x the span) plus one
+    ;; nursery of sz bytes, capped at the reservation end and at a 64 MiB window (a huge --gc-size nursery is not faulted
+    ;; eagerly), so neither the quoted-constant construction nor the first nursery pass takes those page faults on the
+    ;; main thread. Skipped for an empty window (tiny --gc-size reservations), without the reservation (finite RLIMIT_AS
+    ;; or RLIMIT_DATA), for sandbox workers and for ALIEN_NO_PREFAULT=1.
+    (routine "rt_w1s_prefault_init" ((base i64) (sz i64)) -> ()
+      (attrs noguard)
+      (let ((span i64 (call "rt_w1s_init_code_span"))
+            (re i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0)))
+        (if (or (== span 0)
+                (!= (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0) base)
+                (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
+          (ret))
+        (if (!= (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_noprefault") 18) 0)
+          (ret))
+        (let* ((start i64 (+ base 524288))
+               (end0 i64 (+ base (+ (+ span (shr span 1)) sz)))
+               (end1 i64 (if (u< end0 re) end0 re))
+               (end i64 (if (u< (+ start 67108864) end1) (+ start 67108864) end1)))
+          (if (u>= start end)
+            (ret))
+          (let ((_pid i64 (call "rt_w1s_helper_spawn" 1 start end)))
+            (ret)))))
+
+    ;; Fallback nursery prefault, run once by rt_freeze_const_globals right after the zero-copy init-prefix retirement,
+    ;; for layouts where rt_w1s_prefault_init found no span: a program whose quoted constants took at least 4 MiB goes
+    ;; on to fill its fresh nursery, so a kind-1 helper write-faults it ahead of the main thread (skipping the first
+    ;; 256 KiB, which the main thread reaches at once; at most a 64 MiB window). Skipped for sandbox workers, sandboxes,
+    ;; non-main threads and ALIEN_NO_PREFAULT=1.
+    (routine "rt_w1s_prefault_nursery" () -> ()
+      (attrs noguard)
+      (if (or (u< (tc-load gc-bytes-alloc) 4194304)
+              (!= (call "rt_w1s_init_code_span") 0)
+              (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0)
+              (== (tc-load sandbox) 2) (!= (tc-load non-main) 0))
+        (ret))
+      (if (!= (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_noprefault") 18) 0)
+        (ret))
+      (let* ((start i64 (+ (tc-load nursery-start) 262144))
+             (ne i64 (tc-load nursery-end))
+             (end i64 (if (u< (+ start 67108864) ne) (+ start 67108864) ne))
+             (_pid i64 (call "rt_w1s_helper_spawn" 1 start end)))
+        (ret)))
+
+    ;; Async exit teardown for compile runs (--out-elf / --out-elf-hex), called once the output file is written and
+    ;; closed: the kernel's exit_mmap of a compiler-sized heap (tens of thousands of pages) would otherwise run on this
+    ;; process's wait path, so a kind-2 helper frees the address space after this process is reaped. Leaves the plain
+    ;; exit for sandbox workers, sandboxes, non-main threads, small heaps (under 4 MiB allocated outside multicore),
+    ;; ALIEN_SYNC_EXIT=1, or when no helper can be spawned.
+    (routine "rt_w1s_exit_detach" () -> ()
+      (attrs noguard)
+      (if (or (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0)
+              (== (tc-load sandbox) 2) (!= (tc-load non-main) 0))
+        (ret))
+      (let* ((ns i64 (tc-load nursery-start))
+             (cur i64 (hp-get))
+             (used i64 (+ (tc-load gc-bytes-alloc) (if (and (!= ns 0) (u> cur ns)) (- cur ns) 0))))
+        (if (and (u< used 4194304) (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0))
+          (ret)))
+      (if (!= (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_syncexit") 16) 0)
+        (ret))
+      (let ((_pid i64 (call "rt_w1s_helper_spawn" 2 0 0)))
+        (ret)))
+
     (routine "rt_cli_emit_result" ((res val) (raw_flag i64) (out_cstr i64) (outelf_cstr i64) (outelfhex_cstr i64)) -> ()
       (if (!= outelf_cstr 0)
         (let* ((path val (call "rt_w1s_str_from_cstr" outelf_cstr))
                (tg i64 (and (val->i64 res) 7)))
           (if (== tg 1)
             (let ((_w val (call "rt_b_write_elf_raw" path res)))
+              (call-void "rt_w1s_exit_detach")
               (ret))
             (if (== tg 2)
               (let ((_w val (call "rt_b_bytes_write_file" res path (fix-word (shl 493 3)))))
+                (call-void "rt_w1s_exit_detach")
                 (ret))
               (progn (call-void "rt_err_type") (ret))))))
       (if (!= outelfhex_cstr 0)
         (let ((path val (call "rt_w1s_str_from_cstr" outelfhex_cstr)))
           (call-void "rt_cli_write_elf_hex" path res)
+          (call-void "rt_w1s_exit_detach")
           (ret)))
       (if (!= out_cstr 0)
         (let* ((path val (call "rt_w1s_str_from_cstr" out_cstr))
