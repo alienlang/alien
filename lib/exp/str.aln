@@ -416,19 +416,25 @@
   (def fmt-f64-2 (x) -> str
     (fmt-f64-fixed x 2))
 
-  ;; Formats a nanosecond duration (exact int or f64) as a 1-decimal millisecond string without unit suffix.
+  ;; Rounds a nonnegative duration in nanoseconds to tenths of a millisecond, then applies its sign.
+  (def- fmt-ms-magnitude (ns (neg bool)) -> str
+    (let* ((tenths (/ (+ ns 50000) 100000))
+           (whole (/ tenths 10))
+           (frac (mod tenths 10)))
+      (cat (if (and neg (> tenths 0)) "-" "") (str whole) "." (str frac))))
+
+  ;; Formats nanoseconds as milliseconds with one decimal, rounding exact ties away from zero.
   (def fmt-ms-from-ns (ns) -> str
     (if (f64p ns)
-      (fmt-f64-1 (f64/ ns 1000000.0))
-      (let* ((neg (< ns 0))
-             (abs-ns (if neg (- 0 ns) ns))
-             (tenths (/ (+ abs-ns 50000) 100000))
-             (whole (/ tenths 10))
-             (frac (mod tenths 10)))
-        (cat (if (and neg (> tenths 0)) "-" "")
-             (str whole)
-             "."
-             (str frac)))))
+      (let ((d (f64- ns ns)))
+        (if (f64= d d)
+          (let* ((neg (f64< ns 0.0))
+                 (magnitude (if neg (f64- 0.0 ns) ns)))
+            ;; The half-tenth boundaries lie at whole nanoseconds; dropping fractional ns cannot cross one.
+            (fmt-ms-magnitude (f64-int-part magnitude 1) neg))
+          (fmt-f64-1 ns)))
+      (let ((neg (< ns 0)))
+        (fmt-ms-magnitude (if neg (- 0 ns) ns) neg))))
 
   ;; Converts any cell value to string for table rendering.
   (def- cell-str (c) -> str

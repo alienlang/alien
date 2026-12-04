@@ -209,6 +209,8 @@
       (cond
         ((and hc (not (and (valid-fn-sym-p c1) (valid-fn-sym-p c2))))
          (error (cat who ": invalid constructor pair " (format-sexp arg1))))
+        ((and hc (equal (string-downcase (str c1)) (string-downcase (str c2))))
+         (error (cat who ": constructor pair must be distinct " (format-sexp arg1))))
         ((null (proper-list-p bnds)) (error (cat who ": bindings must be a proper list")))
         ((null (proper-list-p body)) (error (cat who ": body must be a proper list")))
         ((null body) (error (cat who ": expected body")))
@@ -292,7 +294,16 @@
          (let* ((low (string-downcase (str s))) (n (len low)))
            (and (> n 0) (not (equal low "_"))
                 (not (= (at low 0) 47)) (not (= (at low (- n 1)) 47))
-                (if (= (at low 0) 33) (> n 1) (valid-sym-p s))))))
+                (if (= (at low 0) 33)
+                  (and (> n 1)
+                       (let* ((base (sub low 1 n))
+                              (p (try-parse-lisp base)))
+                         (and (not (equal base "_"))
+                              (not (= (at base 0) 47))
+                              (eq (at p 0) 'ok)
+                              (equal (at p 1) (list (sym base)))
+                              (valid-sym-p (sym base)))))
+                  (valid-sym-p s))))))
 
   ;; Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
   (def- do-with-shadowed-p (bf-low bnds)

@@ -5,7 +5,7 @@
 
 (module exp.sh
   (export getenv getenv-or getenv-many
-          dirname basename path-join cwd realpath abs-path
+          dirname basename path-join cwd realpath realpath-existing abs-path
           exists-p file-p dir-p exec-p symlink-p file-size
           files-equal-p read-file-or write-atomic
           mkdir-p rm-rf cp-file copy-tree chmod hardlink
@@ -377,15 +377,23 @@
             out
             nil)))))
 
-  ;; Resolve the canonical absolute path of path (following all symlinks), or nil if unresolvable.
-  (def realpath (path) !exec
+  ;; Run readlink's selected canonicalization mode and accept only a successful absolute path.
+  (def- canonical-readlink (path (mode str)) !exec
     (if (not (valid-nonempty-str-p path))
       nil
-      (let* ((ex (sys-exec (list "readlink" "-f" "--" path) ""))
+      (let* ((ex (sys-exec (list "readlink" mode "--" path) ""))
              (out (chomp-nl (cadr ex))))
         (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (at out 0) 47))
           out
           nil))))
+
+  ;; Resolve symlinks with readlink -f, allowing the final component to be missing. Return nil on failure.
+  (def realpath (path) !exec
+    (canonical-readlink path "-f"))
+
+  ;; Resolve symlinks with readlink -e when the entire path must exist. Return nil on failure or missing targets.
+  (def realpath-existing (path) !exec
+    (canonical-readlink path "-e"))
 
   ;; Split an absolute path into '/'-separated segments and collapse '.' and '..' lexically.
   (def- norm-abs-loop ((s str) (pos i64) (n i64) (stk StrList)) -> str
@@ -585,8 +593,8 @@
                      acc)))
         (link-entries-loop p nxt n acc2))))
 
-  ;; Adds the protected canonical paths of one location (raw env value or fixed path) to acc: its realpath plus the
-  ;; link entries of every symlink along its spelling ($HOME may itself be, or pass through, a symlink).
+  ;; Protect each location's canonical path and the symlink entries used to reach it. Use missing-leaf canonicalization
+  ;; so a not-yet-created $HOME or $TMPDIR still protects its existing canonical ancestors.
   (def- guards-for (raw (acc StrList)) -> StrList (!fs-ro !exec)
     (if (not (valid-nonempty-str-p raw))
       acc
@@ -619,11 +627,8 @@
       ((and (stringp (car guards)) (ancestor-or-self-p v (car guards))) t)
       (t (protected-guard-loop v (cdr guards)))))
 
-  ;; Refuse dangerous rm-rf targets. Textual guards reject "", "/", ".", "..", trailing "/." or "/..", $HOME, and a
-  ;; trailing-slash symlink; then the entry rm would delete is canonicalized (the link itself for a symlink, else
-  ;; readlink -f) and refused when it is / or a top-level dir, or equals or contains $HOME, $TMPDIR or /tmp (their
-  ;; realpaths and every symlink they resolve through) or the cwd. An existing path that cannot be canonicalized is
-  ;; refused (fail closed).
+  ;; Refuse dangerous deletion targets, including ambiguous spellings and existing entries with no canonical path.
+  ;; Protect /, top-level dirs, $HOME, $TMPDIR, /tmp, cwd and their ancestors, including paths through symlinks.
   (def- rm-rf-unsafe-p (path) -> bool (!fs-ro !exec)
     (if (not (valid-nonempty-str-p path))
       t
@@ -691,8 +696,8 @@
     (let ((pfx (if (or (null prefix) (and (stringp prefix) (fx= (len prefix) 0))) "alien" prefix)))
       (if (not (valid-prefix-p pfx))
         nil
-        (let* ((script "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 -- \"$d\" && printf '%s' \"$d\"")
-               (ex (sys-exec (list "/bin/sh" "-c" script "_" pfx) ""))
+        (let* ((script "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 -- \"$d\" && printf '%s' \"$d\"")
+               (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" pfx) ""))
                (out (chomp-nl (cadr ex))))
           (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
 
@@ -702,8 +707,8 @@
           (d (if (null dir) "" dir)))
       (if (or (not (valid-prefix-p pfx)) (not (valid-str-p d)))
         nil
-        (let* ((script "PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || d=\"${TMPDIR:-/tmp}\"; f=$(mktemp -- \"$d/${2}.XXXXXX\") && printf '%s' \"$f\"")
-               (ex (sys-exec (list "/bin/sh" "-c" script "_" d pfx) ""))
+        (let* ((script "IFS=' \t\n'; set -f; unset -f '[' test mktemp printf 2>/dev/null; PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || d=\"${TMPDIR:-/tmp}\"; f=$(mktemp -- \"$d/${2}.XXXXXX\") && printf '%s' \"$f\"")
+               (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" d pfx) ""))
                (out (chomp-nl (cadr ex))))
           (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
 

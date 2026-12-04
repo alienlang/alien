@@ -2390,6 +2390,11 @@ function xaAirRtW1dMapRoutines() {
             [sym("i"), sym("i64"), 0n]
           ],
           [
+            sym("if"),
+            [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("+"), sym("nslots"), 1n]], 0n],
+            [sym("ret"), 0n]
+          ],
+          [
             sym("while"),
             [sym("<"), sym("i"), sym("nslots")],
             [
@@ -2631,6 +2636,32 @@ function xaAirRtW1dMapRoutines() {
       ],
       [
         sym("routine"),
+        "rt_w1d_hash_take",
+        [[sym("n"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard")],
+        [
+          sym("let*"),
+          [
+            [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
+            [sym("b"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 63416n]]
+          ],
+          [
+            sym("if"),
+            [sym("<"), sym("b"), sym("n")],
+            [
+              sym("progn"),
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 63416n, -1n],
+              [sym("ret"), 0n]
+            ]
+          ],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 63416n, [sym("-"), sym("b"), sym("n")]],
+          [sym("ret"), 1n]
+        ]
+      ],
+      [
+        sym("routine"),
         "rt_w1d_hash_cost",
         [[sym("w"), sym("i64")], [sym("d"), sym("i64")]],
         sym("->"),
@@ -2732,6 +2763,15 @@ function xaAirRtW1dMapRoutines() {
                 [sym("os"), sym("i64"), [sym("-"), sym("w"), 2n]],
                 [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("os")], 8n]]
               ],
+              [
+                sym("if"),
+                [sym("!="), [sym("shr"), sym("slen"), 9n], 0n],
+                [
+                  sym("if"),
+                  [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("shr"), sym("slen"), 9n]], 0n],
+                  [sym("ret"), -3750763034362895579n]
+                ]
+              ],
               [sym("tailcall"), "rt_w1d_hash_bytes", [sym("+"), sym("os"), 16n], sym("slen")]
             ]
           ],
@@ -2761,6 +2801,15 @@ function xaAirRtW1dMapRoutines() {
                 [sym("h"), sym("i64"), [sym("*"), [sym("xor"), -3750763034362895579n, sym("sign")], 1099511628211n]],
                 [sym("i"), sym("i64"), 0n]
               ],
+              [
+                sym("if"),
+                [sym("!="), [sym("shr"), sym("nl"), 7n], 0n],
+                [
+                  sym("if"),
+                  [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("shr"), sym("nl"), 7n]], 0n],
+                  [sym("ret"), -3750763034362895579n]
+                ]
+              ],
               [sym("set!"), sym("h"), [sym("*"), [sym("xor"), sym("h"), sym("nl")], 1099511628211n]],
               [
                 sym("while"),
@@ -2787,6 +2836,11 @@ function xaAirRtW1dMapRoutines() {
             [
               sym("progn"),
               [sym("if"), [sym("<="), sym("d"), 0n], [sym("ret"), -3750763034362895579n]],
+              [
+                sym("if"),
+                [sym("=="), [sym("call"), "rt_w1d_hash_take", 1n], 0n],
+                [sym("ret"), -3750763034362895579n]
+              ],
               [
                 sym("let*"),
                 [
@@ -2845,6 +2899,15 @@ function xaAirRtW1dMapRoutines() {
                     [sym("bos"), sym("i64"), [sym("-"), [sym("val->i64"), sym("bstr")], 2n]]
                   ],
                   [
+                    sym("if"),
+                    [sym("!="), [sym("shr"), sym("slen"), 9n], 0n],
+                    [
+                      sym("if"),
+                      [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("shr"), sym("slen"), 9n]], 0n],
+                      [sym("ret"), -3750763034362895579n]
+                    ]
+                  ],
+                  [
                     sym("tailcall"),
                     "rt_w1d_hash_bytes",
                     [sym("+"), [sym("+"), sym("bos"), 16n], sym("off")],
@@ -2859,6 +2922,11 @@ function xaAirRtW1dMapRoutines() {
                   sym("progn"),
                   [sym("if"), [sym("<="), sym("d"), 0n], [sym("ret"), -3750763034362895579n]],
                   [
+                    sym("if"),
+                    [sym("=="), [sym("call"), "rt_w1d_hash_take", 1n], 0n],
+                    [sym("ret"), -3750763034362895579n]
+                  ],
+                  [
                     sym("let*"),
                     [
                       [sym("cnt"), sym("i64"), [sym("load"), sym("i64"), sym("op"), 8n]],
@@ -2869,14 +2937,16 @@ function xaAirRtW1dMapRoutines() {
                         [sym("xor"), [sym("*"), sym("cnt"), 1099511628211n], -7046029254386353131n]
                       ]
                     ],
+                    [sym("if"), [sym("=="), [sym("val->i64"), sym("root")], 7n], [sym("ret"), sym("base_h")]],
                     [
-                      sym("if"),
-                      [sym("=="), [sym("val->i64"), sym("root")], 7n],
-                      [sym("ret"), sym("base_h")],
+                      sym("let"),
+                      [[sym("eh"), sym("i64"), [sym("call"), "rt_w1d_hash_hnode", sym("root"), [sym("-"), sym("d"), 1n]]]],
                       [
-                        sym("ret"),
-                        [sym("+"), sym("base_h"), [sym("call"), "rt_w1d_hash_hnode", sym("root"), [sym("-"), sym("d"), 1n]]]
-                      ]
+                        sym("if"),
+                        [sym("<"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("tc-load"), sym("base")]], 63416n], 0n],
+                        [sym("ret"), sym("base_h")]
+                      ],
+                      [sym("ret"), [sym("+"), sym("base_h"), sym("eh")]]
                     ]
                   ]
                 ]
@@ -2894,6 +2964,11 @@ function xaAirRtW1dMapRoutines() {
                       [sym("lim"), sym("i64"), [sym("if"), [sym("<"), sym("n"), 32n], sym("n"), 32n]],
                       [sym("h"), sym("i64"), [sym("*"), [sym("xor"), -3750763034362895579n, sym("n")], 1099511628211n]],
                       [sym("i"), sym("i64"), 0n]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("+"), sym("lim"), 1n]], 0n],
+                      [sym("ret"), -3750763034362895579n]
                     ],
                     [
                       sym("while"),
@@ -3021,6 +3096,11 @@ function xaAirRtW1dMapRoutines() {
                       [sym("lim"), sym("i64"), [sym("if"), [sym("<"), sym("n"), 32n], sym("n"), 32n]],
                       [sym("h"), sym("i64"), [sym("*"), [sym("xor"), -3750763034362895579n, sym("n")], 1099511628211n]],
                       [sym("i"), sym("i64"), 1n]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("+"), sym("lim"), 1n]], 0n],
+                      [sym("ret"), -3750763034362895579n]
                     ],
                     [
                       sym("if"),
@@ -3214,6 +3294,7 @@ function xaAirRtW1dMapRoutines() {
               [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 4n]], 8n]
             ]
           ],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("tc-load"), sym("base")]], 63416n, 262144n],
           [
             sym("let"),
             [[sym("h"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("x"), 16n]]],

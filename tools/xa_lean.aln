@@ -3240,9 +3240,9 @@
       "  | AVal.int n => aIntToF32Bits n\n"
       "  | v => (aValToFloat v).toFloat32.toBits\n"
       "@[simp] def aI32Wrap (n : Int) : Int :=\n"
-      "  let m := Int.emod n 4294967296\n"
+      "  let m := n % 4294967296\n"
       "  if m >= 2147483648 then m - 4294967296 else m\n"
-      "@[simp] def aU8Wrap (n : Int) : Int := Int.emod n 256\n"
+      "@[simp] def aU8Wrap (n : Int) : Int := n % 256\n"
       "@[simp] def aF32VecMake : AVal -> AVal -> AVal\n"
       "  | AVal.int n, v => if n < 0 then AVal.nil else AVal.f32vec (List.replicate n.toNat (aValToF32Bits v))\n"
       "  | _, _ => AVal.err \"type\"\n"
@@ -14695,7 +14695,10 @@
     "(def guard-cd ((m i64) (n i64)) -> (i64 (= result 0))\n"
     "  (requires (>= n 0))\n"
     "  (decreases n)\n"
-    "  (match m (k :when (> k 100) 0) (_ (if (> n 0) (guard-cd m (- n 1)) 0))))\n"))
+    "  (match m (k :when (> k 100) 0) (_ (if (> n 0) (guard-cd m (- n 1)) 0))))\n"
+    ;; N4: u8-vec and i32-vec read-after-write contracts discharge automatically via omega (`n % 256`, `n % 4294967296`)
+    "(def u8-ref-set ((buf !u8-vec) (b i64)) -> i64 (requires (and (> (u8-vec-len buf) 0) (>= b 0) (<= b 255))) (ensures (= result b)) (u8-vec-ref (u8-vec-set buf 0 b) 0))\n"
+    "(def i32-ref-set ((buf !i32-vec) (v i64)) -> i64 (requires (and (> (i32-vec-len buf) 0) (>= v -2147483648) (<= v 2147483647))) (ensures (= result v)) (i32-vec-ref (i32-vec-set buf 0 v) 0))\n"))
 
 ;; Types-audit negatives refused at extraction: equal/eq and two-unvalidated arithmetic on payloads/fields/bools,
 ;; catch-all arms and `len` on unvalidated values, compiler-split refinements mentioning `result` (V-03), literal
@@ -14818,6 +14821,8 @@
                                    (xal-str-contains-p lean-code "theorem res_or_spec")
                                    (xal-str-contains-p lean-code "theorem pt2_x0_spec")
                                    (xal-str-contains-p lean-code "theorem or_guard_twin_spec")
+                                   (xal-str-contains-p lean-code "theorem u8_ref_set_spec")
+                                   (xal-str-contains-p lean-code "theorem i32_ref_set_spec")
                                    (xal-str-contains-p lean-code "theorem or_guard_multi_spec")
                                    (xal-str-contains-p lean-code "theorem law_or_guard_g_59")
                                    (xal-str-contains-p lean-code "theorem opt_diff_spec")

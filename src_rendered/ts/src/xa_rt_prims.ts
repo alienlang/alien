@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 294 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6519,6 +6519,48 @@ export function xaRtEmitVhChargeOnto(oklbl: unknown, acc: unknown): unknown {
   );
 }
 
+/**
+ * Structural-hash work budget: rt_val_hash resets TLS[63416] to 262144 units and every pair/vec/struct/map/hnode node
+ * (1 + hashed slots) and string/slice/BigInt payload over 512 bytes takes units through rt_vh_take, so shared DAG keys
+ * ((get m (dag 8 7)), 32^8 paths) stop after bounded work. rt_vh_take: r8 = units; r8 := 1 after taking them, or
+ * r8 := 0 and a sticky budget of -1 when they do not fit (callers then hash to the depth-limit constant). Clobbers r9.
+ */
+export function xaRtEmitVhTakeOnto(acc: unknown): unknown {
+  return xaAsm(
+    acc,
+    label("rt_vh_take"),
+    movRgs(9n, 63416n),
+    cmpRr(9n, 8n),
+    jcc("l", "rt_vh_take_no"),
+    subRr(9n, 8n),
+    movGsr(63416n, 9n),
+    movRi(8n, 1n),
+    ret(),
+    label("rt_vh_take_no"),
+    movRi(9n, -1n),
+    movGsr(63416n, 9n),
+    movRi(8n, 0n),
+    ret()
+  );
+}
+
+/**
+ * Takes (r8 >> shift) budget units for a byte/limb payload whose length is in r8, hashing to the depth-limit constant
+ * when they do not fit; payloads under one unit are free. Clobbers r8, r9.
+ */
+export function xaRtEmitVhTakeLenOnto(shift: unknown, oklbl: unknown, acc: unknown): unknown {
+  return xaAsm(
+    acc,
+    shrRi(8n, shift),
+    testRr(8n, 8n),
+    jcc("e", oklbl),
+    call("rt_vh_take"),
+    testRr(8n, 8n),
+    jcc("e", "rt_vh_dlim"),
+    label(oklbl)
+  );
+}
+
 /** Emits GC-stable structural hashing (rt_val_hash / rt_val_hash_d) across symbols, strings, numbers, pairs, vecs, maps, slices, and f64. */
 export function xaRtEmitMapHashOnto(acc: unknown): unknown {
   return xaAsm(
@@ -6533,6 +6575,8 @@ export function xaRtEmitMapHashOnto(acc: unknown): unknown {
     jcc("ne", "rt_vh_str_body"),
     label("rt_vh_full"),
     movRi(6n, 16n),
+    movRi(0n, 262144n),
+    movGsr(63416n, 0n),
     label("rt_val_hash_d"),
     call("rt_sandbox_tick"),
     movRr(1n, 7n),
@@ -6546,6 +6590,8 @@ export function xaRtEmitMapHashOnto(acc: unknown): unknown {
     jcc("ne", "rt_vh_chkfix"),
     movRm(9n, 7n, 6n),
     xaRtEmitVhChargeOnto("rt_vh_sfok"),
+    movRm(8n, 7n, 6n),
+    xaRtEmitVhTakeLenOnto(9n, "rt_vh_sbok"),
     label("rt_vh_str_body"),
     movRrip(11n, "rt_hash_seed"),
     movRm(9n, 7n, 6n),
@@ -6654,6 +6700,8 @@ export function xaRtEmitMapHashOnto(acc: unknown): unknown {
     label("rt_vh_big"),
     movRm(9n, 7n, 10n),
     xaRtEmitVhChargeOnto("rt_vh_bfok"),
+    movRm(8n, 7n, 10n),
+    xaRtEmitVhTakeLenOnto(7n, "rt_vh_bbok"),
     xaRtEmitFnvInitR11Onto,
     movRi(8n, 1099511628211n),
     movRm(2n, 7n, 2n),
@@ -6675,6 +6723,10 @@ export function xaRtEmitMapHashOnto(acc: unknown): unknown {
     label("rt_vh_pair"),
     cmpRi(6n, 0n),
     jcc("le", "rt_vh_dlim"),
+    movRi(8n, 1n),
+    call("rt_vh_take"),
+    testRr(8n, 8n),
+    jcc("e", "rt_vh_dlim"),
     subRi(6n, 1n),
     push(7n),
     push(6n),
@@ -6722,6 +6774,15 @@ export function xaRtEmitMapHashOnto(acc: unknown): unknown {
     jcc("ne", "rt_vh_tag5_identity"),
     cmpRi(6n, 0n),
     jcc("le", "rt_vh_dlim"),
+    movRm(8n, 7n, 3n),
+    cmpRi(8n, 32n),
+    jcc("be", "rt_vh_vtk"),
+    movRi(8n, 32n),
+    label("rt_vh_vtk"),
+    addRi(8n, 1n),
+    call("rt_vh_take"),
+    testRr(8n, 8n),
+    jcc("e", "rt_vh_dlim"),
     subRi(6n, 1n),
     movRm(9n, 7n, 3n),
     xaRtEmitFnvInitR11Onto,
@@ -6765,6 +6826,8 @@ export function xaRtEmitMapHashOnto(acc: unknown): unknown {
     label("rt_vh_slice"),
     movRm(9n, 7n, 19n),
     xaRtEmitVhChargeOnto("rt_vh_slfok"),
+    movRm(8n, 7n, 19n),
+    xaRtEmitVhTakeLenOnto(9n, "rt_vh_slbok"),
     movRrip(11n, "rt_hash_seed"),
     movRm(9n, 7n, 19n),
     movRm(1n, 7n, 11n),
@@ -6783,6 +6846,10 @@ export function xaRtEmitMapHashOnto(acc: unknown): unknown {
     label("rt_vh_map"),
     cmpRi(6n, 0n),
     jcc("le", "rt_vh_dlim"),
+    movRi(8n, 1n),
+    call("rt_vh_take"),
+    testRr(8n, 8n),
+    jcc("e", "rt_vh_dlim"),
     subRi(6n, 1n),
     movRm(0n, 7n, 3n),
     movRi(8n, 1099511628211n),
@@ -6793,11 +6860,25 @@ export function xaRtEmitMapHashOnto(acc: unknown): unknown {
     cmpRi(7n, 7n),
     jcc("e", "rt_vh_ret"),
     movRr(2n, 0n),
+    push(0n),
+    call("rt_hnode_hash_acc"),
+    pop(2n),
+    movRgs(8n, 63416n),
+    cmpRi(8n, 0n),
+    jcc("ge", "rt_vh_ret"),
+    movRr(0n, 2n),
+    ret(),
     label("rt_hnode_hash_acc"),
     movRm(8n, 7n, -5n),
     shrRi(8n, 8n),
     subRi(8n, 16n),
     shrRi(8n, 3n),
+    push(8n),
+    addRi(8n, 1n),
+    call("rt_vh_take"),
+    testRr(8n, 8n),
+    pop(8n),
+    jcc("e", "rt_vhm_done"),
     movRi(9n, 0n),
     label("rt_vhm_loop"),
     call("rt_sandbox_tick"),
@@ -6853,6 +6934,7 @@ export function xaRtEmitMapHashOnto(acc: unknown): unknown {
     label("rt_vhm_done"),
     movRr(0n, 2n),
     ret(),
+    xaRtEmitVhTakeOnto,
     xaRtEmitValHashExtraOnto
   );
 }
@@ -6907,6 +6989,18 @@ export function xaRtEmitVhRawsStructOnto(lbl: unknown, elem_fn: unknown, acc: un
     label(lbl),
     cmpRi(6n, 0n),
     jcc("le", "rt_vh_dlim"),
+    movRm(8n, 7n, -5n),
+    shrRi(8n, 8n),
+    subRi(8n, 8n),
+    shrRi(8n, 3n),
+    cmpRi(8n, 32n),
+    jcc("be", (lbl + "_tk")),
+    movRi(8n, 32n),
+    label((lbl + "_tk")),
+    addRi(8n, 1n),
+    call("rt_vh_take"),
+    testRr(8n, 8n),
+    jcc("e", "rt_vh_dlim"),
     subRi(6n, 1n),
     movRm(9n, 7n, -5n),
     shrRi(9n, 8n),
@@ -7056,6 +7150,9 @@ export function xaRtEmitMapHelpersOnto(acc: unknown): unknown {
     acc,
     label("rt_err_not_map"),
     leaRip(7n, "rt_msg_not_map"),
+    jmp("rt_fatal"),
+    label("rt_err_not_slice"),
+    leaRip(7n, "rt_msg_not_slice"),
     jmp("rt_fatal"),
     label("rt_hnode_finish"),
     movRgs(8n, 16n),
@@ -9691,11 +9788,11 @@ export function xaRtEmitSliceCoreOnto(acc: unknown): unknown {
     movRr(0n, 7n),
     andRi(0n, 7n),
     cmpRi(0n, 5n),
-    jcc("ne", "rt_prim_oob"),
+    jcc("ne", "rt_err_not_slice"),
     movRm(0n, 7n, -5n),
     andRi(0n, 248n),
     cmpRi(0n, 200n),
-    jcc("ne", "rt_prim_oob"),
+    jcc("ne", "rt_err_not_slice"),
     movRm(0n, 7n, 19n),
     shlRi(0n, 3n),
     ret(),
@@ -9703,11 +9800,11 @@ export function xaRtEmitSliceCoreOnto(acc: unknown): unknown {
     movRr(0n, 7n),
     andRi(0n, 7n),
     cmpRi(0n, 5n),
-    jcc("ne", "rt_prim_oob"),
+    jcc("ne", "rt_err_not_slice"),
     movRm(0n, 7n, -5n),
     andRi(0n, 248n),
     cmpRi(0n, 200n),
-    jcc("ne", "rt_prim_oob"),
+    jcc("ne", "rt_err_not_slice"),
     testRi(6n, 7n),
     jcc("ne", "rt_prim_oob"),
     sarRi(6n, 3n),
@@ -9738,11 +9835,11 @@ export function xaRtEmitSliceConvEqOnto(acc: unknown): unknown {
     movRr(0n, 7n),
     andRi(0n, 7n),
     cmpRi(0n, 5n),
-    jcc("ne", "rt_prim_oob"),
+    jcc("ne", "rt_err_not_slice"),
     movRm(0n, 7n, -5n),
     andRi(0n, 248n),
     cmpRi(0n, 200n),
-    jcc("ne", "rt_prim_oob"),
+    jcc("ne", "rt_err_not_slice"),
     movRm(1n, 7n, 19n),
     cmpRi(1n, 0n),
     jcc("ne", "rt_sl2s_chk1"),
@@ -9789,11 +9886,11 @@ export function xaRtEmitSliceConvEqOnto(acc: unknown): unknown {
     movRr(0n, 7n),
     andRi(0n, 7n),
     cmpRi(0n, 5n),
-    jcc("ne", "rt_prim_oob"),
+    jcc("ne", "rt_err_not_slice"),
     movRm(0n, 7n, -5n),
     andRi(0n, 248n),
     cmpRi(0n, 200n),
-    jcc("ne", "rt_prim_oob"),
+    jcc("ne", "rt_err_not_slice"),
     movRm(8n, 7n, 3n),
     movRm(9n, 7n, 11n),
     movRm(6n, 7n, 19n),
@@ -12496,7 +12593,7 @@ export function xaRtDefJitBcCat(name: unknown, ...sfxs: readonly unknown[]): unk
 
 /** Returns the core non-builtin runtime, allocator, GC, sandbox, error-stub, stdlib, and FBIP symbols exported to JIT code. */
 export function xaRtJitSymsCore(): unknown {
-  return xaRtJitSymList("xa_bss_base", "rt_val_t", "rt_val_empty_str", "rt_val_empty_map", "rt_alloc", "rt_cons_slow", "rt_alloc_cell", "rt_sandbox_fuel_err", "rt_sandbox_mem_err", "rt_sandbox_tick", "rt_sb_stack_err", "rt_sandbox_stack_err", "rt_sb_cap_err", "rt_sb_chk_cap", "rt_cell_set", "rt_rem_slot", "rt_memcpy_fast", "rt_alloc_clo", "rt_call_clo", "rt_tail_guard", "rt_tail_guard_chk", "rt_unwind_return", "rt_intern_buf", "rt_cstr_to_num", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_equal_bool", "rt_str_append2", "rt_parse_lisp", "rt_parse_lisp_val", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_i64_to_val", "rt_f64_box_slow", "rt_map_get_str_range", "rt_str_range_eq", "rt_str_range_to_sym", "rt_b_write_elf_raw", "rt_clo_write_elf_raw", "rt_err_type", _range("rt_err_i64_r", 0n, 7n), "rt_err_i64raw_ovf", _range("rt_err_i64_r", 8n, 15n), "rt_bytes_notstr", "rt_ux_notnum", "rt_str_range_to_str", "rt_slice_chk", "rt_err_unbound", "rt_err_not_num", "rt_prim_oob", "rt_err_arity", "rt_err_catch_depth", "rt_err_arena_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_f64_xmm0_to_int", "rt_f64_to_str_raw", "rt_b_print_err", "rt_clo_print_err", "rt_b_xa_try", "rt_clo_xa_try", "xfn___xa_parse_lisp", "xfn___xa_format_sexp", "xfn___xa_format_program", "xfn___xa_sort_keys", "xfn___xa_f64_parse", "rt_has_avx2_fma", "rt_has_sha_ni", "rt_pool_run_avx2", "rt_b_f64_vec_set", "rt_clo_f64_vec_set", "rt_fbip_i64_vec_set", "rt_fbip_vec_set", "rt_fbip_f64_vec_set", "rt_fbip_f32_vec_set", "rt_fbip_i32_vec_set", "rt_fbip_u8_vec_set", "rt_fbip_f64_vec_axpy", "rt_fbip_map_put", "rt_fbip_reverse", "rt_b_bytes_find_byte_raw");
+  return xaRtJitSymList("xa_bss_base", "rt_val_t", "rt_val_empty_str", "rt_val_empty_map", "rt_alloc", "rt_cons_slow", "rt_alloc_cell", "rt_sandbox_fuel_err", "rt_sandbox_mem_err", "rt_sandbox_tick", "rt_sb_stack_err", "rt_sandbox_stack_err", "rt_sb_cap_err", "rt_sb_chk_cap", "rt_cell_set", "rt_rem_slot", "rt_memcpy_fast", "rt_alloc_clo", "rt_call_clo", "rt_tail_guard", "rt_tail_guard_chk", "rt_unwind_return", "rt_intern_buf", "rt_cstr_to_num", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_equal_bool", "rt_str_append2", "rt_parse_lisp", "rt_parse_lisp_val", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_i64_to_val", "rt_f64_box_slow", "rt_map_get_str_range", "rt_str_range_eq", "rt_str_range_to_sym", "rt_b_write_elf_raw", "rt_clo_write_elf_raw", "rt_err_type", _range("rt_err_i64_r", 0n, 7n), "rt_err_i64raw_ovf", _range("rt_err_i64_r", 8n, 15n), "rt_bytes_notstr", "rt_ux_notnum", "rt_str_range_to_str", "rt_slice_chk", "rt_err_unbound", "rt_err_not_num", "rt_prim_oob", "rt_err_not_slice", "rt_err_arity", "rt_err_catch_depth", "rt_err_arena_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_f64_xmm0_to_int", "rt_f64_to_str_raw", "rt_b_print_err", "rt_clo_print_err", "rt_b_xa_try", "rt_clo_xa_try", "xfn___xa_parse_lisp", "xfn___xa_format_sexp", "xfn___xa_format_program", "xfn___xa_sort_keys", "xfn___xa_f64_parse", "rt_has_avx2_fma", "rt_has_sha_ni", "rt_pool_run_avx2", "rt_b_f64_vec_set", "rt_clo_f64_vec_set", "rt_fbip_i64_vec_set", "rt_fbip_vec_set", "rt_fbip_f64_vec_set", "rt_fbip_f32_vec_set", "rt_fbip_i32_vec_set", "rt_fbip_u8_vec_set", "rt_fbip_f64_vec_axpy", "rt_fbip_map_put", "rt_fbip_reverse", "rt_b_bytes_find_byte_raw");
 }
 
 xaRtDefJitBcGroup(xaRtJitSymsB1, xaRtJitSymsC1, "cons", "car", "cdr", "cadr", "cddr", "caar", "cdar", "list", "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "eq", "equal", "append", "reverse", "length", "nth", "elt", "assoc", "member", "add", "sub", _c("mul"));
@@ -14883,6 +14980,7 @@ export function xaRtEmitRtfixDataAOnto(acc: unknown): unknown {
     ),
     xaRtDataCstr("rt_efs_strbig", "String length limit exceeded (limit 67108864 bytes)\n"),
     xaRtDataCstr("rt_efs_aplist", "apply expects a proper list as its last argument, got "),
+    xaRtDataCstr("rt_efs_spawnl", "spawn: expected proper list, got "),
     xaRtDataCstr("rt_efs_append", "append expects lists, got "),
     xaRtDataCstr("rt_efs_sapp", "string-append expects strings, got "),
     xaRtDataCstr("rt_efs_arpfx", "Arity mismatch: "),

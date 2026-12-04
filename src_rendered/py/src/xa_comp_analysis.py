@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1891 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1922 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2759,28 +2759,441 @@ def xa_contract_result_names(n, idx, acc):
     else:
         return xa_contract_result_names(n, al_wrap((idx + 1)), cons((sym("result") if al_num_eq(idx, 0) else string_to_symbol(("__xa_cr" + str(idx)))), acc))
 
-# Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
-def xa_wrap_contracts_mv(fname, reqs, enss, decs, body, retcnt):
+# Emits a persistent vector update through the builtin closure, never the FBIP updater.
+# The predicate and nonempty guard make the same-element update total on valid input.
+def xa_cc_copy_vec(v, base):
+    pred = string_to_symbol(("__xa_b_" + (base + "p")))
+    lenop = string_to_symbol(("__xa_b_" + (base + "-len")))
+    refop = string_to_symbol(("__xa_b_" + (base + "-ref")))
+    setop = string_to_symbol(("__xa_b_" + (base + "-set")))
+    idx = ([sym("if"), [sym("__xa_b_fx>"), [lenop, v], 1], 1, 0] if al_equal(base, "vec") else 0)
+    return [
+        sym("if"),
+        [sym("and"), [pred, v], [sym("__xa_b_fx>"), [lenop, v], 0]],
+        [sym("__xa_b_funcall"), setop, v, idx, [refop, v, idx]],
+        v
+    ]
+
+# Copy the body input, leaving the original handle in scope for `ensures`. Persistent insertion and
+# deletion of a fresh identity key give the body a new HAMT header; its older shared nodes are not FBIP-owned.
+def xa_cc_copy_map(v):
+    key = sym("__xa_cc_key")
+    return [
+        sym("if"),
+        [sym("__xa_b_mapp"), v],
+        [
+            sym("let"),
+            [[key, [sym("lambda"), None, None]]],
+            [sym("__xa_b_map-del"), [sym("__xa_b_funcall"), sym("__xa_b_map-put"), v, key, None], key]
+        ],
+        v
+    ]
+
+# Recognizes a contract snapshot wrapper tag `(cc-copy <param-sym>)` carrying the original parameter symbol.
+def xa_cc_copy_tag_p(tag):
+    return (
+        pairp(tag) and
+        (al_eq(head(tag), sym("cc-copy")) and (pairp(tail(tag)) and symbolp(nth(1, tag))))
+    )
+
+# Tests whether parameter name `s` is already in a small provenance list `xs`.
+def xa_cc_str_mem_p(s, xs):
+    if (xs is None):
+        return None
+    elif al_equal(s, head(xs)):
+        return True
+    else:
+        return xa_cc_str_mem_p(s, tail(xs))
+
+# Unions two parameter-provenance string lists without duplicates.
+def xa_cc_pset_union(a, b):
+    if (a is None):
+        return b
+    elif (b is None):
+        return a
+    elif al_truthy(xa_cc_str_mem_p(head(a), b)):
+        return xa_cc_pset_union(tail(a), b)
+    else:
+        return xa_cc_pset_union(tail(a), cons(head(a), b))
+
+# Marks every parameter name in provenance list `ps` as potentially mutated in AVL set `mut`.
+def xa_cc_mut_mark(ps, mut):
+    if (ps is None):
+        return mut
+    else:
+        return xa_cc_mut_mark(tail(ps), xa_avl_put(head(ps), True, mut))
+
+# Initializes provenance env mapping each `!T` parameter name to `(name)` and non-unique params to `nil`.
+def xa_cc_mut_init_env(params, pu, env):
+    if (params is None):
+        return env
+    else:
+        nm = str(head(params))
+        u = (head(pu) if pairp(pu) else None)
+        rpu = (tail(pu) if pairp(pu) else None)
+        return xa_cc_mut_init_env(tail(params), rpu, xa_avl_put(nm, ([nm] if al_truthy(u) else None), env))
+
+# Shadows a list of local binder symbols in provenance `env` by mapping each to `nil`.
+def xa_cc_mut_shadow_syms(syms, env):
+    if (syms is None):
+        return env
+    else:
+        return xa_cc_mut_shadow_syms(tail(syms), xa_avl_put(str(head(syms)), None, env))
+
+# Marks parameter provenances for every argument passed to a callee's `!T` parameter slot.
+def xa_cc_mut_mark_call(pvals, pu, mut):
+    if ((pvals is None) or (pu is None)):
+        return mut
+    else:
+        mut1 = (xa_cc_mut_mark(head(pvals), mut) if al_truthy(head(pu)) else mut)
+        return xa_cc_mut_mark_call(tail(pvals), tail(pu), mut1)
+
+# Evaluates a sequence of forms in the contract mutation-provenance scan, forwarding only the final provenance.
+def xa_cc_mut_seq(forms, env, mut, kstk, state):
+    if (forms is None):
+        return xa_cc_mut_cont(None, mut, kstk, state)
+    elif (tail(forms) is None):
+        return xa_cc_mut_eval(head(forms), env, mut, kstk, state)
+    else:
+        return xa_cc_mut_eval(head(forms), env, mut, cons([sym("seq"), tail(forms), env], kstk), state)
+
+# Starts parallel `let` provenance evaluation, binding all evaluated RHS provenances before scanning `body`.
+def xa_cc_mut_eval_let(bnds, body, oenv, cenv, mut, kstk, state):
+    if (bnds is None):
+        return xa_cc_mut_seq(body, cenv, mut, kstk, state)
+    else:
+        b0 = head(bnds)
+        if ((pairp(b0) is None) or (pairp(tail(b0)) is None)):
+            return xa_cc_mut_eval_let(tail(bnds), body, oenv, cenv, mut, kstk, state)
+        else:
+            return xa_cc_mut_eval(nth(1, b0), oenv, mut, cons([sym("let-bnd"), str(xa_mac_bnd_var(b0)), tail(bnds), body, oenv, cenv], kstk), state)
+
+# Starts sequential `let*` provenance evaluation, extending `cenv` after each binding RHS.
+def xa_cc_mut_eval_letstar(bnds, body, cenv, mut, kstk, state):
+    if (bnds is None):
+        return xa_cc_mut_seq(body, cenv, mut, kstk, state)
+    else:
+        b0 = head(bnds)
+        if ((pairp(b0) is None) or (pairp(tail(b0)) is None)):
+            return xa_cc_mut_eval_letstar(tail(bnds), body, cenv, mut, kstk, state)
+        else:
+            return xa_cc_mut_eval(nth(1, b0), cenv, mut, cons([sym("letstar-bnd"), str(xa_mac_bnd_var(b0)), tail(bnds), body, cenv], kstk), state)
+
+# Evaluates `cond` clauses in the mutation-provenance scan, unioning all arm provenances.
+def xa_cc_mut_eval_cond(cls, env, acc, mut, kstk, state):
+    if (cls is None):
+        return xa_cc_mut_cont(acc, mut, kstk, state)
+    else:
+        cl = head(cls)
+        if (pairp(cl) is None):
+            return xa_cc_mut_eval_cond(tail(cls), env, acc, mut, kstk, state)
+        else:
+            return xa_cc_mut_eval(head(cl), env, mut, cons([sym("cond-tst"), cl, tail(cls), env, acc], kstk), state)
+
+# Evaluates `case` clauses in the mutation-provenance scan, unioning all arm provenances.
+def xa_cc_mut_eval_case(cls, env, acc, mut, kstk, state):
+    if (cls is None):
+        return xa_cc_mut_cont(acc, mut, kstk, state)
+    else:
+        cl = head(cls)
+        if ((pairp(cl) is None) or (pairp(tail(cl)) is None)):
+            return xa_cc_mut_eval_case(tail(cls), env, acc, mut, kstk, state)
+        else:
+            return xa_cc_mut_seq(tail(cl), env, mut, cons([sym("case-cl"), tail(cls), env, acc], kstk), state)
+
+# Evaluates `or` operands left-to-right in the mutation-provenance scan, unioning their provenances.
+def xa_cc_mut_eval_or(args, env, acc, mut, kstk, state):
+    if (args is None):
+        return xa_cc_mut_cont(acc, mut, kstk, state)
+    else:
+        return xa_cc_mut_eval(head(args), env, mut, cons([sym("or-arg"), tail(args), env, acc], kstk), state)
+
+# Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated.
+def xa_cc_mut_finish_call(hn, pvals, env, mut, kstk, state):
+    is_bi = xa_bi_alias_p(hn)
+    bhn = (xa_bi_name(hn) if al_truthy(is_bi) else hn)
+    funs = nth(0, state)
+    if ((is_bi is None) and (not (xa_sb_has_p(hn, env) is None))):
+        return xa_cc_mut_cont(None, mut, kstk, state)
+    else:
+        frec = (
+            None
+            if al_truthy(is_bi)
+            else (
+                lambda fh0:
+                    (xa_sb_get_val(string_downcase(hn), funs) if (fh0 is None) else fh0)
+            )(xa_sb_get_val(hn, funs))
+        )
+        if (not (frec is None)):
+            utbl = nth(1, state)
+            uhit = xa_uq_utbl_get(hn, utbl)
+            pu = (None if ((uhit is None) or (tail(uhit) is None)) else head(tail(uhit)))
+            mut1 = xa_cc_mut_mark_call(pvals, pu, mut)
+            return xa_cc_mut_cont(None, mut1, kstk, state)
+        else:
+            tidx = xa_uq_upd_target_idx(bhn, xa_list_len(pvals))
+            if (tidx >= 0):
+                tp = nth(tidx, pvals)
+                return xa_cc_mut_cont(tp, xa_cc_mut_mark(tp, mut), kstk, state)
+            else:
+                return xa_cc_mut_cont(None, mut, kstk, state)
+
+# Explicit-stack provenance evaluator tracking which `!T` parameters reach an FBIP updater or `!T` callee slot.
+def xa_cc_mut_eval(expr, env, mut, kstk, state):
+    if ((expr is None) or numberp(expr) or stringp(expr) or al_eq(expr, True)):
+        return xa_cc_mut_cont(None, mut, kstk, state)
+    elif symbolp(expr):
+        return xa_cc_mut_cont(xa_sb_get_val(str(expr), env), mut, kstk, state)
+    elif (pairp(expr) is None):
+        return xa_cc_mut_cont(None, mut, kstk, state)
+    else:
+        hd = head(expr)
+        args = tail(expr)
+        if (symbolp(hd) is None):
+            return xa_cc_mut_seq(expr, env, mut, cons([sym("discard-nil")], kstk), state)
+        else:
+            hn = str(hd)
+            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit") or al_equal(hn, "function")):
+                return xa_cc_mut_cont(None, mut, kstk, state)
+            elif al_equal(hn, "__xa_uniq"):
+                if pairp(tail(args)):
+                    return xa_cc_mut_eval(nth(1, args), env, mut, kstk, state)
+                else:
+                    return xa_cc_mut_cont(None, mut, kstk, state)
+            elif (al_equal(hn, "progn") or al_equal(hn, "with-arena") or al_equal(hn, "and")):
+                return xa_cc_mut_seq(args, env, mut, kstk, state)
+            elif al_equal(hn, "or"):
+                return xa_cc_mut_eval_or(args, env, None, mut, kstk, state)
+            elif al_equal(hn, "let"):
+                if ((pairp(args) is None) or (pairp(tail(args)) is None)):
+                    return xa_cc_mut_cont(None, mut, kstk, state)
+                else:
+                    return xa_cc_mut_eval_let(head(args), tail(args), env, env, mut, kstk, state)
+            elif al_equal(hn, "let*"):
+                if ((pairp(args) is None) or (pairp(tail(args)) is None)):
+                    return xa_cc_mut_cont(None, mut, kstk, state)
+                else:
+                    return xa_cc_mut_eval_letstar(head(args), tail(args), env, mut, kstk, state)
+            elif al_equal(hn, "mv-let"):
+                if ((pairp(args) is None) or (pairp(tail(args)) is None) or (pairp(tail(tail(args))) is None)):
+                    return xa_cc_mut_cont(None, mut, kstk, state)
+                else:
+                    return xa_cc_mut_eval(nth(1, args), env, mut, cons([sym("mvlet"), head(args), tail(tail(args)), env], kstk), state)
+            elif al_equal(hn, "lambda"):
+                if (pairp(args) is None):
+                    return xa_cc_mut_cont(None, mut, kstk, state)
+                else:
+                    lenv = xa_cc_mut_shadow_syms(xa_param_names_list(head(args), None), env)
+                    return xa_cc_mut_seq(tail(args), lenv, mut, cons([sym("discard-nil")], kstk), state)
+            elif al_equal(hn, "__xa_while"):
+                return xa_cc_mut_seq(args, env, mut, cons([sym("discard-nil")], kstk), state)
+            elif al_equal(hn, "__xa_setq"):
+                if pairp(tail(args)):
+                    return xa_cc_mut_eval(nth(1, args), env, mut, kstk, state)
+                else:
+                    return xa_cc_mut_cont(None, mut, kstk, state)
+            elif al_equal(hn, "if"):
+                argc = xa_list_len(args)
+                if ((argc < 2) or (argc > 3)):
+                    return xa_cc_mut_seq(args, env, mut, cons([sym("discard-nil")], kstk), state)
+                else:
+                    return xa_cc_mut_eval(head(args), env, mut, cons(
+                        [sym("if-thn"), nth(1, args), (nth(2, args) if al_equal(argc, 3) else None), al_equal(argc, 3), env],
+                        kstk
+                    ), state)
+            elif al_equal(hn, "cond"):
+                return xa_cc_mut_eval_cond(args, env, None, mut, kstk, state)
+            elif al_equal(hn, "case"):
+                if (pairp(args) is None):
+                    return xa_cc_mut_cont(None, mut, kstk, state)
+                else:
+                    return xa_cc_mut_eval(head(args), env, mut, cons([sym("case-key"), tail(args), env], kstk), state)
+            elif (al_equal(hn, "catch-return") or
+                al_equal(hn, "return-val") or
+                al_equal(hn, "values") or
+                al_equal(hn, "__xa_par_run") or
+                al_equal(hn, "__xa_future") or
+                al_equal(hn, "__xa_par_vec") or
+                al_equal(hn, "__xa_par_ref")):
+                return xa_cc_mut_seq(args, env, mut, cons([sym("discard-nil")], kstk), state)
+            elif (args is None):
+                return xa_cc_mut_finish_call(hn, None, env, mut, kstk, state)
+            else:
+                return xa_cc_mut_eval(head(args), env, mut, cons([sym("call-arg"), hn, None, tail(args), env], kstk), state)
+
+# Continuation machine for `xa-cc-mut-eval`, returning `(provenance . mutated-param-set)` when `kstk` empties.
+def xa_cc_mut_cont(pval, mut, kstk, state):
+    if (kstk is None):
+        return cons(pval, mut)
+    else:
+        fr = head(kstk)
+        rem = tail(kstk)
+        kind = head(fr)
+        if al_eq(kind, sym("seq")):
+            return xa_cc_mut_seq(nth(1, fr), nth(2, fr), mut, rem, state)
+        elif al_eq(kind, sym("discard-nil")):
+            return xa_cc_mut_cont(None, mut, rem, state)
+        elif al_eq(kind, sym("let-bnd")):
+            nenv = xa_avl_put(nth(1, fr), pval, nth(5, fr))
+            return xa_cc_mut_eval_let(nth(2, fr), nth(3, fr), nth(4, fr), nenv, mut, rem, state)
+        elif al_eq(kind, sym("letstar-bnd")):
+            nenv = xa_avl_put(nth(1, fr), pval, nth(4, fr))
+            return xa_cc_mut_eval_letstar(nth(2, fr), nth(3, fr), nenv, mut, rem, state)
+        elif al_eq(kind, sym("mvlet")):
+            nenv = xa_cc_mut_shadow_syms(nth(1, fr), nth(3, fr))
+            return xa_cc_mut_seq(nth(2, fr), nenv, mut, rem, state)
+        elif al_eq(kind, sym("if-thn")):
+            return xa_cc_mut_eval(nth(1, fr), nth(4, fr), mut, cons([sym("if-els"), nth(2, fr), nth(3, fr), nth(4, fr)], rem), state)
+        elif al_eq(kind, sym("if-els")):
+            if al_truthy(nth(2, fr)):
+                return xa_cc_mut_eval(nth(1, fr), nth(3, fr), mut, cons([sym("if-done"), pval], rem), state)
+            else:
+                return xa_cc_mut_cont(pval, mut, rem, state)
+        elif al_eq(kind, sym("if-done")):
+            return xa_cc_mut_cont(xa_cc_pset_union(nth(1, fr), pval), mut, rem, state)
+        elif al_eq(kind, sym("cond-tst")):
+            cl = nth(1, fr)
+            if pairp(tail(cl)):
+                return xa_cc_mut_seq(tail(cl), nth(3, fr), mut, cons([sym("cond-arm"), nth(2, fr), nth(3, fr), nth(4, fr)], rem), state)
+            else:
+                return xa_cc_mut_eval_cond(nth(2, fr), nth(3, fr), xa_cc_pset_union(nth(4, fr), pval), mut, rem, state)
+        elif al_eq(kind, sym("cond-arm")):
+            return xa_cc_mut_eval_cond(nth(1, fr), nth(2, fr), xa_cc_pset_union(nth(3, fr), pval), mut, rem, state)
+        elif al_eq(kind, sym("case-key")):
+            return xa_cc_mut_eval_case(nth(1, fr), nth(2, fr), None, mut, rem, state)
+        elif al_eq(kind, sym("case-cl")):
+            return xa_cc_mut_eval_case(nth(1, fr), nth(2, fr), xa_cc_pset_union(nth(3, fr), pval), mut, rem, state)
+        elif al_eq(kind, sym("or-arg")):
+            return xa_cc_mut_eval_or(nth(1, fr), nth(2, fr), xa_cc_pset_union(nth(3, fr), pval), mut, rem, state)
+        else:
+            ndone = cons(pval, nth(2, fr))
+            todo = nth(3, fr)
+            env = nth(4, fr)
+            if (todo is None):
+                return xa_cc_mut_finish_call(nth(1, fr), reverse(ndone), env, mut, rem, state)
+            else:
+                return xa_cc_mut_eval(head(todo), env, mut, cons([sym("call-arg"), nth(1, fr), ndone, tail(todo), env], rem), state)
+
+# Checks whether any unique parameter appearing free in `ensures` was consumed in the body.
+def xa_cc_any_consumed_free_p(params, pu, dead, free, uid):
+    if ((params is None) or (pu is None)):
+        return None
+    elif (al_truthy(head(pu)) and
+        al_truthy(xa_uq_dead_has_p(uid, dead)) and
+        al_truthy(xa_sb_has_p(str(head(params)), free))):
+        return True
+    else:
+        return xa_cc_any_consumed_free_p(tail(params), tail(pu), dead, free, al_wrap((uid + 1)))
+
+# Give the body a private input when it may mutate a handle, keeping the original alive for `ensures`.
+# Non-mutating moves only rebind ownership so pointer identity `(eq result p)` is preserved.
+def xa_cc_copy_bind(p, base, copy_p):
+    v = sym("__xa_cc_input")
+    borrow = [sym("__xa_uniq"), None, p, sym("cc-borrow")]
+    input = (
+        [
+            sym("let"),
+            [[v, borrow]],
+            (xa_cc_copy_map(v) if al_equal(base, "map") else xa_cc_copy_vec(v, base))
+        ]
+        if al_truthy(copy_p)
+        else borrow
+    )
+    return [p, [sym("__xa_uniq"), base, input, [sym("cc-copy"), p]]]
+
+# Rebind postcondition inputs as shared. Even an update in a predicate must not mutate the original
+# handle or any HAMT nodes the body retained from it.
+def xa_cc_shared_binds(copies, acc):
+    if (copies is None):
+        return reverse(acc)
+    else:
+        p = head(head(copies))
+        return xa_cc_shared_binds(tail(copies), cons([p, [sym("__xa_uniq"), None, p, sym("cc-borrow")]], acc))
+
+# Copies only array/map values that may be mutated in place; non-mutating moves and direct returns only rebind ownership.
+# Postconditions still see the entry value and run after the body, in their original order.
+def xa_cc_copy_binds_loop(params, pu, dead, val, free, mut, uid, acc):
+    if ((params is None) or (pu is None)):
+        return reverse(acc)
+    else:
+        p = head(params)
+        base = head(pu)
+        ps = str(p)
+        consumed = xa_uq_dead_has_p(uid, dead)
+        returned = (pairp(val) and (al_eq(head(val), sym("uvar")) and al_equal(uid, nth(2, val))))
+        copy_p = al_bool((not (xa_sb_has_p(ps, mut) is None)))
+        next = (
+            cons(xa_cc_copy_bind(p, base, copy_p), acc)
+            if (al_truthy(base) and
+                (al_truthy(consumed) or al_truthy(returned)) and
+                al_truthy(xa_sb_has_p(ps, free)))
+            else acc
+        )
+        return xa_cc_copy_binds_loop(tail(params), tail(pu), dead, val, free, mut, al_wrap((uid + 1)), next)
+
+# Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
+# potential in-place mutations in the body.
+def xa_cc_copy_binds(fname, params, pu, enss, body, results, state):
+    if (pu is None):
+        return None
+    else:
+        pset = xa_o2_uniq_param_names(params, pu, None)
+        bnd = xa_sym_set_add_list(results, None)
+        free = head(xa_free_vars_loop(xa_push_exprs_with(bnd, None, enss), pset, None, None))
+        if (xa_cc_any_free_p(params, pu, free) is None):
+            return None
+        else:
+            bp = xa_uq_bind_params(params, pu, None, 1)
+            env = [head(bp), 0, 0, 0]
+            r = xa_uq_eval_seq(body, env, cons(None, None), tail(bp), None, [nth(0, state), nth(1, state), nth(2, state), fname, nth(3, state)])
+            dead = nth(1, r)
+            mut = (
+                tail(xa_cc_mut_seq(body, xa_cc_mut_init_env(params, pu, None), None, None, state))
+                if al_truthy(xa_cc_any_consumed_free_p(params, pu, dead, free, 1))
+                else None
+            )
+            return xa_cc_copy_binds_loop(params, pu, dead, head(r), free, mut, 1, None)
+
+# Skip the ownership walk when no unique parameter appears free in a postcondition.
+def xa_cc_any_free_p(params, pu, free):
+    if ((params is None) or (pu is None)):
+        return None
+    elif (al_truthy(head(pu)) and al_truthy(xa_sb_has_p(str(head(params)), free))):
+        return True
+    else:
+        return xa_cc_any_free_p(tail(params), tail(pu), free)
+
+# Lower runtime checks without moving postcondition evaluation across the body, guards, or earlier clauses.
+def xa_wrap_contracts_mv_uq(fname, reqs, enss, decs, body, retcnt, copies, runiq):
     body1 = (
         body
         if (enss is None)
         else (
-            lambda bexpr:
+            lambda bexpr0:
                 (
                     lambda ncap:
                         (
                             lambda results:
                                 (
-                                    lambda ret_expr:
+                                    lambda input:
                                         (
-                                            lambda checks:
+                                            lambda bexpr:
                                                 (
-                                                    [[sym("let"), [[sym("result"), bexpr]], checks]]
-                                                    if (ncap <= 1)
-                                                    else [[sym("mv-let"), results, bexpr, checks]]
-                                                )
-                                        )(xa_wrap_ensures_loop(reverse(enss), fname, ret_expr))
-                                )((sym("result") if (ncap <= 1) else cons(sym("values"), results)))
+                                                    lambda ret_expr:
+                                                        (
+                                                            lambda checks0:
+                                                                (
+                                                                    lambda checks:
+                                                                        (
+                                                                            [[sym("let"), [[sym("result"), bexpr]], checks]]
+                                                                            if (ncap <= 1)
+                                                                            else [[sym("mv-let"), results, bexpr, checks]]
+                                                                        )
+                                                                )((checks0 if (copies is None) else [sym("let"), xa_cc_shared_binds(copies, None), checks0]))
+                                                        )(xa_wrap_ensures_loop(reverse(enss), fname, ret_expr))
+                                                )((sym("result") if (ncap <= 1) else cons(sym("values"), results)))
+                                        )(([sym("__xa_uniq"), runiq, input] if ((ncap <= 1) and (not (runiq is None))) else input))
+                                )((bexpr0 if (copies is None) else [sym("let"), copies, bexpr0]))
                         )((None if (ncap <= 1) else xa_contract_result_names(ncap, 0, None)))
                 )((8 if (retcnt > 8) else retcnt))
         )((head(body) if (tail(body) is None) else cons(sym("let"), cons(None, body))))
@@ -2799,9 +3212,13 @@ def xa_wrap_contracts_mv(fname, reqs, enss, decs, body, retcnt):
         inner2 = (head(body2) if (tail(body2) is None) else cons(sym("let"), cons(None, body2)))
         return [xa_wrap_requires_loop(reverse(reqs), fname, inner2)]
 
+# Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
+def xa_wrap_contracts_mv(fname, reqs, enss, decs, body, retcnt):
+    return xa_wrap_contracts_mv_uq(fname, reqs, enss, decs, body, retcnt, None, None)
+
 # Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
 def xa_wrap_contracts(fname, reqs, enss, decs, body):
-    return xa_wrap_contracts_mv(fname, reqs, enss, decs, body, 1)
+    return xa_wrap_contracts_mv_uq(fname, reqs, enss, decs, body, 1, None, None)
 
 # Checks whether any typed parameter default expression contains macro/sugar forms needing expansion.
 def xa_mac_params_need_p(ps):
@@ -3050,6 +3467,51 @@ def xa_chk_user_type_name(nm, pfx):
     else:
         return True
 
+# Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.
+def xa_mac_shad_bi_p(nm):
+    return xa_str_in(nm, "vec", "vecp", "vec-len", "vec-ref", "vec-set", "eq", "fx=", "numberp", ">=", "<", "error")
+
+# Marks a shadowed builtin name inside `stbl` so generated struct/ADT helpers emit its unshadowable `__xa_b_` alias.
+def xa_mac_mark_shad_bi(nm, stbl):
+    if ((not (nm is None)) and al_truthy(xa_mac_shad_bi_p(nm))):
+        return xa_avl_put(("__shad_bi:" + nm), True, stbl)
+    else:
+        return stbl
+
+# Records accessor and updater names that can shadow builtins in generated helpers.
+def xa_mac_mark_field_shad(owner, fields, isstruct, stbl):
+    if (pairp(fields) is None):
+        return stbl
+    else:
+        field = xa_mac_field_name(head(fields))
+        name = (string_downcase(str(field)) if symbolp(field) else None)
+        s1 = (stbl if (name is None) else xa_mac_mark_shad_bi((owner + ("-" + name)), stbl))
+        s2 = (
+            xa_mac_mark_shad_bi((owner + ("-with-" + name)), s1)
+            if (al_truthy(isstruct) and al_truthy(name))
+            else s1
+        )
+        return xa_mac_mark_field_shad(owner, tail(fields), isstruct, s2)
+
+# Records variant constructor, predicate and accessor names that shadow generated helper builtins.
+def xa_mac_mark_data_shad(vars, stbl):
+    if (pairp(vars) is None):
+        return stbl
+    else:
+        v = head(vars)
+        vs = (string_downcase(str(v)) if symbolp(v) else (string_downcase(str(head(v))) if (pairp(v) and symbolp(head(v))) else None))
+        s1 = xa_mac_mark_shad_bi(vs, stbl)
+        s2 = (s1 if (vs is None) else xa_mac_mark_shad_bi((vs + "-p"), s1))
+        s3 = (xa_mac_mark_field_shad(vs, tail(v), None, s2) if (al_truthy(vs) and pairp(v)) else s2)
+        return xa_mac_mark_data_shad(tail(vars), s3)
+
+# Returns the builtin symbol `nm`, or its unshadowable `__xa_b_<nm>` alias whenever user code shadows `nm`.
+def xa_mac_bi_sym(nm, stbl):
+    if (not (xa_sb_has_p(("__shad_bi:" + nm), stbl) is None)):
+        return string_to_symbol(("__xa_b_" + nm))
+    else:
+        return string_to_symbol(nm)
+
 # Pass 1 of type collection: registers struct/data headers, cross-module metas, and generic type params for
 # mutual recursion.
 def xa_mac_collect_hdrs(forms, stbl, alltp):
@@ -3089,7 +3551,15 @@ def xa_mac_collect_hdrs(forms, stbl, alltp):
                         st0 = xa_avl_put(("__data_base:" + str(base)), tname, stbl)
                         st1 = xa_avl_put(("__data_type:" + tname), [tname, base, None, ntparams, tparams, None], st0)
                         st2 = xa_avl_put(("__typ_decl:" + tname), [True, ntparams, tparams], st1)
-                        return xa_mac_collect_hdrs(tail(forms), st2, xa_str_list_to_avl(tparams, alltp))
+                        st3 = xa_mac_mark_data_shad(tail(tail(f)), st2)
+                        return xa_mac_collect_hdrs(tail(forms), st3, xa_str_list_to_avl(tparams, alltp))
+            elif (al_equal(hn, "def") or
+                al_equal(hn, "defun") or
+                al_equal(hn, "def-") or
+                al_equal(hn, "defun-local")):
+                fnm = (xa_def_hdr_name(nth(1, f)) if pairp(tail(f)) else None)
+                st1 = (stbl if (fnm is None) else xa_mac_mark_shad_bi(string_downcase(str(fnm)), stbl))
+                return xa_mac_collect_hdrs(tail(forms), st1, alltp)
             elif al_equal(hn, "__xa_struct_meta"):
                 nstr = nth(1, f)
                 ntparams = (nth(4, f) if (pairp(tail(tail(tail(tail(f))))) and numberp(nth(4, f))) else 0)
@@ -3130,7 +3600,8 @@ def xa_mac_collect_bodies(forms, stbl):
                 _chk = xa_mac_struct_ftypes_in(fields, stbl, tpset, None)
                 tag = string_to_symbol(("__struct_" + nstr))
                 nf = xa_list_len(fields)
-                return xa_mac_collect_bodies(tail(forms), xa_avl_put(nstr, cons(tag, nf), stbl))
+                st1 = xa_mac_mark_field_shad(nstr, fields, True, stbl)
+                return xa_mac_collect_bodies(tail(forms), xa_avl_put(nstr, cons(tag, nf), st1))
             elif al_equal(hn, "data"):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Data error")
                 tname = nth(0, hinfo)
@@ -3184,7 +3655,7 @@ def xa_mac_raw_i64_update_fields(i, count, updated, acc):
         return xa_mac_raw_i64_update_fields((i + 1), count, updated, cons((sym("nv") if al_equal(i, updated) else [sym("__xa_raw_i64_ref"), sym("v"), i]), acc))
 
 # Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed ops.
-def xa_mac_struct_field_fns(nstr, ptsym, fields, idx, accop, tag, nf, acc):
+def xa_mac_struct_field_fns(nstr, ptsym, fields, idx, accop, setop, tag, nf, acc):
     if (fields is None):
         return acc
     else:
@@ -3204,14 +3675,14 @@ def xa_mac_struct_field_fns(nstr, ptsym, fields, idx, accop, tag, nf, acc):
                 cons([sym("quote"), tag], xa_mac_raw_i64_update_fields(1, nf, idx, None))
             )
             if al_eq(accop, sym("__xa_raw_i64_ref"))
-            else [sym("vec-set"), sym("v"), idx, sym("nv")]
+            else [setop, sym("v"), idx, sym("nv")]
         )
         updfn = (
             [sym("defun"), updsym, [[sym("v"), ptsym], [sym("nv"), nth(1, sp)]], sym("->"), ptsym, upd_body]
             if al_truthy(hastyp)
             else [sym("defun"), updsym, [[sym("v"), ptsym], sym("nv")], sym("->"), ptsym, upd_body]
         )
-        return xa_mac_struct_field_fns(nstr, ptsym, tail(fields), (idx + 1), accop, tag, nf, cons(updfn, cons(accfn, acc)))
+        return xa_mac_struct_field_fns(nstr, ptsym, tail(fields), (idx + 1), accop, setop, tag, nf, cons(updfn, cons(accfn, acc)))
 
 # Expands `defstruct`/`struct` into `__xa_struct_meta`, constructor (raw-f64/raw-i64 when eligible),
 # predicate, and accessors.
@@ -3235,8 +3706,10 @@ def xa_mac_expand_defstruct(form, stbl, acc):
         if al_truthy(isf64raw)
         else (xa_typ_all_i64_fields_p(ftypes) if al_equal(ntparams, 0) else None)
     )
-    accop = (sym("__xa_raw_f64_ref") if al_truthy(isf64raw) else (sym("__xa_raw_i64_ref") if al_truthy(isi64raw) else sym("vec-ref")))
-    mkop = (sym("__xa_raw_f64_struct") if al_truthy(isf64raw) else (sym("__xa_raw_i64_struct") if al_truthy(isi64raw) else sym("vec")))
+    vrefop = xa_mac_bi_sym("vec-ref", stbl)
+    vsetop = xa_mac_bi_sym("vec-set", stbl)
+    accop = (sym("__xa_raw_f64_ref") if al_truthy(isf64raw) else (sym("__xa_raw_i64_ref") if al_truthy(isi64raw) else vrefop))
+    mkop = (sym("__xa_raw_f64_struct") if al_truthy(isf64raw) else (sym("__xa_raw_i64_struct") if al_truthy(isi64raw) else xa_mac_bi_sym("vec", stbl)))
     metafn = [sym("__xa_struct_meta"), nstr, nf, ftypes, ntparams, rawftypes, tparams]
     mp = xa_split_mod_prefix(nstr)
     mksym = string_to_symbol((head(mp) + ("make-" + tail(mp))))
@@ -3246,18 +3719,18 @@ def xa_mac_expand_defstruct(form, stbl, acc):
     mkfn = [sym("defun"), mksym, mkparams, sym("->"), ptsym, mkbody]
     predbody = [
         sym("and"),
-        [sym("vecp"), sym("v")],
+        [xa_mac_bi_sym("vecp", stbl), sym("v")],
         [
             sym("and"),
-            [sym("fx="), [sym("vec-len"), sym("v")], (nf + 1)],
-            [sym("eq"), [sym("vec-ref"), sym("v"), 0], [sym("quote"), tag]]
+            [xa_mac_bi_sym("fx=", stbl), [xa_mac_bi_sym("vec-len", stbl), sym("v")], (nf + 1)],
+            [xa_mac_bi_sym("eq", stbl), [vrefop, sym("v"), 0], [sym("quote"), tag]]
         ]
     ]
     predfn = [sym("defun"), predsym, [sym("v")], sym("->"), sym("bool"), predbody]
-    return xa_mac_struct_field_fns(nstr, ptsym, fields, 1, accop, tag, nf, cons(predfn, cons(mkfn, cons(metafn, acc))))
+    return xa_mac_struct_field_fns(nstr, ptsym, fields, 1, accop, vsetop, tag, nf, cons(predfn, cons(mkfn, cons(metafn, acc))))
 
 # Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant.
-def xa_mac_data_field_fns(vname, tsym, tagk, nf, fspecs, idx, tpset, acc):
+def xa_mac_data_field_fns(vname, tsym, tagk, nf, fspecs, idx, tpset, stbl, acc):
     if (fspecs is None):
         return acc
     else:
@@ -3279,29 +3752,30 @@ def xa_mac_data_field_fns(vname, tsym, tagk, nf, fspecs, idx, tpset, acc):
             if pairp(sp)
             else None
         )
+        vrefop = xa_mac_bi_sym("vec-ref", stbl)
         chk = [
             sym("if"),
             [
                 sym("and"),
-                [sym("vecp"), sym("x")],
+                [xa_mac_bi_sym("vecp", stbl), sym("x")],
                 [
                     sym("and"),
-                    [sym("fx="), [sym("vec-len"), sym("x")], (nf + 1)],
-                    [sym("eq"), [sym("vec-ref"), sym("x"), 0], tagk]
+                    [xa_mac_bi_sym("fx=", stbl), [xa_mac_bi_sym("vec-len", stbl), sym("x")], (nf + 1)],
+                    [xa_mac_bi_sym("eq", stbl), [vrefop, sym("x"), 0], tagk]
                 ]
             ],
-            [sym("vec-ref"), sym("x"), idx],
-            [sym("error"), ("ADT accessor tag mismatch: " + (vname + ("-" + fstr)))]
+            [vrefop, sym("x"), idx],
+            [sym("__xa_b_error"), ("ADT accessor tag mismatch: " + (vname + ("-" + fstr)))]
         ]
         accfn = (
             [sym("defun"), accsym, [[sym("x"), tsym]], sym("->"), rawt, chk]
             if al_truthy(hastyp)
             else [sym("defun"), accsym, [[sym("x"), tsym]], chk]
         )
-        return xa_mac_data_field_fns(vname, tsym, tagk, nf, tail(fspecs), (idx + 1), tpset, cons(accfn, acc))
+        return xa_mac_data_field_fns(vname, tsym, tagk, nf, tail(fspecs), (idx + 1), tpset, stbl, cons(accfn, acc))
 
 # Generates variant constructors, `<variant>-p` predicates, and field accessors for all variants of an ADT.
-def xa_mac_data_expand_vars(vars, tsym, base, idx, tpset, acc):
+def xa_mac_data_expand_vars(vars, tsym, base, idx, tpset, stbl, acc):
     if (vars is None):
         return acc
     else:
@@ -3314,25 +3788,32 @@ def xa_mac_data_expand_vars(vars, tsym, base, idx, tpset, acc):
         mkparams = xa_mac_struct_mk_params(fspecs, None)
         vsym = string_to_symbol(vname)
         vpredsym = string_to_symbol((vname + "-p"))
-        mkfn = [sym("defun"), vsym, mkparams, sym("->"), tsym, cons(sym("vec"), cons(tagk, fnames))]
+        mkfn = [
+            sym("defun"),
+            vsym,
+            mkparams,
+            sym("->"),
+            tsym,
+            cons(xa_mac_bi_sym("vec", stbl), cons(tagk, fnames))
+        ]
         vpredfn = [
             sym("defun"),
             vpredsym,
             [sym("x")],
             [
                 sym("if"),
-                [sym("vecp"), sym("x")],
+                [xa_mac_bi_sym("vecp", stbl), sym("x")],
                 [
                     sym("if"),
-                    [sym("fx="), [sym("vec-len"), sym("x")], (m + 1)],
-                    [sym("eq"), [sym("vec-ref"), sym("x"), 0], tagk],
+                    [xa_mac_bi_sym("fx=", stbl), [xa_mac_bi_sym("vec-len", stbl), sym("x")], (m + 1)],
+                    [xa_mac_bi_sym("eq", stbl), [xa_mac_bi_sym("vec-ref", stbl), sym("x"), 0], tagk],
                     None
                 ],
                 None
             ]
         ]
-        acc1 = xa_mac_data_field_fns(vname, tsym, tagk, m, fspecs, 1, tpset, cons(vpredfn, cons(mkfn, acc)))
-        return xa_mac_data_expand_vars(tail(vars), tsym, base, (idx + 1), tpset, acc1)
+        acc1 = xa_mac_data_field_fns(vname, tsym, tagk, m, fspecs, 1, tpset, stbl, cons(vpredfn, cons(mkfn, acc)))
+        return xa_mac_data_expand_vars(tail(vars), tsym, base, (idx + 1), tpset, stbl, acc1)
 
 # Expands a `data` ADT declaration into `__xa_data_meta`, tag-range predicate `<type>-p`, and all variant helpers.
 def xa_mac_expand_data(form, stbl, acc):
@@ -3351,23 +3832,29 @@ def xa_mac_expand_data(form, stbl, acc):
     tsym = hdr
     predsym = string_to_symbol((tname + "-p"))
     metafn = [sym("__xa_data_meta"), tname, base, vmeta, ntparams, tparams, rawvars]
+    geop = xa_mac_bi_sym(">=", stbl)
     predfn = [
         sym("defun"),
         predsym,
         [sym("x")],
         [
             sym("if"),
-            [sym("vecp"), sym("x")],
+            [xa_mac_bi_sym("vecp", stbl), sym("x")],
             [
                 sym("if"),
-                [sym(">="), [sym("vec-len"), sym("x")], 1],
+                [geop, [xa_mac_bi_sym("vec-len", stbl), sym("x")], 1],
                 [
                     sym("let"),
-                    [[sym("__dt"), [sym("vec-ref"), sym("x"), 0]]],
+                    [[sym("__dt"), [xa_mac_bi_sym("vec-ref", stbl), sym("x"), 0]]],
                     [
                         sym("if"),
-                        [sym("numberp"), sym("__dt")],
-                        [sym("if"), [sym(">="), sym("__dt"), base], [sym("<"), sym("__dt"), (base + nvars)], None],
+                        [xa_mac_bi_sym("numberp", stbl), sym("__dt")],
+                        [
+                            sym("if"),
+                            [geop, sym("__dt"), base],
+                            [xa_mac_bi_sym("<", stbl), sym("__dt"), (base + nvars)],
+                            None
+                        ],
                         None
                     ]
                 ],
@@ -3376,7 +3863,7 @@ def xa_mac_expand_data(form, stbl, acc):
             None
         ]
     ]
-    return xa_mac_data_expand_vars(tail(tail(form)), tsym, base, 0, tpset, cons(predfn, cons(metafn, acc)))
+    return xa_mac_data_expand_vars(tail(tail(form)), tsym, base, 0, tpset, stbl, cons(predfn, cons(metafn, acc)))
 
 # Wraps multiple forms in `progn`, returning `nil` or the single form directly when no wrapper is needed.
 def xa_mac_mk_progn(xs):
@@ -5516,7 +6003,7 @@ def xa_mac_recv_split_after(rws, pacc):
         else:
             return xa_mac_recv_split_after(tail(rws), cons(cl, pacc))
 
-# Emits the AST loop restoring skipped mailbox messages to the actor stash in original arrival order.
+# Emits the AST loop restoring skipped message envelopes to the actor stash in original arrival order.
 def xa_mac_recv_stash_expr(qsym, sksym):
     return [
         sym("progn"),
@@ -5532,10 +6019,15 @@ def xa_mac_recv_stash_expr(qsym, sksym):
         [sym("__xa_recv_stash_put"), qsym]
     ]
 
-# Wraps a `recv-match` `:when` guard so skipped, peeked, and remaining stashed messages are stored in
-# `TLS[65480]` in FIFO order before evaluating `rguard`, surviving `xa-try` and `catch-return` unwinds,
-# matching `sksym` prefix positions on nested `recv` and flagging `stlsym` if the guard consumes `mgsym`.
-def xa_mac_recv_guard_wrap(rguard, mgsym, qsym, sksym, stlsym, gid):
+# Wraps a `recv-match` `:when` guard: installs the skipped, peeked and remaining stash envelopes in `TLS[65480]` FIFO
+# order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity.
+def xa_mac_recv_guard_wrap(rguard, rsyms, gid):
+    mgsym = nth(0, rsyms)
+    qsym = nth(1, rsyms)
+    sksym = nth(2, rsyms)
+    stlsym = nth(5, rsyms)
+    q0oksym = nth(7, rsyms)
+    mesym = nth(9, rsyms)
     g0 = xa_mac_gensym(gid)
     accsym = head(g0)
     g1 = xa_mac_gensym(tail(g0))
@@ -5547,16 +6039,14 @@ def xa_mac_recv_guard_wrap(rguard, mgsym, qsym, sksym, stlsym, gid):
     g4 = xa_mac_gensym(tail(g3))
     postsym = head(g4)
     g5 = xa_mac_gensym(tail(g4))
-    presym = head(g5)
+    sfsym = head(g5)
     g6 = xa_mac_gensym(tail(g5))
     cursym = head(g6)
     g7 = xa_mac_gensym(tail(g6))
-    fndsym = head(g7)
-    g8 = xa_mac_gensym(tail(g7))
-    sfsym = head(g8)
+    nsksym = head(g7)
     build_saved = [
         sym("let"),
-        [[accsym, [sym("__xa_b_cons"), mgsym, qsym]], [tmpsym, sksym]],
+        [[accsym, [sym("__xa_b_cons"), mesym, qsym]], [tmpsym, sksym]],
         [
             sym("__xa_while"),
             [sym("__xa_b_pairp"), tmpsym],
@@ -5570,77 +6060,55 @@ def xa_mac_recv_guard_wrap(rguard, mgsym, qsym, sksym, stlsym, gid):
     ]
     reconcile = [
         sym("let"),
-        [
-            [sfsym, [sym("if"), [sym("__xa_b_null"), sksym], None, [sym("__xa_b_reverse"), sksym]]],
-            [presym, None],
-            [cursym, postsym],
-            [fndsym, None]
-        ],
+        [[sfsym, savedsym], [cursym, postsym], [nsksym, None]],
+        [sym("__xa_setq"), q0oksym, None],
         [
             sym("__xa_while"),
-            [sym("and"), [sym("__xa_b_not"), fndsym], [sym("__xa_b_pairp"), cursym]],
+            [
+                sym("and"),
+                [sym("__xa_b_pairp"), cursym],
+                [sym("__xa_b_not"), [sym("__xa_b_eq"), [sym("__xa_b_car"), sfsym], mesym]]
+            ],
             [
                 sym("if"),
-                [
-                    sym("and"),
-                    [sym("__xa_b_pairp"), sfsym],
-                    [sym("__xa_b_eq"), [sym("__xa_b_car"), cursym], [sym("__xa_b_car"), sfsym]]
-                ],
+                [sym("__xa_b_eq"), [sym("__xa_b_car"), cursym], [sym("__xa_b_car"), sfsym]],
                 [
                     sym("progn"),
-                    [sym("__xa_setq"), presym, [sym("__xa_b_cons"), [sym("__xa_b_car"), cursym], presym]],
+                    [sym("__xa_setq"), nsksym, [sym("__xa_b_cons"), [sym("__xa_b_car"), cursym], nsksym]],
                     [sym("__xa_setq"), cursym, [sym("__xa_b_cdr"), cursym]],
                     [sym("__xa_setq"), sfsym, [sym("__xa_b_cdr"), sfsym]]
                 ],
-                [
-                    sym("if"),
-                    [sym("__xa_b_pairp"), sfsym],
-                    [sym("__xa_setq"), sfsym, [sym("__xa_b_cdr"), sfsym]],
-                    [
-                        sym("if"),
-                        [sym("__xa_b_eq"), [sym("__xa_b_car"), cursym], mgsym],
-                        [
-                            sym("progn"),
-                            [sym("__xa_setq"), fndsym, True],
-                            [sym("__xa_setq"), cursym, [sym("__xa_b_cdr"), cursym]]
-                        ],
-                        [
-                            sym("progn"),
-                            [sym("__xa_setq"), presym, [sym("__xa_b_cons"), [sym("__xa_b_car"), cursym], presym]],
-                            [sym("__xa_setq"), cursym, [sym("__xa_b_cdr"), cursym]]
-                        ]
-                    ]
-                ]
+                [sym("__xa_setq"), sfsym, [sym("__xa_b_cdr"), sfsym]]
             ]
         ],
+        [sym("__xa_setq"), sksym, nsksym],
         [
             sym("if"),
-            fndsym,
-            [sym("progn"), [sym("__xa_setq"), sksym, presym], [sym("__xa_setq"), qsym, cursym]],
-            [
-                sym("progn"),
-                [sym("__xa_setq"), stlsym, True],
-                [sym("__xa_setq"), sksym, None],
-                [sym("__xa_setq"), qsym, postsym]
-            ]
+            [sym("and"), [sym("__xa_b_pairp"), cursym], [sym("__xa_b_eq"), [sym("__xa_b_car"), cursym], mesym]],
+            [sym("__xa_setq"), qsym, [sym("__xa_b_cdr"), cursym]],
+            [sym("progn"), [sym("__xa_setq"), stlsym, True], [sym("__xa_setq"), qsym, cursym]]
         ]
     ]
     wrapped = [
-        sym("let"),
-        [[savedsym, build_saved]],
-        [sym("__xa_recv_stash_put"), savedsym],
+        sym("progn"),
+        [sym("if"), mesym, None, [sym("__xa_setq"), mesym, [sym("__xa_b_cons"), mgsym, None]]],
         [
             sym("let"),
-            [[gvsym, rguard]],
+            [[savedsym, build_saved]],
+            [sym("__xa_recv_stash_put"), savedsym],
             [
                 sym("let"),
-                [[postsym, [sym("__xa_recv_stash_take")]]],
-                [sym("if"), [sym("__xa_b_eq"), postsym, savedsym], None, reconcile]
-            ],
-            gvsym
+                [[gvsym, rguard]],
+                [
+                    sym("let"),
+                    [[postsym, [sym("__xa_recv_stash_take")]]],
+                    [sym("if"), [sym("__xa_b_eq"), postsym, savedsym], None, reconcile]
+                ],
+                gvsym
+            ]
         ]
     ]
-    return cons(wrapped, tail(g8))
+    return cons(wrapped, tail(g7))
 
 # Checks whether any parsed `recv-match` pattern clause carries a `:when` guard.
 def xa_mac_recv_has_guard_p(pcls):
@@ -5651,8 +6119,9 @@ def xa_mac_recv_has_guard_p(pcls):
     else:
         return xa_mac_recv_has_guard_p(tail(pcls))
 
-# Compiles `recv-match` arms into pattern tests that restore skipped messages, store the result, and stop the loop.
-def xa_mac_recv_clauses_loop(rcls, mgsym, qsym, sksym, rssym, dnsym, stlsym, any_g, allow_adt, stbl, gid, acc):
+# Compiles `recv-match` arms into pattern tests that restore skipped message envelopes (reusing the untouched
+# incoming stash list when matching from the MPSC queue), store the result, and stop the loop.
+def xa_mac_recv_clauses_loop(rcls, rsyms, any_g, allow_adt, stbl, gid, acc):
     if (rcls is None):
         if (acc is None):
             return cons(None, gid)
@@ -5661,6 +6130,15 @@ def xa_mac_recv_clauses_loop(rcls, mgsym, qsym, sksym, rssym, dnsym, stlsym, any
         else:
             return cons(cons(sym("or"), acc), gid)
     else:
+        mgsym = nth(0, rsyms)
+        qsym = nth(1, rsyms)
+        sksym = nth(2, rsyms)
+        rssym = nth(3, rsyms)
+        dnsym = nth(4, rsyms)
+        stlsym = nth(5, rsyms)
+        q0sym = nth(6, rsyms)
+        q0oksym = nth(7, rsyms)
+        fromqsym = nth(8, rsyms)
         cl = head(rcls)
         hdr = head(cl)
         pat = head(hdr)
@@ -5672,21 +6150,23 @@ def xa_mac_recv_clauses_loop(rcls, mgsym, qsym, sksym, rssym, dnsym, stlsym, any
         bexpr0 = xa_mac_mk_progn(rbody)
         act = [
             sym("progn"),
-            xa_mac_recv_stash_expr(qsym, sksym),
+            [
+                sym("if"),
+                [sym("and"), [sym("__xa_b_not"), fromqsym], q0oksym],
+                [sym("__xa_recv_stash_put"), q0sym],
+                xa_mac_recv_stash_expr(qsym, sksym)
+            ],
             [sym("__xa_setq"), rssym, bexpr0],
             [sym("__xa_setq"), dnsym, True],
             True
         ]
-        gw = (
-            xa_mac_recv_guard_wrap(rguard0, mgsym, qsym, sksym, stlsym, gid)
-            if al_truthy(hasg)
-            else cons(rguard0, gid)
-        )
+        gw = (xa_mac_recv_guard_wrap(rguard0, rsyms, gid) if al_truthy(hasg) else cons(rguard0, gid))
         mr = xa_mac_match_clause_one(pat, hasg, head(gw), act, mgsym, allow_adt, stbl, tail(gw), None)
         cl_expr = ([sym("if"), stlsym, None, head(mr)] if al_truthy(any_g) else head(mr))
-        return xa_mac_recv_clauses_loop(tail(rcls), mgsym, qsym, sksym, rssym, dnsym, stlsym, any_g, allow_adt, stbl, tail(mr), cons(cl_expr, acc))
+        return xa_mac_recv_clauses_loop(tail(rcls), rsyms, any_g, allow_adt, stbl, tail(mr), cons(cl_expr, acc))
 
-# Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with stash preservation and optional deadline.
+# Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop over a `TLS[65480]` stash of per-message
+# envelopes `(msg . nil)` (identity tokens that plain `recv` unwraps), with FIFO preservation and optional deadline.
 def xa_mac_expand_recv_match(rws, stbl, gid):
     sp = xa_mac_recv_split_after(rws, None)
     pcls = head(sp)
@@ -5701,22 +6181,31 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
     g0 = xa_mac_gensym(gid)
     dlsym = head(g0)
     g1 = xa_mac_gensym(tail(g0))
-    qsym = head(g1)
+    q0sym = head(g1)
     g2 = xa_mac_gensym(tail(g1))
-    sksym = head(g2)
+    qsym = head(g2)
     g3 = xa_mac_gensym(tail(g2))
-    rssym = head(g3)
+    q0oksym = head(g3)
     g4 = xa_mac_gensym(tail(g3))
-    dnsym = head(g4)
+    fromqsym = head(g4)
     g5 = xa_mac_gensym(tail(g4))
-    hvsym = head(g5)
+    sksym = head(g5)
     g6 = xa_mac_gensym(tail(g5))
-    mgsym = head(g6)
+    rssym = head(g6)
     g7 = xa_mac_gensym(tail(g6))
-    gotsym = head(g7)
+    dnsym = head(g7)
     g8 = xa_mac_gensym(tail(g7))
-    stlsym = head(g8)
-    cr = xa_mac_recv_clauses_loop(reverse(pcls), mgsym, qsym, sksym, rssym, dnsym, stlsym, any_g, allow_adt, stbl, tail(g8), None)
+    hvsym = head(g8)
+    g9 = xa_mac_gensym(tail(g8))
+    mgsym = head(g9)
+    g10 = xa_mac_gensym(tail(g9))
+    gotsym = head(g10)
+    g11 = xa_mac_gensym(tail(g10))
+    stlsym = head(g11)
+    g12 = xa_mac_gensym(tail(g11))
+    mesym = head(g12)
+    rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym]
+    cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g12), None)
     match_expr = head(cr)
     gid_f = tail(cr)
     ams = (head(aspec) if al_truthy(hasafter) else None)
@@ -5725,7 +6214,12 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
         sym("progn"),
         [
             sym("__xa_recv_stash_put"),
-            [sym("if"), [sym("__xa_b_null"), sksym], None, [sym("__xa_b_reverse"), sksym]]
+            [
+                sym("if"),
+                q0oksym,
+                q0sym,
+                [sym("if"), [sym("__xa_b_null"), sksym], None, [sym("__xa_b_reverse"), sksym]]
+            ]
         ],
         [sym("__xa_setq"), rssym, abody],
         [sym("__xa_setq"), hvsym, None],
@@ -5736,8 +6230,10 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
         [sym("__xa_b_pairp"), qsym],
         [
             sym("progn"),
-            [sym("__xa_setq"), mgsym, [sym("__xa_b_car"), qsym]],
+            [sym("__xa_setq"), mesym, [sym("__xa_b_car"), qsym]],
+            [sym("__xa_setq"), mgsym, [sym("__xa_b_car"), mesym]],
             [sym("__xa_setq"), qsym, [sym("__xa_b_cdr"), qsym]],
+            [sym("__xa_setq"), fromqsym, True],
             [sym("__xa_setq"), stlsym, None],
             [sym("__xa_setq"), hvsym, True]
         ],
@@ -5751,24 +6247,31 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
                 [
                     sym("progn"),
                     [sym("__xa_setq"), mgsym, [sym("__xa_b_cdr"), gotsym]],
+                    [sym("__xa_setq"), mesym, None],
+                    [sym("__xa_setq"), fromqsym, None],
                     [sym("__xa_setq"), stlsym, None],
                     [sym("__xa_setq"), hvsym, True]
                 ]
             ]
         ]
     ]
+    skip_act = [
+        sym("progn"),
+        [sym("if"), fromqsym, None, [sym("__xa_setq"), q0oksym, None]],
+        [
+            sym("__xa_setq"),
+            sksym,
+            [sym("__xa_b_cons"), [sym("if"), mesym, mesym, [sym("__xa_b_cons"), mgsym, None]], sksym]
+        ]
+    ]
     disp = (
-        [sym("__xa_setq"), sksym, [sym("__xa_b_cons"), mgsym, sksym]]
+        skip_act
         if (match_expr is None)
         else [
             sym("if"),
             match_expr,
             None,
-            (
-                [sym("if"), stlsym, None, [sym("__xa_setq"), sksym, [sym("__xa_b_cons"), mgsym, sksym]]]
-                if al_truthy(any_g)
-                else [sym("__xa_setq"), sksym, [sym("__xa_b_cons"), mgsym, sksym]]
-            )
+            ([sym("if"), stlsym, None, skip_act] if al_truthy(any_g) else skip_act)
         ]
     )
     wloop = [
@@ -5778,18 +6281,24 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
     ]
     form = [
         sym("let"),
+        [[dlsym, [sym("__xa_recv_deadline"), ams]], [q0sym, [sym("__xa_recv_stash_take")]]],
         [
-            [dlsym, [sym("__xa_recv_deadline"), ams]],
-            [qsym, [sym("__xa_recv_stash_take")]],
-            [sksym, None],
-            [dnsym, None],
-            [rssym, None],
-            [hvsym, None],
-            [mgsym, None],
-            [stlsym, None]
-        ],
-        wloop,
-        rssym
+            sym("let"),
+            [
+                [qsym, q0sym],
+                [q0oksym, True],
+                [fromqsym, None],
+                [sksym, None],
+                [dnsym, None],
+                [rssym, None],
+                [hvsym, None],
+                [mgsym, None],
+                [mesym, None],
+                [stlsym, None]
+            ],
+            wloop,
+            rssym
+        ]
     ]
     _chk = xa_mac_sbx_chk(form, stbl)
     return cons(form, gid_f)
@@ -10962,7 +11471,11 @@ def xa_mod_rw_defmacro_form(f, env):
         nfnm = (fnm if (curmod is None) else string_to_symbol((curmod + ("/" + lowfn))))
         ps = nth(2, f)
         lex0 = xa_mod_mac_param_lex(ps, None)
-        env2 = (env if (curmod is None) else xa_mod_env_mt(env))
+        env2 = (
+            env
+            if ((curmod is None) and (nth(4, env) is None) and (nth(5, env) is None))
+            else xa_mod_env_mt(env)
+        )
         nbody = xa_mod_rw_exprs_rev(tail(tail(tail(f))), lex0, env2, None)
         return cons(sym("defmacro"), cons(nfnm, cons(ps, nbody)))
 
@@ -11341,7 +11854,8 @@ def xa_expand_modules_with_types_opt(forms, outer_types, partial):
     toptypes = nth(2, col)
     topadt = nth(3, col)
     topdefs = xa_mod_top_decl_defs(forms, modmap, global_decls, nth(1, col))
-    env0 = [None, topdefs, toptypes, topadt, None, None, modmap]
+    topmfl = (cons(None, None) if (modmap is None) else xa_mfl_module(forms))
+    env0 = [None, topdefs, toptypes, topadt, None, None, modmap, None, tail(topmfl), head(topmfl), None]
     rws = xa_mod_rw_top_list(global_decls, partial, forms, env0, None, None)
     if (modmap is None):
         return rws
@@ -14202,15 +14716,15 @@ def xa_contract_retcnt_defs(names, funs, declarations, acc):
         ]
         return xa_contract_retcnt_defs(tail(names), funs, declarations, cons(item, acc))
 
-# Wraps each deferred `ensures` function body using its converged return count so multi-value returns stay intact.
-def xa_wrap_pending_contracts_loop(names, pend, counts, declarations, funs):
+# Wrap deferred `ensures` after all ownership signatures and return counts are known.
+def xa_wrap_pending_contracts_loop(names, pend, counts, declarations, state, funs):
     if (names is None):
         return funs
     else:
         fname = head(names)
         spec = xa_sb_get_val(fname, pend)
         if (spec is None):
-            return xa_wrap_pending_contracts_loop(tail(names), pend, counts, declarations, funs)
+            return xa_wrap_pending_contracts_loop(tail(names), pend, counts, declarations, state, funs)
         else:
             frec = xa_sb_get_val(fname, funs)
             params = nth(2, frec)
@@ -14218,9 +14732,12 @@ def xa_wrap_pending_contracts_loop(names, pend, counts, declarations, funs):
             decl = xa_sb_get_val(fname, declarations)
             inf_rc = xa_air_l_retcnt_capacity(xa_air_l_infer_fn_retcnt(real_body, xa_param_names_list(params, None), counts))
             retcnt = (1 if al_equal(decl, 1) else (decl if ((not (decl is None)) and (decl > inf_rc)) else inf_rc))
-            wbody = xa_wrap_contracts_mv(fname, nth(0, spec), nth(1, spec), nth(2, spec), real_body, retcnt)
+            enss = nth(1, spec)
+            results = xa_contract_result_names((8 if (retcnt > 8) else retcnt), 0, None)
+            copies = xa_cc_copy_binds(fname, params, nth(3, spec), enss, real_body, results, state)
+            wbody = xa_wrap_contracts_mv_uq(fname, nth(0, spec), enss, nth(2, spec), real_body, retcnt, copies, nth(4, spec))
             nfrec = [nth(0, frec), nth(1, frec), params, wbody]
-            return xa_wrap_pending_contracts_loop(tail(names), pend, counts, declarations, xa_sb_put(fname, nfrec, funs))
+            return xa_wrap_pending_contracts_loop(tail(names), pend, counts, declarations, state, xa_sb_put(fname, nfrec, funs))
 
 # Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7.
 def xa_scan_finish_pending_contracts(mod):
@@ -14235,7 +14752,10 @@ def xa_scan_finish_pending_contracts(mod):
         defs = xa_contract_retcnt_defs(names, funs, declarations, None)
         seed = xa_air_l_fnsigs_to_retmap_defs(defs, {})
         counts = xa_air_l_retcnt_fp_loop(defs, seed, al_wrap((xa_list_len(defs) + 2)))
-        nfuns = xa_wrap_pending_contracts_loop(names, pend, counts, declarations, funs)
+        globs = xa_cmod_xcmglobs(mod)
+        utbl = xa_uq_build_tbl(funs, xa_cmod_utbl(mod), globs)
+        stypes = nth(1, xa_cmod_typtbl(mod))
+        nfuns = xa_wrap_pending_contracts_loop(names, pend, counts, declarations, [funs, utbl, globs, stypes], funs)
         v = tail(tail(tail(mod)))
         mod1 = xa_cmod_with_v(mod, map_put(v, 0, nfuns))
         return xa_cmod_set_cflags(mod1, [
@@ -14302,13 +14822,18 @@ def xa_scan_defun(f, isloc, rem, mod):
         (al_bool((not (enss is None))) or al_bool((not (decs is None))))
     )
     decl_rc = (xa_air_l_ret_count_from_type(rawret) if al_truthy(head(sig)) else None)
+    puniq = (head(pu) if al_truthy(tail(pu)) else None)
     defer_ens = (
-        (al_bool((not (enss is None))) and al_bool((not al_equal(decl_rc, 1))))
+        (
+            (puniq if al_truthy(puniq) else al_bool((not al_equal(decl_rc, 1))))
+            if (not (enss is None))
+            else None
+        )
         if al_truthy(xa_cmod_contracts_p(mod))
         else None
     )
     body = (
-        xa_wrap_contracts(fname, reqs, enss, decs, real_body)
+        xa_wrap_contracts_mv_uq(fname, reqs, enss, decs, real_body, 1, None, runiq)
         if (al_truthy(xa_cmod_contracts_p(mod)) and al_truthy(hascon) and (defer_ens is None))
         else real_body
     )
@@ -14319,7 +14844,7 @@ def xa_scan_defun(f, isloc, rem, mod):
     mod0g = xa_scan_record_fntparams(fname, fntparams, mod0a)
     mod0b = xa_scan_record_raw_fntype(fname, rawptypes, rawret, head(sig), mod0g)
     mod0t = xa_scan_record_declared_retcnt(fname, head(sig), rawret, mod0b)
-    mod0p = xa_scan_record_pending_contract(fname, ([reqs, enss, decs] if al_truthy(defer_ens) else None), mod0t)
+    mod0p = xa_scan_record_pending_contract(fname, ([reqs, enss, decs, puniq, runiq] if al_truthy(defer_ens) else None), mod0t)
     mod0 = xa_scan_record_fnmeta(fname, cons(tail(pu), head(pu)), runiq, cspec, mod0p)
     hit = xa_sb_get(fname, xa_cmod_xcmfuns(mod0))
     if (al_bool((hit is None)) is None):
@@ -16594,7 +17119,9 @@ def xa_typ_eval(expr, env, kstk, state):
                 else:
                     return xa_typ_eval(xa_typ_last_expr(args), env, kstk, state)
             elif al_equal(hn, "__xa_uniq"):
-                if pairp(tail(args)):
+                if (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
+                    return xa_typ_eval(nth(1, nth(2, args)), env, kstk, state)
+                elif pairp(tail(args)):
                     return xa_typ_eval(nth(1, args), env, kstk, state)
                 else:
                     return xa_typ_cont(0, kstk, state)
@@ -17380,7 +17907,12 @@ def xa_typ_chk_loop(stk, state):
                         elif al_equal(hn, "__xa_contract_fail"):
                             return xa_typ_chk_loop(xa_typ_chk_push_all0(args, env, rem), state)
                         elif al_equal(hn, "__xa_uniq"):
-                            return xa_typ_chk_loop((cons([nth(1, args), env, exp], rem) if pairp(tail(args)) else rem), state)
+                            if (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
+                                return xa_typ_chk_loop(cons([nth(1, nth(2, args)), env, exp], rem), state)
+                            elif pairp(tail(args)):
+                                return xa_typ_chk_loop(cons([nth(1, args), env, exp], rem), state)
+                            else:
+                                return xa_typ_chk_loop(rem, state)
                         elif al_equal(hn, "__xa_setq"):
                             return xa_typ_chk_setq(args, env, exp, rem, state)
                         else:
@@ -20631,9 +21163,12 @@ def xa_gtyp_eval_discard_args(args, env, kstk, state, dyn):
     else:
         return xa_gtyp_eval(head(args), env, cons([4, xa_gtyp_push_pairs_env(tail(args), env), None, None], kstk), state, dyn)
 
-# Checks a typed uniqueness wrapper without skipping its bidirectional lambda check.
+# Checks a typed uniqueness wrapper without skipping its bidirectional lambda check, preserving
+# parameter static types across contract snapshot wrappers.
 def xa_gtyp_eval_uniq(args, env, kstk, state, dyn):
-    if (pairp(tail(args)) and
+    if (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
+        return xa_gtyp_eval(nth(1, nth(2, args)), env, kstk, state, dyn)
+    elif (pairp(tail(args)) and
         pairp(tail(tail(args))) and
         pairp(nth(2, args)) and
         al_equal(head(nth(2, args)), sym("quote")) and
@@ -26739,12 +27274,13 @@ def xa_o2_adt_acc_body_p(b0, pname, shad):
     else:
         args = tail(b0)
         if ((not al_equal(xa_list_len(args), 3)) or
-            (xa_o2_ctor_all_syms_unshad_p(["if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"], shad) is None)):
+            (xa_o2_ctor_all_syms_unshad_p(["if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref"], shad) is None)):
             return None
         else:
             tst = nth(0, args)
             thn = nth(1, args)
             els = nth(2, args)
+            eh = (str(head(els)) if (pairp(els) and symbolp(head(els))) else "")
             return (
                 (
                     (
@@ -26761,20 +27297,17 @@ def xa_o2_adt_acc_body_p(b0, pname, shad):
                                                             (
                                                                 al_bool((nth(2, thn) >= 1)) and
                                                                 (
-                                                                    pairp(els) and
                                                                     (
-                                                                        symbolp(head(els)) and
+                                                                        al_equal(eh, "__xa_b_error") or
+                                                                        (al_equal(eh, "error") and al_bool((xa_o2_shadowed_p("error", shad) is None)))
+                                                                    ) and
+                                                                    (
+                                                                        al_equal(xa_list_len(tail(els)), 1) and
                                                                         (
-                                                                            al_equal(str(head(els)), "error") and
+                                                                            stringp(nth(1, els)) and
                                                                             (
-                                                                                al_equal(xa_list_len(tail(els)), 1) and
-                                                                                (
-                                                                                    stringp(nth(1, els)) and
-                                                                                    (
-                                                                                        al_bool((al_len(nth(1, els)) >= 27)) and
-                                                                                        al_equal(al_sub((nth(1, els)), 0, 27), "ADT accessor tag mismatch: ")
-                                                                                    )
-                                                                                )
+                                                                                al_bool((al_len(nth(1, els)) >= 27)) and
+                                                                                al_equal(al_sub((nth(1, els)), 0, 27), "ADT accessor tag mismatch: ")
                                                                             )
                                                                         )
                                                                     )
@@ -27022,7 +27555,11 @@ def xa_o2_try_expand_ctor_call(hn, args, shad, ctxinfo, tenv, cvenv, mset):
                         al_equal(xa_list_len(ptypes), 1) and
                         al_truthy(xa_o2_ctor_local_immut_sym_p(head(args), tenv, mset)) and
                         al_truthy(xa_o2_adt_acc_body_p(b0, str(head(params)), shad)) and
-                        al_truthy(xa_o2_ctor_body_hygienic_p(b0, params, ["if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"], shad, tenv)) and
+                        al_truthy(xa_o2_ctor_body_hygienic_p(b0, params, (
+                            ["if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref"]
+                            if al_equal(str(head(nth(3, b0))), "__xa_b_error")
+                            else ["if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"]
+                        ), shad, tenv)) and
                         al_truthy(xa_o2_ctor_arg_match_p(head(args), head(ptypes), tenv, mset, curfn, ftypes, stypes, funs)) and
                         al_truthy(xa_o2_ctor_field_proven_p(head(args), nth(2, nth(2, b0)), rtype, shad, tenv, cvenv, mset, curfn, ftypes, stypes, funs))):
                         return cons(sym("expanded"), xa_o2_ctor_subst_eval(b0, params, args, None))
@@ -35004,7 +35541,7 @@ def xa_uq_join_vals(v1, v2):
 
 # Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership.
 def xa_uq_ro_1arg_p(hn):
-    return xa_str_in(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")
+    return xa_str_in(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")
 
 # Binary read-only builtins (indexing, map lookups, equality, dot products) that borrow `!T` arguments
 # without consuming ownership.
@@ -35035,6 +35572,14 @@ def xa_uq_fresh_prod_type(hn, argc):
         return "u8-vec"
     else:
         return None
+
+# Recognizes fresh-allocating SIMD builtins that only borrow their input vectors read-only.
+def xa_uq_fresh_ro_p(hn, argc):
+    return (
+        xa_str_in(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f32-vec-add", "f32-vec-scale", "i32-vec-add")
+        if al_equal(argc, 2)
+        else None
+    )
 
 # Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
 # base type it returns.
@@ -35214,7 +35759,11 @@ def xa_uq_eval_form(hn, args, borrow_p, env, dead, uid, kstk, state):
     if al_equal(hn, "__xa_uniq"):
         ubase = (head(args) if pairp(args) else None)
         rhs = (nth(1, args) if pairp(tail(args)) else None)
-        if (ubase is None):
+        if al_truthy(xa_cc_copy_tag_p(xa_nth_safe(2, args))):
+            return xa_uq_eval(rhs, None, env, dead, uid, cons([sym("ret-fresh"), ubase], kstk), state)
+        elif ((ubase is None) and al_eq(xa_nth_safe(2, args), sym("cc-borrow"))):
+            return xa_uq_eval(rhs, True, env, dead, uid, cons([sym("ret-shared")], kstk), state)
+        elif (ubase is None):
             if pairp(tail(args)):
                 return xa_uq_eval(rhs, borrow_p, env, dead, uid, kstk, state)
             else:
@@ -35468,26 +36017,32 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
     elif (al_equal(hn, "__xa_par_run") or al_equal(hn, "__xa_future")):
         return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-shared")], kstk), state)
     else:
+        is_bi = xa_bi_alias_p(hn)
+        bhn = (xa_bi_name(hn) if al_truthy(is_bi) else hn)
         vars = xa_uq_env_vars(env)
         funs = nth(0, state)
-        if (not (xa_sb_has_p(hn, vars) is None)):
+        if ((is_bi is None) and (not (xa_sb_has_p(hn, vars) is None))):
             _chk = xa_uq_sym_readable_ent(hn, None, env, dead)
             return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-shared")], kstk), state)
         else:
             stypes = xa_nth_safe(4, state)
-            if ((al_equal(hn, "map-get-or") or al_equal(hn, "get-or") or al_equal(hn, "vec-get-or")) and
+            if ((al_equal(bhn, "map-get-or") or al_equal(bhn, "get-or") or al_equal(bhn, "vec-get-or")) and
                 al_equal(xa_list_len(args), 3) and
-                ((stypes is None) or (xa_sb_get_val((" ?user_std:" + hn), stypes) is None))):
+                (al_truthy(is_bi) or (stypes is None) or (xa_sb_get_val((" ?user_std:" + bhn), stypes) is None))):
                 ro_pair = [nth(0, args), nth(1, args)]
                 bs = xa_uq_collect_ro_borrows(ro_pair, env, None)
                 k1 = cons([sym("ret-shared")], kstk)
                 k2 = (k1 if (bs is None) else cons([sym("chk-borrows"), bs], k1))
-                return xa_uq_eval_ro_args_loop(ro_pair, env, dead, uid, cons([sym("call-arg"), None, [nth(2, args)], 2, None, hn, env], k2), state)
+                return xa_uq_eval_ro_args_loop(ro_pair, env, dead, uid, cons([sym("call-arg"), None, [nth(2, args)], 2, None, bhn, env], k2), state)
             else:
                 frec = (
-                    lambda fh0:
-                        (xa_sb_get_val(string_downcase(hn), funs) if (fh0 is None) else fh0)
-                )(xa_sb_get_val(hn, funs))
+                    None
+                    if al_truthy(is_bi)
+                    else (
+                        lambda fh0:
+                            (xa_sb_get_val(string_downcase(hn), funs) if (fh0 is None) else fh0)
+                    )(xa_sb_get_val(hn, funs))
+                )
                 if (not (frec is None)):
                     utbl = nth(1, state)
                     uhit = xa_uq_utbl_get(hn, utbl)
@@ -35496,24 +36051,27 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                     return xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, cons([sym("ret-fn"), ru], kstk), state)
                 else:
                     argc = xa_list_len(args)
-                    if (al_equal(hn, "error") or al_equal(hn, "__xa_b_error")):
+                    if (al_equal(bhn, "error") or al_equal(bhn, "__xa_contract_fail")):
                         return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-err")], kstk), state)
-                    elif ((al_equal(argc, 1) and al_truthy(xa_uq_ro_1arg_p(hn))) or
-                        (al_equal(argc, 2) and al_truthy(xa_uq_ro_2arg_p(hn))) or
-                        (al_equal(argc, 3) and al_equal(hn, "u8-vec-find"))):
+                    elif ((al_equal(argc, 1) and al_truthy(xa_uq_ro_1arg_p(bhn))) or
+                        (al_equal(argc, 2) and al_truthy(xa_uq_ro_2arg_p(bhn))) or
+                        (al_equal(argc, 3) and al_equal(bhn, "u8-vec-find"))):
                         return xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)
                     else:
-                        tidx = xa_uq_upd_target_idx(hn, argc)
+                        tidx = xa_uq_upd_target_idx(bhn, argc)
                         if (tidx >= 0):
-                            return xa_uq_eval_upd(hn, args, argc, tidx, env, dead, uid, kstk, state)
+                            return xa_uq_eval_upd(bhn, args, argc, tidx, env, dead, uid, kstk, state)
                         else:
-                            fprod = xa_uq_fresh_prod_type(hn, argc)
+                            fprod = xa_uq_fresh_prod_type(bhn, argc)
                             if (not (fprod is None)):
-                                return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state)
+                                if al_truthy(xa_uq_fresh_ro_p(bhn, argc)):
+                                    return xa_uq_eval_ro_args(args, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state)
+                                else:
+                                    return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state)
                             else:
                                 _qchk = (
                                     xa_uq_chk_quote_fn(head(args), env, state)
-                                    if ((al_equal(hn, "funcall") or al_equal(hn, "apply")) and pairp(args))
+                                    if ((al_equal(bhn, "funcall") or al_equal(bhn, "apply")) and pairp(args))
                                     else True
                                 )
                                 return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-shared")], kstk), state)

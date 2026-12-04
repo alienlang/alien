@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 728 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 729 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2682,6 +2682,21 @@ func xaBeA64PeepAlDelSlotOff[V any](off int64, al XaBeA64Alist[int64, V], acc Xa
 	}
 }
 
+// Invalidate cached stack-slot entries whose `[k, k+w)` byte range overlaps `[off, off+w)`.
+func xaBeA64PeepAlDelSlotOverlap[V any](off int64, w int64, al XaBeA64Alist[int64, V], acc XaBeA64Alist[int64, V]) XaBeA64Alist[int64, V] {
+	if (al == nil) {
+		return acc
+	} else {
+		p := alHead(al)
+		k := alHead(p)
+		if ((alWrap((k + w)) > off) && (k < alWrap((off + w)))) {
+			return xaBeA64PeepAlDelSlotOverlap(off, w, alTail(al), acc)
+		} else {
+			return xaBeA64PeepAlDelSlotOverlap(off, w, alTail(al), alCons(p, acc))
+		}
+	}
+}
+
 // Return true when `lbl` is a function-local numeric label or `.L*` string label.
 func xaBeA64PeepLocalLblP(lbl any) any {
 	return (numberp(lbl) ||
@@ -3342,7 +3357,7 @@ func xaBeA64PeepNotReadsGprP(ins any, d any) any {
 	}
 }
 
-// Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching b/bl/ret).
+// Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching tailcall/bl/ret).
 func xaBeA64PeepGprDeadInP(xs any, d any, fuel any) any {
 	if (xs == nil) {
 		return ((d == 16) || (d == 17))
@@ -3354,7 +3369,9 @@ func xaBeA64PeepGprDeadInP(xs any, d any, fuel any) any {
 		if alTruthy(xaBeA64PeepKillsGprP(ins, d)) {
 			return true
 		} else if (((d == 16) || (d == 17)) &&
-			(alEq(op, alSym("b")) || alEq(op, alSym("bl")) || alEq(op, alSym("ret")))) {
+			(alEq(op, alSym("bl")) ||
+				alEq(op, alSym("ret")) ||
+				(alEq(op, alSym("b")) && (!(alTruthy(xaBeA64PeepLocalLblP(nth(1, ins)))))))) {
 			return true
 		} else if alTruthy(xaBeA64PeepNotReadsGprP(ins, d)) {
 			return xaBeA64PeepGprDeadInP(alTail(xs), d, alWrap((fuel - 1)))
@@ -5054,7 +5071,7 @@ func xaBeA64PeepRun(xs any, info any, safeSlotMin any, hasJtblP any, copyM any, 
 				if ((rt < 31) && (!(cached == nil)) && (cached == rt)) {
 					return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cmpSig, acc)
 				} else {
-					sm0 := func() any { if (slotM == nil) { return nil }; return xaBeA64PeepAlDelSlotOff(off, slotM, nil) }()
+					sm0 := func() any { if (slotM == nil) { return nil }; return xaBeA64PeepAlDelSlotOverlap(off, 8, slotM, nil) }()
 					sm1 := func() any { if ((rt < 31) && (!(rt == 29))) { return alCons(alCons(off, rt), sm0) }; return sm0 }()
 					return xaBeA64PeepRun(
 						r1,
@@ -5164,7 +5181,7 @@ func xaBeA64PeepRun(xs any, info any, safeSlotMin any, hasJtblP any, copyM any, 
 				if ((!(cached == nil)) && (cached == rt)) {
 					return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cmpSig, acc)
 				} else {
-					qsm0 := func() any { if (qslotM == nil) { return nil }; return xaBeA64PeepAlDelSlotOff(off, qslotM, nil) }()
+					qsm0 := func() any { if (qslotM == nil) { return nil }; return xaBeA64PeepAlDelSlotOverlap(off, 16, qslotM, nil) }()
 					qsm1 := alCons(alCons(off, rt), qsm0)
 					return xaBeA64PeepRun(
 						r1,
@@ -12634,7 +12651,17 @@ func xaBeA64EmitAllocConstFast(dstXloc any, n any, ntot any, hdr any, batchMembe
 				__th_2 := xaBeA64EmitImm64Onto(16, hdr, __th_1)
 				return alCons([]any{alSym("str-x"), 16, 0, 0}, __th_2)
 			}()
-			cSt := func() any { if alEq(alHead(dstXloc), alSym("mem")) { return xaBeA64EmitStoreOffOnto(alSym("x"), 0, 29, alTail(dstXloc), 17, cHdr) }; return alCons([]any{alSym("fmov-dx"), alTail(dstXloc), 0}, cHdr) }()
+			cSt := func() any {
+				if (dstXloc == nil) {
+					return cHdr
+				} else if alEq(alHead(dstXloc), alSym("mem")) {
+					return xaBeA64EmitStoreOffOnto(alSym("x"), 0, 29, alTail(dstXloc), 17, cHdr)
+				} else if alEq(alHead(dstXloc), alSym("fpr")) {
+					return alCons([]any{alSym("fmov-dx"), alTail(dstXloc), 0}, cHdr)
+				} else {
+					return cHdr
+				}
+			}()
 			st4 := func() any {
 				__th_1 := []any{nth(0, st3), cSt, nth(2, st3)}
 				__th_2 := xaBeA64EmitCspRestoresCold(saves, fr, __th_1)
@@ -20168,8 +20195,34 @@ func xaBeA64InsFpBelowP(ins any, limit any) any {
 					return alAnd(xaBeA64ChkFxP(nth(3, ins)), func() any { return (alWrap((0 - nth(3, ins))) < limit) })
 				},
 			)
-		} else if (alEq(op, alSym("sub-i12")) || alEq(op, alSym("sub-r")) || alEq(op, alSym("add-r"))) {
+		} else if alEq(op, alSym("sub-i12")) {
 			return alEqual(nth(2, ins), 29)
+		} else if (alEq(op, alSym("sub-r")) ||
+			alEq(op, alSym("add-r")) ||
+			alEq(op, alSym("add-r-lsl")) ||
+			alEq(op, alSym("add-r-lsr")) ||
+			alEq(op, alSym("add-r-asr")) ||
+			alEq(op, alSym("sub-r-lsl")) ||
+			alEq(op, alSym("sub-r-lsr")) ||
+			alEq(op, alSym("sub-r-asr")) ||
+			alEq(op, alSym("ldr-rx")) ||
+			alEq(op, alSym("ldr-rw")) ||
+			alEq(op, alSym("ldrsw-rx")) ||
+			alEq(op, alSym("ldr-rh")) ||
+			alEq(op, alSym("ldrsh-rx")) ||
+			alEq(op, alSym("ldr-rb")) ||
+			alEq(op, alSym("ldrsb-rx")) ||
+			alEq(op, alSym("str-rx")) ||
+			alEq(op, alSym("str-rw")) ||
+			alEq(op, alSym("str-rh")) ||
+			alEq(op, alSym("str-rb")) ||
+			alEq(op, alSym("ldr-rd")) ||
+			alEq(op, alSym("ldr-rs")) ||
+			alEq(op, alSym("ldr-rq")) ||
+			alEq(op, alSym("str-rd")) ||
+			alEq(op, alSym("str-rs")) ||
+			alEq(op, alSym("str-rq"))) {
+			return (alEqual(nth(2, ins), 29) || alEqual(nth(3, ins), 29))
 		} else {
 			return nil
 		}
@@ -26114,6 +26167,76 @@ func xaBeA64P4CodegenSelftest() any {
 			)
 		},
 	)
+	pBX16 := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "f_bx16"},
+			[]any{alSym("mov-rr"), 16, 1},
+			[]any{alSym("stur-x"), 2, 16, 0},
+			[]any{alSym("b"), 10},
+			[]any{alSym("lbl"), 20},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("mov-rr"), 0, 16},
+			[]any{alSym("ret")},
+		},
+	)
+	pBRx17 := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "f_brx17"},
+			[]any{alSym("add-r-lsl"), 17, 20, 3, 3},
+			[]any{alSym("stur-x"), 16, 17, 0},
+			[]any{alSym("b"), 12},
+			[]any{alSym("lbl"), 22},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 12},
+			[]any{alSym("add-i"), 0, 17, 16},
+			[]any{alSym("ret")},
+		},
+	)
+	pOvlQ := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "f_ovlq"},
+			[]any{alSym("stur-q"), 0, 29, -64},
+			[]any{alSym("stur-q"), 1, 29, -72},
+			[]any{alSym("ldur-q"), 0, 29, -64},
+			[]any{alSym("ret")},
+		},
+	)
+	pOvlX := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "f_ovlx"},
+			[]any{alSym("stur-x"), 0, 29, -16},
+			[]any{alSym("stur-x"), 1, 29, -20},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("ret")},
+		},
+	)
+	peepSndOk := alAnd(
+		xaBeA64IrHasExactOpP(pBX16, []any{alSym("mov-rr"), 16, 1}),
+		func() any {
+			return alAnd(
+				xaBeA64IrHasExactOpP(pBRx17, []any{alSym("add-r-lsl"), 17, 20, 3, 3}),
+				func() any {
+					return alAnd(
+						xaBeA64IrHasExactOpP(pOvlQ, []any{alSym("ldur-q"), 0, 29, -64}),
+						func() any {
+							return alAnd(
+								xaBeA64IrHasExactOpP(pOvlX, []any{alSym("ldur-x"), 0, 29, -16}),
+								func() any {
+									return alAnd(
+										xaBeA64InsFpBelowP([]any{alSym("add-r"), 1, 2, 29}, -8),
+										func() any {
+											return xaBeA64InsFpBelowP([]any{alSym("ldr-rx"), 1, 2, 29, 0}, -8)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 	badLdp := xaBeA64CheckIrOpts(
 		[]any{[]any{alSym("lbl"), "f"}, []any{alSym("ldp-off"), 1, 1, 29, -2}, []any{alSym("ret")}},
 		nil,
@@ -26125,6 +26248,7 @@ func xaBeA64P4CodegenSelftest() any {
 		alTruthy(jtOk) &&
 		alTruthy(fusOk) &&
 		alTruthy(peepOk) &&
+		alTruthy(peepSndOk) &&
 		(alHead(badLdp) == nil)) {
 		return true
 	} else {
@@ -26140,6 +26264,8 @@ func xaBeA64P4CodegenSelftest() any {
 		fusOk,
 		alSym("peep"),
 		peepOk,
+		alSym("peep-snd"),
+		peepSndOk,
 		alSym("bad-ldp"),
 		alHead(badLdp),
 		alSym("p-out"),

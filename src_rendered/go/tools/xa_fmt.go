@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 407 fns, 0 structs | 21 effectful]
-// effects: sys-exec=17, pmap=2
+// [Alien pure view (go) | 411 fns, 0 structs | 22 effectful]
+// effects: sys-exec=24, pmap=2
 package alien
 
 // Alien semantics helpers used below
@@ -11198,6 +11198,7 @@ func xafRunSelfTest() any {
 		),
 		xafStAtomicGuards(),
 		xafStShebangEofStdout(),
+		xafStCliDiscoveryModes(),
 		xafRunFoldSelfTests(),
 		xafRunDiscoverSelfTests(),
 		xafRunAuditRegressionTests(),
@@ -11205,7 +11206,7 @@ func xafRunSelfTest() any {
 		xafRunN08N09SelfTests(),
 	)
 	if alTruthy(ok) {
-		print("[PASS] alien-fmt self-test: 165/165 cases passed")
+		print("[PASS] alien-fmt self-test: 166/166 cases passed")
 		return 0
 	} else {
 		print("[FAIL] alien-fmt self-test failed")
@@ -11326,7 +11327,7 @@ func xafDiscValueMissingP(args any) any {
 }
 
 // Parse CLI flags (`-i`, `--check`, `--self-test`, `--no-*`, `--fold-*`, `--discover-*`) and file arguments.
-// Slot 5 of dcfg records explicit tuning, independently of the tuning values or the discovery mode.
+// Slot 6 of dcfg records explicit tuning (slots 4/5 track higher-order vs standard discovery), independently of the tuning values or the discovery mode.
 func xafParseCli(args any, inPlace any, checkOnly any, selfTest any, flags any, dcfg any, files any) any {
 	if (args == nil) {
 		return []any{inPlace, checkOnly, selfTest, flags, reverse(files), dcfg}
@@ -11363,7 +11364,15 @@ func xafParseCli(args any, inPlace any, checkOnly any, selfTest any, flags any, 
 				files,
 			)
 		} else if alEqual(a, "--discover-macros") {
-			return xafParseCli(alTail(args), inPlace, checkOnly, selfTest, flags, alPut(dcfg, 0, true), files)
+			return xafParseCli(
+				alTail(args),
+				inPlace,
+				checkOnly,
+				selfTest,
+				flags,
+				alPut(alPut(dcfg, 0, true), 5, true),
+				files,
+			)
 		} else if alEqual(a, "--discover-higher-order") {
 			return xafParseCli(
 				alTail(args),
@@ -11388,7 +11397,7 @@ func xafParseCli(args any, inPlace any, checkOnly any, selfTest any, flags any, 
 						checkOnly,
 						selfTest,
 						flags,
-						alPut(alPut(dcfg, 1, pfx), 5, true),
+						alPut(alPut(dcfg, 1, pfx), 6, true),
 						files,
 					)
 				}
@@ -11415,7 +11424,7 @@ func xafParseCli(args any, inPlace any, checkOnly any, selfTest any, flags any, 
 						checkOnly,
 						selfTest,
 						flags,
-						alPut(alPut(dcfg, slot, v), 5, true),
+						alPut(alPut(dcfg, slot, v), 6, true),
 						files,
 					)
 				}
@@ -11430,7 +11439,7 @@ func xafParseCli(args any, inPlace any, checkOnly any, selfTest any, flags any, 
 
 // Return the one-line CLI usage summary for `alien-fmt`.
 func xafUsageLine() string {
-	return "Usage: alien-fmt [--self-test | -i | --check] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-macros | --discover-higher-order] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>"
+	return "Usage: alien-fmt [--self-test | -i | --check | --discover-macros | --discover-higher-order] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>"
 }
 
 // Print full CLI help text describing formatting, folding, and discovery options.
@@ -11443,18 +11452,184 @@ func xafPrintHelp() int64 {
 	print("  --self-test      Run the built-in self-test")
 	print("  --fold-macros    Fold repeated shapes into lib/macros.aln (Tier 1) and in-file macros (Tier 2) calls")
 	print("  --fold-discovered  Fold the macros defined at the top of the input (see --discover-macros) back into the code")
-	print("  --discover-macros / --discover-higher-order  Print suggested macro definitions instead of formatting")
-	print("  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Require a discovery mode")
-	print("  --check, -i and discovery require at least one input file; discovery cannot be combined with --self-test, --check or -i")
+	print("  --discover-macros / --discover-higher-order  Choose one; cannot combine with -i, --check, or formatting flags")
+	print("  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Tune macro discovery")
 	print("  --help, -h       Show this help message")
 	return 0
 }
 
-// Print a usage error to stderr, distinct from --check finding an unformatted file (exit 1).
+// Reports CLI usage errors without a Lisp backtrace.
 // !caps: !io
-func xafCliUsageError(msg string) int64 {
+func xafCliError(msg string) int64 {
 	printErr(alCat("alien-fmt: ", msg, " (try --help)"))
 	return 2
+}
+
+// Parse argv using shared CLI defaults; discovery tracks explicit mode/tuning even when values equal defaults.
+func xafCliConfig(args any) any {
+	return xafParseCli(
+		args,
+		nil,
+		nil,
+		nil,
+		[]any{true, true, true, true, nil, nil},
+		[]any{nil, "auto-mac-", 25, 15, nil, nil, nil},
+		nil,
+	)
+}
+
+// Reject combinations that would silently ignore a requested CLI action or setting.
+func xafCliModeError(inPlace any, checkOnly any, selfTest any, flags any, dcfg any, files any) any {
+	formatting := alOr(
+		(!(alTruthy(alAt(flags, 0)))),
+		func() any {
+			return alOr(
+				(!(alTruthy(alAt(flags, 1)))),
+				func() any {
+					return alOr(
+						(!(alTruthy(alAt(flags, 2)))),
+						func() any {
+							return alOr((!(alTruthy(alAt(flags, 3)))), func() any { return alAt(flags, 4) })
+						},
+					)
+				},
+			)
+		},
+	)
+	discovery := alAt(dcfg, 0)
+	tuning := alAt(dcfg, 6)
+	if (alTruthy(selfTest) &&
+		(alTruthy(inPlace) ||
+			alTruthy(checkOnly) ||
+			alTruthy(discovery) ||
+			alTruthy(tuning) ||
+			alTruthy(formatting) ||
+			(!(files == nil)))) {
+		return "--self-test cannot be combined with formatting, discovery, or file arguments"
+	} else if (alTruthy(inPlace) && alTruthy(checkOnly)) {
+		return "-i/--in-place and --check are mutually exclusive"
+	} else if (alTruthy(alAt(dcfg, 4)) && alTruthy(alAt(dcfg, 5))) {
+		return "--discover-macros and --discover-higher-order are mutually exclusive"
+	} else if (alTruthy(tuning) && (!alTruthy(discovery))) {
+		return "discovery tuning requires --discover-macros or --discover-higher-order"
+	} else if (alTruthy(discovery) && (alTruthy(inPlace) || alTruthy(checkOnly) || alTruthy(formatting))) {
+		return "macro discovery cannot be combined with -i/--in-place, --check, or formatting flags"
+	} else if ((files == nil) &&
+		(alTruthy(inPlace) || alTruthy(checkOnly) || alTruthy(discovery) || alTruthy(formatting))) {
+		return "at least one input file is required"
+	} else {
+		return nil
+	}
+}
+
+// Check self-test conflicts at the parser boundary to avoid recursively invoking the self-test on failure.
+func xafStSelfTestConflictP(args any) any {
+	cfg := xafCliConfig(alCons("--self-test", args))
+	return alEqual(xafCliModeError(
+		alAt(cfg, 0),
+		alAt(cfg, 1),
+		alAt(cfg, 2),
+		alAt(cfg, 3),
+		alAt(cfg, 5),
+		alAt(cfg, 4),
+	), "--self-test cannot be combined with formatting, discovery, or file arguments")
+}
+
+// Checks that discovery cannot mask a conflicting check, rewrite, fold, or self-test request.
+// !caps: (!io !fs-ro !exec)
+func xafStCliDiscoveryModes() any {
+	self := sysReadlink("/proc/self/exe")
+	rCheck := sysExec([]any{self, "--check", "--discover-macros", "unused.aln"}, "")
+	rWrite := sysExec([]any{self, "-i", "--discover-higher-order", "unused.aln"}, "")
+	rFold := sysExec([]any{self, "--fold-discovered", "--discover-macros", "unused.aln"}, "")
+	rBoth := sysExec([]any{self, "--discover-macros", "--discover-higher-order", "unused.aln"}, "")
+	rReversed := sysExec([]any{self, "--discover-higher-order", "--discover-macros", "unused.aln"}, "")
+	rTuning := sysExec([]any{self, "--discover-prefix", "foo", "unused.aln"}, "")
+	rEmpty := sysExec([]any{self, "--check"}, "")
+	ok := alAnd(
+		(nth(0, rCheck) == 2),
+		func() any {
+			return alAnd(
+				(stringFind(nth(2, rCheck), "macro discovery cannot be combined", 0) >= 0),
+				func() any {
+					return alAnd(
+						(nth(0, rWrite) == 2),
+						func() any {
+							return alAnd(
+								(stringFind(nth(2, rWrite), "macro discovery cannot be combined", 0) >= 0),
+								func() any {
+									return alAnd(
+										(nth(0, rFold) == 2),
+										func() any {
+											return alAnd(
+												(stringFind(nth(2, rFold), "macro discovery cannot be combined", 0) >= 0),
+												func() any {
+													return alAnd(
+														(nth(0, rBoth) == 2),
+														func() any {
+															return alAnd(
+																(stringFind(nth(2, rBoth), "mutually exclusive", 0) >= 0),
+																func() any {
+																	return alAnd(
+																		(nth(0, rReversed) == 2),
+																		func() any {
+																			return alAnd(
+																				alEqual(nth(2, rReversed), nth(2, rBoth)),
+																				func() any {
+																					return alAnd(
+																						(nth(0, rTuning) == 2),
+																						func() any {
+																							return alAnd(
+																								(stringFind(nth(2, rTuning), "discovery tuning requires", 0) >= 0),
+																								func() any {
+																									return alAnd(
+																										xafStSelfTestConflictP([]any{"--discover-macros"}),
+																										func() any {
+																											return alAnd(
+																												xafStSelfTestConflictP([]any{"--no-letstar"}),
+																												func() any {
+																													return alAnd(
+																														xafStSelfTestConflictP([]any{"--discover-prefix", "foo"}),
+																														func() any {
+																															return alAnd(
+																																xafStSelfTestConflictP([]any{"--discover-min-gain", "25"}),
+																																func() any {
+																																	return ((nth(0, rEmpty) == 2) &&
+																																		(stringFind(nth(2, rEmpty), "at least one input file is required", 0) >= 0))
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "cli-discovery-modes-and-empty-check"))
+	return ok
 }
 
 // Top-level `alien-fmt` CLI entrypoint dispatching help, self-test, macro discovery, and file formatting.
@@ -11462,57 +11637,31 @@ func xafCliUsageError(msg string) int64 {
 func xaCliMain() int64 {
 	argv := sysArgv()
 	args := func() any { if (argv == nil) { return nil }; return alTail(argv) }()
-	cfg := xafParseCli(
-		args,
-		nil,
-		nil,
-		nil,
-		[]any{true, true, true, true, nil, nil},
-		[]any{nil, "auto-mac-", 25, 15, nil, nil},
-		nil,
-	)
+	cfg := xafCliConfig(args)
 	inPlace := alAt(cfg, 0)
 	checkOnly := alAt(cfg, 1)
 	selfTest := alAt(cfg, 2)
 	flags := alAt(cfg, 3)
 	files := alAt(cfg, 4)
 	dcfg := alAt(cfg, 5)
-	discover := alAt(dcfg, 0)
-	tuned := alAt(dcfg, 5)
 	if alEq(inPlace, alSym("help")) {
 		return xafPrintHelp()
 	} else if alEq(inPlace, alSym("usage-error")) {
-		return xafCliUsageError(checkOnly)
-	} else if (alTruthy(inPlace) && alTruthy(checkOnly)) {
-		return xafCliUsageError("-i/--in-place and --check are mutually exclusive")
-	} else if ((alTruthy(discover) || alTruthy(tuned)) &&
-		(alTruthy(inPlace) || alTruthy(checkOnly) || alTruthy(selfTest))) {
-		return xafCliUsageError("macro discovery cannot be combined with -i/--in-place, --check, or --self-test")
-	} else if (alTruthy(tuned) && (!alTruthy(discover))) {
-		return xafCliUsageError("discovery tuning flags require --discover-macros or --discover-higher-order")
-	} else if (alTruthy(selfTest) && (alTruthy(inPlace) || alTruthy(checkOnly) || (!(files == nil)))) {
-		return xafCliUsageError("--self-test cannot be combined with -i/--check or file arguments")
-	} else if alTruthy(selfTest) {
-		return xafRunSelfTest()
-	} else if ((files == nil) && (alTruthy(checkOnly) || alTruthy(inPlace) || alTruthy(discover))) {
-		return xafCliUsageError(
-			alCat(func() any {
-				if alTruthy(checkOnly) {
-					return "--check"
-				} else if alTruthy(inPlace) {
-					return "-i/--in-place"
-				} else {
-					return "macro discovery"
-				}
-			}(), " requires at least one input file"),
-		)
-	} else if (files == nil) {
-		print(xafUsageLine())
-		return 0
-	} else if alTruthy(discover) {
-		return xafDiscoverFiles(files, dcfg)
+		return xafCliError(checkOnly)
 	} else {
-		return xafProcessFiles(files, inPlace, checkOnly, flags, 0)
+		err := xafCliModeError(inPlace, checkOnly, selfTest, flags, dcfg, files)
+		if alTruthy(err) {
+			return xafCliError(err)
+		} else if alTruthy(selfTest) {
+			return xafRunSelfTest()
+		} else if (files == nil) {
+			print(xafUsageLine())
+			return 0
+		} else if alTruthy(alAt(dcfg, 0)) {
+			return xafDiscoverFiles(files, dcfg)
+		} else {
+			return xafProcessFiles(files, inPlace, checkOnly, flags, 0)
+		}
 	}
 }
 

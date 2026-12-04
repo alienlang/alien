@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 450 fns, 0 structs | 175 effectful]
+// [Alien pure view (js) | 452 fns, 0 structs | 175 effectful]
 // effects: sys-exec=62, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -818,6 +818,42 @@ function xacPickErrMsg(out, err, fallback) {
       return fallback;
     }
   }
+}
+
+/** Scan newline-separated output for the first line matching a Lean diagnostic needle (`: error:`, `: warning:`, `sorryAx`). */
+/** @param {string} s @param {bigint} pos @param {bigint} n @param {string} needle @returns {unknown} */
+function xacFindLineWith(s, pos, n, needle) {
+  if ((pos >= n)) {
+    return null;
+  } else {
+    const nl = xacFindNl(s, pos, n);
+    const line = xacTrim(al_sub(s, pos, nl));
+    const nxt = ((nl < n) ? al_wrap((nl + 1n)) : n);
+    if (((al_len(line) > 0n) && al_truthy(xacStrContainsP(line, needle)))) {
+      return line;
+    } else {
+      return xacFindLineWith(s, nxt, n, needle);
+    }
+  }
+}
+
+/** Pick the actual Lean 4 error/warning diagnostic line ahead of informational `#print axioms` stdout lines. */
+/** @param {string} out @param {string} err @param {string} fallback @returns {string} */
+function xacPickLeanErrMsg(out, err, fallback) {
+  const full = (err + "\n" + out);
+  return al_or(
+    xacFindLineWith(full, 0n, al_len(full), ": error:"),
+    () => al_or(
+      xacFindLineWith(full, 0n, al_len(full), "error:"),
+      () => al_or(
+        xacFindLineWith(full, 0n, al_len(full), "sorryAx"),
+        () => al_or(
+          xacFindLineWith(full, 0n, al_len(full), ": warning:"),
+          () => xacPickErrMsg(out, err, fallback)
+        )
+      )
+    )
+  );
 }
 
 /** Format a nanosecond duration as milliseconds rounded to one decimal place. */
@@ -8538,13 +8574,13 @@ function xacVerifyOptCert(leanExe, optDir, selfDir, expectedRw) {
           const fullR = (outR + "\n" + errR);
           const btSorry = ("uses " + bytesByte(96n) + "sorry" + bytesByte(96n));
           if (((!(rcR === 0n)) || (!al_truthy(xacRegularFileP(oleanPath))))) {
-            return cons(null, xacPickErrMsg(outR, errR, "Lean 4 compilation of alien_opt_rules.lean failed"));
+            return cons(null, xacPickLeanErrMsg(outR, errR, "Lean 4 compilation of alien_opt_rules.lean failed"));
           } else if ((al_truthy(xacStrContainsP(fullR, "sorryAx")) ||
             al_truthy(xacStrContainsP(fullR, "uses 'sorry'")) ||
             al_truthy(xacStrContainsP(fullR, btSorry)))) {
             return cons(null, "alien_opt_rules.lean output references sorryAx/sorry");
           } else if (al_truthy(xacHasLeanWarningP(fullR))) {
-            return cons(null, xacPickErrMsg(outR, errR, "alien_opt_rules.lean emitted a Lean 4 warning"));
+            return cons(null, xacPickLeanErrMsg(outR, errR, "alien_opt_rules.lean emitted a Lean 4 warning"));
           } else {
             return xacLetOkWith(e(cons(null, ("alien_opt_rules.lean axiom check failed: " + e))), (_rules(xacVerifyAxiomsOutput(fullR, rulesMod, rulesThms)))(), (() => {
               const exC = sysExec(["/usr/bin/env", ("LEAN_PATH=" + optDir), leanExe, certPath], "");
@@ -8553,13 +8589,16 @@ function xacVerifyOptCert(leanExe, optDir, selfDir, expectedRw) {
               const errC = nth(2n, exC);
               const fullC = (outC + "\n" + errC);
               if ((!(rcC === 0n))) {
-                return cons(null, xacPickErrMsg(outC, errC, "Lean 4 kernel verification of alien-opt certificate failed"));
+                return cons(
+                  null,
+                  xacPickLeanErrMsg(outC, errC, "Lean 4 kernel verification of alien-opt certificate failed")
+                );
               } else if ((al_truthy(xacStrContainsP(fullC, "sorryAx")) ||
                 al_truthy(xacStrContainsP(fullC, "uses 'sorry'")) ||
                 al_truthy(xacStrContainsP(fullC, btSorry)))) {
                 return cons(null, "alien-opt Lean certificate output references sorryAx/sorry");
               } else if (al_truthy(xacHasLeanWarningP(fullC))) {
-                return cons(null, xacPickErrMsg(outC, errC, "alien-opt Lean certificate emitted a Lean 4 warning"));
+                return cons(null, xacPickLeanErrMsg(outC, errC, "alien-opt Lean certificate emitted a Lean 4 warning"));
               } else {
                 return xacLetOkWith(e(cons(null, ("alien-opt certificate axiom check failed: " + e))), (_ax(xacVerifyAxiomsOutput(fullC, modName, thmNames)))(), cons(true, thmCnt));
               }
@@ -8662,7 +8701,7 @@ function xacVerifyLeanKernel(opts, fileP, leanBin, leanExe, workSrc, contractsCn
         const errK = nth(2n, exK);
         xacRmTempDir(leanDir);
         if ((!(rcK === 0n))) {
-          return xacErrOpts(opts, "verify", xacPickErrMsg(outK, errK, "Lean 4 kernel verification failed"), xacNormRc(rcK), t0);
+          return xacErrOpts(opts, "verify", xacPickLeanErrMsg(outK, errK, "Lean 4 kernel verification failed"), xacNormRc(rcK), t0);
         } else {
           const btSorry = ("uses " + bytesByte(96n) + "sorry" + bytesByte(96n));
           const fullK = (outK + "\n" + errK);
@@ -8671,7 +8710,7 @@ function xacVerifyLeanKernel(opts, fileP, leanBin, leanExe, workSrc, contractsCn
             al_truthy(xacStrContainsP(fullK, btSorry)))) {
             return xacErrOpts(opts, "verify", "Lean 4 verification output references sorryAx/sorry", 1n, t0);
           } else if (al_truthy(xacHasLeanWarningP(fullK))) {
-            return xacErrOpts(opts, "verify", xacPickErrMsg(outK, errK, "Lean 4 verification emitted a warning"), 1n, t0);
+            return xacErrOpts(opts, "verify", xacPickLeanErrMsg(outK, errK, "Lean 4 verification emitted a warning"), 1n, t0);
           } else {
             return xacLetOkWith(e(xacErrOpts(opts, "verify", e, 1n, t0)), (_ax(xacVerifyAxiomsOutput(fullK, modName, thmNames)))(), (
               al_truthy(emitOk)

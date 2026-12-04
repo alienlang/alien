@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Verifies top-level defmacro templates qualify both unqualified and :as-aliased top-level imports.
+
+(module n4m
+  (export add10 mul2)
+
+  ;; Adds 10 to its integer argument.
+  (def add10 ((x i64)) -> i64
+    (+ x 10))
+
+  ;; Doubles its integer argument.
+  (def mul2 ((x i64)) -> i64
+    (* x 2)))
+
+(import n4m :as mm)
+(import n4m)
+
+;; Expands to calls referencing both aliased (mm/add10) and unqualified (mul2) module imports.
+(defmacro use-both (x)
+  `(+ (mm/add10 ,x) (mul2 ,x)))
+
+;; Runs the top-level macro over a sample input.
+(def main ()
+  (use-both 11))

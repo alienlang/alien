@@ -83,6 +83,10 @@
     (let ((_r (xa-try (lambda () (write-stdout s)))))
       nil)))
 
+;; Build an argv invoking /bin/sh -c with SHELLOPTS and BASHOPTS stripped so caller shell options cannot alter internal helpers.
+(def xar-safe-sh-argv ((script str) (args xar-StrList)) -> xar-StrList
+  (cons "/usr/bin/env" (cons "-u" (cons "SHELLOPTS" (cons "-u" (cons "BASHOPTS" (cons "/bin/sh" (cons "-c" (cons script args)))))))))
+
 ;; Write non-empty raw bytes to fd 2 without adding a trailing newline (zero-fork print-err when LF-terminated).
 (def xar-print-err-raw ((s str) (n i64)) -> any (!io !fs-ro !exec !try)
   (if (fx= (at s (fx- n 1)) 10)
@@ -388,8 +392,8 @@
     (let* ((buf (cdr proc-env))
            (hit (xar-proc-env-find-loop buf 0 (len buf) name (len name))))
       (if (null hit) nil (cdr hit)))
-    (let* ((sh-cmd "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"")
-           (ex (sys-exec (xar-shell-argv (list sh-cmd "_" name)) "")))
+    (let* ((sh-cmd "IFS=' \t\n'; set -f; unset -f '[' test printf 2>/dev/null; case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"")
+           (ex (sys-exec (xar-safe-sh-argv sh-cmd (list "_" name)) "")))
       (if (fx= (nth 0 ex) 0) (nth 1 ex) nil))))
 
 ;; Split a single line on ASCII space/tab into non-empty tokens for /proc/self/status parsing.
@@ -708,9 +712,9 @@
          (not (nth 3 st))
          (not (fx= (fxand (nth 2 st) 73) 0)))))
 
-;; Verify via shell test -x that the current user actually has execute permission on path.
+;; Verify via sanitized shell test -x that the current user actually has execute permission on path.
 (def xar-exec-ok-slow-p ((path str)) -> bool !exec
-  (fx= (nth 0 (sys-exec (xar-shell-argv (list "[ -x \"$1\" ]" "_" path)) "")) 0))
+  (fx= (nth 0 (sys-exec (xar-safe-sh-argv "IFS=' \t\n'; set -f; unset -f '[' test 2>/dev/null; [ -x \"$1\" ]" (list "_" path)) "")) 0))
 
 ;; Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
 (def xar-exec-ok-p ((path str) (mnts any)) -> bool (!fs-ro !exec !try)
@@ -1011,26 +1015,26 @@
 ;; Create a mode-0700 private temporary directory under $TMPDIR or /tmp.
 (def xar-mktemp-dir ((pfx str)) -> xar-Result !exec
   (let* ((ex (sys-exec
-               (xar-shell-argv (list
-                     "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\""
-                     "_" pfx))
+               (xar-safe-sh-argv
+                 "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\""
+                 (list "_" pfx))
                ""))
          (rc (nth 0 ex))
          (out (nth 1 ex)))
-    (if (and (fx= rc 0) (fx> (len out) 0))
+    (if (and (fx= rc 0) (fx> (len out) 0) (not (xar-has-bad-ctrl-p out)))
       (cons t out)
       (cons nil "failed to create private temporary directory"))))
 
 ;; Create a mode-0700 private staging directory inside parent so atomic renames stay on one filesystem.
 (def xar-mktemp-dir-in ((parent str) (pfx str)) -> xar-Result !exec
   (let* ((ex (sys-exec
-               (xar-shell-argv (list
-                     "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\""
-                     "_" parent pfx))
+               (xar-safe-sh-argv
+                 "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\""
+                 (list "_" parent pfx))
                ""))
          (rc (nth 0 ex))
          (out (nth 1 ex)))
-    (if (and (fx= rc 0) (fx> (len out) 0))
+    (if (and (fx= rc 0) (fx> (len out) 0) (not (xar-has-bad-ctrl-p out)))
       (cons t out)
       (cons nil "failed to create staging directory in cache"))))
 
@@ -1521,7 +1525,8 @@
 
 ;; Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer.
 (def xar-ensure-cache-dir-slow ((dir str)) -> xar-Result !exec
-  (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; d=\"$1\"; "
+  (let* ((sh-cmd (cat "IFS=' \t\n'; set -f; unset -f '[' test true pwd umask id stat chmod mkdir rm mktemp printf mv readlink 2>/dev/null; "
+                      "unset GLOBIGNORE; PATH=/usr/bin:/bin; d=\"$1\"; "
                       "chk_pfx() { "
                       "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; "
                       "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; "
@@ -1554,15 +1559,15 @@
                       "sent=\"$d/.alien-run-v2-owner\"; "
                       "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; "
                       "if [ \"$need_purge\" = 1 ]; then "
-                      "for f in \"$d\"/script-* \"$d\"/.hint-*; do "
+                      "set +f; for f in \"$d\"/script-* \"$d\"/.hint-*; do set -f; "
                       "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; "
                       "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; "
-                      "done; "
+                      "done; set -f; "
                       "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; "
                       "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; "
                       "fi; "
                       "readlink -f -- \"$d\""))
-         (ex (sys-exec (xar-shell-argv (list sh-cmd "_" dir)) ""))
+         (ex (sys-exec (xar-safe-sh-argv sh-cmd (list "_" dir)) ""))
          (rc (nth 0 ex))
          (out (xar-strip-one-nl (nth 1 ex))))
     (cond
@@ -1622,7 +1627,7 @@
     (let* ((td-raw (xar-getenv proc-env "TMPDIR"))
            (td (if (and (not (null td-raw)) (fx> (len td-raw) 0)) td-raw "/tmp")))
       (cons t (cat td "/alien-script-cache-" (vec-get-or proc-st 1 ""))))
-    (let* ((ex (sys-exec (xar-shell-argv (list "PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\"")) ""))
+    (let* ((ex (sys-exec (xar-safe-sh-argv "IFS=' \t\n'; set -f; unset -f id printf 2>/dev/null; PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\"" nil) ""))
            (out (nth 1 ex)))
       (if (and (fx= (nth 0 ex) 0) (fx> (len out) 0))
         (cons t out)
@@ -1651,11 +1656,11 @@
 
 ;; Privileged/non-POSIX-mount ownership check verifying cache-dir, entry, and sidecar are owned by current uid with nlink=1.
 (def xar-cache-check-owners-slow ((cache-dir str) (entry str) (sidecar str)) -> bool !exec
-  (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; me=$(id -u) || exit 1; "
+  (let* ((sh-cmd (cat "IFS=' \t\n'; set -f; unset -f '[' test id stat 2>/dev/null; PATH=/usr/bin:/bin; me=$(id -u) || exit 1; "
                       "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; "
                       "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; "
                       "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0"))
-         (ex (sys-exec (xar-shell-argv (list sh-cmd "_" cache-dir entry sidecar)) "")))
+         (ex (sys-exec (xar-safe-sh-argv sh-cmd (list "_" cache-dir entry sidecar)) "")))
     (fx= (nth 0 ex) 0)))
 
 ;; Verify an existing cached binary and its .sha256 sidecar, enforcing uid ownership and nlink == 1 plus sha256 integrity.
@@ -1821,16 +1826,42 @@
   (let* ((abs-script (xar-realpath script-path))
          (have-script (and (not (null abs-script)) (not (xar-has-bad-ctrl-p abs-script))))
          ;; A relative TMPDIR can start with '-'; make every executable path explicit.
-         (cmd (cons (if (xar-abs-path-p bin-path) bin-path (cat "./" bin-path)) script-args))
-         ;; Like exp.sh, use nice -n 0 when env would read the executable as an assignment.
-         ;; Unlike a shell, this keeps SHELLOPTS and BASHOPTS as-is for the script itself.
-         (exec-cmd (if (xar-str-contains-p bin-path "=")
-                     (append (list "/usr/bin/nice" "-n" "0" "--") cmd)
-                     cmd))
-         (env-opts (if have-script
-                     (list "env" "--" (cat "ALIEN_SCRIPT_PATH=" abs-script))
-                     (list "env" "-u" "ALIEN_SCRIPT_PATH" "--"))))
-    (append env-opts exec-cmd)))
+         (safe-bin (if (xar-abs-path-p bin-path) bin-path (cat "./" bin-path)))
+         (env-bin (cond
+                    ((xar-regular-file-p "/usr/bin/env") "/usr/bin/env")
+                    ((xar-regular-file-p "/bin/env") "/bin/env")
+                    (t nil)))
+         (nice-bin (cond
+                     ((and (xar-regular-file-p "/usr/bin/nice") (xar-executable-p "/usr/bin/nice")) "/usr/bin/nice")
+                     ((and (xar-regular-file-p "/bin/nice") (xar-executable-p "/bin/nice")) "/bin/nice")
+                     (t nil)))
+         (has-eq (xar-str-contains-p safe-bin "="))
+         (eq-cmd (if (not (null nice-bin))
+                   (cons nice-bin (cons "-n" (cons "0" (cons "--" (cons safe-bin script-args)))))
+                   (cons "/bin/sh"
+                         (cons "-c"
+                               (cons "exec -- \"$@\""
+                                     (cons "_" (cons safe-bin script-args))))))))
+    (cond
+      ((and have-script (not (null env-bin)))
+       (let ((env-assign (cat "ALIEN_SCRIPT_PATH=" abs-script)))
+         (if has-eq
+           (cons env-bin (cons "--" (cons env-assign eq-cmd)))
+           (cons env-bin (cons "--" (cons env-assign (cons safe-bin script-args)))))))
+      (have-script
+       (cons "/bin/sh"
+             (cons "-c"
+                   (cons "ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\""
+                         (cons "_" (cons abs-script (cons safe-bin script-args)))))))
+      ((not (null env-bin))
+       (if has-eq
+         (cons env-bin (cons "-u" (cons "ALIEN_SCRIPT_PATH" (cons "--" eq-cmd))))
+         (cons env-bin (cons "-u" (cons "ALIEN_SCRIPT_PATH" (cons "--" (cons safe-bin script-args)))))))
+      (t
+       (cons "/bin/sh"
+             (cons "-c"
+                   (cons "unset ALIEN_SCRIPT_PATH; exec -- \"$@\""
+                         (cons "_" (cons safe-bin script-args)))))))))
 
 ;; Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.
 (def xar-run-compiled ((bin-path str) (script-path str) (script-args xar-StrList)) -> i64 (!io !fs-ro !exec !try)
@@ -2380,8 +2411,40 @@
          (ok20 (fx= (vec-get-or r20 0 1) 0))
          (st20 (xar-st-record ok20 "20. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)"
                               (if ok20 "ALIEN_SCRIPT_PATH=UNSET" (cat "rc=" (str (vec-get-or r20 0 -1)) " " (vec-get-or r20 2 "")))
-                              st19)))
-    st20))
+                              st19))
+         ;; Test 21: BASH_FUNC_* and SHELLOPTS=noexec cannot hijack mktemp-dir, cache 0700 enforcement, or [ -x ] checks
+         (bf-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; "
+                     "decoy=\"$w/bf_decoy\"; mkdir -p -m 700 -- \"$decoy\"; printf ok > \"$decoy/keep\"; "
+                     "c0777=\"$w/bf_cache777\"; mkdir -p -- \"$c0777\"; chmod 777 -- \"$c0777\"; "
+                     "pbin=\"$w/bf_priv\"; mkdir -p -m 700 -- \"$pbin\"; "
+                     "cp -- \"$cli\" \"$pbin/alien\"; cp -- \"$comp\" \"$pbin/alien-compiler\"; "
+                     "chmod 700 -- \"$pbin/alien\" \"$pbin/alien-compiler\"; "
+                     "out1=$(env \"BASH_FUNC_mktemp%%=() { printf '%s' '$decoy'; }\" \"BASH_FUNC_chmod%%=() { return 0; }\" "
+                     "  \"SHELLOPTS=noexec:nounset\" \"$self\" --no-cache --cli \"$cli\" --compiler \"$comp\" \"$scr\"); "
+                     "[ \"$out1\" = \"fast-ok\" ]; [ -f \"$decoy/keep\" ]; "
+                     "out2=$(env \"BASH_FUNC_stat%%=() { case \\\"\\$2\\\" in '%u') /usr/bin/id -u;; '%a') echo 700;; '%u:%a') printf '%s:700' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%a:%h') printf '%s:600:1' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%h') printf '%s:1' \\\"\\$(/usr/bin/id -u)\\\";; esac; }\" "
+                     "  \"BASH_FUNC_chmod%%=() { return 0; }\" \"SHELLOPTS=noexec\" "
+                     "  \"$self\" --cache-dir \"$c0777\" --cli \"$cli\" --compiler \"$comp\" \"$scr\"); "
+                     "[ \"$out2\" = \"fast-ok\" ]; [ \"$(stat -c '%a' -- \"$c0777\")\" = \"700\" ]; "
+                     "out3=$(env \"BASH_FUNC_[%%=() { return 1; }\" \"SHELLOPTS=noexec\" "
+                     "  \"$self\" --no-cache --cli \"$pbin/alien\" --compiler \"$pbin/alien-compiler\" \"$scr\"); "
+                     "[ \"$out3\" = \"fast-ok\" ]"))
+         (r21 (xar-st-exec (list "/bin/sh" "-c" bf-sh "_" work self-exe cli compiler fast-script)))
+         (ok21 (fx= (vec-get-or r21 0 1) 0))
+         (st21 (xar-st-record ok21 "21. BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]"
+                              (if ok21 "mktemp/0700/exec-ok hardened" (cat "rc=" (str (vec-get-or r21 0 -1)) " " (vec-get-or r21 2 "")))
+                              st20))
+         ;; Test 22: SHELLOPTS=xtrace does not leak wrapper shell trace to stderr when cache path contains '='
+         (eq-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; "
+                     "ceq=\"$w/cache=eq\"; errf=\"$w/eq.err\"; "
+                     "out=$(env SHELLOPTS=xtrace \"$self\" --cache-dir \"$ceq\" --cli \"$cli\" --compiler \"$comp\" \"$scr\" 2>\"$errf\"); "
+                     "[ \"$out\" = \"fast-ok\" ]; [ ! -s \"$errf\" ]"))
+         (r22 (xar-st-exec (list "/bin/sh" "-c" eq-sh "_" work self-exe cli compiler fast-script)))
+         (ok22 (fx= (vec-get-or r22 0 1) 0))
+         (st22 (xar-st-record ok22 "22. SHELLOPTS=xtrace does not pollute stderr on '=' cache paths"
+                              (if ok22 "stderr clean on '=' cache path" (cat "rc=" (str (vec-get-or r22 0 -1)) " " (vec-get-or r22 2 "")))
+                              st21)))
+    st22))
 
 ;; Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 (def xar-st-run-safety-and-speed ((base xar-StrList) (work str) (cache-dir str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)

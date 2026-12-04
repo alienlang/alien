@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 134 fns, 0 structs | 76 effectful]
+// [Alien pure view (js) | 135 fns, 0 structs | 77 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1540,6 +1540,39 @@ function xrtRunRemoteJitElf(repoRoot, needCd, scriptPath, bin, work) {
   }
 }
 
+/** Check that a server launch failure reports the child exit and leaves no staged files on either backend. */
+/** @caps (!fs-ro !exec) */
+function xrtExRemoteJitCleanup(repoRoot, needCd, scriptPath, bin) {
+  const td = sh.mktempDir("rjitfail");
+  if ((td === null)) {
+    return [1n, "", "remote_jit_tcp cleanup: failed to create temp dir"];
+  } else {
+    const env = [
+      cons("PATH", scriptPath),
+      cons("TMPDIR", td),
+      cons("ALIEN_NODE_BIND", "127.0.0.1"),
+      cons("ALIEN_NODE_COOKIE", sh.randHex(24n))
+    ];
+    const r = xrtExecInRepo(repoRoot, needCd, env, [bin, "--call", "demo", "--args", formatSexp([sh.pathJoin(td, "missing-compiler")])]);
+    const left = sysReaddir(td);
+    const cleaned = sh.rmRf(td);
+    if ((!((al_at(r, 0n) === 1n) &&
+      al_truthy(s.contains(al_at(r, 2n), "Remote JIT server exited (rc=127):"))))) {
+      return [
+        1n,
+        al_at(r, 1n),
+        ("remote_jit_tcp cleanup: expected the server's launch failure: " + al_at(r, 2n))
+      ];
+    } else if (al_truthy(left)) {
+      return [1n, "", ("remote_jit_tcp cleanup: staging directory leaked: " + formatSexp(left))];
+    } else if ((cleaned === null)) {
+      return [1n, "", "remote_jit_tcp cleanup: failed to remove test temp dir"];
+    } else {
+      return [0n, "", ""];
+    }
+  }
+}
+
 /** Compile and run the default ELF showcase in the runner's private work directory. */
 /** @caps (!fs !exec !try) */
 function xrtExRemoteJit(repoRoot, needCd, scriptPath, work) {
@@ -1550,10 +1583,15 @@ function xrtExRemoteJit(repoRoot, needCd, scriptPath, work) {
     return r1;
   } else {
     const r2 = xrtRunRemoteJitElf(repoRoot, needCd, scriptPath, bin, work);
+    const r3 = (
+      (al_at(r2, 0n) === 0n)
+        ? xrtExRemoteJitCleanup(repoRoot, needCd, scriptPath, bin)
+        : [0n, "", ""]
+    );
     return [
-      al_at(r2, 0n),
-      xrtCombineOutput(al_at(r1, 1n), al_at(r2, 1n)),
-      xrtCombineOutput(al_at(r1, 2n), al_at(r2, 2n))
+      ((al_at(r2, 0n) === 0n) ? al_at(r3, 0n) : al_at(r2, 0n)),
+      xrtCombineOutput(al_at(r1, 1n), xrtCombineOutput(al_at(r2, 1n), al_at(r3, 1n))),
+      xrtCombineOutput(al_at(r1, 2n), xrtCombineOutput(al_at(r2, 2n), al_at(r3, 2n)))
     ];
   }
 }
@@ -1572,10 +1610,21 @@ function xrtExRemoteJitM4b(repoRoot, needCd, scriptPath, work) {
     const out2 = s.rstripNl(al_at(r2, 1n));
     const baseOut = xrtCombineOutput(al_at(r1, 1n), (out2 + "\n"));
     const baseErr = xrtCombineOutput(al_at(r1, 2n), al_at(r2, 2n));
+    const cleanup = (
+      ((al_at(r2, 0n) === 0n) && al_equal(out2, want))
+        ? xrtExRemoteJitCleanup(repoRoot, needCd, scriptPath, bin)
+        : [0n, "", ""]
+    );
     if ((!(al_at(r2, 0n) === 0n))) {
       return [al_at(r2, 0n), xrtCombineOutput(al_at(r1, 1n), al_at(r2, 1n)), baseErr];
     } else if ((!(al_equal(out2, want)))) {
       return [1n, (baseOut + "FAIL: remote_jit_tcp air-m4b unexpected output: " + out2 + "\n"), baseErr];
+    } else if ((!(al_at(cleanup, 0n) === 0n))) {
+      return [
+        al_at(cleanup, 0n),
+        xrtCombineOutput(baseOut, al_at(cleanup, 1n)),
+        xrtCombineOutput(baseErr, al_at(cleanup, 2n))
+      ];
     } else {
       const cmPath = sh.pathJoin(repoRoot, "src/xa_comp_mod.aln");
       const hasJit = (

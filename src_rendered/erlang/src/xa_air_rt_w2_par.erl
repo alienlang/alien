@@ -50,6 +50,7 @@ xa_air_rt_w2p_data() ->
     [data, "rt_d_w2p_msg_unser", "string", "Unserializable message value\n"],
     [data, "rt_d_w2p_msg_clone_err", "string", "Thread spawn/pool error"],
     [data, "rt_d_w2p_msg_jit_spawn", "string", "spawn is not allowed inside xa-jit-call"],
+    [data, "rt_d_w2p_spawn_list", "string", "spawn: expected proper list, got "],
     [data, "rt_d_w2p_msg_net_err", "string", "Actor network error"],
     [data, "rt_d_w2p_msg_sb_fut", "string", "Cannot force pending future inside sandbox"],
     [
@@ -5773,6 +5774,7 @@ xa_air_rt_w2p_intern_xlong_routine() ->
         '->',
         [val],
         [attrs, noguard],
+        ['if', ['u>', n, 1024], ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w2p_sb_sym_cap"]]],
         [
             'if',
             ['u<=', n, 24],
@@ -6106,10 +6108,21 @@ xa_air_rt_w2p_sym_routines() ->
         [routine, "rt_w2p_s2sym_bad", nil, '->', [val], ['call-void', "rt_err_not_str"], [ret, [nil]]],
         [
             routine,
+            "rt_w2p_sb_sym_cap",
+            nil,
+            '->',
+            [val],
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_sandbox_mem_err"],
+            [ret, [nil]]
+        ],
+        [
+            routine,
             "rt_w2p_s2sym_cold",
             [[s, val], [slen, i64]],
             '->',
             [val],
+            ['if', ['u>', slen, 1024], ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w2p_sb_sym_cap"]]],
             [
                 'let*',
                 [
@@ -10730,6 +10743,20 @@ xa_air_rt_w2p_actor_routines() ->
                 ['!=', ['and', ['val->i64', fn], 7], 4],
                 [progn, ['call-void', "rt_err_notfn"], [ret, [nil]]]
             ],
+            [
+                'let',
+                [[cur, i64, ['val->i64', args]]],
+                [
+                    while,
+                    ['==', ['and', cur, 7], 1],
+                    ['set!', cur, ['val->i64', [load, val, ['i64->ptr', ['-', cur, 1]], 16]]]
+                ],
+                [
+                    'if',
+                    ['!=', cur, 7],
+                    [progn, ['call-void', "rt_err_expects", [data, "rt_d_w2p_spawn_list"], cur], [ret, [nil]]]
+                ]
+            ],
             ['call-void', "rt_w2p_reap_dead_threads"],
             ['call-void', "rt_w2p_enter_multicore"],
             [call, "rt_b_string_to_symbol", [data, "rt_d_w2p_sym_ok"]],
@@ -11290,7 +11317,7 @@ xa_air_rt_w2p_actor_routines() ->
                             [tl, val, [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 16]]
                         ],
                         ['tc-store', 'root-stash', tl],
-                        [ret, hd]
+                        [ret, [load, val, ['i64->ptr', ['-', ['val->i64', hd], 1]], 8]]
                     ]
                 ]
             ],
@@ -11320,7 +11347,16 @@ xa_air_rt_w2p_actor_routines() ->
                         [
                             'let',
                             [
-                                [hd, val, [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 8]],
+                                [
+                                    hd,
+                                    val,
+                                    [
+                                        load,
+                                        val,
+                                        ['i64->ptr', ['-', ['val->i64', [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 8]], 1]],
+                                        8
+                                    ]
+                                ],
                                 [tl, val, [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 16]]
                             ],
                             ['tc-store', 'root-stash', tl],
@@ -11399,6 +11435,11 @@ xa_air_rt_w2p_actor_routines() ->
                         while,
                         ['!=', cur, 7],
                         ['if', ['!=', ['and', cur, 7], 1], [tailcall, "rt_w2p_err_type_val"]],
+                        [
+                            'if',
+                            ['!=', ['and', [load, i64, ['i64->ptr', ['-', cur, 1]], 8], 7], 1],
+                            [tailcall, "rt_w2p_err_type_val"]
+                        ],
                         ['set!', cnt, ['+', cnt, 1]],
                         ['if', ['u>', cnt, 33554432], [tailcall, "rt_w2p_err_type_val"]],
                         ['set!', cur, [load, i64, ['i64->ptr', ['-', cur, 1]], 16]]

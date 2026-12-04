@@ -478,11 +478,19 @@
     (assert-false "line 4 fail" (car r))
     (assert-true "mentions line 4" (>= (string-find (cdr r) "line 4" 0) 0)))
 
-  ;; Leading and trailing line whitespace do not shift diagnostic offsets.
+  ;; Byte offsets refer to the original line, including its indentation.
   (let ((r (jsonl/parse-lines "\r\n\t  true x \r\n")))
-    (assert-equal "trimmed line offset" "JSONL parse error at line 2: trailing characters at offset 5" (cdr r)))
+    (assert-equal "original line offset" "JSONL parse error at line 2: trailing characters at offset 8" (cdr r)))
   (assert-equal "no records encode as empty text" "" (jsonl/encode-lines nil))
-  (assert-equal "last record is terminated" "1\n2\n" (jsonl/encode-lines '(1 2))))
+  (assert-equal "last record is terminated" "1\n2\n" (jsonl/encode-lines '(1 2)))
+
+  (let ((input "{}\r\n\t \r\n  truX\r\n"))
+    (assert-equal "indented syntax error keeps its original byte offset"
+                  (cons nil "JSONL parse error at line 3: unexpected character at offset 2")
+                  (jsonl/parse-lines input))
+    (bind (status tail) (jsonl/parse-lines-recover input)
+      (assert-equal "recovery reports the same terminated-line error" (jsonl/parse-lines input) status)
+      (assert-equal "no recoverable tail" nil tail))))
 
 ;; Tests recovery of valid preceding records when trailing line is abruptly truncated.
 (def test-jsonl-truncated-tail-recovery ()
@@ -544,7 +552,7 @@
     (assert-true "large CRLF records parse" (car parsed))
     (assert-true "large UTF-8 record preserved" (equal (list 1 payload 2) (cdr parsed))))
   (let* ((raw "1\r\n \t[\"雪\",?]\r\n")
-         (expected (cons nil "JSONL parse error at line 2: unexpected character at offset 7")))
+         (expected (cons nil "JSONL parse error at line 2: unexpected character at offset 9")))
     (assert-equal "strict JSONL reports original line byte offset" expected (jsonl/parse-lines raw))
     (bind (status tail) (jsonl/parse-lines-recover raw)
       (assert-equal "recovery reports the same line byte offset" expected status)

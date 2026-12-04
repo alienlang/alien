@@ -147,6 +147,7 @@
     (data "rt_d_w2p_msg_unser" "string" "Unserializable message value\n")
     (data "rt_d_w2p_msg_clone_err" "string" "Thread spawn/pool error")
     (data "rt_d_w2p_msg_jit_spawn" "string" "spawn is not allowed inside xa-jit-call")
+    (data "rt_d_w2p_spawn_list" "string" "spawn: expected proper list, got ")
     (data "rt_d_w2p_msg_net_err" "string" "Actor network error")
     (data "rt_d_w2p_msg_sb_fut" "string" "Cannot force pending future inside sandbox")
     (data "rt_d_w2p_msg_cookie" "string" "node-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n")
@@ -2996,6 +2997,9 @@
 (def xa-air-rt-w2p-intern-xlong-routine ()
   (list 'routine "rt_w2p_intern_xlong" '((buf i64) (n i64)) '-> '(val)
     '(attrs noguard)
+    '(if (u> n 1024)
+       (if (== (tc-load sandbox) 2)
+         (tailcall "rt_w2p_sb_sym_cap")))
     (list 'if '(u<= n 24)
       (list 'let* '((bp ptr (i64->ptr buf))
                     (seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
@@ -3133,10 +3137,22 @@
                 (call-void "rt_err_not_str")
                 (ret (nil)))
 
+              ;; Tier-1 sandbox symbol-name cap: interning a name over 1024 bytes inside the sandbox is a memory-limit
+              ;; error even when the symbol already exists (legacy rt_hash_lower's 1 KiB cap). A val-returning tail
+              ;; target for the frameless leaves.
+              (routine "rt_w2p_sb_sym_cap" () -> (val)
+                (attrs noguard noreturn)
+                (call-void "rt_sandbox_mem_err")
+                (ret (nil)))
+
               ;; Cold single-core non-arena string->symbol for a heap name over 512 bytes: rt_w2p_sym_hash and the
               ;; bucket walk never allocate, so the payload address stays valid until rt_b_string_downcase builds the
               ;; weak symbol's lowercase name.
               (routine "rt_w2p_s2sym_cold" ((s val) (slen i64)) -> (val)
+                ;; Tier-1 sandbox 1 KiB symbol-name cap (rt_w2p_intern_xlong checks the buffer/multicore/arena paths).
+                (if (u> slen 1024)
+                  (if (== (tc-load sandbox) 2)
+                    (tailcall "rt_w2p_sb_sym_cap")))
                 (let* ((h i64 (call "rt_w2p_sym_hash" (+ (val->i64 s) 14) slen))
                        (bkt i64 (and h 16383))
                        (found val (call "rt_w2p_sym_find_bucket" bkt (+ (val->i64 s) 14) slen h 1)))
@@ -5468,6 +5484,13 @@
         (progn (call-void "rt_fatal_str" (data "rt_d_w2p_msg_jit_spawn")) (ret (nil))))
       (if (!= (and (val->i64 fn) 7) 4)
         (progn (call-void "rt_err_notfn") (ret (nil))))
+      ;; The argument list must be a proper list (alien-eval's check): otherwise the child dies applying it after the
+      ;; caller already got a pid. Reports the type of the improper tail like apply.
+      (let ((cur i64 (val->i64 args)))
+        (while (== (and cur 7) 1)
+          (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))))
+        (if (!= cur 7)
+          (progn (call-void "rt_err_expects" (data "rt_d_w2p_spawn_list") cur) (ret (nil)))))
       (call-void "rt_w2p_reap_dead_threads")
       (call-void "rt_w2p_enter_multicore")
       ;; Pre-intern 'ok, 'err, 'down, 'normal, 'error, 'noproc permanently so rt_b_xa_try /
@@ -5744,6 +5767,8 @@
                 (if (!= ok 0) (ret mv 1)))))
           (ret (nil) 0))))
 
+    ;; recv / recv-timeout pop the head envelope `(msg . nil)` of root-stash (every element is a pair, enforced by
+    ;; rt_b_recv_stash_put) and return its message; recv-match uses the envelopes as per-message identity tokens.
     (routine "rt_b_recv" () -> (val)
       (attrs noguard)
       (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 32) 0))
@@ -5753,7 +5778,7 @@
           (let ((hd val (load val (i64->ptr (- (val->i64 st) 1)) 8))
                 (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
             (tc-store root-stash tl)
-            (ret hd))))
+            (ret (load val (i64->ptr (- (val->i64 hd) 1)) 8)))))
       (let-mv ((mv val) (ok i64)) (call "rt_w2p_recv_mbox_impl" -1)
         (ret mv)))
 
@@ -5765,7 +5790,7 @@
           (progn (call-void "rt_err_not_num") (ret (nil))))
         (let ((st val (tc-load root-stash)))
           (if (== (and (val->i64 st) 7) 1)
-            (let ((hd val (load val (i64->ptr (- (val->i64 st) 1)) 8))
+            (let ((hd val (load val (i64->ptr (- (val->i64 (load val (i64->ptr (- (val->i64 st) 1)) 8)) 1)) 8))
                   (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
               (tc-store root-stash tl)
               (let ((ok_s val (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_ok"))))
@@ -5799,6 +5824,8 @@
               (cnt i64 0))
           (while (!= cur 7)
             (if (!= (and cur 7) 1)
+              (tailcall "rt_w2p_err_type_val"))
+            (if (!= (and (load i64 (i64->ptr (- cur 1)) 8) 7) 1)
               (tailcall "rt_w2p_err_type_val"))
             (set! cnt (+ cnt 1))
             (if (u> cnt 33554432)
