@@ -472,6 +472,12 @@ These functions return `(ok . payload)` or `(err . message)`. Thread the returne
   - [ ] Real multi-process 2-rank 1D Tensor Parallel (`ColParallelLinear -> Activation -> RowParallelLinear` with post-allreduce bias + replicated cotangent gradients + sharded `clip-grad-norm`) matches single-rank reference; 2×2 DP×TP orthogonal process-group test passes.
   - [ ] Whole-stack showcase runs distributed `MiniGPT` training -> pure AD -> fused Alien-S-GPU kernels -> `ptxas`-verified PTX SASS + final cross-milestone adversarial review + full Alien repo gate (`make test` + `alien-fmt --check` + zero core regressions) passed.
 
+### Milestone M8: Full-Stack Verification
+
+- **Formal models**: [`shape.aln`](../lib/exp/ml/shape.aln) checks shape/index arithmetic; [`verify_num.aln`](../lib/exp/ml/verify_num.aln) covers bit fields, little-endian packing, Philox counter arithmetic, and integer scaling; [`verify_pytree.aln`](../lib/exp/ml/verify_pytree.aln) models ownership transitions and donation plans; [`verify_gpu.aln`](../lib/exp/ml/verify_gpu.aln) models barrier depth, async-copy bookkeeping, and shared-memory bounds and bank indices. [`verify_fusion_laws.aln`](../lib/exp/ml/verify_fusion_laws.aln) is a standalone exact-integer rewrite specification, not an importable tensor API or a proof that floating-point reassociation is safe.
+- **Executable checks**: [`m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln) exercises the bank analyzer and C11 low-precision parity. [`m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln) checks simulated and C11 execution, optional PTX assembly, sampled fused/eager DAGs, selected exact rewrite pairs, and finite-difference gradients. [`m8_rt_hardening_test.aln`](../tests/ml/m8_rt_hardening_test.aln) exercises sanitizer builds, invalid inputs, and local distributed fault injection.
+- **Evidence boundary**: Formal contracts describe the models and their stated preconditions. Runtime suites check the actual implementation on specific inputs. PTX assembly verifies that the generated code assembles, not that it runs on physical GPUs. See [reproduction commands](ML-GUIDE.md#m8-full-stack-verification).
+
 ---
 
 ## 10. Explicitly Deferred Post-M5 Roadmap

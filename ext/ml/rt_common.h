@@ -895,7 +895,22 @@ static int rt_pool_default_threads(void) {
     return nt;
 }
 
-#if defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define RT_HAS_ASAN 1
+#endif
+#if __has_feature(thread_sanitizer)
+#define RT_HAS_TSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(RT_HAS_ASAN)
+#define RT_HAS_ASAN 1
+#endif
+#if defined(__SANITIZE_THREAD__) && !defined(RT_HAS_TSAN)
+#define RT_HAS_TSAN 1
+#endif
+
+#if defined(RT_HAS_TSAN)
 #define RT_POOL_WORKER_SPIN_ITERS 0
 #define RT_POOL_MAIN_SPIN_ITERS 0
 #else
@@ -1124,13 +1139,15 @@ static const char ALIEN_KERNEL_PROLOGUE[] =
 "static inline uint32_t alien_f32_to_u32(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }\n"
 "static inline float alien_u32_to_f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }\n"
 "static inline float alien_exp2f(float x) {\n"
-"    float xc = (x < -127.0f) ? -127.0f : ((x > 128.0f) ? 128.0f : x);\n"
-"    int32_t ki = (int32_t)(xc + 127.5f) - 127;\n"
-"    float f = xc - (float)ki;\n"
+"    int in_range = (x >= -127.0f) & (x < 128.0f);\n"
+"    float xc = in_range ? x : 0.0f;\n"
+"    int32_t bi = (int32_t)(xc + 127.5f);\n"
+"    if (bi > 254) bi = 254;\n"
+"    float f = xc - (float)(bi - 127);\n"
 "    float f2 = f * f;\n"
 "    float p = (1.0f + 0.69314718f * f) + f2 * (0.24022651f + 0.05550411f * f) + (f2 * f2) * (0.00961813f + 0.00133336f * f);\n"
-"    uint32_t pow2u = (uint32_t)(ki + 127) << 23;\n"
-"    return p * alien_u32_to_f32(pow2u);\n"
+"    float r = p * alien_u32_to_f32((uint32_t)bi << 23);\n"
+"    return in_range ? r : ((x < -127.0f) ? 0.0f : ((x >= 128.0f) ? (float)INFINITY : x));\n"
 "}\n"
 "static inline uint64_t alien_f64_to_u64(double x) { uint64_t u; memcpy(&u, &x, 8); return u; }\n"
 "static inline double alien_u64_to_f64(uint64_t u) { double x; memcpy(&x, &u, 8); return x; }\n"

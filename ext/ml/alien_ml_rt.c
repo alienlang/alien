@@ -90,7 +90,7 @@ static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, siz
 
 static void *rt_host_alloc(RtState *st, size_t nbytes, bool zero_init, size_t *out_alloc) {
     size_t req = nbytes > 0 ? nbytes : 1;
-#if !defined(__SANITIZE_ADDRESS__)
+#if !defined(RT_HAS_ASAN)
     size_t rounded = (req + 63u) & ~(size_t)63u;
     if (rounded < 64u) rounded = 64u;
     int best = -1;
@@ -128,7 +128,7 @@ static void *rt_host_alloc(RtState *st, size_t nbytes, bool zero_init, size_t *o
 
 static void rt_host_free(RtState *st, void *ptr, size_t alloc_bytes) {
     if (!ptr) return;
-#if !defined(__SANITIZE_ADDRESS__)
+#if !defined(RT_HAS_ASAN)
     if (alloc_bytes <= (4ULL * 1024ULL * 1024ULL) &&
         st->host_pool_len < RT_HOST_POOL_MAX &&
         st->host_pool_bytes + alloc_bytes <= RT_HOST_POOL_MAX_BYTES) {

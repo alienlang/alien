@@ -436,8 +436,8 @@ On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/
 make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3) + all 14 native tools
 make examples     # Compile & run the core examples (Alien-ML runs separately)
 make test         # Run all 24 test phases + tool self-tests (zero Python)
-make test-acr     # Run the strict x86-64 ACR actor suite (119 checks)
-make test-acr-a64 # Run 29 AArch64 ACR checks under QEMU (`/usr/local/bin/qemu-aarch64`)
+make test-acr     # Run the strict x86-64 ACR suite, including WebSockets and distributed actors
+make test-acr-a64 # Run the AArch64 ACR suite under QEMU
 make check        # Full gate: test + examples + verify (Lean 4 proofs)
 ```
 
@@ -606,7 +606,7 @@ For full 6-language steady-state, 5-language concurrency, verification-surface, 
 | **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, [Execution & Checking Tradeoff Continuum](docs/language-guide.md#execution--checking-tradeoff-continuum), gradual & strict typing (`(? T)` narrowing, `(tuple ...)`, `(future T)`, `(values ...)` & typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, `(vec T)`, `(def (swap a b) ...)`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & [`with-arena`](docs/language-guide.md#scoped-pure-bump-arenas-with-arena), modules, hygienic macros, concurrency/actors, exact parity semantics (floats, tail calls, `map-keys`), and **[Coding Best Practices](docs/language-guide.md#coding-best-practices)** |
 | **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Opt-in experimental unified ML stack (`lib/exp/ml/`, `ext/ml/`): pure `nn`/`autograd`, `Alien-S-GPU` & `deftile` PTX 7.x kernels, `DDP`/`FSDP`/`TP`, 123 Lean 4 theorems, M9 inference/PagedAttention ([EXP-ML](docs/EXP-ML.md), [EXP-ML-INFER](docs/EXP-ML-INFER.md)) |
 | **[Concurrency Guide](docs/concurrency-guide.md)** | Practical guide (for humans & coding agents) to pure fork-join (`par-let`, `pmap`, `pfold`, `future`), stock OS-thread actors, and opt-in **ACR (`--acr`)** M:N green actors (`acr_supervisor`, `acr_net`, non-blocking `unix-*`, dirty I/O, head-to-head benchmarks, and when to use or skip ACR) |
-| **[ACR Runtime Reference](docs/ACR.md)** | Architecture and tuning reference for `--acr` (`src/xa_acr_*.aln`, x86-64 `FSGSBASE` / AArch64 `x28`, work-stealing, actor resource pooling, dirty I/O pool, dual-arch `epoll` reactor, AIR-L preemption pass & post-RA CFG verifier, `ALIEN_ACR_*` env vars, x86-64 & AArch64 benchmarks) |
+| **[ACR Runtime Reference](docs/ACR.md)** | Architecture and tuning for `--acr`, WebSocket/HTTPS libraries, distributed actor registry, and x86-64 and AArch64 verification |
 | **[API & Builtins Reference](docs/api-reference.md)** | Complete reference for canonical builtins, 12 embedded stdlib functions (6 `pvec-*` + 6 safe lookup/parse helpers), 1-token polymorphic ops, HAMT/`pvec`/SIMD vectors, crypto, JIT/sandbox, Linux syscalls, [`lib/macros.aln`](lib/macros.aln) (`16` macros), [`lib/result.aln`](lib/result.aln) / [`lib/result_io.aln`](lib/result_io.aln), and [`lib/exp/`](lib/exp/SCRIPTING.md) |
 | **[CLI & Tooling](docs/cli-and-tooling.md)** | Execution & Checking Tradeoff Continuum, `--no-typecheck` & `--strict-types`, `alien` CLI modes, compiled-binary runtime flags, warm `AF_UNIX` daemon, `alien-link` `.xao` builds, `--render` & Git diffs, `alien-fmt` macro discovery, build targets & dependencies |
 | **[Verification & Security](docs/verification-and-security.md)** | Contracts & refinements, Lean 4 extraction & model-fidelity policy, native certifying verifier (`--verify-native`), proof-carrying E-graph optimizer, capabilities, W^X + `seccomp-bpf` sandboxing & authenticated TCP actors |

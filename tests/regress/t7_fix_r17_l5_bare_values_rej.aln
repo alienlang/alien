@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R17 L-5: bare values without type arguments is rejected across compiled modes and alien-eval (even when unused).
+
+;; Uses bare unparameterized values in parameter and return annotations.
+(def f ((x values)) -> values x)
+
+;; Entry point placeholder.
+(def main () 0)

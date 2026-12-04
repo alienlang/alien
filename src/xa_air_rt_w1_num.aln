@@ -1094,8 +1094,14 @@
     (routine "rt_divmod_big" ((a val) (b val) (is_mod i64)) -> (val)
       (if (and (== is_mod 0) (== (call "rt_f64_both" a b) 1))
         (tailcall "rt_b_f64_div" a b))
+      ;; A zero divisor wins only over an integer dividend: like alien-eval, an f64 or other
+      ;; non-integer dividend fails its type check first, so (/ 1.5 0) is Expected integer.
       (if (== (val->i64 b) 0)
-        (progn (call-void "rt_div_zero") (ret (nil))))
+        (let ((ta i64 (and (val->i64 a) 7)))
+          (if (and (!= ta 0) (!= ta 6))
+            (progn (call-void "rt_err_not_num") (ret (nil))))
+          (call-void "rt_div_zero")
+          (ret (nil))))
       (let* ((ba val (call "rt_to_big" a))
              (bb val (call "rt_to_big" b))
              (oa0 i64 (- (val->i64 ba) 6))

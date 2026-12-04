@@ -2539,17 +2539,17 @@
 (def xae-validate-type-expr-bangs-in (texpr allow-bang allow-val)
   (cond
     ((null texpr)
-     (if allow-bang t (xae-raise "Type error: invalid type argument nil")))
+     (if (eq allow-bang t) t (xae-raise "Type error: invalid type argument nil")))
     ((symbolp texpr)
      (let ((s (string-downcase (str texpr))))
        (cond
          ((xae-sym-bang-p texpr)
-          (if allow-bang
+          (if (eq allow-bang t)
             (progn (xae-check-bang-type texpr) t)
             (xae-raise "Type error: uniqueness annotation ! is only allowed at top level")))
          ((or (equal s "?") (equal s "tuple"))
           (xae-raise (cat "Type error: invalid type expression " s)))
-         ((not allow-bang)
+         ((not (eq allow-bang t))
           (if (or (equal s "values") (equal s "struct") (equal s "data") (equal s "type")
                   (equal s "module") (equal s "import") (equal s "_") (equal s "nil") (equal s "t"))
             (xae-raise (cat "Type error: invalid type argument " s))
@@ -2563,7 +2563,7 @@
               (s (if isb (xae-check-bang-type hd) (string-downcase (str hd))))
               (n (xae-proper-list-len-loop args 0)))
          (cond
-           ((and isb (not allow-bang))
+           ((and isb (not (eq allow-bang t)))
             (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
            ((and isb (equal s "vec"))
             (if (not (fx= n 1))
@@ -2612,7 +2612,7 @@
             (xae-validate-type-expr-list args nil))))
        (xae-raise (cat "Type error: invalid type expression " (xae-format-sexp texpr)))))
     (t
-     (if allow-bang
+     (if (eq allow-bang t)
        (xae-raise (cat "Type error: invalid type expression " (xae-format-sexp texpr)))
        (xae-raise (cat "Type error: invalid type argument " (xae-format-sexp texpr)))))))
 
@@ -3049,6 +3049,13 @@
 (def xae-validate-and-expand-ret-type (texpr smap tpset effset)
   (xae-validate-and-expand-type-opts texpr smap tpset effset t))
 
+;; Rejects an alias-expanded top-level `(values ...)` type in a parameter, binding, binder, or field annotation (a slot
+;; holds exactly one value) with the compiler's `xa-chk-not-values-type` message; returns `et` otherwise.
+(def xae-chk-not-values-type (et)
+  (if (and (pairp et) (symbolp (car et)) (equal (string-downcase (str (car et))) "values"))
+    (xae-raise (cat "Type error: (values ...) is only allowed as a return type, got " (xae-format-sexp et)))
+    et))
+
 ;; Validates and expands a lambda/bind parameter type annotation while rejecting top-level ! uniqueness and `(values ...)`.
 (def xae-validate-type-nobang (texpr smap tpset effset)
   (if (xae-type-has-top-bang-p texpr)
@@ -3117,7 +3124,7 @@
       (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
         (let ((lhs (car b)))
           (if (and (pairp lhs) (symbolp (car lhs)) (pairp (cdr lhs)) (null (cddr lhs)))
-            (xae-validate-and-expand-type (cadr lhs) smap tpset effset)
+            (xae-chk-not-values-type (xae-validate-and-expand-type (cadr lhs) smap tpset effset))
             t)
           (xae-validate-expr-types (cadr b) smap tpset effset))
         t)
@@ -3466,7 +3473,7 @@
          ((symbolp p) (xae-strip-param-types-loop (cdr xs) who smap tpset (cons p acc)))
          ((and (pairp p) (symbolp (car p)) (pairp (cdr p)) (null (cddr p)))
           (progn
-            (xae-validate-and-expand-type (cadr p) smap tpset (map))
+            (xae-chk-not-values-type (xae-validate-and-expand-type (cadr p) smap tpset (map)))
             (xae-strip-param-types-loop (cdr xs) who smap tpset (cons (car p) acc))))
          (t
           (xae-raise (cat who " expects symbol or (name type), got " (xae-format-sexp p)))))))
@@ -3487,10 +3494,10 @@
          ((symbolp p)
           (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons p pacc) racc))
          ((and (pairp p) (symbolp (car p)) (pairp (cdr p)) (null (cddr p)))
-          (xae-validate-and-expand-type (cadr p) smap tpset effset)
+          (xae-chk-not-values-type (xae-validate-and-expand-type (cadr p) smap tpset effset))
           (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons (car p) pacc) racc))
          ((and (pairp p) (symbolp (car p)) (pairp (cdr p)) (pairp (cddr p)) (null (cdr (cddr p))))
-          (xae-validate-and-expand-type (cadr p) smap tpset effset)
+          (xae-chk-not-values-type (xae-validate-and-expand-type (cadr p) smap tpset effset))
           (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons (car p) pacc) (cons (nth 2 p) racc)))
          ((and (pairp p) (not (xae-proper-list-p p)))
           (xae-raise "Malformed expression: improper argument list"))
@@ -3515,7 +3522,7 @@
             (if (has seen key)
               (xae-raise (cat "Duplicate " (if (equal who "lambda") "parameter " "variable ") (str nm) " in " who))
               (progn
-                (xae-validate-type-nobang (cadr p) smap tpset effset)
+                (xae-chk-not-values-type (xae-validate-type-nobang (cadr p) smap tpset effset))
                 (xae-parse-lambda-bind-params-loop (cdr xs) who smap tpset effset (put seen key t) (cons nm acc))))))
          (t
           (xae-raise (cat who " expects symbol or (name type), got " (xae-format-sexp p)))))))
@@ -4918,6 +4925,24 @@
         (bind (ev ng1) (xae-eval-qq el depth lenv genv)
           (xae-eval-qq-vec-loop v (fx+ i 1) n depth lenv ng1 (cons ev acc)))))))
 
+;; Evaluates quasiquoted __xa_vec_lit element list at nesting depth, handling ,@ splicing at depth 0.
+(def xae-eval-qq-veclit-loop (xs depth lenv genv acc) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((null xs) (values (apply vec (reverse acc)) genv))
+    ((not (pairp xs)) (xae-raise "Malformed vector literal"))
+    (t
+     (let ((el (car xs))
+           (rest (cdr xs)))
+       (if (and (fx= depth 0) (pairp el) (eq (car el) 'unquote-splicing))
+         (if (not (and (pairp (cdr el)) (null (cddr el))))
+           (xae-raise "Malformed unquote-splicing: expects 1 argument")
+           (bind (sp ng1) (xae-eval-nt (cadr el) lenv genv)
+             (progn
+               (xae-check-proper-list sp "unquote-splicing")
+               (xae-eval-qq-veclit-loop rest depth lenv ng1 (append (reverse sp) acc)))))
+         (bind (ev ng1) (xae-eval-qq el depth lenv genv)
+           (xae-eval-qq-veclit-loop rest depth lenv ng1 (cons ev acc))))))))
+
 ;; Evaluates quasiquote templates tracking nesting depth for nested `, ,, and ,@ forms and vector literals.
 (def xae-eval-qq (form depth lenv genv) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -4929,11 +4954,8 @@
      (let ((hd (car form))
            (tl (cdr form)))
        (cond
-         ((and (fx= depth 0) (eq hd '__xa_vec_lit))
-          (bind (els ng) (xae-eval-qq tl 0 lenv genv)
-            (progn
-              (xae-check-proper-list els "quasiquote vector")
-              (values (apply vec els) ng))))
+         ((eq hd '__xa_vec_lit)
+          (xae-eval-qq-veclit-loop tl depth lenv genv nil))
          ((eq hd 'unquote)
           (cond
             ((not (and (pairp tl) (null (cdr tl))))
@@ -7107,6 +7129,12 @@
       (xae-mfl-sub (nth 1 xs) (not (xae-mfl-quote-form-p (nth 1 xs))) fv acc))
     (xae-mfl-list xs t fv acc)))
 
+;; Pushes elements of a quasiquoted vector onto the macro-hygiene flow worklist at the same nesting depth.
+(def xae-mfl-push-vec (v i depth stk)
+  (if (fx< i 0)
+    stk
+    (xae-mfl-push-vec v (fx- i 1) depth (cons (cons (at v i) depth) stk))))
+
 ;; Iterative quasiquote walker that propagates flow into depth-0 unquote holes except under quoted holes ',x.
 (def xae-mfl-qq-loop (stk fl fv acc)
   (if (null stk)
@@ -7115,25 +7143,29 @@
            (q (car top))
            (depth (cdr top))
            (rem (cdr stk)))
-      (if (null (pairp q))
-        (xae-mfl-qq-loop rem fl fv acc)
-        (let ((hd (car q))
-              (tl (cdr q)))
-          (cond
-            ((and (symbolp hd)
-                  (or (equal (string-downcase (str hd)) "unquote")
-                      (equal (string-downcase (str hd)) "unquote-splicing"))
-                  (pairp tl) (null (cdr tl)))
-             (if (equal depth 0)
-               (xae-mfl-qq-loop rem fl fv (xae-mfl-sub (car tl) fl fv acc))
-               (xae-mfl-qq-loop (cons (cons (car tl) (- depth 1)) rem) fl fv acc)))
-            ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
-             (xae-mfl-qq-loop (cons (cons (car tl) (+ depth 1)) rem) fl fv acc))
-            ;; ',x : the hole's value sits under a quote in the expansion, so it is data
-            ((and (symbolp hd) (equal (string-downcase (str hd)) "quote") (equal depth 0)
-                  (pairp tl) (null (cdr tl)) (xae-mtp-hole-p (car tl)))
-             (xae-mfl-qq-loop rem fl fv (xae-mfl-sub (nth 1 (car tl)) nil fv acc)))
-            (t (xae-mfl-qq-loop (cons (cons hd depth) (cons (cons tl depth) rem)) fl fv acc))))))))
+      (cond
+        ((vecp q)
+         (xae-mfl-qq-loop (xae-mfl-push-vec q (fx- (len q) 1) depth rem) fl fv acc))
+        ((null (pairp q))
+         (xae-mfl-qq-loop rem fl fv acc))
+        (t
+         (let ((hd (car q))
+               (tl (cdr q)))
+           (cond
+             ((and (symbolp hd)
+                   (or (equal (string-downcase (str hd)) "unquote")
+                       (equal (string-downcase (str hd)) "unquote-splicing"))
+                   (pairp tl) (null (cdr tl)))
+              (if (equal depth 0)
+                (xae-mfl-qq-loop rem fl fv (xae-mfl-sub (car tl) fl fv acc))
+                (xae-mfl-qq-loop (cons (cons (car tl) (- depth 1)) rem) fl fv acc)))
+             ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
+              (xae-mfl-qq-loop (cons (cons (car tl) (+ depth 1)) rem) fl fv acc))
+             ;; ',x : the hole's value sits under a quote in the expansion, so it is data
+             ((and (symbolp hd) (equal (string-downcase (str hd)) "quote") (equal depth 0)
+                   (pairp tl) (null (cdr tl)) (xae-mtp-hole-p (car tl)))
+              (xae-mfl-qq-loop rem fl fv (xae-mfl-sub (nth 1 (car tl)) nil fv acc)))
+             (t (xae-mfl-qq-loop (cons (cons hd depth) (cons (cons tl depth) rem)) fl fv acc)))))))))
 
 ;; Analyzes cond clauses treating tests as non-flowing conditions and trailing bodies as flowing with the cond.
 (def xae-mfl-clauses (cls fl fv acc)
@@ -10379,43 +10411,80 @@
     (cons acc vals)
     (xae-nfl-pop-n (fx- n 1) (cdr vals) (cons (car vals) acc))))
 
-;; Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data, and rejects it as a case key.
+;; Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data and quasiquote templates, and rejects it as a case key.
 (def xae-nfl-f64-atom (kind x)
   (cond
-    ((fx= kind 4) x)
+    ((or (fx= kind 4) (fx>= kind 10)) x)
     ((fx= kind 6)
      (xae-raise "Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)"))
     (t (list 'quote x))))
 
-;; Keeps case-key rejection mode inside vectors while treating all other vector contents as quoted data.
+;; Keeps case-key rejection mode and quasiquote nesting mode inside vectors while treating other vector contents as quoted data.
 (def xae-nfl-vec-mode (kind)
-  (if (fx= kind 6) kind 4))
+  (cond
+    ((fx= kind 6) kind)
+    ((fx>= kind 10) kind)
+    (t 4)))
 
-;; Selects child traversal modes (code, quoted data, case clause, case key) based on parent mode and head symbol.
+;; Selects child traversal modes (code, quoted data, quasiquote template, case clause, case key) based on parent mode and head symbol.
 (def xae-nfl-modes (kind hn)
   (cond
     ((fx= kind 4) (list 4 4 4))
     ((fx= kind 6) (list 6 6 6))
     ((fx= kind 5) (list 6 1 1))
     ((equal hn "quote") (list 1 4 4))
+    ((equal hn "quasiquote") (list 1 10 10))
     ((equal hn "case") (list 1 1 5))
     ((equal hn "__xa_vec_lit") (list 4 4 4))
     (t (list 1 1 1))))
 
+;; Schedules child normalization for a pair inside a quasiquote template (kind >= 10), keeping __xa_vec_lit
+;; elements at kind, stepping depth on 1-arg unquote/unquote-splicing/quasiquote, and walking ordinary pairs cons-by-cons.
+(def xae-nfl-visit-qq-pair (kind x stk vals)
+  (let* ((hd (car x))
+         (tl (cdr x))
+         (hn (if (symbolp hd) (string-downcase (str hd)) "")))
+    (cond
+      ((equal hn "__xa_vec_lit")
+       (let* ((n (xae-nfl-list-len x 0))
+              (dtl (xae-nfl-list-tail x))
+              (stk1 (if (not (null dtl))
+                      (cons (cons kind dtl) (cons (cons 7 n) stk))
+                      (cons (cons 2 (cons n nil)) stk))))
+         (xae-nfl-loop
+           (xae-nfl-pk3 (xae-nfl-rev-kids x nil) (fx- n 1) kind kind kind stk1)
+           vals)))
+      ((and (or (equal hn "unquote") (equal hn "unquote-splicing"))
+            (pairp tl) (null (cdr tl)))
+       (let ((nk (if (fx= kind 10) 1 (fx- kind 1))))
+         (xae-nfl-loop
+           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+           vals)))
+      ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
+       (xae-nfl-loop
+         (cons (cons 1 hd) (cons (cons (fx+ kind 1) (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+         vals))
+      (t
+       (xae-nfl-loop
+         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 nil) stk)))
+         vals)))))
+
 ;; Expands a pair node into child work items and a reconstruction frame on the iterative f64-literal normalizer stack.
 (def xae-nfl-visit-pair (kind x stk vals)
-  (let* ((n (xae-nfl-list-len x 0))
-         (tl (xae-nfl-list-tail x))
-         (hn (if (symbolp (car x)) (string-downcase (str (car x))) ""))
-         (md (xae-nfl-modes kind hn))
-         (stk1 (if (and (not (null tl))
-                        (or (fx= kind 4)
-                            (and (fx= kind 6) (f64p tl))))
-                 (cons (cons (nth 2 md) tl) (cons (cons 7 n) stk))
-                 (cons (cons 2 (cons n tl)) stk))))
-    (xae-nfl-loop
-      (xae-nfl-pk3 (xae-nfl-rev-kids x nil) (fx- n 1) (car md) (nth 1 md) (nth 2 md) stk1)
-      vals)))
+  (if (fx>= kind 10)
+    (xae-nfl-visit-qq-pair kind x stk vals)
+    (let* ((n (xae-nfl-list-len x 0))
+           (tl (xae-nfl-list-tail x))
+           (hn (if (symbolp (car x)) (string-downcase (str (car x))) ""))
+           (md (xae-nfl-modes kind hn))
+           (stk1 (if (and (not (null tl))
+                          (or (fx= kind 4)
+                              (and (fx= kind 6) (f64p tl))))
+                   (cons (cons (nth 2 md) tl) (cons (cons 7 n) stk))
+                   (cons (cons 2 (cons n tl)) stk))))
+      (xae-nfl-loop
+        (xae-nfl-pk3 (xae-nfl-rev-kids x nil) (fx- n 1) (car md) (nth 1 md) (nth 2 md) stk1)
+        vals))))
 
 ;; Dispatches a single node (pair, vector, f64, or other atom) during iterative f64-literal normalization.
 (def xae-nfl-visit (kind x stk vals)
@@ -10444,6 +10513,8 @@
         ((fx= kind 7)
          (let ((pr (xae-nfl-pop-n x (cdr vals) (car vals))))
            (xae-nfl-loop (cdr stk) (cons (car pr) (cdr pr)))))
+        ((fx= kind 8)
+         (xae-nfl-loop (cdr stk) (cons (cons (car (cdr vals)) (car vals)) (cdr (cdr vals)))))
         (t (xae-nfl-visit kind x (cdr stk) vals))))))
 
 ;; Fast-path entry normalizing code-position f64 literals only when the program actually contains an f64 value.
@@ -11711,7 +11782,7 @@
          (privmap (cdr mpr))
          (_pchk0 (if hasm (xae-mod-chk-all-privs-pre expanded0 privmap) t))
          (expanded1 (if (xae-has-defmacro-p expanded0)
-                      (xae-mac-run-waves expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0)
+                      (xae-norm-f64-lits (xae-mac-run-waves expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0))
                       expanded0))
          (expanded (if hasm (xae-mod-enforce-privs-loop (xae-mh-strip-loop expanded1 nil) privmap nil) expanded1))
          (_pv1 (if hasmac (xae-prevalidate expanded) t))
@@ -14512,8 +14583,8 @@
       (list nil nil)
       (xae-make-env))
     (xae-assert-run "par-qq-f64"
-      "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))"
-      (list nil t t)
+      "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)) (f64p `2.0) (f64p (vec-ref (cdr `(a . #(1.5))) 0)) `#(a unquote 1) `#(1 `#(2 ,,(+ 1 2))))"
+      (list t t t t t (vec 'a 'unquote 1) (vec 1 (list 'quasiquote (vec 2 (list 'unquote 3)))))
       (xae-make-env))
     (xae-assert-run "par-stdlib-get-or"
       "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))

@@ -868,13 +868,16 @@ xa_air_l_vec_lit_head_p(X) ->
         false -> nil
     end.
 
-%% Push every car of list spine x, then a non-nil improper tail, onto the element worklist.
+%% Push every car of list spine x, then a non-nil improper tail (or embedded `__xa_vec_lit` tail), onto the element worklist.
 xa_air_l_ml_spine_push(X, Work) ->
-    case (is_list(X) andalso X =/= []) of
-        true -> xa_air_l_ml_spine_push(al_cdr(X), al_cons(al_car(X), Work));
-        false -> case (X =:= nil orelse X =:= []) of
-            true -> Work;
-            false -> al_cons(X, Work)
+    case al_truthy(xa_air_l_vec_lit_head_p(X)) of
+        true -> al_cons(X, Work);
+        false -> case (is_list(X) andalso X =/= []) of
+            true -> xa_air_l_ml_spine_push(al_cdr(X), al_cons(al_car(X), Work));
+            false -> case (X =:= nil orelse X =:= []) of
+                true -> Work;
+                false -> al_cons(X, Work)
+            end
         end
     end.
 
@@ -920,10 +923,13 @@ xa_air_l_ml_pop(N, Vals, Acc) ->
         false -> xa_air_l_ml_pop(al_wrap((N - 1)), al_cdr(Vals), al_cons(al_car(Vals), Acc))
     end.
 
-%% Walk list spine x collecting its cars reversed and their count; returns (rev-cars n tail).
+%% Walk list spine x collecting its cars reversed and their count (stopping before embedded proper `__xa_vec_lit` tails); returns (rev-cars n tail).
 % -spec xa_air_l_ml_spine(any(), any(), integer()) -> any().
 xa_air_l_ml_spine(X, Rev, N) ->
-    case (is_list(X) andalso X =/= []) of
+    case ((is_list(X) andalso X =/= []) andalso
+        (not ((N > 0) andalso
+            al_truthy(xa_air_l_vec_lit_head_p(X)) andalso
+            al_truthy(xa_air_proper_list_p(X))))) of
         true -> xa_air_l_ml_spine(al_cdr(X), al_cons(al_car(X), Rev), al_wrap((N + 1)));
         false -> [Rev, N, X]
     end.

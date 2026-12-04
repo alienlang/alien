@@ -1089,9 +1089,11 @@ func xaAirLVecLitHeadP(x any) bool {
 	)
 }
 
-// Push every car of list spine x, then a non-nil improper tail, onto the element worklist.
+// Push every car of list spine x, then a non-nil improper tail (or embedded `__xa_vec_lit` tail), onto the element worklist.
 func xaAirLMlSpinePush(x any, work any) any {
-	if pairp(x) {
+	if alTruthy(xaAirLVecLitHeadP(x)) {
+		return alCons(x, work)
+	} else if pairp(x) {
 		return xaAirLMlSpinePush(alTail(x), alCons(alHead(x), work))
 	} else if (x == nil) {
 		return work
@@ -1145,9 +1147,9 @@ func xaAirLMlPop(n int64, vals any, acc any) any {
 	}
 }
 
-// Walk list spine x collecting its cars reversed and their count; returns (rev-cars n tail).
+// Walk list spine x collecting its cars reversed and their count (stopping before embedded proper `__xa_vec_lit` tails); returns (rev-cars n tail).
 func xaAirLMlSpine(x any, rev any, n int64) any {
-	if pairp(x) {
+	if (pairp(x) && (!((n > 0) && alTruthy(xaAirLVecLitHeadP(x)) && alTruthy(xaAirProperListP(x))))) {
 		return xaAirLMlSpine(alTail(x), alCons(alHead(x), rev), alWrap((n + 1)))
 	} else {
 		return []any{rev, n, x}

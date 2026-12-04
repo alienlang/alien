@@ -276,6 +276,7 @@ func makeHttpssession(conn tls.Tlsconnection, host string, port int64, buf strin
 }
 
 // Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls.
+// The pattern lists every TLSConnection field (fd first, then keys, sequences, traffic secrets, KeyUpdate flag).
 // local
 func tlsConnFd(conn tls.Tlsconnection) int64 {
 	_ = conn
