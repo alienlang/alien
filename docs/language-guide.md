@@ -91,7 +91,7 @@ Parenthesized lists `(a b c)` form proper lists terminated by `nil`. A **bare, u
   (format-sexp (list 'a (sym ".") 'b))
   ; => "(a |.| b)"           -- reads back unchanged in every reader
   ```
-- Dotted-pair syntax is rejected inside `#(...)` vector literals (`Dotted pair syntax not allowed inside vector literal`).
+- Dotted-pair syntax is rejected inside `#(...)` vector literals (`Dotted pair syntax not allowed inside vector literal`). Improper lists can be quoted as data, but cannot supply the argument list of a call or `recv-match` form.
 
 ### Vector Literals
 
@@ -171,7 +171,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_rt_gc_io.aln#L7552) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_rt_gc_io.aln#L7553) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -417,6 +417,8 @@ Defining `(struct Point (x f64) (y f64))` generates:
 - Field accessors: `(point-x p)`, `(point-y p)`
 - Functional updaters: `(point-with-x p nx)`, `(point-with-y p ny)`
 
+**Field-spec validation**: every field must be a bare name or a 2-element `(name Type)` list, and field names must be unique (case-insensitively); `data` variants also reject the reserved names `nil`, `t` and `_`. The checks apply identically at top level, inside `(module ...)` blocks (module expansion keeps malformed specs verbatim instead of truncating them) and to macro-generated declarations. A struct or data type name may be declared only once, and a struct and a data type cannot share a name. `alien-eval` reports the compiler's exact errors for all of these (e.g. `Struct error: duplicate field name a in foo`, `Data error: invalid field specification in m/foo/m/a`, `Struct error: duplicate struct type foo`).
+
 **Unboxed numeric structs**:
 - Structs whose fields are all `f64` compile to unboxed **`RAW_F64_STRUCT`** storage.
 - Structs whose fields are all `i64` compile to unboxed **`RAW_I64_STRUCT`** storage.
@@ -426,7 +428,7 @@ Defining `(struct Point (x f64) (y f64))` generates:
 
 ### Algebraic Data Types (`data`) & Exhaustive `match`
 
-`(data ...)` defines concrete or parametric algebraic data types with unification type checking, extracting directly to native Lean 4 `inductive` types:
+`(data ...)` defines concrete or parametric algebraic data types with unification type checking, extracting directly to native Lean 4 `inductive` types. A type name may be declared only once and cannot name both a `struct` and a `data` type in the same module:
 
 ```lisp
 (data (Option a)
@@ -541,7 +543,7 @@ Prefixing a supported collection type with `!` marks a value as **affinely uniqu
 !vec   (!vec T)   !map   (!map K V)   !i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
 ```
 
-When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_rt_prims.aln#L11523) in-place mutation** while preserving pure value semantics:
+When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_rt_prims.aln#L11585) in-place mutation** while preserving pure value semantics:
 
 ```lisp
 (def- bump-i32 ((iv !i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -699,7 +701,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11654); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11656); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
@@ -785,7 +787,7 @@ Alien separates **zero-capability deterministic data parallelism** from **explic
 
 ### Zero-Capability Pure Fork-Join (`par-let`, `pmap-vec`, `pfold`, `par-run`, `future`)
 
-These constructs require **no capability tags** on stock Alien; the compiler statically verifies that their worker expressions/functions are pure:
+These constructs require **no capability tags**; the compiler statically verifies that their worker expressions/functions are pure. With `--acr`, the same operations use [green actors](ACR.md#structured-parallelism-on-green-actors) instead of stock worker threads:
 
 - **[`(par-let ((x e1) (y e2) ...) body...)`](api-reference.md#zero-capability-pure-concurrency)**: Pure structured fork-join supporting 2-level nested divide-and-conquer, affine `!T` unique bindings, and direct Lean 4 extraction (modeled as pure sequential `let` bindings).
 - **[`(pmap-vec f v)`](api-reference.md#zero-capability-pure-concurrency)**: Chunked pure parallel map over a vector `v`, returning a new vector.
@@ -795,7 +797,7 @@ These constructs require **no capability tags** on stock Alien; the compiler sta
   - Each chunk is folded left starting from `e` via `(c acc (f x))`.
   - The `K` chunk results are then folded left with `c`.
   - **Determinism guarantee**: The result is bit-for-bit identical across 1 core, 4+ cores, and `alien-eval` for *any* combiner `c`, and equals the plain left fold `c(...c(c(e, f(x0)), f(x1))..., f(xn-1))` whenever `n < 64` or whenever `c` is associative with identity `e`.
-- **`(par-run thunks)`**: Evaluates a list of zero-argument pure thunks in parallel and returns their results in order.
+- **`(par-run thunks)`**: Evaluates a vector of zero-argument pure thunks in parallel and returns a vector of their results in input order.
 - **[`(future expr)`](api-reference.md#zero-capability-pure-concurrency) / `(force fut)` / `(futurep v)`**: Lazy/async worker-pool computation (with inline fallback inside sandboxes).
   > **Known caveat**: On the default legacy backend, a `future` dropped without ever being forced (or an errored future, or one shared with another thread) retains its 4 KiB block and result message for the life of the process; forced, unshared futures are freed. The portable runtime reclaims all futures. See [Compiler Internals](internals.md).
 
@@ -819,7 +821,7 @@ Every concurrent task body (`pmap`, `pmap-vec`, `pfold`, `par-let`, and `future`
 Functions tagged `!actors` spawn and communicate with isolated, share-nothing actors ([`examples/multicore_actors.aln`](../examples/multicore_actors.aln)) using the same core primitives on both stock OS-thread actors and ACR `--acr` green actors:
 
 - **Lifecycle & identity**: [`(spawn fn args)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) creates an isolated actor with a private heap and guarded stack; `(self)` returns the calling actor's `pid`.
-- **Mailboxes & receives**: [`(send pid msg)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) enqueues asynchronously into `pid`'s lock-free MPSC mailbox; [`(recv)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) blocks for the next message; `(recv-timeout ms)` returns `(cons t msg)` or `nil` on timeout.
+- **Mailboxes & receives**: [`(send pid msg)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) enqueues asynchronously into `pid`'s lock-free MPSC mailbox; [`(recv)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) blocks for the next message; `(recv-timeout ms)` returns `(cons 'ok msg)` or `nil` on timeout.
 - **Selective [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes)**: Matches messages out of order while preserving unmatched messages in a GC-rooted FIFO stash, supporting ADT/structural patterns, `:when` guards, and monotonic `(:after ms ...)` timeouts:
 
   **Alien:**
@@ -886,9 +888,9 @@ Under `--acr`, blocking sockets and filesystem builtins never stall scheduler wo
 
 Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools, scripts, and pure fork-join workloads pay zero scheduler or preemption overhead. For high-fanout servers, supervision trees, rapid actor churn, and preemptive fairness across tens to hundreds of thousands of actors, opt into **ACR (Alien Concurrent Runtime)** via `build/alien --acr` (or `--runtime=acr`, supporting both `--target x86-64-linux` and `--target aarch64-linux`):
 
-- **Zero stock cost**: Default builds without `--acr` never invoke ACR codegen or runtime code, and single-file actor-free programs passed to `--acr` automatically delegate to stock `air-m4b` unless `--no-actor-fastpath` is specified.
+- **Zero stock cost**: Default builds without `--acr` never invoke ACR codegen or runtime code, and [eligible actor-free x86-64 files](ACR.md#1-zero-stock-cost--repository-layout) passed to `--acr` can delegate to stock `air-m4b` unless `--no-actor-fastpath` is specified.
 - **Lightweight green actors**: Each ACR actor uses a `64 KB` initial nursery and a `256 KB` guarded stack (`~31.4 KB` resident per actor at 100,000 simultaneously live actors on 4 workers / 5 OS threads), scheduled preemptively by reduction count (`ALIEN_ACR_BUDGET`, default 2000) with zero-syscall context switches (x86-64 `wrgsbase` / AArch64 `x28`), work-stealing with Dekker idle-worker wakeups, and `(stack, TC)` freelist pooling.
-- **Explicit fail-closed rejections under `--acr`**: To prevent silent worker blocking or cross-runtime conflicts, `--acr` rejects `node-listen`, `node-connect`, `xa-jit-call`, `xa-jit-sandbox*`, `future`, `force`, `pmap`, `pmap-vec`, `pfold`, `par-run`, `proc-*`, `sys-exec`, `read-line`, `mmap-file`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, and `sys-readdir` at compile time.
+- **Supported I/O and fail-closed rejections**: TCP/UDP/Unix sockets park on the reactor. File and metadata operations, `read-line`, `sys-exec`, and `proc-*` use the dirty I/O pool. `--acr` still rejects `node-listen`, `node-connect`, `xa-jit-call`, `xa-jit-sandbox*`, and `mmap-file`.
 - **Next reading**: See the **[Concurrency Guide](concurrency-guide.md)** for full examples, benchmarks, and guidance on when to use (or skip) ACR, and the **[ACR Runtime Reference](ACR.md)** for internal architecture and tuning details.
 
 ---
@@ -995,7 +997,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 ### Tail Calls
 
-Tail calls execute in constant stack space across all backends (legacy x86-64, AIR x86-64 `air-m4b`, and AIR AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L6720) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps on both legacy and AIR backends.
+Tail calls execute in constant stack space across all backends (legacy x86-64, AIR x86-64 `air-m4b`, and AIR AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L6751) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps on both legacy and AIR backends.
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
 > Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`. Direct/mutual tail calls between functions with matching `struct`/`data`/`pvec` return types, and all tail calls in unannotated, `-> any`, `-> bool`, or built-in scalar/collection return functions, run in constant stack space.

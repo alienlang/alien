@@ -1162,7 +1162,7 @@ def xac_print_help() -> int:
     print("Usage: alien [options]")
     print("")
     print("Modes:")
-    print("  --assemble [dir]          Assemble 33 compiler .aln modules -> <dir>/xa_compiler_all.aln")
+    print(("  --assemble [dir]          Assemble " + str(al_len(xac_compiler_modules())) + " compiler .aln modules -> <dir>/xa_compiler_all.aln"))
     print("  --file <path>             Input .aln source file to compile or extract")
     print("  --aln-manifest <path>     Manifest file listing .aln sources to compile")
     print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
@@ -1745,7 +1745,7 @@ def xac_append_run_flags(base_cmd: XacStrList, opts: XacOpts) -> XacStrList:
     r9 = (xac_push_opt_flag(r8, "--profile-json", True) if al_truthy(opts.get("profile-json")) else (xac_push_opt_flag(r8, "--profile", True) if al_truthy(opts.get("profile")) else r8))
     return reverse(r9)
 
-# Return the ordered list of modular compiler .aln source files concatenated by --assemble.
+# Return the compiler module names in Makefile COMPILER_MODULES order for --assemble.
 def xac_compiler_modules() -> XacStrList:
     return [
         "xa_ir_asm.aln",
@@ -1778,6 +1778,7 @@ def xac_compiler_modules() -> XacStrList:
         "xa_acr_runtime.aln",
         "xa_acr_dirty_io.aln",
         "xa_acr_reactor.aln",
+        "xa_acr_par.aln",
         "xa_acr_pass.aln",
         "xa_acr_compile.aln",
         "xa_acr_compile_a64.aln"
@@ -8807,6 +8808,24 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
         (not (opts.get("setup-git-diff") is None)) or
         al_truthy(opts.get("reader-self-test"))):
         return cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
+    elif ((not (opts.get("caps") is None)) and (not al_equal(opts.get("caps"), "all"))):
+        return cons(
+            "compile",
+            ("--acr does not support --caps " + opts.get("caps") + " (ACR builds are not capability-restricted; omit --caps or use --caps all)")
+        )
+    elif al_truthy(opts.get("check-contracts")):
+        return cons("compile", "--acr does not support --check-contracts")
+    elif (not (opts.get("trace") is None)):
+        return cons("compile", "--acr does not support --trace")
+    elif al_truthy(opts.get("profile")):
+        return cons(
+            "compile",
+            (
+                "--acr does not support --profile-json"
+                if al_truthy(opts.get("profile-json"))
+                else "--acr does not support --profile"
+            )
+        )
     else:
         return None
 

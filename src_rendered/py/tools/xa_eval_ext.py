@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 809 fns, 0 structs | 140 effectful]
+# [Alien pure view (python) | 813 fns, 0 structs | 140 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4331,6 +4331,35 @@ def xae_defstruct_fields_loop(nstr, fields, idx, genv, pts, cpts, rawi64):
         g2 = xae_env_define_global(updsym, xae_make_clo_t([sym("v"), sym("nv")], [[sym("__xae_b_vec-set"), sym("v"), idx, sym("nv")]], None, g1, str(updsym), None, None, None, [stpt, head(cpts)], None), g1)
         return xae_defstruct_fields_loop(nstr, tail(fields), al_wrap((idx + 1)), g2, tail(pts), tail(cpts), rawi64)
 
+# Mirrors the compiler's xa-mac-validate-fields with identical messages: every struct/variant field spec is a bare
+# symbol or a 2-element proper (field type) list with a symbol name, and field names are unique case-insensitively.
+def xae_validate_fields(fields, pfx: str, ctx: str, seen: XaeStrSet) -> bool:
+    if (fields is None):
+        return True
+    elif (not pairp(fields)):
+        return xae_raise((pfx + ": malformed field list in " + ctx))
+    else:
+        sp = head(fields)
+        if (not (symbolp(sp) or
+            (pairp(sp) and symbolp(head(sp)) and pairp(tail(sp)) and (tail(tail(sp)) is None)))):
+            return xae_raise((pfx + ": invalid field specification in " + ctx))
+        else:
+            fnm = string_downcase(str((head(sp) if pairp(sp) else sp)))
+            if (fnm in seen):
+                return xae_raise((pfx + ": duplicate field name " + fnm + " in " + ctx))
+            else:
+                return xae_validate_fields(tail(fields), pfx, ctx, map_put(seen, fnm, True))
+
+# Mirrors the compiler's struct header checks: a struct may reuse neither an evaluated data type's name nor an earlier
+# struct's (the `__typ_decl:` prescan entries exist for every declaration, so evaluation-only markers are used).
+def xae_chk_struct_redecl(nstr: str, smap) -> bool:
+    if (not (smap.get(string_to_symbol(("__dtype:" + nstr))) is None)):
+        return xae_raise(("Struct error: type " + nstr + " conflicts with existing data type"))
+    elif (not (smap.get(string_to_symbol(("__stype:" + nstr))) is None)):
+        return xae_raise(("Struct error: duplicate struct type " + nstr))
+    else:
+        return True
+
 # Evaluates (struct/defstruct ...), registering metadata and binding constructor, predicate, accessors, and updaters.
 def xae_eval_defstruct(args, genv):
     if (not pairp(args)):
@@ -4338,6 +4367,12 @@ def xae_eval_defstruct(args, genv):
     else:
         hinfo = xae_parse_type_hdr(head(args), "Struct error")
         nstr = al_at(hinfo, 0)
+        _dchk = xae_chk_struct_redecl(nstr, xae_genv_structs(genv))
+        _pchk = (
+            True
+            if al_truthy(xae_proper_list_p(args))
+            else xae_raise("Struct error: malformed struct form")
+        )
         ntparams = al_at(hinfo, 1)
         tparams = al_at(hinfo, 2)
         tpset = xae_tparam_set(tparams, {})
@@ -4346,6 +4381,7 @@ def xae_eval_defstruct(args, genv):
         smap0 = xae_smap_add_all_tparams(map_put(smap, string_to_symbol(("__typ_decl:" + nstr)), ntparams), tparams)
         r2 = tail(args)
         raw_fields = xae_defstruct_raw_fields(r2, tpset, smap0)
+        _fchk = xae_validate_fields(raw_fields, "Struct error", nstr, {})
         fields = xae_strip_param_types(raw_fields, "defstruct", smap0, tpset)
         nf = xae_proper_list_len_loop(fields, 0)
         pts = xae_field_pts(raw_fields, tpset, smap0)
@@ -4361,7 +4397,7 @@ def xae_eval_defstruct(args, genv):
         predsym = string_to_symbol((nstr + "-p"))
         _rm = xae_chk_reserved_name(mksym)
         _rp = xae_chk_reserved_name(predsym)
-        smap1 = map_put(smap0, sname, cons(tag, nf))
+        smap1 = map_put(map_put(smap0, sname, cons(tag, nf)), string_to_symbol(("__stype:" + nstr)), True)
         g1 = xae_genv_with_structs(genv, smap1)
         g2 = xae_env_define_global(mksym, xae_make_clo_t(fields, [cons(sym("__xae_b_vec"), cons([sym("quote"), tag], fields))], None, g1, str(mksym), None, None, None, xae_opt_pts(cpts), None), g1)
         g3 = xae_env_define_global(predsym, xae_make_clo([sym("v")], [
@@ -4419,6 +4455,27 @@ def xae_data_fields_loop(vlow, fields, idx, nf, vtag, genv, pts, tpt):
         ]
         g1 = xae_env_define_global(accsym, xae_make_clo_t([sym("v")], [body], None, genv, str(accsym), None, None, None, [tpt], head(pts)), genv)
         return xae_data_fields_loop(vlow, tail(fields), al_wrap((idx + 1)), nf, vtag, g1, tail(pts), tpt)
+
+# Mirrors the compiler's per-variant `data` checks in declaration order (malformed variant list, 64-variant cap, variant
+# spec shape, reserved nil/t/_ names, field specs) with identical messages, before duplicate-variant checks.
+def xae_data_precheck_loop(tstr: str, variants, k: int) -> bool:
+    if (variants is None):
+        return True
+    elif (not pairp(variants)):
+        return xae_raise(("Data error: malformed data declaration in " + tstr))
+    elif (k >= 64):
+        return xae_raise(("Data error: too many variants (max 64) in " + tstr))
+    else:
+        v = head(variants)
+        if (not (symbolp(v) or (pairp(v) and al_truthy(xae_proper_list_p(v)) and symbolp(head(v))))):
+            return xae_raise(("Data error: invalid variant spec in " + tstr))
+        else:
+            vlow = string_downcase(str((v if symbolp(v) else head(v))))
+            if (al_equal(vlow, "nil") or al_equal(vlow, "t") or al_equal(vlow, "_")):
+                return xae_raise(("Data error: reserved variant name " + vlow))
+            else:
+                xae_validate_fields((tail(v) if pairp(v) else None), "Data error", (tstr + "/" + vlow), {})
+                return xae_data_precheck_loop(tstr, tail(variants), al_wrap((k + 1)))
 
 # Validates ADT variant declarations up front (max 64 variants, unique names, valid field types) before mutating genv.
 def xae_data_validate_loop(tstr, variants, k, smap, seen, acc, tpset):
@@ -4498,9 +4555,15 @@ def xae_eval_data(args, genv):
             else:
                 return xae_raise(("Data error: tag hash collision for " + tlow))
         else:
+            _sclash = (
+                True
+                if (smap.get(string_to_symbol(("__stype:" + tlow))) is None)
+                else xae_raise(("Data error: type " + tlow + " conflicts with existing struct type"))
+            )
             tpredsym = string_to_symbol((tlow + "-p"))
             _rtp = xae_chk_reserved_name(tpredsym)
             smap0 = xae_smap_add_all_tparams(map_put(smap, string_to_symbol(("__typ_decl:" + tlow)), ntparams), al_at(hinfo, 2))
+            _vchk = xae_data_precheck_loop(tlow, tail(args), 0)
             vspecs = xae_data_validate_loop(tlow, tail(args), 0, smap0, {}, None, xae_tparam_set(al_at(hinfo, 2), {}))
             g1 = xae_genv_with_structs(genv, map_put(map_put(smap0, bkey, tlow), string_to_symbol(("__dtype:" + tlow)), cons(base_tag, xae_proper_list_len_loop(vspecs, 0))))
             arities, g2 = xae_data_commit_loop(vspecs, base_tag, 0, g1, None, xae_struct_pt(tlow))
@@ -6566,12 +6629,11 @@ def xae_mod_check_no_slash_sym(sym_2, what: str) -> str:
         else:
             return string_downcase(s)
 
-# Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table.
+# Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table, stopping at
+# an improper tail so the expanded struct's field validator reports it (as the compiler does).
 def xae_mod_add_struct_defs(nstr: str, fields: Any, defmap: XaeStrSet) -> XaeStrSet:
-    if (fields is None):
+    if (not pairp(fields)):
         return defmap
-    elif (not pairp(fields)):
-        return xae_raise(("Module error: invalid field list in struct " + nstr))
     else:
         f0 = head(fields)
         fsym = (head(f0) if pairp(f0) else f0)
@@ -6580,34 +6642,27 @@ def xae_mod_add_struct_defs(nstr: str, fields: Any, defmap: XaeStrSet) -> XaeStr
         d2 = map_put(d1, (nstr + "-with-" + fnm), True)
         return xae_mod_add_struct_defs(nstr, tail(fields), d2)
 
-# Registers generated ADT variant field accessors (V-f) in a module's local def table.
+# Registers generated ADT variant field accessors (V-f) in a module's local def table, stopping at an improper tail
+# so the expanded `data` validator reports it (as the compiler does).
 def xae_mod_add_data_var_defs(vname: str, fspecs: Any, defmap: XaeStrSet) -> XaeStrSet:
-    if (fspecs is None):
+    if (not pairp(fspecs)):
         return defmap
-    elif (not pairp(fspecs)):
-        return xae_raise(("Module error: invalid field list in variant " + vname))
     else:
         f0 = head(fspecs)
         fsym = (head(f0) if pairp(f0) else f0)
         fnm = string_downcase(str(fsym))
         return xae_mod_add_data_var_defs(vname, tail(fspecs), map_put(defmap, (vname + "-" + fnm), True))
 
-# Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl.
+# Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl (an
+# improper variant list or field list is left to the expanded `data` validator, matching the compiler).
 def xae_mod_add_data_vars(tname: str, vars: Any, defmap: XaeStrSet, adtset: dict[str, str]) -> tuple[XaeStrSet, dict[str, str]]:
-    if (vars is None):
+    if (not pairp(vars)):
         return cons(defmap, adtset)
-    elif (not pairp(vars)):
-        return xae_raise(("Module error: invalid variant list in data type " + tname))
     else:
         v = head(vars)
         vsym = (v if symbolp(v) else (head(v) if pairp(v) else None))
         vn = xae_mod_check_no_slash_sym(vsym, ("variant of " + tname))
         fspecs = (None if symbolp(v) else tail(v))
-        _chk = (
-            True
-            if al_truthy(xae_proper_list_p(fspecs))
-            else xae_raise(("Module error: invalid field list in variant " + vn + " of " + tname))
-        )
         d1 = map_put(map_put(defmap, vn, True), (vn + "-p"), True)
         d2 = xae_mod_add_data_var_defs(vn, fspecs, d1)
         a1 = map_put(adtset, vn, (sym("nullary") if (fspecs is None) else sym("ctor")))
@@ -6881,7 +6936,7 @@ def xae_mod_scan_body(field_types, mod_exptyps, body, mname, exps, defmap, typma
             elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
-                if ((not pairp(tail(f))) or (not al_truthy(xae_proper_list_p(f)))):
+                if (not pairp(tail(f))):
                     return xae_raise(("Module error: invalid struct in module " + mname))
                 else:
                     hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error")
@@ -6892,18 +6947,14 @@ def xae_mod_scan_body(field_types, mod_exptyps, body, mname, exps, defmap, typma
                         if (string_find(sname, "/", 0) >= 0)
                         else True
                     )
+                    _pchk = (True if al_truthy(xae_proper_list_p(f)) else xae_raise("Struct error: malformed struct form"))
                     tpset = xae_tparam_set(al_at(hinfo, 2), {})
                     fields = xae_mod_raw_struct_fields(tail(tail(f)), tpset, map_merge(field_types, typmap))
-                    _fchk = (
-                        True
-                        if al_truthy(xae_proper_list_p(fields))
-                        else xae_raise(("Module error: invalid struct fields in module " + mname))
-                    )
                     d0 = map_put(map_put(map_put(defmap, sname, True), ("make-" + sname), True), (sname + "-p"), True)
                     d1 = xae_mod_add_struct_defs(sname, fields, d0)
                     return xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, d1, map_put(typmap, sname, ntparams), adtset)
             elif al_equal(hn, "data"):
-                if ((not pairp(tail(f))) or (not al_truthy(xae_proper_list_p(f)))):
+                if (not pairp(tail(f))):
                     return xae_raise(("Module error: invalid data type in module " + mname))
                 else:
                     hinfo = xae_parse_type_hdr(head(tail(f)), "Data error")
@@ -7003,7 +7054,7 @@ def xae_mod_collect_loop(outer_types, mod_exptyps, forms, modmap, topdefs, topty
             elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
-                if ((not pairp(tail(f))) or (not al_truthy(xae_proper_list_p(f)))):
+                if (not pairp(tail(f))):
                     return xae_raise("Struct error: invalid struct form")
                 else:
                     hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error")
@@ -7014,9 +7065,10 @@ def xae_mod_collect_loop(outer_types, mod_exptyps, forms, modmap, topdefs, topty
                         if (string_find(sname, "/", 0) >= 0)
                         else True
                     )
+                    _pchk = (True if al_truthy(xae_proper_list_p(f)) else xae_raise("Struct error: malformed struct form"))
                     return xae_mod_collect_loop(outer_types, mod_exptyps, tail(forms), modmap, topdefs, map_put(toptypes, sname, ntparams), topadt)
             elif al_equal(hn, "data"):
-                if ((not pairp(tail(f))) or (not al_truthy(xae_proper_list_p(f)))):
+                if (not pairp(tail(f))):
                     return xae_raise("Data error: invalid data form")
                 else:
                     hinfo = xae_parse_type_hdr(head(tail(f)), "Data error")
@@ -9044,32 +9096,47 @@ def xae_mod_rw_def_form(f, env):
     nrest = (cons(sym("->"), cons(nret, withcap)) if al_truthy(hasret) else withcap)
     return cons(head(f), cons(nhdr, cons(nparams, nrest)))
 
-# Rewrites field type annotations inside a module struct or ADT variant declaration.
+# Rewrites field type annotations inside a module struct or ADT variant declaration, keeping extra spec elements and an
+# improper tail verbatim so the expanded declaration is still rejected exactly as it would be at top level.
 def xae_mod_rw_struct_fields(fields, tpset, env, acc):
     if (fields is None):
         return reverse(acc)
+    elif (not pairp(fields)):
+        return xae_rev_onto(acc, fields)
     else:
         sp = head(fields)
         if (pairp(sp) and pairp(tail(sp))):
-            return xae_mod_rw_struct_fields(tail(fields), tpset, env, cons([head(sp), xae_mod_rw_type(head(tail(sp)), tpset, env)], acc))
+            return xae_mod_rw_struct_fields(tail(fields), tpset, env, cons(cons(head(sp), cons(xae_mod_rw_type(head(tail(sp)), tpset, env), tail(tail(sp)))), acc))
         else:
             return xae_mod_rw_struct_fields(tail(fields), tpset, env, cons(sp, acc))
 
-# Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module.
+# Prepends the reversed accumulator onto tail (restoring source order before an improper tail).
+def xae_rev_onto(acc, tail_2):
+    if pairp(acc):
+        return xae_rev_onto(tail(acc), cons(head(acc), tail_2))
+    else:
+        return tail_2
+
+# Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
+# malformed variants and an improper variant tail verbatim for the expanded `data` validator.
 def xae_mod_rw_data_vars(vars, curmod, tpset, env, acc):
     if (vars is None):
         return reverse(acc)
+    elif (not pairp(vars)):
+        return xae_rev_onto(acc, vars)
     else:
         v = head(vars)
         if symbolp(v):
             vn = string_downcase(str(v))
             nv = (v if (curmod is None) else string_to_symbol((curmod + "/" + vn)))
             return xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(nv, acc))
-        else:
+        elif pairp(v):
             vn = string_downcase(str(head(v)))
             nv = (head(v) if (curmod is None) else string_to_symbol((curmod + "/" + vn)))
             rfs = xae_mod_rw_struct_fields(tail(v), tpset, env, None)
             return xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc))
+        else:
+            return xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(v, acc))
 
 # Qualifies a bare or generic struct/data header type name with the enclosing module prefix.
 def xae_mod_rw_top_hdr(hdr, curmod):
@@ -9180,9 +9247,12 @@ def xae_mod_rw_top_list(outer_types, forms, env, stk, acc):
                     return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc))
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error")
+                _pchk = (True if al_truthy(xae_proper_list_p(f)) else xae_raise("Struct error: malformed struct form"))
                 tpset = xae_tparam_set(al_at(hinfo, 2), {})
                 typs = map_merge(outer_types, xae_mod_all_types_map(env))
                 fields = xae_mod_raw_struct_fields(tail(tail(f)), tpset, typs)
+                qname = (al_at(hinfo, 0) if (curmod is None) else (curmod + "/" + al_at(hinfo, 0)))
+                _fchk = xae_validate_fields(fields, "Struct error", qname, {})
                 nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod)
                 nfs = xae_mod_rw_struct_fields(fields, tpset, env, None)
                 return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))

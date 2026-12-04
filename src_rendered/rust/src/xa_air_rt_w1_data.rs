@@ -16395,7 +16395,7 @@ pub fn xa_air_rt_w1d_slice_routines() -> Val {
                     vec![
                         sym("let*"),
                         vec![
-                            vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc", sym("slen")]],
+                            vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc_any", sym("slen")]],
                             vec![sym("oo"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("out")], 2]],
                             vec![
                                 sym("sp"),
@@ -16760,7 +16760,7 @@ pub fn xa_air_rt_w1d_slice_routines() -> Val {
                         vec![
                             sym("let*"),
                             vec![
-                                vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc", sym("rlen")]],
+                                vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc_any", sym("rlen")]],
                                 vec![sym("oo"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("out")], 2]],
                                 vec![sym("src"), sym("i64"), 0]
                             ],
@@ -27066,7 +27066,7 @@ pub fn xa_air_rt_w1d_bytes_routines() -> Val {
                                 vec![sym("call"), "rt_w1d_val_to_low_u64", sym("val_v")]
                             ]
                         ],
-                        vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc", sym("slen")]],
+                        vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc_any", sym("slen")]],
                         vec![sym("oo"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("out")], 2]],
                         vec![sym("os"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("s")], 2]]
                     ],
@@ -33669,7 +33669,7 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
             vec![
                 sym("let*"),
                 vec![
-                    vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc", sym("sub_len")]],
+                    vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc_any", sym("sub_len")]],
                     vec![sym("oo"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("out")], 2]],
                     vec![sym("os"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("s")], 2]]
                 ],
@@ -34439,12 +34439,12 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                     vec![
                         sym("if"),
                         vec![sym("or"), vec![sym("u>"), sym("la"), 67108864], vec![sym("u>"), sym("lb"), 67108864]],
-                        vec![sym("tailcall"), "rt_prim_oob_val"]
+                        vec![sym("tailcall"), "rt_err_str_big_val"]
                     ],
                     vec![
                         sym("let"),
                         vec![vec![sym("tot"), sym("i64"), vec![sym("+"), sym("la"), sym("lb")]]],
-                        vec![sym("if"), vec![sym("u>"), sym("tot"), 67108864], vec![sym("tailcall"), "rt_prim_oob_val"]],
+                        vec![sym("if"), vec![sym("u>"), sym("tot"), 67108864], vec![sym("tailcall"), "rt_err_str_big_val"]],
                         vec![
                             sym("let*"),
                             vec![
@@ -34736,10 +34736,10 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                         vec![
                             sym("let"),
                             vec![vec![sym("slen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ws")], 6]]],
-                            vec![sym("if"), vec![sym("u>"), sym("slen"), 67108864], vec![sym("tailcall"), "rt_prim_oob_val"]],
+                            vec![sym("if"), vec![sym("u>"), sym("slen"), 67108864], vec![sym("tailcall"), "rt_err_str_big_val"]],
                             vec![sym("if"), vec![sym("u>"), sym("slen"), 32], vec![sym("set!"), sym("big"), 1]],
                             vec![sym("set!"), sym("tot"), vec![sym("+"), sym("tot"), sym("slen")]],
-                            vec![sym("if"), vec![sym("u>"), sym("tot"), 67108864], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                            vec![sym("if"), vec![sym("u>"), sym("tot"), 67108864], vec![sym("tailcall"), "rt_err_str_big_val"]]
                         ]
                     ],
                     vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
@@ -35206,10 +35206,10 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                             vec![
                                 sym("let"),
                                 vec![vec![sym("elen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("we")], 6]]],
-                                vec![sym("if"), vec![sym("u>"), sym("elen"), 67108864], vec![sym("tailcall"), "rt_prim_oob_val"]],
+                                vec![sym("if"), vec![sym("u>"), sym("elen"), 67108864], vec![sym("tailcall"), "rt_err_str_big_val"]],
                                 vec![sym("if"), vec![sym("u>"), sym("elen"), 32], vec![sym("set!"), sym("big"), 1]],
                                 vec![sym("set!"), sym("tot"), vec![sym("+"), sym("tot"), sym("elen")]],
-                                vec![sym("if"), vec![sym("u>"), sym("tot"), 67108864], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                vec![sym("if"), vec![sym("u>"), sym("tot"), 67108864], vec![sym("tailcall"), "rt_err_str_big_val"]]
                             ]
                         ],
                         vec![
@@ -35552,10 +35552,10 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                             vec![
                                 sym("let"),
                                 vec![vec![sym("elen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("we")], 6]]],
-                                vec![sym("if"), vec![sym("u>"), sym("elen"), 67108864], vec![sym("tailcall"), "rt_prim_oob_val"]],
+                                vec![sym("if"), vec![sym("u>"), sym("elen"), 67108864], vec![sym("tailcall"), "rt_err_str_big_val"]],
                                 vec![sym("if"), vec![sym("u>"), sym("elen"), 32], vec![sym("set!"), sym("big"), 1]],
                                 vec![sym("set!"), sym("tot"), vec![sym("+"), vec![sym("+"), sym("tot"), sym("elen")], 1]],
-                                vec![sym("if"), vec![sym("u>"), sym("tot"), 67108864], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                vec![sym("if"), vec![sym("u>"), sym("tot"), 67108864], vec![sym("tailcall"), "rt_err_str_big_val"]]
                             ]
                         ],
                         vec![
@@ -35965,7 +35965,11 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                         ]
                     ]
                 ],
-                vec![sym("if"), vec![sym("u>"), sym("seplen"), 67108864], vec![sym("tailcall"), "rt_prim_oob_val"]],
+                vec![
+                    sym("if"),
+                    vec![sym("u>"), sym("seplen"), 67108864],
+                    vec![sym("tailcall"), "rt_err_str_big_val"]
+                ],
                 vec![
                     sym("let"),
                     vec![
@@ -35993,14 +35997,14 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                             vec![
                                 sym("let"),
                                 vec![vec![sym("elen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("we")], 6]]],
-                                vec![sym("if"), vec![sym("u>"), sym("elen"), 67108864], vec![sym("tailcall"), "rt_prim_oob_val"]],
+                                vec![sym("if"), vec![sym("u>"), sym("elen"), 67108864], vec![sym("tailcall"), "rt_err_str_big_val"]],
                                 vec![sym("if"), vec![sym("u>"), sym("elen"), 32], vec![sym("set!"), sym("big"), 1]],
                                 vec![
                                     sym("set!"),
                                     sym("tot"),
                                     vec![sym("+"), vec![sym("+"), sym("tot"), sym("elen")], sym("seplen")]
                                 ],
-                                vec![sym("if"), vec![sym(">"), sym("tot"), 67108864], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                vec![sym("if"), vec![sym(">"), sym("tot"), 67108864], vec![sym("tailcall"), "rt_err_str_big_val"]]
                             ]
                         ],
                         vec![

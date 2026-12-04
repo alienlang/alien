@@ -1,0 +1,1 @@
+COMPILE-ERROR: Struct error: type foo conflicts with existing data type

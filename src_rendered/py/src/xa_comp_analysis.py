@@ -3434,7 +3434,7 @@ def xa_mac_data_build_vmeta_in(tname, vars, base, idx, acc, racc, stbl, tpset):
             if (al_equal(vname, "nil") or al_equal(vname, "t") or al_equal(vname, "_")):
                 raise RuntimeError(("Data error: reserved variant name " + vname))
             else:
-                fspecs = (None if symbolp(v) else tail(v))
+                fspecs = (tail(v) if pairp(v) else None)
                 _fchk = xa_mac_validate_fields(fspecs, "Data error", (tname + ("/" + vname)), None)
                 fnames = xa_mac_struct_fnames(fspecs, None)
                 ftypes = xa_mac_struct_ftypes_in(fspecs, stbl, tpset, None)
@@ -8788,9 +8788,10 @@ def xa_mod_check_no_slash_sym(sym_2, what):
         else:
             return string_downcase(s)
 
-# Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table.
+# Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
+# at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
 def xa_mod_add_struct_defs(nstr, fields, defmap):
-    if (fields is None):
+    if (not pairp(fields)):
         return defmap
     else:
         fnm = string_downcase(str(xa_mac_field_name(head(fields))))
@@ -8799,17 +8800,19 @@ def xa_mod_add_struct_defs(nstr, fields, defmap):
         __th_3 = xa_avl_put((nstr + ("-with-" + fnm)), True, __th_2)
         return xa_mod_add_struct_defs(nstr, tail(fields), __th_3)
 
-# Registers generated `<variant>-<field>` accessor names in a module's definition table.
+# Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
+# tail so the post-expansion variant validator reports the malformed spec.
 def xa_mod_add_data_var_defs(vname, fspecs, defmap):
-    if (fspecs is None):
+    if (not pairp(fspecs)):
         return defmap
     else:
         fnm = string_downcase(str(xa_mac_field_name(head(fspecs))))
         return xa_mod_add_data_var_defs(vname, tail(fspecs), xa_avl_put((vname + ("-" + fnm)), True, defmap))
 
-# Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module.
+# Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
+# (an improper variant list is left to the post-expansion `data` validator).
 def xa_mod_add_data_vars(tname, vars, defmap, adtset, mname):
-    if (vars is None):
+    if (not pairp(vars)):
         return cons(defmap, adtset)
     else:
         v = head(vars)
@@ -9065,6 +9068,7 @@ def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset, field_decls, mod
                         else True
                     )
                     _bchk = xa_mod_chk_type_name(sname, mname)
+                    _pchk = (True if al_truthy(xa_proper_list_p(f)) else raise_err("Struct error: malformed struct form"))
                     mp = xa_split_mod_prefix(sname)
                     tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                     stbl = xa_mod_put_tdecls(xa_avl_keys_stk([typmap], None), typmap, field_decls)
@@ -11290,31 +11294,39 @@ def xa_mod_rw_ret_sig(rawret, lex, env):
         return xa_mod_rw_type(rawret, fntps, env)
 
 # Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
+# Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
 def xa_mod_rw_struct_fields(fields, tpset, env, acc):
     if (fields is None):
         return reverse(acc)
+    elif (not pairp(fields)):
+        return xa_rev_prepend(acc, fields)
     else:
         sp = head(fields)
         if (pairp(sp) and pairp(tail(sp))):
-            return xa_mod_rw_struct_fields(tail(fields), tpset, env, cons([head(sp), xa_mod_rw_type(nth(1, sp), tpset, env)], acc))
+            return xa_mod_rw_struct_fields(tail(fields), tpset, env, cons(cons(head(sp), cons(xa_mod_rw_type(nth(1, sp), tpset, env), tail(tail(sp)))), acc))
         else:
             return xa_mod_rw_struct_fields(tail(fields), tpset, env, cons(sp, acc))
 
-# Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types.
+# Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+# keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
 def xa_mod_rw_data_vars(vars, curmod, tpset, env, acc):
     if (vars is None):
         return reverse(acc)
+    elif (not pairp(vars)):
+        return xa_rev_prepend(acc, vars)
     else:
         v = head(vars)
         if symbolp(v):
             vn = string_downcase(str(v))
             nv = (v if (curmod is None) else string_to_symbol((curmod + ("/" + vn))))
             return xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(nv, acc))
-        else:
+        elif pairp(v):
             vn = string_downcase(str(head(v)))
             nv = (head(v) if (curmod is None) else string_to_symbol((curmod + ("/" + vn))))
             rfs = xa_mod_rw_struct_fields(tail(v), tpset, env, None)
             return xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc))
+        else:
+            return xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(v, acc))
 
 # Qualifies a top-level `struct`/`data` header symbol (or generic `(Name T...)` head) with the current module prefix.
 def xa_mod_rw_top_hdr(hdr, curmod):
@@ -11546,10 +11558,13 @@ def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
                 return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
+                _pchk = (True if al_truthy(xa_proper_list_p(f)) else raise_err("Struct error: malformed struct form"))
                 tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                 alltypmap = xa_mod_all_types_env(env)
                 alltyps = xa_mod_put_tdecls(xa_avl_keys_stk([alltypmap], None), alltypmap, xa_avl_put("__all_tparams", tpset, global_decls))
                 fields = xa_mac_struct_fields_in_with(f, alltyps, tpset)
+                qname = (nth(0, hinfo) if (curmod is None) else (curmod + ("/" + nth(0, hinfo))))
+                _fchk = xa_mac_validate_fields(fields, "Struct error", qname, None)
                 nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
                 nfs = xa_mod_rw_struct_fields(fields, tpset, env, None)
                 return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
@@ -11619,9 +11634,10 @@ def xa_mod_ac_consume(key, acc):
     else:
         return cons(True, xa_avl_put(key, (tail(hit) - 1), acc))
 
-# Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions.
+# Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions
+# (an improper tail is skipped: the expanded declaration is rejected later by the field validator).
 def xa_mod_struct_field_keys(sname, fields, acc):
-    if (fields is None):
+    if (not pairp(fields)):
         return acc
     else:
         fnm = string_downcase(str(xa_mac_field_name(head(fields))))
@@ -11634,21 +11650,23 @@ def xa_mod_struct_gen_keys(sname, fields):
     pr = ("fn:" + (sname + "-p"))
     return xa_mod_struct_field_keys(sname, fields, [mk, pr])
 
-# Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors.
+# Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors, skipping an improper tail that the
+# expanded `data` validator rejects.
 def xa_mod_data_field_keys(vname, fspecs, acc):
-    if (fspecs is None):
+    if (not pairp(fspecs)):
         return acc
     else:
         fnm = string_downcase(str(xa_mac_field_name(head(fspecs))))
         return xa_mod_data_field_keys(vname, tail(fspecs), cons(("fn:" + (vname + ("-" + fnm))), acc))
 
-# Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors.
+# Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors, tolerating
+# malformed variants (rejected later by the expanded `data` validator).
 def xa_mod_data_var_keys(vars, acc):
-    if (vars is None):
+    if (not pairp(vars)):
         return acc
     else:
         v = head(vars)
-        vname = string_downcase(str((v if symbolp(v) else head(v))))
+        vname = string_downcase(str((head(v) if pairp(v) else v)))
         fspecs = (None if symbolp(v) else tail(v))
         a1 = cons(("fn:" + vname), cons(("fn:" + (vname + "-p")), acc))
         return xa_mod_data_var_keys(tail(vars), xa_mod_data_field_keys(vname, fspecs, a1))

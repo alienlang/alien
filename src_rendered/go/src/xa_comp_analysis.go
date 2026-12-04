@@ -4488,7 +4488,7 @@ func xaMacDataBuildVmetaIn(tname any, vars any, base any, idx any, acc any, racc
 			if (alEqual(vname, "nil") || alEqual(vname, "t") || alEqual(vname, "_")) {
 				panic(alCat("Data error: reserved variant name ", vname))
 			} else {
-				fspecs := func() any { if symbolp(v) { return nil }; return alTail(v) }()
+				fspecs := func() any { if pairp(v) { return alTail(v) }; return nil }()
 				_fchk := xaMacValidateFields(fspecs, "Data error", alCat(tname, alCat("/", vname)), nil)
 				fnames := xaMacStructFnames(fspecs, nil)
 				ftypes := xaMacStructFtypesIn(fspecs, stbl, tpset, nil)
@@ -11161,9 +11161,10 @@ func xaModCheckNoSlashSym(sym any, what any) any {
 	}
 }
 
-// Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table.
+// Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
+// at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
 func xaModAddStructDefs(nstr any, fields any, defmap any) any {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return defmap
 	} else {
 		fnm := stringDowncase(alStr(xaMacFieldName(alHead(fields))))
@@ -11174,9 +11175,10 @@ func xaModAddStructDefs(nstr any, fields any, defmap any) any {
 	}
 }
 
-// Registers generated `<variant>-<field>` accessor names in a module's definition table.
+// Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
+// tail so the post-expansion variant validator reports the malformed spec.
 func xaModAddDataVarDefs(vname any, fspecs any, defmap any) any {
-	if (fspecs == nil) {
+	if (!pairp(fspecs)) {
 		return defmap
 	} else {
 		fnm := stringDowncase(alStr(xaMacFieldName(alHead(fspecs))))
@@ -11188,9 +11190,10 @@ func xaModAddDataVarDefs(vname any, fspecs any, defmap any) any {
 	}
 }
 
-// Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module.
+// Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
+// (an improper variant list is left to the post-expansion `data` validator).
 func xaModAddDataVars(tname any, vars any, defmap any, adtset any, mname any) any {
-	if (vars == nil) {
+	if (!pairp(vars)) {
 		return alCons(defmap, adtset)
 	} else {
 		v := alHead(vars)
@@ -11537,6 +11540,7 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 					sname := nth(0, hinfo)
 					_chk := func() any { if (stringFind(sname, "/", 0) >= 0) { return func() any { panic(alCat("Module error: struct name cannot contain '/': ", sname)) }() }; return true }()
 					_bchk := xaModChkTypeName(sname, mname)
+					_pchk := func() any { if alTruthy(xaProperListP(f)) { return true }; return func() any { panic("Struct error: malformed struct form") }() }()
 					mp := xaSplitModPrefix(sname)
 					tpset := xaStrListToAvl(nth(2, hinfo), nil)
 					stbl := xaModPutTdecls(xaAvlKeysStk([]any{typmap}, nil), typmap, fieldDecls)
@@ -14334,9 +14338,12 @@ func xaModRwRetSig(rawret any, lex any, env any) any {
 }
 
 // Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
+// Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
 func xaModRwStructFields(fields any, tpset any, env any, acc any) any {
 	if (fields == nil) {
 		return reverse(acc)
+	} else if (!pairp(fields)) {
+		return xaRevPrepend(acc, fields)
 	} else {
 		sp := alHead(fields)
 		if (pairp(sp) && pairp(alTail(sp))) {
@@ -14344,7 +14351,7 @@ func xaModRwStructFields(fields any, tpset any, env any, acc any) any {
 				alTail(fields),
 				tpset,
 				env,
-				alCons([]any{alHead(sp), xaModRwType(nth(1, sp), tpset, env)}, acc),
+				alCons(alCons(alHead(sp), alCons(xaModRwType(nth(1, sp), tpset, env), alTail(alTail(sp)))), acc),
 			)
 		} else {
 			return xaModRwStructFields(alTail(fields), tpset, env, alCons(sp, acc))
@@ -14352,21 +14359,26 @@ func xaModRwStructFields(fields any, tpset any, env any, acc any) any {
 	}
 }
 
-// Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types.
+// Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+// keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
 func xaModRwDataVars(vars any, curmod any, tpset any, env any, acc any) any {
 	if (vars == nil) {
 		return reverse(acc)
+	} else if (!pairp(vars)) {
+		return xaRevPrepend(acc, vars)
 	} else {
 		v := alHead(vars)
 		if symbolp(v) {
 			vn := stringDowncase(alStr(v))
 			nv := func() any { if (curmod == nil) { return v }; return alSym(alCat(curmod, alCat("/", vn))) }()
 			return xaModRwDataVars(alTail(vars), curmod, tpset, env, alCons(nv, acc))
-		} else {
+		} else if pairp(v) {
 			vn := stringDowncase(alStr(alHead(v)))
 			nv := func() any { if (curmod == nil) { return alHead(v) }; return alSym(alCat(curmod, alCat("/", vn))) }()
 			rfs := xaModRwStructFields(alTail(v), tpset, env, nil)
 			return xaModRwDataVars(alTail(vars), curmod, tpset, env, alCons(alCons(nv, rfs), acc))
+		} else {
+			return xaModRwDataVars(alTail(vars), curmod, tpset, env, alCons(v, acc))
 		}
 	}
 }
@@ -14632,6 +14644,7 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 				)
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
+				_pchk := func() any { if alTruthy(xaProperListP(f)) { return true }; return func() any { panic("Struct error: malformed struct form") }() }()
 				tpset := xaStrListToAvl(nth(2, hinfo), nil)
 				alltypmap := xaModAllTypesEnv(env)
 				alltyps := xaModPutTdecls(
@@ -14640,6 +14653,8 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 					xaAvlPut("__all_tparams", tpset, globalDecls),
 				)
 				fields := xaMacStructFieldsInWith(f, alltyps, tpset)
+				qname := func() any { if (curmod == nil) { return nth(0, hinfo) }; return alCat(curmod, alCat("/", nth(0, hinfo))) }()
+				_fchk := xaMacValidateFields(fields, "Struct error", qname, nil)
 				nhdr := xaModRwTopHdr(nth(1, f), curmod)
 				nfs := xaModRwStructFields(fields, tpset, env, nil)
 				return xaModRwTopList(
@@ -14744,9 +14759,10 @@ func xaModAcConsume(key any, acc any) any {
 	}
 }
 
-// Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions.
+// Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions
+// (an improper tail is skipped: the expanded declaration is rejected later by the field validator).
 func xaModStructFieldKeys(sname any, fields any, acc any) any {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return acc
 	} else {
 		fnm := stringDowncase(alStr(xaMacFieldName(alHead(fields))))
@@ -14766,9 +14782,10 @@ func xaModStructGenKeys(sname any, fields any) any {
 	return xaModStructFieldKeys(sname, fields, []any{mk, pr})
 }
 
-// Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors.
+// Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors, skipping an improper tail that the
+// expanded `data` validator rejects.
 func xaModDataFieldKeys(vname any, fspecs any, acc any) any {
-	if (fspecs == nil) {
+	if (!pairp(fspecs)) {
 		return acc
 	} else {
 		fnm := stringDowncase(alStr(xaMacFieldName(alHead(fspecs))))
@@ -14780,13 +14797,14 @@ func xaModDataFieldKeys(vname any, fspecs any, acc any) any {
 	}
 }
 
-// Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors.
+// Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors, tolerating
+// malformed variants (rejected later by the expanded `data` validator).
 func xaModDataVarKeys(vars any, acc any) any {
-	if (vars == nil) {
+	if (!pairp(vars)) {
 		return acc
 	} else {
 		v := alHead(vars)
-		vname := stringDowncase(alStr(func() any { if symbolp(v) { return v }; return alHead(v) }()))
+		vname := stringDowncase(alStr(func() any { if pairp(v) { return alHead(v) }; return v }()))
 		fspecs := func() any { if symbolp(v) { return nil }; return alTail(v) }()
 		a1 := alCons(alCat("fn:", vname), alCons(alCat("fn:", alCat(vname, "-p")), acc))
 		return xaModDataVarKeys(alTail(vars), xaModDataFieldKeys(vname, fspecs, a1))
