@@ -68,6 +68,14 @@
                                             (fx* (fx* n (fx/ k gsz)) 4)))))
                        (cons 'ok (make-quantweight pack-scheme n k gsz wh sh w-bytes)))))))))))))
 
+  ;; Validates that live bias-h has exact numel == n (without leaking handles) via a 1-element reduce check.
+  (def- validate-bias-len! ((sess rt/RtSession) (bias-h i64) (n i64)) -> (pair sym any) (!io !net !try)
+    (let ((rc (rt/rt-reduce-axis sess 'sum bias-h 1 n 1)))
+      (if (eq (car rc) 'err)
+        rc
+        (let ((_fc (rt/rt-free sess (cdr rc))))
+          (cons 'ok t)))))
+
   ;; Executes quantized linear projection y = x @ dequant(qw)^T (+ bias if bias-h > 0).
   (def quant-linear! ((sess rt/RtSession)
                       (mode sym)
@@ -84,32 +92,37 @@
                          " incompatible with packed scheme " (symbol-to-string packed-scheme))))
         ((fx<= m 0)
          (cons 'err "quant-linear!: m must be >= 1"))
+        ((fx< bias-h 0)
+         (cons 'err "quant-linear!: bias-h must be >= 0"))
         (t
-         (let ((ry (rt/rt-qgemm! sess mode x-h
-                                 (quantweight-w-handle qw)
-                                 (quantweight-s-handle qw)
-                                 m n k)))
-           (cond
-             ((eq (car ry) 'err) ry)
-             ((fx<= bias-h 0) ry)
-             ((fx= m 1)
-              (let* ((yh (cdr ry))
-                     (ra (rt/rt-ew-binary sess 'add yh bias-h))
-                     (_fy (rt/rt-free sess yh)))
-                ra))
-             (t
-              (let* ((yh (cdr ry))
-                     (rb (rt/rt-copy-strided sess bias-h 0
-                                             (list m n) (list 0 1)
-                                             (fx* m n) 0 (list n 1))))
-                (if (eq (car rb) 'err)
-                  (let ((_fy (rt/rt-free sess yh)))
-                    rb)
-                  (let* ((bh (cdr rb))
-                         (ra (rt/rt-ew-binary sess 'add yh bh))
-                         (_fy (rt/rt-free sess yh))
-                         (_fb (rt/rt-free sess bh)))
-                    ra))))))))))
+         (let ((bv (if (fx> bias-h 0) (validate-bias-len! sess bias-h n) (cons 'ok t))))
+           (if (eq (car bv) 'err)
+             bv
+             (let ((ry (rt/rt-qgemm! sess mode x-h
+                                     (quantweight-w-handle qw)
+                                     (quantweight-s-handle qw)
+                                     m n k)))
+               (cond
+                 ((eq (car ry) 'err) ry)
+                 ((fx= bias-h 0) ry)
+                 ((fx= m 1)
+                  (let* ((yh (cdr ry))
+                         (ra (rt/rt-ew-binary sess 'add yh bias-h))
+                         (_fy (rt/rt-free sess yh)))
+                    ra))
+                 (t
+                  (let* ((yh (cdr ry))
+                         (rb (rt/rt-copy-strided sess bias-h 0
+                                                 (list m n) (list 0 1)
+                                                 (fx* m n) 0 (list n 1))))
+                    (if (eq (car rb) 'err)
+                      (let ((_fy (rt/rt-free sess yh)))
+                        rb)
+                      (let* ((bh (cdr rb))
+                             (ra (rt/rt-ew-binary sess 'add yh bh))
+                             (_fy (rt/rt-free sess yh))
+                             (_fb (rt/rt-free sess bh)))
+                        ra))))))))))))
 
   ;; Frees both packed weight and scale handles belonging to qw.
   (def quant-free-weight! ((sess rt/RtSession) (qw QuantWeight)) -> (pair sym any) (!io !fs !net !try)

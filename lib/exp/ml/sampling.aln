@@ -397,24 +397,24 @@
       -1
       (probs-argmax-loop (cdr ps) 1 0 (car ps))))
 
-  ;; Walk a probability vector and select the first token whose cumulative mass exceeds u (fallback to last positive).
+  ;; Walk a probability vector, validating every entry and selecting the first token where cumulative mass exceeds u.
   (def- sample-from-probs-loop ((ps (list f64)) (idx i64) (u f64)
-                                (cum f64) (last-pos i64)) -> (pair sym any)
+                                (cum f64) (chosen i64) (last-pos i64)) -> (pair sym any)
     (if (null ps)
-      (if (fx>= last-pos 0)
-        (cons 'ok last-pos)
-        (cons 'err "sampling: probability vector has zero total mass"))
+      (cond
+        ((fx>= chosen 0) (cons 'ok chosen))
+        ((fx>= last-pos 0) (cons 'ok last-pos))
+        (t (cons 'err "sampling: probability vector has zero total mass")))
       (let ((p (car ps)))
         (cond
           ((or (num/f64-nan-p p) (not (num/f64-finite-p p)) (f64< p 0.0))
            (cons 'err "sampling: invalid probability value"))
           ((f64> p 0.0)
-           (let ((ncum (f64+ cum p)))
-             (if (f64> ncum u)
-               (cons 'ok idx)
-               (sample-from-probs-loop (cdr ps) (fx+ idx 1) u ncum idx))))
+           (let* ((ncum (f64+ cum p))
+                  (nchosen (if (and (fx< chosen 0) (f64> ncum u)) idx chosen)))
+             (sample-from-probs-loop (cdr ps) (fx+ idx 1) u ncum nchosen idx)))
           (t
-           (sample-from-probs-loop (cdr ps) (fx+ idx 1) u cum last-pos))))))
+           (sample-from-probs-loop (cdr ps) (fx+ idx 1) u cum chosen last-pos))))))
 
   ;; Sample a token ID from a normalized probability distribution given u in [0.0, 1.0).
   (def sample-from-probs ((probs (list f64)) (u f64)) -> (pair sym any)
@@ -422,7 +422,7 @@
       ((null probs) (cons 'err "sampling: empty probability vector"))
       ((or (not (num/f64-finite-p u)) (f64< u 0.0) (num/f64-ge u 1.0))
        (cons 'err "sampling: uniform variate u must be in [0.0, 1.0)"))
-      (t (sample-from-probs-loop probs 0 u 0.0 -1))))
+      (t (sample-from-probs-loop probs 0 u 0.0 -1 -1))))
 
   ;; Run the full 9-stage pipeline and draw a deterministic token ID using Philox(seed, stream-id, step).
   (def sample-token ((logits (list f64)) (cfg SamplingConfig)
@@ -795,6 +795,12 @@
         (let ((nid (pvec-len id-to-key)))
           (vec nid (pvec-push id-to-key nkey) (put key-to-id nkey nid))))))
 
+  ;; Build a stack of d empty object-key maps for static intra-token duplicate-key screening.
+  (def- make-empty-kstack ((d i64) (acc (list (map str bool)))) -> (list (map str bool))
+    (if (fx<= d 0)
+      acc
+      (make-empty-kstack (fx- d 1) (cons (map) acc))))
+
   ;; Try every candidate token ID for a single first-byte bucket from state sid/skey.
   (def- expand-bucket-tokens ((tids (list i64)) (sid i64) (skey i64) (vocab (vec str))
                               (max-depth i64) (max-fields i64) (max-str i64) (max-num i64)
@@ -805,8 +811,19 @@
     (if (null tids)
       (vec id-to-key key-to-id rev-adj cur-trans)
       (let* ((tid (car tids))
-             (nkey (pda-step-token-str skey (at vocab tid) max-depth max-fields max-str max-num)))
-        (if (fx< nkey 0)
+             (tok-str (at vocab tid))
+             (nkey (pda-step-token-str skey tok-str max-depth max-fields max-str max-num))
+             (mode (pda-mode skey))
+             (valid-trans
+               (cond
+                 ((fx< nkey 0) nil)
+                 ((or (fx= mode 3) (fx= mode 4)) t)
+                 (t
+                  (let ((dr (dyn-step-bytes-loop skey tok-str 0 (len tok-str)
+                                                 max-depth max-fields max-str max-num
+                                                 (make-empty-kstack (pda-depth skey) nil) nil)))
+                    (eq (car dr) 'ok))))))
+        (if (not valid-trans)
           (expand-bucket-tokens (cdr tids) sid skey vocab max-depth max-fields max-str max-num
                                 id-to-key key-to-id rev-adj cur-trans)
           (let* ((ir (intern-pda-state nkey id-to-key key-to-id))
@@ -1126,7 +1143,8 @@
              (vsize (grammarstate-vocab-size gs))
              (rem (if (fx< remaining-tokens 0) 0 remaining-tokens))
              (kstack (grammarstate-obj-keys gs))
-             (has-used (any-used-keys-p kstack)))
+             (has-used (or (any-used-keys-p kstack)
+                           (not (null (grammarstate-cur-key gs))))))
         (if has-used
           (let* ((max-next (fx- rem 1))
                  (ts (pvec-ref (grammarstate-trans gs) sid)))
