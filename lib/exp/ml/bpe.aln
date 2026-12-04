@@ -169,17 +169,75 @@
           (find-best-merge-loop (cdr ids) merges-map p rk)
           (find-best-merge-loop (cdr ids) merges-map best-pair best-rank)))))
 
-  ;; Iteratively merges the highest-priority (lowest-rank) adjacent pair until no merge applies.
-  (def- encode-merge-loop ((ids (list i64)) (merges-map (map (pair i64 i64) i64))) -> (list i64)
-    (if (or (null ids) (null (cdr ids)))
-      ids
-      (let* ((best (find-best-merge-loop ids merges-map nil -1))
-             (bp (car best))
-             (br (cdr best)))
-        (if (or (null bp) (fx< br 0))
-          ids
-          (let ((merged (replace-pair-loop ids (car bp) (cdr bp) (fx+ 256 br) nil)))
-            (encode-merge-loop merged merges-map))))))
+  ;; Captures a right-edge rank once; missing or disabled rules keep a negative rank.
+  (def- rank-edges ((ids (list i64)) (merges (map (pair i64 i64) i64)) (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (null ids)
+      (reverse acc)
+      (let* ((id (car ids))
+             (tail (cdr ids))
+             (rank (if (null tail) -1 (get-or merges (cons id (car tail)) -1))))
+        (rank-edges tail merges (cons (cons id rank) acc)))))
+
+  ;; Returns the cursor of the first lowest-ranked edge, preserving ties by position.
+  (def- best-ranked-edge ((edges (list (pair i64 i64))) (best (list (pair i64 i64))) (rank i64))
+    -> (list (pair i64 i64))
+    (if (null edges)
+      best
+      (let ((r (cdar edges)))
+        (cond
+          ((fx= r 0) edges)
+          ((and (fx>= r 0) (or (fx< rank 0) (fx< r rank))) (best-ranked-edge (cdr edges) edges r))
+          (t (best-ranked-edge (cdr edges) best rank))))))
+
+  ;; Checks the next raw pair, before consuming either token of an overlapping match.
+  (def- ranked-match-p ((edges (list (pair i64 i64))) (a i64) (b i64)) -> bool
+    (and (not (null edges)) (fx= (caar edges) a)
+         (not (null (cdr edges))) (fx= (car (cadr edges)) b)))
+
+  ;; Applies one rule left to right and reuses every edge not adjoining a merged token.
+  (def- replace-ranked-edges ((edges (list (pair i64 i64))) (a i64) (b i64) (id i64)
+                              (merges (map (pair i64 i64) i64)) (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (null edges)
+      (reverse acc)
+      (let* ((match (ranked-match-p edges a b))
+             (rest (if match (cddr edges) (cdr edges)))
+             (next-match (ranked-match-p rest a b))
+             (new-edge (if (or match next-match)
+                         (let* ((left (if match id (caar edges)))
+                                (rank (if (null rest) -1
+                                          (get-or merges (cons left (if next-match id (caar rest))) -1))))
+                           (cons left rank))
+                         (car edges))))
+        (replace-ranked-edges rest a b id merges (cons new-edge acc)))))
+
+  ;; Drops the edge cache after the last applicable rule.
+  (def- collect-ranked-ids ((edges (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+    (if (null edges) (reverse acc) (collect-ranked-ids (cdr edges) (cons (caar edges) acc))))
+
+  ;; Applies cached ranks without rehashing the many edges left unchanged by each rule.
+  (def- encode-ranked-loop ((edges (list (pair i64 i64))) (merges (map (pair i64 i64) i64))) -> (list i64)
+    (let ((best (best-ranked-edge edges nil -1)))
+      (if (null best)
+        (collect-ranked-ids edges nil)
+        (let* ((new-id (fx+ 256 (cdar best)))
+               (next (replace-ranked-edges edges (caar best) (car (cadr best)) new-id merges nil)))
+          (encode-ranked-loop next merges)))))
+
+  ;; Use the simple scanner for short inputs and until a long input shows repeated merge work.
+  (def- encode-merge-loop ((ids (list i64)) (merges-map (map (pair i64 i64) i64)) (warmup i64)) -> (list i64)
+    (cond
+      ((or (null ids) (null (cdr ids))) ids)
+      ((fx= warmup 0) (encode-ranked-loop (rank-edges ids merges-map nil) merges-map))
+      (t
+       (let* ((best (find-best-merge-loop ids merges-map nil -1))
+              (bp (car best))
+              (br (cdr best)))
+         (if (or (null bp) (fx< br 0))
+           ids
+           (let ((merged (replace-pair-loop ids (car bp) (cdr bp) (fx+ 256 br) nil)))
+             (encode-merge-loop merged merges-map (if (fx> warmup 0) (fx- warmup 1) warmup))))))))
 
   ;; Looks up each token ID in inv-vocab and collects decoded byte strings in reverse.
   (def- decode-loop ((ids (list i64)) (inv (map i64 str)) (acc (list str))) -> str
@@ -282,7 +340,7 @@
           (merges (bpetokenizer-merges tok)))
       (if (fx= (map-len merges) 0)
         ids
-        (encode-merge-loop ids merges))))
+        (encode-merge-loop ids merges (if (and (fx>= (len text) 128) (fx>= (map-len merges) 8)) 4 -1)))))
 
   ;; Losslessly decodes a list of BPE token IDs back into the exact UTF-8 byte string.
   (def bpe-decode ((tok BpeTokenizer) (ids (list i64))) -> str

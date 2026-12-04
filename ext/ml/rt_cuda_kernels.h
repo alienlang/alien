@@ -517,10 +517,18 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
             return -1;
         }
 
+        /* FMA is only for explicit fma/fmaf calls. Never contract ordinary
+         * multiply/add expressions. Keep the two ISA classes in separate cache entries. */
+        bool use_fma = false;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        use_fma = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
+#endif
         static const char KEY_PREFIX[] = "c11-v1|-O3 -ffp-contract=off -fno-fast-math|";
+        static const char KEY_FMA[] = "c11-v1|-O3 -ffp-contract=off -fno-fast-math -mfma|";
         RtSha256 ctx;
         rt_sha256_init(&ctx);
-        rt_sha256_update(&ctx, KEY_PREFIX, sizeof(KEY_PREFIX) - 1);
+        if (use_fma) rt_sha256_update(&ctx, KEY_FMA, sizeof(KEY_FMA) - 1);
+        else rt_sha256_update(&ctx, KEY_PREFIX, sizeof(KEY_PREFIX) - 1);
         if (code_len > 0) rt_sha256_update(&ctx, code, code_len);
         char hex[65];
         rt_sha256_hex(&ctx, hex);
@@ -584,12 +592,14 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
             if (child == 0) {
                 char *const argv_gcc[] = {
                     "gcc", "-std=c11", "-O3", "-ffp-contract=off", "-fno-fast-math",
-                    "-fPIC", "-shared", "-Wall", "-Wextra", "-o", tmp_so, tmp_c, "-lm", NULL
+                    "-fPIC", "-shared", "-Wall", "-Wextra", "-o", tmp_so, tmp_c, "-lm",
+                    use_fma ? "-mfma" : NULL, NULL
                 };
                 execvp("gcc", argv_gcc);
                 char *const argv_cc[] = {
                     "cc", "-std=c11", "-O3", "-ffp-contract=off", "-fno-fast-math",
-                    "-fPIC", "-shared", "-Wall", "-Wextra", "-o", tmp_so, tmp_c, "-lm", NULL
+                    "-fPIC", "-shared", "-Wall", "-Wextra", "-o", tmp_so, tmp_c, "-lm",
+                    use_fma ? "-mfma" : NULL, NULL
                 };
                 execvp("cc", argv_cc);
                 _exit(127);
