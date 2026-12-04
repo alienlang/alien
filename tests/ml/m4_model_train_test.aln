@@ -450,8 +450,93 @@
       (assert-eq "UTF-8 metadata with escape roundtrips" utf8 (get (cdr dec) "k")))
     (print "  [OK] Safetensors negative validation and UTF-8 roundtrip")))
 
+;; Exercises strict safetensors header framing, encoder input checks, and exact little-endian payloads.
+(def test-safetensors-edge-values () -> any
+  (let* ((scalar (ten/tensor-scalar-f32 1.0))
+         (bad-utf8 (bytes-byte 255))
+         (empty (ten/tensor-zeros '(0 2) 'f32))
+         (big-shape "{\"x\":{\"dtype\":\"F32\",\"shape\":[1152921504606846976],\"data_offsets\":[0,0]}}")
+         (big-offset "{\"x\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,1152921504606846976]}}")
+         (weights (ten/tensor-from-f32-list '(4)
+                    (list 1.0 (num/f64-neg-zero) (num/f64-inf) (num/f64-nan))))
+         (metadata (map "K" "😀"))
+         (runtime (ten/tensor-from-rt-handle 1 'f32 '(1)))
+         (encoded (assert-ok "encode mixed empty and IEEE tensors"
+                    (ckpt/safetensors-encode (map "a" empty "b" weights "c" empty) metadata)))
+         (h (bytes-u32-at encoded 0))
+         (off (fx+ 8 h))
+         (dec (assert-ok "decode mixed empty and IEEE tensors" (ckpt/safetensors-decode encoded)))
+         (vals (ten/tensor-to-list (get (car dec) "b"))))
+    (assert-err "a header must start at the opening brace" (ckpt/safetensors-decode (make-raw-st " {}" "")))
+    (assert-err "tab is not safetensors padding" (ckpt/safetensors-decode (make-raw-st "{}\t " "")))
+    (assert-err "invalid header UTF-8" (ckpt/safetensors-decode
+                 (make-raw-st (cat "{\"__metadata__\":{\"x\":\"" bad-utf8 "\"}}") "")))
+    (assert-err "bignum shape" (ckpt/safetensors-decode (make-raw-st big-shape "")))
+    (assert-err "bignum offset" (ckpt/safetensors-decode (make-raw-st big-offset "")))
+    (assert-err "non-string tensor key" (ckpt/safetensors-encode (map 'x scalar) nil))
+    (assert-err "non-string metadata key" (ckpt/safetensors-encode (map) (map 'x "y")))
+    (assert-err "invalid UTF-8 metadata value" (ckpt/safetensors-encode (map) (map "x" bad-utf8)))
+    (assert-err "invalid UTF-8 tensor name" (ckpt/safetensors-encode (map bad-utf8 scalar) nil))
+    (assert-err "cannot encode a rank the decoder rejects"
+                (ckpt/safetensors-encode (map "x" (ten/tensor-zeros '(0 1 1 1 1 1 1 1 1) 'f32)) nil))
+    (assert-err "runtime storage must be downloaded"
+                (ckpt/safetensors-encode (map "x" runtime) nil))
+    (assert-err "runtime view storage must be downloaded"
+                (ckpt/safetensors-encode (map "x" (ten/t-expand runtime '(2))) nil))
+    (assert-err "lazy ops over runtime storage must be evaluated and downloaded"
+                (ckpt/safetensors-encode (map "x" (ops/t-add runtime runtime)) nil))
+    (assert-ok "lazy ops over host storage can be encoded"
+               (ckpt/safetensors-encode (map "x" (ops/t-add scalar scalar)) nil))
+    (assert-eq "header aligned to 8 bytes" 0 (fxmod h 8))
+    (assert-eq "encoded data is little-endian IEEE-754" (cat (bytes-u32 1065353216) (bytes-u32 2147483648)
+                                                            (bytes-u32 2139095040) (bytes-u32 2143289344))
+               (sub encoded off (len encoded)))
+    (assert-eq "first empty tensor shape" '(0 2) (ten/tensor-shape (get (car dec) "a")))
+    (assert-eq "last empty tensor data" nil (ten/tensor-to-list (get (car dec) "c")))
+    (assert-eq "Unicode metadata round trip" "😀" (get (cdr dec) "K"))
+    (assert-true "round-trip signed zero" (num/f64-neg-zero-p (at vals 1)))
+    (assert-true "round-trip infinity" (num/f64-inf-p (at vals 2)))
+    (assert-true "round-trip NaN" (num/f64-nan-p (at vals 3)))))
+
+;; Constructs a large JSON object of distinct zero-size weights without recursive string copying.
+(def- empty-tensor-header ((left i64) (acc (list str))) -> str
+  (if (fx= left 0)
+    (bytes-concat (cons "{" acc))
+    (empty-tensor-header (fx- left 1)
+      (cons (cat "\"x" (str left) "\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}"
+                 (if (null acc) "}" ","))
+            acc))))
+
+;; Exercises interval merging on a valid large header with no payload bytes.
+(def stress-main () -> str
+  (let* ((n 100001)
+         (raw (make-raw-st (empty-tensor-header n nil) ""))
+         (weights (car (assert-ok "decode 100001 empty tensors" (ckpt/safetensors-decode raw)))))
+    (assert-eq "large checkpoint tensor count" n (map-len weights))
+    (assert-eq "large checkpoint first shape" '(0) (ten/tensor-shape (get weights "x1")))
+    (assert-eq "large checkpoint last shape" '(0) (ten/tensor-shape (get weights "x100001")))
+    "ML_LARGE_SAFETENSORS_OK"))
+
+;; Exercises unaligned data offsets with hand-written bytes, not the checkpoint encoder.
+(def- test-unaligned-safetensors () -> any
+  (let* ((header (cat "{\"b\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[1,3]},"
+                      "\"l\":{\"dtype\":\"I64\",\"shape\":[1],\"data_offsets\":[9,17]},"
+                      "\"u\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},"
+                      "\"h\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[3,5]},"
+                      "\"i\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[5,9]}}"))
+         (payload (cat (bytes-byte 171) (bytes-byte 32) (bytes-byte 192) (bytes-byte 0) (bytes-byte 128)
+                       (bytes-u32 2147483648) (bytes-u32 4294967295) (bytes-u32 4294967039)))
+         (decoded (car (assert-ok "decode unaligned mixed dtypes" (ckpt/safetensors-decode (make-raw-st header payload))))))
+    (assert-eq "unaligned u8" '(171) (ten/tensor-to-list (get decoded "u")))
+    (assert-eq "unaligned bf16" '(-2.5) (ten/tensor-to-list (get decoded "b")))
+    (assert-true "unaligned f16 signed zero" (num/f64-neg-zero-p (car (ten/tensor-to-list (get decoded "h")))))
+    (assert-eq "unaligned i32" '(-2147483648) (ten/tensor-to-list (get decoded "i")))
+    (assert-eq "unaligned i64" '(-1099511627777) (ten/tensor-to-list (get decoded "l")))))
+
 ;; Runs focused regression tests for ckpt dtypes/IDs/resumable validation, optim, and nn validation.
 (def test-audit-regressions! (sess tmpdir) (!io !fs !fs-ro !net !try !dyn)
+  (test-safetensors-edge-values)
+  (test-unaligned-safetensors)
   (print "[Regressions] Testing F16/BF16, U8 IDs, ckpt validation, optim, and nn checks...")
   ;; 1. F16 and BF16 .safetensors dtype preservation + round-trip
   (let* ((f32-src (ten/tensor-from-f32-list '(2 2) '(1.0 -2.5 0.25 4.0)))
@@ -670,17 +755,20 @@
 ;; Gate 3: --render py, train_minigpt.aln, & Fused Kernels ptxas
 ;; ---------------------------------------------------------------------------
 
-;; Returns t if path is a non-empty existing file.
-(def exe-path-p (p) (!fs-ro)
-  (and (stringp p) (fx> (len p) 0) (sh/file-p p)))
+;; Returns true for a non-empty executable file path.
+(def exe-path-p (p) !fs-ro
+  (and (stringp p) (fx> (len p) 0) (sh/file-p p) (sh/exec-p p)))
 
-;; Finds a working NVIDIA ptxas binary via PATH or standard CUDA install locations.
+;; Finds ptxas from an explicit executable path or the usual tool directories.
 (def find-ptxas () (!fs-ro !exec)
-  (let ((w (sh/which "ptxas"))
+  (let ((override (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+        (w (sh/which "ptxas"))
         (u0 "/usr/local/cuda/bin/ptxas")
         (u13 "/usr/local/cuda-13.3/bin/ptxas")
         (u12 "/usr/local/cuda-12.0/bin/ptxas"))
     (cond
+      ((not (equal override ""))
+       (if (exe-path-p override) override (error "ALIEN_ML_PTXAS must name an executable ptxas")))
       ((exe-path-p w) w)
       ((exe-path-p u0) u0)
       ((exe-path-p u13) u13)
@@ -769,9 +857,9 @@
 
 ;; Runs the complete M4 hard-gate test suite and returns 0 on success.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
-  (let* ((rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+  (let* ((ptxas-bin (find-ptxas))
+         (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
          (sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu")))
-         (ptxas-bin (find-ptxas))
          (tmpdir (sh/mktemp-dir "m4-test"))
          (tr (xa-try (lambda ()
                        (test-gate1-pytorch-parity! sess)

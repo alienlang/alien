@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 722 fns, 0 structs | 94 effectful]
+// [Alien pure view (js) | 726 fns, 0 structs | 94 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -11284,15 +11284,76 @@ function xaAirLowerSrcLText(src) {
 }
 
 /**
- * Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --air).
+ * Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
+ * jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+ */
+function xaDumpAirMirExtractJtbls(cur, stopTail, tgts, tseen, acc) {
+  if (((cur === null) || al_eq(cur, stopTail))) {
+    return acc;
+  } else {
+    const it = head(cur);
+    const op = ((pairp(it) && numberp(head(it))) ? head(it) : -1n);
+    if (((op === 47n) && pairp(tail(it)) && stringp(nth(1n, it)))) {
+      const tgt = nth(1n, it);
+      if (tseen.has(tgt)) {
+        return xaDumpAirMirExtractJtbls(tail(cur), stopTail, tgts, tseen, acc);
+      } else {
+        return xaDumpAirMirExtractJtbls(tail(cur), stopTail, cons(tgt, tgts), mapPut(tseen, tgt, true), acc);
+      }
+    } else if (((op === 0n) &&
+      pairp(tail(it)) &&
+      stringp(nth(1n, it)) &&
+      al_truthy((() => {
+        const s = nth(1n, it);
+        return (al_bool((al_len(s) >= 6n)) && al_equal(al_sub(s, 0n, 6n), "xjtbl_"));
+      })()))) {
+      return xaDumpAirMirExtractJtbls(tail(cur), stopTail, null, new Map(), cons(cons(nth(1n, it), tgts), acc));
+    } else {
+      return xaDumpAirMirExtractJtbls(tail(cur), stopTail, null, new Map(), acc);
+    }
+  }
+}
+
+/** Serialize a list of escaped string labels as space-separated S-expression elements, closing with `)`. */
+function xaDumpAirMirJtblStrs(xs, acc) {
+  if ((xs === null)) {
+    return xaJoinRev(cons(")", acc));
+  } else {
+    return xaDumpAirMirJtblStrs(tail(xs), cons(xaIrSexpEsc(head(xs)), cons(" ", acc)));
+  }
+}
+
+/** Serialize extracted jump-table entries `((jtbl-lbl tgt ...) ...)` for one MIR function entry. */
+function xaDumpAirMirJtblsSexpLoop(jtbls, acc) {
+  if ((jtbls === null)) {
+    return xaJoinRev(cons(")", acc));
+  } else {
+    const jt = head(jtbls);
+    const item = xaCat3("(", xaIrSexpEsc(head(jt)), xaDumpAirMirJtblStrs(tail(jt), null));
+    return xaDumpAirMirJtblsSexpLoop(tail(jtbls), cons(item, ((tail(acc) === null) ? acc : cons(" ", acc))));
+  }
+}
+
+/** Serialize a function's emitted jump-table target lists (`nil` when none) for `(xa-air-mir-dump ...)`. */
+function xaDumpAirMirJtblsSexp(jtbls) {
+  if ((jtbls === null)) {
+    return "nil";
+  } else {
+    return xaDumpAirMirJtblsSexpLoop(jtbls, ["("]);
+  }
+}
+
+/**
+ * Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify).
  * Format:
- *   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts>) ...))
+ *   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
  */
 function xaDumpAirMirFnsLoop(funcs, fnLblMap, dataMap, cmod, acc) {
   if ((funcs === null)) {
     return xaJoinRev(cons(")", acc));
   } else {
     const afn = head(funcs);
+    const oldData = xaCmodXcmdata(cmod);
     const res = xaBeX64CompileFnOpts(afn, fnLblMap, dataMap, cmod, null, true);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
@@ -11307,12 +11368,13 @@ function xaDumpAirMirFnsLoop(funcs, fnLblMap, dataMap, cmod, acc) {
       const opt = xaPeepholeForMod(irList, newCmod);
       const ninsts = xaNormInsts(opt);
       const flbl = xaBeX64FnLbl(xaAirFnName(afn), fnLblMap);
+      const jtbls = xaDumpAirMirExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map(), null);
       const entry = xaCat5(
         xaCat5("(", xaIrSexpEsc(flbl), " ", String(nGcSlots), " "),
         String(totBytes),
         (al_truthy(noguardP) ? " t\n" : " nil\n"),
         xaIrSexpList(ninsts),
-        ")\n"
+        xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n")
       );
       return xaDumpAirMirFnsLoop(tail(funcs), fnLblMap, dataMap, newCmod, cons(entry, acc));
     }

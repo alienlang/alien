@@ -17,6 +17,8 @@
 (type xai-blk-meta-map (map str (pair bool bool)))
 (type xai-int-int-map (map i64 i64))
 (type xai-int-list-map (map i64 xai-int-list))
+(type xai-jtbl-map (map str xai-int-list))
+(type xai-fp-map (map i64 any))
 (type xai-dom-map (map i64 xai-int-set))
 (type xai-str-str-map (map str str))
 (type xai-str-pair (pair str str))
@@ -667,6 +669,15 @@
     (sub lbl 0 (fx- (len lbl) 2))
     lbl))
 
+;; True for an indirect call, a direct user-function call, or a closure dispatcher that runs the callee and
+;; forwards its multi-value return registers (rt_b_funcall tail-jumps into rt_call_clo; rt_b_apply into its apply loop).
+(def xav-mv-user-call-p (lbl) -> bool
+  (or (null lbl)
+      (equal lbl "rt_call_clo")
+      (equal lbl "rt_b_apply")
+      (equal lbl "rt_b_funcall")
+      (not (xav-str-starts-with-p lbl "rt_"))))
+
 ;; Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
 (def xav-call-clobber-masks (lbl (rt-tbls list) (fn-mv-min xai-str-int-map)) -> (values i64 i64 i64 i64)
   (let ((rax-only (nth 1 rt-tbls))
@@ -674,10 +685,7 @@
         (xmm-pres (nth 3 rt-tbls))
         (xmm-part (nth 4 rt-tbls)))
     (cond
-      ((or (null lbl)
-           (equal lbl "rt_call_clo")
-           (equal lbl "rt_b_apply")
-           (not (xav-str-starts-with-p lbl "rt_")))
+      ((xav-mv-user-call-p lbl)
        ;; User function / closure dispatch / indirect call:
        ;; $f64 ABI callees return unboxed f64 in xmm0 (clear xmm0 bit 0, clobber xmm1..15 = 65534).
        ;; Only clear MV regs (rdx/rcx/r8) when callee is statically proven to ALWAYS return >= 2/3/4 values!
@@ -1134,6 +1142,127 @@
 ;;   8: xmm-clob    (16-bit mask of caller-saved clobbered XMM/YMMs)
 ;;   9: nfx         (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
 
+;; Resolve a memory-access base register to its entry_rsp-relative offset (`i64`), `'raw` (unframed rbp or
+;; unknown stack offset), or `nil` when the register is not known to be rbp/rsp-derived (R2-03).
+(def xav-fp-base-ea ((base i64) (rsp i64) (framed bool) (fpm xai-fp-map))
+  (cond
+    ((fx= base 4) rsp)
+    ((fx= base 5) (if framed -8 'raw))
+    ((has fpm base) (get fpm base))
+    (t nil)))
+
+;; Delete every register whose bit is set in `mask` from `fpm` (skipping the scan when `fpm` is empty).
+(def xav-fpm-del-mask-loop ((fpm xai-fp-map) (mask i64) (r i64)) -> xai-fp-map
+  (cond
+    ((or (fx>= r 16) (fx= (map-len fpm) 0)) fpm)
+    ((and (not (fx= (fxand mask (xav-bit r)) 0)) (has fpm r))
+     (xav-fpm-del-mask-loop (del fpm r) mask (fx+ r 1)))
+    (t (xav-fpm-del-mask-loop fpm mask (fx+ r 1)))))
+
+;; Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`.
+(def xav-fpm-del-mask ((fpm xai-fp-map) (mask i64)) -> xai-fp-map
+  (if (or (fx= mask 0) (fx= (map-len fpm) 0))
+    fpm
+    (xav-fpm-del-mask-loop fpm mask 0)))
+
+;; Add a bounded integer displacement `imm` to a tracked stack-pointer offset `base-ea`, yielding `'raw` on overflow or unknown base.
+(def xav-fpm-add-off (base-ea imm)
+  (if (and (numberp base-ea) (numberp imm)
+           (>= base-ea -1000000000) (<= base-ea 1000000000)
+           (>= imm -1000000000) (<= imm 1000000000))
+    (fx+ base-ea imm)
+    'raw))
+
+;; Advance the rbp/rsp-derived pointer-copy map across one non-call instruction: tracks `mov`, `lea`, `add`/`sub`,
+;; bitwise ops on stack copies, `cmovcc`, and `lea-sib`, clearing any other written register from `fpm`.
+(def xav-step-fpm ((ins list) (rsp i64) (framed bool) (fpm xai-fp-map) (wmask i64)) -> xai-fp-map
+  (let ((op (car ins)))
+    (case op
+      (1
+       (let ((d (nth 1 ins)) (s (nth 2 ins)))
+         (if (or (fx= d 4) (fx= d 5))
+           (xav-fpm-del-mask fpm wmask)
+           (let ((src (xav-fp-base-ea s rsp framed fpm)))
+             (cond
+               ((not (null src)) (put fpm d src))
+               ((has fpm d) (del fpm d))
+               (t fpm))))))
+      (14
+       (let ((d (nth 1 ins)) (base (nth 2 ins)) (disp (nth 3 ins)))
+         (if (or (fx= d 4) (fx= d 5))
+           (xav-fpm-del-mask fpm wmask)
+           (let ((be (xav-fp-base-ea base rsp framed fpm)))
+             (cond
+               ((not (null be)) (put fpm d (xav-fpm-add-off be disp)))
+               ((has fpm d) (del fpm d))
+               (t fpm))))))
+      (11
+       (let ((d (nth 1 ins)) (imm (nth 2 ins)))
+         (if (and (not (fx= d 4)) (not (fx= d 5)) (has fpm d))
+           (put fpm d (xav-fpm-add-off (get fpm d) imm))
+           (xav-fpm-del-mask fpm wmask))))
+      (12
+       (let ((d (nth 1 ins)) (imm (nth 2 ins)))
+         (if (and (not (fx= d 4)) (not (fx= d 5)) (has fpm d))
+           (let ((neg (if (and (numberp imm) (>= imm -1000000000) (<= imm 1000000000)) (fx- 0 imm) 'raw)))
+             (put fpm d (xav-fpm-add-off (get fpm d) neg)))
+           (xav-fpm-del-mask fpm wmask))))
+      (23
+        (let ((d (nth 1 ins))
+              (s (nth 2 ins)))
+          (cond
+            ((or (fx= d 4) (fx= d 5)) (xav-fpm-del-mask fpm wmask))
+            ((or (has fpm d) (not (null (xav-fp-base-ea s rsp framed fpm))))
+             (put fpm d 'raw))
+            (t fpm))))
+      ((24 27)
+       (let ((d (nth 1 ins)) (s (nth 2 ins)))
+         (cond
+           ((or (fx= d 4) (fx= d 5)) (xav-fpm-del-mask fpm wmask))
+           ((fx= d s) (if (has fpm d) (del fpm d) fpm))
+           ((has fpm d) (put fpm d 'raw))
+           (t fpm))))
+      ((25 26 31 32 33)
+       (let ((d (nth 1 ins)))
+         (if (and (not (fx= d 4)) (not (fx= d 5)) (has fpm d))
+           (put fpm d 'raw)
+           (xav-fpm-del-mask fpm wmask))))
+      (76
+       (let ((d (nth 2 ins)) (s (nth 3 ins)))
+         (if (or (fx= d 4) (fx= d 5))
+           (xav-fpm-del-mask fpm wmask)
+           (let ((da (if (has fpm d) (get fpm d) nil))
+                 (sa (xav-fp-base-ea s rsp framed fpm)))
+             (cond
+               ((and (null da) (null sa)) fpm)
+               ((equal da sa) (put fpm d da))
+               (t (put fpm d 'raw)))))))
+      (148
+        (let ((d (nth 1 ins)))
+          (cond
+            ((or (fx= d 4) (fx= d 5)) (xav-fpm-del-mask fpm wmask))
+            ((or (not (null (xav-fp-base-ea (nth 2 ins) rsp framed fpm)))
+                 (not (null (xav-fp-base-ea (nth 3 ins) rsp framed fpm))))
+             (put fpm d 'raw))
+            (t (xav-fpm-del-mask fpm wmask)))))
+      (else (xav-fpm-del-mask fpm wmask)))))
+
+;; Join two rbp/rsp-derived pointer maps at a CFG merge: identical offsets survive, any disagreement widens to `'raw`.
+(def xav-fpm-merge-keys ((ks xai-int-list) (a xai-fp-map) (b xai-fp-map) (acc xai-fp-map)) -> xai-fp-map
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (in-a (has a k))
+           (in-b (has b k))
+           (v (if (and in-a in-b (equal (get a k) (get b k))) (get a k) 'raw)))
+      (xav-fpm-merge-keys (cdr ks) a b (put acc k v)))))
+
+;; Merge two `fp-map` instances monotonically across a CFG join (lattice height 2 per register: absent < offset < `'raw`).
+(def xav-fpm-merge ((a xai-fp-map) (b xai-fp-map)) -> xai-fp-map
+  (cond
+    ((and (fx= (map-len a) 0) (fx= (map-len b) 0)) a)
+    (t (xav-fpm-merge-keys (map-keys b) a b (xav-fpm-merge-keys (map-keys a) a b (map))))))
+
 ;; Test whether a bit is set in the abstract state's frame/provenance flags word.
 (def xav-flag-p ((flags i64) (bit i64)) -> bool
   (not (fx= (fxand flags bit) 0)))
@@ -1450,7 +1579,7 @@
 ;; Update reg-vkind, raw-slots, and non-fixnum mask (nfx) for a non-call instruction.
 ;; raw (2) is STICKY through arithmetic/bitwise/shift/lea/mul ops so raw cannot be laundered to any (3)!
 ;; Non-fixnum tagged values (nil=7, heap/static pointers) are tracked in nfx so tag-forging ALU ops yield raw (2)!
-(def xav-update-vkind ((ins list) prev-ins (prev-vk i64) (prev-nfx i64) (rsp i64) (framed bool) (nslots i64) (vk i64) (rslots xai-rslots-map) (r10-alloc bool) (nfx i64) (code-lbls xai-str-set))
+(def xav-update-vkind ((ins list) prev-ins (prev-vk i64) (prev-nfx i64) (rsp i64) (framed bool) (nslots i64) (vk i64) (rslots xai-rslots-map) (r10-alloc bool) (nfx i64) (code-lbls xai-str-set) (fpm xai-fp-map))
   (let ((op (car ins)))
     (case op
       ;; Unconditional raw producers -> 2 ('raw)
@@ -1550,24 +1679,35 @@
        (let ((d (nth 1 ins)) (s (nth 2 ins)))
          (values (xav-vk-set vk d (xav-vk-get vk s)) rslots (xav-nfx-put nfx d (xav-nfx-p nfx s)))))
       (2
-        ;; mov-rm: if from tracked stack slot (via rbp or rsp), load rawness/nfx from rslots; a misaligned 8-byte frame
-        ;; load splices the bytes of two slots, which is never a valid tagged value, so it is raw (2)!
-        (let ((dst (nth 1 ins))
-              (base (nth 2 ins))
-              (off (nth 3 ins)))
-          (if (and framed (or (fx= base 5) (fx= base 4)))
-            (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
-              (values (xav-vk-set vk dst (xav-frame-load-kind roff -40 rslots (xav-is-gc-slot-p framed nslots roff)))
-                      rslots
-                      (xav-nfx-put nfx dst (and (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx)))))
-            (values (xav-vk-set vk dst 3) rslots (xav-nfx-clr nfx dst)))))
+        ;; mov-rm: if from tracked stack slot (via rbp, rsp, or a tracked copy), load rawness/nfx from rslots;
+        ;; misaligned frame loads, frame header words, and uninit counted GC slots are raw (2)!
+        (let* ((dst (nth 1 ins))
+               (base (nth 2 ins))
+               (off (nth 3 ins))
+               (be (xav-fp-base-ea base rsp framed fpm)))
+          (cond
+            ((eq be 'raw)
+             (values (xav-vk-set vk dst 2) rslots (xav-nfx-clr nfx dst)))
+            ((and framed (numberp be))
+             (let ((roff (fx+ (fx+ be off) 8)))
+               (values (xav-vk-set vk dst (xav-frame-load-kind roff -40 rslots (xav-is-gc-slot-p framed nslots roff)))
+                       rslots
+                       (xav-nfx-put nfx dst (and (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx))))))
+            ((numberp be)
+             ;; outside a frame, [rsp+off] (or via a copy) unaligned or overlapping [entry_rsp+0] is raw (R2-03)
+             (let ((ea (fx+ be off)))
+               (values (xav-vk-set vk dst (if (or (not (fx= (fxand ea 7) 0)) (fx> ea -8)) 2 3))
+                       rslots (xav-nfx-clr nfx dst))))
+            (t
+             (values (xav-vk-set vk dst 3) rslots (xav-nfx-clr nfx dst))))))
       (3
         ;; mov-mr: track rawness & nfx across ALL stack slots <= -40 (and taint unaligned GC overlaps!)
-        (let ((base (nth 1 ins))
-              (off (nth 2 ins))
-              (src (nth 3 ins)))
-          (if (and framed (or (fx= base 5) (fx= base 4)))
-            (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+        (let* ((base (nth 1 ins))
+               (off (nth 2 ins))
+               (src (nth 3 ins))
+               (be (xav-fp-base-ea base rsp framed fpm)))
+          (if (and framed (numberp be))
+            (let ((roff (fx+ (fx+ be off) 8)))
               (cond
                 ((and (fx= (fxand roff 7) 0) (fx<= roff -40))
                  (let ((sk (xav-vk-get vk src)))
@@ -1583,11 +1723,12 @@
             (values vk rslots nfx))))
       (142
         ;; mov qword [base+disp], imm32 (running-count nil fills): nil -> 'nfx, fixnum -> clean, other -> raw
-        (let ((base (nth 1 ins))
-              (off (nth 2 ins))
-              (imm (nth 3 ins)))
-          (if (and framed (or (fx= base 5) (fx= base 4)))
-            (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+        (let* ((base (nth 1 ins))
+               (off (nth 2 ins))
+               (imm (nth 3 ins))
+               (be (xav-fp-base-ea base rsp framed fpm)))
+          (if (and framed (numberp be))
+            (let ((roff (fx+ (fx+ be off) 8)))
               (cond
                 ((and (fx= (fxand roff 7) 0) (fx<= roff -40))
                  (values vk
@@ -1600,19 +1741,24 @@
             (values vk rslots nfx))))
       ((39 136)
        ;; mov-mr8 / mov-mr32: partial 1- or 4-byte write overlapping any tracked stack slot taints clean/'nfx slots raw while preserving 'uninit!
-       (let ((base (nth 1 ins)) (off (nth 2 ins)) (width (if (fx= op 136) 4 1)))
-         (if (and framed (or (fx= base 5) (fx= base 4)))
-           (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+       (let* ((base (nth 1 ins)) (off (nth 2 ins)) (width (if (fx= op 136) 4 1))
+              (be (xav-fp-base-ea base rsp framed fpm)))
+         (if (and framed (numberp be))
+           (let ((roff (fx+ (fx+ be off) 8)))
              (values vk (xav-taint-store-range roff (fx+ roff width) rslots) nfx))
            (values vk rslots nfx))))
       ((72 73 74)
-       ;; lock-xadd/xchg/cmpxchg: the destination reg receives the slot's previous contents (cmpxchg: the old value on
-       ;; failure, an equal one on success), classified like a load BEFORE the overlapped slots are tainted raw
+       ;; lock-xadd/xchg/cmpxchg: dest reg receives previous slot contents (classified like a load before tainting)
        (let* ((base (nth 1 ins)) (off (nth 2 ins))
               (d (if (fx= op 74) 0 (nth 3 ins)))
-              (fp (and framed (or (fx= base 5) (fx= base 4))))
-              (roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off)))
-              (dk (if fp (xav-frame-load-kind roff -40 rslots (xav-is-gc-slot-p framed nslots roff)) 3))
+              (be (xav-fp-base-ea base rsp framed fpm))
+              (fp (and framed (numberp be)))
+              (roff (if fp (fx+ (fx+ be off) 8) 0))
+              (dk (cond
+                    ((eq be 'raw) 2)
+                    (fp (xav-frame-load-kind roff -40 rslots (xav-is-gc-slot-p framed nslots roff)))
+                    ((numberp be) 2)
+                    (t 3)))
               (dnfx (and fp (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx)))
               (nrslots (if fp (xav-taint-store-range roff (fx+ roff 8) rslots) rslots)))
          (values (xav-vk-set vk d dk) nrslots (xav-nfx-put nfx d dnfx))))
@@ -1621,9 +1767,10 @@
        ;; partially covered 'uninit slots unreadable and tainting partially overwritten clean/'nfx slots raw.
        (let* ((base (nth 1 ins))
               (off (nth 2 ins))
-              (width (case op (115 4) (96 8) ((98 151) 16) (else 32))))
-         (if (and framed (or (fx= base 5) (fx= base 4)))
-           (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+              (width (case op (115 4) (96 8) ((98 151) 16) (else 32)))
+              (be (xav-fp-base-ea base rsp framed fpm)))
+         (if (and framed (numberp be))
+           (let ((roff (fx+ (fx+ be off) 8)))
              (values vk (xav-taint-store-range roff (fx+ roff width) rslots) nfx))
            (values vk rslots nfx))))
       ((11 12 32 33)
@@ -1704,6 +1851,8 @@
                                               (not (xav-nfx-p nfx d)))))))))
          (values (xav-vk-set vk d
                    (cond (is-fx-mul 1)
+                         ((xav-imm-mov-p prev-ins s d) (xav-imul-imm-kind (nth 2 prev-ins)))
+                         ((xav-imm-mov-p prev-ins d s) (xav-imul-imm-kind (nth 2 prev-ins)))
                          ((or (fx= dk 2) (fx= sk 2) (xav-nfx-p nfx d) (xav-nfx-p nfx s)) 2)
                          ((and (fx= dk 1) (fx= sk 1)) 1)
                          (t 3)))
@@ -1722,8 +1871,9 @@
        (let ((d (nth 1 ins)))
          (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
       (44
-       (let ((d (nth 1 ins)))
-         (values (xav-vk-set vk d 3) rslots (xav-nfx-clr nfx d))))
+       (let ((d (nth 1 ins))
+             (be (xav-fp-base-ea (nth 2 ins) rsp framed fpm)))
+         (values (xav-vk-set vk d (if (not (null be)) 2 3)) rslots (xav-nfx-clr nfx d))))
       (19
        (let ((d (nth 1 ins)))
          (values (xav-vk-set vk d 3) rslots (xav-nfx-clr nfx d))))
@@ -1749,6 +1899,22 @@
                rslots (fxand nfx 65520)))
       (else
        (values vk rslots nfx)))))
+
+;; True when the previous instruction loaded the integer constant multiplier into register r (`mov r, imm`) and the
+;; other imul operand is a different register, so `imul` multiplies by a known immediate like imul-rri (77).
+(def xav-imm-mov-p (prev-ins (r i64) (other i64)) -> bool
+  (and (not (null prev-ins))
+       (fx= (car prev-ins) 4)
+       (fx= (nth 1 prev-ins) r)
+       (not (fx= r other))
+       (numberp (nth 2 prev-ins))))
+
+;; Value kind of an integer-constant product (`mov r, imm; imul`): imm % 8 == 0 always produces low 3 bits == 0
+;; (valid tagged fixnum; `mod` handles 64-bit BigInts without crashing). An odd immediate can forge tags on any
+;; non-fixnum operand (including tagged heap pointers and 'any' values), so it stays raw (2) unless AIR MIR's
+;; `aux.fx` already proved the other operand is a fixnum.
+(def xav-imul-imm-kind (imm) -> i64
+  (if (equal (mod imm 8) 0) 1 2))
 
 ;; Return a conservative 16-bit superset of all GPRs written by `ins`, failing closed (65535) on calls or unknown ops.
 (def xav-gpr-write-superset ((ins list)) -> i64
@@ -2614,6 +2780,38 @@
                     "    (mv-let (a b) (catch-return (throw-loop 0 5)) (list a b))\n"
                     "    (mv-let (a b c) (catch-return (throw-loop 4 6)) (list a b c))\n"
                     "    (mv-let (a b) (catch-return (throw-arena 41)) (list a b))))\n"))))
+    lp))
+
+;; Write the Opus-3 R3 AIR MIR false-positive regression source into `td` and return its path: two case jump tables in
+;; one loop whose edge-copy trampolines see different register state (one table also has an `xjtd_` default and the
+;; outer join has no direct arm), and fixnum lengths scaled by non-multiple-of-8 immediates live across allocations.
+;; Each was reported as an R1 violation before per-table .data jump-table targets, referenced-only `xjta_b_` aliases,
+;; and immediate-multiplier imul kinds.
+(def xav-write-r3-reg ((td str)) -> str !fs
+  (let* ((lp (cat td "/reg_r3.aln"))
+         (_w (write-file lp
+               (cat "(def lp0 (i acc a b)\n"
+                    "  (if (<= i 0) acc\n"
+                    "    (lp0 (- i 1) (case acc ((2 7) i) (1 (len (list 0 (case b (2 b) (10 a) (5 a) (11 b) (8 a) (6 a) (else b)))))\n"
+                    "                   (10 i) (else 0)) a b)))\n"
+                    "(def g (y) (cons y y))\n"
+                    "(def scaled (x y) (let ((n (* (len x) 3))) (list n (g y))))\n"
+                    "(def scaled-neg (x y) (let ((n (* (len x) -7))) (vec n (g y) (g n))))\n"
+                    "(def main () (list (lp0 5 1 2 3) (lp0 7 1 6 8) (scaled \"abc\" 2) (scaled-neg (list 1 2) 3)))\n"))))
+    lp))
+
+;; Write the tail-call regression source into `td` and return its path: adjacent mutually recursive typed functions,
+;; an AIR tail call that the x64 backend folds into a conditional tail jcc to another function's entry, and MV values
+;; returned through rt_b_funcall inside with-arena (re-tagged only by the gs:[224]/gs:[216] cmovle clamp).
+(def xav-write-tailfall-reg ((td str)) -> str !fs
+  (let* ((lp (cat td "/reg_tailfall.aln"))
+         (_w (write-file lp
+               (cat "(def tf-even ((n i64)) -> i64 (if (fx= n 0) 1 (tf-odd (fx- n 1))))\n"
+                    "(def tf-odd ((n i64)) -> i64 (if (fx= n 0) 0 (tf-even (fx- n 1))))\n"
+                    "(def tf-ping ((n i64)) -> i64 (if (= n 0) 0 (tf-pong (- n 1))))\n"
+                    "(def tf-pong ((n i64)) -> i64 (tf-ping n))\n"
+                    "(def tf-arena (x) (with-arena (funcall (lambda (y) (values (list y) (list y y))) x)))\n"
+                    "(def main () (list (tf-even 10) (tf-odd 7) (tf-ping 5) (mv-let (a b) (tf-arena 3) (list a b))))\n"))))
     lp))
 
 ;;; ============================================================================
@@ -3725,8 +3923,10 @@
          (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
            nil (cat fn-name "@" (str idx) ": invalid xor-rr32 operands")))
         ;; -O2 conditional tail call: jcc to another function's entry (xav-amir-step-inst enforces R3 on the taken edge)
-        ((and (or (fx= op 5) (fx= op 6)) (fx= alen 3) (xav-valid-cc-p (nth 1 ins)) (xav-lbl-operand-ok-p (nth 2 ins))
-              (not (has local-lbls (xav-lbl-key (nth 2 ins)))) (has fn-entries (xav-lbl-key (nth 2 ins))))
+        ((and (or (fx= op 5) (fx= op 6)) (fx= alen 3) (xav-valid-cc-p (nth 1 ins))
+              (xav-lbl-operand-ok-p (nth 2 ins))
+              (not (has local-lbls (xav-lbl-key (nth 2 ins))))
+              (has fn-entries (xav-lbl-key (nth 2 ins))))
          nil)
         (t
          (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries))))))
@@ -3779,12 +3979,13 @@
 ;;   7: saved-offs    (HAMT map of reg-id -> rbp-off where callee-saved reg was saved)
 ;;   8: aux           (48-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask)
 ;;   9: nfx           (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
-(def xav-amir-mk-st ((rsp i64) (nslots i64) (flags i64) (amask i64) (r12b i64) (vk i64) (rslots xai-rslots-map) (soffs xai-int-int-map) (aux i64) (nfx i64)) -> list
-  (list rsp nslots flags amask r12b vk rslots soffs aux nfx))
+;;  10: fp-map        (HAMT map of GPR -> entry_rsp-relative i64 offset or 'raw for rbp/rsp-derived pointer copies)
+(def xav-amir-mk-st ((rsp i64) (nslots i64) (flags i64) (amask i64) (r12b i64) (vk i64) (rslots xai-rslots-map) (soffs xai-int-int-map) (aux i64) (nfx i64) (fpm xai-fp-map)) -> list
+  (list rsp nslots flags amask r12b vk rslots soffs aux nfx fpm))
 
-;; Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, `rsp`/`rbp`/`r12`/`r13` raw (`2`) and all other GPRs tagged (`1`), and empty raw/saved slot maps.
+;; Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, `rsp`/`rbp`/`r12`/`r13` raw (`2`) and all other GPRs tagged (`1`), and empty raw/saved/fp maps.
 (def xav-amir-entry-st () -> list
-  (xav-amir-mk-st 0 0 0 4096 0 1515543125 (map) (map) 0 0))
+  (xav-amir-mk-st 0 0 0 4096 0 1515543125 (map) (map) 0 0 (map)))
 
 ;; Test whether register `r` is marked as holding a loaded heap-object header word in packed provenance mask `aux`.
 (def xav-amir-hdr-has-p ((aux i64) (r i64)) -> bool
@@ -3804,7 +4005,9 @@
     (fxor (fxshl (fxand fx 65535) 16)
       (fxshl (fxand untag 65535) 32))))
 
-;; Check whether register `r` is a valid tagged heap-object pointer base for header untagging (excluding stack, nursery, raw, uninit, and proven-fixnum regs).
+;; Check whether register `r` is a valid tagged heap-object pointer base for header untagging: tagged (1) or any (3)
+;; kind (raw-classified non-heap words, see xav-amir-raw-load-p, never qualify) and not a stack, nursery or limit
+;; register, a fresh allocation, a proven fixnum, a loaded header word or an already-untagged header pointer (R2-03).
 (def xav-amir-tag-ptr-base-p ((r i64) (vk i64) (amask i64) (aux i64)) -> bool
   (let ((k (xav-vk-get vk r)))
     (and (not (fx= r 4))
@@ -3813,6 +4016,8 @@
       (not (fx= r 13))
       (fx= (fxand amask (xav-bit r)) 0)
       (or (fx= k 1) (fx= k 3))
+      (not (xav-amir-hdr-has-p aux r))
+      (not (xav-amir-untag-has-p aux r))
       (not (xav-amir-fx-has-p aux r)))))
 
 ;; Update packed header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
@@ -3938,7 +4143,7 @@
   (and (fx= (map-len a) (map-len b))
        (xav-amir-soffs-eq-loop (map-keys a) a b)))
 
-;; Check structural equality of two 9-field AIR MIR abstract states to detect worklist fixed-point convergence.
+;; Check structural equality of two 11-field AIR MIR abstract states to detect worklist fixed-point convergence.
 (def xav-amir-st-eq-p ((s1 list) (s2 list)) -> bool
   (and (fx= (nth 0 s1) (nth 0 s2))
        (fx= (nth 1 s1) (nth 1 s2))
@@ -3949,7 +4154,8 @@
        (fx= (nth 8 s1) (nth 8 s2))
        (fx= (nth 9 s1) (nth 9 s2))
        (equal (nth 6 s1) (nth 6 s2))
-       (xav-amir-soffs-eq-p (nth 7 s1) (nth 7 s2))))
+       (xav-amir-soffs-eq-p (nth 7 s1) (nth 7 s2))
+       (equal (nth 10 s1) (nth 10 s2))))
 
 ;; Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
 (def xav-amir-st-merge ((old list) (new list) (fn-name str) (blk i64)) -> (values bool any)
@@ -3979,7 +4185,8 @@
                      (xav-rslots-merge (nth 6 old) (nth 6 new))
                      (nth 7 old)
                      (fxand (nth 8 old) (nth 8 new))
-                     (fxor (nth 9 old) (nth 9 new)))))))))
+                     (fxor (nth 9 old) (nth 9 new))
+                     (xav-fpm-merge (nth 10 old) (nth 10 new)))))))))
 
 ;; Running-count AIR frames (xa-be-x64-gcd, flag bit 1024): mark the slots of rbp-offset range [lo, hi) below the
 ;; active GC window (slots start at -16) and no deeper than -408 as 'uninit, freshly reserved or left unscanned across
@@ -4042,10 +4249,91 @@
        (values nil st (cat fn-name "@" (str idx) ": GC slot count " (str c) " exceeds allocated stack rsp=" (str rsp))))
       ((xav-amir-rslots-has-gc-p (nth 6 st) framed has-pushi c)
        (values nil st (cat fn-name "@" (str idx) ": GC slot count " (str c) " covers a raw/uninit slot")))
-      (t (values t (xav-amir-mk-st rsp c (xav-hi-set flags c) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) soffs (nth 8 st) (nth 9 st)) nil)))))
+      (t (values t (xav-amir-mk-st rsp c (xav-hi-set flags c) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) soffs (nth 8 st) (nth 9 st) (nth 10 st)) nil)))))
+
+;; Thread-context words that hold Alien values: aligned 8-byte slots in the GC-scanned mv-roots (232..263), root-stash
+;; (65480) and JEV/parse cache (69744..69799) regions plus the extra-args buffer (512..8703). Every unaligned offset
+;; and every other gs: word (TC base, nursery/old-space bounds, stack limit, catch chain, MV count/marker, JIT root
+;; table pointers, sandbox state, counters) is a raw machine word (R2-03).
+(def xav-tc-value-off-p ((off i64)) -> bool
+  (and (fx= (fxand off 7) 0)
+       (or (and (fx>= off 232) (fx< off 264))
+           (and (fx>= off 512) (fx< off 8704))
+           (and (fx>= off 65480) (fx< off 65488))
+           (and (fx>= off 69744) (fx< off 69800)))))
+
+;; True when an AIR MIR load leaves a word that is never an Alien value in its destination, which must then be raw (2)
+;; rather than "any" (3), so it can neither enter a GC root nor serve as a header-untag base (R2-03): a frame header or
+;; caller-frame word (the [rbp-8] slot count, saved rbp, return address, anything above, an unaligned frame word, an
+;; rbp-relative load outside a frame or an rsp-relative one unaligned or overlapping [entry_rsp+0]), a frame slot still
+;; marked 'uninit since `sub rsp` reserved it (`rc-frame` nil: outside running-count frames, where 'uninit only ever
+;; means never written; a running-count frame also marks slots left unscanned across a GC call 'uninit, and the
+;; compiler legitimately keeps fixnums there), a loaded heap-object header word (`aux1`: provenance after the load), or
+;; a thread-context word outside xav-tc-value-off-p, the TC base gs:[0] and unaligned offsets included. Covers mov-rm
+;; (2), mov-rgs (70), SIB loads (44) and lock xadd / xchg / cmpxchg (72..74) on the frame. A load through any other raw
+;; base stays "any": the backend addresses heap fields through raw `lea r, [obj + off - tag]` pointers.
+(def xav-amir-raw-load-p ((ins list) (rsp i64) (framed bool) (rc-frame bool) (rslots xai-rslots-map) (aux1 i64) (fpm xai-fp-map)) -> bool
+  (let ((op (car ins)))
+    (cond
+      ((fx= op 70) (not (xav-tc-value-off-p (nth 2 ins))))
+      ((fx= op 2)
+       (let* ((base (nth 2 ins))
+              (off (nth 3 ins))
+              (be (xav-fp-base-ea base rsp framed fpm)))
+         (cond
+           ((eq be 'raw) t)
+           ((and framed (numberp be))
+            (let ((roff (fx+ (fx+ be off) 8)))
+              (or (not (fx= (fxand roff 7) 0)) (fx> roff -16) (and (not rc-frame) (eq (get rslots roff) 'uninit)))))
+           ((numberp be)
+            (let ((ea (fx+ be off)))
+              (or (not (fx= (fxand ea 7) 0)) (fx> ea -8))))
+           (t (xav-amir-hdr-has-p aux1 (nth 1 ins))))))
+      ((fx= op 44) (not (null (xav-fp-base-ea (nth 2 ins) rsp framed fpm))))
+      ((or (fx= op 72) (fx= op 73) (fx= op 74))
+       (not (null (xav-fp-base-ea (nth 1 ins) rsp framed fpm))))
+      (t nil))))
+
+;; Runtime helpers proven to always return a tagged 61-bit fixnum (low 3 bits == 0, never nil, pointer, or BigInt),
+;; so AIR MIR sets `aux.fx` on `rax` after calling them (allowing `imul` by an odd immediate to stay tagged).
+(def xav-rt-fx-ret-p (tgt) -> bool
+  (and (stringp tgt)
+       (or (equal tgt "rt_b_len")
+           (equal tgt "rt_b_length")
+           (equal tgt "rt_b_string_length")
+           (equal tgt "rt_b_vec_len")
+           (equal tgt "rt_b_map_len")
+           (equal tgt "rt_b_pvec_len")
+           (equal tgt "rt_b_slice_len")
+           (equal tgt "rt_b_f64_vec_len")
+           (equal tgt "rt_b_i64_vec_len")
+           (equal tgt "rt_b_f32_vec_len")
+           (equal tgt "rt_b_i32_vec_len")
+           (equal tgt "rt_b_u8_vec_len")
+           (equal tgt "rt_b_char_code_at")
+           (equal tgt "rt_b_slice_ref")
+           (equal tgt "rt_b_u8_vec_ref")
+           (equal tgt "rt_b_i32_vec_ref")
+           (equal tgt "rt_b_fx_add")
+           (equal tgt "rt_b_fx_sub")
+           (equal tgt "rt_b_fx_mul")
+           (equal tgt "rt_b_fx_div")
+           (equal tgt "rt_b_fx_mod")
+           (equal tgt "rt_b_fxand")
+           (equal tgt "rt_b_fxor")
+           (equal tgt "rt_b_fxxor")
+           (equal tgt "rt_b_fxshl")
+           (equal tgt "rt_b_fxshr"))))
+
+;; Destination register of an xav-amir-raw-load-p load: cmpxchg (74) leaves the old value in rax.
+(def xav-amir-load-dst ((ins list)) -> i64
+  (case (car ins)
+    ((74) 0)
+    ((72 73) (nth 3 ins))
+    (else (nth 1 ins))))
 
 ;; Update value-kind, raw-slots & nfx for AIR MIR non-call instructions (handles R5 140..150 & l.tag add-ri on alloc-ptr!)
-(def xav-amir-update-vkind ((ins list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (rsp i64) (framed bool) (has-pushi bool) (nslots i64) (amask i64) (aux i64) (vk i64) (rslots xai-rslots-map) (nfx i64) (code-lbls xai-str-set))
+(def xav-amir-update-vkind ((ins list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (rsp i64) (framed bool) (has-pushi bool) (nslots i64) (amask i64) (aux i64) (vk i64) (rslots xai-rslots-map) (nfx i64) (code-lbls xai-str-set) (fpm xai-fp-map))
   (let ((op (car ins)))
     (case op
       ;; R5 raw producers: setcc(140), movzx-rb(141), movzx-rm16(143), movsx-rr(145)
@@ -4054,9 +4342,10 @@
       ((145) (let ((d (nth 2 ins))) (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
       ;; R5 mov-mi64 (142 base off imm32): tracks tagged/nfx vs raw on stack slots!
       ((142)
-       (let ((base (nth 1 ins)) (off (nth 2 ins)) (imm (nth 3 ins)))
-         (if (and framed (or (fx= base 5) (fx= base 4)))
-           (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+       (let* ((base (nth 1 ins)) (off (nth 2 ins)) (imm (nth 3 ins))
+              (be (xav-fp-base-ea base rsp framed fpm)))
+         (if (and framed (numberp be))
+           (let ((roff (fx+ (fx+ be off) 8)))
              (cond
                ((and (fx= (fxand roff 7) 0) (fx<= roff -16))
                 (cond
@@ -4069,9 +4358,10 @@
            (values vk rslots nfx))))
       ;; R5 mov-mr16 (144 base off src): partial 2-byte store applies coverage-aware raw tainting across tracked AIR slots!
       ((144)
-       (let ((base (nth 1 ins)) (off (nth 2 ins)))
-         (if (and framed (or (fx= base 5) (fx= base 4)))
-           (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+       (let* ((base (nth 1 ins)) (off (nth 2 ins))
+              (be (xav-fp-base-ea base rsp framed fpm)))
+         (if (and framed (numberp be))
+           (let ((roff (fx+ (fx+ be off) 8)))
              (values vk (xav-amir-taint-store-range roff (fx+ roff 2) rslots) nfx))
            (values vk rslots nfx))))
       ;; R5 lea-sib (148 dst base idx scale disp): sticky raw + rejects nfx (nil/ptr) + untagged disp%8 != 0 -> 'raw (2)
@@ -4095,20 +4385,20 @@
                   (fx= (car prev-ins) 35) (fx= (nth 1 prev-ins) dst) (fx= (nth 2 prev-ins) 8)
                   (xav-amir-hdr-has-p prev-aux dst))
            (values (xav-vk-set vk dst 1) rslots (xav-nfx-clr nfx dst))
-           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls))))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
       ;; imul-rr (37 d s): multiplying any integer by a proven fixnum (fx-mask, low 3 bits == 0) yields a valid tagged fixnum (mod 8 == 0)!
       ((37)
        (let* ((d (nth 1 ins)) (s (nth 2 ins))
               (is-fx-prod (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s))))
          (if is-fx-prod
            (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d))
-           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls))))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
       ;; add-ri (11 dst imm): if dst holds a fresh alloc ptr and 1 <= imm <= 6, l.tag produces tagged ptr (1) + nfx=1!
       ((11)
        (let ((dst (nth 1 ins)) (imm (nth 2 ins)))
          (if (and (not (fx= (fxand amask (xav-bit dst)) 0)) (>= imm 1) (<= imm 6))
            (values (xav-vk-set vk dst 1) rslots (xav-nfx-set nfx dst))
-           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls))))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
       ;; lea-rm (14 dst base disp): tagging from any alloc-mask reg with disp%8 != 0 -> tagged ptr (1) + nfx=1,
       ;; or P5 header-size subtraction `(shr base, 8); (lea dst, [base - 8])` -> proven fixnum (1) + nfx=0!
       ((14)
@@ -4121,22 +4411,31 @@
                  (xav-amir-hdr-has-p prev-aux base))
             (values (xav-vk-set vk dst 1) rslots (xav-nfx-clr nfx dst)))
            (t
-            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls)))))
-      ;; mov-rm (2 dst base off): track AIR GC-slot range [-8*(nslots+1)..-16] + nfx; a misaligned 8-byte frame load
-      ;; splices two slots and is raw (2), never "any"
+            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))))
+      ;; mov-rm (2 dst base off): track AIR GC-slot range [-8*(nslots+1)..-16] + nfx (direct or via tracked copy)
       ((2)
-       (let ((dst (nth 1 ins)) (base (nth 2 ins)) (off (nth 3 ins)))
-         (if (and framed (or (fx= base 5) (fx= base 4)))
-           (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
-             (values (xav-vk-set vk dst (xav-frame-load-kind roff -16 rslots (xav-amir-is-gc-slot-p framed has-pushi nslots roff)))
-                     rslots
-                     (xav-nfx-put nfx dst (and (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx)))))
-           (values (xav-vk-set vk dst 3) rslots (xav-nfx-clr nfx dst)))))
+       (let* ((dst (nth 1 ins)) (base (nth 2 ins)) (off (nth 3 ins))
+              (be (xav-fp-base-ea base rsp framed fpm)))
+         (cond
+           ((eq be 'raw)
+            (values (xav-vk-set vk dst 2) rslots (xav-nfx-clr nfx dst)))
+           ((and framed (numberp be))
+            (let ((roff (fx+ (fx+ be off) 8)))
+              (values (xav-vk-set vk dst (xav-frame-load-kind roff -16 rslots (xav-amir-is-gc-slot-p framed has-pushi nslots roff)))
+                      rslots
+                      (xav-nfx-put nfx dst (and (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx))))))
+           ((numberp be)
+            (let ((ea (fx+ be off)))
+              (values (xav-vk-set vk dst (if (or (not (fx= (fxand ea 7) 0)) (fx> ea -8)) 2 3))
+                      rslots (xav-nfx-clr nfx dst))))
+           (t
+            (values (xav-vk-set vk dst 3) rslots (xav-nfx-clr nfx dst))))))
       ;; mov-mr (3 base off src): track AIR GC-slot range [-8*(nslots+1)..-16] + nfx
       ((3)
-       (let ((base (nth 1 ins)) (off (nth 2 ins)) (src (nth 3 ins)))
-         (if (and framed (or (fx= base 5) (fx= base 4)))
-           (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+       (let* ((base (nth 1 ins)) (off (nth 2 ins)) (src (nth 3 ins))
+              (be (xav-fp-base-ea base rsp framed fpm)))
+         (if (and framed (numberp be))
+           (let ((roff (fx+ (fx+ be off) 8)))
              (cond
                ((and (fx= (fxand roff 7) 0) (fx<= roff -16))
                 (let ((sk (xav-vk-get vk src)))
@@ -4151,9 +4450,10 @@
            (values vk rslots nfx))))
       ;; mov-mr8 / mov-mr32 (39 / 136): partial 1-/4-byte store applies coverage-aware tainting across tracked AIR slots
       ((39 136)
-       (let ((base (nth 1 ins)) (off (nth 2 ins)) (width (if (fx= op 136) 4 1)))
-         (if (and framed (or (fx= base 5) (fx= base 4)))
-           (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+       (let* ((base (nth 1 ins)) (off (nth 2 ins)) (width (if (fx= op 136) 4 1))
+              (be (xav-fp-base-ea base rsp framed fpm)))
+         (if (and framed (numberp be))
+           (let ((roff (fx+ (fx+ be off) 8)))
              (values vk (xav-amir-taint-store-range roff (fx+ roff width) rslots) nfx))
            (values vk rslots nfx))))
       ;; lock-xadd / xchg / cmpxchg (72 / 73 / 74): the destination reg receives the slot's previous contents, classified
@@ -4161,9 +4461,14 @@
       ((72 73 74)
        (let* ((base (nth 1 ins)) (off (nth 2 ins))
               (d (if (fx= op 74) 0 (nth 3 ins)))
-              (fp (and framed (or (fx= base 5) (fx= base 4))))
-              (roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off)))
-              (dk (if fp (xav-frame-load-kind roff -16 rslots (xav-amir-is-gc-slot-p framed has-pushi nslots roff)) 3))
+              (be (xav-fp-base-ea base rsp framed fpm))
+              (fp (and framed (numberp be)))
+              (roff (if fp (fx+ (fx+ be off) 8) 0))
+              (dk (cond
+                    ((eq be 'raw) 2)
+                    (fp (xav-frame-load-kind roff -16 rslots (xav-amir-is-gc-slot-p framed has-pushi nslots roff)))
+                    ((numberp be) 2)
+                    (t 3)))
               (dnfx (and fp (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx)))
               (nrslots (if fp (xav-amir-taint-store-range roff (fx+ roff 8) rslots) rslots)))
          (values (xav-vk-set vk d dk) nrslots (xav-nfx-put nfx d dnfx))))
@@ -4171,13 +4476,14 @@
       ((96 98 107 115 122 128 151)
        (let* ((base (nth 1 ins))
               (off (nth 2 ins))
-              (width (case op (115 4) (96 8) ((98 151) 16) (else 32))))
-         (if (and framed (or (fx= base 5) (fx= base 4)))
-           (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+              (width (case op (115 4) (96 8) ((98 151) 16) (else 32)))
+              (be (xav-fp-base-ea base rsp framed fpm)))
+         (if (and framed (numberp be))
+           (let ((roff (fx+ (fx+ be off) 8)))
              (values vk (xav-amir-taint-store-range roff (fx+ roff width) rslots) nfx))
            (values vk rslots nfx))))
       (else
-       (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls)))))
+       (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))))
 
 ;; Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants!
 (def xav-amir-step-inst ((ins list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (st list) (fn-name str) (idx i64) meta-ngc (is-jtbl-last bool) (l2b xai-str-int-map) (rt-tbls list) (code-lbls xai-str-set))
@@ -4192,6 +4498,7 @@
          (soffs (nth 7 st))
          (aux (nth 8 st))
          (nfx (nth 9 st))
+         (fpm (nth 10 st))
          (framed (xav-flag-p flags 1))
          (has-pushi (xav-flag-p flags 2))
          (rbp-saved (xav-flag-p flags 4))
@@ -4338,7 +4645,8 @@
                                             (not (fx= (fxand r12b (xav-bit (nth 1 ins))) 0))))
                                    (fxor b0 (xav-bit (nth 1 ins))))
                                   (t b0)))))
-                        (aux1 (xav-amir-step-aux ins prev-ins prev-aux aux vk amask wmask)))
+                        (aux1 (xav-amir-step-aux ins prev-ins prev-aux aux vk amask wmask))
+                        (fpm1 (xav-step-fpm ins rsp framed fpm wmask)))
                    ;; 3. Opcode-specific transfers
                    (cond
                      ;; push r (18)
@@ -4379,7 +4687,7 @@
                                            (del rslots poff))
                                           (t rslots)))
                                       rslots)))
-                             (values t (xav-amir-mk-st nrsp nslots nfl am1 b1 vk nrslots soffs2 aux1 nfx) nil))))))
+                             (values t (xav-amir-mk-st nrsp nslots nfl am1 b1 vk nrslots soffs2 aux1 nfx fpm1) nil))))))
                      ;; push-i imm (20)
                      ((fx= op 20)
                       (let* ((imm (nth 1 ins))
@@ -4391,7 +4699,7 @@
                              (values nil st (cat fn-name "@" (str idx) ": negative prologue nslots " (str imm)))
                              (let ((pfl (xav-hi-set (xav-flag-set (xav-flag-set f4 2) 512) imm)))
                                (values t (xav-amir-mk-st nrsp imm (if (and (fx> meta-ngc 0) (< imm meta-ngc)) (xav-flag-set pfl 1024) pfl)
-                                           am1 b1 vk rslots soffs1 aux1 nfx) nil))))
+                                           am1 b1 vk rslots soffs1 aux1 nfx fpm1) nil))))
                           ((and framed has-pushi
                                 (or (fx> poff -16)
                                     (xav-amir-soffs-overlap-p (map-keys soffs1) soffs1 poff (fx+ poff 8))))
@@ -4405,7 +4713,7 @@
                                                 (if (has rslots poff) (del rslots poff) rslots))
                                                (t (put rslots poff t)))
                                              rslots)))
-                             (values t (xav-amir-mk-st nrsp nslots nfl am1 b1 vk nrslots soffs1 aux1 nfx) nil))))))
+                             (values t (xav-amir-mk-st nrsp nslots nfl am1 b1 vk nrslots soffs1 aux1 nfx fpm1) nil))))))
                      ;; pop r (19)
                      ((fx= op 19)
                       (let* ((r (nth 1 ins))
@@ -4434,15 +4742,19 @@
                                                 ((not (null rtag)) 2)
                                                 (t 3)))
                                   (nnfx (xav-nfx-put nfx r (eq rtag 'nfx))))
-                             (values t (xav-amir-mk-st nrsp nslots nfl am1 b1 (xav-vk-set vk r pop-vk) nrslots nsoffs aux1 nnfx) nil))))))
+                             ;; R2-03: popping a never-written frame slot ('uninit outside running-count frames, see
+                             ;; xav-amir-raw-load-p) yields a raw word, never an Alien value.
+                             (values t (xav-amir-mk-st nrsp nslots nfl am1 b1
+                                         (xav-vk-set vk r (if (and (eq rtag 'uninit) (not (xav-flag-p f4 1024))) 2 pop-vk))
+                                         nrslots nsoffs aux1 nnfx fpm1) nil))))))
                      ;; mov rbp, rsp (1 5 4)
                      ((and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
-                      (values t (xav-amir-mk-st rsp nslots (xav-flag-set f4 1) am1 b1 vk rslots soffs1 aux1 nfx) nil))
+                      (values t (xav-amir-mk-st rsp nslots (xav-flag-set f4 1) am1 b1 vk rslots soffs1 aux1 nfx fpm1) nil))
                      ;; mov rsp, rbp (1 4 5)
                      ((and (fx= op 1) (fx= (nth 1 ins) 4) (fx= (nth 2 ins) 5))
                       (if (not (and framed rbp-saved))
                         (values nil st (cat fn-name "@" (str idx) ": illegal mov rsp, rbp"))
-                        (values t (xav-amir-mk-st -8 nslots (xav-flag-clr f4 2619) am1 b1 vk (map) (map) aux1 nfx) nil)))
+                        (values t (xav-amir-mk-st -8 nslots (xav-flag-clr f4 2619) am1 b1 vk (map) (map) aux1 nfx fpm1) nil)))
                      ;; sub rsp, k (12 4 k)
                      ((and (fx= op 12) (fx= (nth 1 ins) 4))
                       (let ((k (nth 2 ins)))
@@ -4456,10 +4768,12 @@
                                   (nrslots0 (if (and framed has-pushi (fx> nslots 0))
                                               (xav-amir-taint-gc-range (fx+ nrsp 8) (fx+ rsp 8) gc-lo rslots)
                                               rslots))
-                                  (nrslots (if (and framed (xav-flag-p f4 1024))
+                                  ;; Freshly reserved slots below the GC window hold stale stack bytes: 'uninit in every frame
+                                  ;; (reloads are raw until written, R2-03), not only in running-count frames.
+                                  (nrslots (if framed
                                              (xav-amir-uninit-below-window (fx+ nrsp 8) (fx+ rsp 8) nslots nrslots0 nil)
                                              nrslots0)))
-                             (values t (xav-amir-mk-st nrsp nslots (xav-flag-clr f4 512) am1 b1 vk nrslots soffs1 aux1 nfx) nil))))))
+                             (values t (xav-amir-mk-st nrsp nslots (xav-flag-clr f4 512) am1 b1 vk nrslots soffs1 aux1 nfx fpm1) nil))))))
                      ;; add rsp, k (11 4 k)
                      ((and (fx= op 11) (fx= (nth 1 ins) 4))
                       (let* ((k (nth 2 ins))
@@ -4472,7 +4786,7 @@
                                            (xav-amir-soffs-popped-p (map-keys soffs1) soffs1 (fx+ nrsp 8)))
                                        (fx> nrsp -8))))
                           (values nil st (cat fn-name "@" (str idx) ": invalid add rsp, " (str k)))
-                          (values t (xav-amir-mk-st nrsp nslots (xav-flag-clr f4 512) am1 b1 vk rslots soffs1 aux1 nfx) nil))))
+                          (values t (xav-amir-mk-st nrsp nslots (xav-flag-clr f4 512) am1 b1 vk rslots soffs1 aux1 nfx fpm1) nil))))
                      ;; call (9) / call-r (59): enforce R1 + R4!
                      ((or (fx= op 9) (fx= op 59))
                       (let* ((tgt (if (fx= op 9) (nth 1 ins) nil))
@@ -4504,32 +4818,40 @@
                            (bind (gset _gclr _xset _xclr) (xav-call-clobber-masks tgt rt-tbls (map))
                              (let* ((is-alloc-call (or (equal tgt "rt_alloc") (equal tgt "rt_alloc_slow")))
                                     (is-f64abi-tgt (and (stringp tgt) (xav-str-ends-with-p tgt "$f64")))
-                                    (is-user-call (and (not is-f64abi-tgt)
-                                                       (or (null tgt)
-                                                           (equal tgt "rt_call_clo")
-                                                           (equal tgt "rt_b_apply")
-                                                           (not (xav-str-starts-with-p tgt "rt_")))))
-                                    ;; funcall tail-dispatches to rt_call_clo. Its secondary lanes are valid
-                                    ;; only after the normal frame-marker and count checks, not at the call itself.
-                                    (mv-call (or is-user-call (equal tgt "rt_b_funcall")))
+                                    (is-user-call (and (not is-f64abi-tgt) (xav-mv-user-call-p tgt)))
                                     (ret-vk (if (or is-f64abi-tgt is-alloc-call (xav-rt-i64-unbox-p tgt)) 2 1))
                                     (vk0 (xav-vk-clobber-mask-loop vk gset 0))
                                     (vk1a (xav-vk-set vk0 0 ret-vk))
-                                    (vk1 (if is-user-call
+                                    ;; rt_b_funcall forwards MV returns like rt_call_clo (flag 16384 below enables the
+                                    ;; gs:[224]==rsp + gs:[216]-count cmovle nil clamp) but does not pre-tag rdx/rcx/r8.
+                                    (vk1 (if (and is-user-call (not (equal tgt "rt_b_funcall")))
                                            (xav-vk-set (xav-vk-set (xav-vk-set vk1a 2 1) 1 1) 8 1)
                                            vk1a))
                                     (nam (if is-gc-call (if is-alloc-call 4097 4096) (fxor (fxand am1 53256) 4096)))
                                     (nb1 (if is-gc-call 0 (fxand b1 53256)))
-                                    (naux (xav-amir-pack-aux 0 (fxand (fxshr aux1 16) 49160) 0))
+                                    (naux-fx (let ((cs-fx (fxand (fxshr aux1 16) 49160)))
+                                               (if (xav-rt-fx-ret-p tgt) (fxor cs-fx 1) cs-fx)))
+                                    (naux (xav-amir-pack-aux 0 naux-fx 0))
                                     (nnfx0 (fxand nfx (fxand (fxxor gset 65535) 65535)))
                                     (nnfx (xav-nfx-put nnfx0 0 (xav-rt-nonfx-ret-p tgt)))
+                                    (nfpm (xav-fpm-del-mask fpm (fxor gset 1)))
                                     (nfl-call (let ((fc (xav-flag-clr f4 31232)))
-                                                (if mv-call (xav-flag-set fc 16384) fc))))
+                                                (if is-user-call (xav-flag-set fc 16384) fc))))
                                (values t (xav-amir-mk-st rsp nslots nfl-call nam nb1 vk1
                                            (if (and is-gc-call framed (xav-flag-p f4 1024))
                                              (xav-amir-uninit-below-window (fx+ rsp 8) -8 nslots rslots t)
                                              rslots)
-                                           soffs1 naux nnfx) nil)))))))
+                                           soffs1 naux nnfx nfpm) nil)))))))
+                     ;; jcc / jcc-s (5 / 6) to another function's entry (conditional tail call): the taken edge leaves the
+                     ;; function, so it must satisfy the tail-jmp R3 rules below; the fall edge keeps the current state.
+                     ((and (or (fx= op 5) (fx= op 6))
+                           (not (has l2b (xav-lbl-key (nth 2 ins))))
+                           (not (xav-trap-label-p (nth 2 ins)))
+                           (or (not (fx= rsp 0)) framed rbp-saved (not (fx= (fxand f4 448) 0))))
+                      (values nil st (cat fn-name "@" (str idx) ": R3 violation: conditional tail jcc to " (str (nth 2 ins))
+                                          (cond ((not (fx= rsp 0)) (cat " with rsp=" (str rsp)))
+                                                ((or framed rbp-saved) " with unpopped frame")
+                                                (t " with dirty callee-saved reg")))))
                      ;; ret (21): enforce R3!
                      ((fx= op 21)
                       (cond
@@ -4539,46 +4861,32 @@
                          (values nil st (cat fn-name "@" (str idx) ": R3 violation: ret with unpopped frame")))
                         ((not (fx= (fxand f4 448) 0))
                          (values nil st (cat fn-name "@" (str idx) ": R3 violation: ret with unrestored callee-saved reg")))
-                        (t (values t (xav-amir-mk-st rsp nslots f4 am1 b1 vk rslots soffs1 aux1 nfx) nil))))
-                     ;; conditional tail jmp (5 / 6 to another function's entry, -O2): the taken edge leaves the function
-                     ;; exactly like a tail jmp, so R3 must already hold here; the fallthrough continues in this state
-                     ((and (or (fx= op 5) (fx= op 6))
-                           (not (has l2b (xav-lbl-key (nth 2 ins))))
-                           (not (xav-trap-label-p (nth 2 ins))))
-                      (let ((tgt (nth 2 ins)))
-                        (cond
-                          ((not (fx= rsp 0))
-                           (values nil st (cat fn-name "@" (str idx) ": R3 violation: conditional tail jmp to " (str tgt) " with rsp=" (str rsp))))
-                          ((or framed rbp-saved)
-                           (values nil st (cat fn-name "@" (str idx) ": R3 violation: conditional tail jmp to " (str tgt) " with unpopped frame")))
-                          ((not (fx= (fxand f4 448) 0))
-                           (values nil st (cat fn-name "@" (str idx) ": R3 violation: conditional tail jmp to " (str tgt) " with dirty callee-saved reg")))
-                          (t (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 vk rslots soffs1 aux1 nfx) nil)))))
+                        (t (values t (xav-amir-mk-st rsp nslots f4 am1 b1 vk rslots soffs1 aux1 nfx fpm1) nil))))
                      ;; jmp / jmp-s (7 / 8)
                      ((or (fx= op 7) (fx= op 8))
                       (let ((tgt (nth 1 ins)))
                         (cond
                           ((or (has l2b (xav-lbl-key tgt)) (xav-trap-label-p tgt))
-                           (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 vk rslots soffs1 aux1 nfx) nil))
+                           (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 vk rslots soffs1 aux1 nfx fpm1) nil))
                           ((not (fx= rsp 0))
                            (values nil st (cat fn-name "@" (str idx) ": R3 violation: tail jmp to " (str tgt) " with rsp=" (str rsp))))
                           ((or framed rbp-saved)
                            (values nil st (cat fn-name "@" (str idx) ": R3 violation: tail jmp to " (str tgt) " with unpopped frame")))
                           ((not (fx= (fxand f4 448) 0))
                            (values nil st (cat fn-name "@" (str idx) ": R3 violation: tail jmp to " (str tgt) " with dirty callee-saved reg")))
-                          (t (values t (xav-amir-mk-st rsp nslots f4 am1 b1 vk rslots soffs1 aux1 nfx) nil)))))
+                          (t (values t (xav-amir-mk-st rsp nslots f4 am1 b1 vk rslots soffs1 aux1 nfx fpm1) nil)))))
                      ;; jmp-r (60)
                      ((fx= op 60)
                       (cond
                         (is-jtbl-last
-                         (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 vk rslots soffs1 aux1 nfx) nil))
+                         (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 vk rslots soffs1 aux1 nfx fpm1) nil))
                         ((not (fx= rsp 0))
                          (values nil st (cat fn-name "@" (str idx) ": R3 violation: indirect tail jmp-r with rsp=" (str rsp))))
                         ((or framed rbp-saved)
                          (values nil st (cat fn-name "@" (str idx) ": R3 violation: indirect tail jmp-r with unpopped frame")))
                         ((not (fx= (fxand f4 448) 0))
                          (values nil st (cat fn-name "@" (str idx) ": R3 violation: indirect tail jmp-r with dirty callee-saved reg")))
-                        (t (values t (xav-amir-mk-st rsp nslots f4 am1 b1 vk rslots soffs1 aux1 nfx) nil))))
+                        (t (values t (xav-amir-mk-st rsp nslots f4 am1 b1 vk rslots soffs1 aux1 nfx fpm1) nil))))
                      ;; All other instructions: forbid unauthorized rsp writes, update vkind & raw-slots
                      (t
                       (cond
@@ -4589,11 +4897,15 @@
                                 (s (nth 3 ins))
                                 (nvk (xav-vk-set vk d 1))
                                 (nnfx (xav-nfx-put nfx d (or (xav-nfx-p nfx d) (xav-nfx-p nfx s)))))
-                           (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 nvk rslots soffs1 aux1 nnfx) nil)))
+                           (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 nvk rslots soffs1 aux1 nnfx fpm1) nil)))
                         (t
-                         (bind (nvk nrslots nnfx)
-                           (xav-amir-update-vkind ins prev-ins prev-vk prev-aux prev-nfx rsp framed has-pushi nhi amask aux vk rslots nfx code-lbls)
-                           (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 nvk nrslots soffs1 aux1 nnfx) nil))))))))))))))))
+                         (bind (nvk0 nrslots nnfx0)
+                           (xav-amir-update-vkind ins prev-ins prev-vk prev-aux prev-nfx rsp framed has-pushi nhi amask aux vk rslots nfx code-lbls fpm)
+                           ;; R2-03: a word that is never an Alien value is raw, not "any" (xav-amir-raw-load-p).
+                           (let* ((raw-ld (xav-amir-raw-load-p ins rsp framed (xav-flag-p f4 1024) rslots aux1 fpm))
+                                  (nvk (if raw-ld (xav-vk-set nvk0 (xav-amir-load-dst ins) 2) nvk0))
+                                  (nnfx (if raw-ld (xav-nfx-clr nnfx0 (xav-amir-load-dst ins)) nnfx0)))
+                             (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 nvk nrslots soffs1 aux1 nnfx fpm1) nil)))))))))))))))))
 
 ;; Set the value-kind of every GPR whose bit is set in `mask` to raw (`2`) after a call or exception clobber.
 (def xav-vk-clobber-mask-loop ((vk i64) (mask i64) (r i64)) -> i64
@@ -4710,7 +5022,8 @@
                   (nth 6 st)
                   (nth 7 st)
                   (xav-amir-pack-aux 0 (fxand (fxshr (nth 8 st) 16) 49160) 0)
-                  (fxand (nth 9 st) 62398))))
+                  (fxand (nth 9 st) 62398)
+                  (xav-fpm-del-mask (nth 10 st) 3137))))
        (values t nst catch-edges nil)))
     ;; Exact inline multi-value `h.catch-ret` unwind tail ending in non-returning `(60 11)` (requires proven r9 catch pointer).
     ((and (xav-amir-catch-ret-tail-p imap idx end)
@@ -4739,7 +5052,8 @@
                                (hst (xav-amir-mk-st (nth 0 nst) (nth 1 nst) (xav-flag-set (xav-flag-clr (nth 2 nst) 14848) 16384)
                                       4096 0 hvk (nth 6 nst) (nth 7 nst)
                                       (xav-amir-pack-aux 0 (fxand (fxshr (nth 8 nst) 16) 49160) 0)
-                                      (fxand (nth 9 nst) 53256))))
+                                      (fxand (nth 9 nst) 53256)
+                                      (xav-fpm-del-mask (nth 10 nst) 4039))))
                           (cons (cons hblk hst) catch-edges))
                         catch-edges)))
              (xav-amir-exec-blk (fx+ idx 1) end imap nst fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls ce2 ins cur-vk cur-aux cur-nfx))))))))
@@ -4794,8 +5108,59 @@
         (xav-amir-collect-xjta-loop (cdr llist) l2b (cons (get l2b (xav-lbl-key lbl)) acc))
         (xav-amir-collect-xjta-loop (cdr llist) l2b acc)))))
 
-;; Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`) to all `xjta_*`/`xjtd_*` arms.
-(def xav-amir-block-succs ((b i64) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (fn-name str))
+;; Resolve one jump table's emitted .data target label strings into deduplicated local block IDs, failing closed
+;; if any target is not a defined local label in `l2b`, and recording all claimed target label keys.
+(def xav-amir-resolve-jtbl-tgts (tgts (tlbl str) (l2b xai-str-int-map) (fn-name str) (bseen xai-int-set) (bids xai-int-list) (claimed xai-str-set))
+  (if (null tgts)
+    (values t nil (reverse bids) claimed)
+    (let* ((tgt (car tgts))
+           (k (xav-lbl-key tgt)))
+      (if (not (has l2b k))
+        (values nil (cat fn-name ": jump table " tlbl " references unknown local label " tgt) nil claimed)
+        (let ((bid (get l2b k))
+              (claimed1 (put claimed k t)))
+          (if (has bseen bid)
+            (xav-amir-resolve-jtbl-tgts (cdr tgts) tlbl l2b fn-name bseen bids claimed1)
+            (xav-amir-resolve-jtbl-tgts (cdr tgts) tlbl l2b fn-name (put bseen bid t) (cons bid bids) claimed1)))))))
+
+;; Build the verified `xjtbl_* -> target-block-ids` map and the set of all claimed target labels from a function's
+;; 6th-element jump-table metadata, rejecting duplicate table entries or unknown targets.
+(def xav-amir-build-jtbl-map (jtbls (l2b xai-str-int-map) (fn-name str) (jmap xai-jtbl-map) (claimed xai-str-set))
+  (if (null jtbls)
+    (values t nil jmap claimed)
+    (let* ((jt (car jtbls))
+           (tlbl (car jt)))
+      (if (has jmap tlbl)
+        (values nil (cat fn-name ": duplicate jump-table metadata for " tlbl) jmap claimed)
+        (bind (ok err bids claimed1) (xav-amir-resolve-jtbl-tgts (cdr jt) tlbl l2b fn-name (map) nil claimed)
+          (if (null ok)
+            (values nil err jmap claimed1)
+            (xav-amir-build-jtbl-map (cdr jtbls) l2b fn-name (put jmap tlbl bids) claimed1)))))))
+
+;; Fail closed if any `xjta_*` or `xjtd_*` label defined in the function is omitted from jump-table metadata.
+(def xav-amir-check-unclaimed-jtbl-lbls ((llist list) (claimed xai-str-set) (fn-name str))
+  (if (null llist)
+    nil
+    (let ((lbl (car llist)))
+      (if (and (stringp lbl)
+               (or (xav-str-starts-with-p lbl "xjta_")
+                   (xav-str-starts-with-p lbl "xjtd_"))
+               (not (has claimed (xav-lbl-key lbl))))
+        (cat fn-name ": jump-table target label " lbl " is unaccounted for in jump-table metadata")
+        (xav-amir-check-unclaimed-jtbl-lbls (cdr llist) claimed fn-name)))))
+
+;; Fail closed if any table in jump-table metadata was never reached by a verified `op 60` dispatch in the CFG.
+(def xav-amir-check-unreached-jtbls ((keys xai-str-list) (seen-jtbls xai-str-set) (fn-name str))
+  (cond
+    ((null keys) nil)
+    ((not (has seen-jtbls (car keys)))
+     (cat fn-name ": jump table " (car keys) " in metadata is never reached by any verified dispatch"))
+    (t (xav-amir-check-unreached-jtbls (cdr keys) seen-jtbls fn-name))))
+
+;; Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`) from
+;; verified per-table `.data` metadata when present (failing closed on missing tables) or conservatively to all
+;; `xjta_*`/`xjtd_*` arms when metadata is absent (5-element dumps). Returns (values succs is-jtbl err disp-tlbl).
+(def xav-amir-block-succs ((b i64) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (fn-name str) (has-jtbl-meta bool) (jtbl-map xai-jtbl-map))
   (let* ((br (get bmap b))
          (s (nth 0 br))
          (e (nth 1 br))
@@ -4805,12 +5170,21 @@
     (if (fx= op 60)
       (let ((tlbl (xav-amir-jtbl-find-mov imap s (fx- last-idx 1) (nth 1 ins) 3)))
         (if (not (null tlbl))
-          (let ((js (xav-amir-collect-xjta-loop llist l2b nil)))
-            (if (null js)
-              (values nil nil nil)
-              (values js t nil)))
-          (xav-block-succs b nb bmap imap llist l2b fn-name)))
-      (xav-block-succs b nb bmap imap llist l2b fn-name))))
+          (if has-jtbl-meta
+            (if (not (has jtbl-map tlbl))
+              (values nil nil (cat fn-name "@" (str last-idx) ": jump-table dispatch " tlbl " missing from jump-table metadata") nil)
+              (let ((js (get jtbl-map tlbl)))
+                (if (null js)
+                  (values nil nil (cat fn-name "@" (str last-idx) ": empty jump-table target list for " tlbl) nil)
+                  (values js t nil tlbl))))
+            (let ((js (xav-amir-collect-xjta-loop llist l2b nil)))
+              (if (null js)
+                (values nil nil nil nil)
+                (values js t nil nil))))
+          (bind (succs is-jtbl fall-err) (xav-block-succs b nb bmap imap llist l2b fn-name)
+            (values succs is-jtbl fall-err nil))))
+      (bind (succs is-jtbl fall-err) (xav-block-succs b nb bmap imap llist l2b fn-name)
+        (values succs is-jtbl fall-err nil)))))
 
 ;; Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the ZF=1 edge (`fx-blk`)
 ;; and setting `r9-catch-ptr` (2048) / `mv-marker-ok` (4096) along `fall-blk` when proven on the block exit.
@@ -4834,14 +5208,18 @@
                                  aux))
                          (nnfx (if do-fx (fxand (nth 9 st) nfxm) (nth 9 st))))
                     (xav-amir-mk-st (nth 0 st) (nth 1 st) nfl (nth 3 st)
-                      (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) naux nnfx))
+                      (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) naux nnfx (nth 10 st)))
                   st)))
       (xav-amir-make-edges-fx (cdr succs) st fall-blk fx-blk fx-mask catch-fall-p mv-fall-p (cons (cons sb est) acc)))))
 
 ;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
-(def xav-amir-wl-loop ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (in-states xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (steps i64))
+(def xav-amir-wl-loop ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (in-states xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (has-jtbl-meta bool) (jtbl-map xai-jtbl-map) (seen-jtbls xai-str-set) (steps i64))
   (cond
-    ((null wl) (values t "OK"))
+    ((null wl)
+     (if has-jtbl-meta
+       (let ((uerr (xav-amir-check-unreached-jtbls (map-keys jtbl-map) seen-jtbls fn-name)))
+         (if (null uerr) (values t "OK") (values nil uerr)))
+       (values t "OK")))
     ((fx<= steps 0) (values nil (cat fn-name ": AIR MIR CFG verifier exceeded iteration bound")))
     (t
      (let* ((b (car wl))
@@ -4849,23 +5227,24 @@
             (br (get bmap b))
             (s (nth 0 br))
             (e (nth 1 br)))
-       (bind (succs is-jtbl fall-err) (xav-amir-block-succs b nb bmap imap llist l2b fn-name)
+       (bind (succs is-jtbl fall-err disp-tlbl) (xav-amir-block-succs b nb bmap imap llist l2b fn-name has-jtbl-meta jtbl-map)
          (if (not (null fall-err))
            (values nil fall-err)
-           (bind (ok-b out-st cedges err-b)
-             (xav-amir-exec-blk s e imap (get in-states b) fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls nil nil 0 0 0)
-             (if (null ok-b)
-               (values nil err-b)
-               (bind (fx-blk fx-mask) (xav-fx-guard-edge imap s e l2b (fx+ b 1))
-                 (let* ((catch-fall-p (xav-amir-fallthrough-catch-ptr-p imap s e))
-                        (mv-fall-p (xav-amir-fallthrough-mv-marker-p imap s e l2b (fx+ b 1)))
-                        (all-edges (xav-append-fast
-                                     (xav-amir-make-edges-fx succs out-st (fx+ b 1) fx-blk fx-mask catch-fall-p mv-fall-p nil)
-                                     cedges)))
-                   (bind (ok-p is2 wl2 err-p) (xav-amir-prop-edges all-edges in-states rem fn-name)
-                     (if (null ok-p)
-                       (values nil err-p)
-                       (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls (fx- steps 1))))))))))))))
+           (let ((seen2 (if (null disp-tlbl) seen-jtbls (put seen-jtbls disp-tlbl t))))
+             (bind (ok-b out-st cedges err-b)
+               (xav-amir-exec-blk s e imap (get in-states b) fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls nil nil 0 0 0)
+               (if (null ok-b)
+                 (values nil err-b)
+                 (bind (fx-blk fx-mask) (xav-fx-guard-edge imap s e l2b (fx+ b 1))
+                   (let* ((catch-fall-p (xav-amir-fallthrough-catch-ptr-p imap s e))
+                          (mv-fall-p (xav-amir-fallthrough-mv-marker-p imap s e l2b (fx+ b 1)))
+                          (all-edges (xav-append-fast
+                                       (xav-amir-make-edges-fx succs out-st (fx+ b 1) fx-blk fx-mask catch-fall-p mv-fall-p nil)
+                                       cedges)))
+                     (bind (ok-p is2 wl2 err-p) (xav-amir-prop-edges all-edges in-states rem fn-name)
+                       (if (null ok-p)
+                         (values nil err-p)
+                         (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls has-jtbl-meta jtbl-map seen2 (fx- steps 1)))))))))))))))
 
 ;; Check entry stack guard (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
 (def xav-amir-has-guard-p ((insts list)) -> bool
@@ -4878,39 +5257,51 @@
      t)
     (t (xav-amir-has-guard-p (cdr insts)))))
 
-;; Verify one AIR-lowered x86-64 MIR function entry: (fn-lbl meta-ngc tot-bytes noguard-p insts)
+;; Verify one AIR-lowered x86-64 MIR function entry: (fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls list) (code-lbls xai-str-set))
-  (if (not (and (pairp fent) (fx= (xav-list-len fent) 5)))
-    (values nil "malformed AIR MIR function entry" 0)
-    (let* ((fn-name (str (nth 0 fent)))
-           (meta-ngc (nth 1 fent))
-           (noguard-p (nth 3 fent))
-           (insts (nth 4 fent)))
-      (cond
-        ((or (null insts) (fx< (xav-list-len insts) 1) (not (pairp (car insts))) (not (equal (car (car insts)) 0)))
-         (values nil (cat fn-name ": AIR MIR function must start with (0 fn-lbl)") 0))
-        ((and (null noguard-p) (not (xav-amir-has-guard-p insts)))
-         (values nil (cat fn-name ": missing entry stack guard (gs:[504])") 0))
-        (t
-         (let* ((local-lbls (xav-collect-labels-loop insts (map)))
-                (berr (xav-amir-check-bounds-loop insts 0 fn-name local-lbls fn-entries)))
-           (if (not (null berr))
-             (values nil berr 0)
-             (let* ((idx-res (xav-index-fn insts))
-                    (n (nth 0 idx-res))
-                    (imap (nth 1 idx-res))
-                    (l2i (nth 2 idx-res))
-                    (llist (nth 3 idx-res))
-                    (bstarts (nth 4 idx-res))
-                    (blk-res (xav-build-blocks-loop 0 n bstarts 0 0 (map) (map)))
-                    (nb (nth 0 blk-res))
-                    (bmap (nth 1 blk-res))
-                    (i2b (nth 2 blk-res))
-                    (l2b (xav-map-lbls-to-blks (map-keys l2i) l2i i2b (map)))
-                    (in0 (put (map) 0 (xav-amir-entry-st))))
-               (bind (ok msg)
-                 (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls 40000)
-                 (if ok (values t "OK" n) (values nil msg n)))))))))))
+  (let ((flen (if (pairp fent) (xav-list-len fent) -1)))
+    (if (not (or (fx= flen 5) (fx= flen 6)))
+      (values nil "malformed AIR MIR function entry" 0)
+      (let* ((fn-name (str (nth 0 fent)))
+             (meta-ngc (nth 1 fent))
+             (noguard-p (nth 3 fent))
+             (insts (nth 4 fent))
+             (has-jtbl-meta (fx= flen 6)))
+        (cond
+          ((or (null insts) (fx< (xav-list-len insts) 1) (not (pairp (car insts))) (not (equal (car (car insts)) 0)))
+           (values nil (cat fn-name ": AIR MIR function must start with (0 fn-lbl)") 0))
+          ((and (null noguard-p) (not (xav-amir-has-guard-p insts)))
+           (values nil (cat fn-name ": missing entry stack guard (gs:[504])") 0))
+          (t
+           (let* ((local-lbls (xav-collect-labels-loop insts (map)))
+                  (berr (xav-amir-check-bounds-loop insts 0 fn-name local-lbls fn-entries)))
+             (if (not (null berr))
+               (values nil berr 0)
+               (let* ((idx-res (xav-index-fn insts))
+                      (n (nth 0 idx-res))
+                      (imap (nth 1 idx-res))
+                      (l2i (nth 2 idx-res))
+                      (llist (nth 3 idx-res))
+                      (bstarts (nth 4 idx-res))
+                      (blk-res (xav-build-blocks-loop 0 n bstarts 0 0 (map) (map)))
+                      (nb (nth 0 blk-res))
+                      (bmap (nth 1 blk-res))
+                      (i2b (nth 2 blk-res))
+                      (l2b (xav-map-lbls-to-blks (map-keys l2i) l2i i2b (map)))
+                      (in0 (put (map) 0 (xav-amir-entry-st))))
+                 (if has-jtbl-meta
+                   (bind (jok jerr jtbl-map claimed) (xav-amir-build-jtbl-map (nth 5 fent) l2b fn-name (map) (map))
+                     (if (null jok)
+                       (values nil jerr n)
+                       (let ((cerr (xav-amir-check-unclaimed-jtbl-lbls llist claimed fn-name)))
+                         (if (not (null cerr))
+                           (values nil cerr n)
+                           (bind (ok msg)
+                             (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls t jtbl-map (map) 40000)
+                             (if ok (values t "OK" n) (values nil msg n)))))))
+                   (bind (ok msg)
+                     (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls nil (map) (map) 40000)
+                     (if ok (values t "OK" n) (values nil msg n)))))))))))))
 
 ;; Build the set of all defined function entry labels in a MIR dump so direct call/tailcall targets can be validated.
 (def xav-amir-collect-entries ((fents list) (m xai-str-set)) -> xai-str-set
@@ -4929,6 +5320,73 @@
         (values nil msg nf ni)
         (xav-amir-verify-fns-loop (cdr fents) fn-entries rt-tbls code-lbls (fx+ nf 1) (fx+ ni cnt))))))
 
+;; Analysis 0 (shape): every IR instruction must be a proper list headed by a fixnum opcode in 0..MAX-OP (176 for
+;; AIR MIR). Checked before the label/CFG pre-passes read any operand, so a malformed dump (empty instruction,
+;; non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of crashing.
+(def xav-ir-shape-err (insts (idx i64) (what str) (max-op i64))
+  (cond
+    ((null insts) nil)
+    ((not (pairp insts)) (cat what ": instruction stream is not a proper list"))
+    ((let ((ins (car insts)))
+       (not (and (pairp ins) (fx> (xav-list-len ins) 0) (numberp (car ins))
+                 (>= (car ins) 0) (<= (car ins) max-op))))
+     (cat what "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0.."
+          (str max-op) "): " (str (car insts))))
+    (t (xav-ir-shape-err (cdr insts) (fx+ idx 1) what max-op))))
+
+;; True when `xs` is a proper list of label strings.
+(def xav-amir-jtbl-strs-ok-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((not (stringp (car xs))) nil)
+    (t (xav-amir-jtbl-strs-ok-p (cdr xs)))))
+
+;; Structural check of the optional 6th element `(jtbls)` on an AIR MIR function entry: nil or a proper list of
+;; `(jtbl-lbl tgt1 ...)` entries where `jtbl-lbl` starts with `xjtbl_` and every target is a string.
+(def xav-amir-jtbls-shape-err (jtbls (fn-name str))
+  (cond
+    ((null jtbls) nil)
+    ((not (pairp jtbls)) (cat fn-name ": malformed AIR MIR jump-table metadata (expected proper list)"))
+    (t
+     (let ((jt (car jtbls)))
+       (if (and (pairp jt) (fx>= (xav-list-len jt) 2)
+                (stringp (car jt)) (xav-str-starts-with-p (car jt) "xjtbl_")
+                (xav-amir-jtbl-strs-ok-p (cdr jt)))
+         (xav-amir-jtbls-shape-err (cdr jtbls) fn-name)
+         (cat fn-name ": malformed AIR MIR jump-table entry: " (str jt)))))))
+
+;; AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
+;; nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
+;; instruction (opcodes in 0..176), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+(def xav-amir-shape-err (fents)
+  (if (not (pairp fents))
+    nil
+    (let* ((fe (car fents))
+           (flen (if (pairp fe) (xav-list-len fe) -1))
+           (ok-ent (or (fx= flen 5) (fx= flen 6)))
+           (ngc (if ok-ent (nth 1 fe) 0))
+           (e (cond
+                ((not ok-ent) nil)
+                ((not (and (numberp ngc) (>= ngc 0) (<= ngc 2147483647)))
+                 (cat (str (nth 0 fe)) ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): "
+                      (str ngc)))
+                (t
+                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 176)))
+                   (cond
+                     ((not (null ie)) ie)
+                     ((fx= flen 6) (xav-amir-jtbls-shape-err (nth 5 fe) (str (nth 0 fe))))
+                     (t nil)))))))
+      (if (null e) (xav-amir-shape-err (cdr fents)) e))))
+
+;; Structural pre-check of an (xa-air-mir-dump mode air-h air-l mir-fns) form before any pass reads it: nil, or the
+;; diagnostic for a wrong element count or a malformed MIR function entry / instruction stream (xav-amir-shape-err).
+(def xav-amir-dump-shape-err (form)
+  (if (not (fx= (xav-list-len form) 5))
+    "malformed xa-air-mir-dump (expected 5 elements)"
+    (let ((e (xav-amir-shape-err (nth 4 form))))
+      (if (null e) nil (cat "[" (str (nth 1 form)) " MIR] " e)))))
+
 ;; Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
 (def xav-verify-air-form-rt (form (rt-tbls list))
   (cond
@@ -4938,38 +5396,39 @@
      (bind (ok msg nf) (xav-air-verify-mod form)
        (values ok msg nf 0 0)))
     ((equal (xav-air-id (car form)) "xa-air-mir-dump")
-     (if (not (fx= (xav-list-len form) 5))
-       (values nil "malformed xa-air-mir-dump (expected 5 elements)" 0 0 0)
-       (let ((mode (nth 1 form))
-             (hmod (nth 2 form))
-             (lmod (nth 3 form))
-             (mir-fns (nth 4 form)))
-         (bind (ok-h msg-h nf-h)
-           (if (null hmod) (values t "OK" 0) (xav-air-verify-mod hmod))
-           (if (null ok-h)
-             (values nil (cat "[" (str mode) " AIR-H] " msg-h) 0 0 0)
-             (bind (ok-l msg-l nf-l)
-               (if (null lmod) (values t "OK" 0) (xav-air-verify-mod lmod))
-               (cond
-                 ((null ok-l)
-                  (values nil (cat "[" (str mode) " AIR-L] " msg-l) nf-h 0 0))
-                 ((and (not (null mir-fns)) (fx< (xav-list-len mir-fns) 0))
-                  (values nil (cat "[" (str mode) " MIR] malformed mir-fns list (dotted tail)") (fx+ nf-h nf-l) 0 0))
-                 (t
-                  (let ((fn-entries (xav-amir-collect-entries mir-fns (map)))
-                        (code-lbls (xav-amir-collect-code-lbls mir-fns (map))))
-                    (bind (ok-m msg-m m-fns m-insts)
-                      (if (null mir-fns)
-                        (values t "OK" 0 0)
-                        (xav-amir-verify-fns-loop mir-fns fn-entries rt-tbls code-lbls 0 0))
-                      (if (null ok-m)
-                        (values nil (cat "[" (str mode) " MIR] " msg-m) (fx+ nf-h nf-l) m-fns m-insts)
-                        (values t "OK" (fx+ nf-h nf-l) m-fns m-insts))))))))))))
+     (let ((serr (xav-amir-dump-shape-err form)))
+       (if (not (null serr))
+         (values nil serr 0 0 0)
+         (let ((mode (nth 1 form))
+               (hmod (nth 2 form))
+               (lmod (nth 3 form))
+               (mir-fns (nth 4 form)))
+           (bind (ok-h msg-h nf-h)
+             (if (null hmod) (values t "OK" 0) (xav-air-verify-mod hmod))
+             (if (null ok-h)
+               (values nil (cat "[" (str mode) " AIR-H] " msg-h) 0 0 0)
+               (bind (ok-l msg-l nf-l)
+                 (if (null lmod) (values t "OK" 0) (xav-air-verify-mod lmod))
+                 (cond
+                   ((null ok-l)
+                    (values nil (cat "[" (str mode) " AIR-L] " msg-l) nf-h 0 0))
+                   ((and (not (null mir-fns)) (fx< (xav-list-len mir-fns) 0))
+                    (values nil (cat "[" (str mode) " MIR] malformed mir-fns list (dotted tail)") (fx+ nf-h nf-l) 0 0))
+                   (t
+                    (let ((fn-entries (xav-amir-collect-entries mir-fns (map)))
+                          (code-lbls (xav-amir-collect-code-lbls mir-fns (map))))
+                      (bind (ok-m msg-m m-fns m-insts)
+                        (if (null mir-fns)
+                          (values t "OK" 0 0)
+                          (xav-amir-verify-fns-loop mir-fns fn-entries rt-tbls code-lbls 0 0))
+                        (if (null ok-m)
+                          (values nil (cat "[" (str mode) " MIR] " msg-m) (fx+ nf-h nf-l) m-fns m-insts)
+                          (values t "OK" (fx+ nf-h nf-l) m-fns m-insts)))))))))))))
     (t
      (values nil (cat "unknown AIR dump head: " (str (car form))) 0 0 0))))
 
-;; Read, parse (builtin native reader under xa-try: same forms and error text as the much slower pure try-parse-lisp on
-;; multi-megabyte dumps), and verify an `.airdump` S-expression file using pre-built runtime tables.
+;; Read, parse (builtin native reader under xa-try), and verify an `.airdump` S-expression file using pre-built
+;; runtime tables (trailing forms are rejected rather than silently left unverified).
 (def xav-verify-air-file-rt ((air-path str) (rt-tbls list)) -> (values bool str i64 i64 i64) (!fs-ro !try)
   (if (not (xav-file-exists-p air-path))
     (values nil (cat "AIR file not found: " air-path) 0 0 0)
@@ -4980,9 +5439,11 @@
           (if (not (and (vecp pr) (eq (at pr 0) 'ok)))
             (values nil (cat "AIR parse error in " air-path ": " (str (at pr 1))) 0 0 0)
             (let ((forms (at pr 1)))
-              (if (null forms)
-                (values nil (cat "empty AIR file: " air-path) 0 0 0)
-                (xav-verify-air-form-rt (car forms) rt-tbls)))))))))
+              (cond
+                ((null forms) (values nil (cat "empty AIR file: " air-path) 0 0 0))
+                ((not (null (cdr forms)))
+                 (values nil (cat "unexpected top-level forms after the AIR dump in " air-path) 0 0 0))
+                (t (xav-verify-air-form-rt (car forms) rt-tbls))))))))))
 
 ;; Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
 (def xav-verify-air-file ((air-path str)) -> (values bool str i64 i64 i64) (!fs-ro !try)
@@ -5017,6 +5478,10 @@
 ;; Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts)))
 (defmacro xav-amir-neg (name fn-lbl meta-ngc noguard &rest insts)
   `(cons ,name (list 'xa-air-mir-dump "neg" nil nil (list (list ,fn-lbl ,meta-ngc 80 ,noguard (list ,@insts))))))
+
+;; Helper for AIR negative MIR cases carrying explicit 6th-element jump-table target metadata.
+(defmacro xav-amir-neg-jtbl (name fn-lbl meta-ngc noguard jtbls &rest insts)
+  `(cons ,name (list 'xa-air-mir-dump "neg" nil nil (list (list ,fn-lbl ,meta-ngc 80 ,noguard (list ,@insts) ,jtbls)))))
 
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
@@ -5541,111 +6006,390 @@
       (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons")
       (list 0 ".Lend59")
       (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 69. Audit #5: a raw movsd far below the GC window (no -408 taint floor) must not leave a stale clean tag that a
-    ;; later 8-byte reload into a GC root trusts
-    (xav-amir-neg "air-mir-neg-deep-movsd-reload" "xfn_aneg69" 2 t
+    ;; 69. Per-table jump-table successors (with verified .data metadata): raw rax stored to a GC slot in xjtbl_6's
+    ;;     own arm xjta_5 must still be rejected although earlier table xjtbl_3 in the same function is clean.
+    (xav-amir-neg-jtbl "air-mir-neg-jtbl-own-arm-raw" "xfn_aneg69" 2 t
+      '(("xjtbl_3" "xjtd_1" "xjta_2") ("xjtbl_6" "xjtd_4" "xjta_5"))
       (list 0 "xfn_aneg69")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 0 0) (list 15 11 "xjtbl_3") (list 44 11 11 0) (list 60 11)
+      (list 0 "xjtd_1") (list 7 ".Lj69")
+      (list 0 "xjta_2") (list 7 ".Lj69")
+      (list 0 ".Lj69")
+      (list 4 0 13) (list 15 11 "xjtbl_6") (list 44 11 11 0) (list 60 11)
+      (list 0 "xjtd_4") (list 7 ".Le69")
+      (list 0 "xjta_5") (list 3 5 -24 0) (list 9 "rt_b_cons") (list 7 ".Le69")
+      (list 0 ".Le69")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 70. Direct-target alias (with verified .data metadata): raw rax stored to a GC slot in xjta_b_1 must be rejected.
+    (xav-amir-neg-jtbl "air-mir-neg-jtbl-alias-raw" "xfn_aneg70" 2 t
+      '(("xjtbl_4" "xjtd_2" "xjta_3" "xjta_b_1"))
+      (list 0 "xfn_aneg70")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 0 0) (list 15 11 "xjtbl_4") (list 44 11 11 0) (list 4 0 13) (list 60 11)
+      (list 0 "xjtd_2") (list 7 ".Le70")
+      (list 0 "xjta_3") (list 7 ".Le70")
+      (list 0 "xjta_b_1") (list 3 5 -24 0) (list 9 "rt_b_cons") (list 7 ".Le70")
+      (list 0 ".Le70")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 71. R3: conditional tail jcc to another function's entry while the frame is still live
+    (cons "air-mir-neg-cond-tail-framed"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_actgt71" 0 80 t (list (list 0 "xfn_actgt71") (list 4 0 8) (list 21)))
+              (list "xfn_aneg71" 3 80 t
+                (list (list 0 "xfn_aneg71")
+                      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
+                      (list 13 7 7) (list 5 "e" "xfn_actgt71")
+                      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; 72. R3: conditional tail jcc with the saved rbp not popped
+    (cons "air-mir-neg-cond-tail-rbp-saved"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_actgt72" 0 80 t (list (list 0 "xfn_actgt72") (list 4 0 8) (list 21)))
+              (list "xfn_aneg72" 0 80 t
+                (list (list 0 "xfn_aneg72") (list 18 5) (list 13 7 7) (list 5 "e" "xfn_actgt72")
+                      (list 19 5) (list 4 0 8) (list 21))))))
+    ;; 73. R3: conditional tail jcc after frame teardown with rbx written and never restored
+    (cons "air-mir-neg-cond-tail-dirty-rbx"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_actgt73" 0 80 t (list (list 0 "xfn_actgt73") (list 4 0 8) (list 21)))
+              (list "xfn_aneg73" 1 80 t
+                (list (list 0 "xfn_aneg73")
+                      (list 18 5) (list 1 5 4) (list 20 1) (list 18 3) (list 12 4 64)
+                      (list 4 3 16)
+                      (list 1 4 5) (list 19 5)
+                      (list 13 7 7) (list 5 "e" "xfn_actgt73")
+                      (list 4 0 8) (list 21))))))
+    ;; 74. conditional jcc to a label that is neither local, a trap, nor a function entry
+    (xav-amir-neg "air-mir-neg-cond-tail-not-entry" "xfn_aneg74" 0 t
+      (list 0 "xfn_aneg74") (list 13 7 7) (list 5 "e" "xfn_nowhere74") (list 4 0 8) (list 21))
+    ;; 75. R1: rdx read straight after rt_b_funcall (no gs:[224]/gs:[216] MV clamp) is scratch, not a GC root value
+    (xav-amir-neg "air-mir-neg-funcall-mv-unclamped-rdx" "xfn_aneg75" 4 t
+      (list 0 "xfn_aneg75")
+      (list 18 5) (list 1 5 4) (list 20 4) (list 18 3) (list 18 14) (list 18 15) (list 20 7)
+      (list 4 7 8) (list 14 6 5 -40) (list 9 "rt_b_funcall")
+      (list 3 5 -40 2)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 76. R2-03: the saved caller rbp ([rbp+0]) is raw, so it cannot be header-untagged (lea -1; load; shr 8; sub 8)
+    ;; and laundered into a "tagged" header size stored in a GC root slot
+    (xav-amir-neg "air-mir-neg-r203-rbp0-launder" "xfn_aneg76" 2 t
+      (list 0 "xfn_aneg76")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 2 11 5 0) (list 14 11 11 -1) (list 2 0 11 0) (list 35 0 8) (list 12 0 8) (list 3 5 -24 0)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 77. ... nor the raw nursery pointer gs:[16] (a thread-context word that is not a GC-scanned value slot)
+    (xav-amir-neg "air-mir-neg-r203-tls16-launder" "xfn_aneg77" 2 t
+      (list 0 "xfn_aneg77")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 70 11 16) (list 14 11 11 -1) (list 2 0 11 0) (list 35 0 8) (list 12 0 8) (list 3 5 -24 0)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 78. ... nor a never-written frame slot below the GC window (stale stack bytes)
+    (xav-amir-neg "air-mir-neg-r203-uninit-launder" "xfn_aneg78" 2 t
+      (list 0 "xfn_aneg78")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 2 11 5 -40) (list 14 11 11 -1) (list 2 0 11 0) (list 35 0 8) (list 12 0 8) (list 3 5 -24 0)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 79. ... nor a loaded header word reused as an untag base
+    (xav-amir-neg "air-mir-neg-r203-hdr-word-launder" "xfn_aneg79" 2 t
+      (list 0 "xfn_aneg79")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 2 0 7 -5) (list 14 11 0 -1) (list 2 0 11 0) (list 35 0 8) (list 12 0 8) (list 3 5 -24 0)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 80. R1: the return address ([rbp+8]) is a raw code pointer, never a GC root value
+    (xav-amir-neg "air-mir-neg-r203-retaddr-gc-slot" "xfn_aneg80" 2 t
+      (list 0 "xfn_aneg80")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 2 0 5 8) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 81. R1: a SIB load off rbp ([rbp + 1*8], the return address) is a raw frame word as well
+    (xav-amir-neg "air-mir-neg-r203-sib-frame-retaddr" "xfn_aneg81" 2 t
+      (list 0 "xfn_aneg81")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 1 1) (list 44 0 5 1) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 82. R1: a loaded heap-object header word (size and type bits) is raw
+    (xav-amir-neg "air-mir-neg-r203-hdr-gc-slot" "xfn_aneg82" 2 t
+      (list 0 "xfn_aneg82")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 2 0 7 -5) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 83. R1: popping a reserved, never-written frame slot yields stale stack bytes
+    (xav-amir-neg "air-mir-neg-r203-pop-uninit" "xfn_aneg83" 2 t
+      (list 0 "xfn_aneg83")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 19 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 84. Malformed MIR: a BigInt opcode must be rejected by the shape check, not crash a fixnum-only pre-pass
+    (xav-amir-neg "air-mir-neg-shape-bigint-opcode" "xfn_aneg84" 0 t
+      (list 0 "xfn_aneg84") (list 99999999999999999999999999999999 1) (list 21))
+    ;; 85. Malformed MIR function entry: a BigInt meta-ngc slot count must be rejected, not crash the step pass
+    (xav-amir-neg "air-mir-neg-shape-bigint-meta-ngc" "xfn_aneg85" 99999999999999999999999999999999 t
+      (list 0 "xfn_aneg85")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 86. Jump-table soundness (5-element no-meta fallback): arm xjta_5 numbered above xjtbl_3 must NOT be dropped
+    (xav-amir-neg "air-mir-neg-jtbl-nometa-unnumbered-arm" "xfn_aneg86" 2 t
+      (list 0 "xfn_aneg86")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 0 13) (list 15 11 "xjtbl_3") (list 44 11 11 0) (list 60 11)
+      (list 0 "xjta_2") (list 7 ".Le86")
+      (list 0 "xjta_5") (list 3 5 -24 0) (list 9 "rt_b_cons") (list 7 ".Le86")
+      (list 0 ".Le86")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 87. Jump-table soundness (5-element no-meta fallback): without .data metadata, xjtbl_3's raw rax can reach xjta_5
+    (xav-amir-neg "air-mir-neg-jtbl-nometa-cross-table" "xfn_aneg87" 2 t
+      (list 0 "xfn_aneg87")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 0 13) (list 15 11 "xjtbl_3") (list 44 11 11 0) (list 60 11)
+      (list 0 "xjta_2") (list 7 ".Lj87")
+      (list 0 ".Lj87")
+      (list 4 0 8) (list 15 11 "xjtbl_6") (list 44 11 11 0) (list 60 11)
+      (list 0 "xjta_5") (list 3 5 -24 0) (list 9 "rt_b_cons") (list 7 ".Le87")
+      (list 0 ".Le87")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 88. Jump-table metadata soundness: an xjta_5 label omitted from 6th-element metadata must fail closed
+    (xav-amir-neg-jtbl "air-mir-neg-jtbl-meta-unaccounted-arm" "xfn_aneg88" 2 t
+      '(("xjtbl_3" "xjta_2"))
+      (list 0 "xfn_aneg88")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 0 13) (list 15 11 "xjtbl_3") (list 44 11 11 0) (list 60 11)
+      (list 0 "xjta_2") (list 7 ".Le88")
+      (list 0 "xjta_5") (list 3 5 -24 0) (list 9 "rt_b_cons") (list 7 ".Le88")
+      (list 0 ".Le88")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 89. Jump-table metadata soundness: empty 6th-element metadata with an active xjtbl_3 dispatch must fail closed
+    (xav-amir-neg-jtbl "air-mir-neg-jtbl-meta-missing-table" "xfn_aneg89" 2 t
+      nil
+      (list 0 "xfn_aneg89")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 0 8) (list 15 11 "xjtbl_3") (list 44 11 11 0) (list 60 11)
+      (list 0 "xjta_2") (list 7 ".Le89")
+      (list 0 ".Le89")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 90. Jump-table metadata soundness: a fake unreached table xjtbl_99 claiming xjta_5 must fail closed
+    (xav-amir-neg-jtbl "air-mir-neg-jtbl-meta-unreached-table" "xfn_aneg90" 2 t
+      '(("xjtbl_3" "xjta_2") ("xjtbl_99" "xjta_5"))
+      (list 0 "xfn_aneg90")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 0 13) (list 15 11 "xjtbl_3") (list 44 11 11 0) (list 60 11)
+      (list 0 "xjta_2") (list 7 ".Le90")
+      (list 0 "xjta_5") (list 3 5 -24 0) (list 9 "rt_b_cons") (list 7 ".Le90")
+      (list 0 ".Le90")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 91. Jump-table metadata soundness: unknown target label in metadata must fail closed
+    (xav-amir-neg-jtbl "air-mir-neg-jtbl-meta-unknown-target" "xfn_aneg91" 2 t
+      '(("xjtbl_3" "xjta_2" "xjta_999"))
+      (list 0 "xfn_aneg91")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 0 8) (list 15 11 "xjtbl_3") (list 44 11 11 0) (list 60 11)
+      (list 0 "xjta_2") (list 7 ".Le91")
+      (list 0 ".Le91")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 92. Soundness: imul of unproven incoming param (rdi, vk=1) by odd immediate (3) yields raw, never rootable
+    (xav-amir-neg "air-mir-neg-imul-mov-imm-param" "xfn_aneg92" 2 t
+      (list 0 "xfn_aneg92")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 1 3) (list 37 7 1) (list 3 5 -24 7) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 93. Soundness: imul of 'any' heap load (vk=3) by odd immediate (3) yields raw, never rootable in GC slot
+    (xav-amir-neg "air-mir-neg-imul-mov-imm-any" "xfn_aneg93b" 2 t
+      (list 0 "xfn_aneg93b")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 2 7 6 0) (list 4 1 3) (list 37 7 1) (list 3 5 -24 7) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 94. Soundness: 64-bit BigInt odd immediate in mov+imul must reject cleanly as raw without LispError crash
+    (xav-amir-neg "air-mir-neg-imul-mov-imm-bigint-odd" "xfn_aneg93" 2 t
+      (list 0 "xfn_aneg93")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 1 4611686018427387905) (list 37 7 1) (list 3 5 -24 7) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 95. R2-03: unaligned thread-context load gs:[233] reads mid-slot garbage and is raw, never rootable
+    (xav-amir-neg "air-mir-neg-r203-tc-unaligned-233" "xfn_aneg94" 2 t
+      (list 0 "xfn_aneg94")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 70 0 233) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 96. R2-03: unaligned gs:[260] overlaps non-value gs:[264..267] and cannot be header-untagged into a GC slot
+    (xav-amir-neg "air-mir-neg-r203-tc-unaligned-260-launder" "xfn_aneg95" 2 t
+      (list 0 "xfn_aneg95")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 70 11 260) (list 14 11 11 -1) (list 2 0 11 0) (list 35 0 8) (list 12 0 8) (list 3 5 -24 0)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 97. R2-03: unframed unaligned [rsp+1] at rsp=-8 (entry_rsp-7) overlaps [entry_rsp+0] and cannot be laundered
+    (xav-amir-neg "air-mir-neg-r203-unframed-rsp-overlap-launder" "xfn_aneg96" 2 t
+      (list 0 "xfn_aneg96")
+      (list 18 0) (list 2 11 4 1) (list 14 11 11 -1) (list 2 0 11 0) (list 35 0 8) (list 12 0 8) (list 19 1)
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 98. R2-03: unframed unaligned [rsp+1] at rsp=-8 overlapping [entry_rsp+0] cannot be rooted directly either
+    (xav-amir-neg "air-mir-neg-r203-unframed-rsp-overlap-direct" "xfn_aneg97" 2 t
+      (list 0 "xfn_aneg97")
+      (list 18 0) (list 2 0 4 1) (list 19 1)
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 99. R2-03 (fp-map 1/13): reading the return address via a copy of rbp (`mov rax, rbp; mov rax, [rax+8]`) is raw
+    (xav-amir-neg "air-mir-neg-r203-rbp-copy-retaddr" "xfn_aneg98" 2 t
+      (list 0 "xfn_aneg98")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 2 0 0 8) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 100. R2-03 (fp-map 2/13): reading the return address via `lea rax, [rbp+8]; mov rax, [rax]` is raw
+    (xav-amir-neg "air-mir-neg-r203-rbp-lea-retaddr" "xfn_aneg99" 2 t
+      (list 0 "xfn_aneg99")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 14 0 5 8) (list 2 0 0 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 101. R2-03 (fp-map 3/13): reading the return address via `mov rax, rbp; add rax, 8; mov rax, [rax]` is raw
+    (xav-amir-neg "air-mir-neg-r203-rbp-add-retaddr" "xfn_aneg100" 2 t
+      (list 0 "xfn_aneg100")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 11 0 8) (list 2 0 0 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 102. R2-03 (fp-map 4/13): reading the return address via `mov rax, rbp; sub rax, -8; mov rax, [rax]` is raw
+    (xav-amir-neg "air-mir-neg-r203-rbp-sub-retaddr" "xfn_aneg101" 2 t
+      (list 0 "xfn_aneg101")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 12 0 -8) (list 2 0 0 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 103. R2-03 (fp-map 5/13): unframed `mov rax, rsp; mov rax, [rax]` reads the return address and is raw
+    (xav-amir-neg "air-mir-neg-r203-unframed-rsp-copy" "xfn_aneg102" 2 t
+      (list 0 "xfn_aneg102")
+      (list 1 0 4) (list 2 0 0 0)
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 104. R2-03 (fp-map 6/13): reading the return address via a copy of rbp cannot be header-untagged into a GC slot
+    (xav-amir-neg "air-mir-neg-r203-rbp-copy-launder" "xfn_aneg103" 2 t
+      (list 0 "xfn_aneg103")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 11 5) (list 2 11 11 8) (list 14 11 11 -1) (list 2 0 11 0) (list 35 0 8) (list 12 0 8)
+      (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 105. R2-03 (fp-map 7/13): unframed `mov rax, rsp` preserved across frame setup still points to [rbp+8] (retaddr)
+    (xav-amir-neg "air-mir-neg-r203-rsp-copy-across-frame" "xfn_aneg104" 2 t
+      (list 0 "xfn_aneg104")
+      (list 1 0 4)
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 2 0 0 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 106. R2-03 (fp-map 8/13): chained copy `mov rax, rbp; mov rcx, rax; mov rax, [rcx]` reads saved rbp as raw
+    (xav-amir-neg "air-mir-neg-r203-rbp-chain-saved-rbp" "xfn_aneg105" 2 t
+      (list 0 "xfn_aneg105")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 1 1 0) (list 2 0 1 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 107. R2-03 (fp-map 9/13): conditional copy `cmove rax, rbp; mov rax, [rax+8]` widens to 'raw in fp-map
+    (xav-amir-neg "air-mir-neg-r203-rbp-cmov-copy" "xfn_aneg106" 2 t
+      (list 0 "xfn_aneg106")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 13 7 7) (list 76 "e" 0 5) (list 2 0 0 8) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 108. R2-03 (fp-map 10/13): reg-reg add `mov rax, rbp; add rax, rdi; mov rax, [rax]` widens to 'raw in fp-map
+    (xav-amir-neg "air-mir-neg-r203-rbp-add-rr" "xfn_aneg107" 2 t
+      (list 0 "xfn_aneg107")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 23 0 7) (list 2 0 0 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 109. R2-03 (fp-map 11/13): bitwise op `mov rax, rbp; and rax, -8; mov rax, [rax]` widens to 'raw in fp-map
+    (xav-amir-neg "air-mir-neg-r203-rbp-and-raw" "xfn_aneg108" 2 t
+      (list 0 "xfn_aneg108")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 31 0 -8) (list 2 0 0 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 110. R2-03 (fp-map 12/13): lea-sib `lea rax, [rbp + rdi*8 + 0]; mov rax, [rax]` widens to 'raw in fp-map
+    (xav-amir-neg "air-mir-neg-r203-rbp-lea-sib" "xfn_aneg109" 2 t
+      (list 0 "xfn_aneg109")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 148 0 5 7 3 0) (list 2 0 0 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 111. R2-03 (fp-map 13/13): unframed unaligned [rsp+1] below -8 (entry_rsp-15) reads straddling stack bytes as raw
+    (xav-amir-neg "air-mir-neg-r203-unframed-rsp-unaligned" "xfn_aneg110" 2 t
+      (list 0 "xfn_aneg110")
+      (list 18 0) (list 18 0) (list 2 0 4 1) (list 19 1) (list 19 1)
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 112. Audit #5: a raw movsd far below the GC window (no -408 taint floor) must not leave a stale clean tag that a
+    ;; later 8-byte reload into a GC root trusts
+    (xav-amir-neg "air-mir-neg-deep-movsd-reload" "xfn_aneg112" 2 t
+      (list 0 "xfn_aneg112")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 512)
       (list 4 0 8) (list 3 5 -424 0) (list 92 0 0) (list 96 5 -424 0) (list 2 0 5 -424) (list 3 5 -24 0)
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 70. Audit #5: ... nor a partial 4-byte GPR store at that depth
-    (xav-amir-neg "air-mir-neg-deep-partial-reload" "xfn_aneg70" 2 t
-      (list 0 "xfn_aneg70")
+    ;; 113. Audit #5: ... nor a partial 4-byte GPR store at that depth
+    (xav-amir-neg "air-mir-neg-deep-partial-reload" "xfn_aneg113" 2 t
+      (list 0 "xfn_aneg113")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 512)
       (list 4 0 8) (list 3 5 -424 0) (list 4 1 12345) (list 136 5 -424 1) (list 2 0 5 -424) (list 3 5 -24 0)
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 71. Audit #6: a misaligned 8-byte frame load splicing two raw slots is raw, never "any"
-    (xav-amir-neg "air-mir-neg-misaligned-load-launder" "xfn_aneg71" 2 t
-      (list 0 "xfn_aneg71")
+    ;; 114. Audit #6: a misaligned 8-byte frame load splicing two raw slots is raw, never "any"
+    (xav-amir-neg "air-mir-neg-misaligned-load-launder" "xfn_aneg114" 2 t
+      (list 0 "xfn_aneg114")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 4 1 12345) (list 3 5 -56 1) (list 3 5 -64 1) (list 2 0 5 -60) (list 3 5 -24 0)
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 72. Audit #6: xchg hands the register the slot's old raw value
-    (xav-amir-neg "air-mir-neg-xchg-dest-launder" "xfn_aneg72" 2 t
-      (list 0 "xfn_aneg72")
+    ;; 115. Audit #6: xchg hands the register the slot's old raw value
+    (xav-amir-neg "air-mir-neg-xchg-dest-launder" "xfn_aneg115" 2 t
+      (list 0 "xfn_aneg115")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 4 1 12345) (list 3 5 -56 1) (list 4 2 8) (list 73 5 -56 2) (list 3 5 -24 2)
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 73. Audit #6: ... as does lock xadd
-    (xav-amir-neg "air-mir-neg-xadd-dest-launder" "xfn_aneg73" 2 t
-      (list 0 "xfn_aneg73")
+    ;; 116. Audit #6: ... as does lock xadd
+    (xav-amir-neg "air-mir-neg-xadd-dest-launder" "xfn_aneg116" 2 t
+      (list 0 "xfn_aneg116")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 4 1 12345) (list 3 5 -56 1) (list 4 2 8) (list 72 5 -56 2) (list 3 5 -24 2)
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 74. Audit #6: ... and lock cmpxchg (rax receives the old value on failure)
-    (xav-amir-neg "air-mir-neg-cmpxchg-dest-launder" "xfn_aneg74" 2 t
-      (list 0 "xfn_aneg74")
+    ;; 117. Audit #6: ... and lock cmpxchg (rax receives the old value on failure)
+    (xav-amir-neg "air-mir-neg-cmpxchg-dest-launder" "xfn_aneg117" 2 t
+      (list 0 "xfn_aneg117")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 4 1 12345) (list 3 5 -56 1) (list 4 0 8) (list 4 2 16) (list 74 5 -56 2) (list 3 5 -24 0)
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 75. -O2 conditional tail call (jcc to another function entry) taken while the frame is still up must fail R3
-    (cons "air-mir-neg-cond-tail-jmp-framed"
-      (list 'xa-air-mir-dump "neg" nil nil
-        (list (list "xfn_aneg75" 1 80 t
-                (list (list 0 "xfn_aneg75")
-                      (list 18 5) (list 1 5 4) (list 20 1) (list 18 3) (list 12 4 64)
-                      (list 10 7 0) (list 5 "e" "xfn_aneg75b")
-                      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_aneg75b" 0 80 t (list (list 0 "xfn_aneg75b") (list 21))))))
-    ;; 76. ... or with a dirty callee-saved register after the frame is torn down
-    (cons "air-mir-neg-cond-tail-jmp-dirty-rbx"
-      (list 'xa-air-mir-dump "neg" nil nil
-        (list (list "xfn_aneg76" 1 80 t
-                (list (list 0 "xfn_aneg76")
-                      (list 18 5) (list 1 5 4) (list 20 1) (list 18 3) (list 12 4 64)
-                      (list 4 3 16) (list 1 4 5) (list 19 5)
-                      (list 10 7 0) (list 5 "e" "xfn_aneg76b") (list 21)))
-              (list "xfn_aneg76b" 0 80 t (list (list 0 "xfn_aneg76b") (list 21))))))
-    ;; 77. xchg reads the slot it swaps: a never-written GC slot of a running-count frame must be rejected like a load
-    (xav-amir-neg "air-mir-neg-gcd-xchg-read-never-written" "xfn_aneg77" 4 t
-      (list 0 "xfn_aneg77")
+    ;; 118. xchg reads the slot it swaps: a never-written GC slot of a running-count frame must be rejected like a load
+    (xav-amir-neg "air-mir-neg-gcd-xchg-read-never-written" "xfn_aneg118" 4 t
+      (list 0 "xfn_aneg118")
       (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
       (list 4 1 8) (list 73 5 -40 1)
       (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 78. ... also after a partial 4-byte raw write, which leaves the slot 'uninit
-    (xav-amir-neg "air-mir-neg-gcd-xchg-read-partial-uninit" "xfn_aneg78" 4 t
-      (list 0 "xfn_aneg78")
+    ;; 119. ... also after a partial 4-byte raw write, which leaves the slot 'uninit
+    (xav-amir-neg "air-mir-neg-gcd-xchg-read-partial-uninit" "xfn_aneg119" 4 t
+      (list 0 "xfn_aneg119")
       (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
       (list 4 1 12345) (list 136 5 -40 1) (list 4 1 8) (list 73 5 -40 1)
       (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 79. The saved rbp [rbp+0] is a raw machine word, never a tagged value for a GC root
-    (xav-amir-neg "air-mir-neg-saved-rbp-launder" "xfn_aneg79" 2 t
-      (list 0 "xfn_aneg79")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 2 5 0) (list 3 5 -24 2)
-      (list 9 "rt_b_cons")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 80. ... nor is the return address [rbp+8]
-    (xav-amir-neg "air-mir-neg-retaddr-launder" "xfn_aneg80" 2 t
-      (list 0 "xfn_aneg80")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 2 5 8) (list 3 5 -24 2)
-      (list 9 "rt_b_cons")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 81. ... nor the GC slot count word [rbp-8]
-    (xav-amir-neg "air-mir-neg-count-word-launder" "xfn_aneg81" 2 t
-      (list 0 "xfn_aneg81")
+    ;; 120. The GC slot count word [rbp-8] is raw, never a tagged value for a GC root
+    (xav-amir-neg "air-mir-neg-count-word-launder" "xfn_aneg120" 2 t
+      (list 0 "xfn_aneg120")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 2 2 5 -8) (list 3 5 -24 2)
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 82. Fixed-count frame (no running-count read guard): a never-written GC slot of the window (reserved slots start
+    ;; 121. Fixed-count frame (no running-count read guard): a never-written GC slot of the window (reserved slots start
     ;; raw) loads as raw garbage, which must not reach a scanned root even after the slot itself is cleaned
-    (xav-amir-neg "air-mir-neg-uninit-gc-load-launder" "xfn_aneg82" 3 t
-      (list 0 "xfn_aneg82")
+    (xav-amir-neg "air-mir-neg-uninit-gc-load-launder" "xfn_aneg121" 3 t
+      (list 0 "xfn_aneg121")
       (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 20 7) (list 12 4 64)
       (list 2 2 5 -32) (list 4 0 7) (list 3 5 -32 0) (list 3 5 -24 2)
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    ;; 83. ... nor through the old value an xchg hands back
-    (xav-amir-neg "air-mir-neg-uninit-gc-xchg-launder" "xfn_aneg83" 3 t
-      (list 0 "xfn_aneg83")
+    ;; 122. ... nor through the old value an xchg hands back
+    (xav-amir-neg "air-mir-neg-uninit-gc-xchg-launder" "xfn_aneg122" 3 t
+      (list 0 "xfn_aneg122")
       (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 20 7) (list 12 4 64)
       (list 4 1 8) (list 73 5 -32 1) (list 4 0 7) (list 3 5 -32 0) (list 3 5 -24 1)
       (list 9 "rt_b_cons")
@@ -5726,21 +6470,60 @@
     (cons "air-mir-neg-n22-arena-wrong-callee" "xfn_aneg66@16: unauthorized write to rsp")
     (cons "air-mir-neg-n22-mv-recv-unguarded-rdx" "xfn_aneg67@13: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-n22-mv-cmov-raw-launder" "xfn_aneg68@21: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-deep-movsd-reload" "xfn_aneg69@13: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-deep-partial-reload" "xfn_aneg70@13: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-misaligned-load-launder" "xfn_aneg71@12: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-xchg-dest-launder" "xfn_aneg72@12: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-xadd-dest-launder" "xfn_aneg73@12: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-cmpxchg-dest-launder" "xfn_aneg74@13: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-cond-tail-jmp-framed" "xfn_aneg75@7: R3 violation: conditional tail jmp to xfn_aneg75b with rsp=-88")
-    (cons "air-mir-neg-cond-tail-jmp-dirty-rbx" "xfn_aneg76@10: R3 violation: conditional tail jmp to xfn_aneg76b with dirty callee-saved reg")
-    (cons "air-mir-neg-gcd-xchg-read-never-written" "xfn_aneg77@9: read of a GC slot never written or left unscanned")
-    (cons "air-mir-neg-gcd-xchg-read-partial-uninit" "xfn_aneg78@11: read of a GC slot never written or left unscanned")
-    (cons "air-mir-neg-saved-rbp-launder" "xfn_aneg79@9: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-retaddr-launder" "xfn_aneg80@9: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-count-word-launder" "xfn_aneg81@9: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-uninit-gc-load-launder" "xfn_aneg82@11: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-uninit-gc-xchg-launder" "xfn_aneg83@12: R1 violation: raw/uninit value live in GC-root slot")))
+    (cons "air-mir-neg-jtbl-own-arm-raw" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-jtbl-alias-raw" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-cond-tail-framed" "R3 violation: conditional tail jcc to xfn_actgt71")
+    (cons "air-mir-neg-cond-tail-rbp-saved" "R3 violation: conditional tail jcc to xfn_actgt72")
+    (cons "air-mir-neg-cond-tail-dirty-rbx" "R3 violation: conditional tail jcc to xfn_actgt73")
+    (cons "air-mir-neg-cond-tail-not-entry" "xfn_aneg74@2: jcc target")
+    (cons "air-mir-neg-funcall-mv-unclamped-rdx" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp0-launder" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-tls16-launder" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-uninit-launder" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-hdr-word-launder" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-retaddr-gc-slot" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-sib-frame-retaddr" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-hdr-gc-slot" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-pop-uninit" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-shape-bigint-opcode" "xfn_aneg84")
+    (cons "air-mir-neg-shape-bigint-meta-ngc" "xfn_aneg85")
+    (cons "air-mir-neg-jtbl-nometa-unnumbered-arm" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-jtbl-nometa-cross-table" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-jtbl-meta-unaccounted-arm" "xfn_aneg88")
+    (cons "air-mir-neg-jtbl-meta-missing-table" "xfn_aneg89")
+    (cons "air-mir-neg-jtbl-meta-unreached-table" "xfn_aneg90")
+    (cons "air-mir-neg-jtbl-meta-unknown-target" "xfn_aneg91")
+    (cons "air-mir-neg-imul-mov-imm-param" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-imul-mov-imm-any" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-imul-mov-imm-bigint-odd" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-tc-unaligned-233" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-tc-unaligned-260-launder" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-unframed-rsp-overlap-launder" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-unframed-rsp-overlap-direct" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-copy-retaddr" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-lea-retaddr" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-add-retaddr" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-sub-retaddr" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-unframed-rsp-copy" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-copy-launder" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rsp-copy-across-frame" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-chain-saved-rbp" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-cmov-copy" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-add-rr" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-and-raw" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-lea-sib" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-unframed-rsp-unaligned" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-deep-movsd-reload" "xfn_aneg112@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-deep-partial-reload" "xfn_aneg113@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-misaligned-load-launder" "xfn_aneg114@12: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-xchg-dest-launder" "xfn_aneg115@12: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-xadd-dest-launder" "xfn_aneg116@12: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-cmpxchg-dest-launder" "xfn_aneg117@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-gcd-xchg-read-never-written" "xfn_aneg118@9: read of a GC slot never written or left unscanned")
+    (cons "air-mir-neg-gcd-xchg-read-partial-uninit" "xfn_aneg119@11: read of a GC slot never written or left unscanned")
+    (cons "air-mir-neg-count-word-launder" "xfn_aneg120@9: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-uninit-gc-load-launder" "xfn_aneg121@11: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-uninit-gc-xchg-launder" "xfn_aneg122@12: R1 violation: raw/uninit value live in GC-root slot")))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
 (def xav-alist-str-get ((xs xai-str-pair-list) (k str))
@@ -6016,31 +6799,64 @@
          (values nil (str (at rg 4)))
          (values t (cat head " gcd_units=" (str (at rg 1)) "/" (str (at rg 2)) " " rest)))))))
 
-;; Collect the positive N-22 multi-value `return-val` AIR/M4b/AIR-O2 results from `rmap` and add to running totals.
-(def xav-collect-air-reg-n22 (rmap (af i64) (mf i64) (mi i64) verbose) !io
-  (let ((r1 (get rmap "air:reg_n22:air"))
-        (r2 (get rmap "air:reg_n22:m4b"))
-        (r3 (get rmap "air:reg_n22:o2")))
+;; Collect one positive AIR regression source's (`tag`: reg_n22, reg_r3) AIR/M4b/AIR-O2 results from `rmap` and add
+;; them to the running totals.
+(def xav-collect-air-reg (rmap (tag str) (af i64) (mf i64) (mi i64) verbose) !io
+  (let ((r1 (get rmap (cat "air:" tag ":air")))
+        (r2 (get rmap (cat "air:" tag ":m4b")))
+        (r3 (get rmap (cat "air:" tag ":o2"))))
     (cond
       ((or (null r1) (null (at r1 0)))
-       (values nil af mf mi (cat "reg_n22 (AIR): " (if (null r1) "missing worker result" (at r1 1)))))
+       (values nil af mf mi (cat tag " (AIR): " (if (null r1) "missing worker result" (at r1 1)))))
       ((or (null r2) (null (at r2 0)))
-       (values nil af mf mi (cat "reg_n22 (AIR m4b): " (if (null r2) "missing worker result" (at r2 1)))))
+       (values nil af mf mi (cat tag " (AIR m4b): " (if (null r2) "missing worker result" (at r2 1)))))
       ((or (null r3) (null (at r3 0)))
-       (values nil af mf mi (cat "reg_n22 (AIR -O2): " (if (null r3) "missing worker result" (at r3 1)))))
+       (values nil af mf mi (cat tag " (AIR -O2): " (if (null r3) "missing worker result" (at r3 1)))))
       (t
        (progn
          (if verbose
            (progn
-             (print (cat "  [OK] reg_n22 AIR: air_fns=" (str (at r1 2)) " mir_fns=" (str (at r1 3)) " mir_insts=" (str (at r1 4))))
-             (print (cat "  [OK] reg_n22 AIR m4b: air_fns=" (str (at r2 2)) " mir_fns=" (str (at r2 3)) " mir_insts=" (str (at r2 4))))
-             (print (cat "  [OK] reg_n22 AIR -O2: air_fns=" (str (at r3 2)) " mir_fns=" (str (at r3 3)) " mir_insts=" (str (at r3 4)))))
+             (print (cat "  [OK] " tag " AIR: air_fns=" (str (at r1 2)) " mir_fns=" (str (at r1 3)) " mir_insts=" (str (at r1 4))))
+             (print (cat "  [OK] " tag " AIR m4b: air_fns=" (str (at r2 2)) " mir_fns=" (str (at r2 3)) " mir_insts=" (str (at r2 4))))
+             (print (cat "  [OK] " tag " AIR -O2: air_fns=" (str (at r3 2)) " mir_fns=" (str (at r3 3)) " mir_insts=" (str (at r3 4)))))
            nil)
          (values t
            (fx+ af (fx+ (at r1 2) (fx+ (at r2 2) (at r3 2))))
            (fx+ mf (fx+ (at r1 3) (fx+ (at r2 3) (at r3 3))))
            (fx+ mi (fx+ (at r1 4) (fx+ (at r2 4) (at r3 4))))
            nil))))))
+
+;; Collect the reg_tailfall AIR / AIR-M4b results (conditional tail jcc to another function's entry) into the totals.
+(def xav-collect-air-reg-tailfall (rmap (af i64) (mf i64) (mi i64) verbose) !io
+  (let ((r1 (get rmap "air:reg_tailfall:air"))
+        (r2 (get rmap "air:reg_tailfall:m4b")))
+    (cond
+      ((or (null r1) (null (at r1 0)))
+       (values nil af mf mi (cat "reg_tailfall (AIR): " (if (null r1) "missing worker result" (at r1 1)))))
+      ((or (null r2) (null (at r2 0)))
+       (values nil af mf mi (cat "reg_tailfall (AIR m4b): " (if (null r2) "missing worker result" (at r2 1)))))
+      (t
+       (progn
+         (if verbose
+           (progn
+             (print (cat "  [OK] reg_tailfall AIR: air_fns=" (str (at r1 2)) " mir_fns=" (str (at r1 3)) " mir_insts=" (str (at r1 4))))
+             (print (cat "  [OK] reg_tailfall AIR m4b: air_fns=" (str (at r2 2)) " mir_fns=" (str (at r2 3)) " mir_insts=" (str (at r2 4)))))
+           nil)
+         (values t
+           (fx+ af (fx+ (at r1 2) (at r2 2)))
+           (fx+ mf (fx+ (at r1 3) (at r2 3)))
+           (fx+ mi (fx+ (at r1 4) (at r2 4)))
+           nil))))))
+
+;; Collect all positive AIR regression sources (reg_n22, reg_r3, reg_tailfall) into the running AIR totals.
+(def xav-collect-air-regs (rmap (af i64) (mf i64) (mi i64) verbose) !io
+  (bind (ok1 af1 mf1 mi1 err1) (xav-collect-air-reg rmap "reg_n22" af mf mi verbose)
+    (if (null ok1)
+      (values nil af1 mf1 mi1 err1)
+      (bind (ok2 af2 mf2 mi2 err2) (xav-collect-air-reg rmap "reg_r3" af1 mf1 mi1 verbose)
+        (if (null ok2)
+          (values nil af2 mf2 mi2 err2)
+          (xav-collect-air-reg-tailfall rmap af2 mf2 mi2 verbose))))))
 
 ;; Direct unit checks of the compiler's running GC slot count pass (xa-gcd-run): (name args expected), ARGS the
 ;; --args list (chunks ns base dnew dold nogc cold) and EXPECTED its printed (initmask plan count) result.
@@ -6098,11 +6914,13 @@
           (t (xav-run-gcd-units-rt-loop (cdr cases) comp (fx+ cnt 1) verbose
                (if verbose (cons (cat "  [OK] " name " -> " (xav-trim out)) logs-rev) logs-rev))))))))
 
-;; Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22 regression), the AIR fault-injection
-;; negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
+;; Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/tailfall regressions), the AIR
+;; fault-injection negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
 (def xav-run-self-test ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
   (let* ((rt-tbls (xav-make-rt-tables))
          (n22-lp (xav-write-n22-reg td))
+         (r3-lp (xav-write-r3-reg td))
+         (tf-lp (xav-write-tailfall-reg td))
          (all-jobs (list
                      (vec 'air "air:mini_alien:air" "bench/mini_alien.aln" "mini_alien_air" nil)
                      (vec 'air "air:mini_alien:m4b" "bench/mini_alien.aln" "mini_alien_m4b" t)
@@ -6119,6 +6937,11 @@
                      (vec 'air "air:reg_n22:air" n22-lp "reg_n22_air" nil)
                      (vec 'air "air:reg_n22:m4b" n22-lp "reg_n22_m4b" t)
                      (vec 'air-o2 "air:reg_n22:o2" n22-lp "reg_n22_air_o2")
+                     (vec 'air "air:reg_r3:air" r3-lp "reg_r3_air" nil)
+                     (vec 'air "air:reg_r3:m4b" r3-lp "reg_r3_m4b" t)
+                     (vec 'air-o2 "air:reg_r3:o2" r3-lp "reg_r3_air_o2")
+                     (vec 'air "air:reg_tailfall:air" tf-lp "reg_tailfall_air" nil)
+                     (vec 'air "air:reg_tailfall:m4b" tf-lp "reg_tailfall_m4b" t)
                      (vec 'air "air:funcall_mv:air" (xav-air-funcall-mv-path) "funcall_mv_air" nil)
                      (vec 'air "air:funcall_mv:m4b" (xav-air-funcall-mv-path) "funcall_mv_m4b" t)
                      (vec 'air-o2 "air:funcall_mv:o2" (xav-air-funcall-mv-path) "funcall_mv_air_o2")
@@ -6128,7 +6951,7 @@
     (bind (ok-ap0 af0 mf0 mi0 err-ap0) (xav-collect-air-o2 (xav-air-o2-self-test-targets) rmap 0 0 0 verbose)
       (if (null ok-ap0)
         (values nil (cat "AIR verification failed: " err-ap0))
-        (bind (ok-ap af mf mi err-ap) (xav-collect-air-reg-n22 rmap af0 mf0 mi0 verbose)
+        (bind (ok-ap af mf mi err-ap) (xav-collect-air-regs rmap af0 mf0 mi0 verbose)
           (if (null ok-ap)
             (values nil (cat "AIR verification failed: " err-ap))
             (let ((rn-air (get rmap "neg:air")))
@@ -6156,16 +6979,24 @@
 ;;; Section 11: CLI Argument Parser & Exported Entrypoint (xa-cli-main)
 ;;; ============================================================================
 
+;; The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
+;; the AIR regress jobs (reg_n22 air/m4b/-O2, reg_r3 air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, and gcd units.
+(def xav-self-test-usage () -> str
+  (cat "  --self-test         Run AIR/MIR (" (str (xav-list-len (xav-air-self-test-targets))) "x2+"
+       (str (xav-list-len (xav-air-o2-self-test-targets))) "xO2 + 8 regress + "
+       (str (xav-list-len (xav-air-negative-tests))) " neg), "
+       (str (xav-list-len (xav-gcd-unit-cases))) " gcd units & encoder cross-check"))
+
 ;; Print CLI usage and option descriptions for alien-ir-verify.
 (def xav-print-help () !io
   (progn
     (print "Alien Pure Native AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker")
     (print "")
     (print "Usage: alien-ir-verify [options]")
-    (print "  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 + x86-64 MIR CFG/R1-R4 (AIR, AIR m4b, AIR -O2)")
+    (print "  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2")
     (print "  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
     (print "  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
-    (print "  --self-test         Run AIR/MIR (5x2+4xO2 + negative faults), xa-gcd-run units & encoder cross-check")
+    (print (xav-self-test-usage))
     (print "  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
     (print "  --compiler <path>   Compiler binary (default: next to this executable)")
     (print "  --verbose, -v       Print per-target verification details")

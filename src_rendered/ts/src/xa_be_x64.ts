@@ -11178,15 +11178,20 @@ export function xaBeX64EmitSwitchArms(srcBid: unknown, opScrut: unknown, scrutVa
   }
 }
 
-/** Collect target block ids of a switch's arms + default (resolved through bjoin-m) into a set map. */
-export function xaBeX64JtblCollectArms(arms: unknown, bmap: unknown, bjoinM: unknown, acc: unknown): unknown {
+/**
+ * Collect the block ids a switch's arms reach directly (resolved through bjoin-m): the first arm per key whose edge
+ * needs no constant or move copies, matching xa-be-x64-jtbl-prep-arms; returns (cons seen-keys target-set).
+ */
+export function xaBeX64JtblCollectArms(arms: unknown, bmap: unknown, bjoinM: unknown, airFn: unknown, ctx0: unknown, seen: unknown, acc: unknown): unknown {
   if ((arms === null)) {
-    return acc;
+    return cons(seen, acc);
   } else {
+    const key = xaAirVOpArg1(head(arms));
     const bref0 = xaAirVOpArg2(head(arms));
     const bref = ((bjoinM === null) ? bref0 : xaBeX64ResolveBref(bref0, bjoinM, 6n));
     const bid = bmap.get(xaAirVOpArg1(bref));
-    return xaBeX64JtblCollectArms(tail(arms), bmap, bjoinM, (((bid === null) || acc.has(bid)) ? acc : mapPut(acc, bid, true)));
+    const directP = (al_bool((!seen.has(key))) && al_bool((!(al_truthy(xaBeX64BrefHasCopiesP(bref, airFn, ctx0))))));
+    return xaBeX64JtblCollectArms(tail(arms), bmap, bjoinM, airFn, ctx0, mapPut(seen, key, true), (((!al_truthy(directP)) || (bid === null) || acc.has(bid)) ? acc : mapPut(acc, bid, true)));
   }
 }
 
@@ -11206,12 +11211,15 @@ export function xaBeX64AllocJtblBlkLblsLoop(bids: unknown, lblM: unknown, cmod: 
   }
 }
 
-/** Scan all blocks of `air-fn` for dense switch jump-table target blocks and allocate their global string labels. */
-export function xaBeX64ScanJtblTargets(blks: unknown, i: unknown, n: unknown, valtbl: unknown, bmap: unknown, bjoinM: unknown, acc: unknown): unknown {
-  if ((i >= n)) {
+/**
+ * Scan emitted blocks of `air-fn` for the blocks dense switch jump tables reference directly in .data (copy-free arms
+ * and copy-free defaults of gapped tables only, so no alias is emitted unreferenced).
+ */
+export function xaBeX64ScanJtblTargets(ord: unknown, blks: unknown, valtbl: unknown, bmap: unknown, bjoinM: unknown, airFn: unknown, ctx0: unknown, acc: unknown): unknown {
+  if ((ord === null)) {
     return acc;
   } else {
-    const blk = xaAirVBlkAt(blks, i);
+    const blk = xaAirVBlkAt(blks, head(ord));
     const tm = xaAirBlkTerm(blk);
     if (((!(tm === null)) &&
       al_truthy((() => {
@@ -11220,25 +11228,38 @@ export function xaBeX64ScanJtblTargets(blks: unknown, i: unknown, n: unknown, va
       })()))) {
       const jinfo = xaBeX64SwitchJtblInfo(xaAirTermArgs(tm), valtbl);
       if ((jinfo === null)) {
-        return xaBeX64ScanJtblTargets(blks, al_wrap((i + 1n)), n, valtbl, bmap, bjoinM, acc);
+        return xaBeX64ScanJtblTargets(tail(ord), blks, valtbl, bmap, bjoinM, airFn, ctx0, acc);
       } else {
-        const acc1 = xaBeX64JtblCollectArms(nth(4n, jinfo), bmap, bjoinM, acc);
+        const ar = xaBeX64JtblCollectArms(nth(4n, jinfo), bmap, bjoinM, airFn, ctx0, new Map(), acc);
+        const seen = head(ar);
+        const acc1 = tail(ar);
+        const hasGap = al_bool((al_len(seen) < nth(3n, jinfo)));
         const dbref0 = nth(5n, jinfo);
         const dbref = ((bjoinM === null) ? dbref0 : xaBeX64ResolveBref(dbref0, bjoinM, 6n));
         const dbid = bmap.get(xaAirVOpArg1(dbref));
-        const acc2 = (((dbid === null) || acc1.has(dbid)) ? acc1 : mapPut(acc1, dbid, true));
-        return xaBeX64ScanJtblTargets(blks, al_wrap((i + 1n)), n, valtbl, bmap, bjoinM, acc2);
+        const acc2 = (
+          ((!al_truthy(hasGap)) ||
+            (dbid === null) ||
+            acc1.has(dbid) ||
+            al_truthy(xaBeX64BrefHasCopiesP(dbref, airFn, ctx0)))
+            ? acc1
+            : mapPut(acc1, dbid, true)
+        );
+        return xaBeX64ScanJtblTargets(tail(ord), blks, valtbl, bmap, bjoinM, airFn, ctx0, acc2);
       }
     } else {
-      return xaBeX64ScanJtblTargets(blks, al_wrap((i + 1n)), n, valtbl, bmap, bjoinM, acc);
+      return xaBeX64ScanJtblTargets(tail(ord), blks, valtbl, bmap, bjoinM, airFn, ctx0, acc);
     }
   }
 }
 
-/** Allocate global `xjta_b_*` entry alias labels for every block targeted by a dense jump-table switch. */
-export function xaBeX64AllocJtblBlkLbls(airFn: unknown, bmap: unknown, bjoinM: unknown, cmod: unknown): unknown {
+/**
+ * Allocate global `xjta_b_*` entry alias labels for exactly the blocks a dense jump table references directly in .data.
+ * `ctx0` is the emission context without its alias map, enough to compute edge copies.
+ */
+export function xaBeX64AllocJtblBlkLbls(airFn: unknown, emitOrd: unknown, bmap: unknown, bjoinM: unknown, ctx0: unknown, cmod: unknown): unknown {
   const blks = xaAirFnBlocks(airFn);
-  const tset = xaBeX64ScanJtblTargets(blks, 0n, xaAirVNblks(blks), xaAirFnValtbl(airFn), bmap, bjoinM, new Map());
+  const tset = xaBeX64ScanJtblTargets(emitOrd, blks, xaAirFnValtbl(airFn), bmap, bjoinM, airFn, ctx0, new Map());
   if ((al_len(tset) === 0n)) {
     return cons(null, cmod);
   } else {
@@ -11331,7 +11352,6 @@ export function xaBeX64EmitSwitchJtbl(srcBid: unknown, info: unknown, nextBid: u
   const defLbl = blkLblMap.get(defBid);
   const defJbl = (((al_len(ctx) > 12n) && (!(al_at(ctx, 12n) === null))) ? (al_at(ctx, 12n)).get(defBid) : null);
   const defHasEc = xaBeX64BrefHasCopiesP(defBref, airFn, ctx);
-  const directDefP = (al_bool((!al_truthy(defHasEc))) && al_bool((!(defJbl === null))));
   const sg = (
     al_eq(xaAirVOpTag(opScrut), sym("var"))
       ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opScrut), locMap, vmap, fr))
@@ -11346,13 +11366,19 @@ export function xaBeX64EmitSwitchJtbl(srcBid: unknown, info: unknown, nextBid: u
   );
   const dlR = (al_truthy(directRegP) ? cons(null, st) : xaBeX64NewLbl(".Lswdr_", st));
   const defEntry = head(dlR);
-  const dtR = (al_truthy(directDefP) ? cons(defJbl, tail(dlR)) : xaBeX64NewDataLbl("xjtd_", tail(dlR)));
-  const defTarget = head(dtR);
-  const pr = xaBeX64JtblPrepArms(srcBid, arms, new Map(), null, airFn, ctx, tail(dtR));
+  const pr = xaBeX64JtblPrepArms(srcBid, arms, new Map(), null, airFn, ctx, tail(dlR));
   const kmap = nth(0n, pr);
   const tramps = nth(1n, pr);
   const st1 = nth(2n, pr);
-  const jlp = xaBeX64NewDataLbl("xjtbl_", st1);
+  const hasGap = al_bool((al_len(kmap) < span));
+  const directDefP = (
+    al_truthy(hasGap)
+      ? (al_bool((!al_truthy(defHasEc))) && al_bool((!(defJbl === null))))
+      : al_bool((!al_truthy(defHasEc)))
+  );
+  const dtR = (al_truthy(directDefP) ? cons((al_truthy(hasGap) ? defJbl : defLbl), st1) : (al_truthy(hasGap) ? xaBeX64NewDataLbl("xjtd_", st1) : xaBeX64NewLbl(".Lswd_", st1)));
+  const defTarget = head(dtR);
+  const jlp = xaBeX64NewDataLbl("xjtbl_", tail(dtR));
   const jtblLbl = head(jlp);
   const st2 = tail(jlp);
   const cm1 = (() => {
@@ -21105,7 +21131,11 @@ export function xaBeX64EmitFnBodySv(airLFn: unknown, raRes: unknown, locMap: unk
       ? tail(xaBeX64FnHasJtblOrFpP(blks, 0n, xaAirVNblks(blks), null, null))
       : al_bool((!((fscanFl & 4n) === 0n)))
   );
-  const jblRes = (al_truthy(hasSw) ? xaBeX64AllocJtblBlkLbls(airLFn, bmap, bjoinM, cmod1) : cons(null, cmod1));
+  const jblRes = (
+    al_truthy(hasSw)
+      ? xaBeX64AllocJtblBlkLbls(airLFn, emitOrd, bmap, bjoinM, [fnLblMap, dataMap, locMap, vmap, fr, raRes, blkLblMap, bmap, useCntM, bjoinM, null, null, null], cmod1)
+      : cons(null, cmod1)
+  );
   const jtblBlkM = head(jblRes);
   const cmod2 = tail(jblRes);
   const layout = xaAirOptLoopLayout(emitOrd, blks, bmap, null, null);

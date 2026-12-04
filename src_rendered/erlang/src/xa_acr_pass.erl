@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 63 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 66 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_acr_audit_and_rewrite_mod/4, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
+-export([xa_acr_audit_and_rewrite_mod/4, xa_acr_extract_jtbls/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
 %% Return t iff string s begins with prefix pfx.
 % local
@@ -1157,7 +1157,7 @@ xa_acr_cfg_step_jtbl(Op, Ins, Jst) ->
         true -> R = al_nth(1, Ins),
         Lbl = al_nth(2, Ins),
         case al_truthy(xa_acr_p_starts_with_p(Lbl, "xjtbl_")) of
-            true -> al_cons(lea, R);
+            true -> [lea, R, Lbl];
             false -> nil
         end;
         false -> case (Op =:= 44) of
@@ -1165,9 +1165,9 @@ xa_acr_cfg_step_jtbl(Op, Ins, Jst) ->
             Base = al_nth(2, Ins),
             case ((is_list(Jst) andalso Jst =/= []) andalso
                 (al_car(Jst) =:= lea) andalso
-                (al_cdr(Jst) =:= Dst) andalso
-                (al_cdr(Jst) =:= Base)) of
-                true -> al_cons(loaded, Dst);
+                (al_nth(1, Jst) =:= Dst) andalso
+                (al_nth(1, Jst) =:= Base)) of
+                true -> [loaded, Dst, al_nth(2, Jst)];
                 false -> nil
             end;
             false -> case (Op =:= 2) of
@@ -1176,7 +1176,7 @@ xa_acr_cfg_step_jtbl(Op, Ins, Jst) ->
                 case ((is_list(Jst) andalso Jst =/= []) andalso
                     (al_car(Jst) =:= loaded) andalso
                     (Base_1 =:= 5) andalso
-                    (not (al_cdr(Jst) =:= Dst_1))) of
+                    (not (al_nth(1, Jst) =:= Dst_1))) of
                     true -> Jst;
                     false -> nil
                 end;
@@ -1253,7 +1253,9 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc) ->
                                     xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_5, RawAcc));
                                     false -> case (Op =:= 60) of
                                         true -> R = al_nth(1, Ins),
-                                        IsJtbl = ((is_list(Jst) andalso Jst =/= []) andalso (al_cdr(Jst) =:= R)),
+                                        IsJtbl = ((is_list(Jst) andalso Jst =/= []) andalso
+                                            (al_car(Jst) =:= loaded) andalso
+                                            (al_nth(1, Jst) =:= R)),
                                         Blk_6 = xa_acr_cfg_mk_raw(
                                             Bid,
                                             al_wrap((Icnt + 1)),
@@ -1262,7 +1264,10 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc) ->
                                                 true -> jtbl;
                                                 false -> 'jmp-r'
                                             end,
-                                            R,
+                                            case al_truthy(IsJtbl) of
+                                                true -> al_nth(2, Jst);
+                                                false -> R
+                                            end,
                                             nil,
                                             LblsRev
                                         ),
@@ -1338,9 +1343,52 @@ xa_acr_cfg_add_succ(Dst, Succs) ->
         false -> al_cons(Dst, Succs)
     end.
 
+%% Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each xjtbl_* label
+%% to its list of target label strings for exact post-RA x86-64 jump-table CFG verification.
+xa_acr_extract_jtbls(Cur, StopTail, Tgts, Acc) ->
+    case ((Cur =:= nil orelse Cur =:= []) orelse (Cur =:= StopTail)) of
+        true -> Acc;
+        false ->
+            It = al_car(Cur),
+            Op = case ((is_list(It) andalso It =/= []) andalso is_number(al_car(It))) of
+                true -> al_car(It);
+                false -> -1
+            end,
+            case ((Op =:= 47) andalso al_pairp(al_cdr(It)) andalso is_list(al_nth(1, It))) of
+                true -> xa_acr_extract_jtbls(al_cdr(Cur), StopTail, al_cons(al_nth(1, It), Tgts), Acc);
+                false -> case ((Op =:= 0) andalso
+                    al_pairp(al_cdr(It)) andalso
+                    is_list(al_nth(1, It)) andalso
+                    al_truthy(xa_acr_p_starts_with_p(al_nth(1, It), "xjtbl_"))) of
+                    true -> xa_acr_extract_jtbls(al_cdr(Cur), StopTail, nil, xa_sb_put(al_nth(1, It), Tgts, Acc));
+                    false -> xa_acr_extract_jtbls(al_cdr(Cur), StopTail, nil, Acc)
+                end
+            end
+    end.
+
+%% Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets.
+% local
+xa_acr_cfg_resolve_jtbl_tgts(Tgts, LblMap, FnName, Tlbl, Acc) ->
+    case (Tgts =:= nil orelse Tgts =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Hit = xa_sb_get(al_car(Tgts), LblMap),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> error(xa_cat4("acr-cfg: jump table ", Tlbl, " references unknown label in ", FnName));
+                false ->
+                    xa_acr_cfg_resolve_jtbl_tgts(
+                        al_cdr(Tgts),
+                        LblMap,
+                        FnName,
+                        Tlbl,
+                        xa_acr_cfg_add_succ(al_cdr(Hit), Acc)
+                    )
+            end
+    end.
+
 %% Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
 % local
-xa_acr_cfg_resolve(RawVec, I, Nb, LblMap, FnName, IcAcc, ScAcc, ExAcc) ->
+xa_acr_cfg_resolve(RawVec, I, Nb, LblMap, JtblMap, FnName, IcAcc, ScAcc, ExAcc) ->
     case (I >= Nb) of
         true ->
             [
@@ -1372,14 +1420,28 @@ xa_acr_cfg_resolve(RawVec, I, Nb, LblMap, FnName, IcAcc, ScAcc, ExAcc) ->
                         end
                     end;
                     false -> case (Tkind =:= jtbl) of
-                        true -> Loc = xa_acr_cfg_scan_local_jtbl(RawVec, NextBid, Nb, nil),
-                        Tgts = case (not (Loc =:= nil orelse Loc =:= [])) of
-                            true -> Loc;
-                            false -> xa_acr_cfg_all_jtbl_targets(RawVec, 0, Nb, nil)
+                        true -> Jhit = case (JtblMap =:= nil orelse JtblMap =:= []) of
+                            true -> nil;
+                            false -> xa_sb_get(Targ, JtblMap)
                         end,
-                        case (Tgts =:= nil orelse Tgts =:= []) of
-                            true -> error(("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " ++ FnName));
-                            false -> [Tgts]
+                        case (not (Jhit =:= nil orelse Jhit =:= [])) of
+                            true -> Tgts = xa_acr_cfg_resolve_jtbl_tgts(al_cdr(Jhit), LblMap, FnName, al_str(Targ), nil),
+                            case (Tgts =:= nil orelse Tgts =:= []) of
+                                true -> error(("acr-cfg: empty jump table " ++ (al_str(Targ) ++ (" in " ++ FnName))));
+                                false -> [Tgts]
+                            end;
+                            false -> case (not (JtblMap =:= nil orelse JtblMap =:= [])) of
+                                true -> error(xa_cat4("acr-cfg: jump table ", al_str(Targ), " missing from .data metadata in ", FnName));
+                                false -> Loc = xa_acr_cfg_scan_local_jtbl(RawVec, NextBid, Nb, nil),
+                                Tgts_1 = case (not (Loc =:= nil orelse Loc =:= [])) of
+                                    true -> Loc;
+                                    false -> xa_acr_cfg_all_jtbl_targets(RawVec, 0, Nb, nil)
+                                end,
+                                case (Tgts_1 =:= nil orelse Tgts_1 =:= []) of
+                                    true -> error(("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " ++ FnName));
+                                    false -> [Tgts_1]
+                                end
+                            end
                         end;
                         false -> case (Tkind =:= 'jmp-r') of
                             true -> al_cons(nil, ("jmp-r:" ++ al_str(Targ)));
@@ -1393,6 +1455,7 @@ xa_acr_cfg_resolve(RawVec, I, Nb, LblMap, FnName, IcAcc, ScAcc, ExAcc) ->
                 al_wrap((I + 1)),
                 Nb,
                 LblMap,
+                JtblMap,
                 FnName,
                 al_cons(Icnt, IcAcc),
                 al_cons(al_car(Res), ScAcc),
@@ -1559,9 +1622,9 @@ xa_acr_cfg_longest_path(Rtopo, IcntV, SuccsV, Dp, Best) ->
             xa_acr_cfg_longest_path(al_cdr(Rtopo), IcntV, SuccsV, xa_sb_put(U, Du, Dp), Nbest)
     end.
 
-%% Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
-%% external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
-xa_acr_verify_post_ra_cfg(FnName, IrList) ->
+%% Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
+%% poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+xa_acr_verify_post_ra_cfg_opts(FnName, IrList, JtblMap) ->
     Insts = xa_norm_insts(IrList),
     case (Insts =:= nil orelse Insts =:= []) of
         true -> error(("acr-cfg: empty IR for " ++ FnName));
@@ -1574,7 +1637,7 @@ xa_acr_verify_post_ra_cfg(FnName, IrList) ->
             case (Nb =< 0) of
                 true -> error(("acr-cfg: no machine blocks for " ++ FnName));
                 false ->
-                    Rr = xa_acr_cfg_resolve(RawVec, 0, Nb, LblMap, FnName, nil, nil, nil),
+                    Rr = xa_acr_cfg_resolve(RawVec, 0, Nb, LblMap, JtblMap, FnName, nil, nil, nil),
                     IcntV = al_nth(0, Rr),
                     SuccsV = al_nth(1, Rr),
                     ExtV = al_nth(2, Rr),
@@ -1590,6 +1653,10 @@ xa_acr_verify_post_ra_cfg(FnName, IrList) ->
                     end
             end
     end.
+
+%% Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
+xa_acr_verify_post_ra_cfg(FnName, IrList) ->
+    xa_acr_verify_post_ra_cfg_opts(FnName, IrList, nil).
 
 %% Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests.
 % local
@@ -1686,13 +1753,15 @@ xa_acr_st_compile_and_verify(Fns, FnLblMap, DataMap, Cmod, Cnt, MaxNp) ->
         false ->
             Fn = al_car(Fns),
             Fname = xa_air_fn_name(Fn),
+            OldData = xa_cmod_xcmdata(Cmod),
             Cr = xa_be_x64_compile_fn(Fn, FnLblMap, DataMap, Cmod, nil),
             case al_truthy(xa_air_err_p(Cr)) of
                 true -> error(xa_cat4("acr-pass-selftest: x64 compile failed for ", Fname, ": ", al_cdr(Cr)));
                 false ->
                     Ir = al_nth(0, al_cdr(Cr)),
                     Ncmod = al_nth(1, al_cdr(Cr)),
-                    Vr = xa_acr_verify_post_ra_cfg(Fname, Ir),
+                    JtblMap = xa_acr_extract_jtbls(xa_cmod_xcmdata(Ncmod), OldData, nil, #{}),
+                    Vr = xa_acr_verify_post_ra_cfg_opts(Fname, Ir, JtblMap),
                     case (al_null(al_car(Vr)) orelse (al_cdr(Vr) =< 0)) of
                         true -> error(("acr-pass-selftest: bad CFG verifier result for " ++ Fname));
                         false ->

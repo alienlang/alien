@@ -10999,15 +10999,22 @@ pub fn xa_be_x64_emit_switch_arms(src_bid: Val, op_scrut: Val, scrut_val_p: Val,
     }
 }
 
-/// Collect target block ids of a switch's arms + default (resolved through bjoin-m) into a set map.
-pub fn xa_be_x64_jtbl_collect_arms(arms: Val, bmap: Val, bjoin_m: Val, acc: Val) -> Val {
+/// Collect the block ids a switch's arms reach directly (resolved through bjoin-m): the first arm per key whose edge
+/// needs no constant or move copies, matching xa-be-x64-jtbl-prep-arms; returns (cons seen-keys target-set).
+pub fn xa_be_x64_jtbl_collect_arms(arms: Val, bmap: Val, bjoin_m: Val, air_fn: Val, ctx0: Val, seen: Val, acc: Val) -> Val {
     if arms.is_none() {
-        acc
+        cons(seen, acc)
     } else {
+        let key = xa_air_v_op_arg1(head(arms));
         let bref0 = xa_air_v_op_arg2(head(arms));
         let bref = (if bjoin_m.is_none() { bref0 } else { xa_be_x64_resolve_bref(bref0, bjoin_m, 6) });
         let bid = bmap.get(xa_air_v_op_arg1(bref));
-        xa_be_x64_jtbl_collect_arms(tail(arms), bmap, bjoin_m, (if (bid.is_none() || acc.contains_key(bid)) { acc } else { map_put(acc, bid, true) }))
+        let direct_p = ((!seen.contains_key(key)) && (!(al_truthy(xa_be_x64_bref_has_copies_p(bref, air_fn, ctx0)))));
+        xa_be_x64_jtbl_collect_arms(tail(arms), bmap, bjoin_m, air_fn, ctx0, map_put(seen, key, true), if ((!al_truthy(direct_p)) || bid.is_none() || acc.contains_key(bid)) {
+            acc
+        } else {
+            map_put(acc, bid, true)
+        })
     }
 }
 
@@ -11025,12 +11032,13 @@ pub fn xa_be_x64_alloc_jtbl_blk_lbls_loop(bids: Val, lbl_m: Val, cmod: Val) -> V
     }
 }
 
-/// Scan all blocks of `air-fn` for dense switch jump-table target blocks and allocate their global string labels.
-pub fn xa_be_x64_scan_jtbl_targets(blks: Val, i: Val, n: Val, valtbl: Val, bmap: Val, bjoin_m: Val, acc: Val) -> Val {
-    if (i >= n) {
+/// Scan emitted blocks of `air-fn` for the blocks dense switch jump tables reference directly in .data (copy-free arms
+/// and copy-free defaults of gapped tables only, so no alias is emitted unreferenced).
+pub fn xa_be_x64_scan_jtbl_targets(ord: Val, blks: Val, valtbl: Val, bmap: Val, bjoin_m: Val, air_fn: Val, ctx0: Val, acc: Val) -> Val {
+    if ord.is_none() {
         acc
     } else {
-        let blk = xa_air_v_blk_at(blks, i);
+        let blk = xa_air_v_blk_at(blks, head(ord));
         let tm = xa_air_blk_term(blk);
         if ((!tm.is_none()) &&
             al_truthy({
@@ -11039,25 +11047,36 @@ pub fn xa_be_x64_scan_jtbl_targets(blks: Val, i: Val, n: Val, valtbl: Val, bmap:
             })) {
             let jinfo = xa_be_x64_switch_jtbl_info(xa_air_term_args(tm), valtbl);
             if jinfo.is_none() {
-                xa_be_x64_scan_jtbl_targets(blks, al_wrap((i + 1)), n, valtbl, bmap, bjoin_m, acc)
+                xa_be_x64_scan_jtbl_targets(tail(ord), blks, valtbl, bmap, bjoin_m, air_fn, ctx0, acc)
             } else {
-                let acc1 = xa_be_x64_jtbl_collect_arms(nth(4, jinfo), bmap, bjoin_m, acc);
+                let ar = xa_be_x64_jtbl_collect_arms(nth(4, jinfo), bmap, bjoin_m, air_fn, ctx0, HashMap::new(), acc);
+                let seen = head(ar);
+                let acc1 = tail(ar);
+                let has_gap = (seen.len() < nth(3, jinfo));
                 let dbref0 = nth(5, jinfo);
                 let dbref = (if bjoin_m.is_none() { dbref0 } else { xa_be_x64_resolve_bref(dbref0, bjoin_m, 6) });
                 let dbid = bmap.get(xa_air_v_op_arg1(dbref));
-                let acc2 = (if (dbid.is_none() || acc1.contains_key(dbid)) { acc1 } else { map_put(acc1, dbid, true) });
-                xa_be_x64_scan_jtbl_targets(blks, al_wrap((i + 1)), n, valtbl, bmap, bjoin_m, acc2)
+                let acc2 = if ((!al_truthy(has_gap)) ||
+                        dbid.is_none() ||
+                        acc1.contains_key(dbid) ||
+                        al_truthy(xa_be_x64_bref_has_copies_p(dbref, air_fn, ctx0))) {
+                    acc1
+                } else {
+                    map_put(acc1, dbid, true)
+                };
+                xa_be_x64_scan_jtbl_targets(tail(ord), blks, valtbl, bmap, bjoin_m, air_fn, ctx0, acc2)
             }
         } else {
-            xa_be_x64_scan_jtbl_targets(blks, al_wrap((i + 1)), n, valtbl, bmap, bjoin_m, acc)
+            xa_be_x64_scan_jtbl_targets(tail(ord), blks, valtbl, bmap, bjoin_m, air_fn, ctx0, acc)
         }
     }
 }
 
-/// Allocate global `xjta_b_*` entry alias labels for every block targeted by a dense jump-table switch.
-pub fn xa_be_x64_alloc_jtbl_blk_lbls(air_fn: Val, bmap: Val, bjoin_m: Val, cmod: Val) -> Val {
+/// Allocate global `xjta_b_*` entry alias labels for exactly the blocks a dense jump table references directly in .data.
+/// `ctx0` is the emission context without its alias map, enough to compute edge copies.
+pub fn xa_be_x64_alloc_jtbl_blk_lbls(air_fn: Val, emit_ord: Val, bmap: Val, bjoin_m: Val, ctx0: Val, cmod: Val) -> Val {
     let blks = xa_air_fn_blocks(air_fn);
-    let tset = xa_be_x64_scan_jtbl_targets(blks, 0, xa_air_v_nblks(blks), xa_air_fn_valtbl(air_fn), bmap, bjoin_m, HashMap::new());
+    let tset = xa_be_x64_scan_jtbl_targets(emit_ord, blks, xa_air_fn_valtbl(air_fn), bmap, bjoin_m, air_fn, ctx0, HashMap::new());
     if (tset.len() == 0) {
         cons(None, cmod)
     } else {
@@ -11154,7 +11173,6 @@ pub fn xa_be_x64_emit_switch_jtbl(src_bid: Val, info: Val, next_bid: Val, air_fn
         None
     };
     let def_has_ec = xa_be_x64_bref_has_copies_p(def_bref, air_fn, ctx);
-    let direct_def_p = ((!al_truthy(def_has_ec)) && (!def_jbl.is_none()));
     let sg = if al_eq(xa_air_v_op_tag(op_scrut), sym("var")) {
         xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(op_scrut), loc_map, vmap, fr))
     } else {
@@ -11166,17 +11184,19 @@ pub fn xa_be_x64_emit_switch_jtbl(src_bid: Val, info: Val, next_bid: Val, air_fn
     );
     let dl_r = (if al_truthy(direct_reg_p) { cons(None, st) } else { xa_be_x64_new_lbl(".Lswdr_", st) });
     let def_entry = head(dl_r);
-    let dt_r = if al_truthy(direct_def_p) {
-        cons(def_jbl, tail(dl_r))
-    } else {
-        xa_be_x64_new_data_lbl("xjtd_", tail(dl_r))
-    };
-    let def_target = head(dt_r);
-    let pr = xa_be_x64_jtbl_prep_arms(src_bid, arms, HashMap::new(), None, air_fn, ctx, tail(dt_r));
+    let pr = xa_be_x64_jtbl_prep_arms(src_bid, arms, HashMap::new(), None, air_fn, ctx, tail(dl_r));
     let kmap = nth(0, pr);
     let tramps = nth(1, pr);
     let st1 = nth(2, pr);
-    let jlp = xa_be_x64_new_data_lbl("xjtbl_", st1);
+    let has_gap = (kmap.len() < span);
+    let direct_def_p = if al_truthy(has_gap) {
+        ((!al_truthy(def_has_ec)) && (!def_jbl.is_none()))
+    } else {
+        (!al_truthy(def_has_ec))
+    };
+    let dt_r = (if al_truthy(direct_def_p) { cons((if al_truthy(has_gap) { def_jbl } else { def_lbl }), st1) } else { (if al_truthy(has_gap) { xa_be_x64_new_data_lbl("xjtd_", st1) } else { xa_be_x64_new_lbl(".Lswd_", st1) }) });
+    let def_target = head(dt_r);
+    let jlp = xa_be_x64_new_data_lbl("xjtbl_", tail(dt_r));
     let jtbl_lbl = head(jlp);
     let st2 = tail(jlp);
     let cm1 = {
@@ -19322,7 +19342,21 @@ pub fn xa_be_x64_emit_fn_body_sv(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap:
         (!((fscan_fl & 4) == 0))
     };
     let jbl_res = if al_truthy(has_sw) {
-        xa_be_x64_alloc_jtbl_blk_lbls(air_l_fn, bmap, bjoin_m, cmod1)
+        xa_be_x64_alloc_jtbl_blk_lbls(air_l_fn, emit_ord, bmap, bjoin_m, vec![
+            fn_lbl_map,
+            data_map,
+            loc_map,
+            vmap,
+            fr,
+            ra_res,
+            blk_lbl_map,
+            bmap,
+            use_cnt_m,
+            bjoin_m,
+            None,
+            None,
+            None
+        ], cmod1)
     } else {
         cons(None, cmod1)
     };

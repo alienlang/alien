@@ -842,11 +842,16 @@
            (eq (car v) 'xaire-b1)
            (eq (car v) 'xaire-vec))))
 
+;; Wraps a closure thunk as an interpreter future value for `rt_b_future`/`rt_b_force`.
+(def xaire-mk-fut (clo)
+  (list 'xaire-fut clo))
+
 ;; Recognizes interpreter-internal boxed wrapper records that must not be treated as user cons pairs.
 (def xaire-special-val-p ((v any)) -> bool
   (and (pairp v)
        (or (eq (car v) 'xaire-href)
            (eq (car v) 'xaire-clo)
+           (eq (car v) 'xaire-fut)
            (eq (car v) 'xaire-struct)
            (eq (car v) 'xaire-aobj)
            (eq (car v) 'xaire-hamt-fallback))))
@@ -927,6 +932,8 @@
           ((xaire-raw-p dv) (xaire-check-no-dead-wl rem dead-gens agen))
           ((xaire-tag-head-p dv 'xaire-clo)
            (xaire-check-no-dead-wl (xaire-push-all-wl (nth 2 dv) rem) dead-gens agen))
+          ((xaire-tag-head-p dv 'xaire-fut)
+           (xaire-check-no-dead-wl (cons (nth 1 dv) rem) dead-gens agen))
           ((xaire-tag-head-p dv 'xaire-struct)
            (xaire-check-no-dead-wl (xaire-push-all-wl (nth 2 dv) rem) dead-gens agen))
           ((pairp dv)
@@ -1387,6 +1394,10 @@
                (if (eq dx dy) (xaire-deep-equal-wl rem dead-gens mem) (values t nil)))
               ((or (xaire-tag-head-p dx 'xaire-clo) (xaire-tag-head-p dy 'xaire-clo))
                (values t nil))
+              ((and (xaire-tag-head-p dx 'xaire-fut) (xaire-tag-head-p dy 'xaire-fut))
+               (if (eq dx dy) (xaire-deep-equal-wl rem dead-gens mem) (values t nil)))
+              ((or (xaire-tag-head-p dx 'xaire-fut) (xaire-tag-head-p dy 'xaire-fut))
+               (values t nil))
               ((and (xaire-tag-head-p dx 'xaire-href) (xaire-tag-head-p dy 'xaire-href))
                (cond
                  ((and (= (nth 1 dx) (nth 1 dy)) (= (nth 2 dx) (nth 2 dy)))
@@ -1554,6 +1565,8 @@
            (if (null todo)
              (xaire-evac-finish (xaire-mk-clo (nth 2 fr) (reverse done)) rem dead-gens outer-gen evst)
              (xaire-evac-push (car todo) (cons (list 'ev-clo (nth 1 fr) (nth 2 fr) done (cdr todo)) rem) dead-gens outer-gen evst))))
+        ((eq tag 'ev-fut)
+         (xaire-evac-finish (xaire-mk-fut val) rem dead-gens outer-gen evst))
         ((eq tag 'ev-map-k)
          (let ((cur-pair (nth 1 fr)))
            (xaire-evac-push (cdr cur-pair) (cons (list 'ev-map-v val (nth 2 fr) (nth 3 fr)) rem) dead-gens outer-gen evst)))
@@ -1611,6 +1624,8 @@
        (if (null caps)
          (xaire-evac-finish v stk dead-gens outer-gen evst)
          (xaire-evac-push (car caps) (cons (list 'ev-clo 0 (nth 1 v) nil (cdr caps)) stk) dead-gens outer-gen evst))))
+    ((xaire-tag-head-p v 'xaire-fut)
+     (xaire-evac-push (nth 1 v) (cons (list 'ev-fut) stk) dead-gens outer-gen evst))
     ((xaire-tag-head-p v 'xaire-struct)
      (let ((fs (nth 2 v)))
        (if (null fs)
@@ -1707,6 +1722,8 @@
            (cons (cat "#<href 0x" (cat (xaire-to-hex (+ (nth 1 item) (nth 2 item))) ">")) out)))
         ((xaire-tag-head-p item 'xaire-clo)
          (xaire-fmt-loop rem (cons (cat "#<closure " (cat (nth 1 item) ">")) out)))
+        ((xaire-tag-head-p item 'xaire-fut)
+         (xaire-fmt-loop rem (cons "#<future>" out)))
         ((xaire-tag-head-p item 'xaire-hamt-fallback)
          (xaire-fmt-loop rem (cons "#<hamt-fallback>" out)))
         ((xaire-tag-head-p item 'xaire-struct)
@@ -1881,6 +1898,7 @@
           ((stringp dv) 2)
           ((symbolp dv) 3)
           ((xaire-tag-head-p dv 'xaire-clo) 4)
+          ((xaire-tag-head-p dv 'xaire-fut) 5)
           ((xaire-tag-head-p dv 'xaire-struct) 5)
           ((xaire-tag-head-p dv 'xaire-hamt-fallback) 5)
           ((pairp dv) 1)
@@ -1964,7 +1982,7 @@
            ((equal kname "raw-i64-struct")
             (and (xaire-tag-head-p dv 'xaire-struct) (equal (nth 1 dv) "raw-i64-struct")))
            ((equal kname "map") (mapp dv))
-           ((equal kname "future") (futurep dv))
+           ((equal kname "future") (or (futurep dv) (xaire-tag-head-p dv 'xaire-fut)))
            ((equal kname "i32-vec") (i32-vecp dv))
            ((equal kname "slice") (slicep dv))
            ((equal kname "f64") (f64p dv))
@@ -4300,6 +4318,11 @@
             (if (null okc)
               (values nil err nil)
               (xaire-reify-sexp-loop 'ret xaire-fmt-fn-sentinel stk has-raw mem dgen agen))))
+         ((xaire-tag-head-p dv 'xaire-fut)
+          (bind (okc err) (xaire-check-no-dead-wl (list (nth 1 dv)) dgen agen)
+            (if (null okc)
+              (values nil err nil)
+              (xaire-reify-sexp-loop 'ret (cons xaire-fmt-raw-tag "#<future>") stk t mem dgen agen))))
          ((xaire-tag-head-p dv 'xaire-struct)
           (let ((sk (nth 1 dv)))
             (if (or (equal sk "vec") (equal sk "raw-f64-struct") (equal sk "raw-i64-struct"))
@@ -4662,6 +4685,20 @@
            (equal rname "rt_b_format_sexp") (equal rname "rt_b_format_program") (equal rname "rt_b_parse_lisp")
            (equal rname "rt_b_sha256") (equal rname "rt_b_hmac_sha256"))
        (xaire-rt-text-op rname vals dgen agen mem astk))
+      ((equal rname "rt_b_future")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okd dc) (xaire-deref (nth 0 vals) dgen)
+           (cond
+             ((null okd) (values nil dc))
+             ((not (xaire-tag-head-p dc 'xaire-clo))
+              (values nil (list 'trap "type" "rt_b_future expects closure")))
+             (t (values t (list (xaire-wrap-arena (xaire-mk-fut (nth 0 vals)) astk))))))
+         (values nil (list 'trap "arity" "rt_b_future expects 1 arg"))))
+      ((equal rname "rt_b_futurep")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okk res) (xaire-val-is-kind-p (nth 0 vals) "future" dgen mem)
+           (if (null okk) (values nil res) (values t (list (if res t nil)))))
+         (values nil (list 'trap "arity" "rt_b_futurep expects 1 arg"))))
       ((or (equal rname "rt_cons_slow") (equal rname "rt_b_cons"))
        (if (= (xaire-list-len vals) 2)
          (values t (list (xaire-wrap-arena (cons (nth 0 vals) (nth 1 vals)) astk)))
@@ -5360,7 +5397,7 @@
     ((i32-vecp dv) 184)
     ((u8-vecp dv) 248)
     ((pidp dv) 72)
-    ((futurep dv) 176)
+    ((or (futurep dv) (xaire-tag-head-p dv 'xaire-fut)) 176)
     (t nil)))
 
 ;; Fast-path `l.load*` over host-represented boxed values (pairs, closures, f64, vecs, strings, maps, headers at -5).
@@ -7039,6 +7076,17 @@
                  (values t res)
                  (xaire-unwind-trap res st-try))))))))))
 
+;; Evaluates `rt_b_force` by invoking the future's wrapped closure thunk in either tail or non-tail position.
+(def xaire-exec-force ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
+  (if (not (= (xaire-list-len vals) 1))
+    (values nil (list 'trap "arity" "rt_b_force expects 1 arg"))
+    (bind (okd dv) (xaire-deref (nth 0 vals) (xaire-st-dgen st))
+      (cond
+        ((null okd) (values nil dv))
+        ((not (xaire-tag-head-p dv 'xaire-fut))
+         (values nil (list 'trap "type" (cat "rt_b_force: expected future, got " (xaire-format-val (nth 0 vals))))))
+        (t (xaire-exec-clo-call (nth 1 dv) nil dsts is-tail st))))))
+
 ;; Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 ;; arity) or to `__xa_b_*` builtin routines.
 (def xaire-exec-clo-call ((clo-v any) (call-args xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
@@ -7068,6 +7116,7 @@
              (cond
                ((equal cname "write-stdout") (xaire-exec-write-stdout bargs dsts is-tail st))
                ((equal cname "xa-try") (xaire-exec-xa-try bargs dsts is-tail st))
+               ((equal cname "force") (xaire-exec-force bargs dsts is-tail st))
                ((equal cname "funcall")
                 (if (null bargs)
                   (values nil (list 'trap "arity" "rt_b_funcall expects closure"))
@@ -7757,6 +7806,8 @@
                 (xaire-exec-write-stdout vals dsts nil st))
                ((equal rname "rt_b_xa_try")
                 (xaire-exec-xa-try vals dsts nil st))
+               ((equal rname "rt_b_force")
+                (xaire-exec-force vals dsts nil st))
                (t
                 (bind (okr rvals) (xaire-call-rt rname vals st)
                   (if (null okr)
@@ -8422,6 +8473,8 @@
                     (xaire-exec-write-stdout vals nil t st1))
                    ((equal rname "rt_b_xa_try")
                     (xaire-exec-xa-try vals nil t st1))
+                   ((equal rname "rt_b_force")
+                    (xaire-exec-force vals nil t st1))
                    (t
                     (bind (okr rvals) (xaire-call-rt rname vals st1)
                       (if (null okr) (values nil rvals) (xaire-return-rvals rvals nil t st1)))))))))))
@@ -10149,6 +10202,33 @@
                       (= bc (call.rt (sym rt_b_bytes_concat) ws))
                       (= sj (call.rt (sym rt_b_string_join) ws sep))
                       (ret iv_len iv_last sl_len sl_last el_last u32v bc sj))))")
+         ;; 60. Wave-T7 rt_b_future / rt_b_futurep / rt_b_force + h.check (kind future) + arena escape
+         (m60 "(air-module m60
+                  (func thunk_add () -> (val)
+                    (block entry ()
+                      (= sclo (l.clo.self))
+                      (= c0 (l.load val sclo (i 36)))
+                      (= c1 (h.const 10))
+                      (= r (h.fx.add c0 c1))
+                      (ret r)))
+                  (func xa_main () -> (val val val val)
+                    (block entry ()
+                      (h.arena.enter)
+                      (= x (h.const 32))
+                      (= clo (h.clo.new thunk_add x))
+                      (= f0 (call.rt (sym rt_b_future) clo))
+                      (= f (h.arena.exit f0))
+                      (= fc (h.check (kind future) f))
+                      (= p1 (call.rt (sym rt_b_futurep) fc))
+                      (= p2 (call.rt (sym rt_b_futurep) x))
+                      (= v (call.rt (sym rt_b_force) fc))
+                      (= fs (call.rt (sym rt_b_str) fc))
+                      (ret p1 p2 v fs)))
+                  (func bad_force () -> (val)
+                    (block entry ()
+                      (= x (h.const 7))
+                      (= v (call.rt (sym rt_b_force) x))
+                      (ret v))))")
          (exp200 (xaire-repeat-wrap 200 "7")))
     (->> acc
       (xaire-st-check "53a.rt_map_len_href" m53 "heap_count" nil 1000 nil 'done "3")
@@ -10174,6 +10254,9 @@
       (xaire-st-check "58c.map_168_2000_dead_uaf" m58 "big_map_dead" nil 1000 nil 'trap "arena-use-after-free")
       (xaire-st-check "59.seq_packed_slice_byte_compose" m59 "xa_main" nil 2000 nil 'done
         "(values 2 20 3 99 \"c\" 305419896 \"abcd\" \"ab-cd\")")
+      (xaire-st-check "60a.future_force_futurep" m60 "xa_main" nil 2000 nil 'done
+        "(values t nil 42 \"#<future>\")")
+      (xaire-st-check "60b.force_non_future_trap" m60 "bad_force" nil 2000 nil 'trap "type")
       reverse)))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
