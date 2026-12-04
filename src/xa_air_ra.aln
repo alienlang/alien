@@ -395,16 +395,32 @@
     xs
     (xa-air-ra-msort-outer-by (xa-air-ra-nat-runs xs lt nil) lt)))
 
+;; Merge intervals by (start, vreg ID), keeping the left run first on exact ties. This is the hot merge
+;; path; avoid dispatching a comparator closure for each pair of interval heads.
+(def- xa-air-ra-ivsort-merge ((a list) (b list) (acc list)) -> list
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    (t
+     (let* ((av (car a)) (bv (car b))
+            (ap (vec-ref av 2)) (bp (vec-ref bv 2)))
+       (if (or (fx< bp ap) (and (fx= bp ap) (fx< (vec-ref bv 0) (vec-ref av 0))))
+         (xa-air-ra-ivsort-merge a (cdr b) (cons bv acc))
+         (xa-air-ra-ivsort-merge (cdr a) b (cons av acc)))))))
+
 ;; Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
 (def xa-air-ra-msort-pass ((runs list) cmp-kind (acc list)) -> list
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
     (t
-     (xa-air-ra-msort-pass
-       (cdr (cdr runs))
-       cmp-kind
-       (cons (xa-air-ra-msort-merge (car runs) (car (cdr runs)) cmp-kind nil) acc)))))
+     (let* ((a (car runs))
+            (tail (cdr runs))
+            (b (car tail))
+            (ab (if (eq cmp-kind 'iv-start)
+                  (xa-air-ra-ivsort-merge a b nil)
+                  (xa-air-ra-msort-merge a b cmp-kind nil))))
+       (xa-air-ra-msort-pass (cdr tail) cmp-kind (cons ab acc))))))
 
 ;; Repeatedly merges runs until a single fully sorted list remains.
 (def xa-air-ra-msort-outer ((runs list) cmp-kind) -> list
@@ -418,7 +434,8 @@
   (cond
     ((or (null xs) (null (cdr xs))) xs)
     ((eq cmp-kind 'int) (xa-air-ra-sort-by xs xa-air-ra-cmp-int-lt))
-    ((eq cmp-kind 'iv-start) (xa-air-ra-sort-by xs xa-air-ra-cmp-iv-start-lt))
+    ((eq cmp-kind 'iv-start)
+     (xa-air-ra-msort-outer (xa-air-ra-nat-runs xs xa-air-ra-cmp-iv-start-lt nil) cmp-kind))
     ((eq cmp-kind 'pair-car-int) (xa-air-ra-sort-by xs xa-air-ra-cmp-pair-car-lt))
     ((eq cmp-kind 'str) (xa-air-ra-sort-by xs xa-air-ra-cmp-str-lt))
     (t (xa-air-ra-msort-outer (xa-air-ra-msort-wrap xs nil) cmp-kind))))
@@ -3127,33 +3144,33 @@
     ((pairp lm) (xa-air-ra-lm-keys-al lm nil))
     (t (map-keys lm))))
 
-;; Backward walk over one block's instructions from minsts[i] (`phase` 0: the def operands `ops` of minsts[i] at `ipos`,
-;; 1: its use operands) with hybrid block-local runs `lm` (count `nlm`) and segments `lout`. Returns `(vec rng lm nlm lout)`.
-(def xa-air-ra-rngl-insts (minsts i bs phase ops ipos rng lm nlm lout)
+;; Backward walk over one block, closing defs before opening uses at each instruction. Keep both
+;; operand cursors to load each MIR instruction once. `i` counts instructions not yet loaded.
+(def xa-air-ra-rngl-insts (minsts i defs uses ipos rng lm nlm lout)
   (cond
-    ((pairp ops)
-     (if (fx= phase 0)
-       (let* ((d (car ops))
-              (vid (xa-air-ra-opnd-vid d))
-              (p (if (eq (xa-air-ra-opnd-con d) 'early) ipos (fx+ ipos 1)))
-              (h (if (fx= nlm 0) nil (xa-air-ra-lm-get lm vid))))
-         (if (null h)
-           (xa-air-ra-rngl-insts minsts i bs 0 (cdr ops) ipos (xa-air-ra-rng-close vid p p rng) lm nlm lout)
-           (xa-air-ra-rngl-insts minsts i bs 0 (cdr ops) ipos rng (xa-air-ra-lm-del lm vid) (fx- nlm 1)
-             (cons (cons vid (cons p h)) lout))))
-       (let ((vid (xa-air-ra-opnd-vid (car ops))))
-         (if (and (fx> nlm 0) (not (null (xa-air-ra-lm-get lm vid))))
-           (xa-air-ra-rngl-insts minsts i bs 1 (cdr ops) ipos rng lm nlm lout)
-           (let ((ent (get rng vid)))
-             (if (and (not (null ent)) (vec-ref ent 0))
-               (xa-air-ra-rngl-insts minsts i bs 1 (cdr ops) ipos rng lm nlm lout)
-               (xa-air-ra-rngl-insts minsts i bs 1 (cdr ops) ipos rng
-                 (xa-air-ra-lm-put lm nlm vid ipos) (fx+ nlm 1) lout)))))))
-    ((fx= phase 0) (xa-air-ra-rngl-insts minsts i bs 1 (xa-air-ra-minst-uses (vec-ref minsts i)) ipos rng lm nlm lout))
+    ((pairp defs)
+     (let* ((d (car defs))
+            (vid (xa-air-ra-opnd-vid d))
+            (p (if (eq (xa-air-ra-opnd-con d) 'early) ipos (fx+ ipos 1)))
+            (h (if (fx= nlm 0) nil (xa-air-ra-lm-get lm vid))))
+       (if (null h)
+         (xa-air-ra-rngl-insts minsts i (cdr defs) uses ipos (xa-air-ra-rng-close vid p p rng) lm nlm lout)
+         (xa-air-ra-rngl-insts minsts i (cdr defs) uses ipos rng (xa-air-ra-lm-del lm vid) (fx- nlm 1)
+           (cons (cons vid (cons p h)) lout)))))
+    ((pairp uses)
+     (let ((vid (xa-air-ra-opnd-vid (car uses))))
+       (if (and (fx> nlm 0) (not (null (xa-air-ra-lm-get lm vid))))
+         (xa-air-ra-rngl-insts minsts i nil (cdr uses) ipos rng lm nlm lout)
+         (let ((ent (get rng vid)))
+           (if (and (not (null ent)) (vec-ref ent 0))
+             (xa-air-ra-rngl-insts minsts i nil (cdr uses) ipos rng lm nlm lout)
+             (xa-air-ra-rngl-insts minsts i nil (cdr uses) ipos rng
+               (xa-air-ra-lm-put lm nlm vid ipos) (fx+ nlm 1) lout))))))
     ((fx<= i 0) (vec rng lm nlm lout))
     (t
-     (let ((j (fx- i 1)))
-       (xa-air-ra-rngl-insts minsts j bs 0 (xa-air-ra-minst-defs (vec-ref minsts j)) (fx+ bs (fx* 2 (fx+ j 1)))
+     (let* ((j (fx- i 1))
+            (mi (vec-ref minsts j)))
+       (xa-air-ra-rngl-insts minsts j (xa-air-ra-minst-defs mi) (xa-air-ra-minst-uses mi) (fx- ipos 2)
          rng lm nlm lout)))))
 
 ;; Closes the runs of the block parameters `ps` at block start `bs` (a never-sighted one covers [bs, bs+1]); returns
@@ -3254,8 +3271,7 @@
            (params (xa-air-ra-mblk-params blk))
            (r1 (if (fx= n 0)
                  (vec rng nil 0 lout)
-                 (xa-air-ra-rngl-insts minsts (fx- n 1) bs 0 (xa-air-ra-minst-defs (vec-ref minsts (fx- n 1)))
-                   (fx+ bs (fx* 2 n)) rng nil 0 lout)))
+                 (xa-air-ra-rngl-insts minsts n nil nil (fx+ bs (fx* 2 (fx+ n 1))) rng nil 0 lout)))
            (r2 (if (null params)
                  r1
                  (xa-air-ra-rngl-params params bs (vec-ref r1 0) (vec-ref r1 1) (vec-ref r1 2) (vec-ref r1 3))))

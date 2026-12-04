@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 497 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 498 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7622,6 +7622,9 @@ export function xaAirVCheckInstsStruct(insts: unknown, i: unknown, n: unknown, b
     const ns = nth(0n, dres);
     const e3 = nth(1n, dres);
     const fmask1 = nth(2n, dres);
+    const isCatchEnt = (al_bool((!((flags & 128n) === 0n))) || al_equal(opstr, "h.catch.enter"));
+    const b32 = (al_truthy(isCatchEnt) ? 32n : 0n);
+    const b64 = (((!((flags & 256n) === 0n)) || al_equal(opstr, "h.catch.exit")) ? 64n : 0n);
     const b1 = (
       ((!((flags & 96n) === 0n)) ||
         al_equal(opstr, "h.arena.enter") ||
@@ -7645,7 +7648,7 @@ export function xaAirVCheckInstsStruct(insts: unknown, i: unknown, n: unknown, b
     const b8 = (al_truthy(xaAirVConsumingOpP(opstr, flags, attrs)) ? 8n : 0n);
     const uniqueFactP = xaAirVHasFactP(facts, "unique");
     const b16 = (al_truthy(uniqueFactP) ? 16n : 0n);
-    const nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)));
+    const nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | (b16 | (b32 | b64)))));
     const e4a = (
       (facts === null)
         ? e3
@@ -7656,7 +7659,6 @@ export function xaAirVCheckInstsStruct(insts: unknown, i: unknown, n: unknown, b
         ? e4a
         : xaAirVPushErr(e4a, fnName, blkName, src, ("ret-guard attribute is only valid on tailcall terminators, not " + opstr))
     );
-    const isCatchEnt = (al_bool((!((flags & 128n) === 0n))) || al_equal(opstr, "h.catch.enter"));
     const e5 = xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, isCatchEnt, e4);
     const e6 = ((al_equal(opstr, "h.const") ||
       al_equal(opstr, "h.refine") ||
@@ -7677,7 +7679,7 @@ export function xaAirVCheckInstsStruct(insts: unknown, i: unknown, n: unknown, b
       }
     })() : e5));
     const __th_1 = (
-      ((!((flags & 128n) === 0n)) || al_equal(opstr, "h.catch.enter"))
+      al_truthy(isCatchEnt)
         ? (
           ((nargs === 1n) && al_eq(xaAirVOpTag(head(args)), sym("blk-ref")))
             ? e6
@@ -8097,21 +8099,33 @@ export function xaAirVRevMapLists(b: unknown, nb: unknown, m: unknown): unknown 
   }
 }
 
-/** Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks. */
+/**
+ * Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks.
+ * Callers without a structural scan must always allow handler edges.
+ */
 export function xaAirVBuildCfgLoop(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, edgesM: unknown, succsM: unknown, predsM: unknown, inEdgesM: unknown, htargetsM: unknown): unknown {
+  return xaAirVBuildCfgOpts(blocks, b, nb, blkidx, edgesM, succsM, predsM, inEdgesM, htargetsM, true);
+}
+
+/** Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function. */
+export function xaAirVBuildCfgOpts(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, edgesM: unknown, succsM: unknown, predsM: unknown, inEdgesM: unknown, htargetsM: unknown, catchP: unknown): unknown {
   if ((b >= nb)) {
     return [edgesM, succsM, xaAirVRevMapLists(0n, nb, predsM), xaAirVRevMapLists(0n, nb, inEdgesM), htargetsM];
   } else {
     const blk = xaAirVBlkAt(blocks, b);
-    const insts = xaAirBlkInsts(blk);
     const term = xaAirBlkTerm(blk);
     const tedges = ((term === null) ? null : xaAirVTermEdgesLoop(xaAirTermArgs(term), blkidx, null));
-    const cres = xaAirVCatchEdgesInsts(insts, 0n, xaAirVNinsts(insts), blkidx, null, htargetsM);
-    const hedges = head(cres);
-    const nhtm = tail(cres);
-    const alledges = xaAppendFast(tedges, hedges);
+    const cres = (
+      al_truthy(catchP)
+        ? (() => {
+          const insts = xaAirBlkInsts(blk);
+          return xaAirVCatchEdgesInsts(insts, 0n, xaAirVNinsts(insts), blkidx, null, htargetsM);
+        })()
+        : null
+    );
+    const alledges = ((cres === null) ? tedges : xaAppendFast(tedges, head(cres)));
     const succs = xaAirVEdgesToSuccs(alledges, null);
-    return xaAirVBuildCfgLoop(blocks, al_wrap((b + 1n)), nb, blkidx, xaSbPut(b, alledges, edgesM), xaSbPut(b, succs, succsM), xaAirVAddPreds(b, succs, predsM), xaAirVAddInEdges(b, alledges, inEdgesM), nhtm);
+    return xaAirVBuildCfgOpts(blocks, al_wrap((b + 1n)), nb, blkidx, xaSbPut(b, alledges, edgesM), xaSbPut(b, succs, succsM), xaAirVAddPreds(b, succs, predsM), xaAirVAddInEdges(b, alledges, inEdgesM), ((cres === null) ? htargetsM : tail(cres)), catchP);
   }
 }
 
@@ -11293,7 +11307,7 @@ export function xaAirVVerifyFnOpts(fn: unknown, modAttrs: unknown, fnMap: unknow
     const featMask = nth(2n, sres);
     const e4 = xaAirVCheckValtblEntries(orderedVars, valtbl, seenDefs, fnName, e3);
     const e5 = xaAirVCheckUniqueConstValtblBlks(orderedVars, valtbl, blocks, fnName, e4);
-    const cfg = xaAirVBuildCfgLoop(blocks, 0n, nb, blkidx, new Map(), new Map(), new Map(), new Map(), new Map());
+    const cfg = xaAirVBuildCfgOpts(blocks, 0n, nb, blkidx, new Map(), new Map(), new Map(), new Map(), new Map(), al_bool((!((featMask & 32n) === 0n))));
     const edgesM = nth(0n, cfg);
     const succsM = nth(1n, cfg);
     const predsM = nth(2n, cfg);
@@ -11310,7 +11324,11 @@ export function xaAirVVerifyFnOpts(fn: unknown, modAttrs: unknown, fnMap: unknow
         : new Map()
     );
     const e7 = xaAirVCheckUniqueBlksUses(blocks, 0n, nb, inEdgesM, valtbl, usesM, fnName, e6);
-    const rres = xaAirVCheckRegionsCfg(fn, orderedVars, al_bool((!((featMask & 1n) === 0n))), succsM, e7);
+    const rres = (
+      ((e7 === null) && ((featMask & 97n) === 0n))
+        ? cons(new Map(), e7)
+        : xaAirVCheckRegionsCfg(fn, orderedVars, al_bool((!((featMask & 1n) === 0n))), succsM, e7)
+    );
     const rstackM = head(rres);
     const e8 = tail(rres);
     const doYoungWb = (al_truthy(allowPrivP) ? allowPrivP : al_bool((!((featMask & 4n) === 0n))));

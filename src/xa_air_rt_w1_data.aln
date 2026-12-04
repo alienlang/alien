@@ -1288,6 +1288,8 @@
         (storex val (i64->ptr p) idx 8 16 newel)
         (ret (i64->val (or p 5)))))
 
+    ;; Frameless HAMT node replacement. A small node needs one or two fixed middle chunks at most;
+    ;; overlapping the final chunk handles odd slot counts without reading past the node.
     (routine "rt_w1d_hnode_replace" ((hn val) (idx i64) (newel val)) -> (val)
       (attrs noguard)
       (let* ((src i64 (- (val->i64 hn) 5))
@@ -2855,6 +2857,7 @@
                         (vstore (vec i8 16) cd 0 (vload (vec i8 16) cs 0))
                         (vstore (vec i8 16) cd (- tail_b 16) (vload (vec i8 16) cs (- tail_b 16))))
                       (store i64 dp (+ 24 pre_b) (load i64 sp (+ 16 pre_b))))))))
+            ;; The fast branch cannot collect. Reuse the root pointer and size from the bump check.
             (let* ((ch_p i64 (+ cur 24))
                    (rt_p i64 (+ ch_p c_new))
                    (cd ptr (i64->ptr rt_p))
