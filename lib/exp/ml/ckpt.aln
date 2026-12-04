@@ -546,6 +546,8 @@
       (let* ((k (car keys))
              (tval (map-get tmap k)))
         (cond
+          ((fx= (len k) 0)
+           (err "safetensors-encode: tensor name cannot be empty"))
           ((equal k "__metadata__")
            (err "safetensors-encode: tensor name cannot be __metadata__"))
           ((not (ten/tensor-p tval))
@@ -653,6 +655,8 @@
   ;; Validates a single tensor header entry and returns (ok . (list start end name dtype shape)).
   (def- validate-tensor-entry ((name str) (entry any) (data-len i64)) -> (pair sym any)
     (cond
+      ((fx= (len name) 0)
+       (err "safetensors: tensor name cannot be empty"))
       ((not (mapp entry))
        (err (cat "safetensors: tensor entry must be object for " name)))
       ((or (not (map-has entry "dtype"))

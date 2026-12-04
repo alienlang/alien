@@ -362,10 +362,14 @@
       1)
     (let* ((_s1 (print "==> Step 1: Build bench/ml/bench_ml.aln (-O2)"))
            (build-rc
-             (if (and skip-build (sh/file-p bench-bin) (sh/exec-p bench-bin))
-               (progn
-                 (print (cat "    Reusing existing binary: " bench-bin))
-                 0)
+             (if skip-build
+               (if (and (sh/file-p bench-bin) (sh/exec-p bench-bin))
+                 (progn
+                   (print (cat "    Reusing existing binary: " bench-bin))
+                   0)
+                 (progn
+                   (print-err (cat "Error: --skip-build specified, but binary not found or not executable: " bench-bin))
+                   1))
                (let ((res (sh/exec-in-dir repo-dir nil
                             (list alien-bin "--file" "bench/ml/bench_ml.aln"
                                   "-O2" "--lib-dir" "lib" "--bin" bench-bin)
@@ -533,11 +537,13 @@
                   (print-err "Error: could not locate repository root (missing bench/ml/bench_ml.aln)")
                   1)
                 (let ((alien-bin (resolve-alien-bin repo-dir)))
-                  (if (or (null alien-bin) (not (and (sh/file-p alien-bin) (sh/exec-p alien-bin))))
+                  (if (and (not skip-build)
+                           (or (null alien-bin) (not (and (sh/file-p alien-bin) (sh/exec-p alien-bin)))))
                     (progn
                       (print-err "Error: ./build/alien not found or not executable. Build the compiler first.")
                       1)
-                    (let* ((out-dir-abs (normalize-cli-path out-dir))
+                    (let* ((alien-bin-str (if (null alien-bin) "" alien-bin))
+                           (out-dir-abs (normalize-cli-path out-dir))
                            (bench-bin (normalize-cli-path
                                         (if (fx> (len bin-opt) 0)
                                           bin-opt
@@ -550,6 +556,6 @@
                                            (if (fx> (len pt-json-opt) 0)
                                              pt-json-opt
                                              (sh/path-join out-dir-abs (cat "pytorch_ml_" backend ".json"))))))
-                      (run-bench-pipeline repo-dir alien-bin backend device iters warmup threads
+                      (run-bench-pipeline repo-dir alien-bin-str backend device iters warmup threads
                                           out-dir-abs skip-pytorch skip-build bench-bin
                                           alien-json pytorch-json)))))))))))))

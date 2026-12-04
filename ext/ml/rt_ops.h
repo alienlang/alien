@@ -645,6 +645,8 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
         if (__builtin_mul_overflow(total, shape[d], &total))
             return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "shape overflow");
     }
+    if (total > out_numel)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "copy_strided shape exceeds out_numel");
     int slot = rt_alloc_slot(st, in->dtype, out_numel, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
