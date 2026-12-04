@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 734 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 738 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3573,6 +3573,36 @@ def xa_be_x64_emit_sb_fuel_loop(frameless_p, st):
         __th_7 = xa_be_x64_emit_cold([9, "rt_sandbox_fuel_err"], __th_6)
         return xa_be_x64_emit_cold([75], __th_7)
 
+# Emit the `gs:[504]` entry stack guard; frames larger than 4 KiB add `frame-bytes` to the limit
+# with unsigned-wrap trapping so a large `sub rsp` cannot jump into or past a guard page.
+def xa_be_x64_emit_stack_guard(frame_bytes, st):
+    if (frame_bytes <= 4096):
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([70, 11, 504], __th_1)
+        __th_3 = xa_be_x64_emit([22, 4, 11], __th_2)
+        return xa_be_x64_emit([5, "be", "rt_sb_stack_err"], __th_3)
+    elif al_truthy(xa_be_x64_i32_fits(frame_bytes)):
+        lr = xa_be_x64_new_lbl(".Lsg_", st)
+        lok = head(lr)
+        __th_1 = tail(lr)
+        __th_2 = xa_be_x64_emit([70, 11, 504], __th_1)
+        __th_3 = xa_be_x64_emit([28, 11, 11], __th_2)
+        __th_4 = xa_be_x64_emit([5, "e", lok], __th_3)
+        __th_5 = xa_be_x64_emit([11, 11, frame_bytes], __th_4)
+        __th_6 = xa_be_x64_emit([5, "b", "rt_sb_stack_err"], __th_5)
+        __th_7 = xa_be_x64_emit([22, 4, 11], __th_6)
+        __th_8 = xa_be_x64_emit([5, "be", "rt_sb_stack_err"], __th_7)
+        return xa_be_x64_emit([0, lok], __th_8)
+    else:
+        lr = xa_be_x64_new_lbl(".Lsg_", st)
+        lok = head(lr)
+        __th_1 = tail(lr)
+        __th_2 = xa_be_x64_emit([70, 11, 504], __th_1)
+        __th_3 = xa_be_x64_emit([28, 11, 11], __th_2)
+        __th_4 = xa_be_x64_emit([5, "e", lok], __th_3)
+        __th_5 = xa_be_x64_emit([7, "rt_sb_stack_err"], __th_4)
+        return xa_be_x64_emit([0, lok], __th_5)
+
 # Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 # fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
 def xa_be_x64_emit_prologue_opts(fn_lbl, aliases, noguard_p, fr, st):
@@ -3582,26 +3612,18 @@ def xa_be_x64_emit_prologue_opts(fn_lbl, aliases, noguard_p, fr, st):
     saved_roots = xa_be_x64_fr_saved_roots(fr)
     k_roots = xa_list_len(saved_roots)
     raw_sub = xa_be_x64_fr_raw_sub(fr)
+    tot_bytes = xa_be_x64_fr_tot_bytes(fr)
     sb_p = (xa_cmod_sandbox_p(nth(2, st)) if (not al_truthy(noguard_p)) else None)
     _sb_fchk = (
         raise_err("Sandbox frame size limit exceeded")
-        if (al_truthy(sb_p) and (xa_be_x64_fr_tot_bytes(fr) > 32768))
+        if (al_truthy(sb_p) and (tot_bytes > 32768))
         else True
     )
     st0 = xa_be_x64_emit_entry_aliases(aliases, xa_be_x64_emit([0, fn_lbl], st))
     st1a = (
         st0
         if al_truthy(noguard_p)
-        else (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                xa_be_x64_emit([5, "be", "rt_sb_stack_err"], __th_3)
-                        )(xa_be_x64_emit([22, 4, 11], __th_2))
-                )(xa_be_x64_emit([70, 11, 504], __th_1))
-        )(st0)
+        else xa_be_x64_emit_stack_guard((0 if al_truthy(frameless_p) else al_wrap((tot_bytes + 16))), st0)
     )
     st1 = (xa_be_x64_emit_sb_fuel(st1a) if al_truthy(sb_p) else st1a)
     if al_truthy(frameless_p):
@@ -13604,32 +13626,116 @@ def xa_be_x64_ir_uses_neg_rbp_p(ir):
     else:
         return xa_be_x64_ir_uses_neg_rbp_p(tail(ir))
 
+# Check whether `xs` begins with a valid `gs:[504]` stack guard covering `min-frame` bytes (fast 3-inst guard
+# only for frames <= 4096 B; frame-sized guard with verified size and matching skip target otherwise).
+def xa_be_x64_chk_guard_at_p(xs, min_frame):
+    return (
+        (
+            (
+                (
+                    (
+                        True
+                        if ((min_frame <= 4096) and
+                            al_equal(nth(1, xs), [22, 4, 11]) and
+                            al_equal(nth(2, xs), [5, "be", "rt_sb_stack_err"]))
+                        else (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                lambda lok, r3:
+                                                    (
+                                                        True
+                                                        if (al_equal(head(r3), [7, "rt_sb_stack_err"]) and
+                                                            pairp(tail(r3)) and
+                                                            al_equal(nth(1, r3), [0, lok]))
+                                                        else (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            al_equal(nth(1, r3), [5, "b", "rt_sb_stack_err"]) and
+                                                                                            (
+                                                                                                al_equal(nth(2, r3), [22, 4, 11]) and
+                                                                                                (al_equal(nth(3, r3), [5, "be", "rt_sb_stack_err"]) and al_equal(nth(4, r3), [0, lok]))
+                                                                                            )
+                                                                                        )
+                                                                                        if al_truthy((
+                                                                                            lambda imm:
+                                                                                                (
+                                                                                                    numberp(imm) and
+                                                                                                    (al_bool((not f64p(imm))) and (al_bool((imm > 4096)) and al_bool((imm >= min_frame))))
+                                                                                                )
+                                                                                        )(nth(2, head(r3))))
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_equal(nth(1, head(r3)), 11)
+                                                                                    else None
+                                                                                )
+                                                                                if al_num_eq(head(head(r3)), 11)
+                                                                                else None
+                                                                            )
+                                                                            if pairp(head(r3))
+                                                                            else None
+                                                                        )
+                                                                        if pairp(tail(tail(tail(tail(r3)))))
+                                                                        else None
+                                                                    )
+                                                                    if pairp(tail(tail(tail(r3))))
+                                                                    else None
+                                                                )
+                                                                if pairp(tail(tail(r3)))
+                                                                else None
+                                                            )
+                                                            if pairp(tail(r3))
+                                                            else None
+                                                        )
+                                                    )
+                                            )(nth(2, nth(2, xs)), tail(tail(tail(xs))))
+                                            if pairp(tail(tail(tail(xs))))
+                                            else None
+                                        )
+                                        if al_equal(nth(1, nth(2, xs)), "e")
+                                        else None
+                                    )
+                                    if al_num_eq(head(nth(2, xs)), 5)
+                                    else None
+                                )
+                                if pairp(nth(2, xs))
+                                else None
+                            )
+                            if al_equal(nth(1, xs), [28, 11, 11])
+                            else None
+                        )
+                    )
+                    if al_equal(head(xs), [70, 11, 504])
+                    else None
+                )
+                if pairp(tail(tail(xs)))
+                else None
+            )
+            if pairp(tail(xs))
+            else None
+        )
+        if pairp(xs)
+        else None
+    )
+
 # Single-pass IR scanner verifying per-instruction syntax, stack guard presence, frame prologue,
 # push-i GC header, negative rbp usage, and local label definitions/references.
-def xa_be_x64_chk_scan_loop(xs, idx, has_guard, has_push_rbp, has_mov_rbp, push_i_val, uses_neg_rbp, defined_lbls, ref_lbls, errs):
+def xa_be_x64_chk_scan_loop(xs, idx, has_guard, has_push_rbp, has_mov_rbp, push_i_val, uses_neg_rbp, defined_lbls, ref_lbls, errs, min_frame):
     if (xs is None):
         return [has_guard, has_push_rbp, has_mov_rbp, push_i_val, defined_lbls, ref_lbls, errs, uses_neg_rbp]
     else:
         ins = head(xs)
         op = (head(ins) if pairp(ins) else -1)
         e1 = xa_be_x64_chk_one_inst(ins, idx, errs)
-        hg1 = (
-            has_guard
-            if al_truthy(has_guard)
-            else (
-                pairp(tail(xs)) and
-                (
-                    pairp(tail(tail(xs))) and
-                    (
-                        al_equal(ins, [70, 11, 504]) and
-                        (
-                            al_equal(head(tail(xs)), [22, 4, 11]) and
-                            al_equal(head(tail(tail(xs))), [5, "be", "rt_sb_stack_err"])
-                        )
-                    )
-                )
-            )
-        )
+        hg1 = (has_guard if al_truthy(has_guard) else xa_be_x64_chk_guard_at_p(xs, min_frame))
         hpr = (has_push_rbp if al_truthy(has_push_rbp) else al_equal(ins, [18, 5]))
         hmr = (has_mov_rbp if al_truthy(has_mov_rbp) else al_equal(ins, [1, 5, 4]))
         unr = (uses_neg_rbp if al_truthy(uses_neg_rbp) else xa_be_x64_chk_neg_rbp_p(ins))
@@ -13640,7 +13746,7 @@ def xa_be_x64_chk_scan_loop(xs, idx, has_guard, has_push_rbp, has_mov_rbp, push_
         )
         dl1 = (map_put(defined_lbls, nth(1, ins), True) if al_num_eq(op, 0) else defined_lbls)
         rl1 = (cons(nth(1, ins), ref_lbls) if (al_num_eq(op, 7) or al_num_eq(op, 8)) else (cons(nth(2, ins), ref_lbls) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else ref_lbls))
-        return xa_be_x64_chk_scan_loop(tail(xs), al_wrap((idx + 1)), hg1, hpr, hmr, piv, unr, dl1, rl1, e1)
+        return xa_be_x64_chk_scan_loop(tail(xs), al_wrap((idx + 1)), hg1, hpr, hmr, piv, unr, dl1, rl1, e1, min_frame)
 
 # Verify that every numeric local branch target referenced in the IR has a matching label definition.
 def xa_be_x64_chk_local_refs(refs, defined_lbls, errs):
@@ -13653,15 +13759,14 @@ def xa_be_x64_chk_local_refs(refs, defined_lbls, errs):
         else:
             return xa_be_x64_chk_local_refs(tail(refs), defined_lbls, errs)
 
-# Run post-emission structural verification on a compiled x86-64 IR function (entry label,
-# stack guard, frameless safety, counted frame header >= n-gc-slots, and resolved local labels).
-def xa_be_x64_check_ir_opts(x86_ir_list, counted_p, n_gc_slots, noguard_p):
+# Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size.
+def xa_be_x64_check_ir_full(x86_ir_list, counted_p, n_gc_slots, noguard_p, min_frame):
     if ((x86_ir_list is None) or
         (not pairp(head(x86_ir_list))) or
         (not al_equal(head(head(x86_ir_list)), 0))):
         return cons(None, ["x86-ir-list must start with (0 fn-lbl)"])
     else:
-        sr = xa_be_x64_chk_scan_loop(x86_ir_list, 0, None, None, None, None, None, {}, None, None)
+        sr = xa_be_x64_chk_scan_loop(x86_ir_list, 0, None, None, None, None, None, {}, None, None, min_frame)
         has_guard = nth(0, sr)
         has_push = nth(1, sr)
         has_mov = nth(2, sr)
@@ -13688,6 +13793,11 @@ def xa_be_x64_check_ir_opts(x86_ir_list, counted_p, n_gc_slots, noguard_p):
         e3 = xa_be_x64_chk_local_refs(ref_lbls, def_lbls, e2)
         final_errs = reverse(e3)
         return cons(al_bool((final_errs is None)), final_errs)
+
+# Run post-emission structural verification on a compiled x86-64 IR function (entry label,
+# stack guard, frameless safety, counted frame header >= n-gc-slots, and resolved local labels).
+def xa_be_x64_check_ir_opts(x86_ir_list, counted_p, n_gc_slots, noguard_p):
+    return xa_be_x64_check_ir_full(x86_ir_list, counted_p, n_gc_slots, noguard_p, 0)
 
 # Value of the first push-i of a function's IR (its counted-frame header), or nil. At -O2 a header below n-gc-slots
 # is the xa-gcd-run prologue (running or floor count); the checker then only requires it to cover the saved roots.
@@ -20966,8 +21076,9 @@ def xa_be_x64_compile_fn_ra_sv(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, 
             if (numberp(pushi0) and (pushi0 < n_gc_slots) and al_truthy(xa_cmod_o2_p(cmod1)))
             else n_gc_slots
         )
+        min_guard = (0 if al_truthy(xa_be_x64_fr_frameless_p(fr)) else al_wrap((tot_bytes + 16)))
         chk = (
-            xa_be_x64_check_ir_opts(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p)
+            xa_be_x64_check_ir_full(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard)
             if al_truthy(check_p)
             else cons(True, None)
         )
@@ -21287,30 +21398,25 @@ def xa_be_x64_jit_init_program_ir(cmod, top_fn, fn_lbl_map):
         if (al_truthy(sb_p) and (nslots > 4096))
         else True
     )
-    b0 = xa_asm(
-        None,
-        label("xa_init_program"),
-        mov_rgs(11, 504),
-        add_ri(11, al_wrap((8 * al_wrap(((4096 if (nslots > 4096) else nslots) + 4))))),
-        cmp_rr(4, 11),
-        jcc("be", "rt_sb_stack_err")
-    )
+    sg_st = xa_be_x64_emit_stack_guard(al_wrap((8 * al_wrap((nslots + 4)))), [[[0, "xa_init_program"]], None, smod2])
+    b0 = nth(0, sg_st)
+    smod3 = nth(2, sg_st)
     b1 = (
         xa_asm(b0, mov_rgs(11, 328), sub_ri(11, 1), mov_gsr(328, 11), jcc("l", "rt_sandbox_fuel_err"))
         if al_truthy(sb_p)
         else b0
     )
     b2 = xa_rt_pro_with(nslots, 0, b1)
-    b3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, b2)
-    b4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, b3)
+    b3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod3)), objpfx, b2)
+    b4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod3)), objpfx, b3)
     b5 = xa_rev_prepend(quocode, b4)
     b6 = (
         b5
-        if (xa_cmod_xcmtops(smod2) is None)
+        if (xa_cmod_xcmtops(smod3) is None)
         else xa_asm(b5, call(xa_be_x64_fn_lbl(top_fn, fn_lbl_map)))
     )
     b7 = xa_rt_epi_onto(b6)
-    return cons(smod2, xa_peephole_for_mod(reverse(b7), smod2))
+    return cons(smod3, xa_peephole_for_mod(reverse(b7), smod3))
 
 # Compile AIR-L functions to peepholed x86-64 IR lists (`o2-peep-p`: the AOT O2 peephole used for non-sandbox
 # user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
@@ -22303,6 +22409,114 @@ def xa_be_x64_all_pairs_t(xs):
         return None
     else:
         return xa_be_x64_all_pairs_t(tail(xs))
+
+# Self-test the x86-64 >4 KiB frame-sized stack guard emission (plus <=4 KiB 3-inst fast guard preservation)
+# and strict guard-checker enforcement of minimum frame size and skip-target matching.
+def xa_be_x64_guard_selftest(cmod0):
+    pr = xa_air_parse_str("(air-module x64_sg_mod (attrs privileged)\n                  (func bigf_alloca ((x i64)) -> (i64)\n                    (attrs (effects read write) (caps))\n                    (block entry ((x i64))\n                      (= (buf ptr) (l.alloca (i 8192)))\n                      (l.store (type i64) buf (i 0) x)\n                      (= (v i64) (l.load (type i64) buf (i 0)))\n                      (ret v)))\n                  (func smallf_alloca ((x i64)) -> (i64)\n                    (attrs (effects read write) (caps))\n                    (block entry ((x i64))\n                      (= (buf ptr) (l.alloca (i 64)))\n                      (l.store (type i64) buf (i 0) x)\n                      (= (v i64) (l.load (type i64) buf (i 0)))\n                      (ret v))))")
+    m = (tail(pr) if al_truthy(head(pr)) else None)
+    fmap = map_put(map_put({}, "bigf_alloca", ["xfn_bigf_alloca", "xclo_bigf_alloca", 1]), "smallf_alloca", ["xfn_smallf_alloca", "xclo_smallf_alloca", 1])
+    cr = (xa_air_err("parse") if (m is None) else xa_be_x64_compile_mod_opts(m, fmap, cmod0, None, True))
+    irs = (None if al_truthy(xa_air_err_p(cr)) else nth(0, tail(cr)))
+    big_ir = (nth(0, irs) if pairp(irs) else None)
+    sml_ir = (nth(1, irs) if (pairp(irs) and pairp(tail(irs))) else None)
+    bad_fast = xa_be_x64_check_ir_full([[0, "xfn_bf"], [70, 11, 504], [22, 4, 11], [5, "be", "rt_sb_stack_err"], [21]], None, 0, None, 8208)
+    bad_small = xa_be_x64_check_ir_full([
+        [0, "xfn_bs"],
+        [70, 11, 504],
+        [28, 11, 11],
+        [5, "e", ".Lsg_0"],
+        [11, 11, 4112],
+        [5, "b", "rt_sb_stack_err"],
+        [22, 4, 11],
+        [5, "be", "rt_sb_stack_err"],
+        [0, ".Lsg_0"],
+        [21]
+    ], None, 0, None, 8208)
+    bad_skip = xa_be_x64_check_ir_full([
+        [0, "xfn_bk"],
+        [70, 11, 504],
+        [28, 11, 11],
+        [5, "e", ".Lwrong"],
+        [11, 11, 8208],
+        [5, "b", "rt_sb_stack_err"],
+        [22, 4, 11],
+        [5, "be", "rt_sb_stack_err"],
+        [0, ".Lsg_0"],
+        [21]
+    ], None, 0, None, 8208)
+    ok_big = xa_be_x64_check_ir_full([
+        [0, "xfn_ok"],
+        [70, 11, 504],
+        [28, 11, 11],
+        [5, "e", ".Lsg_0"],
+        [11, 11, 8208],
+        [5, "b", "rt_sb_stack_err"],
+        [22, 4, 11],
+        [5, "be", "rt_sb_stack_err"],
+        [0, ".Lsg_0"],
+        [21]
+    ], None, 0, None, 8208)
+    ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            ((head(ok_big) if (head(bad_skip) is None) else None) if (head(bad_small) is None) else None)
+                                            if (head(bad_fast) is None)
+                                            else None
+                                        )
+                                        if (not al_truthy(xa_be_x64_ir_has_exact_op_p(sml_ir, [5, "b", "rt_sb_stack_err"])))
+                                        else None
+                                    )
+                                    if (not al_truthy(xa_be_x64_ir_has_exact_op_p(sml_ir, [28, 11, 11])))
+                                    else None
+                                )
+                                if al_truthy(xa_be_x64_chk_guard_at_p(tail(sml_ir), 0))
+                                else None
+                            )
+                            if pairp(sml_ir)
+                            else None
+                        )
+                        if al_truthy(xa_be_x64_ir_has_exact_op_p(big_ir, [5, "b", "rt_sb_stack_err"]))
+                        else None
+                    )
+                    if al_truthy(xa_be_x64_ir_has_exact_op_p(big_ir, [28, 11, 11]))
+                    else None
+                )
+                if al_truthy(xa_be_x64_chk_guard_at_p(tail(big_ir), 8208))
+                else None
+            )
+            if pairp(big_ir)
+            else None
+        )
+        if (not al_truthy(xa_air_err_p(cr)))
+        else None
+    )
+    if al_truthy(ok):
+        return True
+    else:
+        return [
+            sym("cr"),
+            al_bool((not al_truthy(xa_air_err_p(cr)))),
+            sym("big"),
+            (xa_be_x64_chk_guard_at_p(tail(big_ir), 8208) if pairp(big_ir) else None),
+            sym("sml"),
+            (xa_be_x64_chk_guard_at_p(tail(sml_ir), 0) if pairp(sml_ir) else None),
+            sym("bf"),
+            head(bad_fast),
+            sym("bs"),
+            head(bad_small),
+            sym("bk"),
+            head(bad_skip),
+            sym("ok"),
+            head(ok_big)
+        ]
 
 # Comprehensive built-in self-test covering runtime ABIs, full/fast RA codegen, SIMD/FP/atomics,
 # arenas/catches, privileged ops, SIB addressing, branch fusion, jump tables, and frameless retry.
@@ -24314,6 +24528,8 @@ def xa_be_x64_selftest():
     jit_ok = al_eq(jit_res, True)
     simd_st = xa_be_x64_simd_selftest()
     simd_ok = al_eq(simd_st, True)
+    sg_st = xa_be_x64_guard_selftest(cmod0)
+    sg_ok = al_eq(sg_st, True)
     all_ok = (
         (
             (
@@ -24338,7 +24554,11 @@ def xa_be_x64_selftest():
                                                                                         (
                                                                                             (
                                                                                                 (
-                                                                                                    ((simd_ok if al_truthy(jit_ok) else None) if al_truthy(raw_ok) else None)
+                                                                                                    (
+                                                                                                        ((sg_ok if al_truthy(simd_ok) else None) if al_truthy(jit_ok) else None)
+                                                                                                        if al_truthy(raw_ok)
+                                                                                                        else None
+                                                                                                    )
                                                                                                     if al_truthy(cg3_ok)
                                                                                                     else None
                                                                                                 )
@@ -24462,6 +24682,8 @@ def xa_be_x64_selftest():
                 jit_ok,
                 sym("simd"),
                 simd_ok,
+                sym("stack-guard"),
+                sg_ok,
                 sym("n-funcs"),
                 (xa_list_len(nth(0, tail(res_full))) if al_truthy(full_ok) else 0)
             ]
@@ -24606,7 +24828,9 @@ def xa_be_x64_selftest():
                 sym("jit"),
                 jit_res,
                 sym("simd"),
-                simd_st
+                simd_st,
+                sym("stack-guard"),
+                sg_st
             ]
         )
 

@@ -1750,8 +1750,9 @@ xaire_map_from_reified(Ps, M) ->
 xaire_reify_mem_val(V, Mem) ->
     xaire_reify_mem_loop(enter, V, nil, Mem).
 
-%% Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href or an arena wrapper through
-%% pairs, vectors or maps; such keys need a canonical form because host `equal` would compare their addresses/generations.
+%% Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href, arena wrapper, or
+%% internal map-entry box (xaire-mkv / nanreg) through pairs, vectors, structs or maps; such keys need a canonical form
+%% because host `equal` would compare their addresses, generations, or internal wrapper boxes.
 % -spec xaire_key_canon_loop(xaae_any_list(), boolean()) -> boolean().
 xaire_key_canon_loop(Wl, Top) ->
     case (Wl =:= nil orelse Wl =:= []) of
@@ -1766,15 +1767,21 @@ xaire_key_canon_loop(Wl, Top) ->
                         true -> xaire_key_canon_loop(al_cons(al_nth(2, V), Rem), nil);
                         false -> true
                     end;
-                    false -> case ((is_list(V) andalso V =/= []) andalso
-                        (not al_truthy(xaire_raw_p(V))) andalso
-                        (not al_truthy(xaire_special_val_p(V)))) of
-                        true -> xaire_key_canon_loop([al_car(V) | al_cons(al_cdr(V), Rem)], nil);
-                        false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
-                            true -> xaire_key_canon_loop((xaire_vec_to_list(V) ++ Rem), nil);
-                            false -> case is_map(V) of
-                                true -> xaire_key_canon_loop(xaire_push_map_wl(maps:keys(V), V, Rem), nil);
-                                false -> xaire_key_canon_loop(Rem, nil)
+                    false -> case al_truthy(xaire_tag_head_p(V, 'xaire-struct')) of
+                        true -> xaire_key_canon_loop((al_nth(2, V) ++ Rem), nil);
+                        false -> case (al_truthy(xaire_mkv_p(V)) orelse al_truthy(xaire_nanreg_key_p(V))) of
+                            true -> true;
+                            false -> case ((is_list(V) andalso V =/= []) andalso
+                                (not al_truthy(xaire_raw_p(V))) andalso
+                                (not al_truthy(xaire_special_val_p(V)))) of
+                                true -> xaire_key_canon_loop([al_car(V) | al_cons(al_cdr(V), Rem)], nil);
+                                false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
+                                    true -> xaire_key_canon_loop((xaire_vec_to_list(V) ++ Rem), nil);
+                                    false -> case is_map(V) of
+                                        true -> xaire_key_canon_loop(xaire_push_map_wl(maps:keys(V), V, Rem), nil);
+                                        false -> xaire_key_canon_loop(Rem, nil)
+                                    end
+                                end
                             end
                         end
                     end

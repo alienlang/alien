@@ -3457,13 +3457,14 @@ export function xaAirLEmitTupRetguard(v: unknown, n: unknown, st: unknown): unkn
   const btr = xaAirLFreshBlk("tgtr_", tail(bok));
   const st1 = xaAirLEmitPlainVecGuardBr(v, head(bl), head(btr), tail(btr));
   const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
-  const lnr = xaAirLEmit1("tgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), 3n]], st2);
+  const vvr = xaAirLEmit1("tgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2);
+  const lnr = xaAirLEmit1("tgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], tail(vvr));
   const lck = xaAirLEmit1("tglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), n]], tail(lnr));
   const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), head(bok), head(btr)), tail(lck));
   const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
   const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
   const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
-  return cons(v, __th_4);
+  return cons(head(vvr), __th_4);
 }
 
 /** Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, or `tup`) on `v`. */
@@ -3523,29 +3524,32 @@ export function xaAirLEmitOneRetguardNonopt(v: unknown, gk: unknown, st: unknown
         })()
     );
     const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
+    const vvr = xaAirLEmit1("sgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", kstr]]], st2);
+    const rv = head(vvr);
+    const st2b = tail(vvr);
     const rawP = al_bool((!(al_eq(head(gk), sym("struct")))));
     const lck = (
       al_truthy(rawP)
         ? (() => {
-          const hdr = xaAirLEmit1("sghd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), -5n]], st2);
+          const hdr = xaAirLEmit1("sghd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), rv], [sym("imm-i"), -5n]], st2b);
           const szr = xaAirLEmit1("sgsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8n]], tail(hdr));
           return xaAirLEmit1("sglk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8n * al_wrap((nf + 2n))))]], tail(szr));
         })()
         : (() => {
-          const lnr = xaAirLEmit1("sgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), 3n]], st2);
+          const lnr = xaAirLEmit1("sgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), rv], [sym("imm-i"), 3n]], st2b);
           return xaAirLEmit1("sglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), al_wrap((nf + 1n))]], tail(lnr));
         })()
     );
     const st3 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), head(bt), head(btr)), tail(lck));
     const st4 = xaAirLOpenBlk(head(bt), null, null, st3);
-    const t0r = xaAirLEmit1("sgt0", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), v], [sym("imm-i"), (al_truthy(rawP) ? 3n : 11n)]], st4);
+    const t0r = xaAirLEmit1("sgt0", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), rv], [sym("imm-i"), (al_truthy(rawP) ? 3n : 11n)]], st4);
     const tgr = xaAirLQuoteEval(stringToSymbol(tsymStr), tail(t0r));
     const tck = xaAirLEmit1("sgtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr));
     const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tck), head(bok), head(btr)), tail(tck));
     const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
     const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
     const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
-    return cons(v, __th_4);
+    return cons(rv, __th_4);
   } else if ((pairp(gk) && al_eq(head(gk), sym("pvec")))) {
     return xaAirLEmitPvecRetguard(v, st);
   } else if ((pairp(gk) && al_eq(head(gk), sym("tup")))) {
@@ -5663,92 +5667,83 @@ export function xaAirLUniqParamMap(kst: unknown, env: unknown, acc: unknown): un
 }
 
 /**
- * Lower constant-index `__xa_raw_{f64,i64}_ref`: check tag/subtag/size, load and box the raw field (with
- * overflow-to-bignum for i64), or fall back to `rt_b_vec_ref`.
+ * Lower constant-index `__xa_raw_{f64,i64}_ref`: check tag/subtag via `h.is`, refine to the exact raw-struct kind
+ * after the subtag check, verify header size, load and box the raw field (with overflow-to-bignum for i64), or
+ * fall back to `rt_b_vec_ref`.
  */
 export function xaAirLEmitRawCheckedRef(sub: unknown, objV: unknown, ci: unknown, st: unknown): unknown {
   const reqb = al_wrap((16n + al_wrap((ci * 8n))));
   const off = al_wrap((11n + al_wrap((al_wrap((ci - 1n)) * 8n))));
-  const wr = xaAirLEmit1("rw", "i64", "l.val.bits", [[sym("var"), objV]], st);
-  const tgr = xaAirLEmit1("rtg", "i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7n]], tail(wr));
-  const is5 = xaAirLEmit1("r5_", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 5n]], tail(tgr));
-  const bh = xaAirLFreshBlk("rsh_", tail(is5));
-  const bl = xaAirLFreshBlk("rsl_", tail(bh));
+  const kstr = ((sub === 120n) ? "raw-f64-struct" : "raw-i64-struct");
+  const kr = xaAirLEmit1("rsk", "b1", "h.is", [[sym("imm-kind"), kstr], [sym("var"), objV]], st);
+  const bl = xaAirLFreshBlk("rsl_", tail(kr));
   const bf = xaAirLFreshBlk("rsf_", tail(bl));
   const bs = xaAirLFreshBlk("rss_", tail(bf));
   const bj = xaAirLFreshBlk("rsj_", tail(bs));
   const st1 = xaAirLCloseBlk(xaAirMkTerm(
     "br",
-    [[sym("var"), head(is5)], [sym("blk-ref"), head(bh), null], [sym("blk-ref"), head(bs), null]],
+    [[sym("var"), head(kr)], [sym("blk-ref"), head(bl), null], [sym("blk-ref"), head(bs), null]],
     null,
     null
   ), tail(bj));
-  const st2 = xaAirLOpenBlk(head(bh), null, null, st1);
-  const hdrr = xaAirLEmit1("rhdr", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), objV], [sym("imm-i"), -5n]], st2);
-  const hdr = head(hdrr);
-  const subr = xaAirLEmit1("rsub", "i64", "l.and", [[sym("var"), hdr], [sym("imm-i"), 248n]], tail(hdrr));
-  const iss = xaAirLEmit1("rsb", "b1", "l.eq", [[sym("var"), head(subr)], [sym("imm-i"), sub]], tail(subr));
-  const st3 = xaAirLCloseBlk(xaAirMkTerm(
-    "br",
-    [[sym("var"), head(iss)], [sym("blk-ref"), head(bl), null], [sym("blk-ref"), head(bs), null]],
-    null,
-    null
-  ), tail(iss));
-  const st4 = xaAirLOpenBlk(head(bl), null, null, st3);
-  const szr = xaAirLEmit1("rsz", "i64", "l.shr", [[sym("var"), hdr], [sym("imm-i"), 8n]], st4);
+  const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
+  const vrv = xaAirLEmit1("rsr", "val", "h.refine", [[sym("var"), objV], [sym("imm-fact"), ["kind", kstr]]], st2);
+  const rv = head(vrv);
+  const hdrr = xaAirLEmit1("rhdr", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), rv], [sym("imm-i"), -5n]], tail(vrv));
+  const szr = xaAirLEmit1("rsz", "i64", "l.shr", [[sym("var"), head(hdrr)], [sym("imm-i"), 8n]], tail(hdrr));
   const szok = xaAirLEmit1("rlen", "b1", "l.uge", [[sym("var"), head(szr)], [sym("imm-i"), reqb]], tail(szr));
-  const st5 = xaAirLCloseBlk(xaAirMkTerm(
+  const st3 = xaAirLCloseBlk(xaAirMkTerm(
     "br",
     [[sym("var"), head(szok)], [sym("blk-ref"), head(bf), null], [sym("blk-ref"), head(bs), null]],
     null,
     null
   ), tail(szok));
-  const st6 = xaAirLOpenBlk(head(bf), null, null, st5);
-  const st7 = (
+  const st4 = xaAirLOpenBlk(head(bf), null, null, st3);
+  const st5 = (
     (sub === 120n)
       ? (() => {
-        const fvr = xaAirLEmit1("rfv", "f64", "l.load", [[sym("imm-type"), "f64"], [sym("var"), objV], [sym("imm-i"), off]], st6);
+        const fvr = xaAirLEmit1("rfv", "f64", "l.load", [[sym("imm-type"), "f64"], [sym("var"), rv], [sym("imm-i"), off]], st4);
         const bpr = xaAirLEmit1("fbp", "ptr", "l.alloc", [[sym("imm-i"), 16n], [sym("imm-i"), 4312n]], tail(fvr));
-        const st6a = xaAirLEmit0("l.store", [[sym("imm-type"), "f64"], [sym("var"), head(bpr)], [sym("imm-i"), 8n], [sym("var"), head(fvr)]], tail(bpr));
-        const bxr = xaAirLEmit1("fbx", "val", "l.tag", [[sym("var"), head(bpr)], [sym("imm-i"), 5n]], st6a);
+        const st4a = xaAirLEmit0("l.store", [[sym("imm-type"), "f64"], [sym("var"), head(bpr)], [sym("imm-i"), 8n], [sym("var"), head(fvr)]], tail(bpr));
+        const bxr = xaAirLEmit1("fbx", "val", "l.tag", [[sym("var"), head(bpr)], [sym("imm-i"), 5n]], st4a);
         return xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(bxr)]]]], null, null), tail(bxr));
       })()
       : (() => {
-        const rvr = xaAirLEmit1("rrv", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), objV], [sym("imm-i"), off]], st6);
-        const rv = head(rvr);
+        const rvr = xaAirLEmit1("rrv", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), rv], [sym("imm-i"), off]], st4);
+        const iv = head(rvr);
         const shr = xaAirLFreshVal("rsh_", tail(rvr));
         const ovfr = xaAirLFreshVal("rov_", tail(shr));
-        const st6a = xaAirLEmitInst(xaAirMkInst(
+        const st4a = xaAirLEmitInst(xaAirMkInst(
           [[head(shr), "i64"], [head(ovfr), "b1"]],
           "l.mul.ovf",
-          [[sym("var"), rv], [sym("imm-i"), 8n]],
+          [[sym("var"), iv], [sym("imm-i"), 8n]],
           null,
           null,
           null
         ), tail(ovfr));
-        const bo = xaAirLFreshBlk("rso_", st6a);
+        const bo = xaAirLFreshBlk("rso_", st4a);
         const bv = xaAirLFreshBlk("rsv_", tail(bo));
-        const st6b = xaAirLCloseBlk(xaAirMkTerm(
+        const st4b = xaAirLCloseBlk(xaAirMkTerm(
           "br",
           [[sym("var"), head(ovfr)], [sym("blk-ref"), head(bv), null], [sym("blk-ref"), head(bo), null]],
           null,
           null
         ), tail(bv));
-        const st6c = xaAirLOpenBlk(head(bo), null, null, st6b);
-        const fwr = xaAirLEmit1("rfx", "val", "l.fix.word", [[sym("var"), head(shr)]], st6c);
-        const st6d = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(fwr)]]]], null, null), tail(fwr));
-        const st6e = xaAirLOpenBlk(head(bv), null, ["cold"], st6d);
-        const bvr = xaAirLEmit1("rbg", "val", "call.rt", [[sym("imm-sym"), "rt_i64_to_val"], [sym("var"), rv]], st6e);
+        const st4c = xaAirLOpenBlk(head(bo), null, null, st4b);
+        const fwr = xaAirLEmit1("rfx", "val", "l.fix.word", [[sym("var"), head(shr)]], st4c);
+        const st4d = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(fwr)]]]], null, null), tail(fwr));
+        const st4e = xaAirLOpenBlk(head(bv), null, ["cold"], st4d);
+        const bvr = xaAirLEmit1("rbg", "val", "call.rt", [[sym("imm-sym"), "rt_i64_to_val"], [sym("var"), iv]], st4e);
         return xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(bvr)]]]], null, null), tail(bvr));
       })()
   );
-  const st8 = xaAirLOpenBlk(head(bs), null, ["cold"], st7);
-  const cir = xaAirLEmitInt(ci, st8);
+  const st6 = xaAirLOpenBlk(head(bs), null, ["cold"], st5);
+  const cir = xaAirLEmitInt(ci, st6);
   const svr = xaAirLEmit1("rsv", "val", "call.rt", [[sym("imm-sym"), "rt_b_vec_ref"], [sym("var"), objV], [sym("var"), head(cir)]], tail(cir));
-  const st9 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(svr)]]]], null, null), tail(svr));
-  const resr = xaAirLFreshVal("rr_", st9);
-  const st10 = xaAirLOpenBlk(head(bj), [[head(resr), "val", null]], null, tail(resr));
-  return cons(head(resr), st10);
+  const st7 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(svr)]]]], null, null), tail(svr));
+  const resr = xaAirLFreshVal("rr_", st7);
+  const st8 = xaAirLOpenBlk(head(bj), [[head(resr), "val", null]], null, tail(resr));
+  return cons(head(resr), st8);
 }
 
 /** Return true when every byte of `s` from index `i` through `n - 1` is 7-bit ASCII (< 128). */
@@ -6461,7 +6456,8 @@ export function xaAirLSymcaseEmit(symB: unknown, subj: unknown, symSpec: unknown
         return xaAirLOpenBlkMut(head(bp), null, null, __th_3);
       })()
   );
-  const nmr = xaAirLEmit1("csnm", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), subj], [sym("imm-i"), 5n]], st1);
+  const subjr = xaAirLEmit1("cssr", "val", "h.refine", [[sym("var"), subj], [sym("imm-fact"), ["kind", "symbol"]]], st1);
+  const nmr = xaAirLEmit1("csnm", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), head(subjr)], [sym("imm-i"), 5n]], tail(subjr));
   const nm = head(nmr);
   const lnr = xaAirLEmit1("csln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), nm], [sym("imm-i"), 6n]], tail(nmr));
   const ln = head(lnr);
@@ -7918,12 +7914,13 @@ export function xaAirLEmitRawStructP(v: unknown, sub: unknown, nf: unknown, tagS
   const bj = xaAirLFreshBlk("rsj_", tail(bf));
   const st1 = xaAirLCloseBlk(xaAirLBrTerm(head(kr), head(bl), head(bf), tail(bj)), tail(bj));
   const st2 = xaAirLOpenBlkMut(head(bl), null, null, st1);
-  const hdr = xaAirLEmit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), -5n]], st2);
+  const vvr = xaAirLEmit1("rsv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", kindStr]]], st2);
+  const hdr = xaAirLEmit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), -5n]], tail(vvr));
   const szr = xaAirLEmit1("rsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8n]], tail(hdr));
   const lck = xaAirLEmit1("rlk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8n * al_wrap((nf + 2n))))]], tail(szr));
   const st3 = xaAirLCloseBlk(xaAirLBrTerm(head(lck), head(bt), head(bf), tail(lck)), tail(lck));
   const st4 = xaAirLOpenBlkMut(head(bt), null, null, st3);
-  const t0r = xaAirLEmit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), v], [sym("imm-i"), 3n]], st4);
+  const t0r = xaAirLEmit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], st4);
   const tgr = xaAirLQuoteEval(tagSym, tail(t0r));
   const tck = xaAirLEmit1("rtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr));
   const st5 = xaAirLCloseBlk(xaAirLBrTerm(head(tck), head(bok), head(bf), tail(tck)), tail(tck));
@@ -8159,12 +8156,13 @@ export function xaAirLCont(vres: unknown, kstk: unknown, st: unknown): unknown {
       const bt = xaAirLFreshBlk("rst_", tail(bl));
       const st1 = xaAirLCloseBlk(xaAirLBrTerm(head(kr), head(bl), fb, tail(bt)), tail(bt));
       const st2 = xaAirLOpenBlkMut(head(bl), null, null, st1);
-      const hdr = xaAirLEmit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), va], [sym("imm-i"), -5n]], st2);
+      const vvr = xaAirLEmit1("rsv", "val", "h.refine", [[sym("var"), va], [sym("imm-fact"), ["kind", kindStr]]], st2);
+      const hdr = xaAirLEmit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), -5n]], tail(vvr));
       const szr = xaAirLEmit1("rsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8n]], tail(hdr));
       const lck = xaAirLEmit1("rlk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8n * al_wrap((nf + 2n))))]], tail(szr));
       const st3 = xaAirLCloseBlk(xaAirLBrTerm(head(lck), head(bt), fb, tail(lck)), tail(lck));
       const st4 = xaAirLOpenBlkMut(head(bt), null, null, st3);
-      const t0r = xaAirLEmit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), va], [sym("imm-i"), 3n]], st4);
+      const t0r = xaAirLEmit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], st4);
       const tgr = xaAirLQuoteEval(tagSym, tail(t0r));
       const tck = xaAirLEmit1("rtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr));
       const st5 = xaAirLCloseBlk(xaAirLBrTerm(head(tck), tb, fb, tail(tck)), tail(tck));
@@ -10210,11 +10208,7 @@ export function xaAirLCmodBuildDef(fname: unknown, frec: unknown, cmod: unknown,
       const dcaps0 = ((cspec === null) ? null : head(cspec));
       const needIo = (
         (!(tfn === null))
-          ? (
-            al_truthy(tracedP)
-              ? tracedP
-              : (al_bool((al_len(fname) < 7n)) || al_bool((!(al_equal(al_sub(fname, 0n, 7n), "xa-std-")))))
-          )
+          ? (al_truthy(tracedP) ? tracedP : al_bool((!al_truthy(xaTraceStdHelperP(fname)))))
           : null
       );
       const dcaps = (
@@ -11386,26 +11380,30 @@ export function xaAirLCwThread(steps: unknown, env: unknown, ks: unknown, vs: un
     return xaAirLCwRun(ks, vs, ctx);
   } else {
     const step = head(steps);
-    const hd = (pairp(step) ? head(step) : step);
-    const eargs = (pairp(step) ? tail(step) : null);
-    const argc = al_wrap((xaListLen(eargs) + 1n));
-    const k1 = cons([sym("thread"), tail(steps), env], ks);
-    if (((hd === null) || (!symbolp(hd)))) {
-      return xaAirLCwRun(xaAirLCwPushArgs(cons(hd, eargs), env, cons([sym("popn"), al_wrap((argc + 1n)), sym("none")], k1)), vs, ctx);
+    if ((pairp(step) && (!al_truthy(xaAirProperListP(step))))) {
+      return xaAirLCwRun(ks, cons(sym("none"), xaAirLCwDrop(vs, 1n)), ctx);
     } else {
-      const hn = symbolToString(hd);
-      if (al_truthy(xaBiAliasP(hn))) {
-        return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, cons([sym("bit"), xaBiName(hn), argc], k1)), vs, ctx);
-      } else if (al_truthy(xaSbHasP(hn, head(env)))) {
-        return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, cons([sym("popn"), argc, sym("none")], k1)), vs, ctx);
-      } else if (al_truthy(xaSbHasP(hn, nth(1n, ctx)))) {
-        if ((argc === nth(0n, xaSbGetVal(hn, nth(1n, ctx))))) {
-          return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, cons([sym("callt"), hn, argc], k1)), vs, ctx);
-        } else {
-          return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, cons([sym("popn"), argc, sym("none")], k1)), vs, xaAirLCwEscape(hn, ctx));
-        }
+      const hd = (pairp(step) ? head(step) : step);
+      const eargs = (pairp(step) ? tail(step) : null);
+      const argc = al_wrap((xaListLen(eargs) + 1n));
+      const k1 = cons([sym("thread"), tail(steps), env], ks);
+      if (((hd === null) || (!symbolp(hd)))) {
+        return xaAirLCwRun(xaAirLCwPushArgs(cons(hd, eargs), env, cons([sym("popn"), al_wrap((argc + 1n)), sym("none")], k1)), vs, ctx);
       } else {
-        return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, cons([sym("bit"), hn, argc], k1)), vs, ctx);
+        const hn = symbolToString(hd);
+        if (al_truthy(xaBiAliasP(hn))) {
+          return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, cons([sym("bit"), xaBiName(hn), argc], k1)), vs, ctx);
+        } else if (al_truthy(xaSbHasP(hn, head(env)))) {
+          return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, cons([sym("popn"), argc, sym("none")], k1)), vs, ctx);
+        } else if (al_truthy(xaSbHasP(hn, nth(1n, ctx)))) {
+          if ((argc === nth(0n, xaSbGetVal(hn, nth(1n, ctx))))) {
+            return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, cons([sym("callt"), hn, argc], k1)), vs, ctx);
+          } else {
+            return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, cons([sym("popn"), argc, sym("none")], k1)), vs, xaAirLCwEscape(hn, ctx));
+          }
+        } else {
+          return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, cons([sym("bit"), hn, argc], k1)), vs, ctx);
+        }
       }
     }
   }
@@ -11467,7 +11465,7 @@ export function xaAirLCwEvList(e: unknown, env: unknown, ks: unknown, vs: unknow
     } else if (al_equal(hn, "quote")) {
       return xaAirLCwRun(ks, cons(((argc === 1n) ? xaAirLCwDatumKind(head(args)) : sym("none")), vs), ctx);
     } else if (((c0 === 95n) && al_equal(hn, "__xa_vec_lit"))) {
-      return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("popn"), argc, [sym("s"), sym("tup"), argc]], ks)), vs, ctx);
+      return xaAirLCwRun(ks, cons([sym("s"), sym("tup"), argc], vs), ctx);
     } else if (((c0 === 95n) && al_equal(hn, "__xa_uniq"))) {
       if ((argc >= 2n)) {
         return xaAirLCwEv(nth(1n, args), env, ks, vs, ctx);

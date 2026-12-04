@@ -1907,8 +1907,9 @@ func xaireReifyMemVal(v any, mem XaaeMemMap) any {
 	return xaireReifyMemLoop(alSym("enter"), v, nil, mem)
 }
 
-// Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href or an arena wrapper through
-// pairs, vectors or maps; such keys need a canonical form because host `equal` would compare their addresses/generations.
+// Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href, arena wrapper, or
+// internal map-entry box (xaire-mkv / nanreg) through pairs, vectors, structs or maps; such keys need a canonical form
+// because host `equal` would compare their addresses, generations, or internal wrapper boxes.
 func xaireKeyCanonLoop(wl XaaeAnyList, top bool) bool {
 	if (wl == nil) {
 		return nil
@@ -1923,6 +1924,10 @@ func xaireKeyCanonLoop(wl XaaeAnyList, top bool) bool {
 			} else {
 				return true
 			}
+		} else if alTruthy(xaireTagHeadP(v, alSym("xaire-struct"))) {
+			return xaireKeyCanonLoop(append(nth(2, v), rem), nil)
+		} else if (alTruthy(xaireMkvP(v)) || alTruthy(xaireNanregKeyP(v))) {
+			return true
 		} else if (pairp(v) && (!alTruthy(xaireRawP(v))) && (!alTruthy(xaireSpecialValP(v)))) {
 			return xaireKeyCanonLoop(alCons(alHead(v), alCons(alTail(v), rem)), nil)
 		} else if vecp(v) {

@@ -2817,8 +2817,7 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 			roff := alWrap((alWrap((be + off)) + 8))
 			return alValues(xavVkSet(vk, dst, xavFrameLoadKind(roff, -40, rslots, xavIsGcSlotP(framed, nslots, roff))), rslots, xavNfxPut(nfx, dst, (((roff & 7) == 0) && alEq(alGet(rslots, roff), alSym("nfx")))))
 		} else if numberp(be) {
-			ea := alWrap((be + off))
-			return alValues(xavVkSet(vk, dst, func() any { if ((!((ea & 7) == 0)) || (ea > -8)) { return 2 }; return 3 }()), rslots, xavNfxClr(nfx, dst))
+			return alValues(xavVkSet(vk, dst, 2), rslots, xavNfxClr(nfx, dst))
 		} else {
 			return alValues(xavVkSet(vk, dst, 3), rslots, xavNfxClr(nfx, dst))
 		}
@@ -3126,11 +3125,23 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 		return alValues(xavVkSet(vk, d, func() any { if (!(be == nil)) { return 2 }; return 3 }()), rslots, xavNfxClr(nfx, d))
 	case 19:
 		d := nth(1, ins)
-		return alValues(xavVkSet(vk, d, 3), rslots, xavNfxClr(nfx, d))
+		return alValues(xavVkSet(vk, d, func() any { if ((d == 5) || (!alTruthy(framed))) { return 2 }; return 3 }()), rslots, xavNfxClr(nfx, d))
 	case 70:
 		dst := nth(1, ins)
 		off := nth(2, ins)
-		return alValues(xavVkSet(vk, dst, func() any { if ((off >= 232) && (off <= 256)) { return 1 }; return 3 }()), rslots, xavNfxClr(nfx, dst))
+		return alValues(xavVkSet(
+			vk,
+			dst,
+			func() any {
+				if (!alTruthy(xavTcValueOffP(off))) {
+					return 2
+				} else if ((off >= 232) && (off <= 256)) {
+					return 1
+				} else {
+					return 3
+				}
+			}(),
+		), rslots, xavNfxClr(nfx, dst))
 	case 76:
 		d := nth(2, ins)
 		s := nth(3, ins)
@@ -3149,9 +3160,9 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 		}()
 		return alValues(xavVkSet(xavVkSet(vk, 0, k), 2, k), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
 	case 104:
-		return alValues(xavVkSet(xavVkSet(vk, 0, 3), 2, 3), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
+		return alValues(xavVkSet(xavVkSet(vk, 0, 2), 2, 2), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
 	case 103:
-		return alValues(xavVkSet(xavVkSet(xavVkSet(xavVkSet(vk, 0, 3), 1, 3), 2, 3), 3, 3), rslots, (nfx & 65520))
+		return alValues(xavVkSet(xavVkSet(xavVkSet(xavVkSet(vk, 0, 2), 1, 2), 2, 2), 3, 2), rslots, (nfx & 65520))
 	default:
 		return alValues(vk, rslots, nfx)
 	}
@@ -6675,14 +6686,14 @@ func xavTcValueOffP(off int64) bool {
 
 // True when an AIR MIR load leaves a word that is never an Alien value in its destination, which must then be raw (2)
 // rather than "any" (3), so it can neither enter a GC root nor serve as a header-untag base (R2-03): a frame header or
-// caller-frame word (the [rbp-8] slot count, saved rbp, return address, anything above, an unaligned frame word, an
-// rbp-relative load outside a frame or an rsp-relative one unaligned or overlapping [entry_rsp+0]), a frame slot still
-// marked 'uninit since `sub rsp` reserved it (`rc-frame` nil: outside running-count frames, where 'uninit only ever
-// means never written; a running-count frame also marks slots left unscanned across a GC call 'uninit, and the
-// compiler legitimately keeps fixnums there), a loaded heap-object header word (`aux1`: provenance after the load), or
-// a thread-context word outside xav-tc-value-off-p, the TC base gs:[0] and unaligned offsets included. Covers mov-rm
-// (2), mov-rgs (70), SIB loads (44) and lock xadd / xchg / cmpxchg (72..74) on the frame. A load through any other raw
-// base stays "any": the backend addresses heap fields through raw `lea r, [obj + off - tag]` pointers.
+// caller-frame word (the [rbp-8] slot count, saved rbp, return address, anything above, an unaligned frame word, or any
+// unframed rbp/rsp/fp-copy stack load), a frame slot still marked 'uninit since `sub rsp` reserved it (`rc-frame` nil:
+// outside running-count frames, where 'uninit only ever means never written; a running-count frame also marks slots
+// left unscanned across a GC call 'uninit, and the compiler legitimately keeps fixnums there), a loaded heap-object
+// header word (`aux1`: provenance after the load), or a thread-context word outside xav-tc-value-off-p, the TC base
+// gs:[0] and unaligned offsets included. Covers mov-rm (2), mov-rgs (70), SIB loads (44) and lock xadd / xchg / cmpxchg
+// (72..74) on the frame. A load through any other raw base stays "any": the backend addresses heap fields through raw
+// `lea r, [obj + off - tag]` pointers.
 func xavAmirRawLoadP(ins []any, rsp int64, framed bool, rcFrame bool, rslots XaiRslotsMap, aux1 int64, fpm XaiFpMap) bool {
 	op := alHead(ins)
 	if (op == 70) {
@@ -6699,8 +6710,7 @@ func xavAmirRawLoadP(ins []any, rsp int64, framed bool, rcFrame bool, rslots Xai
 				(roff > -16) ||
 				((!alTruthy(rcFrame)) && alEq(alGet(rslots, roff), alSym("uninit"))))
 		} else if numberp(be) {
-			ea := alWrap((be + off))
-			return ((!((ea & 7) == 0)) || (ea > -8))
+			return true
 		} else {
 			return xavAmirHdrHasP(aux1, nth(1, ins))
 		}
@@ -6943,8 +6953,7 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 				xavFrameLoadKind(roff, -16, rslots, xavAmirIsGcSlotP(framed, hasPushi, nslots, roff)),
 			), rslots, xavNfxPut(nfx, dst, (((roff & 7) == 0) && alEq(alGet(rslots, roff), alSym("nfx")))))
 		} else if numberp(be) {
-			ea := alWrap((be + off))
-			return alValues(xavVkSet(vk, dst, func() any { if ((!((ea & 7) == 0)) || (ea > -8)) { return 2 }; return 3 }()), rslots, xavNfxClr(nfx, dst))
+			return alValues(xavVkSet(vk, dst, 2), rslots, xavNfxClr(nfx, dst))
 		} else {
 			return alValues(xavVkSet(vk, dst, 3), rslots, xavNfxClr(nfx, dst))
 		}
@@ -7095,19 +7104,46 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 	} else if (alTruthy(xavFlagP(flags, 1024)) &&
 		alTruthy(framed) &&
 		((mkind == 1) || (mkind == 2) || (op == 72) || (op == 73) || (op == 74)) &&
-		((base == 5) || (base == 4)) &&
+		alTruthy(func() any {
+			be := xavFpBaseEa(base, rsp, framed, fpm)
+			return alAnd(
+				numberp(be),
+				func() any {
+					return alAnd(
+						(metaNgc > 0),
+						func() any {
+							return xavAmirUninitGcReadP(rslots, alWrap((alWrap((be + disp)) + 8)), width, metaNgc)
+						},
+					)
+				},
+			)
+		}())) {
+		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": read of a GC slot never written or left unscanned across a GC call"))
+	} else if (alTruthy(xavFlagP(flags, 1024)) &&
+		alTruthy(framed) &&
+		(op == 19) &&
 		(metaNgc > 0) &&
-		alTruthy(xavAmirUninitGcReadP(rslots, rbpOff, width, metaNgc))) {
+		alTruthy(xavAmirUninitGcReadP(rslots, alWrap((rsp + 8)), 8, metaNgc))) {
 		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": read of a GC slot never written or left unscanned across a GC call"))
 	} else if (alTruthy(xavFlagP(flags, 1024)) &&
 		alTruthy(framed) &&
 		(op == 14) &&
-		(nth(2, ins) == 5) &&
 		(metaNgc > 0) &&
-		(nth(3, ins) <= -16) &&
-		(nth(3, ins) >= alWrap((-8 * alWrap((metaNgc + 1))))) &&
-		(nth(3, ins) < gcLo)) {
-		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": address of GC slot [rbp", alStr(nth(3, ins)), "] escapes outside the counted window (nslots=", alStr(nslots), ")"))
+		alTruthy(func() any {
+			be := xavFpBaseEa(nth(2, ins), rsp, framed, fpm)
+			return alAnd(
+				numberp(be),
+				func() any {
+					return func() any {
+						loff := alWrap((alWrap((be + nth(3, ins))) + 8))
+						return ((loff <= -16) && (loff >= alWrap((-8 * alWrap((metaNgc + 1))))) && (loff < gcLo))
+					}()
+				},
+			)
+		}())) {
+		be := xavFpBaseEa(nth(2, ins), rsp, framed, fpm)
+		loff := alWrap((alWrap((be + nth(3, ins))) + 8))
+		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": address of GC slot [rbp", alStr(loff), "] escapes outside the counted window (nslots=", alStr(nslots), ")"))
 	} else if (alTruthy(isSibWr) && ((base == 5) || (base == 4))) {
 		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": forbidden SIB store via ", xavRegName(base)))
 	} else if (alTruthy(isBd) && (!alTruthy(framed)) && (base == 4) && (disp < 0)) {
@@ -7440,28 +7476,36 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 					nsoffs := func() any { if (r == 5) { return map[any]any{} }; return soffs1 }()
 					nrslots := func() any { if (alTruthy(framed) && alHas(rslots, poff)) { return alDel(rslots, poff) }; return rslots }()
 					popVk := func() any {
-						if alEq(rtag, alSym("nfx")) {
+						if ((r == 5) || (!alTruthy(framed))) {
+							return 2
+						} else if (poff > -16) {
+							return 2
+						} else if alEq(rtag, alSym("nfx")) {
 							return 1
 						} else if alEq(rtag, alSym("uninit")) {
-							return 3
+							if ((!(alTruthy(xavFlagP(f4, 1024)))) || alTruthy(xavAmirIsGcSlotP(framed, hasPushi, nhi, poff))) {
+								return 2
+							} else {
+								return 3
+							}
 						} else if (!(rtag == nil)) {
 							return 2
 						} else {
 							return 3
 						}
 					}()
-					nnfx := xavNfxPut(nfx, r, alEq(rtag, alSym("nfx")))
+					nnfx := xavNfxPut(
+						nfx,
+						r,
+						alAnd(framed, func() any { return ((!(r == 5)) && (poff <= -16) && alEq(rtag, alSym("nfx"))) }),
+					)
 					return alValues(true, xavAmirMkSt(
 						nrsp,
 						nslots,
 						nfl,
 						am1,
 						b1,
-						xavVkSet(
-							vk,
-							r,
-							func() any { if (alEq(rtag, alSym("uninit")) && (!(alTruthy(xavFlagP(f4, 1024))))) { return 2 }; return popVk }(),
-						),
+						xavVkSet(vk, r, popVk),
 						nrslots,
 						nsoffs,
 						aux1,
@@ -8328,18 +8372,83 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec,
 	}
 }
 
-// Check entry stack guard (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
-func xavAmirHasGuardP(insts []any) bool {
+// Check entry stack guard covering `min-frame` bytes: fast 3-instruction `gs:[504]` guard for frames <= 4096 B,
+// or the 7-instruction frame-sized guard (or 4-instruction huge-frame trap) with verified size and skip target.
+func xavAmirHasGuardP(insts []any, minFrame any) bool {
 	if (insts == nil) {
 		return nil
 	} else if (pairp(alTail(insts)) &&
 		pairp(alTail(alTail(insts))) &&
 		alEqual(alHead(insts), []any{70, 11, 504}) &&
-		alEqual(nth(1, insts), []any{22, 4, 11}) &&
-		alEqual(nth(2, insts), []any{5, "be", "rt_sb_stack_err"})) {
+		(((minFrame <= 4096) &&
+				alEqual(nth(1, insts), []any{22, 4, 11}) &&
+				alEqual(nth(2, insts), []any{5, "be", "rt_sb_stack_err"})) ||
+			(alEqual(nth(1, insts), []any{28, 11, 11}) &&
+				pairp(nth(2, insts)) &&
+				alEqual(alHead(nth(2, insts)), 5) &&
+				alEqual(nth(1, nth(2, insts)), "e") &&
+				pairp(alTail(alTail(alTail(insts)))) &&
+				alTruthy(func() any {
+					lok := nth(2, nth(2, insts))
+					r3 := alTail(alTail(alTail(insts)))
+					return alOr(
+						(alEqual(alHead(r3), []any{7, "rt_sb_stack_err"}) &&
+							pairp(alTail(r3)) &&
+							alEqual(nth(1, r3), []any{0, lok})),
+						func() any {
+							return alAnd(
+								pairp(alTail(r3)),
+								func() any {
+									return alAnd(
+										pairp(alTail(alTail(r3))),
+										func() any {
+											return alAnd(
+												pairp(alTail(alTail(alTail(r3)))),
+												func() any {
+													return alAnd(
+														pairp(alTail(alTail(alTail(alTail(r3))))),
+														func() any {
+															return alAnd(
+																pairp(alHead(r3)),
+																func() any {
+																	return alAnd(
+																		alEqual(alHead(alHead(r3)), 11),
+																		func() any {
+																			return alAnd(
+																				alEqual(nth(1, alHead(r3)), 11),
+																				func() any {
+																					return alAnd(
+																						func() any {
+																							imm := nth(2, alHead(r3))
+																							return (numberp(imm) && (!f64p(imm)) && (imm > 4096) && (imm >= minFrame))
+																						}(),
+																						func() any {
+																							return (alEqual(nth(1, r3), []any{5, "b", "rt_sb_stack_err"}) &&
+																								alEqual(nth(2, r3), []any{22, 4, 11}) &&
+																								alEqual(nth(3, r3), []any{5, "be", "rt_sb_stack_err"}) &&
+																								alEqual(nth(4, r3), []any{0, lok}))
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				}())))) {
 		return true
 	} else {
-		return xavAmirHasGuardP(alTail(insts))
+		return xavAmirHasGuardP(alTail(insts), minFrame)
 	}
 }
 
@@ -8351,15 +8460,17 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 	} else {
 		fnName := alStr(nth(0, fent))
 		metaNgc := nth(1, fent)
+		totBytes := nth(2, fent)
 		noguardP := nth(3, fent)
 		insts := nth(4, fent)
 		hasJtblMeta := (flen == 6)
+		reqFrame := func() any { if (numberp(totBytes) && (!f64p(totBytes)) && (totBytes > 0)) { return (totBytes + 16) }; return 0 }()
 		if ((insts == nil) ||
 			(xavListLen(insts) < 1) ||
 			(!pairp(alHead(insts))) ||
 			(!(alEqual(alHead(alHead(insts)), 0)))) {
 			return nil, alCat(fnName, ": AIR MIR function must start with (0 fn-lbl)"), 0
-		} else if ((noguardP == nil) && (!alTruthy(xavAmirHasGuardP(insts)))) {
+		} else if ((noguardP == nil) && (!(alTruthy(xavAmirHasGuardP(insts, reqFrame))))) {
 			return nil, alCat(fnName, ": missing entry stack guard (gs:[504])"), 0
 		} else {
 			localLbls := xavCollectLabelsLoop(insts, map[any]any{})
@@ -11657,6 +11768,221 @@ func xavAirNegativeTests() any {
 			[]any{19, 5},
 			[]any{21},
 		),
+		xavAmirNeg(
+			"air-mir-neg-unframed-saved-rbp-launder",
+			"xfn_aneg126",
+			2,
+			true,
+			[]any{0, "xfn_aneg126"},
+			[]any{18, 5},
+			[]any{2, 10, 4, 0},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -24, 10},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-unframed-stack-launder",
+			"xfn_aneg127",
+			2,
+			true,
+			[]any{0, "xfn_aneg127"},
+			[]any{12, 4, 16},
+			[]any{4, 1, 12345},
+			[]any{3, 4, 0, 1},
+			[]any{2, 10, 4, 0},
+			[]any{11, 4, 16},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -24, 10},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-unframed-push-pop-raw",
+			"xfn_aneg128",
+			2,
+			true,
+			[]any{0, "xfn_aneg128"},
+			[]any{4, 1, 12345},
+			[]any{18, 1},
+			[]any{19, 2},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -24, 2},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-gcd-pop-uninit",
+			"xfn_aneg129",
+			4,
+			true,
+			[]any{0, "xfn_aneg129"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 3},
+			[]any{18, 3},
+			[]any{18, 14},
+			[]any{18, 15},
+			[]any{12, 4, 8},
+			[]any{19, 2},
+			[]any{2, 15, 5, -32},
+			[]any{2, 14, 5, -24},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-gcd-lea-rsp-outside-window",
+			"xfn_aneg130",
+			4,
+			true,
+			[]any{0, "xfn_aneg130"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 3},
+			[]any{18, 3},
+			[]any{18, 14},
+			[]any{18, 15},
+			[]any{12, 4, 16},
+			[]any{4, 0, 7},
+			[]any{3, 5, -40, 0},
+			[]any{14, 7, 4, 8},
+			[]any{2, 15, 5, -32},
+			[]any{2, 14, 5, -24},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-xgetbv-launder",
+			"xfn_aneg131",
+			2,
+			true,
+			[]any{0, "xfn_aneg131"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{104},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-cpuid-launder",
+			"xfn_aneg132",
+			2,
+			true,
+			[]any{0, "xfn_aneg132"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 0},
+			[]any{103},
+			[]any{3, 5, -24, 2},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-rdtsc-launder",
+			"xfn_aneg133",
+			2,
+			true,
+			[]any{0, "xfn_aneg133"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{68},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-pop-rbp-launder",
+			"xfn_aneg134",
+			2,
+			true,
+			[]any{0, "xfn_aneg134"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{1, 10, 5},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -24, 10},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-unframed-caller-arg-launder",
+			"xfn_aneg135",
+			2,
+			true,
+			[]any{0, "xfn_aneg135"},
+			[]any{2, 10, 4, 8},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -24, 10},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
 	}
 }
 
@@ -11791,6 +12117,16 @@ func xavAirNegExpected() XaiStrPairList {
 		alCons("air-mir-neg-count-word-launder", "xfn_aneg120@9: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-uninit-gc-load-launder", "xfn_aneg121@11: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-uninit-gc-xchg-launder", "xfn_aneg122@12: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-unframed-saved-rbp-launder", "xfn_aneg126@9: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-unframed-stack-launder", "xfn_aneg127@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-unframed-push-pop-raw", "xfn_aneg128@11: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-gcd-pop-uninit", "xfn_aneg129@8: read of a GC slot never written or left unscanned"),
+		alCons("air-mir-neg-gcd-lea-rsp-outside-window", "xfn_aneg130@10: address of GC slot [rbp-40] escapes outside the counted window"),
+		alCons("air-mir-neg-xgetbv-launder", "xfn_aneg131@9: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-cpuid-launder", "xfn_aneg132@10: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-rdtsc-launder", "xfn_aneg133@9: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-pop-rbp-launder", "xfn_aneg134@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-unframed-caller-arg-launder", "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot"),
 	}
 }
 

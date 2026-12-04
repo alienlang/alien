@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Static match validation in alien-eval must walk unquote-splicing holes inside quasiquoted vector literals #(...).
+(data C A B)
+(def dead (x) `#(1 ,@(match x (A '(1)))))
+(def main () 42)

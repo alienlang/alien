@@ -8,22 +8,29 @@
 (def- tp-check ((ok bool) (name str)) -> bool !io
   (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
 
-;; Exercise actual emission so a bug in CST trivia attachment cannot hide behind unchanged source.
+;; Exercise emitted bytes and native --check/-i, including multiline and UTF-8 trivia around quotes.
 (def- tp-fmt ((fmt str) (dir str)) -> bool (!fs !exec)
   (let* ((path (sh/path-join dir "quotes.aln"))
-         (src (cat "#!/usr/bin/env alien-run\n(def pack ()\n  (let ((a 1))\n"
-                "    (let ((b (list ' ; first\n                    ` ; second\n"
+         (pfx "#!/usr/bin/env alien-run\n;; Increment a value.\n(defmacro inc1 (x) `(+ ,x 1))\n")
+         (src (cat pfx "(def pack ()\n  (let ((a 1))\n"
+                "    (let ((b (list ' ; first α\n                    ` ; second\n"
                 "                    #(x ; nested\n                      '(y . z)) ; after\n"
-                "                    \"string; not a comment\"\n                    |a;b|)))\n"
-                "      (list a b))))\n"))
-         (expected (cat "#!/usr/bin/env alien-run\n(def pack ()\n  (let* ((a 1)\n"
-                     "         (b (list ' ; first\n                   ` ; second\n"
+                "                    \"string; not a comment\nβ\"\n                    |a;東京|)))\n"
+                "      (list a b (+ a 1)))))\n"))
+         (expected (cat pfx "(def pack ()\n  (let* ((a 1)\n"
+                     "         (b (list ' ; first α\n                   ` ; second\n"
                      "                   #(x ; nested\n                     '(y . z)) ; after\n"
-                     "                   \"string; not a comment\"\n                   |a;b|)))\n"
-                     "    (list a b)))\n"))
+                     "                   \"string; not a comment\nβ\"\n                   |a;東京|)))\n"
+                     "    (list a b (+ a 1))))\n"))
          (_written (write-file path src))
-         (r (sh/exec-cmd (list fmt path) "")))
-    (and (fx= (at r 0) 0) (equal (at r 1) expected) (equal (at r 2) ""))))
+         (diff (sh/exec-cmd (list fmt "--check" path) ""))
+         (fold (sh/exec-cmd (list fmt "--fold-macros" path) ""))
+         (apply-fmt (sh/exec-cmd (list fmt "-i" path) ""))
+         (clean (sh/exec-cmd (list fmt "--check" path) "")))
+    (and (fx= (at diff 0) 1) (s/contains (at diff 1) "[DIFF]")
+         (fx= (at fold 0) 0) (s/contains (at fold 1) "(inc1 a)") (s/contains (at fold 1) "|a;東京|")
+         (fx= (at apply-fmt 0) 0) (equal (read-file path) expected)
+         (fx= (at clean 0) 0))))
 
 ;; Check two rewritten siblings, a quoted match and dotted datum, and casing after escaped strings.
 (def- tp-render ((render str) (dir str)) -> bool (!fs !exec)
@@ -48,21 +55,28 @@
          (path (sh/path-join dir "entry.aln"))
          (dep (sh/path-join lib "answer.aln"))
          (cmd (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_NO_CACHE" run "--lib-dir" lib "--cache-dir" cache path))
+         (pfx (cat "#!/usr/bin/env alien-run\n; (import missing-comment)\n"
+                "(def ignored () (list \"α (import missing-string)\ncontinued\" '|β (import missing-symbol)|\n"
+                "  #((import missing-vector)) '((import missing-quoted))))\n"
+                "(defmacro ignored-macro () '(quote (import missing-macro)))\n"))
          (body "(def xa-cli-main () !io (print (answer-value)) 0)\n")
          (_made (sys-mkdir lib))
          (_dep1 (write-file dep "(module answer (export answer-value) (def answer-value () 7))\n"))
-         (_upper (write-file path (cat "(ImPoRt answer)\n" body)))
+         (_upper (write-file path (cat "(\t\n; declaration follows\n ImPoRt answer)\n" body)))
          (r1 (sh/exec-cmd cmd ""))
          (_dep2 (write-file dep "(module answer (export answer-value) (def answer-value () 9))\n"))
          (r2 (sh/exec-cmd cmd ""))
          (_bar (write-file path (cat "(|im\\port| answer)\n" body)))
          (r3 (sh/exec-cmd cmd ""))
          (_dep3 (write-file dep "(module answer (export answer-value) (def answer-value () 11))\n"))
-         (r4 (sh/exec-cmd cmd "")))
+         (r4 (sh/exec-cmd cmd ""))
+         (_context (write-file path (cat pfx "(import answer)\n" body)))
+         (r5 (sh/exec-cmd cmd "")))
     (and (fx= (at r1 0) 0) (equal (at r1 1) "7\n")
          (fx= (at r2 0) 0) (equal (at r2 1) "9\n")
          (fx= (at r3 0) 0) (equal (at r3 1) "9\n")
-         (fx= (at r4 0) 0) (equal (at r4 1) "11\n"))))
+         (fx= (at r4 0) 0) (equal (at r4 1) "11\n")
+         (fx= (at r5 0) 0) (equal (at r5 1) "11\n"))))
 
 ;; Run the regressions with the native binaries from the repository build, in private scratch.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

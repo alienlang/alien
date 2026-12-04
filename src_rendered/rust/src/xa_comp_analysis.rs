@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1961 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1987 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -272,15 +272,40 @@ pub fn xa_cmod_trace_fn(mod_: Val) -> Val {
     }
 }
 
-/// Tests whether a function name matches the `--trace` filter; wildcard `*` excludes `xa-std-` helpers.
+/// Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
+/// (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+pub fn xa_trace_std_helper_p(fname: String) -> bool {
+    let n = fname.len();
+    (
+        (
+            (n >= 7) &&
+            ((&fname[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+        ) ||
+        (
+            (
+                (n >= 14) &&
+                ((&fname[0..14] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-json-plain-")
+            ) ||
+            (
+                (
+                    (n >= 8) &&
+                    ((&fname[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-kcmp-")
+                ) ||
+                (
+                    (n >= 8) &&
+                    ((&fname[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+                )
+            )
+        )
+    )
+}
+
+/// Tests whether a function name matches the `--trace` filter; wildcard `*` excludes internal stdlib helpers.
 pub fn xa_trace_matches_p(tfn: Val, fname: String) -> bool {
     if (tfn.is_none() || (tfn.len() == 0) || (fname.len() == 0)) {
         None
     } else if (tfn == "*") {
-        (
-            (fname.len() < 7) ||
-            (!((&fname[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-"))
-        )
+        (!al_truthy(xa_trace_std_helper_p(fname)))
     } else {
         (tfn == fname)
     }
@@ -5854,6 +5879,20 @@ pub fn xa_mac_has_any_adt_p(clauses: Val, stbl: Val) -> Val {
     }
 }
 
+/// Reports whether any parsed `recv-match` clause mentions an ADT variant anywhere inside its pattern.
+pub fn xa_mac_has_any_adt_recv(pcls: Val, stbl: Val) -> Val {
+    if pcls.is_none() {
+        None
+    } else {
+        let cl = head(pcls);
+        if (pairp(cl) && pairp(head(cl)) && al_truthy(xa_mac_has_any_adt_pat(vec![head(head(cl))], stbl))) {
+            true
+        } else {
+            xa_mac_has_any_adt_recv(tail(pcls), stbl)
+        }
+    }
+}
+
 /// Structural equality check detecting duplicate unguarded ADT variant patterns in earlier match arms.
 pub fn xa_mac_adt_pat_in_list_p(p: Val, ps: Val) -> Val {
     if ps.is_none() {
@@ -7485,7 +7524,7 @@ pub fn xa_mac_expand_recv_match(rws: Val, stbl: Val, gid: Val) -> Val {
     let allow_adt = if (!(xa_mac_adt_detect_recv(pcls, stbl)).is_none()) {
         true
     } else {
-        xa_mac_has_any_adt_p(pcls, stbl)
+        xa_mac_has_any_adt_recv(pcls, stbl)
     };
     let g0 = xa_mac_gensym(gid);
     let dlsym = head(g0);
@@ -8416,7 +8455,7 @@ pub fn xa_mac_expand_top_loop(forms: Val, stbl: Val, gid: Val, acc: Val) -> Val 
 
 /// Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code.
 pub fn xa_internal_op_name_p(hn: Val) -> Val {
-    xa_str_in(hn, "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p", "__xa_plain_vec_p", "__xa_lam_ret", "__xa_recv_stash_take", "__xa_recv_stash_put", "__xa_recv_deadline", "__xa_recv_mbox_raw", "__xa_uniq", "__xa_while", "__xa_setq", "__xa_str_range_to_sym", "__xa_map_get_str_range", "__xa_mod_priv_meta", "__xa_mod_top", "__xa_contract_fail", "__xa_contract_nonnegative", "__xa_str_range_eq", "__xa_str_range_to_str", "__xa_slice_chk", "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta", "__xa_par_run", "__xa_future", "__xa_par_vec", "__xa_par_ref")
+    xa_str_in(hn, "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p", "__xa_plain_vec_p", "__xa_lam_ret", "__xa_recv_stash_take", "__xa_recv_stash_put", "__xa_recv_deadline", "__xa_recv_mbox_raw", "__xa_uniq", "__xa_while", "__xa_setq", "__xa_str_range_to_sym", "__xa_map_get_str_range", "__xa_mod_priv_meta", "__xa_mod_meta", "__xa_mod_top", "__xa_contract_fail", "__xa_contract_nonnegative", "__xa_str_range_eq", "__xa_str_range_to_str", "__xa_slice_chk", "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta", "__xa_par_run", "__xa_future", "__xa_par_vec", "__xa_par_ref")
 }
 
 /// Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
@@ -11238,6 +11277,44 @@ pub fn xa_mod_avl_union(ks: Val, dst: Val) -> Val {
     }
 }
 
+/// Parses `:as <alias>` and `:only (...)` options on a deferred Phase-1 sibling `(import ...)` without validating export membership yet.
+pub fn xa_mod_parse_deferred_imp_opts(opts: Val, tname: Val, alias: Val, hasonly: Val) -> Val {
+    if opts.is_none() {
+        alias
+    } else {
+        let kw = head(opts);
+        if symbolp(kw).is_none() {
+            panic!("{}", concat("Module error: invalid import option in import of ", tname));
+        } else {
+            let ks = string_downcase(kw.to_string());
+            if (ks == ":as") {
+                if (!alias.is_none()) {
+                    panic!("{}", concat("Module error: duplicate :as option in import of ", tname));
+                } else if (pairp(tail(opts)).is_none() || (symbolp(nth(1, opts))).is_none()) {
+                    panic!("{}", concat("Module error: invalid :as option in import of ", tname));
+                } else {
+                    let al = string_downcase((nth(1, opts)).to_string());
+                    if xa_mod_valid_seg_p(al).is_none() {
+                        panic!("{}", concat("Module error: invalid import alias ", (nth(1, opts)).to_string()));
+                    } else {
+                        xa_mod_parse_deferred_imp_opts(tail(tail(opts)), tname, al, hasonly)
+                    }
+                }
+            } else if (ks == ":only") {
+                if (al_truthy(hasonly) ||
+                    pairp(tail(opts)).is_none() ||
+                    (xa_proper_list_p(nth(1, opts))).is_none()) {
+                    panic!("{}", concat("Module error: invalid :only option in import of ", tname));
+                } else {
+                    xa_mod_parse_deferred_imp_opts(tail(tail(opts)), tname, alias, true)
+                }
+            } else {
+                panic!("{}", concat("Module error: unknown import option ", ks));
+            }
+        }
+    }
+}
+
 /// Processes one `(import mod [:as alias] [:only ...])` form, validating module existence and updating
 /// alias/unqualified maps.
 pub fn xa_mod_process_import(impform: Val, curmod: Val, localdefs: Val, unqual: Val, aliases: Val, modmap: Val, partial: Val) -> Val {
@@ -11254,7 +11331,18 @@ pub fn xa_mod_process_import(impform: Val, curmod: Val, localdefs: Val, unqual: 
         } else {
             let mhit = xa_avl_get(tname, modmap);
             if mhit.is_none() {
-                panic!("{}", concat("Module error: unknown module ", tname));
+                if partial.is_none() {
+                    panic!("{}", concat("Module error: unknown module ", tname));
+                } else {
+                    let alias = xa_mod_parse_deferred_imp_opts(tail(tail(impform)), tname, None, None);
+                    let apfx = (if alias.is_none() { tname } else { alias });
+                    let aprev = xa_avl_get(apfx, aliases);
+                    if ((!aprev.is_none()) && (!(head(tail(aprev)) == tname))) {
+                        panic!("{}", concat("Module error: duplicate import alias ", apfx));
+                    } else {
+                        cons(unqual, xa_avl_put(apfx, vec![tname, None, None, true], aliases))
+                    }
+                }
             } else {
                 let mrec = tail(mhit);
                 let expmap = nth(0, mrec);
@@ -11393,7 +11481,9 @@ pub fn xa_mod_rw_sym(s: Val, lex: Val, istype: Val, env: Val) -> Val {
                     } else {
                         let rec = tail(ahit);
                         let tm = nth(0, rec);
-                        if (xa_sb_has_p(mem, nth(2, rec))).is_none() {
+                        if (pairp(tail(tail(tail(rec)))) && al_truthy(nth(3, rec))) {
+                            string_to_symbol(concat(tm, concat("/", mem)))
+                        } else if (xa_sb_has_p(mem, nth(2, rec))).is_none() {
                             panic!("{}", concat("Module error: symbol ", concat(mem, concat(" is not exported by module ", tm))));
                         } else if (xa_sb_has_p(mem, nth(1, rec))).is_none() {
                             panic!("{}", concat("Module error: symbol ", concat(mem, concat(" is not imported from module ", tm))));
@@ -14143,36 +14233,400 @@ pub fn xa_mod_top_decl_defs(forms: Val, modmap: Val, stbl: Val, defs: Val) -> Va
     }
 }
 
+/// Checks whether `xs` is a proper list of non-empty strings (for validating `__xa_mod_meta` lists).
+pub fn xa_mod_valid_str_list_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs).is_none() {
+        None
+    } else if (stringp(head(xs)) && (head(xs).len() > 0)) {
+        xa_mod_valid_str_list_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Checks whether `xs` is a proper list of `(name . arity)` pairs with non-empty string names and non-negative fixnum arities.
+pub fn xa_mod_valid_typ_list_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs).is_none() {
+        None
+    } else {
+        let e = head(xs);
+        if (pairp(e) &&
+            stringp(head(e)) &&
+            (head(e).len() > 0) &&
+            numberp(tail(e)) &&
+            al_truthy(xa_fixnum_fits(tail(e))) &&
+            (tail(e) >= 0)) {
+            xa_mod_valid_typ_list_p(tail(xs))
+        } else {
+            None
+        }
+    }
+}
+
+/// Validates the shape and invariants of an `(__xa_mod_meta name exps typs nullaries macs)` XIF record.
+pub fn xa_mod_valid_meta_p(m: Val) -> Val {
+    if pairp(m) {
+        if al_truthy(xa_proper_list_p(m)) {
+            if (xa_list_len(m) == 6) {
+                if symbolp(head(m)) {
+                    if (string_downcase(head(m).to_string()) == "__xa_mod_meta") {
+                        if stringp(nth(1, m)) {
+                            if al_truthy(xa_mod_valid_name_p(string_downcase(nth(1, m)))) {
+                                if al_truthy(xa_mod_valid_str_list_p(nth(2, m))) {
+                                    if al_truthy(xa_mod_valid_typ_list_p(nth(3, m))) {
+                                        if al_truthy(xa_mod_valid_str_list_p(nth(4, m))) {
+                                            xa_mod_valid_str_list_p(nth(5, m))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Inserts every lowercased string in `xs` into an AVL map bound to `val`.
+pub fn xa_mod_avl_from_strs(xs: Val, val: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_mod_avl_from_strs(tail(xs), val, xa_avl_put(string_downcase(head(xs)), val, acc))
+    }
+}
+
+/// Inserts every `(name . arity)` entry in `xs` into a type-arity AVL map.
+pub fn xa_mod_avl_from_typs(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        let e = head(xs);
+        xa_mod_avl_from_typs(tail(xs), xa_avl_put(string_downcase(head(e)), tail(e), acc))
+    }
+}
+
+/// Extracts sibling `(__xa_mod_meta ...)` records from XIF metadata into an initial `modmap` for cross-unit imports.
+pub fn xa_mod_ifm_mods(ifm: Val, acc: Val) -> Val {
+    if ifm.is_none() {
+        acc
+    } else {
+        let m = head(ifm);
+        if (pairp(m) && symbolp(head(m)) && (string_downcase(head(m).to_string()) == "__xa_mod_meta")) {
+            if xa_mod_valid_meta_p(m).is_none() {
+                panic!("{}", "Module error: malformed __xa_mod_meta record");
+            } else {
+                let mnm = string_downcase(nth(1, m));
+                let expmap = xa_mod_avl_from_strs(nth(2, m), true, None);
+                let typmap = xa_mod_avl_from_typs(nth(3, m), None);
+                let adtset = xa_mod_avl_from_strs(nth(4, m), sym("nullary"), None);
+                let macset = xa_mod_avl_from_strs(nth(5, m), true, None);
+                let mrec = vec![expmap, expmap, typmap, adtset, macset];
+                xa_mod_ifm_mods(tail(ifm), xa_avl_put(mnm, mrec, acc))
+            }
+        } else {
+            xa_mod_ifm_mods(tail(ifm), acc)
+        }
+    }
+}
+
+/// Seeds `mod-exptyps` (module -> exported type-arity AVL map) from pre-seeded sibling module interfaces.
+pub fn xa_mod_seed_exptyps(ks: Val, modmap: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        let mrec = tail(xa_avl_get(k, modmap));
+        let expmap = nth(0, mrec);
+        let typmap = nth(2, mrec);
+        let exptyps = xa_mod_filter_exp_types(xa_avl_keys_stk(vec![typmap], None), typmap, expmap, None);
+        xa_mod_seed_exptyps(tail(ks), modmap, xa_avl_put(k, exptyps, acc))
+    }
+}
+
+/// Collects exported `(name . arity)` pairs from a module's `typmap` and `expmap`.
+pub fn xa_mod_exported_typ_pairs(ks: Val, typmap: Val, expmap: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let k = head(ks);
+        if (!(xa_sb_has_p(k, expmap)).is_none()) {
+            xa_mod_exported_typ_pairs(tail(ks), typmap, expmap, cons(cons(k, tail(xa_avl_get(k, typmap))), acc))
+        } else {
+            xa_mod_exported_typ_pairs(tail(ks), typmap, expmap, acc)
+        }
+    }
+}
+
+/// Collects exported nullary ADT variant names from a module's `adtset` and `expmap`.
+pub fn xa_mod_exported_nullaries(ks: Val, adtset: Val, expmap: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let k = head(ks);
+        if ((!(xa_sb_has_p(k, expmap)).is_none()) && al_truthy(xa_mod_is_nullary_adt_p(k, adtset))) {
+            xa_mod_exported_nullaries(tail(ks), adtset, expmap, cons(k, acc))
+        } else {
+            xa_mod_exported_nullaries(tail(ks), adtset, expmap, acc)
+        }
+    }
+}
+
+/// Collects exported `defmacro` names from a module's `macset` and `expmap`.
+pub fn xa_mod_exported_macs(ks: Val, expmap: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let k = head(ks);
+        if (!(xa_sb_has_p(k, expmap)).is_none()) {
+            xa_mod_exported_macs(tail(ks), expmap, cons(k, acc))
+        } else {
+            xa_mod_exported_macs(tail(ks), expmap, acc)
+        }
+    }
+}
+
+/// Serializes one module's collected interface `mrec` into an XIF `(__xa_mod_meta ...)` form.
+pub fn xa_mod_mrec_to_meta(mname: Val, mrec: Val) -> Val {
+    let expmap = nth(0, mrec);
+    let typmap = nth(2, mrec);
+    let adtset = nth(3, mrec);
+    let macset = nth(4, mrec);
+    let exps = xa_avl_keys_stk(vec![expmap], None);
+    let typs = xa_mod_exported_typ_pairs(xa_avl_keys_stk(vec![typmap], None), typmap, expmap, None);
+    let nullaries = xa_mod_exported_nullaries(xa_avl_keys_stk(vec![adtset], None), adtset, expmap, None);
+    let macs = xa_mod_exported_macs(xa_avl_keys_stk(vec![macset], None), expmap, None);
+    vec![sym("__xa_mod_meta"), mname, exps, typs, nullaries, macs]
+}
+
+/// Extracts `(__xa_mod_meta ...)` forms and local module names for all `(module ...)` blocks declared in `forms`.
+pub fn xa_mod_extract_metas_loop(forms: Val, modmap: Val, macc: Val, nacc: Val) -> Val {
+    if forms.is_none() {
+        cons(reverse(macc), reverse(nacc))
+    } else {
+        let f = head(forms);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "module") &&
+            pairp(tail(f)) &&
+            symbolp(nth(1, f))) {
+            let mname = string_downcase((nth(1, f)).to_string());
+            let mhit = xa_avl_get(mname, modmap);
+            if mhit.is_none() {
+                xa_mod_extract_metas_loop(tail(forms), modmap, macc, nacc)
+            } else {
+                xa_mod_extract_metas_loop(tail(forms), modmap, cons(xa_mod_mrec_to_meta(mname, tail(mhit)), macc), cons(mname, nacc))
+            }
+        } else {
+            xa_mod_extract_metas_loop(tail(forms), modmap, macc, nacc)
+        }
+    }
+}
+
+/// Computes `(mod-metas . privmap)` for all `(module ...)` blocks declared in a compilation unit, seeded by sibling `ifm`.
+pub fn xa_mod_unit_iface(forms: Val, ifm: Val) -> Val {
+    let outer_types = xa_mod_ifm_types(ifm, None);
+    let seed_mods = xa_mod_ifm_mods(ifm, None);
+    let global_types = xa_mod_prescan_types(forms, outer_types);
+    let global_decls = xa_mod_put_tdecls(xa_avl_keys_stk(vec![global_types], None), global_types, None);
+    let mod_exptyps = xa_mod_prescan_mod_exptyps(forms, xa_mod_seed_exptyps(xa_avl_keys_stk(vec![seed_mods], None), seed_mods, None));
+    let col = xa_mod_collect_loop(forms, seed_mods, None, None, None, global_decls, mod_exptyps);
+    let modmap = nth(0, col);
+    let ex = xa_mod_extract_metas_loop(forms, modmap, None, None);
+    let privmap = xa_mod_build_privmap_loop(tail(ex), modmap, None);
+    cons(head(ex), privmap)
+}
+
+/// Rewrites generated `defun`/`def` forms whose names appear in `privmap` to `defun-local` so private module struct/data helpers stay unexported in XAO.
+pub fn xa_mod_localize_priv_defs(forms: Val, privmap: Val, acc: Val) -> Val {
+    if privmap.is_none() {
+        forms
+    } else if forms.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        let nf = if (pairp(f) &&
+                symbolp(head(f)) &&
+                pairp(tail(f)) &&
+                al_truthy({
+                    let hn = string_downcase(head(f).to_string());
+                    ((hn == "defun") || (hn == "def"))
+                })) {
+            {
+                let fn0 = xa_def_hdr_name(nth(1, f));
+                if ((!fn0.is_none()) && (!(xa_sb_has_p(string_downcase(fn0.to_string()), privmap)).is_none())) {
+                    cons(sym("defun-local"), tail(f))
+                } else {
+                    f
+                }
+            }
+        } else {
+            f
+        };
+        xa_mod_localize_priv_defs(tail(forms), privmap, cons(nf, acc))
+    }
+}
+
+/// Filters a list of generated `defun` forms to only those not listed as module-private in `privmap`, returning `(pub-defs . pub-name-set)`.
+pub fn xa_mod_filter_pub_defs(defs: Val, privmap: Val, dacc: Val, nset: Val) -> Val {
+    if defs.is_none() {
+        cons(reverse(dacc), nset)
+    } else {
+        let f = head(defs);
+        let fn0 = (if (pairp(f) && pairp(tail(f))) { xa_def_hdr_name(nth(1, f)) } else { None });
+        let low = (if fn0.is_none() { "" } else { string_downcase(fn0.to_string()) });
+        if ((!privmap.is_none()) && (!fn0.is_none()) && (!(xa_sb_has_p(low, privmap)).is_none())) {
+            xa_mod_filter_pub_defs(tail(defs), privmap, dacc, nset)
+        } else {
+            xa_mod_filter_pub_defs(tail(defs), privmap, cons(f, dacc), (if fn0.is_none() { nset } else { xa_avl_put(low, true, nset) }))
+        }
+    }
+}
+
+/// Checks whether any public generated function name in `ks` has prefix `pfx` (`"<struct>-"`).
+pub fn xa_mod_any_key_prefix_p(ks: Val, pfx: Val, plen: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if ((head(ks).len() >= plen) &&
+        ((&head(ks)[0..plen] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx)) {
+        true
+    } else {
+        xa_mod_any_key_prefix_p(tail(ks), pfx, plen)
+    }
+}
+
+/// Checks whether any variant constructor, predicate, or field accessor of a `data` meta is publicly exported in `pub-set`.
+pub fn xa_mod_any_vmeta_pub_p(vmeta: Val, pub_set: Val, pub_keys: Val) -> Val {
+    if vmeta.is_none() {
+        None
+    } else {
+        let vname = string_downcase(head(head(vmeta)));
+        let vpfx = concat(vname, "-");
+        if ((!(xa_sb_has_p(vname, pub_set)).is_none()) ||
+            (!(xa_sb_has_p(concat(vname, "-p"), pub_set)).is_none()) ||
+            al_truthy(xa_mod_any_key_prefix_p(pub_keys, vpfx, vpfx.len()))) {
+            true
+        } else {
+            xa_mod_any_vmeta_pub_p(tail(vmeta), pub_set, pub_keys)
+        }
+    }
+}
+
+/// Filters XIF1 metas to omit completely private module types unless referenced in an exported function's signature (`sig-types`),
+/// keeping `(__xa_data_base name base)` reservations for private `data` ADTs so whole-program tag-base allocation never collides.
+pub fn xa_mod_filter_pub_metas(metas: Val, privmap: Val, pub_set: Val, pub_keys: Val, sig_types: Val, acc: Val) -> Val {
+    if privmap.is_none() {
+        metas
+    } else if metas.is_none() {
+        reverse(acc)
+    } else {
+        let m = head(metas);
+        let mh = (if (pairp(m) && symbolp(head(m))) { string_downcase(head(m).to_string()) } else { "" });
+        let nm = if (pairp(m) && pairp(tail(m)) && stringp(nth(1, m))) {
+            string_downcase(nth(1, m))
+        } else {
+            ""
+        };
+        let in_sig = ((!sig_types.is_none()) && (!(xa_sb_has_p(nm, sig_types)).is_none()));
+        let keep = (if (mh == "__xa_type_meta") { (if (xa_sb_has_p(nm, privmap)).is_none() { true } else { in_sig }) } else { (if (mh == "__xa_struct_meta") { if ((xa_sb_has_p(nm, privmap)).is_none() || al_truthy(in_sig)) {
+            true
+        } else {
+            {
+                let mp = xa_split_mod_prefix(nm);
+                let mk = concat(head(mp), concat("make-", tail(mp)));
+                let spfx = concat(nm, "-");
+                if (!(xa_sb_has_p(mk, pub_set)).is_none()) {
+                    true
+                } else {
+                    if (!(xa_sb_has_p(concat(nm, "-p"), pub_set)).is_none()) {
+                        true
+                    } else {
+                        xa_mod_any_key_prefix_p(pub_keys, spfx, spfx.len())
+                    }
+                }
+            }
+        } } else { (if (mh == "__xa_data_meta") { if ((xa_sb_has_p(nm, privmap)).is_none() || al_truthy(in_sig)) {
+            true
+        } else {
+            if (!(xa_sb_has_p(concat(nm, "-p"), pub_set)).is_none()) {
+                true
+            } else {
+                if pairp(tail(tail(tail(m)))) {
+                    xa_mod_any_vmeta_pub_p(nth(3, m), pub_set, pub_keys)
+                } else {
+                    None
+                }
+            }
+        } } else { true }) }) });
+        let acc1 = (if al_truthy(keep) { cons(m, acc) } else { (if ((mh == "__xa_data_meta") && pairp(tail(tail(m)))) { cons(vec![sym("__xa_data_base"), nm, nth(2, m)], acc) } else { acc }) });
+        xa_mod_filter_pub_metas(tail(metas), privmap, pub_set, pub_keys, sig_types, acc1)
+    }
+}
+
 /// Collects XIF type names for field parsing without treating them as local module members.
 pub fn xa_mod_ifm_types(ifm: Val, acc: Val) -> Val {
     if ifm.is_none() {
         acc
     } else {
         let m = head(ifm);
-        let hn = head(m);
-        let nm = string_downcase(nth(1, m));
-        let arity = (if (hn == sym("__xa_type_meta")) { nth(2, m) } else { (if (pairp(tail(tail(tail(tail(m))))) && numberp(nth(4, m))) { nth(4, m) } else { 0 }) });
-        xa_mod_ifm_types(tail(ifm), xa_avl_put(nm, arity, acc))
+        let hn = (if (pairp(m) && symbolp(head(m))) { head(m) } else { None });
+        if (hn.is_none() || (hn == sym("__xa_mod_meta")) || (hn == sym("__xa_data_base"))) {
+            xa_mod_ifm_types(tail(ifm), acc)
+        } else {
+            let nm = string_downcase(nth(1, m));
+            let arity = (if (hn == sym("__xa_type_meta")) { nth(2, m) } else { (if (pairp(tail(tail(tail(tail(m))))) && numberp(nth(4, m))) { nth(4, m) } else { 0 }) });
+            xa_mod_ifm_types(tail(ifm), xa_avl_put(nm, arity, acc))
+        }
     }
 }
 
-/// Module-system expander with optional sibling type metadata and Phase-1 XIF partial-discovery flag.
+/// Module-system expander with optional sibling type and module metadata and Phase-1 XIF partial-discovery flag.
 pub fn xa_expand_modules_if_opt(forms: Val, ifm: Val, partial: Val) -> Val {
-    xa_expand_modules_with_types_opt(forms, xa_mod_ifm_types(ifm, None), partial)
+    xa_expand_modules_with_mods_opt(forms, xa_mod_ifm_types(ifm, None), xa_mod_ifm_mods(ifm, None), partial)
 }
 
-/// Module-system expander with optional sibling type metadata for XAO builds.
+/// Module-system expander with optional sibling type and module metadata for XAO builds.
 pub fn xa_expand_modules_if(forms: Val, ifm: Val) -> Val {
     xa_expand_modules_if_opt(forms, ifm, None)
 }
 
-/// Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
-/// collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
-pub fn xa_expand_modules_with_types_opt(forms: Val, outer_types: Val, partial: Val) -> Val {
+/// Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
+/// sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+pub fn xa_expand_modules_with_mods_opt(forms: Val, outer_types: Val, seed_mods: Val, partial: Val) -> Val {
     let global_types = xa_mod_prescan_types(forms, outer_types);
     let global_decls = xa_mod_put_tdecls(xa_avl_keys_stk(vec![global_types], None), global_types, None);
-    let mod_exptyps = xa_mod_prescan_mod_exptyps(forms, None);
-    let col = xa_mod_collect_loop(forms, None, None, None, None, global_decls, mod_exptyps);
+    let seed_exptyps = if seed_mods.is_none() {
+        None
+    } else {
+        xa_mod_seed_exptyps(xa_avl_keys_stk(vec![seed_mods], None), seed_mods, None)
+    };
+    let mod_exptyps = xa_mod_prescan_mod_exptyps(forms, seed_exptyps);
+    let col = xa_mod_collect_loop(forms, seed_mods, None, None, None, global_decls, mod_exptyps);
     let modmap = nth(0, col);
     let toptypes = nth(2, col);
     let topadt = nth(3, col);
@@ -14202,6 +14656,12 @@ pub fn xa_expand_modules_with_types_opt(forms: Val, outer_types: Val, partial: V
         let authcounts = xa_mod_build_authcounts(global_decls, rws, None);
         cons(vec![sym("__xa_mod_priv_meta"), privmap, authcounts], rws)
     }
+}
+
+/// Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
+/// collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
+pub fn xa_expand_modules_with_types_opt(forms: Val, outer_types: Val, partial: Val) -> Val {
+    xa_expand_modules_with_mods_opt(forms, outer_types, None, partial)
 }
 
 /// Flatten modules with the outer type namespace available for field syntax, not member qualification.
@@ -15851,23 +16311,103 @@ pub fn xa_mac_meta_tparams(f: Val) -> Val {
     }
 }
 
-/// Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
-/// `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
-pub fn xa_mac_seed_metas(ms: Val, stbl: Val, alltp: Val) -> Val {
+/// Checks whether a qualified name `mod/base` belongs to a sibling module in `seed-mods` that does NOT export `base`.
+pub fn xa_mac_seed_is_priv_p(nm: Val, seed_mods: Val) -> Val {
+    if seed_mods.is_none() {
+        None
+    } else {
+        let sl = xa_mod_last_slash(nm, 0, -1);
+        if (sl <= 0) {
+            None
+        } else {
+            let mhit = xa_avl_get((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), seed_mods);
+            if mhit.is_none() {
+                None
+            } else {
+                (xa_sb_has_p(
+                    (&nm[(sl + 1)..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    nth(0, tail(mhit))
+                )).is_none()
+            }
+        }
+    }
+}
+
+/// Filters a sibling `__xa_data_meta` variant list to exclude module-private variants before registering `__data_var:` pattern heads.
+pub fn xa_mac_seed_pub_vmeta(vmeta: Val, seed_mods: Val, acc: Val) -> Val {
+    if vmeta.is_none() {
+        reverse(acc)
+    } else {
+        let ent = head(vmeta);
+        let vname = string_downcase(head(ent));
+        xa_mac_seed_pub_vmeta(tail(vmeta), seed_mods, (if al_truthy(xa_mac_seed_is_priv_p(vname, seed_mods)) { acc } else { cons(ent, acc) }))
+    }
+}
+
+/// Registers a sibling `__xa_data_meta` into `stbl` while omitting module-private variants from pattern matching,
+/// failing closed when a different type already owns the same tag base.
+pub fn xa_mac_seed_data_meta_vis(f: Val, seed_mods: Val, stbl: Val) -> Val {
+    let tname = string_downcase(nth(1, f));
+    let base = nth(2, f);
+    let owner = xa_avl_get(concat("__data_base:", base.to_string()), stbl);
+    let _bchk = if (owner.is_none() || (tail(owner) == tname)) {
+        true
+    } else {
+        panic!("{}", concat("Data error: ADT tag base ", concat(base.to_string(), concat(" is shared by ", concat(tail(owner), concat(" and ", tname))))))
+    };
+    let vmeta = nth(3, f);
+    let ntparams = (if (pairp(tail(tail(tail(tail(f))))) && numberp(nth(4, f))) { nth(4, f) } else { 0 });
+    let tparams = (if pairp(tail(tail(tail(tail(tail(f)))))) { nth(5, f) } else { None });
+    let rawvars = (if pairp(tail(tail(tail(tail(tail(tail(f))))))) { nth(6, f) } else { None });
+    let pub_vmeta = (if seed_mods.is_none() { vmeta } else { xa_mac_seed_pub_vmeta(vmeta, seed_mods, None) });
+    let s0 = xa_avl_put(
+        concat("__data_base:", base.to_string()),
+        tname,
+        xa_avl_put(
+            concat("__data_type:", tname),
+            vec![tname, base, vmeta, ntparams, tparams, rawvars],
+            xa_avl_put(concat("__typ_decl:", tname), vec![true, ntparams, tparams], stbl)
+        )
+    );
+    xa_mac_data_put_vars(pub_vmeta, tname, base, vmeta, s0)
+}
+
+/// Tail-recursive worker for `xa-mac-seed-metas` respecting sibling module export privacy from `seed-mods`.
+pub fn xa_mac_seed_metas_loop(ms: Val, seed_mods: Val, stbl: Val, alltp: Val) -> Val {
     if ms.is_none() {
         xa_avl_put("__all_tparams", alltp, stbl)
     } else {
         let f = head(ms);
         if (pairp(f) && (head(f) == sym("__xa_struct_meta"))) {
-            xa_mac_seed_metas(tail(ms), xa_mac_seed_struct_meta(f, stbl), xa_str_list_to_avl(xa_mac_meta_tparams(f), alltp))
+            let nm = string_downcase(nth(1, f));
+            let s1 = if al_truthy(xa_mac_seed_is_priv_p(nm, seed_mods)) {
+                xa_avl_put(
+                    concat("__typ_decl:", nm),
+                    vec![
+                        true,
+                        (if (pairp(tail(tail(tail(tail(f))))) && numberp(nth(4, f))) { nth(4, f) } else { 0 }),
+                        xa_mac_meta_tparams(f)
+                    ],
+                    stbl
+                )
+            } else {
+                xa_mac_seed_struct_meta(f, stbl)
+            };
+            xa_mac_seed_metas_loop(tail(ms), seed_mods, s1, xa_str_list_to_avl(xa_mac_meta_tparams(f), alltp))
         } else if (pairp(f) && (head(f) == sym("__xa_data_meta"))) {
-            xa_mac_seed_metas(tail(ms), xa_mac_seed_data_meta(f, stbl), xa_str_list_to_avl(xa_mac_meta_tparams(f), alltp))
+            xa_mac_seed_metas_loop(tail(ms), seed_mods, xa_mac_seed_data_meta_vis(f, seed_mods, stbl), xa_str_list_to_avl(xa_mac_meta_tparams(f), alltp))
         } else if (pairp(f) && (head(f) == sym("__xa_data_base"))) {
-            xa_mac_seed_metas(tail(ms), xa_avl_put(concat("__data_base_pin:", string_downcase(nth(1, f))), nth(2, f), stbl), alltp)
+            xa_mac_seed_metas_loop(tail(ms), seed_mods, xa_avl_put(concat("__data_base_pin:", string_downcase(nth(1, f))), nth(2, f), stbl), alltp)
         } else {
-            xa_mac_seed_metas(tail(ms), stbl, alltp)
+            xa_mac_seed_metas_loop(tail(ms), seed_mods, stbl, alltp)
         }
     }
+}
+
+/// Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
+/// `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
+pub fn xa_mac_seed_metas(ms: Val, stbl: Val, alltp: Val) -> Val {
+    xa_mac_seed_metas_loop(ms, xa_mod_ifm_mods(ms, None), stbl, alltp)
 }
 
 /// Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
