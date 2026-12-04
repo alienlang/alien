@@ -728,6 +728,38 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
+;; Finds a contiguous block of span free loopback TCP ports (using python3 if available, else random fallback).
+(def pick-free-port-block! (span) (!io !fs-ro !exec)
+  (let* ((py (if (sh/file-p "/usr/local/bin/python3") "/usr/local/bin/python3" (sh/which "python3")))
+         (fallback (fx+ 20000 (fxmod (sys-time-ns) 8000))))
+    (if (or (null py) (fx= (len py) 0))
+      fallback
+      (let* ((cmd (cat "import random, socket, sys\n"
+                       "span = int(sys.argv[1])\n"
+                       "for _ in range(200):\n"
+                       "  base = random.randint(12000, 30000)\n"
+                       "  socks = []\n"
+                       "  ok = True\n"
+                       "  for p in range(base, base + span):\n"
+                       "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                       "    try:\n"
+                       "      s.bind(('127.0.0.1', p))\n"
+                       "      socks.append(s)\n"
+                       "    except OSError:\n"
+                       "      s.close()\n"
+                       "      ok = False\n"
+                       "      break\n"
+                       "  for s in socks: s.close()\n"
+                       "  if ok:\n"
+                       "    print(base)\n"
+                       "    sys.exit(0)\n"
+                       "sys.exit(1)\n"))
+             (r (sh/exec-cmd (list py "-c" cmd (str span)) "")))
+        (if (fx= (at r 0) 0)
+          (let ((parsed (strx/parse-int-strict (strx/trim (at r 1)))))
+            (if (null parsed) fallback parsed))
+          fallback)))))
+
 ;; Pre-builds runtime, mock_libnccl.so, and worker binary once, then runs all M5a & M5b gates.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((tmpdir (sh/mktemp-dir "m5-dist-test"))
@@ -745,7 +777,7 @@
                                                   "--out-elf" worker-bin)
                                             ""))
                         (_wc (assert-eq (cat "compile m5_dist_worker failed: " (at wcomp 2)) 0 (at wcomp 0)))
-                        (base-port (fx+ 20000 (fxmod (sys-time-ns) 8000)))
+                        (base-port (pick-free-port-block! 48))
                         (sess (assert-ok "coord rt-start" (rt/rt-start rt-bin "cpu")))
                         (inner (xa-try
                                  (lambda ()
