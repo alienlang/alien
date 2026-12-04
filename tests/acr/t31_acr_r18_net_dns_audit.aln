@@ -1,0 +1,137 @@
+;;; tests/acr/t31_acr_r18_net_dns_audit.aln -- Round-18 acr_net DNS response-matching and timeout regressions
+;;; Built by run-acr-tests.aln with --acr --strict-types (O1/O2, W=1/W=4). A mock nameserver answers each query
+;;; with a forged reply first and the genuine reply second, so the client must ignore every forged reply:
+;;;   1. Correct TXID but a different QNAME in the question section (RFC 5452 section 9.1) is ignored.
+;;;   2. Correct TXID and QNAME but a different QTYPE is ignored.
+;;;   3. A reply carrying no question section (QDCOUNT=0) is ignored.
+;;;   4. A forged NXDOMAIN for another name cannot end the lookup early.
+;;;   5. A QNAME echoed in different letter case (0x20 encoding) still matches.
+;;;   6. A huge timeout-ms (most-positive fixnum) waits for the reply instead of wrapping into a past deadline.
+
+(import acr_net :as net)
+
+;; Record a check failure without aborting early so every failure is visible.
+(def- check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
+  (if ok
+    fails
+    (progn
+      (print (cat "FAIL: " label))
+      (fx+ fails 1))))
+
+;; Encode an unsigned 16-bit big-endian integer.
+(def- u16-be ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+
+;; Encode an unsigned 32-bit big-endian integer.
+(def- u32-be ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255))
+                      (bytes-byte (fxand (fxshr v 16) 255))
+                      (bytes-byte (fxand (fxshr v 8) 255))
+                      (bytes-byte (fxand v 255)))))
+
+;; Return the offset just past an uncompressed QNAME starting at off, or -1 when truncated.
+(def- skip-qname ((pkt str) (off i64) (plen i64)) -> i64
+  (if (fx>= off plen)
+    -1
+    (let ((b (byte pkt off)))
+      (if (fx= b 0) (fx+ off 1) (skip-qname pkt (fx+ (fx+ off 1) b) plen)))))
+
+;; Encode a dotted host name as RFC-1035 wire labels (test-only, no validation).
+(def- wire-name ((host str)) -> str
+  (cat (bytes-concat (wire-labels host 0 (len host) nil)) (bytes-byte 0)))
+
+;; Collect length-prefixed labels of host[pos..n) in reverse order.
+(def- wire-labels ((host str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (let* ((dot (bytes-find-byte host pos 46))
+         (end (if (fx< dot 0) n dot))
+         (acc1 (cons (sub host pos end) (cons (bytes-byte (fx- end pos)) acc))))
+    (if (fx< dot 0) (reverse acc1) (wire-labels host (fx+ dot 1) n acc1))))
+
+;; One A-record answer RR naming the question through pointer 0xC0 0x0C.
+(def- a-rr ((a i64) (b i64) (c i64) (d i64)) -> str
+  (bytes-concat (list (bytes-byte 192) (bytes-byte 12) (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
+                      (bytes-byte a) (bytes-byte b) (bytes-byte c) (bytes-byte d))))
+
+;; Response header: txid bytes, flags, QDCOUNT and ANCOUNT (no authority/additional records).
+(def- header ((txid str) (flags i64) (qd i64) (an i64)) -> str
+  (bytes-concat (list txid (u16-be flags) (u16-be qd) (u16-be an) (u16-be 0) (u16-be 0))))
+
+;; Build the forged reply for one scenario; the genuine reply always echoes the query's question.
+(def- forged-reply ((mode sym) (txid str) (question str) (qtype i64)) -> str
+  (cond
+    ((eq mode 'wrong-name)
+     (bytes-concat (list (header txid 33152 1 1) (wire-name "evil.alien.test") (u16-be qtype) (u16-be 1) (a-rr 6 6 6 6))))
+    ((eq mode 'wrong-type)
+     (bytes-concat (list (header txid 33152 1 1) (sub question 0 (fx- (len question) 4)) (u16-be 28) (u16-be 1)
+                         (a-rr 6 6 6 7))))
+    ((eq mode 'no-question)
+     ;; With QDCOUNT=0 the answer's 0xC0 0x0C pointer names its own first byte, so point at the root label
+     ;; carried inline instead: an empty owner name followed by the A record fields.
+     (bytes-concat (list (header txid 33152 0 1) (bytes-byte 0) (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
+                         (bytes-byte 6) (bytes-byte 6) (bytes-byte 6) (bytes-byte 8))))
+    ((eq mode 'nxdomain-other)
+     ;; QR=1 RD=1 RA=1 RCODE=3 (NXDOMAIN) for a different name.
+     (bytes-concat (list (header txid 33155 1 0) (wire-name "other.alien.test") (u16-be qtype) (u16-be 1))))
+    (t "")))
+
+;; Upper-cases every ASCII letter of an encoded question (DNS 0x20 case randomization).
+(def- upcase-wire ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (byte s i)))
+      (upcase-wire s (fx+ i 1) n
+                   (cons (bytes-byte (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b)) acc)))))
+
+;; Serve one query per scenario mode: optional forged reply first, then the genuine A reply 203.0.113.50.
+(def- mock-dns ((sfd i64) (modes (list sym)) (parent (pid sym))) -> bool (!io !actors)
+  (if (null modes)
+    (progn (send parent 'mock-done) t)
+    (let ((rec (net/acr-udp-recv-from-opt sfd 4096 5000)))
+      (if (null rec)
+        (progn (send parent 'mock-no-query) nil)
+        (let* ((req (nth 0 rec))
+               (peer-ip (nth 1 rec))
+               (peer-port (nth 2 rec))
+               (plen (len req))
+               (txid (sub req 0 2))
+               (qend (skip-qname req 12 plen))
+               (question (sub req 12 (fx+ qend 4)))
+               (qtype (fxor (fxshl (byte req qend) 8) (byte req (fx+ qend 1))))
+               (mode (car modes))
+               (echo (if (eq mode 'upper-echo) (upcase-wire question 0 (len question) nil) question))
+               (genuine (bytes-concat (list (header txid 33152 1 1) echo (a-rr 203 0 113 50))))
+               (forged (forged-reply mode txid question qtype)))
+          (if (fx> (len forged) 0) (net/acr-udp-send-to-opt sfd peer-ip peer-port forged 2000) nil)
+          (net/acr-udp-send-to-opt sfd peer-ip peer-port genuine 2000)
+          (mock-dns sfd (cdr modes) parent))))))
+
+;; Entry point running the DNS response-matching and timeout-overflow scenarios against the mock nameserver.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let ((bp (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (null bp)
+      (error "t31_acr_r18_net_dns_audit FAIL: bind")
+      (let* ((me (self))
+             (sfd (car bp))
+             (sport (cdr bp))
+             (want (list "203.0.113.50"))
+             (_m (spawn mock-dns (list sfd (list 'wrong-name 'wrong-type 'no-question 'nxdomain-other 'upper-echo 'plain) me)))
+             (r1 (net/acr-dns-query-server "real.alien.test" "127.0.0.1" sport 1 3000))
+             (f1 (check-ok (cat "forged QNAME ignored, got " (format-sexp r1)) (equal r1 want) 0))
+             (r2 (net/acr-dns-query-server "real.alien.test" "127.0.0.1" sport 1 3000))
+             (f2 (check-ok (cat "forged QTYPE ignored, got " (format-sexp r2)) (equal r2 want) f1))
+             (r3 (net/acr-dns-query-server "real.alien.test" "127.0.0.1" sport 1 3000))
+             (f3 (check-ok (cat "question-less reply ignored, got " (format-sexp r3)) (equal r3 want) f2))
+             (r4 (net/acr-dns-query-server "real.alien.test" "127.0.0.1" sport 1 3000))
+             (f4 (check-ok (cat "forged NXDOMAIN for another name ignored, got " (format-sexp r4)) (equal r4 want) f3))
+             (r5 (net/acr-dns-query-server "real.alien.test" "127.0.0.1" sport 1 3000))
+             (f5 (check-ok (cat "case-folded QNAME echo accepted, got " (format-sexp r5)) (equal r5 want) f4))
+             (r6 (net/acr-dns-query-server "real.alien.test" "127.0.0.1" sport 1 1152921504606846975))
+             (f6 (check-ok (cat "huge timeout-ms waits for the reply, got " (format-sexp r6)) (equal r6 want) f5))
+             (done (recv-match ('mock-done t) ('mock-no-query nil) ((:after 5000) nil)))
+             (fails (check-ok "mock nameserver served every scenario" done f6)))
+        (net/acr-udp-close sfd)
+        (if (fx= fails 0)
+          (progn
+            (print "PASS t31_acr_r18_net_dns_audit: qname=ok qtype=ok qdcount=ok nxdomain=ok case=ok timeout=ok")
+            0)
+          (error (cat "t31_acr_r18_net_dns_audit FAIL: " (str fails) " check(s) failed")))))))

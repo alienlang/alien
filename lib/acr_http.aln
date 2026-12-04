@@ -37,6 +37,9 @@
   ;; detail), and rest the bytes already buffered past them.
   (type RdRes (tuple sym str str))
 
+  ;; Header reader result #(tag value rest deadline-ns): carries the active monotonic deadline (-2 if unset).
+  (type HdrRdRes (tuple sym str str i64))
+
   ;; Parsed request line #(tag method path query version); an 'err result carries its detail as method.
   (type ReqLine (tuple sym str str str str))
 
@@ -46,15 +49,16 @@
   ;; Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host).
   (type HdrState (tuple (list str) bool bool bool bool))
 
-  ;; Result of reading an HTTP header block over TLS 1.3 (threading latest TLSConnection).
+  ;; Result of reading an HTTP header block over TLS 1.3 (threading latest TLSConnection and active deadline-ns).
   (data TlsHdrRes
-    (TlsHdrOk (conn tls/TLSConnection) (block str) (rest str))
+    (TlsHdrOk (conn tls/TLSConnection) (block str) (rest str) (deadline-ns i64))
     (TlsHdrErr (conn tls/TLSConnection) (tag sym) (detail str)))
 
   ;; Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection).
   (data TlsBufRes
     (TlsBufOk (conn tls/TLSConnection) (data str) (rest str))
     (TlsBufTooLarge (conn tls/TLSConnection) (detail str))
+    (TlsBufTimeout (conn tls/TLSConnection) (detail str))
     (TlsBufErr (conn tls/TLSConnection) (detail str)))
 
   ;; Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
@@ -292,6 +296,7 @@
       (408 "Request Timeout")
       (409 "Conflict")
       (413 "Content Too Large")
+      (417 "Expectation Failed")
       (422 "Unprocessable Content")
       (429 "Too Many Requests")
       (431 "Request Header Fields Too Large")
@@ -301,6 +306,13 @@
       (503 "Service Unavailable")
       (504 "Gateway Timeout")
       (else "OK")))
+
+  ;; Normalizes a handler-supplied status value to a valid 3-digit HTTP status code (100..599), defaulting to 500.
+  (def- (normalize-status-code a) ((status0 a)) -> i64
+    (let ((status (if (fx= 0 1) 'status status0)))
+      (if (and (numberp status) (not (f64p status)) (fx>= status 100) (fx<= status 599))
+        status
+        500)))
 
   ;; Returns a pre-formatted HTTP/1.1 status line for common status codes, or formats one on demand.
   (def- format-status-line ((code i64)) -> str
@@ -317,7 +329,9 @@
       (403 "HTTP/1.1 403 Forbidden\r\n")
       (404 "HTTP/1.1 404 Not Found\r\n")
       (405 "HTTP/1.1 405 Method Not Allowed\r\n")
+      (408 "HTTP/1.1 408 Request Timeout\r\n")
       (413 "HTTP/1.1 413 Content Too Large\r\n")
+      (417 "HTTP/1.1 417 Expectation Failed\r\n")
       (431 "HTTP/1.1 431 Request Header Fields Too Large\r\n")
       (500 "HTTP/1.1 500 Internal Server Error\r\n")
       (503 "HTTP/1.1 503 Service Unavailable\r\n")
@@ -478,8 +492,24 @@
                          (fx+ ndups 1) strict)
                        (parse-headers-loop raw next-pos n (put acc k v) dups ndups strict))))))))))))
 
+  ;; Returns t if Host value s[i..n) contains no comma, whitespace, or control byte (rejecting duplicate Host fields).
+  (def- host-val-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (char-code-at s i)))
+         (or (fx<= b 32) (fx= b 44) (fx= b 127)))
+       nil)
+      (t (host-val-loop s (fx+ i 1) n))))
+
+  ;; Returns t if an HTTP/1.1 request carries a single syntactically valid Host header field (RFC 9112 3.2).
+  (def- host-header-ok-p ((headers (map str str))) -> bool
+    (if (not (has headers "host"))
+      nil
+      (let ((hv (get headers "host")))
+        (and (stringp hv) (host-val-loop hv 0 (len hv))))))
+
   ;; Recognizes the dominant two-header keep-alive request shape. Trim Host identically to the general
-  ;; parser; the exact Connection line proves there are no body-framing fields or close tokens.
+  ;; parser and validate its trimmed value; the exact Connection line proves no framing or close fields.
   (def- parse-common-request-headers ((raw str) (pos i64) (n i64)) -> (? (map str str))
     (if (not (string-eq-at raw pos "Host: "))
       nil
@@ -492,8 +522,10 @@
                  (no-ctl-loop raw value-start host-eol))
           (let* ((lo (trim-left-idx raw value-start host-eol))
                  (hi (trim-right-idx raw lo host-eol)))
-            (map "host" (if (fx= lo hi) "" (sub raw lo hi))
-                 "connection" "keep-alive"))
+            (if (host-val-loop raw lo hi)
+              (map "host" (if (fx= lo hi) "" (sub raw lo hi))
+                   "connection" "keep-alive")
+              nil))
           nil))))
 
   ;; Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
@@ -595,64 +627,116 @@
   ;; Buffered TCP Framing Readers (!io)
   ;; ---------------------------------------------------------------------------
 
-  ;; Reads bytes from fd until "\r\n\r\n" is found (bounded by max-bytes), returning
-  ;; #('ok header-block rest-buf) or #(err-tag detail "").
-  (def- read-header-block ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64) (scan-from i64)) -> RdRes !io
+  ;; Converts timeout-ms into an absolute monotonic deadline in ns (<0 = infinite, 0 = instant non-blocking).
+  (def- make-deadline-ns ((timeout-ms i64)) -> i64 !io
+    (cond
+      ((fx< timeout-ms 0) -1)
+      ((fx= timeout-ms 0) 0)
+      (t
+       (let ((tmo (if (fx> timeout-ms 86400000) 86400000 timeout-ms)))
+         (fx+ (sys-time-ns) (fx* tmo 1000000))))))
+
+  ;; Lazily initializes a monotonic deadline from timeout-ms when deadline-ns is -2 (unset).
+  (def- resolve-deadline-ns ((deadline-ns i64) (timeout-ms i64)) -> i64 !io
+    (if (fx= deadline-ns -2)
+      (make-deadline-ns timeout-ms)
+      deadline-ns))
+
+  ;; Returns remaining timeout in ms for deadline-ns (-1 = infinite, 0 = instant, -2 = already expired).
+  (def- remaining-tmo-ms ((deadline-ns i64)) -> i64 !io
+    (cond
+      ((fx< deadline-ns 0) -1)
+      ((fx= deadline-ns 0) 0)
+      (t
+       (let ((rem (fx- deadline-ns (sys-time-ns))))
+         (if (fx<= rem 0)
+           -2
+           (let ((ms (fx/ (fx+ rem 999999) 1000000)))
+             (if (fx< ms 1) 1 ms)))))))
+
+  ;; Reads bytes from fd until "\r\n\r\n" is found (bounded by max-bytes and overall deadline-ns), returning
+  ;; #('ok header-block rest-buf deadline-ns) or #(err-tag detail "" deadline-ns).
+  ;; When deadline-ns is -2, an idle 0-byte timeout returns 'timeout while a partial-header timeout returns
+  ;; 'request-timeout, keeping single-packet keep-alive reads free of extra clock syscalls.
+  (def- read-header-block ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64) (deadline-ns i64)
+                           (scan-from i64)) -> HdrRdRes !io
     (let ((blen (len buf)))
       (if (fx= blen 0)
-        (let* ((rem (fx+ max-bytes 4))
-               (want (if (fx< rem 4096) rem 4096))
-               (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
-          (cond
-            ((null chunk) (vec 'timeout "header read timeout" ""))
-            ((fx= (len chunk) 0) (vec 'eof "clean eof" ""))
-            (t (read-header-block fd chunk max-bytes timeout-ms 0))))
+        (if (fx= deadline-ns -2)
+          (let* ((rem (fx+ max-bytes 4))
+                 (want (if (fx< rem 4096) rem 4096))
+                 (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
+            (cond
+              ((null chunk) (vec 'timeout "header read timeout" "" -2))
+              ((fx= (len chunk) 0) (vec 'eof "clean eof" "" -2))
+              (t (read-header-block fd chunk max-bytes timeout-ms -2 0))))
+          (let ((tmo (remaining-tmo-ms deadline-ns)))
+            (if (fx= tmo -2)
+              (vec 'request-timeout "header read timeout" "" deadline-ns)
+              (let* ((rem (fx+ max-bytes 4))
+                     (want (if (fx< rem 4096) rem 4096))
+                     (chunk (net/acr-tcp-read-opt fd want tmo)))
+                (cond
+                  ((null chunk) (vec 'request-timeout "header read timeout" "" deadline-ns))
+                  ((fx= (len chunk) 0) (vec 'eof "clean eof" "" deadline-ns))
+                  (t (read-header-block fd chunk max-bytes timeout-ms deadline-ns 0)))))))
         (let ((idx (string-find buf "\r\n\r\n" scan-from)))
           (cond
             ((fx>= idx 0)
              (if (fx> idx max-bytes)
-               (vec 'too-large "header too large" "")
+               (vec 'too-large "header too large" "" deadline-ns)
                (let ((after (fx+ idx 4)))
-                 (vec 'ok (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
+                 (vec 'ok (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen)) deadline-ns))))
             ((fx>= blen (fx+ max-bytes 4))
-             (vec 'too-large "header too large" ""))
+             (vec 'too-large "header too large" "" deadline-ns))
             (t
-             (let* ((rem (fx- (fx+ max-bytes 4) blen))
-                    (want (if (fx< rem 4096) rem 4096))
-                    (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
-               (cond
-                 ((null chunk) (vec 'timeout "header read timeout" ""))
-                 ((fx= (len chunk) 0) (vec 'eof-partial "unexpected eof in headers" ""))
-                 (t
-                  (let ((next-buf (cat buf chunk))
-                        (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
-                    (read-header-block fd next-buf max-bytes timeout-ms next-scan)))))))))))
+             (let* ((dl (resolve-deadline-ns deadline-ns timeout-ms))
+                    (tmo (remaining-tmo-ms dl)))
+               (if (fx= tmo -2)
+                 (vec 'request-timeout "header read timeout" "" dl)
+                 (let* ((rem (fx- (fx+ max-bytes 4) blen))
+                        (want (if (fx< rem 4096) rem 4096))
+                        (chunk (net/acr-tcp-read-opt fd want tmo)))
+                   (cond
+                     ((null chunk) (vec 'request-timeout "header read timeout" "" dl))
+                     ((fx= (len chunk) 0) (vec 'eof-partial "unexpected eof in headers" "" dl))
+                     (t
+                      (let ((next-buf (cat buf chunk))
+                            (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
+                        (read-header-block fd next-buf max-bytes timeout-ms dl next-scan)))))))))))))
 
-  ;; Reads remaining bytes into reversed chunk list until exactly want bytes are collected.
-  (def- read-exact-loop ((fd i64) (want i64) (got i64) (timeout-ms i64) (chunks (list str))) -> RdRes !io
+  ;; Reads remaining bytes into reversed chunk list until exactly want bytes are collected before deadline-ns.
+  (def- read-exact-loop ((fd i64) (want i64) (got i64) (deadline-ns i64) (chunks (list str))) -> RdRes !io
     (if (fx>= got want)
       (vec 'ok (bytes-concat (reverse chunks)) "")
-      (let* ((rem (fx- want got))
-             (ask (if (fx< rem 16384) rem 16384))
-             (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
-        (if (or (null chunk) (fx= (len chunk) 0))
-          (vec 'err "unexpected eof or timeout reading body" "")
-          (read-exact-loop fd want (fx+ got (len chunk)) timeout-ms (cons chunk chunks))))))
+      (let ((tmo (remaining-tmo-ms deadline-ns)))
+        (if (fx= tmo -2)
+          (vec 'request-timeout "timeout reading body" "")
+          (let* ((rem (fx- want got))
+                 (ask (if (fx< rem 16384) rem 16384))
+                 (chunk (net/acr-tcp-read-opt fd ask tmo)))
+            (cond
+              ((null chunk) (vec 'request-timeout "timeout reading body" ""))
+              ((fx= (len chunk) 0) (vec 'err "unexpected eof reading body" ""))
+              (t (read-exact-loop fd want (fx+ got (len chunk)) deadline-ns (cons chunk chunks)))))))))
 
-  ;; Reads exactly want bytes starting from buf then fd, returning #('ok body rest-buf) or #('err detail "").
-  (def- read-exact-body ((fd i64) (buf str) (want i64) (timeout-ms i64)) -> RdRes !io
+  ;; Reads exactly want bytes starting from buf then fd before deadline-ns, returning #('ok body rest-buf),
+  ;; #('request-timeout detail ""), or #('err detail "").
+  (def- read-exact-body ((fd i64) (buf str) (want i64) (timeout-ms i64) (deadline-ns i64)) -> RdRes !io
     (let ((blen (len buf)))
       (cond
         ((fx<= want 0) (vec 'ok "" buf))
         ((fx>= blen want)
          (vec 'ok (sub buf 0 want) (sub buf want blen)))
-        ((fx= blen 0)
-         (read-exact-loop fd want 0 timeout-ms nil))
         (t
-         (read-exact-loop fd want blen timeout-ms (list buf))))))
+         (let ((dl (resolve-deadline-ns deadline-ns timeout-ms)))
+           (if (fx= blen 0)
+             (read-exact-loop fd want 0 dl nil)
+             (read-exact-loop fd want blen dl (list buf))))))))
 
-  ;; Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
-  (def- read-line-crlf ((fd i64) (buf str) (max-line i64) (timeout-ms i64) (scan-from i64)) -> RdRes !io
+  ;; Reads bytes until "\r\n" (bounded by max-line and overall deadline-ns), returning #('ok line rest-buf),
+  ;; #('request-timeout detail ""), or #('err detail "").
+  (def- read-line-crlf ((fd i64) (buf str) (max-line i64) (deadline-ns i64) (scan-from i64)) -> RdRes !io
     (let ((idx (string-find buf "\r\n" scan-from)))
       (if (fx>= idx 0)
         (if (fx> idx max-line)
@@ -661,35 +745,49 @@
         (let ((blen (len buf)))
           (if (fx>= blen (fx+ max-line 2))
             (vec 'err "line too long" "")
-            (let* ((rem (fx- (fx+ max-line 2) blen))
-                   (want (if (fx< rem 1024) rem 1024))
-                   (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
-              (if (or (null chunk) (fx= (len chunk) 0))
-                (vec 'err "unexpected eof or timeout reading line" "")
-                (let ((next-buf (if (fx= blen 0) chunk (cat buf chunk)))
-                      (next-scan (if (fx> blen 1) (fx- blen 1) 0)))
-                  (read-line-crlf fd next-buf max-line timeout-ms next-scan)))))))))
+            (let ((tmo (remaining-tmo-ms deadline-ns)))
+              (if (fx= tmo -2)
+                (vec 'request-timeout "timeout reading line" "")
+                (let* ((rem (fx- (fx+ max-line 2) blen))
+                       (want (if (fx< rem 1024) rem 1024))
+                       (chunk (net/acr-tcp-read-opt fd want tmo)))
+                  (cond
+                    ((null chunk) (vec 'request-timeout "timeout reading line" ""))
+                    ((fx= (len chunk) 0) (vec 'err "unexpected eof reading line" ""))
+                    (t
+                     (let ((next-buf (if (fx= blen 0) chunk (cat buf chunk)))
+                           (next-scan (if (fx> blen 1) (fx- blen 1) 0)))
+                       (read-line-crlf fd next-buf max-line deadline-ns next-scan))))))))))))
 
-  ;; Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
-  ;; Trailer lines holding control bytes (a bare CR or LF line end) are rejected so the trailer section
-  ;; cannot end at a different offset for a recipient that honors bare LF.
-  (def- consume-trailers ((fd i64) (buf str) (timeout-ms i64) (max-lines i64)) -> RdRes !io
+  ;; Returns t if a non-empty chunked trailer line is a valid RFC 9110 field-line (token name, colon, no CTLs).
+  (def- trailer-line-ok-p ((line str)) -> bool
+    (let ((n (len line))
+          (colon (bytes-find-byte line 0 58)))
+      (and (fx> colon 0)
+           (token-range-p line 0 colon)
+           (no-ctl-loop line (fx+ colon 1) n))))
+
+  ;; Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf),
+  ;; #('request-timeout detail ""), or #('err detail ""). Every non-empty trailer line must be a valid
+  ;; RFC 9110 field-line (rejecting obs-fold, bare CR/LF, and missing colons).
+  (def- consume-trailers ((fd i64) (buf str) (deadline-ns i64) (max-lines i64)) -> RdRes !io
     (if (fx<= max-lines 0)
       (vec 'err "too many trailer lines" "")
-      (let ((lr (read-line-crlf fd buf 8192 timeout-ms 0)))
+      (let ((lr (read-line-crlf fd buf 8192 deadline-ns 0)))
         (if (not (eq (at lr 0) 'ok))
           lr
           (let ((line (at lr 1))
                 (rest (at lr 2)))
             (cond
               ((fx= (len line) 0) (vec 'ok "" rest))
-              ((not (no-ctl-loop line 0 (len line))) (vec 'err "invalid trailer line" ""))
-              (t (consume-trailers fd rest timeout-ms (fx- max-lines 1)))))))))
+              ((not (trailer-line-ok-p line)) (vec 'err "invalid trailer line" ""))
+              (t (consume-trailers fd rest deadline-ns (fx- max-lines 1)))))))))
 
   ;; Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
-  ;; #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
-  (def- read-chunked-loop ((fd i64) (buf str) (max-body i64) (timeout-ms i64) (total i64) (parts (list str))) -> RdRes !io
-    (let ((lr (read-line-crlf fd buf 1024 timeout-ms 0)))
+  ;; #('body-too-large detail ""), #('request-timeout detail ""), or #('err detail "").
+  ;; Checks 61-bit sum wrap before max-body - total.
+  (def- read-chunked-loop ((fd i64) (buf str) (max-body i64) (deadline-ns i64) (total i64) (parts (list str))) -> RdRes !io
+    (let ((lr (read-line-crlf fd buf 1024 deadline-ns 0)))
       (if (not (eq (at lr 0) 'ok))
         lr
         (let* ((sz-line (at lr 1))
@@ -698,7 +796,7 @@
           (cond
             ((fx< sz 0) (vec 'err "invalid chunk size" ""))
             ((fx= sz 0)
-             (let ((tr (consume-trailers fd buf1 timeout-ms 64)))
+             (let ((tr (consume-trailers fd buf1 deadline-ns 64)))
                (if (not (eq (at tr 0) 'ok))
                  tr
                  (vec 'ok (bytes-concat (reverse parts)) (at tr 2)))))
@@ -707,31 +805,45 @@
             ((fx> sz (fx- max-body total))
              (vec 'body-too-large "chunked body too large" ""))
             (t
-             (let ((br (read-exact-body fd buf1 sz timeout-ms)))
+             (let ((br (read-exact-body fd buf1 sz 0 deadline-ns)))
                (if (not (eq (at br 0) 'ok))
                  br
                  (let* ((chunk-data (at br 1))
                         (buf2 (at br 2))
-                        (cr (read-exact-body fd buf2 2 timeout-ms)))
+                        (cr (read-exact-body fd buf2 2 0 deadline-ns)))
                    (cond
                      ((not (eq (at cr 0) 'ok)) cr)
                      ((not (equal (at cr 1) "\r\n"))
                       (vec 'err "missing chunk CRLF" ""))
                      (t
-                      (read-chunked-loop fd (at cr 2) max-body timeout-ms
+                      (read-chunked-loop fd (at cr 2) max-body deadline-ns
                         (fx+ total sz) (cons chunk-data parts)))))))))))))
 
-  ;; Reads all remaining bytes from fd until clean EOF, bounded by max-body.
-  (def- read-until-eof-loop ((fd i64) (max-body i64) (timeout-ms i64) (total i64) (chunks (list str))) -> RdRes !io
-    (if (fx>= total max-body)
-      (vec 'err "body too large" "")
-      (let* ((rem (fx- max-body total))
-             (ask (if (fx< rem 16384) rem 16384))
-             (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
-        (cond
-          ((null chunk) (vec 'err "timeout reading body" ""))
-          ((fx= (len chunk) 0) (vec 'ok (bytes-concat (reverse chunks)) ""))
-          (t (read-until-eof-loop fd max-body timeout-ms (fx+ total (len chunk)) (cons chunk chunks)))))))
+  ;; Reads all remaining bytes from fd until clean EOF, bounded by max-body and deadline-ns (accepting exact max-body).
+  (def- read-until-eof-loop ((fd i64) (max-body i64) (deadline-ns i64) (total i64) (chunks (list str))) -> RdRes !io
+    (cond
+      ((fx> total max-body)
+       (vec 'err "body too large" ""))
+      ((fx= total max-body)
+       (let ((tmo (remaining-tmo-ms deadline-ns)))
+         (if (fx= tmo -2)
+           (vec 'request-timeout "timeout reading body" "")
+           (let ((probe (net/acr-tcp-read-opt fd 1 tmo)))
+             (cond
+               ((null probe) (vec 'request-timeout "timeout reading body" ""))
+               ((fx= (len probe) 0) (vec 'ok (bytes-concat (reverse chunks)) ""))
+               (t (vec 'err "body too large" "")))))))
+      (t
+       (let ((tmo (remaining-tmo-ms deadline-ns)))
+         (if (fx= tmo -2)
+           (vec 'request-timeout "timeout reading body" "")
+           (let* ((rem (fx- max-body total))
+                  (ask (if (fx< rem 16384) rem 16384))
+                  (chunk (net/acr-tcp-read-opt fd ask tmo)))
+             (cond
+               ((null chunk) (vec 'request-timeout "timeout reading body" ""))
+               ((fx= (len chunk) 0) (vec 'ok (bytes-concat (reverse chunks)) ""))
+               (t (read-until-eof-loop fd max-body deadline-ns (fx+ total (len chunk)) (cons chunk chunks))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Buffered TLS 1.3 Framing Readers (!io, threading latest TLSConnection)
@@ -746,63 +858,81 @@
         ((stringp (cdr rd)) (cons (car rd) (cdr rd)))
         (t nil))))
 
-  ;; Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
+  ;; Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes and deadline-ns), returning TlsHdrRes.
   (def- tls-read-header-block ((conn tls/TLSConnection) (buf str) (max-bytes i64)
-                               (timeout-ms i64) (scan-from i64)) -> TlsHdrRes !io
+                               (timeout-ms i64) (deadline-ns i64) (scan-from i64)) -> TlsHdrRes !io
     (let ((blen (len buf)))
       (if (fx= blen 0)
-        (let ((rd (tls-read-chunk conn timeout-ms)))
-          (cond
-            ((null rd) (TlsHdrErr conn 'timeout "header read timeout"))
-            ((fx= (len (cdr rd)) 0) (TlsHdrErr (car rd) 'eof "clean eof"))
-            (t (tls-read-header-block (car rd) (cdr rd) max-bytes timeout-ms 0))))
+        (if (fx= deadline-ns -2)
+          (let ((rd (tls-read-chunk conn timeout-ms)))
+            (cond
+              ((null rd) (TlsHdrErr conn 'timeout "header read timeout"))
+              ((fx= (len (cdr rd)) 0) (TlsHdrErr (car rd) 'eof "clean eof"))
+              (t (tls-read-header-block (car rd) (cdr rd) max-bytes timeout-ms -2 0))))
+          (let ((tmo (remaining-tmo-ms deadline-ns)))
+            (if (fx= tmo -2)
+              (TlsHdrErr conn 'request-timeout "header read timeout")
+              (let ((rd (tls-read-chunk conn tmo)))
+                (cond
+                  ((null rd) (TlsHdrErr conn 'request-timeout "header read timeout"))
+                  ((fx= (len (cdr rd)) 0) (TlsHdrErr (car rd) 'eof "clean eof"))
+                  (t (tls-read-header-block (car rd) (cdr rd) max-bytes timeout-ms deadline-ns 0)))))))
         (let ((idx (string-find buf "\r\n\r\n" scan-from)))
           (cond
             ((fx>= idx 0)
              (if (fx> idx max-bytes)
                (TlsHdrErr conn 'too-large "header too large")
                (let ((after (fx+ idx 4)))
-                 (TlsHdrOk conn (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
+                 (TlsHdrOk conn (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen)) deadline-ns))))
             ((fx>= blen (fx+ max-bytes 4))
              (TlsHdrErr conn 'too-large "header too large"))
             (t
-             (let ((rd (tls-read-chunk conn timeout-ms)))
-               (cond
-                 ((null rd) (TlsHdrErr conn 'timeout "header read timeout"))
-                 ((fx= (len (cdr rd)) 0) (TlsHdrErr (car rd) 'eof-partial "unexpected eof in headers"))
-                 (t
-                  (let ((next-buf (cat buf (cdr rd)))
-                        (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
-                    (tls-read-header-block (car rd) next-buf max-bytes timeout-ms next-scan)))))))))))
+             (let* ((dl (resolve-deadline-ns deadline-ns timeout-ms))
+                    (tmo (remaining-tmo-ms dl)))
+               (if (fx= tmo -2)
+                 (TlsHdrErr conn 'request-timeout "header read timeout")
+                 (let ((rd (tls-read-chunk conn tmo)))
+                   (cond
+                     ((null rd) (TlsHdrErr conn 'request-timeout "header read timeout"))
+                     ((fx= (len (cdr rd)) 0) (TlsHdrErr (car rd) 'eof-partial "unexpected eof in headers"))
+                     (t
+                      (let ((next-buf (cat buf (cdr rd)))
+                            (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
+                        (tls-read-header-block (car rd) next-buf max-bytes timeout-ms dl next-scan)))))))))))))
 
-  ;; Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected.
+  ;; Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected before deadline-ns.
   (def- tls-read-exact-loop ((conn tls/TLSConnection) (want i64) (got i64)
-                             (timeout-ms i64) (chunks (list str))) -> TlsBufRes !io
+                             (deadline-ns i64) (chunks (list str))) -> TlsBufRes !io
     (if (fx>= got want)
       (let* ((joined (bytes-concat (reverse chunks)))
              (jlen (len joined)))
         (TlsBufOk conn (sub joined 0 want) (if (fx= jlen want) "" (sub joined want jlen))))
-      (let ((rd (tls-read-chunk conn timeout-ms)))
-        (cond
-          ((null rd) (TlsBufErr conn "unexpected eof or timeout reading body"))
-          ((fx= (len (cdr rd)) 0) (TlsBufErr (car rd) "unexpected eof reading body"))
-          (t (tls-read-exact-loop (car rd) want (fx+ got (len (cdr rd))) timeout-ms (cons (cdr rd) chunks)))))))
+      (let ((tmo (remaining-tmo-ms deadline-ns)))
+        (if (fx= tmo -2)
+          (TlsBufTimeout conn "timeout reading body")
+          (let ((rd (tls-read-chunk conn tmo)))
+            (cond
+              ((null rd) (TlsBufTimeout conn "timeout reading body"))
+              ((fx= (len (cdr rd)) 0) (TlsBufErr (car rd) "unexpected eof reading body"))
+              (t (tls-read-exact-loop (car rd) want (fx+ got (len (cdr rd))) deadline-ns (cons (cdr rd) chunks)))))))))
 
-  ;; Reads exactly want bytes starting from buf then TLS connection conn, preserving excess bytes.
-  (def- tls-read-exact-body ((conn tls/TLSConnection) (buf str) (want i64) (timeout-ms i64)) -> TlsBufRes !io
+  ;; Reads exactly want bytes starting from buf then TLS connection conn before deadline-ns, preserving excess bytes.
+  (def- tls-read-exact-body ((conn tls/TLSConnection) (buf str) (want i64)
+                             (timeout-ms i64) (deadline-ns i64)) -> TlsBufRes !io
     (let ((blen (len buf)))
       (cond
         ((fx<= want 0) (TlsBufOk conn "" buf))
         ((fx>= blen want)
          (TlsBufOk conn (sub buf 0 want) (sub buf want blen)))
-        ((fx= blen 0)
-         (tls-read-exact-loop conn want 0 timeout-ms nil))
         (t
-         (tls-read-exact-loop conn want blen timeout-ms (list buf))))))
+         (let ((dl (resolve-deadline-ns deadline-ns timeout-ms)))
+           (if (fx= blen 0)
+             (tls-read-exact-loop conn want 0 dl nil)
+             (tls-read-exact-loop conn want blen dl (list buf))))))))
 
-  ;; Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
+  ;; Reads bytes over TLS until "\r\n" (bounded by max-line and overall deadline-ns), returning TlsBufRes.
   (def- tls-read-line-crlf ((conn tls/TLSConnection) (buf str) (max-line i64)
-                            (timeout-ms i64) (scan-from i64)) -> TlsBufRes !io
+                            (deadline-ns i64) (scan-from i64)) -> TlsBufRes !io
     (let ((idx (string-find buf "\r\n" scan-from)))
       (if (fx>= idx 0)
         (if (fx> idx max-line)
@@ -811,77 +941,99 @@
         (let ((blen (len buf)))
           (if (fx>= blen (fx+ max-line 2))
             (TlsBufErr conn "line too long")
-            (let ((rd (tls-read-chunk conn timeout-ms)))
-              (cond
-                ((null rd) (TlsBufErr conn "unexpected eof or timeout reading line"))
-                ((fx= (len (cdr rd)) 0) (TlsBufErr (car rd) "unexpected eof reading line"))
-                (t
-                 (let ((next-buf (if (fx= blen 0) (cdr rd) (cat buf (cdr rd))))
-                       (next-scan (if (fx> blen 1) (fx- blen 1) 0)))
-                   (tls-read-line-crlf (car rd) next-buf max-line timeout-ms next-scan))))))))))
+            (let ((tmo (remaining-tmo-ms deadline-ns)))
+              (if (fx= tmo -2)
+                (TlsBufTimeout conn "timeout reading line")
+                (let ((rd (tls-read-chunk conn tmo)))
+                  (cond
+                    ((null rd) (TlsBufTimeout conn "timeout reading line"))
+                    ((fx= (len (cdr rd)) 0) (TlsBufErr (car rd) "unexpected eof reading line"))
+                    (t
+                     (let ((next-buf (if (fx= blen 0) (cdr rd) (cat buf (cdr rd))))
+                           (next-scan (if (fx> blen 1) (fx- blen 1) 0)))
+                       (tls-read-line-crlf (car rd) next-buf max-line deadline-ns next-scan))))))))))))
 
-  ;; Consumes trailing chunked headers over TLS until an empty CRLF line.
-  (def- tls-consume-trailers ((conn tls/TLSConnection) (buf str) (timeout-ms i64) (max-lines i64)) -> TlsBufRes !io
+  ;; Consumes trailing chunked headers over TLS until an empty CRLF line, validating RFC 9110 field syntax.
+  (def- tls-consume-trailers ((conn tls/TLSConnection) (buf str) (deadline-ns i64) (max-lines i64)) -> TlsBufRes !io
     (if (fx<= max-lines 0)
       (TlsBufErr conn "too many trailer lines")
-      (match (tls-read-line-crlf conn buf 8192 timeout-ms 0)
+      (match (tls-read-line-crlf conn buf 8192 deadline-ns 0)
         ((TlsBufErr c1 msg) (TlsBufErr c1 msg))
         ((TlsBufTooLarge c1 msg) (TlsBufTooLarge c1 msg))
+        ((TlsBufTimeout c1 msg) (TlsBufTimeout c1 msg))
         ((TlsBufOk c1 line rest)
          (cond
            ((fx= (len line) 0) (TlsBufOk c1 "" rest))
-           ((not (no-ctl-loop line 0 (len line))) (TlsBufErr c1 "invalid trailer line"))
-           (t (tls-consume-trailers c1 rest timeout-ms (fx- max-lines 1))))))))
+           ((not (trailer-line-ok-p line)) (TlsBufErr c1 "invalid trailer line"))
+           (t (tls-consume-trailers c1 rest deadline-ns (fx- max-lines 1))))))))
 
   ;; Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
-  ;; Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+  ;; Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) and timeouts (408) from parse errors.
   (def- tls-read-chunked-loop ((conn tls/TLSConnection) (buf str) (max-body i64)
-                               (timeout-ms i64) (total i64) (parts (list str))) -> TlsBufRes !io
-    (match (tls-read-line-crlf conn buf 1024 timeout-ms 0)
+                               (deadline-ns i64) (total i64) (parts (list str))) -> TlsBufRes !io
+    (match (tls-read-line-crlf conn buf 1024 deadline-ns 0)
       ((TlsBufErr c1 msg) (TlsBufErr c1 msg))
       ((TlsBufTooLarge c1 msg) (TlsBufTooLarge c1 msg))
+      ((TlsBufTimeout c1 msg) (TlsBufTimeout c1 msg))
       ((TlsBufOk c1 sz-line buf1)
        (let ((sz (parse-hex-int sz-line)))
          (cond
            ((fx< sz 0) (TlsBufErr c1 "invalid chunk size"))
            ((fx= sz 0)
-            (match (tls-consume-trailers c1 buf1 timeout-ms 64)
+            (match (tls-consume-trailers c1 buf1 deadline-ns 64)
               ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
               ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
+              ((TlsBufTimeout c2 msg) (TlsBufTimeout c2 msg))
               ((TlsBufOk c2 _ rest) (TlsBufOk c2 (bytes-concat (reverse parts)) rest))))
            ((fx> sz (fx- 1152921504606846975 total))
             (TlsBufErr c1 "chunk size overflow"))
            ((fx> sz (fx- max-body total))
             (TlsBufTooLarge c1 "chunked body too large"))
            (t
-            (match (tls-read-exact-body c1 buf1 sz timeout-ms)
+            (match (tls-read-exact-body c1 buf1 sz 0 deadline-ns)
               ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
               ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
+              ((TlsBufTimeout c2 msg) (TlsBufTimeout c2 msg))
               ((TlsBufOk c2 chunk-data buf2)
-               (match (tls-read-exact-body c2 buf2 2 timeout-ms)
+               (match (tls-read-exact-body c2 buf2 2 0 deadline-ns)
                  ((TlsBufErr c3 msg) (TlsBufErr c3 msg))
                  ((TlsBufTooLarge c3 msg) (TlsBufTooLarge c3 msg))
+                 ((TlsBufTimeout c3 msg) (TlsBufTimeout c3 msg))
                  ((TlsBufOk c3 crlf buf3)
                   (if (not (equal crlf "\r\n"))
                     (TlsBufErr c3 "missing chunk CRLF")
-                    (tls-read-chunked-loop c3 buf3 max-body timeout-ms
+                    (tls-read-chunked-loop c3 buf3 max-body deadline-ns
                       (fx+ total sz) (cons chunk-data parts)))))))))))))
 
-  ;; Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body.
-  (def- tls-read-until-eof-loop ((conn tls/TLSConnection) (max-body i64) (timeout-ms i64)
+  ;; Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body and deadline-ns.
+  (def- tls-read-until-eof-loop ((conn tls/TLSConnection) (max-body i64) (deadline-ns i64)
                                  (total i64) (chunks (list str))) -> TlsBufRes !io
-    (if (fx>= total max-body)
-      (TlsBufTooLarge conn "body too large")
-      (let ((rd (tls-read-chunk conn timeout-ms)))
-        (cond
-          ((null rd) (TlsBufErr conn "timeout reading body"))
-          ((fx= (len (cdr rd)) 0) (TlsBufOk (car rd) (bytes-concat (reverse chunks)) ""))
-          (t
-           (let ((c1 (car rd))
-                 (d1 (cdr rd)))
-             (if (fx> (fx+ total (len d1)) max-body)
-               (TlsBufTooLarge c1 "body too large")
-               (tls-read-until-eof-loop c1 max-body timeout-ms (fx+ total (len d1)) (cons d1 chunks)))))))))
+    (cond
+      ((fx> total max-body)
+       (TlsBufTooLarge conn "body too large"))
+      ((fx= total max-body)
+       (let ((tmo (remaining-tmo-ms deadline-ns)))
+         (if (fx= tmo -2)
+           (TlsBufTimeout conn "timeout reading body")
+           (let ((rd (tls-read-chunk conn tmo)))
+             (cond
+               ((null rd) (TlsBufTimeout conn "timeout reading body"))
+               ((fx= (len (cdr rd)) 0) (TlsBufOk (car rd) (bytes-concat (reverse chunks)) ""))
+               (t (TlsBufTooLarge (car rd) "body too large")))))))
+      (t
+       (let ((tmo (remaining-tmo-ms deadline-ns)))
+         (if (fx= tmo -2)
+           (TlsBufTimeout conn "timeout reading body")
+           (let ((rd (tls-read-chunk conn tmo)))
+             (cond
+               ((null rd) (TlsBufTimeout conn "timeout reading body"))
+               ((fx= (len (cdr rd)) 0) (TlsBufOk (car rd) (bytes-concat (reverse chunks)) ""))
+               (t
+                (let ((c1 (car rd))
+                      (d1 (cdr rd)))
+                  (if (fx> (fx+ total (len d1)) max-body)
+                    (TlsBufTooLarge c1 "body too large")
+                    (tls-read-until-eof-loop c1 max-body deadline-ns (fx+ total (len d1)) (cons d1 chunks))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Response Builders, Wire Serialization & Unified HTTP/HTTPS Chunked/SSE Streaming
@@ -901,21 +1053,18 @@
   (def (acr-http-text v) ((status i64) (body str)) -> (map sym v)
     (acr-http-response status (map "content-type" "text/plain; charset=utf-8") body))
 
-  ;; Strip CR/LF/NUL bytes from header names/values to prevent HTTP response splitting / CRLF injection.
+  ;; Strip control bytes other than HTAB from header values to prevent HTTP response splitting / CTL injection.
   (def- strip-crlf-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
       (bytes-concat (reverse acc))
       (let ((c (byte s i)))
-        (if (or (fx= c 13) (fx= c 10) (fx= c 0))
+        (if (ctl-byte-p c)
           (strip-crlf-loop s (fx+ i 1) n acc)
           (strip-crlf-loop s (fx+ i 1) n (cons (bytes-byte c) acc))))))
 
-  ;; Sanitize a header token or value string by removing any CR, LF, or NUL bytes (zero-copy when clean).
-  ;; bytes-find-byte takes (s start byte): each probe scans the whole string from index 0.
+  ;; Sanitize a header token or value string by removing any control byte other than HTAB (zero-copy when clean).
   (def- sanitize-hdr-str ((s str)) -> str
-    (if (and (fx< (bytes-find-byte s 0 13) 0)
-             (fx< (bytes-find-byte s 0 10) 0)
-             (fx< (bytes-find-byte s 0 0) 0))
+    (if (no-ctl-loop s 0 (len s))
       s
       (strip-crlf-loop s 0 (len s) nil)))
 
@@ -998,7 +1147,7 @@
   ;; response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
   (def- (format-http-response-wire v) ((resp0 (map sym v)) (keep-alive bool) (head-p bool)) -> str
     (let* ((resp (if (fx= 0 1) 'resp resp0))
-           (status (if (has resp ':status) (get resp ':status) 200))
+           (status (normalize-status-code (if (has resp ':status) (get resp ':status) 200)))
            (hdrs (if (and (has resp ':headers) (mapp (get resp ':headers)))
                    (get resp ':headers)
                    (map)))
@@ -1112,12 +1261,13 @@
     (let* ((rq (if (fx= 0 1) 'req req-or-fd))
            (is-req (mapp rq))
            (fd (if is-req (get rq ':fd) rq))
-           (no-body (or (status-no-body-p status) (and is-req (equal (get rq ':method) "HEAD"))))
-           (ka (if (and is-req (has rq ':keep-alive) (not (status-interim-p status))) (get rq ':keep-alive) nil))
+           (st-code (normalize-status-code status))
+           (no-body (or (status-no-body-p st-code) (and is-req (has rq ':method) (equal (get rq ':method) "HEAD"))))
+           (ka (if (and is-req (has rq ':keep-alive) (not (status-interim-p st-code))) (get rq ':keep-alive) nil))
            (tmo (if (and is-req (has rq ':write-timeout-ms)) (get rq ':write-timeout-ms) 15000))
            (hdrs (if (mapp headers) headers (map)))
            (ka-eff (and ka (not (headers-closes-conn-p hdrs))))
-           (status-line (format-status-line status))
+           (status-line (format-status-line st-code))
            (ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil t t))
            (h1 (at ft 0))
            (has-conn (at ft 2))
@@ -1269,26 +1419,33 @@
   ;; Server Connection Actor, Reaper & Supervised Listener
   ;; ---------------------------------------------------------------------------
 
+  ;; Sends an HTTP/1.1 100 Continue interim response when the request asked for it and no body bytes are buffered yet.
+  (def- maybe-send-100-continue ((fd i64) (need-100 bool) (rest0 str) (wr-tmo i64)) -> bool !io
+    (if (and need-100 (fx= (len rest0) 0))
+      (let ((nw (net/acr-tcp-write-opt fd "HTTP/1.1 100 Continue\r\n\r\n" wr-tmo)))
+        (and (not (null nw)) (fx= nw 25)))
+      t))
+
   ;; Parses one complete HTTP/1.1 request from fd + leftover buf, returning #('ok "" req next-buf)
   ;; or #(err-tag detail nil ""). The request head is validated strictly (CRLF-only framing, no NUL,
-  ;; token field names, no obs-fold) before any framing decision is taken from its fields.
+  ;; token field names, no obs-fold, single valid Host for HTTP/1.1) before any framing decision is taken.
   (def- (read-http-request v) ((fd i64) (buf str) (cfg (map sym i64))) -> (tuple sym str (? (map sym v)) str) !io
     (let* ((max-hdr (get cfg ':max-header-bytes))
            (max-body (get cfg ':max-body-bytes))
            (rd-tmo (get cfg ':read-timeout-ms))
            (wr-tmo (get cfg ':write-timeout-ms))
-           (hr (read-header-block fd buf max-hdr rd-tmo 0)))
+           (hr (read-header-block fd buf max-hdr rd-tmo -2 0)))
       (if (not (eq (at hr 0) 'ok))
         (vec (at hr 0) (at hr 1) nil "")
         (let* ((hdr-block (at hr 1))
                (rest0 (at hr 2))
+               (hdr-dl (at hr 3))
                (hblen (len hdr-block))
                (first-crlf (string-find hdr-block "\r\n" 0))
                (rline-end (if (fx>= first-crlf 0) first-crlf hblen))
                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
-               ;; The exact common shape proves CRLF framing for its header lines; its dynamic Host
-               ;; value is control-checked by parse-common-request-headers. Other shapes take the full
-               ;; RFC 9112 framing and generic header parser path unchanged.
+               ;; The exact common shape proves CRLF framing and valid single Host for its header lines.
+               ;; Other shapes take the full RFC 9112 framing and generic header parser path unchanged.
                (common-headers (parse-common-request-headers hdr-block hdr-start hblen))
                (rl (if (or (not (null common-headers)) (head-framing-ok-p hdr-block))
                      (parse-request-line-range hdr-block rline-end)
@@ -1303,49 +1460,75 @@
              (vec 'bad-request (at rl 1) nil ""))
             ((null headers)
              (vec 'bad-request "invalid header field" nil ""))
+            ((not (null common-headers))
+             (vec 'ok ""
+                  (hrec (map ':method (at rl 1) ':path (at rl 2) ':query (at rl 3) ':version (at rl 4)
+                             ':headers headers ':body "" ':fd fd
+                             ':keep-alive t ':write-timeout-ms wr-tmo))
+                  rest0))
             (t
              (let* ((method (at rl 1))
                     (path (at rl 2))
                     (query (at rl 3))
                     (version (at rl 4))
-                    (ka (or (not (null common-headers)) (should-keep-alive-p version headers)))
-                    ;; The exact fast-path header shape cannot contain either body-framing field.
-                    ;; Otherwise presence, not length, is significant even for an empty field value.
-                    (has-te (and (null common-headers) (has headers "transfer-encoding")))
+                    (ka (should-keep-alive-p version headers))
+                    ;; Presence, not value length, decides framing: an empty Transfer-Encoding beside a
+                    ;; Content-Length must be rejected (RFC 9112 6.3) rather than silently ignored.
+                    (has-te (has headers "transfer-encoding"))
                     (te (if has-te (get headers "transfer-encoding") ""))
-                    (has-cl (and (null common-headers) (has headers "content-length"))))
+                    (has-cl (has headers "content-length"))
+                    (has-exp (has headers "expect"))
+                    (exp-val (if has-exp (ascii-lower (trim-ows (get headers "expect"))) ""))
+                    (need-100 (and has-exp (equal version "HTTP/1.1") (equal exp-val "100-continue"))))
                (cond
+                 ((and (equal version "HTTP/1.1") (not (host-header-ok-p headers)))
+                  (vec 'bad-request "missing or invalid host header" nil ""))
                  ((and has-te has-cl)
                   (vec 'bad-request "conflicting transfer-encoding and content-length" nil ""))
+                 ((and has-exp (not (equal exp-val "100-continue")))
+                  (vec 'expectation-failed "unsupported expect header" nil ""))
                  (has-te
-                  (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
-                    (vec 'bad-request "unsupported transfer-encoding" nil "")
-                    (let ((br (read-chunked-loop fd rest0 max-body rd-tmo 0 nil)))
-                      (cond
-                        ((eq (at br 0) 'body-too-large)
-                         (vec 'body-too-large (at br 1) nil ""))
-                        ((not (eq (at br 0) 'ok))
-                         (vec 'bad-request (at br 1) nil ""))
-                        (t
-                         (vec 'ok ""
-                              (hrec (map ':method method ':path path ':query query ':version version
-                                         ':headers headers ':body (at br 1) ':fd fd
-                                         ':keep-alive ka ':write-timeout-ms wr-tmo))
-                              (at br 2)))))))
+                  (cond
+                    ((not (equal (ascii-lower (trim-ows te)) "chunked"))
+                     (vec 'bad-request "unsupported transfer-encoding" nil ""))
+                    ((not (maybe-send-100-continue fd need-100 rest0 wr-tmo))
+                     (vec 'eof "failed writing 100 continue" nil ""))
+                    (t
+                     (let* ((dl (resolve-deadline-ns hdr-dl rd-tmo))
+                            (br (read-chunked-loop fd rest0 max-body dl 0 nil)))
+                       (cond
+                         ((eq (at br 0) 'body-too-large)
+                          (vec 'body-too-large (at br 1) nil ""))
+                         ((eq (at br 0) 'request-timeout)
+                          (vec 'request-timeout (at br 1) nil ""))
+                         ((not (eq (at br 0) 'ok))
+                          (vec 'bad-request (at br 1) nil ""))
+                         (t
+                          (vec 'ok ""
+                               (hrec (map ':method method ':path path ':query query ':version version
+                                          ':headers headers ':body (at br 1) ':fd fd
+                                          ':keep-alive ka ':write-timeout-ms wr-tmo))
+                               (at br 2))))))))
                  (has-cl
                   (let ((cl (parse-nonneg-int (get headers "content-length"))))
                     (cond
                       ((fx< cl 0) (vec 'bad-request "invalid content-length" nil ""))
                       ((fx> cl max-body) (vec 'body-too-large "body too large" nil ""))
+                      ((and (fx> cl 0) (not (maybe-send-100-continue fd need-100 rest0 wr-tmo)))
+                       (vec 'eof "failed writing 100 continue" nil ""))
                       (t
-                       (let ((br (read-exact-body fd rest0 cl rd-tmo)))
-                         (if (not (eq (at br 0) 'ok))
-                           (vec 'bad-request (at br 1) nil "")
-                           (vec 'ok ""
-                                (hrec (map ':method method ':path path ':query query ':version version
-                                           ':headers headers ':body (at br 1) ':fd fd
-                                           ':keep-alive ka ':write-timeout-ms wr-tmo))
-                                (at br 2))))))))
+                       (let ((br (read-exact-body fd rest0 cl rd-tmo hdr-dl)))
+                         (cond
+                           ((eq (at br 0) 'request-timeout)
+                            (vec 'request-timeout (at br 1) nil ""))
+                           ((not (eq (at br 0) 'ok))
+                            (vec 'bad-request (at br 1) nil ""))
+                           (t
+                            (vec 'ok ""
+                                 (hrec (map ':method method ':path path ':query query ':version version
+                                            ':headers headers ':body (at br 1) ':fd fd
+                                            ':keep-alive ka ':write-timeout-ms wr-tmo))
+                                 (at br 2)))))))))
                  (t
                   (vec 'ok ""
                        (hrec (map ':method method ':path path ':query query ':version version
@@ -1369,6 +1552,10 @@
                (write-http-response fd (acr-http-text 431 "Request Header Fields Too Large") nil wr-tmo nil))
               ((eq tag 'body-too-large)
                (write-http-response fd (acr-http-text 413 "Content Too Large") nil wr-tmo nil))
+              ((eq tag 'expectation-failed)
+               (write-http-response fd (acr-http-text 417 "Expectation Failed") nil wr-tmo nil))
+              ((eq tag 'request-timeout)
+               (write-http-response fd (acr-http-text 408 "Request Timeout") nil wr-tmo nil))
               ((eq tag 'bad-request)
                (write-http-response fd (acr-http-text 400 "Bad Request") nil wr-tmo nil))
               (t nil))
@@ -1387,7 +1574,8 @@
                  (conn-serve-loop fd next-buf handler cfg (fx- rem-reqs 1))
                  'stream-done))
               ((mapp resp)
-               (let* ((ka2 (and ka (not (status-interim-p (get resp ':status))) (not (resp-closes-conn-p resp))))
+               (let* ((st-code (normalize-status-code (if (has resp ':status) (get resp ':status) 200)))
+                      (ka2 (and ka (not (status-interim-p st-code)) (not (resp-closes-conn-p resp))))
                       (wok (write-http-response fd resp ka2 wr-tmo head-p)))
                  (if (and wok ka2)
                    (conn-serve-loop fd next-buf handler cfg (fx- rem-reqs 1))
@@ -1511,6 +1699,7 @@
           (hrec (map ':lfd lfd ':port bound-port ':sup sup-pid ':reaper reaper))))))
 
   ;; Starts a supervised green-actor HTTP/1.1 server on port (0 for ephemeral 127.0.0.1 port) with opts map.
+  ;; :read-timeout-ms bounds both the idle wait for the first byte and the overall request deadline (408 on timeout).
   ;; Returns a server handle map on success, or nil if binding fails (gradual result, like acr_net's compat API).
   (def (acr-http-start u v w r) ((port i64) (handler (fn ((map sym v)) (map sym w))) (opts (? (map sym u)))) -> r
                                 (!io !actors !dyn)
@@ -1552,6 +1741,12 @@
   ;; Unified HTTPS (TLS 1.3) Server (Reusing Routing, Sanitization, Keep-Alive & SSE)
   ;; ---------------------------------------------------------------------------
 
+  ;; Sends an HTTP/1.1 100 Continue interim response over TLS when requested and no body bytes are buffered yet.
+  (def- tls-maybe-send-100-continue ((conn tls/TLSConnection) (need-100 bool) (rest0 str)) -> (? tls/TLSConnection) !io
+    (if (and need-100 (fx= (len rest0) 0))
+      (tls/acr-tls-write conn "HTTP/1.1 100 Continue\r\n\r\n")
+      conn))
+
   ;; Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
   ;; or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
   (def- (tls-read-http-request v) ((conn tls/TLSConnection) (buf str) (cfg (map sym i64)))
@@ -1560,9 +1755,9 @@
           (max-body (get cfg ':max-body-bytes))
           (rd-tmo (get cfg ':read-timeout-ms))
           (wr-tmo (get cfg ':write-timeout-ms)))
-      (match (tls-read-header-block conn buf max-hdr rd-tmo 0)
+      (match (tls-read-header-block conn buf max-hdr rd-tmo -2 0)
         ((TlsHdrErr c1 tag detail) (vec tag detail nil "" c1))
-        ((TlsHdrOk c1 hdr-block rest0)
+        ((TlsHdrOk c1 hdr-block rest0 hdr-dl)
          (let* ((hblen (len hdr-block))
                 (first-crlf (string-find hdr-block "\r\n" 0))
                 (rline-end (if (fx>= first-crlf 0) first-crlf hblen))
@@ -1586,37 +1781,53 @@
                      (ka (should-keep-alive-p version headers))
                      (has-te (has headers "transfer-encoding"))
                      (te (if has-te (get headers "transfer-encoding") ""))
-                     (has-cl (has headers "content-length")))
+                     (has-cl (has headers "content-length"))
+                     (has-exp (has headers "expect"))
+                     (exp-val (if has-exp (ascii-lower (trim-ows (get headers "expect"))) ""))
+                     (need-100 (and has-exp (equal version "HTTP/1.1") (equal exp-val "100-continue"))))
                 (cond
+                  ((and (equal version "HTTP/1.1") (not (host-header-ok-p headers)))
+                   (vec 'bad-request "missing or invalid host header" nil "" c1))
                   ((and has-te has-cl)
                    (vec 'bad-request "conflicting transfer-encoding and content-length" nil "" c1))
+                  ((and has-exp (not (equal exp-val "100-continue")))
+                   (vec 'expectation-failed "unsupported expect header" nil "" c1))
                   (has-te
                    (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
                      (vec 'bad-request "unsupported transfer-encoding" nil "" c1)
-                     (match (tls-read-chunked-loop c1 rest0 max-body rd-tmo 0 nil)
-                       ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
-                       ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
-                       ((TlsBufOk c2 body rest1)
-                        (vec 'ok ""
-                             (hrec (map ':method method ':path path ':query query ':version version
-                                        ':headers headers ':body body ':fd -1 ':tls-conn c2
-                                        ':keep-alive ka ':write-timeout-ms wr-tmo))
-                             rest1 c2)))))
+                     (let ((c1b (tls-maybe-send-100-continue c1 need-100 rest0)))
+                       (if (null c1b)
+                         (vec 'eof "failed writing 100 continue" nil "" c1)
+                         (let ((dl (resolve-deadline-ns hdr-dl rd-tmo)))
+                           (match (tls-read-chunked-loop c1b rest0 max-body dl 0 nil)
+                             ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
+                             ((TlsBufTimeout c2 msg) (vec 'request-timeout msg nil "" c2))
+                             ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
+                             ((TlsBufOk c2 body rest1)
+                              (vec 'ok ""
+                                   (hrec (map ':method method ':path path ':query query ':version version
+                                              ':headers headers ':body body ':fd -1 ':tls-conn c2
+                                              ':keep-alive ka ':write-timeout-ms wr-tmo))
+                                   rest1 c2))))))))
                   (has-cl
                    (let ((cl (parse-nonneg-int (get headers "content-length"))))
                      (cond
                        ((fx< cl 0) (vec 'bad-request "invalid content-length" nil "" c1))
                        ((fx> cl max-body) (vec 'body-too-large "body too large" nil "" c1))
                        (t
-                        (match (tls-read-exact-body c1 rest0 cl rd-tmo)
-                          ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
-                          ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
-                          ((TlsBufOk c2 body rest1)
-                           (vec 'ok ""
-                                (hrec (map ':method method ':path path ':query query ':version version
-                                           ':headers headers ':body body ':fd -1 ':tls-conn c2
-                                           ':keep-alive ka ':write-timeout-ms wr-tmo))
-                                rest1 c2)))))))
+                        (let ((c1b (if (fx> cl 0) (tls-maybe-send-100-continue c1 need-100 rest0) c1)))
+                          (if (null c1b)
+                            (vec 'eof "failed writing 100 continue" nil "" c1)
+                            (match (tls-read-exact-body c1b rest0 cl rd-tmo hdr-dl)
+                              ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
+                              ((TlsBufTimeout c2 msg) (vec 'request-timeout msg nil "" c2))
+                              ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
+                              ((TlsBufOk c2 body rest1)
+                               (vec 'ok ""
+                                    (hrec (map ':method method ':path path ':query query ':version version
+                                               ':headers headers ':body body ':fd -1 ':tls-conn c2
+                                               ':keep-alive ka ':write-timeout-ms wr-tmo))
+                                    rest1 c2)))))))))
                   (t
                    (vec 'ok ""
                         (hrec (map ':method method ':path path ':query query ':version version
@@ -1642,6 +1853,10 @@
                (tls-write-http-response c1 (acr-http-text 431 "Request Header Fields Too Large") nil nil))
               ((eq tag 'body-too-large)
                (tls-write-http-response c1 (acr-http-text 413 "Content Too Large") nil nil))
+              ((eq tag 'expectation-failed)
+               (tls-write-http-response c1 (acr-http-text 417 "Expectation Failed") nil nil))
+              ((eq tag 'request-timeout)
+               (tls-write-http-response c1 (acr-http-text 408 "Request Timeout") nil nil))
               ((eq tag 'bad-request)
                (tls-write-http-response c1 (acr-http-text 400 "Bad Request") nil nil))
               (t c1)))
@@ -1659,7 +1874,8 @@
                    (https-conn-serve-loop c2 next-buf handler cfg (fx- rem-reqs 1) reaper)
                    c2)))
               ((mapp resp)
-               (let* ((ka2 (and ka (not (status-interim-p (get resp ':status))) (not (resp-closes-conn-p resp))))
+               (let* ((st-code (normalize-status-code (if (has resp ':status) (get resp ':status) 200)))
+                      (ka2 (and ka (not (status-interim-p st-code)) (not (resp-closes-conn-p resp))))
                       (c2 (tls-write-http-response c1 resp ka2 head-p)))
                  (cond
                    ((null c2) nil)
@@ -1776,6 +1992,7 @@
           (hrec (map ':lfd lfd ':port bound-port ':sup sup-pid ':reaper reaper))))))
 
   ;; Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
+  ;; :read-timeout-ms bounds both the idle wait for the first byte and the overall request deadline (408 on timeout).
   ;; Returned server handle works with acr-http-port and acr-http-stop.
   (def (acr-https-serve-opts u v w r) ((port i64) (handler (fn ((map sym v)) (map sym w)))
                                        (cert-der str) (priv-seed str) (opts (? (map sym u)))) -> r
@@ -1832,10 +2049,10 @@
                     (cons "\r\n" h4))))
       (bytes-concat (reverse parts))))
 
-  ;; Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
-  ;; responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
-  (def- (read-http-response-loop v) ((fd i64) (buf str) (method str) (timeout-ms i64) (rem-1xx i64)) -> (? (map sym v)) !io
-    (let ((hr (read-header-block fd buf 65536 timeout-ms 0)))
+  ;; Reads and parses an HTTP/1.1 response from connected socket fd before deadline-ns, enforcing CRLF-only
+  ;; header framing and skipping bounded 1xx interim responses (other than 101) per RFC 9110/9112.
+  (def- (read-http-response-loop v) ((fd i64) (buf str) (method str) (deadline-ns i64) (rem-1xx i64)) -> (? (map sym v)) !io
+    (let ((hr (read-header-block fd buf 65536 0 deadline-ns 0)))
       (if (not (eq (at hr 0) 'ok))
         nil
         (let* ((hdr-block (at hr 1))
@@ -1844,7 +2061,9 @@
                (first-crlf (string-find hdr-block "\r\n" 0))
                (sline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
-               (sl (parse-status-line sline)))
+               (sl (if (head-framing-ok-p hdr-block)
+                     (parse-status-line sline)
+                     (vec 'err "invalid response framing" 0 ""))))
           (if (not (eq (at sl 0) 'ok))
             nil
             (let* ((version (at sl 1))
@@ -1861,14 +2080,14 @@
                 (is-interim
                  (if (fx<= rem-1xx 0)
                    nil
-                   (read-http-response-loop fd rest0 method timeout-ms (fx- rem-1xx 1))))
+                   (read-http-response-loop fd rest0 method deadline-ns (fx- rem-1xx 1))))
                 (no-body
                  (hrec (map ':status status ':reason reason ':version version ':headers headers ':body "")))
                 ((and has-te has-cl) nil)
                 (has-te
                  (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
                    nil
-                   (let ((br (read-chunked-loop fd rest0 16777216 timeout-ms 0 nil)))
+                   (let ((br (read-chunked-loop fd rest0 16777216 deadline-ns 0 nil)))
                      (if (not (eq (at br 0) 'ok))
                        nil
                        (hrec (map ':status status ':reason reason ':version version
@@ -1877,15 +2096,15 @@
                  (let ((cl (parse-nonneg-int (get headers "content-length"))))
                    (if (or (fx< cl 0) (fx> cl 16777216))
                      nil
-                     (let ((br (read-exact-body fd rest0 cl timeout-ms)))
+                     (let ((br (read-exact-body fd rest0 cl 0 deadline-ns)))
                        (if (not (eq (at br 0) 'ok))
                          nil
                          (hrec (map ':status status ':reason reason ':version version
                                     ':headers headers ':body (at br 1))))))))
                 (t
                  (let ((br (if (fx> (len rest0) 0)
-                             (read-until-eof-loop fd 16777216 timeout-ms (len rest0) (list rest0))
-                             (read-until-eof-loop fd 16777216 timeout-ms 0 nil))))
+                             (read-until-eof-loop fd 16777216 deadline-ns (len rest0) (list rest0))
+                             (read-until-eof-loop fd 16777216 deadline-ns 0 nil))))
                    (if (not (eq (at br 0) 'ok))
                      nil
                      (hrec (map ':status status ':reason reason ':version version
@@ -1893,7 +2112,7 @@
 
   ;; Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
   (def- (read-http-response v) ((fd i64) (method str) (timeout-ms i64)) -> (? (map sym v)) !io
-    (read-http-response-loop fd "" method timeout-ms 16))
+    (read-http-response-loop fd "" method (make-deadline-ns timeout-ms) 16))
 
   ;; Validates the request target and performs the request for acr-http-request, returning the response or nil.
   (def- (http-request-impl k u v) ((host str) (port i64) (method str) (path str) (headers (? (map k u))) (body str)
@@ -1940,19 +2159,21 @@
   (def (acr-http-post k u r) ((host str) (port i64) (path str) (headers (? (map k u))) (body str)) -> r !io
     (acr-http-request host port "POST" path headers body 10000))
 
-  ;; Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
-  ;; (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
-  ;; or #('err nil "" conn1).
-  (def- (tls-read-http-response-loop v) ((conn tls/TLSConnection) (buf str) (method str) (timeout-ms i64) (rem-1xx i64))
+  ;; Reads and parses an HTTP/1.1 response over TLS 1.3 before deadline-ns, enforcing CRLF-only header
+  ;; framing and skipping bounded 1xx interim responses (other than 101) per RFC 9110/9112.
+  ;; Returns #('ok resp-map next-buf conn1) or #('err nil "" conn1).
+  (def- (tls-read-http-response-loop v) ((conn tls/TLSConnection) (buf str) (method str) (deadline-ns i64) (rem-1xx i64))
                                         -> (tuple sym (? (map sym v)) str tls/TLSConnection) !io
-    (match (tls-read-header-block conn buf 65536 timeout-ms 0)
+    (match (tls-read-header-block conn buf 65536 0 deadline-ns 0)
       ((TlsHdrErr c1 _ _) (vec 'err nil "" c1))
-      ((TlsHdrOk c1 hdr-block rest0)
+      ((TlsHdrOk c1 hdr-block rest0 _)
        (let* ((hblen (len hdr-block))
               (first-crlf (string-find hdr-block "\r\n" 0))
               (sline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
               (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
-              (sl (parse-status-line sline)))
+              (sl (if (head-framing-ok-p hdr-block)
+                    (parse-status-line sline)
+                    (vec 'err "invalid response framing" 0 ""))))
          (if (not (eq (at sl 0) 'ok))
            (vec 'err nil "" c1)
            (let* ((version (at sl 1))
@@ -1969,7 +2190,7 @@
                (is-interim
                 (if (fx<= rem-1xx 0)
                   (vec 'err nil "" c1)
-                  (tls-read-http-response-loop c1 rest0 method timeout-ms (fx- rem-1xx 1))))
+                  (tls-read-http-response-loop c1 rest0 method deadline-ns (fx- rem-1xx 1))))
                (no-body
                 (vec 'ok
                      (hrec (map ':status status ':reason reason ':version version ':headers headers ':body ""))
@@ -1978,9 +2199,10 @@
                (has-te
                 (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
                   (vec 'err nil "" c1)
-                  (match (tls-read-chunked-loop c1 rest0 16777216 timeout-ms 0 nil)
+                  (match (tls-read-chunked-loop c1 rest0 16777216 deadline-ns 0 nil)
                     ((TlsBufErr c2 _) (vec 'err nil "" c2))
                     ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
+                    ((TlsBufTimeout c2 _) (vec 'err nil "" c2))
                     ((TlsBufOk c2 body rest1)
                      (vec 'ok
                           (hrec (map ':status status ':reason reason ':version version ':headers headers ':body body))
@@ -1989,20 +2211,22 @@
                 (let ((cl (parse-nonneg-int (get headers "content-length"))))
                   (if (or (fx< cl 0) (fx> cl 16777216))
                     (vec 'err nil "" c1)
-                    (match (tls-read-exact-body c1 rest0 cl timeout-ms)
+                    (match (tls-read-exact-body c1 rest0 cl 0 deadline-ns)
                       ((TlsBufErr c2 _) (vec 'err nil "" c2))
                       ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
+                      ((TlsBufTimeout c2 _) (vec 'err nil "" c2))
                       ((TlsBufOk c2 body rest1)
                        (vec 'ok
                             (hrec (map ':status status ':reason reason ':version version ':headers headers ':body body))
                             rest1 c2))))))
                (t
                 (let ((br (if (fx> (len rest0) 0)
-                            (tls-read-until-eof-loop c1 16777216 timeout-ms (len rest0) (list rest0))
-                            (tls-read-until-eof-loop c1 16777216 timeout-ms 0 nil))))
+                            (tls-read-until-eof-loop c1 16777216 deadline-ns (len rest0) (list rest0))
+                            (tls-read-until-eof-loop c1 16777216 deadline-ns 0 nil))))
                   (match br
                     ((TlsBufErr c2 _) (vec 'err nil "" c2))
                     ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
+                    ((TlsBufTimeout c2 _) (vec 'err nil "" c2))
                     ((TlsBufOk c2 body rest1)
                      (vec 'ok
                           (hrec (map ':status status ':reason reason ':version version ':headers headers ':body body))
@@ -2026,7 +2250,7 @@
                    (c2 (tls/acr-tls-write conn wire)))
               (if (null c2)
                 nil
-                (let ((rr (tls-read-http-response-loop c2 "" method timeout-ms 16)))
+                (let ((rr (tls-read-http-response-loop c2 "" method (make-deadline-ns timeout-ms) 16)))
                   (tls/acr-tls-close (at rr 3))
                   (if (eq (at rr 0) 'ok) (at rr 1) nil)))))))))
 
@@ -2069,7 +2293,7 @@
                (c2 (tls/acr-tls-write conn wire)))
           (if (null c2)
             nil
-            (let* ((rr (tls-read-http-response-loop c2 buf method timeout-ms 16))
+            (let* ((rr (tls-read-http-response-loop c2 buf method (make-deadline-ns timeout-ms) 16))
                    (resp (at rr 1)))
               (if (and (eq (at rr 0) 'ok) (not (null resp)))
                 (cons (make-httpssession (at rr 3) host port (at rr 2)) resp)

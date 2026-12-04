@@ -308,11 +308,15 @@
            (list txid-bytes (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
                  question rr6))))
       (t
-       ;; Malicious self-looping compression pointer (0xC0 0x0C at offset 12 when QDCOUNT=0) to test loop guard
-       (bytes-concat
-         (list txid-bytes (u16-be 33152) (u16-be 0) (u16-be 1) (u16-be 0) (u16-be 0)
-               ptr12 (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
-               (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))))))
+       ;; Malicious self-looping compression pointer: the answer's owner name points at its own offset, so the
+       ;; loop guard must reject it (the question is echoed so acr_net accepts the reply as an answer to the query).
+       (let ((self-off (fx+ 12 (len question))))
+         (bytes-concat
+           (list txid-bytes (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+                 question
+                 (bytes-byte (fxor 192 (fxshr self-off 8))) (bytes-byte (fxand self-off 255))
+                 (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
+                 (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4))))))))
 
 ;; In-process green-actor UDP mock DNS server answering rem queries.
 (def- mock-dns-server ((sfd i64) (rem i64) (parent pid)) (!io !actors)

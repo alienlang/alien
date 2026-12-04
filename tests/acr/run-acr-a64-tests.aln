@@ -379,10 +379,18 @@
                      t56))
               (t58 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t57 acr-comp alien-cli "t29_acr_kind_guard_fold" "4" 120 verbose)
-                     t57)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t58 0))
-                     " FAIL=" (str (at t58 1)) " ==="))
-         (if (fx= (at t58 1) 0) 0 1))))))
+                     t57))
+              (t59 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t58 acr-comp alien-cli "t31_acr_r18_net_dns_audit" "2" 90 verbose
+                       (list "--strict-types"))
+                     t58))
+              (t60 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t59 acr-comp alien-cli "t32_acr_r21_http_hardening" "4" 120 verbose
+                       (list "--strict-types"))
+                     t59)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t60 0))
+                     " FAIL=" (str (at t60 1)) " ==="))
+         (if (fx= (at t60 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
