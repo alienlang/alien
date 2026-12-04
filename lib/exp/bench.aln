@@ -15,6 +15,9 @@
   ;; List of floating-point timing samples in milliseconds.
   (type F64List (list f64))
 
+  ;; Mixed list of exact-integer and floating-point samples, as a closed union of both numeric alternatives.
+  (type NumList (list (or i64 f64)))
+
   ;; Timing result tuple carrying ok flag, median ms, min ms, last stdout, and error message.
   (type TimeRepsResult (tuple bool f64 f64 str str))
 
@@ -82,7 +85,7 @@
     (if (fx< rc 0) (fx+ 128 (fx- 0 rc)) rc))
 
   ;; Join two path segments cleanly for scratch artifact paths inside work-dir.
-  (def- path-join (a b) -> str
+  (def- path-join ((a str) (b str)) -> str
     (cond
       ((or (null a) (fx= (len a) 0)) b)
       ((or (null b) (fx= (len b) 0)) a)
@@ -170,19 +173,36 @@
       tail
       (finish-merge (cdr acc) (cons (car acc) tail))))
 
+  ;; Splits alternating numeric elements into reversed halves. A generic type parameter cannot bind a closed
+  ;; union, so the union-typed numeric path needs this monomorphic twin of split-alt.
+  (def- split-alt-num ((xs NumList) (a-acc NumList) (b-acc NumList)) -> (pair NumList NumList)
+    (if (null xs)
+      (cons a-acc b-acc)
+      (let ((tail (cdr xs))
+            (next-a (cons (car xs) a-acc)))
+        (if (null tail)
+          (cons b-acc next-a)
+          (split-alt-num (cdr tail) next-a (cons (car tail) b-acc))))))
+
+  ;; Reverses a numeric prefix onto the untouched suffix (monomorphic twin of finish-merge, see split-alt-num).
+  (def- finish-merge-num ((acc NumList) (tail NumList)) -> NumList
+    (if (null acc)
+      tail
+      (finish-merge-num (cdr acc) (cons (car acc) tail))))
+
   ;; Merge two ascending integer lists tail-recursively.
-  (def- merge-i64 ((xs (list any)) (ys (list any)) (acc (list any))) -> (list any)
+  (def- merge-i64 ((xs NumList) (ys NumList) (acc NumList)) -> NumList
     (cond
-      ((null xs) (finish-merge acc ys))
-      ((null ys) (finish-merge acc xs))
+      ((null xs) (finish-merge-num acc ys))
+      ((null ys) (finish-merge-num acc xs))
       ((<= (car xs) (car ys)) (merge-i64 (cdr xs) ys (cons (car xs) acc)))
       (t (merge-i64 xs (cdr ys) (cons (car ys) acc)))))
 
   ;; Sort a list of exact integers in ascending order via merge sort.
-  (def- sort-i64 ((xs (list any))) -> (list any)
+  (def- sort-i64 ((xs NumList)) -> NumList
     (if (or (null xs) (null (cdr xs)))
       xs
-      (let ((sp (split-alt xs nil nil)))
+      (let ((sp (split-alt-num xs nil nil)))
         (merge-i64 (sort-i64 (car sp)) (sort-i64 (cdr sp)) nil))))
 
   ;; Total-preorder <= comparator for f64 values placing all NaNs after +inf.
@@ -206,7 +226,7 @@
         (merge-f64 (sort-f64 (car sp)) (sort-f64 (cdr sp)) nil))))
 
   ;; Convert a list of integers or f64 values into a list of f64 values.
-  (def- to-f64-list ((xs (list any)) (acc F64List)) -> F64List
+  (def- to-f64-list ((xs NumList) (acc F64List)) -> F64List
     (if (null xs)
       (reverse acc)
       (to-f64-list (cdr xs) (cons (f64 (car xs)) acc))))
@@ -231,7 +251,7 @@
         (t (median-f64-sorted (cdr slow) (cdr last-pair))))))
 
   ;; Compute the integer median of a list of integers (middle element for odd length, floor average for even), or nil.
-  (def median-i64 ((xs (list any)))
+  (def median-i64 ((xs NumList))
     (if (null xs)
       nil
       (let* ((s (sort-i64 xs))
@@ -242,29 +262,29 @@
           (/ (+ (nth (- mid 1) s) (nth mid s)) 2)))))
 
   ;; Tail-recursive accumulator computing the minimum integer in xs.
-  (def- min-i64-loop ((xs (list any)) cur)
+  (def- min-i64-loop ((xs NumList) cur)
     (if (null xs)
       cur
       (let ((x (car xs)))
         (min-i64-loop (cdr xs) (if (< x cur) x cur)))))
 
   ;; Return the minimum integer in a non-empty list, or nil when empty.
-  (def min-i64 ((xs (list any)))
+  (def min-i64 ((xs NumList))
     (if (null xs) nil (min-i64-loop (cdr xs) (car xs))))
 
   ;; Tail-recursive accumulator computing the maximum integer in xs.
-  (def- max-i64-loop ((xs (list any)) cur)
+  (def- max-i64-loop ((xs NumList) cur)
     (if (null xs)
       cur
       (let ((x (car xs)))
         (max-i64-loop (cdr xs) (if (> x cur) x cur)))))
 
   ;; Return the maximum integer in a non-empty list, or nil when empty.
-  (def max-i64 ((xs (list any)))
+  (def max-i64 ((xs NumList))
     (if (null xs) nil (max-i64-loop (cdr xs) (car xs))))
 
   ;; Avoids coercing and rebuilding a sample list whose values are already floats.
-  (def- all-f64-p ((xs (list any))) -> bool
+  (def- all-f64-p ((xs NumList)) -> bool
     (or (null xs) (and (f64p (car xs)) (all-f64-p (cdr xs)))))
 
   ;; Compute the f64 median of a list of numbers (accepts f64 or integers, propagating NaN), or nil when empty.
@@ -275,7 +295,7 @@
         (median-f64-sorted s s))))
 
   ;; Tail-recursive accumulator computing the minimum f64 in xs, propagating NaN if encountered.
-  (def- min-f64-loop ((xs (list any)) (cur f64)) -> f64
+  (def- min-f64-loop ((xs NumList) (cur f64)) -> f64
     (cond
       ((null xs) cur)
       ((not (f64= cur cur)) cur)
@@ -287,7 +307,7 @@
            (t (min-f64-loop (cdr xs) cur)))))))
 
   ;; Return the minimum f64 in a non-empty list of numbers (accepts f64 or integers, propagating NaN), or nil when empty.
-  (def min-f64 ((xs (list any)))
+  (def min-f64 ((xs NumList))
     (if (null xs) nil (min-f64-loop (cdr xs) (f64 (car xs)))))
 
   ;; -------------------------------------------------------------------------
