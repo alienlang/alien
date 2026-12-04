@@ -1,0 +1,737 @@
+;;; tests/ml/m9_recsys_dlrm_test.aln -- M9 RecSys & DLRM/ESR PyTorch parity, GPU PTX, and runtime test suite
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_recsys_dlrm_test.aln --run main
+
+(import exp.sjson :as sjson)
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.ml.num :as num)
+(import exp.ml.bin_codec :as bc)
+(import exp.ml.tensor :as ten)
+(import exp.ml.ops :as ops)
+(import exp.ml.autograd :as ag)
+(import exp.ml.optim :as opt)
+(import exp.ml.ckpt :as ckpt)
+(import exp.ml.recsys :as rec)
+(import exp.ml.gpu_fe :as gpu)
+(import exp.ml.gpu_verify :as gv)
+(import exp.ml.simt_sim :as sim)
+(import exp.ml.ptx_emit :as pe)
+(import exp.ml.ptx_interp :as pi)
+(import exp.ml.runtime :as rt)
+(import exp.ml.exec_rt :as xrt)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and JSON helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts that cond-val is truthy or raises a descriptive error.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Unwraps an (ok . val) result or raises a descriptive error.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Converts an Alien numeric value to f64.
+(def to-f64 (v)
+  (if (f64p v) v (f64 v)))
+
+;; Returns |x| for f64 x.
+(def f64-abs (x)
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Checks elementwise allclose between actual and expected lists.
+(def allclose-loop (name xs ys rtol atol idx)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys))
+     (error (cat "ASSERTION FAILED in " name ": length mismatch at idx " (str idx))))
+    (t
+     (let* ((a (to-f64 (car xs)))
+            (b (to-f64 (car ys)))
+            (d (f64-abs (f64- a b)))
+            (bound (f64+ atol (f64* rtol (f64-abs b)))))
+       (if (num/f64-le d bound)
+         (allclose-loop name (cdr xs) (cdr ys) rtol atol (fx+ idx 1))
+         (error (cat "ASSERTION FAILED in " name " at idx " (str idx)
+                     ": expected " (str b) " got " (str a)
+                     " diff=" (str d) " bound=" (str bound))))))))
+
+;; Asserts two flat numeric lists agree within rtol and atol.
+(def assert-allclose (name actual expected rtol atol)
+  (allclose-loop name actual expected rtol atol 0))
+
+;; Checks bit-for-bit IEEE-754 f32 equality between two lists of f64.
+(def f32-bits-equal-loop (name xs ys idx)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys))
+     (error (cat "ASSERTION FAILED in " name ": bit-equal length mismatch at idx " (str idx))))
+    ((= (bc/f32-to-bits (to-f64 (car xs))) (bc/f32-to-bits (to-f64 (car ys))))
+     (f32-bits-equal-loop name (cdr xs) (cdr ys) (fx+ idx 1)))
+    (t
+     (error (cat "ASSERTION FAILED in " name " bit mismatch at idx " (str idx)
+                 ": sim=" (str (car xs)) " ptx=" (str (car ys)))))))
+
+;; Converts a JSON vector of numbers into a list of f64.
+(def json-f64-list-loop (v i acc)
+  (if (fx< i 0)
+    acc
+    (json-f64-list-loop v (fx- i 1) (cons (to-f64 (at v i)) acc))))
+
+;; Converts a JSON vector or list of numbers into a list of f64.
+(def json-f64-list (x)
+  (if (vecp x)
+    (json-f64-list-loop x (fx- (len x) 1) nil)
+    (map to-f64 x)))
+
+;; Converts a JSON vector of integers into a list of i64.
+(def json-i64-list-loop (v i acc)
+  (if (fx< i 0)
+    acc
+    (json-i64-list-loop v (fx- i 1) (cons (at v i) acc))))
+
+;; Converts a JSON vector or list of integers into a list of i64.
+(def json-i64-list (x)
+  (if (vecp x)
+    (json-i64-list-loop x (fx- (len x) 1) nil)
+    x))
+
+;; Converts a JSON vector of strings into a list of strings.
+(def json-str-list-loop (v i acc)
+  (if (fx< i 0)
+    acc
+    (json-str-list-loop v (fx- i 1) (cons (at v i) acc))))
+
+;; Converts a JSON vector or list of strings into a list of strings.
+(def json-str-list (x)
+  (if (vecp x)
+    (json-str-list-loop x (fx- (len x) 1) nil)
+    x))
+
+;; Returns the first n elements of xs.
+(def list-take (n xs)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (list-take (fx- n 1) (cdr xs)))))
+
+;; Drops the first n elements of xs.
+(def list-drop (n xs)
+  (if (or (fx<= n 0) (null xs)) xs (list-drop (fx- n 1) (cdr xs))))
+
+;; Collects map values in exact key order.
+(def map-vals (m ks)
+  (if (null ks) nil (cons (get m (car ks)) (map-vals m (cdr ks)))))
+
+;; Builds a map from parallel key and value lists.
+(def zip-map (ks vs acc)
+  (if (null ks) acc (zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Uploads a list of Tensors to sess.
+(def upload-list! (sess ts) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (let ((rt-t (assert-ok "upload" (xrt/ml-upload-tensor! sess (car ts)))))
+      (cons rt-t (upload-list! sess (cdr ts))))))
+
+;; Uploads a string-keyed map of Tensors to sess in order ks.
+(def upload-map! (sess m ks) (!io !fs !fs-ro !net !try)
+  (zip-map ks (upload-list! sess (map-vals m ks)) (make-map)))
+
+;; Downloads a string-keyed map of runtime Tensors to host f32 Tensors.
+(def download-map! (sess m ks) (!io !fs !fs-ro !net !try)
+  (if (null ks)
+    (make-map)
+    (let* ((k (car ks))
+           (rt-t (get m k))
+           (vals (assert-ok "download" (xrt/ml-to-host-list! sess rt-t)))
+           (host-t (ten/tensor-from-f32-list (ten/tensor-shape rt-t) vals)))
+      (put (download-map! sess m (cdr ks)) k host-t))))
+
+;; Uploads a JaggedBag's tensors to sess for zero-reupload execution.
+(def upload-bag! (sess bag) (!io !fs !fs-ro !net !try)
+  (let* ((v (assert-ok "up-bag-v" (xrt/ml-upload-tensor! sess (rec/jaggedbag-values bag))))
+         (b (assert-ok "up-bag-b" (xrt/ml-upload-tensor! sess (rec/jaggedbag-bag-ids bag))))
+         (c (assert-ok "up-bag-c" (xrt/ml-upload-tensor! sess (rec/jaggedbag-counts bag))))
+         (w0 (rec/jaggedbag-weights bag))
+         (w (if (null w0) nil (assert-ok "up-bag-w" (xrt/ml-upload-tensor! sess w0)))))
+    (rec/make-jaggedbag (rec/jaggedbag-batch-size bag) v b c w)))
+
+;; Builds a feature-keyed map of JaggedBags from JSON bag specs.
+(def load-bags-from-json (names json-bags acc)
+  (if (null names)
+    acc
+    (let* ((nm (car names))
+           (jb (get json-bags nm))
+           (offs (json-i64-list (get jb "offsets")))
+           (vals (json-i64-list (get jb "values")))
+           (bag (rec/jagged-bag-from-offsets offs vals nil)))
+      (load-bags-from-json (cdr names) json-bags (put acc nm bag)))))
+
+;; Uploads a feature-keyed map of JaggedBags to sess.
+(def upload-bags! (sess names bags acc) (!io !fs !fs-ro !net !try)
+  (if (null names)
+    acc
+    (let* ((nm (car names))
+           (ub (upload-bag! sess (get bags nm))))
+      (upload-bags! sess (cdr names) bags (put acc nm ub)))))
+
+;; ---------------------------------------------------------------------------
+;; T1: EmbeddingBag unit tests (sum, mean, weighted, empty bag, all-empty L=0)
+;; ---------------------------------------------------------------------------
+
+;; Verifies EmbeddingBag SUM, MEAN, weighted SUM, empty bags, all-empty L=0, and exact PyTorch gradients.
+(def test-embedding-bag-unit (golden) (!io)
+  (let* ((eb (get golden "eb_unit"))
+         (tbl (ten/tensor-from-f32-list '(8 4) (json-f64-list (get eb "table"))))
+         (vals (json-i64-list (get eb "values")))
+         (offs (json-i64-list (get eb "offsets")))
+         (ws (json-f64-list (get eb "weights")))
+         (probe-w (ten/tensor-from-f32-list '(4 4)
+                    '(0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 0.9 1.0 1.1 1.2 1.3 1.4 1.5 1.6)))
+         (bag (rec/jagged-bag-from-offsets offs vals nil))
+         (wbag (rec/jagged-bag-from-offsets offs vals ws))
+         ;; SUM forward + backward
+         (vg-sum (ag/value-and-grad
+                   (lambda (t0) (ops/t-sum (ops/t-mul (rec/embedding-bag-fwd t0 bag 'sum) probe-w) nil nil))
+                   tbl))
+         (out-sum (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-fwd tbl bag 'sum))))
+         (grad-sum (ten/tensor-to-list (ten/ml-eval-pure (cdr vg-sum))))
+         ;; MEAN forward + backward (includes empty bag 1 -> exact 0.0, no NaN)
+         (vg-mean (ag/value-and-grad
+                    (lambda (t0) (ops/t-sum (ops/t-mul (rec/embedding-bag-fwd t0 bag 'mean) probe-w) nil nil))
+                    tbl))
+         (out-mean (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-fwd tbl bag 'mean))))
+         (grad-mean (ten/tensor-to-list (ten/ml-eval-pure (cdr vg-mean))))
+         ;; Weighted SUM forward + backward
+         (vg-wsum (ag/value-and-grad
+                    (lambda (t0) (ops/t-sum (ops/t-mul (rec/embedding-bag-fwd t0 wbag 'sum) probe-w) nil nil))
+                    tbl))
+         (out-wsum (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-fwd tbl wbag 'sum))))
+         (grad-wsum (ten/tensor-to-list (ten/ml-eval-pure (cdr vg-wsum))))
+         ;; All-empty bags (L = 0) edge case
+         (empty-bag (rec/jagged-bag-from-lengths '(0 0 0) '() nil))
+         (vg-empty (ag/value-and-grad
+                     (lambda (t0) (ops/t-sum (rec/embedding-bag-fwd t0 empty-bag 'mean) nil nil))
+                     tbl))
+         (out-empty (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-fwd tbl empty-bag 'mean))))
+         (grad-empty (ten/tensor-to-list (ten/ml-eval-pure (cdr vg-empty)))))
+    (assert-allclose "eb-sum-fwd" out-sum (json-f64-list (get eb "out_sum")) 1e-5 1e-6)
+    (assert-allclose "eb-sum-bwd" grad-sum (json-f64-list (get eb "grad_sum")) 1e-5 1e-6)
+    (assert-allclose "eb-mean-fwd" out-mean (json-f64-list (get eb "out_mean")) 1e-5 1e-6)
+    (assert-allclose "eb-mean-bwd" grad-mean (json-f64-list (get eb "grad_mean")) 1e-5 1e-6)
+    (assert-allclose "eb-wsum-fwd" out-wsum (json-f64-list (get eb "out_wsum")) 1e-5 1e-6)
+    (assert-allclose "eb-wsum-bwd" grad-wsum (json-f64-list (get eb "grad_wsum")) 1e-5 1e-6)
+    (assert-allclose "eb-all-empty-fwd" out-empty '(0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0 0.0)
+    (assert-true "eb-all-empty-bwd-len" (fx= (len grad-empty) 32))
+    (assert-allclose "eb-all-empty-bwd-0" (list (car grad-empty)) '(0.0) 0.0 0.0)
+    (print "  [OK] T1 EmbeddingBag (sum, mean, weighted, empty-bag, L=0) forward+backward == PyTorch")))
+
+;; ---------------------------------------------------------------------------
+;; T2: BCEWithLogits, NormalizedEntropy, and LowRankDCN parity
+;; ---------------------------------------------------------------------------
+
+;; Verifies BCEWithLogits (extreme +-80 logits), NormalizedEntropy, and LowRankDCN vs PyTorch.
+(def test-bce-ne-dcn (golden) (!io)
+  (let* ((sec (get golden "bce_ne_dcn"))
+         (logits (ten/tensor-from-f32-list '(5) (json-f64-list (get sec "logits"))))
+         (targets (ten/tensor-from-f32-list '(5) (json-f64-list (get sec "targets"))))
+         (weights (ten/tensor-from-f32-list '(5) (json-f64-list (get sec "weights"))))
+         (bce-none (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits logits targets weights 'none))))
+         (vg-bce (ag/value-and-grad (lambda (l) (rec/bce-with-logits l targets weights 'mean)) logits))
+         (bce-mean (car (ten/tensor-to-list (ten/ml-eval-pure (car vg-bce)))))
+         (bce-grad (ten/tensor-to-list (ten/ml-eval-pure (cdr vg-bce))))
+         (ne-val (car (ten/tensor-to-list (ten/ml-eval-pure (rec/normalized-entropy logits targets weights 1e-7)))))
+         ;; Low-Rank DCN forward + backward
+         (x0 (ten/tensor-from-f32-list '(3 6) (json-f64-list (get sec "dcn_x0"))))
+         (x (ten/tensor-from-f32-list '(3 6) (json-f64-list (get sec "dcn_x"))))
+         (u (ten/tensor-from-f32-list '(2 6) (json-f64-list (get sec "dcn_u"))))
+         (v (ten/tensor-from-f32-list '(6 2) (json-f64-list (get sec "dcn_v"))))
+         (b (ten/tensor-from-f32-list '(6) (json-f64-list (get sec "dcn_b"))))
+         (dcn-p (put (put (put (put (make-map) "x0" x0) "u" u) "v" v) "b" b))
+         (dcn-out (ten/tensor-to-list (ten/ml-eval-pure (rec/low-rank-dcn-layer-fwd u v b x0 x))))
+         (vg-dcn (ag/value-and-grad
+                   (lambda (pm)
+                     (let ((y (rec/low-rank-dcn-layer-fwd (get pm "u") (get pm "v") (get pm "b") (get pm "x0") x)))
+                       (ops/t-mean (ops/t-mul y y) nil nil)))
+                   dcn-p))
+         (gx0 (ten/tensor-to-list (ten/ml-eval-pure (get (cdr vg-dcn) "x0"))))
+         (gu (ten/tensor-to-list (ten/ml-eval-pure (get (cdr vg-dcn) "u"))))
+         (gv (ten/tensor-to-list (ten/ml-eval-pure (get (cdr vg-dcn) "v")))))
+    (assert-allclose "bce-none" bce-none (json-f64-list (get sec "bce_none")) 1e-5 1e-6)
+    (assert-allclose "bce-mean" (list bce-mean) (list (to-f64 (get sec "bce_mean"))) 1e-5 1e-6)
+    (assert-allclose "bce-grad" bce-grad (json-f64-list (get sec "bce_grad")) 1e-5 1e-6)
+    (assert-allclose "ne-val" (list ne-val) (list (to-f64 (get sec "ne"))) 1e-5 1e-6)
+    (assert-allclose "dcn-out" dcn-out (json-f64-list (get sec "dcn_out")) 1e-5 1e-5)
+    (assert-allclose "dcn-gx0" gx0 (json-f64-list (get sec "dcn_gx0")) 1e-5 1e-5)
+    (assert-allclose "dcn-gu" gu (json-f64-list (get sec "dcn_gu")) 1e-5 1e-5)
+    (assert-allclose "dcn-gv" gv (json-f64-list (get sec "dcn_gv")) 1e-5 1e-5)
+    (print "  [OK] T2 BCEWithLogits (+-80 safe), NormalizedEntropy, and LowRankDCN == PyTorch")))
+
+;; ---------------------------------------------------------------------------
+;; T3: Full DLRM 5-step training trajectory (RowWiseAdagrad + Adam)
+;; ---------------------------------------------------------------------------
+
+;; Executes one DLRM step on sess with RowWiseAdagrad (sparse) + Adam (dense) and :donate reuse.
+(def dlrm-rt-step! (sess cfg sp-ks dn-ks params sp-opt dn-opt dense-x bags labels weights triu-idx step) (!io !fs !fs-ro !net !try)
+  (let* ((vg (ag/value-and-grad
+               (lambda (p) (rec/dlrm-loss cfg p dense-x bags labels weights triu-idx))
+               params))
+         (loss-t (car vg))
+         (grads (cdr vg))
+         (logits-t (rec/dlrm-forward-with-triu cfg params dense-x bags triu-idx))
+         (ne-t (rec/normalized-entropy logits-t labels weights 1e-7))
+         (sp-upd (rec/rowwise-adagrad-step (get params "sparse") (get grads "sparse")
+                                           sp-opt 0.05 0.0 0.0 1e-3))
+         (dn-upd (rec/adam-step (get params "dense") (get grads "dense")
+                                dn-opt 0.02 0.9 0.99 1e-3 1e-5))
+         (new-sp (car sp-upd))
+         (new-sp-opt (cdr sp-upd))
+         (new-dn (car dn-upd))
+         (new-dn-opt (cdr dn-upd))
+         (n-sp (len sp-ks))
+         (n-dn (len dn-ks))
+         (outs (append (list loss-t ne-t logits-t)
+                       (append (map-vals new-sp sp-ks)
+                               (append (map-vals (rec/adagradstate-sums new-sp-opt) sp-ks)
+                                       (append (map-vals new-dn dn-ks)
+                                               (append (map-vals (opt/adamstate-m new-dn-opt) dn-ks)
+                                                       (map-vals (opt/adamstate-v new-dn-opt) dn-ks)))))))
+         (donated (append (map-vals (get params "sparse") sp-ks)
+                          (append (map-vals (rec/adagradstate-sums sp-opt) sp-ks)
+                                  (append (map-vals (get params "dense") dn-ks)
+                                          (append (map-vals (opt/adamstate-m dn-opt) dn-ks)
+                                                  (map-vals (opt/adamstate-v dn-opt) dn-ks))))))
+         (real (assert-ok "dlrm-ml-run!" (xrt/ml-run! sess outs donated)))
+         (r-loss (car real))
+         (r-ne (car (cdr real)))
+         (r-logits (car (cdr (cdr real))))
+         (rest0 (cdr (cdr (cdr real))))
+         (loss-val (car (assert-ok "dl-loss" (xrt/ml-to-host-list! sess r-loss))))
+         (ne-val (car (assert-ok "dl-ne" (xrt/ml-to-host-list! sess r-ne))))
+         (logits-vals (assert-ok "dl-logits" (xrt/ml-to-host-list! sess r-logits)))
+         (_f1 (assert-ok "free-loss" (rt/rt-free sess (ten/tensor-rt-handle r-loss))))
+         (_f2 (assert-ok "free-ne" (rt/rt-free sess (ten/tensor-rt-handle r-ne))))
+         (_f3 (assert-ok "free-logits" (rt/rt-free sess (ten/tensor-rt-handle r-logits))))
+         (sp1 (zip-map sp-ks (list-take n-sp rest0) (make-map)))
+         (rest1 (list-drop n-sp rest0))
+         (sp-s1 (zip-map sp-ks (list-take n-sp rest1) (make-map)))
+         (rest2 (list-drop n-sp rest1))
+         (dn1 (zip-map dn-ks (list-take n-dn rest2) (make-map)))
+         (rest3 (list-drop n-dn rest2))
+         (dn-m1 (zip-map dn-ks (list-take n-dn rest3) (make-map)))
+         (dn-v1 (zip-map dn-ks (list-drop n-dn rest3) (make-map)))
+         (p1 (put (put (make-map) "sparse" sp1) "dense" dn1))
+         (sp-opt1 (rec/make-adagradstate (rec/adagradstate-step new-sp-opt) sp-s1))
+         (dn-opt1 (opt/make-adamstate (opt/adamstate-step new-dn-opt) dn-m1 dn-v1)))
+    (list loss-val ne-val logits-vals p1 sp-opt1 dn-opt1)))
+
+;; Runs 5 DLRM training steps on sess and checks every step against PyTorch golden values.
+(def dlrm-steps-loop! (sess cfg sp-ks dn-ks params sp-opt dn-opt dense-x bags labels weights triu-idx
+                       golden-steps idx) (!io !fs !fs-ro !net !try)
+  (if (fx>= idx (len golden-steps))
+    params
+    (let* ((gs (at golden-steps idx))
+           (step-num (fx+ idx 1))
+           (res (dlrm-rt-step! sess cfg sp-ks dn-ks params sp-opt dn-opt dense-x bags labels weights triu-idx step-num))
+           (lv (at res 0))
+           (nev (at res 1))
+           (lgs (at res 2)))
+      (assert-allclose (cat "dlrm-step" (str step-num) "-loss") (list lv) (list (to-f64 (get gs "loss"))) 1e-4 1e-5)
+      (assert-allclose (cat "dlrm-step" (str step-num) "-ne") (list nev) (list (to-f64 (get gs "ne"))) 1e-4 1e-5)
+      (assert-allclose (cat "dlrm-step" (str step-num) "-logits") lgs (json-f64-list (get gs "logits")) 1e-4 1e-4)
+      (dlrm-steps-loop! sess cfg sp-ks dn-ks (at res 3) (at res 4) (at res 5)
+                        dense-x bags labels weights triu-idx golden-steps (fx+ idx 1)))))
+
+;; Verifies DLRM pure grad parity, 5-step runtime training parity, and safetensors round-trip.
+(def test-dlrm-parity! (sess golden) (!io !fs !fs-ro !net !exec !try)
+  (let* ((dg (get golden "dlrm"))
+         (b (get dg "B"))
+         (d (get dg "D"))
+         (nd (get dg "num_dense"))
+         (tnames (json-str-list (get dg "table_names")))
+         (tsizes (json-i64-list (get dg "table_sizes")))
+         (dlayers (json-i64-list (get dg "dense_layers")))
+         (olayers (json-i64-list (get dg "over_layers")))
+         (cfg (rec/make-dlrmcfg nd d tnames tsizes dlayers olayers 'sum))
+         (loaded (assert-ok "load-dlrm-init" (ckpt/safetensors-load "tests/ml/fixtures/m9_recsys_init.safetensors")))
+         (host-params (rec/unflatten-param-tree (car loaded)))
+         (dense-x-h (ten/tensor-from-f32-list (list b nd) (json-f64-list (get dg "dense_x"))))
+         (labels-h (ten/tensor-from-f32-list (list b 1) (json-f64-list (get dg "labels"))))
+         (weights-h (ten/tensor-from-f32-list (list b 1) (json-f64-list (get dg "weights"))))
+         (bags-h (load-bags-from-json tnames (get dg "bags") (make-map)))
+         ;; Pure step-1 gradient verification
+         (vg-pure (ag/value-and-grad
+                    (lambda (p) (rec/dlrm-loss cfg p dense-x-h bags-h labels-h weights-h nil))
+                    host-params))
+         (g-t0-pure (ten/tensor-to-list (ten/ml-eval-pure (get (get (cdr vg-pure) "sparse") "t0"))))
+         (g-over1-pure (ten/tensor-to-list (ten/ml-eval-pure (get (get (cdr vg-pure) "dense") "over_arch.1.w"))))
+         (_ (assert-allclose "dlrm-pure-grad-t0" g-t0-pure (json-f64-list (get dg "step1_grad_t0")) 1e-4 1e-5))
+         (_ (assert-allclose "dlrm-pure-grad-over1" g-over1-pure (json-f64-list (get dg "step1_grad_over1_w")) 1e-4 1e-5))
+         ;; Runtime 5-step trajectory with RowWiseAdagrad + Adam + :donate
+         (sp-ks (map-keys (get host-params "sparse")))
+         (dn-ks (map-keys (get host-params "dense")))
+         (sp-opt0-h (rec/rowwise-adagrad-init (get host-params "sparse") 0.0))
+         (dn-opt0-h (opt/adamw-init (get host-params "dense")))
+         (rt-params0 (put (put (make-map) "sparse" (upload-map! sess (get host-params "sparse") sp-ks))
+                          "dense" (upload-map! sess (get host-params "dense") dn-ks)))
+         (rt-sp-opt0 (rec/make-adagradstate 0 (upload-map! sess (rec/adagradstate-sums sp-opt0-h) sp-ks)))
+         (rt-dn-opt0 (opt/make-adamstate 0
+                       (upload-map! sess (opt/adamstate-m dn-opt0-h) dn-ks)
+                       (upload-map! sess (opt/adamstate-v dn-opt0-h) dn-ks)))
+         (rt-dense-x (assert-ok "up-dx" (xrt/ml-upload-tensor! sess dense-x-h)))
+         (rt-labels (assert-ok "up-y" (xrt/ml-upload-tensor! sess labels-h)))
+         (rt-weights (assert-ok "up-w" (xrt/ml-upload-tensor! sess weights-h)))
+         (rt-bags (upload-bags! sess tnames bags-h (make-map)))
+         (rt-triu (assert-ok "up-triu" (xrt/ml-upload-tensor! sess (rec/dlrm-triu-indices (len tnames)))))
+         (final-rt-p (dlrm-steps-loop! sess cfg sp-ks dn-ks rt-params0 rt-sp-opt0 rt-dn-opt0
+                                       rt-dense-x rt-bags rt-labels rt-weights rt-triu
+                                       (get dg "steps") 0))
+         (final-t0 (assert-ok "dl-t0" (xrt/ml-to-host-list! sess (get (get final-rt-p "sparse") "t0"))))
+         (final-over1 (assert-ok "dl-o1" (xrt/ml-to-host-list! sess (get (get final-rt-p "dense") "over_arch.1.w"))))
+         ;; Safetensors save/load round-trip on trained sparse+dense DLRM weights
+         (host-final (put (put (make-map) "sparse" (download-map! sess (get final-rt-p "sparse") sp-ks))
+                          "dense" (download-map! sess (get final-rt-p "dense") dn-ks)))
+         (tmpdir (sh/mktemp-dir "m9-dlrm-ckpt"))
+         (ckpt-path (cat tmpdir "/dlrm_trained.safetensors"))
+         (meta (put (make-map) "arch" "DLRM"))
+         (ckpt-res
+           (xa-try
+             (lambda ()
+               (let* ((_sv (assert-ok "save-dlrm" (ckpt/safetensors-save ckpt-path (rec/flatten-param-tree host-final) meta)))
+                      (reloaded (rec/unflatten-param-tree (car (assert-ok "reload-dlrm" (ckpt/safetensors-load ckpt-path))))))
+                 reloaded))))
+         (_rm (sh/rm-rf tmpdir))
+         (_chk-ckpt (assert-true "dlrm-ckpt-try" (eq (at ckpt-res 0) 'ok)))
+         (reloaded (at ckpt-res 1)))
+    (assert-allclose "dlrm-final-t0" final-t0 (json-f64-list (get dg "final_t0")) 1e-4 1e-4)
+    (assert-allclose "dlrm-final-over1" final-over1 (json-f64-list (get dg "final_over1_w")) 1e-4 1e-4)
+    (assert-allclose "dlrm-ckpt-roundtrip"
+                     (ten/tensor-to-list (get (get reloaded "sparse") "t0"))
+                     final-t0 0.0 0.0)
+    (print "  [OK] T3 DLRM 5-step training (RowWiseAdagrad + Adam + NE + :donate + safetensors) == PyTorch")))
+
+;; ---------------------------------------------------------------------------
+;; T4: Two-Tower ESR 5-step training trajectory parity
+;; ---------------------------------------------------------------------------
+
+;; Executes one Two-Tower ESR step on sess with RowWiseAdagrad (sparse) + Adam (dense).
+(def esr-rt-step! (sess cfg sp-ks dn-ks params sp-opt dn-opt u-dense i-dense bags labels) (!io !fs !fs-ro !net !try)
+  (let* ((vg (ag/value-and-grad
+               (lambda (p) (rec/esr-loss cfg p u-dense i-dense bags labels nil))
+               params))
+         (loss-t (car vg))
+         (grads (cdr vg))
+         (logits-t (rec/esr-forward cfg params u-dense i-dense bags))
+         (ne-t (rec/normalized-entropy logits-t labels nil 1e-7))
+         (sp-upd (rec/rowwise-adagrad-step (get params "sparse") (get grads "sparse")
+                                           sp-opt 0.02 0.0 0.0 1e-3))
+         (dn-upd (rec/adam-step (get params "dense") (get grads "dense")
+                                dn-opt 0.01 0.9 0.999 1e-8 0.0))
+         (new-sp (car sp-upd))
+         (new-sp-opt (cdr sp-upd))
+         (new-dn (car dn-upd))
+         (new-dn-opt (cdr dn-upd))
+         (n-sp (len sp-ks))
+         (n-dn (len dn-ks))
+         (outs (append (list loss-t ne-t logits-t)
+                       (append (map-vals new-sp sp-ks)
+                               (append (map-vals (rec/adagradstate-sums new-sp-opt) sp-ks)
+                                       (append (map-vals new-dn dn-ks)
+                                               (append (map-vals (opt/adamstate-m new-dn-opt) dn-ks)
+                                                       (map-vals (opt/adamstate-v new-dn-opt) dn-ks)))))))
+         (donated (append (map-vals (get params "sparse") sp-ks)
+                          (append (map-vals (rec/adagradstate-sums sp-opt) sp-ks)
+                                  (append (map-vals (get params "dense") dn-ks)
+                                          (append (map-vals (opt/adamstate-m dn-opt) dn-ks)
+                                                  (map-vals (opt/adamstate-v dn-opt) dn-ks))))))
+         (real (assert-ok "esr-ml-run!" (xrt/ml-run! sess outs donated)))
+         (r-loss (car real))
+         (r-ne (car (cdr real)))
+         (r-logits (car (cdr (cdr real))))
+         (rest0 (cdr (cdr (cdr real))))
+         (loss-val (car (assert-ok "esr-dl-loss" (xrt/ml-to-host-list! sess r-loss))))
+         (ne-val (car (assert-ok "esr-dl-ne" (xrt/ml-to-host-list! sess r-ne))))
+         (logits-vals (assert-ok "esr-dl-logits" (xrt/ml-to-host-list! sess r-logits)))
+         (_f1 (assert-ok "esr-free-loss" (rt/rt-free sess (ten/tensor-rt-handle r-loss))))
+         (_f2 (assert-ok "esr-free-ne" (rt/rt-free sess (ten/tensor-rt-handle r-ne))))
+         (_f3 (assert-ok "esr-free-logits" (rt/rt-free sess (ten/tensor-rt-handle r-logits))))
+         (sp1 (zip-map sp-ks (list-take n-sp rest0) (make-map)))
+         (rest1 (list-drop n-sp rest0))
+         (sp-s1 (zip-map sp-ks (list-take n-sp rest1) (make-map)))
+         (rest2 (list-drop n-sp rest1))
+         (dn1 (zip-map dn-ks (list-take n-dn rest2) (make-map)))
+         (rest3 (list-drop n-dn rest2))
+         (dn-m1 (zip-map dn-ks (list-take n-dn rest3) (make-map)))
+         (dn-v1 (zip-map dn-ks (list-drop n-dn rest3) (make-map)))
+         (p1 (put (put (make-map) "sparse" sp1) "dense" dn1))
+         (sp-opt1 (rec/make-adagradstate (rec/adagradstate-step new-sp-opt) sp-s1))
+         (dn-opt1 (opt/make-adamstate (opt/adamstate-step new-dn-opt) dn-m1 dn-v1)))
+    (list loss-val ne-val logits-vals p1 sp-opt1 dn-opt1)))
+
+;; Runs 5 Two-Tower ESR training steps and checks every step against PyTorch golden values.
+(def esr-steps-loop! (sess cfg sp-ks dn-ks params sp-opt dn-opt u-dense i-dense bags labels golden-steps idx) (!io !fs !fs-ro !net !try)
+  (if (fx>= idx (len golden-steps))
+    params
+    (let* ((gs (at golden-steps idx))
+           (step-num (fx+ idx 1))
+           (res (esr-rt-step! sess cfg sp-ks dn-ks params sp-opt dn-opt u-dense i-dense bags labels)))
+      (assert-allclose (cat "esr-step" (str step-num) "-loss") (list (at res 0)) (list (to-f64 (get gs "loss"))) 1e-4 1e-4)
+      (assert-allclose (cat "esr-step" (str step-num) "-ne") (list (at res 1)) (list (to-f64 (get gs "ne"))) 1e-4 1e-4)
+      (assert-allclose (cat "esr-step" (str step-num) "-logits") (at res 2) (json-f64-list (get gs "logits")) 1e-4 1e-4)
+      (esr-steps-loop! sess cfg sp-ks dn-ks (at res 3) (at res 4) (at res 5)
+                       u-dense i-dense bags labels golden-steps (fx+ idx 1)))))
+
+;; Verifies Two-Tower ESR 5-step training trajectory parity against PyTorch.
+(def test-esr-parity! (sess golden) (!io !fs !fs-ro !net !try)
+  (let* ((eg (get golden "esr"))
+         (b (get eg "B"))
+         (d (get eg "D"))
+         (od (get eg "out_dim"))
+         (u-names (json-str-list (get eg "u_names")))
+         (i-names (json-str-list (get eg "i_names")))
+         (all-names (append u-names i-names))
+         (cfg (rec/make-esrcfg d od (get eg "u_dense_dim") (get eg "i_dense_dim")
+                               u-names i-names
+                               (json-i64-list (get eg "u_sizes"))
+                               (json-i64-list (get eg "i_sizes"))
+                               (json-i64-list (get eg "u_mlp"))
+                               (json-i64-list (get eg "i_mlp"))
+                               10.0 'sum))
+         (loaded (assert-ok "load-esr-init" (ckpt/safetensors-load "tests/ml/fixtures/m9_esr_init.safetensors")))
+         (host-params (rec/unflatten-param-tree (car loaded)))
+         (sp-ks (map-keys (get host-params "sparse")))
+         (dn-ks (map-keys (get host-params "dense")))
+         (sp-opt0-h (rec/rowwise-adagrad-init (get host-params "sparse") 0.0))
+         (dn-opt0-h (opt/adamw-init (get host-params "dense")))
+         (rt-params0 (put (put (make-map) "sparse" (upload-map! sess (get host-params "sparse") sp-ks))
+                          "dense" (upload-map! sess (get host-params "dense") dn-ks)))
+         (rt-sp-opt0 (rec/make-adagradstate 0 (upload-map! sess (rec/adagradstate-sums sp-opt0-h) sp-ks)))
+         (rt-dn-opt0 (opt/make-adamstate 0
+                       (upload-map! sess (opt/adamstate-m dn-opt0-h) dn-ks)
+                       (upload-map! sess (opt/adamstate-v dn-opt0-h) dn-ks)))
+         (rt-ud (assert-ok "up-ud" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list b (get eg "u_dense_dim")) (json-f64-list (get eg "u_dense"))))))
+         (rt-id (assert-ok "up-id" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list b (get eg "i_dense_dim")) (json-f64-list (get eg "i_dense"))))))
+         (rt-y (assert-ok "up-esr-y" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list b) (json-f64-list (get eg "labels"))))))
+         (rt-bags (upload-bags! sess all-names (load-bags-from-json all-names (get eg "bags") (make-map)) (make-map)))
+         (final-rt-p (esr-steps-loop! sess cfg sp-ks dn-ks rt-params0 rt-sp-opt0 rt-dn-opt0
+                                      rt-ud rt-id rt-bags rt-y (get eg "steps") 0))
+         (final-u0 (assert-ok "dl-u0" (xrt/ml-to-host-list! sess (get (get final-rt-p "sparse") "u0"))))
+         (final-ls (assert-ok "dl-ls" (xrt/ml-to-host-list! sess (get (get final-rt-p "dense") "log_logit_scale")))))
+    (assert-allclose "esr-final-u0" final-u0 (json-f64-list (get eg "final_u0")) 1e-4 1e-4)
+    (assert-allclose "esr-final-log-scale" final-ls (json-f64-list (get eg "final_log_scale")) 1e-4 1e-4)
+    (print "  [OK] T4 Two-Tower ESR 5-step training (L2-norm cosine + RowWiseAdagrad + Adam) == PyTorch")))
+
+;; ---------------------------------------------------------------------------
+;; T5: Verified Alien-S-GPU Fused CSR EmbeddingBag PTX Kernel (+ real ptxas)
+;; ---------------------------------------------------------------------------
+
+;; Builds a persistent vector of wrapped i32 scalars from an i64 list.
+(def i32-pvec-loop (xs pv)
+  (if (null xs)
+    pv
+    (i32-pvec-loop (cdr xs) (pvec-push pv (num/u32-to-i32 (car xs))))))
+
+;; Returns an i32 SimBuf initialized from list xs.
+(def buf-i32-from-list (xs)
+  (sim/make-simbuf -1 'i32 (i32-pvec-loop xs (pvec-empty))))
+
+;; Checks whether path points to an executable file.
+(def exe-exists-p (p) (!fs-ro !exec)
+  (and (stringp p) (fx> (len p) 0) (sh/file-p p) (sh/exec-p p)))
+
+;; Runs ptxas --verbose on emitted PTX for gpu-name and asserts exit 0 with zero spills.
+(def check-ptxas-one (ptxas-bin label gpu-name tmpdir ptx-src) (!io !fs !exec)
+  (let* ((ptx-path (cat tmpdir "/eb_" label "_" gpu-name ".ptx"))
+         (cubin-path (cat tmpdir "/eb_" label "_" gpu-name ".cubin"))
+         (_ (write-file ptx-path ptx-src))
+         (res (sh/exec-cmd (list ptxas-bin (cat "--gpu-name=" gpu-name) "--verbose" ptx-path "-o" cubin-path) ""))
+         (rc (at res 0))
+         (combined (cat (at res 1) "\n" (at res 2))))
+    (cond
+      ((not (fx= rc 0))
+       (error (cat "ptxas failed (" label " " gpu-name "): " combined)))
+      ((or (strx/contains combined "spill stores") (strx/contains combined "spill loads"))
+       (if (and (strx/contains combined "0 bytes spill stores")
+                (strx/contains combined "0 bytes spill loads"))
+         t
+         (error (cat "ptxas spill detected (" label " " gpu-name "): " combined))))
+      (t t))))
+
+;; Verifies kernel-embedding-bag-sum-f32 through gpu_verify, simt_sim, ptx_emit, ptx_interp, and real ptxas.
+(def test-gpu-embedding-bag-ptx (golden) (!io !fs !fs-ro !exec !try)
+  (let* ((eb (get golden "eb_unit"))
+         (k (assert-ok "parse-eb-kernel" (gpu/parse-kernel (rec/kernel-embedding-bag-sum-f32))))
+         (_v (assert-ok "verify-eb-kernel" (gv/verify-kernel k)))
+         (tbl-buf (sim/buf-f32-from-list (json-f64-list (get eb "table"))))
+         (val-buf (buf-i32-from-list (json-i64-list (get eb "values"))))
+         (off-buf (buf-i32-from-list (json-i64-list (get eb "offsets"))))
+         (out-buf (sim/buf-f32-make 16 0.0))
+         (grid '(4 1 1))
+         (args (list (sim/sim-arg-slice 'f32 tbl-buf)
+                     (sim/sim-arg-slice 'i32 val-buf)
+                     (sim/sim-arg-slice 'i32 off-buf)
+                     (sim/sim-arg-slice 'f32 out-buf)
+                     (sim/sim-arg-scalar 'i32 4)
+                     (sim/sim-arg-scalar 'i32 4)
+                     (sim/sim-arg-scalar 'i32 8)))
+         (sim-res (assert-ok "sim-eb" (sim/sim-launch k grid args 200000)))
+         (ptx-80 (assert-ok "ptx-80" (pe/emit-ptx k 'sm_80)))
+         (ptx-90 (assert-ok "ptx-90" (pe/emit-ptx k 'sm_90)))
+         (_p80 (assert-ok "parse-ptx-80" (pi/ptx-parse ptx-80)))
+         (_p90 (assert-ok "parse-ptx-90" (pi/ptx-parse ptx-90)))
+         (ptx-res (assert-ok "ptx-run-80" (pi/ptx-launch-for-kernel ptx-80 k grid args 200000)))
+         (sim-out (sim/buf-f32-to-list (get (cadr sim-res) "out")))
+         (ptx-out (sim/buf-f32-to-list (get (cadr ptx-res) "out")))
+         (tmpdir (sh/mktemp-dir "m9-ptxas"))
+         (env-ptxas (sh/getenv "ALIEN_ML_PTXAS"))
+         (path-ptxas (sh/which "ptxas"))
+         (usr-ptxas "/usr/local/cuda/bin/ptxas")
+         (c12 "/data/users/yariv/fbsource/third-party/cuda/cuda_12.0.0/x64-linux/bin/ptxas")
+         (c13 "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas"))
+    (assert-true "sim-eb-errflag-0" (fx= (car sim-res) 0))
+    (assert-true "ptx-eb-errflag-0" (fx= (car ptx-res) 0))
+    (f32-bits-equal-loop "eb-ptx-eq-simt" sim-out ptx-out 0)
+    (assert-allclose "eb-ptx-eq-pytorch" ptx-out (json-f64-list (get eb "out_sum")) 1e-6 1e-6)
+    (let ((ptxas-res
+            (xa-try
+              (lambda ()
+                (cond
+                  ((exe-exists-p env-ptxas)
+                   (progn
+                     (check-ptxas-one env-ptxas "env" "sm_80" tmpdir ptx-80)
+                     (check-ptxas-one env-ptxas "env" "sm_90" tmpdir ptx-90)
+                     (print "  [OK] T5 ptxas (ALIEN_ML_PTXAS): embedding_bag_sum_f32 sm_80 & sm_90 compiled with 0 spills")))
+                  ((exe-exists-p path-ptxas)
+                   (progn
+                     (check-ptxas-one path-ptxas "path" "sm_80" tmpdir ptx-80)
+                     (check-ptxas-one path-ptxas "path" "sm_90" tmpdir ptx-90)
+                     (print "  [OK] T5 ptxas (PATH): embedding_bag_sum_f32 sm_80 & sm_90 compiled with 0 spills")))
+                  ((exe-exists-p usr-ptxas)
+                   (progn
+                     (check-ptxas-one usr-ptxas "cuda" "sm_80" tmpdir ptx-80)
+                     (check-ptxas-one usr-ptxas "cuda" "sm_90" tmpdir ptx-90)
+                     (print "  [OK] T5 ptxas (/usr/local/cuda): embedding_bag_sum_f32 sm_80 & sm_90 compiled with 0 spills")))
+                  ((or (exe-exists-p c12) (exe-exists-p c13))
+                   (progn
+                     (if (exe-exists-p c12)
+                       (progn
+                         (check-ptxas-one c12 "c12" "sm_80" tmpdir ptx-80)
+                         (check-ptxas-one c12 "c12" "sm_90" tmpdir ptx-90)
+                         (print "  [OK] T5 ptxas (CUDA 12.0): embedding_bag_sum_f32 sm_80 & sm_90 compiled with 0 spills"))
+                       nil)
+                     (if (exe-exists-p c13)
+                       (progn
+                         (check-ptxas-one c13 "c13" "sm_80" tmpdir ptx-80)
+                         (check-ptxas-one c13 "c13" "sm_90" tmpdir ptx-90)
+                         (print "  [OK] T5 ptxas (CUDA 13.3): embedding_bag_sum_f32 sm_80 & sm_90 compiled with 0 spills"))
+                       nil)))
+                  (t (print "[SKIP] T5 ptxas: ptxas not found")))))))
+      (sh/rm-rf tmpdir)
+      (if (eq (at ptxas-res 0) 'err)
+        (error (cat "T5 ptxas check failed: " (str (at ptxas-res 1))))
+        (print (cat "  [OK] T5 GPU EmbeddingBag kernel verified (ptx_interp == simt_sim bit-exact == PyTorch, ptx_sm80="
+                    (str (len ptx-80)) "B)"))))))
+
+;; Verifies edge-case hardening: zero-vector L2 grad, NE small-eps/shape guards, BCE tail, EBC sharing, Adagrad, and GPU OOB errflag.
+(def test-adversarial-regressions () (!io !try)
+  (let* (;; 1. Zero-vector l2-normalize has exact finite gradients (no NaN)
+         (z2 (ten/tensor-zeros '(1 2) 'f32))
+         (g-l2 (ten/tensor-to-list
+                 (ten/ml-eval-pure
+                   (cdr (ag/value-and-grad (lambda (a) (ops/t-sum (rec/l2-normalize a 1e-6) nil nil)) z2)))))
+         (_ (assert-allclose "l2-zero-grad" g-l2 '(1000000.0 1000000.0) 1e-5 1e-2))
+         ;; 2. NormalizedEntropy all-positive labels with tiny eps=1e-12 stays finite (no f32 1-eps==1 NaN)
+         (ne-pos (car (ten/tensor-to-list
+                        (ten/ml-eval-pure
+                          (rec/normalized-entropy (ten/tensor-zeros '(2) 'f32)
+                                                  (ten/tensor-ones '(2) 'f32)
+                                                  nil 1e-12)))))
+         (_ (assert-true "ne-all-pos-finite" (and (num/f64-finite-p ne-pos) (f64> ne-pos 1.0))))
+         ;; 3. BCEWithLogits tail accuracy at logit=20, target=1 preserves non-zero log1p(exp(-20))
+         (bce20 (car (ten/tensor-to-list
+                       (ten/ml-eval-pure
+                         (rec/bce-with-logits (ten/tensor-from-f32-list '(1) '(20.0))
+                                              (ten/tensor-from-f32-list '(1) '(1.0))
+                                              nil 'none)))))
+         (_ (assert-allclose "bce-tail-20" (list bce20) '(2.0611536e-9) 1e-4 1e-12))
+         ;; 4. Shape mismatch rejections for weights and malformed JaggedBag counts
+         (r-bce-w (xa-try (lambda () (rec/bce-with-logits (ten/tensor-zeros '(2) 'f32)
+                                                          (ten/tensor-ones '(2) 'f32)
+                                                          (ten/tensor-ones '(2 1) 'f32) 'none))))
+         (r-ne-w (xa-try (lambda () (rec/normalized-entropy (ten/tensor-zeros '(2) 'f32)
+                                                            (ten/tensor-ones '(2) 'f32)
+                                                            (ten/tensor-full '() 'f32 1.0) 1e-7))))
+         (bad-bag (rec/make-jaggedbag 2
+                    (ten/tensor-from-i64-list '(3) '(0 1 2))
+                    (ten/tensor-from-i64-list '(3) '(0 0 1))
+                    (ten/tensor-from-f32-list '(2) '(2.0 1.0))
+                    nil))
+         (r-bag (xa-try (lambda () (rec/embedding-bag-fwd (ten/tensor-ones '(3 2) 'f32) bad-bag 'mean))))
+         (_ (assert-true "bce-weight-shape-err" (eq (at r-bce-w 0) 'err)))
+         (_ (assert-true "ne-weight-shape-err" (eq (at r-ne-w 0) 'err)))
+         (_ (assert-true "bag-counts-shape-err" (eq (at r-bag 0) 'err)))
+         ;; 5. EmbeddingBagCollection shared table + elementwise Adagrad step
+         (tbl (ten/tensor-from-f32-list '(4 2) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+         (bags (put (put (make-map) "f0" (rec/jagged-bag-from-offsets '(0 2) '(0 1) nil))
+                    "f1" (rec/jagged-bag-from-offsets '(0 1) '(3) nil)))
+         (ebc (rec/embedding-bag-collection-fwd (put (make-map) "shared" tbl)
+                                                '(("f0" . "shared") ("f1" . "shared"))
+                                                bags 'sum))
+         (_ (assert-allclose "ebc-f0" (ten/tensor-to-list (ten/ml-eval-pure (get ebc "f0"))) '(4.0 6.0) 1e-6 1e-6))
+         (_ (assert-allclose "ebc-f1" (ten/tensor-to-list (ten/ml-eval-pure (get ebc "f1"))) '(7.0 8.0) 1e-6 1e-6))
+         (ada-p (put (make-map) "w" (ten/tensor-from-f32-list '(2) '(1.0 2.0))))
+         (ada-g (put (make-map) "w" (ten/tensor-from-f32-list '(2) '(0.5 -1.0))))
+         (ada-st (rec/adagrad-init ada-p 0.0))
+         (ada-u (rec/adagrad-step ada-p ada-g ada-st 0.1 0.0 0.0 1e-10))
+         (_ (assert-allclose "adagrad-step1" (ten/tensor-to-list (ten/ml-eval-pure (get (car ada-u) "w")))
+                             '(0.9 2.1) 1e-5 1e-5))
+         ;; 6. GPU EmbeddingBag checked-mode OOB index and reversed offsets trigger errflag != 0
+         (k (assert-ok "parse-eb-oob" (gpu/parse-kernel (rec/kernel-embedding-bag-sum-f32))))
+         (ptx (assert-ok "ptx-eb-oob" (pe/emit-ptx k 'sm_80)))
+         (oob-args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(5.0)))
+                         (sim/sim-arg-slice 'i32 (buf-i32-from-list '(-1)))
+                         (sim/sim-arg-slice 'i32 (buf-i32-from-list '(0 1)))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0))
+                         (sim/sim-arg-scalar 'i32 1)
+                         (sim/sim-arg-scalar 'i32 1)
+                         (sim/sim-arg-scalar 'i32 1)))
+         (rev-args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(5.0)))
+                         (sim/sim-arg-slice 'i32 (buf-i32-from-list '(0)))
+                         (sim/sim-arg-slice 'i32 (buf-i32-from-list '(1 0)))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0))
+                         (sim/sim-arg-scalar 'i32 1)
+                         (sim/sim-arg-scalar 'i32 1)
+                         (sim/sim-arg-scalar 'i32 1)))
+         (sim-oob (assert-ok "sim-oob" (sim/sim-launch k '(1 1 1) oob-args 10000)))
+         (ptx-oob (assert-ok "ptx-oob" (pi/ptx-launch-for-kernel ptx k '(1 1 1) oob-args 10000)))
+         (sim-rev (assert-ok "sim-rev" (sim/sim-launch k '(1 1 1) rev-args 10000)))
+         (ptx-rev (assert-ok "ptx-rev" (pi/ptx-launch-for-kernel ptx k '(1 1 1) rev-args 10000))))
+    (assert-true "sim-oob-errflag" (not (fx= (car sim-oob) 0)))
+    (assert-true "ptx-oob-errflag" (not (fx= (car ptx-oob) 0)))
+    (assert-true "sim-rev-errflag" (not (fx= (car sim-rev) 0)))
+    (assert-true "ptx-rev-errflag" (not (fx= (car ptx-rev) 0)))
+    (print "  [OK] T6 Adversarial regressions (zero-L2 grad, NE f64/eps, BCE tail, shape guards, EBC, Adagrad, GPU OOB)")))
+
+;; Runs all M9 RecSys / DLRM / ESR parity and GPU PTX verification tests.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((raw (read-file "tests/ml/fixtures/m9_recsys_golden.json"))
+         (golden (assert-ok "decode m9_recsys_golden.json" (sjson/decode raw)))
+         (_t1 (test-embedding-bag-unit golden))
+         (_t2 (test-bce-ne-dcn golden))
+         (rt-bin (assert-ok "build-rt" (rt/rt-build-daemon "." nil)))
+         (sess (assert-ok "start-rt" (rt/rt-start rt-bin "auto")))
+         (rt-res (xa-try
+                   (lambda ()
+                     (test-dlrm-parity! sess golden)
+                     (test-esr-parity! sess golden)
+                     t)))
+         (_stop (rt/rt-stop sess))
+         (_chk (if (eq (at rt-res 0) 'ok) t (error (cat "rt-tests failed: " (str (at rt-res 1))))))
+         (_t5 (test-gpu-embedding-bag-ptx golden))
+         (_t6 (test-adversarial-regressions)))
+    (print "M9_RECSYS_DLRM_OK")
+    0))

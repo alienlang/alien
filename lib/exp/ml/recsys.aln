@@ -1,0 +1,872 @@
+;;; lib/exp/ml/recsys.aln -- Pure RecSys primitives, sparse/dense optimizers, DLRM, Two-Tower ESR, and GPU kernel ASTs
+;;;
+;;; 100% pure (--caps none). Provides variable-length jagged EmbeddingBag / EmbeddingBagCollection
+;;; pooling (SUM, MEAN, weighted) with full reverse-mode AD, numerically stable BCEWithLogitsLoss,
+;;; Normalized Entropy (NE), L2 normalization, Low-Rank DCN, RowWiseAdagrad, Adagrad, coupled-L2 Adam,
+;;; DLRM and Two-Tower ESR architectures, plus a verified Alien-S-GPU EmbeddingBag kernel AST.
+
+(module exp.ml.recsys
+  (import exp.ml.num :as num)
+  (import exp.ml.math_pure :as mp)
+  (import exp.ml.philox :as ph)
+  (import exp.ml.shape :as sh)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.ops :as ops)
+  (import exp.ml.nn :as nn)
+  (import exp.ml.autograd :as ag)
+  (import exp.ml.optim :as opt)
+  (export JaggedBag make-jaggedbag jaggedbag-p
+          jaggedbag-batch-size jaggedbag-values jaggedbag-bag-ids
+          jaggedbag-counts jaggedbag-weights
+          jagged-bag-from-offsets jagged-bag-from-lengths
+          embedding-bag-fwd embedding-bag-collection-fwd
+          t-clamp bce-with-logits normalized-entropy l2-normalize
+          init-mlp mlp-fwd low-rank-dcn-layer-fwd
+          AdagradState make-adagradstate adagradstate-p
+          adagradstate-step adagradstate-sums
+          rowwise-adagrad-init rowwise-adagrad-step
+          adagrad-init adagrad-step
+          adam-step
+          DlrmCfg make-dlrmcfg dlrmcfg-p
+          dlrmcfg-num-dense-features dlrmcfg-embedding-dim
+          dlrmcfg-table-names dlrmcfg-table-sizes
+          dlrmcfg-dense-arch-layers dlrmcfg-over-arch-layers
+          dlrmcfg-pooling-mode
+          dlrm-triu-indices init-dlrm dlrm-interaction-fwd
+          dlrm-forward-with-triu dlrm-forward dlrm-loss
+          EsrCfg make-esrcfg esrcfg-p
+          esrcfg-embedding-dim esrcfg-tower-out-dim
+          esrcfg-user-dense-dim esrcfg-item-dense-dim
+          esrcfg-user-table-names esrcfg-item-table-names
+          esrcfg-user-table-sizes esrcfg-item-table-sizes
+          esrcfg-user-mlp-layers esrcfg-item-mlp-layers
+          esrcfg-logit-scale-init esrcfg-pooling-mode
+          init-esr esr-forward esr-loss
+          flatten-param-tree unflatten-param-tree
+          kernel-embedding-bag-sum-f32)
+
+  ;; Jagged variable-length bag batch descriptor for EmbeddingBag lookup and pooling.
+  (struct JaggedBag
+    (batch-size i64)
+    (values ten/Tensor)
+    (bag-ids ten/Tensor)
+    (counts ten/Tensor)
+    (weights (? ten/Tensor)))
+
+  ;; Optimizer state for Adagrad and RowWiseAdagrad accumulator PyTrees.
+  (struct AdagradState
+    (step i64)
+    (sums any))
+
+  ;; Hyperparameter configuration for a DLRM (Deep Learning Recommendation Model).
+  (struct DlrmCfg
+    (num-dense-features i64)
+    (embedding-dim i64)
+    (table-names (list str))
+    (table-sizes (list i64))
+    (dense-arch-layers (list i64))
+    (over-arch-layers (list i64))
+    (pooling-mode sym))
+
+  ;; Hyperparameter configuration for a Two-Tower Early-Stage Ranker (ESR).
+  (struct EsrCfg
+    (embedding-dim i64)
+    (tower-out-dim i64)
+    (user-dense-dim i64)
+    (item-dense-dim i64)
+    (user-table-names (list str))
+    (item-table-names (list str))
+    (user-table-sizes (list i64))
+    (item-table-sizes (list i64))
+    (user-mlp-layers (list i64))
+    (item-mlp-layers (list i64))
+    (logit-scale-init f64)
+    (pooling-mode sym))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff dt is a floating-point tensor dtype.
+  (def- float-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64) (eq dt 'f16) (eq dt 'bf16)))
+
+  ;; Casts tensor x to target dtype dt if it differs.
+  (def- cast-if-needed ((x ten/Tensor) (dt sym)) -> ten/Tensor
+    (if (eq (ten/tensor-dtype x) dt)
+      x
+      (ops/t-cast x dt)))
+
+  ;; Returns the accumulation dtype for optimizer moments (f32 for f16/bf16, else parameter dtype).
+  (def- accum-dtype ((p ten/Tensor)) -> sym
+    (let ((dt (ten/tensor-dtype p)))
+      (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt)))
+
+  ;; Validates parameter and gradient shapes/dtypes and casts gradient to target accumulation dtype.
+  (def- align-grad ((p ten/Tensor) (g ten/Tensor) (target-dt sym)) -> ten/Tensor
+    (cond
+      ((not (equal (ten/tensor-shape p) (ten/tensor-shape g)))
+       (error "recsys: parameter and gradient shapes do not match"))
+      ((not (and (float-dtype-p (ten/tensor-dtype p)) (float-dtype-p (ten/tensor-dtype g))))
+       (error "recsys: optimizer parameters and gradients must have floating-point dtype"))
+      (t (cast-if-needed g target-dt))))
+
+  ;; Returns the element at index idx in a list of i64.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0)
+      (car xs)
+      (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Returns the last element of a non-empty list of i64.
+  (def- last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs))
+      (car xs)
+      (last-i64 (cdr xs))))
+
+  ;; Computes standard fan-in initialization scale 1 / sqrt(in-dim).
+  (def- fan-in-std ((in-dim i64)) -> f64
+    (if (fx<= in-dim 0)
+      (error "recsys: fan-in-std requires positive in-dim")
+      (f64/ 1.0 (f64sqrt (f64 in-dim)))))
+
+  ;; Looks up a required Tensor parameter by key or raises a contextual error.
+  (def- param-get ((params (map str ten/Tensor)) (k str)) -> ten/Tensor
+    (let ((v (map-get-or params k nil)))
+      (if (null v)
+        (error (cat "recsys: missing parameter key: " k))
+        v)))
+
+  ;; Prepends bag index b repeated k times onto reversed accumulator acc.
+  (def- repeat-bag-id ((b i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx<= k 0)
+      acc
+      (repeat-bag-id b (fx- k 1) (cons b acc))))
+
+  ;; Builds reversed bag-ids and reversed per-bag safe counts from monotonic offsets.
+  (def- expand-offsets-loop ((prev i64) (rest (list i64)) (b i64)
+                             (bag-acc (list i64)) (cnt-acc (list f64))) -> (pair (list i64) (list f64))
+    (if (null rest)
+      (cons (reverse bag-acc) (reverse cnt-acc))
+      (let* ((cur (car rest))
+             (seg-len (fx- cur prev)))
+        (if (fx< seg-len 0)
+          (error "jagged-bag-from-offsets: offsets must be monotonically non-decreasing")
+          (let* ((bag-acc1 (repeat-bag-id b seg-len bag-acc))
+                 (safe-cnt (if (fx> seg-len 0) (f64 seg-len) 1.0)))
+            (expand-offsets-loop cur (cdr rest) (fx+ b 1) bag-acc1 (cons safe-cnt cnt-acc)))))))
+
+  ;; Converts a list of non-negative per-bag lengths into a monotonic offsets list starting at 0.
+  (def- lengths-to-offsets-loop ((lens (list i64)) (cur i64) (acc (list i64))) -> (list i64)
+    (if (null lens)
+      (reverse acc)
+      (let ((l (car lens)))
+        (if (fx< l 0)
+          (error "jagged-bag-from-lengths: lengths must be non-negative")
+          (let ((nxt (fx+ cur l)))
+            (lengths-to-offsets-loop (cdr lens) nxt (cons nxt acc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; JaggedBag constructors and EmbeddingBag / EmbeddingBagCollection
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a validated JaggedBag from monotonic CSR offsets (length B+1), flat values (length L), and optional weights.
+  (def jagged-bag-from-offsets ((offsets (list i64)) (values (list i64))
+                                (weights-opt (? (list f64)))) -> JaggedBag
+    (cond
+      ((null offsets)
+       (error "jagged-bag-from-offsets: offsets must be non-empty"))
+      ((not (fx= (car offsets) 0))
+       (error "jagged-bag-from-offsets: first offset must be 0"))
+      (t
+       (let* ((b (fx- (len offsets) 1))
+              (total-len (last-i64 offsets))
+              (val-len (len values)))
+         (cond
+           ((fx< b 0)
+            (error "jagged-bag-from-offsets: invalid batch size"))
+           ((not (fx= total-len val-len))
+            (error "jagged-bag-from-offsets: last offset must equal length of values"))
+           ((and (not (null weights-opt)) (not (fx= (len weights-opt) val-len)))
+            (error "jagged-bag-from-offsets: weights length must equal values length"))
+           (t
+            (let* ((expanded (expand-offsets-loop 0 (cdr offsets) 0 '() '()))
+                   (bag-ids-list (car expanded))
+                   (counts-list (cdr expanded))
+                   (val-t (ten/tensor-from-i64-list (list val-len) values))
+                   (bid-t (ten/tensor-from-i64-list (list val-len) bag-ids-list))
+                   (cnt-t (ten/tensor-from-f32-list (list b 1) counts-list))
+                   (w-t (if (null weights-opt)
+                          nil
+                          (ten/tensor-from-f32-list (list val-len 1) weights-opt))))
+              (make-jaggedbag b val-t bid-t cnt-t w-t))))))))
+
+  ;; Builds a validated JaggedBag from per-bag lengths (length B), flat values (length L), and optional weights.
+  (def jagged-bag-from-lengths ((lengths (list i64)) (values (list i64))
+                                (weights-opt (? (list f64)))) -> JaggedBag
+    (jagged-bag-from-offsets (lengths-to-offsets-loop lengths 0 '(0)) values weights-opt))
+
+  ;; Evaluates EmbeddingBag pooling (SUM or MEAN, with optional per-entry weights) with full reverse-mode AD.
+  (def embedding-bag-fwd ((table ten/Tensor) (bag JaggedBag) (mode sym)) -> ten/Tensor
+    (let* ((tsh (ten/tensor-shape table))
+           (dt (ten/tensor-dtype table))
+           (b (jaggedbag-batch-size bag))
+           (vals (jaggedbag-values bag))
+           (bids (jaggedbag-bag-ids bag))
+           (cnts (jaggedbag-counts bag))
+           (w-opt (jaggedbag-weights bag))
+           (vdt (ten/tensor-dtype vals))
+           (bdt (ten/tensor-dtype bids))
+           (n-vals (ten/tensor-numel vals)))
+      (cond
+        ((not (fx= (ten/tensor-rank table) 2))
+         (error "embedding-bag-fwd: table must have rank 2 (V, D)"))
+        ((not (float-dtype-p dt))
+         (error "embedding-bag-fwd: table must have floating-point dtype"))
+        ((not (or (eq mode 'sum) (eq mode 'mean)))
+         (error "embedding-bag-fwd: mode must be 'sum or 'mean"))
+        ((and (not (null w-opt)) (not (eq mode 'sum)))
+         (error "embedding-bag-fwd: weighted bags only support 'sum mode"))
+        ((fx<= b 0)
+         (error "embedding-bag-fwd: batch-size must be positive"))
+        ((not (fx= (ten/tensor-rank vals) 1))
+         (error "embedding-bag-fwd: bag values must have rank 1 (L,)"))
+        ((not (or (eq vdt 'i32) (eq vdt 'i64)))
+         (error "embedding-bag-fwd: bag values must have integer dtype"))
+        ((not (equal (ten/tensor-shape bids) (list n-vals)))
+         (error "embedding-bag-fwd: bag-ids shape must match values shape (L,)"))
+        ((not (or (eq bdt 'i32) (eq bdt 'i64)))
+         (error "embedding-bag-fwd: bag-ids must have integer dtype"))
+        ((not (equal (ten/tensor-shape cnts) (list b 1)))
+         (error "embedding-bag-fwd: bag counts must have shape (B, 1)"))
+        ((and (not (null w-opt)) (not (equal (ten/tensor-shape w-opt) (list n-vals 1))))
+         (error "embedding-bag-fwd: bag weights must have shape (L, 1)"))
+        (t
+         (let ((d (nth-i64 tsh 1)))
+           (if (fx= n-vals 0)
+             (ten/tensor-zeros (list b d) dt)
+             (let* ((gathered0 (ops/t-embedding table vals))
+                    (gathered (if (null w-opt)
+                                gathered0
+                                (ops/t-mul gathered0 (cast-if-needed w-opt dt))))
+                    (summed (ops/t-scatter-add b bids gathered)))
+               (if (eq mode 'sum)
+                 summed
+                 (ops/t-div summed (cast-if-needed cnts dt))))))))))
+
+  ;; Evaluates a list of (feature-name . table-name) EmbeddingBag lookups into a feature-keyed map.
+  (def- ebc-loop ((tables (map str ten/Tensor)) (pairs (list (pair str str)))
+                  (bags (map str JaggedBag)) (mode sym)
+                  (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null pairs)
+      acc
+      (let* ((p (car pairs))
+             (fname (car p))
+             (tname (cdr p))
+             (tbl (param-get tables tname))
+             (bag (map-get-or bags fname nil)))
+        (if (null bag)
+          (error (cat "embedding-bag-collection-fwd: missing bag for feature: " fname))
+          (ebc-loop tables (cdr pairs) bags mode
+                    (put acc fname (embedding-bag-fwd tbl bag mode)))))))
+
+  ;; Evaluates an EmbeddingBagCollection mapping each (feature . table) pair to its pooled (B, D) embedding.
+  (def embedding-bag-collection-fwd ((tables (map str ten/Tensor))
+                                     (feature-table-pairs (list (pair str str)))
+                                     (bags (map str JaggedBag))
+                                     (mode sym)) -> (map str ten/Tensor)
+    (ebc-loop tables feature-table-pairs bags mode (map)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RecSys losses, metrics, normalization, MLP, and Low-Rank DCN
+  ;; ---------------------------------------------------------------------------
+
+  ;; Differentiable elementwise clamp restricting tensor values to [lo, hi].
+  (def t-clamp ((x ten/Tensor) (lo f64) (hi f64)) -> ten/Tensor
+    (if (f64> lo hi)
+      (error "t-clamp: lo must be <= hi")
+      (let* ((dt (ten/tensor-dtype x))
+             (lo-t (ten/tensor-full '() dt lo))
+             (hi-t (ten/tensor-full '() dt hi)))
+        (ops/t-min (ops/t-max x lo-t) hi-t))))
+
+  ;; Numerically stable binary cross-entropy with logits supporting optional weights and 'mean/'sum/'none reduction.
+  (def bce-with-logits ((logits ten/Tensor) (targets ten/Tensor)
+                        (weights-opt (? ten/Tensor)) (reduction sym)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype logits)))
+      (cond
+        ((not (float-dtype-p dt))
+         (error "bce-with-logits: logits must have floating-point dtype"))
+        ((not (equal (ten/tensor-shape logits) (ten/tensor-shape targets)))
+         (error "bce-with-logits: logits and targets shapes must match"))
+        ((and (not (null weights-opt))
+              (not (equal (ten/tensor-shape weights-opt) (ten/tensor-shape logits))))
+         (error "bce-with-logits: weights shape must match logits shape"))
+        ((not (or (eq reduction 'mean) (eq reduction 'sum) (eq reduction 'none)))
+         (error "bce-with-logits: reduction must be 'mean, 'sum, or 'none"))
+        (t
+         (let* ((tgt (cast-if-needed targets dt))
+                (zero (ten/tensor-full '() dt 0.0))
+                (one (ten/tensor-full '() dt 1.0))
+                (half (ten/tensor-full '() dt 0.5))
+                (thresh (ten/tensor-full '() dt 1e-4))
+                (pos-part (ops/t-max logits zero))
+                (neg-abs (ops/t-neg (ops/t-abs logits)))
+                (u (ops/t-exp neg-abs))
+                ;; Preserve small-tail log1p(u) accuracy (e.g. logit=20 -> exp(-20) != 0 in f32).
+                (log1p-small (ops/t-sub u (ops/t-mul half (ops/t-mul u u))))
+                (log1p-big (ops/t-log (ops/t-add one u)))
+                (log1p-term (ops/t-where (ops/t-lt u thresh) log1p-small log1p-big))
+                (raw (ops/t-add (ops/t-sub pos-part (ops/t-mul logits tgt)) log1p-term))
+                (weighted (if (null weights-opt)
+                            raw
+                            (ops/t-mul raw (cast-if-needed weights-opt dt)))))
+           (cond
+             ((eq reduction 'none) weighted)
+             ((eq reduction 'sum) (ops/t-sum weighted nil nil))
+             (t (ops/t-mean weighted nil nil))))))))
+
+  ;; Computes RecSys Normalized Entropy (NE = weighted_bce / background_entropy).
+  (def normalized-entropy ((logits ten/Tensor) (targets ten/Tensor)
+                           (weights-opt (? ten/Tensor)) (eps f64)) -> ten/Tensor
+    (cond
+      ((or (not (f64> eps 0.0)) (not (f64< eps 0.5)))
+       (error "normalized-entropy: eps must be in (0.0, 0.5)"))
+      ((not (equal (ten/tensor-shape logits) (ten/tensor-shape targets)))
+       (error "normalized-entropy: logits and targets shapes must match"))
+      ((and (not (null weights-opt))
+            (not (equal (ten/tensor-shape weights-opt) (ten/tensor-shape logits))))
+       (error "normalized-entropy: weights shape must match logits shape"))
+      (t
+       ;; Compute scalar entropy aggregates in f64 so small eps (e.g. 1e-12) never rounds 1-eps to 1.0 in f32.
+       (let* ((dt (ten/tensor-dtype logits))
+              (tgt (cast-if-needed targets dt))
+              (w (if (null weights-opt)
+                   (ten/tensor-ones (ten/tensor-shape logits) dt)
+                   (cast-if-needed weights-opt dt)))
+              (eps64 (ten/tensor-scalar-f64 eps))
+              (one64 (ten/tensor-scalar-f64 1.0))
+              (w-sum (ops/t-max (cast-if-needed (ops/t-sum w nil nil) 'f64) eps64))
+              (bce-sum (cast-if-needed (bce-with-logits logits tgt w 'sum) 'f64))
+              (avg-bce (ops/t-div bce-sum w-sum))
+              (pos-sum (cast-if-needed (ops/t-sum (ops/t-mul w tgt) nil nil) 'f64))
+              (pos-rate (t-clamp (ops/t-div pos-sum w-sum) eps (f64- 1.0 eps)))
+              (one-m-p (ops/t-sub one64 pos-rate))
+              (bg-ent (ops/t-neg (ops/t-add (ops/t-mul pos-rate (ops/t-log pos-rate))
+                                            (ops/t-mul one-m-p (ops/t-log one-m-p)))))
+              (ne64 (ops/t-div avg-bce (ops/t-max bg-ent eps64))))
+         (cast-if-needed ne64 dt)))))
+
+  ;; L2-normalizes x along its last dimension with safe finite gradients on zero vectors.
+  (def l2-normalize ((x ten/Tensor) (eps f64)) -> ten/Tensor
+    (cond
+      ((not (float-dtype-p (ten/tensor-dtype x)))
+       (error "l2-normalize: input must have floating-point dtype"))
+      ((not (f64> eps 0.0))
+       (error "l2-normalize: eps must be positive"))
+      (t
+       (let* ((dt (ten/tensor-dtype x))
+              (zero (ten/tensor-full '() dt 0.0))
+              (one (ten/tensor-full '() dt 1.0))
+              (sq-sum (ops/t-sum (ops/t-mul x x) -1 t))
+              (pos-mask (ops/t-gt sq-sum zero))
+              (sq-safe (ops/t-where pos-mask sq-sum one))
+              (raw-norm (ops/t-where pos-mask (ops/t-sqrt sq-safe) zero))
+              (norm (ops/t-max raw-norm (ten/tensor-full '() dt eps))))
+         (ops/t-div x norm)))))
+
+  ;; Applies a named scalar activation to tensor x.
+  (def- apply-activation ((act sym) (x ten/Tensor)) -> ten/Tensor
+    (cond
+      ((eq act 'none) x)
+      ((eq act 'relu) (ops/t-relu x))
+      ((eq act 'silu) (ops/t-silu x))
+      ((eq act 'gelu) (ops/t-gelu x))
+      ((eq act 'tanh) (ops/t-tanh x))
+      ((eq act 'sigmoid) (ops/t-sigmoid x))
+      (t (error (cat "mlp-fwd: unsupported activation: " (str act))))))
+
+  ;; Initializes linear weight and bias entries for an MLP starting at layer index idx.
+  (def- init-mlp-loop ((key (pair i64 i64)) (prefix str) (idx i64)
+                       (in-dim i64) (sizes (list i64))
+                       (params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null sizes)
+      params
+      (let* ((out-dim (car sizes))
+             (lkey (ph/rng-split key idx))
+             (lin (nn/init-linear lkey in-dim out-dim t))
+             (base (cat prefix (cat "." (str idx))))
+             (p1 (put params (cat base ".w") (param-get lin "w")))
+             (p2 (put p1 (cat base ".b") (param-get lin "b"))))
+        (init-mlp-loop key prefix (fx+ idx 1) out-dim (cdr sizes) p2))))
+
+  ;; Initializes an MLP with canonical keys <prefix>.<i>.w and <prefix>.<i>.b inside params.
+  (def init-mlp ((key (pair i64 i64)) (prefix str) (in-dim i64)
+                 (layer-sizes (list i64)) (params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (cond
+      ((fx<= in-dim 0) (error "init-mlp: in-dim must be positive"))
+      ((null layer-sizes) (error "init-mlp: layer-sizes must be non-empty"))
+      (t (init-mlp-loop key prefix 0 in-dim layer-sizes params))))
+
+  ;; Evaluates MLP layers idx .. num-layers - 1 with optional activation on the final layer.
+  (def- mlp-fwd-loop ((params (map str ten/Tensor)) (prefix str) (idx i64)
+                      (num-layers i64) (activation sym) (final-act-p bool)
+                      (x ten/Tensor)) -> ten/Tensor
+    (if (fx>= idx num-layers)
+      x
+      (let* ((base (cat prefix (cat "." (str idx))))
+             (w (param-get params (cat base ".w")))
+             (b (map-get-or params (cat base ".b") nil))
+             (y (ops/t-linear x w b))
+             (last-p (fx= (fx+ idx 1) num-layers))
+             (y2 (if (and last-p (not final-act-p))
+                   y
+                   (apply-activation activation y))))
+        (mlp-fwd-loop params prefix (fx+ idx 1) num-layers activation final-act-p y2))))
+
+  ;; Evaluates a multi-layer perceptron from flat parameter map keys <prefix>.<i>.{w,b}.
+  (def mlp-fwd ((params (map str ten/Tensor)) (prefix str) (num-layers i64)
+                (activation sym) (final-act-p bool) (x ten/Tensor)) -> ten/Tensor
+    (if (fx<= num-layers 0)
+      (error "mlp-fwd: num-layers must be positive")
+      (mlp-fwd-loop params prefix 0 num-layers activation final-act-p x)))
+
+  ;; Evaluates one Low-Rank Deep & Cross Network layer: x0 * (V(U(x)) + b) + x.
+  (def low-rank-dcn-layer-fwd ((u ten/Tensor) (v ten/Tensor) (b ten/Tensor)
+                               (x0 ten/Tensor) (x ten/Tensor)) -> ten/Tensor
+    (let* ((proj (ops/t-linear (ops/t-linear x u nil) v nil))
+           (cross (ops/t-add proj b)))
+      (ops/t-add (ops/t-mul x0 cross) x)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RecSys optimizers: RowWiseAdagrad, Adagrad, and coupled-L2 Adam
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes RowWiseAdagrad state with a (V, 1) scalar accumulator per 2D embedding row.
+  (def rowwise-adagrad-init ((params any) (init-acc f64)) -> AdagradState
+    (if (f64< init-acc 0.0)
+      (error "rowwise-adagrad-init: init-acc must be non-negative")
+      (let ((sums (ag/tree-map
+                    (lambda ((p ten/Tensor)) -> ten/Tensor
+                      (let* ((psh (ten/tensor-shape p))
+                             (dt (accum-dtype p))
+                             (acc-sh (if (fx>= (ten/tensor-rank p) 2)
+                                       (list (car psh) 1)
+                                       psh)))
+                        (ten/tensor-full acc-sh dt init-acc)))
+                    params)))
+        (make-adagradstate 0 sums))))
+
+  ;; Performs one RowWiseAdagrad step (per-row mean squared gradient accumulator).
+  (def rowwise-adagrad-step ((params any) (grads any) (state AdagradState)
+                             (lr f64) (lr-decay f64) (weight-decay f64)
+                             (eps f64)) -> (pair any AdagradState)
+    (let ((step (adagradstate-step state)))
+      (cond
+        ((fx< step 0) (error "rowwise-adagrad-step: step must be non-negative"))
+        ((not (num/f64-ge lr 0.0)) (error "rowwise-adagrad-step: lr must be non-negative"))
+        ((not (num/f64-ge lr-decay 0.0)) (error "rowwise-adagrad-step: lr-decay must be non-negative"))
+        ((not (num/f64-ge weight-decay 0.0)) (error "rowwise-adagrad-step: weight-decay must be non-negative"))
+        ((not (f64> eps 0.0)) (error "rowwise-adagrad-step: eps must be positive"))
+        (t
+         (let* ((step1 (fx+ step 1))
+                (clr (f64/ lr (f64+ 1.0 (f64* (f64 step) lr-decay))))
+                (eff-grads (ag/tree-map2
+                             (lambda ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+                               (let* ((dt (accum-dtype p))
+                                      (g1 (align-grad p g dt)))
+                                 (if (f64= weight-decay 0.0)
+                                   g1
+                                   (ops/t-add g1 (ops/t-mul (ten/tensor-full '() dt weight-decay)
+                                                            (cast-if-needed p dt))))))
+                             params grads))
+                (new-sums (ag/tree-map2
+                            (lambda ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+                              (let* ((dt (ten/tensor-dtype g))
+                                     (s0 (cast-if-needed s dt))
+                                     (g-sq (ops/t-mul g g))
+                                     (row-sq (if (fx>= (ten/tensor-rank g) 2)
+                                               (ops/t-mean g-sq -1 t)
+                                               g-sq)))
+                                (ops/t-add s0 row-sq)))
+                            (adagradstate-sums state) eff-grads))
+                (step-delta (ag/tree-map2
+                              (lambda ((g ten/Tensor) (s1 ten/Tensor)) -> ten/Tensor
+                                (let* ((dt (ten/tensor-dtype g))
+                                       (std (ops/t-add (ops/t-sqrt s1) (ten/tensor-full '() dt eps))))
+                                  (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div g std))))
+                              eff-grads new-sums))
+                (new-params (ag/tree-map2
+                              (lambda ((p ten/Tensor) (delta ten/Tensor)) -> ten/Tensor
+                                (let* ((dt (ten/tensor-dtype delta))
+                                       (p1 (cast-if-needed p dt)))
+                                  (cast-if-needed (ops/t-sub p1 delta) (ten/tensor-dtype p))))
+                              params step-delta)))
+           (cons new-params (make-adagradstate step1 new-sums)))))))
+
+  ;; Initializes elementwise Adagrad state with accumulators matching each parameter shape.
+  (def adagrad-init ((params any) (init-acc f64)) -> AdagradState
+    (if (f64< init-acc 0.0)
+      (error "adagrad-init: init-acc must be non-negative")
+      (let ((sums (ag/tree-map
+                    (lambda ((p ten/Tensor)) -> ten/Tensor
+                      (ten/tensor-full (ten/tensor-shape p) (accum-dtype p) init-acc))
+                    params)))
+        (make-adagradstate 0 sums))))
+
+  ;; Performs one PyTorch-exact elementwise Adagrad step, returning (new-params . new-state).
+  (def adagrad-step ((params any) (grads any) (state AdagradState)
+                     (lr f64) (lr-decay f64) (weight-decay f64)
+                     (eps f64)) -> (pair any AdagradState)
+    (let ((step (adagradstate-step state)))
+      (cond
+        ((fx< step 0) (error "adagrad-step: step must be non-negative"))
+        ((not (num/f64-ge lr 0.0)) (error "adagrad-step: lr must be non-negative"))
+        ((not (num/f64-ge lr-decay 0.0)) (error "adagrad-step: lr-decay must be non-negative"))
+        ((not (num/f64-ge weight-decay 0.0)) (error "adagrad-step: weight-decay must be non-negative"))
+        ((not (f64> eps 0.0)) (error "adagrad-step: eps must be positive"))
+        (t
+         (let* ((step1 (fx+ step 1))
+                (clr (f64/ lr (f64+ 1.0 (f64* (f64 step) lr-decay))))
+                (eff-grads (ag/tree-map2
+                             (lambda ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+                               (let* ((dt (accum-dtype p))
+                                      (g1 (align-grad p g dt)))
+                                 (if (f64= weight-decay 0.0)
+                                   g1
+                                   (ops/t-add g1 (ops/t-mul (ten/tensor-full '() dt weight-decay)
+                                                            (cast-if-needed p dt))))))
+                             params grads))
+                (new-sums (ag/tree-map2
+                            (lambda ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+                              (let* ((dt (ten/tensor-dtype g))
+                                     (s0 (cast-if-needed s dt)))
+                                (ops/t-add s0 (ops/t-mul g g))))
+                            (adagradstate-sums state) eff-grads))
+                (step-delta (ag/tree-map2
+                              (lambda ((g ten/Tensor) (s1 ten/Tensor)) -> ten/Tensor
+                                (let* ((dt (ten/tensor-dtype g))
+                                       (std (ops/t-add (ops/t-sqrt s1) (ten/tensor-full '() dt eps))))
+                                  (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div g std))))
+                              eff-grads new-sums))
+                (new-params (ag/tree-map2
+                              (lambda ((p ten/Tensor) (delta ten/Tensor)) -> ten/Tensor
+                                (let* ((dt (ten/tensor-dtype delta))
+                                       (p1 (cast-if-needed p dt)))
+                                  (cast-if-needed (ops/t-sub p1 delta) (ten/tensor-dtype p))))
+                              params step-delta)))
+           (cons new-params (make-adagradstate step1 new-sums)))))))
+
+  ;; Performs one PyTorch-exact Adam step (coupled L2 weight decay applied to gradients before moments).
+  (def adam-step ((params any) (grads any) (state opt/AdamState)
+                  (lr f64) (beta1 f64) (beta2 f64) (eps f64)
+                  (weight-decay f64)) -> (pair any opt/AdamState)
+    (let ((step (opt/adamstate-step state)))
+      (cond
+        ((fx< step 0) (error "adam-step: step must be non-negative"))
+        ((not (num/f64-ge lr 0.0)) (error "adam-step: lr must be non-negative"))
+        ((or (f64< beta1 0.0) (not (f64< beta1 1.0)))
+         (error "adam-step: beta1 must be in [0.0, 1.0)"))
+        ((or (f64< beta2 0.0) (not (f64< beta2 1.0)))
+         (error "adam-step: beta2 must be in [0.0, 1.0)"))
+        ((not (f64> eps 0.0)) (error "adam-step: eps must be positive"))
+        ((not (num/f64-ge weight-decay 0.0)) (error "adam-step: weight-decay must be non-negative"))
+        (t
+         (let* ((eff-grads (if (f64= weight-decay 0.0)
+                             grads
+                             (ag/tree-map2
+                               (lambda ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+                                 (let* ((dt (accum-dtype p))
+                                        (g1 (align-grad p g dt)))
+                                   (ops/t-add g1 (ops/t-mul (ten/tensor-full '() dt weight-decay)
+                                                            (cast-if-needed p dt)))))
+                               params grads))))
+           (opt/adamw-step params eff-grads state lr beta1 beta2 eps 0.0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DLRM (Deep Learning Recommendation Model)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Generates reversed flat upper-triangular (r * m + c, r < c) indices for an m x m matrix.
+  (def- triu-flat-loop ((m i64) (r i64) (c i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= r m) (reverse acc))
+      ((fx>= c m) (triu-flat-loop m (fx+ r 1) (fx+ r 2) acc))
+      (t (triu-flat-loop m r (fx+ c 1) (cons (fx+ (fx* r m) c) acc)))))
+
+  ;; Returns the 1D i64 tensor of flat upper-triangular (offset=1) indices for F sparse + 1 dense features.
+  (def dlrm-triu-indices ((num-sparse i64)) -> ten/Tensor
+    (if (fx< num-sparse 0)
+      (error "dlrm-triu-indices: num-sparse must be non-negative")
+      (let* ((m (fx+ num-sparse 1))
+             (idxs (triu-flat-loop m 0 1 '())))
+        (ten/tensor-from-i64-list (list (len idxs)) idxs))))
+
+  ;; Validates DlrmCfg hyperparameters and table specs.
+  (def- validate-dlrm-cfg ((cfg DlrmCfg)) -> bool
+    (let* ((nd (dlrmcfg-num-dense-features cfg))
+           (d (dlrmcfg-embedding-dim cfg))
+           (tnames (dlrmcfg-table-names cfg))
+           (tsizes (dlrmcfg-table-sizes cfg))
+           (dlayers (dlrmcfg-dense-arch-layers cfg))
+           (olayers (dlrmcfg-over-arch-layers cfg))
+           (pmode (dlrmcfg-pooling-mode cfg)))
+      (cond
+        ((fx<= nd 0) (error "dlrm: num-dense-features must be positive"))
+        ((fx<= d 0) (error "dlrm: embedding-dim must be positive"))
+        ((null tnames) (error "dlrm: at least one sparse table is required"))
+        ((not (fx= (len tnames) (len tsizes)))
+         (error "dlrm: table-names and table-sizes must have equal length"))
+        ((null dlayers) (error "dlrm: dense-arch-layers must be non-empty"))
+        ((not (fx= (last-i64 dlayers) d))
+         (error "dlrm: final dense-arch layer size must equal embedding-dim"))
+        ((null olayers) (error "dlrm: over-arch-layers must be non-empty"))
+        ((not (or (eq pmode 'sum) (eq pmode 'mean)))
+         (error "dlrm: pooling-mode must be 'sum or 'mean"))
+        (t t))))
+
+  ;; Initializes sparse embedding tables for DLRM/ESR with standard uniform-scale normal init.
+  (def- init-sparse-tables-loop ((key (pair i64 i64)) (idx i64) (d i64)
+                                 (names (list str)) (sizes (list i64))
+                                 (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null names)
+      acc
+      (let* ((nm (car names))
+             (sz (car sizes)))
+        (if (fx<= sz 0)
+          (error (cat "recsys: embedding table size must be positive for " nm))
+          (let* ((std (fan-in-std sz))
+                 (tbl (nn/init-normal-tensor (ph/rng-split key idx) (list sz d) std)))
+            (init-sparse-tables-loop key (fx+ idx 1) d (cdr names) (cdr sizes)
+                                     (put acc nm tbl)))))))
+
+  ;; Initializes a DLRM parameter PyTree split into "sparse" (table map) and "dense" (MLP map).
+  (def init-dlrm ((cfg DlrmCfg) (key (pair i64 i64))) -> (map str (map str ten/Tensor))
+    (let* ((_ (validate-dlrm-cfg cfg))
+           (nd (dlrmcfg-num-dense-features cfg))
+           (d (dlrmcfg-embedding-dim cfg))
+           (tnames (dlrmcfg-table-names cfg))
+           (tsizes (dlrmcfg-table-sizes cfg))
+           (f-cnt (len tnames))
+           (over-in (fx+ d (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2)))
+           (sparse-m (init-sparse-tables-loop (ph/rng-split key 0) 0 d tnames tsizes (map)))
+           (dense-m0 (init-mlp (ph/rng-split key 1) "dense_arch" nd (dlrmcfg-dense-arch-layers cfg) (map)))
+           (dense-m (init-mlp (ph/rng-split key 2) "over_arch" over-in (dlrmcfg-over-arch-layers cfg) dense-m0)))
+      (put (put (map) "sparse" sparse-m) "dense" dense-m)))
+
+  ;; Looks up and stacks sparse table embeddings into shape (B, F, D) in canonical table order.
+  (def- dlrm-sparse-stack-loop ((sparse-params (map str ten/Tensor)) (names (list str))
+                                (bags (map str JaggedBag)) (mode sym)
+                                (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null names)
+      (reverse acc)
+      (let* ((nm (car names))
+             (tbl (param-get sparse-params nm))
+             (bag (map-get-or bags nm nil)))
+        (if (null bag)
+          (error (cat "dlrm: missing JaggedBag input for feature: " nm))
+          (let* ((emb (embedding-bag-fwd tbl bag mode))
+                 (emb3 (ten/t-unsqueeze emb 1)))
+            (dlrm-sparse-stack-loop sparse-params (cdr names) bags mode (cons emb3 acc)))))))
+
+  ;; Evaluates DLRM pairwise dot-product InteractionArch: cat(dense, triu(bmm([dense; sparse], [dense; sparse]^T))).
+  (def dlrm-interaction-fwd ((dense-emb ten/Tensor) (sparse-embs ten/Tensor)
+                             (triu-idx ten/Tensor)) -> ten/Tensor
+    (let* ((dsh (ten/tensor-shape dense-emb))
+           (ssh (ten/tensor-shape sparse-embs))
+           (b (nth-i64 dsh 0))
+           (f-cnt (nth-i64 ssh 1))
+           (m (fx+ f-cnt 1))
+           (combined (ops/t-concat (list (ten/t-unsqueeze dense-emb 1) sparse-embs) 1))
+           (dots (ops/t-bmm combined (ten/t-transpose combined 1 2)))
+           (dots-2d (ten/t-reshape (ten/t-contiguous dots) (list b (fx* m m))))
+           (dots-t (ten/t-contiguous (ten/t-transpose dots-2d 0 1)))
+           (triu-t (ops/t-embedding dots-t triu-idx))
+           (triu-flat (ten/t-contiguous (ten/t-transpose triu-t 0 1))))
+      (ops/t-concat (list dense-emb triu-flat) 1)))
+
+  ;; Evaluates DLRM forward returning logits of shape (B, out_dim) using a caller-provided triu-idx tensor.
+  (def dlrm-forward-with-triu ((cfg DlrmCfg) (params (map str (map str ten/Tensor)))
+                               (dense-x ten/Tensor) (bags (map str JaggedBag))
+                               (triu-idx ten/Tensor)) -> ten/Tensor
+    (let* ((sparse-p (map-get-or params "sparse" nil))
+           (dense-p (map-get-or params "dense" nil)))
+      (if (or (null sparse-p) (null dense-p))
+        (error "dlrm-forward: params must contain \"sparse\" and \"dense\" sub-maps")
+        (let* ((n-dense-layers (len (dlrmcfg-dense-arch-layers cfg)))
+               (n-over-layers (len (dlrmcfg-over-arch-layers cfg)))
+               (dense-emb (mlp-fwd dense-p "dense_arch" n-dense-layers 'relu t dense-x))
+               (sparse-list (dlrm-sparse-stack-loop sparse-p (dlrmcfg-table-names cfg)
+                                                    bags (dlrmcfg-pooling-mode cfg) '()))
+               (sparse-embs (ops/t-concat sparse-list 1))
+               (inter (dlrm-interaction-fwd dense-emb sparse-embs triu-idx)))
+          (mlp-fwd dense-p "over_arch" n-over-layers 'relu nil inter)))))
+
+  ;; Evaluates DLRM forward returning logits of shape (B, out_dim).
+  (def dlrm-forward ((cfg DlrmCfg) (params (map str (map str ten/Tensor)))
+                     (dense-x ten/Tensor) (bags (map str JaggedBag))) -> ten/Tensor
+    (dlrm-forward-with-triu cfg params dense-x bags
+                            (dlrm-triu-indices (len (dlrmcfg-table-names cfg)))))
+
+  ;; Evaluates DLRM BCEWithLogits training loss (optional sample weights).
+  (def dlrm-loss ((cfg DlrmCfg) (params (map str (map str ten/Tensor)))
+                  (dense-x ten/Tensor) (bags (map str JaggedBag))
+                  (labels ten/Tensor) (weights-opt (? ten/Tensor))
+                  (triu-idx-opt (? ten/Tensor))) -> ten/Tensor
+    (let* ((triu-idx (if (null triu-idx-opt)
+                       (dlrm-triu-indices (len (dlrmcfg-table-names cfg)))
+                       triu-idx-opt))
+           (logits (dlrm-forward-with-triu cfg params dense-x bags triu-idx)))
+      (bce-with-logits logits labels weights-opt 'mean)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Two-Tower Early-Stage Ranker (ESR)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes a Two-Tower ESR parameter PyTree split into "sparse" and "dense".
+  (def init-esr ((cfg EsrCfg) (key (pair i64 i64))) -> (map str (map str ten/Tensor))
+    (let* ((d (esrcfg-embedding-dim cfg))
+           (out-d (esrcfg-tower-out-dim cfg))
+           (u-names (esrcfg-user-table-names cfg))
+           (i-names (esrcfg-item-table-names cfg))
+           (u-sizes (esrcfg-user-table-sizes cfg))
+           (i-sizes (esrcfg-item-table-sizes cfg))
+           (u-in (fx+ (esrcfg-user-dense-dim cfg) (fx* (len u-names) d)))
+           (i-in (fx+ (esrcfg-item-dense-dim cfg) (fx* (len i-names) d)))
+           (u-mlp (esrcfg-user-mlp-layers cfg))
+           (i-mlp (esrcfg-item-mlp-layers cfg))
+           (sp0 (init-sparse-tables-loop (ph/rng-split key 0) 0 d u-names u-sizes (map)))
+           (sp1 (init-sparse-tables-loop (ph/rng-split key 1) 0 d i-names i-sizes sp0))
+           (dn0 (init-mlp (ph/rng-split key 2) "user_mlp" u-in u-mlp (map)))
+           (dn1 (init-mlp (ph/rng-split key 3) "user_proj" (last-i64 u-mlp) (list out-d) dn0))
+           (dn2 (init-mlp (ph/rng-split key 4) "item_mlp" i-in i-mlp dn1))
+           (dn3 (init-mlp (ph/rng-split key 5) "item_proj" (last-i64 i-mlp) (list out-d) dn2))
+           (log-scale (ten/tensor-from-f32-list '(1) (list (mp/log (esrcfg-logit-scale-init cfg))))))
+      (->> (ten/tensor-zeros '(1) 'f32)
+        (put (put dn3 "log_logit_scale" log-scale) "bias")
+        (put (put (map) "sparse" sp1) "dense"))))
+
+  ;; Looks up and collects flat (B, D) pooled embeddings for a tower's sparse feature list.
+  (def- esr-tower-sparse-loop ((sparse-params (map str ten/Tensor)) (names (list str))
+                               (bags (map str JaggedBag)) (mode sym)
+                               (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null names)
+      (reverse acc)
+      (let* ((nm (car names))
+             (tbl (param-get sparse-params nm))
+             (bag (map-get-or bags nm nil)))
+        (if (null bag)
+          (error (cat "esr-forward: missing JaggedBag input for feature: " nm))
+          (esr-tower-sparse-loop sparse-params (cdr names) bags mode
+                                 (cons (embedding-bag-fwd tbl bag mode) acc))))))
+
+  ;; Evaluates Two-Tower ESR forward returning per-row temperature-scaled cosine logits of shape (B,).
+  (def esr-forward ((cfg EsrCfg) (params (map str (map str ten/Tensor)))
+                    (user-dense ten/Tensor) (item-dense ten/Tensor)
+                    (bags (map str JaggedBag))) -> ten/Tensor
+    (let* ((sparse-p (map-get-or params "sparse" nil))
+           (dense-p (map-get-or params "dense" nil)))
+      (if (or (null sparse-p) (null dense-p))
+        (error "esr-forward: params must contain \"sparse\" and \"dense\" sub-maps")
+        (let* ((pmode (esrcfg-pooling-mode cfg))
+               (u-sp (esr-tower-sparse-loop sparse-p (esrcfg-user-table-names cfg) bags pmode '()))
+               (i-sp (esr-tower-sparse-loop sparse-p (esrcfg-item-table-names cfg) bags pmode '()))
+               (u-in (ops/t-concat (cons user-dense u-sp) 1))
+               (i-in (ops/t-concat (cons item-dense i-sp) 1))
+               (u-h (mlp-fwd dense-p "user_mlp" (len (esrcfg-user-mlp-layers cfg)) 'relu t u-in))
+               (u-emb (l2-normalize (mlp-fwd dense-p "user_proj" 1 'none nil u-h) 1e-12))
+               (i-h (mlp-fwd dense-p "item_mlp" (len (esrcfg-item-mlp-layers cfg)) 'relu t i-in))
+               (i-emb (l2-normalize (mlp-fwd dense-p "item_proj" 1 'none nil i-h) 1e-12))
+               (cos-sim (ops/t-sum (ops/t-mul u-emb i-emb) 1 nil))
+               (scale (ops/t-exp (param-get dense-p "log_logit_scale")))
+               (bias (param-get dense-p "bias")))
+          (ops/t-add (ops/t-mul scale cos-sim) bias)))))
+
+  ;; Evaluates Two-Tower ESR BCEWithLogits training loss.
+  (def esr-loss ((cfg EsrCfg) (params (map str (map str ten/Tensor)))
+                 (user-dense ten/Tensor) (item-dense ten/Tensor)
+                 (bags (map str JaggedBag)) (labels ten/Tensor)
+                 (weights-opt (? ten/Tensor))) -> ten/Tensor
+    (bce-with-logits (esr-forward cfg params user-dense item-dense bags)
+                     labels weights-opt 'mean))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Flat safetensors <-> 2-level sparse/dense PyTree helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Inserts all entries from sub-map into flat map acc with string prefix.
+  (def- flatten-sub-loop ((prefix str) (sub (map str ten/Tensor))
+                          (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (flatten-sub-loop prefix sub (cdr ks)
+                          (put acc (cat prefix k) (get sub k))))))
+
+  ;; Flattens a 2-level {"sparse": {...}, "dense": {...}} PyTree into flat "sparse.*" / "dense.*" keys for safetensors.
+  (def flatten-param-tree ((params (map str (map str ten/Tensor)))) -> (map str ten/Tensor)
+    (let* ((sp (map-get-or params "sparse" (map)))
+           (dn (map-get-or params "dense" (map)))
+           (m1 (flatten-sub-loop "sparse." sp (map-keys sp) (map))))
+      (flatten-sub-loop "dense." dn (map-keys dn) m1)))
+
+  ;; Splits flat "sparse.*" and "dense.*" keys back into a 2-level {"sparse": {...}, "dense": {...}} PyTree.
+  (def- unflatten-loop ((flat (map str ten/Tensor)) (ks (list str))
+                        (sp (map str ten/Tensor)) (dn (map str ten/Tensor))) -> (map str (map str ten/Tensor))
+    (if (null ks)
+      (put (put (map) "sparse" sp) "dense" dn)
+      (let* ((k (car ks))
+             (v (get flat k))
+             (n (len k)))
+        (cond
+          ((and (fx> n 7) (equal (sub k 0 7) "sparse."))
+           (unflatten-loop flat (cdr ks) (put sp (sub k 7 n) v) dn))
+          ((and (fx> n 6) (equal (sub k 0 6) "dense."))
+           (unflatten-loop flat (cdr ks) sp (put dn (sub k 6 n) v)))
+          (t
+           (error (cat "unflatten-param-tree: unexpected key prefix: " k)))))))
+
+  ;; Reconstructs a 2-level {"sparse": {...}, "dense": {...}} PyTree from a flat safetensors map.
+  (def unflatten-param-tree ((flat (map str ten/Tensor))) -> (map str (map str ten/Tensor))
+    (unflatten-loop flat (map-keys flat) (map) (map)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Verified Alien-S-GPU kernel AST: Fused CSR EmbeddingBag SUM pooling
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the quoted Alien-S-GPU AST for fused f32 CSR EmbeddingBag SUM pooling (1 block per bag).
+  (def kernel-embedding-bag-sum-f32 () -> any
+    '(def-kernel embedding-bag-sum-f32
+       ((table (slice f32 global))
+        (values (slice i32 global))
+        (offsets (slice i32 global))
+        (out (slice f32 global mut))
+        (num-bags i32)
+        (emb-dim i32)
+        (vocab-size i32))
+       (:block (32 1 1))
+       (let ((bag i32 (bid-x)))
+         (if (< bag num-bags)
+           (let* ((bag64 i64 (cast i64 bag))
+                  (start64 i64 (cast i64 (at offsets bag64)))
+                  (end64 i64 (cast i64 (at offsets (+ bag64 (cast i64 1)))))
+                  (dim64 i64 (cast i64 emb-dim))
+                  (vocab64 i64 (cast i64 vocab-size))
+                  (stride i64 (cast i64 (bdim-x)))
+                  (out-base i64 (* bag64 dim64))
+                  (d i64 (cast i64 (tid-x)))
+                  (bad-off bool (or (< start64 (cast i64 0)) (< end64 start64))))
+             (if bad-off
+               (let ((_fault i32 (at values (cast i64 -1))))
+                 (set! d dim64))
+               (while (< d dim64)
+                 (let ((acc f32 0.0)
+                       (k64 i64 start64))
+                   (while (< k64 end64)
+                     (let ((row64 i64 (cast i64 (at values k64))))
+                       (if (or (< row64 (cast i64 0)) (>= row64 vocab64))
+                         (let ((_fault f32 (at table (cast i64 -1))))
+                           (set! acc acc))
+                         (set! acc (+ acc (at table (+ (* row64 dim64) d))))))
+                     (set! k64 (+ k64 (cast i64 1))))
+                   (put! out (+ out-base d) acc))
+                 (set! d (+ d stride))))))))))
