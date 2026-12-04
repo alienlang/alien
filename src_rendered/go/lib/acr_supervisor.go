@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 22 fns, 0 structs | 14 effectful]
-// effects: spawn=4
+// [Alien pure view (go) | 23 fns, 0 structs | 15 effectful]
+// effects: spawn=3
 package acr_supervisor
 
 // Alien semantics helpers used below
@@ -83,6 +83,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alApply(fn any, args any) any { _ = args; return fn }
 
 // module acr_supervisor
 
@@ -153,6 +154,22 @@ func exitActor(p AlPid, reason any) any {
 	return __acr_rt_exit_signal(p, reason)
 }
 
+// Gate the child until its link is installed, even if its body exits immediately.
+// local
+// !caps: (!actors !dyn)
+func supSpawnChild(fn any, args any) AlPid {
+	p := spawn(
+		func() any {
+			recv()
+			return alApply(fn, args)
+		},
+		nil,
+	)
+	link(p)
+	send(p, alSym("start"))
+	return p
+}
+
 // Spawn and link every child spec (list id fn args), returning list of (list pid id fn args).
 // local
 // !caps: (!actors !dyn)
@@ -164,8 +181,7 @@ func supSpawnAll(specs any, acc any) any {
 		cid := nth(0, sp)
 		cfn := nth(1, sp)
 		cargs := nth(2, sp)
-		cpid := spawn(cfn, cargs)
-		link(cpid)
+		cpid := supSpawnChild(cfn, cargs)
 		return supSpawnAll(alTail(specs), alCons([]any{cpid, cid, cfn, cargs}, acc))
 	}
 }
@@ -384,9 +400,8 @@ func supLoop(parent AlPid, strategy any, children any, restartTs any, maxRestart
 			} else {
 				cfn := nth(2, entry)
 				cargs := nth(3, entry)
-				newPid := spawn(cfn, cargs)
+				newPid := supSpawnChild(cfn, cargs)
 				nextChildren := supReplaceChild(children, deadPid, newPid, nil)
-				link(newPid)
 				send(parent, []any{alSym("child-restarted"), cid, deadPid, newPid, recentCount})
 				return supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds)
 			}

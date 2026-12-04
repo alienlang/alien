@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 47 fns, 0 structs | 0 effectful]
 
 /// Return the byte size of the 16-byte-aligned AArch64 saved context frame (160 bytes).
 pub fn xa_acr_a64_frame_bytes() -> Val {
@@ -185,25 +185,20 @@ pub fn xa_acr_a64_tramp_exit_code() -> Val {
     124
 }
 
-/// Emit forward AArch64 assembler IR for rt_acr_a64_ctx_switch / rt_acr_ctx_switch
-/// (x0=out_sp_ptr, x1=in_sp, x2=in_tc). Validates all preconditions before mutating sp or x28,
-/// saves AAPCS64+Alien callee-saved GPRs (x19..x27, x29, x30) and FP regs (d8..d15), switches TC
-/// in one instruction (`mov x28, x2`, plus `msr tpidr_el0, x28`) with zero syscalls, swaps sp,
-/// restores incoming registers, and returns.
+/// Emit a syscall-free switch preserving AAPCS64/Alien callee-saves and updating both x28 and TPIDR_EL0.
+/// Validate before touching either stack or TC; restore d8..d15 with paired loads.
 pub fn xa_acr_a64_switch_ir() -> Val {
     vec![
         vec![sym("lbl"), "rt_acr_a64_ctx_switch"],
         vec![sym("lbl"), "rt_acr_ctx_switch"],
         vec![sym("cbz"), 0, "rt_acr_a64_ctx_switch.fail"],
-        vec![sym("tst-bm"), 0, 0, 2],
-        vec![sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
         vec![sym("cbz"), 1, "rt_acr_a64_ctx_switch.fail"],
-        vec![sym("tst-bm"), 1, 0, 3],
-        vec![sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
         vec![sym("cbz"), 2, "rt_acr_a64_ctx_switch.fail"],
-        vec![sym("tst-bm"), 2, 0, 2],
+        vec![sym("orr-r"), 9, 0, 2],
+        vec![sym("tst-bm"), 9, 0, 2],
         vec![sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
         vec![sym("mov-rr"), 9, 31],
+        vec![sym("orr-r"), 9, 9, 1],
         vec![sym("tst-bm"), 9, 0, 3],
         vec![sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
         vec![sym("stp-pre"), 29, 30, 31, -20],
@@ -211,29 +206,20 @@ pub fn xa_acr_a64_switch_ir() -> Val {
         vec![sym("stp-off"), 21, 22, 31, 4],
         vec![sym("stp-off"), 23, 24, 31, 6],
         vec![sym("stp-off"), 25, 26, 31, 8],
-        vec![sym("str-x"), 27, 31, 80],
-        vec![sym("str-x"), 31, 31, 88],
-        vec![sym("str-d"), 8, 31, 96],
-        vec![sym("str-d"), 9, 31, 104],
-        vec![sym("str-d"), 10, 31, 112],
-        vec![sym("str-d"), 11, 31, 120],
-        vec![sym("str-d"), 12, 31, 128],
-        vec![sym("str-d"), 13, 31, 136],
-        vec![sym("str-d"), 14, 31, 144],
-        vec![sym("str-d"), 15, 31, 152],
+        vec![sym("stp-off"), 27, 31, 31, 10],
+        vec![sym("stp-d-off"), 8, 9, 31, 12],
+        vec![sym("stp-d-off"), 10, 11, 31, 14],
+        vec![sym("stp-d-off"), 12, 13, 31, 16],
+        vec![sym("stp-d-off"), 14, 15, 31, 18],
         vec![sym("mov-rr"), 9, 31],
         vec![sym("str-x"), 9, 0, 0],
         vec![sym("mov-rr"), 28, 2],
         vec![sym("msr-tpidr"), 28],
         vec![sym("mov-rr"), 31, 1],
-        vec![sym("ldr-d"), 8, 31, 96],
-        vec![sym("ldr-d"), 9, 31, 104],
-        vec![sym("ldr-d"), 10, 31, 112],
-        vec![sym("ldr-d"), 11, 31, 120],
-        vec![sym("ldr-d"), 12, 31, 128],
-        vec![sym("ldr-d"), 13, 31, 136],
-        vec![sym("ldr-d"), 14, 31, 144],
-        vec![sym("ldr-d"), 15, 31, 152],
+        vec![sym("ldp-d-off"), 8, 9, 31, 12],
+        vec![sym("ldp-d-off"), 10, 11, 31, 14],
+        vec![sym("ldp-d-off"), 12, 13, 31, 16],
+        vec![sym("ldp-d-off"), 14, 15, 31, 18],
         vec![sym("ldr-x"), 27, 31, 80],
         vec![sym("ldp-off"), 25, 26, 31, 8],
         vec![sym("ldp-off"), 23, 24, 31, 6],
@@ -385,8 +371,43 @@ pub fn xa_acr_a64_dio_asm_ir() -> Val {
     ]
 }
 
-/// Combine all AArch64 ACR runtime handwritten ASM stubs (context switch, trampoline,
-/// runtime init_frame, preemption poll, madvise, and dirty-IO epoll/eventfd2 syscalls).
+/// Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
+// local
+fn xa_acr_a64_desc_release_ir() -> Val {
+    vec![
+        vec![sym("lbl"), "rt_acr_desc_release"],
+        vec![sym("add-i"), 9, 0, 208],
+        vec![sym("lbl"), "rt_acr_desc_release.retry"],
+        vec![sym("ldaxr-x"), 10, 9],
+        vec![sym("sub-i"), 10, 10, 1],
+        vec![sym("stlxr-x"), 11, 10, 9],
+        vec![sym("cbnz"), 11, "rt_acr_desc_release.retry"],
+        vec![sym("cbnz"), 10, "rt_acr_desc_release.done"],
+        vec![sym("b"), "rt_acr_desc_recycle"],
+        vec![sym("lbl"), "rt_acr_desc_release.done"],
+        vec![sym("ret")]
+    ]
+}
+
+/// Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse.
+// local
+fn xa_acr_a64_clear_ir() -> Val {
+    vec![
+        vec![sym("lbl"), "rt_acr_clear_desc"],
+        vec![sym("movz"), 1, 14, 0],
+        vec![sym("b"), "rt_acr_clear_zero"],
+        vec![sym("lbl"), "rt_acr_clear_tc"],
+        vec![sym("movz"), 1, 8192, 0],
+        vec![sym("lbl"), "rt_acr_clear_zero"],
+        vec![sym("stp-off"), 31, 31, 0, 0],
+        vec![sym("add-i"), 0, 0, 16],
+        vec![sym("subs-i"), 1, 1, 1],
+        vec![sym("bcond"), "ne", "rt_acr_clear_zero"],
+        vec![sym("ret")]
+    ]
+}
+
+/// Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
 pub fn xa_acr_a64_switch_runtime_ir() -> Val {
     xa_append_fast(
         xa_acr_a64_switch_ir(),
@@ -396,7 +417,13 @@ pub fn xa_acr_a64_switch_runtime_ir() -> Val {
                 xa_acr_a64_rt_init_frame_ir(),
                 xa_append_fast(
                     xa_acr_a64_poll_ir(),
-                    xa_append_fast(xa_acr_a64_madvise_ir(), xa_acr_a64_dio_asm_ir())
+                    xa_append_fast(
+                        xa_acr_a64_desc_release_ir(),
+                        xa_append_fast(
+                            xa_acr_a64_clear_ir(),
+                            xa_append_fast(xa_acr_a64_madvise_ir(), xa_acr_a64_dio_asm_ir())
+                        )
+                    )
                 )
             )
         )

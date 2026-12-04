@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 47 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -190,26 +190,21 @@ function xaAcrA64TrampExitCode() {
 }
 
 /**
- * Emit forward AArch64 assembler IR for rt_acr_a64_ctx_switch / rt_acr_ctx_switch
- * (x0=out_sp_ptr, x1=in_sp, x2=in_tc). Validates all preconditions before mutating sp or x28,
- * saves AAPCS64+Alien callee-saved GPRs (x19..x27, x29, x30) and FP regs (d8..d15), switches TC
- * in one instruction (`mov x28, x2`, plus `msr tpidr_el0, x28`) with zero syscalls, swaps sp,
- * restores incoming registers, and returns.
+ * Emit a syscall-free switch preserving AAPCS64/Alien callee-saves and updating both x28 and TPIDR_EL0.
+ * Validate before touching either stack or TC; restore d8..d15 with paired loads.
  */
 function xaAcrA64SwitchIr() {
   return [
     [sym("lbl"), "rt_acr_a64_ctx_switch"],
     [sym("lbl"), "rt_acr_ctx_switch"],
     [sym("cbz"), 0n, "rt_acr_a64_ctx_switch.fail"],
-    [sym("tst-bm"), 0n, 0n, 2n],
-    [sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
     [sym("cbz"), 1n, "rt_acr_a64_ctx_switch.fail"],
-    [sym("tst-bm"), 1n, 0n, 3n],
-    [sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
     [sym("cbz"), 2n, "rt_acr_a64_ctx_switch.fail"],
-    [sym("tst-bm"), 2n, 0n, 2n],
+    [sym("orr-r"), 9n, 0n, 2n],
+    [sym("tst-bm"), 9n, 0n, 2n],
     [sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
     [sym("mov-rr"), 9n, 31n],
+    [sym("orr-r"), 9n, 9n, 1n],
     [sym("tst-bm"), 9n, 0n, 3n],
     [sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
     [sym("stp-pre"), 29n, 30n, 31n, -20n],
@@ -217,29 +212,20 @@ function xaAcrA64SwitchIr() {
     [sym("stp-off"), 21n, 22n, 31n, 4n],
     [sym("stp-off"), 23n, 24n, 31n, 6n],
     [sym("stp-off"), 25n, 26n, 31n, 8n],
-    [sym("str-x"), 27n, 31n, 80n],
-    [sym("str-x"), 31n, 31n, 88n],
-    [sym("str-d"), 8n, 31n, 96n],
-    [sym("str-d"), 9n, 31n, 104n],
-    [sym("str-d"), 10n, 31n, 112n],
-    [sym("str-d"), 11n, 31n, 120n],
-    [sym("str-d"), 12n, 31n, 128n],
-    [sym("str-d"), 13n, 31n, 136n],
-    [sym("str-d"), 14n, 31n, 144n],
-    [sym("str-d"), 15n, 31n, 152n],
+    [sym("stp-off"), 27n, 31n, 31n, 10n],
+    [sym("stp-d-off"), 8n, 9n, 31n, 12n],
+    [sym("stp-d-off"), 10n, 11n, 31n, 14n],
+    [sym("stp-d-off"), 12n, 13n, 31n, 16n],
+    [sym("stp-d-off"), 14n, 15n, 31n, 18n],
     [sym("mov-rr"), 9n, 31n],
     [sym("str-x"), 9n, 0n, 0n],
     [sym("mov-rr"), 28n, 2n],
     [sym("msr-tpidr"), 28n],
     [sym("mov-rr"), 31n, 1n],
-    [sym("ldr-d"), 8n, 31n, 96n],
-    [sym("ldr-d"), 9n, 31n, 104n],
-    [sym("ldr-d"), 10n, 31n, 112n],
-    [sym("ldr-d"), 11n, 31n, 120n],
-    [sym("ldr-d"), 12n, 31n, 128n],
-    [sym("ldr-d"), 13n, 31n, 136n],
-    [sym("ldr-d"), 14n, 31n, 144n],
-    [sym("ldr-d"), 15n, 31n, 152n],
+    [sym("ldp-d-off"), 8n, 9n, 31n, 12n],
+    [sym("ldp-d-off"), 10n, 11n, 31n, 14n],
+    [sym("ldp-d-off"), 12n, 13n, 31n, 16n],
+    [sym("ldp-d-off"), 14n, 15n, 31n, 18n],
     [sym("ldr-x"), 27n, 31n, 80n],
     [sym("ldp-off"), 25n, 26n, 31n, 8n],
     [sym("ldp-off"), 23n, 24n, 31n, 6n],
@@ -398,10 +384,43 @@ function xaAcrA64DioAsmIr() {
   ];
 }
 
-/**
- * Combine all AArch64 ACR runtime handwritten ASM stubs (context switch, trampoline,
- * runtime init_frame, preemption poll, madvise, and dirty-IO epoll/eventfd2 syscalls).
- */
+/** Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin. */
+// local
+function xaAcrA64DescReleaseIr() {
+  return [
+    [sym("lbl"), "rt_acr_desc_release"],
+    [sym("add-i"), 9n, 0n, 208n],
+    [sym("lbl"), "rt_acr_desc_release.retry"],
+    [sym("ldaxr-x"), 10n, 9n],
+    [sym("sub-i"), 10n, 10n, 1n],
+    [sym("stlxr-x"), 11n, 10n, 9n],
+    [sym("cbnz"), 11n, "rt_acr_desc_release.retry"],
+    [sym("cbnz"), 10n, "rt_acr_desc_release.done"],
+    [sym("b"), "rt_acr_desc_recycle"],
+    [sym("lbl"), "rt_acr_desc_release.done"],
+    [sym("ret")]
+  ];
+}
+
+/** Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse. */
+// local
+function xaAcrA64ClearIr() {
+  return [
+    [sym("lbl"), "rt_acr_clear_desc"],
+    [sym("movz"), 1n, 14n, 0n],
+    [sym("b"), "rt_acr_clear_zero"],
+    [sym("lbl"), "rt_acr_clear_tc"],
+    [sym("movz"), 1n, 8192n, 0n],
+    [sym("lbl"), "rt_acr_clear_zero"],
+    [sym("stp-off"), 31n, 31n, 0n, 0n],
+    [sym("add-i"), 0n, 0n, 16n],
+    [sym("subs-i"), 1n, 1n, 1n],
+    [sym("bcond"), "ne", "rt_acr_clear_zero"],
+    [sym("ret")]
+  ];
+}
+
+/** Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend. */
 function xaAcrA64SwitchRuntimeIr() {
   return xaAppendFast(
     xaAcrA64SwitchIr(),
@@ -409,7 +428,13 @@ function xaAcrA64SwitchRuntimeIr() {
       xaAcrA64TrampolineIr(),
       xaAppendFast(
         xaAcrA64RtInitFrameIr(),
-        xaAppendFast(xaAcrA64PollIr(), xaAppendFast(xaAcrA64MadviseIr(), xaAcrA64DioAsmIr()))
+        xaAppendFast(
+          xaAcrA64PollIr(),
+          xaAppendFast(
+            xaAcrA64DescReleaseIr(),
+            xaAppendFast(xaAcrA64ClearIr(), xaAppendFast(xaAcrA64MadviseIr(), xaAcrA64DioAsmIr()))
+          )
+        )
       )
     )
   );

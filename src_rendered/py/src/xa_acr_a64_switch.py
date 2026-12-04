@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 45 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 47 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -156,25 +156,20 @@ def xa_acr_a64_fail_exit_code():
 def xa_acr_a64_tramp_exit_code():
     return 124
 
-# Emit forward AArch64 assembler IR for rt_acr_a64_ctx_switch / rt_acr_ctx_switch
-# (x0=out_sp_ptr, x1=in_sp, x2=in_tc). Validates all preconditions before mutating sp or x28,
-# saves AAPCS64+Alien callee-saved GPRs (x19..x27, x29, x30) and FP regs (d8..d15), switches TC
-# in one instruction (`mov x28, x2`, plus `msr tpidr_el0, x28`) with zero syscalls, swaps sp,
-# restores incoming registers, and returns.
+# Emit a syscall-free switch preserving AAPCS64/Alien callee-saves and updating both x28 and TPIDR_EL0.
+# Validate before touching either stack or TC; restore d8..d15 with paired loads.
 def xa_acr_a64_switch_ir():
     return [
         [sym("lbl"), "rt_acr_a64_ctx_switch"],
         [sym("lbl"), "rt_acr_ctx_switch"],
         [sym("cbz"), 0, "rt_acr_a64_ctx_switch.fail"],
-        [sym("tst-bm"), 0, 0, 2],
-        [sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
         [sym("cbz"), 1, "rt_acr_a64_ctx_switch.fail"],
-        [sym("tst-bm"), 1, 0, 3],
-        [sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
         [sym("cbz"), 2, "rt_acr_a64_ctx_switch.fail"],
-        [sym("tst-bm"), 2, 0, 2],
+        [sym("orr-r"), 9, 0, 2],
+        [sym("tst-bm"), 9, 0, 2],
         [sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
         [sym("mov-rr"), 9, 31],
+        [sym("orr-r"), 9, 9, 1],
         [sym("tst-bm"), 9, 0, 3],
         [sym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"],
         [sym("stp-pre"), 29, 30, 31, -20],
@@ -182,29 +177,20 @@ def xa_acr_a64_switch_ir():
         [sym("stp-off"), 21, 22, 31, 4],
         [sym("stp-off"), 23, 24, 31, 6],
         [sym("stp-off"), 25, 26, 31, 8],
-        [sym("str-x"), 27, 31, 80],
-        [sym("str-x"), 31, 31, 88],
-        [sym("str-d"), 8, 31, 96],
-        [sym("str-d"), 9, 31, 104],
-        [sym("str-d"), 10, 31, 112],
-        [sym("str-d"), 11, 31, 120],
-        [sym("str-d"), 12, 31, 128],
-        [sym("str-d"), 13, 31, 136],
-        [sym("str-d"), 14, 31, 144],
-        [sym("str-d"), 15, 31, 152],
+        [sym("stp-off"), 27, 31, 31, 10],
+        [sym("stp-d-off"), 8, 9, 31, 12],
+        [sym("stp-d-off"), 10, 11, 31, 14],
+        [sym("stp-d-off"), 12, 13, 31, 16],
+        [sym("stp-d-off"), 14, 15, 31, 18],
         [sym("mov-rr"), 9, 31],
         [sym("str-x"), 9, 0, 0],
         [sym("mov-rr"), 28, 2],
         [sym("msr-tpidr"), 28],
         [sym("mov-rr"), 31, 1],
-        [sym("ldr-d"), 8, 31, 96],
-        [sym("ldr-d"), 9, 31, 104],
-        [sym("ldr-d"), 10, 31, 112],
-        [sym("ldr-d"), 11, 31, 120],
-        [sym("ldr-d"), 12, 31, 128],
-        [sym("ldr-d"), 13, 31, 136],
-        [sym("ldr-d"), 14, 31, 144],
-        [sym("ldr-d"), 15, 31, 152],
+        [sym("ldp-d-off"), 8, 9, 31, 12],
+        [sym("ldp-d-off"), 10, 11, 31, 14],
+        [sym("ldp-d-off"), 12, 13, 31, 16],
+        [sym("ldp-d-off"), 14, 15, 31, 18],
         [sym("ldr-x"), 27, 31, 80],
         [sym("ldp-off"), 25, 26, 31, 8],
         [sym("ldp-off"), 23, 24, 31, 6],
@@ -344,8 +330,41 @@ def xa_acr_a64_dio_asm_ir():
         [sym("ret")]
     ]
 
-# Combine all AArch64 ACR runtime handwritten ASM stubs (context switch, trampoline,
-# runtime init_frame, preemption poll, madvise, and dirty-IO epoll/eventfd2 syscalls).
+# Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
+# local
+def xa_acr_a64_desc_release_ir():
+    return [
+        [sym("lbl"), "rt_acr_desc_release"],
+        [sym("add-i"), 9, 0, 208],
+        [sym("lbl"), "rt_acr_desc_release.retry"],
+        [sym("ldaxr-x"), 10, 9],
+        [sym("sub-i"), 10, 10, 1],
+        [sym("stlxr-x"), 11, 10, 9],
+        [sym("cbnz"), 11, "rt_acr_desc_release.retry"],
+        [sym("cbnz"), 10, "rt_acr_desc_release.done"],
+        [sym("b"), "rt_acr_desc_recycle"],
+        [sym("lbl"), "rt_acr_desc_release.done"],
+        [sym("ret")]
+    ]
+
+# Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse.
+# local
+def xa_acr_a64_clear_ir():
+    return [
+        [sym("lbl"), "rt_acr_clear_desc"],
+        [sym("movz"), 1, 14, 0],
+        [sym("b"), "rt_acr_clear_zero"],
+        [sym("lbl"), "rt_acr_clear_tc"],
+        [sym("movz"), 1, 8192, 0],
+        [sym("lbl"), "rt_acr_clear_zero"],
+        [sym("stp-off"), 31, 31, 0, 0],
+        [sym("add-i"), 0, 0, 16],
+        [sym("subs-i"), 1, 1, 1],
+        [sym("bcond"), "ne", "rt_acr_clear_zero"],
+        [sym("ret")]
+    ]
+
+# Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
 def xa_acr_a64_switch_runtime_ir():
     return xa_append_fast(
         xa_acr_a64_switch_ir(),
@@ -355,7 +374,13 @@ def xa_acr_a64_switch_runtime_ir():
                 xa_acr_a64_rt_init_frame_ir(),
                 xa_append_fast(
                     xa_acr_a64_poll_ir(),
-                    xa_append_fast(xa_acr_a64_madvise_ir(), xa_acr_a64_dio_asm_ir())
+                    xa_append_fast(
+                        xa_acr_a64_desc_release_ir(),
+                        xa_append_fast(
+                            xa_acr_a64_clear_ir(),
+                            xa_append_fast(xa_acr_a64_madvise_ir(), xa_acr_a64_dio_asm_ir())
+                        )
+                    )
                 )
             )
         )

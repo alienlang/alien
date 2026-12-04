@@ -450,7 +450,10 @@ func xaAcrReactorCoreRoutines() any {
 								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 40},
 							},
 						},
+						[]any{alSym("xadd"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 208, 1},
+						[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 56, 1},
 						[]any{alSym("call-void"), "rt_acr_wake_from_io", alSym("act")},
+						[]any{alSym("call-void"), "rt_acr_desc_release", alSym("act")},
 						[]any{alSym("set!"), alSym("cur"), alSym("nxt")},
 					},
 				},
@@ -533,7 +536,6 @@ func xaAcrReactorCoreRoutines() any {
 										alSym("progn"),
 										[]any{alSym("call-void"), "rt_acr_reactor_unlink_locked", alSym("cur")},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 48, -9},
-										[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 56, 1},
 										[]any{
 											alSym("store"),
 											alSym("i64"),
@@ -666,7 +668,6 @@ func xaAcrReactorCoreRoutines() any {
 												},
 												[]any{alSym("call-void"), "rt_acr_reactor_unlink_locked", alSym("cur")},
 												[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 48, 0},
-												[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 56, 1},
 												[]any{
 													alSym("store"),
 													alSym("i64"),
@@ -861,7 +862,6 @@ func xaAcrReactorCoreRoutines() any {
 																				alSym("progn"),
 																				[]any{alSym("call-void"), "rt_acr_reactor_unlink_locked", alSym("c2")},
 																				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("c2")}, 48, alSym("rev")},
-																				[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("c2")}, 56, 1},
 																				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("c2")}, 0, alSym("w_ready")},
 																				[]any{alSym("set!"), alSym("w_ready"), alSym("c2")},
 																			},
@@ -4446,7 +4446,8 @@ func xaAcrReactorRtDepSigs(sigs any) any {
 	__th_1 := sigs
 	__th_2 := xaSbPut("rt_acr_current_actor", []any{"i64"}, __th_1)
 	__th_3 := xaSbPut("rt_acr_park_wait_io", nil, __th_2)
-	return xaSbPut("rt_acr_wake_from_io", nil, __th_3)
+	__th_4 := xaSbPut("rt_acr_wake_from_io", nil, __th_3)
+	return xaSbPut("rt_acr_desc_release", nil, __th_4)
 }
 
 // Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,

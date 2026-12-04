@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 47 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_a64_frame_bytes/0, xa_acr_a64_init_frame_bytes/0, xa_acr_a64_saved_x29_off/0, xa_acr_a64_saved_x30_off/0, xa_acr_a64_saved_x19_off/0, xa_acr_a64_saved_x20_off/0, xa_acr_a64_saved_x21_off/0, xa_acr_a64_saved_x22_off/0, xa_acr_a64_saved_x23_off/0, xa_acr_a64_saved_x24_off/0, xa_acr_a64_saved_x25_off/0, xa_acr_a64_saved_x26_off/0, xa_acr_a64_saved_x27_off/0, xa_acr_a64_saved_pad_off/0, xa_acr_a64_saved_d8_off/0, xa_acr_a64_saved_d9_off/0, xa_acr_a64_saved_d10_off/0, xa_acr_a64_saved_d11_off/0, xa_acr_a64_saved_d12_off/0, xa_acr_a64_saved_d13_off/0, xa_acr_a64_saved_d14_off/0, xa_acr_a64_saved_d15_off/0, xa_acr_a64_tc_reg/0, xa_acr_a64_hl_reg/0, xa_acr_a64_hp_reg/0, xa_acr_a64_tc_bytes/0, xa_acr_a64_tc_hp_off/0, xa_acr_a64_tc_hl_off/0, xa_acr_a64_tc_actor_off/0, xa_acr_a64_nil_val/0, xa_acr_a64_sys_write/0, xa_acr_a64_sys_exit_group/0, xa_acr_a64_sys_munmap/0, xa_acr_a64_sys_mmap/0, xa_acr_a64_sys_mprotect/0, xa_acr_a64_fail_exit_code/0, xa_acr_a64_tramp_exit_code/0, xa_acr_a64_switch_ir/0, xa_acr_a64_trampoline_ir/0, xa_acr_a64_init_frame_ir/0, xa_acr_a64_rt_init_frame_ir/0, xa_acr_a64_poll_ir/0, xa_acr_a64_madvise_ir/0, xa_acr_a64_dio_asm_ir/0, xa_acr_a64_switch_runtime_ir/0]).
 
@@ -150,25 +150,20 @@ xa_acr_a64_fail_exit_code() ->
 xa_acr_a64_tramp_exit_code() ->
     124.
 
-%% Emit forward AArch64 assembler IR for rt_acr_a64_ctx_switch / rt_acr_ctx_switch
-%% (x0=out_sp_ptr, x1=in_sp, x2=in_tc). Validates all preconditions before mutating sp or x28,
-%% saves AAPCS64+Alien callee-saved GPRs (x19..x27, x29, x30) and FP regs (d8..d15), switches TC
-%% in one instruction (`mov x28, x2`, plus `msr tpidr_el0, x28`) with zero syscalls, swaps sp,
-%% restores incoming registers, and returns.
+%% Emit a syscall-free switch preserving AAPCS64/Alien callee-saves and updating both x28 and TPIDR_EL0.
+%% Validate before touching either stack or TC; restore d8..d15 with paired loads.
 xa_acr_a64_switch_ir() ->
     [
         [lbl, "rt_acr_a64_ctx_switch"],
         [lbl, "rt_acr_ctx_switch"],
         [cbz, 0, "rt_acr_a64_ctx_switch.fail"],
-        ['tst-bm', 0, 0, 2],
-        [bcond, "ne", "rt_acr_a64_ctx_switch.fail"],
         [cbz, 1, "rt_acr_a64_ctx_switch.fail"],
-        ['tst-bm', 1, 0, 3],
-        [bcond, "ne", "rt_acr_a64_ctx_switch.fail"],
         [cbz, 2, "rt_acr_a64_ctx_switch.fail"],
-        ['tst-bm', 2, 0, 2],
+        ['orr-r', 9, 0, 2],
+        ['tst-bm', 9, 0, 2],
         [bcond, "ne", "rt_acr_a64_ctx_switch.fail"],
         ['mov-rr', 9, 31],
+        ['orr-r', 9, 9, 1],
         ['tst-bm', 9, 0, 3],
         [bcond, "ne", "rt_acr_a64_ctx_switch.fail"],
         ['stp-pre', 29, 30, 31, -20],
@@ -176,29 +171,20 @@ xa_acr_a64_switch_ir() ->
         ['stp-off', 21, 22, 31, 4],
         ['stp-off', 23, 24, 31, 6],
         ['stp-off', 25, 26, 31, 8],
-        ['str-x', 27, 31, 80],
-        ['str-x', 31, 31, 88],
-        ['str-d', 8, 31, 96],
-        ['str-d', 9, 31, 104],
-        ['str-d', 10, 31, 112],
-        ['str-d', 11, 31, 120],
-        ['str-d', 12, 31, 128],
-        ['str-d', 13, 31, 136],
-        ['str-d', 14, 31, 144],
-        ['str-d', 15, 31, 152],
+        ['stp-off', 27, 31, 31, 10],
+        ['stp-d-off', 8, 9, 31, 12],
+        ['stp-d-off', 10, 11, 31, 14],
+        ['stp-d-off', 12, 13, 31, 16],
+        ['stp-d-off', 14, 15, 31, 18],
         ['mov-rr', 9, 31],
         ['str-x', 9, 0, 0],
         ['mov-rr', 28, 2],
         ['msr-tpidr', 28],
         ['mov-rr', 31, 1],
-        ['ldr-d', 8, 31, 96],
-        ['ldr-d', 9, 31, 104],
-        ['ldr-d', 10, 31, 112],
-        ['ldr-d', 11, 31, 120],
-        ['ldr-d', 12, 31, 128],
-        ['ldr-d', 13, 31, 136],
-        ['ldr-d', 14, 31, 144],
-        ['ldr-d', 15, 31, 152],
+        ['ldp-d-off', 8, 9, 31, 12],
+        ['ldp-d-off', 10, 11, 31, 14],
+        ['ldp-d-off', 12, 13, 31, 16],
+        ['ldp-d-off', 14, 15, 31, 18],
         ['ldr-x', 27, 31, 80],
         ['ldp-off', 25, 26, 31, 8],
         ['ldp-off', 23, 24, 31, 6],
@@ -338,8 +324,41 @@ xa_acr_a64_dio_asm_ir() ->
         [ret]
     ].
 
-%% Combine all AArch64 ACR runtime handwritten ASM stubs (context switch, trampoline,
-%% runtime init_frame, preemption poll, madvise, and dirty-IO epoll/eventfd2 syscalls).
+%% Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
+% local
+xa_acr_a64_desc_release_ir() ->
+    [
+        [lbl, "rt_acr_desc_release"],
+        ['add-i', 9, 0, 208],
+        [lbl, "rt_acr_desc_release.retry"],
+        ['ldaxr-x', 10, 9],
+        ['sub-i', 10, 10, 1],
+        ['stlxr-x', 11, 10, 9],
+        [cbnz, 11, "rt_acr_desc_release.retry"],
+        [cbnz, 10, "rt_acr_desc_release.done"],
+        [b, "rt_acr_desc_recycle"],
+        [lbl, "rt_acr_desc_release.done"],
+        [ret]
+    ].
+
+%% Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse.
+% local
+xa_acr_a64_clear_ir() ->
+    [
+        [lbl, "rt_acr_clear_desc"],
+        [movz, 1, 14, 0],
+        [b, "rt_acr_clear_zero"],
+        [lbl, "rt_acr_clear_tc"],
+        [movz, 1, 8192, 0],
+        [lbl, "rt_acr_clear_zero"],
+        ['stp-off', 31, 31, 0, 0],
+        ['add-i', 0, 0, 16],
+        ['subs-i', 1, 1, 1],
+        [bcond, "ne", "rt_acr_clear_zero"],
+        [ret]
+    ].
+
+%% Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
 xa_acr_a64_switch_runtime_ir() ->
     xa_append_fast(
         xa_acr_a64_switch_ir(),
@@ -349,7 +368,13 @@ xa_acr_a64_switch_runtime_ir() ->
                 xa_acr_a64_rt_init_frame_ir(),
                 xa_append_fast(
                     xa_acr_a64_poll_ir(),
-                    xa_append_fast(xa_acr_a64_madvise_ir(), xa_acr_a64_dio_asm_ir())
+                    xa_append_fast(
+                        xa_acr_a64_desc_release_ir(),
+                        xa_append_fast(
+                            xa_acr_a64_clear_ir(),
+                            xa_append_fast(xa_acr_a64_madvise_ir(), xa_acr_a64_dio_asm_ir())
+                        )
+                    )
                 )
             )
         )
