@@ -41,7 +41,7 @@
 ;; Tests whether an AIR result pair represents an error (car is nil).
 (def xa-air-err-p ((res xa-air-res)) -> bool (null (car res)))
 
-;; Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+;; Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 16 elements build the
 ;; vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
 (def xa-air-list-to-vec ((xs list)) -> vec
   (if (null xs)
@@ -70,7 +70,48 @@
                                  (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5) (car t6)))
                                 ((null (cdr t7))
                                  (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5) (car t6) (car t7)))
-                                (t (apply vec xs))))))))))))))))))
+                                (t (xa-air-list-to-vec-long xs (cdr t7)))))))))))))))))))
+
+;; xa-air-list-to-vec for a list of more than 8 elements (`t8`: the cell of its ninth): one direct `vec` call up to 16
+;; elements, `apply` beyond.
+(def xa-air-list-to-vec-long ((xs list) t8) -> vec
+  (let* ((c1 (cdr xs))
+         (c2 (cdr c1))
+         (c3 (cdr c2))
+         (c4 (cdr c3))
+         (c5 (cdr c4))
+         (c6 (cdr c5))
+         (c7 (cdr c6))
+         (t9 (cdr t8)))
+    (if (null t9)
+      (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8))
+      (let ((t10 (cdr t9)))
+        (if (null t10)
+          (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8) (car t9))
+          (let ((t11 (cdr t10)))
+            (if (null t11)
+              (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8) (car t9) (car t10))
+              (let ((t12 (cdr t11)))
+                (if (null t12)
+                  (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8) (car t9)
+                       (car t10) (car t11))
+                  (let ((t13 (cdr t12)))
+                    (if (null t13)
+                      (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8) (car t9)
+                           (car t10) (car t11) (car t12))
+                      (let ((t14 (cdr t13)))
+                        (if (null t14)
+                          (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8) (car t9)
+                               (car t10) (car t11) (car t12) (car t13))
+                          (let ((t15 (cdr t14)))
+                            (cond
+                              ((null t15)
+                               (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8)
+                                    (car t9) (car t10) (car t11) (car t12) (car t13) (car t14)))
+                              ((null (cdr t15))
+                               (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8)
+                                    (car t9) (car t10) (car t11) (car t12) (car t13) (car t14) (car t15)))
+                              (t (apply vec xs)))))))))))))))))
 
 ;; Tail-recursively maps a unary function over a list into an accumulator, preserving order.
 (def (xa-air-map-list-loop a b) ((f (xa-air-mapper a b)) (xs (list a)) (acc (list b))) -> (list b)
@@ -2790,6 +2831,11 @@
       ((not (fx= n1 n2)) nil)
       ((fx= n1 0) t)
       (t (xa-air-v-set-subset-loop (map-keys m1) m1 m2)))))
+
+;; True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
+;; `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
+(def xa-air-v-set-grew-p (old new)
+  (not (fx= (if (null old) 0 (map-len old)) (if (null new) 0 (map-len new)))))
 
 ;; Pushes a block ID onto a dataflow worklist if not already queued, updating the membership map.
 (def xa-air-v-wl-push (b wl in-wl)
@@ -5940,7 +5986,7 @@
            (new-k (if (null seen-p) edge-k (xa-air-v-set-union (cdr old-kh) edge-k ordered-vars)))
            (changed (or (null seen-p)
                         (not (xa-air-v-arena-vals-eq-p (cdr old-ah) new-a ordered-vars))
-                        (not (xa-air-v-set-eq-p (cdr old-kh) new-k ordered-vars))))
+                        (xa-air-v-set-grew-p (cdr old-kh) new-k)))
            (wp (if changed (xa-air-v-wl-push tb wl in-wl) (cons wl in-wl))))
       (xa-air-v-prop-arena-edges (cdr edges) aout kout blocks rstack-m
         (xa-sb-put tb new-a ain-m)
@@ -6539,8 +6585,8 @@
            (new-d (if (null seen-p) edge-d (xa-air-v-set-union (cdr old-dh) edge-d ordered-vars)))
            (new-p (if (null seen-p) edge-p (xa-air-v-set-union (cdr old-ph) edge-p ordered-vars)))
            (changed (or (null seen-p)
-                        (not (xa-air-v-set-eq-p (cdr old-dh) new-d ordered-vars))
-                        (not (xa-air-v-set-eq-p (cdr old-ph) new-p ordered-vars))))
+                        (xa-air-v-set-grew-p (cdr old-dh) new-d)
+                        (xa-air-v-set-grew-p (cdr old-ph) new-p)))
            (wp (if changed (xa-air-v-wl-push tb wl in-wl) (cons wl in-wl))))
       (xa-air-v-p1-prop-edges (cdr edges) dout pout blocks
         (xa-sb-put tb new-d din-m)
@@ -7331,7 +7377,7 @@
            (edge-c (xa-air-v-consume-edge-params arg-ops tparams cout valtbl blocks cclean))
            (old-h (xa-sb-get tb cin-m))
            (new-c (if (null old-h) edge-c (xa-air-v-set-union (cdr old-h) edge-c ordered-vars)))
-           (changed (or (null old-h) (not (xa-air-v-set-eq-p (cdr old-h) new-c ordered-vars))))
+           (changed (or (null old-h) (xa-air-v-set-grew-p (cdr old-h) new-c)))
            (wp (if changed (xa-air-v-wl-push tb wl in-wl) (cons wl in-wl))))
       (xa-air-v-consume-prop (cdr edges) cout blocks
         (xa-sb-put tb new-c cin-m) (car wp) (cdr wp) valtbl ordered-vars))))
