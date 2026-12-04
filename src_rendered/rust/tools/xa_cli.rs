@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 438 fns, 0 structs | 168 effectful]
+// [Alien pure view (rust) | 444 fns, 0 structs | 168 effectful]
 // effects: sys-exec=58, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -619,7 +619,9 @@ pub fn xac_classify_err(msg: String) -> String {
         "security_error"
     } else if al_truthy(xac_str_contains_p(msg, "Module error")) {
         "module_error"
-    } else if al_truthy(xac_str_contains_p(msg, "Type error")) {
+    } else if (al_truthy(xac_str_contains_p(msg, "Type error")) ||
+        al_truthy(xac_str_contains_p(msg, "Strict type error")) ||
+        al_truthy(xac_str_contains_p(msg, "type error"))) {
         "type_error"
     } else if al_truthy(xac_str_contains_p(msg, "Capability error")) {
         "capability_error"
@@ -6435,7 +6437,13 @@ pub fn xac_known_prim_type_p(sym_2: Val) -> bool {
                                                                                                         (s == "val") ||
                                                                                                         (
                                                                                                             (s == "list") ||
-                                                                                                            ((s == "pair") || ((s == "fn") || ((s == "function") || ((s == "values") || (s == "struct")))))
+                                                                                                            (
+                                                                                                                (s == "pair") ||
+                                                                                                                (
+                                                                                                                    (s == "fn") ||
+                                                                                                                    ((s == "function") || ((s == "values") || ((s == "struct") || (s == "future"))))
+                                                                                                                )
+                                                                                                            )
                                                                                                         )
                                                                                                     )
                                                                                                 )
@@ -6666,6 +6674,72 @@ pub fn xac_type_expr_list_p(xs: Val, tmap: XacStrIntMap) -> bool {
     }
 }
 
+/// Check whether an AST node is a syntactically valid `!cap` or `!e` effect symbol inside a 3-arg `fn` type.
+pub fn xac_fn_eff_sym_p(x: Val, allow_pure: bool) -> bool {
+    if (!symbolp(x)) {
+        None
+    } else {
+        let raw = x.to_string();
+        if (raw.len() > 1) {
+            if (al_at(raw, 0) == 33) {
+                if (bytes_find_byte(raw, 0, 47) < 0) {
+                    {
+                        let low = string_downcase((&raw[1..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                        if al_truthy((if al_truthy(allow_pure) { allow_pure } else { (!(low == "pure")) })) {
+                            if (low == "pure") {
+                                true
+                            } else {
+                                al_or(
+                                    xac_valid_cap_name_p(low),
+                                    || (!((low == "vec") ||
+                                        (low == "map") ||
+                                        (low == "i64-vec") ||
+                                        (low == "f64-vec") ||
+                                        (low == "f32-vec") ||
+                                        (low == "i32-vec") ||
+                                        (low == "u8-vec")))
+                                )
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Check whether a non-empty proper list contains only valid `!cap`/`!e` effect symbols (excluding `!pure`).
+pub fn xac_fn_eff_list_p(xs: Val) -> bool {
+    if (xs.is_none() || (!pairp(xs))) {
+        None
+    } else if tail(xs).is_none() {
+        xac_fn_eff_sym_p(head(xs), None)
+    } else {
+        (if al_truthy(xac_fn_eff_sym_p(head(xs), None)) { xac_fn_eff_list_p(tail(xs)) } else { None })
+    }
+}
+
+/// Check whether the 3rd argument of `(fn (A ...) R eff)` is a valid effect annotation (`()`, `!pure`, `!cap`/`!e`, or list).
+pub fn xac_fn_eff_syntax_p(eff: Val) -> bool {
+    if eff.is_none() {
+        true
+    } else if symbolp(eff) {
+        xac_fn_eff_sym_p(eff, true)
+    } else if pairp(eff) {
+        xac_fn_eff_list_p(eff)
+    } else {
+        None
+    }
+}
+
 /// Validate whether an AST form is a recognized primitive, compound, or declared user type expression.
 pub fn xac_type_expr_p(expr: Val, tmap: XacStrIntMap) -> bool {
     if symbolp(expr) {
@@ -6678,18 +6752,25 @@ pub fn xac_type_expr_p(expr: Val, tmap: XacStrIntMap) -> bool {
         (!(al_eq(head(expr), true)))) {
         let hd = head(expr);
         let args = tail(expr);
+        let hs = string_downcase(hd.to_string());
         let s = xac_unbang_str(hd);
         let n = xac_proper_list_len_loop(args, 0);
-        if ((s == "list") || (s == "vec") || (s == "pvec")) {
+        if ((hs == "list") || (hs == "pvec") || (hs == "?") || (hs == "future") || (s == "vec")) {
             (if (n == 1) { xac_type_expr_p(head(args), tmap) } else { None })
-        } else if ((s == "map") || (s == "pair")) {
+        } else if ((hs == "pair") || (s == "map")) {
             (if (n == 2) { xac_type_expr_list_p(args, tmap) } else { None })
-        } else if (s == "values") {
+        } else if (hs == "values") {
             xac_type_expr_list_p(args, tmap)
-        } else if (s == "struct") {
+        } else if (hs == "tuple") {
+            (if (n >= 1) { xac_type_expr_list_p(args, tmap) } else { None })
+        } else if (hs == "struct") {
             (if (n == 1) { xac_type_expr_p(head(args), tmap) } else { None })
-        } else if ((s == "fn") || (s == "function")) {
-            if (n == 2) {
+        } else if ((hs == "fn") || (hs == "function")) {
+            if al_truthy(if (n == 2) {
+                    true
+                } else {
+                    (if (n == 3) { xac_fn_eff_syntax_p(nth(2, args)) } else { None })
+                }) {
                 if (xac_proper_list_len_loop(head(args), 0) >= 0) {
                     if al_truthy(xac_type_expr_list_p(head(args), tmap)) {
                         xac_type_expr_p(head(tail(args)), tmap)
@@ -6703,7 +6784,6 @@ pub fn xac_type_expr_p(expr: Val, tmap: XacStrIntMap) -> bool {
                 None
             }
         } else {
-            let hs = string_downcase(hd.to_string());
             let nt = al_map_get_or(tmap, hs, 0);
             if (nt > 0) {
                 (if (n == nt) { xac_type_expr_list_p(args, tmap) } else { None })
@@ -6794,7 +6874,10 @@ pub fn xac_ret_pred_head_p(p0: Val) -> bool {
                                                                                                     (s == "vecp") ||
                                                                                                     (
                                                                                                         (s == "pvecp") ||
-                                                                                                        ((s == "mapp") || ((s == "numberp") || ((s == "stringp") || (s == "symbolp"))))
+                                                                                                        (
+                                                                                                            (s == "mapp") ||
+                                                                                                            ((s == "numberp") || ((s == "stringp") || ((s == "symbolp") || (s == "futurep"))))
+                                                                                                        )
                                                                                                     )
                                                                                                 )
                                                                                             )
@@ -6840,11 +6923,11 @@ pub fn xac_ret_has_refinement_p(rawret: Val, tmap: XacStrIntMap, res_is_tp: bool
         } else {
             let ts = string_downcase(t0.to_string());
             let ar = al_map_get_or(tmap, ts, -1);
-            if ((ts == "values") || (ts == "fn") || (ts == "struct")) {
+            if ((ts == "values") || (ts == "fn") || (ts == "struct") || (ts == "?") || (ts == "tuple")) {
                 None
             } else if (ar > 0) {
                 ment
-            } else if ((ts == "list") || (ts == "vec") || (ts == "pvec") || (ts == "!vec")) {
+            } else if ((ts == "list") || (ts == "vec") || (ts == "pvec") || (ts == "!vec") || (ts == "future")) {
                 (if al_truthy(ment) { ment } else { xac_ret_pred_head_p(p0) })
             } else {
                 true
@@ -7227,20 +7310,18 @@ pub fn xac_prune_def_name(f: Val) -> Val {
     }
 }
 
-/// Conservative syntactic test: could a def carry any contract (3-element param, 2-element return spec
-/// with a compound second item, or a requires/ensures/decreases clause)? Such defs are never pruned.
-pub fn xac_prune_maybe_contract_p(f: Val) -> bool {
+/// Check whether a def carries a parameter/return refinement or requires/ensures/decreases clause under tmap.
+/// Uses xac-ret-has-refinement-p so compound return types like (? (list i64)) remain prunable.
+pub fn xac_prune_maybe_contract_with(f: Val, tmap: XacStrIntMap) -> bool {
     let after = tail(tail(tail(f)));
+    let res_tp = xac_hdr_result_tparam_p(head(tail(f)));
     al_or(
         xac_params_have_refinement_p(nth(2, f)),
         || al_or(
             if pairp(after) {
                 if al_truthy(xac_arrow_sym_p(head(after))) {
                     if pairp(tail(after)) {
-                        {
-                            let rr = head(tail(after));
-                            (pairp(rr) && ((xac_proper_list_len_loop(rr, 0) == 2) && pairp(head(tail(rr)))))
-                        }
+                        xac_ret_has_refinement_p(head(tail(after)), tmap, res_tp)
                     } else {
                         None
                     }
@@ -7259,37 +7340,62 @@ pub fn xac_prune_maybe_contract_p(f: Val) -> bool {
     )
 }
 
+/// Check whether a def may carry any contract using no extra user type map.
+pub fn xac_prune_maybe_contract_p(f: Val) -> bool {
+    xac_prune_maybe_contract_with(f, HashMap::new())
+}
+
+/// Is a module-body form a prunable candidate (a contract-free def under the module's active type map)?
+pub fn xac_prune_candidate_with(f: Val, tmap: XacStrIntMap) -> bool {
+    ((!xac_prune_def_name(f).is_none()) && (!(al_truthy(xac_prune_maybe_contract_with(f, tmap)))))
+}
+
 /// Is a module-body form a prunable candidate (a contract-free def)?
 pub fn xac_prune_candidate_p(f: Val) -> bool {
-    ((!xac_prune_def_name(f).is_none()) && (!al_truthy(xac_prune_maybe_contract_p(f))))
+    xac_prune_candidate_with(f, HashMap::new())
+}
+
+/// Build the initial type map for a module body by binding the module's own declared types unqualified.
+pub fn xac_prune_mod_tmap(mname: String, base_tmap: XacStrIntMap, mtyps: XacModTypeMap) -> XacStrIntMap {
+    let mt = mtyps.get(mname);
+    if mt.is_none() {
+        base_tmap
+    } else {
+        xac_bind_imported_tkeys(map_keys(mt), mname, None, true, base_tmap)
+    }
 }
 
 /// Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
 /// (module ...) forms; roots are every other form (module export lists excluded).
-pub fn xac_prune_split_loop(forms: Vec<Val>, cands: Vec<Val>, roots: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
+pub fn xac_prune_split_loop(forms: Vec<Val>, cands: Vec<Val>, roots: Vec<Val>, base_tmap: XacStrIntMap, mtyps: XacModTypeMap) -> (Vec<Val>, Vec<Val>) {
     if forms.is_none() {
         cons(cands, roots)
     } else {
         let f = head(forms);
-        if (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f))) {
-            let sub = xac_prune_split_body(tail(tail(f)), cands, roots);
-            xac_prune_split_loop(tail(forms), head(sub), tail(sub))
+        if (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)) && symbolp(head(tail(f)))) {
+            let mname = string_downcase(head(tail(f)).to_string());
+            let mod_t = xac_prune_mod_tmap(mname, base_tmap, mtyps);
+            let sub = xac_prune_split_body(tail(tail(f)), cands, roots, mname, mod_t, mtyps);
+            xac_prune_split_loop(tail(forms), head(sub), tail(sub), base_tmap, mtyps)
         } else {
-            xac_prune_split_loop(tail(forms), cands, cons(f, roots))
+            xac_prune_split_loop(tail(forms), cands, cons(f, roots), base_tmap, mtyps)
         }
     }
 }
 
-/// Classify the forms of one module body for xac-prune-split-loop.
-pub fn xac_prune_split_body(body: Val, cands: Vec<Val>, roots: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
+/// Classify the forms of one module body for xac-prune-split-loop, tracking module-local imports in tmap.
+pub fn xac_prune_split_body(body: Val, cands: Vec<Val>, roots: Vec<Val>, mname: String, tmap: XacStrIntMap, mtyps: XacModTypeMap) -> (Vec<Val>, Vec<Val>) {
     if (!pairp(body)) {
         cons(cands, roots)
-    } else if al_truthy(xac_prune_candidate_p(head(body))) {
-        xac_prune_split_body(tail(body), cons(head(body), cands), roots)
+    } else if (pairp(head(body)) && al_eq(head(head(body)), sym("import"))) {
+        let nt = xac_apply_imp_types(head(body), mname, tmap, HashMap::new(), mtyps);
+        xac_prune_split_body(tail(body), cands, cons(head(body), roots), mname, nt, mtyps)
+    } else if al_truthy(xac_prune_candidate_with(head(body), tmap)) {
+        xac_prune_split_body(tail(body), cons(head(body), cands), roots, mname, tmap, mtyps)
     } else if (pairp(head(body)) && al_eq(head(head(body)), sym("export"))) {
-        xac_prune_split_body(tail(body), cands, roots)
+        xac_prune_split_body(tail(body), cands, roots, mname, tmap, mtyps)
     } else {
-        xac_prune_split_body(tail(body), cands, cons(head(body), roots))
+        xac_prune_split_body(tail(body), cands, cons(head(body), roots), mname, tmap, mtyps)
     }
 }
 
@@ -7341,33 +7447,43 @@ pub fn xac_prune_export_syms(xs: Val, dropped: XacStrSet, acc: Vec<Val>) -> Vec<
 }
 
 /// Rewrite one module body, dropping pruned candidate defs and their export entries.
-pub fn xac_prune_body(body: Val, kept: XacStrSet, dropped: XacStrSet, acc: Vec<Val>) -> Vec<Val> {
+pub fn xac_prune_body(body: Val, kept: XacStrSet, dropped: XacStrSet, acc: Vec<Val>, mname: String, tmap: XacStrIntMap, mtyps: XacModTypeMap) -> Vec<Val> {
     if (!pairp(body)) {
         reverse(acc)
-    } else if (al_truthy(xac_prune_candidate_p(head(body))) &&
+    } else if (pairp(head(body)) && al_eq(head(head(body)), sym("import"))) {
+        let nt = xac_apply_imp_types(head(body), mname, tmap, HashMap::new(), mtyps);
+        xac_prune_body(tail(body), kept, dropped, cons(head(body), acc), mname, nt, mtyps)
+    } else if (al_truthy(xac_prune_candidate_with(head(body), tmap)) &&
         (!kept.contains_key(xac_prune_def_name(head(body))))) {
-        xac_prune_body(tail(body), kept, dropped, acc)
+        xac_prune_body(tail(body), kept, dropped, acc, mname, tmap, mtyps)
     } else if (pairp(head(body)) && al_eq(head(head(body)), sym("export"))) {
-        xac_prune_body(tail(body), kept, dropped, cons(cons(sym("export"), xac_prune_export_syms(tail(head(body)), dropped, None)), acc))
+        xac_prune_body(tail(body), kept, dropped, cons(cons(sym("export"), xac_prune_export_syms(tail(head(body)), dropped, None)), acc), mname, tmap, mtyps)
     } else {
-        xac_prune_body(tail(body), kept, dropped, cons(head(body), acc))
+        xac_prune_body(tail(body), kept, dropped, cons(head(body), acc), mname, tmap, mtyps)
     }
 }
 
 /// Rewrite top-level forms with every module body pruned.
-pub fn xac_prune_forms_loop(forms: Vec<Val>, kept: XacStrSet, dropped: XacStrSet, acc: Vec<Val>) -> Vec<Val> {
+pub fn xac_prune_forms_loop(forms: Vec<Val>, kept: XacStrSet, dropped: XacStrSet, acc: Vec<Val>, base_tmap: XacStrIntMap, mtyps: XacModTypeMap) -> Vec<Val> {
     if forms.is_none() {
         reverse(acc)
     } else {
         let f = head(forms);
         xac_prune_forms_loop(tail(forms), kept, dropped, cons(
-            if (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f))) {
-                cons(sym("module"), cons(head(tail(f)), xac_prune_body(tail(tail(f)), kept, dropped, None)))
+            if (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)) && symbolp(head(tail(f)))) {
+                {
+                    let mname = string_downcase(head(tail(f)).to_string());
+                    let mod_t = xac_prune_mod_tmap(mname, base_tmap, mtyps);
+                    cons(
+                        sym("module"),
+                        cons(head(tail(f)), xac_prune_body(tail(tail(f)), kept, dropped, None, mname, mod_t, mtyps))
+                    )
+                }
             } else {
                 f
             },
             acc
-        ))
+        ), base_tmap, mtyps)
     }
 }
 
@@ -7384,7 +7500,10 @@ pub fn xac_prune_dropped(names: Vec<String>, kept: XacStrSet, acc: XacStrSet) ->
 
 /// Prune a parsed program: returns (cons pruned-forms dropped-count).
 pub fn xac_prune_verify_forms(forms: Vec<Val>) -> (Vec<Val>, i64) {
-    let sp = xac_prune_split_loop(forms, None, None);
+    let st = xac_collect_mod_tdecls_state(forms, None, HashMap::new(), HashMap::new());
+    let base_t = head(st);
+    let mtyps = tail(st);
+    let sp = xac_prune_split_loop(forms, None, None, base_t, mtyps);
     let cands = head(sp);
     let names0 = xac_prune_scan_syms(tail(sp), HashMap::new());
     let kept = xac_prune_fix(cands, HashMap::new(), names0);
@@ -7392,7 +7511,7 @@ pub fn xac_prune_verify_forms(forms: Vec<Val>) -> (Vec<Val>, i64) {
     if map_keys(dropped).is_none() {
         cons(forms, 0)
     } else {
-        cons(xac_prune_forms_loop(forms, kept, dropped, None), map_keys(dropped).len())
+        cons(xac_prune_forms_loop(forms, kept, dropped, None, base_t, mtyps), map_keys(dropped).len())
     }
 }
 

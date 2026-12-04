@@ -1314,7 +1314,7 @@ pub fn xaf_verify_lean_oracle(cfg: XafzCfg, td: String, case_id: String, lp: Str
             let has_case = xaf_contains(lsrc, "aCaseHit");
             let has_fhelp = xaf_contains(lsrc, "def f_help");
             let case_lem = if al_truthy(has_case) {
-                concat("\nprivate theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n", "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n", "      match sc with\n", "      | .int k => FuzzCheck.aBool (decide (k = y))\n", "      | _ => FuzzCheck.AVal.nil := by\n", "  cases sc <;> simp [FuzzCheck.aCaseHit, FuzzCheck.aValEq, FuzzCheck.aBool]\n")
+                concat("\n-- Mirrors the hardened `aCaseHit` fold: a NaN or data-tag/int comparison against the key is\n", "-- kernel-opaque, and only a decided comparison collapses to a boolean hit.\n", "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n", "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n", "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n", "         FuzzCheck.aUnmodelled \"case-opaque\" (FuzzCheck.AVal.pair sc (FuzzCheck.AVal.int y))\n", "       else FuzzCheck.aBool (FuzzCheck.aValEq sc (FuzzCheck.AVal.int y))) := by\n", "  simp [FuzzCheck.aCaseHit, FuzzCheck.aBool]\n")
             } else {
                 ""
             };
@@ -1330,7 +1330,7 @@ pub fn xaf_verify_lean_oracle(cfg: XafzCfg, td: String, case_id: String, lp: Str
             };
             let lhs = (if al_truthy(has_typed) { "FuzzCheck.fuzz_main_typed" } else { (if al_truthy(has_fuel) { "FuzzCheck.fuzz_main 100" } else { "FuzzCheck.fuzz_main" }) });
             let rhs = (if al_truthy(has_typed) { lint } else { concat(".int ", lint) });
-            let thm = concat(case_lem, "\n-- Differential fuzz oracle\n", "theorem oracle_match : ", lhs, " = ", rhs, " := ", tactic, "\n", "#print axioms oracle_match\n");
+            let thm = concat(case_lem, "\n-- Differential fuzz oracle\n", "set_option linter.unusedSimpArgs false in\n", "theorem oracle_match : ", lhs, " = ", rhs, " := ", tactic, "\n", "#print axioms oracle_match\n");
             let full_lean = concat(lsrc, thm);
             if al_truthy(xaf_contains(full_lean, "sorry")) {
                 concat(case_id, " generated Lean file contains sorry")

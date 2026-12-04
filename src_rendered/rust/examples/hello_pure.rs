@@ -30,6 +30,10 @@ pub mod adt {
             pub val: A,
         }
 
+        pub fn make_box<A>(val: A) -> Box<A> {
+            Box { val }
+        }
+
         /// Extracts a positive Some payload or falls back to preserve the >= 0 refinement postcondition.
         pub fn unwrap_or(opt: Option<i64>, fallback: i64) -> i64 {
             debug_assert!((fallback >= 0));

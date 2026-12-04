@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 729 fns, 0 structs | 26 effectful]
+// [Alien pure view (rust) | 738 fns, 0 structs | 27 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6327,19 +6327,27 @@ pub fn xan_audit_typed_specs(pspecs: Val, tctx: Val, role: Val, ctx: Val) -> Val
     }
 }
 
-/// Validate embedded typed bind/mv-let and lambda annotations inside let/let*/par-let bindings of effectful bodies.
+/// Validate embedded typed bind/mv-let, let annotations, and lambda annotations inside let/let*/par-let bindings of effectful bodies.
 pub fn xan_audit_eff_let_binds(binds: Val, bnd: Val, seq_p: Val, tctx: Val, ctx: Val) -> Val {
     if (!pairp(binds)) {
         cons(true, bnd)
     } else {
         let b = head(binds);
-        if (pairp(b) && (xan_proper_list_len(b) == 2) && symbolp(head(b))) {
-            xan_let_ok((_r(xan_audit_eff_expr(head(tail(b)), bnd, tctx, ctx)))(), {
-                let nbnd = map_put(bnd, head(b), true);
+        let lp = (if (pairp(b) && (xan_proper_list_len(b) == 2)) { xan_let_lhs_parts(head(b)) } else { None });
+        if (!lp.is_none()) {
+            let nm = head(lp);
+            xan_let_ok((_t(
+                if tail(lp).is_none() {
+                    cons(true, None)
+                } else {
+                    xan_resolve_type_expr(tail(lp), al_at(tctx, 0), al_at(tctx, 1), al_at(tctx, 2), al_at(tctx, 3), concat("let binder '", nm.to_string(), "' in ", ctx))
+                }
+            ))(_r(xan_audit_eff_expr(head(tail(b)), bnd, tctx, ctx))), {
+                let nbnd = map_put(bnd, nm, true);
                 if al_truthy(seq_p) {
                     xan_audit_eff_let_binds(tail(binds), nbnd, true, tctx, ctx)
                 } else {
-                    xan_let_ok((rr(xan_audit_eff_let_binds(tail(binds), bnd, None, tctx, ctx)))(), cons(true, map_put(rr, head(b), true)))
+                    xan_let_ok((rr(xan_audit_eff_let_binds(tail(binds), bnd, None, tctx, ctx)))(), cons(true, map_put(rr, nm, true)))
                 }
             })
         } else {
@@ -11242,6 +11250,16 @@ pub fn xan_kind_decidable_eq_p(k: Val, smap: Val, dmap: Val, seen: Val) -> Val {
         None
     } else if (pairp(k) && al_eq(head(k), sym("list"))) {
         xan_kind_decidable_eq_p(tail(k), smap, dmap, seen)
+    } else if (pairp(k) && al_eq(head(k), sym("opt"))) {
+        xan_kind_decidable_eq_p(tail(k), smap, dmap, seen)
+    } else if (pairp(k) && al_eq(head(k), sym("pair"))) {
+        if al_truthy(xan_kind_decidable_eq_p(head(tail(k)), smap, dmap, seen)) {
+            xan_kind_decidable_eq_p(tail(tail(k)), smap, dmap, seen)
+        } else {
+            None
+        }
+    } else if (pairp(k) && (al_eq(head(k), sym("tuple")) || al_eq(head(k), sym("values")))) {
+        xan_kind_list_decidable_eq_p(tail(k), smap, dmap, seen)
     } else if (pairp(k) && al_eq(head(k), sym("struct"))) {
         let key = k.to_string();
         if seen.contains_key(key) {
@@ -13254,7 +13272,7 @@ pub fn xan_sig_ret_bare_tparam_p(sig: Val) -> Val {
 }
 
 /// Apply an inlined callee's runtime return guard to its result branches: an unvalidated result of a guarded concrete
-/// non-bool/non-opt/non-tuple kind is validated by the return guard; unguarded, bool, (? T), and tuple results stay utd.
+/// non-values/non-bool/non-opt/non-tuple kind is validated by the return guard; unguarded, values, bool, (? T), and tuple results stay utd.
 pub fn xan_vc_guard_ret_brs(brs: Val, ret_k: Val, guarded: Val, acc: Val) -> Val {
     if brs.is_none() {
         reverse(acc)
@@ -13601,6 +13619,15 @@ pub fn xan_vc_narrow_nonnull_and(cs: Val, ests: Val) -> Val {
     }
 }
 
+/// Fold non-null narrowing over falsy disjuncts of (or c1 c2 ...).
+pub fn xan_vc_narrow_nonnull_or_false(cs: Val, ests: Val) -> Val {
+    if cs.is_none() {
+        ests
+    } else {
+        xan_vc_narrow_nonnull_or_false(tail(cs), xan_vc_narrow_nonnull_ests(head(cs), None, ests))
+    }
+}
+
 /// Narrow nullable (? T) variables in (env . state) pairs when a condition proves (not (null sym)).
 pub fn xan_vc_narrow_nonnull_ests(cond_e: Val, polarity: Val, ests: Val) -> Val {
     if (ests.is_none() ||
@@ -13617,6 +13644,8 @@ pub fn xan_vc_narrow_nonnull_ests(cond_e: Val, polarity: Val, ests: Val) -> Val 
             xan_vc_narrow_nonnull_ests(head(args), (!al_truthy(polarity)), ests)
         } else if (al_eq(hd, sym("and")) && al_truthy(polarity) && (!env0.contains_key(sym("and")))) {
             xan_vc_narrow_nonnull_and(args, ests)
+        } else if (al_eq(hd, sym("or")) && (!al_truthy(polarity)) && (!env0.contains_key(sym("or")))) {
+            xan_vc_narrow_nonnull_or_false(args, ests)
         } else if (al_eq(hd, sym("null")) &&
             (n == 1) &&
             (!al_truthy(polarity)) &&
@@ -13838,12 +13867,29 @@ pub fn xan_vc_resolve_lambda_params(pspecs: Val, exp_pks: Val, genv: Val, fn_acc
     }
 }
 
+/// Return per-parameter runtime-guard booleans for lambda specs (t only for explicitly annotated ((x T)) params).
+pub fn xan_vc_lambda_param_guards(pspecs: Val, acc: Val) -> Val {
+    if pspecs.is_none() {
+        reverse(acc)
+    } else {
+        xan_vc_lambda_param_guards(tail(pspecs), cons((!(al_at(head(pspecs), 1)).is_none()), acc))
+    }
+}
+
 /// Validate one exit branch against an expected return kind (handling 1-arg/multi-arg values, (? i64), utd, and fix61).
-/// `guarded-ret-p` is true only when AOT emits a runtime return guard (`def` non-`values` return or `lambda` with explicit `-> RetType`).
+/// `guarded-ret-p` is true only when AOT emits a runtime return guard (`def` non-`values` return or `lambda` with explicit
+/// `-> RetType`); without it an unvalidated (utd) result is rejected instead of being promoted.
 pub fn xan_vc_check_ret_value(rid: Val, rk: Val, ret_k: Val, guarded_ret_p: Val, st: Val, nm: Val) -> Val {
     let eff_ret = xan_unwrap_single_val(ret_k);
     let eff_rk = xan_unwrap_single_val(rk);
-    if (!(al_truthy(xan_kind_guard_compat_p(eff_rk, eff_ret, None)))) {
+    if (guarded_ret_p.is_none() &&
+        (al_truthy(xan_utd_p(eff_rk)) ||
+            (al_truthy(xan_values_kind_p(eff_rk)) && al_truthy(xan_any_utd_p(tail(eff_rk)))))) {
+        cons(
+            None,
+            concat("Unvalidated value cannot be returned across unguarded return in ", nm, ": ", rk.to_string())
+        )
+    } else if (!(al_truthy(xan_kind_guard_compat_p(eff_rk, eff_ret, None)))) {
         cons(
             None,
             concat("Return type mismatch in ", nm, ": expected ", ret_k.to_string(), ", got ", rk.to_string())
@@ -13872,7 +13918,11 @@ pub fn xan_vc_check_ret_value(rid: Val, rk: Val, ret_k: Val, guarded_ret_p: Val,
     } else if (!(al_eq(eff_ret, sym("int")))) {
         cons(true, st)
     } else if al_truthy(xan_utd_p(eff_rk)) {
-        cons(true, xan_st_assume_range(st, rid, xan_fx_min(), xan_fx_max()))
+        if al_truthy(guarded_ret_p) {
+            cons(true, xan_st_assume_range(st, rid, xan_fx_min(), xan_fx_max()))
+        } else {
+            cons(None, concat("Unvalidated value cannot be returned across unguarded i64 return in ", nm))
+        }
     } else {
         xan_vc_prove_range(st, rid, xan_fx_min(), xan_fx_max(), concat("return i64 fix61 in ", nm))
     }
@@ -13922,6 +13972,7 @@ pub fn xan_vc_eval_lambda(expr: Val, env: Val, st: Val, genv: Val, exp_k: Val) -
         let raw_ret = al_at(lv, 4);
         let body = al_at(lv, 5);
         let np = xan_proper_list_len(pnames);
+        let pguards = xan_vc_lambda_param_guards(pspecs, None);
         let inner_ek = (if al_truthy(xan_opt_kind_p(exp_k)) { tail(exp_k) } else { exp_k });
         let ek_body = (if (pairp(inner_ek) && al_eq(head(inner_ek), sym("fn"))) { tail(inner_ek) } else { (if (pairp(inner_ek) && al_eq(head(inner_ek), sym("fn-eff"))) { tail(tail(inner_ek)) } else { None }) });
         let exp_pks = if (pairp(ek_body) && (xan_proper_list_len(head(ek_body)) == np)) {
@@ -13948,7 +13999,7 @@ pub fn xan_vc_eval_lambda(expr: Val, env: Val, st: Val, genv: Val, exp_k: Val) -
             let base_vc = al_at(st, 6);
             let base_cert = al_at(st, 7);
             let st_in = xan_st_with_counts(st, 0, 0);
-            let pv = xan_vc_alloc_params(pnames, env_pkinds, 0, st_in, env, None, None, true);
+            let pv = xan_vc_alloc_params_g(pnames, env_pkinds, pguards, 0, st_in, env, None, None, true);
             let st1 = al_at(pv, 0);
             let lam_env = al_at(pv, 1);
             let g_lam = xan_ge_for_lambda(genv);
@@ -13956,7 +14007,8 @@ pub fn xan_vc_eval_lambda(expr: Val, env: Val, st: Val, genv: Val, exp_k: Val) -
                 let final_rk = al_at(chk, 0);
                 let fn_k = cons(sym("fn"), cons(pkinds, final_rk));
                 let st_cnt = xan_st_with_counts(st, al_wrap((base_vc + al_at(chk, 1))), al_wrap((base_cert + al_at(chk, 2))));
-                let ar = xan_st_alloc_fresh(st_cnt, vec![sym("var"), "__lambda", fn_k]);
+                let lam_desc = vec![pnames, pkinds, pguards, has_ret, final_rk, body, env];
+                let ar = xan_st_alloc_fresh(st_cnt, vec![sym("var"), "__lambda", fn_k, lam_desc]);
                 cons(true, vec![vec![head(ar), fn_k, tail(ar)]])
             })
         })
@@ -13983,12 +14035,13 @@ pub fn xan_vc_eval_or_split_brs(brs: Val, tbr_acc: Val, fst_acc: Val) -> Val {
     }
 }
 
-/// Evaluate remaining value-position `or` operands across every falsy path state.
-pub fn xan_vc_eval_or_on_sts(args: Val, env: Val, sts: Val, genv: Val, exp_k: Val, acc: Val) -> Val {
-    if sts.is_none() {
+/// Evaluate remaining value-position `or` operands across every narrowed falsy (env . state) pair.
+pub fn xan_vc_eval_or_on_ests(args: Val, ests: Val, genv: Val, exp_k: Val, acc: Val) -> Val {
+    if ests.is_none() {
         cons(true, reverse(acc))
     } else {
-        xan_let_ok((r(xan_vc_eval_or(args, env, head(sts), genv, exp_k)))(), xan_vc_eval_or_on_sts(args, env, tail(sts), genv, exp_k, xan_rev_append(r, acc)))
+        let es = head(ests);
+        xan_let_ok((r(xan_vc_eval_or(args, head(es), tail(es), genv, exp_k)))(), xan_vc_eval_or_on_ests(args, tail(ests), genv, exp_k, xan_rev_append(r, acc)))
     }
 }
 
@@ -14001,17 +14054,18 @@ pub fn xan_vc_eval_or(args: Val, env: Val, st: Val, genv: Val, exp_k: Val) -> Va
     } else {
         xan_let_ok((er(xan_vc_eval(head(args), env, st, genv, None)))(
             sp(xan_vc_eval_or_split_brs(er, None, None)),
-            fbrs(xan_vc_eval_or_on_sts(tail(args), env, tail(sp), genv, exp_k, None))
+            fbrs(xan_vc_eval_or_on_ests(tail(args), xan_vc_narrow_nonnull_ests(head(args), None, xan_vc_tag_env(env, tail(sp), None)), genv, exp_k, None))
         ), cons(true, xan_append_fast(head(sp), fbrs)))
     }
 }
 
-/// Evaluate remaining value-position `and` operands across every truthy path state.
-pub fn xan_vc_eval_and_on_sts(args: Val, env: Val, sts: Val, genv: Val, exp_k: Val, acc: Val) -> Val {
-    if sts.is_none() {
+/// Evaluate remaining value-position `and` operands across every narrowed truthy (env . state) pair.
+pub fn xan_vc_eval_and_on_ests(args: Val, ests: Val, genv: Val, exp_k: Val, acc: Val) -> Val {
+    if ests.is_none() {
         cons(true, reverse(acc))
     } else {
-        xan_let_ok((r(xan_vc_eval_and(args, env, head(sts), genv, exp_k)))(), xan_vc_eval_and_on_sts(args, env, tail(sts), genv, exp_k, xan_rev_append(r, acc)))
+        let es = head(ests);
+        xan_let_ok((r(xan_vc_eval_and(args, head(es), tail(es), genv, exp_k)))(), xan_vc_eval_and_on_ests(args, tail(ests), genv, exp_k, xan_rev_append(r, acc)))
     }
 }
 
@@ -14023,7 +14077,7 @@ pub fn xan_vc_eval_and(args: Val, env: Val, st: Val, genv: Val, exp_k: Val) -> V
         xan_vc_eval(head(args), env, st, genv, exp_k)
     } else {
         xan_let_ok((cr(xan_vc_eval_cond(head(args), env, st, genv)))(
-            tbrs(xan_vc_eval_and_on_sts(tail(args), env, head(cr), genv, exp_k, None)),
+            tbrs(xan_vc_eval_and_on_ests(tail(args), xan_vc_narrow_nonnull_ests(head(args), true, xan_vc_tag_env(env, head(cr), None)), genv, exp_k, None)),
             fbrs(xan_vc_eval_on_sts(None, env, tail(cr), genv, exp_k, None))
         ), cons(true, xan_append_fast(tbrs, fbrs)))
     }
@@ -14927,7 +14981,7 @@ pub fn xan_vc_eval_fn_call(fname: Val, brs: Val, genv: Val, exp_k: Val, acc: Val
                 xan_ge_with_scope(genv, xan_ge_idepth(genv), inst_tp_bind)
             };
             let gs = xan_sig_param_guards(sig);
-            let ret_guarded = (!al_truthy(xan_sig_ret_bare_tparam_p(sig)));
+            let ret_guarded = ((!al_truthy(xan_sig_ret_bare_tparam_p(sig))) && (!al_truthy(xan_values_kind_p(formal_ret_k))));
             let res_k = xan_unwrap_single_val(xan_mark_poly_ret_kind(al_at(sig, 10), raw_ret_k, al_at(sig, 8)));
             xan_let_ok((tchk(xan_vc_check_arg_kinds(aks, pkinds, fname)))(st_a(xan_vc_guard_int_args(aids, aks, pkinds, gs, xan_fx_min(), xan_fx_max(), st0, concat("call to ", fname.to_string(), " i64 arg fix61")))), {
                 let cenv = xan_vc_bind_call_env(pnames, aids, aks, pkinds, gs, HashMap::new());
@@ -14965,24 +15019,33 @@ pub fn xan_vc_eval_fn_call(fname: Val, brs: Val, genv: Val, exp_k: Val, acc: Val
     }
 }
 
-/// Allocate fresh symbolic variables for a function's parameters, assuming fix61 bounds on i64 and exact vlen on tuples;
-/// `bool` and `(? bool)` parameters are never canonicalized at entry, so they are bound as unvalidated (V-04/H2).
-pub fn xan_vc_alloc_params(pnames: Val, pkinds: Val, idx: Val, st: Val, env: Val, pids: Val, adt_ps: Val, bound_i64_p: Val) -> Val {
+/// Allocate fresh symbolic variables for a function's or lambda's parameters with per-param runtime-guard flags;
+/// unguarded (bare lambda) and bool/(? bool) parameters are bound as unvalidated (utd) without fix61/tuple assumptions.
+pub fn xan_vc_alloc_params_g(pnames: Val, pkinds: Val, pguards: Val, idx: Val, st: Val, env: Val, pids: Val, adt_ps: Val, bound_i64_p: Val) -> Val {
     if pnames.is_none() {
         vec![st, env, reverse(pids), reverse(adt_ps)]
     } else {
         let pn = head(pnames);
         let pk = head(pkinds);
+        let pg = (if pairp(pguards) { head(pguards) } else { true });
+        let next_pgs = (if pairp(pguards) { tail(pguards) } else { None });
         let ar = xan_st_alloc_fresh(st, vec![sym("var"), pn.to_string(), xan_strip_utd(pk)]);
         let vid = head(ar);
-        let s1 = (if (al_truthy(bound_i64_p) && al_eq(pk, sym("int"))) { xan_st_assume_range(tail(ar), vid, xan_fx_min(), xan_fx_max()) } else { (if al_truthy(xan_tuple_kind_p(pk)) { xan_st_assume_tuple_len(tail(ar), vid, pk) } else { tail(ar) }) });
-        let nadt = if (pairp(pk) && al_eq(head(pk), sym("data"))) {
+        let s1 = (if (al_truthy(pg) && al_truthy(bound_i64_p) && al_eq(pk, sym("int"))) { xan_st_assume_range(tail(ar), vid, xan_fx_min(), xan_fx_max()) } else { (if (al_truthy(pg) && al_truthy(xan_tuple_kind_p(pk))) { xan_st_assume_tuple_len(tail(ar), vid, pk) } else { tail(ar) }) });
+        let bk = (if (!al_truthy(pg)) { xan_utd_kind(pk) } else { (if al_truthy(xan_bool_or_opt_bool_p(pk)) { xan_utd_kind(pk) } else { pk }) });
+        let nadt = if (al_truthy(pg) && pairp(pk) && al_eq(head(pk), sym("data"))) {
             cons(cons(idx, vid), adt_ps)
         } else {
             adt_ps
         };
-        xan_vc_alloc_params(tail(pnames), tail(pkinds), al_wrap((idx + 1)), s1, map_put(env, pn, cons(vid, (if al_truthy(xan_bool_or_opt_bool_p(pk)) { xan_utd_kind(pk) } else { pk }))), cons(vid, pids), nadt, bound_i64_p)
+        xan_vc_alloc_params_g(tail(pnames), tail(pkinds), next_pgs, al_wrap((idx + 1)), s1, map_put(env, pn, cons(vid, bk)), cons(vid, pids), nadt, bound_i64_p)
     }
+}
+
+/// Allocate fresh symbolic variables for a function's parameters, assuming fix61 bounds on i64 and exact vlen on tuples;
+/// `bool` and `(? bool)` parameters are never canonicalized at entry, so they are bound as unvalidated (V-04/H2).
+pub fn xan_vc_alloc_params(pnames: Val, pkinds: Val, idx: Val, st: Val, env: Val, pids: Val, adt_ps: Val, bound_i64_p: Val) -> Val {
+    xan_vc_alloc_params_g(pnames, pkinds, None, idx, st, env, pids, adt_ps, bound_i64_p)
 }
 
 /// Discharge return compatibility and fix61 bounds across all slots of a multi-value (values T1 ... TN) return.
@@ -15003,9 +15066,7 @@ pub fn xan_vc_check_values_ret_ranges(aids: Val, aks: Val, rks: Val, guarded_ret
             )
         } else if (al_truthy(xan_opt_kind_p(rk)) && al_eq(tail(rk), sym("int")) && al_truthy(xan_utd_p(ak))) {
             cons(None, concat("Unvalidated value cannot be returned as (? i64) in ", nm))
-        } else if (guarded_ret_p.is_none() &&
-            al_truthy(xan_utd_p(ak)) &&
-            (!al_truthy(xan_bool_or_opt_bool_p(rk)))) {
+        } else if (guarded_ret_p.is_none() && al_truthy(xan_utd_p(ak))) {
             cons(None, concat("Unvalidated value cannot be returned in unguarded (values ...) slot in ", nm))
         } else {
             xan_let_ok((s1(
@@ -16002,7 +16063,8 @@ pub fn xan_typed_param_kinds_in(ptypes: Val, smap: Val, dmap: Val, tp_bind: Val,
 }
 
 /// Build typed signatures table for all fully-typed pure defuns (reject partially-typed signatures and pure future types!)
-pub fn xan_try_build_tsig(d: Val, smap: Val, dmap: Val, recursion: Val) -> Val {
+/// Build a typed signature vector for a defun; when allow-eff-p is true, also builds signatures for typed !e functions.
+pub fn xan_try_build_tsig_core(d: Val, smap: Val, dmap: Val, recursion: Val, allow_eff_p: Val) -> Val {
     let nm = al_at(d, 0);
     let pnames = al_at(d, 1);
     let ptypes = al_at(d, 2);
@@ -16019,7 +16081,8 @@ pub fn xan_try_build_tsig(d: Val, smap: Val, dmap: Val, recursion: Val) -> Val {
     } else {
         al_or(xan_has_any_nonnull_p(ptypes), || ((!fn_tps.is_none()) || (!fn_eps.is_none())))
     };
-    if (al_eq(cap_mode, sym("effect")) || (!(al_truthy(has_c) || al_truthy(has_t)))) {
+    if (((!al_truthy(allow_eff_p)) && al_eq(cap_mode, sym("effect"))) ||
+        (!(al_truthy(has_c) || al_truthy(has_t)))) {
         cons(true, None)
     } else if (((!ret_ty.is_none()) &&
             al_truthy(xan_type_mentions_future_p(ret_ty, smap, dmap, HashMap::new()))) ||
@@ -16057,6 +16120,11 @@ pub fn xan_try_build_tsig(d: Val, smap: Val, dmap: Val, recursion: Val) -> Val {
             )
         }
     }
+}
+
+/// Build a typed signature vector for a pure defun, skipping effectful and untyped functions.
+pub fn xan_try_build_tsig(d: Val, smap: Val, dmap: Val, recursion: Val) -> Val {
+    xan_try_build_tsig_core(d, smap, dmap, recursion, None)
 }
 
 /// Build the verified typed-signature table for all fully-typed pure defuns, rejecting partially-typed signatures.
@@ -16290,7 +16358,7 @@ pub fn xan_mnorm_cont(res: Val, kstk: Val) -> Val {
     }
 }
 
-/// Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap)) | (cons nil err)
+/// Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 pub fn xan_prepare_forms(raw_forms: Val) -> Val {
     xan_let_ok((nforms(xan_mnorm_eval(xan_norm_struct_forms(raw_forms, None), None)))(
         flat(xan_flatten_modules(nforms)),
@@ -16326,7 +16394,9 @@ pub fn xan_prepare_forms(raw_forms: Val) -> Val {
                     xan_build_sopmap(snames, smap, HashMap::new()),
                     recursion,
                     tmap,
-                    norm_amap
+                    norm_amap,
+                    allowed,
+                    effects
                 ]
             ))
         })
@@ -16403,9 +16473,134 @@ pub fn xan_strip_fx_poly(expr: Val) -> Val {
     }
 }
 
-/// Verify each optimized exit branch matches an original exit branch's type (an unvalidated result is re-checked by
-/// the return guard), fix61 range, and certified value equality.
-pub fn xan_vc_check_equiv_brs2(id1: Val, k1: Val, brs2: Val, ret_k: Val, smap: Val, dmap: Val, nm: Val, poly_ok: Val, vc_acc: Val, cert_acc: Val) -> Val {
+/// Bind pnames2 into env2 using the exact symbolic (vid . kind) entries allocated for pnames1 in env1.
+pub fn xan_vc_bind_alpha_params(pnames1: Val, pnames2: Val, env1: Val, env2: Val) -> Val {
+    if (pnames1.is_none() || pnames2.is_none()) {
+        env2
+    } else {
+        xan_vc_bind_alpha_params(tail(pnames1), tail(pnames2), env1, map_put(env2, head(pnames2), env1.get(head(pnames1))))
+    }
+}
+
+/// Prove pointwise value equality across matching element/slot lists of (values ...) or (tuple ...) terms.
+pub fn xan_vc_prove_val_eq_list(st: Val, ids1: Val, ks1: Val, ids2: Val, ks2: Val, g_eq: Val, smap: Val, dmap: Val, nm: Val, lam_depth: Val) -> Val {
+    if (ids1.is_none() && ids2.is_none()) {
+        cons(true, st)
+    } else if (ids1.is_none() || ids2.is_none() || ks1.is_none() || ks2.is_none()) {
+        cons(None, concat("Equivalence failed in ", nm.to_string(), ": compound value arity mismatch"))
+    } else {
+        xan_let_ok((s1(xan_vc_prove_val_eq(st, head(ids1), head(ks1), head(ids2), head(ks2), g_eq, smap, dmap, nm, None, lam_depth)))(), xan_vc_prove_val_eq_list(s1, tail(ids1), tail(ks1), tail(ids2), tail(ks2), g_eq, smap, dmap, nm, lam_depth))
+    }
+}
+
+/// Prove certified semantic equality between two symbolic values (ints via LIA/poly, values/tuples componentwise, pure lambdas extensionally, decidable kinds via CC).
+pub fn xan_vc_prove_val_eq(st: Val, id1: Val, k1: Val, id2: Val, k2: Val, g_eq: Val, smap: Val, dmap: Val, nm: Val, poly_ok: Val, lam_depth: Val) -> Val {
+    let sk1 = xan_unwrap_single_val(xan_strip_utd(k1));
+    let sk2 = xan_unwrap_single_val(xan_strip_utd(k2));
+    if (al_eq(sk1, sym("int")) && al_eq(sk2, sym("int"))) {
+        let eqr = xan_vc_prove_int_eq(st, id1, id2, concat("opt equivalence in ", nm.to_string()));
+        if al_truthy(head(eqr)) {
+            eqr
+        } else if al_truthy(poly_ok) {
+            cons(true, xan_st_bump_vc(st, 1, 1))
+        } else {
+            eqr
+        }
+    } else if (id1 == id2) {
+        cons(true, xan_st_bump_vc(st, 1, 1))
+    } else if ((al_truthy(xan_values_kind_p(sk1)) && al_truthy(xan_values_kind_p(sk2))) ||
+        (al_truthy(xan_tuple_kind_p(sk1)) && al_truthy(xan_tuple_kind_p(sk2)))) {
+        let tag = (if al_truthy(xan_values_kind_p(sk1)) { sym("values") } else { sym("tuple") });
+        let d1 = (al_at(st, 1)).get(id1);
+        let d2 = (al_at(st, 1)).get(id2);
+        if (al_eq(al_at(d1, 0), sym("app")) &&
+            al_eq(al_at(d1, 1), tag) &&
+            al_eq(al_at(d2, 0), sym("app")) &&
+            al_eq(al_at(d2, 1), tag) &&
+            (xan_proper_list_len(al_at(d1, 2)) == xan_proper_list_len(al_at(d2, 2)))) {
+            xan_vc_prove_val_eq_list(st, al_at(d1, 2), tail(sk1), al_at(d2, 2), tail(sk2), g_eq, smap, dmap, nm, lam_depth)
+        } else if al_truthy(xan_kind_decidable_eq_p(sk1, smap, dmap, HashMap::new())) {
+            let dr = xan_st_check_dead(xan_st_add_tne(st, id1, id2));
+            if al_eq(head(dr), sym("dead")) {
+                cons(true, xan_st_bump_vc(st, 1, 1))
+            } else if al_eq(head(dr), sym("kernel-err")) {
+                cons(None, tail(dr))
+            } else {
+                cons(
+                    None,
+                    concat("Equivalence failed in ", nm.to_string(), ": could not prove optimized value equals original")
+                )
+            }
+        } else {
+            cons(None, concat("Equivalence failed in ", nm.to_string(), ": unmodeled float/opaque equivalence"))
+        }
+    } else if (pairp(sk1) &&
+        al_eq(head(sk1), sym("fn")) &&
+        pairp(sk2) &&
+        al_eq(head(sk2), sym("fn")) &&
+        (lam_depth < 4)) {
+        let d1 = (al_at(st, 1)).get(id1);
+        let d2 = (al_at(st, 1)).get(id2);
+        if (!(al_eq(al_at(d1, 0), sym("var")) &&
+            (d1.len() >= 4) &&
+            al_eq(al_at(d2, 0), sym("var")) &&
+            (d2.len() >= 4))) {
+            cons(
+                None,
+                concat("Equivalence failed in ", nm.to_string(), ": unmodeled opaque function equivalence")
+            )
+        } else {
+            let l1 = al_at(d1, 3);
+            let l2 = al_at(d2, 3);
+            let pnames1 = al_at(l1, 0);
+            let pkinds1 = al_at(l1, 1);
+            let pguards1 = al_at(l1, 2);
+            let has_ret1 = al_at(l1, 3);
+            let final_rk1 = al_at(l1, 4);
+            let body1 = al_at(l1, 5);
+            let env1 = al_at(l1, 6);
+            let pnames2 = al_at(l2, 0);
+            let pkinds2 = al_at(l2, 1);
+            let pguards2 = al_at(l2, 2);
+            let has_ret2 = al_at(l2, 3);
+            let final_rk2 = al_at(l2, 4);
+            let body2 = al_at(l2, 5);
+            let env2 = al_at(l2, 6);
+            if (!((xan_proper_list_len(pnames1) == xan_proper_list_len(pnames2)) &&
+                (pkinds1 == pkinds2) &&
+                (pguards1 == pguards2) &&
+                al_eq(has_ret1, has_ret2) &&
+                (final_rk1 == final_rk2))) {
+                cons(None, concat("Equivalence failed in ", nm.to_string(), ": lambda signature or guard mismatch"))
+            } else {
+                let st_in = xan_st_with_counts(st, 0, 0);
+                let pv = xan_vc_alloc_params_g(pnames1, pkinds1, pguards1, 0, st_in, env1, None, None, true);
+                let st_l = al_at(pv, 0);
+                let lam_env1 = al_at(pv, 1);
+                let lam_env2 = xan_vc_bind_alpha_params(pnames1, pnames2, lam_env1, env2);
+                let g_lam = xan_ge_for_lambda(g_eq);
+                xan_let_ok((brs1(xan_vc_eval_progn(body1, lam_env1, st_l, g_lam, final_rk1)))(er(xan_vc_check_equiv_brs1(brs1, body2, lam_env2, g_lam, final_rk1, has_ret1, smap, dmap, concat("lambda in ", nm.to_string()), None, al_wrap((lam_depth + 1)), 0, 0))), cons(true, xan_st_bump_vc(st, al_wrap((head(er) + 1)), al_wrap((tail(er) + 1)))))
+            }
+        }
+    } else if al_truthy(xan_kind_decidable_eq_p(sk1, smap, dmap, HashMap::new())) {
+        let dr = xan_st_check_dead(xan_st_add_tne(st, id1, id2));
+        if al_eq(head(dr), sym("dead")) {
+            cons(true, xan_st_bump_vc(st, 1, 1))
+        } else if al_eq(head(dr), sym("kernel-err")) {
+            cons(None, tail(dr))
+        } else {
+            cons(
+                None,
+                concat("Equivalence failed in ", nm.to_string(), ": could not prove optimized value equals original")
+            )
+        }
+    } else {
+        cons(None, concat("Equivalence failed in ", nm.to_string(), ": unmodeled float/opaque equivalence"))
+    }
+}
+
+/// Verify each optimized exit branch matches an original exit branch's type, fix61 range, and certified value equality.
+pub fn xan_vc_check_equiv_brs2(id1: Val, k1: Val, brs2: Val, g_eq: Val, ret_k: Val, ret_guarded_p: Val, smap: Val, dmap: Val, nm: Val, poly_ok: Val, lam_depth: Val, vc_acc: Val, cert_acc: Val) -> Val {
     if brs2.is_none() {
         cons(true, cons(vc_acc, cert_acc))
     } else {
@@ -16418,35 +16613,13 @@ pub fn xan_vc_check_equiv_brs2(id1: Val, k1: Val, brs2: Val, ret_k: Val, smap: V
                 al_truthy(xan_kind_compat_p(xan_strip_utd(k2), xan_strip_utd(k1)))))) {
             cons(None, concat("Equivalence failed in ", nm.to_string(), ": optimized branch type mismatch"))
         } else {
-            xan_let_ok((st2b(xan_vc_check_ret_value(id2, k2, ret_k, (!al_truthy(xan_values_kind_p(ret_k))), st2, concat("opt ", nm.to_string()))))(), (if al_eq(xan_strip_utd(k1), sym("int")) { {
-                let eqr = xan_vc_prove_int_eq(st2b, id1, id2, concat("opt equivalence in ", nm.to_string()));
-                if al_truthy(head(eqr)) {
-                    let sf = tail(eqr);
-                    xan_vc_check_equiv_brs2(id1, k1, tail(brs2), ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + al_at(sf, 6))), al_wrap((cert_acc + al_at(sf, 7))))
-                } else if al_truthy(poly_ok) {
-                    xan_vc_check_equiv_brs2(id1, k1, tail(brs2), ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + al_wrap((al_at(st2b, 6) + 1)))), al_wrap((cert_acc + al_wrap((al_at(st2b, 7) + 1)))))
-                } else {
-                    eqr
-                }
-            } } else { (if (id1 == id2) { xan_vc_check_equiv_brs2(id1, k1, tail(brs2), ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + al_wrap((al_at(st2b, 6) + 1)))), al_wrap((cert_acc + al_wrap((al_at(st2b, 7) + 1))))) } else { (if al_truthy(xan_kind_decidable_eq_p(xan_strip_utd(k1), smap, dmap, HashMap::new())) { {
-                let dr = xan_st_check_dead(xan_st_add_tne(st2b, id1, id2));
-                if al_eq(head(dr), sym("dead")) {
-                    xan_vc_check_equiv_brs2(id1, k1, tail(brs2), ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + al_wrap((al_at(st2b, 6) + 1)))), al_wrap((cert_acc + al_wrap((al_at(st2b, 7) + 1)))))
-                } else if al_eq(head(dr), sym("kernel-err")) {
-                    cons(None, tail(dr))
-                } else {
-                    cons(
-                        None,
-                        concat("Equivalence failed in ", nm.to_string(), ": could not prove optimized value equals original")
-                    )
-                }
-            } } else { cons(None, concat("Equivalence failed in ", nm.to_string(), ": unmodeled float/opaque equivalence")) }) }) }))
+            xan_let_ok((st2b(xan_vc_check_ret_value(id2, k2, ret_k, ret_guarded_p, st2, concat("opt ", nm.to_string()))))(sf(xan_vc_prove_val_eq(st2b, id1, k1, id2, k2, g_eq, smap, dmap, nm, poly_ok, lam_depth))), xan_vc_check_equiv_brs2(id1, k1, tail(brs2), g_eq, ret_k, ret_guarded_p, smap, dmap, nm, poly_ok, lam_depth, al_wrap((vc_acc + al_at(sf, 6))), al_wrap((cert_acc + al_at(sf, 7)))))
         }
     }
 }
 
 /// For each original exit branch, symbolically run the optimized body in the same path state and prove value equality.
-pub fn xan_vc_check_equiv_brs1(brs1: Val, body2: Val, env0: Val, g_eq: Val, ret_k: Val, smap: Val, dmap: Val, nm: Val, poly_ok: Val, vc_acc: Val, cert_acc: Val) -> Val {
+pub fn xan_vc_check_equiv_brs1(brs1: Val, body2: Val, env0: Val, g_eq: Val, ret_k: Val, ret_guarded_p: Val, smap: Val, dmap: Val, nm: Val, poly_ok: Val, lam_depth: Val, vc_acc: Val, cert_acc: Val) -> Val {
     if brs1.is_none() {
         cons(true, cons(vc_acc, cert_acc))
     } else {
@@ -16454,22 +16627,22 @@ pub fn xan_vc_check_equiv_brs1(brs1: Val, body2: Val, env0: Val, g_eq: Val, ret_
         let id1 = al_at(b1, 0);
         let k1 = al_at(b1, 1);
         let st1 = al_at(b1, 2);
-        xan_let_ok((rrng(xan_vc_check_ret_value(id1, k1, ret_k, (!al_truthy(xan_values_kind_p(ret_k))), st1, concat("orig ", nm.to_string()))))(
+        xan_let_ok((rrng(xan_vc_check_ret_value(id1, k1, ret_k, ret_guarded_p, st1, concat("orig ", nm.to_string()))))(
             br2(xan_vc_eval_progn(body2, env0, rrng, g_eq, ret_k)),
-            er(xan_vc_check_equiv_brs2(id1, k1, br2, ret_k, smap, dmap, nm, poly_ok, 0, 0))
-        ), xan_vc_check_equiv_brs1(tail(brs1), body2, env0, g_eq, ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + head(er))), al_wrap((cert_acc + tail(er)))))
+            er(xan_vc_check_equiv_brs2(id1, k1, br2, g_eq, ret_k, ret_guarded_p, smap, dmap, nm, poly_ok, lam_depth, 0, 0))
+        ), xan_vc_check_equiv_brs1(tail(brs1), body2, env0, g_eq, ret_k, ret_guarded_p, smap, dmap, nm, poly_ok, lam_depth, al_wrap((vc_acc + head(er))), al_wrap((cert_acc + tail(er)))))
     }
 }
 
 /// Prove behavioral equivalence between original and optimized function bodies across every narrowed requires entry pair.
-pub fn xan_vc_prove_equiv_on_sts(body1: Val, body2: Val, req_ests: Val, g_eq: Val, ret_k: Val, smap: Val, dmap: Val, nm: Val, poly_ok: Val, vc_acc: Val, cert_acc: Val) -> Val {
+pub fn xan_vc_prove_equiv_on_sts(body1: Val, body2: Val, req_ests: Val, g_eq: Val, ret_k: Val, ret_guarded_p: Val, smap: Val, dmap: Val, nm: Val, poly_ok: Val, vc_acc: Val, cert_acc: Val) -> Val {
     if req_ests.is_none() {
         cons(true, cons(vc_acc, cert_acc))
     } else {
         let es = head(req_ests);
         let env1 = head(es);
         let st1 = tail(es);
-        xan_let_ok((br1(xan_vc_eval_progn(body1, env1, st1, g_eq, ret_k)))(er(xan_vc_check_equiv_brs1(br1, body2, env1, g_eq, ret_k, smap, dmap, nm, poly_ok, 0, 0))), xan_vc_prove_equiv_on_sts(body1, body2, tail(req_ests), g_eq, ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + head(er))), al_wrap((cert_acc + tail(er)))))
+        xan_let_ok((br1(xan_vc_eval_progn(body1, env1, st1, g_eq, ret_k)))(er(xan_vc_check_equiv_brs1(br1, body2, env1, g_eq, ret_k, ret_guarded_p, smap, dmap, nm, poly_ok, 0, 0, 0))), xan_vc_prove_equiv_on_sts(body1, body2, tail(req_ests), g_eq, ret_k, ret_guarded_p, smap, dmap, nm, poly_ok, al_wrap((vc_acc + head(er))), al_wrap((cert_acc + tail(er)))))
     }
 }
 
@@ -16479,6 +16652,7 @@ pub fn xan_vc_prove_defun_equiv(d1: Val, d2: Val, sig: Val, smap: Val, dmap: Val
     let pnames = al_at(sig, 0);
     let pkinds = al_at(sig, 1);
     let ret_k = al_at(sig, 2);
+    let ret_guarded_p = (!al_truthy(xan_values_kind_p(ret_k)));
     let reqs = al_at(sig, 3);
     let body1 = al_at(d1, 9);
     let body2 = al_at(d2, 9);
@@ -16527,8 +16701,78 @@ pub fn xan_vc_prove_defun_equiv(d1: Val, d2: Val, sig: Val, smap: Val, dmap: Val
             concat("Equivalence error in ", nm.to_string(), ": requires precondition is unsatisfiable")
         )
     } else {
-        xan_vc_prove_equiv_on_sts(body1, body2, req_ests, g_eq, ret_k, smap, dmap, nm, poly_ok, 0, 0)
+        xan_vc_prove_equiv_on_sts(body1, body2, req_ests, g_eq, ret_k, ret_guarded_p, smap, dmap, nm, poly_ok, 0, 0)
     })
+}
+
+/// Verify and prove equivalence for a modified effect-polymorphic (!e) function whose original and optimized bodies are both pure.
+pub fn xan_vc_prove_pure_eff_poly_equiv(d1: Val, d2: Val, p1: Val, p2: Val) -> Val {
+    let nm = al_at(d1, 0);
+    let smap = al_at(p1, 0);
+    let dmap = al_at(p1, 1);
+    let vmap = al_at(p1, 2);
+    let fnmap1 = al_at(p1, 4);
+    let tsigs1 = al_at(p1, 6);
+    let cg1 = al_at(p1, 7);
+    let sopmap = al_at(p1, 8);
+    let rec1 = al_at(p1, 9);
+    let tmap = al_at(p1, 10);
+    let norm_amap = al_at(p1, 11);
+    let allowed1 = al_at(p1, 12);
+    let effects1 = al_at(p1, 13);
+    let fnmap2 = al_at(p2, 4);
+    let tsigs2 = al_at(p2, 6);
+    let cg2 = al_at(p2, 7);
+    let tmap2 = al_at(p2, 10);
+    let norm_amap2 = al_at(p2, 11);
+    let allowed2 = al_at(p2, 12);
+    let effects2 = al_at(p2, 13);
+    let bnd = xan_mod_bind_syms(al_at(d1, 1), HashMap::new());
+    let tp_set = xan_mod_bind_syms(al_at(d1, 10), HashMap::new());
+    let ep_set = xan_mod_bind_syms(al_at(d1, 11), HashMap::new());
+    let tctx = vec![tmap, norm_amap, tp_set, ep_set];
+    let tctx2 = vec![tmap2, norm_amap2, tp_set, ep_set];
+    let name = nm.to_string();
+    if (al_at(d1, 11)).is_none() {
+        cons(
+            None,
+            concat("Equivalence failed in ", name, ": cannot prove equivalence of modified effectful function")
+        )
+    } else {
+        xan_let_ok((sig(xan_try_build_tsig_core(d1, smap, dmap, rec1, true)))(), if sig.is_none() {
+            cons(
+                None,
+                concat("Equivalence failed in ", name, ": cannot prove equivalence of modified untyped effectful function")
+            )
+        } else {
+            xan_let_ok((_a1r(
+                if (al_at(d1, 6)).is_none() {
+                    cons(true, None)
+                } else {
+                    xan_audit_expr_list(al_at(d1, 6), bnd, concat("requires of ", name), allowed1, effects1, dmap, smap, vmap, tctx)
+                }
+            ))(
+                _a1e(
+                    if (al_at(d1, 7)).is_none() {
+                        cons(true, None)
+                    } else {
+                        xan_audit_expr_list(al_at(d1, 7), map_put(bnd, sym("result"), true), concat("ensures of ", name), allowed1, effects1, dmap, smap, vmap, tctx)
+                    }
+                ),
+                _a1d(
+                    if (al_at(d1, 8)).is_none() {
+                        cons(true, None)
+                    } else {
+                        xan_audit_expr_list(al_at(d1, 8), bnd, concat("decreases of ", name), allowed1, effects1, dmap, smap, vmap, tctx)
+                    }
+                ),
+                _a1b(xan_audit_expr_list(al_at(d1, 9), bnd, name, allowed1, effects1, dmap, smap, vmap, tctx)),
+                _a2b(xan_audit_expr_list(al_at(d2, 9), bnd, concat("opt ", name), allowed2, effects2, dmap, smap, vmap, tctx2)),
+                _v1(xan_vc_verify_typed_defun(d1, sig, smap, dmap, vmap, fnmap1, tsigs1, cg1, sopmap, tmap, norm_amap)),
+                _v2(xan_vc_verify_typed_defun(d2, sig, smap, dmap, vmap, fnmap2, tsigs2, cg2, sopmap, tmap2, norm_amap2))
+            ), xan_vc_prove_defun_equiv(d1, d2, sig, smap, dmap, vmap, fnmap1, tsigs1, cg1, sopmap, tmap, norm_amap))
+        })
+    }
 }
 
 /// Verify that a function's name, parameters, types, capabilities, and contracts are unchanged by optimization.
@@ -16579,10 +16823,7 @@ pub fn xan_verify_opt_equiv_defuns(ds1: Val, ds2: Val, p1: Val, p2: Val, rw_cnt:
             let tsigs1 = al_at(p1, 6);
             let tsigs2 = al_at(p2, 6);
             if al_eq(al_at(d1, 4), sym("effect")) {
-                cons(
-                    None,
-                    concat("Equivalence failed in ", nm.to_string(), ": cannot prove equivalence of modified effectful function")
-                )
+                xan_let_ok((eqr(xan_vc_prove_pure_eff_poly_equiv(d1, d2, p1, p2)))(), xan_verify_opt_equiv_defuns(tail(ds1), tail(ds2), p1, p2, al_wrap((rw_cnt + 1)), al_wrap((vc_acc + head(eqr))), al_wrap((cert_acc + tail(eqr)))))
             } else if (!(tsigs1.contains_key(nm) && tsigs2.contains_key(nm))) {
                 cons(
                     None,
@@ -16628,6 +16869,8 @@ pub fn xan_verify_opt_equiv(orig_src: String, opt_src: String) -> XanResPair {
             cons(None, "Equivalence failed: data definitions differ between original and optimized")
         } else if (!(al_at(p1, 5) == al_at(p2, 5))) {
             cons(None, "Equivalence failed: law definitions differ between original and optimized")
+        } else if (!((al_at(p1, 10) == al_at(p2, 10)) && (al_at(p1, 11) == al_at(p2, 11)))) {
+            cons(None, "Equivalence failed: type alias definitions differ between original and optimized")
         } else if (!(xan_proper_list_len(ds1) == xan_proper_list_len(ds2))) {
             cons(None, "Equivalence failed: defun count differs between original and optimized")
         } else {
@@ -17782,8 +18025,65 @@ pub fn xan_st_typed_lets() -> Val {
     xan_st_report("typed-let-bindings", ok, (if al_truthy(ok) { concat("typed let/let*/par-let/!unique/with-arena proved, invalid let types and RHS mismatches rejected=", tail(bad_r).to_string(), "/", xan_proper_list_len(bad_srcs).to_string()) } else { (if head(ok_r).is_none() { concat("valid typed-let suite failed: ", tail(ok_r).to_string()) } else { tail(bad_r) }) }))
 }
 
-/// Execute all 16 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
-/// CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6 soundness, typed let bindings).
+/// Verify Wave-8 verifier bug fixes: unguarded def (values ...), bare lambda params, unannotated lambda returns,
+/// effectful typed-let auditing, T7 --equiv-orig (values/tuple/fn/!e), and (? T) cond/and/or narrowing.
+// !caps: (!io !try)
+pub fn xan_st_w8_bug_fixes() -> Val {
+    let ok_src = concat("(def good-1v ((x i64)) -> (values i64) (requires (< x 100)) (values (+ x 1)))\n", "(def good-mv ((x i64)) -> (values i64 str) (values x \"ok\"))\n", "(def good-lam-mv ((v (vec i64))) -> (fn () (values i64 i64)) (lambda () -> (values i64 i64) (values (vec-get-or v 0 0) 0)))\n", "(def mk-typed () -> (fn (i64) i64) (lambda ((x i64)) -> i64 (if (> x 1152921504606846975) (/ 1 0) (fx+ x 0))))\n", "(def mk-valid-unann () -> (fn (i64) i64) (lambda ((x i64)) (fx+ x 0)))\n", "(def eff-shadow () -> i64 !io (let (((lambda (fn (i64) i64)) (lambda ((z i64)) -> i64 z))) (lambda 2)))\n", "(def f-cond-opt ((x i64)) -> (? i64) (cond ((> x 0) x)))\n", "(def f-and-val ((x (? i64))) -> bool (and (not (null x)) (> x 0)))\n", "(def f-or-val ((x (? i64))) -> bool (or (null x) (> x 0)))\n", "(def f-or-cond ((x (? i64))) -> i64 (if (or (null x) (> x 0)) 1 0))\n", "(def f-or-else ((x (? i64)) (y (? i64))) -> i64 (if (or (null x) (null y)) 0 (if (and (< x 100) (< y 100) (> x -100) (> y -100)) (+ x y) 0)))\n");
+    let ok_r = xan_verify_source(ok_src);
+    let bad_srcs = vec![
+        "(def prove-false-1v ((v (vec i64))) -> (values i64) (ensures (<= result 1152921504606846975)) (values (vec-get-or v 0 0)))",
+        "(def rec-mv ((n i64) (v (vec i64))) -> (values i64 i64) (requires (>= n 0)) (decreases n) (if (= n 0) (values (vec-get-or v 0 0) 0) (rec-mv (- n 1) v)))",
+        "(def bad-def-mv ((v (vec i64))) -> (values i64 str) (values (vec-get-or v 0 0) \"ok\"))",
+        "(def mk-bad () -> (fn (i64) i64) (lambda (x) -> i64 (if (> x 1152921504606846975) (/ 1 0) (fx+ x 0))))",
+        "(def mk-bad-fx () -> (fn (i64) i64) (lambda (x) -> i64 (fx+ x 0)))",
+        "(def mk-bad-tup () -> (fn ((tuple i64 str)) i64) (lambda (tp) -> i64 (if (= (vec-len tp) 2) 0 (/ 1 0))))",
+        "(def mk-bad-ret ((v (vec i64))) -> (fn () i64) (lambda () (vec-get-or v 0 0)))",
+        "(def mk-bad-ret-mv ((v (vec i64))) -> (fn () (values i64 i64)) (lambda () (values (vec-get-or v 0 0) 0)))",
+        "(def eff-bad () -> i64 !io (let (((x i64) (lambda ((v !vec)) -> !vec v))) 0))",
+        "(def eff-bad-star () -> i64 !io (let* (((x i64) 1) ((y i64) (lambda ((v !vec)) -> i64 0))) 0))",
+        "(def bad-opt-bool ((b (? bool))) -> bool (and (not (null b)) (equal b t)))",
+        "(def bad-shadow-null ((x (? i64))) -> bool (let ((null (lambda ((z (? i64))) -> bool nil))) (and (not (null x)) (> x 0))))",
+        "(def bad-or-bool ((b (? bool))) -> bool (or (null b) (equal b t)))"
+    ];
+    let bad_r = xan_st_all_rejected(bad_srcs, 0);
+    let eq1 = xan_verify_opt_equiv("(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 0) \"ok\"))\n(def f-tup ((n i64)) -> (tuple i64 str) (vec (fx+ n 0) \"ok\"))", "(def f-val ((n i64)) -> (values i64 str) (values n \"ok\"))\n(def f-tup ((n i64)) -> (tuple i64 str) (vec n \"ok\"))");
+    let eq2 = xan_verify_opt_equiv("(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 0)))", "(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 n))");
+    let eq3 = xan_verify_opt_equiv("(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 0))", "(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e n)");
+    let eq_bad1 = xan_verify_opt_equiv("(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 0) \"ok\"))", "(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 1) \"ok\"))");
+    let eq_bad2 = xan_verify_opt_equiv("(def f-tup ((n i64)) -> (tuple i64 str) (vec (fx+ n 0) \"ok\"))", "(def f-tup ((n i64)) -> (tuple i64 str) (vec n \"bad\"))");
+    let eq_bad3 = xan_verify_opt_equiv("(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 0)))", "(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 1)))");
+    let eq_bad4 = xan_verify_opt_equiv("(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 0))", "(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 1))");
+    let eq_bad5 = xan_verify_opt_equiv("(def (eff-imp !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (funcall g (fx+ n 0)))", "(def (eff-imp !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (funcall g n))");
+    let eq_bad6 = xan_verify_opt_equiv("(type Foo i64)\n(def (f !e) ((n i64)) -> (fn (i64) i64) !e (lambda ((x Foo)) -> i64 0))", "(type Foo any)\n(def (f !e) ((n i64)) -> (fn (i64) i64) !e (lambda ((x Foo)) -> i64 (if (> x 1152921504606846975) (/ 1 0) 0)))");
+    let eq_ok = if al_truthy(head(eq1)) {
+        if al_truthy(head(eq2)) {
+            if al_truthy(head(eq3)) {
+                (
+                    head(eq_bad1).is_none() &&
+                    (
+                        head(eq_bad2).is_none() &&
+                        (
+                            head(eq_bad3).is_none() &&
+                            (head(eq_bad4).is_none() && (head(eq_bad5).is_none() && head(eq_bad6).is_none()))
+                        )
+                    )
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ok = (if al_truthy(head(ok_r)) { (if al_truthy(head(bad_r)) { eq_ok } else { None }) } else { None });
+    xan_st_report("w8-bug-fixes", ok, (if al_truthy(ok) { concat("positive=ok rejected=", tail(bad_r).to_string(), "/", xan_proper_list_len(bad_srcs).to_string(), " equiv_valid=3/3 equiv_bad_rejected=6/6") } else { (if head(ok_r).is_none() { concat("positive suite failed: ", tail(ok_r).to_string()) } else { (if head(bad_r).is_none() { tail(bad_r) } else { (if head(eq1).is_none() { concat("eq1 failed: ", tail(eq1).to_string()) } else { (if head(eq2).is_none() { concat("eq2 failed: ", tail(eq2).to_string()) } else { (if head(eq3).is_none() { concat("eq3 failed: ", tail(eq3).to_string()) } else { "an invalid T7 equivalence was unexpectedly accepted" }) }) }) }) }) }))
+}
+
+/// Execute all 17 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
+/// CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6 soundness, typed let bindings, W8 fixes).
 // !caps: (!io !try)
 pub fn xan_run_self_test() -> Val {
     let t0 = sys_time_ns();
@@ -17803,6 +18103,7 @@ pub fn xan_run_self_test() -> Val {
     let p14 = xan_st_t7_types();
     let p15 = xan_st_r6_soundness_and_regressions();
     let p16 = xan_st_typed_lets();
+    let p17 = xan_st_w8_bug_fixes();
     let ok = if al_truthy(p1) {
         if al_truthy(p2) {
             if al_truthy(p3) {
@@ -17816,7 +18117,11 @@ pub fn xan_run_self_test() -> Val {
                                             if al_truthy(p11) {
                                                 if al_truthy(p12) {
                                                     if al_truthy(p13) {
-                                                        (if al_truthy(p14) { (if al_truthy(p15) { p16 } else { None }) } else { None })
+                                                        if al_truthy(p14) {
+                                                            (if al_truthy(p15) { (if al_truthy(p16) { p17 } else { None }) } else { None })
+                                                        } else {
+                                                            None
+                                                        }
                                                     } else {
                                                         None
                                                     }

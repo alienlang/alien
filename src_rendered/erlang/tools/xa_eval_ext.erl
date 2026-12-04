@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 998 fns, 0 structs | 141 effectful]
+% [Alien pure view (erlang) | 1037 fns, 0 structs | 142 effectful]
 % effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 -module(alien_mod).
--export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_future_sentinel/0, xae_raw_struct_tag/0, xae_make_raw_struct/2, xae_raw_struct_p/1, xae_raw_struct_rkind/1, xae_raw_struct_inner/1, xae_vec_unwrap/1, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/5, xae_make_clo_t/10, xae_make_lam_clo/6, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_raw_ctor/6, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_bindings/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_has_raw_p/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_depth/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_hot_redef/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_env_lookup/3, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_cidx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_is_ws/1, xae_is_delim/1, xae_skip_comment/3, xae_scan_atom/3, xae_unesc_char/2, xae_scan_str/6, xae_tok_loop/4, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_parse_atom/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_parse_attach/5, xae_parse_loop/4, xae_intern_toks/3, xae_skip_shebang/2, xae_parse_lisp/1, xae_push_vec_work/3, xae_push_map_work/3, xae_pure_loop/1, xae_is_pure_p/1, xae_check_pure/2, xae_wire_needs_pack_loop/1, xae_wire_pack_vec/4, xae_wire_pack_map/3, xae_wire_pack_go/1, xae_wire_pack/1, xae_wire_needs_unpack_loop/1, xae_wire_unpack_vec/4, xae_wire_unpack_map/3, xae_wire_unpack_go/1, xae_wire_unpack/1, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_depth_limit_p/2, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt_d/4, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_seq/3, xae_eval_args_loop_d/5, xae_eval_args_d/4, xae_eval_args/3, xae_extract_bind_lhs/1, xae_eval_let_bnds_d/7, xae_eval_letstar_bnds_d/4, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_par_let_bnds_d/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_eval_with_arena/3, xae_bind_params_loop/5, xae_bind_params/4, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_dispatch_builtin_d/4, xae_apply_tail_d/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_eval_match_clauses/5, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_type_has_top_bang_p/1, xae_fn_eff_sym_shape_p/1, xae_fn_eff_list_shape_p/1, xae_fn_eff_shape_p/1, xae_validate_fn_eff_shape/1, xae_validate_fn_eff_list/2, xae_validate_fn_eff/2, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/2, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_parse_tparams_loop/4, xae_parse_fn_tparams_loop/5, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_validate_type_list/5, xae_validate_type_expr/5, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type/4, xae_validate_type_nobang/4, xae_validate_qq_vec_types/7, xae_validate_qq_types/5, xae_validate_cond_types/4, xae_validate_let_bnds_types/4, xae_validate_case_types/4, xae_validate_match_types/5, xae_validate_exprs_types/4, xae_validate_expr_types/4, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/2, xae_check_cap_list_loop/2, xae_check_cap_spec/2, xae_split_defun_cap/2, xae_rev_append/2, xae_split_contracts_loop/4, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/7, xae_parse_lambda_bind_params_loop/7, xae_parse_lambda_bind_params/5, xae_parse_params_with_reqs/5, xae_struct_pt/1, xae_norm_sym_type/1, xae_str_pfx_p/2, xae_norm_opt_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_norm_types_list/4, xae_mv_all_trivial_p/1, xae_lam_ret_marker/3, xae_fix64p/1, xae_parse_uint_loop/4, xae_raw_struct_kind/2, xae_raw_struct_fields_ok_p/4, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_lam_ptypes/4, xae_check_ret_values_arity/3, xae_lamrt_p/1, xae_mv_pt_p/1, xae_check_mv_slots/5, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_eval_seq_rt/5, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_all_f64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_chk_reserved_name/1, xae_defstruct_fields_loop/7, xae_validate_fields/4, xae_chk_struct_redecl/2, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_alloc_base_loop/3, xae_data_base_tag/2, xae_data_fields_loop/8, xae_data_precheck_loop/3, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_eval_recv_match/3, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_call_slow/5, xae_hot_unshadowed_p/3, xae_eval_special_d/5, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_eval_case_clauses_d/5, xae_eval_special/4, xae_eval_qq_vec_loop/7, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_thread_steps/4, xae_eval_raw_d/4, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_push_eq_vec/5, xae_map_find_eq_key_loop/4, xae_map_find_eq_key/3, xae_map_get_eq/3, xae_map_has_eq/2, xae_map_put_eq/3, xae_map_del_eq/2, xae_push_eq_map/5, xae_memq/2, xae_equal_loop/3, xae_equal/2, xae_b_equal/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_b_length/2, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_assoc_loop/2, xae_member_loop/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_lt/2, xae_b_gt/2, xae_b_num_eq/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_b_xa_std_parse_lisp_try/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_vec_len_val/1, xae_vec_ref_val/2, xae_b_vec_set/2, xae_b_map_get/2, xae_b_map_put/2, xae_b_map_del/2, xae_b_map_has/2, xae_val_has_raw_loop/3, xae_unwrap_raw_vec/4, xae_unwrap_raw_map/3, xae_unwrap_raw_deep/1, xae_deco_keys_loop/2, xae_raw_ms_merge/3, xae_raw_ms_pass/2, xae_raw_ms_loop/1, xae_raw_undeco/2, xae_raw_singles/2, xae_map_keys/1, xae_b_map_keys/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_b_fx_div/2, xae_b_fx_mod/2, xae_check_spawn_args/1, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_sym_list_len/2, xae_mod_try_type_hdr/1, xae_mod_prescan_types_safe/2, xae_mod_prescan_exp_syms/2, xae_mod_prescan_mod_exports/2, xae_mod_filter_exp_types/4, xae_mod_prescan_mod_exptyps/2, xae_mod_scan_imp_opts/4, xae_mod_put_imp_types/5, xae_mod_scan_imp_types/3, xae_mod_prescan_types/2, xae_mod_scan_body/8, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/7, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_subpat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_rw_params_loop/4, xae_mod_rw_param_spec/3, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_top_list/5, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/3, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs/1, xae_expand_modules/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_lambda_bind_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_def_form/1, xae_pv_chk_dotted_params/1, xae_pv_chk_dotted_entries/1, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_chk_out_loop/6, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_ret_refinement_p/1, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/4, xae_mac_chk_fn_clash/2, xae_mac_run_waves/3, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_smv_table/2, xae_smv_decl_loop/2, xae_smv_table_loop/3, xae_smv_table_form/3, xae_smv_type_hdr/1, xae_smv_add_tps/2, xae_smv_table_struct/4, xae_smv_table_data/3, xae_smv_variants/4, xae_smv_raw_ftypes/4, xae_smv_put_vars/3, xae_smv_id_sub/2, xae_smv_expand_type/3, xae_smv_ta/5, xae_smv_ta_list/5, xae_smv_bind_sub/3, xae_smv_var/2, xae_smv_pvar_p/3, xae_smv_dup_loop/8, xae_smv_dup_push_or/5, xae_smv_flat_vars/4, xae_smv_collect_ors/2, xae_smv_check_or_vars/3, xae_smv_check_or_list/3, xae_smv_check_or_alts/4, xae_smv_split_all/2, xae_smv_check_dups/3, xae_smv_detect_pat/2, xae_smv_detect/2, xae_smv_any_adt_pat/2, xae_smv_any_adt/2, xae_smv_simple_fields_p/2, xae_smv_member_p/2, xae_smv_chk_arity/3, xae_smv_or_check/8, xae_smv_adt_validate/6, xae_smv_sub_or/3, xae_smv_ung_rows/3, xae_smv_targ_for/4, xae_smv_subst/3, xae_smv_domains/3, xae_smv_resolve/3, xae_smv_wild_p/2, xae_smv_wild_row_p/2, xae_smv_all_wild_p/2, xae_smv_wilds/2, xae_smv_replace_col/4, xae_smv_flat_ors/2, xae_smv_expand_rows/3, xae_smv_expand_alts/4, xae_smv_find_col/4, xae_smv_col_nonwild_p/3, xae_smv_spec_rows/6, xae_smv_push_vars/8, xae_smv_exhaust/3, xae_smv_check_exhaust/8, xae_smv_pt_chk/3, xae_smv_pt_chk_list/3, xae_smv_has_or_vars/3, xae_smv_find_or/2, xae_smv_find_or_cont/2, xae_smv_plug_alts/3, xae_smv_plug/2, xae_smv_dist_ors/3, xae_smv_arm_chk/3, xae_smv_arms_chk/3, xae_smv_norm_adt/2, xae_smv_scrut_targs/3, xae_smv_match/3, xae_smv_parse_recv/4, xae_smv_detect_recv/2, xae_smv_any_adt_recv/2, xae_smv_recv_loop/3, xae_smv_chk_bnd/1, xae_smv_walk/2, xae_smv_walk_list/2, xae_smv_walk_cond/2, xae_smv_walk_bodies/2, xae_smv_walk_recv_bodies/2, xae_smv_walk_bnds/2, xae_smv_chk_bnds/1, xae_smv_walk_bnd_inits/2, xae_smv_walk_qq/3, xae_smv_lambda_body/1, xae_smv_binders/2, xae_smv_push_any/2, xae_smv_param_names/2, xae_smv_bnd_names/2, xae_smv_cls_pat_syms/2, xae_smv_pat_syms/2, xae_smv_typed_params/5, xae_smv_scope/4, xae_smv_def/2, xae_smv_walk_param_preds/2, xae_smv_top_form/2, xae_smv_top/2, xae_smv_program/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_byte_scan/3, xae_b_bytes_skip_ws/2, xae_b_bytes_scan_atom/2, xae_b_bytes_find_byte/2, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/1, xae_map_from_pairs_loop/2, xae_b_map_from_pairs/2, xae_map_merge_loop/3, xae_b_map_merge/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_b_xa_pvec_ok_p/2, xae_b_xa_pvec_len/2, xae_b_xa_pvec_ref/2, xae_map_kv_loop/3, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_reserved_twins/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_parity_t7_types/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/9, xae_print_result/2, xae_cli_eval_file/5, xae_cli_eval_expr/3, xae_usage_line/0, xa_cli_main/0, al_toplevel/0]).
+-export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_lam_ret_tag/0, xae_future_sentinel/0, xae_raw_struct_tag/0, xae_nan_map_tag/0, xae_make_raw_struct/2, xae_raw_struct_p/1, xae_raw_struct_rkind/1, xae_raw_struct_inner/1, xae_make_nan_map/2, xae_nan_map_p/1, xae_nan_map_base/1, xae_nan_map_entries/1, xae_mapp/1, xae_vecp/1, xae_plain_vec_p/1, xae_map_len_val/1, xae_vec_unwrap/1, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/5, xae_make_clo_t/10, xae_make_lam_clo/6, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_raw_ctor/6, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_bindings/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_has_raw_p/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_depth/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_hot_redef/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_env_lookup/3, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_cidx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_is_ws/1, xae_is_delim/1, xae_skip_comment/3, xae_scan_atom/3, xae_unesc_char/2, xae_scan_str/6, xae_tok_loop/4, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_parse_atom/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_parse_attach/5, xae_parse_loop/4, xae_intern_toks/3, xae_skip_shebang/2, xae_parse_lisp/1, xae_assq/2, xae_eqt_new/0, xae_eqt_has/2, xae_eqt_add/2, xae_eqt_get/2, xae_eqt_put/3, xae_push_vec_work/3, xae_push_map_work/3, xae_push_entries_work/2, xae_pure_loop/2, xae_is_pure_p/1, xae_check_pure/2, xae_wire_needs_pack_loop/2, xae_wire_needs_pack_p/1, xae_wp_take/3, xae_wp_split/3, xae_wp_pair_slots/2, xae_wp_push_vec/3, xae_wp_push_map/3, xae_wp_push_entries/2, xae_wp_build/2, xae_wire_pack_loop/5, xae_wire_pack_go/4, xae_wire_pack/1, xae_dag_resolve/2, xae_dag_resolve_list/3, xae_dag_resolve_map/3, xae_dag_resolve_entries/3, xae_wire_unpack_dag_loop/4, xae_wire_unpack/1, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_depth_limit_p/2, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt_d/4, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_seq/3, xae_eval_args_loop_d/5, xae_eval_args_d/4, xae_eval_args/3, xae_extract_bind_lhs/1, xae_eval_let_bnds_d/7, xae_eval_letstar_bnds_d/4, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_par_let_bnds_d/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_eval_with_arena/3, xae_bind_params_loop/5, xae_bind_params/4, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_dispatch_builtin_d/4, xae_apply_tail_d/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_eval_match_clauses/5, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_type_has_top_bang_p/1, xae_fn_eff_sym_shape_p/1, xae_fn_eff_list_shape_p/1, xae_fn_eff_shape_p/1, xae_validate_fn_eff_shape/1, xae_validate_fn_eff_list/2, xae_validate_fn_eff/2, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/2, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_parse_tparams_loop/4, xae_parse_fn_tparams_loop/5, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_validate_type_list/5, xae_validate_type_expr/5, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type/4, xae_validate_type_nobang/4, xae_validate_qq_vec_types/7, xae_validate_qq_types/5, xae_validate_cond_types/4, xae_validate_let_bnds_types/4, xae_validate_case_types/4, xae_validate_match_types/5, xae_validate_exprs_types/4, xae_validate_expr_types/4, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/2, xae_check_cap_list_loop/2, xae_check_cap_spec/2, xae_split_defun_cap/2, xae_rev_append/2, xae_split_contracts_loop/4, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/7, xae_parse_lambda_bind_params_loop/7, xae_parse_lambda_bind_params/5, xae_parse_params_with_reqs/5, xae_struct_pt/1, xae_norm_sym_type/1, xae_str_pfx_p/2, xae_norm_opt_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_norm_types_list/4, xae_lam_ret_marker/3, xae_fix64p/1, xae_parse_uint_loop/4, xae_raw_struct_kind/2, xae_raw_struct_fields_ok_p/4, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_lam_ptypes/4, xae_check_ret_values_arity/3, xae_mv_pt_p/1, xae_lam_pt_p/1, xae_check_mv_slots/5, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_eval_seq_rt/5, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_all_f64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_chk_reserved_name/1, xae_defstruct_fields_loop/7, xae_validate_fields/4, xae_chk_struct_redecl/2, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_alloc_base_loop/3, xae_data_base_tag/2, xae_data_fields_loop/8, xae_data_precheck_loop/3, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_eval_recv_match/3, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_call_slow/5, xae_hot_unshadowed_p/3, xae_eval_special_d/5, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_vec_to_list/4, xae_eval_case_clauses_d/5, xae_eval_special/4, xae_eval_qq_vec_loop/7, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_thread_steps/4, xae_eval_raw_d/4, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_push_eq_vec/5, xae_map_find_eq_key_loop/4, xae_map_find_eq_key/3, xae_f64_vec_has_nan_p/3, xae_f32_vec_has_nan_p/3, xae_has_nan_loop/2, xae_has_nan_p/1, xae_host_map_vals_have_nan_p/2, xae_host_map_get_eq/3, xae_map_get_eq/3, xae_map_has_eq/2, xae_host_map_put_eq/3, xae_map_put_eq/3, xae_host_map_del_eq/2, xae_map_del_eq/2, xae_push_eq_map/5, xae_memq/2, xae_equal_loop/3, xae_equal/2, xae_b_equal/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_length_val/1, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_assoc_loop/2, xae_member_loop/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_lt/2, xae_b_gt/2, xae_b_num_eq/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_b_xa_std_parse_lisp_try/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_vec_len_val/1, xae_vec_ref_val/2, xae_b_vec_set/2, xae_b_map_get/2, xae_val_has_raw_loop/2, xae_unwrap_raw_vec/5, xae_unwrap_raw_map/4, xae_unwrap_raw_entries/3, xae_unwrap_raw_go/2, xae_unwrap_raw_deep/1, xae_deco_keys_loop/2, xae_raw_ms_merge/3, xae_raw_ms_pass/2, xae_raw_ms_loop/1, xae_raw_undeco/2, xae_raw_singles/2, xae_prepend_entry_keys/2, xae_map_keys/1, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_b_fx_div/2, xae_b_fx_mod/2, xae_check_spawn_args/1, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_sym_list_len/2, xae_mod_try_type_hdr/1, xae_mod_prescan_types_safe/2, xae_mod_prescan_exp_syms/2, xae_mod_prescan_mod_exports/2, xae_mod_filter_exp_types/4, xae_mod_prescan_mod_exptyps/2, xae_mod_scan_imp_opts/4, xae_mod_put_imp_types/5, xae_mod_scan_imp_types/3, xae_mod_prescan_types/2, xae_mod_scan_body/8, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/7, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_subpat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_rw_params_loop/4, xae_mod_rw_param_spec/3, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_top_list/5, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/3, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs/1, xae_expand_modules/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_lambda_bind_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_def_form/1, xae_pv_chk_dotted_params/1, xae_pv_chk_dotted_entries/1, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_chk_out_loop/6, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_ret_refinement_p/1, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/4, xae_mac_chk_fn_clash/2, xae_mac_run_waves/3, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_smv_table/2, xae_smv_decl_loop/2, xae_smv_table_loop/3, xae_smv_table_form/3, xae_smv_type_hdr/1, xae_smv_add_tps/2, xae_smv_table_struct/4, xae_smv_table_data/3, xae_smv_variants/4, xae_smv_raw_ftypes/4, xae_smv_put_vars/3, xae_smv_id_sub/2, xae_smv_expand_type/3, xae_smv_ta/5, xae_smv_ta_list/5, xae_smv_bind_sub/3, xae_smv_var/2, xae_smv_pvar_p/3, xae_smv_dup_loop/8, xae_smv_dup_push_or/5, xae_smv_flat_vars/4, xae_smv_collect_ors/2, xae_smv_check_or_vars/3, xae_smv_check_or_list/3, xae_smv_check_or_alts/4, xae_smv_split_all/2, xae_smv_check_dups/3, xae_smv_detect_pat/2, xae_smv_detect/2, xae_smv_any_adt_pat/2, xae_smv_any_adt/2, xae_smv_simple_fields_p/2, xae_smv_member_p/2, xae_smv_chk_arity/3, xae_smv_or_check/8, xae_smv_adt_validate/6, xae_smv_sub_or/3, xae_smv_ung_rows/3, xae_smv_targ_for/4, xae_smv_subst/3, xae_smv_domains/3, xae_smv_resolve/3, xae_smv_wild_p/2, xae_smv_wild_row_p/2, xae_smv_all_wild_p/2, xae_smv_wilds/2, xae_smv_replace_col/4, xae_smv_flat_ors/2, xae_smv_expand_rows/3, xae_smv_expand_alts/4, xae_smv_find_col/4, xae_smv_col_nonwild_p/3, xae_smv_spec_rows/6, xae_smv_push_vars/8, xae_smv_exhaust/3, xae_smv_check_exhaust/8, xae_smv_pt_chk/3, xae_smv_pt_chk_list/3, xae_smv_has_or_vars/3, xae_smv_find_or/2, xae_smv_find_or_cont/2, xae_smv_plug_alts/3, xae_smv_plug/2, xae_smv_dist_ors/3, xae_smv_arm_chk/3, xae_smv_arms_chk/3, xae_smv_norm_adt/2, xae_smv_scrut_targs/3, xae_smv_match/3, xae_smv_parse_recv/4, xae_smv_detect_recv/2, xae_smv_any_adt_recv/2, xae_smv_recv_loop/3, xae_smv_chk_bnd/1, xae_smv_walk/2, xae_smv_walk_list/2, xae_smv_walk_cond/2, xae_smv_walk_bodies/2, xae_smv_walk_recv_bodies/2, xae_smv_walk_bnds/2, xae_smv_chk_bnds/1, xae_smv_walk_bnd_inits/2, xae_smv_walk_qq/3, xae_smv_lambda_body/1, xae_smv_binders/2, xae_smv_push_any/2, xae_smv_param_names/2, xae_smv_bnd_names/2, xae_smv_cls_pat_syms/2, xae_smv_pat_syms/2, xae_smv_typed_params/5, xae_smv_scope/4, xae_smv_def/2, xae_smv_walk_param_preds/2, xae_smv_top_form/2, xae_smv_top/2, xae_smv_program/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_byte_scan/3, xae_b_bytes_skip_ws/2, xae_b_bytes_scan_atom/2, xae_b_bytes_find_byte/2, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/1, xae_map_from_pairs_loop/2, xae_b_map_from_pairs/2, xae_map_merge_loop/3, xae_map_merge_entries/2, xae_b_map_merge/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_b_xa_pvec_ok_p/2, xae_b_xa_pvec_len/2, xae_b_xa_pvec_ref/2, xae_map_kv_loop/2, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_unwrap_guard_mv/1, xae_dispatch_leaf/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_strip_trailing_nl/1, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_reserved_twins/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_parity_t7_types/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/9, xae_print_result/2, xae_cli_eval_file/5, xae_cli_eval_expr/3, xae_usage_line/0, xa_cli_main/0, al_toplevel/0]).
 -export_type([xae_str_list/0, xae_sym_list/0, xae_str_set/0, xae_str_map/0, xae_str_int_map/0, xae_sym_map/0, xae_str_pair/0, xae_lenv/0, xae_tagged_list/0, xae_callable/0, xae_try_res/0, xae_pred/1]).
 
 %% List of strings (escaped chunks, formatted lines, exports, CLI argv, suite names).
@@ -56,12 +56,20 @@ xae_err_sentinel() ->
 xae_mv_sentinel() ->
     nil.
 
+%% Unforgeable cons-head marker tagging a lambda's single `-> T` return guard, distinct from (mv ...) slot guards.
+xae_lam_ret_tag() ->
+    nil.
+
 %% Unforgeable vector-slot-0 marker identifying interpreted future thunks.
 xae_future_sentinel() ->
     nil.
 
 %% Unforgeable vector-slot-0 marker distinguishing genuine unboxed raw-struct instances from plain boxed vectors.
 xae_raw_struct_tag() ->
+    nil.
+
+%% Unforgeable vector-slot-0 marker distinguishing maps carrying NaN-containing keys from plain boxed vectors.
+xae_nan_map_tag() ->
     nil.
 
 %% Wraps an inner struct vector (#(__struct_name f1 ... fn)) as a genuine unboxed raw-i64 or raw-f64 struct instance.
@@ -85,6 +93,57 @@ xae_raw_struct_rkind(V) ->
 % -spec xae_raw_struct_inner(list()) -> list().
 xae_raw_struct_inner(V) ->
     al_at(V, 2).
+
+%% Wraps a base host map and a non-empty list of (key . val) entries whose keys contain IEEE NaN.
+% -spec xae_make_nan_map(map(), list(any())) -> list().
+xae_make_nan_map(Base, Nans) ->
+    al_vec([fun xae_nan_map_tag/0, Base, Nans]).
+
+%% Recognizes wrapped maps carrying NaN-containing keys without matching user-forged boxed vectors.
+% -spec xae_nan_map_p(any()) -> boolean().
+xae_nan_map_p(V) ->
+    ((is_tuple(V) andalso element(1, V) =:= al_vec) andalso
+        (al_len(V) =:= 3) andalso
+        (al_at(V, 0) =:= fun xae_nan_map_tag/0)).
+
+%% Returns the non-NaN host map inside a wrapped nan-map.
+% -spec xae_nan_map_base(list()) -> map().
+xae_nan_map_base(V) ->
+    al_at(V, 1).
+
+%% Returns the (key . val) list of NaN-key entries inside a wrapped nan-map.
+% -spec xae_nan_map_entries(list()) -> list(any()).
+xae_nan_map_entries(V) ->
+    al_at(V, 2).
+
+%% Recognizes any user map value (native host map or wrapped nan-map).
+% -spec xae_mapp(any()) -> boolean().
+xae_mapp(V) ->
+    case is_map(V) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xae_nan_map_p(V)
+    end.
+
+%% Recognizes any user vector value (boxed vec or raw-struct wrapper, excluding wrapped nan-maps).
+% -spec xae_vecp(any()) -> boolean().
+xae_vecp(V) ->
+    ((is_tuple(V) andalso element(1, V) =:= al_vec) andalso (not al_truthy(xae_nan_map_p(V)))).
+
+%% Recognizes a plain boxed vector (excluding raw-struct wrappers and wrapped nan-maps).
+% -spec xae_plain_vec_p(any()) -> boolean().
+xae_plain_vec_p(V) ->
+    ((is_tuple(V) andalso element(1, V) =:= al_vec) andalso
+        (not al_truthy(xae_raw_struct_p(V))) andalso
+        (not al_truthy(xae_nan_map_p(V)))).
+
+%% Returns the total entry count of a native host map or wrapped nan-map.
+% -spec xae_map_len_val(any()) -> integer().
+xae_map_len_val(M) ->
+    case al_truthy(xae_nan_map_p(M)) of
+        true -> al_wrap((al_len(xae_nan_map_base(M)) + al_len(xae_nan_map_entries(M))));
+        false -> al_len(M)
+    end.
 
 %% Returns the underlying payload vector for either a genuine raw-struct wrapper or a plain boxed vec.
 % -spec xae_vec_unwrap(list()) -> list().
@@ -556,27 +615,30 @@ xae_type_name(V) ->
                                 true -> "function";
                                 false -> case is_float(V) of
                                     true -> "f64";
-                                    false -> case al_truthy(xae_raw_struct_p(V)) of
-                                        true -> "struct";
-                                        false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
-                                            true -> "vec";
-                                            false -> case is_map(V) of
-                                                true -> "map";
-                                                false -> case al_truthy(slicep(V)) of
-                                                    true -> "slice";
-                                                    false -> case is_pid(V) of
-                                                        true -> "pid";
-                                                        false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
-                                                            true -> "i64-vec";
+                                    false -> case al_truthy(xae_nan_map_p(V)) of
+                                        true -> "map";
+                                        false -> case al_truthy(xae_raw_struct_p(V)) of
+                                            true -> "struct";
+                                            false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
+                                                true -> "vec";
+                                                false -> case is_map(V) of
+                                                    true -> "map";
+                                                    false -> case al_truthy(slicep(V)) of
+                                                        true -> "slice";
+                                                        false -> case is_pid(V) of
+                                                            true -> "pid";
                                                             false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
-                                                                true -> "f64-vec";
+                                                                true -> "i64-vec";
                                                                 false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
-                                                                    true -> "f32-vec";
+                                                                    true -> "f64-vec";
                                                                     false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
-                                                                        true -> "i32-vec";
+                                                                        true -> "f32-vec";
                                                                         false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
-                                                                            true -> "u8-vec";
-                                                                            false -> "object"
+                                                                            true -> "i32-vec";
+                                                                            false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
+                                                                                true -> "u8-vec";
+                                                                                false -> "object"
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -722,7 +784,7 @@ xae_expect_str(V, Name) ->
 
 %% Validates that an argument is a vector, matching compiled runtime error messages per caller builtin.
 xae_expect_vec(V, Name) ->
-    case (is_tuple(V) andalso element(1, V) =:= al_vec) of
+    case al_truthy(xae_vecp(V)) of
         true -> V;
         false -> case ((Name =:= "vec-ref") orelse (Name =:= "vec-set")) of
             true -> xae_raise((Name ++ " expects vec, got " ++ xae_type_name(V)));
@@ -738,7 +800,7 @@ xae_expect_vec(V, Name) ->
 
 %% Validates that a builtin argument is a map.
 xae_expect_map(V, Name) ->
-    case is_map(V) of
+    case al_truthy(xae_mapp(V)) of
         true -> V;
         false -> xae_raise("Expected map")
     end.
@@ -898,55 +960,58 @@ xae_fmt_loop(Stk, Out) ->
                             true -> xae_fmt_loop(Rem, al_cons(al_str(Item), Out));
                             false -> case is_list(Item) of
                                 true -> xae_fmt_loop(Rem, al_cons(xae_escape_str(Item), Out));
-                                false -> case al_truthy(xae_raw_struct_p(Item)) of
-                                    true -> Iv = xae_raw_struct_inner(Item),
-                                    N = al_len(Iv),
-                                    S1 = al_cons(al_cons(0, ")"), Rem),
-                                    S2 = xae_push_vec_elems(Iv, al_wrap((N - 1)), S1),
-                                    xae_fmt_loop(S2, al_cons("#(", Out));
-                                    false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
-                                        true -> N_1 = al_len(Item),
-                                        S1_1 = al_cons(al_cons(0, ")"), Rem),
-                                        S2_1 = xae_push_vec_elems(Item, al_wrap((N_1 - 1)), S1_1),
-                                        xae_fmt_loop(S2_1, al_cons("#(", Out));
-                                        false -> case is_map(Item) of
-                                            true -> xae_fmt_loop(Rem, al_cons(("#<map:" ++ al_str(al_len(Item)) ++ ">"), Out));
-                                            false -> case is_pid(Item) of
-                                                true -> xae_fmt_loop(Rem, al_cons(format_sexp(Item), Out));
-                                                false -> case is_float(Item) of
-                                                    true -> xae_fmt_loop(Rem, al_cons(al_str(Item), Out));
-                                                    false -> case ((is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
-                                                        (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
-                                                        (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
-                                                        (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
-                                                        (is_tuple(Item) andalso element(1, Item) =:= al_vec)) of
-                                                        true -> xae_fmt_loop(Rem, al_cons(format_sexp(Item), Out));
-                                                        false -> case al_truthy(slicep(Item)) of
-                                                            true -> xae_fmt_loop(Rem, al_cons(xae_escape_str(al_str(Item)), Out));
-                                                            false -> case al_truthy(functionp(Item)) of
-                                                                true -> xae_fmt_loop(
-                                                                    Rem,
-                                                                    al_cons(case al_truthy(xae_futurep(Item)) of
-                                                                        true -> "#<future>";
-                                                                        false -> "#<fn>"
-                                                                    end, Out)
-                                                                );
-                                                                false -> case (is_list(Item) andalso Item =/= []) of
-                                                                    true -> case al_truthy(xae_is_quote_form(Item)) of
-                                                                        true -> xae_fmt_loop(al_cons(al_cons(1, al_car(al_cdr(Item))), Rem), al_cons("'", Out));
-                                                                        false ->
-                                                                            Col = xae_collect_list(Item, nil),
-                                                                            Relems = al_car(Col),
-                                                                            Tail = al_cdr(Col),
-                                                                            S1_2 = al_cons(al_cons(0, ")"), Rem),
-                                                                            S2_2 = case (Tail =:= nil orelse Tail =:= []) of
-                                                                                true -> S1_2;
-                                                                                false -> [al_cons(0, " . ") | al_cons(al_cons(1, Tail), S1_2)]
-                                                                            end,
-                                                                            S3 = xae_push_rev_elems(Relems, S2_2),
-                                                                            xae_fmt_loop(S3, al_cons("(", Out))
-                                                                    end;
-                                                                    false -> xae_fmt_loop(Rem, al_cons("#<obj>", Out))
+                                false -> case al_truthy(xae_nan_map_p(Item)) of
+                                    true -> xae_fmt_loop(Rem, al_cons(("#<map:" ++ al_str(xae_map_len_val(Item)) ++ ">"), Out));
+                                    false -> case al_truthy(xae_raw_struct_p(Item)) of
+                                        true -> Iv = xae_raw_struct_inner(Item),
+                                        N = al_len(Iv),
+                                        S1 = al_cons(al_cons(0, ")"), Rem),
+                                        S2 = xae_push_vec_elems(Iv, al_wrap((N - 1)), S1),
+                                        xae_fmt_loop(S2, al_cons("#(", Out));
+                                        false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
+                                            true -> N_1 = al_len(Item),
+                                            S1_1 = al_cons(al_cons(0, ")"), Rem),
+                                            S2_1 = xae_push_vec_elems(Item, al_wrap((N_1 - 1)), S1_1),
+                                            xae_fmt_loop(S2_1, al_cons("#(", Out));
+                                            false -> case is_map(Item) of
+                                                true -> xae_fmt_loop(Rem, al_cons(("#<map:" ++ al_str(al_len(Item)) ++ ">"), Out));
+                                                false -> case is_pid(Item) of
+                                                    true -> xae_fmt_loop(Rem, al_cons(format_sexp(Item), Out));
+                                                    false -> case is_float(Item) of
+                                                        true -> xae_fmt_loop(Rem, al_cons(al_str(Item), Out));
+                                                        false -> case ((is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
+                                                            (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
+                                                            (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
+                                                            (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
+                                                            (is_tuple(Item) andalso element(1, Item) =:= al_vec)) of
+                                                            true -> xae_fmt_loop(Rem, al_cons(format_sexp(Item), Out));
+                                                            false -> case al_truthy(slicep(Item)) of
+                                                                true -> xae_fmt_loop(Rem, al_cons(xae_escape_str(al_str(Item)), Out));
+                                                                false -> case al_truthy(functionp(Item)) of
+                                                                    true -> xae_fmt_loop(
+                                                                        Rem,
+                                                                        al_cons(case al_truthy(xae_futurep(Item)) of
+                                                                            true -> "#<future>";
+                                                                            false -> "#<fn>"
+                                                                        end, Out)
+                                                                    );
+                                                                    false -> case (is_list(Item) andalso Item =/= []) of
+                                                                        true -> case al_truthy(xae_is_quote_form(Item)) of
+                                                                            true -> xae_fmt_loop(al_cons(al_cons(1, al_car(al_cdr(Item))), Rem), al_cons("'", Out));
+                                                                            false ->
+                                                                                Col = xae_collect_list(Item, nil),
+                                                                                Relems = al_car(Col),
+                                                                                Tail = al_cdr(Col),
+                                                                                S1_2 = al_cons(al_cons(0, ")"), Rem),
+                                                                                S2_2 = case (Tail =:= nil orelse Tail =:= []) of
+                                                                                    true -> S1_2;
+                                                                                    false -> [al_cons(0, " . ") | al_cons(al_cons(1, Tail), S1_2)]
+                                                                                end,
+                                                                                S3 = xae_push_rev_elems(Relems, S2_2),
+                                                                                xae_fmt_loop(S3, al_cons("(", Out))
+                                                                        end;
+                                                                        false -> xae_fmt_loop(Rem, al_cons("#<obj>", Out))
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -1541,6 +1606,148 @@ xae_parse_lisp(Src) ->
     Toks = xae_intern_toks(xae_tok_loop(Src, Start, N, nil), #{}, nil),
     xae_parse_loop(Toks, [nil], [0], [nil]).
 
+%% Looks up key k by pointer identity (eq) in an association list, returning the matching pair or nil.
+% -spec xae_assq(any(), list(any())) -> any().
+xae_assq(K, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (K =:= al_car(al_car(Xs))) of
+            true -> al_car(Xs);
+            false -> xae_assq(K, al_cdr(Xs))
+        end
+    end.
+
+%% Mixes one word into a running FNV-style hash, masked back into non-negative fixnum range.
+% local
+% -spec xae_hmix(integer(), integer()) -> integer().
+xae_hmix(H, X) ->
+    (al_wrap(((H bor X) * 1099511628211)) band 1152921504606846975).
+
+%% Cheap O(1) shape code (type tag plus length or low payload bits) feeding the eq-identity table hash.
+%% Alien exposes no pointer-address builtin, so bucketing uses this allocation-free shallow fingerprint.
+% local
+% -spec xae_shape_code(any()) -> integer().
+xae_shape_code(X) ->
+    case (X =:= nil orelse X =:= []) of
+        true -> 1;
+        false -> case is_float(X) of
+            true -> 2;
+            false -> case is_number(X) of
+                true -> case al_truthy(xae_fix61p(X)) of
+                    true -> (3 bor al_wrap(((X band 1048575) bsl 4)));
+                    false -> 3
+                end;
+                false -> case is_list(X) of
+                    true -> (4 bor al_wrap(((al_len(X) band 1048575) bsl 4)));
+                    false -> case is_atom(X) of
+                        true -> 5;
+                        false -> case (is_list(X) andalso X =/= []) of
+                            true -> 6;
+                            false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                                true -> (7 bor al_wrap(((al_len(X) band 1048575) bsl 4)));
+                                false -> case is_map(X) of
+                                    true -> (8 bor al_wrap(((al_len(X) band 1048575) bsl 4)));
+                                    false -> 9
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Hashes a node from its own shape plus one nested level of child shapes, in constant time, so that
+%% structurally distinct DAG nodes land in distinct buckets however many nodes were visited before them.
+% local
+% -spec xae_node_hash(any()) -> integer().
+xae_node_hash(X) ->
+    case (is_list(X) andalso X =/= []) of
+        true -> A = al_car(X),
+        D = al_cdr(X),
+        xae_hmix(
+            xae_hmix(xae_hmix(6, xae_shape_code(A)), xae_shape_code(D)),
+            xae_hmix(
+                case (is_list(A) andalso A =/= []) of
+                    true -> xae_shape_code(al_car(A));
+                    false -> 0
+                end,
+                case (is_list(D) andalso D =/= []) of
+                    true -> xae_shape_code(al_car(D));
+                    false -> 0
+                end
+            )
+        );
+        false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+            true -> N = al_len(X),
+            xae_hmix(
+                xae_hmix(7, N),
+                xae_hmix(
+                    case (N > 0) of
+                        true -> xae_shape_code(al_at(X, 0));
+                        false -> 0
+                    end,
+                    case (N > 1) of
+                        true -> xae_shape_code(al_at(X, 1));
+                        false -> 0
+                    end
+                )
+            );
+            false -> case is_map(X) of
+                true -> xae_hmix(8, al_len(X));
+                false -> xae_hmix(9, xae_shape_code(X))
+            end
+        end
+    end.
+
+%% Fresh eq-identity table: a host map from O(1) node hashes to (count . entries) buckets. Replaces the old
+%% flat 1024-entry seen/memo lists whose hard cap made DAGs behind >1024 earlier nodes blow up exponentially.
+% -spec xae_eqt_new() -> map().
+xae_eqt_new() ->
+    #{}.
+
+%% Tests pointer-identity membership of node x in an eq-identity set table in O(1) bucket probes.
+% -spec xae_eqt_has(map(), any()) -> boolean().
+xae_eqt_has(Tab, X) ->
+    B = al_map_get_or(Tab, xae_node_hash(X), nil),
+    case (not (B =:= nil orelse B =:= [])) of true -> xae_memq(X, al_cdr(B)); false -> nil end.
+
+%% Adds node x to an eq-identity set table, never dropping an existing entry and capping one bucket at 64
+%% so a long run of shape-identical (and therefore unshared) list cells cannot make probes quadratic.
+% -spec xae_eqt_add(map(), any()) -> map().
+xae_eqt_add(Tab, X) ->
+    H = xae_node_hash(X),
+    B = al_map_get_or(Tab, H, nil),
+    case (B =:= nil orelse B =:= []) of
+        true -> al_put(Tab, H, [1 | [X]]);
+        false -> case (al_car(B) >= 64) of
+            true -> Tab;
+            false -> al_put(Tab, H, [al_wrap((al_car(B) + 1)) | al_cons(X, al_cdr(B))])
+        end
+    end.
+
+%% Looks up the memoized (node . value) entry for x by pointer identity in an eq-identity memo table, or nil.
+% -spec xae_eqt_get(map(), any()) -> any().
+xae_eqt_get(Tab, X) ->
+    B = al_map_get_or(Tab, xae_node_hash(X), nil),
+    case (B =:= nil orelse B =:= []) of
+        true -> nil;
+        false -> xae_assq(X, al_cdr(B))
+    end.
+
+%% Records a (node . value) memo entry, never dropping an existing entry and capping one bucket at 64.
+% -spec xae_eqt_put(map(), any(), any()) -> map().
+xae_eqt_put(Tab, X, V) ->
+    H = xae_node_hash(X),
+    B = al_map_get_or(Tab, H, nil),
+    case (B =:= nil orelse B =:= []) of
+        true -> al_put(Tab, H, [1 | [al_cons(X, V)]]);
+        false -> case (al_car(B) >= 64) of
+            true -> Tab;
+            false -> al_put(Tab, H, [al_wrap((al_car(B) + 1)) | al_cons(al_cons(X, V), al_cdr(B))])
+        end
+    end.
+
 %% Pushes vector elements onto an iterative work stack.
 % -spec xae_push_vec_work(list(A), integer(), list(A)) -> list(A).
 xae_push_vec_work(V, Idx, Stk) ->
@@ -1559,9 +1766,19 @@ xae_push_map_work(M, Ks, Stk) ->
             xae_push_map_work(M, al_cdr(Ks), [K0 | al_cons(maps:get(K0, M, nil), Stk)])
     end.
 
-%% Iteratively verifies that a value graph contains only pure immutable data (no closures or futures).
-% -spec xae_pure_loop(list(any())) -> boolean().
-xae_pure_loop(Stk) ->
+%% Pushes keys and values from a (key . val) entry list onto an iterative work stack.
+% -spec xae_push_entries_work(list(any()), list(any())) -> list(any()).
+xae_push_entries_work(Entries, Stk) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> Stk;
+        false ->
+            E = al_car(Entries),
+            xae_push_entries_work(al_cdr(Entries), [al_car(E) | al_cons(al_cdr(E), Stk)])
+    end.
+
+%% Iteratively verifies that a value graph contains only pure immutable data (DAG-safe via an eq-identity table).
+% -spec xae_pure_loop(list(any()), map()) -> boolean().
+xae_pure_loop(Stk, Seen) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
         false ->
@@ -1579,21 +1796,34 @@ xae_pure_loop(Stk) ->
                 (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
                 (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
                 (is_tuple(Item) andalso element(1, Item) =:= al_vec)) of
-                true -> xae_pure_loop(Rem);
-                false -> case (is_list(Item) andalso Item =/= []) of
-                    true -> xae_pure_loop([al_car(Item) | al_cons(al_cdr(Item), Rem)]);
-                    false -> case al_truthy(xae_raw_struct_p(Item)) of
-                        true -> xae_pure_loop(al_cons(xae_raw_struct_inner(Item), Rem));
-                        false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
-                            true -> xae_pure_loop(xae_push_vec_work(Item, al_wrap((al_len(Item) - 1)), Rem));
-                            false -> case is_map(Item) of
-                                true -> xae_pure_loop(xae_push_map_work(Item, maps:keys(Item), Rem));
-                                false -> case al_truthy(xae_futurep(Item)) of
-                                    true -> nil;
-                                    false -> nil
+                true -> xae_pure_loop(Rem, Seen);
+                false -> case al_truthy(xae_futurep(Item)) of
+                    true -> nil;
+                    false -> case ((is_list(Item) andalso Item =/= []) orelse
+                        (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
+                        is_map(Item)) of
+                        true -> case al_truthy(xae_eqt_has(Seen, Item)) of
+                            true -> xae_pure_loop(Rem, Seen);
+                            false ->
+                                Ns = xae_eqt_add(Seen, Item),
+                                case (is_list(Item) andalso Item =/= []) of
+                                    true -> xae_pure_loop([al_car(Item) | al_cons(al_cdr(Item), Rem)], Ns);
+                                    false -> case al_truthy(xae_raw_struct_p(Item)) of
+                                        true -> xae_pure_loop(al_cons(xae_raw_struct_inner(Item), Rem), Ns);
+                                        false -> case al_truthy(xae_nan_map_p(Item)) of
+                                            true -> Base = xae_nan_map_base(Item),
+                                            S1 = xae_push_entries_work(xae_nan_map_entries(Item), Rem),
+                                            S2 = xae_push_map_work(Base, maps:keys(Base), S1),
+                                            xae_pure_loop(S2, Ns);
+                                            false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
+                                                true -> xae_pure_loop(xae_push_vec_work(Item, al_wrap((al_len(Item) - 1)), Rem), Ns);
+                                                false -> xae_pure_loop(xae_push_map_work(Item, maps:keys(Item), Rem), Ns)
+                                            end
+                                        end
+                                    end
                                 end
-                            end
-                        end
+                        end;
+                        false -> nil
                     end
                 end
             end
@@ -1602,7 +1832,7 @@ xae_pure_loop(Stk) ->
 %% Returns true iff a value and all nested containers are pure immutable values safe to send across actors.
 % -spec xae_is_pure_p(any()) -> boolean().
 xae_is_pure_p(Val) ->
-    xae_pure_loop([Val]).
+    xae_pure_loop([Val], xae_eqt_new()).
 
 %% Enforces pure immutability for actor message sends and spawn args, raising a descriptive error on failure.
 % -spec xae_check_pure(any(), string()) -> any().
@@ -1612,158 +1842,294 @@ xae_check_pure(Val, Who) ->
         false -> xae_raise((Who ++ ": value is not pure immutable: " ++ xae_format_sexp(Val)))
     end.
 
-%% Iteratively tests whether a value tree contains any raw-struct wrapper or reserved wire-marker vector.
-% -spec xae_wire_needs_pack_loop(list(any())) -> boolean().
-xae_wire_needs_pack_loop(Stk) ->
+%% Iteratively tests whether a value graph contains any raw-struct or nan-map wrapper (DAG-safe via an eq-identity table).
+% -spec xae_wire_needs_pack_loop(list(any()), map()) -> boolean().
+xae_wire_needs_pack_loop(Stk, Seen) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
         false ->
             Item = al_car(Stk),
             Rem = al_cdr(Stk),
-            case al_truthy(xae_raw_struct_p(Item)) of
+            case (al_truthy(xae_raw_struct_p(Item)) orelse al_truthy(xae_nan_map_p(Item))) of
                 true -> true;
-                false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
-                    true -> case ((al_len(Item) >= 1) andalso
-                        ((al_at(Item, 0) =:= '__xae_wire_raw') orelse (al_at(Item, 0) =:= '__xae_wire_esc'))) of
-                        true -> true;
-                        false -> xae_wire_needs_pack_loop(xae_push_vec_work(Item, al_wrap((al_len(Item) - 1)), Rem))
+                false -> case ((is_list(Item) andalso Item =/= []) orelse
+                    (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
+                    is_map(Item)) of
+                    true -> case al_truthy(xae_eqt_has(Seen, Item)) of
+                        true -> xae_wire_needs_pack_loop(Rem, Seen);
+                        false ->
+                            Ns = xae_eqt_add(Seen, Item),
+                            case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
+                                true -> xae_wire_needs_pack_loop(xae_push_vec_work(Item, al_wrap((al_len(Item) - 1)), Rem), Ns);
+                                false -> case (is_list(Item) andalso Item =/= []) of
+                                    true -> xae_wire_needs_pack_loop([al_car(Item) | al_cons(al_cdr(Item), Rem)], Ns);
+                                    false -> xae_wire_needs_pack_loop(xae_push_map_work(Item, maps:keys(Item), Rem), Ns)
+                                end
+                            end
                     end;
-                    false -> case (is_list(Item) andalso Item =/= []) of
-                        true -> xae_wire_needs_pack_loop([al_car(Item) | al_cons(al_cdr(Item), Rem)]);
-                        false -> case is_map(Item) of
-                            true -> xae_wire_needs_pack_loop(xae_push_map_work(Item, maps:keys(Item), Rem));
-                            false -> xae_wire_needs_pack_loop(Rem)
-                        end
-                    end
+                    false -> xae_wire_needs_pack_loop(Rem, Seen)
                 end
             end
     end.
 
-%% Packs each element of a boxed vector for pure actor wire transport.
-% -spec xae_wire_pack_vec(list(), integer(), integer(), list(any())) -> list().
-xae_wire_pack_vec(V, I, N, Acc) ->
-    case (I >= N) of
-        true -> al_apply(vec, lists:reverse(Acc));
-        false -> xae_wire_pack_vec(V, al_wrap((I + 1)), N, al_cons(xae_wire_pack_go(al_at(V, I)), Acc))
+%% Checks whether an actor payload needs DAG wire packing (raw-structs, nan-maps, or top-level wire marker collision).
+% -spec xae_wire_needs_pack_p(any()) -> boolean().
+xae_wire_needs_pack_p(Val) ->
+    case ((is_tuple(Val) andalso element(1, Val) =:= al_vec) andalso
+        (al_len(Val) =:= 3) andalso
+        (al_at(Val, 0) =:= '__xae_wire_dag')) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xae_wire_needs_pack_loop([Val], xae_eqt_new())
     end.
 
-%% Packs all keys and values of a map for pure actor wire transport.
-% -spec xae_wire_pack_map(map(), list(any()), map()) -> map().
-xae_wire_pack_map(M, Ks, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
+%% Pops n slots off the post-order output stack, returning them in original child order plus the rest of the stack.
+% -spec xae_wp_take(integer(), list(any()), list(any())) -> any().
+xae_wp_take(N, Out, Acc) ->
+    case (N =< 0) of
+        true -> {values, Acc, Out};
+        false -> xae_wp_take(al_wrap((N - 1)), al_cdr(Out), al_cons(al_car(Out), Acc))
+    end.
+
+%% Splits the first n slots off a child-order slot list, returning both halves in order.
+% -spec xae_wp_split(integer(), list(any()), list(any())) -> any().
+xae_wp_split(N, Xs, Acc) ->
+    case ((N =< 0) orelse (Xs =:= nil orelse Xs =:= [])) of
+        true -> {values, lists:reverse(Acc), Xs};
+        false -> xae_wp_split(al_wrap((N - 1)), al_cdr(Xs), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Re-pairs a flat (k0 v0 k1 v1 ...) slot list into (k-slot . v-slot) wire entry pairs.
+% -spec xae_wp_pair_slots(list(any()), list(any())) -> list(any()).
+xae_wp_pair_slots(Sls, Acc) ->
+    case ((Sls =:= nil orelse Sls =:= []) orelse al_null(al_cdr(Sls))) of
+        true -> lists:reverse(Acc);
+        false -> xae_wp_pair_slots(al_cdr(al_cdr(Sls)), al_cons(al_cons(al_car(Sls), al_car(al_cdr(Sls))), Acc))
+    end.
+
+%% Pushes visit frames for vector elements so element 0 is processed first.
+% -spec xae_wp_push_vec(list(), integer(), list(any())) -> list(any()).
+xae_wp_push_vec(V, I, Stk) ->
+    case (I < 0) of
+        true -> Stk;
+        false -> xae_wp_push_vec(V, al_wrap((I - 1)), al_cons(al_cons(v, al_at(V, I)), Stk))
+    end.
+
+%% Pushes key-then-value visit frames for a host map, taking keys reversed so they are processed in key order.
+% -spec xae_wp_push_map(map(), list(any()), list(any())) -> list(any()).
+xae_wp_push_map(M, Rks, Stk) ->
+    case (Rks =:= nil orelse Rks =:= []) of
+        true -> Stk;
         false ->
-            K = al_car(Ks),
-            xae_wire_pack_map(
-                M,
-                al_cdr(Ks),
-                al_put(Acc, xae_wire_pack_go(K), xae_wire_pack_go(maps:get(K, M, nil)))
-            )
+            K = al_car(Rks),
+            xae_wp_push_map(M, al_cdr(Rks), [al_cons(v, K) | al_cons(al_cons(v, maps:get(K, M, nil)), Stk)])
     end.
 
-%% Recursively encodes raw-struct wrappers and escapes colliding user wire markers into native-pure values.
-xae_wire_pack_go(Val) ->
-    case al_truthy(xae_raw_struct_p(Val)) of
-        true -> al_vec(['__xae_wire_raw', xae_raw_struct_rkind(Val), xae_raw_struct_inner(Val)]);
-        false -> case (is_tuple(Val) andalso element(1, Val) =:= al_vec) of
-            true -> Pv = xae_wire_pack_vec(Val, 0, al_len(Val), nil),
-            case ((al_len(Pv) >= 1) andalso
-                ((al_at(Pv, 0) =:= '__xae_wire_raw') orelse (al_at(Pv, 0) =:= '__xae_wire_esc'))) of
-                true -> al_vec(['__xae_wire_esc', Pv]);
-                false -> Pv
-            end;
-            false -> case (is_list(Val) andalso Val =/= []) of
-                true -> al_cons(xae_wire_pack_go(al_car(Val)), xae_wire_pack_go(al_cdr(Val)));
-                false -> case is_map(Val) of
-                    true -> xae_wire_pack_map(Val, maps:keys(Val), #{});
-                    false -> Val
-                end
+%% Pushes key-then-value visit frames for reversed nan-map (key . val) entries, preserving entry order.
+% -spec xae_wp_push_entries(list(any()), list(any())) -> list(any()).
+xae_wp_push_entries(Rents, Stk) ->
+    case (Rents =:= nil orelse Rents =:= []) of
+        true -> Stk;
+        false ->
+            E = al_car(Rents),
+            xae_wp_push_entries(al_cdr(Rents), [al_cons(v, al_car(E)) | al_cons(al_cons(v, al_cdr(E)), Stk)])
+    end.
+
+%% Assembles one completed post-order pack frame's wire node from its children's slots on the output stack.
+% -spec xae_wp_build(list(), list(any())) -> any().
+xae_wp_build(F, Out) ->
+    K = al_at(F, 0),
+    case (K =:= ep) of
+        true -> {values, Sls, Rest} = xae_wp_take(2, Out, nil),
+        {values, al_vec([1, al_car(Sls), al_car(al_cdr(Sls))]), Rest};
+        false -> case (K =:= ev) of
+            true -> {values, Sls_1, Rest_1} = xae_wp_take(al_at(F, 2), Out, nil),
+            {values, al_vec([2, Sls_1]), Rest_1};
+            false -> case (K =:= em) of
+                true -> {values, Sls_2, Rest_2} = xae_wp_take(al_wrap((al_at(F, 2) * 2)), Out, nil),
+                {values, al_vec([3, xae_wp_pair_slots(Sls_2, nil)]), Rest_2};
+                false -> {values, Sls_3, Rest_3} = xae_wp_take(al_wrap((al_wrap((al_at(F, 2) + al_at(F, 3))) * 2)), Out, nil),
+                {values, Bsl, Nsl} = xae_wp_split(al_wrap((al_at(F, 2) * 2)), Sls_3, nil),
+                {values, al_vec([4, xae_wp_pair_slots(Bsl, nil), xae_wp_pair_slots(Nsl, nil)]), Rest_3}
             end
         end
     end.
 
-%% Encodes raw-struct wrappers for OS-thread actor spawn/send with a zero-allocation fast path when absent.
+%% Drives DAG wire packing from an explicit heap work stack of (v . value) visit frames and #(tag value ...)
+%% post-order emit frames, so 50k-element lists pack with O(1) host call stack instead of recursing on cdr.
+% -spec xae_wire_pack_loop(list(any()), list(any()), map(), list(any()), integer()) -> any().
+xae_wire_pack_loop(Stk, Out, Memo, Nodes, Nid) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> {values, al_car(Out), Memo, Nodes, Nid};
+        false ->
+            F = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (is_list(F) andalso F =/= []) of
+                true ->
+                    Val = al_cdr(F),
+                    Contp = ((is_list(Val) andalso Val =/= []) orelse
+                        (is_tuple(Val) andalso element(1, Val) =:= al_vec) orelse
+                        is_map(Val)),
+                    Hit = case al_truthy(Contp) of
+                        true -> xae_eqt_get(Memo, Val);
+                        false -> nil
+                    end,
+                    case (not al_truthy(Contp)) of
+                        true -> xae_wire_pack_loop(Rem, al_cons(al_cons(0, Val), Out), Memo, Nodes, Nid);
+                        false -> case (not (Hit =:= nil orelse Hit =:= [])) of
+                            true -> xae_wire_pack_loop(Rem, al_cons(al_cons(1, al_cdr(Hit)), Out), Memo, Nodes, Nid);
+                            false -> case al_truthy(xae_raw_struct_p(Val)) of
+                                true -> xae_wire_pack_loop(
+                                    Rem,
+                                    al_cons(al_cons(1, Nid), Out),
+                                    xae_eqt_put(Memo, Val, Nid),
+                                    al_cons(al_vec([0, xae_raw_struct_rkind(Val), xae_raw_struct_inner(Val)]), Nodes),
+                                    al_wrap((Nid + 1))
+                                );
+                                false -> case al_truthy(xae_nan_map_p(Val)) of
+                                    true -> Base = xae_nan_map_base(Val),
+                                    Bks = maps:keys(Base),
+                                    Ents = xae_nan_map_entries(Val),
+                                    S1 = xae_wp_push_entries(lists:reverse(Ents), al_cons(al_vec([en, Val, al_len(Bks), al_len(Ents)]), Rem)),
+                                    S2 = xae_wp_push_map(Base, lists:reverse(Bks), S1),
+                                    xae_wire_pack_loop(S2, Out, Memo, Nodes, Nid);
+                                    false -> case (is_tuple(Val) andalso element(1, Val) =:= al_vec) of
+                                        true -> xae_wire_pack_loop(
+                                            xae_wp_push_vec(Val, al_wrap((al_len(Val) - 1)), al_cons(al_vec([ev, Val, al_len(Val)]), Rem)),
+                                            Out,
+                                            Memo,
+                                            Nodes,
+                                            Nid
+                                        );
+                                        false -> case (is_list(Val) andalso Val =/= []) of
+                                            true -> xae_wire_pack_loop(
+                                                [al_cons(v, al_car(Val)) | [al_cons(v, al_cdr(Val)) | al_cons(al_vec([ep, Val]), Rem)]],
+                                                Out,
+                                                Memo,
+                                                Nodes,
+                                                Nid
+                                            );
+                                            false -> Ks = maps:keys(Val),
+                                            xae_wire_pack_loop(
+                                                xae_wp_push_map(Val, lists:reverse(Ks), al_cons(al_vec([em, Val, al_len(Ks)]), Rem)),
+                                                Out,
+                                                Memo,
+                                                Nodes,
+                                                Nid
+                                            )
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                false ->
+                    {values, Nd, Rest} = xae_wp_build(F, Out),
+                    xae_wire_pack_loop(
+                        Rem,
+                        al_cons(al_cons(1, Nid), Rest),
+                        xae_eqt_put(Memo, al_at(F, 1), Nid),
+                        al_cons(Nd, Nodes),
+                        al_wrap((Nid + 1))
+                    )
+            end
+    end.
+
+%% Encodes a value into a post-order DAG node table, sharing eq-identical containers so deep DAGs stay O(N) on the wire.
+% -spec xae_wire_pack_go(any(), map(), list(any()), integer()) -> any().
+xae_wire_pack_go(Val, Memo, Nodes, Nid) ->
+    xae_wire_pack_loop([al_cons(v, Val)], nil, Memo, Nodes, Nid).
+
+%% Encodes raw-struct and nan-map payloads as a shared DAG table for actor transport with a zero-alloc fast path when absent.
 xae_wire_pack(Val) ->
-    case al_truthy(xae_wire_needs_pack_loop([Val])) of
-        true -> xae_wire_pack_go(Val);
+    case al_truthy(xae_wire_needs_pack_p(Val)) of
+        true ->
+            {values, RootSl, _M, Nodes, _Nid} = xae_wire_pack_go(Val, xae_eqt_new(), nil, 0),
+            al_vec(['__xae_wire_dag', RootSl, al_apply(vec, lists:reverse(Nodes))]);
         false -> Val
     end.
 
-%% Iteratively tests whether a received actor payload contains any wire-encoded raw-struct or escape markers.
-% -spec xae_wire_needs_unpack_loop(list(any())) -> boolean().
-xae_wire_needs_unpack_loop(Stk) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> nil;
-        false ->
-            Item = al_car(Stk),
-            Rem = al_cdr(Stk),
-            case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
-                true -> case ((al_len(Item) >= 1) andalso
-                    ((al_at(Item, 0) =:= '__xae_wire_raw') orelse (al_at(Item, 0) =:= '__xae_wire_esc'))) of
-                    true -> true;
-                    false -> xae_wire_needs_unpack_loop(xae_push_vec_work(Item, al_wrap((al_len(Item) - 1)), Rem))
-                end;
-                false -> case (is_list(Item) andalso Item =/= []) of
-                    true -> xae_wire_needs_unpack_loop([al_car(Item) | al_cons(al_cdr(Item), Rem)]);
-                    false -> case is_map(Item) of
-                        true -> xae_wire_needs_unpack_loop(xae_push_map_work(Item, maps:keys(Item), Rem));
-                        false -> xae_wire_needs_unpack_loop(Rem)
-                    end
-                end
-            end
+%% Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
+% -spec xae_dag_resolve(any(), map()) -> any().
+xae_dag_resolve(Sl, Tbl) ->
+    case (al_car(Sl) =:= 0) of
+        true -> al_cdr(Sl);
+        false -> maps:get(al_cdr(Sl), Tbl, nil)
     end.
 
-%% Unpacks each element of a boxed vector received across an actor boundary.
-% -spec xae_wire_unpack_vec(list(), integer(), integer(), list(any())) -> list().
-xae_wire_unpack_vec(V, I, N, Acc) ->
-    case (I >= N) of
-        true -> al_apply(vec, lists:reverse(Acc));
-        false -> xae_wire_unpack_vec(V, al_wrap((I + 1)), N, al_cons(xae_wire_unpack_go(al_at(V, I)), Acc))
+%% Resolves a list of DAG wire slots into a proper list of unpacked element values.
+% -spec xae_dag_resolve_list(list(any()), map(), list(any())) -> list(any()).
+xae_dag_resolve_list(Sls, Tbl, Acc) ->
+    case (Sls =:= nil orelse Sls =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xae_dag_resolve_list(al_cdr(Sls), Tbl, al_cons(xae_dag_resolve(al_car(Sls), Tbl), Acc))
     end.
 
-%% Unpacks all keys and values of a map received across an actor boundary.
-% -spec xae_wire_unpack_map(map(), list(any()), map()) -> map().
-xae_wire_unpack_map(M, Ks, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+%% Resolves a list of (k-slot . v-slot) pairs into a native host map.
+% -spec xae_dag_resolve_map(list(any()), map(), map()) -> map().
+xae_dag_resolve_map(Kvs, Tbl, Acc) ->
+    case (Kvs =:= nil orelse Kvs =:= []) of
         true -> Acc;
         false ->
-            K = al_car(Ks),
-            xae_wire_unpack_map(
-                M,
-                al_cdr(Ks),
-                al_put(Acc, xae_wire_unpack_go(K), xae_wire_unpack_go(maps:get(K, M, nil)))
+            Kv = al_car(Kvs),
+            xae_dag_resolve_map(
+                al_cdr(Kvs),
+                Tbl,
+                al_put(Acc, xae_dag_resolve(al_car(Kv), Tbl), xae_dag_resolve(al_cdr(Kv), Tbl))
             )
     end.
 
-%% Recursively decodes wire-packed raw-struct wrappers and unescapes user vectors after actor receipt.
-xae_wire_unpack_go(Val) ->
-    case (is_tuple(Val) andalso element(1, Val) =:= al_vec) of
-        true -> case ((al_len(Val) =:= 3) andalso
-            (al_at(Val, 0) =:= '__xae_wire_raw') andalso
-            is_atom(al_at(Val, 1)) andalso
-            al_vecp(al_at(Val, 2))) of
-            true -> xae_make_raw_struct(al_at(Val, 1), al_at(Val, 2));
-            false -> case ((al_len(Val) =:= 2) andalso
-                (al_at(Val, 0) =:= '__xae_wire_esc') andalso
-                al_vecp(al_at(Val, 1))) of
-                true -> Inner = al_at(Val, 1),
-                xae_wire_unpack_vec(Inner, 0, al_len(Inner), nil);
-                false -> xae_wire_unpack_vec(Val, 0, al_len(Val), nil)
-            end
-        end;
-        false -> case (is_list(Val) andalso Val =/= []) of
-            true -> al_cons(xae_wire_unpack_go(al_car(Val)), xae_wire_unpack_go(al_cdr(Val)));
-            false -> case is_map(Val) of
-                true -> xae_wire_unpack_map(Val, maps:keys(Val), #{});
-                false -> Val
-            end
-        end
+%% Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
+% -spec xae_dag_resolve_entries(list(any()), map(), list(any())) -> list(any()).
+xae_dag_resolve_entries(Kvs, Tbl, Acc) ->
+    case (Kvs =:= nil orelse Kvs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Kv = al_car(Kvs),
+            xae_dag_resolve_entries(
+                al_cdr(Kvs),
+                Tbl,
+                al_cons(al_cons(xae_dag_resolve(al_car(Kv), Tbl), xae_dag_resolve(al_cdr(Kv), Tbl)), Acc)
+            )
     end.
 
-%% Decodes wire-packed raw-struct wrappers after actor receipt with a zero-allocation fast path when absent.
+%% Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
+% -spec xae_wire_unpack_dag_loop(list(), integer(), integer(), map()) -> map().
+xae_wire_unpack_dag_loop(Nodes, I, N, Tbl) ->
+    case (I >= N) of
+        true -> Tbl;
+        false ->
+            Nd = al_at(Nodes, I),
+            Tag = al_at(Nd, 0),
+            V = case (Tag =:= 0) of
+                true -> xae_make_raw_struct(al_at(Nd, 1), al_at(Nd, 2));
+                false -> case (Tag =:= 1) of
+                    true -> al_cons(xae_dag_resolve(al_at(Nd, 1), Tbl), xae_dag_resolve(al_at(Nd, 2), Tbl));
+                    false -> case (Tag =:= 2) of
+                        true -> al_apply(vec, xae_dag_resolve_list(al_at(Nd, 1), Tbl, nil));
+                        false -> case (Tag =:= 3) of
+                            true -> xae_dag_resolve_map(al_at(Nd, 1), Tbl, #{});
+                            false -> xae_make_nan_map(
+                                xae_dag_resolve_map(al_at(Nd, 1), Tbl, #{}),
+                                xae_dag_resolve_entries(al_at(Nd, 2), Tbl, nil)
+                            )
+                        end
+                    end
+                end
+            end,
+            xae_wire_unpack_dag_loop(Nodes, al_wrap((I + 1)), N, al_put(Tbl, I, V))
+    end.
+
+%% Decodes a wire-packed DAG payload back into live evaluator values with an O(1) root check when unpacked.
 xae_wire_unpack(Val) ->
-    case al_truthy(xae_wire_needs_unpack_loop([Val])) of
-        true -> xae_wire_unpack_go(Val);
+    case ((is_tuple(Val) andalso element(1, Val) =:= al_vec) andalso
+        (al_len(Val) =:= 3) andalso
+        (al_at(Val, 0) =:= '__xae_wire_dag') andalso
+        al_vecp(al_at(Val, 2))) of
+        true ->
+            Nodes = al_at(Val, 2),
+            Tbl = xae_wire_unpack_dag_loop(Nodes, 0, al_len(Nodes), #{}),
+            xae_dag_resolve(al_at(Val, 1), Tbl);
         false -> Val
     end.
 
@@ -1785,6 +2151,12 @@ xae_pid_local_id(Pid) ->
 %% Serializes an interpreted closure descriptor and its captured lexical snapshot into a pure vector for spawn.
 % -spec xae_snap_clo(list(), xae_lenv()) -> list().
 xae_snap_clo(Desc, Sub) ->
+    Rt0 = al_vec_get_or(Desc, 10, nil),
+    RtWire = case al_truthy(xae_lam_pt_p(Rt0)) of
+        true -> al_cons('__xae_wire_lamrt', al_cdr(Rt0));
+        false -> Rt0
+    end,
+    IsLam = (not ((al_vec_get_or(Desc, 11, 0) band 8) =:= 0)),
     al_vec([
         sc,
         al_at(Desc, 1),
@@ -1794,7 +2166,8 @@ xae_snap_clo(Desc, Sub) ->
         al_at(Desc, 6),
         al_at(Desc, 7),
         al_vec_get_or(Desc, 9, nil),
-        al_vec_get_or(Desc, 10, nil)
+        RtWire,
+        IsLam
     ]).
 
 %% Snapshots pure values, builtins, futures, and closures (up to bounded depth) from a lexical env for child actors.
@@ -1936,18 +2309,29 @@ xae_restore_val(Sval, Genv) ->
                     false -> Rlenv = xae_restore_lenv(al_at(Sval, 3), Genv, nil),
                     Reqs = al_vec_get_or(Sval, 5, nil),
                     Ens = al_vec_get_or(Sval, 6, nil),
-                    xae_make_clo_t(
-                        al_at(Sval, 1),
-                        al_at(Sval, 2),
-                        Rlenv,
-                        Genv,
-                        al_at(Sval, 4),
-                        Reqs,
-                        Ens,
-                        nil,
-                        al_vec_get_or(Sval, 7, nil),
-                        al_vec_get_or(Sval, 8, nil)
-                    )
+                    Ptypes = al_vec_get_or(Sval, 7, nil),
+                    RtWire = al_vec_get_or(Sval, 8, nil),
+                    Rt = case ((is_list(RtWire) andalso RtWire =/= []) andalso (al_car(RtWire) =:= '__xae_wire_lamrt')) of
+                        true -> al_cons(fun xae_lam_ret_tag/0, al_cdr(RtWire));
+                        false -> RtWire
+                    end,
+                    IsLam = al_vec_get_or(Sval, 9, nil),
+                    case al_truthy(IsLam) of
+                        true -> xae_make_lam_clo(al_at(Sval, 1), al_at(Sval, 2), Rlenv, Genv, Ptypes, Rt);
+                        false ->
+                            xae_make_clo_t(
+                                al_at(Sval, 1),
+                                al_at(Sval, 2),
+                                Rlenv,
+                                Genv,
+                                al_at(Sval, 4),
+                                Reqs,
+                                Ens,
+                                nil,
+                                Ptypes,
+                                Rt
+                            )
+                    end
                 end
             end
         end
@@ -2939,10 +3323,7 @@ xae_match_pat(Pat, Val, Lenv, Genv) ->
                                         Nf = al_cdr(St),
                                         case (not (Nf =:= 0)) of
                                             true -> xae_raise(("match: wrong arity for variant " ++ al_str(Pat)));
-                                            false -> case ((is_tuple(Val) andalso element(1, Val) =:= al_vec) andalso
-                                                (not al_truthy(xae_raw_struct_p(Val))) andalso
-                                                (al_len(Val) =:= 1) andalso
-                                                (al_at(Val, 0) =:= Vtag)) of
+                                            false -> case (al_truthy(xae_plain_vec_p(Val)) andalso (al_len(Val) =:= 1) andalso (al_at(Val, 0) =:= Vtag)) of
                                                 true -> al_cons(true, Lenv);
                                                 false -> nil
                                             end
@@ -2989,7 +3370,7 @@ xae_match_pat(Pat, Val, Lenv, Genv) ->
                                             end;
                                             false -> case (Hd =:= vec) of
                                                 true -> K = xae_proper_list_len_loop(Pargs, 0),
-                                                case (is_tuple(Val) andalso element(1, Val) =:= al_vec) of
+                                                case al_truthy(xae_vecp(Val)) of
                                                     true ->
                                                         Iv = xae_vec_unwrap(Val),
                                                         case (al_len(Iv) =:= K) of
@@ -3009,7 +3390,7 @@ xae_match_pat(Pat, Val, Lenv, Genv) ->
                                                             Np = xae_proper_list_len_loop(Pargs, 0),
                                                             case (not (Np =:= Nf_1)) of
                                                                 true -> xae_raise(("match: wrong arity for struct " ++ al_str(Hd)));
-                                                                false -> case (is_tuple(Val) andalso element(1, Val) =:= al_vec) of
+                                                                false -> case al_truthy(xae_vecp(Val)) of
                                                                     true -> case is_atom(Tag) of
                                                                         true -> Rk = al_map_get_or(xae_genv_structs(Genv), al_sym(("__raw_tag:" ++ al_str(Tag))), nil),
                                                                         case (not (Rk =:= nil orelse Rk =:= [])) of
@@ -5217,12 +5598,13 @@ xae_values_type_p(Typ) ->
         is_atom(al_car(Typ)) andalso
         (string:lowercase(al_str(al_car(Typ))) =:= "values")).
 
-%% Produces the return-type check marker for a -> annotation, expanding aliases and preserving multi-values for 2+-slot -> (values ...).
+%% Produces the return-type check marker for a def -> annotation, truncating 1-slot (values T) and preserving multi-slot values.
 xae_ret_marker(Typ0, Tpset, Smap) ->
     Typ = xae_expand_type(Typ0, Smap, Tpset, #{}, #{}),
     case al_truthy(xae_values_type_p(Typ)) of
         true ->
-            case (al_pairp(al_cdr(Typ)) andalso al_null(al_cdr(al_cdr(Typ)))) of
+            Slots = al_cdr(Typ),
+            case ((is_list(Slots) andalso Slots =/= []) andalso al_null(al_cdr(Slots))) of
                 true -> "any";
                 false -> nil
             end;
@@ -5241,21 +5623,8 @@ xae_norm_types_list(Ts, Tpset, Smap, Acc) ->
         false -> xae_norm_types_list(al_cdr(Ts), Tpset, Smap, al_cons(xae_norm_type(al_car(Ts), Tpset, Smap), Acc))
     end.
 
-%% Checks whether every normalized multi-value lambda return slot imposes no runtime type guard.
-% -spec xae_mv_all_trivial_p(any()) -> boolean().
-xae_mv_all_trivial_p(Pts) ->
-    case (Pts =:= nil orelse Pts =:= []) of
-        true -> true;
-        false -> case (al_null(al_car(Pts)) orelse
-            (al_car(Pts) =:= 0) orelse
-            (al_car(Pts) =:= "any") orelse
-            (al_car(Pts) =:= "bool")) of
-            true -> xae_mv_all_trivial_p(al_cdr(Pts));
-            false -> nil
-        end
-    end.
-
-%% Produces the return-type check marker for a lambda -> annotation, encoding guarded 2+-slot (values T1 ... TN) for per-slot runtime checks and arity normalization while keeping unguarded 2+-slot (values ...) unwrapped for O(1) tail calls.
+%% Produces the return-type check marker for a lambda -> annotation, matching 74277df AOT: plain normalized type
+%% (or "any" for truncation) on single -> T and 1-slot (values T), and (mv pt0 ...) on guarded 2+-slot (values ...).
 xae_lam_ret_marker(Typ0, Tpset, Smap) ->
     Typ = xae_expand_type(Typ0, Smap, Tpset, #{}, #{}),
     case al_truthy(xae_values_type_p(Typ)) of
@@ -5269,10 +5638,10 @@ xae_lam_ret_marker(Typ0, Tpset, Smap) ->
                         true -> "any";
                         false -> Nt
                     end;
-                    false -> Nts = xae_norm_types_list(Slots, Tpset, Smap, nil),
-                    case al_truthy(xae_mv_all_trivial_p(Nts)) of
+                    false -> Pts = xae_norm_types_list(Slots, Tpset, Smap, nil),
+                    case al_truthy(xae_list_all_p(fun xae_pt_trivial_p/1, Pts)) of
                         true -> nil;
-                        false -> al_cons(mv, Nts)
+                        false -> al_cons(mv, Pts)
                     end
                 end
             end;
@@ -5348,10 +5717,11 @@ xae_type_ok_p(Pt, V, Smap) ->
                             Rk = xae_raw_struct_kind(al_car(St), Smap),
                             case (Rk =:= nil orelse Rk =:= []) of
                                 true ->
-                                    ((is_tuple(V) andalso element(1, V) =:= al_vec) andalso
-                                        (not al_truthy(xae_raw_struct_p(V))) andalso
-                                        (al_len(V) =:= al_wrap((al_cdr(St) + 1))) andalso
-                                        (al_at(V, 0) =:= al_car(St)));
+                                    case al_truthy(xae_plain_vec_p(V)) of
+                                        true ->
+                                            ((al_len(V) =:= al_wrap((al_cdr(St) + 1))) andalso (al_at(V, 0) =:= al_car(St)));
+                                        false -> nil
+                                    end;
                                 false ->
                                     case al_truthy(xae_raw_struct_p(V)) of
                                         true ->
@@ -5379,25 +5749,21 @@ xae_type_ok_p(Pt, V, Smap) ->
                             case (Dt =:= nil orelse Dt =:= []) of
                                 true -> true;
                                 false ->
-                                    case (is_tuple(V) andalso element(1, V) =:= al_vec) of
+                                    case al_truthy(xae_plain_vec_p(V)) of
                                         true ->
-                                            case (not al_truthy(xae_raw_struct_p(V))) of
+                                            case (al_len(V) >= 1) of
                                                 true ->
-                                                    case (al_len(V) >= 1) of
-                                                        true ->
-                                                            begin
-                                                                Tg = al_at(V, 0),
-                                                                case is_number(Tg) of
+                                                    begin
+                                                        Tg = al_at(V, 0),
+                                                        case is_number(Tg) of
+                                                            true ->
+                                                                case al_truthy(xae_fix61p(Tg)) of
                                                                     true ->
-                                                                        case al_truthy(xae_fix61p(Tg)) of
-                                                                            true ->
-                                                                                ((Tg >= al_car(Dt)) andalso (Tg < al_wrap((al_car(Dt) + al_cdr(Dt)))));
-                                                                            false -> nil
-                                                                        end;
+                                                                        ((Tg >= al_car(Dt)) andalso (Tg < al_wrap((al_car(Dt) + al_cdr(Dt)))));
                                                                     false -> nil
-                                                                end
-                                                            end;
-                                                        false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end
                                                     end;
                                                 false -> nil
                                             end;
@@ -5422,11 +5788,11 @@ xae_type_ok_p(Pt, V, Smap) ->
                                                 false -> case (Pt =:= "future") of
                                                     true -> xae_futurep(V);
                                                     false -> case (Pt =:= "vec") of
-                                                        true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
+                                                        true -> xae_vecp(V);
                                                         false -> case (Pt =:= "pvec") of
-                                                            true -> al_vecp(V);
+                                                            true -> case al_truthy(xae_plain_vec_p(V)) of true -> al_vecp(V); false -> nil end;
                                                             false -> case (Pt =:= "map") of
-                                                                true -> is_map(V);
+                                                                true -> xae_mapp(V);
                                                                 false -> case (Pt =:= "slice") of
                                                                     true -> slicep(V);
                                                                     false -> case (Pt =:= "pid") of
@@ -5445,10 +5811,11 @@ xae_type_ok_p(Pt, V, Smap) ->
                                                                                                 true -> xae_fix64p(V);
                                                                                                 false -> case (is_list(Pt) andalso (al_len(Pt) > 4) andalso (al_sub(Pt, 0, 4) =:= "tup:")) of
                                                                                                     true -> Tn = xae_parse_uint_loop(Pt, 4, al_len(Pt), 0),
-                                                                                                    ((Tn >= 1) andalso
-                                                                                                        (is_tuple(V) andalso element(1, V) =:= al_vec) andalso
-                                                                                                        (not al_truthy(xae_raw_struct_p(V))) andalso
-                                                                                                        (al_len(V) =:= Tn));
+                                                                                                    case (Tn >= 1) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xae_plain_vec_p(V)) of true -> (al_len(V) =:= Tn); false -> nil end;
+                                                                                                        false -> nil
+                                                                                                    end;
                                                                                                     false -> case (is_list(Pt) andalso (al_len(Pt) > 4) andalso (al_sub(Pt, 0, 4) =:= "opt:")) of
                                                                                                         true -> case (V =:= nil orelse V =:= []) of
                                                                                                             true -> true;
@@ -5534,19 +5901,17 @@ xae_check_ret_values_arity(Typ, Smap, Tpset) ->
         false -> true
     end.
 
-%% Recognizes a typed lambda's return marker (lamrt . pt), or (lamrt1 . pt) for a one-slot -> (values T): compiled lambdas
-%% report their own return-guard failures ("lambda return failed", resp. "lambda return slot 0 failed").
-% -spec xae_lamrt_p(any()) -> boolean().
-xae_lamrt_p(Pt) ->
-    ((is_list(Pt) andalso Pt =/= []) andalso
-        ((al_car(Pt) =:= lamrt) orelse (al_car(Pt) =:= lamrt1))).
-
 %% Recognizes a multi-value lambda return descriptor (mv pt0 pt1 ...), distinct from (struct-name . __dtype:name) pairs.
 % -spec xae_mv_pt_p(any()) -> boolean().
 xae_mv_pt_p(Pt) ->
     ((is_list(Pt) andalso Pt =/= []) andalso (al_car(Pt) =:= mv) andalso al_pairp(al_cdr(Pt))).
 
-%% Validates and normalizes a multi-value lambda return against its declared per-slot type descriptors, truncating extras and padding missing slots with nil.
+%% Recognizes a lambda single `-> T` return descriptor, whose AOT failure wording omits the expected/got detail.
+% -spec xae_lam_pt_p(any()) -> boolean().
+xae_lam_pt_p(Pt) ->
+    ((is_list(Pt) andalso Pt =/= []) andalso (al_car(Pt) =:= fun xae_lam_ret_tag/0)).
+
+%% Validates each slot of a multi-value lambda return, padding missing slots with nil and truncating extras to declared arity.
 % -spec xae_check_mv_slots(any(), any(), integer(), any(), any()) -> any().
 xae_check_mv_slots(Pts, Mvals, Idx, Smap, Acc) ->
     case (Pts =:= nil orelse Pts =:= []) of
@@ -5566,53 +5931,29 @@ xae_check_mv_slots(Pts, Mvals, Idx, Smap, Acc) ->
             end
     end.
 
-%% Checks a function's return value against all accumulated tail-chain return-type descriptors, normalizing multi-value lambda arity and truncating single-value markers.
+%% Checks a function's return value against all accumulated tail-chain return-type descriptors, preserving multi-values unless truncated by a return marker.
 xae_check_rets(Pend, V, Smap, Cname) ->
     case (Pend =:= nil orelse Pend =:= []) of
         true -> V;
         false ->
             Pt = al_car(Pend),
-            case al_truthy(xae_lamrt_p(Pt)) of
-                true -> Ipt = al_cdr(Pt),
-                case al_truthy(xae_mv_pt_p(Ipt)) of
-                    true ->
-                        Mvals = case al_truthy(xae_mvp(V)) of
-                            true -> al_cdr(V);
-                            false -> [V]
-                        end,
-                        Norm = xae_check_mv_slots(al_cdr(Ipt), Mvals, 0, Smap, nil),
-                        Nv = case (Norm =:= nil orelse Norm =:= []) of
-                            true -> nil;
-                            false -> case al_null(al_cdr(Norm)) of
-                                true -> al_car(Norm);
-                                false -> al_cons(fun xae_mv_sentinel/0, Norm)
-                            end
-                        end,
-                        xae_check_rets(al_cdr(Pend), Nv, Smap, Cname);
-                    false ->
-                        Sv = xae_single(V),
-                        case al_truthy(xae_type_ok_p(Ipt, Sv, Smap)) of
-                            true -> xae_check_rets(al_cdr(Pend), Sv, Smap, Cname);
-                            false -> case (al_car(Pt) =:= lamrt1) of
-                                true -> xae_raise_nonl("Type error: lambda return slot 0 failed runtime type check");
-                                false -> xae_raise_nonl("Type error: lambda return failed runtime type check")
-                            end
-                        end
-                end;
-                false -> case al_truthy(xae_mv_pt_p(Pt)) of
-                    true -> Mvals_1 = case al_truthy(xae_mvp(V)) of
-                        true -> al_cdr(V);
-                        false -> [V]
-                    end,
-                    Norm_1 = xae_check_mv_slots(al_cdr(Pt), Mvals_1, 0, Smap, nil),
-                    Nv_1 = case (Norm_1 =:= nil orelse Norm_1 =:= []) of
-                        true -> nil;
-                        false -> case al_null(al_cdr(Norm_1)) of
-                            true -> al_car(Norm_1);
-                            false -> al_cons(fun xae_mv_sentinel/0, Norm_1)
-                        end
-                    end,
-                    xae_check_rets(al_cdr(Pend), Nv_1, Smap, Cname);
+            case al_truthy(xae_mv_pt_p(Pt)) of
+                true -> Mvals = case al_truthy(xae_mvp(V)) of
+                    true -> al_cdr(V);
+                    false -> [V]
+                end,
+                Trunc = xae_check_mv_slots(al_cdr(Pt), Mvals, 0, Smap, nil),
+                Nv = case al_null(al_cdr(Trunc)) of
+                    true -> al_car(Trunc);
+                    false -> al_cons(fun xae_mv_sentinel/0, Trunc)
+                end,
+                xae_check_rets(al_cdr(Pend), Nv, Smap, Cname);
+                false -> case al_truthy(xae_lam_pt_p(Pt)) of
+                    true -> Sv = xae_single(V),
+                    case al_truthy(xae_type_ok_p(al_cdr(Pt), Sv, Smap)) of
+                        true -> xae_check_rets(al_cdr(Pend), Sv, Smap, Cname);
+                        false -> xae_raise_nonl("Type error: lambda return failed runtime type check")
+                    end;
                     false -> Sv_1 = xae_single(V),
                     case al_truthy(xae_type_ok_p(Pt, Sv_1, Smap)) of
                         true -> xae_check_rets(al_cdr(Pend), Sv_1, Smap, Cname);
@@ -6263,7 +6604,6 @@ xae_eval_data(Args, Genv) ->
                     G3 = case (Nv =:= 0) of
                         true -> xae_env_define_global(Tpredsym, xae_make_clo([v], [nil], nil, G2, al_str(Tpredsym)), G2);
                         false ->
-                            Avec = al_apply(vec, Arities),
                             xae_env_define_global(
                                 Tpredsym,
                                 xae_make_clo(
@@ -6281,19 +6621,7 @@ xae_eval_data(Args, Genv) ->
                                                     [
                                                         'and',
                                                         ['__xae_b_numberp', tg],
-                                                        [
-                                                            'and',
-                                                            ['__xae_b_>=', tg, BaseTag],
-                                                            [
-                                                                'and',
-                                                                ['__xae_b_<', tg, al_wrap((BaseTag + Nv))],
-                                                                [
-                                                                    '__xae_b_fx=',
-                                                                    ['__xae_b_vec-len', v],
-                                                                    ['__xae_b_fx+', ['__xae_b_vec-ref', [quote, Avec], ['__xae_b_fx-', tg, BaseTag]], 1]
-                                                                ]
-                                                            ]
-                                                        ]
+                                                        ['and', ['__xae_b_>=', tg, BaseTag], ['__xae_b_<', tg, al_wrap((BaseTag + Nv))]]
                                                     ]
                                                 ]
                                             ]
@@ -7339,6 +7667,14 @@ xae_eval_cond_clauses_d(Cls, Lenv, Genv, D) ->
         end
     end.
 
+%% Converts a parsed vector literal #(e0 ...) into a proper list of elements for AOT-parity case datum lists.
+% -spec xae_vec_to_list(list(), integer(), integer(), list(any())) -> list(any()).
+xae_vec_to_list(V, I, N, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false -> xae_vec_to_list(V, al_wrap((I + 1)), N, al_cons(al_at(V, I), Acc))
+    end.
+
 %% Dispatches case clauses in order with explicit unboxed depth `d` and tail-position body evaluation.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_eval_case_clauses_d(any(), any(), any(), any(), integer()) -> any().
@@ -7350,7 +7686,11 @@ xae_eval_case_clauses_d(Key, Cls, Lenv, Genv, D) ->
             case (not (is_list(Cl) andalso Cl =/= [])) of
                 true -> xae_raise("Empty or malformed case clause");
                 false ->
-                    Chd = al_car(Cl),
+                    Chd0 = al_car(Cl),
+                    Chd = case al_truthy(xae_vecp(Chd0)) of
+                        true -> al_cons('__xa_vec_lit', xae_vec_to_list(Chd0, 0, al_len(Chd0), nil));
+                        false -> Chd0
+                    end,
                     Cbody = al_cdr(Cl),
                     Hit = case ((Chd =:= 'else') orelse (Chd =:= true)) of
                         true -> true;
@@ -7817,7 +8157,7 @@ xae_push_eq_vec(A, B, I, Nd, Stk) ->
 xae_map_find_eq_key_loop(M, K, KHasRaw, Ks) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> nil;
-        false -> case ((al_truthy(KHasRaw) orelse al_truthy(xae_val_has_raw_loop([al_car(Ks)], nil, 0))) andalso
+        false -> case ((al_truthy(KHasRaw) orelse al_truthy(xae_val_has_raw_loop([al_car(Ks)], xae_eqt_new()))) andalso
             al_truthy(xae_equal(al_car(Ks), K))) of
             true -> al_cons(true, al_car(Ks));
             false -> xae_map_find_eq_key_loop(M, K, KHasRaw, al_cdr(Ks))
@@ -7830,16 +8170,129 @@ xae_map_find_eq_key(M, K, Ks) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> nil;
         false ->
-            KRaw = xae_val_has_raw_loop([K], nil, 0),
-            case (al_truthy(KRaw) orelse al_truthy(xae_val_has_raw_loop(Ks, nil, 0))) of
+            KRaw = xae_val_has_raw_loop([K], xae_eqt_new()),
+            case (al_truthy(KRaw) orelse al_truthy(xae_val_has_raw_loop(Ks, xae_eqt_new()))) of
                 true -> xae_map_find_eq_key_loop(M, K, KRaw, Ks);
                 false -> nil
             end
     end.
 
-%% Looks up key k in map m with raw-struct-vs-vec structural key parity, returning default on miss.
-% -spec xae_map_get_eq(map(), any(), any()) -> any().
-xae_map_get_eq(M, K, Default) ->
+%% Tests whether any element of an f64-vec is IEEE NaN.
+% -spec xae_f64_vec_has_nan_p(list(float()), integer(), integer()) -> boolean().
+xae_f64_vec_has_nan_p(V, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            X = al_at(V, I),
+            (not (X == X))
+        end) of
+            true -> true;
+            false -> xae_f64_vec_has_nan_p(V, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Tests whether any element of an f32-vec is IEEE NaN.
+% -spec xae_f32_vec_has_nan_p(list(float()), integer(), integer()) -> boolean().
+xae_f32_vec_has_nan_p(V, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            X = al_at(V, I),
+            (not (X == X))
+        end) of
+            true -> true;
+            false -> xae_f32_vec_has_nan_p(V, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Iteratively tests whether a value graph contains any IEEE NaN (DAG-safe via an eq-identity table).
+% -spec xae_has_nan_loop(list(any()), map()) -> boolean().
+xae_has_nan_loop(Stk, Seen) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            Item = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case is_float(Item) of
+                true -> case (not (Item == Item)) of
+                    true -> true;
+                    false -> xae_has_nan_loop(Rem, Seen)
+                end;
+                false -> case al_truthy(xae_nan_map_p(Item)) of
+                    true -> true;
+                    false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
+                        true -> case al_truthy(xae_f64_vec_has_nan_p(Item, 0, al_len(Item))) of
+                            true -> true;
+                            false -> xae_has_nan_loop(Rem, Seen)
+                        end;
+                        false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
+                            true -> case al_truthy(xae_f32_vec_has_nan_p(Item, 0, al_len(Item))) of
+                                true -> true;
+                                false -> xae_has_nan_loop(Rem, Seen)
+                            end;
+                            false -> case al_truthy(xae_raw_struct_p(Item)) of
+                                true -> case al_truthy(xae_eqt_has(Seen, Item)) of
+                                    true -> xae_has_nan_loop(Rem, Seen);
+                                    false -> xae_has_nan_loop(al_cons(xae_raw_struct_inner(Item), Rem), xae_eqt_add(Seen, Item))
+                                end;
+                                false -> case ((is_list(Item) andalso Item =/= []) orelse
+                                    (is_tuple(Item) andalso element(1, Item) =:= al_vec)) of
+                                    true -> case al_truthy(xae_eqt_has(Seen, Item)) of
+                                        true -> xae_has_nan_loop(Rem, Seen);
+                                        false ->
+                                            Ns = xae_eqt_add(Seen, Item),
+                                            case (is_list(Item) andalso Item =/= []) of
+                                                true -> xae_has_nan_loop([al_car(Item) | al_cons(al_cdr(Item), Rem)], Ns);
+                                                false -> xae_has_nan_loop(xae_push_vec_work(Item, al_wrap((al_len(Item) - 1)), Rem), Ns)
+                                            end
+                                    end;
+                                    false -> xae_has_nan_loop(Rem, Seen)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Fast-path check for whether a value contains any IEEE NaN (O(1) for non-float scalars, plain host maps, and nan-maps).
+% -spec xae_has_nan_p(any()) -> boolean().
+xae_has_nan_p(V) ->
+    case ((V =:= nil orelse V =:= []) orelse
+        is_number(V) orelse
+        is_atom(V) orelse
+        is_list(V) orelse
+        is_pid(V) orelse
+        al_truthy(slicep(V)) orelse
+        is_map(V) orelse
+        (is_tuple(V) andalso element(1, V) =:= al_vec) orelse
+        (is_tuple(V) andalso element(1, V) =:= al_vec) orelse
+        (is_tuple(V) andalso element(1, V) =:= al_vec) orelse
+        al_truthy(functionp(V))) of
+        true -> nil;
+        false -> case is_float(V) of
+            true -> (not (V == V));
+            false -> case al_truthy(xae_nan_map_p(V)) of
+                true -> true;
+                false -> xae_has_nan_loop([V], xae_eqt_new())
+            end
+        end
+    end.
+
+%% Checks whether any value in host map m contains an IEEE NaN (base keys are guaranteed NaN-free).
+% -spec xae_host_map_vals_have_nan_p(map(), list(any())) -> boolean().
+xae_host_map_vals_have_nan_p(M, Ks) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_truthy(xae_has_nan_p(maps:get(al_car(Ks), M, nil))) of
+            true -> true;
+            false -> xae_host_map_vals_have_nan_p(M, al_cdr(Ks))
+        end
+    end.
+
+%% Looks up non-NaN key k in a host map m with raw-struct-vs-vec structural key parity, returning default on miss.
+% -spec xae_host_map_get_eq(map(), any(), any()) -> any().
+xae_host_map_get_eq(M, K, Default) ->
     Hit = al_map_get_or(M, K, fun xae_unbound_sentinel/0),
     case (not (Hit =:= fun xae_unbound_sentinel/0)) of
         true -> Hit;
@@ -7862,14 +8315,29 @@ xae_map_get_eq(M, K, Default) ->
         end
     end.
 
+%% Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec and IEEE NaN key parity.
+xae_map_get_eq(M, K, Default) ->
+    case al_truthy(xae_has_nan_p(K)) of
+        true -> Default;
+        false ->
+            xae_host_map_get_eq(
+                case al_truthy(xae_nan_map_p(M)) of
+                    true -> xae_nan_map_base(M);
+                    false -> M
+                end,
+                K,
+                Default
+            )
+    end.
+
 %% Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs).
-% -spec xae_map_has_eq(map(), any()) -> boolean().
+% -spec xae_map_has_eq(any(), any()) -> boolean().
 xae_map_has_eq(M, K) ->
     (not (xae_map_get_eq(M, K, fun xae_unbound_sentinel/0) =:= fun xae_unbound_sentinel/0)).
 
-%% Inserts k -> v into map m while replacing any existing key structurally equal to k.
-% -spec xae_map_put_eq(map(), any(), any()) -> map().
-xae_map_put_eq(M, K, V) ->
+%% Inserts non-NaN key k -> v into host map m while replacing any existing key structurally equal to k.
+% -spec xae_host_map_put_eq(map(), any(), any()) -> map().
+xae_host_map_put_eq(M, K, V) ->
     case maps:is_key(K, M) of
         true -> al_put(M, K, V);
         false -> case al_truthy(xae_raw_struct_p(K)) of
@@ -7891,9 +8359,32 @@ xae_map_put_eq(M, K, V) ->
         end
     end.
 
-%% Removes any key structurally equal to k from map m, matching AOT raw-struct/vec map key hashing.
-% -spec xae_map_del_eq(map(), any()) -> map().
-xae_map_del_eq(M, K) ->
+%% Inserts k -> v into map m, maintaining the invariant that a map is a nan-map iff it contains any NaN key or value.
+xae_map_put_eq(M, K, V) ->
+    case al_truthy(xae_has_nan_p(K)) of
+        true -> case al_truthy(xae_nan_map_p(M)) of
+            true -> xae_make_nan_map(xae_nan_map_base(M), al_cons(al_cons(K, V), xae_nan_map_entries(M)));
+            false -> xae_make_nan_map(M, [al_cons(K, V)])
+        end;
+        false -> case al_truthy(xae_nan_map_p(M)) of
+            true -> Nbase = xae_host_map_put_eq(xae_nan_map_base(M), K, V),
+            Entries = xae_nan_map_entries(M),
+            case ((not (Entries =:= nil orelse Entries =:= [])) orelse
+                al_truthy(xae_has_nan_p(V)) orelse
+                al_truthy(xae_host_map_vals_have_nan_p(Nbase, maps:keys(Nbase)))) of
+                true -> xae_make_nan_map(Nbase, Entries);
+                false -> Nbase
+            end;
+            false -> case al_truthy(xae_has_nan_p(V)) of
+                true -> xae_make_nan_map(xae_host_map_put_eq(M, K, V), nil);
+                false -> xae_host_map_put_eq(M, K, V)
+            end
+        end
+    end.
+
+%% Removes any key structurally equal to non-NaN key k from host map m.
+% -spec xae_host_map_del_eq(map(), any()) -> map().
+xae_host_map_del_eq(M, K) ->
     case maps:is_key(K, M) of
         true -> maps:remove(K, M);
         false -> case al_truthy(xae_raw_struct_p(K)) of
@@ -7912,6 +8403,26 @@ xae_map_del_eq(M, K) ->
                 end;
                 false -> M
             end
+        end
+    end.
+
+%% Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain.
+xae_map_del_eq(M, K) ->
+    case al_truthy(xae_has_nan_p(K)) of
+        true -> M;
+        false -> case al_truthy(xae_nan_map_p(M)) of
+            true -> Base = xae_nan_map_base(M),
+            Entries = xae_nan_map_entries(M),
+            Nbase = xae_host_map_del_eq(Base, K),
+            case (Nbase =:= Base) of
+                true -> M;
+                false -> case ((not (Entries =:= nil orelse Entries =:= [])) orelse
+                    al_truthy(xae_host_map_vals_have_nan_p(Nbase, maps:keys(Nbase)))) of
+                    true -> xae_make_nan_map(Nbase, Entries);
+                    false -> Nbase
+                end
+            end;
+            false -> xae_host_map_del_eq(M, K)
         end
     end.
 
@@ -7980,37 +8491,40 @@ xae_equal_loop(Stk, OkSelf, OkCnt) ->
                                 true -> al_cons(al_cons(-1, A), Rem);
                                 false -> Rem
                             end,
-                            case ((is_list(Aa) andalso Aa =/= []) andalso (is_list(Bb) andalso Bb =/= [])) of
-                                true -> Nd = al_wrap((D + 1)),
-                                xae_equal_loop(
-                                    [[Nd | al_cons(al_car(Aa), al_car(Bb))] | al_cons([Nd | al_cons(al_cdr(Aa), al_cdr(Bb))], Rem2)],
-                                    OkSelf,
-                                    OkCnt
-                                );
-                                false -> case ((is_tuple(Aa) andalso element(1, Aa) =:= al_vec) andalso
-                                    (is_tuple(Bb) andalso element(1, Bb) =:= al_vec)) of
-                                    true -> case (al_len(Aa) =:= al_len(Bb)) of
-                                        true ->
-                                            xae_equal_loop(
-                                                xae_push_eq_vec(Aa, Bb, al_wrap((al_len(Aa) - 1)), al_wrap((D + 1)), Rem2),
-                                                OkSelf,
-                                                OkCnt
-                                            );
-                                        false -> nil
-                                    end;
-                                    false -> case (is_map(Aa) andalso is_map(Bb)) of
+                            case (al_truthy(xae_nan_map_p(A)) orelse al_truthy(xae_nan_map_p(B))) of
+                                true -> nil;
+                                false -> case ((is_list(Aa) andalso Aa =/= []) andalso (is_list(Bb) andalso Bb =/= [])) of
+                                    true -> Nd = al_wrap((D + 1)),
+                                    xae_equal_loop(
+                                        [[Nd | al_cons(al_car(Aa), al_car(Bb))] | al_cons([D | al_cons(al_cdr(Aa), al_cdr(Bb))], Rem2)],
+                                        OkSelf,
+                                        OkCnt
+                                    );
+                                    false -> case ((is_tuple(Aa) andalso element(1, Aa) =:= al_vec) andalso
+                                        (is_tuple(Bb) andalso element(1, Bb) =:= al_vec)) of
                                         true -> case (al_len(Aa) =:= al_len(Bb)) of
                                             true ->
-                                                Pushed = xae_push_eq_map(Aa, Bb, maps:keys(Aa), al_wrap((D + 1)), Rem2),
-                                                case al_truthy(Pushed) of
-                                                    true -> xae_equal_loop(al_cdr(Pushed), OkSelf, OkCnt);
-                                                    false -> nil
-                                                end;
+                                                xae_equal_loop(
+                                                    xae_push_eq_vec(Aa, Bb, al_wrap((al_len(Aa) - 1)), al_wrap((D + 1)), Rem2),
+                                                    OkSelf,
+                                                    OkCnt
+                                                );
                                             false -> nil
                                         end;
-                                        false -> case (Aa =:= Bb) of
-                                            true -> xae_equal_loop(Rem, OkSelf, OkCnt);
-                                            false -> nil
+                                        false -> case (is_map(Aa) andalso is_map(Bb)) of
+                                            true -> case (al_len(Aa) =:= al_len(Bb)) of
+                                                true ->
+                                                    Pushed = xae_push_eq_map(Aa, Bb, maps:keys(Aa), al_wrap((D + 1)), Rem2),
+                                                    case al_truthy(Pushed) of
+                                                        true -> xae_equal_loop(al_cdr(Pushed), OkSelf, OkCnt);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                            false -> case (Aa =:= Bb) of
+                                                true -> xae_equal_loop(Rem, OkSelf, OkCnt);
+                                                false -> nil
+                                            end
                                         end
                                     end
                                 end
@@ -8022,17 +8536,15 @@ xae_equal_loop(Stk, OkSelf, OkCnt) ->
     end.
 
 %% Structural equality matching AOT semantics (512 recursion depth limit, DAG-safe NaN, raw-struct vs boxed-vec parity).
+%% The root pair is depth 0 so a 512-link nested car/vec chain still compares and 513 raises, exactly as AOT does.
 % -spec xae_equal(any(), any()) -> boolean().
 xae_equal(A, B) ->
-    xae_equal_loop([[1 | al_cons(A, B)]], nil, 0).
+    xae_equal_loop([[0 | al_cons(A, B)]], nil, 0).
 
-%% Builtin handler for equal delegating directly to native equal when no raw structs exist, or xae-equal otherwise.
+%% Builtin handler for equal supporting raw structs, NaN maps, and DAG-safe 512-depth structural equality.
 xae_b_equal(Args, Genv) ->
     xae_arity2(Args, "equal"),
-    case al_truthy(xae_genv_has_raw_p(Genv)) of
-        true -> xae_equal(al_car(Args), al_car(al_cdr(Args)));
-        false -> (al_car(Args) =:= al_car(al_cdr(Args)))
-    end.
+    xae_equal(al_car(Args), al_car(al_cdr(Args))).
 
 %% Validates that all non-final arguments to append are proper lists.
 xae_append_check_prefix(Xs) ->
@@ -8066,13 +8578,16 @@ xae_b_append(Args, Genv) ->
         end
     end.
 
-%% Builtin handler for length unwrapping raw-struct wrappers so raw structs report `nf + 1` matching AOT.
-xae_b_length(Args, Genv) ->
-    xae_arity1(Args, "length"),
-    V = al_car(Args),
-    case al_truthy(xae_raw_struct_p(V)) of
-        true -> al_len(xae_raw_struct_inner(V));
-        false -> al_len(V)
+%% Computes sequence length with raw-struct unwrapping (raw structs report `nf + 1`, matching AOT) and
+%% nan-map isolation for AOT length parity.
+% -spec xae_length_val(any()) -> integer().
+xae_length_val(V) ->
+    case al_truthy(xae_nan_map_p(V)) of
+        true -> 0;
+        false -> case al_truthy(xae_raw_struct_p(V)) of
+            true -> al_len(xae_raw_struct_inner(V));
+            false -> al_len(V)
+        end
     end.
 
 %% Walks a list up to index idx, tolerating non-list tails by returning nil for out-of-range positions.
@@ -8096,30 +8611,27 @@ xae_b_nth(Args, Genv) ->
         false -> xae_nth_walk(Idx, Lst)
     end.
 
-%% Builtin handler for polymorphic sequence indexing across vectors, strings (with negative index), and lists.
-%% Raw structs (AOT subtags 120/152) return nil to match compiled `rt_elt`.
+%% Builtin handler for polymorphic sequence indexing across plain vectors, strings (with negative index), and lists.
+%% Raw structs (AOT subtags 120/152) and nan-maps fall through to nil, matching compiled `rt_elt`.
 xae_b_elt(Args, Genv) ->
     xae_arity2(Args, "elt"),
     Seq = al_car(Args),
     Idx = xae_expect_idx(al_car(al_cdr(Args)), "elt"),
-    case al_truthy(xae_raw_struct_p(Seq)) of
-        true -> nil;
-        false -> case (is_tuple(Seq) andalso element(1, Seq) =:= al_vec) of
-            true -> xae_b_vec_ref(Args, Genv);
-            false -> case is_list(Seq) of
-                true -> N = al_len(Seq),
-                Ridx = case (Idx < 0) of
-                    true -> (Idx + N);
-                    false -> Idx
-                end,
-                case ((Ridx < 0) orelse (Ridx >= N)) of
-                    true -> xae_raise("Index out of bounds");
-                    false -> string_ref(Seq, Ridx)
-                end;
-                false -> case (Idx < 0) of
-                    true -> nil;
-                    false -> xae_nth_walk(Idx, Seq)
-                end
+    case al_truthy(xae_plain_vec_p(Seq)) of
+        true -> xae_b_vec_ref(Args, Genv);
+        false -> case is_list(Seq) of
+            true -> N = al_len(Seq),
+            Ridx = case (Idx < 0) of
+                true -> (Idx + N);
+                false -> Idx
+            end,
+            case ((Ridx < 0) orelse (Ridx >= N)) of
+                true -> xae_raise("Index out of bounds");
+                false -> string_ref(Seq, Ridx)
+            end;
+            false -> case (Idx < 0) of
+                true -> nil;
+                false -> xae_nth_walk(Idx, Seq)
             end
         end
     end.
@@ -8488,45 +9000,14 @@ xae_b_map_get(Args, Genv) ->
     xae_arity2(Args, "map-get"),
     M = xae_expect_map(al_car(Args), "map-get"),
     K = al_car(al_cdr(Args)),
-    case al_truthy(xae_genv_has_raw_p(Genv)) of
+    case (al_truthy(xae_genv_has_raw_p(Genv)) orelse al_truthy(xae_nan_map_p(M))) of
         true -> xae_map_get_eq(M, K, nil);
         false -> al_map_get_or(M, K, nil)
     end.
 
-%% Builtin handler for map-put delegating to native put when no raw structs exist, or xae-map-put-eq otherwise.
-xae_b_map_put(Args, Genv) ->
-    xae_arity3(Args, "map-put"),
-    M = xae_expect_map(al_car(Args), "map-put"),
-    K = al_car(al_cdr(Args)),
-    V = al_nth(2, Args),
-    case al_truthy(xae_genv_has_raw_p(Genv)) of
-        true -> xae_map_put_eq(M, K, V);
-        false -> al_put(M, K, V)
-    end.
-
-%% Builtin handler for map-del delegating to native del when no raw structs exist, or xae-map-del-eq otherwise.
-xae_b_map_del(Args, Genv) ->
-    xae_arity2(Args, "map-del"),
-    M = xae_expect_map(al_car(Args), "map-del"),
-    K = al_car(al_cdr(Args)),
-    case al_truthy(xae_genv_has_raw_p(Genv)) of
-        true -> xae_map_del_eq(M, K);
-        false -> maps:remove(K, M)
-    end.
-
-%% Builtin handler for map-has delegating to native has when no raw structs exist, or xae-map-has-eq otherwise.
-xae_b_map_has(Args, Genv) ->
-    xae_arity2(Args, "map-has"),
-    M = xae_expect_map(al_car(Args), "map-has"),
-    K = al_car(al_cdr(Args)),
-    case al_truthy(xae_genv_has_raw_p(Genv)) of
-        true -> xae_map_has_eq(M, K);
-        false -> maps:is_key(K, M)
-    end.
-
-%% Tests whether a key value contains any nested raw-struct wrapper (DAG-safe via eq-list seen set).
-% -spec xae_val_has_raw_loop(list(any()), list(any()), integer()) -> boolean().
-xae_val_has_raw_loop(Stk, Seen, Scnt) ->
+%% Tests whether a key value contains any nested raw-struct wrapper (DAG-safe via an eq-identity table).
+% -spec xae_val_has_raw_loop(list(any()), map()) -> boolean().
+xae_val_has_raw_loop(Stk, Seen) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
         false ->
@@ -8537,67 +9018,104 @@ xae_val_has_raw_loop(Stk, Seen, Scnt) ->
                 false -> case ((is_list(Item) andalso Item =/= []) orelse
                     (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
                     is_map(Item)) of
-                    true -> case al_truthy(xae_memq(Item, Seen)) of
-                        true -> xae_val_has_raw_loop(Rem, Seen, Scnt);
+                    true -> case al_truthy(xae_eqt_has(Seen, Item)) of
+                        true -> xae_val_has_raw_loop(Rem, Seen);
                         false ->
-                            Ns = case (Scnt < 1024) of
-                                true -> al_cons(Item, Seen);
-                                false -> Seen
-                            end,
-                            Nc = case (Scnt < 1024) of
-                                true -> al_wrap((Scnt + 1));
-                                false -> Scnt
-                            end,
-                            case (is_list(Item) andalso Item =/= []) of
-                                true -> xae_val_has_raw_loop([al_car(Item) | al_cons(al_cdr(Item), Rem)], Ns, Nc);
-                                false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
-                                    true -> xae_val_has_raw_loop(xae_push_vec_work(Item, al_wrap((al_len(Item) - 1)), Rem), Ns, Nc);
-                                    false -> xae_val_has_raw_loop(xae_push_map_work(Item, maps:keys(Item), Rem), Ns, Nc)
+                            Ns = xae_eqt_add(Seen, Item),
+                            case al_truthy(xae_nan_map_p(Item)) of
+                                true -> Base = xae_nan_map_base(Item),
+                                S1 = xae_push_entries_work(xae_nan_map_entries(Item), Rem),
+                                S2 = xae_push_map_work(Base, maps:keys(Base), S1),
+                                xae_val_has_raw_loop(S2, Ns);
+                                false -> case (is_list(Item) andalso Item =/= []) of
+                                    true -> xae_val_has_raw_loop([al_car(Item) | al_cons(al_cdr(Item), Rem)], Ns);
+                                    false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
+                                        true -> xae_val_has_raw_loop(xae_push_vec_work(Item, al_wrap((al_len(Item) - 1)), Rem), Ns);
+                                        false -> xae_val_has_raw_loop(xae_push_map_work(Item, maps:keys(Item), Rem), Ns)
+                                    end
                                 end
                             end
                     end;
-                    false -> xae_val_has_raw_loop(Rem, Seen, Scnt)
+                    false -> xae_val_has_raw_loop(Rem, Seen)
                 end
             end
     end.
 
-%% Recursively unwraps raw-struct wrappers inside a vector for canonical map-keys sorting.
-% -spec xae_unwrap_raw_vec(list(), integer(), integer(), list(any())) -> list().
-xae_unwrap_raw_vec(V, I, N, Acc) ->
+%% Recursively unwraps raw-struct wrappers inside a vector for canonical map-keys sorting (DAG-safe).
+% -spec xae_unwrap_raw_vec(list(), integer(), integer(), list(any()), map()) -> any().
+xae_unwrap_raw_vec(V, I, N, Acc, Memo) ->
     case (I >= N) of
-        true -> al_apply(vec, lists:reverse(Acc));
-        false -> xae_unwrap_raw_vec(V, al_wrap((I + 1)), N, al_cons(xae_unwrap_raw_deep(al_at(V, I)), Acc))
+        true -> {values, al_apply(vec, lists:reverse(Acc)), Memo};
+        false ->
+            {values, Ue, M1} = xae_unwrap_raw_go(al_at(V, I), Memo),
+            xae_unwrap_raw_vec(V, al_wrap((I + 1)), N, al_cons(Ue, Acc), M1)
     end.
 
-%% Recursively unwraps raw-struct wrappers inside a map for canonical map-keys sorting.
-% -spec xae_unwrap_raw_map(map(), list(any()), map()) -> map().
-xae_unwrap_raw_map(M, Ks, Acc) ->
+%% Recursively unwraps raw-struct wrappers inside a host map for canonical map-keys sorting (DAG-safe).
+% -spec xae_unwrap_raw_map(map(), list(any()), map(), map()) -> any().
+xae_unwrap_raw_map(M, Ks, Acc, Memo) ->
     case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
+        true -> {values, Acc, Memo};
         false ->
             K = al_car(Ks),
-            xae_unwrap_raw_map(
-                M,
-                al_cdr(Ks),
-                al_put(Acc, xae_unwrap_raw_deep(K), xae_unwrap_raw_deep(maps:get(K, M, nil)))
-            )
+            {values, Uk, M1} = xae_unwrap_raw_go(K, Memo),
+            {values, Uv, M2} = xae_unwrap_raw_go(maps:get(K, M, nil), M1),
+            xae_unwrap_raw_map(M, al_cdr(Ks), al_put(Acc, Uk, Uv), M2)
+    end.
+
+%% Inserts unwrapped (key . val) entries from a nan-map into a host map for canonical map-keys sorting.
+% -spec xae_unwrap_raw_entries(list(any()), map(), map()) -> any().
+xae_unwrap_raw_entries(Entries, Acc, Memo) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> {values, Acc, Memo};
+        false ->
+            E = al_car(Entries),
+            {values, Uk, M1} = xae_unwrap_raw_go(al_car(E), Memo),
+            {values, Uv, M2} = xae_unwrap_raw_go(al_cdr(E), M1),
+            xae_unwrap_raw_entries(al_cdr(Entries), al_put(Acc, Uk, Uv), M2)
+    end.
+
+%% Recursively unwraps raw-struct and nan-map wrappers into plain host containers for sort comparison,
+%% memoizing by pointer identity in an eq-identity table so shared DAG nodes are rebuilt exactly once.
+% -spec xae_unwrap_raw_go(any(), map()) -> any().
+xae_unwrap_raw_go(V, Memo) ->
+    case (not ((is_list(V) andalso V =/= []) orelse
+        (is_tuple(V) andalso element(1, V) =:= al_vec) orelse
+        is_map(V))) of
+        true -> {values, V, Memo};
+        false ->
+            Hit = xae_eqt_get(Memo, V),
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true -> {values, al_cdr(Hit), Memo};
+                false ->
+                    {values, Res, M1} = case al_truthy(xae_raw_struct_p(V)) of
+                        true -> xae_unwrap_raw_go(xae_raw_struct_inner(V), Memo);
+                        false -> case al_truthy(xae_nan_map_p(V)) of
+                            true -> Base = xae_nan_map_base(V),
+                            {values, Ub, M0} = xae_unwrap_raw_map(Base, maps:keys(Base), #{}, Memo),
+                            xae_unwrap_raw_entries(xae_nan_map_entries(V), Ub, M0);
+                            false -> case (is_list(V) andalso V =/= []) of
+                                true -> {values, Ua, M0_1} = xae_unwrap_raw_go(al_car(V), Memo),
+                                {values, Ud, Ma} = xae_unwrap_raw_go(al_cdr(V), M0_1),
+                                {values, case ((Ua =:= al_car(V)) andalso (Ud =:= al_cdr(V))) of
+    true -> V;
+    false -> al_cons(Ua, Ud)
+end, Ma};
+                                false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
+                                    true -> xae_unwrap_raw_vec(V, 0, al_len(V), nil, Memo);
+                                    false -> xae_unwrap_raw_map(V, maps:keys(V), #{}, Memo)
+                                end
+                            end
+                        end
+                    end,
+                    {values, Res, xae_eqt_put(M1, V, Res)}
+            end
     end.
 
 %% Recursively unwraps raw-struct wrappers to their inner boxed vectors for canonical sort comparison only.
 xae_unwrap_raw_deep(V) ->
-    case al_truthy(xae_raw_struct_p(V)) of
-        true -> xae_unwrap_raw_deep(xae_raw_struct_inner(V));
-        false -> case (is_list(V) andalso V =/= []) of
-            true -> al_cons(xae_unwrap_raw_deep(al_car(V)), xae_unwrap_raw_deep(al_cdr(V)));
-            false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
-                true -> xae_unwrap_raw_vec(V, 0, al_len(V), nil);
-                false -> case is_map(V) of
-                    true -> xae_unwrap_raw_map(V, maps:keys(V), #{});
-                    false -> V
-                end
-            end
-        end
-    end.
+    {values, Res, _M} = xae_unwrap_raw_go(V, xae_eqt_new()),
+    Res.
 
 %% Decorates each key with (xa-std-deco (xae-unwrap-raw-deep k)) while retaining original key identity.
 % -spec xae_deco_keys_loop(list(any()), list(any())) -> list(any()).
@@ -8661,23 +9179,32 @@ xae_raw_singles(Xs, Acc) ->
         false -> xae_raw_singles(al_cdr(Xs), al_cons([al_car(Xs)], Acc))
     end.
 
-%% Returns map keys in canonical AOT order, sorting raw-struct keys by their unwrapped vector representation while preserving key identity.
-% -spec xae_map_keys(map()) -> list(any()).
-xae_map_keys(M) ->
-    Ks = maps:keys(M),
-    case ((Ks =:= nil orelse Ks =:= []) orelse
-        al_null(al_cdr(Ks)) orelse
-        (not al_truthy(xae_val_has_raw_loop(Ks, nil, 0)))) of
-        true -> Ks;
-        false -> xae_raw_ms_loop(xae_raw_singles(xae_deco_keys_loop(Ks, nil), nil))
+%% Prepends entry keys from a nan-map entry list onto an existing key list.
+% -spec xae_prepend_entry_keys(list(any()), list(any())) -> list(any()).
+xae_prepend_entry_keys(Entries, Acc) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> Acc;
+        false -> xae_prepend_entry_keys(al_cdr(Entries), al_cons(al_car(al_car(Entries)), Acc))
     end.
 
-%% Builtin handler for map-keys delegating directly to native map-keys when no raw structs exist.
-xae_b_map_keys(Args, Genv) ->
-    M = xae_expect_map(xae_arity1(Args, "map-keys"), "map-keys"),
-    case al_truthy(xae_genv_has_raw_p(Genv)) of
-        true -> xae_map_keys(M);
-        false -> maps:keys(M)
+%% Returns map keys in canonical AOT order, handling nan-maps and sorting raw-struct keys by unwrapped vector form.
+% -spec xae_map_keys(any()) -> list(any()).
+xae_map_keys(M) ->
+    case al_truthy(xae_nan_map_p(M)) of
+        true ->
+            Ks = xae_prepend_entry_keys(xae_nan_map_entries(M), maps:keys(xae_nan_map_base(M))),
+            case ((Ks =:= nil orelse Ks =:= []) orelse al_null(al_cdr(Ks))) of
+                true -> Ks;
+                false -> xae_raw_ms_loop(xae_raw_singles(xae_deco_keys_loop(Ks, nil), nil))
+            end;
+        false ->
+            Ks_1 = maps:keys(M),
+            case ((Ks_1 =:= nil orelse Ks_1 =:= []) orelse
+                al_null(al_cdr(Ks_1)) orelse
+                (not al_truthy(xae_val_has_raw_loop(Ks_1, xae_eqt_new())))) of
+                true -> Ks_1;
+                false -> xae_raw_ms_loop(xae_raw_singles(xae_deco_keys_loop(Ks_1, nil), nil))
+            end
     end.
 
 %% Builtin handler for bytes-concat validating a proper list of byte strings before concatenating.
@@ -18359,7 +18886,7 @@ xae_b_pmap_vec(Args, Genv) ->
     V = al_car(al_cdr(Args)),
     case ((not al_truthy(functionp(Fn))) orelse al_truthy(xae_futurep(Fn))) of
         true -> xae_raise("Not callable");
-        false -> case ((not (is_tuple(V) andalso element(1, V) =:= al_vec)) orelse al_truthy(xae_raw_struct_p(V))) of
+        false -> case (not al_truthy(xae_plain_vec_p(V))) of
             true -> xae_raise("Runtime type error");
             false -> xae_pmap_vec_loop(Fn, V, 0, al_len(V), Genv, nil)
         end
@@ -18455,7 +18982,7 @@ xae_b_pfold(Args, Genv) ->
             true -> xae_raise("Not callable");
             false -> case al_truthy(xae_raw_struct_p(Coll)) of
                 true -> xae_raise("Runtime type error");
-                false -> case (is_tuple(Coll) andalso element(1, Coll) =:= al_vec) of
+                false -> case al_truthy(xae_vecp(Coll)) of
                     true -> xae_pfold_run(Fn, Combine, Init, Coll, vec, al_len(Coll), Genv);
                     false -> case (is_tuple(Coll) andalso element(1, Coll) =:= al_vec) of
                         true -> xae_pfold_run(Fn, Combine, Init, Coll, i64, al_len(Coll), Genv);
@@ -18555,8 +19082,7 @@ xae_check_alist(Xs) ->
         end
     end.
 
-%% Inserts key-value pairs from a validated alist into acc with raw-struct key equivalence (stopping on any non-pair tail).
-% -spec xae_map_from_pairs_loop(any(), map()) -> map().
+%% Inserts key-value pairs from a validated alist into acc with raw-struct and NaN key equivalence (stopping on any non-pair tail).
 xae_map_from_pairs_loop(Ps, Acc) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> Acc;
@@ -18571,15 +19097,12 @@ xae_b_map_from_pairs(Args, Genv) ->
     case ((Ps =:= nil orelse Ps =:= []) orelse (is_list(Ps) andalso Ps =/= [])) of
         true ->
             xae_check_alist(Ps),
-            case al_truthy(xae_genv_has_raw_p(Genv)) of
-                true -> xae_map_from_pairs_loop(Ps, #{});
-                false -> map_from_pairs(Ps)
-            end;
+            xae_map_from_pairs_loop(Ps, #{});
         false -> #{}
     end.
 
-%% Merges entries of map b over map a with raw-struct key equivalence.
-% -spec xae_map_merge_loop(map(), list(any()), map()) -> map().
+%% Merges entries of host map b over acc with raw-struct and NaN key equivalence.
+% -spec xae_map_merge_loop(map(), list(any()), any()) -> any().
 xae_map_merge_loop(B, Ks, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -18588,14 +19111,29 @@ xae_map_merge_loop(B, Ks, Acc) ->
             xae_map_merge_loop(B, al_cdr(Ks), xae_map_put_eq(Acc, K, maps:get(K, B, nil)))
     end.
 
-%% Builtin handler for map-merge overlaying b's keys onto a with raw-struct key equivalence.
+%% Merges a list of (key . val) NaN-key entries into acc without host map get lookups.
+% -spec xae_map_merge_entries(list(any()), any()) -> any().
+xae_map_merge_entries(Entries, Acc) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> Acc;
+        false ->
+            E = al_car(Entries),
+            xae_map_merge_entries(al_cdr(Entries), xae_map_put_eq(Acc, al_car(E), al_cdr(E)))
+    end.
+
+%% Builtin handler for map-merge overlaying b's entries (including NaN-key entries) onto a.
 xae_b_map_merge(Args, Genv) ->
     xae_arity2(Args, "map-merge"),
     A = xae_expect_map(al_car(Args), "map-merge"),
     B = xae_expect_map(al_car(al_cdr(Args)), "map-merge"),
-    case al_truthy(xae_genv_has_raw_p(Genv)) of
-        true -> xae_map_merge_loop(B, maps:keys(B), A);
-        false -> map_merge(A, B)
+    Bbase = case al_truthy(xae_nan_map_p(B)) of
+        true -> xae_nan_map_base(B);
+        false -> B
+    end,
+    Acc1 = xae_map_merge_loop(Bbase, maps:keys(Bbase), A),
+    case al_truthy(xae_nan_map_p(B)) of
+        true -> xae_map_merge_entries(xae_nan_map_entries(B), Acc1);
+        false -> Acc1
     end.
 
 %% Validates a proper list of f64 or integer values for f64-vec-from-list.
@@ -18882,26 +19420,18 @@ xae_b_xa_pvec_ref(Args, Genv) ->
     xae_b_pvec_ref(Args, Genv).
 
 %% Builds a persistent map from flat alternating key/value arguments, raising on odd argument counts.
-% -spec xae_map_kv_loop(any(), any(), boolean()) -> any().
-xae_map_kv_loop(Xs, Acc, HasRaw) ->
+xae_map_kv_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
         false -> case al_null(al_cdr(Xs)) of
             true -> xae_raise("map expects even number of key/value arguments");
-            false -> xae_map_kv_loop(
-                al_cdr(al_cdr(Xs)),
-                case al_truthy(HasRaw) of
-                    true -> xae_map_put_eq(Acc, al_car(Xs), al_car(al_cdr(Xs)));
-                    false -> al_put(Acc, al_car(Xs), al_car(al_cdr(Xs)))
-                end,
-                HasRaw
-            )
+            false -> xae_map_kv_loop(al_cdr(al_cdr(Xs)), xae_map_put_eq(Acc, al_car(Xs), al_car(al_cdr(Xs))))
         end
     end.
 
 %% Builtin handler for variadic (map k1 v1 ...) map construction.
 xae_b_map(Args, Genv) ->
-    xae_map_kv_loop(Args, #{}, xae_genv_has_raw_p(Genv)).
+    xae_map_kv_loop(Args, #{}).
 
 %% Builtin handler for polymorphic len across nil, strings, vecs, packed vecs, maps, slices, pvecs, and lists.
 xae_b_len(Args, Genv) ->
@@ -18910,10 +19440,10 @@ xae_b_len(Args, Genv) ->
         true -> 0;
         false -> case is_list(X) of
             true -> al_len(X);
-            false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
-                true -> al_len(xae_vec_unwrap(X));
+            false -> case al_truthy(xae_mapp(X)) of
+                true -> xae_map_len_val(X);
                 false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
-                    true -> al_len(X);
+                    true -> al_len(xae_vec_unwrap(X));
                     false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                         true -> al_len(X);
                         false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
@@ -18922,7 +19452,7 @@ xae_b_len(Args, Genv) ->
                                 true -> al_len(X);
                                 false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                                     true -> al_len(X);
-                                    false -> case is_map(X) of
+                                    false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                                         true -> al_len(X);
                                         false -> case al_truthy(slicep(X)) of
                                             true -> al_len(X);
@@ -18948,7 +19478,7 @@ xae_b_len(Args, Genv) ->
 xae_b_at(Args, Genv) ->
     xae_arity2(Args, "at"),
     Seq = al_car(Args),
-    case (is_tuple(Seq) andalso element(1, Seq) =:= al_vec) of
+    case al_truthy(xae_vecp(Seq)) of
         true -> xae_b_vec_ref(Args, Genv);
         false -> case (is_tuple(Seq) andalso element(1, Seq) =:= al_vec) of
             true -> xae_b_i64_vec_ref(Args, Genv);
@@ -18988,11 +19518,8 @@ xae_b_at(Args, Genv) ->
 xae_b_put(Args, Genv) ->
     xae_arity3(Args, "put"),
     Col = al_car(Args),
-    case is_map(Col) of
-        true -> case al_truthy(xae_genv_has_raw_p(Genv)) of
-            true -> xae_map_put_eq(Col, al_car(al_cdr(Args)), al_nth(2, Args));
-            false -> al_put(Col, al_car(al_cdr(Args)), al_nth(2, Args))
-        end;
+    case al_truthy(xae_mapp(Col)) of
+        true -> xae_map_put_eq(Col, al_car(al_cdr(Args)), al_nth(2, Args));
         false -> case (is_tuple(Col) andalso element(1, Col) =:= al_vec) of
             true -> xae_b_vec_set(Args, Genv);
             false -> case (is_tuple(Col) andalso element(1, Col) =:= al_vec) of
@@ -19082,12 +19609,9 @@ xae_b_map_get_or(Args, Genv) ->
     M = al_car(Args),
     K = al_car(al_cdr(Args)),
     Default = al_nth(2, Args),
-    case (not is_map(M)) of
+    case (not al_truthy(xae_mapp(M))) of
         true -> xae_raise_nonl("map-get-or: expected map");
-        false -> case al_truthy(xae_genv_has_raw_p(Genv)) of
-            true -> xae_map_get_eq(M, K, Default);
-            false -> al_map_get_or(M, K, Default)
-        end
+        false -> xae_map_get_eq(M, K, Default)
     end.
 
 %% Builtin handler for 3-arg vec-get-or supporting negative indices and returning default when out of bounds.
@@ -19096,7 +19620,7 @@ xae_b_vec_get_or(Args, Genv) ->
     V = al_car(Args),
     I = al_car(al_cdr(Args)),
     Default = al_nth(2, Args),
-    case (not (is_tuple(V) andalso element(1, V) =:= al_vec)) of
+    case (not al_truthy(xae_vecp(V))) of
         true -> xae_raise_nonl("vec-get-or: expected vec");
         false -> case (not is_number(I)) of
             true -> xae_raise_nonl("vec-get-or: expected integer index");
@@ -19405,32 +19929,31 @@ xae_dispatch_pure_1(Bname, ArgVals, Genv) ->
         'vec-set' -> xae_b_vec_set(ArgVals, Genv);
         'vec-len' -> xae_b_vec_len(ArgVals, Genv);
         vecp -> xae_b_vecp(ArgVals, Genv);
-        'plain-vec-p' -> V = al_car(ArgVals),
-        ((is_tuple(V) andalso element(1, V) =:= al_vec) andalso (not al_truthy(xae_raw_struct_p(V))));
-        'raw-f64-struct-p' -> V_1 = al_car(ArgVals),
+        'plain-vec-p' -> xae_plain_vec_p(al_car(ArgVals));
+        'raw-f64-struct-p' -> V = al_car(ArgVals),
         Nf = al_car(al_cdr(ArgVals)),
         Tag = al_nth(2, ArgVals),
-        case al_truthy(xae_raw_struct_p(V_1)) of
+        case al_truthy(xae_raw_struct_p(V)) of
             true ->
-                case (xae_raw_struct_rkind(V_1) =:= 'raw-f64') of
+                case (xae_raw_struct_rkind(V) =:= 'raw-f64') of
                     true ->
                         begin
-                            Iv = xae_raw_struct_inner(V_1),
+                            Iv = xae_raw_struct_inner(V),
                             ((al_len(Iv) =:= al_wrap((Nf + 1))) andalso (al_at(Iv, 0) =:= Tag))
                         end;
                     false -> nil
                 end;
             false -> nil
         end;
-        'raw-i64-struct-p' -> V_2 = al_car(ArgVals),
+        'raw-i64-struct-p' -> V_1 = al_car(ArgVals),
         Nf_1 = al_car(al_cdr(ArgVals)),
         Tag_1 = al_nth(2, ArgVals),
-        case al_truthy(xae_raw_struct_p(V_2)) of
+        case al_truthy(xae_raw_struct_p(V_1)) of
             true ->
-                case (xae_raw_struct_rkind(V_2) =:= 'raw-i64') of
+                case (xae_raw_struct_rkind(V_1) =:= 'raw-i64') of
                     true ->
                         begin
-                            Iv_1 = xae_raw_struct_inner(V_2),
+                            Iv_1 = xae_raw_struct_inner(V_1),
                             ((al_len(Iv_1) =:= al_wrap((Nf_1 + 1))) andalso (al_at(Iv_1, 0) =:= Tag_1))
                         end;
                     false -> nil
@@ -19460,24 +19983,32 @@ xae_dispatch_pure_1(Bname, ArgVals, Genv) ->
         _ -> xae_dispatch_pure_2(Bname, ArgVals, Genv)
     end.
 
-%% Top-level builtin dispatcher handling effectful, state-threading, and higher-order builtins before pure fallback.
+%% Unwraps a host-guarded leaf builtin result #(ok #(xae-ok-sentinel v ng)) or unwinds evaluator/host errors cleanly.
+xae_unwrap_guard_mv(Tr) ->
+    case ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok)) of
+        true ->
+            Res = al_at(Tr, 1),
+            case ((is_tuple(Res) andalso element(1, Res) =:= al_vec) andalso
+                (al_len(Res) =:= 3) andalso
+                (al_at(Res, 0) =:= fun xae_ok_sentinel/0)) of
+                true -> {values, al_at(Res, 1), al_at(Res, 2)};
+                false -> throw({al_return, Res})
+            end;
+        false -> xae_raise_nonl(al_at(Tr, 1))
+    end.
+
+%% Dispatches leaf effectful and host-throwing builtins returning (values result new-genv) for guarded execution.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_dispatch_builtin(Bname, ArgVals, Genv) ->
+xae_dispatch_leaf(Bname, ArgVals, Genv) ->
     case Bname of
-        funcall -> xae_b_funcall(ArgVals, Genv);
-        apply -> xae_b_apply(ArgVals, Genv);
         'read-file' -> {values, xae_b_read_file(ArgVals, Genv), Genv};
         'mmap-file' -> {values, xae_b_read_file(ArgVals, Genv), Genv};
         'write-file' -> {values, xae_b_write_file(ArgVals, Genv), Genv};
         'write-stdout' -> {values, xae_b_write_stdout(ArgVals, Genv), Genv};
         'append-file' -> {values, xae_b_append_file(ArgVals, Genv), Genv};
         'read-line' -> {values, xae_b_read_line(ArgVals, Genv), Genv};
-        'cli-args' -> {values, xae_b_cli_args(ArgVals, Genv), Genv};
-        print -> {values, xae_b_print(ArgVals, Genv), Genv};
-        'print-err' -> {values, xae_b_print_err(ArgVals, Genv), Genv};
         'bytes-write-file' -> {values, xae_b_bytes_write_file(ArgVals, Genv), Genv};
         spawn -> {values, xae_b_spawn(ArgVals, Genv), Genv};
-        self -> {values, xae_b_self(ArgVals, Genv), Genv};
         'make-pid' -> {values, xae_b_make_pid(ArgVals, Genv), Genv};
         send -> {values, xae_b_send(ArgVals, Genv), Genv};
         recv -> xae_b_recv(ArgVals, Genv);
@@ -19485,8 +20016,6 @@ xae_dispatch_builtin(Bname, ArgVals, Genv) ->
         monitor -> {values, xae_b_monitor(ArgVals, Genv), Genv};
         'node-listen' -> xae_b_node_listen(ArgVals, Genv);
         'node-connect' -> xae_b_node_connect(ArgVals, Genv);
-        'xa-jit-call' -> {values, xae_b_xa_jit_call(ArgVals, Genv), Genv};
-        'sys-argv' -> {values, xae_b_sys_argv(ArgVals, Genv), Genv};
         'sys-stat' -> {values, xae_b_sys_stat(ArgVals, Genv), Genv};
         'sys-lstat' -> {values, xae_b_sys_lstat(ArgVals, Genv), Genv};
         'sys-readlink' -> {values, xae_b_sys_readlink(ArgVals, Genv), Genv};
@@ -19494,18 +20023,45 @@ xae_dispatch_builtin(Bname, ArgVals, Genv) ->
         'sys-mkdir' -> {values, xae_b_sys_mkdir(ArgVals, Genv), Genv};
         'sys-rename' -> {values, xae_b_sys_rename(ArgVals, Genv), Genv};
         'sys-unlink' -> {values, xae_b_sys_unlink(ArgVals, Genv), Genv};
-        'sys-time-ns' -> {values, xae_b_sys_time_ns(ArgVals, Genv), Genv};
         'sys-readdir' -> {values, xae_b_sys_readdir(ArgVals, Genv), Genv};
         'sys-exec' -> {values, xae_b_sys_exec(ArgVals, Genv), Genv};
         'proc-spawn' -> {values, xae_b_proc_spawn(ArgVals, Genv), Genv};
         'proc-write' -> {values, xae_b_proc_write(ArgVals, Genv), Genv};
         'proc-read-line' -> {values, xae_b_proc_read_line(ArgVals, Genv), Genv};
         'proc-wait' -> {values, xae_b_proc_wait(ArgVals, Genv), Genv};
+        _ -> {values, xae_dispatch_pure_1(Bname, ArgVals, Genv), Genv}
+    end.
+
+%% Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_dispatch_builtin(Bname, ArgVals, Genv) ->
+    case Bname of
+        funcall -> xae_b_funcall(ArgVals, Genv);
+        apply -> xae_b_apply(ArgVals, Genv);
+        'cli-args' -> {values, xae_b_cli_args(ArgVals, Genv), Genv};
+        print -> {values, xae_b_print(ArgVals, Genv), Genv};
+        'print-err' -> {values, xae_b_print_err(ArgVals, Genv), Genv};
+        self -> {values, xae_b_self(ArgVals, Genv), Genv};
+        'sys-argv' -> {values, xae_b_sys_argv(ArgVals, Genv), Genv};
+        'sys-time-ns' -> {values, xae_b_sys_time_ns(ArgVals, Genv), Genv};
+        'xa-jit-call' -> {values, xae_b_xa_jit_call(ArgVals, Genv), Genv};
         pmap -> xae_b_pmap(ArgVals, Genv);
         'xa-try' -> xae_b_xa_try(ArgVals, Genv);
         'pmap-vec' -> xae_b_pmap_vec(ArgVals, Genv);
         pfold -> xae_b_pfold(ArgVals, Genv);
         force -> xae_b_force(ArgVals, Genv);
+        AlCase_1 when AlCase_1 =:= 'read-file'; AlCase_1 =:= 'mmap-file'; AlCase_1 =:= 'write-file'; AlCase_1 =:= 'write-stdout'; AlCase_1 =:= 'append-file'; AlCase_1 =:= 'read-line'; AlCase_1 =:= 'bytes-write-file'; AlCase_1 =:= spawn; AlCase_1 =:= 'make-pid'; AlCase_1 =:= send; AlCase_1 =:= recv; AlCase_1 =:= 'recv-timeout'; AlCase_1 =:= monitor; AlCase_1 =:= 'node-listen'; AlCase_1 =:= 'node-connect'; AlCase_1 =:= 'sys-stat'; AlCase_1 =:= 'sys-lstat'; AlCase_1 =:= 'sys-readlink'; AlCase_1 =:= 'sys-getcwd'; AlCase_1 =:= 'sys-mkdir'; AlCase_1 =:= 'sys-rename'; AlCase_1 =:= 'sys-unlink'; AlCase_1 =:= 'sys-readdir'; AlCase_1 =:= 'sys-exec'; AlCase_1 =:= 'proc-spawn'; AlCase_1 =:= 'proc-write'; AlCase_1 =:= 'proc-read-line'; AlCase_1 =:= 'proc-wait'; AlCase_1 =:= f64; AlCase_1 =:= 'f64->int'; AlCase_1 =:= int; AlCase_1 =:= 'string-to-number'; AlCase_1 =:= 'f64->str'; AlCase_1 =:= f64sqrt; AlCase_1 =:= 'f64-vec-from-list'; AlCase_1 =:= 'f64-vec-dot'; AlCase_1 =:= 'f64-vec-add'; AlCase_1 =:= 'f64-vec-mul'; AlCase_1 =:= 'f64-vec-scale'; AlCase_1 =:= 'f64-vec-axpy'; AlCase_1 =:= 'i64-vec-make'; AlCase_1 =:= 'i64-vec-from-list'; AlCase_1 =:= 'i64-vec-sum'; AlCase_1 =:= 'f32-vec-make'; AlCase_1 =:= 'f32-vec-from-list'; AlCase_1 =:= 'f32-vec-dot'; AlCase_1 =:= 'f32-vec-add'; AlCase_1 =:= 'f32-vec-scale'; AlCase_1 =:= 'i32-vec-make'; AlCase_1 =:= 'i32-vec-from-list'; AlCase_1 =:= 'i32-vec-sum'; AlCase_1 =:= 'u8-vec-make'; AlCase_1 =:= 'u8-vec-from-list'; AlCase_1 =:= 'u8-vec-sum'; AlCase_1 =:= 'bytes-byte'; AlCase_1 =:= 'bytes-u32'; AlCase_1 =:= 'bytes-u64'; AlCase_1 =:= 'bytes-concat'; AlCase_1 =:= 'bytes-patch-u32'; AlCase_1 =:= 'bytes-u32-at'; AlCase_1 =:= 'bytes-u64-at'; AlCase_1 =:= 'bytes-i64-at'; AlCase_1 =:= sha256; AlCase_1 =:= 'hmac-sha256' -> case (xae_genv_try_depth(Genv) > 0) of
+            true -> xae_dispatch_leaf(Bname, ArgVals, Genv);
+            false ->
+                xae_unwrap_guard_mv(
+                    al_try(fun() -> try
+                            {values, V, Ng} = xae_dispatch_leaf(Bname, ArgVals, Genv),
+                            al_vec([fun xae_ok_sentinel/0, V, Ng])
+                        catch
+                            throw:{al_return, AlRv_1} -> AlRv_1
+                        end end)
+                )
+        end;
         _ -> {values, xae_dispatch_pure_1(Bname, ArgVals, Genv), Genv}
     end.
 
@@ -19851,23 +20407,47 @@ xae_make_env() ->
 xae_make_env_ct() ->
     xae_genv_with_ctr(xae_make_env_ex(nil), true).
 
-%% Returns (values ok-p val-or-err new-genv).
+%% Strips a single trailing newline from a caught host runtime error string for clean CLI reporting.
+% -spec xae_strip_trailing_nl(string()) -> string().
+xae_strip_trailing_nl(S) ->
+    N = al_len(S),
+    case ((N > 0) andalso (al_at(S, al_wrap((N - 1))) =:= 10)) of
+        true -> al_sub(S, 0, al_wrap((N - 1)));
+        false -> S
+    end.
+
+%% Evaluates Alien source inside catch-return with host-guarded parsing and builtins, returning (values ok-p val-or-err new-genv).
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_try_run_ex(string(), list()) -> any().
 xae_try_run_ex(Src, Genv) ->
     Res = try
-        Forms = xae_parse_lisp(Src),
+        Ptr = al_try(fun() -> try
+        al_vec([fun xae_ok_sentinel/0, xae_parse_lisp(Src)])
+    catch
+        throw:{al_return, AlRv_1} -> AlRv_1
+    end end),
+        Forms = case ((is_tuple(Ptr) andalso element(1, Ptr) =:= al_vec) andalso (al_at(Ptr, 0) =:= ok)) of
+            true ->
+                Pr = al_at(Ptr, 1),
+                case ((is_tuple(Pr) andalso element(1, Pr) =:= al_vec) andalso
+                    (al_len(Pr) =:= 2) andalso
+                    (al_at(Pr, 0) =:= fun xae_ok_sentinel/0)) of
+                    true -> al_at(Pr, 1);
+                    false -> throw({al_return, Pr})
+                end;
+            false -> xae_raise_nonl(al_at(Ptr, 1))
+        end,
         {values, V, Ng} = xae_eval_program(Forms, Genv),
         al_vec([fun xae_ok_sentinel/0, V, Ng])
     catch
-        throw:{al_return, AlRv_1} -> AlRv_1
+        throw:{al_return, AlRv_2} -> AlRv_2
     end,
     case ((is_tuple(Res) andalso element(1, Res) =:= al_vec) andalso
         (al_len(Res) =:= 3) andalso
         (al_at(Res, 0) =:= fun xae_ok_sentinel/0)) of
         true -> {values, true, al_at(Res, 1), al_at(Res, 2)};
         false -> case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= fun xae_err_sentinel/0)) of
-            true -> {values, nil, xae_err_text(al_cdr(Res)), Genv};
+            true -> {values, nil, xae_strip_trailing_nl(xae_err_text(al_cdr(Res))), Genv};
             false -> {values, nil, "Uncaught return-val outside catch-return", Genv}
         end
     end.
@@ -19893,7 +20473,7 @@ xae_try_call(Genv, FnName, CallArgs) ->
     case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= fun xae_ok_sentinel/0)) of
         true -> al_cons(true, al_cdr(Res));
         false -> case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= fun xae_err_sentinel/0)) of
-            true -> al_cons(nil, xae_err_text(al_cdr(Res)));
+            true -> al_cons(nil, xae_strip_trailing_nl(xae_err_text(al_cdr(Res))));
             false -> al_cons(nil, "Uncaught return-val outside catch-return")
         end
     end.
@@ -23347,12 +23927,189 @@ xae_parity_t7_types() ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         xae_make_env()
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     )) of
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            case al_truthy(xae_assert_run(
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 "t7-m3-raw-struct-actor-roundtrip",
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 "(struct Pt (x i64) (y i64))\n       (def take-pt ((p Pt)) -> i64 (Pt-x p))\n       (def take-tup3 ((t (tuple any any any))) -> i64 99)\n       (def echo (dst p) !actors (send dst p))\n       (let* ((rp (make-Pt 41 42))\n              (me (self))\n              (_c (spawn echo (list me rp)))\n              (got (recv))\n              (r-tup (xa-try (lambda () (take-tup3 got)))))\n         (list (take-pt got) (at r-tup 0)))",
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 [41, err],
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 xae_make_env()
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            );
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "w8-eval1-deep-list-equal",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))\n       (equal (mk 600 nil) (mk 600 nil))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "w8-eval2-nan-map-raw-send",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "(struct Pt (x i64) (y i64))\n       (let ((m (put (map) (f64/ 0.0 0.0) (make-Pt 1 2))))\n         (send (self) m)\n         (let ((got (recv)))\n           (list (len got) (mapp got) (vecp got) (equal got got))))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                [1, true, nil, nil],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    case al_truthy(xae_assert_err(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "w8-eval2-nan-map-fpt-closure-send",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "(struct FPt (x f64) (y f64))\n       (let ((m (put (map) (make-FPt (f64/ 0.0 0.0) 1.0) (lambda (x) x))))\n         (send (self) m))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            case al_truthy(xae_assert_err(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "w8-eval2-nan-map-merge-closure-send",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "(let* ((m0 (put (map) (f64/ 0.0 0.0) (lambda (x) x)))\n              (m1 (map-merge (map) m0)))\n         (send (self) m1))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "w8-eval3-raw-length",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "(struct P1 (a i64))\n       (struct P4 (a i64) (b i64) (c i64) (d i64))\n       (struct F4 (a f64) (b f64) (c f64) (d f64))\n       (list (length (make-P1 1))\n             (length (make-P4 1 2 3 4))\n             (length (make-F4 1.0 2.0 3.0 4.0)))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        [2, 5, 5],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "w8-eval4-lam-def-mv-trunc",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "(def (wrap a) ((x a))\n         (let ((f (lambda () -> a (values x 99))))\n           (bind (u v) (f) (list u v))))\n       (def d1 () -> (values i64) (values 10 20))\n       (def d2 () -> (values any) (values 10 20))\n       (let ((l-any (lambda () -> any (values 10 20)))\n             (l-bool (lambda () -> bool (values 10 20)))\n             (l-opt (lambda () -> (? any) (values 10 20)))\n             (l-mv1 (lambda () -> (values i64 str) (values 10 \"hi\" 30)))\n             (l-mv2 (lambda () -> (values i64 any) (values 10 20 30)))\n             (l-mv-triv (lambda () -> (values any any) (values 10 20 30))))\n         (list\n           (bind (a b) (l-any) (list a b))\n           (bind (a b) (l-bool) (list a b))\n           (bind (a b) (l-opt) (list a b))\n           (wrap 42)\n           (bind (a b c) (l-mv1) (list a b c))\n           (bind (a b c) (l-mv2) (list a b c))\n           (bind (a b c) (l-mv-triv) (list a b c))\n           (bind (a b) (d1) (list a b))\n           (bind (a b) (d2) (list a b))))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                [
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    [10, nil],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    [10, nil],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    [10, nil],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    [42, nil],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    [10, "hi", nil],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    [10, 20, nil],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    [10, 20, 30],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    [10, nil],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    [10, nil]
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                ],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "w8-eval4-lam-mv-nonl-err",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "(let ((f (lambda () -> (values i64 str) (values 10 20))))\n         (xa-try (lambda () (f))))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        al_vec([err, "Type error: lambda return slot 1 failed runtime type check"]),
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "w8-eval5-host-err-caught",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "(f64->int (f64/ 0.0 0.0))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "f64->int:",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "w8-eval6-elt-raw-struct",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "(struct Pt (x i64) (y i64))\n       (let ((p (make-Pt 10 20)))\n         (list (elt p 0) (elt p 1) (elt p 2)))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        [nil, nil, nil],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "w8-eval8-case-vec-datum",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "(list\n         (case #(1 2) (#(1 2) 'hit-vec) (else 'miss-vec))\n         (case '__xa_vec_lit (#(1 2) 'hit-sym) (else 'miss-sym))\n         (case 1 (#(1 2) 'hit-1) (else 'miss-1))\n         (case #(1 2) ((#(1 2)) 'hit-nested) (else 'miss-nested)))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                ['miss-vec', 'hit-sym', 'hit-1', 'hit-nested'],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "w8-eval9-dag-send-raw",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "(struct Pt (x i64) (y i64))\n       (def mk-dag (n leaf)\n         (if (= n 0) leaf\n           (let ((s (mk-dag (- n 1) leaf))) (cons s s))))\n       (def walk (n x)\n         (if (= n 0) x (walk (- n 1) (car x))))\n       (let ((d (mk-dag 20 (make-Pt 7 8))))\n         (send (self) d)\n         (Pt-x (walk 20 (recv))))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        7,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "w8-eval10-adt-pred-forged-len",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "(data MyT (MkA (x i64)) (MkB (x i64) (y i64)))\n       (let* ((a (MkA 1))\n              (bad (vec (vec-ref a 0) 1 2 3)))\n         (list (MyT-p a) (MyT-p bad)))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                [true, true],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "w8-rev1-wire-pack-50k-iterative",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "(struct Pt (x i64) (y i64))\n       (def mk-list (n acc) (if (= n 0) acc (mk-list (- n 1) (cons 1 acc))))\n       (let ((d (cons (make-Pt 9 10) (mk-list 50000 nil))))\n         (send (self) d)\n         (let ((r (recv))) (list (Pt-x (car r)) (len (cdr r)))))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        [9, 50000],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "w8-spot-h1-spawn-typed-lambda",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "(let ((me (self)))\n         (spawn (lambda ((x i64)) -> i64 (send me (+ x 1)) (+ x 1)) (list 41))\n         (recv))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                42,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "w8-spot-h2-nan-map-struct-pred",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "(struct Box (x any) (y any))\n       (def id (x) x)\n       (list (Box-p (id (put (map) (f64/ 0.0 0.0) 1)))\n             (Box-p (id (put (map) 1 (f64/ 0.0 0.0)))))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        [nil, nil],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "w8-rev2-dag-behind-1024-nodes",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "(struct Pt (x i64) (y i64))\n       (def mk-list (n acc) (if (= n 0) acc (mk-list (- n 1) (cons 1 acc))))\n       (def mk-dag (n leaf) (if (= n 0) leaf (let ((s (mk-dag (- n 1) leaf))) (cons s s))))\n       (def walk (n x) (if (= n 0) x (walk (- n 1) (car x))))\n       (let ((d (cons (mk-list 1100 nil) (mk-dag 20 (make-Pt 7 8))))\n             (nan-key (cons (mk-list 1100 nil) (mk-dag 22 1)))\n             (raw-key (cons (mk-list 1100 nil) (mk-dag 22 (make-Pt 1 2)))))\n         (send (self) d)\n         (list (Pt-x (walk 20 (cdr (recv))))\n               (get (put (map) nan-key 99) nan-key)\n               (len (map-keys (put (put (map) raw-key 10) (list 1) 20)))))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                [7, 99, 2],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "w8-rev3-lam-vs-def-ret-wording",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "(def id (x) x)\n       (def d-v1 () -> (values i64) (id \"bad\"))\n       (def d-1 () -> i64 (id \"bad\"))\n       (let ((l-1 (id (lambda () -> i64 (id \"bad\"))))\n             (l-v1 (id (lambda () -> (values i64) (id \"bad\"))))\n             (l-v2 (id (lambda () -> (values i64 str) (values (id \"bad\") (id 99)))))\n             (l-mv (id (lambda () -> (values i64) (funcall (id (lambda () (values \"bad\" 20))))))))\n         (list\n           (xa-try (lambda () (funcall (id d-v1))))\n           (xa-try (lambda () (funcall (id d-1))))\n           (xa-try (lambda () (funcall l-1)))\n           (xa-try (lambda () (funcall l-v1)))\n           (xa-try (lambda () (funcall l-v2)))\n           (xa-try (lambda () (funcall l-mv)))))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        [
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_vec([ok, "bad"]),
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_vec([err, "Type error: expected i64, got string\n"]),
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_vec([err, "Type error: expected i64, got string\n"]),
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_vec([err, "Type error: expected i64, got string\n"]),
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_vec([err, "Type error: lambda return slot 0 failed runtime type check"]),
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_vec([err, "Type error: expected i64, got string\n"])
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        ],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            xae_assert_run(
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "w8-rev4-equal-depth-512-boundary",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "(def mk-car (n acc) (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))\n       (def mk-vec (n acc) (if (= n 0) acc (mk-vec (- n 1) (vec acc))))\n       (def eq-car (n) (at (xa-try (lambda () (equal (mk-car n 1) (mk-car n 1)))) 0))\n       (def eq-vec (n) (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))\n       (list (eq-car 511) (eq-car 512) (eq-car 513)\n             (eq-vec 511) (eq-vec 512) (eq-vec 513))",
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                [ok, ok, err, ok, ok, err],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xae_make_env()
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            );
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end;
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         false -> nil
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     end;
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 false -> nil
@@ -23795,6 +24552,7 @@ al_toplevel() ->
     xae_def_b('xae-b-numberp', "numberp", numberp, [any]),
     xae_def_b('xae-b-eq', "eq", eq, [any, any]),
     xae_def_b('xae-b-reverse', "reverse", reverse, [any]),
+    xae_def_b('xae-b-length', "length", fun xae_length_val/1, [any]),
     xae_def_b('xae-b-assoc', "assoc", fun xae_assoc_loop/2, [any, any]),
     xae_def_b('xae-b-member', "member", fun xae_member_loop/2, [any, any]),
     xae_def_b('xae-b-le', "<=", '<=', [int, int]),
@@ -23819,10 +24577,14 @@ al_toplevel() ->
     xae_def_b('xae-b-format-program', "format-program", fun xae_format_program/1, [any]),
     xae_def_b_ref('xae-b-vec-ref', "vec-ref", vec, cidx, fun xae_vec_len_val/1, fun xae_vec_ref_val/2),
     xae_def_b('xae-b-vec-len', "vec-len", fun xae_vec_len_val/1, [vec]),
-    xae_def_b('xae-b-vecp', "vecp", vecp, [any]),
+    xae_def_b('xae-b-vecp', "vecp", fun xae_vecp/1, [any]),
     xae_def_b('xae-b-make-map', "make-map", map, []),
-    xae_def_b('xae-b-map-len', "map-len", len, [map]),
-    xae_def_b('xae-b-mapp', "mapp", mapp, [any]),
+    xae_def_b('xae-b-map-put', "map-put", fun xae_map_put_eq/3, [map, any, any]),
+    xae_def_b('xae-b-map-del', "map-del", fun xae_map_del_eq/2, [map, any]),
+    xae_def_b('xae-b-map-has', "map-has", fun xae_map_has_eq/2, [map, any]),
+    xae_def_b('xae-b-map-len', "map-len", fun xae_map_len_val/1, [map]),
+    xae_def_b('xae-b-map-keys', "map-keys", fun xae_map_keys/1, [map]),
+    xae_def_b('xae-b-mapp', "mapp", fun xae_mapp/1, [any]),
     xae_def_b('xae-b-bytes-byte', "bytes-byte", 'bytes-byte', [int]),
     xae_def_b('xae-b-bytes-u32', "bytes-u32", 'bytes-u32', [int]),
     xae_def_b('xae-b-bytes-u64', "bytes-u64", 'bytes-u64', [int]),

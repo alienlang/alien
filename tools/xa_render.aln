@@ -859,12 +859,19 @@
             (xar-sanitize-ident-base raw lang kw)))))))
 
 ;; `p/m` is a module-qualified reference only when p names a module or import alias declared by the program
-;; (the keyword map built by xar-build-mangle carries "qm: <lowercase name>"). Any other name containing `/`
-;; (a def, let or lambda binder such as `a/b`) is an ordinary symbol: `/` is sanitized like every other special char,
-;; never turned into `a.b` / `a::b`. Without a mangling table (plain keyword map) the legacy rule applies.
-(def xar-qual-prefix-ok (pfx kw)
-  (or (not (has kw "qm-on"))
-      (has kw (cat "qm: " (string-downcase pfx)))))
+;; (the keyword map built by xar-build-mangle carries "qm: <lowercase name>") and the whole symbol is not itself
+;; a top-level declaration or one of its helpers ("tl: <lowercase name>", e.g. accessor `|m/s-x|` of struct `|m/s|`).
+;; Any other name containing `/` (a def, let or lambda binder such as `a/b`) is an ordinary symbol: `/` is sanitized
+;; like every other special char, never turned into `a.b` / `a::b`. Without a mangling table the legacy rule applies.
+(def xar-qual-prefix-ok (raw pfx kw)
+  (and (not (xar-top-slash-sym-p raw kw))
+       (or (not (has kw "qm-on"))
+           (has kw (cat "qm: " (string-downcase pfx))))))
+
+;; Test whether a whole symbol was marked as a top-level slash-bearing declaration (or a derived
+;; helper of one), so splitting it at the slash would resolve it to the wrong entity.
+(def xar-top-slash-sym-p (raw kw)
+  (and (not (null kw)) (has kw (cat "tl: " (string-downcase raw)))))
 
 ;; Base non-injective identifier sanitizer that splits declared `mod/member` paths and sanitizes bare
 ;; Lisp names.
@@ -876,7 +883,7 @@
                        (fx< (bytes-find-byte raw 0 47) 0))
                  -1
                  (xar-last-slash-loop raw 0 n -1))))
-      (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok (sub raw 0 sl) kw))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
         (let* ((pfx (sub raw 0 sl))
                (mem (sub raw (fx+ sl 1) n))
                (sep (if (equal lang "rust") "::" ".")))
@@ -954,7 +961,7 @@
            (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
                  -1
                  (xar-last-slash-loop raw 0 n -1))))
-      (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (not (xar-top-slash-sym-p raw (xar-env-kw env))))
         (let* ((pfx (string-downcase (sub raw 0 sl)))
                (mem (sub raw (fx+ sl 1) n))
                (al (xar-env-aliases env))
@@ -975,42 +982,50 @@
        (let ((md (get stbl (cat "__mod_defs_" mlow))))
          (and (not (null md)) (has md syml)))))
 
-;; Check whether an inline module declares a given struct or algebraic data type.
+;; Check whether an inline module declares a given struct, type alias, or algebraic data type/variant.
 (def xar-mod-has-type-p (mlow syml stbl)
   (and (not (null stbl)) (not (null mlow))
-       (or (has stbl (cat "__type_" mlow "/" syml))
-           (has stbl (cat "__adt_" mlow "/" syml))
-           (has stbl (cat mlow "/" syml)))))
+       (has stbl (cat "__mod_type_" mlow "/" syml))))
+
+;; Return true when a raw type/variant name was declared directly at top level (never a module member).
+(def xar-top-type-p (raw stbl)
+  (and (not (null stbl)) (has stbl (cat "__top_type_" (string-downcase raw)))))
 
 ;; Resolve a qualified, module-local, or unqualified-imported symbol to its owning inline module and
 ;; bare member name.
 (def xar-resolve-mod-sym (raw is-type env stbl)
   (if (null stbl)
     (values nil nil)
-    (let* ((n (len raw))
-           (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
-                 -1
-                 (xar-last-slash-loop raw 0 n -1))))
-      (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
-        (let* ((pfx (string-downcase (sub raw 0 sl)))
-               (mem (sub raw (fx+ sl 1) n))
-               (al (xar-env-aliases env))
-               (tm (if (null al) pfx (get-or al pfx pfx))))
-          (if (xar-inline-mod-p tm stbl)
-            (values tm mem)
-            (values nil nil)))
-        (let* ((low (string-downcase raw))
-               (cm (xar-env-curmod env))
-               (hit-cm (if is-type
-                         (xar-mod-has-type-p cm low stbl)
-                         (xar-mod-has-def-p cm low stbl))))
-          (if hit-cm
-            (values cm raw)
-            (let* ((uq (xar-env-unqual env))
-                   (tm (if (null uq) nil (get uq low))))
-              (if (xar-inline-mod-p tm stbl)
-                (values tm raw)
-                (values nil nil)))))))))
+    (let* ((low (string-downcase raw))
+           (cm (xar-env-curmod env)))
+      (if (and is-type (xar-mod-has-type-p cm low stbl))
+        (values cm raw)
+        (let* ((n (len raw))
+               (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
+                     -1
+                     (xar-last-slash-loop raw 0 n -1))))
+          (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+            (let* ((pfx (string-downcase (sub raw 0 sl)))
+                   (mem (sub raw (fx+ sl 1) n))
+                   (al (xar-env-aliases env))
+                   (tm (if (null al) pfx (get-or al pfx pfx))))
+              (if (and (xar-inline-mod-p tm stbl)
+                       (not (xar-top-slash-sym-p raw (xar-env-kw env)))
+                       (not (and is-type
+                                 (not (xar-mod-has-type-p tm (string-downcase mem) stbl))
+                                 (xar-top-type-p raw stbl))))
+                (values tm mem)
+                (values nil nil)))
+            (let ((hit-cm (if is-type
+                            (xar-mod-has-type-p cm low stbl)
+                            (xar-mod-has-def-p cm low stbl))))
+              (if hit-cm
+                (values cm raw)
+                (let* ((uq (xar-env-unqual env))
+                       (tm (if (null uq) nil (get uq low))))
+                  (if (xar-inline-mod-p tm stbl)
+                    (values tm raw)
+                    (values nil nil)))))))))))
 
 ;; Resolve a type/variant name to its collision-free PascalCase identifier, prefixing inline-module
 ;; types in Py/JS and honoring module-local declaration casing and colliding TS namespace aliases.
@@ -1025,28 +1040,28 @@
            (xar-fix-ident-head (cat (xar-mod-pascal-pfx tmod kw) "__" mbase) kw))
          (xar-lookup-pascal raw stbl kw))))
     ((equal lang "ts")
-     (bind (tpfx mem) (xar-ts-resolve-alias-pfx raw env stbl)
-       (if (not (null tpfx))
-         (let* ((al (xar-env-aliases env))
-                (sl (xar-last-slash-loop raw 0 (len raw) -1))
-                (pfx-low (string-downcase (sub raw 0 sl)))
-                (tm (if (null al) nil (get al pfx-low)))
-                (qlow (if (null tm) (string-downcase mem) (cat tm "/" (string-downcase mem))))
-                (hit (if (null stbl) nil (get stbl (cat "__pascal_" qlow))))
-                (mbase (if (null hit) (xar-pascal-loop mem 0 (len mem) t nil) hit)))
-           (cat tpfx "." (xar-fix-ident-head mbase kw)))
-         (let* ((cm (if (null env) nil (xar-env-curmod env)))
-                (sl (xar-last-slash-loop raw 0 (len raw) -1))
-                (hit-cm (if (and (not (null cm)) (fx< sl 0) (not (null stbl)))
-                          (get stbl (cat "__pascal_" cm "/" (string-downcase raw)))
-                          nil)))
-           (if (not (null hit-cm))
-             (xar-fix-ident-head hit-cm kw)
-             (xar-lookup-pascal raw stbl kw))))))
+     (let* ((cm (if (null env) nil (xar-env-curmod env)))
+            (hit-cm (if (and (not (null cm)) (not (null stbl)))
+                      (get stbl (cat "__pascal_" cm "/" (string-downcase raw)))
+                      nil)))
+       (cond
+         ((not (null hit-cm)) (xar-fix-ident-head hit-cm kw))
+         ((xar-top-type-p raw stbl) (xar-lookup-pascal raw stbl kw))
+         (t
+          (bind (tpfx mem) (xar-ts-resolve-alias-pfx raw env stbl)
+            (if (not (null tpfx))
+              (let* ((al (xar-env-aliases env))
+                     (sl (xar-last-slash-loop raw 0 (len raw) -1))
+                     (pfx-low (string-downcase (sub raw 0 sl)))
+                     (tm (if (null al) nil (get al pfx-low)))
+                     (qlow (if (null tm) (string-downcase mem) (cat tm "/" (string-downcase mem))))
+                     (hit (if (null stbl) nil (get stbl (cat "__pascal_" qlow))))
+                     (mbase (if (null hit) (xar-pascal-loop mem 0 (len mem) t nil) hit)))
+                (cat tpfx "." (xar-fix-ident-head mbase kw)))
+              (xar-lookup-pascal raw stbl kw)))))))
     (t
      (let* ((cm (if (null env) nil (xar-env-curmod env)))
-            (sl (xar-last-slash-loop raw 0 (len raw) -1))
-            (hit-cm (if (and (not (null cm)) (fx< sl 0) (not (null stbl)))
+            (hit-cm (if (and (not (null cm)) (not (null stbl)))
                       (get stbl (cat "__pascal_" cm "/" (string-downcase raw)))
                       nil)))
        (if (not (null hit-cm))
@@ -1054,13 +1069,15 @@
          (xar-lookup-pascal raw stbl kw))))))
 
 ;; Look up a type or variant's collision-resolved PascalCase name in the symbol table, supporting
-;; `mod/Type` paths.
+;; `mod/Type` paths only when the prefix is a declared module/alias and the name is not a top-level bare type.
 (def xar-lookup-pascal (raw stbl kw)
   (let* ((n (len raw))
          (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
                -1
                (xar-last-slash-loop raw 0 n -1))))
-    (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) n)
+             (xar-qual-prefix-ok raw (sub raw 0 sl) kw)
+             (not (xar-top-type-p raw stbl)))
       (let* ((pfx (sub raw 0 sl))
              (mem (sub raw (fx+ sl 1) n))
              (lang (xar-kw-lang-from-map kw))
@@ -1337,12 +1354,83 @@
     taken
     (xar-mark-internal (cdr ks) (put taken (car ks) 'internal))))
 
-;; Build the per-target keyword + injective-mangling table (`qm:`, `int:`, `mg:`, `out:`) for an
-;; entire parsed program.
-(def xar-build-mangle (forms (lang str)) -> map
+;; Record one `tl:` mark for a slash-bearing top-level name, unless the module its prefix names
+;; defines that exact member itself, so genuine `module/member` references keep splitting.
+(def xar-top-slash-mark-one (nm stbl kw)
+  (let* ((low (string-downcase nm))
+         (n (len low))
+         (sl (xar-last-slash-loop low 0 n -1)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) n)
+             (not (xar-mod-has-def-p (sub low 0 sl) (sub low (fx+ sl 1) n) stbl))
+             (not (xar-mod-has-type-p (sub low 0 sl) (sub low (fx+ sl 1) n) stbl)))
+      (put kw (cat "tl: " low) t)
+      kw)))
+
+;; Mark a top-level struct's field accessors and updaters (`X-field`, `X-with-field`) so they stay
+;; whole names when the struct's own name contains a slash.
+(def xar-top-slash-field-marks (base fields stbl kw)
+  (if (null fields)
+    kw
+    (let ((f (string-downcase (str (car fields)))))
+      (xar-top-slash-field-marks base (cdr fields) stbl
+        (xar-top-slash-mark-one (cat base "-with-" f) stbl
+          (xar-top-slash-mark-one (cat base "-" f) stbl kw))))))
+
+;; Walk the symbol table and mark every slash-bearing top-level declaration plus its derived
+;; `make-`/`-p`/field helpers, so `|m/s-x|` reads as an accessor of top-level `|m/s|`, not module `m`.
+(def xar-top-slash-marks-loop (ks stbl kw)
+  (if (null ks)
+    kw
+    (let ((k (car ks)))
+      (if (and (fx> (len k) 11) (equal (sub k 0 11) "__top_type_")
+               (fx> (xar-last-slash-loop k 11 (len k) -1) 0))
+        (let* ((base (sub k 11 (len k)))
+               (kw1 (xar-top-slash-mark-one base stbl kw))
+               (kw2 (xar-top-slash-mark-one (cat "make-" base) stbl kw1))
+               (kw3 (xar-top-slash-mark-one (cat base "-p") stbl kw2)))
+          (xar-top-slash-marks-loop (cdr ks) stbl
+            (xar-top-slash-field-marks base (get stbl base) stbl kw3)))
+        (xar-top-slash-marks-loop (cdr ks) stbl kw)))))
+
+;; Seed a keyword table with the program's top-level slash-name marks before any identifier is
+;; sanitized, so mangling and rendering agree on which names are module-qualified.
+(def xar-top-slash-marks (stbl kw)
+  (if (null stbl) kw (xar-top-slash-marks-loop (map-keys stbl) stbl kw)))
+
+;; Collect the raw `make-<struct>` constructor names the Rust backend synthesizes. They never appear as symbols in
+;; the source, so without them the mangling table is not injective over the names actually emitted: `(struct a-b ...)`
+;; beside `(struct a_b ...)`, or `(struct point ...)` beside a user `make_point` def, would collide on one `pub fn`.
+(def xar-synth-ctor-names (stk seen acc)
+  (if (null stk)
+    (reverse acc)
+    (let ((f (car stk)) (rest (cdr stk)))
+      (cond
+        ((not (and (pairp f) (symbolp (car f)))) (xar-synth-ctor-names rest seen acc))
+        ((and (eq (car f) 'module) (pairp (cdr f)))
+         (xar-synth-ctor-names (xar-append-fast (cddr f) rest) seen acc))
+        ((and (or (eq (car f) 'struct) (eq (car f) 'defstruct)) (pairp (cdr f)))
+         (bind (_ssym sraw _tps) (xar-split-type-hdr (cadr f))
+           (let ((nm (cat "make-" sraw)))
+             (if (or (fx= (len sraw) 0) (has seen nm))
+               (xar-synth-ctor-names rest seen acc)
+               (xar-synth-ctor-names rest (put seen nm t) (cons nm acc))))))
+        (t (xar-synth-ctor-names rest seen acc))))))
+
+;; Build the seen-set of already-collected program symbols so a synthesized constructor name is never mangled twice.
+(def xar-name-set ((names xar-StrList) (acc xar-StrSet)) -> xar-StrSet
+  (if (null names) acc (xar-name-set (cdr names) (put acc (car names) t))))
+
+;; Build the per-target keyword + injective-mangling table (`qm:`, `tl:`, `int:`, `mg:`, `out:`) for
+;; an entire parsed program.
+(def xar-build-mangle (forms (lang str) stbl) -> map
   (let* ((kw00 (put (xar-kw-map lang) "qm-on" t))
-         (kw0 (xar-merge-map kw00 (xar-qual-mods-loop forms (map))))
-         (names (xar-collect-syms-loop (list forms) (map) nil))
+         (kw0 (xar-top-slash-marks stbl (xar-merge-map kw00 (xar-qual-mods-loop forms (map)))))
+         (names0 (xar-collect-syms-loop (list forms) (map) nil))
+         ;; Appended last, so every source symbol keeps the base name it would otherwise get and only the
+         ;; synthesized constructor is pushed to a fresh `_N` spelling when it collides.
+         (names (if (equal lang "rust")
+                  (xar-append-fast names0 (xar-synth-ctor-names forms (xar-name-set names0 (map)) nil))
+                  names0))
          (udefs (xar-user-defs-loop forms (map)))
          (inames (xar-internal-names))
          (taken0 (xar-mark-internal (map-keys inames) (xar-mangle-reserved lang)))
@@ -1372,11 +1460,16 @@
 (def xar-pascal-key-p ((k str)) -> bool
   (and (fx> (len k) 9) (equal (sub k 0 9) "__pascal_")))
 
-;; Extract the unqualified lowercased type/variant name from a `__pascal_*` symbol-table key.
-(def xar-pascal-ulow ((k str)) -> str
-  (let* ((low (sub k 9 (len k)))
-         (sl (xar-last-slash-loop low 0 (len low) -1)))
-    (if (and (fx>= sl 0) (fx< (fx+ sl 1) (len low))) (sub low (fx+ sl 1) (len low)) low)))
+;; Extract the unqualified lowercased type/variant name from a `__pascal_*` symbol-table key,
+;; preserving slashes inside top-level bare symbols while stripping inline module prefixes.
+(def xar-pascal-ulow ((k str) (stbl map)) -> str
+  (let ((low (sub k 9 (len k))))
+    (if (has stbl (cat "__top_type_" low))
+      low
+      (let ((sl (bytes-find-byte low 0 47)))
+        (if (and (fx> sl 0) (fx< (fx+ sl 1) (len low)) (xar-inline-mod-p (sub low 0 sl) stbl))
+          (sub low (fx+ sl 1) (len low))
+          low)))))
 
 ;; Collect unique unqualified PascalCase keys and their base rendered names to detect case-folding
 ;; collisions.
@@ -1384,10 +1477,11 @@
   (if (null ks)
     (values bases (reverse order))
     (let ((k (car ks)))
-      (if (and (xar-pascal-key-p k) (not (has bases (cat "low: " (xar-pascal-ulow k)))))
-        (xar-pascal-collect (cdr ks) stbl
-          (put (put bases (cat "low: " (xar-pascal-ulow k)) (get stbl k)) (cat "all: " (get stbl k)) t)
-          (cons (xar-pascal-ulow k) order))
+      (if (and (xar-pascal-key-p k) (not (has bases (cat "low: " (xar-pascal-ulow k stbl)))))
+        (let ((ul (xar-pascal-ulow k stbl)))
+          (xar-pascal-collect (cdr ks) stbl
+            (put (put bases (cat "low: " ul) (get stbl k)) (cat "all: " (get stbl k)) t)
+            (cons ul order)))
         (xar-pascal-collect (cdr ks) stbl bases order)))))
 
 ;; Pick the first unused numeric suffix (`Name2`, `Name3`, ...) that avoids both assigned and base
@@ -1415,7 +1509,7 @@
   (if (null ks)
     stbl
     (let* ((k (car ks))
-           (hit (if (xar-pascal-key-p k) (get final (xar-pascal-ulow k)) nil)))
+           (hit (if (xar-pascal-key-p k) (get final (xar-pascal-ulow k stbl)) nil)))
       (xar-pascal-apply (cdr ks) (if (null hit) stbl (put stbl k hit)) final))))
 
 ;; Make PascalCase type and variant rendering injective across the whole file so distinct types never
@@ -2540,10 +2634,11 @@
                 (vlow (string-downcase vraw))
                 (pbase (xar-pascal-base-for vraw cases))
                 (key (if (null mod-pfx) vlow (cat mod-pfx "/" vlow)))
-                (st0 (put (put (put (put stbl key nil)
-                                    (cat "__adt_" key) tlow)
-                               (cat "__adt_self_" key) nil)
-                          (cat "__pascal_" key) pbase)))
+                (st00 (put (put (put (put stbl key nil)
+                                     (cat "__adt_" key) tlow)
+                                (cat "__adt_self_" key) nil)
+                           (cat "__pascal_" key) pbase))
+                (st0 (put st00 (cat (if (null mod-pfx) "__top_type_" "__mod_type_") key) t)))
            (xar-prescan-data-variants tlow (cdr variants) st0 cases mod-pfx)))
         ((and (pairp v) (symbolp (car v)))
          (let* ((vraw (str (car v)))
@@ -2552,10 +2647,11 @@
                 (fnames (xar-field-names-loop (cdr v) nil))
                 (sflags (xar-data-self-flags (cdr v) tlow nil))
                 (key (if (null mod-pfx) vlow (cat mod-pfx "/" vlow)))
-                (st0 (put (put (put (put stbl key fnames)
-                                    (cat "__adt_" key) tlow)
-                               (cat "__adt_self_" key) sflags)
-                          (cat "__pascal_" key) pbase)))
+                (st00 (put (put (put (put stbl key fnames)
+                                     (cat "__adt_" key) tlow)
+                                (cat "__adt_self_" key) sflags)
+                           (cat "__pascal_" key) pbase))
+                (st0 (put st00 (cat (if (null mod-pfx) "__top_type_" "__mod_type_") key) t)))
            (xar-prescan-data-variants tlow (cdr variants) st0 cases mod-pfx)))
         (t (xar-prescan-data-variants tlow (cdr variants) stbl cases mod-pfx))))))
 
@@ -2591,9 +2687,10 @@
                (let* ((tlow (string-downcase traw))
                       (tpbase (xar-pascal-base-for traw cases))
                       (key (if (null mod-pfx) tlow (cat mod-pfx "/" tlow)))
-                      (st0 (put (put (put stbl (cat "__type_" key) t)
-                                     (cat "__pascal_" key) tpbase)
-                                "__has_type_alias" t))
+                      (st00 (put (put (put stbl (cat "__type_" key) t)
+                                      (cat "__pascal_" key) tpbase)
+                                 "__has_type_alias" t))
+                      (st0 (put st00 (cat (if (null mod-pfx) "__top_type_" "__mod_type_") key) t))
                       (st1 (if (null tps) st0 (put st0 (cat "__type_tparams_" key) tps)))
                       (st2 (xar-mod-put-def st1 mod-pfx tlow)))
                  (xar-prescan-type-hdrs-loop rem st2 cases mod-pfx))))
@@ -2604,7 +2701,8 @@
                (let* ((slow (string-downcase sname))
                       (pbase (xar-pascal-base-for sname cases))
                       (key (if (null mod-pfx) slow (cat mod-pfx "/" slow)))
-                      (st0 (put (put stbl (cat "__type_" key) t) (cat "__pascal_" key) pbase))
+                      (st00 (put (put stbl (cat "__type_" key) t) (cat "__pascal_" key) pbase))
+                      (st0 (put st00 (cat (if (null mod-pfx) "__top_type_" "__mod_type_") key) t))
                       (st1 (if (null tps) st0 (xar-add-tparams-map tps (put st0 (cat "__type_tparams_" key) tps))))
                       (st2 (xar-mod-put-def (xar-mod-put-def (xar-mod-put-def st1 mod-pfx slow) mod-pfx (cat "make-" slow)) mod-pfx (cat slow "-p"))))
                  (xar-prescan-type-hdrs-loop rem st2 cases mod-pfx))))
@@ -2615,9 +2713,10 @@
                       (tpbase (xar-pascal-base-for traw cases))
                       (dtag (xar-data-pick-dtag (cddr f)))
                       (key (if (null mod-pfx) tlow (cat mod-pfx "/" tlow)))
-                      (st0 (put (put (put stbl (cat "__type_" key) t)
-                                     (cat "__adt_dtag_" key) dtag)
-                                (cat "__pascal_" key) tpbase))
+                      (st00 (put (put (put stbl (cat "__type_" key) t)
+                                      (cat "__adt_dtag_" key) dtag)
+                                 (cat "__pascal_" key) tpbase))
+                      (st0 (put st00 (cat (if (null mod-pfx) "__top_type_" "__mod_type_") key) t))
                       (st1 (if (null tps) st0 (xar-add-tparams-map tps (put st0 (cat "__type_tparams_" key) tps))))
                       (st2 (xar-mod-put-def (xar-mod-put-def st1 mod-pfx tlow) mod-pfx (cat tlow "-p")))
                       (md0 (if (null mod-pfx) (map) (map-get-or st2 (cat "__mod_defs_" mod-pfx) (map))))
@@ -4351,6 +4450,31 @@
              (vals (xar-render-expr-list args env stbl lang nil)))
          (xar-fmt-delim (cat fn "(") ")" vals (xar-lang-unit lang) nil 100))))))
 
+;; Resolve a bare variant symbol against the enclosing module, unqualified imports, and top-level ADT
+;; entries, returning nil keys when the symbol names no variant.
+(def xar-resolve-adt-var-bare (raw env stbl)
+  (let* ((low (string-downcase raw))
+         (cm (if (null env) nil (xar-env-curmod env))))
+    (if (and (not (null cm)) (has stbl (cat "__adt_" cm "/" low)))
+      (let ((bk (cat cm "/" low)))
+        (values (cat "__adt_" bk) bk raw cm))
+      (let* ((uq (if (null env) nil (xar-env-unqual env)))
+             (tm (if (null uq) nil (get uq low))))
+        (if (and (not (null tm)) (has stbl (cat "__adt_" tm "/" low)))
+          (let ((bk (cat tm "/" low)))
+            (values (cat "__adt_" bk) bk raw tm))
+          (let ((ak (cat "__adt_" low)))
+            (if (has stbl ak)
+              (values ak low raw nil)
+              (values nil nil raw nil))))))))
+
+;; Decide whether a slash-bearing variant symbol is a real `module/variant` reference, so a top-level
+;; variant whose own name contains a slash (`|V/a|`) is never split at that slash.
+(def xar-adt-var-qual-p (raw tm meml stbl)
+  (if (xar-mod-has-type-p tm meml stbl)
+    t
+    (not (xar-top-type-p raw stbl))))
+
 ;; Resolve a variant constructor symbol across qualified, module-local, imported, and top-level ADT
 ;; entries in the symbol table.
 (def xar-resolve-adt-var (raw env stbl)
@@ -4368,23 +4492,10 @@
                (tm (if (null al) pfx (get-or al pfx pfx)))
                (bk (cat tm "/" meml))
                (ak (cat "__adt_" bk)))
-          (if (has stbl ak)
+          (if (and (has stbl ak) (xar-adt-var-qual-p raw tm meml stbl))
             (values ak bk mem tm)
-            (values nil nil raw nil)))
-        (let* ((low (string-downcase raw))
-               (cm (if (null env) nil (xar-env-curmod env))))
-          (if (and (not (null cm)) (has stbl (cat "__adt_" cm "/" low)))
-            (let ((bk (cat cm "/" low)))
-              (values (cat "__adt_" bk) bk raw cm))
-            (let* ((uq (if (null env) nil (xar-env-unqual env)))
-                   (tm (if (null uq) nil (get uq low))))
-              (if (and (not (null tm)) (has stbl (cat "__adt_" tm "/" low)))
-                (let ((bk (cat tm "/" low)))
-                  (values (cat "__adt_" bk) bk raw tm))
-                (let ((ak (cat "__adt_" low)))
-                  (if (has stbl ak)
-                    (values ak low raw nil)
-                    (values nil nil raw nil)))))))))))
+            (xar-resolve-adt-var-bare raw env stbl)))
+        (xar-resolve-adt-var-bare raw env stbl)))))
 
 ;; Test whether a call head resolves to a declared ADT variant constructor.
 (def xar-adt-ctor-head-p (hn env stbl)
@@ -5743,11 +5854,34 @@
                              (enum-key (if (null tmod) enum-raw (cat tmod "/" enum-raw))))
                         (cat (xar-lookup-pascal-in enum-key env stbl kw "rust") "::" sname))
                       sname)))
-             (bind (ps env2) (xar-rust-compile-pat-list-in args env stbl shared nil)
-               (if (and (not (null ak)) (null ps))
-                 (values ctor env2)
-                 (values (cat ctor "(" (string-join ps ", ") ")") env2))))))))
+             (if (and (null ak) (xar-stbl-has-in-p hn env stbl))
+               (xar-rust-compile-struct-pat sname (xar-stbl-get-fields-in hn env stbl)
+                 args env stbl shared kw)
+               (bind (ps env2) (xar-rust-compile-pat-list-in args env stbl shared nil)
+                 (if (and (not (null ak)) (null ps))
+                   (values ctor env2)
+                   (values (cat ctor "(" (string-join ps ", ") ")") env2)))))))))
     (t (values "_" env))))
+
+;; Compile the `field: subpattern` items of a Rust braced struct pattern, threading lexical variable
+;; allocations across sub-patterns.
+(def xar-rust-struct-pat-items (fields args env stbl shared kw acc)
+  (if (or (null fields) (null args))
+    (values (reverse acc) env)
+    (bind (ps env2) (xar-rust-compile-pat-in (car args) env stbl shared)
+      (let* ((fnm (xar-sanitize-ident (str (car fields)) "rust" kw))
+             (item (if (equal fnm ps) fnm (cat fnm ": " ps))))
+        (xar-rust-struct-pat-items (cdr fields) (cdr args) env2 stbl shared kw (cons item acc))))))
+
+;; Render a declared struct as a Rust braced `Name { field: pat, .. }` pattern, since rendered Alien
+;; structs are named-field structs and never tuple structs.
+(def xar-rust-compile-struct-pat (sname fields args env stbl shared kw)
+  (bind (items env2) (xar-rust-struct-pat-items fields args env stbl shared kw nil)
+    (let* ((partial (fx< (xar-proper-list-len args) (xar-proper-list-len fields)))
+           (all (if partial (append items (list "..")) items)))
+      (if (null all)
+        (values (cat sname " {}") env2)
+        (values (cat sname " { " (string-join all ", ") " }") env2)))))
 
 ;; Compile a list of sub-patterns for Rust `match`, threading lexical variable allocations.
 (def xar-rust-compile-pat-list-in (pats env stbl shared acc)
@@ -7114,7 +7248,7 @@
     (xar-pascal-tparams (cdr tparams) kw (cons (xar-pascal-ident (car tparams) kw) acc))))
 
 ;; Render a `struct`/`defstruct` declaration as a frozen Python dataclass, frozen JS class, TS
-;; interface, or Rust struct.
+;; interface, or Rust struct plus its `make_*` constructor.
 (def xar-render-defstruct-env (form env stbl lang)
   (bind (_ssym sname-raw tparams) (xar-split-type-hdr (cadr form))
     (let* ((kw (xar-env-kw env))
@@ -7143,7 +7277,26 @@
                  (cat "export interface " cname tgen-br " {\n" flines "}\n\n")))
               (t
                (let ((flines (xar-rust-struct-fields fnames ftypes nil)))
-                 (cat "pub struct " cname tgen-br " {\n" flines "}\n\n"))))))))))
+                 (cat "pub struct " cname tgen-br " {\n" flines "}\n\n"
+                   (xar-rust-struct-ctor sname-raw cname tgen-br fnames ftypes env kw)))))))))))
+
+;; Format `name: Type` parameters for a Rust struct constructor, defaulting untyped fields to `Val`
+;; exactly as the struct's own fields do.
+(def xar-rust-ctor-params (fs ts acc)
+  (if (null fs)
+    (string-join (reverse acc) ", ")
+    (let ((ty (if (null (car ts)) "Val" (car ts))))
+      (xar-rust-ctor-params (cdr fs) (cdr ts) (cons (cat (car fs) ": " ty) acc)))))
+
+;; Emit the Rust `make_*` struct constructor (the counterpart of the Go and Erlang ones) so rendered
+;; `(make-X ...)` calls resolve, skipping it when the program defines that function itself.
+(def xar-rust-struct-ctor (sname-raw cname tgen fnames ftypes env kw)
+  (let ((make-raw (cat "make-" sname-raw)))
+    (if (not (null (get (xar-env-rmap env) make-raw)))
+      ""
+      (cat "pub fn " (xar-sanitize-ident make-raw "rust" kw) tgen
+        "(" (xar-rust-ctor-params fnames ftypes nil) ") -> " cname tgen " {\n"
+        "    " cname " {" (if (null fnames) "" (cat " " (string-join fnames ", ") " ")) "}\n}\n\n"))))
 
 ;; Render a top-level struct declaration using an empty scope environment backed by the symbol table.
 (def xar-render-defstruct (form stbl lang)
@@ -9204,9 +9357,7 @@
            (values (cons (vec fk (fx+ fidx 1) 0 fbound fextra nil 0) rem) span-start out))
           ((and (or (eq fk 'defun) (eq fk 'lambda))
                 (fx= fidx (if (eq fk 'defun) 3 2)))
-           (if (and (fx= (fx- end i) 2)
-                    (fx= (at src i) 45)
-                    (fx= (at src (fx+ i 1)) 62))
+           (if (equal (xar-cs-decode-sym src i end) "->")
              (values (cons (vec fk (fx+ fidx 1) 0 fbound fextra 'ret-ty 0) rem) span-start out)
              (values (cons (xar-cs-bump fr) rem) span-start out)))
           ((and (eq fk 'expr) (fx= fidx 0))
@@ -9646,7 +9797,7 @@
      (let ((r (with-arena
                 (let* ((stats (xar-prescan-with-cases forms cases))
                        (stbl0 (xar-fix-pascal-collisions
-                                (put (at stats 7) (cat "__kw_" lang) (xar-build-mangle forms lang))))
+                                (put (at stats 7) (cat "__kw_" lang) (xar-build-mangle forms lang (at stats 7)))))
                        (stbl (if (equal lang "ts") (xar-ts-prescan-imports forms stbl0) stbl0))
                        (banner0 (xar-render-banner stats lang))
                        (body (xar-render-top-loop-env forms stbl lang annotate
@@ -9866,7 +10017,7 @@
            (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
                  -1
                  (xar-last-slash-loop raw 0 n -1))))
-      (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok (sub raw 0 sl) kw))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
         (let ((pfx (sub raw 0 sl))
               (mem (sub raw (fx+ sl 1) n)))
           (cat (xar-go-fmt-mod-path pfx kw) "." (xar-go-sanitize-ident mem kw)))
@@ -9938,9 +10089,9 @@
             (put ov (cat "mg: " raw) cand) udefs))))))
 
 ;; Build the per-program Go keyword and injective mangling map preventing symbol, builtin, and helper collisions.
-(def xar-go-build-mangle (forms)
+(def xar-go-build-mangle (forms stbl)
   (let* ((kw00 (put (xar-go-kw-map) "qm-on" t))
-         (kw0 (xar-merge-map kw00 (xar-qual-mods-loop forms (map))))
+         (kw0 (xar-top-slash-marks stbl (xar-merge-map kw00 (xar-qual-mods-loop forms (map)))))
          (names (xar-collect-syms-loop (list forms) (map) nil))
          (bases (xar-go-mangle-bases names kw0 (map)))
          (udefs (xar-go-user-defs-loop forms (map)))
@@ -10063,7 +10214,9 @@
              (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
                    -1
                    (xar-last-slash-loop raw 0 n -1))))
-        (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+        (if (and (fx> sl 0) (fx< (fx+ sl 1) n)
+                 (xar-qual-prefix-ok raw (sub raw 0 sl) kw)
+                 (not (xar-top-type-p raw stbl)))
           (let* ((pfx (sub raw 0 sl))
                  (mem (sub raw (fx+ sl 1) n))
                  (low (string-downcase raw))
@@ -12647,7 +12800,7 @@
 (def xar-render-go-program-full (forms annotate cases docs)
   (let ((r (with-arena
              (let* ((stats (xar-prescan-with-cases forms cases))
-                    (kw (xar-go-build-mangle forms))
+                    (kw (xar-go-build-mangle forms (at stats 7)))
                     (sole-mod (xar-go-detect-sole-mod forms))
                     (pkg-name (xar-go-pkg-name sole-mod kw))
                     (stbl0 (xar-fix-pascal-collisions (put (at stats 7) "__kw_go" kw)))
@@ -12959,9 +13112,9 @@
         (t (xar-erl-collect-all-udefs rest acc))))))
 
 ;; Build the per-program Erlang keyword and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
-(def xar-erl-build-mangle (forms)
+(def xar-erl-build-mangle (forms stbl)
   (let* ((kw00 (put (xar-erl-kw) "qm-on" t))
-         (kw0 (xar-merge-map kw00 (xar-qual-mods-loop forms (map))))
+         (kw0 (xar-top-slash-marks stbl (xar-merge-map kw00 (xar-qual-mods-loop forms (map)))))
          (names (xar-collect-syms-loop (list forms) (map) nil))
          (bases (xar-erl-mangle-bases names kw0 (map)))
          (udefs (xar-erl-collect-all-udefs forms (map)))
@@ -13216,23 +13369,25 @@
 ;; returning `(values rendered-name is-remote)`.
 (def xar-erl-resolve-type-atom (raw env stbl)
   (let* ((kw (xar-erl-env-kw env))
-         (n (len raw))
-         (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
-               -1
-               (xar-last-slash-loop raw 0 n -1))))
-    (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok (sub raw 0 sl) kw))
-      (let* ((pfx (string-downcase (sub raw 0 sl)))
-             (mem (sub raw (fx+ sl 1) n))
-             (al (xar-erl-env-aliases env))
-             (tm (if (null al) pfx (get-or al pfx pfx))))
-        (if (xar-inline-mod-p tm stbl)
-          (values (xar-erl-flat-fn-name mem tm kw stbl) nil)
-          (values (cat (xar-erl-mod-atom tm kw) ":" (xar-erl-atom-ident mem kw)) t)))
-      (let* ((low (string-downcase raw))
-             (cm (xar-erl-env-curmod env)))
+         (low (string-downcase raw))
+         (cm (xar-erl-env-curmod env)))
+    (if (and (not (null cm)) (xar-mod-has-type-p cm low stbl))
+      (values (xar-erl-flat-fn-name raw cm kw stbl) nil)
+      (let* ((n (len raw))
+             (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
+                   -1
+                   (xar-last-slash-loop raw 0 n -1))))
         (cond
-          ((and (not (null cm)) (xar-mod-has-type-p cm low stbl))
-           (values (xar-erl-flat-fn-name raw cm kw stbl) nil))
+          ((and (fx> sl 0) (fx< (fx+ sl 1) n)
+                (xar-qual-prefix-ok raw (sub raw 0 sl) kw)
+                (not (xar-top-type-p raw stbl)))
+           (let* ((pfx (string-downcase (sub raw 0 sl)))
+                  (mem (sub raw (fx+ sl 1) n))
+                  (al (xar-erl-env-aliases env))
+                  (tm (if (null al) pfx (get-or al pfx pfx))))
+             (if (xar-inline-mod-p tm stbl)
+               (values (xar-erl-flat-fn-name mem tm kw stbl) nil)
+               (values (cat (xar-erl-mod-atom tm kw) ":" (xar-erl-atom-ident mem kw)) t))))
           ((let* ((uq (xar-erl-env-unqual env))
                   (tm (if (null uq) nil (get uq low))))
              (and (not (null tm))
@@ -13382,7 +13537,7 @@
          (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
                -1
                (xar-last-slash-loop raw 0 n -1))))
-    (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok (sub raw 0 sl) kw))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
       (let* ((pfx (string-downcase (sub raw 0 sl)))
              (mem (sub raw (fx+ sl 1) n))
              (al (xar-erl-env-aliases env))
@@ -13408,7 +13563,7 @@
          (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
                -1
                (xar-last-slash-loop raw 0 n -1))))
-    (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok (sub raw 0 sl) kw))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
       (let* ((pfx (string-downcase (sub raw 0 sl)))
              (meml (string-downcase (sub raw (fx+ sl 1) n)))
              (al (xar-erl-env-aliases env))
@@ -13433,7 +13588,7 @@
          (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
                -1
                (xar-last-slash-loop raw 0 n -1))))
-    (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok (sub raw 0 sl) kw))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
       (let* ((pfx (string-downcase (sub raw 0 sl)))
              (meml (string-downcase (sub raw (fx+ sl 1) n)))
              (al (xar-erl-env-aliases env))
@@ -13472,18 +13627,20 @@
 (def xar-erl-adt-tag (vmem kw)
   (xar-erl-atom-ident vmem kw))
 
-;; Resolve struct record name atom
+;; Resolve struct record name atom, keeping a top-level name whose own text contains a slash
+;; (`|S/a|` -> `s_div_a`) intact instead of reading it as a `module/member` record.
 (def xar-erl-struct-rec-name (raw env stbl)
   (let* ((kw (xar-erl-env-kw env))
          (key (xar-stbl-resolve-key raw env stbl)))
     (if (null key)
       (xar-erl-atom-ident raw kw)
       (let ((sl (xar-last-slash-loop key 0 (len key) -1)))
-        (if (and (fx> sl 0) (fx< (fx+ sl 1) (len key)))
+        (if (and (fx> sl 0) (fx< (fx+ sl 1) (len key))
+                 (xar-mod-has-type-p (sub key 0 sl) (sub key (fx+ sl 1) (len key)) stbl))
           (let ((tm (sub key 0 sl))
                 (mem (sub key (fx+ sl 1) (len key))))
             (xar-erl-flat-fn-name mem tm kw stbl))
-          (xar-erl-atom-ident key kw))))))
+          (xar-erl-atom-ident (if (equal (string-downcase raw) key) raw key) kw))))))
 
 ;; ---- Quoted data & quasiquote rendering ----
 
@@ -15585,7 +15742,7 @@
                     (df (at stats 0))
                     (st (at stats 1))
                     (ef (at stats 2))
-                    (kw (xar-erl-build-mangle forms))
+                    (kw (xar-erl-build-mangle forms (at stats 7)))
                     (smod (xar-erl-single-mod forms))
                     (stbl0 (put (at stats 7) "__kw_erl" kw))
                     (stbl (if (null smod) stbl0 (put stbl0 "__erl_single_mod" smod)))
@@ -19160,7 +19317,246 @@
               "H1-H6/M1-M4/L1-L2 + TS :only/inline-alias + Go ret-typed if/ADT + Py top-let annotations ok"
               (cat err1 " " err2 " " err3))))))))
 
-;; Dispatch one numbered self-test case (1..36) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Render one self-test source across all seven targets, returning the views in
+;; py/js/ts/rust/go/erl/compact order so one case can assert on every target at once.
+(def xar-st-render-all7 (src forms)
+  (bind (py _a1 _b1 _c1 _d1) (xar-render-program-src src forms "py" nil)
+    (bind (js _a2 _b2 _c2 _d2) (xar-render-program-src src forms "js" nil)
+      (bind (ts _a3 _b3 _c3 _d3) (xar-render-program-src src forms "ts" nil)
+        (bind (rs _a4 _b4 _c4 _d4) (xar-render-program-src src forms "rust" nil)
+          (bind (go _a5 _b5 _c5 _d5) (xar-render-program-src src forms "go" nil)
+            (bind (er _a6 _b6 _c6 _d6) (xar-render-program-src src forms "erl" nil)
+              (bind (cp _a7 _b7 _c7 _d7) (xar-render-compact-src src forms nil)
+                (vec py js ts rs go er cp)))))))))
+
+;; Live-validate the rendered views of one self-test source with python3, node, Node TS stripping,
+;; rustc, gofmt and erlc, skipping only the Rust check for sources using unmodelled Rust helpers.
+(def xar-st-validate-all7 (td tag rv rust-live) (!io !fs !exec !try)
+  (let ((f-py (xar-path-join td (cat tag ".py")))
+        (f-js (xar-path-join td (cat tag ".js")))
+        (f-ts (xar-path-join td (cat tag ".ts")))
+        (f-rs (xar-path-join td (cat tag ".rs")))
+        (f-go (xar-path-join td (cat tag ".go"))))
+    (write-file f-py (at rv 0))
+    (write-file f-js (at rv 1))
+    (write-file f-ts (at rv 2))
+    (write-file f-rs (at rv 3))
+    (write-file f-go (at rv 4))
+    (bind (okp ep) (xar-validate-py f-py)
+      (bind (okj ej) (xar-validate-js f-js)
+        (bind (okt et) (xar-validate-ts f-ts)
+          (bind (okr er) (if rust-live (xar-validate-rust f-rs td) (values t "SKIPPED-BY-CASE"))
+            (bind (okg eg) (xar-validate-go f-go)
+              (bind (oke ee) (xar-st-check-erl-str td (at rv 5))
+                (xar-safe-unlink f-py)
+                (xar-safe-unlink f-js)
+                (xar-safe-unlink f-ts)
+                (xar-safe-unlink f-rs)
+                (xar-safe-unlink f-go)
+                (values (and okp okj okt okr okg oke)
+                  (cat tag ": py=" (xar-okstr okp ep) " js=" (xar-okstr okj ej)
+                       " ts=" (xar-okstr okt et) " rs=" (xar-okstr okr er)
+                       " go=" (xar-okstr okg eg) " erl=" (xar-okstr oke ee)))))))))))
+
+;; Assert that the rendered views of the bar-escaped slash struct/ADT reproducer name the right
+;; struct record, enum and variants on every target (AdvRev-B R1 regression).
+(def xar-st-w8-slash-adt-ok (rv)
+  (and (xar-has-all (at rv 0) "class SDivA:" "class VDivA:" "class WDivA:" "DDivA = VDivA | WDivA")
+       (xar-has-all (at rv 1) "class SDivA" "tag: \"VDivA\"" "tag: \"WDivA\"")
+       (xar-has-all (at rv 2) "export interface SDivA" "export type DDivA =" "tag: \"WDivA\"")
+       (xar-has-all (at rv 3) "pub struct SDivA" "pub enum DDivA" "pub fn make_s_div_a"
+         "SDivA { x }" "DDivA::VDivA(y)" "DDivA::WDivA(z)")
+       (not (xar-str-contains-p (at rv 3) "VDivDDivA"))
+       (not (xar-str-contains-p (at rv 3) "SDivA(x)"))
+       (xar-has-all (at rv 4) "type SDivA struct" "type VDivA struct" "type WDivA struct")
+       (xar-has-all (at rv 5) "-record(s_div_a, {x})" "#s_div_a{x = X}" "{v_div_a, Y}"
+         "{w_div_a, Z}" "make_s_div_a(10)")
+       (not (xar-str-contains-p (at rv 5) "#s__a{"))
+       (not (xar-str-contains-p (at rv 5) "{a, Y}"))
+       (xar-has-all (at rv 6) "(struct |S/a| (x i64))" "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))"
+         "(|make-S/a| 10)")))
+
+;; Assert that top-level slash names coexisting with a same-named `(module m ...)` resolve to the
+;; top-level entity while genuine module members keep their module qualification (AdvRev-B R1b).
+(def xar-st-w8-slash-mod-ok (rv rva)
+  (and (xar-has-all (at rv 0) "class M__MyStruct:" "class MDivS:" "m__foo()")
+       (xar-has-all (at rv 3) "pub struct MDivS" "MDivD::MDivV" "m::foo()")
+       (not (xar-str-contains-p (at rv 3) "MDivMDivD"))
+       (xar-has-all (at rv 5) "-record(m_div_s, {x})" "#m_div_s{x = X}" "{m_div_v, Y}" "m__foo()")
+       (xar-has-all (at rva 0) "m_div_s_p(make_m_div_s(5))" "m_div_s_x(make_m_div_s(6))" "m__foo()")
+       (not (xar-str-contains-p (at rva 0) "m__s_x"))
+       (xar-has-all (at rva 3) "m_div_s_x(make_m_div_s(6))" "m::foo()")
+       (not (xar-str-contains-p (at rva 3) "m::s_x"))
+       (xar-has-all (at rva 5) "m_div_s_x(#m_div_s{x = Val}) -> Val."
+         "m_div_s_x(make_m_div_s(6))" "m__foo()")
+       (not (xar-str-contains-p (at rva 5) "m__s_x"))))
+
+;; Rust `make-<struct>` constructors are synthesized rather than declared, so they must pass through the same
+;; injective mangling as source names: two structs differing only in `-` vs `_`, and a user `make_x` def beside
+;; `(struct x ...)`, must render as distinct `pub fn`s that `rustc` accepts (W8-Rev-BugTools-Merge R3).
+(def xar-st-w8-ctor-mangle (td) (!io !fs !exec !try)
+  (let* ((s4 (cat "(struct a-b (x i64))\n"
+                  "(struct a_b (y i64))\n"
+                  "(def main () -> i64 42)\n"))
+         (s5 (cat "(struct point (x i64))\n"
+                  "(def make_point () -> i64 1)\n"
+                  "(def main () -> i64 (make_point))\n"))
+         (p4 (xar-parse-lisp s4))
+         (p5 (xar-parse-lisp s5)))
+    (if (or (null (car p4)) (null (car p5)))
+      (vec nil "parse error in w8 ctor-mangle case")
+      (bind (r4 _a4 _b4 _c4 _d4) (xar-render-program-src s4 (cdr p4) "rust" nil)
+        (bind (r5 _a5 _b5 _c5 _d5) (xar-render-program-src s5 (cdr p5) "rust" nil)
+          (let ((f4 (xar-path-join td "w8_ctor4.rs"))
+                (f5 (xar-path-join td "w8_ctor5.rs")))
+            (write-file f4 r4)
+            (write-file f5 r5)
+            (bind (ok4 e4) (xar-validate-rust f4 td)
+              (bind (ok5 e5) (xar-validate-rust f5 td)
+                (xar-safe-unlink f4)
+                (xar-safe-unlink f5)
+                (let* ((names-ok (and (xar-has-all r4 "pub fn make_a_b(x: i64) -> AB" "pub fn make_a_b_2(y: i64) -> AB2")
+                                      (xar-has-all r5 "pub fn make_point_2(x: i64) -> Point" "pub fn make_point() -> i64")))
+                       (ok (and ok4 ok5 names-ok)))
+                  (vec ok (cat "ctor-dash-underscore=" (xar-okstr ok4 e4)
+                               " ctor-vs-userdef=" (xar-okstr ok5 e5)
+                               " distinct_names=" (if names-ok "t" "nil"))))))))))))
+
+;; Verify bar-escaped slash type/struct names across all 7 targets plus module-qualified types and compact `|->|` return types.
+(def xar-st-w8-bug-render (td) (!io !fs !exec !try)
+  (let* ((s1 "(type |T/a| (? i64))\n(struct |S/a| (x i64))\n(def main () -> i64 42)\n")
+         (s1m (cat "(module m\n"
+                   "  (export MyStruct)\n"
+                   "  (struct MyStruct (v i64)))\n"
+                   "(import m)\n"
+                   "(type |m/a| (? i64))\n"
+                   "(def take-s ((s m/MyStruct)) -> i64 1)\n"
+                   "(def main () -> i64 42)\n"))
+         (s2 (cat "(type (map-get a) (list a))\n"
+                  "(def f ((x (map-get i64))) |->| (map-get i64) x)\n"
+                  "(def g () -> (fn ((map-get i64)) (map-get i64))\n"
+                  "  (lambda ((x (map-get i64))) |->| (map-get i64) x))\n"
+                  "(def main () -> i64 (car (f (list 42))))\n"))
+         (s3 (cat "(struct |S/a| (x i64))\n"
+                  "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))\n"
+                  "(def f ((s |S/a|) (d |D/a|)) -> i64\n"
+                  "  (+ (match s ((|S/a| x) x))\n"
+                  "     (match d ((|V/a| y) y) ((|W/a| z) z))))\n"
+                  "(def main () -> i64 (f (|make-S/a| 10) (|W/a| 20)))\n"))
+         (s3m (cat "(module m\n"
+                   "  (export MyStruct foo)\n"
+                   "  (struct MyStruct (v i64))\n"
+                   "  (def foo () -> i64 7))\n"
+                   "(import m)\n"
+                   "(struct |m/s| (x i64))\n"
+                   "(data |m/D| (|m/V| (y i64)))\n"
+                   "(def use-m ((s |m/s|) (d |m/D|)) -> i64\n"
+                   "  (+ (match s ((|m/s| x) x)) (match d ((|m/V| y) y)) (m/foo)))\n"
+                   "(def main () -> i64 (use-m (|make-m/s| 1) (|m/V| 3)))\n"))
+         (s3a (cat "(struct |m/s| (x i64))\n"
+                   "(module m\n"
+                   "  (export foo)\n"
+                   "  (def foo () -> i64 7))\n"
+                   "(import m)\n"
+                   "(def g () -> i64 (if (|m/s-p| (|make-m/s| 5)) (|m/s-x| (|make-m/s| 6)) (m/foo)))\n"
+                   "(def main () -> i64 (g))\n"))
+         (p1 (xar-parse-lisp s1))
+         (p1m (xar-parse-lisp s1m))
+         (p2 (xar-parse-lisp s2))
+         (p3 (xar-parse-lisp s3))
+         (p3m (xar-parse-lisp s3m))
+         (p3a (xar-parse-lisp s3a)))
+    (if (or (null (car p1)) (null (car p1m)) (null (car p2))
+            (null (car p3)) (null (car p3m)) (null (car p3a)))
+      (xar-st-report "w8-bug-render" nil "parse error in w8-bug-render self-test")
+      (bind (r1-py _a1 _b1 _c1 _d1) (xar-render-program-src s1 (cdr p1) "py" nil)
+        (bind (r1-js _a2 _b2 _c2 _d2) (xar-render-program-src s1 (cdr p1) "js" nil)
+          (bind (r1-ts _a3 _b3 _c3 _d3) (xar-render-program-src s1 (cdr p1) "ts" nil)
+            (bind (r1-rs _a4 _b4 _c4 _d4) (xar-render-program-src s1 (cdr p1) "rust" nil)
+              (bind (r1-go _a5 _b5 _c5 _d5) (xar-render-program-src s1 (cdr p1) "go" nil)
+                (bind (r1-er _a6 _b6 _c6 _d6) (xar-render-program-src s1 (cdr p1) "erl" nil)
+                  (bind (r1m-py _e1 _f1 _g1 _h1) (xar-render-program-src s1m (cdr p1m) "py" nil)
+                    (bind (r1m-ts _e2 _f2 _g2 _h2) (xar-render-program-src s1m (cdr p1m) "ts" nil)
+                      (bind (r1m-rs _e3 _f3 _g3 _h3) (xar-render-program-src s1m (cdr p1m) "rust" nil)
+                        (bind (r1m-go _e4 _f4 _g4 _h4) (xar-render-program-src s1m (cdr p1m) "go" nil)
+                          (bind (r2-cmp _i1 _i2 _i3 _i4) (xar-render-compact-src s2 (cdr p2) nil)
+                            (let ((f-py (xar-path-join td "w8_r1.py"))
+                                  (f-js (xar-path-join td "w8_r1.js"))
+                                  (f-ts (xar-path-join td "w8_r1.ts"))
+                                  (f-rs (xar-path-join td "w8_r1.rs"))
+                                  (f-go (xar-path-join td "w8_r1.go"))
+                                  (fm-ts (xar-path-join td "w8_r1m.ts"))
+                                  (fm-rs (xar-path-join td "w8_r1m.rs"))
+                                  (fm-go (xar-path-join td "w8_r1m.go")))
+                              (write-file f-py r1-py)
+                              (write-file f-js r1-js)
+                              (write-file f-ts r1-ts)
+                              (write-file f-rs r1-rs)
+                              (write-file f-go r1-go)
+                              (write-file fm-ts r1m-ts)
+                              (write-file fm-rs r1m-rs)
+                              (write-file fm-go r1m-go)
+                              (bind (okp ep) (xar-validate-py f-py)
+                                (bind (okj ej) (xar-validate-js f-js)
+                                  (bind (okt et) (xar-validate-ts f-ts)
+                                    (bind (okr er) (xar-validate-rust f-rs td)
+                                      (bind (okg eg) (xar-validate-go f-go)
+                                        (bind (oke ee) (xar-st-check-erl-str td r1-er)
+                                          (bind (okmt emt) (xar-validate-ts fm-ts)
+                                            (bind (okmr emr) (xar-validate-rust fm-rs td)
+                                              (bind (okmg emg) (xar-validate-go fm-go)
+                                                (xar-safe-unlink f-py)
+                                                (xar-safe-unlink f-js)
+                                                (xar-safe-unlink f-ts)
+                                                (xar-safe-unlink f-rs)
+                                                (xar-safe-unlink f-go)
+                                                (xar-safe-unlink fm-ts)
+                                                (xar-safe-unlink fm-rs)
+                                                (xar-safe-unlink fm-go)
+                                                (let* ((rv3 (xar-st-render-all7 s3 (cdr p3)))
+                                                       (rv3m (xar-st-render-all7 s3m (cdr p3m)))
+                                                       (rv3a (xar-st-render-all7 s3a (cdr p3a))))
+                                                 (bind (ok3 e3) (xar-st-validate-all7 td "w8_s3" rv3 t)
+                                                  (bind (ok3m e3m) (xar-st-validate-all7 td "w8_s3m" rv3m t)
+                                                   (bind (ok3a e3a) (xar-st-validate-all7 td "w8_s3a" rv3a nil)
+                                                    (let* ((t1-ok (and (xar-has-all r1-py "type TDivA =" "class SDivA:")
+                                                                   (xar-has-all r1-js "TDivA" "class SDivA")
+                                                                   (xar-has-all r1-ts "export type TDivA =" "export interface SDivA")
+                                                                   (xar-has-all r1-rs "pub type TDivA =" "pub struct SDivA")
+                                                                   (xar-has-all r1-go "type TDivA =" "type SDivA struct")
+                                                                   (not (xar-str-contains-p r1-py "t.TDivA"))
+                                                                   (not (xar-str-contains-p r1-rs "t::TDivA"))
+                                                                   (not (xar-str-contains-p r1-go "t.TDivA"))))
+                                                       (tm-ok (and (xar-has-all r1m-py "type MDivA =" "M__MyStruct")
+                                                                   (xar-has-all r1m-ts "export type MDivA =" "m.MyStruct")
+                                                                   (xar-has-all r1m-rs "pub type MDivA =" "m::MyStruct")
+                                                                   (xar-has-all r1m-go "type MDivA =" "M__MyStruct")))
+                                                       (c2-ok (and (xar-has-all r2-cmp
+                                                                     "(def f ((x (map-get i64))) |->| (map-get i64) x)"
+                                                                     "(lambda ((x (map-get i64))) |->| (map-get i64) x)")
+                                                                   (not (xar-str-contains-p r2-cmp "(get i64)"))))
+                                                       (sa-ok (xar-st-w8-slash-adt-ok rv3))
+                                                       (sm-ok (xar-st-w8-slash-mod-ok rv3m rv3a))
+                                                       (cm (xar-st-w8-ctor-mangle td))
+                                                       (cm-ok (at cm 0))
+                                                       (all-ok (and okp okj okt okr okg oke okmt okmr okmg t1-ok tm-ok c2-ok
+                                                                    ok3 ok3m ok3a sa-ok sm-ok cm-ok)))
+                                                  (xar-st-report "w8-bug-render" all-ok
+                                                    (if all-ok
+                                                      "bar-escaped slash types, slash struct/ADT match patterns, slash-vs-module names across all 7 targets, compact |->| def/lambda and injectively mangled synthesized Rust make-* constructors ok"
+                                                      (cat "py=" (xar-okstr okp ep) " js=" (xar-okstr okj ej)
+                                                           " ts=" (xar-okstr okt et) " rs=" (xar-okstr okr er)
+                                                           " go=" (xar-okstr okg eg) " erl=" (xar-okstr oke ee)
+                                                           " mts=" (xar-okstr okmt emt) " mrs=" (xar-okstr okmr emr)
+                                                           " mgo=" (xar-okstr okmg emg)
+                                                           " t1=" (if t1-ok "t" "nil") " tm=" (if tm-ok "t" "nil")
+                                                           " c2=" (if c2-ok "t" "nil")
+                                                           " [" e3 "] [" e3m "] [" e3a "]"
+                                                           " sa=" (if sa-ok "t" "nil")
+                                                           " sm=" (if sm-ok "t" "nil")
+                                                           " [" (at cm 1) "]"))))))))))))))))))))))))))))))))
+
+;; Dispatch one numbered self-test case (1..37) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -19199,6 +19595,7 @@
     (34 (xar-st-readable-multiline td))
     (35 (xar-st-neon-r1-r17 td))
     (36 (xar-st-neon-adv-12 td))
+    (37 (xar-st-w8-bug-render td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -19299,11 +19696,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) and new multi-tool suites first, then node+py tests, then instant tests
-             (order (list 15 35 36 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
+             (order (list 15 35 36 37 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 36 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 37 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -19474,8 +19871,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 36))
-                (xar-err (cat "invalid --st-case index (expected 1..36): " sidx)))
+               ((or (fx< idx 1) (fx> idx 37))
+                (xar-err (cat "invalid --st-case index (expected 1..37): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

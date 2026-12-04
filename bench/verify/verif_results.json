@@ -11,7 +11,7 @@
           "propext"
         ],
         "file": "alien_actor_sandbox_proofs.lean",
-        "lean_check_ms": 14129,
+        "lean_check_ms": 22058,
         "loc": 2425,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -24,7 +24,7 @@
           "propext"
         ],
         "file": "alien_compiler_proofs.lean",
-        "lean_check_ms": 4974,
+        "lean_check_ms": 9152,
         "loc": 2111,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -37,7 +37,7 @@
           "propext"
         ],
         "file": "alien_gc_hamt_proofs.lean",
-        "lean_check_ms": 10113,
+        "lean_check_ms": 15976,
         "loc": 3925,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -50,7 +50,7 @@
           "propext"
         ],
         "file": "alien_macro_proofs.lean",
-        "lean_check_ms": 32326,
+        "lean_check_ms": 46441,
         "loc": 8237,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -63,7 +63,7 @@
           "propext"
         ],
         "file": "alien_opt_rules.lean",
-        "lean_check_ms": 4361,
+        "lean_check_ms": 8049,
         "loc": 2452,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -76,7 +76,7 @@
           "propext"
         ],
         "file": "alien_security_invariants.lean",
-        "lean_check_ms": 22919,
+        "lean_check_ms": 36327,
         "loc": 5303,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -95,12 +95,12 @@
       "bonus_corollaries_proved": 1,
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "extracted_lean_code_loc": 1082,
-      "extracted_lean_loc": 1132,
-      "extraction_ms": 29.91,
-      "lean_extract_check_ms": 12001,
-      "lean_proofs_check_ms": 2181,
-      "lean_total_check_ms": 14182,
+      "extracted_lean_code_loc": 1132,
+      "extracted_lean_loc": 1185,
+      "extraction_ms": 12.18,
+      "lean_extract_check_ms": 20075,
+      "lean_proofs_check_ms": 2925,
+      "lean_total_check_ms": 23000,
       "mechanical_extraction": true,
       "proofs_lean_code_loc": 76,
       "proofs_lean_loc": 101,
@@ -116,8 +116,8 @@
         "pure_audit_rejects_setq": 0
       },
       "total_hypotheses_7_theorems": 1,
-      "total_lean_code_loc": 1158,
-      "total_lean_loc": 1233
+      "total_lean_code_loc": 1208,
+      "total_lean_loc": 1286
     },
     "c11_model": {
       "axioms_observed": [
@@ -126,7 +126,7 @@
       ],
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "lean_total_check_ms": 1608,
+      "lean_total_check_ms": 2740,
       "mechanical_extraction": false,
       "model_and_proofs_code_loc": 423,
       "model_and_proofs_lean_loc": 514,
@@ -148,7 +148,7 @@
       "c_vs_alien_handwritten_code_loc": 5.57,
       "c_vs_alien_handwritten_loc": 5.09,
       "c_vs_alien_hypotheses": 53.0,
-      "c_vs_alien_total_lean_loc": 0.42
+      "c_vs_alien_total_lean_loc": 0.4
     },
     "verif_targets_aln_loc": 149
   },
@@ -173,8 +173,9 @@
       "[PASS] types-audit-v01-v10-lean4 -- exit=0 sorry=0 defuns=36 extract_rejected=33 kernel_refuted=18",
       "[PASS] t7-types-parity-lean4 -- exit=0 sorry=0 warnings=0 defuns=27 rejected=87 kernel_refuted=40",
       "[PASS] r6-soundness-and-regressions-lean4 -- exit=0 sorry=0 defuns=6 extract_rejected=5",
+      "[PASS] w8-soundness-and-codegen-lean4 -- exit=0 sorry=0 warnings=0 defuns=13 extract_rejected=14 kernel_refuted=27",
       "[PASS] callgraph-cycles -- diamond, mutual and self recursion in both declaration orders",
-      "SELF-TEST ALL PASSED in 27520.2 ms"
+      "SELF-TEST ALL PASSED in 48339.7 ms"
     ]
   },
   "static_verification_surface": {

@@ -101,6 +101,10 @@ pub mod acr_tls {
         pub lo: i64,
     }
 
+    pub fn make_word64(hi: i64, lo: i64) -> Word64 {
+        Word64 { hi, lo }
+    }
+
     /// Serialize the two lanes most-significant first, including values beyond the fixnum range.
     // local
     fn word64_be(v: Word64) -> String {
@@ -1555,6 +1559,10 @@ pub mod acr_tls {
         pub s_iv: String,
         pub c_seq: Word64,
         pub s_seq: Word64,
+    }
+
+    pub fn make_tlsconnection(fd: i64, client: bool, c_key: String, c_iv: String, s_key: String, s_iv: String, c_seq: Word64, s_seq: Word64) -> TLSConnection {
+        TLSConnection { fd, client, c_key, c_iv, s_key, s_iv, c_seq, s_seq }
     }
 
     /// One reassembled handshake message, unconsumed data, and the next record sequence number.
