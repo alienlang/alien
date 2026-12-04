@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 828 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 843 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1950,13 +1950,17 @@ pub fn xa_be_a64_emit_store_off_onto(wk: Val, rt: Val, rn: Val, off: Val, tmp_hi
     }
 }
 
-/// Compute the byte padding needed to advance `pos` to the next multiple of `align`.
+/// Compute the byte padding needed to advance `pos` to the next multiple of power-of-2 `align` (or general `align`).
 pub fn xa_be_a64_align_pad(pos: Val, align: Val) -> Val {
-    let rem = al_mod(pos, align);
+    let rem = if ((align & al_wrap((align - 1))) == 0) {
+        (pos & al_wrap((align - 1)))
+    } else {
+        al_mod(pos, align)
+    };
     if (rem == 0) {
         0
     } else {
-        (align - rem)
+        al_wrap((align - rem))
     }
 }
 
@@ -3978,6 +3982,94 @@ pub fn xa_be_a64_peep_fold_mov_cmp_br(d: Val, s: Val, r1: Val, ret1_m: Val) -> V
     }
 }
 
+/// Return true for single-value AIR runtime helpers guaranteed to return with `[x28 + 224] == 0`.
+pub fn xa_be_a64_peep_rt_sv_p(lbl: Val) -> Val {
+    if stringp(lbl) {
+        if (lbl.len() >= 6) {
+            if (al_at(lbl, 0) == 114) {
+                if (al_at(lbl, 1) == 116) {
+                    if (al_at(lbl, 2) == 95) {
+                        {
+                            match al_at(lbl, 3) {
+                                97 => {
+                                    (lbl == "rt_add2")
+                                }
+                                98 => {
+                                    (
+                                        (lbl == "rt_b_vec_ref") ||
+                                        (
+                                            (lbl == "rt_b_at") ||
+                                            (
+                                                (lbl == "rt_b_cons") ||
+                                                (
+                                                    (lbl == "rt_b_equal") ||
+                                                    (
+                                                        (lbl == "rt_b_bytes_skip_ws") ||
+                                                        (
+                                                            (lbl == "rt_b_bytes_scan_atom") ||
+                                                            (
+                                                                (lbl == "rt_b_bytes_find_byte") ||
+                                                                (
+                                                                    (lbl == "rt_b_map_get") ||
+                                                                    ((lbl == "rt_b_map_put") || ((lbl == "rt_b_reverse") || (lbl == "rt_b_substring")))
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                }
+                                99 => {
+                                    (lbl == "rt_cmp")
+                                }
+                                100 => {
+                                    (lbl == "rt_div2")
+                                }
+                                101 => {
+                                    (lbl == "rt_equal_bool")
+                                }
+                                102 => {
+                                    (lbl == "rt_fbip_reverse")
+                                }
+                                109 => {
+                                    ((lbl == "rt_mul2") || (lbl == "rt_mod2"))
+                                }
+                                110 => {
+                                    (lbl == "rt_neg")
+                                }
+                                115 => {
+                                    (
+                                        (lbl == "rt_sub2") ||
+                                        (
+                                            (lbl == "rt_str_append2") ||
+                                            ((lbl == "rt_str_range_to_sym") || (lbl == "rt_str_range_to_str"))
+                                        )
+                                    )
+                                }
+                                _ => {
+                                    None
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Clear cached `cmp-sig` when GPR `d` is overwritten (returning `cmp-sig` unchanged when unaffected).
 pub fn xa_be_a64_peep_csig_kill(d: Val, cmp_sig: Val) -> Val {
     if (cmp_sig.is_none() || ((!(d == nth(1, cmp_sig))) && (!(d == nth(2, cmp_sig))))) {
@@ -4304,6 +4396,8 @@ pub fn xa_be_a64_peep_branch_select(br: Val, rest: Val, tgt: Val) -> Val {
 
 /// Single-pass O(n) local peephole optimizer core with unpacked label maps, `[x28+224]` clear tracking, and x29-derived
 /// register tracking (`fpd` under `fpd-env`, nil when slot forwarding is off) so aliasing stores drop the slot caches.
+/// The `has-jtbl-p` slot carries `sv-m`: nil or a map of module-proven single-value function labels returning with
+/// `[x28+224]==0`, which the `bl` case turns into the `mvclr-p` clear-tracking flag.
 pub fn xa_be_a64_peep_run_loop(xs: Val, ref_m: Val, flag_m: Val, ret1_m: Val, safe_slot_min: Val, has_jtbl_p: Val, fpd_env: Val, fpd: Val, copy_m: Val, and_m: Val, slot_m0: Val, qslot_m0: Val, ext_m: Val, cmp_sig: Val, mvclr_p: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
@@ -5091,6 +5185,13 @@ pub fn xa_be_a64_peep_run_loop(xs: Val, ref_m: Val, flag_m: Val, ret1_m: Val, sa
                 };
                 xa_be_a64_peep_run_loop(r1, ref_m, flag_m, ret1_m, safe_slot_min, has_jtbl_p, fpd_env, fpd1, cm1, am1, sm1, qsm1, em1, cs1, mvclr_p, cons(ins, acc))
             }
+        } else if __xar_case_k == sym("bl") {
+            let tgt = nth(1, ins);
+            let mv1 = al_or(
+                xa_be_a64_peep_rt_sv_p(tgt),
+                || ((!has_jtbl_p.is_none()) && ((!(al_eq(has_jtbl_p, true))) && has_jtbl_p.contains_key(tgt)))
+            );
+            xa_be_a64_peep_run_loop(r1, ref_m, flag_m, ret1_m, safe_slot_min, has_jtbl_p, fpd_env, fpd1, None, None, None, None, None, None, mv1, cons(ins, acc))
         } else {
             xa_be_a64_peep_run_loop(r1, ref_m, flag_m, ret1_m, safe_slot_min, has_jtbl_p, fpd_env, fpd1, None, None, None, None, None, None, None, cons(ins, acc))
         }
@@ -5100,7 +5201,7 @@ pub fn xa_be_a64_peep_run_loop(xs: Val, ref_m: Val, flag_m: Val, ret1_m: Val, sa
 /// Single-pass O(n) local peephole optimizer over lowered AArch64 IR tracking copies, CSE, frame slots, Q-slots, extensions, and NZCV cmp-sig.
 /// With slot forwarding on (`safe-slot-min < 0`) a pre-scan fixes which registers may hold x29-derived addresses at each label.
 pub fn xa_be_a64_peep_run(xs: Val, info: Val, safe_slot_min: Val, has_jtbl_p: Val, copy_m: Val, and_m: Val, slot_m: Val, qslot_m: Val, ext_m: Val, cmp_sig: Val, acc: Val) -> Val {
-    xa_be_a64_peep_run_loop(xs, nth(0, info), nth(1, info), nth(2, info), safe_slot_min, has_jtbl_p, xa_be_a64_peep_fpd_env(xs, safe_slot_min), 0, copy_m, and_m, slot_m, qslot_m, ext_m, cmp_sig, None, acc)
+    xa_be_a64_peep_run_loop(xs, nth(0, info), nth(1, info), nth(2, info), safe_slot_min, None, xa_be_a64_peep_fpd_env(xs, safe_slot_min), 0, copy_m, and_m, slot_m, qslot_m, ext_m, cmp_sig, None, acc)
 }
 
 /// Convert GPR index `0..28` to its 29-bit fixnum liveness bitmask (returns 0 for `x29`/`x30`/`x31`).
@@ -5141,216 +5242,296 @@ pub fn xa_be_a64_peep_aligned8_lbl_p(lbl: Val) -> Val {
         } else {
             match al_at(lbl, 0) {
                 120 => {
-                    al_or(
-                        xa_be_a64_str_pfx_p(lbl, "xsym_"),
-                        || al_or(
-                            xa_be_a64_str_pfx_p(lbl, "xbig_"),
-                            || al_or(
-                                xa_be_a64_str_pfx_p(lbl, "xq_"),
-                                || al_or(
-                                    xa_be_a64_str_pfx_p(lbl, "xpc_"),
-                                    || al_or(
-                                        xa_be_a64_str_pfx_p(lbl, "xstr_"),
-                                        || al_or(
-                                            xa_be_a64_str_pfx_p(lbl, "xclo_"),
-                                            || al_or(
-                                                xa_be_a64_str_pfx_p(lbl, "xba_d"),
-                                                || ((lbl == "xa_bss_base") || ((lbl == "xa_exports_table") || (lbl == "xa_prof_table")))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                }
-                114 => {
-                    match n {
-                        8 => {
-                            (lbl == "rt_val_t")
+                    match al_at(lbl, 1) {
+                        115 => {
+                            al_or(xa_be_a64_str_pfx_p(lbl, "xsym_"), || xa_be_a64_str_pfx_p(lbl, "xstr_"))
                         }
-                        10 => {
-                            ((lbl == "rt_hs_next") || (lbl == "rt_node_id"))
+                        98 => {
+                            al_or(xa_be_a64_str_pfx_p(lbl, "xbig_"), || xa_be_a64_str_pfx_p(lbl, "xba_d"))
                         }
-                        11 => {
-                            (
-                                (lbl == "rt_cli_argc") ||
-                                (
-                                    (lbl == "rt_cli_argv") ||
-                                    (
-                                        (lbl == "rt_cli_envp") ||
-                                        (
-                                            (lbl == "rt_hs_slots") ||
-                                            (
-                                                (lbl == "rt_perm_end") ||
-                                                ((lbl == "rt_perm_ptr") || ((lbl == "rt_proc_tab") || (lbl == "rt_sym_lock")))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                        113 => {
+                            xa_be_a64_str_pfx_p(lbl, "xq_")
                         }
-                        12 => {
-                            (
-                                (lbl == "rt_conn_pend") ||
-                                (
-                                    (lbl == "rt_hash_seed") ||
-                                    (
-                                        (lbl == "rt_listen_fd") ||
-                                        (
-                                            (lbl == "rt_peer_lock") ||
-                                            (
-                                                (lbl == "rt_perm_lock") ||
-                                                (
-                                                    (lbl == "rt_pool_lock") ||
-                                                    ((lbl == "rt_proc_lock") || ((lbl == "rt_semi_size") || (lbl == "rt_str_empty")))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                        112 => {
+                            xa_be_a64_str_pfx_p(lbl, "xpc_")
                         }
-                        13 => {
-                            (
-                                (lbl == "rt_actor_lock") ||
-                                (
-                                    (lbl == "rt_cpend_next") ||
-                                    (
-                                        (lbl == "rt_has_sha_ni") ||
-                                        (
-                                            (lbl == "rt_jit_symtab") ||
-                                            ((lbl == "rt_ux_fd_lock") || ((lbl == "rt_weak_swept") || (lbl == "rt_xf_blk_cnt")))
-                                        )
-                                    )
-                                )
-                            )
+                        99 => {
+                            xa_be_a64_str_pfx_p(lbl, "xclo_")
                         }
-                        14 => {
-                            (
-                                (lbl == "rt_listen_port") ||
-                                (
-                                    (lbl == "rt_mon_fl_lock") ||
-                                    (
-                                        (lbl == "rt_nur_rsv_end") ||
-                                        (
-                                            (lbl == "rt_pool_inited") ||
-                                            (
-                                                (lbl == "rt_pool_l0_gen") ||
-                                                (
-                                                    (lbl == "rt_pool_l0_job") ||
-                                                    (
-                                                        (lbl == "rt_pool_l1_job") ||
-                                                        (
-                                                            (lbl == "rt_remote_pend") ||
-                                                            (
-                                                                (lbl == "rt_sym_buckets") ||
-                                                                ((lbl == "rt_unix_fd_tab") || ((lbl == "rt_xf_blk_head") || (lbl == "rt_xf_blk_lock")))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        }
-                        15 => {
-                            (
-                                (lbl == "rt_const_frozen") ||
-                                (
-                                    (lbl == "rt_has_avx2_fma") ||
-                                    (
-                                        (lbl == "rt_mon_freelist") ||
-                                        (
-                                            (lbl == "rt_msg_slab_cnt") ||
-                                            (
-                                                (lbl == "rt_nur_rsv_base") ||
-                                                (
-                                                    (lbl == "rt_opt_sbworker") ||
-                                                    (
-                                                        (lbl == "rt_peer_buckets") ||
-                                                        (
-                                                            (lbl == "rt_pool_l0_done") ||
-                                                            (
-                                                                (lbl == "rt_pool_l0_lock") ||
-                                                                ((lbl == "rt_pool_l1_done") || ((lbl == "rt_pool_l1_lock") || (lbl == "rt_tcp_conn_cnt")))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        }
-                        16 => {
-                            (
-                                (lbl == "rt_actor_buckets") ||
-                                (
-                                    (lbl == "rt_cli_call_args") ||
-                                    (
-                                        (lbl == "rt_dead_thr_head") ||
-                                        (
-                                            (lbl == "rt_dead_thr_lock") ||
-                                            (
-                                                (lbl == "rt_msg_slab_head") ||
-                                                (
-                                                    (lbl == "rt_msg_slab_lock") ||
-                                                    (
-                                                        (lbl == "rt_next_local_id") ||
-                                                        (
-                                                            (lbl == "rt_pool_fut_head") ||
-                                                            (
-                                                                (lbl == "rt_pool_fut_lock") ||
-                                                                (
-                                                                    (lbl == "rt_pool_fut_ring") ||
-                                                                    (
-                                                                        (lbl == "rt_pool_fut_tail") ||
-                                                                        (
-                                                                            (lbl == "rt_pool_nworkers") ||
-                                                                            ((lbl == "rt_pool_wake_seq") || ((lbl == "rt_user_cli_list") || (lbl == "rt_val_empty_str")))
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        }
-                        17 => {
-                            (lbl == "rt_main_stk_limit")
-                        }
-                        18 => {
-                            (
-                                (lbl == "rt_pool_l0_scratch") ||
-                                (
-                                    (lbl == "rt_pool_l1_helpers") ||
-                                    ((lbl == "rt_proc_generation") || (lbl == "rt_rl_stdin_poison"))
-                                )
-                            )
-                        }
-                        19 => {
-                            (
-                                (lbl == "rt_multicore_active") ||
-                                ((lbl == "rt_ux_fd_generation") || (lbl == "rt_static_roots_end"))
-                            )
-                        }
-                        21 => {
-                            (
-                                (lbl == "rt_pool_l0_inline_job") ||
-                                ((lbl == "rt_pool_l1_inline_job") || (lbl == "rt_static_roots_start"))
-                            )
+                        97 => {
+                            ((lbl == "xa_bss_base") || ((lbl == "xa_exports_table") || (lbl == "xa_prof_table")))
                         }
                         _ => {
                             None
+                        }
+                    }
+                }
+                114 => {
+                    if ((n < 8) || (!(al_at(lbl, 1) == 116)) || (!(al_at(lbl, 2) == 95))) {
+                        None
+                    } else {
+                        match al_at(lbl, 3) {
+                            97 => {
+                                match n {
+                                    13 => {
+                                        (lbl == "rt_actor_lock")
+                                    }
+                                    16 => {
+                                        (lbl == "rt_actor_buckets")
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            99 => {
+                                match n {
+                                    11 => {
+                                        ((lbl == "rt_cli_argc") || ((lbl == "rt_cli_argv") || (lbl == "rt_cli_envp")))
+                                    }
+                                    12 => {
+                                        (lbl == "rt_conn_pend")
+                                    }
+                                    13 => {
+                                        (lbl == "rt_cpend_next")
+                                    }
+                                    15 => {
+                                        (lbl == "rt_const_frozen")
+                                    }
+                                    16 => {
+                                        (lbl == "rt_cli_call_args")
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            100 => {
+                                ((n == 16) && ((lbl == "rt_dead_thr_head") || (lbl == "rt_dead_thr_lock")))
+                            }
+                            104 => {
+                                match n {
+                                    10 => {
+                                        (lbl == "rt_hs_next")
+                                    }
+                                    11 => {
+                                        (lbl == "rt_hs_slots")
+                                    }
+                                    12 => {
+                                        (lbl == "rt_hash_seed")
+                                    }
+                                    13 => {
+                                        (lbl == "rt_has_sha_ni")
+                                    }
+                                    15 => {
+                                        (lbl == "rt_has_avx2_fma")
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            106 => {
+                                ((n == 13) && (lbl == "rt_jit_symtab"))
+                            }
+                            108 => {
+                                match n {
+                                    12 => {
+                                        (lbl == "rt_listen_fd")
+                                    }
+                                    14 => {
+                                        (lbl == "rt_listen_port")
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            109 => {
+                                match n {
+                                    14 => {
+                                        (lbl == "rt_mon_fl_lock")
+                                    }
+                                    15 => {
+                                        ((lbl == "rt_mon_freelist") || (lbl == "rt_msg_slab_cnt"))
+                                    }
+                                    16 => {
+                                        ((lbl == "rt_msg_slab_head") || (lbl == "rt_msg_slab_lock"))
+                                    }
+                                    17 => {
+                                        (lbl == "rt_main_stk_limit")
+                                    }
+                                    19 => {
+                                        (lbl == "rt_multicore_active")
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            110 => {
+                                match n {
+                                    10 => {
+                                        (lbl == "rt_node_id")
+                                    }
+                                    14 => {
+                                        (lbl == "rt_nur_rsv_end")
+                                    }
+                                    15 => {
+                                        (lbl == "rt_nur_rsv_base")
+                                    }
+                                    16 => {
+                                        (lbl == "rt_next_local_id")
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            111 => {
+                                ((n == 15) && (lbl == "rt_opt_sbworker"))
+                            }
+                            112 => {
+                                match n {
+                                    11 => {
+                                        ((lbl == "rt_perm_end") || ((lbl == "rt_perm_ptr") || (lbl == "rt_proc_tab")))
+                                    }
+                                    12 => {
+                                        (
+                                            (lbl == "rt_peer_lock") ||
+                                            ((lbl == "rt_perm_lock") || ((lbl == "rt_pool_lock") || (lbl == "rt_proc_lock")))
+                                        )
+                                    }
+                                    14 => {
+                                        (
+                                            (lbl == "rt_pool_inited") ||
+                                            ((lbl == "rt_pool_l0_gen") || ((lbl == "rt_pool_l0_job") || (lbl == "rt_pool_l1_job")))
+                                        )
+                                    }
+                                    15 => {
+                                        (
+                                            (lbl == "rt_peer_buckets") ||
+                                            (
+                                                (lbl == "rt_pool_l0_done") ||
+                                                ((lbl == "rt_pool_l0_lock") || ((lbl == "rt_pool_l1_done") || (lbl == "rt_pool_l1_lock")))
+                                            )
+                                        )
+                                    }
+                                    16 => {
+                                        (
+                                            (lbl == "rt_pool_fut_head") ||
+                                            (
+                                                (lbl == "rt_pool_fut_lock") ||
+                                                (
+                                                    (lbl == "rt_pool_fut_ring") ||
+                                                    ((lbl == "rt_pool_fut_tail") || ((lbl == "rt_pool_nworkers") || (lbl == "rt_pool_wake_seq")))
+                                                )
+                                            )
+                                        )
+                                    }
+                                    18 => {
+                                        (
+                                            (lbl == "rt_pool_l0_scratch") ||
+                                            ((lbl == "rt_pool_l1_helpers") || (lbl == "rt_proc_generation"))
+                                        )
+                                    }
+                                    21 => {
+                                        ((lbl == "rt_pool_l0_inline_job") || (lbl == "rt_pool_l1_inline_job"))
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            114 => {
+                                match n {
+                                    14 => {
+                                        (lbl == "rt_remote_pend")
+                                    }
+                                    18 => {
+                                        (lbl == "rt_rl_stdin_poison")
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            115 => {
+                                match n {
+                                    11 => {
+                                        (lbl == "rt_sym_lock")
+                                    }
+                                    12 => {
+                                        ((lbl == "rt_semi_size") || (lbl == "rt_str_empty"))
+                                    }
+                                    14 => {
+                                        (lbl == "rt_sym_buckets")
+                                    }
+                                    19 => {
+                                        (lbl == "rt_static_roots_end")
+                                    }
+                                    21 => {
+                                        (lbl == "rt_static_roots_start")
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            116 => {
+                                ((n == 15) && (lbl == "rt_tcp_conn_cnt"))
+                            }
+                            117 => {
+                                match n {
+                                    13 => {
+                                        (lbl == "rt_ux_fd_lock")
+                                    }
+                                    14 => {
+                                        (lbl == "rt_unix_fd_tab")
+                                    }
+                                    16 => {
+                                        (lbl == "rt_user_cli_list")
+                                    }
+                                    19 => {
+                                        (lbl == "rt_ux_fd_generation")
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            118 => {
+                                match n {
+                                    8 => {
+                                        (lbl == "rt_val_t")
+                                    }
+                                    16 => {
+                                        (lbl == "rt_val_empty_str")
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            119 => {
+                                ((n == 13) && (lbl == "rt_weak_swept"))
+                            }
+                            120 => {
+                                match n {
+                                    13 => {
+                                        (lbl == "rt_xf_blk_cnt")
+                                    }
+                                    14 => {
+                                        ((lbl == "rt_xf_blk_head") || (lbl == "rt_xf_blk_lock"))
+                                    }
+                                    _ => {
+                                        None
+                                    }
+                                }
+                            }
+                            _ => {
+                                None
+                            }
                         }
                     }
                 }
@@ -5803,9 +5984,7 @@ pub fn xa_be_a64_peep_bwd_fuse2(ins: Val, ins1: Val, d_dead1: Val) -> Val {
     if __xar_case_k == sym("movz") {
         let imm = nth(2, ins);
         let hw = nth(3, ins);
-        if (!(hw == 0)) {
-            None
-        } else if (al_truthy(d_dead1) && (imm == 0)) {
+        if ((hw == 0) && al_truthy(d_dead1) && (imm == 0)) {
             let __xar_case_k_2 = op1;
             if __xar_case_k_2 == sym("str-x") || __xar_case_k_2 == sym("stur-x") || __xar_case_k_2 == sym("str-w") || __xar_case_k_2 == sym("stur-w") || __xar_case_k_2 == sym("str-h") || __xar_case_k_2 == sym("stur-h") || __xar_case_k_2 == sym("str-b") || __xar_case_k_2 == sym("stur-b") {
                 if ((nth(1, ins1) == d) && (!(nth(2, ins1) == d))) {
@@ -5850,10 +6029,19 @@ pub fn xa_be_a64_peep_bwd_fuse2(ins: Val, ins1: Val, d_dead1: Val) -> Val {
                 } else {
                     None
                 }
+            } else if __xar_case_k_2 == sym("sub-r") {
+                let dst = nth(1, ins1);
+                let a = nth(2, ins1);
+                let b = nth(3, ins1);
+                if ((dst < 31) && (b == d) && (!(a == d)) && (a < 31)) {
+                    vec![sym("mov-rr"), dst, a]
+                } else {
+                    None
+                }
             } else {
                 None
             }
-        } else if (imm <= 4095) {
+        } else if ((hw == 0) && (imm <= 4095)) {
             let __xar_case_k_2 = op1;
             if __xar_case_k_2 == sym("cmp-r") {
                 if (al_truthy(d_dead1) && (nth(2, ins1) == d) && (!(nth(1, ins1) == d)) && (nth(1, ins1) < 31)) {
@@ -5898,14 +6086,50 @@ pub fn xa_be_a64_peep_bwd_fuse2(ins: Val, ins1: Val, d_dead1: Val) -> Val {
             } else {
                 None
             }
+        } else if (((hw == 0) && (imm > 4095) && ((imm & 4095) == 0)) ||
+            ((hw == 1) && (imm >= 1) && (imm <= 255))) {
+            let sh12 = (if (hw == 0) { (imm >> 12) } else { al_wrap((imm << 4)) });
+            let __xar_case_k_2 = op1;
+            if __xar_case_k_2 == sym("cmp-r") {
+                if (al_truthy(d_dead1) && (nth(2, ins1) == d) && (!(nth(1, ins1) == d)) && (nth(1, ins1) < 31)) {
+                    vec![sym("cmp-i12"), nth(1, ins1), sh12]
+                } else {
+                    None
+                }
+            } else if __xar_case_k_2 == sym("add-r") {
+                let dst = nth(1, ins1);
+                let a = nth(2, ins1);
+                let b = nth(3, ins1);
+                if (!((dst < 31) && (al_truthy(d_dead1) || (dst == d)))) {
+                    None
+                } else if ((a == d) && (!(b == d)) && (b < 31)) {
+                    vec![sym("add-i12"), dst, b, sh12]
+                } else if ((b == d) && (!(a == d)) && (a < 31)) {
+                    vec![sym("add-i12"), dst, a, sh12]
+                } else {
+                    None
+                }
+            } else if __xar_case_k_2 == sym("sub-r") {
+                let dst = nth(1, ins1);
+                let a = nth(2, ins1);
+                let b = nth(3, ins1);
+                if ((dst < 31) && (al_truthy(d_dead1) || (dst == d)) && (b == d) && (!(a == d)) && (a < 31)) {
+                    vec![sym("sub-i12"), dst, a, sh12]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         }
     } else if __xar_case_k == sym("movn") {
-        if ((nth(2, ins) == 0) &&
-            (nth(3, ins) == 0) &&
-            al_eq(op1, sym("eor-r")) &&
-            (al_truthy(d_dead1) || (nth(1, ins1) == d))) {
+        let imm = nth(2, ins);
+        let hw = nth(3, ins);
+        if (!(hw == 0)) {
+            None
+        } else if ((imm == 0) && al_eq(op1, sym("eor-r")) && (al_truthy(d_dead1) || (nth(1, ins1) == d))) {
             let dst = nth(1, ins1);
             let a = nth(2, ins1);
             let b = nth(3, ins1);
@@ -5913,6 +6137,40 @@ pub fn xa_be_a64_peep_bwd_fuse2(ins: Val, ins1: Val, d_dead1: Val) -> Val {
                 vec![sym("mvn-r"), dst, b]
             } else if ((b == d) && (!(a == d)) && (a < 31)) {
                 vec![sym("mvn-r"), dst, a]
+            } else {
+                None
+            }
+        } else if ((imm >= 0) && (imm <= 4094)) {
+            let k = al_wrap((imm + 1));
+            let __xar_case_k_2 = op1;
+            if __xar_case_k_2 == sym("cmp-r") {
+                if (al_truthy(d_dead1) && (nth(2, ins1) == d) && (!(nth(1, ins1) == d)) && (nth(1, ins1) < 31)) {
+                    vec![sym("cmn-i"), nth(1, ins1), k]
+                } else {
+                    None
+                }
+            } else if __xar_case_k_2 == sym("add-r") {
+                let dst = nth(1, ins1);
+                let a = nth(2, ins1);
+                let b = nth(3, ins1);
+                if (!((dst < 31) && (al_truthy(d_dead1) || (dst == d)))) {
+                    None
+                } else if ((a == d) && (!(b == d)) && (b < 31)) {
+                    vec![sym("sub-i"), dst, b, k]
+                } else if ((b == d) && (!(a == d)) && (a < 31)) {
+                    vec![sym("sub-i"), dst, a, k]
+                } else {
+                    None
+                }
+            } else if __xar_case_k_2 == sym("sub-r") {
+                let dst = nth(1, ins1);
+                let a = nth(2, ins1);
+                let b = nth(3, ins1);
+                if ((dst < 31) && (al_truthy(d_dead1) || (dst == d)) && (b == d) && (!(a == d)) && (a < 31)) {
+                    vec![sym("add-i"), dst, a, k]
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -6757,8 +7015,9 @@ pub fn xa_be_a64_peep_rotate_loops(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Run loop layout, jump-threading, label stripping, local peephole, and global liveness DCE/retarget/fusion.
-pub fn xa_be_a64_peephole_core(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val) -> Val {
+/// Run loop layout, jump-threading, label stripping, local peephole (with optional `sv-m`), and global 29-bit
+/// liveness DCE/retarget/fusion.
+pub fn xa_be_a64_peephole_core_sv(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val, sv_m: Val) -> Val {
     if ir_list.is_none() {
         ir_list
     } else {
@@ -6766,9 +7025,14 @@ pub fn xa_be_a64_peephole_core(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val
         let ir1 = xa_be_a64_peep_thread_jmps(ir0);
         let info = xa_be_a64_peep_label_info(ir1, HashMap::new(), HashMap::new(), HashMap::new());
         let ir1s = xa_be_a64_peep_strip_unref_lbls(ir1, nth(0, info));
-        let ir2 = xa_be_a64_peep_run(ir1s, info, safe_slot_min, has_jtbl_p, None, None, None, None, None, None, None);
+        let ir2 = xa_be_a64_peep_run_loop(ir1s, nth(0, info), nth(1, info), nth(2, info), safe_slot_min, sv_m, xa_be_a64_peep_fpd_env(ir1s, safe_slot_min), 0, None, None, None, None, None, None, None, None);
         xa_be_a64_peep_dce_retarget(ir2, nth(1, info), call_use_m)
     }
+}
+
+/// Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).
+pub fn xa_be_a64_peephole_core(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val) -> Val {
+    xa_be_a64_peephole_core_sv(ir_list, safe_slot_min, has_jtbl_p, call_use_m, None)
 }
 
 /// Run jump-threading, label stripping, local peephole, global 29-bit liveness DCE/retarget/fusion, and LDP/STP pairing.
@@ -6902,8 +7166,12 @@ pub fn xa_be_a64_fn_bind_pending(pending: Val, pos: Val, vbase: Val, ltbl: Val, 
 /// Compute per-function instruction offsets and bind local/string labels in streaming packed assembly.
 pub fn xa_be_a64_fn_layout_loop(forms: Val, pos: Val, vbase: Val, pending: Val, ltbl: Val, fn_gtbl: Val, sdefs: Val) -> Val {
     if forms.is_none() {
-        let bs = xa_be_a64_fn_bind_pending(pending, pos, vbase, ltbl, fn_gtbl, sdefs);
-        vec![pos, nth(0, bs), nth(1, bs), nth(2, bs)]
+        if pending.is_none() {
+            vec![pos, ltbl, fn_gtbl, sdefs]
+        } else {
+            let bs = xa_be_a64_fn_bind_pending(pending, pos, vbase, ltbl, fn_gtbl, sdefs);
+            vec![pos, nth(0, bs), nth(1, bs), nth(2, bs)]
+        }
     } else {
         let form = head(forms);
         let op = head(form);
@@ -6911,30 +7179,29 @@ pub fn xa_be_a64_fn_layout_loop(forms: Val, pos: Val, vbase: Val, pending: Val, 
             xa_be_a64_fn_layout_loop(tail(forms), pos, vbase, cons(nth(1, form), pending), ltbl, fn_gtbl, sdefs)
         } else if (al_eq(op, sym("align8")) || al_eq(op, sym("align16"))) {
             let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
-            xa_be_a64_fn_layout_loop(tail(forms), (pos + pad), vbase, pending, ltbl, fn_gtbl, sdefs)
+            xa_be_a64_fn_layout_loop(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fn_gtbl, sdefs)
         } else if al_eq(op, sym("zeros")) {
             let cnt = nth(1, form);
             let sz = (if (cnt > 0) { xa_be_a64_align_up(cnt, 4) } else { 0 });
-            xa_be_a64_fn_layout_loop(tail(forms), (pos + sz), vbase, pending, ltbl, fn_gtbl, sdefs)
+            xa_be_a64_fn_layout_loop(tail(forms), al_wrap((pos + sz)), vbase, pending, ltbl, fn_gtbl, sdefs)
         } else {
             if (!((pos & 3) == 0)) {
                 panic!("{}", concat("Unaligned AArch64 instruction at ", pos.to_string()));
             } else {
-                let sz = if (al_eq(op, sym("adr-lbl")) ||
-                        al_eq(op, sym("adr-lbl-add")) ||
-                        al_eq(op, sym("adr-ldr-x")) ||
-                        al_eq(op, sym("adr-str-x")) ||
-                        al_eq(op, sym("bcond-far")) ||
-                        al_eq(op, sym("cbz-far")) ||
-                        al_eq(op, sym("cbnz-far")) ||
-                        al_eq(op, sym("tbz-far")) ||
-                        al_eq(op, sym("tbnz-far"))) {
-                    8
-                } else {
-                    4
+                let sz = {
+                    let __xar_case_k = op;
+                    if __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-str-x") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") {
+                        8
+                    } else {
+                        4
+                    }
                 };
-                let bs = xa_be_a64_fn_bind_pending(pending, pos, vbase, ltbl, fn_gtbl, sdefs);
-                xa_be_a64_fn_layout_loop(tail(forms), (pos + sz), vbase, None, nth(0, bs), nth(1, bs), nth(2, bs))
+                if pending.is_none() {
+                    xa_be_a64_fn_layout_loop(tail(forms), al_wrap((pos + sz)), vbase, None, ltbl, fn_gtbl, sdefs)
+                } else {
+                    let bs = xa_be_a64_fn_bind_pending(pending, pos, vbase, ltbl, fn_gtbl, sdefs);
+                    xa_be_a64_fn_layout_loop(tail(forms), al_wrap((pos + sz)), vbase, None, nth(0, bs), nth(1, bs), nth(2, bs))
+                }
             }
         }
     }
@@ -7124,21 +7391,21 @@ pub fn xa_be_a64_fn_encode_loop(forms: Val, pos: Val, vbase: Val, ltbl: Val, gtb
             xa_be_a64_fn_encode_loop(tail(forms), (pos + 8), vbase, ltbl, gtbl, head(pr), tail(pr), al_wrap((widx + 2)))
         } else if __xar_case_k == sym("b") || __xar_case_k == sym("bl") {
             let base = (if al_eq(op, sym("b")) { 335544320 } else { 2483027968 });
-            let pr = xa_be_a64_fn_enc_rel_br(base, nth(1, form), (vbase + pos), ltbl, gtbl, widx, acc, rels);
-            xa_be_a64_fn_encode_loop(tail(forms), (pos + 4), vbase, ltbl, gtbl, head(pr), tail(pr), al_wrap((widx + 1)))
+            let pr = xa_be_a64_fn_enc_rel_br(base, nth(1, form), al_wrap((vbase + pos)), ltbl, gtbl, widx, acc, rels);
+            xa_be_a64_fn_encode_loop(tail(forms), al_wrap((pos + 4)), vbase, ltbl, gtbl, head(pr), tail(pr), al_wrap((widx + 1)))
         } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") {
             let lbl = nth(2, form);
             let tbl = (if numberp(lbl) { ltbl } else { gtbl });
-            let w = xa_be_a64_inst_word(form, (vbase + pos), tbl);
-            xa_be_a64_fn_encode_loop(tail(forms), (pos + 4), vbase, ltbl, gtbl, cons(xa_pk_u32(w), acc), rels, al_wrap((widx + 1)))
+            let w = xa_be_a64_inst_word(form, al_wrap((vbase + pos)), tbl);
+            xa_be_a64_fn_encode_loop(tail(forms), al_wrap((pos + 4)), vbase, ltbl, gtbl, cons(xa_pk_u32(w), acc), rels, al_wrap((widx + 1)))
         } else if __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") {
             let lbl = nth(3, form);
             let tbl = (if numberp(lbl) { ltbl } else { gtbl });
-            let w = xa_be_a64_inst_word(form, (vbase + pos), tbl);
-            xa_be_a64_fn_encode_loop(tail(forms), (pos + 4), vbase, ltbl, gtbl, cons(xa_pk_u32(w), acc), rels, al_wrap((widx + 1)))
+            let w = xa_be_a64_inst_word(form, al_wrap((vbase + pos)), tbl);
+            xa_be_a64_fn_encode_loop(tail(forms), al_wrap((pos + 4)), vbase, ltbl, gtbl, cons(xa_pk_u32(w), acc), rels, al_wrap((widx + 1)))
         } else {
-            let w = xa_be_a64_inst_word(form, (vbase + pos), None);
-            xa_be_a64_fn_encode_loop(tail(forms), (pos + 4), vbase, ltbl, gtbl, cons(xa_pk_u32(w), acc), rels, al_wrap((widx + 1)))
+            let w = xa_be_a64_inst_word(form, al_wrap((vbase + pos)), None);
+            xa_be_a64_fn_encode_loop(tail(forms), al_wrap((pos + 4)), vbase, ltbl, gtbl, cons(xa_pk_u32(w), acc), rels, al_wrap((widx + 1)))
         }
     }
 }
@@ -20737,16 +21004,18 @@ pub fn xa_be_a64_sw_br_info(ins: Val) -> Val {
             None
         }
     } else if __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") {
+        let r = nth(1, ins);
         let t1 = nth(2, ins);
-        if al_truthy(xa_be_a64_sw_in_fn_lbl_p(t1)) {
-            vec![op, nth(1, ins), t1]
+        if ((r >= 0) && (r < 29) && al_truthy(xa_be_a64_sw_in_fn_lbl_p(t1))) {
+            vec![op, r, t1]
         } else {
             None
         }
     } else if __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") {
+        let r = nth(1, ins);
         let t1 = nth(3, ins);
-        if al_truthy(xa_be_a64_sw_in_fn_lbl_p(t1)) {
-            vec![op, nth(1, ins), t1]
+        if ((r >= 0) && (r < 29) && al_truthy(xa_be_a64_sw_in_fn_lbl_p(t1))) {
+            vec![op, r, t1]
         } else {
             None
         }
@@ -20930,8 +21199,85 @@ pub fn xa_be_a64_sw_parse_exit_body(xs: Val, k: Val, acc: Val, epi_lbl_m: Val) -
     }
 }
 
-/// Single-pass scan over `rest` collecting clean exit specs for labels in `cand-m`, reference counts, and fall-in flags.
-pub fn xa_be_a64_sw_scan_exits(xs: Val, cand_m: Val, epi_lbl_m: Val, prev_term: Val, clean_m: Val, ref_m: Val, fall_m: Val) -> Val {
+/// Strictly single-block proof that scratch `r` (`x16`/`x17`) is overwritten before being read in `xs` (direct `bl` never reads `x16`/`x17`).
+pub fn xa_be_a64_sw_scratch_dead_bl_p(xs: Val, r: Val, fuel: Val) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if al_truthy(xa_be_a64_peep_kills_gpr_p(ins, r)) {
+            true
+        } else if (al_eq(op, sym("ret")) || al_eq(op, sym("bl"))) {
+            true
+        } else if (al_eq(op, sym("lbl")) ||
+            al_eq(op, sym("b")) ||
+            al_eq(op, sym("b-far")) ||
+            al_eq(op, sym("bcond")) ||
+            al_eq(op, sym("bcond-far")) ||
+            al_eq(op, sym("cbz")) ||
+            al_eq(op, sym("cbnz")) ||
+            al_eq(op, sym("tbz")) ||
+            al_eq(op, sym("tbnz")) ||
+            al_eq(op, sym("br")) ||
+            al_eq(op, sym("blr"))) {
+            None
+        } else if al_truthy(xa_be_a64_peep_not_reads_gpr_p(ins, r)) {
+            xa_be_a64_sw_scratch_dead_bl_p(tail(xs), r, al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Verify local label `tgt` appears in `xs` and scratch `r` (`x16`/`x17`) is dead immediately after `(lbl tgt)`.
+pub fn xa_be_a64_sw_lbl_scratch_dead_p(xs: Val, tgt: Val, r: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (al_eq(head(head(xs)), sym("lbl")) && (nth(1, head(xs)) == tgt)) {
+        xa_be_a64_sw_scratch_dead_bl_p(tail(xs), r, 12)
+    } else {
+        xa_be_a64_sw_lbl_scratch_dead_p(tail(xs), tgt, r)
+    }
+}
+
+/// Parse a 1-hop split early-exit block (`0..3` pure ops + conditional branch to local `L_framed` where `x16`/`x17` are
+/// dead + clean `ret`/`tail` exit), returning `(list 'split chk-body br-ins lfrm eb)` or nil.
+pub fn xa_be_a64_sw_parse_split_exit(xs: Val, k: Val, acc: Val, epi_lbl_m: Val, full_rest: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let bi = xa_be_a64_sw_br_info(ins);
+        if (!bi.is_none()) {
+            let lfrm = nth(2, bi);
+            if (al_truthy(xa_be_a64_peep_local_lbl_p(lfrm)) &&
+                al_truthy(xa_be_a64_sw_lbl_scratch_dead_p(full_rest, lfrm, 16)) &&
+                al_truthy(xa_be_a64_sw_lbl_scratch_dead_p(full_rest, lfrm, 17))) {
+                let eb = xa_be_a64_sw_parse_exit_body(tail(xs), 0, None, epi_lbl_m);
+                if ((!eb.is_none()) && (al_eq(nth(0, eb), sym("ret")) || al_eq(nth(0, eb), sym("tail")))) {
+                    vec![sym("split"), reverse(acc), ins, lfrm, eb]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if (k >= 3) {
+            None
+        } else {
+            let pi = xa_be_a64_sw_pure_info(ins);
+            if ((!pi.is_none()) && ((tail(pi) & 536608768) == 0)) {
+                xa_be_a64_sw_parse_split_exit(tail(xs), al_wrap((k + 1)), cons(ins, acc), epi_lbl_m, full_rest)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Single-pass scan over `rest` collecting clean direct or 1-hop split exit specs for labels in `cand-m`, reference counts, and fall-in flags.
+pub fn xa_be_a64_sw_scan_exits(xs: Val, full_rest: Val, cand_m: Val, epi_lbl_m: Val, allow_split_p: Val, prev_term: Val, clean_m: Val, ref_m: Val, fall_m: Val) -> Val {
     if xs.is_none() {
         vec![clean_m, ref_m, fall_m]
     } else {
@@ -20966,12 +21312,47 @@ pub fn xa_be_a64_sw_scan_exits(xs: Val, cand_m: Val, epi_lbl_m: Val, prev_term: 
         );
         if (al_eq(op, sym("lbl")) && cand_m.contains_key(nth(1, ins))) {
             let l = nth(1, ins);
-            let eb = xa_be_a64_sw_parse_exit_body(tail(xs), 0, None, epi_lbl_m);
+            let eb0 = xa_be_a64_sw_parse_exit_body(tail(xs), 0, None, epi_lbl_m);
+            let eb = (if (!eb0.is_none()) { eb0 } else { (if al_truthy(allow_split_p) { xa_be_a64_sw_parse_split_exit(tail(xs), 0, None, epi_lbl_m, full_rest) } else { None }) });
             let cm1 = (if eb.is_none() { clean_m } else { map_put(clean_m, l, eb) });
             let fm1 = (if al_truthy(prev_term) { fall_m } else { map_put(fall_m, l, true) });
-            xa_be_a64_sw_scan_exits(tail(xs), cand_m, epi_lbl_m, None, cm1, ref_m1, fm1)
+            xa_be_a64_sw_scan_exits(tail(xs), full_rest, cand_m, epi_lbl_m, allow_split_p, None, cm1, ref_m1, fm1)
         } else {
-            xa_be_a64_sw_scan_exits(tail(xs), cand_m, epi_lbl_m, (if al_eq(op, sym("lbl")) { None } else { is_term }), clean_m, ref_m1, fall_m)
+            xa_be_a64_sw_scan_exits(tail(xs), full_rest, cand_m, epi_lbl_m, allow_split_p, (if al_eq(op, sym("lbl")) { None } else { is_term }), clean_m, ref_m1, fall_m)
+        }
+    }
+}
+
+/// Forward-substitute `cs-copy-m` into a pure body while enforcing `forbid-wm` and `def16`, returning
+/// `(list ok-p rewritten-body written-mask def16-out)`.
+pub fn xa_be_a64_sw_subst_body_ex(body: Val, cs_copy_m: Val, written: Val, forbid_wm: Val, def16: Val, acc: Val) -> Val {
+    if body.is_none() {
+        vec![true, reverse(acc), written, def16]
+    } else {
+        let ins = head(body);
+        let pi = xa_be_a64_sw_pure_info(ins);
+        if pi.is_none() {
+            vec![None, None, 0, None]
+        } else {
+            let rm = head(pi);
+            let wm = tail(pi);
+            if (!((wm & forbid_wm) == 0)) {
+                vec![None, None, 0, None]
+            } else if ((!al_truthy(def16)) && (!((rm & 65536) == 0))) {
+                vec![None, None, 0, None]
+            } else if (!(al_truthy(xa_be_a64_sw_cs_reads_ok_p(rm, cs_copy_m, 19)))) {
+                vec![None, None, 0, None]
+            } else if (!(al_truthy(xa_be_a64_sw_cs_srcs_unclob_p(rm, cs_copy_m, written, 19)))) {
+                vec![None, None, 0, None]
+            } else {
+                let rw = xa_be_a64_rcs_subst_ins(ins, cs_copy_m);
+                let d16 = (if al_truthy(def16) { def16 } else { (((rm & 65536) == 0) && (!((wm & 65536) == 0))) });
+                if al_eq(rw, sym("drop")) {
+                    xa_be_a64_sw_subst_body_ex(tail(body), cs_copy_m, written, forbid_wm, d16, acc)
+                } else {
+                    xa_be_a64_sw_subst_body_ex(tail(body), cs_copy_m, (written | wm), forbid_wm, d16, cons(rw, acc))
+                }
+            }
         }
     }
 }
@@ -20979,33 +21360,8 @@ pub fn xa_be_a64_sw_scan_exits(xs: Val, cand_m: Val, epi_lbl_m: Val, prev_term: 
 /// Forward-substitute `cs-copy-m` into a clean exit body, rejecting if any earlier op clobbers a later `cs` source reg
 /// or reads `x16` before `x16` was unconditionally defined in `pfx` or earlier in `body` (`def16`).
 pub fn xa_be_a64_sw_subst_exit_body(body: Val, cs_copy_m: Val, written: Val, def16: Val, acc: Val) -> Val {
-    if body.is_none() {
-        cons(true, reverse(acc))
-    } else {
-        let ins = head(body);
-        let pi = xa_be_a64_sw_pure_info(ins);
-        if pi.is_none() {
-            cons(None, None)
-        } else {
-            let rm = head(pi);
-            let wm = tail(pi);
-            if ((!al_truthy(def16)) && (!((rm & 65536) == 0))) {
-                cons(None, None)
-            } else if (!(al_truthy(xa_be_a64_sw_cs_reads_ok_p(rm, cs_copy_m, 19)))) {
-                cons(None, None)
-            } else if (!(al_truthy(xa_be_a64_sw_cs_srcs_unclob_p(rm, cs_copy_m, written, 19)))) {
-                cons(None, None)
-            } else {
-                let rw = xa_be_a64_rcs_subst_ins(ins, cs_copy_m);
-                let d16 = (if al_truthy(def16) { def16 } else { (((rm & 65536) == 0) && (!((wm & 65536) == 0))) });
-                if al_eq(rw, sym("drop")) {
-                    xa_be_a64_sw_subst_exit_body(tail(body), cs_copy_m, written, d16, acc)
-                } else {
-                    xa_be_a64_sw_subst_exit_body(tail(body), cs_copy_m, (written | wm), d16, cons(rw, acc))
-                }
-            }
-        }
-    }
+    let r = xa_be_a64_sw_subst_body_ex(body, cs_copy_m, written, 536608768, def16, acc);
+    cons(nth(0, r), nth(1, r))
 }
 
 /// Verify no `cs` register in `19..25` read by `rmask` maps to a source register already overwritten in `written`.
@@ -21020,40 +21376,86 @@ pub fn xa_be_a64_sw_cs_srcs_unclob_p(rmask: Val, cs_copy_m: Val, written: Val, r
     }
 }
 
-/// Materialize the frameless exit stub instruction list for clean exit `eb` under `cs-copy-m` and `def16`, or nil if invalid.
-pub fn xa_be_a64_sw_build_stub(eb: Val, cs_copy_m: Val, def16: Val) -> Val {
-    let sb = xa_be_a64_sw_subst_exit_body(nth(1, eb), cs_copy_m, 0, def16, None);
-    if (!al_truthy(head(sb))) {
-        None
-    } else {
-        let kind = nth(0, eb);
-        let body = tail(sb);
-        let arg = nth(2, eb);
-        let mvclr = nth(3, eb);
-        let __xar_case_k = kind;
-        if __xar_case_k == sym("ret") {
-            xa_append_fast(
-                body,
-                if al_truthy(mvclr) {
-                    vec![vec![sym("str-x"), 31, 28, 224], vec![sym("ret")]]
-                } else {
-                    vec![vec![sym("ret")]]
-                }
-            )
-        } else if __xar_case_k == sym("tail") {
-            xa_append_fast(body, vec![vec![sym("b"), arg]])
-        } else if __xar_case_k == sym("trap") {
-            xa_append_fast(
-                body,
-                vec![
-                    vec![sym("stp-pre"), 29, 30, 31, -2],
-                    vec![sym("mov-rr"), 29, 31],
-                    vec![sym("bl"), arg],
-                    vec![sym("brk"), 0]
-                ]
-            )
-        } else {
+/// Materialize the frameless exit stub (list of IR instructions for direct exits, or `(list 'split ...)` for 1-hop split exits)
+/// under `cs-copy-m`, `forbid-wm`, `sunk-movs`, and `def16`, or nil if invalid.
+pub fn xa_be_a64_sw_build_stub(eb: Val, cs_copy_m: Val, forbid_wm: Val, sunk_movs: Val, def16: Val) -> Val {
+    if al_eq(nth(0, eb), sym("split")) {
+        let chk_body = nth(1, eb);
+        let br_ins = nth(2, eb);
+        let lfrm = nth(3, eb);
+        let inner_eb = nth(4, eb);
+        let sb1 = xa_be_a64_sw_subst_body_ex(chk_body, cs_copy_m, 0, forbid_wm, def16, None);
+        if (!(al_truthy(nth(0, sb1)))) {
             None
+        } else {
+            let chk_rw = nth(1, sb1);
+            let w1 = nth(2, sb1);
+            let d16 = nth(3, sb1);
+            let bi = xa_be_a64_sw_br_info(br_ins);
+            let rr = nth(1, bi);
+            let br_ok = (if (rr < 0) { true } else { (if ((!al_truthy(d16)) && (rr == 16)) { None } else { (if ((rr >= 19) && (rr <= 25)) { (cs_copy_m.contains_key(rr) && ((w1 & al_wrap((1 << (cs_copy_m.get(rr) & 63)))) == 0)) } else { true }) }) });
+            if (!al_truthy(br_ok)) {
+                None
+            } else {
+                let br_rw = xa_be_a64_rcs_subst_ins(br_ins, cs_copy_m);
+                let sb2 = xa_be_a64_sw_subst_body_ex(nth(1, inner_eb), cs_copy_m, w1, 536608768, d16, None);
+                if (!(al_truthy(nth(0, sb2)))) {
+                    None
+                } else {
+                    let ikind = nth(0, inner_eb);
+                    let ibody = nth(1, sb2);
+                    let iarg = nth(2, inner_eb);
+                    let imvclr = nth(3, inner_eb);
+                    let istub = if al_eq(ikind, sym("ret")) {
+                        xa_append_fast(
+                            ibody,
+                            if al_truthy(imvclr) {
+                                vec![vec![sym("str-x"), 31, 28, 224], vec![sym("ret")]]
+                            } else {
+                                vec![vec![sym("ret")]]
+                            }
+                        )
+                    } else {
+                        xa_append_fast(ibody, vec![vec![sym("b"), iarg]])
+                    };
+                    vec![sym("split"), chk_rw, br_rw, lfrm, istub, reverse(sunk_movs)]
+                }
+            }
+        }
+    } else {
+        let sb = xa_be_a64_sw_subst_exit_body(nth(1, eb), cs_copy_m, 0, def16, None);
+        if (!al_truthy(head(sb))) {
+            None
+        } else {
+            let kind = nth(0, eb);
+            let body = tail(sb);
+            let arg = nth(2, eb);
+            let mvclr = nth(3, eb);
+            let __xar_case_k = kind;
+            if __xar_case_k == sym("ret") {
+                xa_append_fast(
+                    body,
+                    if al_truthy(mvclr) {
+                        vec![vec![sym("str-x"), 31, 28, 224], vec![sym("ret")]]
+                    } else {
+                        vec![vec![sym("ret")]]
+                    }
+                )
+            } else if __xar_case_k == sym("tail") {
+                xa_append_fast(body, vec![vec![sym("b"), arg]])
+            } else if __xar_case_k == sym("trap") {
+                xa_append_fast(
+                    body,
+                    vec![
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("bl"), arg],
+                        vec![sym("brk"), 0]
+                    ]
+                )
+            } else {
+                None
+            }
         }
     }
 }
@@ -21090,9 +21492,9 @@ pub fn xa_be_a64_sw_scratch_dead_p(xs: Val, r: Val, fuel: Val) -> Val {
     }
 }
 
-/// Scan the straight-line entry prefix of `rest` for the longest hoistable cut containing at least one `'ret`/`'tail` exit,
-/// tracking `def16` so no hoisted instruction, branch, or stub reads `x16` before `pfx` unconditionally defines it.
-pub fn xa_be_a64_sw_scan_prefix(xs: Val, clean_m: Val, cs_copy_m: Val, sunk_movs: Val, forbid_wm: Val, dirty1617: Val, def16: Val, pfx_acc: Val, has_real: Val, best: Val) -> Val {
+/// Scan the straight-line entry prefix of `rest` for the longest hoistable cut containing at least one `'ret`/`'tail`/`'split` exit,
+/// tracking `def16` and `written` so no hoisted instruction, branch, or stub reads `x16` before `pfx` unconditionally defines it.
+pub fn xa_be_a64_sw_scan_prefix(xs: Val, clean_m: Val, cs_copy_m: Val, sunk_movs: Val, forbid_wm: Val, written: Val, dirty1617: Val, def16: Val, pfx_acc: Val, has_real: Val, best: Val) -> Val {
     if xs.is_none() {
         best
     } else {
@@ -21109,7 +21511,7 @@ pub fn xa_be_a64_sw_scan_prefix(xs: Val, clean_m: Val, cs_copy_m: Val, sunk_movs
                 ((rr >= 19) && (rr <= 25) && (!cs_copy_m.contains_key(rr)))) {
                 best
             } else {
-                let stub = xa_be_a64_sw_build_stub(eb, cs_copy_m, def16);
+                let stub = xa_be_a64_sw_build_stub(eb, cs_copy_m, forbid_wm, sunk_movs, def16);
                 if stub.is_none() {
                     best
                 } else {
@@ -21122,7 +21524,7 @@ pub fn xa_be_a64_sw_scan_prefix(xs: Val, clean_m: Val, cs_copy_m: Val, sunk_movs
                         None
                     };
                     let nbest = (if (al_truthy(hr1) && al_truthy(ok1617)) { vec![pfx1, sunk_movs, r1] } else { best });
-                    xa_be_a64_sw_scan_prefix(r1, clean_m, cs_copy_m, sunk_movs, forbid_wm, dirty1617, def16, pfx1, hr1, nbest)
+                    xa_be_a64_sw_scan_prefix(r1, clean_m, cs_copy_m, sunk_movs, forbid_wm, written, dirty1617, def16, pfx1, hr1, nbest)
                 }
             }
         } else if (al_eq(op, sym("mov-rr")) &&
@@ -21130,8 +21532,9 @@ pub fn xa_be_a64_sw_scan_prefix(xs: Val, clean_m: Val, cs_copy_m: Val, sunk_movs
             (nth(1, ins) <= 25) &&
             (nth(2, ins) >= 0) &&
             (nth(2, ins) <= 15) &&
-            (!(cs_copy_m.contains_key(nth(1, ins))))) {
-            xa_be_a64_sw_scan_prefix(r1, clean_m, map_put(cs_copy_m, nth(1, ins), nth(2, ins)), cons(ins, sunk_movs), (forbid_wm | al_wrap((1 << (nth(2, ins) & 63)))), dirty1617, def16, pfx_acc, has_real, best)
+            (!(cs_copy_m.contains_key(nth(1, ins)))) &&
+            ((written & al_wrap((1 << (nth(2, ins) & 63)))) == 0)) {
+            xa_be_a64_sw_scan_prefix(r1, clean_m, map_put(cs_copy_m, nth(1, ins), nth(2, ins)), cons(ins, sunk_movs), (forbid_wm | al_wrap((1 << (nth(2, ins) & 63)))), written, dirty1617, def16, pfx_acc, has_real, best)
         } else {
             let pi = xa_be_a64_sw_pure_info(ins);
             if ((!pi.is_none()) &&
@@ -21145,7 +21548,7 @@ pub fn xa_be_a64_sw_scan_prefix(xs: Val, clean_m: Val, cs_copy_m: Val, sunk_movs
                 let d17 = (if (!((wm & 131072) == 0)) { 2 } else { 0 });
                 let nd = (dirty1617 | (d16 | d17));
                 let def16n = (if al_truthy(def16) { def16 } else { (((rm & 65536) == 0) && (!((wm & 65536) == 0))) });
-                xa_be_a64_sw_scan_prefix(r1, clean_m, cs_copy_m, sunk_movs, forbid_wm, nd, def16n, (if al_eq(rw, sym("drop")) { pfx_acc } else { cons(rw, pfx_acc) }), has_real, best)
+                xa_be_a64_sw_scan_prefix(r1, clean_m, cs_copy_m, sunk_movs, forbid_wm, (written | wm), nd, def16n, (if al_eq(rw, sym("drop")) { pfx_acc } else { cons(rw, pfx_acc) }), has_real, best)
             } else {
                 best
             }
@@ -21165,8 +21568,8 @@ pub fn xa_be_a64_sw_retarget_br(br_ins: Val, new_lbl: Val) -> Val {
     }
 }
 
-/// Emit rewritten hoisted prefix, shared `.Lsw_*` frameless stubs (deduplicated by `(tgt . stub)`), and hoisted ref counts.
-pub fn xa_be_a64_sw_rewrite_pfx(xs: Val, stub_lbl_m: Val, href_m: Val, cmod: Val, pfx_acc: Val, stubs_acc: Val) -> Val {
+/// Emit rewritten hoisted prefix, shared `.Lsw_*` direct or split frameless stubs, and hoisted ref counts.
+pub fn xa_be_a64_sw_rewrite_pfx(xs: Val, pro: Val, stub_lbl_m: Val, href_m: Val, cmod: Val, pfx_acc: Val, stubs_acc: Val) -> Val {
     if xs.is_none() {
         vec![reverse(pfx_acc), reverse(stubs_acc), href_m, cmod]
     } else {
@@ -21175,20 +21578,42 @@ pub fn xa_be_a64_sw_rewrite_pfx(xs: Val, stub_lbl_m: Val, href_m: Val, cmod: Val
             let br_ins = nth(1, it);
             let tgt = nth(2, it);
             let stub = nth(3, it);
-            let key = cons(tgt, stub);
+            let is_split = (pairp(stub) && al_eq(head(stub), sym("split")));
             let hc = href_m.get(tgt);
             let href1 = map_put(href_m, tgt, (if hc.is_none() { 1 } else { al_wrap((hc + 1)) }));
-            if stub_lbl_m.contains_key(key) {
-                xa_be_a64_sw_rewrite_pfx(tail(xs), stub_lbl_m, href1, cmod, cons(xa_be_a64_sw_retarget_br(br_ins, stub_lbl_m.get(key)), pfx_acc), stubs_acc)
-            } else {
+            if al_truthy(is_split) {
                 let lp = xa_cmod_label(".Lsw_", cmod);
                 let slbl = head(lp);
                 let cmod1 = tail(lp);
-                let st1 = xa_rev_prepend(stub, cons(vec![sym("lbl"), slbl], stubs_acc));
-                xa_be_a64_sw_rewrite_pfx(tail(xs), map_put(stub_lbl_m, key, slbl), href1, cmod1, cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), st1)
+                let lp2 = xa_cmod_label(".Lswp_", cmod1);
+                let plbl = head(lp2);
+                let cmod2 = tail(lp2);
+                let st1 = xa_rev_prepend(
+                    nth(4, stub),
+                    cons(
+                        xa_be_a64_sw_retarget_br(nth(2, stub), plbl),
+                        xa_rev_prepend(nth(1, stub), cons(vec![sym("lbl"), slbl], stubs_acc))
+                    )
+                );
+                let st2 = cons(
+                    vec![sym("b"), nth(3, stub)],
+                    xa_rev_prepend(nth(5, stub), xa_rev_prepend(pro, cons(vec![sym("lbl"), plbl], st1)))
+                );
+                xa_be_a64_sw_rewrite_pfx(tail(xs), pro, stub_lbl_m, href1, cmod2, cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), st2)
+            } else {
+                let key = cons(tgt, stub);
+                if stub_lbl_m.contains_key(key) {
+                    xa_be_a64_sw_rewrite_pfx(tail(xs), pro, stub_lbl_m, href1, cmod, cons(xa_be_a64_sw_retarget_br(br_ins, stub_lbl_m.get(key)), pfx_acc), stubs_acc)
+                } else {
+                    let lp = xa_cmod_label(".Lsw_", cmod);
+                    let slbl = head(lp);
+                    let cmod1 = tail(lp);
+                    let st1 = xa_rev_prepend(stub, cons(vec![sym("lbl"), slbl], stubs_acc));
+                    xa_be_a64_sw_rewrite_pfx(tail(xs), pro, map_put(stub_lbl_m, key, slbl), href1, cmod1, cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), st1)
+                }
             }
         } else {
-            xa_be_a64_sw_rewrite_pfx(tail(xs), stub_lbl_m, href_m, cmod, cons(it, pfx_acc), stubs_acc)
+            xa_be_a64_sw_rewrite_pfx(tail(xs), pro, stub_lbl_m, href_m, cmod, cons(it, pfx_acc), stubs_acc)
         }
     }
 }
@@ -21205,6 +21630,7 @@ pub fn xa_be_a64_sw_dead_lbls(ks: Val, href_m: Val, ref_m: Val, fall_m: Val, cle
         xa_be_a64_sw_dead_lbls(tail(ks), href_m, ref_m, fall_m, clean_m, if (al_truthy(xa_be_a64_peep_local_lbl_p(l)) &&
                 (!fall_m.contains_key(l)) &&
                 (!eb.is_none()) &&
+                (!(al_eq(nth(0, eb), sym("split")))) &&
                 (!(al_truthy(nth(4, eb)))) &&
                 (!hc.is_none()) &&
                 (!rc.is_none()) &&
@@ -21246,9 +21672,9 @@ pub fn xa_be_a64_sw_drop_dead_exits(xs: Val, dead_m: Val, skipping: Val, acc: Va
     }
 }
 
-/// Early-exit AArch64 prologue shrink-wrapping: hoist pure entry tag/guard checks and early-exit branches above
-/// `stp x29, x30, [sp, #-16]!` (sinking entry-param spills and `mov x19..x25, x0..x15` copies into the prologue)
-/// while keeping exact 16-byte `sp` alignment and `BTBL` backtraces on hoisted trap stubs.
+/// Early-exit AArch64 prologue shrink-wrapping: hoist pure entry tag/guard checks and direct or 1-hop split early-exit
+/// branches above `stp x29, x30, [sp, #-16]!` (sinking entry-param spills and `mov x19..x25, x0..x15` copies into the
+/// prologue) while keeping exact 16-byte `sp` alignment and `BTBL` backtraces on hoisted trap stubs.
 pub fn xa_be_a64_shrink_wrap(ir: Val, fr: Val, noguard_p: Val, has_fp_get_p: Val, cmod: Val) -> Val {
     if (ir.is_none() ||
         al_truthy(xa_be_a64_fr_frameless_p(fr)) ||
@@ -21272,18 +21698,19 @@ pub fn xa_be_a64_shrink_wrap(ir: Val, fr: Val, noguard_p: Val, has_fp_get_p: Val
                 cons(ir, cmod)
             } else {
                 let epi_lbl_m = xa_be_a64_sw_collect_epi_lbls(rest, HashMap::new());
-                let es = xa_be_a64_sw_scan_exits(rest, cand_m, epi_lbl_m, None, HashMap::new(), HashMap::new(), HashMap::new());
+                let allow_split = (xa_list_len(pro) <= 16);
+                let es = xa_be_a64_sw_scan_exits(rest, rest, cand_m, epi_lbl_m, allow_split, None, HashMap::new(), HashMap::new(), HashMap::new());
                 let clean_m = nth(0, es);
                 let ref_m = nth(1, es);
                 let fall_m = nth(2, es);
                 if (clean_m.len() == 0) {
                     cons(ir, cmod)
                 } else {
-                    let cut = xa_be_a64_sw_scan_prefix(rest, clean_m, HashMap::new(), None, forbid_wm, 0, None, None, None, None);
+                    let cut = xa_be_a64_sw_scan_prefix(rest, clean_m, HashMap::new(), None, forbid_wm, 0, 0, None, None, None, None);
                     if cut.is_none() {
                         cons(ir, cmod)
                     } else {
-                        let rw = xa_be_a64_sw_rewrite_pfx(reverse(nth(0, cut)), HashMap::new(), HashMap::new(), cmod, None, None);
+                        let rw = xa_be_a64_sw_rewrite_pfx(reverse(nth(0, cut)), pro, HashMap::new(), HashMap::new(), cmod, None, None);
                         let pfx_rw = nth(0, rw);
                         let stubs = nth(1, rw);
                         let href_m = nth(2, rw);
@@ -21449,6 +21876,109 @@ pub fn xa_be_a64_emit_fn_body(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap: Va
     xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, true, cmod1)
 }
 
+/// Scan one AIR-L function's block terminators to check single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
+pub fn xa_be_a64_sv_scan_blks(blks: Val, i: Val, n: Val, fn_lbl_map: Val, deps: Val) -> Val {
+    if (i >= n) {
+        cons(true, deps)
+    } else {
+        let blk = xa_air_v_blk_at(blks, i);
+        let tm = xa_air_blk_term(blk);
+        if tm.is_none() {
+            xa_be_a64_sv_scan_blks(blks, al_wrap((i + 1)), n, fn_lbl_map, deps)
+        } else {
+            let top = xa_be_a64_op_sym(xa_air_term_op(tm));
+            let targs = xa_air_term_args(tm);
+            let __xar_case_k = top;
+            if __xar_case_k == sym("ret") {
+                if (xa_list_len(targs) > 1) {
+                    cons(None, None)
+                } else {
+                    xa_be_a64_sv_scan_blks(blks, al_wrap((i + 1)), n, fn_lbl_map, deps)
+                }
+            } else if __xar_case_k == sym("tailcall") || __xar_case_k == sym("tailcall.u") {
+                let flbl = xa_be_a64_fn_lbl(xa_air_v_callee_name(targs), fn_lbl_map);
+                xa_be_a64_sv_scan_blks(blks, al_wrap((i + 1)), n, fn_lbl_map, cons(flbl, deps))
+            } else if __xar_case_k == sym("tailcall.rt") {
+                let rnm = xa_air_v_callee_name(targs);
+                if al_truthy(xa_be_a64_peep_rt_sv_p(rnm)) {
+                    xa_be_a64_sv_scan_blks(blks, al_wrap((i + 1)), n, fn_lbl_map, deps)
+                } else {
+                    cons(None, None)
+                }
+            } else if __xar_case_k == sym("tailcall.clo") || __xar_case_k == sym("h.catch-ret") {
+                cons(None, None)
+            } else {
+                xa_be_a64_sv_scan_blks(blks, al_wrap((i + 1)), n, fn_lbl_map, deps)
+            }
+        }
+    }
+}
+
+/// Initial optimistic scan over `funcs`, returning `(cons sv-map dep-alist)` for greatest-fixpoint single-value pruning.
+pub fn xa_be_a64_sv_init_loop(funcs: Val, fn_lbl_map: Val, sv_m: Val, deps: Val) -> Val {
+    if funcs.is_none() {
+        cons(sv_m, deps)
+    } else {
+        let fn_ = head(funcs);
+        let blks = xa_air_fn_blocks(fn_);
+        let flbl = xa_be_a64_fn_lbl(xa_air_fn_name(fn_), fn_lbl_map);
+        let sr = xa_be_a64_sv_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, None);
+        if al_truthy(head(sr)) {
+            xa_be_a64_sv_init_loop(tail(funcs), fn_lbl_map, map_put(sv_m, flbl, true), (if tail(sr).is_none() { deps } else { cons(cons(flbl, tail(sr)), deps) }))
+        } else {
+            xa_be_a64_sv_init_loop(tail(funcs), fn_lbl_map, sv_m, deps)
+        }
+    }
+}
+
+/// Check whether every tailcall dependency label in `ds` remains present in `sv-m`.
+pub fn xa_be_a64_sv_deps_ok_p(ds: Val, sv_m: Val) -> Val {
+    if ds.is_none() {
+        true
+    } else if (!sv_m.contains_key(head(ds))) {
+        None
+    } else {
+        xa_be_a64_sv_deps_ok_p(tail(ds), sv_m)
+    }
+}
+
+/// One pruning pass of greatest-fixpoint single-value analysis over `deps`, returning `(list sv-m1 next-deps changed-p)`.
+pub fn xa_be_a64_sv_prune_pass(deps: Val, sv_m: Val, keep: Val, chg: Val) -> Val {
+    if deps.is_none() {
+        vec![sv_m, keep, chg]
+    } else {
+        let ent = head(deps);
+        let flbl = head(ent);
+        if (!sv_m.contains_key(flbl)) {
+            xa_be_a64_sv_prune_pass(tail(deps), sv_m, keep, chg)
+        } else if al_truthy(xa_be_a64_sv_deps_ok_p(tail(ent), sv_m)) {
+            xa_be_a64_sv_prune_pass(tail(deps), sv_m, cons(ent, keep), chg)
+        } else {
+            xa_be_a64_sv_prune_pass(tail(deps), map_del(sv_m, flbl), keep, true)
+        }
+    }
+}
+
+/// Iterate single-value tailcall pruning to a fixed point.
+pub fn xa_be_a64_sv_fixpoint(deps: Val, sv_m: Val) -> Val {
+    let pr = xa_be_a64_sv_prune_pass(deps, sv_m, None, None);
+    if al_truthy(nth(2, pr)) {
+        xa_be_a64_sv_fixpoint(nth(1, pr), nth(0, pr))
+    } else {
+        nth(0, pr)
+    }
+}
+
+/// Compute the exact set of module function labels guaranteed to return with `[x28 + 224] == 0`.
+pub fn xa_be_a64_compute_sv_lbls(funcs: Val, fn_lbl_map: Val) -> Val {
+    let ir = xa_be_a64_sv_init_loop(funcs, fn_lbl_map, HashMap::new(), None);
+    if tail(ir).is_none() {
+        head(ir)
+    } else {
+        xa_be_a64_sv_fixpoint(tail(ir), head(ir))
+    }
+}
+
 /// Drop an adjacent same-register, same-width reload of a private frame slot after late register rewrites.
 /// Keep the store (including GC roots), and never cross a label, call, or other instruction.
 pub fn xa_be_a64_peep_final_reloads(xs: Val, safe_slot_min: Val, acc: Val) -> Val {
@@ -21491,9 +22021,9 @@ pub fn xa_be_a64_peep_final_reloads(xs: Val, safe_slot_min: Val, acc: Val) -> Va
     }
 }
 
-/// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target: MIR build,
-/// full or fast RA, optimistic frameless emission with automatic framed retry, and optional IR check.
-pub fn xa_be_a64_compile_fn_with_tgt(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val) -> Val {
+/// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
+/// RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
+pub fn xa_be_a64_compile_fn_with_tgt_sv(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val) -> Val {
     let mir_res = xa_be_a64_build_mir(air_l_fn, target);
     let mfn = nth(0, mir_res);
     let vmap = nth(1, mir_res);
@@ -21547,7 +22077,7 @@ pub fn xa_be_a64_compile_fn_with_tgt(air_l_fn: Val, fn_lbl_map: Val, data_map: V
             em0
         };
         let safe_slot_min = (if al_truthy(has_fp) { 0 } else { (if (xa_be_a64_fr_alloca_base(fr) < 0) { xa_be_a64_fr_tmp3(fr) } else { -1000000000 }) });
-        let ir_peep = xa_be_a64_peephole_core(head(em), safe_slot_min, has_sw, call_use_m);
+        let ir_peep = xa_be_a64_peephole_core_sv(head(em), safe_slot_min, has_sw, call_use_m, sv_m);
         let ir_rcs = xa_be_a64_remap_callee_saved(ir_peep, fr, clo_self_vids, has_fp, call_use_m);
         let ir_dss = xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp);
         let ir_trim = xa_be_a64_trim_frame(ir_dss, fr);
@@ -21573,6 +22103,12 @@ pub fn xa_be_a64_compile_fn_with_tgt(air_l_fn: Val, fn_lbl_map: Val, data_map: V
             xa_air_ok(vec![ir_list, new_cmod, vec![n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)]])
         }
     }
+}
+
+/// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target: MIR build,
+/// full or fast RA, optimistic frameless emission with automatic framed retry, and optional IR check.
+pub fn xa_be_a64_compile_fn_with_tgt(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val) -> Val {
+    xa_be_a64_compile_fn_with_tgt_sv(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, None)
 }
 
 /// Compile one AIR-L function to peephole-optimized AArch64 IR using a fresh AArch64 RA target.
@@ -21661,16 +22197,21 @@ pub fn xa_be_a64_par_merge_intern(ord: Val, tbl: Val) -> Val {
     }
 }
 
-/// Partition a function list into `nworkers` balanced worker tasks with disjoint `cmod` id ranges.
-pub fn xa_be_a64_par_split_tasks(funcs: Val, k: Val, nworkers: Val, q: Val, r: Val, id0: Val, id_step: Val, cmod: Val, fn_lbl_map: Val, data_map: Val, fast_ra_p: Val, check_p: Val, acc: Val) -> Val {
+/// Partition a function list into `nworkers` balanced worker tasks with disjoint `cmod` id ranges and optional `sv-m`.
+pub fn xa_be_a64_par_split_tasks_sv(funcs: Val, k: Val, nworkers: Val, q: Val, r: Val, id0: Val, id_step: Val, cmod: Val, fn_lbl_map: Val, data_map: Val, fast_ra_p: Val, check_p: Val, sv_m: Val, acc: Val) -> Val {
     if (k >= nworkers) {
         xa_air_list_to_vec(reverse(acc))
     } else {
         let ck = (q + (if (k < r) { 1 } else { 0 }));
         let pr = xa_be_a64_par_take_drop(funcs, ck, None);
-        let task = vec![(id0 + ((k + 1) * id_step)), head(pr), cmod, fn_lbl_map, data_map, fast_ra_p, check_p];
-        xa_be_a64_par_split_tasks(tail(pr), (k + 1), nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, cons(task, acc))
+        let task = vec![(id0 + ((k + 1) * id_step)), head(pr), cmod, fn_lbl_map, data_map, fast_ra_p, check_p, sv_m];
+        xa_be_a64_par_split_tasks_sv(tail(pr), (k + 1), nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, sv_m, cons(task, acc))
     }
+}
+
+/// Partition a function list into `nworkers` balanced worker tasks with disjoint `cmod` id ranges.
+pub fn xa_be_a64_par_split_tasks(funcs: Val, k: Val, nworkers: Val, q: Val, r: Val, id0: Val, id_step: Val, cmod: Val, fn_lbl_map: Val, data_map: Val, fast_ra_p: Val, check_p: Val, acc: Val) -> Val {
+    xa_be_a64_par_split_tasks_sv(funcs, k, nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, None, acc)
 }
 
 /// Worker entry point compiling one chunk of AIR-L functions to AArch64 IR lists.
@@ -21731,12 +22272,12 @@ pub fn xa_be_a64_compile_mod_par(funcs: Val, fn_lbl_map: Val, data_map: Val, cmo
     }
 }
 
-/// Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk to bound peak memory.
-pub fn xa_be_a64_compile_fns_packed_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sst: Val) -> Val {
+/// Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk using optional module `sv-m`.
+pub fn xa_be_a64_compile_fns_packed_loop_sv(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sst: Val, sv_m: Val) -> Val {
     if funcs.is_none() {
         xa_air_ok(vec![xa_be_a64_stream_finish_chunk(sst), cmod])
     } else {
-        let res = xa_be_a64_compile_fn_with_tgt(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target);
+        let res = xa_be_a64_compile_fn_with_tgt_sv(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m);
         if al_truthy(xa_air_err_p(res)) {
             res
         } else {
@@ -21744,9 +22285,14 @@ pub fn xa_be_a64_compile_fns_packed_loop(funcs: Val, fn_lbl_map: Val, data_map: 
             let fn_ir = nth(0, payload);
             let cmod1 = nth(1, payload);
             let sst1 = xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst);
-            xa_be_a64_compile_fns_packed_loop(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sst1)
+            xa_be_a64_compile_fns_packed_loop_sv(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sst1, sv_m)
         }
     }
+}
+
+/// Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk to bound peak memory.
+pub fn xa_be_a64_compile_fns_packed_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sst: Val) -> Val {
+    xa_be_a64_compile_fns_packed_loop_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sst, None)
 }
 
 /// Worker entry point compiling and stream-assembling a chunk of functions into a packed code chunk.
@@ -21758,8 +22304,9 @@ pub fn xa_be_a64_par_compile_packed_chunk(task: Val) -> Val {
     let data_map = nth(4, task);
     let fast_ra_p = nth(5, task);
     let check_p = nth(6, task);
+    let sv_m = (if (xa_list_len(task) > 7) { nth(7, task) } else { None });
     let m0 = xa_be_a64_cmod_chunk_init(cmod, base_id);
-    xa_be_a64_compile_fns_packed_loop(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None))
+    xa_be_a64_compile_fns_packed_loop_sv(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m)
 }
 
 /// Merge parallel-assembled packed code chunks and intern tables in deterministic worker order.
@@ -21792,8 +22339,9 @@ pub fn xa_be_a64_par_merge_packed_res(res_vec: Val, idx: Val, nchunks: Val, cmod
 /// Compile and stream-assemble a module into packed code chunks using 8 parallel workers for `nfuncs >= 32`.
 pub fn xa_be_a64_compile_mod_packed_par(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val) -> Val {
     let nfuncs = xa_list_len(funcs);
+    let sv_m = xa_be_a64_compute_sv_lbls(funcs, fn_lbl_map);
     if (nfuncs < 32) {
-        let r = xa_be_a64_compile_fns_packed_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None));
+        let r = xa_be_a64_compile_fns_packed_loop_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m);
         if al_truthy(xa_air_err_p(r)) {
             r
         } else {
@@ -21805,7 +22353,7 @@ pub fn xa_be_a64_compile_mod_packed_par(funcs: Val, fn_lbl_map: Val, data_map: V
         let r = al_mod(nfuncs, nworkers);
         let id0 = xa_cmod_xcmid(cmod);
         let id_step = 10000000;
-        let tasks = xa_be_a64_par_split_tasks(funcs, 0, nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, None);
+        let tasks = xa_be_a64_par_split_tasks_sv(funcs, 0, nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, sv_m, None);
         let res_vec = pmap_vec(xa_be_a64_par_compile_packed_chunk, tasks);
         let new_id = (id0 + ((nworkers + 1) * id_step));
         xa_be_a64_par_merge_packed_res(res_vec, 0, nworkers, cmod, new_id, None, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod))
