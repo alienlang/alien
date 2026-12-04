@@ -2,7 +2,7 @@
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m9|verify [--cert <path>]|cuda] (default: all)
 ;;;   m0..m9  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
-;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8 suites -> JSON cert)
+;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8/M9 suites -> JSON cert)
 ;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
 
 (import exp.str :as s)
@@ -638,6 +638,13 @@
         "tests/ml/m8_bug_swarm_r2_test.aln"
         nil
         "M8_BUG_SWARM_R2_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m8_bug_swarm_r3_test"
+        "tests/ml/m8_bug_swarm_r3_test.aln"
+        nil
+        "M8_BUG_SWARM_R3_ALL_PASSED"
         (ml-modes)))))
 
 ;; Return Alien source probing pure --caps none compilation and evaluation of exp.ml.recsys.
@@ -657,48 +664,84 @@
        "      \"M9_PURE_CAPS_NONE_OK\"\n"
        "      (error \"m9 pure probe failed\"))))\n"))
 
-;; Run the M9 suite: --caps none purity probe for exp.ml.recsys, PyTorch-parity DLRM/ESR/PTX tests, and train_dlrm example.
+;; Return Alien source probing pure --caps none compilation of M9 inference modules.
+(def m9-infer-probe-src () -> str
+  (cat "(import exp.ml.sampling :as samp)\n"
+       "(import exp.ml.spec_decode :as sd)\n"
+       "(import exp.ml.kv_pager :as kp)\n"
+       "(import exp.ml.infer_openai :as oai)\n"
+       "(def main () -> str\n"
+       "  (let* ((scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 0 '(2) nil))\n"
+       "         (rv (samp/sampling-validate-config scfg))\n"
+       "         (ps (kp/pager-init 8 4 4))\n"
+       "         (hp (oai/format-health-json \"ok\" 1 0 0 8 8)))\n"
+       "    (if (and (eq (car rv) 'ok) (kp/kvpagerstate-p ps) (stringp hp))\n"
+       "      \"M9_INFER_PURE_CAPS_NONE_OK\"\n"
+       "      (error \"m9 infer pure probe failed\"))))\n"))
+
+;; Run the M9 suite: --caps none purity probes, M9 inference tests, RLVR demo, DLRM, and all M9 suites.
 (def run-m9 (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
   (let* ((probe-path (sh/path-join tmp-dir "m9_pure_probe.aln"))
-         (wr (sh/write-atomic probe-path (m9-pure-probe-src) 384)))
-    (->>
-      (if (not wr)
-        (progn
-          (print (cat "[FAIL] m9 pure probe write failed: " probe-path))
-          (tally-fail tally))
-        (run-marker-check repo-dir
-          "m9 pure --caps none (exp.ml.recsys)"
-          (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
-          nil
-          "M9_PURE_CAPS_NONE_OK"
-          tally))
-      (run-modes repo-dir
-        alien
-        "m9_recsys_dlrm_test"
-        "tests/ml/m9_recsys_dlrm_test.aln"
-        nil
-        "M9_RECSYS_DLRM_OK"
-        (ml-modes))
-      (run-modes repo-dir
-        alien
-        "m9b_recsys_prod_test"
-        "tests/ml/m9b_recsys_prod_test.aln"
-        nil
-        "M9B_RECSYS_PROD_OK"
-        (ml-modes))
+         (wr (sh/write-atomic probe-path (m9-pure-probe-src) 384))
+         (infer-probe-path (sh/path-join tmp-dir "m9_infer_probe.aln"))
+         (wr2 (sh/write-atomic infer-probe-path (m9-infer-probe-src) 384))
+         (t1 (if (not wr)
+               (progn
+                 (print (cat "[FAIL] m9 pure probe write failed: " probe-path))
+                 (tally-fail tally))
+               (run-marker-check repo-dir
+                 "m9 pure --caps none (exp.ml.recsys)"
+                 (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
+                 nil
+                 "M9_PURE_CAPS_NONE_OK"
+                 tally)))
+         (t2 (if (not wr2)
+               (progn
+                 (print (cat "[FAIL] m9 infer pure probe write failed: " infer-probe-path))
+                 (tally-fail t1))
+               (run-marker-check repo-dir
+                 "m9 pure --caps none (sampling + spec_decode + kv_pager + infer_openai)"
+                 (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" infer-probe-path "--run" "main")
+                 nil
+                 "M9_INFER_PURE_CAPS_NONE_OK"
+                 t1))))
+    (->> t2
+      (run-modes repo-dir alien "m9_quant_paged_test" "tests/ml/m9_quant_paged_test.aln"
+        nil "M9_QUANT_PAGED_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_formal_infer_test" "tests/ml/m9_formal_infer_test.aln"
+        nil "M9_FORMAL_INFER_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_sampling_spec_test" "tests/ml/m9_sampling_spec_test.aln"
+        nil "M9_SAMPLING_SPEC_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_serve_e2e_test" "tests/ml/m9_serve_e2e_test.aln"
+        nil "M9_SERVE_E2E_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_rlvr_e2e_test" "tests/ml/m9_rlvr_e2e_test.aln"
+        nil "M9_RLVR_E2E_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_bug_swarm_r4_test" "tests/ml/m9_bug_swarm_r4_test.aln"
+        nil "M9_BUG_SWARM_R4_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_recsys_dlrm_test" "tests/ml/m9_recsys_dlrm_test.aln"
+        nil "M9_RECSYS_DLRM_OK" (ml-modes))
+      (run-modes repo-dir alien "m9b_recsys_prod_test" "tests/ml/m9b_recsys_prod_test.aln"
+        nil "M9B_RECSYS_PROD_OK" (ml-modes))
       (run-marker-check repo-dir
         "m9 example (examples/ml/train_dlrm.aln)"
         (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/train_dlrm.aln" "--run" "main")
         nil
-        "TRAIN_DLRM_OK"))))
+        "TRAIN_DLRM_OK")
+      (run-marker-check repo-dir
+        "m9 example (examples/ml/rlvr_loop_demo.aln)"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/rlvr_loop_demo.aln" "--run" "main")
+        nil
+        "RLVR_LOOP_DEMO_PASSED"))))
 
-;; Return the canonical list of all 5 formal ML modules verified by the turnkey verify target.
+;; Return the canonical list of all 7 formal ML modules verified by the turnkey verify target.
 (def verify-formal-modules () -> (list str)
   (list "lib/exp/ml/shape.aln"
         "lib/exp/ml/verify_num.aln"
         "lib/exp/ml/verify_pytree.aln"
         "lib/exp/ml/verify_gpu.aln"
-        "lib/exp/ml/verify_fusion_laws.aln"))
+        "lib/exp/ml/verify_fusion_laws.aln"
+        "lib/exp/ml/verify_paged_kv.aln"
+        "lib/exp/ml/verify_infer.aln"))
 
 ;; Build env-pairs ensuring $HOME/.local/bin (Lean 4 / elan) is on PATH when present.
 (def verify-env-pairs () (!fs-ro !exec)
@@ -844,11 +887,13 @@
     ((equal (j/jget-str (car recs) "file" "") target) (car recs))
     (t (find-mod-rec (cdr recs) target))))
 
-;; Match a standalone stdout marker, never a diagnostic or a longer token.
+;; Match a standalone stdout marker (or its quoted pure-return form), never a substring.
 (def- has-output-line ((lines (list str)) (marker str)) -> bool
   (cond
     ((null lines) nil)
-    ((equal (s/trim (car lines)) marker) t)
+    ((let ((line (s/trim (car lines))))
+       (or (equal line marker) (equal line (cat "\"" marker "\""))))
+     t)
     (t (has-output-line (cdr lines) marker))))
 
 ;; Run a required verification suite, preserving optional subcheck skips in its record and tally.
@@ -911,7 +956,23 @@
          (s-rt (run-verify-suite repo-dir alien env-pairs
                  "m8_rt_hardening_test" "tests/ml/m8_rt_hardening_test.aln"
                  "M8_RT_HARDENING_ALL_PASSED" (cdr s-dv)))
-         (tally (cdr s-rt))
+         (_h3 (print "=== Stage 3: M9 Inference Verification Suites (-O1) ==="))
+         (s-fi (run-verify-suite repo-dir alien env-pairs
+                 "m9_formal_infer_test" "tests/ml/m9_formal_infer_test.aln"
+                 "M9_FORMAL_INFER_ALL_PASSED" (cdr s-rt)))
+         (s-qp (run-verify-suite repo-dir alien env-pairs
+                 "m9_quant_paged_test" "tests/ml/m9_quant_paged_test.aln"
+                 "M9_QUANT_PAGED_ALL_PASSED" (cdr s-fi)))
+         (s-ss (run-verify-suite repo-dir alien env-pairs
+                 "m9_sampling_spec_test" "tests/ml/m9_sampling_spec_test.aln"
+                 "M9_SAMPLING_SPEC_ALL_PASSED" (cdr s-qp)))
+         (s-se (run-verify-suite repo-dir alien env-pairs
+                 "m9_serve_e2e_test" "tests/ml/m9_serve_e2e_test.aln"
+                 "M9_SERVE_E2E_ALL_PASSED" (cdr s-ss)))
+         (s-rl (run-verify-suite repo-dir alien env-pairs
+                 "m9_rlvr_e2e_test" "tests/ml/m9_rlvr_e2e_test.aln"
+                 "M9_RLVR_E2E_ALL_PASSED" (cdr s-se)))
+         (tally (cdr s-rl))
          (tot-ms (fx/ (fx- (sys-time-ns) start) 1000000))
          (tot-contracts (sum-map-int mod-recs "contracts" 0))
          (tot-specs (sum-map-int mod-recs "specs" 0))
@@ -928,6 +989,11 @@
          (fp-rec (car s-fp))
          (dv-rec (car s-dv))
          (rt-rec (car s-rt))
+         (fi-rec (car s-fi))
+         (qp-rec (car s-qp))
+         (ss-rec (car s-ss))
+         (se-rec (car s-se))
+         (rl-rec (car s-rl))
          (fp-status (j/jget-str fp-rec "status" "FAIL"))
          (dv-status (j/jget-str dv-rec "status" "FAIL"))
          (dv-present (j/jget-bool dv-rec "present" nil))
@@ -936,6 +1002,17 @@
                        "SKIP"
                        dv-status))
          (rt-status (j/jget-str rt-rec "status" "FAIL"))
+         (fi-status (j/jget-str fi-rec "status" "FAIL"))
+         (qp-status (j/jget-str qp-rec "status" "FAIL"))
+         (ss-status (j/jget-str ss-rec "status" "FAIL"))
+         (se-status (j/jget-str se-rec "status" "FAIL"))
+         (rl-status (j/jget-str rl-rec "status" "FAIL"))
+         (infer-status (if (and (equal fi-status "PASS")
+                                (equal qp-status "PASS")
+                                (equal ss-status "PASS")
+                                (equal se-status "PASS"))
+                         "PASS"
+                         "FAIL"))
          (fl-rec (find-mod-rec mod-recs "lib/exp/ml/verify_fusion_laws.aln"))
          (fl-status (if (and (equal (j/jget-str fl-rec "status" "FAIL") "PASS")
                              dv-present
@@ -1004,8 +1081,17 @@
                      "runtime_hardening"
                      (map "status" rt-status
                           "suite" "m8_rt_hardening_test"
-                          "scope" "TSan, ASan+UBSan, protocol & safetensors fuzzing, distributed DST"))
-                "suites" (vec fp-rec dv-rec rt-rec)
+                          "scope" "TSan, ASan+UBSan, protocol & safetensors fuzzing, distributed DST")
+                     "inference_verification"
+                     (map "status" infer-status
+                          "suites" (vec "m9_formal_infer_test" "m9_quant_paged_test"
+                                        "m9_sampling_spec_test" "m9_serve_e2e_test")
+                          "scope" "Paged KV, quantization, sampling, speculative decode, serve E2E")
+                     "rlvr_closed_loop"
+                     (map "status" rl-status
+                          "suite" "m9_rlvr_e2e_test"
+                          "scope" "Closed-loop GRPO + fork-rollouts + zero-serialization LoRA publish"))
+                "suites" (vec fp-rec dv-rec rt-rec fi-rec qp-rec ss-rec se-rec rl-rec)
                 "summary"
                 (map "passed" p-cnt
                      "failed" f-cnt
@@ -1023,7 +1109,7 @@
     (print "+--------------------------------+--------+---------------------------------------------------------+")
     (print "| Layer                          | Status | Details                                                 |")
     (print "+--------------------------------+--------+---------------------------------------------------------+")
-    (print (cat "| Formal Proofs & VCs (5 mods)   | " formal-status "   | "
+    (print (cat "| Formal Proofs & VCs (7 mods)   | " formal-status "   | "
                 (str tot-theorems) " thms, " (str tot-sorry) " sorry, "
                 (str tot-vcs) " VCs, " (str tot-kcerts) " certs"))
     (print (cat "| Bank-Conflict & OOB Check      | " fp-status "   | m8_formal_proofs_test (32-bank + OOB + f16/bf16 C11)"))
@@ -1032,6 +1118,8 @@
                 (str (j/jget-int fl-rec "theorems" 0)) " thms, diff=" dv-status))
     (print (cat "| Autograd Gradcheck             | " dv-status "   | m8_diff_verify_test (present=" (if dv-present "true" "false") ")"))
     (print (cat "| Runtime Hardening & DST        | " rt-status "   | TSan + ASan/UBSan + proto/safetensors fuzz + DST"))
+    (print (cat "| Inference Verification         | " infer-status "   | paged KV + quant + sampling + spec + serve E2E"))
+    (print (cat "| RLVR Closed Loop               | " rl-status "   | GRPO + fork-rollouts + zero-ser LoRA publish"))
     (print "+--------------------------------+--------+---------------------------------------------------------+")
     (if wrote-ok
       (print (cat "Certificate written: " cert-path " (status=" overall ", " (str tot-ms) " ms)"))
@@ -1135,7 +1223,7 @@
        (progn
          (print (usage-str))
          (print "  m0..m9  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
-         (print "  verify  Turnkey Full-Stack Verification Certificate [--cert <path>] (default: /tmp/alien_ml_verify_cert.json)")
+         (print "  verify  Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)")
          (print "  cuda    Live physical NVIDIA GPU silicon certification (--require-gpu)")
          0))
       ((eq kind 'err)

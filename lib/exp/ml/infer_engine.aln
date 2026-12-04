@@ -652,7 +652,8 @@
           (admit-loop eng (cdr wids) (cons rid still-waiting))
           (let* ((pager2 (cdr ra))
                  (cached (if (fx= (inferrequest-emitted-count req) 0)
-                           (kp/pager-seq-len pager2 (inferrequest-seq-id req))
+                           (let ((sl (kp/pager-seq-len pager2 (inferrequest-seq-id req))))
+                             (if (fx> sl 0) sl 0))
                            (inferrequest-cached-prefix req)))
                  (req2 (make-inferrequest rid (inferrequest-prompt-ids req)
                          (inferrequest-adapter-id req) (inferrequest-sampling-cfg req)
@@ -932,8 +933,8 @@
                                           (inferrequest-emitted-count req))))))
         ;; Only sample if this is a decode step or final prefill chunk
         (if prefill-more
-          ;; Still prefilling: advance state to continue prefill
-          (sample-and-update eng
+          ;; Still prefilling: preserve committed pager and continue prefill
+          (sample-and-update (eng-with-pager eng pager)
             pager (cdr rids) (cdr types) (cdr logits-list) (fx+ bi 1))
           ;; Sample next token from logits
           (let* ((logits (car logits-list))
@@ -967,7 +968,7 @@
                              (fx+ (inferrequest-emitted-count req) 1)
                              finished reason
                              (inferrequest-seq-id req) (inferrequest-cached-prefix req)))
-                     (eng2 (eng-with-reqs eng (put (inferengine-requests eng) rid req2)))
+                     (eng2 (eng-with-pager (eng-with-reqs eng (put (inferengine-requests eng) rid req2)) pager))
                      ;; If finished, free seq and decrement active-reqs
                      (eng3 (if finished
                              (let* ((pager2b (kp/pager-free-seq pager (inferrequest-seq-id req)))
@@ -1070,59 +1071,121 @@
   ;; Fork-based rollouts (RLVR)
   ;; ---------------------------------------------------------------------------
 
-  ;; Prefills prompt once, forks group-size children sharing all prompt blocks, decodes each.
+  ;; Returns all but the last element of a non-empty list of i64.
+  (def- butlast-i64 ((xs (list i64))) -> (list i64)
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) nil)
+      (t (cons (car xs) (butlast-i64 (cdr xs))))))
+
+  ;; Runs single-sequence prefill chunks on sid with active LoRA weights, returning (ok . (eng . last-logits)).
+  (def- fork-prefill-loop! ((eng InferEngine) (sid i64) (mw mdl/ModelWeights) (lora-w any)
+                            (toks (list i64)) (total-len i64) (last-logits (list f64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((pager (inferengine-pager eng))
+           (written (kp/pager-seq-len pager sid))
+           (rem (fx- total-len written)))
+      (if (fx<= rem 0)
+        (ok (cons eng last-logits))
+        (let* ((chunk (if (fx> rem (inferengine-prefill-chunk-size eng))
+                        (inferengine-prefill-chunk-size eng) rem))
+               (rprep (kp/pager-prepare-writes pager (list (cons sid chunk)))))
+          (if (not (ok-p rprep)) rprep
+            (let* ((prep-res (cdr rprep))
+                   (pager2 (car prep-res))
+                   (plan (cdr prep-res))
+                   (copy-ops (kp/kvapplyplan-copy-ops plan))
+                   (write-slots (kp/kvapplyplan-write-slots plan))
+                   (copy-i32 (flatten-copy-ops copy-ops nil))
+                   (slot-i32 (flatten-write-slots write-slots nil))
+                   (num-copies (length copy-ops))
+                   (bt (kp/pager-seq-block-table pager2 sid (inferengine-max-blocks eng)))
+                   (chunk-toks (extract-range toks written chunk))
+                   (poss (iota written chunk nil))
+                   (seq-len (fx+ written chunk))
+                   (rfwd (mdl/infer-ragged-forward! (inferengine-sess eng) mw
+                           (inferengine-k-pools eng) (inferengine-v-pools eng)
+                           copy-i32 num-copies slot-i32
+                           chunk-toks poss (list chunk) (list seq-len) bt
+                           (inferengine-max-blocks eng) lora-w)))
+              (if (not (ok-p rfwd)) rfwd
+                (let* ((logits-list (cdr rfwd))
+                       (rcommit (kp/pager-commit-writes pager2 (list (cons sid chunk-toks)))))
+                  (if (not (ok-p rcommit)) rcommit
+                    (fork-prefill-loop! (eng-with-pager eng (cdr rcommit))
+                      sid mw lora-w toks total-len (car logits-list)))))))))))
+
+  ;; Prefills prompt once, forks group-size children sharing prompt KV blocks via CoW, decodes each.
+  ;; For prompts of length L >= 2, prefills prompt[0..L-2] once (shared = L - 1) so every child runs
+  ;; its first decode step on prompt[L-1] at pos L-1 with zero duplicated tokens and distinct Philox seeds.
+  ;; For 1-token prompts (L == 1), prefills [p0] once (shared = 1) and samples each child's first token
+  ;; from the prefill logits before continuing decode.
   (def infer-fork-rollouts! ((eng InferEngine) (prompt-ids (list i64))
                              (group-size i64) (adapter-id str)
                              (cfg samp/SamplingConfig) (max-new i64)) -> (pair sym any) (!io !fs !net !try)
-    (if (fx< group-size 1)
-      (err "group-size must be >= 1")
-      ;; Submit parent prompt
-      (let ((rp (infer-submit-request! eng prompt-ids adapter-id cfg nil max-new)))
-        (if (not (ok-p rp))
-          rp
-          (let* ((pair1 (cdr rp))
-                 (eng2 (car pair1))
-                 (parent-rid (cdr pair1))
-                 ;; Run prefill steps until parent is in decode state
-                 (rpf (prefill-to-decode eng2 parent-rid)))
-            (if (not (ok-p rpf)) rpf
-              (let* ((eng3 (cdr rpf))
-                     (parent-req (get (inferengine-requests eng3) parent-rid))
-                     (parent-sid (inferrequest-seq-id parent-req))
-                     ;; Fork children
-                     (rfork (fork-children eng3 parent-sid group-size 0 nil)))
-                (if (not (ok-p rfork)) rfork
-                  (let* ((fork-res (cdr rfork))
-                         (eng4 (car fork-res))
-                         (child-rids (cdr fork-res))
-                         ;; Compute shared tokens BEFORE cancel
-                         (shared (kp/pager-seq-len (inferengine-pager eng4) parent-sid))
-                         ;; Cancel parent
-                         (rcancel (infer-cancel-request! eng4 parent-rid)))
-                    (if (not (ok-p rcancel)) rcancel
-                      (let* ((eng5 (cdr (infer-forget-request (cdr rcancel) parent-rid)))
-                             (rdone (run-until-done eng5 child-rids)))
-                        (if (not (ok-p rdone)) rdone
-                          (let* ((done-res (cdr rdone))
-                                 (eng6 (car done-res))
-                                 (results (cdr done-res))
-                                 (results2 (add-fork-shared results shared nil)))
-                            (ok (cons eng6 results2)))))))))))))))
+    (cond
+      ((fx< group-size 1) (err "group-size must be >= 1"))
+      ((fx< max-new 1) (err "max-new must be >= 1"))
+      ((null prompt-ids) (err "empty prompt"))
+      (t
+       (let* ((plen (length prompt-ids))
+              (wver (latest-weight-ver (inferengine-weight-snaps eng)))
+              (aver (latest-adapter-ver (inferengine-adapter-snaps eng) adapter-id))
+              (ws (find-weight-snap (inferengine-weight-snaps eng) wver))
+              (as (if (and (stringp adapter-id) (fx> (len adapter-id) 0) (fx> aver 0))
+                    (find-adapter-snap (inferengine-adapter-snaps eng) adapter-id aver)
+                    nil)))
+         (if (null ws)
+           (err "no weight snapshot found")
+           (let* ((mw (weightsnapshot-weights ws))
+                  (lora-w (if (null as) nil (adaptersnapshot-weights as)))
+                  (qm (mdl/modelweights-quant-mode mw))
+                  (ns (kp/make-cachenamespace wver adapter-id aver qm))
+                  (parent-sid (inferengine-next-seq-id eng))
+                  (prefill-toks (if (fx>= plen 2) (butlast-i64 prompt-ids) prompt-ids))
+                  (prefill-len (length prefill-toks))
+                  (ralloc (kp/pager-alloc-seq (inferengine-pager eng) parent-sid ns prefill-toks)))
+             (if (not (ok-p ralloc)) ralloc
+               (let* ((eng1 (make-inferengine (inferengine-sess eng) (inferengine-cfg eng)
+                              (cdr ralloc) (inferengine-k-pools eng) (inferengine-v-pools eng)
+                              (inferengine-weight-snaps eng) (inferengine-adapter-snaps eng)
+                              (inferengine-requests eng) (inferengine-waiting eng)
+                              (inferengine-next-req-id eng) (fx+ parent-sid 1)
+                              (inferengine-block-size eng) (inferengine-max-blocks eng)
+                              (inferengine-prefill-chunk-size eng)))
+                      (rpf (fork-prefill-loop! eng1 parent-sid mw lora-w prefill-toks prefill-len nil)))
+                 ;; eng is immutable so caller's pager state is untouched on error
+                 (if (not (ok-p rpf))
+                   rpf
+                   (let* ((eng2 (car (cdr rpf)))
+                          (parent-logits (cdr (cdr rpf)))
+                          (shared (kp/pager-seq-len (inferengine-pager eng2) parent-sid))
+                          (rfork (fork-rollout-children! eng2 parent-sid prompt-ids adapter-id
+                                   wver aver cfg max-new (if (fx= plen 1) parent-logits nil)
+                                   group-size 0 nil)))
+                     (if (not (ok-p rfork))
+                       rfork
+                       (let* ((fork-res (cdr rfork))
+                              (eng3 (car fork-res))
+                              (child-rids (cdr fork-res))
+                              ;; Release temporary parent seq; children still hold seq_refs on shared blocks
+                              (pager-freed (kp/pager-free-seq (inferengine-pager eng3) parent-sid))
+                              (eng4 (eng-with-pager eng3 pager-freed))
+                              (rdone (run-until-done eng4 child-rids)))
+                         (if (not (ok-p rdone)) rdone
+                           (let* ((done-res (cdr rdone))
+                                  (eng5 (car done-res))
+                                  (results (cdr done-res))
+                                  (results2 (add-fork-shared results shared nil)))
+                             (ok (cons eng5 results2))))))))))))))))
 
-  ;; Runs scheduler steps until a request transitions from prefill to decode.
-  (def- prefill-to-decode ((eng InferEngine) (rid i64)) -> (pair sym any) (!io !fs !net !try)
-    (let ((req (get (inferengine-requests eng) rid)))
-      (cond
-        ((eq (inferrequest-state req) 'decode) (ok eng))
-        ((inferrequest-finished req) (ok eng))
-        (t
-         (let ((rs (infer-step-scheduler! eng)))
-           (if (not (ok-p rs)) rs
-             (prefill-to-decode (cdr rs) rid)))))))
-
-  ;; Forks group-size children from a parent sequence.
-  (def- fork-children ((eng InferEngine) (parent-sid i64) (n i64) (i i64)
-                       (rids-acc (list i64)))
+  ;; Forks group-size rollout child requests from parent-sid with distinct Philox seeds.
+  ;; When single-tok-logits is non-nil (plen == 1), samples each child's initial token immediately.
+  (def- fork-rollout-children! ((eng InferEngine) (parent-sid i64)
+                                (prompt-ids (list i64)) (adapter-id str)
+                                (wver i64) (aver i64) (base-cfg samp/SamplingConfig)
+                                (max-new i64) (single-tok-logits any)
+                                (n i64) (i i64) (rids-acc (list i64)))
     -> (pair sym any) (!io !fs !net !try)
     (if (fx>= i n) (ok (cons eng (rev rids-acc nil)))
       (let* ((child-sid (inferengine-next-seq-id eng))
@@ -1130,55 +1193,64 @@
         (if (not (ok-p rfork)) rfork
           (let* ((pager2 (cdr rfork))
                  (rid (inferengine-next-req-id eng))
-                 ;; Create child request inheriting parent's prompt
-                 (parent-req-id (find-req-by-seq eng parent-sid))
-                 (parent-req (get (inferengine-requests eng) parent-req-id))
-                 (child-cfg (let ((base-cfg (inferrequest-sampling-cfg parent-req)))
-                              (samp/make-samplingconfig
-                                (samp/samplingconfig-temperature base-cfg)
-                                (samp/samplingconfig-top-k base-cfg)
-                                (samp/samplingconfig-top-p base-cfg)
-                                (samp/samplingconfig-min-p base-cfg)
-                                (samp/samplingconfig-rep-penalty base-cfg)
-                                (samp/samplingconfig-freq-penalty base-cfg)
-                                (samp/samplingconfig-pres-penalty base-cfg)
-                                (fx+ (samp/samplingconfig-seed base-cfg) (fx+ i 1))
-                                (samp/samplingconfig-eos-ids base-cfg)
-                                (samp/samplingconfig-stop-strings base-cfg))))
-                 (child-req (make-inferrequest rid (inferrequest-prompt-ids parent-req)
-                              (inferrequest-adapter-id parent-req) child-cfg
-                              (inferrequest-grammar parent-req) (inferrequest-max-new parent-req)
-                              (inferrequest-weight-ver parent-req) (inferrequest-adapter-ver parent-req)
-                              'decode nil (map) 0 0 nil 'none child-sid 0))
-                 (reqs2 (put (inferengine-requests eng) rid child-req))
-                 ;; Bug 2 fix: increment active-reqs for weight and adapter snapshots
-                 (child-wver (inferrequest-weight-ver parent-req))
-                 (child-aid (inferrequest-adapter-id parent-req))
-                 (child-aver (inferrequest-adapter-ver parent-req))
-                 (wsnaps2 (update-weight-active (inferengine-weight-snaps eng) child-wver 1))
-                 (asnaps2 (if (fx> child-aver 0)
-                           (update-adapter-active (inferengine-adapter-snaps eng)
-                             child-aid child-aver 1)
-                           (inferengine-adapter-snaps eng)))
-                 (eng2 (make-inferengine (inferengine-sess eng) (inferengine-cfg eng) pager2
-                         (inferengine-k-pools eng) (inferengine-v-pools eng)
-                         wsnaps2 asnaps2
-                         reqs2 (inferengine-waiting eng)
-                         (fx+ rid 1) (fx+ child-sid 1)
-                         (inferengine-block-size eng) (inferengine-max-blocks eng)
-                         (inferengine-prefill-chunk-size eng))))
-            (fork-children eng2 parent-sid n (fx+ i 1) (cons rid rids-acc)))))))
-
-  ;; Finds the request ID using a given sequence ID.
-  (def- find-req-by-seq ((eng InferEngine) (sid i64)) -> i64
-    (find-req-by-seq-loop (map-keys (inferengine-requests eng)) (inferengine-requests eng) sid))
-
-  ;; Iterates request keys to match a sequence ID.
-  (def- find-req-by-seq-loop ((ks (list i64)) (reqs (map i64 InferRequest)) (sid i64)) -> i64
-    (if (null ks) -1
-      (let ((req (get reqs (car ks))))
-        (if (fx= (inferrequest-seq-id req) sid) (car ks)
-          (find-req-by-seq-loop (cdr ks) reqs sid)))))
+                 (child-cfg (samp/make-samplingconfig
+                              (samp/samplingconfig-temperature base-cfg)
+                              (samp/samplingconfig-top-k base-cfg)
+                              (samp/samplingconfig-top-p base-cfg)
+                              (samp/samplingconfig-min-p base-cfg)
+                              (samp/samplingconfig-rep-penalty base-cfg)
+                              (samp/samplingconfig-freq-penalty base-cfg)
+                              (samp/samplingconfig-pres-penalty base-cfg)
+                              (fx+ (samp/samplingconfig-seed base-cfg) (fx+ i 1))
+                              (samp/samplingconfig-eos-ids base-cfg)
+                              (samp/samplingconfig-stop-strings base-cfg)))
+                 (eos-ids (mdl/infermodelconfig-eos-ids (inferengine-cfg eng))))
+            (if (not (null single-tok-logits))
+              (let ((rs (samp/sample-token single-tok-logits child-cfg (map) nil rid 0)))
+                (if (not (ok-p rs)) rs
+                  (let* ((tok (cdr rs))
+                         (gen1 (list tok))
+                         (is-eos (member-i64 tok eos-ids))
+                         (at-max (fx>= 1 max-new))
+                         (fin (or is-eos at-max))
+                         (reason (cond (is-eos 'stop) (at-max 'length) (t 'none)))
+                         (pager3 (if fin (kp/pager-free-seq pager2 child-sid) pager2))
+                         (child-req (make-inferrequest rid prompt-ids adapter-id child-cfg
+                                      nil max-new wver aver
+                                      (if fin 'done 'decode) gen1 (seen-inc (map) tok)
+                                      1 1 fin reason child-sid 0))
+                         (reqs2 (put (inferengine-requests eng) rid child-req))
+                         (wsnaps2 (if fin (inferengine-weight-snaps eng)
+                                    (update-weight-active (inferengine-weight-snaps eng) wver 1)))
+                         (asnaps2 (if (and (not fin) (fx> aver 0))
+                                    (update-adapter-active (inferengine-adapter-snaps eng)
+                                      adapter-id aver 1)
+                                    (inferengine-adapter-snaps eng)))
+                         (eng2 (make-inferengine (inferengine-sess eng) (inferengine-cfg eng) pager3
+                                 (inferengine-k-pools eng) (inferengine-v-pools eng)
+                                 wsnaps2 asnaps2 reqs2 (inferengine-waiting eng)
+                                 (fx+ rid 1) (fx+ child-sid 1)
+                                 (inferengine-block-size eng) (inferengine-max-blocks eng)
+                                 (inferengine-prefill-chunk-size eng))))
+                    (fork-rollout-children! eng2 parent-sid prompt-ids adapter-id
+                      wver aver base-cfg max-new single-tok-logits n (fx+ i 1) (cons rid rids-acc)))))
+              (let* ((child-req (make-inferrequest rid prompt-ids adapter-id child-cfg
+                                  nil max-new wver aver
+                                  'decode nil (map) 0 0 nil 'none child-sid 0))
+                     (reqs2 (put (inferengine-requests eng) rid child-req))
+                     (wsnaps2 (update-weight-active (inferengine-weight-snaps eng) wver 1))
+                     (asnaps2 (if (fx> aver 0)
+                                (update-adapter-active (inferengine-adapter-snaps eng)
+                                  adapter-id aver 1)
+                                (inferengine-adapter-snaps eng)))
+                     (eng2 (make-inferengine (inferengine-sess eng) (inferengine-cfg eng) pager2
+                             (inferengine-k-pools eng) (inferengine-v-pools eng)
+                             wsnaps2 asnaps2 reqs2 (inferengine-waiting eng)
+                             (fx+ rid 1) (fx+ child-sid 1)
+                             (inferengine-block-size eng) (inferengine-max-blocks eng)
+                             (inferengine-prefill-chunk-size eng))))
+                (fork-rollout-children! eng2 parent-sid prompt-ids adapter-id
+                  wver aver base-cfg max-new single-tok-logits n (fx+ i 1) (cons rid rids-acc)))))))))
 
   ;; Adds fork-shared-tokens count to rollout results.
   (def- add-fork-shared ((results (list RolloutResult)) (shared i64)
