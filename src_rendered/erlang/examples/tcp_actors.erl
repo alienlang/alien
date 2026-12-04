@@ -2,7 +2,7 @@
 % effects: sys-exec=1, spawn=1
 -module(alien_mod).
 -export([run_server/2, run_client/1, spawn_server/4, demo_with_server/1, demo/0]).
--export_type([payloadvec/0, tcpreplytuple/0]).
+-export_type([payloadvec/0, tcpreplytuple/0, tcppid/0, execresult/0, execpid/0]).
 
 %% TCP port number used for local loopback actor node communication.
 %% -type port() :: integer().
@@ -14,7 +14,18 @@
 -type tcpreplytuple() :: {atom(), any(), integer()}.
 
 %% Message protocol ADT exchanged between the TCP server and client actor nodes.
+%% The n/doubled payloads stay gradual any: the wire carries arbitrary-precision integers that an
+%% i64 guard, and therefore any closed union over i64, would reject.
 %% -type tcpmsg() :: {tcpreq, any(), payloadvec()} | {tcpok, atom(), any(), integer()}.
+
+%% Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked.
+-type tcppid() :: pid().
+
+%% sys-exec reply list: the child exit code followed by its captured stdout and stderr.
+-type execresult() :: list(integer() | string()).
+
+%% Handle to the actor collecting the launched server's ExecResult.
+-type execpid() :: pid().
 
 %% Pure 0-tag helpers
 %% Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
@@ -48,7 +59,8 @@ run_server(ServerPort, ClientPort) ->
         {tcpreq, N, Vals} ->
             case al_truthy(valid_tcp_req_p(N, Vals)) of
                 true -> node_connect(2, "127.0.0.1", ClientPort),
-            (make_pid(2, 1) ! build_tcp_reply(N, Vals));
+            Peer = make_pid(2, 1),
+            (Peer ! build_tcp_reply(N, Vals));
                 false -> error("Invalid actor request")
             end;
         _ -> error("Invalid actor request")
@@ -61,7 +73,10 @@ run_server(ServerPort, ClientPort) ->
 % -spec run_client(port()) -> tcpreplytuple().
 run_client(ServerPort) ->
     node_connect(1, "127.0.0.1", ServerPort),
-    (make_pid(1, 1) ! {tcpreq, 1000000000000000000000000000000, al_vec([10, 20, 30, 40])}),
+    begin
+        Server = make_pid(1, 1),
+        (Server ! {tcpreq, 1000000000000000000000000000000, al_vec([10, 20, 30, 40])})
+    end,
     receive
         {tcpok, Tag, Doubled, Count} when (Tag =:= 'tcp-actors-ok') -> al_vec([Tag, Doubled, Count])
     after 2000 ->
@@ -88,7 +103,7 @@ call_client(F, ServerPort) ->
 
 %% Background actor that launches a server command and forwards its exit tuple.
 % !caps: (!actors !exec)
-% -spec spawn_server(pid(), list(string()), port(), port()) -> any().
+% -spec spawn_server(execpid(), list(string()), port(), port()) -> any().
 spawn_server(Parent, Argv, ServerPort, ClientPort) ->
     (Parent ! sys_exec(
     (Argv ++ ["--call", "run-server", "--args", ("(" ++ al_str(ServerPort) ++ " " ++ al_str(ClientPort) ++ ")")]),
