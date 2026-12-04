@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 547 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 574 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -938,6 +938,46 @@ func xaAirOptRebuildFn(fn any, blocks any) any {
 	)
 }
 
+// The valtbl and valord walk of xa-air-opt-rebuild-blks-loop for blocks already numbered by position; returns
+// `(valtbl valord)`, or nil as soon as a block's id differs from its index.
+func xaAirOptRebuildVtLoop(blocks any, b int64, nb int64, valtbl any, valordRev any, vid int64) any {
+	if (b >= nb) {
+		return []any{valtbl, reverse(valordRev)}
+	} else {
+		blk := alVecRef(blocks, b)
+		if (!(alEqual(xaAirBlkId(blk), b))) {
+			return nil
+		} else {
+			insts := xaAirBlkInsts(blk)
+			stp := xaAirOptRegParamsVt(xaAirBlkParams(blk), b, valtbl, valordRev, vid)
+			sti := xaAirOptRegInstsVt(insts, 0, alLen(insts), b, nth(0, stp), nth(1, stp), nth(2, stp))
+			return xaAirOptRebuildVtLoop(blocks, alWrap((b + 1)), nb, nth(0, sti), nth(1, sti), nth(2, sti))
+		}
+	}
+}
+
+// xa-air-opt-rebuild-fn for blocks whose `blkidx` (name -> index) is already known, as after pruning: rebuilds only
+// valtbl and valord, falling back to the full rebuild when a block id does not match its position.
+func xaAirOptRebuildFnBi(fn any, blocks any, blkidx any) any {
+	vr := xaAirOptRebuildVtLoop(blocks, 0, alLen(blocks), map[any]any{}, nil, 0)
+	if (vr == nil) {
+		return xaAirOptRebuildFn(fn, blocks)
+	} else {
+		return xaAirMkFn(
+			xaAirFnName(fn),
+			xaAirFnParams(fn),
+			xaAirFnRets(fn),
+			xaAirFnEffects(fn),
+			xaAirFnCaps(fn),
+			blocks,
+			nth(0, vr),
+			nth(1, vr),
+			blkidx,
+			xaAirFnAttrs(fn),
+		)
+	}
+}
+
 // Fast RPO-only CFG helper (skips preds, in-edges, htargets, and idom)
 // Fast fixnum membership check over a short list of block IDs.
 func xaAirOptIntInListP(x any, xs any) any {
@@ -1032,8 +1072,56 @@ func xaAirOptHasHandlerP(blocks any, b any, nb any) any {
 	}
 }
 
+// Successor IDs of terminator operands with at most two distinct `blk-ref` targets (the `jump` / `br` shapes),
+// exactly as xa-air-opt-blk-succs-args lists them, without its bookkeeping tuple; 'slow for a `sw-arm` or a third
+// distinct target.
+func xaAirOptBlkSuccs2(args any, blkidx any, s1 any, s2 any) any {
+	if (args == nil) {
+		if (s1 == nil) {
+			return nil
+		} else if (s2 == nil) {
+			return []any{s1}
+		} else {
+			return []any{s1, s2}
+		}
+	} else {
+		a := alHead(args)
+		tag := func() any { if pairp(a) { return alHead(a) }; return nil }()
+		if alEq(tag, alSym("blk-ref")) {
+			bid := alGet(blkidx, nth(1, a))
+			if (bid == nil) {
+				return xaAirOptBlkSuccs2(alTail(args), blkidx, s1, s2)
+			} else if (s1 == nil) {
+				return xaAirOptBlkSuccs2(alTail(args), blkidx, bid, nil)
+			} else if (bid == s1) {
+				return xaAirOptBlkSuccs2(alTail(args), blkidx, s1, s2)
+			} else if (s2 == nil) {
+				return xaAirOptBlkSuccs2(alTail(args), blkidx, s1, bid)
+			} else if (bid == s2) {
+				return xaAirOptBlkSuccs2(alTail(args), blkidx, s1, s2)
+			} else {
+				return alSym("slow")
+			}
+		} else if alEq(tag, alSym("sw-arm")) {
+			return alSym("slow")
+		} else {
+			return xaAirOptBlkSuccs2(alTail(args), blkidx, s1, s2)
+		}
+	}
+}
+
 // Collects a block's deduplicated successor IDs from its terminator and (only when scan-insts-p) h.catch.enter ops.
 func xaAirOptBlkSuccsOpt(blk any, blkidx any, scanInstsP any) any {
+	fast := func() any { if (alTruthy(scanInstsP) || (blkidx == nil) || (xaAirBlkTerm(blk) == nil)) { return alSym("slow") }; return xaAirOptBlkSuccs2(xaAirTermArgs(xaAirBlkTerm(blk)), blkidx, nil, nil) }()
+	if (!(alEq(fast, alSym("slow")))) {
+		return fast
+	} else {
+		return xaAirOptBlkSuccsGen(blk, blkidx, scanInstsP)
+	}
+}
+
+// General case of xa-air-opt-blk-succs-opt.
+func xaAirOptBlkSuccsGen(blk any, blkidx any, scanInstsP any) any {
 	if (blkidx == nil) {
 		return nil
 	} else {
@@ -1072,6 +1160,85 @@ func xaAirOptBuildRpoNum(rpo any, idx any, m any) any {
 	}
 }
 
+// Fills a dense RPO rank table in place: slot `b` holds block `b`'s rank (-1 when unreachable) and the last slot the
+// number of reachable blocks.
+// local
+// !unique: v: !i64-vec, -> !i64-vec
+func xaAirOptRnFill(rpo any, idx int64, v []int64) []int64 {
+	if (rpo == nil) {
+		return i64VecSet(v, alWrap((alLen(v) - 1)), idx)
+	} else {
+		return xaAirOptRnFill(alTail(rpo), alWrap((idx + 1)), i64VecSet(v, alHead(rpo), idx))
+	}
+}
+
+// RPO rank table of the reachable blocks `rpo` of an `nb`-block CFG: the dense table of xa-air-opt-rn-fill up to the
+// dense cap, else the block -> rank map. Read it only through xa-air-opt-rn-get, -has and -count.
+func xaAirOptRpoRank(rpo any, nb int64) any {
+	if (nb <= xaAirOptDenseCap()) {
+		return xaAirOptRnFill(rpo, 0, i64VecMake(alWrap((nb + 1)), -1))
+	} else {
+		return xaAirOptBuildRpoNum(rpo, 0, map[any]any{})
+	}
+}
+
+// RPO rank of block `b` in a rank table, or nil when `b` is unreachable or not a block of the table's CFG.
+func xaAirOptRnGet(rn any, b any) any {
+	if i64Vecp(rn) {
+		if (numberp(b) && (b >= 0) && (b < alWrap((alLen(rn) - 1)))) {
+			r := alVecRef(rn, b)
+			if (r < 0) {
+				return nil
+			} else {
+				return r
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return alGet(rn, b)
+	}
+}
+
+// True when block `b` is reachable in a rank table.
+func xaAirOptRnHas(rn any, b any) any {
+	if i64Vecp(rn) {
+		return (!(xaAirOptRnGet(rn, b) == nil))
+	} else {
+		return alHas(rn, b)
+	}
+}
+
+// Number of reachable blocks recorded in a rank table.
+func xaAirOptRnCount(rn any) any {
+	if i64Vecp(rn) {
+		return alVecRef(rn, alWrap((alLen(rn) - 1)))
+	} else {
+		return alLen(rn)
+	}
+}
+
+// The block -> rank map of a rank table, for consumers outside this module (dominator construction).
+func xaAirOptRnMap(rpo any, rn any) any {
+	if i64Vecp(rn) {
+		return xaAirOptBuildRpoNum(rpo, 0, map[any]any{})
+	} else {
+		return rn
+	}
+}
+
+// Successor list of block `s`: computed from the block when `succs` is nil, else read from the precomputed table (a
+// vector of successor lists indexed by block id, or a block -> successors map).
+func xaAirOptSuccsAt(succs any, s any, blocks any, blkidx any, scanInstsP any) any {
+	if (succs == nil) {
+		return xaAirOptBlkSuccsOpt(alVecRef(blocks, s), blkidx, scanInstsP)
+	} else if vecp(succs) {
+		return alVecRef(succs, s)
+	} else {
+		return alGet(succs, s)
+	}
+}
+
 // Iterative postorder DFS with dense visitation marks. The current cursor stays in arguments;
 // a saved frame whose last successor is being visited needs only its block ID.
 // local
@@ -1103,7 +1270,7 @@ func xaAirOptRpoDfsDense(b any, edges any, parents any, seen []int64, post any, 
 		s := alHead(edges)
 		more := alTail(edges)
 		if (alVecRef(seen, s) == 0) {
-			ss := func() any { if (succs == nil) { return xaAirOptBlkSuccsOpt(alVecRef(blocks, s), blkidx, scanInstsP) }; return alGet(succs, s) }()
+			ss := xaAirOptSuccsAt(succs, s, blocks, blkidx, scanInstsP)
 			return xaAirOptRpoDfsDense(
 				s,
 				ss,
@@ -1139,14 +1306,20 @@ func xaAirOptRpoSuccs(blocks any, b any, nb any, blkidx any, scanInstsP any, acc
 	}
 }
 
-// Start RPO at entry, with bounded dense scratch space and a sparse fallback for large CFGs.
+// Largest block or value count given a dense in-place `!i64-vec` scratch table: 4000 slots (32000 bytes) stay below the
+// 32 KiB young-generation object limit, and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+func xaAirOptDenseCap() int64 {
+	return 4000
+}
+
+// Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
 // local
 func xaAirOptRpoDense(blocks any, blkidx any, scanInstsP any, succs any) any {
-	s0 := func() any { if (succs == nil) { return xaAirOptBlkSuccsOpt(alVecRef(blocks, 0), blkidx, scanInstsP) }; return alGet(succs, 0) }()
+	s0 := xaAirOptSuccsAt(succs, 0, blocks, blkidx, scanInstsP)
 	nb := alLen(blocks)
 	if (s0 == nil) {
 		return []any{0}
-	} else if (nb <= 256) {
+	} else if (nb <= xaAirOptDenseCap()) {
 		return xaAirOptRpoDfsDense(
 			0,
 			s0,
@@ -1167,7 +1340,7 @@ func xaAirOptRpoDense(blocks any, blkidx any, scanInstsP any, succs any) any {
 // Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists.
 func xaAirOptBlksRpoOpt(blocks any, blkidx any, hasHnd any) any {
 	rpo := xaAirOptRpoDense(blocks, blkidx, hasHnd, nil)
-	return alCons(rpo, xaAirOptBuildRpoNum(rpo, 0, map[any]any{}))
+	return alCons(rpo, xaAirOptRpoRank(rpo, alLen(blocks)))
 }
 
 // Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0 without full CFG/idom.
@@ -1204,15 +1377,67 @@ func xaAirOptBlksCfgRpo(blocks any, blkidx any) any {
 	return []any{cfg, rpo, rpoNum, idom}
 }
 
+// Successor-list vector and predecessor map of blocks `b` down to 0, built like xa-air-v-build-cfg-desc (terminator then
+// handler edges, unique successors in first-seen order, predecessors in ascending block order).
+func xaAirOptPriLoop(blocks any, b int64, blkidx any, succAcc any, predsM any) any {
+	if (b < 0) {
+		return alCons(xaAirListToVec(succAcc), predsM)
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		tedges := func() any { if (term == nil) { return nil }; return xaAirVTermEdgesLoop(xaAirTermArgs(term), blkidx, nil) }()
+		insts := xaAirBlkInsts(blk)
+		cres := xaAirVCatchEdgesInsts(insts, 0, xaAirVNinsts(insts), blkidx, nil, nil)
+		alledges := func() any { if (cres == nil) { return tedges }; return xaAppendFast(tedges, alHead(cres)) }()
+		succs := xaAirVEdgesToSuccs(alledges, nil)
+		return xaAirOptPriLoop(
+			blocks,
+			alWrap((b - 1)),
+			blkidx,
+			alCons(succs, succAcc),
+			xaAirVAddPreds(b, succs, predsM),
+		)
+	}
+}
+
+// `(preds-m rpo idom)` of xa-air-opt-blks-cfg-rpo (its `(nth 2 (nth 0 r))`, `(nth 1 r)` and `(nth 3 r)`), without the
+// edge, incoming-edge and handler-target tables, and with a dense RPO walk up to the dense cap.
+func xaAirOptBlksPri(blocks any, blkidx any) any {
+	nb := alLen(blocks)
+	if (nb > xaAirOptDenseCap()) {
+		cr := xaAirOptBlksCfgRpo(blocks, blkidx)
+		return []any{nth(2, nth(0, cr)), nth(1, cr), nth(3, cr)}
+	} else {
+		sp := xaAirOptPriLoop(blocks, alWrap((nb - 1)), blkidx, nil, map[any]any{})
+		predsM := alTail(sp)
+		rpo := xaAirOptRpoDense(blocks, blkidx, true, alHead(sp))
+		idom := xaAirVComputeIdomLoop(
+			rpo,
+			predsM,
+			alPut(map[any]any{}, 0, 0),
+			xaAirOptBuildRpoNum(rpo, 0, map[any]any{}),
+		)
+		return []any{predsM, rpo, idom}
+	}
+}
+
 // Returns full CFG, RPO, and immediate-dominator tables for an AIR function.
 func xaAirOptFnCfgRpo(fn any) any {
 	return xaAirOptBlksCfgRpo(xaAirFnBlocks(fn), xaAirFnBlkidx(fn))
 }
 
-// Remaps an RPO list of old block IDs through an old-to-new ID map, dropping omitted blocks in O(B).
+// Remaps an RPO list of old block IDs through an old-to-new ID table (a map, or the dense table of
+// xa-air-opt-idm-fill), dropping omitted blocks in O(B).
 func xaAirOptRemapRpo(rpo any, idMap any, acc any) any {
 	if (rpo == nil) {
 		return reverse(acc)
+	} else if i64Vecp(idMap) {
+		nid := alVecRef(idMap, alHead(rpo))
+		return xaAirOptRemapRpo(
+			alTail(rpo),
+			idMap,
+			func() any { if (nid < 0) { return acc }; return alCons(nid, acc) }(),
+		)
 	} else {
 		nid := alGet(idMap, alHead(rpo))
 		return xaAirOptRemapRpo(
@@ -1223,11 +1448,53 @@ func xaAirOptRemapRpo(rpo any, idMap any, acc any) any {
 	}
 }
 
-// Retains entry block 0 and reachable blocks while renumbering contiguously and recording old-to-new IDs in one pass.
+// Fills the dense old -> new block ID table of a compaction that keeps block 0 and every reachable block not in
+// `absorbed` (nil for none), numbering kept blocks contiguously in index order; -1 marks a dropped block.
+// local
+// !unique: v: !i64-vec, -> !i64-vec
+func xaAirOptIdmFill(b int64, nb int64, rpoNum any, absorbed any, next int64, v []int64) []int64 {
+	if (b >= nb) {
+		return v
+	} else if (((b == 0) || alTruthy(xaAirOptRnHas(rpoNum, b))) &&
+		((absorbed == nil) || (!(alHas(absorbed, b))))) {
+		return xaAirOptIdmFill(
+			alWrap((b + 1)),
+			nb,
+			rpoNum,
+			absorbed,
+			alWrap((next + 1)),
+			i64VecSet(v, b, next),
+		)
+	} else {
+		return xaAirOptIdmFill(alWrap((b + 1)), nb, rpoNum, absorbed, next, v)
+	}
+}
+
+// Old -> new block ID table for a compaction (see xa-air-opt-idm-fill): dense up to the dense cap, else the map the
+// renumbering loop built.
+func xaAirOptIdmTable(nb int64, rpoNum any, absorbed any, idMap any) any {
+	if (nb <= xaAirOptDenseCap()) {
+		return xaAirOptIdmFill(0, nb, rpoNum, absorbed, 0, i64VecMake(nb, -1))
+	} else {
+		return idMap
+	}
+}
+
+// Initial old -> new ID map of a renumbering loop: none when xa-air-opt-idm-table rebuilds a dense table afterwards.
+func xaAirOptIdmInit(nb int64) any {
+	if (nb <= xaAirOptDenseCap()) {
+		return nil
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Retains entry block 0 and reachable blocks while renumbering contiguously and recording old-to-new IDs in one pass
+// (only into a non-nil `id-map`).
 func xaAirOptPruneRenumLoop(blocks any, b any, nb any, rpoNum any, nextId any, blkAcc any, blkidx any, idMap any) any {
 	if (b >= nb) {
 		return []any{xaAirListToVec(reverse(blkAcc)), blkidx, idMap}
-	} else if ((b == 0) || alHas(rpoNum, b)) {
+	} else if ((b == 0) || alTruthy(xaAirOptRnHas(rpoNum, b))) {
 		blk0 := alVecRef(blocks, b)
 		bname := xaAirBlkName(blk0)
 		nblk := func() any {
@@ -1252,7 +1519,7 @@ func xaAirOptPruneRenumLoop(blocks any, b any, nb any, rpoNum any, nextId any, b
 			alWrap((nextId + 1)),
 			alCons(nblk, blkAcc),
 			alPut(blkidx, bname, nextId),
-			alPut(idMap, b, nextId),
+			func() any { if (idMap == nil) { return nil }; return alPut(idMap, b, nextId) }(),
 		)
 	} else {
 		return xaAirOptPruneRenumLoop(blocks, alWrap((b + 1)), nb, rpoNum, nextId, blkAcc, blkidx, idMap)
@@ -1268,11 +1535,11 @@ func xaAirOptPruneUnreachableWithRpo(blocks any, blkidx any, rrOpt any) any {
 		rr := func() any { if (rrOpt == nil) { return xaAirOptBlksRpo(blocks, blkidx) }; return rrOpt }()
 		rpo := alHead(rr)
 		rpoNum := alTail(rr)
-		if (alLen(rpoNum) == nb) {
+		if (xaAirOptRnCount(rpoNum) == nb) {
 			return []any{blocks, blkidx, nil, rpo}
 		} else {
-			pr := xaAirOptPruneRenumLoop(blocks, 0, nb, rpoNum, 0, nil, map[any]any{}, map[any]any{})
-			nrpo := xaAirOptRemapRpo(rpo, nth(2, pr), nil)
+			pr := xaAirOptPruneRenumLoop(blocks, 0, nb, rpoNum, 0, nil, map[any]any{}, xaAirOptIdmInit(nb))
+			nrpo := xaAirOptRemapRpo(rpo, xaAirOptIdmTable(nb, rpoNum, nil, nth(2, pr)), nil)
 			return []any{nth(0, pr), nth(1, pr), true, nrpo}
 		}
 	}
@@ -2014,7 +2281,7 @@ func xaAirOptHFilterRpreds(preds any, rpoNum any, acc any) any {
 		return xaAirOptHFilterRpreds(
 			alTail(preds),
 			rpoNum,
-			func() any { if alHas(rpoNum, p) { return alCons(p, acc) }; return acc }(),
+			func() any { if alTruthy(xaAirOptRnHas(rpoNum, p)) { return alCons(p, acc) }; return acc }(),
 		)
 	}
 }
@@ -2025,7 +2292,7 @@ func xaAirOptHRpreds(preds any, rpoNum any) any {
 	if ((rpoNum == nil) || (preds == nil)) {
 		return preds
 	} else if (alTail(preds) == nil) {
-		if alHas(rpoNum, alHead(preds)) {
+		if alTruthy(xaAirOptRnHas(rpoNum, alHead(preds))) {
 			return preds
 		} else {
 			return nil
@@ -3142,7 +3409,7 @@ func xaAirOptHHasBackedgeP(preds any, brank any, rpoNum any) any {
 	if (preds == nil) {
 		return nil
 	} else {
-		pr := alGet(rpoNum, alHead(preds))
+		pr := xaAirOptRnGet(rpoNum, alHead(preds))
 		if ((!(pr == nil)) && (pr >= brank)) {
 			return true
 		} else {
@@ -3162,7 +3429,7 @@ func xaAirOptHFindLhBparams(rpo any, blocks any, predsM any, inEdgesM any, rpoNu
 			pairp(xaAirBlkParams(blk)) &&
 			(!(alTruthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")))) &&
 			(!(alTruthy(xaAirOptHHasHandlerInEdgeP(alGet(inEdgesM, b))))) &&
-			alTruthy(xaAirOptHHasBackedgeP(alGet(predsM, b), alGet(rpoNum, b), rpoNum))) {
+			alTruthy(xaAirOptHHasBackedgeP(alGet(predsM, b), xaAirOptRnGet(rpoNum, b), rpoNum))) {
 			return xaAirOptHFindLhBparams(alTail(rpo), blocks, predsM, inEdgesM, rpoNum, alCons(b, acc))
 		} else {
 			return xaAirOptHFindLhBparams(alTail(rpo), blocks, predsM, inEdgesM, rpoNum, acc)
@@ -3627,16 +3894,26 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 			nil,
 			nil,
 		)
-		ninsts := nth(0, ir)
-		efm := nth(1, ir)
-		echk := nth(2, ir)
-		ncond := nth(3, ir)
-		ecint := nth(4, ir)
-		eshr1 := nth(5, ir)
-		nsubst := nth(6, ir)
-		ichg := nth(7, ir)
-		hasCe := nth(10, ir)
-		ncarcdr := nth(11, ir)
+		ninsts := alHead(ir)
+		ir1 := alTail(ir)
+		efm := alHead(ir1)
+		ir2 := alTail(ir1)
+		echk := alHead(ir2)
+		ir3 := alTail(ir2)
+		ncond := alHead(ir3)
+		ir4 := alTail(ir3)
+		ecint := alHead(ir4)
+		ir5 := alTail(ir4)
+		eshr1 := alHead(ir5)
+		ir6 := alTail(ir5)
+		nsubst := alHead(ir6)
+		ir7 := alTail(ir6)
+		ichg := alHead(ir7)
+		ir8 := alTail(ir7)
+		ir9 := alTail(ir8)
+		ir10 := alTail(ir9)
+		hasCe := alHead(ir10)
+		ncarcdr := alHead(alTail(ir10))
 		term0 := xaAirBlkTerm(blk)
 		nterm := xaAirOptSubstTerm(term0, nsubst)
 		bchg := alOr(pchg, func() any { return alOr(ichg, func() any { return (!(alEq(nterm, term0))) }) })
@@ -3665,8 +3942,8 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 				efm,
 				echk,
 				alCons(ecint, eshr1),
-				func() any { if alTruthy(hasCe) { return nth(8, ir) }; return nil }(),
-				func() any { if alTruthy(hasCe) { return nth(9, ir) }; return nil }(),
+				func() any { if alTruthy(hasCe) { return alHead(ir8) }; return nil }(),
+				func() any { if alTruthy(hasCe) { return alHead(ir9) }; return nil }(),
 			}),
 			ncond,
 			ncarcdr,
@@ -3730,7 +4007,7 @@ func xaAirOptHAnyBackedgeP(rpo any, predsM any, rpoNum any) any {
 		return nil
 	} else {
 		b := alHead(rpo)
-		if alTruthy(xaAirOptHHasBackedgeP(alGet(predsM, b), alGet(rpoNum, b), rpoNum)) {
+		if alTruthy(xaAirOptHHasBackedgeP(alGet(predsM, b), xaAirOptRnGet(rpoNum, b), rpoNum)) {
 			return true
 		} else {
 			return xaAirOptHAnyBackedgeP(alTail(rpo), predsM, rpoNum)
@@ -3748,7 +4025,7 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 		hasHnd := func() any { if (nb == 1) { return nil }; return xaAirOptHasHandlerP(blocks, 0, nb) }()
 		hcfg := func() any { if (nb == 1) { return nil }; return xaAirOptHCfgLoop(blocks, 0, nb, blkidx, hasHnd, map[any]any{}, map[any]any{}, map[any]any{}) }()
 		rpo := func() any { if (nb == 1) { return []any{0} }; return xaAirOptRpoDense(blocks, blkidx, hasHnd, nth(0, hcfg)) }()
-		rpoNum := func() any { if (nb == 1) { return alPut(map[any]any{}, 0, 0) }; return xaAirOptBuildRpoNum(rpo, 0, map[any]any{}) }()
+		rpoNum := func() any { if (nb == 1) { return alPut(map[any]any{}, 0, 0) }; return xaAirOptRpoRank(rpo, nb) }()
 		rpoPair := alCons(rpo, rpoNum)
 		rr := func() any {
 			if (nb == 1) {
@@ -3771,7 +4048,7 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 				predsM := nth(1, hcfg)
 				inEdgesM := nth(2, hcfg)
 				hasLoop := xaAirOptHAnyBackedgeP(rpo, predsM, rpoNum)
-				idom := func() any { if alTruthy(hasLoop) { return xaAirVComputeIdomLoop(rpo, predsM, alPut(map[any]any{}, 0, 0), rpoNum) }; return map[any]any{} }()
+				idom := func() any { if alTruthy(hasLoop) { return xaAirVComputeIdomLoop(rpo, predsM, alPut(map[any]any{}, 0, 0), xaAirOptRnMap(rpo, rpoNum)) }; return map[any]any{} }()
 				lhs := func() any { if alTruthy(hasLoop) { return xaAirOptHFindLhBparams(rpo, blocks, predsM, inEdgesM, rpoNum, nil) }; return nil }()
 				lhPfacts := func() any { if (lhs == nil) { return nil }; return xaAirOptHLhFixpoint(lhs, rpo, blocks, predsM, inEdgesM, rpoNum, idom, map[any]any{}, 3) }()
 				return xaAirOptHFactsRpoLoop(
@@ -3779,7 +4056,7 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 					blocks,
 					predsM,
 					inEdgesM,
-					func() any { if (alLen(rpoNum) == nb) { return nil }; return rpoNum }(),
+					func() any { if (xaAirOptRnCount(rpoNum) == nb) { return nil }; return rpoNum }(),
 					idom,
 					lhPfacts,
 					map[any]any{},
@@ -3797,7 +4074,7 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 			return []any{blocks, nil, rpoPair}
 		} else {
 			blks0 := func() any { if (alLen(blksM) == 0) { return blocks }; return xaAirOptHMergeBlks(blocks, 0, nb, blksM, nil) }()
-			allVis := (alLen(rpoNum) == nb)
+			allVis := (xaAirOptRnCount(rpoNum) == nb)
 			blks1 := func() any { if ((alLen(subst) == 0) || alTruthy(allVis)) { return blks0 }; return xaAirOptApplySubstBlks(blks0, 0, alLen(blks0), subst, nil) }()
 			return []any{blks1, true, rpoPair}
 		}
@@ -5989,13 +6266,13 @@ func xaAirOptHFn(fn any) any {
 			alTruthy(preChg) ||
 			alTruthy(alTail(cr)) ||
 			alTruthy(nth(2, pr))) {
-			return xaAirOptHRefold(alHead(dr), nth(1, pr))
+			return xaAirOptHRefoldLoop(alHead(dr), nth(1, pr), alWrap((alLen(alHead(dr)) + 2)), nil)
 		} else {
 			return nil
 		}
 	}()
-	if (pairp(rf) && alTruthy(alTail(rf))) {
-		return xaAirOptRebuildFn(fn, alHead(rf))
+	if (pairp(rf) && alTruthy(nth(1, rf))) {
+		return xaAirOptRebuildFnBi(fn, nth(0, rf), nth(2, rf))
 	} else if (alTruthy(alTail(pt)) ||
 		alTruthy(nth(1, fr)) ||
 		alTruthy(nth(1, gv)) ||
@@ -6003,7 +6280,7 @@ func xaAirOptHFn(fn any) any {
 		alTruthy(alTail(cr)) ||
 		alTruthy(nth(2, pr)) ||
 		alTruthy(alTail(dr))) {
-		return xaAirOptRebuildFn(fn, alHead(dr))
+		return xaAirOptRebuildFnBi(fn, alHead(dr), nth(1, pr))
 	} else {
 		return fn
 	}
@@ -6014,18 +6291,19 @@ func xaAirOptHFn(fn any) any {
 // and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
 // kind the AIR verifier rejects). Returns (blocks . changed).
 func xaAirOptHRefold(blocks any, blkidx any) any {
-	return xaAirOptHRefoldLoop(blocks, blkidx, alWrap((alLen(blocks) + 2)), nil)
+	r := xaAirOptHRefoldLoop(blocks, blkidx, alWrap((alLen(blocks) + 2)), nil)
+	return alCons(nth(0, r), nth(1, r))
 }
 
 // One refold round (facts, cfold, pruning, DCE), repeated while its cfold turns a `br` into a `jump` (pruning only
 // follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
 // Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
-// Returns (blocks . changed), `chg` saying an earlier round changed them.
+// Returns (blocks changed blkidx), `chg` saying an earlier round changed them and `blkidx` indexing the result.
 func xaAirOptHRefoldLoop(blocks any, blkidx any, fuel int64, chg any) any {
 	fr := xaAirOptHFactsWithRpo(blocks, blkidx)
 	rr := nth(2, fr)
 	if (nth(1, fr) == nil) {
-		return alCons(blocks, chg)
+		return []any{blocks, chg, blkidx}
 	} else {
 		fb := nth(0, fr)
 		cr := xaAirOptHCfoldWithRpo(
@@ -6044,7 +6322,7 @@ func xaAirOptHRefoldLoop(blocks any, blkidx any, fuel int64, chg any) any {
 				(alTruthy(alTail(cr)) && alTruthy(xaAirOptHTermFoldedP(fb, alHead(cr), 0, alLen(fb)))))) {
 			return xaAirOptHRefoldLoop(alHead(dr), nth(1, pr), alWrap((fuel - 1)), true)
 		} else {
-			return alCons(alHead(dr), true)
+			return []any{alHead(dr), true, nth(1, pr)}
 		}
 	}
 }
@@ -8781,16 +9059,25 @@ func xaAirOptLSrRpoLoop(rpo any, blocks any, valtbl any, tag0M any, ci64M any, c
 			nil,
 			nil,
 		)
-		nt0 := nth(1, ir)
-		nci := nth(2, ir)
-		ncb1 := nth(3, ir)
-		nnotb1 := nth(4, ir)
-		ndef := nth(5, ir)
-		nsubst := nth(6, ir)
-		nfit := nth(7, ir)
-		ntmp := nth(8, ir)
-		ichg := nth(9, ir)
-		nhcase := alOr(hasHcase, func() any { return nth(10, ir) })
+		ir1 := alTail(ir)
+		nt0 := alHead(ir1)
+		ir2 := alTail(ir1)
+		nci := alHead(ir2)
+		ir3 := alTail(ir2)
+		ncb1 := alHead(ir3)
+		ir4 := alTail(ir3)
+		nnotb1 := alHead(ir4)
+		ir5 := alTail(ir4)
+		ndef := alHead(ir5)
+		ir6 := alTail(ir5)
+		nsubst := alHead(ir6)
+		ir7 := alTail(ir6)
+		nfit := alHead(ir7)
+		ir8 := alTail(ir7)
+		ntmp := alHead(ir8)
+		ir9 := alTail(ir8)
+		ichg := alHead(ir9)
+		nhcase := alOr(hasHcase, func() any { return alHead(alTail(ir9)) })
 		origTerm := xaAirBlkTerm(blk)
 		term0 := func() any { if (alLen(nsubst) == 0) { return origTerm }; return xaAirOptSubstTerm(origTerm, nsubst) }()
 		nterm := xaAirOptLSrTerm(term0, nnotb1, ncb1)
@@ -8849,7 +9136,7 @@ func xaAirOptLSrWithRpoOpt(blocks any, valtbl any, blkidx any, hasHnd any) any {
 			return []any{blocks, nil, rpoPair, hasHcase}
 		} else {
 			blks0 := func() any { if (alLen(blksM) == 0) { return blocks }; return xaAirOptHMergeBlks(blocks, 0, nb, blksM, nil) }()
-			allVis := (alLen(alTail(rpoPair)) == nb)
+			allVis := (xaAirOptRnCount(alTail(rpoPair)) == nb)
 			blks1 := func() any { if ((alLen(subst) == 0) || alTruthy(allVis)) { return blks0 }; return xaAirOptApplySubstBlks(blks0, 0, alLen(blks0), subst, nil) }()
 			return []any{
 				blks1,
@@ -9252,6 +9539,187 @@ func xaAirOptLBuildPtCbrMaps(blocks any, b any, nb any, usesM any, ptM any, cbrM
 	}
 }
 
+// First pass of xa-air-opt-l-pt-cbr-maps: the passthrough map plus the threading candidates in block order, each
+// `(bname shape . names)`, with `want` giving every candidate name a distinct counter slot below `nw`.
+// Returns `(pt-m cands-rev want nw)`.
+func xaAirOptLPtCbrScan(blocks any, b any, nb any, ptM any, cands any, want any, nw int64) any {
+	if (b >= nb) {
+		return []any{ptM, cands, want, nw}
+	} else {
+		blk := alVecRef(blocks, b)
+		bname := xaAirBlkName(blk)
+		pt := xaAirOptLPassthruTarget(blk)
+		cand := func() any { if (pt == nil) { return xaAirOptLCbrCandidate(blk) }; return nil }()
+		if (!(pt == nil)) {
+			return xaAirOptLPtCbrScan(blocks, alWrap((b + 1)), nb, alPut(ptM, bname, pt), cands, want, nw)
+		} else if (cand == nil) {
+			return xaAirOptLPtCbrScan(blocks, alWrap((b + 1)), nb, ptM, cands, want, nw)
+		} else {
+			wr := xaAirOptLCbrWantNames(alTail(cand), want, nw)
+			return xaAirOptLPtCbrScan(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				ptM,
+				alCons(alCons(bname, cand), cands),
+				alHead(wr),
+				alTail(wr),
+			)
+		}
+	}
+}
+
+// Gives each not yet wanted name a fresh counter slot; returns `(want . nw)`.
+func xaAirOptLCbrWantNames(names any, want any, nw int64) any {
+	if (names == nil) {
+		return alCons(want, nw)
+	} else if alHas(want, alHead(names)) {
+		return xaAirOptLCbrWantNames(alTail(names), want, nw)
+	} else {
+		return xaAirOptLCbrWantNames(alTail(names), alPut(want, alHead(names), nw), alWrap((nw + 1)))
+	}
+}
+
+// Counts the uses of wanted names into their slots of `cnt` in place, walking operands exactly like
+// xa-air-opt-count-uses-ops (edge arguments of `blk-ref` and `sw-arm` operands included).
+// local
+// !unique: cnt: !i64-vec, -> !i64-vec
+func xaAirOptLCbrCountOps(wl any, want any, cnt []int64) []int64 {
+	if (wl == nil) {
+		return cnt
+	} else {
+		op := alHead(wl)
+		rem := alTail(wl)
+		if (!pairp(op)) {
+			return xaAirOptLCbrCountOps(rem, want, cnt)
+		} else {
+			tag := alHead(op)
+			if alEq(tag, alSym("var")) {
+				k := alGet(want, alHead(alTail(op)))
+				if (k == nil) {
+					return xaAirOptLCbrCountOps(rem, want, cnt)
+				} else {
+					return xaAirOptLCbrCountOps(rem, want, i64VecSet(cnt, k, alWrap((alVecRef(cnt, k) + 1))))
+				}
+			} else if alEq(tag, alSym("blk-ref")) {
+				args := nth(2, op)
+				return xaAirOptLCbrCountOps(
+					func() any { if (rem == nil) { return args }; return xaRevPrepend(args, rem) }(),
+					want,
+					cnt,
+				)
+			} else if alEq(tag, alSym("sw-arm")) {
+				bref := nth(2, op)
+				if (pairp(bref) && alEq(alHead(bref), alSym("blk-ref"))) {
+					args := nth(2, bref)
+					return xaAirOptLCbrCountOps(
+						func() any { if (rem == nil) { return args }; return xaRevPrepend(args, rem) }(),
+						want,
+						cnt,
+					)
+				} else {
+					return xaAirOptLCbrCountOps(rem, want, cnt)
+				}
+			} else {
+				return xaAirOptLCbrCountOps(rem, want, cnt)
+			}
+		}
+	}
+}
+
+// Counts wanted-name uses over one block's instruction arguments.
+// local
+// !unique: cnt: !i64-vec, -> !i64-vec
+func xaAirOptLCbrCountInsts(insts any, i int64, n int64, want any, cnt []int64) []int64 {
+	if (i >= n) {
+		return cnt
+	} else {
+		return xaAirOptLCbrCountInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			want,
+			xaAirOptLCbrCountOps(xaAirInstArgs(alVecRef(insts, i)), want, cnt),
+		)
+	}
+}
+
+// Counts wanted-name uses over every block's instructions and terminator, like xa-air-opt-count-uses-blks.
+// local
+// !unique: cnt: !i64-vec, -> !i64-vec
+func xaAirOptLCbrCountBlks(blocks any, b int64, nb int64, want any, cnt []int64) []int64 {
+	if (b >= nb) {
+		return cnt
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		term := xaAirBlkTerm(blk)
+		return xaAirOptLCbrCountBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			want,
+			xaAirOptLCbrCountOps(
+				func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }(),
+				want,
+				xaAirOptLCbrCountInsts(insts, 0, alLen(insts), want, cnt),
+			),
+		)
+	}
+}
+
+// True when every name of a candidate has exactly one use in the counter slots.
+func xaAirOptLCbrSingleSlotsP(names any, want any, cnt any) any {
+	return alOr(
+		(names == nil),
+		func() any {
+			return alAnd(
+				(alVecRef(cnt, alGet(want, alHead(names))) == 1),
+				func() any {
+					return xaAirOptLCbrSingleSlotsP(alTail(names), want, cnt)
+				},
+			)
+		},
+	)
+}
+
+// Records each candidate whose names are all single-use (one candidate per block, so the visiting order is free).
+func xaAirOptLCbrCollect(candsRev any, want any, cnt any, cbrM any) any {
+	if (candsRev == nil) {
+		return cbrM
+	} else {
+		c := alHead(candsRev)
+		return xaAirOptLCbrCollect(
+			alTail(candsRev),
+			want,
+			cnt,
+			func() any { if alTruthy(xaAirOptLCbrSingleSlotsP(alTail(alTail(c)), want, cnt)) { return alPut(cbrM, alHead(c), alHead(alTail(c))) }; return cbrM }(),
+		)
+	}
+}
+
+// Passthrough and boolean-select threading maps `(pt-m . cbr-m)`, equal to xa-air-opt-l-build-pt-cbr-maps' but counting
+// only the uses of the candidates' single-use names (in a dense counter vector) instead of every SSA name.
+func xaAirOptLPtCbrMaps(blocks any, nb int64) any {
+	sc := xaAirOptLPtCbrScan(blocks, 0, nb, map[any]any{}, nil, map[any]any{}, 0)
+	cands := nth(1, sc)
+	nw := nth(3, sc)
+	if (cands == nil) {
+		return alCons(nth(0, sc), map[any]any{})
+	} else if (nw > xaAirOptDenseCap()) {
+		return xaAirOptLBuildPtCbrMaps(blocks, 0, nb, nil, map[any]any{}, map[any]any{})
+	} else {
+		cnt := xaAirOptLCbrCountBlks(
+			blocks,
+			0,
+			nb,
+			nth(2, sc),
+			i64VecMake(func() any { if (nw == 0) { return 1 }; return nw }(), 0),
+		)
+		return alCons(nth(0, sc), xaAirOptLCbrCollect(cands, nth(2, sc), cnt, map[any]any{}))
+	}
+}
+
 // Scans a predecessor for selected booleans and local constants; resolves the truth of the given edge argument.
 func xaAirOptLScanPredSelects(insts any, i any, n any, defM any, selM any, argOp any) any {
 	if (i >= n) {
@@ -9596,7 +10064,7 @@ func xaAirOptLThreadBlks(blocks any, b any, nb any, ptM any, cbrM any, acc any, 
 // Orchestrates AIR-L passthrough and boolean-select conditional jump threading, optionally skipping h.case scans.
 func xaAirOptLJumpThreadCoreOpt(blocks any, scanInstsP any) any {
 	nb := alLen(blocks)
-	maps := xaAirOptLBuildPtCbrMaps(blocks, 0, nb, nil, map[any]any{}, map[any]any{})
+	maps := xaAirOptLPtCbrMaps(blocks, nb)
 	ptM := alHead(maps)
 	cbrM := alTail(maps)
 	if ((alLen(ptM) == 0) && (alLen(cbrM) == 0)) {
@@ -10422,7 +10890,26 @@ func xaAirOptGvnTerm(term any, av any, tests any) any {
 	}
 }
 
-// Visits reachable blocks in RPO, keeping separate availability, copy, and predicate tables.
+// True when a terminator names no successor block (`ret`, `trap`, tail calls): its block's exit state is never read.
+func xaAirOptGvnNoSuccP(term any) any {
+	return alOr((term == nil), func() any { return xaAirOptGvnNoBlkrefP(xaAirTermArgs(term)) })
+}
+
+// True when no operand is a `blk-ref` or `sw-arm` CFG edge.
+func xaAirOptGvnNoBlkrefP(args any) any {
+	if (args == nil) {
+		return true
+	} else if (pairp(alHead(args)) &&
+		(alEq(alHead(alHead(args)), alSym("blk-ref")) || alEq(alHead(alHead(args)), alSym("sw-arm")))) {
+		return nil
+	} else {
+		return xaAirOptGvnNoBlkrefP(alTail(args))
+	}
+}
+
+// Visits reachable blocks in RPO, keeping separate availability, copy, and predicate tables. An instruction-free
+// block without successors (a shared trap or a bare `ret`) reads no availability and its exit state is never read, so it
+// skips the join intersection, which is otherwise quadratic for a trap block shared by every type check.
 func xaAirOptGvnRpoOpt(rpo any, blocks any, predM any, exitM any, subst any, tests any, edits any, cfgChg any, hi any, valtbl any, hasHnd any) any {
 	if (rpo == nil) {
 		return []any{subst, edits, cfgChg, exitM, tests}
@@ -10430,17 +10917,17 @@ func xaAirOptGvnRpoOpt(rpo any, blocks any, predM any, exitM any, subst any, tes
 		b := alHead(rpo)
 		blk := alVecRef(blocks, b)
 		bname := xaAirBlkName(blk)
-		preds := func() any { if ((b == 0) || (alTruthy(hasHnd) && alTruthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")))) { return nil }; return alGet(predM, b) }()
-		in := xaAirOptGvnIn(preds, exitM, bname)
 		insts := xaAirBlkInsts(blk)
+		term0 := xaAirBlkTerm(blk)
+		preds := func() any { if ((b == 0) || (alTruthy(hasHnd) && alTruthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")))) { return nil }; return alGet(predM, b) }()
+		in := func() any { if (pairp(preds) && (alLen(insts) == 0) && alTruthy(xaAirOptGvnNoSuccP(term0))) { return xaAirOptPmapEmpty() }; return xaAirOptGvnIn(preds, exitM, bname) }()
 		ir := xaAirOptGvnInsts(insts, 0, alLen(insts), in, subst, tests, nil, nil, hi, valtbl)
 		av := nth(1, ir)
 		nsubst := nth(2, ir)
 		ntests := nth(3, ir)
-		term0 := xaAirBlkTerm(blk)
 		term := func() any { if (alLen(nsubst) == 0) { return term0 }; return xaAirOptSubstTerm(term0, nsubst) }()
 		nterm := xaAirOptGvnTerm(term, av, ntests)
-		nedits := func() any { if (alTruthy(nth(4, ir)) || (!(alEq(nterm, term0)))) { return alPut(edits, b, xaAirMkBlk(b, bname, xaAirBlkParams(blk), nth(0, ir), nterm, xaAirBlkAttrs(blk))) }; return edits }()
+		nedits := func() any { if (alTruthy(alHead(alTail(alTail(alTail(alTail(ir)))))) || (!(alEq(nterm, term0)))) { return alPut(edits, b, xaAirMkBlk(b, bname, xaAirBlkParams(blk), nth(0, ir), nterm, xaAirBlkAttrs(blk))) }; return edits }()
 		br := xaAirOptGvnBranch(nterm, av, ntests)
 		return xaAirOptGvnRpoOpt(
 			alTail(rpo),
@@ -10621,7 +11108,7 @@ func xaAirOptJtFindCands(blocks any, b any, nb any, predM any, rpoNum any, hi an
 		cand := func() any {
 			if (pairp(ps) &&
 				pairp(alTail(ps)) &&
-				(!(alTruthy(xaAirOptHHasBackedgeP(ps, alGet(rpoNum, b), rpoNum))))) {
+				(!(alTruthy(xaAirOptHHasBackedgeP(ps, xaAirOptRnGet(rpoNum, b), rpoNum))))) {
 				return xaAirOptJtCand(blk, lim)
 			} else {
 				return nil
@@ -11460,7 +11947,7 @@ func xaAirOptJtMinRpo(decs any, rpoNum any, m int64) any {
 	if (decs == nil) {
 		return m
 	} else {
-		r := alGet(rpoNum, nth(1, alHead(decs)))
+		r := xaAirOptRnGet(rpoNum, nth(1, alHead(decs)))
 		return xaAirOptJtMinRpo(
 			alTail(decs),
 			rpoNum,
@@ -11506,7 +11993,7 @@ func xaAirOptJtIsect(a int64, b int64, idom any, rpoNum any, fuel int64) int64 {
 		return -1
 	} else if (a == b) {
 		return a
-	} else if (alGet(rpoNum, a) > alGet(rpoNum, b)) {
+	} else if (xaAirOptRnGet(rpoNum, a) > xaAirOptRnGet(rpoNum, b)) {
 		pa := alGet(idom, a)
 		if ((pa == nil) || (pa == a)) {
 			return -1
@@ -11572,7 +12059,7 @@ func xaAirOptJtIdomPass(rpo any, predM any, idom any, rpoNum any, fuel int64, ch
 
 // Computes immediate dominators over GVN's RPO and predecessor map, or nil if not stable within a few passes.
 func xaAirOptJtIdom(rpo any, predM any, rpoNum any, idom any, rem int64) any {
-	r := xaAirOptJtIdomPass(rpo, predM, idom, rpoNum, alWrap((alLen(rpoNum) + 2)), nil)
+	r := xaAirOptJtIdomPass(rpo, predM, idom, rpoNum, alWrap((xaAirOptRnCount(rpoNum) + 2)), nil)
 	if (alTail(r) == nil) {
 		return alHead(r)
 	} else if (rem <= 1) {
@@ -12641,7 +13128,7 @@ func xaAirOptLScParamsLoop(bparams any, j any, edges any, bpSet any, bRpo any, r
 		rootOp := func() any { if ((!(rep == nil)) && (!(alHas(bpSet, rep)))) { return xaAirOptSubstResolve([]any{alSym("var"), rep}, subst, 0) }; return nil }()
 		rootNm := func() any { if (pairp(rootOp) && alEq(alHead(rootOp), alSym("var"))) { return alHead(alTail(rootOp)) }; return nil }()
 		ve := func() any { if ((!(rootNm == nil)) && (!(alHas(bpSet, rootNm)))) { return alGet(valtbl, rootNm) }; return nil }()
-		defRpo := func() any { if (ve == nil) { return nil }; return alGet(rpoNum, nth(3, ve)) }()
+		defRpo := func() any { if (ve == nil) { return nil }; return xaAirOptRnGet(rpoNum, nth(3, ve)) }()
 		ok := alAnd(
 			(!(ve == nil)),
 			func() any {
@@ -12755,7 +13242,7 @@ func xaAirOptLScFindElim(rpo any, blocks any, origBlocks any, inEdgesM any, abno
 					0,
 					edges,
 					bpSet,
-					alGet(rpoNum, b),
+					xaAirOptRnGet(rpoNum, b),
 					rpoNum,
 					valtbl,
 					origBlocks,
@@ -13084,7 +13571,7 @@ func xaAirOptLScMergeRpo(rpo any, blocks any, blksM any, blkidx any, inCntM any,
 func xaAirOptLScCompactLoop(blocks any, b any, nb any, rpoNum any, blksM any, mergedM any, absorbed any, nextId any, acc any, blkidx any, idMap any) any {
 	if (b >= nb) {
 		return []any{xaAirListToVec(reverse(acc)), blkidx, idMap}
-	} else if (((b == 0) || alHas(rpoNum, b)) && (!(alHas(absorbed, b)))) {
+	} else if (((b == 0) || alTruthy(xaAirOptRnHas(rpoNum, b))) && (!(alHas(absorbed, b)))) {
 		mb := alGet(mergedM, b)
 		blk0 := func() any { if (!(mb == nil)) { return mb }; return xaAirOptLScBlkAt(b, blocks, blksM) }()
 		bname := xaAirBlkName(blk0)
@@ -13113,7 +13600,7 @@ func xaAirOptLScCompactLoop(blocks any, b any, nb any, rpoNum any, blksM any, me
 			alWrap((nextId + 1)),
 			alCons(nblk, acc),
 			alPut(blkidx, bname, nextId),
-			alPut(idMap, b, nextId),
+			func() any { if (idMap == nil) { return nil }; return alPut(idMap, b, nextId) }(),
 		)
 	} else {
 		return xaAirOptLScCompactLoop(
@@ -13190,7 +13677,7 @@ func xaAirOptLSimpCfgCore(blocks any, origBlocks any, blkidx any, valtbl any, rr
 		)
 		mergedM := alHead(mr)
 		absorbed := alTail(mr)
-		hasUnreach := (alLen(rpoNum) < nb)
+		hasUnreach := (xaAirOptRnCount(rpoNum) < nb)
 		if ((alLen(dropM) == 0) && (alLen(mergedM) == 0) && (!alTruthy(hasUnreach))) {
 			return []any{blocks, blkidx, nil, rr}
 		} else {
@@ -13205,13 +13692,13 @@ func xaAirOptLSimpCfgCore(blocks any, origBlocks any, blkidx any, valtbl any, rr
 				0,
 				nil,
 				map[any]any{},
-				map[any]any{},
+				xaAirOptIdmInit(nb),
 			)
 			nblks := nth(0, cp)
 			nblkidx := nth(1, cp)
-			idMap := nth(2, cp)
+			idMap := xaAirOptIdmTable(nb, rpoNum, absorbed, nth(2, cp))
 			nrpo := xaAirOptRemapRpo(rpo, idMap, nil)
-			nrpoNum := xaAirOptBuildRpoNum(nrpo, 0, map[any]any{})
+			nrpoNum := xaAirOptRpoRank(nrpo, alLen(nblks))
 			return []any{nblks, nblkidx, true, alCons(nrpo, nrpoNum)}
 		}
 	}
@@ -14288,7 +14775,7 @@ func xaAirOptLFn(fn0 any) any {
 		alTruthy(alTail(fd)) ||
 		alTruthy(nth(2, pr)) ||
 		alTruthy(alTail(dr))) {
-		return xaAirOptRebuildFn(fn, alHead(cr))
+		return xaAirOptRebuildFnBi(fn, alHead(cr), nth(1, pr))
 	} else if alTruthy(alTail(cr)) {
 		return xaAirMkFn(
 			xaAirFnName(fn),

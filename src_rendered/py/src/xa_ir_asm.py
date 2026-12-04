@@ -5866,9 +5866,11 @@ def xa_stream_resolve_ref(el, rem, tbl, out):
     pk = xa_pk_u32(rel)
     return xa_stream_resolve_loop(rem, tbl, cons(pk, out))
 
-# Worker resolving one `(el . tbl)` chunk-relocation task in parallel.
+# Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
+# `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
 def xa_stream_resolve_chunk_task(task):
-    return xa_stream_resolve_chunk(head(task), tail(task))
+    el = head(task)
+    return xa_stream_resolve_rels(al_at(el, 2), al_wrap((al_at(el, 1) - 1)), al_at(el, 3), tail(task), None)
 
 # Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
 def xa_stream_collect_vec_tasks(revacc, tbl, cnt, acc):
@@ -5888,7 +5890,8 @@ def xa_stream_tasks_to_vec(xs):
     else:
         return vec(*xs)
 
-# Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs.
+# Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
+# patching scalar rel32 refs.
 def xa_stream_resolve_par_loop(revacc, tbl, res_vec, vidx, out):
     if (revacc is None):
         return out
@@ -5902,7 +5905,7 @@ def xa_stream_resolve_par_loop(revacc, tbl, res_vec, vidx, out):
             pk = xa_pk_u32(rel)
             return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, vidx, cons(pk, out))
         elif vecp(el):
-            return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, al_wrap((vidx + 1)), cons(al_at(res_vec, vidx), out))
+            return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, al_wrap((vidx + 1)), cons([al_at(el, 0), al_at(res_vec, vidx)], out))
         else:
             return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, vidx, cons(el, out))
 

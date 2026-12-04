@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 48 fns, 0 structs | 0 effectful]
 
 /// Return the byte size of the 16-byte-aligned AArch64 saved context frame (160 bytes).
 pub fn xa_acr_a64_frame_bytes() -> Val {
@@ -389,53 +389,36 @@ fn xa_acr_a64_desc_release_ir() -> Val {
     ]
 }
 
+/// Prepend the exact number of zero pairs for one region, with no clear-loop overhead.
+// local
+fn xa_acr_a64_clear_pairs(reg: Val, n: Val, tail_2: Val) -> Val {
+    if (n == 0) {
+        tail_2
+    } else {
+        xa_acr_a64_clear_pairs(reg, (n - 1), cons(vec![sym("stp-off"), 31, 31, reg, (2 * (n - 1))], tail_2))
+    }
+}
+
 /// Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 // local
 fn xa_acr_a64_clear_ir() -> Val {
-    vec![
-        vec![sym("lbl"), "rt_acr_clear_desc"],
-        vec![sym("movz"), 1, 14, 0],
-        vec![sym("lbl"), "rt_acr_clear_desc.loop"],
-        vec![sym("stp-off"), 31, 31, 0, 0],
-        vec![sym("add-i"), 0, 0, 16],
-        vec![sym("subs-i"), 1, 1, 1],
-        vec![sym("bcond"), "ne", "rt_acr_clear_desc.loop"],
-        vec![sym("ret")],
-        vec![sym("lbl"), "rt_acr_clear_tc"],
-        vec![sym("mov-rr"), 9, 0],
-        vec![sym("movz"), 1, 32, 0],
-        vec![sym("lbl"), "rt_acr_clear_tc.fixed"],
-        vec![sym("stp-off"), 31, 31, 0, 0],
-        vec![sym("add-i"), 0, 0, 16],
-        vec![sym("subs-i"), 1, 1, 1],
-        vec![sym("bcond"), "ne", "rt_acr_clear_tc.fixed"],
-        vec![sym("add-i12"), 0, 9, 15],
-        vec![sym("add-i"), 0, 0, 1952],
-        vec![sym("stp-off"), 31, 31, 0, 0],
-        vec![sym("stp-off"), 31, 31, 0, 2],
-        vec![sym("add-i12"), 0, 9, 15],
-        vec![sym("add-i"), 0, 0, 4032],
-        vec![sym("stp-off"), 31, 31, 0, 0],
-        vec![sym("stp-off"), 31, 31, 0, 2],
-        vec![sym("stp-off"), 31, 31, 0, 4],
-        vec![sym("stp-off"), 31, 31, 0, 6],
-        vec![sym("add-i12"), 0, 9, 17],
-        vec![sym("movz"), 1, 10, 0],
-        vec![sym("lbl"), "rt_acr_clear_tc.cache"],
-        vec![sym("stp-off"), 31, 31, 0, 0],
-        vec![sym("add-i"), 0, 0, 16],
-        vec![sym("subs-i"), 1, 1, 1],
-        vec![sym("bcond"), "ne", "rt_acr_clear_tc.cache"],
-        vec![sym("str-x"), 31, 0, 0],
-        vec![sym("add-i12"), 0, 9, 30],
-        vec![sym("movz"), 1, 7, 0],
-        vec![sym("lbl"), "rt_acr_clear_tc.acr"],
-        vec![sym("stp-off"), 31, 31, 0, 0],
-        vec![sym("add-i"), 0, 0, 16],
-        vec![sym("subs-i"), 1, 1, 1],
-        vec![sym("bcond"), "ne", "rt_acr_clear_tc.acr"],
-        vec![sym("ret")]
-    ]
+    let __th_1 = vec![vec![sym("ret")]];
+    let __th_2 = xa_acr_a64_clear_pairs(1, 7, __th_1);
+    let __th_3 = cons(vec![sym("add-i12"), 1, 0, 30], __th_2);
+    let __th_4 = cons(vec![sym("str-x"), 31, 1, 160], __th_3);
+    let __th_5 = xa_acr_a64_clear_pairs(1, 10, __th_4);
+    let __th_6 = cons(vec![sym("add-i12"), 1, 0, 17], __th_5);
+    let __th_7 = xa_acr_a64_clear_pairs(1, 4, __th_6);
+    let __th_8 = cons(vec![sym("add-i"), 1, 1, 4032], __th_7);
+    let __th_9 = cons(vec![sym("add-i12"), 1, 0, 15], __th_8);
+    let __th_10 = xa_acr_a64_clear_pairs(1, 2, __th_9);
+    let __th_11 = cons(vec![sym("add-i"), 1, 1, 1952], __th_10);
+    let __th_12 = cons(vec![sym("add-i12"), 1, 0, 15], __th_11);
+    let __th_13 = xa_acr_a64_clear_pairs(0, 32, __th_12);
+    let __th_14 = cons(vec![sym("lbl"), "rt_acr_clear_tc"], __th_13);
+    let __th_15 = cons(vec![sym("ret")], __th_14);
+    let __th_16 = xa_acr_a64_clear_pairs(0, 14, __th_15);
+    cons(vec![sym("lbl"), "rt_acr_clear_desc"], __th_16)
 }
 
 /// Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.

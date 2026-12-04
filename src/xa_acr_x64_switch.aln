@@ -78,22 +78,22 @@
   (reverse
     (xa-asm nil
       (label "rt_acr_ctx_switch")
-      ;; Validate and save on the outgoing stack before changing GS.
+      ;; Reject null pointers before publishing the outgoing frame. Match the
+      ;; AArch64 contract: the output slot and TC are both qword aligned.
       (test-rr 7 7)
       (jcc "e" "rt_acr_ctx_switch.fail")
-      (test-ri 7 7)
-      (jcc "ne" "rt_acr_ctx_switch.fail")
-      (test-rr 6 6)
-      (jcc "e" "rt_acr_ctx_switch.fail")
-      (mov-rr 0 6)
-      (and-ri 0 15)
-      (cmp-ri 0 8)
-      (jcc "ne" "rt_acr_ctx_switch.fail")
       (test-rr 2 2)
       (jcc "e" "rt_acr_ctx_switch.fail")
-      (mov-rr 0 4)
-      (and-ri 0 15)
-      (cmp-ri 0 8)
+      (mov-rr 0 7)
+      (or-rr 0 2)
+      (test-ri 0 7)
+      (jcc "ne" "rt_acr_ctx_switch.fail")
+      ;; Subtract 8 before ORing so either wrong stack alignment sets a low
+      ;; bit. This also rejects a null incoming stack (0 is not 8 mod 16).
+      (lea-rm 0 6 -8)
+      (lea-rm 8 4 -8)
+      (or-rr 0 8)
+      (test-ri 0 15)
       (jcc "ne" "rt_acr_ctx_switch.fail")
 
       ;; Six pushes preserve SysV entry alignment and save Alien heap/root state.
