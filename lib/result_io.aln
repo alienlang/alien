@@ -1,6 +1,6 @@
 ;;; lib/result_io.aln -- Effectful Result wrappers (!try / !fs / !exec)
 ;;; Separated from lib/result.aln so pure callers of (import result) work under --caps none.
-;;; try-result is a first-class effect-polymorphic function `(!try !e)` requiring no !dyn. The !fs/!exec
+;;; Direct calls to effect-polymorphic try-result (`!try !e`) require no !dyn. The !fs/!exec
 ;;; wrappers stay macros so (import result_io) works under `--caps try` without pulling unused !fs/!exec
 ;;; capabilities into callers, while typed bindings and typed thunks preserve static checks.
 ;;; Usage:

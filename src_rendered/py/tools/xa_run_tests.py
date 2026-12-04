@@ -1431,7 +1431,7 @@ def xrt_ex_remote_jit(repo_root: str, need_cd: bool, script_path: str, work: str
                 xrt_combine_output(base_err, al_at(r3, 2))
             ]
 
-# Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
+# Compile and run the loopback exchange in both a native binary and two evaluator processes.
 # !caps: (!fs-ro !exec)
 def xrt_ex_tcp_actors(repo_root: str, need_cd: bool, script_path: str, work: str) -> XrtCmdRes:
     bin = sh.path_join(work, "ex_tcp_actors")
@@ -1440,12 +1440,31 @@ def xrt_ex_tcp_actors(repo_root: str, need_cd: bool, script_path: str, work: str
     if (not al_num_eq(al_at(r1, 0), 0)):
         return r1
     else:
-        r2 = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh.rand_hex(24))], [bin, "--call", "demo"])
-        return [
-            al_at(r2, 0),
-            xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
-            xrt_combine_output(al_at(r1, 2), al_at(r2, 2))
-        ]
+        env = cons(cons("ALIEN_NODE_BIND", "127.0.0.1"), cons(cons("ALIEN_NODE_COOKIE", sh.rand_hex(24)), env0))
+        r2 = xrt_exec_in_repo(repo_root, need_cd, env, [bin, "--call", "demo"])
+        if (not al_num_eq(al_at(r2, 0), 0)):
+            return r2
+        else:
+            r3 = xrt_exec_in_repo(repo_root, need_cd, env, [
+                "build/alien-eval",
+                "--eval-file",
+                "examples/tcp_actors.aln",
+                "--call",
+                "demo-with-server",
+                "--args",
+                "((\"build/alien-eval\" \"--eval-file\" \"examples/tcp_actors.aln\"))"
+            ])
+            want = "(tcp-actors-ok 2000000000000000000000000000000 4)"
+            if (not al_num_eq(al_at(r3, 0), 0)):
+                return r3
+            elif (not (al_equal(s.rstrip_nl(al_at(r2, 1)), want) and al_equal(s.rstrip_nl(al_at(r3, 1)), want))):
+                return [
+                    1,
+                    xrt_combine_output(al_at(r2, 1), al_at(r3, 1)),
+                    "TCP actor exchange returned an unexpected result"
+                ]
+            else:
+                return [0, xrt_combine_output(al_at(r1, 1), al_at(r2, 1)), xrt_combine_output(al_at(r1, 2), al_at(r2, 2))]
 
 # Construct a tagged job spec vector #(kind label log-save payload).
 def xrt_mk_job(kind: str, label: str, log_save: str, payload) -> XrtJob:

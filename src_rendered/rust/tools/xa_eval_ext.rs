@@ -2893,8 +2893,7 @@ pub fn xae_match_pat(pat: Val, val: Val, lenv: Val, genv: Val) -> Val {
                 } else if (vecp(val) &&
                     (!al_truthy(xae_raw_struct_p(val))) &&
                     (val.len() == 1) &&
-                    numberp(al_at(val, 0)) &&
-                    (al_at(val, 0) == vtag)) {
+                    al_eq(al_at(val, 0), vtag)) {
                     cons(true, lenv)
                 } else {
                     None
@@ -5826,11 +5825,7 @@ pub fn xae_data_fields_loop(vlow: Val, fields: Val, idx: Val, nf: Val, vtag: Val
             vec![
                 sym("and"),
                 vec![sym("__xae_b_fx="), vec![sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1))],
-                vec![
-                    sym("and"),
-                    vec![sym("__xae_b_numberp"), vec![sym("__xae_b_vec-ref"), sym("v"), 0]],
-                    vec![sym("__xae_b_fx="), vec![sym("__xae_b_vec-ref"), sym("v"), 0], vtag]
-                ]
+                vec![sym("__xae_b_eq"), vec![sym("__xae_b_vec-ref"), sym("v"), 0], vtag]
             ]
         ];
         let body = vec![
@@ -5921,11 +5916,7 @@ pub fn xae_data_commit_loop(vspecs: Val, base_tag: Val, k: Val, genv: Val, ariti
                 vec![
                     sym("and"),
                     vec![sym("__xae_b_fx="), vec![sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1))],
-                    vec![
-                        sym("and"),
-                        vec![sym("__xae_b_numberp"), vec![sym("__xae_b_vec-ref"), sym("v"), 0]],
-                        vec![sym("__xae_b_fx="), vec![sym("__xae_b_vec-ref"), sym("v"), 0], vtag]
-                    ]
+                    vec![sym("__xae_b_eq"), vec![sym("__xae_b_vec-ref"), sym("v"), 0], vtag]
                 ]
             ]
         ], None, g2, vpredsym.to_string()), g2);
@@ -5980,21 +5971,29 @@ pub fn xae_eval_data(args: Val, genv: Val) -> Val {
                                 sym("and"),
                                 vec![sym("__xae_b_fx>="), vec![sym("__xae_b_vec-len"), sym("v")], 1],
                                 vec![
-                                    sym("and"),
-                                    vec![sym("__xae_b_numberp"), vec![sym("__xae_b_vec-ref"), sym("v"), 0]],
+                                    sym("let"),
+                                    vec![vec![sym("tg"), vec![sym("__xae_b_vec-ref"), sym("v"), 0]]],
                                     vec![
-                                        sym("let"),
-                                        vec![vec![sym("idx"), vec![sym("__xae_b_fx-"), vec![sym("__xae_b_vec-ref"), sym("v"), 0], base_tag]]],
+                                        sym("and"),
+                                        vec![sym("__xae_b_numberp"), sym("tg")],
                                         vec![
                                             sym("and"),
-                                            vec![sym("__xae_b_fx>="), sym("idx"), 0],
+                                            vec![sym("__xae_b_>="), sym("tg"), base_tag],
                                             vec![
                                                 sym("and"),
-                                                vec![sym("__xae_b_fx<"), sym("idx"), nv],
+                                                vec![sym("__xae_b_<"), sym("tg"), al_wrap((base_tag + nv))],
                                                 vec![
                                                     sym("__xae_b_fx="),
                                                     vec![sym("__xae_b_vec-len"), sym("v")],
-                                                    vec![sym("__xae_b_fx+"), vec![sym("__xae_b_vec-ref"), vec![sym("quote"), avec], sym("idx")], 1]
+                                                    vec![
+                                                        sym("__xae_b_fx+"),
+                                                        vec![
+                                                            sym("__xae_b_vec-ref"),
+                                                            vec![sym("quote"), avec],
+                                                            vec![sym("__xae_b_fx-"), sym("tg"), base_tag]
+                                                        ],
+                                                        1
+                                                    ]
                                                 ]
                                             ]
                                         ]
@@ -6885,7 +6884,7 @@ pub fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> V
         xae_raise("Module error: import must be at top level")
     } else if __xar_case_k == sym("__xa_vec_lit") {
         (apply(vec, args), genv)
-    } else if __xar_case_k == sym("__xae_b_vec") || __xar_case_k == sym("__xae_b_vecp") || __xar_case_k == sym("__xae_b_vec-len") || __xar_case_k == sym("__xae_b_vec-ref") || __xar_case_k == sym("__xae_b_vec-set") || __xar_case_k == sym("__xae_b_eq") || __xar_case_k == sym("__xae_b_fx=") || __xar_case_k == sym("__xae_b_fx>=") || __xar_case_k == sym("__xae_b_fx<") || __xar_case_k == sym("__xae_b_fx-") || __xar_case_k == sym("__xae_b_fx+") || __xar_case_k == sym("__xae_b_numberp") {
+    } else if __xar_case_k == sym("__xae_b_vec") || __xar_case_k == sym("__xae_b_vecp") || __xar_case_k == sym("__xae_b_vec-len") || __xar_case_k == sym("__xae_b_vec-ref") || __xar_case_k == sym("__xae_b_vec-set") || __xar_case_k == sym("__xae_b_eq") || __xar_case_k == sym("__xae_b_fx=") || __xar_case_k == sym("__xae_b_fx>=") || __xar_case_k == sym("__xae_b_fx<") || __xar_case_k == sym("__xae_b_fx-") || __xar_case_k == sym("__xae_b_fx+") || __xar_case_k == sym("__xae_b_>=") || __xar_case_k == sym("__xae_b_<") || __xar_case_k == sym("__xae_b_numberp") {
         let (arg_vals, ng1) = xae_eval_args_d(args, lenv, genv, d);
         let s = hd.to_string();
         xae_dispatch_builtin_d(string_to_symbol((&s[8..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), arg_vals, ng1, d)

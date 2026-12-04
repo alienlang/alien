@@ -1748,7 +1748,7 @@ func xrtExRemoteJit(repoRoot string, needCd bool, scriptPath string, work string
 	}
 }
 
-// Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
+// Compile and run the loopback exchange in both a native binary and two evaluator processes.
 // !caps: (!fs-ro !exec)
 func xrtExTcpActors(repoRoot string, needCd bool, scriptPath string, work string) XrtCmdRes {
 	bin := sh.pathJoin(work, "ex_tcp_actors")
@@ -1762,16 +1762,37 @@ func xrtExTcpActors(repoRoot string, needCd bool, scriptPath string, work string
 	if (!(alAt(r1, 0) == 0)) {
 		return r1
 	} else {
-		r2 := xrtExecInRepo(
-			repoRoot,
-			needCd,
-			[]any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))},
-			[]any{bin, "--call", "demo"},
-		)
-		return []any{
-			alAt(r2, 0),
-			xrtCombineOutput(alAt(r1, 1), alAt(r2, 1)),
-			xrtCombineOutput(alAt(r1, 2), alAt(r2, 2)),
+		env := alCons(alCons("ALIEN_NODE_BIND", "127.0.0.1"), alCons(alCons("ALIEN_NODE_COOKIE", sh.randHex(24)), env0))
+		r2 := xrtExecInRepo(repoRoot, needCd, env, []any{bin, "--call", "demo"})
+		if (!(alAt(r2, 0) == 0)) {
+			return r2
+		} else {
+			r3 := xrtExecInRepo(
+				repoRoot,
+				needCd,
+				env,
+				[]any{
+					"build/alien-eval",
+					"--eval-file",
+					"examples/tcp_actors.aln",
+					"--call",
+					"demo-with-server",
+					"--args",
+					"((\"build/alien-eval\" \"--eval-file\" \"examples/tcp_actors.aln\"))",
+				},
+			)
+			want := "(tcp-actors-ok 2000000000000000000000000000000 4)"
+			if (!(alAt(r3, 0) == 0)) {
+				return r3
+			} else if (!(alEqual(s.rstripNl(alAt(r2, 1)), want) && alEqual(s.rstripNl(alAt(r3, 1)), want))) {
+				return []any{
+					1,
+					xrtCombineOutput(alAt(r2, 1), alAt(r3, 1)),
+					"TCP actor exchange returned an unexpected result",
+				}
+			} else {
+				return []any{0, xrtCombineOutput(alAt(r1, 1), alAt(r2, 1)), xrtCombineOutput(alAt(r1, 2), alAt(r2, 2))}
+			}
 		}
 	}
 }

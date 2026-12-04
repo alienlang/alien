@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 23 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 23 fns, 0 structs | 16 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10,27 +10,36 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 pub mod acr_supervisor {
     // export: link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts
 
+    /// Running supervised child record carrying live pid, child id, entry function, and argument list.
+    pub type ChildEntry<E> = (Pid, E, E, E);
+
+    /// Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices.
+    pub type ChildSummaryItem<E> = (E, Vec<Pid>);
+
+    /// Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries).
+    pub type ChildSplit<E> = (Vec<ChildEntry<E>>, ChildEntry<E>, Vec<ChildEntry<E>>);
+
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_link) p).
     /// Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
-    // !caps: (!actors)
-    fn __acr_rt_link(p: Pid) -> Val {
+    // !caps: !actors
+    fn __acr_rt_link(p: Pid) -> bool {
         let _s = self_();
         al_eq(p, _s)
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_unlink) p).
     // local
-    // !caps: (!actors)
-    fn __acr_rt_unlink(p: Pid) -> Val {
+    // !caps: !actors
+    fn __acr_rt_unlink(p: Pid) -> bool {
         let _s = self_();
         al_eq(p, _s)
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_trap_exit) flag).
     // local
-    // !caps: (!actors)
-    fn __acr_rt_trap_exit(flag: Val) -> Val {
+    // !caps: !actors
+    fn __acr_rt_trap_exit(flag: bool) -> bool {
         let _s = self_();
         if al_truthy(flag) {
             true
@@ -41,8 +50,8 @@ pub mod acr_supervisor {
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_exit_signal) p reason).
     // local
-    // !caps: (!actors)
-    fn __acr_rt_exit_signal(p: Pid, reason: Val) -> Val {
+    // !caps: !actors
+    fn __acr_rt_exit_signal<A>(p: Pid, reason: A) -> bool {
         let _s = self_();
         if al_eq(p, _s) {
             (!reason.is_none())
@@ -52,33 +61,33 @@ pub mod acr_supervisor {
     }
 
     /// Establish a bidirectional supervision link between the current actor and target pid p.
-    // !caps: (!actors)
-    pub fn link(p: Pid) -> Val {
+    // !caps: !actors
+    pub fn link(p: Pid) -> bool {
         __acr_rt_link(p)
     }
 
     /// Remove a bidirectional supervision link between the current actor and target pid p.
-    // !caps: (!actors)
-    pub fn unlink(p: Pid) -> Val {
+    // !caps: !actors
+    pub fn unlink(p: Pid) -> bool {
         __acr_rt_unlink(p)
     }
 
     /// Enable or disable exit trapping on the current actor, returning the previous boolean state.
-    // !caps: (!actors)
-    pub fn trap_exit(flag: Val) -> Val {
+    // !caps: !actors
+    pub fn trap_exit(flag: bool) -> bool {
         __acr_rt_trap_exit(flag)
     }
 
     /// Send an supervision exit signal with reason to target pid p.
-    // !caps: (!actors)
-    pub fn exit_actor(p: Pid, reason: Val) -> Val {
+    // !caps: !actors
+    pub fn exit_actor<A>(p: Pid, reason: A) -> bool {
         __acr_rt_exit_signal(p, reason)
     }
 
     /// Gate the child until its link is installed, even if its body exits immediately.
     // local
     // !caps: (!actors !dyn)
-    fn sup_spawn_child(fn_: Val, args: Val) -> Pid {
+    fn sup_spawn_child<F, A>(fn_: F, args: A) -> Pid {
         let p = spawn(
             (|| {
                 recv();
@@ -91,39 +100,60 @@ pub mod acr_supervisor {
         p
     }
 
-    /// Spawn and link every child spec (list id fn args), returning list of (list pid id fn args).
+    /// Spawn and link every child spec (list id fn args), returning list of ChildEntry tuples.
     // local
     // !caps: (!actors !dyn)
-    fn sup_spawn_all(specs: Val, acc: Val) -> Val {
+    fn sup_spawn_all<E>(specs: Vec<E>, acc: Vec<ChildEntry<E>>) -> Vec<ChildEntry<E>> {
         if specs.is_none() {
             reverse(acc)
         } else {
-            let sp = head(specs);
-            let cid = nth(0, sp);
-            let cfn = nth(1, sp);
-            let cargs = nth(2, sp);
+            let sp0 = head(specs);
+            if (!pairp(sp0)) {
+                panic!("{}", "supervisor: child spec must be (list id fn args)");
+            } else {
+                let sp = nth(0, vec![sp0, sym("spec")]);
+                let cid = nth(0, sp);
+                let cfn = nth(1, sp);
+                let cargs = nth(2, sp);
+                let cpid = sup_spawn_child(cfn, cargs);
+                sup_spawn_all(tail(specs), cons(vec![cpid, cid, cfn, cargs], acc))
+            }
+        }
+    }
+
+    /// Respawn and link every child from existing ChildEntry tuples, preserving spec order.
+    // local
+    // !caps: (!actors !dyn)
+    fn sup_respawn_all<E>(entries: Vec<ChildEntry<E>>, acc: Vec<ChildEntry<E>>) -> Vec<ChildEntry<E>> {
+        if entries.is_none() {
+            reverse(acc)
+        } else {
+            let ent = head(entries);
+            let cid = al_at(ent, 1);
+            let cfn = al_at(ent, 2);
+            let cargs = al_at(ent, 3);
             let cpid = sup_spawn_child(cfn, cargs);
-            sup_spawn_all(tail(specs), cons(vec![cpid, cid, cfn, cargs], acc))
+            sup_respawn_all(tail(entries), cons(vec![cpid, cid, cfn, cargs], acc))
         }
     }
 
     /// Collect (list id pid) pairs for all currently supervised children.
     // local
-    fn sup_child_summary(children: Val, acc: Val) -> Val {
+    fn sup_child_summary<E>(children: Vec<ChildEntry<E>>, acc: Vec<ChildSummaryItem<E>>) -> Vec<ChildSummaryItem<E>> {
         if children.is_none() {
             reverse(acc)
         } else {
-            let e = head(children);
-            sup_child_summary(tail(children), cons(vec![nth(1, e), nth(0, e)], acc))
+            let ent = head(children);
+            sup_child_summary(tail(children), cons(cons(al_at(ent, 1), cons(al_at(ent, 0), None)), acc))
         }
     }
 
-    /// Look up a child entry (list pid id fn args) by pid, or return nil.
+    /// Look up a child entry by pid, or return nil.
     // local
-    fn sup_find_child(children: Val, target_pid: Val) -> Val {
+    fn sup_find_child<E>(children: Vec<ChildEntry<E>>, target_pid: Pid) -> Option<ChildEntry<E>> {
         if children.is_none() {
             None
-        } else if (nth(0, head(children)) == target_pid) {
+        } else if (al_at(head(children), 0) == target_pid) {
             head(children)
         } else {
             sup_find_child(tail(children), target_pid)
@@ -132,65 +162,54 @@ pub mod acr_supervisor {
 
     /// Remove the child entry matching dead-pid from children.
     // local
-    fn sup_remove_child(children: Val, dead_pid: Val, acc: Val) -> Val {
+    fn sup_remove_child<E>(children: Vec<ChildEntry<E>>, dead_pid: Pid, acc: Vec<ChildEntry<E>>) -> Vec<ChildEntry<E>> {
         if children.is_none() {
             reverse(acc)
         } else {
-            let e = head(children);
-            if (nth(0, e) == dead_pid) {
+            let ent = head(children);
+            if (al_at(ent, 0) == dead_pid) {
                 sup_remove_child(tail(children), dead_pid, acc)
             } else {
-                sup_remove_child(tail(children), dead_pid, cons(e, acc))
+                sup_remove_child(tail(children), dead_pid, cons(ent, acc))
             }
         }
     }
 
     /// Replace the pid of the child entry matching dead-pid with new-pid.
     // local
-    fn sup_replace_child(children: Val, dead_pid: Val, new_pid: Val, acc: Val) -> Val {
+    fn sup_replace_child<E>(children: Vec<ChildEntry<E>>, dead_pid: Pid, new_pid: Pid, acc: Vec<ChildEntry<E>>) -> Vec<ChildEntry<E>> {
         if children.is_none() {
             reverse(acc)
         } else {
-            let e = head(children);
-            if (nth(0, e) == dead_pid) {
-                sup_replace_child(tail(children), dead_pid, new_pid, cons(vec![new_pid, nth(1, e), nth(2, e), nth(3, e)], acc))
+            let ent = head(children);
+            if (al_at(ent, 0) == dead_pid) {
+                sup_replace_child(tail(children), dead_pid, new_pid, cons(vec![new_pid, al_at(ent, 1), al_at(ent, 2), al_at(ent, 3)], acc))
             } else {
-                sup_replace_child(tail(children), dead_pid, new_pid, cons(e, acc))
+                sup_replace_child(tail(children), dead_pid, new_pid, cons(ent, acc))
             }
         }
     }
 
     /// Unlink and forcefully terminate all remaining supervised children.
     // local
-    // !caps: (!actors)
-    fn sup_kill_all(children: Val) -> Val {
+    // !caps: !actors
+    fn sup_kill_all<E>(children: Vec<ChildEntry<E>>) -> bool {
         if children.is_none() {
             true
         } else {
-            let cpid = nth(0, head(children));
+            let cpid = al_at(head(children), 0);
             unlink(cpid);
             exit_actor(cpid, sym("kill"));
             sup_kill_all(tail(children))
         }
     }
 
-    /// Convert a list of running child entries (list pid id fn args) back into child specs (list id fn args).
+    /// Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
     // local
-    fn sup_entries_to_specs(children: Val, acc: Val) -> Val {
-        if children.is_none() {
-            reverse(acc)
-        } else {
-            let e = head(children);
-            sup_entries_to_specs(tail(children), cons(vec![nth(1, e), nth(2, e), nth(3, e)], acc))
-        }
-    }
-
-    /// Split children around target-pid into (list prefix entry suffix) preserving spec order, or nil if absent.
-    // local
-    fn sup_split_at(children: Val, target_pid: Val, prefix_rev: Val) -> Val {
+    fn sup_split_at<E>(children: Vec<ChildEntry<E>>, target_pid: Pid, prefix_rev: Vec<ChildEntry<E>>) -> Option<ChildSplit<E>> {
         if children.is_none() {
             None
-        } else if (nth(0, head(children)) == target_pid) {
+        } else if (al_at(head(children), 0) == target_pid) {
             vec![reverse(prefix_rev), head(children), tail(children)]
         } else {
             sup_split_at(tail(children), target_pid, cons(head(children), prefix_rev))
@@ -199,7 +218,7 @@ pub mod acr_supervisor {
 
     /// Prune restart timestamps strictly older than cutoff (now - window_ns).
     // local
-    fn sup_prune_ts(ts_list: Val, cutoff: Val, acc: Val) -> Val {
+    fn sup_prune_ts(ts_list: Vec<i64>, cutoff: i64, acc: Vec<i64>) -> Vec<i64> {
         if ts_list.is_none() {
             reverse(acc)
         } else {
@@ -214,7 +233,7 @@ pub mod acr_supervisor {
 
     /// Validate supervision restart strategy symbol, aborting on unsupported strategy names.
     // local
-    fn sup_check_strategy(strategy: Val) -> Val {
+    fn sup_check_strategy(strategy: Symbol) -> Symbol {
         if (al_eq(strategy, sym("one-for-one")) ||
             al_eq(strategy, sym("one-for-all")) ||
             al_eq(strategy, sym("rest-for-one"))) {
@@ -227,23 +246,28 @@ pub mod acr_supervisor {
     /// Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
     // local
     // !caps: (!io !actors !dyn)
-    fn sup_loop(parent: Pid, strategy: Val, children: Val, restart_ts: Val, max_restarts: i64, max_seconds: i64) -> Val {
+    fn sup_loop<E>(parent: Pid, strategy: Symbol, children: Vec<ChildEntry<E>>, restart_ts: Vec<i64>, max_restarts: i64, max_seconds: i64) -> Symbol {
         let msg = recv();
         if al_eq(msg, sym("stop")) {
             sup_kill_all(reverse(children));
             send(parent, vec![sym("sup-stopped"), self_()]);
             sym("stopped")
         } else if (pairp(msg) && al_eq(head(msg), sym("which-children")) && pairp(tail(msg))) {
-            send(nth(1, msg), vec![sym("children"), sup_child_summary(children, None)]);
+            {
+                let reply_to = nth(1, msg);
+                if al_truthy(pidp(reply_to)) {
+                    send(reply_to, vec![sym("children"), sup_child_summary(children, None)]);
+                }
+            }
             sup_loop(parent, strategy, children, restart_ts, max_restarts, max_seconds)
         } else if (pairp(msg) && al_eq(head(msg), sym("exit")) && pairp(tail(msg)) && pairp(tail(tail(msg)))) {
             let dead_pid = nth(1, msg);
             let reason = nth(2, msg);
-            let entry = sup_find_child(children, dead_pid);
-            if entry.is_none() {
+            let entry = (if al_truthy(pidp(dead_pid)) { sup_find_child(children, dead_pid) } else { None });
+            if (entry.is_none() || (!al_truthy(pidp(dead_pid)))) {
                 sup_loop(parent, strategy, children, restart_ts, max_restarts, max_seconds)
             } else if al_eq(reason, sym("normal")) {
-                send(parent, vec![sym("child-done"), nth(1, entry), dead_pid]);
+                send(parent, vec![sym("child-done"), al_at(entry, 1), dead_pid]);
                 sup_loop(parent, strategy, sup_remove_child(children, dead_pid, None), restart_ts, max_restarts, max_seconds)
             } else {
                 let now = sys_time_ns();
@@ -252,7 +276,7 @@ pub mod acr_supervisor {
                 let cutoff = (now - window_ns);
                 let recent = cons(now, sup_prune_ts(restart_ts, cutoff, None));
                 let recent_count = recent.len();
-                let cid = nth(1, entry);
+                let cid = al_at(entry, 1);
                 if (recent_count > max_restarts) {
                     sup_kill_all(reverse(sup_remove_child(children, dead_pid, None)));
                     send(parent, vec![sym("sup-max-restarts"), cid, dead_pid, al_wrap((recent_count - 1))]);
@@ -260,8 +284,7 @@ pub mod acr_supervisor {
                 } else if al_eq(strategy, sym("one-for-all")) {
                     let others = sup_remove_child(children, dead_pid, None);
                     let _kill = sup_kill_all(reverse(others));
-                    let all_specs = sup_entries_to_specs(children, None);
-                    let next_children = sup_spawn_all(all_specs, None);
+                    let next_children = sup_respawn_all(children, None);
                     send(
                         parent,
                         vec![
@@ -276,28 +299,31 @@ pub mod acr_supervisor {
                     sup_loop(parent, strategy, next_children, recent, max_restarts, max_seconds)
                 } else if al_eq(strategy, sym("rest-for-one")) {
                     let sp = sup_split_at(children, dead_pid, None);
-                    let prefix = nth(0, sp);
-                    let crashed = nth(1, sp);
-                    let suffix = nth(2, sp);
-                    let _kill = sup_kill_all(reverse(suffix));
-                    let rest_specs = sup_entries_to_specs(cons(crashed, suffix), None);
-                    let restarted = sup_spawn_all(rest_specs, None);
-                    let next_children = append(prefix, restarted);
-                    send(
-                        parent,
-                        vec![
-                            sym("children-restarted"),
-                            strategy,
-                            cid,
-                            dead_pid,
-                            sup_child_summary(next_children, None),
-                            recent_count
-                        ]
-                    );
-                    sup_loop(parent, strategy, next_children, recent, max_restarts, max_seconds)
+                    if sp.is_none() {
+                        sup_loop(parent, strategy, children, recent, max_restarts, max_seconds)
+                    } else {
+                        let prefix = al_at(sp, 0);
+                        let crashed = al_at(sp, 1);
+                        let suffix = al_at(sp, 2);
+                        let _kill = sup_kill_all(reverse(suffix));
+                        let restarted = sup_respawn_all(cons(crashed, suffix), None);
+                        let next_children = append(prefix, restarted);
+                        send(
+                            parent,
+                            vec![
+                                sym("children-restarted"),
+                                strategy,
+                                cid,
+                                dead_pid,
+                                sup_child_summary(next_children, None),
+                                recent_count
+                            ]
+                        );
+                        sup_loop(parent, strategy, next_children, recent, max_restarts, max_seconds)
+                    }
                 } else {
-                    let cfn = nth(2, entry);
-                    let cargs = nth(3, entry);
+                    let cfn = al_at(entry, 2);
+                    let cargs = al_at(entry, 3);
                     let new_pid = sup_spawn_child(cfn, cargs);
                     let next_children = sup_replace_child(children, dead_pid, new_pid, None);
                     send(parent, vec![sym("child-restarted"), cid, dead_pid, new_pid, recent_count]);
@@ -312,7 +338,7 @@ pub mod acr_supervisor {
     /// Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops.
     // local
     // !caps: (!io !actors !dyn)
-    fn sup_entry(parent: Pid, strategy: Val, child_specs: Val, max_restarts: i64, max_seconds: i64) -> Val {
+    fn sup_entry<E>(parent: Pid, strategy: Symbol, child_specs: Vec<E>, max_restarts: i64, max_seconds: i64) -> Symbol {
         trap_exit(true);
         let children = sup_spawn_all(child_specs, None);
         send(parent, vec![sym("sup-ready"), self_(), sup_child_summary(children, None)]);
@@ -322,7 +348,7 @@ pub mod acr_supervisor {
     /// Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
     /// child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
     // !caps: (!io !actors !dyn)
-    pub fn start_supervisor_opts(strategy: Val, child_specs: Val, max_restarts: i64, max_seconds: i64) -> Val {
+    pub fn start_supervisor_opts<E>(strategy: Symbol, child_specs: Vec<E>, max_restarts: i64, max_seconds: i64) -> Pid {
         let strat = sup_check_strategy(strategy);
         let parent = self_();
         spawn(
@@ -336,16 +362,19 @@ pub mod acr_supervisor {
     /// Start a supervisor actor with a default 60-second sliding restart-intensity window.
     /// Accepts (strategy specs max-restarts) or legacy (parent-pid specs max-restarts) as one-for-one.
     // !caps: (!io !actors !dyn)
-    pub fn start_supervisor(strategy_or_parent: Val, child_specs: Val, max_restarts: i64) -> Val {
+    pub fn start_supervisor<S, E>(strategy_or_parent: S, child_specs: Vec<E>, max_restarts: i64) -> Pid {
         if al_truthy(pidp(strategy_or_parent)) {
+            let parent: Pid = nth(0, vec![strategy_or_parent, sym("pid")]);
             spawn(
                 (|| {
-                    sup_entry(strategy_or_parent, sym("one-for-one"), child_specs, max_restarts, 60)
+                    sup_entry(parent, sym("one-for-one"), child_specs, max_restarts, 60)
                 }),
                 None
             )
+        } else if symbolp(strategy_or_parent) {
+            start_supervisor_opts(string_to_symbol(strategy_or_parent.to_string()), child_specs, max_restarts, 60)
         } else {
-            start_supervisor_opts(strategy_or_parent, child_specs, max_restarts, 60)
+            panic!("{}", concat("supervisor: expected strategy symbol or parent pid, got: ", strategy_or_parent.to_string()));
         }
     }
 

@@ -38,9 +38,16 @@
           encode-batch)
   (import exp.json :as json)
 
+  ;; Tagged parse result carrying a frame or protocol error object.
   (type FrameResult (pair bool (map str any)))
+
+  ;; Tagged payload check carrying a diagnostic only on failure.
   (type CheckResult (pair bool (? str)))
+
+  ;; Tagged single-frame encoding result carrying a wire string or diagnostic.
   (type EncodeResult (pair bool str))
+
+  ;; Tagged batch encoding result; a successful empty batch has no wire string.
   (type BatchEncodeResult (pair bool any))
 
   ;; ---------------------------------------------------------------------------

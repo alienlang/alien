@@ -2645,7 +2645,7 @@
   (let ((ent (get rng vid)))
     (if (null ent)
       (put rng vid (vec t h nil h))
-      (put rng vid (vec t h (vec-ref ent 2) (vec-ref ent 3))))))
+      (put rng vid (vec t h (vec-ref ent 2) (xa-air-ra-max2 h (vec-ref ent 3)))))))
 
 ;; Closes at `bs` the runs of the live-in vregs `a` that are not live out of the previous block (local runs emit a
 ;; segment; parameters are already closed); returns `(vec rng lout nloc)`, `nloc` counting the local runs closed.
@@ -4409,6 +4409,174 @@
       (xa-air-ra-build-scrub-plan (cdr ae-list) ivs loc-map target
         (cons (list ae-pos scrub-locs) acc)))))
 
+;; Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
+;; Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
+(def xa-air-ra-find-pos-blk-rest (ord blk-spans pos)
+  (if (null ord)
+    nil
+    (let ((sp (get blk-spans (car ord))))
+      (if (and (not (null sp)) (fx>= pos (car sp)) (fx< pos (cdr sp)))
+        ord
+        (xa-air-ra-find-pos-blk-rest (cdr ord) blk-spans pos)))))
+
+;; Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`.
+(def xa-air-ra-ae-mark-uses (opnds pend live)
+  (if (null opnds)
+    (vec pend live)
+    (let ((v (xa-air-ra-opnd-vid (car opnds))))
+      (if (has pend v)
+        (xa-air-ra-ae-mark-uses (cdr opnds) (del pend v) (put live v t))
+        (xa-air-ra-ae-mark-uses (cdr opnds) pend live)))))
+
+;; Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path.
+(def xa-air-ra-ae-kill-vids (vids pend)
+  (cond
+    ((null vids) pend)
+    ((has pend (car vids)) (xa-air-ra-ae-kill-vids (cdr vids) (del pend (car vids))))
+    (t (xa-air-ra-ae-kill-vids (cdr vids) pend))))
+
+;; Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
+;; when nothing is pending; returns `(vec pend live steps)`.
+(def xa-air-ra-ae-mscan (minsts i n pend live steps)
+  (if (or (fx>= i n) (fx= (map-len pend) 0))
+    (vec pend live steps)
+    (let* ((mi (vec-ref minsts i))
+           (ul (xa-air-ra-ae-mark-uses (xa-air-ra-minst-uses mi) pend live))
+           (p1 (xa-air-ra-ae-kill-vids (xa-air-ra-liv-opnds-vids (xa-air-ra-minst-defs mi) nil) (vec-ref ul 0))))
+      (xa-air-ra-ae-mscan minsts (fx+ i 1) n p1 (vec-ref ul 1) (fx+ steps 1)))))
+
+;; Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`.
+(def xa-air-ra-ae-mark-ec-pairs (pairs pend live)
+  (if (null pairs)
+    (vec pend live)
+    (let ((v (cdr (car pairs))))
+      (if (has pend v)
+        (xa-air-ra-ae-mark-ec-pairs (cdr pairs) (del pend v) (put live v t))
+        (xa-air-ra-ae-mark-ec-pairs (cdr pairs) pend live)))))
+
+;; Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`.
+(def xa-air-ra-ae-mark-ecs (ecs pend live)
+  (if (null ecs)
+    (vec pend live)
+    (let ((r (xa-air-ra-ae-mark-ec-pairs (nth 1 (car ecs)) pend live)))
+      (xa-air-ra-ae-mark-ecs (cdr ecs) (vec-ref r 0) (vec-ref r 1)))))
+
+;; Pushes `(succ . pend)` worklist entries for every successor of a block that still has pending candidates.
+(def xa-air-ra-ae-push-succs (succs pend wl)
+  (if (null succs)
+    wl
+    (xa-air-ra-ae-push-succs (cdr succs) pend (cons (cons (car succs) pend) wl))))
+
+;; Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil).
+(def xa-air-ra-ae-unseen (ks seen-b acc)
+  (cond
+    ((null ks) acc)
+    ((and (not (null seen-b)) (has seen-b (car ks))) (xa-air-ra-ae-unseen (cdr ks) seen-b acc))
+    (t (xa-air-ra-ae-unseen (cdr ks) seen-b (put acc (car ks) t)))))
+
+;; Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty).
+(def xa-air-ra-ae-seen-add (ks seen-b)
+  (if (null ks)
+    seen-b
+    (xa-air-ra-ae-seen-add (cdr ks) (put (if (null seen-b) (map) seen-b) (car ks) t))))
+
+;; Forward worklist of one arena exit's liveness pass: each `(bid . pend)` entry only propagates candidates not yet seen
+;; at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
+;; `steps` exceeds `budget` (the caller then falls back to the linear-span check).
+(def xa-air-ra-ae-pass-loop (blks wl seen live ncand steps budget)
+  (cond
+    ((or (null wl) (fx>= (map-len live) ncand)) (vec live steps))
+    ((fx> steps budget) nil)
+    (t
+     (let* ((ent (car wl))
+            (b (car ent))
+            (seen-b (get seen b))
+            (new (xa-air-ra-ae-unseen (map-keys (cdr ent)) seen-b (map))))
+       (if (fx= (map-len new) 0)
+         (xa-air-ra-ae-pass-loop blks (cdr wl) seen live ncand (fx+ steps 1) budget)
+         (let* ((blk (vec-ref blks b))
+                (seen1 (put seen b (xa-air-ra-ae-seen-add (map-keys new) seen-b)))
+                (p0 (xa-air-ra-ae-kill-vids (xa-air-ra-mblk-params blk) new))
+                (minsts (xa-air-ra-mblk-minsts blk))
+                (sc (xa-air-ra-ae-mscan minsts 0 (vec-len minsts) p0 live (fx+ steps 1)))
+                (ec (xa-air-ra-ae-mark-ecs (xa-air-ra-mblk-edge-copies blk) (vec-ref sc 0) (vec-ref sc 1)))
+                (pend (vec-ref ec 0)))
+           (xa-air-ra-ae-pass-loop blks
+             (if (fx= (map-len pend) 0) (cdr wl) (xa-air-ra-ae-push-succs (xa-air-ra-mblk-succs blk) pend (cdr wl)))
+             seen1 (vec-ref ec 1) ncand (vec-ref sc 2) budget)))))))
+
+;; One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
+;; scans the rest of the exit block from the instruction after the exit, then the reachable CFG. Returns `(vec live steps)`
+;; with `live` the candidates used before redefinition on some path, or nil when the step budget runs out.
+(def xa-air-ra-ae-live-pass (blks ae-bid ae-bs ae-pos cands steps budget)
+  (let* ((blk (vec-ref blks ae-bid))
+         (minsts (xa-air-ra-mblk-minsts blk))
+         (n (vec-len minsts))
+         (i0 (fx/ (fx- ae-pos ae-bs) 2))
+         (sc (xa-air-ra-ae-mscan minsts (if (fx< i0 0) 0 i0) n cands (map) (fx+ steps 1)))
+         (ec (xa-air-ra-ae-mark-ecs (xa-air-ra-mblk-edge-copies blk) (vec-ref sc 0) (vec-ref sc 1)))
+         (pend (vec-ref ec 0)))
+    (if (fx= (map-len pend) 0)
+      (vec (vec-ref ec 1) (vec-ref sc 2))
+      (xa-air-ra-ae-pass-loop blks (xa-air-ra-ae-push-succs (xa-air-ra-mblk-succs blk) pend nil) (map) (vec-ref ec 1)
+        (map-len cands) (vec-ref sc 2) budget))))
+
+;; Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates.
+(def xa-air-ra-ae-span-cands (ivs ae-pos loc-map cands locs)
+  (if (null ivs)
+    (vec cands locs)
+    (let* ((iv (car ivs))
+           (vid (xa-air-ra-iv-vid iv))
+           (s (xa-air-ra-iv-start iv))
+           (loc (get loc-map vid)))
+      (if (and (fx>= s 0) (fx< s ae-pos)
+               (eq (xa-air-ra-rep-kind (xa-air-ra-iv-rep iv)) 'val)
+               (not (null loc))
+               (xa-air-ra-ranges-across-p (xa-air-ra-iv-ranges iv) ae-pos))
+        (xa-air-ra-ae-span-cands (cdr ivs) ae-pos loc-map (put cands vid t) (put locs vid loc))
+        (xa-air-ra-ae-span-cands (cdr ivs) ae-pos loc-map cands locs)))))
+
+;; Maps the live candidate vids `ks` to the set of their locations.
+(def xa-air-ra-ae-live-locs (ks locs acc)
+  (if (null ks)
+    acc
+    (xa-air-ra-ae-live-locs (cdr ks) locs (put acc (get locs (car ks)) t))))
+
+;; Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget.
+(def xa-air-ra-ae-count-insts (blks i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-air-ra-ae-count-insts blks (fx+ i 1) n (fx+ acc (fx+ 1 (vec-len (xa-air-ra-mblk-minsts (vec-ref blks i))))))))
+
+;; Builds the `(ae-pos scrub-locs)` scrub plan for the fast allocator with one exact forward liveness pass per arena exit,
+;; so cold/catch siblings laid out after an exit never suppress its scrubs. All passes share one step budget linear in the
+;; function size (keeping the fallback allocator strictly O(N)); exits left once it runs out use the linear-span check.
+(def xa-air-ra-build-scrub-plan-fast (ae-list blks ord-rem blk-spans ivs loc-map target steps budget acc)
+  (if (null ae-list)
+    (reverse acc)
+    (let* ((ae (car ae-list))
+           (ae-pos (nth 0 ae))
+           (res-vids (nth 1 ae))
+           (closing-rid (nth 2 ae))
+           (ord1 (xa-air-ra-find-pos-blk-rest ord-rem blk-spans ae-pos))
+           (ae-bid (if (null ord1) nil (car ord1)))
+           (cl (xa-air-ra-ae-span-cands ivs ae-pos loc-map (map) (map)))
+           (cands (vec-ref cl 0))
+           (pass (if (or (null ae-bid) (fx> steps budget) (fx= (map-len cands) 0))
+                   nil
+                   (xa-air-ra-ae-live-pass blks ae-bid (car (get blk-spans ae-bid)) ae-pos cands steps budget)))
+           (live-locs (cond
+                        ((not (null pass)) (xa-air-ra-ae-live-locs (map-keys (vec-ref pass 0)) (vec-ref cl 1) (map)))
+                        ((fx= (map-len cands) 0) (map))
+                        (t (xa-air-ra-live-across-ae-locs ivs ae-pos loc-map (map)))))
+           (steps1 (cond
+                     ((not (null pass)) (vec-ref pass 1))
+                     ((or (null ae-bid) (fx= (map-len cands) 0)) steps)
+                     (t (fx+ budget 1))))
+           (scrub-locs (xa-air-ra-scrub-locs-for-ae ivs closing-rid res-vids live-locs loc-map target (map) nil)))
+      (xa-air-ra-build-scrub-plan-fast (cdr ae-list) blks (if (null ord1) ord-rem ord1) blk-spans ivs loc-map target
+        steps1 budget (cons (list ae-pos scrub-locs) acc)))))
+
 ;; Resolve edge-copies on all blocks using loc-map, tagging SIMD slots for class-safe cycle breaking
 ;; Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
 (def xa-air-ra-parcopy-tag-loc (vid loc vrep-m)
@@ -4671,7 +4839,12 @@
                   (xa-air-ra-lower-constraints-blks blks order blk-spans final-loc-map flag-ranges nil)
                   nil))
          (ae-list (xa-air-ra-ivinfo-arena-exits ivinfo))
-         (scrub-plan (if (null ae-list) nil (xa-air-ra-build-scrub-plan ae-list ivs final-loc-map target nil)))
+         (scrub-plan (cond
+                       ((null ae-list) nil)
+                       ((eq mode 'fast)
+                        (xa-air-ra-build-scrub-plan-fast ae-list blks order blk-spans ivs final-loc-map target 0
+                          (fx+ 4096 (fx* 64 (xa-air-ra-ae-count-insts blks 0 (vec-len blks) 0))) nil))
+                       (t (xa-air-ra-build-scrub-plan ae-list ivs final-loc-map target nil))))
          (parcopies
            (if (or skip-parcopy-p (not (xa-air-ra-has-any-ecs-p order blks)))
              nil
@@ -6931,13 +7104,60 @@
                       (null (nth 0 (xa-air-ra-check-result bs-mfn tx64 bs-bad)))))
          ;; 64- and 65-deep pure-copy chains: allocator and checker agree on the 64-hop copy-class limit.
          (cc-chain-ok (and (xa-air-ra-cc-chain-ok-p 64 tx64) (xa-air-ra-cc-chain-ok-p 65 tx64)
-                           (xa-air-ra-cc-chain-ok-p 64 ta64) (xa-air-ra-cc-chain-ok-p 65 ta64))))
+                           (xa-air-ra-cc-chain-ok-p 64 ta64) (xa-air-ra-cc-chain-ok-p 65 ta64)))
+         ;; Fast RA arena-exit scrubbing (rev-4 R10 fixture): the exit block 1 jumps to block 3 while the cold sibling 2,
+         ;; which still reads arena-born v1, is laid out last (order 0 1 3 2). v1's linear span crosses the exit although
+         ;; no path from the exit reads it, so the old linear check left gc-slot 1 unscrubbed.
+         (fast-ae-mfn
+           (xa-air-ra-mk-mfn "fast_ae_cold"
+             (xa-air-list-to-vec
+               (list (xa-air-ra-mk-vreg 0 "a" "val") (xa-air-ra-mk-vreg 1 "b" "val") (xa-air-ra-mk-vreg 2 "r" "val")))
+             (xa-air-list-to-vec
+               (list (xa-air-ra-mk-mblk 0 "entry" nil nil
+                       (xa-air-list-to-vec
+                         (list (xa-air-ra-mk-minst "h.arena.enter" nil nil nil 16)
+                               (xa-air-ra-mk-minst "l.alloc" nil (list (xa-air-ra-mk-def 0 'any)) nil 257)
+                               (xa-air-ra-mk-minst "l.alloc" nil (list (xa-air-ra-mk-def 1 'any)) nil 257)
+                               (xa-air-ra-mk-minst "br" (list (xa-air-ra-mk-use 0 'any)) nil nil 0)))
+                       (list 1 2) nil)
+                     (xa-air-ra-mk-mblk 1 "mid" nil nil
+                       (xa-air-list-to-vec
+                         (list (xa-air-ra-mk-minst "h.arena.exit" (list (xa-air-ra-mk-use 0 'any)) (list (xa-air-ra-mk-def 2 'any)) nil 33)
+                               (xa-air-ra-mk-minst "jmp" nil nil nil 0)))
+                       (list 3) nil)
+                     (xa-air-ra-mk-mblk 2 "cold" t nil
+                       (xa-air-list-to-vec
+                         (list (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 1 'any)) nil nil 0)))
+                       nil nil)
+                     (xa-air-ra-mk-mblk 3 "exit" nil nil
+                       (xa-air-list-to-vec
+                         (list (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 2 'any)) nil nil 0)))
+                       nil nil)))
+             t nil nil))
+         (fast-ae-x64 (xa-air-ra-allocate-fast fast-ae-mfn tx64))
+         (fast-ae-a64 (xa-air-ra-allocate-fast fast-ae-mfn ta64))
+         (fast-ae-chk-x64 (xa-air-ra-check-result fast-ae-mfn tx64 fast-ae-x64))
+         (fast-ae-chk-a64 (xa-air-ra-check-result fast-ae-mfn ta64 fast-ae-a64))
+         ;; An exhausted step budget must degrade to exactly the linear-span plan (the strict O(N) fallback).
+         (fast-ae-iv (xa-air-ra-res-ivinfo fast-ae-x64))
+         (fast-ae-lin-plan (xa-air-ra-build-scrub-plan (xa-air-ra-ivinfo-arena-exits fast-ae-iv) (xa-air-ra-ivinfo-ivs fast-ae-iv)
+                             (xa-air-ra-res-loc-map fast-ae-x64) tx64 nil))
+         (fast-ae-b0-plan (xa-air-ra-build-scrub-plan-fast
+                            (xa-air-ra-ivinfo-arena-exits fast-ae-iv) (xa-air-ra-mfn-blks fast-ae-mfn) (xa-air-ra-res-order fast-ae-x64)
+                            (xa-air-ra-ivinfo-blk-spans fast-ae-iv) (xa-air-ra-ivinfo-ivs fast-ae-iv) (xa-air-ra-res-loc-map fast-ae-x64)
+                            tx64 0 0 nil))
+         (fast-ae-ok (and (equal (xa-air-ra-res-order fast-ae-x64) (list 0 1 3 2))
+                          (equal (xa-air-ra-res-order fast-ae-a64) (list 0 1 3 2))
+                          (nth 0 fast-ae-chk-x64)
+                          (nth 0 fast-ae-chk-a64)
+                          (equal fast-ae-b0-plan fast-ae-lin-plan)
+                          (not (equal (xa-air-ra-res-scrub-plan fast-ae-x64) fast-ae-lin-plan)))))
     (list
       (and pc1 pc2 pc3 pc-a64-simd-fp-ok pc-err-tmp pc-err-dup
            (nth 0 b-air-x64) (nth 1 b-air-x64)
            (nth 0 b-air-a64) (nth 1 b-air-a64)
            arena-nested-ok catch-ok raw-sp-ok rpo-ok
-           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok cc-chain-ok
+           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok cc-chain-ok fast-ae-ok
            (xa-air-ra-spill-homes-test)
            (xa-air-ra-compact-crossing-test tx64) (xa-air-ra-compact-crossing-test ta64)
            (null (nth 0 neg-chk))
@@ -6955,6 +7175,7 @@
       (list 'raw-root raw-root-ok)
       (list 'liv-bm-eq liv-eq-ok)
       (list 'cc-chain cc-chain-ok)
+      (list 'fast-ae fast-ae-ok fast-ae-chk-x64 fast-ae-chk-a64)
       (list 'neg-caught (null (nth 0 neg-chk)))
       (list 'stress-x64 b-stress-x64)
       (list 'stress-a64 b-stress-a64))))

@@ -2089,7 +2089,7 @@ def xa_acr_rt_sched_routines():
             [sym("attrs"), sym("noguard")],
             [
                 sym("while"),
-                [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 216], 0],
+                [sym("=="), [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("act")], 216, 0], 0],
                 [
                     sym("if"),
                     [sym("<"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 8], 0],
@@ -4264,11 +4264,7 @@ def xa_acr_rt_abi_routines():
                         [
                             sym("if"),
                             [sym("!="), sym("dst_node"), sym("my_node")],
-                            [
-                                sym("progn"),
-                                [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_net_err"]],
-                                [sym("ret"), [None]]
-                            ]
+                            [sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
                         ],
                         [
                             sym("let*"),
