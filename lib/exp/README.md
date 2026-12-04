@@ -105,3 +105,14 @@ Six additional opt-in modules support executable Alien scripts (`#!/usr/bin/env 
 | `exp.sh` | [`sh.aln`](sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try !dyn` | Pure path helpers, zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), `!fs !try` `write-atomic`, env/temp/tool discovery, and subprocess / parallel actor execution (`exec-*`, `run-parallel`) |
 | `exp.bench` | [`bench.aln`](bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics, Ryu-backed formatting & ratio gates, `time-cmd-reps`, and interleaved A/B `run-ab-bench` |
 | `exp.testkit` | [`testkit.aln`](testkit.aln) | `pure` + `!fs-ro !exec !try` | Zero-fork `check-assembled`, `backend-entry`/`compile-aln`, `[SKIP]` log scanning (`skip-scan`/`skip-tools`), and `expect-*` assertions |
+
+## Experimental ML Extension (`exp.ml.*`, [`docs/EXP-ML.md`](../../docs/EXP-ML.md))
+
+Opt-in full-stack machine learning extension under `lib/exp/ml/` (with optional native host-device runtime daemon under `ext/ml/` and standalone test runner `tests/ml/run_ml_tests.aln`):
+
+- **M0 Numeric Substrate (`--caps none`)**: `exp.ml.num`, `exp.ml.bin_codec` (exact Boldo-Melquiond round-to-odd `f32-fma` + IEEE LE codecs), `exp.ml.math_pure`, `exp.ml.philox`.
+- **M1 Alien-S-GPU & PTX (`--caps none`)**: `exp.ml.gpu_ir`, `exp.ml.gpu_fe`, `exp.ml.gpu_verify`, `exp.ml.simt_sim`, `exp.ml.kernels`, `exp.ml.ptx_emit`, `exp.ml.ptx_parse`, `exp.ml.ptx_interp`.
+- **M2 Host-Device Runtime & Strided Tensors**: `exp.ml.cpu_emit` (`--caps none`), `exp.ml.runtime` (`ext/ml/alien_ml_rt.c`), `exp.ml.shape` (`--caps none`, `--verify-native` + Lean 4 verified), `exp.ml.tensor` (`--caps none`), `exp.ml.ops` (`--caps none`), `exp.ml.exec_rt`.
+- **M3 Pure Autodiff & Kernel Fusion**: `exp.ml.autograd` (`--caps none`), `exp.ml.graph` (`--caps none`), `exp.ml.fuse` (`--caps none`), `exp.ml.fuse_rt`.
+- **M4 Models, Optimizers & Checkpoints**: `exp.ml.nn` (`--caps none`), `exp.ml.optim` (`--caps none`), `exp.ml.ckpt` (strict duplicate-key-rejecting `.safetensors` + resumable checkpoints), `examples/ml/train_minigpt.aln`.
+- **M5 Distributed Training**: `exp.ml.dist` (DDP, ZeRO-1, FSDP, 1D Tensor Parallel, 2x2 DPxTP, daemon TCP ring + `dlopen("libnccl.so.2")`), `examples/ml/train_ddp_minigpt.aln`.
