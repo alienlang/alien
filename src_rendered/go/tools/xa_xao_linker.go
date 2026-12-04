@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 693 fns, 0 structs | 193 effectful]
+// [Alien pure view (go) | 696 fns, 0 structs | 195 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 package alien
 
@@ -8576,6 +8576,7 @@ func xalCompileOneXaoNt(cmd XalStrList, outXao2 string, label string, cacheDir s
 		} else {
 			raw := readFile(tmpXao1)
 			if ((alLen(raw) >= 92) && alTruthy(stringEqAt(raw, 0, "XAO7"))) {
+				xalDecodeXao2(raw)
 				if (alTruthy(sysRename(tmpXao1, outXao2)) &&
 					alTruthy(xalAtomicWriteTs(
 						hmacSha256(key, xalMacMsg(outXao2, raw)),
@@ -8684,7 +8685,10 @@ func xalExecIfaceJobNt(job []any, ts string) any {
 			} else {
 				txt := readFile(outTmp)
 				sysUnlink(outTmp)
-				if alTruthy(xalAtomicWriteAuthTs(alAt(job, 7), txt, out, 420, alCat("xif", alStr(idx)), ts)) {
+				_rec, perr := xalXifParse(txt)
+				if alTruthy(perr) {
+					return alCat("Compiler produced malformed interface for ", origPath, ": ", perr)
+				} else if alTruthy(xalAtomicWriteAuthTs(alAt(job, 7), txt, out, 420, alCat("xif", alStr(idx)), ts)) {
 					return nil
 				} else {
 					return alCat("Failed writing interface for ", origPath)
@@ -8764,7 +8768,9 @@ func xalExecMexpJobNt(job []any, ts string) any {
 			} else {
 				txt := func() any { if (alHead(st) == 0) { return "" }; return readFile(outTmp) }()
 				sysUnlink(outTmp)
-				if alTruthy(xalAtomicWriteAuthTs(secret, txt, out, 420, alCat("xme", alStr(idx)), ts)) {
+				if (!(alEq(alAt(tryParseLisp(txt), 0), alSym("ok")))) {
+					return alCat("Compiler produced malformed macro expansion for ", srcPath)
+				} else if alTruthy(xalAtomicWriteAuthTs(secret, txt, out, 420, alCat("xme", alStr(idx)), ts)) {
 					return nil
 				} else {
 					return alCat("Failed writing macro expansion for ", srcPath)
@@ -12597,6 +12603,8 @@ func xalExtractMacroPrelude(srcs XalStrList, compilerBin string, cacheDir string
 				sysUnlink(preTmp)
 				if (!(alEq(alAt(rd, 0), alSym("ok")))) {
 					return nil, alCat("Failed reading macro prelude output: ", alAt(rd, 1))
+				} else if (!(alEq(alAt(tryParseLisp(alAt(rd, 1)), 0), alSym("ok")))) {
+					return nil, "Compiler produced malformed manifest macro prelude"
 				} else {
 					return alAt(rd, 1), nil
 				}
@@ -17275,6 +17283,118 @@ func xalStMovedPlanCheck(td string) any {
 	}
 }
 
+// Return a fake compiler script that exits 0 after writing malformed XAO7, XIF1, macro-expansion, or prelude output to --out.
+func xalStBadCompScript() string {
+	return alCat("#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n", "case \" $* \" in\n", "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n", "  *\" xa-xao-expand-unit \"*) printf '(def main () (* 2' > \"$out\";;\n", "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n", "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n", "esac\nexit 0\n")
+}
+
+// Test that path p and its HMAC sidecar are both absent (nothing was signed into the cache).
+// !caps: !fs-ro
+func xalStUnsignedP(p string) bool {
+	return ((sysStat(p) == nil) && (sysStat(xalMacPath(p)) == nil))
+}
+
+// A compiler that exits 0 but emits malformed XAO7, XIF1, macro-expansion, or prelude output must fail the job
+// without HMAC-signing it into the cache, where every later build would load it as a hit and fail.
+// !caps: (!io !fs !exec !try)
+func xalStCompilerOutputCheck(td string) any {
+	comp := xalPathJoin(td, "bad_out_comp.sh")
+	wc := xaTry(
+		func() any {
+			return bytesWriteFile(xalStBadCompScript(), comp, 448)
+		},
+	)
+	key := "st-key"
+	src := xalPathJoin(td, "bad_out_u.aln")
+	srcTxt := "(def main () 0)\n"
+	ws := xaTry(
+		func() any {
+			return bytesWriteFile(srcTxt, src, 384)
+		},
+	)
+	obj := xalPathJoin(td, alCat("u_", xalHash16("bad-xao7"), ".xao2"))
+	rx := xaTry(
+		func() any {
+			return xalCompileOneXaoNt(
+				[]any{comp, "--call", "xa-compile-xao-air-x64"},
+				obj,
+				"bad (bad.aln)",
+				td,
+				"u0",
+				key,
+				"1",
+			)
+		},
+	)
+	xif := xalPathJoin(td, "xif_bad.xif")
+	ri := xaTry(
+		func() any {
+			return xalExecIfaceJobNt(
+				[]any{alSym("iface"), comp, src, nil, []any{td, 0, xalHash16(srcTxt), src}, xif, 0, key},
+				"2",
+			)
+		},
+	)
+	pre := xalPathJoin(td, "xmp_bad.xmp")
+	preTxt := "(defmacro twice (x) (list (quote *) 2 x))\n"
+	wp := xalAtomicWriteAuth(key, preTxt, pre, 384, "xmp")
+	ck := "st-comp-key"
+	xme := xalPathJoin(td, "xme_bad.xme")
+	rm := xaTry(
+		func() any {
+			return xalExecMexpJobNt(
+				[]any{
+					alSym("mexp"),
+					comp,
+					src,
+					pre,
+					[]any{
+						td,
+						0,
+						xalHash16(srcTxt),
+						xalSha256Hex(srcTxt),
+						xalSha256MultiHex([]any{ck, "xmac2", preTxt}),
+						ck,
+					},
+					xme,
+					0,
+					key,
+				},
+				"3",
+			)
+		},
+	)
+	rp := func() any {
+		ptxt, perr := xalExtractMacroPrelude([]any{srcTxt}, comp, td, "4")
+		return []any{ptxt, perr}
+	}()
+	if (!(alEq(alAt(wc, 0), alSym("ok")) && alEq(alAt(ws, 0), alSym("ok")) && alTruthy(wp))) {
+		return "compiler-output self-test: cannot create fixtures"
+	} else if (alEq(alAt(rx, 0), alSym("ok")) && (alAt(rx, 1) == nil)) {
+		return "compiler-output self-test: malformed compiler XAO7 was accepted into the cache"
+	} else if (alEq(alAt(rx, 0), alSym("err")) && (stringFind(alStr(alAt(rx, 1)), "Malformed XAO7", 0) < 0)) {
+		return alCat("compiler-output self-test: unexpected XAO7 error: ", alStr(alAt(rx, 1)))
+	} else if (!(alEq(alAt(ri, 0), alSym("ok")) &&
+		stringp(alAt(ri, 1)) &&
+		(stringFind(alAt(ri, 1), "malformed interface", 0) >= 0))) {
+		return alCat("compiler-output self-test: malformed XIF1 interface was not rejected: ", alStr(alAt(ri, 1)))
+	} else if (!(alEq(alAt(rm, 0), alSym("ok")) &&
+		stringp(alAt(rm, 1)) &&
+		(stringFind(alAt(rm, 1), "malformed macro expansion", 0) >= 0))) {
+		return alCat("compiler-output self-test: truncated macro expansion was not rejected: ", alStr(alAt(rm, 1)))
+	} else if (!((alAt(rp, 0) == nil) &&
+		stringp(alAt(rp, 1)) &&
+		(stringFind(alAt(rp, 1), "malformed manifest macro prelude", 0) >= 0))) {
+		return "compiler-output self-test: truncated macro prelude was not rejected"
+	} else if (!(alTruthy(xalStUnsignedP(obj)) &&
+		alTruthy(xalStUnsignedP(xif)) &&
+		alTruthy(xalStUnsignedP(xme)))) {
+		return "compiler-output self-test: malformed compiler output left a signed cache artifact"
+	} else {
+		return nil
+	}
+}
+
 // Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
 // !caps: (!io !fs !exec !actors !try)
 func xalStCacheChecks() any {
@@ -17289,7 +17409,8 @@ func xalStCacheChecks() any {
 			e2a := xalStCacheDirChecks(td)
 			e2c := func() any { if alTruthy(e2a) { return e2a }; return xalStCacheEntryChecks(td) }()
 			e2m := func() any { if alTruthy(e2c) { return e2c }; return xalStMovedPlanCheck(td) }()
-			e2b := func() any { if alTruthy(e2m) { return e2m }; return xalStRefusedDirCheck(td) }()
+			e2v := func() any { if alTruthy(e2m) { return e2m }; return xalStCompilerOutputCheck(td) }()
+			e2b := func() any { if alTruthy(e2v) { return e2v }; return xalStRefusedDirCheck(td) }()
 			e2 := func() any { if alTruthy(e2b) { return e2b }; return xalStCacheAliasChecks(td) }()
 			xalRmTempDir(td)
 			return e2

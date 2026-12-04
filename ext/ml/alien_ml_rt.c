@@ -2729,13 +2729,13 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
     if (strcmp(verb, "PLAN_FREE") == 0) {
         int plan_id = 0;
-        if (ntoks != 4 || !rt_parse_int(toks[3], &plan_id) ||
-            plan_id <= 0 || plan_id >= RT_MAX_PLANS || !st->plans[plan_id]) {
+        RtCompiledPlan *pl = NULL;
+        if (ntoks != 4 || !rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
             return true;
         }
-        rt_plan_free_struct(st->plans[plan_id]);
-        st->plans[plan_id] = NULL;
+        st->plans[plan_id & (RT_MAX_PLANS - 1)] = NULL;
+        rt_plan_free_struct(pl);
         send_ok(fd, req_id, NULL);
         return true;
     }

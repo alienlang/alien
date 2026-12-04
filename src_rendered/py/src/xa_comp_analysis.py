@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2134 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2139 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1179,7 +1179,7 @@ def xa_builtin_info_sl(name):
     else:
         return None
 
-# Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `sub`, `spawn`, `self`, `send`).
+# Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `shm-ring-*`, `sub`, `spawn`, `self`, `send`).
 def xa_builtin_info_s(name):
     if (al_len(name) < 2):
         return None
@@ -1190,6 +1190,12 @@ def xa_builtin_info_s(name):
         elif al_equal(__xar_case_k, 104):
             if al_equal(name, "sha256"):
                 return [1, "rt_b_sha256", "rt_clo_sha256"]
+            elif al_equal(name, "shm-ring-attach"):
+                return [1, "rt_b_shm_ring_attach", "rt_clo_shm_ring_attach"]
+            elif al_equal(name, "shm-ring-call"):
+                return [3, "rt_b_shm_ring_call", "rt_clo_shm_ring_call"]
+            elif al_equal(name, "shm-ring-close"):
+                return [1, "rt_b_shm_ring_close", "rt_clo_shm_ring_close"]
             else:
                 return None
         elif al_equal(__xar_case_k, 121):
@@ -2603,7 +2609,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
 # Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 def xa_typ_builtin_ret_bool(hname, argc):
     if al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?")):
+        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")):
             return "bool"
         else:
             return 0
@@ -17293,6 +17299,10 @@ def xa_op_required_cap(hname0):
                 return "exec"
             elif (al_equal(nm, "spawn") or al_equal(nm, "self") or al_equal(nm, "send")):
                 return "actors"
+            elif (al_equal(nm, "shm-ring-attach") or
+                al_equal(nm, "shm-ring-call") or
+                al_equal(nm, "shm-ring-close")):
+                return "net"
             else:
                 return None
         elif al_equal(__xar_case_k, 117):
@@ -31221,7 +31231,7 @@ def xa_o2_cse_occurs_loop(stk, rhs, watched):
         shad = tail(top)
         if ((pairp(expr) is None) or al_truthy(xa_o2_cse_any_shad_p(watched, shad))):
             return xa_o2_cse_occurs_loop(rem, rhs, watched)
-        elif al_equal(expr, rhs):
+        elif al_truthy(xa_ast_equal_p(expr, rhs)):
             return True
         else:
             hd = head(expr)
@@ -31301,7 +31311,7 @@ def xa_o2_cse_rw_letstar(bnds, body, shad, kstk, rhs, repl, watched):
 def xa_o2_cse_rw_eval(expr, shad, kstk, rhs, repl, watched):
     if ((pairp(expr) is None) or al_truthy(xa_o2_cse_any_shad_p(watched, shad))):
         return xa_o2_cse_rw_cont(expr, kstk, rhs, repl, watched)
-    elif al_equal(expr, rhs):
+    elif al_truthy(xa_ast_equal_p(expr, rhs)):
         return xa_o2_cse_rw_cont(repl, kstk, rhs, repl, watched)
     else:
         hd = head(expr)
@@ -33332,7 +33342,7 @@ def xa_o2_try_expand_ctor_call(hn, args, shad, ctxinfo, tenv, cvenv, mset):
 def xa_o2_rw_fixpt_pseed(body, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, iter, chg):
     nshad = xa_o2_bshad_loop(body, pseed)
     nbody = xa_o2_rw_list(body, nshad, tenv0, sfenv0, None, None, mset, globs, ctxinfo)
-    if al_equal(nbody, body):
+    if al_truthy(xa_ast_equal_p(nbody, body)):
         return cons(nbody, chg)
     elif (iter >= 4):
         return cons(nbody, True)
@@ -37609,6 +37619,76 @@ def xa_ast_exceeds_depth_p(x, lim):
     else:
         return None
 
+# Pushes element pairs of two equal-length vectors onto the AST equality worklist.
+def xa_ast_equal_push_vec(a, b, i, stk):
+    if (i < 0):
+        return stk
+    else:
+        return xa_ast_equal_push_vec(a, b, al_wrap((i - 1)), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), stk))
+
+# Explicit-stack structural equality step for arbitrarily deep ASTs, avoiding runtime `equal`'s 512-level cap.
+def xa_ast_equal_step(a, b, stk):
+    if al_eq(a, b):
+        if f64p(a):
+            if al_equal(a, b):
+                if (stk is None):
+                    return True
+                else:
+                    return xa_ast_equal_step(head(head(stk)), tail(head(stk)), tail(stk))
+            else:
+                return None
+        elif (stk is None):
+            return True
+        else:
+            return xa_ast_equal_step(head(head(stk)), tail(head(stk)), tail(stk))
+    elif (pairp(a) and pairp(b)):
+        ha = head(a)
+        hb = head(b)
+        ta = tail(a)
+        tb = tail(b)
+        if al_eq(ha, hb):
+            if f64p(ha):
+                if al_equal(ha, hb):
+                    return xa_ast_equal_step(ta, tb, stk)
+                else:
+                    return None
+            else:
+                return xa_ast_equal_step(ta, tb, stk)
+        elif ((pairp(ha) and pairp(hb)) or (vecp(ha) and vecp(hb))):
+            if ((ta is None) and (tb is None)):
+                return xa_ast_equal_step(ha, hb, stk)
+            else:
+                return xa_ast_equal_step(ha, hb, cons(cons(ta, tb), stk))
+        elif (pairp(ha) or pairp(hb) or vecp(ha) or vecp(hb)):
+            return None
+        elif al_equal(ha, hb):
+            return xa_ast_equal_step(ta, tb, stk)
+        else:
+            return None
+    elif (vecp(a) and vecp(b)):
+        na = al_len(a)
+        if (not al_num_eq(na, al_len(b))):
+            return None
+        else:
+            nstk = xa_ast_equal_push_vec(a, b, al_wrap((na - 1)), stk)
+            if (nstk is None):
+                return True
+            else:
+                return xa_ast_equal_step(head(head(nstk)), tail(head(nstk)), tail(nstk))
+    elif (pairp(a) or pairp(b) or vecp(a) or vecp(b)):
+        return None
+    elif al_equal(a, b):
+        if (stk is None):
+            return True
+        else:
+            return xa_ast_equal_step(head(head(stk)), tail(head(stk)), tail(stk))
+    else:
+        return None
+
+# Structural equality for AST expressions and bodies of arbitrary depth without hitting `equal`'s 512-level cap.
+def xa_ast_equal_p(a, b):
+    return xa_ast_equal_step(a, b, None)
+
 # Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
 # so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
 def xa_o2_rw_keep_frec_p(frec):
@@ -38425,14 +38505,70 @@ def xa_o2_f64abi_gpr_arg_ok_p(arg, pt, kenv, tenv, ftypes, stypes, funs, fn):
         else:
             return al_equal(at, pt)
 
+# Pushes a list of subexpressions onto the `$f64` ABI check worklist without native recursion.
+def xa_o2_f64abi_push_exprs(xs, stk):
+    if (xs is None):
+        return stk
+    else:
+        return xa_o2_f64abi_push_exprs(tail(xs), cons(head(xs), stk))
+
+# Explicit-stack verifier confirming every queued expression evaluates to an unboxed `f64` under `$f64` ABI rules.
+def xa_o2_f64abi_all_f64_loop(stk, kenv, tenv, ftypes, stypes, funs, fn, curset):
+    if (stk is None):
+        return True
+    else:
+        expr = head(stk)
+        rem = tail(stk)
+        if symbolp(expr):
+            if al_eq(tail(xa_avl_get(str(expr), kenv)), sym("f64")):
+                return xa_o2_f64abi_all_f64_loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset)
+            else:
+                return None
+        elif ((pairp(expr) is None) or (symbolp(head(expr)) is None)):
+            return None
+        else:
+            hn = str(head(expr))
+            args = tail(expr)
+            argc = xa_list_len(args)
+            if (not (xa_sb_has_p(hn, kenv) is None)):
+                return None
+            elif (al_equal(hn, "progn") or al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "cond")):
+                if al_equal(xa_o2_f64abi_expr_typ(expr, tenv, ftypes, stypes, funs, fn), "f64"):
+                    return xa_o2_f64abi_all_f64_loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset)
+                else:
+                    return None
+            elif (al_equal(hn, "if") and al_equal(argc, 3)):
+                return xa_o2_f64abi_all_f64_loop(xa_o2_f64abi_push_exprs(tail(args), rem), kenv, tenv, ftypes, stypes, funs, fn, curset)
+            else:
+                frec = xa_sb_get_val(hn, funs)
+                if (not (frec is None)):
+                    if (al_equal(argc, nth(1, frec)) and
+                        (al_truthy(xa_sb_has_p(hn, curset)) or
+                            (not (xa_o2_f64abi_raw_acc_fn_info(hn, funs, ftypes, stypes) is None)))):
+                        return xa_o2_f64abi_all_f64_loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset)
+                    else:
+                        return None
+                elif ((argc >= 2) and
+                    (al_equal(hn, "+") or al_equal(hn, "-") or al_equal(hn, "*") or al_equal(hn, "/"))):
+                    return xa_o2_f64abi_all_f64_loop(xa_o2_f64abi_push_exprs(args, rem), kenv, tenv, ftypes, stypes, funs, fn, curset)
+                elif ((al_equal(argc, 1) and (al_equal(hn, "f64") or al_equal(hn, "f64sqrt"))) or
+                    (al_equal(argc, 2) and
+                        (al_equal(hn, "f64+") or al_equal(hn, "f64-") or al_equal(hn, "f64*") or al_equal(hn, "f64/"))) or
+                    (al_equal(argc, 2) and
+                        al_equal(hn, "__xa_raw_f64_ref") and
+                        numberp(nth(1, args)) and
+                        (nth(1, args) >= 1) and
+                        (nth(1, args) <= xa_o2_f64abi_st_raw_f64_nf(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn), stypes))) or
+                    (al_equal(argc, 2) and
+                        (al_equal(hn, "f64-vec-ref") or al_equal(hn, "at")) and
+                        al_equal(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn), "f64-vec"))):
+                    return xa_o2_f64abi_all_f64_loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset)
+                else:
+                    return None
+
 # Verifies every expression in an argument list evaluates to an unboxed `f64` under `$f64` ABI rules.
 def xa_o2_f64abi_all_f64_p(args, kenv, tenv, ftypes, stypes, funs, fn, curset):
-    if (args is None):
-        return True
-    elif al_truthy(xa_o2_f64abi_is_f64_expr_p(head(args), kenv, tenv, ftypes, stypes, funs, fn, curset)):
-        return xa_o2_f64abi_all_f64_p(tail(args), kenv, tenv, ftypes, stypes, funs, fn, curset)
-    else:
-        return None
+    return xa_o2_f64abi_all_f64_loop(args, kenv, tenv, ftypes, stypes, funs, fn, curset)
 
 # Verifies a vector or struct type is boxed (not a raw-f64/raw-i64 struct) so `vec-ref`/`at` stays
 # allocation-free in `$f64` bodies.
@@ -38459,64 +38595,7 @@ def xa_o2_f64abi_nonraw_vec_p(at, stypes, hasraw):
 
 # Decides whether an expression produces an unboxed `f64` (`xmm`) value under the `$f64` ABI rules.
 def xa_o2_f64abi_is_f64_expr_p(expr, kenv, tenv, ftypes, stypes, funs, fn, curset):
-    if symbolp(expr):
-        return al_eq(tail(xa_avl_get(str(expr), kenv)), sym("f64"))
-    elif ((pairp(expr) is None) or (symbolp(head(expr)) is None)):
-        return None
-    else:
-        hn = str(head(expr))
-        args = tail(expr)
-        argc = xa_list_len(args)
-        if (not (xa_sb_has_p(hn, kenv) is None)):
-            return None
-        elif (al_equal(hn, "progn") or al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "cond")):
-            return al_equal(xa_o2_f64abi_expr_typ(expr, tenv, ftypes, stypes, funs, fn), "f64")
-        elif (al_equal(hn, "if") and al_equal(argc, 3)):
-            return xa_o2_f64abi_all_f64_p(tail(args), kenv, tenv, ftypes, stypes, funs, fn, curset)
-        else:
-            frec = xa_sb_get_val(hn, funs)
-            if (not (frec is None)):
-                return (
-                    al_or(
-                        xa_sb_has_p(hn, curset),
-                        lambda: al_bool((not (xa_o2_f64abi_raw_acc_fn_info(hn, funs, ftypes, stypes) is None)))
-                    )
-                    if al_equal(argc, nth(1, frec))
-                    else None
-                )
-            else:
-                return (
-                    True
-                    if (al_equal(argc, 1) and (al_equal(hn, "f64") or al_equal(hn, "f64sqrt")))
-                    else (
-                        True
-                        if (al_equal(argc, 2) and
-                            (al_equal(hn, "f64+") or al_equal(hn, "f64-") or al_equal(hn, "f64*") or al_equal(hn, "f64/")))
-                        else (
-                            True
-                            if (al_equal(argc, 2) and
-                                al_equal(hn, "__xa_raw_f64_ref") and
-                                numberp(nth(1, args)) and
-                                (nth(1, args) >= 1) and
-                                (nth(1, args) <= xa_o2_f64abi_st_raw_f64_nf(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn), stypes)))
-                            else (
-                                True
-                                if (al_equal(argc, 2) and
-                                    (al_equal(hn, "f64-vec-ref") or al_equal(hn, "at")) and
-                                    al_equal(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn), "f64-vec"))
-                                else (
-                                    (
-                                        xa_o2_f64abi_all_f64_p(args, kenv, tenv, ftypes, stypes, funs, fn, curset)
-                                        if (al_equal(hn, "+") or al_equal(hn, "-") or al_equal(hn, "*") or al_equal(hn, "/"))
-                                        else None
-                                    )
-                                    if (argc >= 2)
-                                    else None
-                                )
-                            )
-                        )
-                    )
-                )
+    return xa_o2_f64abi_all_f64_loop([expr], kenv, tenv, ftypes, stypes, funs, fn, curset)
 
 # Builtins that execute strictly in GPRs without boxing or clobbering `$f64` dual-entry invariants.
 def xa_o2_f64abi_gpr_bi_p(hn, args, argc, kenv, tenv, ftypes, stypes, funs, fn, hasraw):

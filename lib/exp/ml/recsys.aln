@@ -131,6 +131,10 @@
     (let ((dt (ten/tensor-dtype p)))
       (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt)))
 
+  ;; Returns the internal compute dtype for pooling and losses: f32 for f16/bf16 (PyTorch opmath), else dt itself.
+  (def- opmath-dtype ((dt sym)) -> sym
+    (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt))
+
   ;; Validates parameter and gradient shapes/dtypes and casts gradient to target accumulation dtype.
   (def- align-grad ((p ten/Tensor) (g ten/Tensor) (target-dt sym)) -> ten/Tensor
     (cond
@@ -295,6 +299,7 @@
       (ops/t-embedding-bag table (csrbag-values bag) (csrbag-offsets bag) w mode)))
 
   ;; Evaluates EmbeddingBag pooling (SUM or MEAN, with optional per-entry weights) with full reverse-mode AD.
+  ;; f16/bf16 tables pool and divide in f32 and round once, so a representable mean never overflows or drifts.
   (def embedding-bag-fwd ((table ten/Tensor) (bag JaggedBag) (mode sym)) -> ten/Tensor
     (let* ((tsh (ten/tensor-shape table))
            (dt (ten/tensor-dtype table))
@@ -330,21 +335,23 @@
         ((and (not (null w-opt)) (not (equal (ten/tensor-shape w-opt) (list n-vals 1))))
          (error "embedding-bag-fwd: bag weights must have shape (L, 1)"))
         (t
-         (let ((d (nth-i64 tsh 1)))
+         (let ((d (nth-i64 tsh 1))
+               (cdt (opmath-dtype dt)))
            (if (fx= n-vals 0)
              (ten/tensor-zeros (list b d) dt)
-             (let* ((gathered0 (ops/t-embedding table vals))
+             (let* ((gathered0 (cast-if-needed (ops/t-embedding table vals) cdt))
                     (gathered (if (null w-opt)
                                 gathered0
-                                (ops/t-mul gathered0 (cast-if-needed w-opt dt))))
+                                (ops/t-mul gathered0 (cast-if-needed w-opt cdt))))
                     (singleton-p (and (fx= n-vals b) (identity-bag-ids-p bids b)))
                     ;; Even one sample adds into +0, preserving the sign behavior of scatter-add.
                     (summed (if singleton-p
-                              (ops/t-add (ten/tensor-full '() dt 0.0) gathered)
-                              (ops/t-scatter-add b bids gathered))))
-               (if (or (eq mode 'sum) (and singleton-p (unit-bag-counts-p cnts)))
-                 summed
-                 (ops/t-div summed (cast-if-needed cnts dt))))))))))
+                              (ops/t-add (ten/tensor-full '() cdt 0.0) gathered)
+                              (ops/t-scatter-add b bids gathered)))
+                    (pooled (if (or (eq mode 'sum) (and singleton-p (unit-bag-counts-p cnts)))
+                              summed
+                              (ops/t-div summed (cast-if-needed cnts cdt)))))
+               (cast-if-needed pooled dt))))))))
 
   ;; Evaluates a list of (feature-name . table-name) EmbeddingBag lookups into a feature-keyed map.
   (def- ebc-loop ((tables (map str ten/Tensor)) (pairs (list (pair str str)))
@@ -408,6 +415,7 @@
         (ops/t-min (ops/t-max x lo-t) hi-t))))
 
   ;; Numerically stable binary cross-entropy with logits supporting optional weights and 'mean/'sum/'none reduction.
+  ;; f16/bf16 inputs are computed and reduced in f32 (PyTorch opmath) and rounded once, so sums never overflow.
   (def bce-with-logits ((logits ten/Tensor) (targets ten/Tensor)
                         (weights-opt (? ten/Tensor)) (reduction sym)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype logits)))
@@ -422,14 +430,16 @@
         ((not (or (eq reduction 'mean) (eq reduction 'sum) (eq reduction 'none)))
          (error "bce-with-logits: reduction must be 'mean, 'sum, or 'none"))
         (t
-         (let* ((tgt (cast-if-needed targets dt))
-                (zero (ten/tensor-full '() dt 0.0))
-                (one (ten/tensor-full '() dt 1.0))
-                (half (ten/tensor-full '() dt 0.5))
-                (thresh (ten/tensor-full '() dt 1e-4))
-                (negative (ops/t-lt logits zero))
+         (let* ((cdt (opmath-dtype dt))
+                (x (cast-if-needed logits cdt))
+                (tgt (cast-if-needed targets cdt))
+                (zero (ten/tensor-full '() cdt 0.0))
+                (one (ten/tensor-full '() cdt 1.0))
+                (half (ten/tensor-full '() cdt 0.5))
+                (thresh (ten/tensor-full '() cdt 1e-4))
+                (negative (ops/t-lt x zero))
                 ;; Choose the nonnegative branch at zero to get the smooth slope 0.5 - target.
-                (neg-abs (ops/t-where negative logits (ops/t-neg logits)))
+                (neg-abs (ops/t-where negative x (ops/t-neg x)))
                 (u (ops/t-exp neg-abs))
                 ;; Preserve small-tail log1p(u) accuracy (e.g. logit=20 -> exp(-20) != 0 in f32).
                 (log1p-small (ops/t-sub u (ops/t-mul half (ops/t-mul u u))))
@@ -438,21 +448,22 @@
                 (factor (ops/t-where negative (ops/t-neg tgt) (ops/t-sub tgt one)))
                 ;; At saturated hard labels use a constant coefficient only for infinite logits.
                 ;; This keeps the logit gradient (sigmoid(x)-y) and avoids an infinite target cotangent.
-                (inf-p (ops/t-eq neg-abs (ten/tensor-full '() dt (num/f64-ninf))))
+                (inf-p (ops/t-eq neg-abs (ten/tensor-full '() cdt (num/f64-ninf))))
                 (false-t (ten/tensor-zeros '() 'bool))
                 (zero-at-inf (ops/t-where inf-p (ops/t-eq factor zero) false-t))
-                (minus-one (ten/tensor-full '() dt -1.0))
+                (minus-one (ten/tensor-full '() cdt -1.0))
                 (minus-one-at-inf (ops/t-where inf-p (ops/t-eq factor minus-one) false-t))
                 (linear-x (ops/t-where zero-at-inf zero neg-abs))
                 (linear-factor (ops/t-where minus-one-at-inf minus-one factor))
                 (raw (ops/t-add (ops/t-mul linear-x linear-factor) log1p-term))
                 (weighted (if (null weights-opt)
                             raw
-                            (ops/t-mul raw (cast-if-needed weights-opt dt)))))
-           (cond
-             ((eq reduction 'none) weighted)
-             ((eq reduction 'sum) (ops/t-sum weighted nil nil))
-             (t (ops/t-mean weighted nil nil))))))))
+                            (ops/t-mul raw (cast-if-needed weights-opt cdt))))
+                (reduced (cond
+                           ((eq reduction 'none) weighted)
+                           ((eq reduction 'sum) (ops/t-sum weighted nil nil))
+                           (t (ops/t-mean weighted nil nil)))))
+           (cast-if-needed reduced dt))))))
 
   ;; Rejects invalid concrete weights before building the metric graph.
   (def- check-entropy-weight-list ((xs (list any)) (dt sym)) -> bool
@@ -473,34 +484,38 @@
            (flag (ops/t-reduce-max (ops/t-cast bad 'i32) nil nil)))
       (ops/t-ne flag (ten/tensor-zeros '() 'i32))))
 
-  ;; Computes weighted BCE over background entropy. Invalid opaque weights give NaN, not a metric.
+  ;; Computes weighted BCE over background entropy in f64 (like torchrec), so f16/bf16 sums never overflow.
+  ;; Invalid opaque weights give NaN, not a metric.
   (def normalized-entropy ((logits ten/Tensor) (targets ten/Tensor)
                            (weights-opt (? ten/Tensor)) (eps f64)) -> ten/Tensor
     (cond
       ((or (not (f64> eps 0.0)) (not (f64< eps 0.5)) (not (f64< (f64- 1.0 eps) 1.0)))
        (error "normalized-entropy: eps must be in (0.0, 0.5) and distinguish 1-eps from 1 in f64"))
+      ((not (float-dtype-p (ten/tensor-dtype logits)))
+       (error "normalized-entropy: logits must have floating-point dtype"))
       ((not (equal (ten/tensor-shape logits) (ten/tensor-shape targets)))
        (error "normalized-entropy: logits and targets shapes must match"))
       ((and (not (null weights-opt))
             (not (equal (ten/tensor-shape weights-opt) (ten/tensor-shape logits))))
        (error "normalized-entropy: weights shape must match logits shape"))
       (t
-       ;; Compute scalar entropy aggregates in f64 so small eps (e.g. 1e-12) never rounds 1-eps to 1.0 in f32.
+       ;; Compute every term and aggregate in f64 so small eps stays representable and f16/bf16 sums never overflow.
        (let* ((dt (ten/tensor-dtype logits))
               (host-weights (if (null weights-opt) nil
                               (and (ten/tensor-is-pure-p weights-opt)
-                                   (check-entropy-weight-list (ten/tensor-to-list weights-opt) dt))))
-              (tgt (cast-if-needed targets dt))
-              (w (if (null weights-opt) nil (cast-if-needed weights-opt dt)))
+                                   (check-entropy-weight-list (ten/tensor-to-list weights-opt) 'f64))))
+              (x64 (cast-if-needed logits 'f64))
+              (tgt (cast-if-needed targets 'f64))
+              (w (if (null weights-opt) nil (cast-if-needed weights-opt 'f64)))
               (eps64 (ten/tensor-scalar-f64 eps))
               (one64 (ten/tensor-scalar-f64 1.0))
               (total (if (null w)
-                       (ten/tensor-full '() dt (f64 (ten/tensor-numel logits)))
+                       (ten/tensor-full '() 'f64 (f64 (ten/tensor-numel logits)))
                        (ops/t-sum w nil nil)))
-              (w-sum (ops/t-max (cast-if-needed total 'f64) eps64))
-              (bce-sum (cast-if-needed (bce-with-logits logits tgt w 'sum) 'f64))
+              (w-sum (ops/t-max total eps64))
+              (bce-sum (bce-with-logits x64 tgt w 'sum))
               (avg-bce (ops/t-div bce-sum w-sum))
-              (pos-sum (cast-if-needed (ops/t-sum (if (null w) tgt (ops/t-mul w tgt)) nil nil) 'f64))
+              (pos-sum (ops/t-sum (if (null w) tgt (ops/t-mul w tgt)) nil nil))
               (rate (ops/t-div pos-sum w-sum))
               (hi (f64- 1.0 eps))
               (pos-rate (t-clamp rate eps hi))
@@ -680,6 +695,7 @@
         ((not (float-dtype-p (ten/tensor-dtype s)))
          (error "rowwise-adagrad-step: accumulator must have floating-point dtype"))
         ((and (fx= (ten/tensor-rank p1) 2)
+              (fx> (car (ten/tensor-shape p1)) 0)
               (fx> (cadr (ten/tensor-shape p1)) 0)
               (or (eq dt 'f32) (eq dt 'f64)))
          (let* ((s0 (cast-if-needed s dt))
@@ -725,6 +741,7 @@
       (t (error "rowwise-adagrad-step: unsupported PyTree node"))))
 
   ;; Performs one RowWiseAdagrad step (per-row mean squared gradient accumulator, fused AVX-512F on 2D tables).
+  ;; Weight decay is coupled and dense (torch.optim.Adagrad style), so it also decays rows absent from the batch.
   (def rowwise-adagrad-step ((params any) (grads any) (state AdagradState)
                              (lr f64) (lr-decay f64) (weight-decay f64)
                              (eps f64)) -> (pair any AdagradState)
@@ -781,9 +798,15 @@
                              params grads))
                 (new-sums (ag/tree-map2
                             (lambda ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
-                              (let* ((dt (ten/tensor-dtype g))
-                                     (s0 (cast-if-needed s dt)))
-                                (ops/t-add s0 (ops/t-mul g g))))
+                              (cond
+                                ((not (equal (ten/tensor-shape s) (ten/tensor-shape g)))
+                                 (error "adagrad-step: accumulator shape must match the parameter shape"))
+                                ((not (float-dtype-p (ten/tensor-dtype s)))
+                                 (error "adagrad-step: accumulator must have floating-point dtype"))
+                                (t
+                                 (let* ((dt (ten/tensor-dtype g))
+                                        (s0 (cast-if-needed s dt)))
+                                   (ops/t-add s0 (ops/t-mul g g))))))
                             (adagradstate-sums state) eff-grads))
                 (step-delta (ag/tree-map2
                               (lambda ((g ten/Tensor) (s1 ten/Tensor)) -> ten/Tensor

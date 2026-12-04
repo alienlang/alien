@@ -633,7 +633,13 @@ function xaBeX64RtNogcP(rtName) {
                     al_equal(rtName, "rt_b_string_eq_at") ||
                     (
                       al_equal(rtName, "rt_b_string_find") ||
-                      (al_equal(rtName, "rt_b_slice_ref") || al_equal(rtName, "rt_b_slice_eq"))
+                      (
+                        al_equal(rtName, "rt_b_slice_ref") ||
+                        (
+                          al_equal(rtName, "rt_b_slice_eq") ||
+                          (al_equal(rtName, "rt_b_shm_ring_attach") || al_equal(rtName, "rt_b_shm_ring_close"))
+                        )
+                      )
                     )
                   )
                 )
@@ -1003,7 +1009,9 @@ function xaBeX64RtFixedArityB(rtName) {
         al_equal(rtName, "rt_b_sys_unlink") ||
         al_equal(rtName, "rt_b_sys_readdir") ||
         al_equal(rtName, "rt_b_slice_to_string") ||
-        al_equal(rtName, "rt_b_slice_to_symbol"))) {
+        al_equal(rtName, "rt_b_slice_to_symbol") ||
+        al_equal(rtName, "rt_b_shm_ring_attach") ||
+        al_equal(rtName, "rt_b_shm_ring_close"))) {
         return 1n;
       } else if ((al_equal(rtName, "rt_b_string_ref") ||
         al_equal(rtName, "rt_b_string_join") ||
@@ -1017,7 +1025,8 @@ function xaBeX64RtFixedArityB(rtName) {
       } else if ((al_equal(rtName, "rt_b_substring") ||
         al_equal(rtName, "rt_b_string_eq_at") ||
         al_equal(rtName, "rt_b_string_find") ||
-        al_equal(rtName, "rt_b_slice"))) {
+        al_equal(rtName, "rt_b_slice") ||
+        al_equal(rtName, "rt_b_shm_ring_call"))) {
         return 3n;
       } else if ((al_equal(rtName, "rt_b_sys_argv") ||
         al_equal(rtName, "rt_b_sys_time_ns") ||

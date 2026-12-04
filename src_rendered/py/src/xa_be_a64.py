@@ -5694,12 +5694,16 @@ def xa_be_a64_peep_aligned8_lbl_p(lbl):
                             return None
                     elif al_equal(__xar_case_k_2, 115):
                         __xar_case_k_3 = n
-                        if al_equal(__xar_case_k_3, 11):
+                        if al_equal(__xar_case_k_3, 10):
+                            return al_equal(lbl, "rt_shm_tab")
+                        elif al_equal(__xar_case_k_3, 11):
                             return al_equal(lbl, "rt_sym_lock")
                         elif al_equal(__xar_case_k_3, 12):
                             return (al_equal(lbl, "rt_semi_size") or al_equal(lbl, "rt_str_empty"))
                         elif al_equal(__xar_case_k_3, 14):
                             return al_equal(lbl, "rt_sym_buckets")
+                        elif al_equal(__xar_case_k_3, 17):
+                            return al_equal(lbl, "rt_shm_generation")
                         elif al_equal(__xar_case_k_3, 19):
                             return al_equal(lbl, "rt_static_roots_end")
                         elif al_equal(__xar_case_k_3, 21):
@@ -8530,7 +8534,7 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
             )
         )
     elif al_equal(__xar_case_k, 19):
-        return al_equal(rt_name, "rt_b_recv_stash_put")
+        return (al_equal(rt_name, "rt_b_recv_stash_put") or al_equal(rt_name, "rt_b_shm_ring_close"))
     elif al_equal(__xar_case_k, 20):
         return (
             al_equal(rt_name, "rt_map_get_str_range") or
@@ -8538,7 +8542,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                 al_equal(rt_name, "rt_b_map_get_sym_raw") or
                 (
                     al_equal(rt_name, "rt_b_map_has_sym_raw") or
-                    (al_equal(rt_name, "rt_b_bytes_find_byte") or al_equal(rt_name, "rt_b_recv_stash_take"))
+                    (
+                        al_equal(rt_name, "rt_b_bytes_find_byte") or
+                        (al_equal(rt_name, "rt_b_recv_stash_take") or al_equal(rt_name, "rt_b_shm_ring_attach"))
+                    )
                 )
             )
         )
@@ -8854,6 +8861,8 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             al_equal(rt_name, "rt_b_f64_vec_scale") or
             al_equal(rt_name, "rt_b_write_elf_raw")):
             return 2
+        elif al_equal(rt_name, "rt_b_shm_ring_call"):
+            return 3
         else:
             return -1
     elif al_equal(__xar_case_k, 19):
@@ -8861,6 +8870,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             al_equal(rt_name, "rt_b_map_from_pairs") or
             al_equal(rt_name, "rt_b_proc_read_line") or
             al_equal(rt_name, "rt_b_recv_stash_put") or
+            al_equal(rt_name, "rt_b_shm_ring_close") or
             al_equal(rt_name, "rt_b_unix_read_line")):
             return 1
         elif (al_equal(rt_name, "rt_str_range_to_str") or al_equal(rt_name, "rt_str_range_to_sym")):
@@ -8872,7 +8882,8 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
     elif al_equal(__xar_case_k, 20):
         if al_equal(rt_name, "rt_b_recv_stash_take"):
             return 0
-        elif (al_equal(rt_name, "rt_b_slice_to_string") or
+        elif (al_equal(rt_name, "rt_b_shm_ring_attach") or
+            al_equal(rt_name, "rt_b_slice_to_string") or
             al_equal(rt_name, "rt_b_slice_to_symbol") or
             al_equal(rt_name, "rt_b_string_downcase")):
             return 1
@@ -24790,6 +24801,10 @@ def xa_be_a64_rt_data_globals_base():
         [sym("u64"), 0],
         [sym("lbl"), "rt_unix_fd_tab"],
         [sym("zeros"), 32768],
+        [sym("lbl"), "rt_shm_generation"],
+        [sym("u64"), 0],
+        [sym("lbl"), "rt_shm_tab"],
+        [sym("zeros"), 2048],
         [sym("lbl"), "rt_proc_lock"],
         [sym("u64"), 0],
         [sym("lbl"), "rt_proc_generation"],
