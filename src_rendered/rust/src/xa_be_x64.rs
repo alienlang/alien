@@ -22977,7 +22977,10 @@ pub fn xa_be_x64_compile_jit_from_cmod(cmod0: Val, symalist: Val, jitvbase: Val)
 // !caps: (!jit !io !try)
 pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     let uforms = xa_expand_user_macros(forms);
-    let mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p(vec![uforms]));
+    let mforms = xa_prep_forms_with(
+        uforms,
+        al_or(xa_forms_use_std_p(vec![uforms]), || xa_air_rest_apply_plp_p(uforms))
+    );
     let no_tc = xa_cli_no_typecheck_p();
     let strict_tc = xa_cli_strict_types_p();
     let mod0a = xa_cmod_new();
@@ -22986,7 +22989,8 @@ pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     } else {
         mod0a
     };
-    let mod1 = xa_scan_top_loop_pre(mforms, mod0);
+    let mod1r = xa_scan_top_loop_pre(mforms, mod0);
+    let mod1 = xa_rstl_lower_cmod(mod1r);
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None);
     let mod1f = xa_infer_fixparams(mod1s);
     let mod1ty = xa_infer_types_mod(mod1f);
@@ -23021,7 +23025,7 @@ pub fn xa_be_x64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     );
     let mod0a = xa_cmod_new();
     let mod0 = xa_be_x64_cmod_set_pure_o2(mod0a, vec![None, None, None, cf]);
-    let mod1 = xa_scan_top_loop(pforms, mod0);
+    let mod1 = xa_rstl_lower_cmod(xa_scan_top_loop(pforms, mod0));
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), true));
     let mod1s = xa_shake_mod(mod1u, None);
     let mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(mod1s, true));

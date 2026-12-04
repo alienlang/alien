@@ -5,7 +5,7 @@ package acr_supervisor
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -122,7 +122,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 type ChildEntry[E any] = []any
 
 // Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices.
-type ChildSummaryItem[E any] = struct{ Head E; Tail []AlPid }
+type ChildSummaryItem[E any] = struct{ Head E; Tail []AlPid[any] }
 
 // Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries).
 type ChildSplit[E any] = []any
@@ -131,7 +131,7 @@ type ChildSplit[E any] = []any
 // Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !actors
-func __acr_rt_link(p AlPid) bool {
+func __acr_rt_link(p AlPid[any]) bool {
 	_s := self()
 	return alEq(p, _s)
 }
@@ -139,7 +139,7 @@ func __acr_rt_link(p AlPid) bool {
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_unlink) p).
 // local
 // !caps: !actors
-func __acr_rt_unlink(p AlPid) bool {
+func __acr_rt_unlink(p AlPid[any]) bool {
 	_s := self()
 	return alEq(p, _s)
 }
@@ -159,7 +159,7 @@ func __acr_rt_trap_exit(flag bool) bool {
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_exit_signal) p reason).
 // local
 // !caps: !actors
-func __acr_rt_exit_signal[A any](p AlPid, reason A) bool {
+func __acr_rt_exit_signal[A any](p AlPid[any], reason A) bool {
 	_s := self()
 	if alEq(p, _s) {
 		return (!(reason == nil))
@@ -170,13 +170,13 @@ func __acr_rt_exit_signal[A any](p AlPid, reason A) bool {
 
 // Establish a bidirectional supervision link between the current actor and target pid p.
 // !caps: !actors
-func link(p AlPid) bool {
+func link(p AlPid[any]) bool {
 	return __acr_rt_link(p)
 }
 
 // Remove a bidirectional supervision link between the current actor and target pid p.
 // !caps: !actors
-func unlink(p AlPid) bool {
+func unlink(p AlPid[any]) bool {
 	return __acr_rt_unlink(p)
 }
 
@@ -188,14 +188,14 @@ func trapExit(flag bool) bool {
 
 // Send an supervision exit signal with reason to target pid p.
 // !caps: !actors
-func exitActor[A any](p AlPid, reason A) bool {
+func exitActor[A any](p AlPid[any], reason A) bool {
 	return __acr_rt_exit_signal(p, reason)
 }
 
 // Gate the child until its link is installed, even if its body exits immediately.
 // local
 // !caps: (!actors !dyn)
-func supSpawnChild[F any, A any](fn F, args A) AlPid {
+func supSpawnChild[F any, A any](fn F, args A) AlPid[any] {
 	p := spawn(
 		func() any {
 			recv()
@@ -258,7 +258,7 @@ func supChildSummary[E any](children []ChildEntry[E], acc []ChildSummaryItem[E])
 
 // Look up a child entry by pid, or return nil.
 // local
-func supFindChild[E any](children []ChildEntry[E], targetPid AlPid) *ChildEntry[E] {
+func supFindChild[E any](children []ChildEntry[E], targetPid AlPid[any]) *ChildEntry[E] {
 	if (children == nil) {
 		return nil
 	} else if alEqual(alAt(alHead(children), 0), targetPid) {
@@ -270,7 +270,7 @@ func supFindChild[E any](children []ChildEntry[E], targetPid AlPid) *ChildEntry[
 
 // Remove the child entry matching dead-pid from children.
 // local
-func supRemoveChild[E any](children []ChildEntry[E], deadPid AlPid, acc []ChildEntry[E]) []ChildEntry[E] {
+func supRemoveChild[E any](children []ChildEntry[E], deadPid AlPid[any], acc []ChildEntry[E]) []ChildEntry[E] {
 	if (children == nil) {
 		return reverse(acc)
 	} else {
@@ -285,7 +285,7 @@ func supRemoveChild[E any](children []ChildEntry[E], deadPid AlPid, acc []ChildE
 
 // Replace the pid of the child entry matching dead-pid with new-pid.
 // local
-func supReplaceChild[E any](children []ChildEntry[E], deadPid AlPid, newPid AlPid, acc []ChildEntry[E]) []ChildEntry[E] {
+func supReplaceChild[E any](children []ChildEntry[E], deadPid AlPid[any], newPid AlPid[any], acc []ChildEntry[E]) []ChildEntry[E] {
 	if (children == nil) {
 		return reverse(acc)
 	} else {
@@ -321,7 +321,7 @@ func supSendKills[E any](children []ChildEntry[E]) bool {
 // Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates.
 // local
 // !caps: !actors
-func supAwaitDown(cpid AlPid) bool {
+func supAwaitDown(cpid AlPid[any]) bool {
 	done := func() any {
 		__xar_msg := alRecvTimeout(5000) // recv-match
 		if __xar_msg == nil {
@@ -372,7 +372,7 @@ func supKillAll[E any](children []ChildEntry[E]) bool {
 
 // Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
 // local
-func supSplitAt[E any](children []ChildEntry[E], targetPid AlPid, prefixRev []ChildEntry[E]) *ChildSplit[E] {
+func supSplitAt[E any](children []ChildEntry[E], targetPid AlPid[any], prefixRev []ChildEntry[E]) *ChildSplit[E] {
 	if (children == nil) {
 		return nil
 	} else if alEqual(alAt(alHead(children), 0), targetPid) {
@@ -412,7 +412,7 @@ func supCheckStrategy(strategy AlSym) AlSym {
 // Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
 // local
 // !caps: (!io !actors !dyn)
-func supLoop[E any](parent AlPid, strategy AlSym, children []ChildEntry[E], restartTs []int64, maxRestarts int64, maxSeconds int64) AlSym {
+func supLoop[E any](parent AlPid[any], strategy AlSym, children []ChildEntry[E], restartTs []int64, maxRestarts int64, maxSeconds int64) AlSym {
 	msg := recv()
 	if alEq(msg, alSym("stop")) {
 		supKillAll(reverse(children))
@@ -540,7 +540,7 @@ func supLoop[E any](parent AlPid, strategy AlSym, children []ChildEntry[E], rest
 // Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops.
 // local
 // !caps: (!io !actors !dyn)
-func supEntry[E any](parent AlPid, strategy AlSym, childSpecs []E, maxRestarts int64, maxSeconds int64) AlSym {
+func supEntry[E any](parent AlPid[any], strategy AlSym, childSpecs []E, maxRestarts int64, maxSeconds int64) AlSym {
 	trapExit(true)
 	children := supSpawnAll(childSpecs, nil)
 	send(parent, []any{alSym("sup-ready"), self(), supChildSummary(children, nil)})
@@ -550,7 +550,7 @@ func supEntry[E any](parent AlPid, strategy AlSym, childSpecs []E, maxRestarts i
 // Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
 // child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
 // !caps: (!io !actors !dyn)
-func startSupervisorOpts[E any](strategy AlSym, childSpecs []E, maxRestarts int64, maxSeconds int64) AlPid {
+func startSupervisorOpts[E any](strategy AlSym, childSpecs []E, maxRestarts int64, maxSeconds int64) AlPid[any] {
 	strat := supCheckStrategy(strategy)
 	parent := self()
 	return spawn(
@@ -564,9 +564,9 @@ func startSupervisorOpts[E any](strategy AlSym, childSpecs []E, maxRestarts int6
 // Start a supervisor actor with a default 60-second sliding restart-intensity window.
 // Accepts (strategy specs max-restarts) or legacy (parent-pid specs max-restarts) as one-for-one.
 // !caps: (!io !actors !dyn)
-func startSupervisor[S any, E any](strategyOrParent S, childSpecs []E, maxRestarts int64) AlPid {
+func startSupervisor[S any, E any](strategyOrParent S, childSpecs []E, maxRestarts int64) AlPid[any] {
 	if alTruthy(pidp(strategyOrParent)) {
-		var parent AlPid = nth(0, []any{strategyOrParent, alSym("pid")})
+		var parent AlPid[any] = nth(0, []any{strategyOrParent, alSym("pid")})
 		return spawn(
 			func() any {
 				return supEntry(parent, alSym("one-for-one"), childSpecs, maxRestarts, 60)

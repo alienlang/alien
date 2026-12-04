@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 511 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 512 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4838,6 +4838,28 @@ def xa_air_v_mem_operands(args):
             (nth(2, args) if pairp(tail(tail(args))) else None)
         ]
 
+# Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
+# refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
+# this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
+# header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
+# applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+def xa_air_v_offset_window(bname, valtbl, blocks):
+    kf = xa_air_v_chain_get_fact_loop(bname, "kind", valtbl, blocks, {}, 0)
+    if (kf is None):
+        return None
+    else:
+        kname = tail(kf)
+        kinfo = xa_air_kind_info(kname)
+        if (kinfo is None):
+            return None
+        else:
+            tf = xa_air_v_chain_get_fact_loop(bname, "tag", valtbl, blocks, {}, 0)
+            tg = (None if (tf is None) else tail(tf))
+            if (numberp(tg) and (not al_num_eq(tg, nth(1, kinfo)))):
+                return [("tag " + str(tg)), tg, (0 - tg), -1, True]
+            else:
+                return [kname, nth(1, kinfo), nth(2, kinfo), nth(3, kinfo), nth(4, kinfo)]
+
 # Verifies constant byte offsets against known heap object kind bounds (min-off..max-off) and access width.
 def xa_air_v_check_const_offset(opstr, args, valtbl, blocks, fn_name, blk_name, src, errs):
     if (xa_air_v_mem_op_p(opstr) is None):
@@ -4851,33 +4873,29 @@ def xa_air_v_check_const_offset(opstr, args, valtbl, blocks, fn_name, blk_name, 
             bname = xa_air_v_op_arg1(base_op)
             bty = xa_air_v_val_type(bname, valtbl)
             off = xa_air_v_op_arg1(off_op)
-            kf = xa_air_v_chain_get_fact_loop(bname, "kind", valtbl, blocks, {}, 0)
-            if (kf is None):
+            win = xa_air_v_offset_window(bname, valtbl, blocks)
+            if (win is None):
                 return errs
             else:
-                kname = tail(kf)
-                kinfo = xa_air_kind_info(kname)
-                if (kinfo is None):
-                    return errs
+                kname = nth(0, win)
+                tag = nth(1, win)
+                min_off = nth(2, win)
+                max_off = nth(3, win)
+                var_p = nth(4, win)
+                tb = (8 if (mty is None) else xa_air_type_bytes(mty))
+                w = (tb if (tb > 0) else 8)
+                lo = ((min_off + tag) if al_truthy(xa_air_v_type_is_p(bty, "ptr")) else min_off)
+                hi_end = (((max_off + tag) + 8) if al_truthy(xa_air_v_type_is_p(bty, "ptr")) else (max_off + 8))
+                if ((off < lo) or ((var_p is None) and ((off + w) > hi_end))):
+                    return xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat5(
+                        "Constant offset ",
+                        str(off),
+                        " (width ",
+                        str(w),
+                        xa_cat5(") out of bounds for kind ", str(kname), " [", str(lo), (".." + (str((hi_end - w)) + "]")))
+                    ))
                 else:
-                    tag = nth(1, kinfo)
-                    min_off = nth(2, kinfo)
-                    max_off = nth(3, kinfo)
-                    var_p = nth(4, kinfo)
-                    tb = (8 if (mty is None) else xa_air_type_bytes(mty))
-                    w = (tb if (tb > 0) else 8)
-                    lo = ((min_off + tag) if al_truthy(xa_air_v_type_is_p(bty, "ptr")) else min_off)
-                    hi_end = (((max_off + tag) + 8) if al_truthy(xa_air_v_type_is_p(bty, "ptr")) else (max_off + 8))
-                    if ((off < lo) or ((var_p is None) and ((off + w) > hi_end))):
-                        return xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat5(
-                            "Constant offset ",
-                            str(off),
-                            " (width ",
-                            str(w),
-                            xa_cat5(") out of bounds for kind ", str(kname), " [", str(lo), (".." + (str((hi_end - w)) + "]")))
-                        ))
-                    else:
-                        return errs
+                    return errs
         else:
             return errs
 

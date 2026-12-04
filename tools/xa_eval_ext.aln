@@ -170,26 +170,33 @@
 ;; Interpreted closures and builtins are represented as native 0-arg pure closures
 ;; returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 ;; all behave with 100% exact parity without tag collisions or escaping effects.
-;; Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type.
-(def xae-clo-flags (reqs ens decs ptypes rt) -> i64
+;; Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic.
+(def xae-clo-flags (reqs ens decs ptypes rt (rest-idx i64)) -> i64
   (let* ((f0 (if (or (not (null reqs)) (not (null ens)) (not (null decs))) 1 0))
          (f1 (if (not (null ptypes)) (fxor f0 2) f0))
          (has-rt (and (not (null rt))
-                      (or (equal rt "any") (equal rt "bool") (not (xae-pt-trivial-p rt))))))
-    (if has-rt (fxor f1 4) f1)))
+                      (or (equal rt "any") (equal rt "bool") (not (xae-pt-trivial-p rt)))))
+         (f2 (if has-rt (fxor f1 4) f1)))
+    (if (fx>= rest-idx 0) (fxor f2 16) f2)))
 
-;; Builds an interpreted closure carrying contracts plus parameter/return runtime type guards in a uniform 12-slot vector.
-(def xae-make-clo-t (params body (lenv xae-lenv) (genv vec) name reqs ens decs ptypes rt) -> xae-callable
+;; Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector.
+(def xae-make-clo-tr (params body (lenv xae-lenv) (genv vec) name reqs ens decs ptypes rt (rest-idx i64)) -> xae-callable
   (let ((desc (vec 'xae-clo params body lenv genv name reqs ens decs ptypes rt
-                   (xae-clo-flags reqs ens decs ptypes rt))))
+                   (xae-clo-flags reqs ens decs ptypes rt rest-idx)
+                   rest-idx)))
     (lambda () desc)))
+
+;; Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards.
+(def xae-make-clo-t (params body (lenv xae-lenv) (genv vec) name reqs ens decs ptypes rt) -> xae-callable
+  (xae-make-clo-tr params body lenv genv name reqs ens decs ptypes rt -1))
 
 ;; Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
 ;; code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
-(def xae-make-lam-clo (params body (lenv xae-lenv) (genv vec) ptypes rt) -> xae-callable
-  (let* ((f0 (xae-clo-flags nil nil nil ptypes rt))
+(def xae-make-lam-clo (params body (lenv xae-lenv) (genv vec) ptypes rt (rest-idx i64)) -> xae-callable
+  (let* ((f0 (xae-clo-flags nil nil nil ptypes rt rest-idx))
          (desc (vec 'xae-clo params body lenv genv "<lambda>" nil nil nil ptypes rt
-                    (if (null ptypes) f0 (fxor f0 8)))))
+                    (if (null ptypes) f0 (fxor f0 8))
+                    rest-idx)))
     (lambda () desc)))
 
 ;; Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
@@ -1384,7 +1391,8 @@
     (vec 'sc (at desc 1) (at desc 2) sub (at desc 5) (at desc 6) (at desc 7)
          (vec-get-or desc 9 nil)
          rt-wire
-         is-lam)))
+         is-lam
+         (vec-get-or desc 12 -1))))
 
 ;; Snapshots pure values, builtins, futures, and closures (up to bounded depth) from a lexical env for child actors.
 (def xae-snap-lenv ((lenv xae-lenv) (depth i64) (acc xae-lenv)) -> xae-lenv
@@ -1492,10 +1500,11 @@
               (rt (if (and (pairp rt-wire) (eq (car rt-wire) '__xae_wire_lamrt))
                     (cons xae-lam-ret-tag (cdr rt-wire))
                     rt-wire))
-              (is-lam (vec-get-or sval 9 nil)))
+              (is-lam (vec-get-or sval 9 nil))
+              (rest-idx (vec-get-or sval 10 -1)))
          (if is-lam
-           (xae-make-lam-clo (at sval 1) (at sval 2) rlenv genv ptypes rt)
-           (xae-make-clo-t (at sval 1) (at sval 2) rlenv genv (at sval 4) reqs ens nil ptypes rt)))))))
+           (xae-make-lam-clo (at sval 1) (at sval 2) rlenv genv ptypes rt rest-idx)
+           (xae-make-clo-tr (at sval 1) (at sval 2) rlenv genv (at sval 4) reqs ens nil ptypes rt rest-idx)))))))
 
 ;; Populates a newly spawned child actor's global environment from the parent's binding snapshot.
 (def xae-restore-genv-loop ((snap-map xae-sym-map) (ks xae-sym-list) (genv vec)) -> vec
@@ -1830,16 +1839,37 @@
 (def xae-bind-params ((params xae-sym-list) (args (list any)) (lenv xae-lenv) fn-name) -> xae-lenv
   (xae-bind-params-loop params args lenv fn-name 0))
 
-;; Identifies variadic builtins (+, *, list, vec, append, string-append, cat) exempt from the 1030-arg apply cap.
+;; Splits call arguments at fixed-param count k, packing any trailing arguments into one final list
+;; and raising a minimum-arity error when fewer than k arguments are supplied.
+(def xae-pack-rest-args-loop ((args (list any)) (k i64) (i i64) (acc (list any)) fn-name) -> (list any)
+  (cond
+    ((fx>= i k)
+     (xae-rev-append acc (list args)))
+    ((null args)
+     (xae-raise-arity-min fn-name k i))
+    (t
+     (xae-pack-rest-args-loop (cdr args) k (fx+ i 1) (cons (car args) acc) fn-name))))
+
+;; Packs trailing arguments of a variadic &rest call into the final positional slot after k fixed args.
+(def xae-pack-rest-args ((args (list any)) (k i64) fn-name) -> (list any)
+  (if (fx= k 0)
+    (list args)
+    (xae-pack-rest-args-loop args k 0 nil fn-name)))
+
+;; Identifies apply targets exempt from the 1030-argument cap: the variadic builtins (+, *, list, vec,
+;; append, string-append, cat) and any &rest callee, whose arguments collapse into the single packed rest
+;; slot before the call, exactly as the compiled front end packs them.
 (def xae-large-apply-builtin-p (fn) -> bool
   (if (or (not (functionp fn)) (xae-futurep fn))
     nil
     (let ((desc (funcall fn)))
-      (if (eq (at desc 0) 'xae-builtin)
-        (let ((bn (at desc 1)))
-          (or (eq bn '+) (eq bn '*) (eq bn 'list) (eq bn 'vec)
-              (eq bn 'append) (eq bn 'string-append) (eq bn 'cat)))
-        nil))))
+      (cond
+        ((eq (at desc 0) 'xae-builtin)
+         (let ((bn (at desc 1)))
+           (or (eq bn '+) (eq bn '*) (eq bn 'list) (eq bn 'vec)
+               (eq bn 'append) (eq bn 'string-append) (eq bn 'cat))))
+        ((eq (at desc 0) 'xae-clo) (fx>= (vec-get-or desc 12 -1) 0))
+        (t nil)))))
 
 ;; Extracts the display name of an apply target for argument-limit mismatch diagnostics.
 (def xae-callee-apply-name ((fn xae-callable)) -> str
@@ -2016,11 +2046,14 @@
                                   (xae-genv-arena-depth genv))))
                     (chk-ctr (xae-genv-ctr use-genv))
                     (has-rt (not (fx= (fxand flags 4) 0)))
-                    (call-lenv (xae-bind-params-fast params arg-vals clenv cname)))
+                    (eff-args (if (fx= (fxand flags 16) 0)
+                                arg-vals
+                                (xae-pack-rest-args arg-vals (at desc 12) cname)))
+                    (call-lenv (xae-bind-params-fast params eff-args clenv cname)))
                (if (not (fx= (fxand flags 2) 0))
                  (if (fx= (fxand flags 8) 0)
-                   (xae-check-ptypes ptypes arg-vals (xae-genv-structs use-genv) cname)
-                   (xae-check-lam-ptypes params ptypes arg-vals (xae-genv-structs use-genv)))
+                   (xae-check-ptypes ptypes eff-args (xae-genv-structs use-genv) cname)
+                   (xae-check-lam-ptypes params ptypes eff-args (xae-genv-structs use-genv)))
                  nil)
                (if (and (or (null chk-ctr) (fx= (fxand flags 1) 0)) same-env)
                  (if has-rt
@@ -2583,6 +2616,14 @@
             (if (not (fx= n 2))
               (xae-raise (cat "Type error: " s " expects 2 type arguments"))
               (xae-validate-type-expr-list args nil)))
+           ((equal s "pid")
+            (if (not (fx= n 1))
+              (xae-raise "Type error: pid expects 1 type argument")
+              (xae-validate-type-expr-list args nil)))
+           ((equal s "or")
+            (if (fx< n 2)
+              (xae-raise "Type error: or expects at least 2 type arguments")
+              (xae-validate-union-members-shape args)))
            ((equal s "values")
             (cond
               ((not allow-val)
@@ -2620,11 +2661,11 @@
 (def xae-validate-type-expr-bangs (texpr)
   (xae-validate-type-expr-bangs-in texpr t nil))
 
-;; Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future).
+;; Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future, pid, or).
 (def xae-builtin-type-ctor-p (s)
   (or (equal s "vec") (equal s "pvec") (equal s "list") (equal s "map") (equal s "pair")
       (equal s "values") (equal s "fn") (equal s "function") (equal s "struct")
-      (equal s "?") (equal s "tuple") (equal s "future")))
+      (equal s "?") (equal s "tuple") (equal s "future") (equal s "pid") (equal s "or")))
 
 ;; Validates and lowercases generic type parameters for struct/data/type headers, rejecting reserved names, slashes, !-prefixes, and duplicates.
 (def xae-parse-tparams-loop (ps nstr seen acc)
@@ -2824,6 +2865,27 @@
     done
     (xae-alias-check-all (cdr names) (xae-alias-check-dfs (car names) (map) done smap) smap)))
 
+;; Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
+;; type argument (so a !unique member is rejected like any other nested uniqueness annotation).
+(def xae-validate-union-members (xs smap tpset effset)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (progn
+       (if (null (car xs)) t (xae-validate-type-expr (car xs) smap tpset effset t nil))
+       (xae-validate-union-members (cdr xs) smap tpset effset)))
+    (t (xae-raise "Type error: malformed type argument list"))))
+
+;; Shape-only closed-union member check for the !-annotation pass, keeping the nullable `nil` member legal.
+(def xae-validate-union-members-shape (xs)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (progn
+       (if (null (car xs)) t (xae-validate-type-expr-bangs-in (car xs) nil nil))
+       (xae-validate-union-members-shape (cdr xs))))
+    (t (xae-raise "Type error: malformed type argument list"))))
+
 ;; Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters (forbidding nested (values ...)).
 (def xae-validate-type-list (xs smap tpset effset intarg)
   (cond
@@ -2893,6 +2955,14 @@
             (if (not (fx= n 2))
               (xae-raise (cat "Type error: " s " expects 2 type arguments"))
               (xae-validate-type-list args smap tpset effset t)))
+           ((equal s "pid")
+            (if (not (fx= n 1))
+              (xae-raise "Type error: pid expects 1 type argument")
+              (xae-validate-type-expr (car args) smap tpset effset t nil)))
+           ((equal s "or")
+            (if (fx< n 2)
+              (xae-raise "Type error: or expects at least 2 type arguments")
+              (xae-validate-union-members args smap tpset effset)))
            ((equal s "values")
             (cond
               ((not allow-val)
@@ -3295,6 +3365,10 @@
           (and (fx= n 1) (xae-type-expr-p (car args) smap tpset)))
          ((or (equal s "map") (equal s "pair"))
           (and (fx= n 2) (xae-type-expr-list-p args smap tpset)))
+         ((equal s "pid")
+          (and (fx= n 1) (xae-type-expr-p (car args) smap tpset)))
+         ((equal s "or")
+          (and (fx>= n 2) (xae-type-expr-list-p args smap tpset)))
          ((or (equal s "values") (equal s "tuple"))
           (and (fx>= n 1) (xae-type-expr-list-p args smap tpset)))
          ((equal s "struct")
@@ -3346,6 +3420,13 @@
              (equal s "pairp") (equal s "vecp") (equal s "pvecp") (equal s "mapp")
              (equal s "numberp") (equal s "stringp") (equal s "symbolp")))))
 
+;; True for a well-formed closed-union type expression, so a `-> (list (or i64 str))` annotation is never mistaken
+;; for a `(T pred)` return refinement just because `or` also heads refinement predicates.
+(def xae-or-type-expr-p (p0 smap tpset) -> bool
+  (and (pairp p0) (symbolp (car p0)) (not (null (car p0)))
+       (equal (string-downcase (str (car p0))) "or")
+       (xae-type-expr-p p0 smap tpset)))
+
 ;; Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
 (def xae-split-ret-refinement (rawret smap tpset)
   (if (and (pairp rawret)
@@ -3371,7 +3452,7 @@
               (cons rawret nil))
              ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                   (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
-              (if (or has-res (xae-ret-pred-head-p p0))
+              (if (or has-res (and (xae-ret-pred-head-p p0) (not (xae-or-type-expr-p p0 smap tpset))))
                 (cons t0 p0)
                 (cons rawret nil)))
              (t
@@ -3463,6 +3544,54 @@
         (t (vec (reverse reqs-rev) (reverse ens-rev) (reverse decs-rev) forms))))
     (vec (reverse reqs-rev) (reverse ens-rev) (reverse decs-rev) forms)))
 
+;; Recognizes the &rest marker that introduces a function's rest parameter in a def/def-/lambda parameter list.
+(def xae-rest-marker-p (x) -> bool
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) "&rest")))
+
+;; Checks whether an alias-expanded type expression is a list type, the only annotation a typed &rest binder accepts.
+(def xae-list-type-p (texpr) -> bool
+  (cond
+    ((symbolp texpr) (and (not (null texpr)) (equal (string-downcase (str texpr)) "list")))
+    ((and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr))))
+     (and (equal (string-downcase (str (car texpr))) "list")
+          (pairp (cdr texpr)) (null (cddr texpr))))
+    (t nil)))
+
+;; Validates a typed &rest binder's annotation: !unique is rejected outright and the expanded type must stay a list type,
+;; so the collected rest arguments always keep their (list T) representation.
+(def xae-validate-rest-type (texpr nm (who str) smap tpset effset)
+  (if (xae-type-has-top-bang-p texpr)
+    (xae-raise (cat "Type error: &rest parameter " (str nm) " in " who " cannot be a !unique type"))
+    (let ((et (xae-validate-and-expand-type texpr smap tpset effset)))
+      (if (xae-list-type-p et)
+        et
+        (xae-raise (cat "Type error: &rest parameter " (str nm) " in " who " expects a list type"))))))
+
+;; Extracts the single binder that must close a parameter list after &rest, validating a typed
+;; (xs (list T)) annotation plus, where the caller admits inline refinements as AOT does, a trailing
+;; (xs (list T) pred) predicate; returns the binder name and that predicate (nil when unrefined).
+(def xae-parse-rest-binder (xs (who str) smap tpset effset allow-pred)
+  (if (or (not (pairp xs)) (not (null (cdr xs))))
+    (xae-raise (cat "Invalid &rest parameter in " who ": &rest expects exactly one trailing parameter"))
+    (let ((p (car xs)))
+      (cond
+        ((and (symbolp p) (not (null p)) (not (xae-rest-marker-p p))) (values p nil))
+        ((and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)) (null (cddr p))
+              (not (xae-rest-marker-p (car p))))
+         (progn
+           (xae-validate-rest-type (cadr p) (car p) who smap tpset effset)
+           (values (car p) nil)))
+        ((and allow-pred (pairp p) (symbolp (car p)) (not (null (car p)))
+              (pairp (cdr p)) (pairp (cddr p)) (null (cdr (cddr p)))
+              (not (xae-rest-marker-p (car p))))
+         (progn
+           (xae-validate-rest-type (cadr p) (car p) who smap tpset effset)
+           (values (car p) (nth 2 p))))
+        (t
+         (xae-raise
+           (cat "Invalid &rest parameter in " who ": expects symbol or (name (list T))"
+                (if allow-pred " or (name (list T) pred)" ""))))))))
+
 ;; Strips type annotations from parameter or field declarations while validating and expanding types in scope.
 (def xae-strip-param-types-loop (xs (who str) (smap xae-sym-map) (tpset xae-str-set) (acc xae-sym-list)) -> xae-sym-list
   (cond
@@ -3484,38 +3613,51 @@
   (xae-strip-param-types-loop xs who smap tpset nil))
 
 ;; Parses def parameters of shape x, (x T), or refined (x T pred), validating types/effects and collecting inline requires;
-;; any other entry raises the compiler's xa-parse-typed-params-tp diagnostic (a dotted entry, its frontend-scan one).
-(def xae-parse-params-with-reqs-loop (xs who smap tpset effset pacc racc)
+;; returns #(params reqs rest-idx) where rest-idx is the 0-based fixed-param count or -1 when non-variadic.
+(def xae-parse-params-with-reqs-loop (xs who smap tpset effset pacc racc (idx i64))
   (cond
-    ((null xs) (cons (reverse pacc) (reverse racc)))
+    ((null xs) (vec (reverse pacc) (reverse racc) -1))
     ((pairp xs)
      (let ((p (car xs)))
        (cond
+         ((xae-rest-marker-p p)
+          (bind (rnm rpred) (xae-parse-rest-binder (cdr xs) who smap tpset effset t)
+            (vec (reverse (cons rnm pacc))
+                 (reverse (if (null rpred) racc (cons rpred racc)))
+                 idx)))
          ((symbolp p)
-          (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons p pacc) racc))
+          (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons p pacc) racc (fx+ idx 1)))
          ((and (pairp p) (symbolp (car p)) (pairp (cdr p)) (null (cddr p)))
           (xae-chk-not-values-type (xae-validate-and-expand-type (cadr p) smap tpset effset))
-          (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons (car p) pacc) racc))
+          (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons (car p) pacc) racc (fx+ idx 1)))
          ((and (pairp p) (symbolp (car p)) (pairp (cdr p)) (pairp (cddr p)) (null (cdr (cddr p))))
           (xae-chk-not-values-type (xae-validate-and-expand-type (cadr p) smap tpset effset))
-          (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons (car p) pacc) (cons (nth 2 p) racc)))
+          (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons (car p) pacc) (cons (nth 2 p) racc) (fx+ idx 1)))
          ((and (pairp p) (not (xae-proper-list-p p)))
           (xae-raise "Malformed expression: improper argument list"))
          (t (xae-raise "Invalid parameter specification")))))
     (t (xae-raise "Malformed argument list"))))
 
-;; Parses lambda/bind/mv-let binders (bare non-nil symbol or (var Type)), rejecting duplicates, malformed entries, and ! unique types.
-(def xae-parse-lambda-bind-params-loop (xs who smap tpset effset seen acc)
+;; Parses lambda/bind/mv-let binders (bare non-nil symbol or (var Type)), rejecting duplicates, malformed entries, and ! unique types;
+;; returns (params . rest-idx) where rest-idx is the fixed-param count before &rest or -1 when non-variadic.
+(def xae-parse-lambda-bind-params-loop (xs who smap tpset effset seen acc (idx i64))
   (cond
-    ((null xs) (reverse acc))
+    ((null xs) (cons (reverse acc) -1))
     ((pairp xs)
      (let ((p (car xs)))
        (cond
+         ((and (xae-rest-marker-p p) (equal who "lambda"))
+          (bind (rnm _rpred) (xae-parse-rest-binder (cdr xs) who smap tpset effset nil)
+           (let* ((nm rnm)
+                  (key (string-downcase (str nm))))
+            (if (has seen key)
+              (xae-raise (cat "Duplicate parameter " (str nm) " in " who))
+              (cons (reverse (cons nm acc)) idx)))))
          ((and (symbolp p) (not (null p)))
           (let ((key (string-downcase (str p))))
             (if (has seen key)
               (xae-raise (cat "Duplicate " (if (equal who "lambda") "parameter " "variable ") (str p) " in " who))
-              (xae-parse-lambda-bind-params-loop (cdr xs) who smap tpset effset (put seen key t) (cons p acc)))))
+              (xae-parse-lambda-bind-params-loop (cdr xs) who smap tpset effset (put seen key t) (cons p acc) (fx+ idx 1)))))
          ((and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)) (null (cddr p)))
           (let* ((nm (car p))
                  (key (string-downcase (str nm))))
@@ -3523,18 +3665,22 @@
               (xae-raise (cat "Duplicate " (if (equal who "lambda") "parameter " "variable ") (str nm) " in " who))
               (progn
                 (xae-chk-not-values-type (xae-validate-type-nobang (cadr p) smap tpset effset))
-                (xae-parse-lambda-bind-params-loop (cdr xs) who smap tpset effset (put seen key t) (cons nm acc))))))
+                (xae-parse-lambda-bind-params-loop (cdr xs) who smap tpset effset (put seen key t) (cons nm acc) (fx+ idx 1))))))
          (t
           (xae-raise (cat who " expects symbol or (name type), got " (xae-format-sexp p)))))))
     (t (xae-raise (cat who " expects proper list")))))
 
+;; Extracts validated bare binder symbol names plus the &rest fixed-param count (-1 when non-variadic) from a lambda param list.
+(def xae-parse-lambda-params-rest (xs who smap tpset effset)
+  (xae-parse-lambda-bind-params-loop xs who smap tpset effset (map) nil 0))
+
 ;; Extracts validated bare binder symbol names from a lambda, bind, or mv-let parameter list.
 (def xae-parse-lambda-bind-params (xs who smap tpset effset)
-  (xae-parse-lambda-bind-params-loop xs who smap tpset effset (map) nil))
+  (car (xae-parse-lambda-params-rest xs who smap tpset effset)))
 
-;; Extracts parameter names and any inline refinement predicates from a function parameter list.
+;; Extracts parameter names, inline refinement predicates, and &rest fixed-param count from a function parameter list.
 (def xae-parse-params-with-reqs (xs who smap tpset effset)
-  (xae-parse-params-with-reqs-loop xs who smap tpset effset nil nil))
+  (xae-parse-params-with-reqs-loop xs who smap tpset effset nil nil 0))
 
 ;; Runtime type descriptors (mirror of the compiler's normalised types):
 ;;   0 any / 1 i64 (fixnum) / "i64raw" (raw all-i64 struct field: any int64)
@@ -3566,6 +3712,72 @@
 (def xae-str-pfx-p (s (pfx str)) -> bool
   (and (stringp s) (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
 
+;; Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
+(def xae-opt-inner-pt ((pt str)) -> any
+  (let ((in-s (sub pt 4 (len pt))))
+    (cond
+      ((equal in-s "i64") 1)
+      ((and (fx> (len in-s) 7) (equal (sub in-s 0 7) "struct:"))
+       (xae-struct-pt (sub in-s 7 (len in-s))))
+      (t in-s))))
+
+;; Recognizes a closed-union (or m ...) runtime descriptor, distinct from (name . __dtype:name) struct pairs.
+(def xae-or-pt-p (pt) -> bool
+  (and (pairp pt) (eq (car pt) 'or) (pairp (cdr pt))))
+
+;; Recognizes a nullable closed-union (opt or m ...) runtime descriptor.
+(def xae-opt-pt-p (pt) -> bool
+  (and (pairp pt) (eq (car pt) 'opt) (pairp (cdr pt))))
+
+;; Recognizes either union descriptor flavour so diagnostics can print a readable expected type.
+(def xae-union-pt-p (pt) -> bool
+  (or (xae-or-pt-p pt) (xae-opt-pt-p pt)))
+
+;; Tests membership of a normalized descriptor in a member list by value equality (union deduplication).
+(def xae-pt-member-p (pt xs) -> bool
+  (and (pairp xs) (or (equal pt (car xs)) (xae-pt-member-p pt (cdr xs)))))
+
+;; Deduplicates union member descriptors while preserving their declaration order.
+(def xae-pt-dedup (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (xae-pt-dedup (cdr xs) (if (xae-pt-member-p (car xs) acc) acc (cons (car xs) acc)))))
+
+;; Detects a union member that imposes no runtime check, which makes the whole union unchecked.
+(def xae-pts-any-trivial-p (pts) -> bool
+  (and (pairp pts) (or (xae-pt-trivial-p (car pts)) (xae-pts-any-trivial-p (cdr pts)))))
+
+;; Normalizes a (? T) inner descriptor into the union member list, reporting the hoisted nullability separately.
+(def xae-union-add-member (nt opt acc)
+  (cond
+    ((xae-or-pt-p nt) (cons opt (xae-rev-append (cdr nt) acc)))
+    ((xae-opt-pt-p nt) (cons t (xae-rev-append (cdr (cdr nt)) acc)))
+    ((and (stringp nt) (xae-str-pfx-p nt "opt:")) (cons t (cons (xae-opt-inner-pt nt) acc)))
+    (t (cons opt (cons nt acc)))))
+
+;; Normalizes every closed-union member, flattening nested unions and hoisting nil/(? T) members into one optional flag.
+(def xae-norm-union-members (ms tpset smap opt acc)
+  (if (null ms)
+    (cons opt (reverse acc))
+    (let ((m (car ms)))
+      (if (or (null m) (and (symbolp m) (equal (string-downcase (str m)) "nil")))
+        (xae-norm-union-members (cdr ms) tpset smap t acc)
+        (let ((pr (xae-union-add-member (xae-norm-type m tpset smap) opt acc)))
+          (xae-norm-union-members (cdr ms) tpset smap (car pr) (cdr pr)))))))
+
+;; Builds the runtime descriptor of a closed union: an unchecked 0 when any member is unchecked, the bare member when
+;; one survives deduplication, and an (or ...) / nullable (opt or ...) descriptor otherwise.
+(def xae-norm-union-type (ms tpset smap)
+  (let* ((pr (xae-norm-union-members ms tpset smap nil nil))
+         (opt (car pr))
+         (mems (xae-pt-dedup (cdr pr) nil)))
+    (cond
+      ((null mems) 0)
+      ((xae-pts-any-trivial-p mems) 0)
+      ((null (cdr mems)) (if opt (xae-norm-opt-type (car mems)) (car mems)))
+      (opt (cons 'opt (cons 'or mems)))
+      (t (cons 'or mems)))))
+
 ;; Normalizes the inner runtime descriptor of an optional (? T) type, collapsing nested optionals and preserving nil-compatible types.
 (def xae-norm-opt-type (inner)
   (cond
@@ -3573,6 +3785,8 @@
     ((equal inner 1) "opt:i64")
     ((xae-str-pfx-p inner "opt:") inner)
     ((stringp inner) (cat "opt:" inner))
+    ((xae-or-pt-p inner) (cons 'opt inner))
+    ((xae-opt-pt-p inner) inner)
     ((pairp inner) (cat "opt:struct:" (str (car inner))))
     (t 0)))
 
@@ -3592,6 +3806,8 @@
        (let ((hs (xae-unbang-type-str (car typ))))
          (cond
            ((or (equal hs "vec") (equal hs "pvec") (equal hs "list") (equal hs "map") (equal hs "pair") (equal hs "future")) hs)
+           ((equal hs "pid") "pid")
+           ((equal hs "or") (xae-norm-union-type (cdr typ) tpset smap))
            ((or (equal hs "fn") (equal hs "function")) "fn")
            ((equal hs "values") 0)
            ((equal hs "tuple")
@@ -3681,12 +3897,44 @@
           (xae-raw-struct-fields-ok-p v (fx+ i 1) nf rkind)))
     (t t)))
 
+;; Succeeds when a value satisfies at least one member of a closed union, mirroring the compiled union guard.
+(def xae-union-ok-p (ms v smap) -> bool
+  (and (pairp ms)
+       (or (xae-type-ok-p (car ms) v smap) (xae-union-ok-p (cdr ms) v smap))))
+
+;; Joins union member names with " | " so a failed union guard can name every accepted alternative.
+(def xae-union-name (ms (acc str)) -> str
+  (if (null ms)
+    acc
+    (xae-union-name (cdr ms)
+      (if (equal acc "")
+        (xae-type-expected-name (car ms))
+        (cat acc " | " (xae-type-expected-name (car ms)))))))
+
+;; Renders a normalized runtime descriptor as the readable type name used in union type-error diagnostics
+;; ("i64 | str", "(? (i64 | str))"), falling back to the descriptor's own spelling for atomic types.
+(def xae-type-expected-name (pt) -> str
+  (cond
+    ((null pt) "any")
+    ((equal pt 0) "any")
+    ((equal pt 1) "i64")
+    ((equal pt "i64raw") "i64")
+    ((xae-or-pt-p pt) (xae-union-name (cdr pt) ""))
+    ((xae-opt-pt-p pt) (cat "(? (" (xae-type-expected-name (cdr pt)) "))"))
+    ((pairp pt) (str (car pt)))
+    ((xae-str-pfx-p pt "opt:") (cat "(? " (xae-type-expected-name (xae-opt-inner-pt pt)) ")"))
+    ((xae-str-pfx-p pt "tup:") (cat "(tuple " (sub pt 4 (len pt)) ")"))
+    ((stringp pt) pt)
+    (t "any")))
+
 ;; Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks.
 (def xae-type-ok-p (pt v smap)
   (cond
     ((equal pt 0) t)
     ((equal pt "any") t)
     ((equal pt 1) (and (numberp v) (xae-fix61p v)))
+    ((xae-or-pt-p pt) (xae-union-ok-p (cdr pt) v smap))
+    ((xae-opt-pt-p pt) (or (null v) (xae-type-ok-p (cdr pt) v smap)))
     ((pairp pt)
      (let ((st (get smap (car pt))))
        (if (and (not (null st)) (symbolp (car st)))
@@ -3753,6 +4001,9 @@
      (if (and (numberp (car vals)) (not (f64p (car vals))))
        (xae-raise "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
        (xae-raise (cat "Type error: expected i64, got " (xae-type-name (car vals))))))
+    ((xae-union-pt-p (car pts))
+     (xae-raise (cat "Type error: expected " (xae-type-expected-name (car pts))
+                     ", got " (xae-type-name (car vals)))))
     (t (xae-raise "Runtime type error"))))
 
 ;; Checks a typed lambda's arguments: any failure raises compiled code's newline-free
@@ -3819,6 +4070,9 @@
               (if (and (numberp sv) (not (f64p sv)))
                 (xae-raise "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
                 (xae-raise (cat "Type error: expected i64, got " (xae-type-name sv)))))
+             ((xae-union-pt-p pt)
+              (xae-raise (cat "Type error: expected " (xae-type-expected-name pt)
+                              ", got " (xae-type-name sv))))
              (t (xae-raise "Runtime type error")))))))))
 
 ;; Identifies type descriptors (nil, any/0, bool) that impose no runtime representation check.
@@ -3861,14 +4115,30 @@
 (def xae-eval-seq-rt (body lenv cgenv rt cname) (!io !fs !net !exec !actors !jit !try)
   (xae-eval-seq-rt-d body lenv cgenv rt cname (xae-genv-depth cgenv)))
 
-;; Extracts normalized runtime type descriptors for each parameter in a function signature.
+;; Normalizes a `&rest` binder's annotation to the packed-list runtime descriptor: `0` when unannotated and
+;; gradual, else `"list"`. Elements are not checked one by one: a non-rest `(list T)` parameter is guarded
+;; the same way in both engines, so checking rest elements here would make `alien-eval` reject gradual
+;; programs that compile and run. The annotation is still expanded so an invalid one is rejected.
+(def xae-norm-rest-ptype (rp tpset smap)
+  (if (and (pairp rp) (pairp (cdr rp)))
+    (let ((_et (xae-expand-type (cadr rp) smap tpset (map) (map))))
+      "list")
+    0))
+
+;; Extracts normalized runtime type descriptors for each parameter in a function signature, mapping a &rest binder's
+;; annotation onto the packed-list slot so descriptors stay aligned with the parsed binder names.
 (def xae-params-ptypes (xs tpset smap)
-  (if (pairp xs)
-    (cons (if (and (pairp (car xs)) (pairp (cdr (car xs))))
-            (xae-norm-type (cadr (car xs)) tpset smap)
-            0)
-          (xae-params-ptypes (cdr xs) tpset smap))
-    nil))
+  (cond
+    ((not (pairp xs)) nil)
+    ((xae-rest-marker-p (car xs))
+     (if (pairp (cdr xs))
+       (list (xae-norm-rest-ptype (cadr xs) tpset smap))
+       nil))
+    (t
+     (cons (if (and (pairp (car xs)) (pairp (cdr (car xs))))
+             (xae-norm-type (cadr (car xs)) tpset smap)
+             0)
+           (xae-params-ptypes (cdr xs) tpset smap)))))
 
 ;; Checks whether every parameter type descriptor is untyped (0) so call-time type checks can be skipped.
 (def xae-all-trivial-p ((pts (list any))) -> bool
@@ -4692,7 +4962,9 @@
               (tsent (xae-lenv-find '__xa_tscope lenv))
               (tpset (if (null tsent) (map) (car (cdr tsent))))
               (effset (if (null tsent) (map) (cdr (cdr tsent))))
-              (params (xae-parse-lambda-bind-params (car args) "lambda" smap tpset effset))
+              (pinfo (xae-parse-lambda-params-rest (car args) "lambda" smap tpset effset))
+              (params (car pinfo))
+              (rest-idx (cdr pinfo))
               (after (cdr args))
               (has-ret (and (pairp after) (symbolp (car after))
                             (equal (string-downcase (str (car after))) "->")))
@@ -4706,7 +4978,7 @@
               (body (if has-ret (cddr after) after))
               (ptypes (xae-opt-pts (xae-params-ptypes (car args) tpset smap)))
               (rt (if has-ret (xae-lam-ret-marker rawret tpset smap) nil)))
-         (values (xae-make-lam-clo params body lenv genv ptypes rt) genv))))
+         (values (xae-make-lam-clo params body lenv genv ptypes rt rest-idx) genv))))
     (let*
      (if (or (not (pairp args)) (not (pairp (cdr args))))
        (xae-raise "let* requires bindings and body")
@@ -4761,8 +5033,9 @@
               (tpset (if (pairp (car args)) (at hinfo 2) (get-or smap '__all_tparams (map))))
               (effset (at hinfo 4))
               (pinfo (xae-parse-params-with-reqs (cadr args) "defun" smap tpset effset))
-              (params (car pinfo))
-              (preqs (cdr pinfo))
+              (params (at pinfo 0))
+              (preqs (at pinfo 1))
+              (rest-idx (at pinfo 2))
               (after (cddr args))
               (has-ret (and (pairp after) (symbolp (car after))
                             (equal (string-downcase (str (car after))) "->")))
@@ -4791,9 +5064,10 @@
               (clenv (if (or (not (fx= (len tpset) 0)) (not (fx= (len effset) 0)))
                        (cons (cons '__xa_tscope (cons tpset effset)) lenv)
                        lenv))
-              (clo (xae-make-clo-t params body clenv genv (str fname) reqs ens decs
+              (clo (xae-make-clo-tr params body clenv genv (str fname) reqs ens decs
                      (xae-opt-pts (xae-params-ptypes (cadr args) tpset smap))
-                     (if has-ret (xae-ret-marker (car rpair) tpset smap) nil)))
+                     (if has-ret (xae-ret-marker (car rpair) tpset smap) nil)
+                     rest-idx))
               (ng (xae-env-define-global fname clo genv)))
          (values fname ng))))
     (export
@@ -6999,8 +7273,15 @@
 ;; Extends lexical scope with function parameter names and rewrites parameter type/refinement expressions (a bare-symbol
 ;; or dotted parameter list adds no names and keeps its tail, so the post-expansion validation rejects it like the compiler).
 (def xae-mod-rw-params (ps lex env)
-  (let ((nlex (if (xae-proper-list-p ps) (xae-mod-add-syms-lex ps lex) lex)))
+  (let ((nlex (if (xae-proper-list-p ps) (xae-mod-add-syms-lex (xae-mod-params-binders ps nil) lex) lex)))
     (cons (xae-mod-rw-params-loop ps nlex env nil) nlex)))
+
+;; Drops the &rest marker from a parameter list so only real binders (the typed rest binder included) shadow module names.
+(def xae-mod-params-binders ((ps (list any)) (acc (list any))) -> (list any)
+  (cond
+    ((not (pairp ps)) (reverse acc))
+    ((xae-rest-marker-p (car ps)) (xae-mod-params-binders (cdr ps) acc))
+    (t (xae-mod-params-binders (cdr ps) (cons (car ps) acc)))))
 
 ;; Rewrites parameter type annotations and optional refinement predicates for each parameter entry, keeping a
 ;; bare-symbol or dotted tail verbatim.
@@ -15960,6 +16241,222 @@
        (list (eq-car 511) (eq-car 512) (eq-car 513)
              (eq-vec 511) (eq-vec 512) (eq-vec 513))"
       (list 'ok 'ok 'err 'ok 'ok 'err)
+      (xae-make-env))
+    ;; 11. Wave-T9A typing: typed &rest binders, typed actors (pid M), and closed unions (or T1 T2 ...)
+    (xae-assert-run "t9a-types"
+      "(struct RawPt (x i64) (y i64))
+       (type U (or i64 str))
+       (type OptU (? U))
+       (def pick ((x (or i64 str))) -> (or i64 str) x)
+       (def pick-opt ((x (? (or i64 str)))) -> (? (or i64 str)) x)
+       (def pick-nil ((x (or i64 nil))) -> (or nil i64) x)
+       (def pick-alias ((x U)) -> OptU x)
+       (def pick-dup ((x (or i64 i64))) -> i64 x)
+       (def pick-any ((x (or i64 any))) -> bool t)
+       (def shape ((x (or RawPt (tuple i64 str)))) -> bool t)
+       (def pid-arg ((p (pid i64))) -> bool (pidp p))
+       (def rest-def ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))
+       (def rest-bare ((a i64) &rest xs) -> i64 (+ a (len xs)))
+       (def rest-alias ((a i64) &rest (xs (list U))) -> i64 (+ a (len xs)))
+       (defmacro mk-rest-lam ()
+         `(lambda ((a i64) &rest (ys (list i64))) -> i64 (+ a (len ys))))
+       (module TM
+         (export pick-m rest-m)
+         (def pick-m ((x (or i64 str))) -> (or i64 str) x)
+         (def rest-m ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs))))
+       (import TM :as tm)
+       (let ((lam-rest (mk-rest-lam))
+             (lam-union (lambda ((x (or i64 str))) -> (or i64 str) x)))
+         (list (pick 7) (pick \"s\")
+               (pick-opt nil) (pick-opt 3) (pick-opt \"t\")
+               (pick-nil nil) (pick-nil 5)
+               (pick-alias 9) (pick-dup 4) (pick-any \"anything\")
+               (shape (make-rawpt 1 2)) (shape (vec 3 \"s\"))
+               (pid-arg (self))
+               (rest-def 1 2 3) (rest-bare 1 2 3 4) (rest-alias 2 1)
+               (lam-rest 10 1 2) (lam-union \"u\")
+               (tm/pick-m 4) (tm/rest-m 1 9)))"
+      (list 7 "s" nil 3 "t" nil 5 9 4 t t t t 3 4 3 12 "u" 4 2)
+      (xae-make-env))
+    ;; A closed union inside a return type is a type, never a (T pred) return refinement, even under --check-contracts
+    (xae-assert-run "t9a-union-in-ret-type-not-refinement"
+      "(def f ((xs (list i64))) -> (list (or i64 str)) xs)
+       (def g ((x i64)) -> (pid (tuple i64 str)) (self))
+       (list (len (f '(1 2))) (pidp (g 1)))"
+      (list 2 t)
+      (xae-make-env-ct))
+    (xae-assert-err-msg "t9a-union-param-guard"
+      "(def f ((x (or i64 str))) -> (or i64 str) x) (f 'sym)"
+      "Type error: expected i64 | str, got symbol"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-union-ret-guard"
+      "(def f (x) -> (or i64 str) x) (f 1.5)"
+      "Type error: expected i64 | str, got f64"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-opt-union-param-guard"
+      "(def f ((x (? (or i64 str)))) -> (? (or i64 str)) x) (f 1.5)"
+      "Type error: expected (? (i64 | str)), got f64"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-union-struct-tuple-forged-rejected"
+      "(struct RawPt (x i64) (y i64))
+       (def f ((x (or RawPt (tuple i64 str)))) -> bool t)
+       (f (vec '__struct_rawpt 1 2))"
+      "Type error: expected rawpt | (tuple 2), got vec"
+      (xae-make-env))
+    (xae-assert-err "t9a-union-struct-tuple-wrong-len-rejected"
+      "(struct RawPt (x i64) (y i64))
+       (def f ((x (or RawPt (tuple i64 str)))) -> bool t)
+       (f (vec 1 2 3))"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-union-arity-rejected"
+      "(def f ((x (or i64))) x) 1"
+      "Type error: or expects at least 2 type arguments"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-union-unique-member-rejected"
+      "(def f ((x (or i64 !vec))) x) 1"
+      "Type error:"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-union-unknown-member-rejected"
+      "(def f ((x (or i64 UnknownT))) x) 1"
+      "Type error: unknown type unknownt"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-pid-guard"
+      "(def f ((p (pid i64))) -> bool t) (f 42)"
+      "Runtime type error"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-pid-arity0-rejected"
+      "(def f ((x (pid))) x) 1"
+      "Type error: pid expects 1 type argument"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-pid-arity2-rejected"
+      "(def f ((x (pid i64 str))) x) 1"
+      "Type error: pid expects 1 type argument"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-pid-unique-arg-rejected"
+      "(def f ((x (pid !vec))) x) 1"
+      "Type error:"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-non-list-rejected"
+      "(def f ((a i64) &rest (xs i64)) a) 1"
+      "Type error: &rest parameter xs in defun expects a list type"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-vec-rejected"
+      "(def f (&rest (xs (vec i64))) xs) 1"
+      "Type error: &rest parameter xs in defun expects a list type"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-unique-rejected"
+      "(def f (&rest (xs !vec)) xs) 1"
+      "Type error: &rest parameter xs in defun cannot be a !unique type"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-unique-alias-rejected"
+      "(type UV (!vec i64)) (def f (&rest (xs UV)) xs) 1"
+      "Type error: &rest parameter xs in defun expects a list type"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-trailing-param-rejected"
+      "(def f ((a i64) &rest xs y) a) 1"
+      "Invalid &rest parameter in defun"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-missing-binder-rejected"
+      "(def f ((a i64) &rest) a) 1"
+      "Invalid &rest parameter in defun"
+      (xae-make-env))
+    ;; An inline refinement on a typed &rest binder is accepted exactly as AOT accepts it, and its
+    ;; predicate becomes a `requires` contract over the packed rest list under --check-contracts.
+    (xae-assert-run "t9a-rest-inline-refinement"
+      "(def sum-rest ((a i64) &rest (xs (list i64) (>= (len xs) 0))) -> i64 (+ a (len xs)))
+       (list (sum-rest 1) (sum-rest 1 2 3))"
+      (list 1 3)
+      (xae-make-env))
+    (xae-assert-run "t9a-rest-inline-refinement-contract-ok"
+      "(def need1 ((a i64) &rest (xs (list i64) (>= (len xs) 1))) -> i64 (+ a (len xs)))
+       (list (need1 1 2))"
+      (list 2)
+      (xae-make-env-ct))
+    (xae-assert-err-msg "t9a-rest-inline-refinement-contract-violation"
+      "(def need1 ((a i64) &rest (xs (list i64) (>= (len xs) 1))) -> i64 (+ a (len xs)))
+       (need1 1)"
+      "Contract violation (requires) in need1"
+      (xae-make-env-ct))
+    (xae-assert-err-msg "t9a-rest-refined-non-list-rejected"
+      "(def f ((a i64) &rest (xs i64 (>= (len xs) 0))) a) 1"
+      "Type error: &rest parameter xs in defun expects a list type"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-four-element-binder-rejected"
+      "(def f ((a i64) &rest (xs (list i64) (>= (len xs) 0) extra)) a) 1"
+      "Invalid &rest parameter in defun"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-lam-rest-refinement-rejected"
+      "(lambda ((a i64) &rest (xs (list i64) (>= (len xs) 0))) a)"
+      "Malformed argument list"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-lam-rest-non-list-rejected"
+      "(lambda ((a i64) &rest (xs (vec i64))) a)"
+      "Type error: &rest parameter xs in lambda expects a list type"
+      (xae-make-env))
+    ;; The packed rest list is guarded as a list, not element by element, exactly as a non-rest
+     ;; (list T) parameter is in both engines, so a gradual element keeps the compiled behaviour.
+    (xae-assert-run "t9a-lam-rest-packed-list-guard"
+      "(list ((lambda ((a i64) &rest (xs (list i64))) xs) 1 \"bad\")
+             ((lambda ((a i64) &rest (xs (list i64))) xs) 1))"
+      (list (list "bad") nil)
+      (xae-make-env))
+    (xae-assert-run "t9a-rest-runtime"
+      "(def lsum ((xs (list i64)) (acc i64)) -> i64
+         (if (null xs) acc (lsum (cdr xs) (+ acc (car xs)))))
+       (def sum-all ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0)))
+       (def- priv-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0)))
+       (defun old-sum ((a i64) (b i64) &rest (xs (list i64))) -> i64 (+ a (+ b (lsum xs 0))))
+       (defun-local loc-sum (&rest (xs (list i64))) -> i64 (lsum xs 0))
+       (def g (&rest xs) xs)
+       (def bare-fix (a &rest xs) (cons a xs))
+       (let ((f (lambda ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0))))
+             (bf (lambda (a &rest xs) (cons a xs))))
+         (list (sum-all 10)
+               (sum-all 10 1 2 3)
+               (apply sum-all 10 (list 1 2 3))
+               (apply sum-all 10 1 2 (list 3))
+               (apply sum-all (list 10 1 2 3))
+               (apply sum-all (list 10))
+               (apply sum-all 10 nil)
+               (priv-sum 5 2 3)
+               (old-sum 1 2 3 4)
+               (apply old-sum 1 (list 2 3 4))
+               (loc-sum)
+               (loc-sum 1 2 3)
+               (g)
+               (g 1 \"x\" 'y)
+               (apply g (list 7 8))
+               (bare-fix 1 \"mixed\" 'k)
+               (funcall f 10)
+               (funcall f 10 1 2 3)
+               (apply f 10 (list 1 2 3))
+               (apply f (list 10 1 2 3))
+               (funcall bf 1 \"a\" 2)
+               (apply bf (list 1 \"a\" 2))))"
+      (list 10 16 16 16 16 10 10 10 10 10 0 6 nil (list 1 "x" 'y) (list 7 8)
+            (list 1 "mixed" 'k) 10 16 16 16 (list 1 "a" 2) (list 1 "a" 2))
+      (xae-make-env))
+    (xae-assert-run "t9a-rest-def-packed-list-guard"
+      "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a)
+       (list (sum-all 10 1 \"bad\") (apply sum-all 10 (list 1 \"bad\"))
+             (apply (lambda ((a i64) &rest (xs (list i64))) a) 1 (list 5 \"bad\")))"
+      (list 10 10 1)
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-apply-non-list-rejected"
+      "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (apply sum-all 10 7)"
+      "apply expects a proper list as its last argument"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-arity-def-err"
+      "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (sum-all)"
+      "Arity mismatch: sum-all expects at least 1 argument, got 0"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-arity-apply-err"
+      "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (apply sum-all nil)"
+      "Arity mismatch: sum-all expects at least 1 argument, got 0"
+      (xae-make-env))
+    (xae-assert-err-msg "t9a-rest-arity-lam-err"
+      "((lambda ((a i64) (b i64) &rest (xs (list i64))) a) 1)"
+      "Arity mismatch: function expects at least 2 arguments, got 1"
       (xae-make-env))))
 
 ;; Runs the list of self-test suite names, tallying passes and failures and printing the aggregate summary.

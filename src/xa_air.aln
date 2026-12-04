@@ -3611,6 +3611,25 @@
            (if (pairp (cdr args)) (nth 1 args) nil)
            (if (pairp (cdr (cdr args))) (nth 2 args) nil)))))
 
+;; Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
+;; refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
+;; this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
+;; header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
+;; applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+(def xa-air-v-offset-window (bname valtbl blocks)
+  (let ((kf (xa-air-v-chain-get-fact-loop bname "kind" valtbl blocks (map) 0)))
+    (if (null kf)
+      nil
+      (let* ((kname (cdr kf))
+             (kinfo (xa-air-kind-info kname)))
+        (if (null kinfo)
+          nil
+          (let* ((tf (xa-air-v-chain-get-fact-loop bname "tag" valtbl blocks (map) 0))
+                 (tg (if (null tf) nil (cdr tf))))
+            (if (and (numberp tg) (not (= tg (nth 1 kinfo))))
+              (list (cat "tag " (str tg)) tg (- 0 tg) -1 t)
+              (list kname (nth 1 kinfo) (nth 2 kinfo) (nth 3 kinfo) (nth 4 kinfo)))))))))
+
 ;; Verifies constant byte offsets against known heap object kind bounds (min-off..max-off) and access width.
 (def xa-air-v-check-const-offset (opstr args valtbl blocks fn-name blk-name src errs)
   (if (null (xa-air-v-mem-op-p opstr))
@@ -3624,26 +3643,23 @@
         (let* ((bname (xa-air-v-op-arg1 base-op))
                (bty (xa-air-v-val-type bname valtbl))
                (off (xa-air-v-op-arg1 off-op))
-               (kf (xa-air-v-chain-get-fact-loop bname "kind" valtbl blocks (map) 0)))
-          (if (null kf)
+               (win (xa-air-v-offset-window bname valtbl blocks)))
+          (if (null win)
             errs
-            (let* ((kname (cdr kf))
-                   (kinfo (xa-air-kind-info kname)))
-              (if (null kinfo)
-                errs
-                (let* ((tag (nth 1 kinfo))
-                       (min-off (nth 2 kinfo))
-                       (max-off (nth 3 kinfo))
-                       (var-p (nth 4 kinfo))
-                       (tb (if (null mty) 8 (xa-air-type-bytes mty)))
-                       (w (if (> tb 0) tb 8))
-                       (lo (if (xa-air-v-type-is-p bty "ptr") (+ min-off tag) min-off))
-                       (hi-end (if (xa-air-v-type-is-p bty "ptr") (+ (+ max-off tag) 8) (+ max-off 8))))
-                  (if (or (< off lo) (and (null var-p) (> (+ off w) hi-end)))
-                    (xa-air-v-push-err errs fn-name blk-name src
-                      (xa-cat5 "Constant offset " (str off) " (width " (str w)
-                        (xa-cat5 ") out of bounds for kind " (str kname) " [" (str lo) (cat ".." (cat (str (- hi-end w)) "]")))))
-                    errs))))))
+            (let* ((kname (nth 0 win))
+                   (tag (nth 1 win))
+                   (min-off (nth 2 win))
+                   (max-off (nth 3 win))
+                   (var-p (nth 4 win))
+                   (tb (if (null mty) 8 (xa-air-type-bytes mty)))
+                   (w (if (> tb 0) tb 8))
+                   (lo (if (xa-air-v-type-is-p bty "ptr") (+ min-off tag) min-off))
+                   (hi-end (if (xa-air-v-type-is-p bty "ptr") (+ (+ max-off tag) 8) (+ max-off 8))))
+              (if (or (< off lo) (and (null var-p) (> (+ off w) hi-end)))
+                (xa-air-v-push-err errs fn-name blk-name src
+                  (xa-cat5 "Constant offset " (str off) " (width " (str w)
+                    (xa-cat5 ") out of bounds for kind " (str kname) " [" (str lo) (cat ".." (cat (str (- hi-end w)) "]")))))
+                errs))))
         errs))))
 
 ;; Extracts the thread-context slot name string from a symbol, string, or kind immediate operand.

@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 1393 fns, 0 structs | 103 effectful]
-// effects: sys-exec=51, spawn=1
+// [Alien pure view (ts) | 1456 fns, 0 structs | 105 effectful]
+// effects: sys-exec=53, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1956,8 +1956,31 @@ export function xarEnvAlloc(rawSym: unknown, env: unknown, lang: unknown, dedupA
   );
   const chosen = (al_truthy(needFresh) ? xarEnvFreshLoop(base, 2n, used, kw) : base);
   const nrmap = mapPut(rmap, raw, chosen);
-  const nused = mapPut(used, chosen, true);
+  const nused = mapPut(mapPut(used, chosen, true), ("__xar_loc_" + raw), true);
   return [chosen, [nrmap, nused, kw, xarEnvCurmod(env), xarEnvAliases(env), xarEnvUnqual(env)]];
+}
+
+/**
+ * Collect the `__xar_loc_*` shadow markers from a `used` map so a rebuilt body scope keeps knowing
+ * which raw names a binder masks.
+ */
+export function xarEnvLocMarksLoop(ks: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else if (((al_len(head(ks)) >= 10n) && al_equal(al_sub(head(ks), 0n, 10n), "__xar_loc_"))) {
+    return xarEnvLocMarksLoop(tail(ks), cons(head(ks), acc));
+  } else {
+    return xarEnvLocMarksLoop(tail(ks), acc);
+  }
+}
+
+/** Return the `__xar_loc_*` marker keys of a `used` map. */
+export function xarEnvLocMarks(used: unknown): unknown {
+  if ((used === null)) {
+    return null;
+  } else {
+    return xarEnvLocMarksLoop(mapKeys(used), null);
+  }
 }
 
 /**
@@ -3004,6 +3027,10 @@ export function xarIsTypeExprCtxP(ty: unknown, stbl: unknown, tpset: unknown, mo
       return xarIsTypeExprListCtxP(args, stbl, tpset, modCtx);
     } else if (al_equal(hn, "struct")) {
       return ((n === 1n) ? xarIsTypeExprCtxP(head(args), stbl, tpset, modCtx) : null);
+    } else if (al_equal(hn, "or")) {
+      return ((n >= 2n) ? xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) : null);
+    } else if (al_equal(hn, "pid")) {
+      return ((n === 1n) ? xarIsTypeExprCtxP(head(args), stbl, tpset, modCtx) : null);
     } else if (al_truthy(xarStrEq2(hn, "fn", "function"))) {
       return (
         al_truthy(((n === 2n) ? true : ((n === 3n) ? xarEffSpecValidP(head(tail(tail(args)))) : null)))
@@ -3079,6 +3106,233 @@ export function xarSplitLetLhs(lhs: unknown): unknown {
   }
 }
 
+/** Find the index closing the parenthesis opened at index 0, or -1 when it is never closed. */
+export function xarParenCloseIdx(s: unknown, i: unknown, n: unknown, depth: unknown): unknown {
+  if ((i >= n)) {
+    return -1n;
+  } else if ((al_at(s, i) === 40n)) {
+    return xarParenCloseIdx(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)));
+  } else if ((al_at(s, i) === 41n)) {
+    if ((depth <= 1n)) {
+      return i;
+    } else {
+      return xarParenCloseIdx(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)));
+    }
+  } else {
+    return xarParenCloseIdx(s, al_wrap((i + 1n)), n, depth);
+  }
+}
+
+/**
+ * True only when a rendered type string is wrapped in ONE outer parenthesis pair, so a union of two
+ * parenthesized function types is still parenthesized before `[]` or `| null` is appended.
+ */
+export function xarParenWrappedP(s: unknown): unknown {
+  const n = al_len(s);
+  return (
+    al_bool((n >= 2n)) &&
+    (
+      al_bool((al_at(s, 0n) === 40n)) &&
+      al_bool((xarParenCloseIdx(s, 0n, n, 0n) === al_wrap((n - 1n))))
+    )
+  );
+}
+
+/**
+ * Splice a nested closed union's members into its parent so `(or i64 (or str bool))` renders as one
+ * flat set of alternatives on every target (unions are associative, and Go block comments cannot
+ * nest).
+ */
+export function xarFlattenOrArgsLoop(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(xs)) &&
+    symbolp(head(head(xs))) &&
+    al_truthy(xarProperListP(head(xs))) &&
+    al_equal(stringDowncase(String(head(head(xs)))), "or"))) {
+    return xarFlattenOrArgsLoop(tail(xs), xarRevAppend(xarFlattenOrArgs(tail(head(xs))), acc));
+  } else {
+    return xarFlattenOrArgsLoop(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Flatten the member list of a closed union, recursively splicing nested `(or ...)` members. */
+export function xarFlattenOrArgs(xs: unknown): unknown {
+  if (al_truthy(xarProperListP(xs))) {
+    return xarFlattenOrArgsLoop(xs, null);
+  } else {
+    return xs;
+  }
+}
+
+/**
+ * Recognize the `nil` member of a closed union, written either as the empty list or as the bare
+ * symbol `nil`, so `(or T nil)` can be hoisted into the nullable wrapper every target spells itself.
+ */
+export function xarTyNilMemberP(x: unknown): unknown {
+  return (al_bool((x === null)) || (symbolp(x) && al_equal(stringDowncase(String(x)), "nil")));
+}
+
+/** Partition a flattened union member list into "saw a nil member" plus the surviving members. */
+export function xarOrSplitNilLoop(xs: unknown, has: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return [has, reverse(acc)];
+  } else if (al_truthy(xarTyNilMemberP(head(xs)))) {
+    return xarOrSplitNilLoop(tail(xs), true, acc);
+  } else {
+    return xarOrSplitNilLoop(tail(xs), has, cons(head(xs), acc));
+  }
+}
+
+/** Recognize the nullable wrapper `(? T)` so a canonicalized union never nests two of them. */
+export function xarTyOptP(ty: unknown): unknown {
+  return (
+    pairp(ty) &&
+    (
+      symbolp(head(ty)) &&
+      (al_bool((!(head(ty) === null))) && (al_equal(String(head(ty)), "?") && pairp(tail(ty))))
+    )
+  );
+}
+
+/**
+ * Canonicalize a closed union that lists `nil` among its members into the nullable wrapper `(? T)`,
+ * so every target emits its own idiomatic nullable spelling instead of falling back to the dynamic
+ * `Any`/`unknown`/`AlienVal`/`any` type that a literal `nil` alternative would otherwise force.
+ */
+export function xarCanonOrNilTy(ty: unknown): unknown {
+  if ((!(pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)) && al_truthy(xarProperListP(ty))))) {
+    return ty;
+  } else {
+    const hn = stringDowncase(String(head(ty)));
+    if (al_equal(hn, "or")) {
+      const [hasNil, mems] = xarOrSplitNilLoop(xarFlattenOrArgs(tail(ty)), null, null);
+      if ((!al_truthy(hasNil))) {
+        return ty;
+      } else {
+        const base = ((mems === null) ? null : ((tail(mems) === null) ? head(mems) : cons(sym("or"), mems)));
+        if ((base === null)) {
+          return null;
+        } else {
+          return [sym("?"), xarCanonOrNilTy(base)];
+        }
+      }
+    } else if ((al_equal(hn, "?") && pairp(tail(ty)))) {
+      const inner = xarCanonOrNilTy(head(tail(ty)));
+      if (al_truthy(xarTyOptP(inner))) {
+        return inner;
+      } else if (al_eq(inner, head(tail(ty)))) {
+        return ty;
+      } else {
+        return [sym("?"), inner];
+      }
+    } else {
+      return ty;
+    }
+  }
+}
+
+/**
+ * Resolve a bare, non-generic type-alias name to the type expression it was declared with, honoring
+ * module-qualified names, the enclosing module, and unqualified imports; nil when it names no alias.
+ */
+export function xarTypeAliasTarget(ty: unknown, env: unknown, stbl: unknown): unknown {
+  if (((stbl === null) || (ty === null) || (!symbolp(ty)))) {
+    return null;
+  } else {
+    const raw = String(ty);
+    const n = al_len(raw);
+    const sl = xarLastSlashLoop(raw, 0n, n, -1n);
+    if (((sl > 0n) && (al_wrap((sl + 1n)) < n))) {
+      const pfx = stringDowncase(al_sub(raw, 0n, sl));
+      const meml = stringDowncase(al_sub(raw, al_wrap((sl + 1n)), n));
+      const al = ((env === null) ? null : xarEnvAliases(env));
+      const tm = ((al === null) ? pfx : al_map_get_or(al, pfx, pfx));
+      return stbl.get(("__type_target_" + tm + "/" + meml));
+    } else {
+      const low = stringDowncase(raw);
+      const cm = ((env === null) ? null : xarEnvCurmod(env));
+      const hitCm = ((cm === null) ? null : stbl.get(("__type_target_" + cm + "/" + low)));
+      if ((!(hitCm === null))) {
+        return hitCm;
+      } else {
+        const uq = ((env === null) ? null : xarEnvUnqual(env));
+        const tm = ((uq === null) ? null : uq.get(low));
+        const hitUq = ((tm === null) ? null : stbl.get(("__type_target_" + tm + "/" + low)));
+        if ((!(hitUq === null))) {
+          return hitUq;
+        } else {
+          return stbl.get(("__type_target_" + low));
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Follow a chain of bare type aliases to the underlying type expression, bounded so a cyclic
+ * declaration can never spin, and returning the original expression when nothing resolves.
+ */
+export function xarExpandTyAlias(ty: unknown, env: unknown, stbl: unknown, depth: unknown): unknown {
+  if ((depth <= 0n)) {
+    return ty;
+  } else {
+    const tgt = xarTypeAliasTarget(ty, env, stbl);
+    if ((tgt === null)) {
+      return ty;
+    } else {
+      return xarExpandTyAlias(tgt, env, stbl, al_wrap((depth - 1n)));
+    }
+  }
+}
+
+/**
+ * Drop duplicate rendered union alternatives, preserving first-occurrence order, so targets that
+ * collapse several Alien types onto one spelling (`sym` and `str` both become `str` in Python) do
+ * not print that spelling twice.
+ */
+export function xarDedupStrsLoop(xs: unknown, seen: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (seen.has(head(xs))) {
+    return xarDedupStrsLoop(tail(xs), seen, acc);
+  } else {
+    return xarDedupStrsLoop(tail(xs), mapPut(seen, head(xs), true), cons(head(xs), acc));
+  }
+}
+
+/** Deduplicate a list of rendered type strings in declaration order. */
+export function xarDedupStrs(xs: unknown): unknown {
+  return xarDedupStrsLoop(xs, new Map(), null);
+}
+
+/**
+ * Remove `/* ... * /` spans from a rendered type string so a nested union comment never lands inside
+ * an enclosing union comment (block comments nest in neither Go nor C++).
+ */
+export function xarStripBlkCmts(s: unknown): unknown {
+  const i = stringFind(s, "/*", 0n);
+  if ((i < 0n)) {
+    return s;
+  } else {
+    const e = stringFind(s, "*/", al_wrap((i + 2n)));
+    if ((e < 0n)) {
+      return s;
+    } else {
+      return xarStripBlkCmts((xarTrim(al_sub(s, 0n, i)) + al_sub(s, al_wrap((e + 2n)), al_len(s))));
+    }
+  }
+}
+
+/** Strip embedded block comments from every rendered union alternative in order. */
+export function xarStripBlkCmtsList(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xarStripBlkCmtsList(tail(xs), cons(xarStripBlkCmts(head(xs)), acc));
+  }
+}
+
 /** Render a list of Alien type expressions into target-language type strings in order. */
 export function xarRenderTypeListIn(tys: unknown, lang: unknown, kw: unknown, env: unknown, stbl: unknown, acc: unknown): unknown {
   if ((tys === null)) {
@@ -3103,10 +3357,11 @@ export function xarTsFnArgsLoop(tys: unknown, idx: unknown, acc: unknown): unkno
 }
 
 /**
- * Translate an Alien type expression (primitives, typed arrays, containers, `values`, `fn`,
- * user/generic types) into Python, TS, or Rust syntax.
+ * Translate an Alien type expression (primitives, typed arrays, containers, closed unions, typed
+ * actor handles, `values`, `fn`, user/generic types) into Python, TS, or Rust syntax.
  */
-export function xarRenderTypeIn(ty: unknown, lang: unknown, kw: unknown, env: unknown, stbl: unknown): unknown {
+export function xarRenderTypeIn(ty0: unknown, lang: unknown, kw: unknown, env: unknown, stbl: unknown): unknown {
+  const ty = xarCanonOrNilTy(ty0);
   const isJs = xarStrEq2(lang, "js", "ts");
   if (symbolp(ty)) {
     const [isb, nm0] = xarStripBang(stringDowncase(String(ty)));
@@ -3180,10 +3435,7 @@ export function xarRenderTypeIn(ty: unknown, lang: unknown, kw: unknown, env: un
       } else if (al_equal(lang, "js")) {
         return ("(" + inner + " | null)");
       } else if (al_equal(lang, "ts")) {
-        if ((al_truthy(xarStrContainsP(inner, "=>")) &&
-          (!((al_len(inner) >= 2n) &&
-            (al_at(inner, 0n) === 40n) &&
-            (al_at(inner, al_wrap((al_len(inner) - 1n))) === 41n))))) {
+        if ((al_truthy(xarStrContainsP(inner, "=>")) && (!al_truthy(xarParenWrappedP(inner))))) {
           return ("(" + inner + ") | null");
         } else {
           return (inner + " | null");
@@ -3211,9 +3463,7 @@ export function xarRenderTypeIn(ty: unknown, lang: unknown, kw: unknown, env: un
         ((al_truthy(xarStrContainsP(elem, "=>")) ||
             al_truthy(xarStrContainsP(elem, " | ")) ||
             ((al_len(elem) >= 9n) && al_equal(al_sub(elem, 0n, 9n), "readonly "))) &&
-          (!((al_len(elem) >= 2n) &&
-            (al_at(elem, 0n) === 40n) &&
-            (al_at(elem, al_wrap((al_len(elem) - 1n))) === 41n))))
+          (!al_truthy(xarParenWrappedP(elem))))
           ? ("readonly (" + elem + ")[]")
           : ("readonly " + elem + "[]")
       ), ("Vec<" + elem + ">"));
@@ -3266,6 +3516,32 @@ export function xarRenderTypeIn(ty: unknown, lang: unknown, kw: unknown, env: un
         return xarRenderTypeIn(head(args), lang, kw, env, stbl);
       } else {
         return xarRenderTypeIn(sym("any"), lang, kw, env, stbl);
+      }
+    } else if (al_equal(hn, "or")) {
+      const ts = xarDedupStrs(xarRenderTypeListIn(xarFlattenOrArgs(args), lang, kw, env, stblSub, null));
+      if ((ts === null)) {
+        return xarRenderTypeIn(sym("any"), lang, kw, env, stblSub);
+      } else if ((tail(ts) === null)) {
+        return head(ts);
+      } else if (al_equal(lang, "py")) {
+        return stringJoin(ts, " | ");
+      } else if (al_equal(lang, "js")) {
+        return ("(" + stringJoin(ts, " | ") + ")");
+      } else if (al_equal(lang, "ts")) {
+        return stringJoin(ts, " | ");
+      } else {
+        return ("AlienVal<(" + stringJoin(ts, ", ") + ")>");
+      }
+    } else if (al_equal(hn, "pid")) {
+      if (pairp(args)) {
+        const m = xarRenderTypeIn(head(args), lang, kw, env, stblSub);
+        if (al_equal(lang, "py")) {
+          return ("Pid[" + m + "]");
+        } else {
+          return ("Pid<" + m + ">");
+        }
+      } else {
+        return "Pid";
       }
     } else {
       const cname = (
@@ -4263,7 +4539,8 @@ export function xarPrescanTypeHdrsLoop(forms: unknown, stbl: unknown, cases: unk
         const tpbase = xarPascalBaseFor(traw, cases);
         const key = ((modPfx === null) ? tlow : (modPfx + "/" + tlow));
         const st00 = mapPut(mapPut(mapPut(stbl, ("__type_" + key), true), ("__pascal_" + key), tpbase), "__has_type_alias", true);
-        const st0 = mapPut(st00, (((modPfx === null) ? "__top_type_" : "__mod_type_") + key), true);
+        const st0a = mapPut(st00, (((modPfx === null) ? "__top_type_" : "__mod_type_") + key), true);
+        const st0 = ((tps === null) ? mapPut(st0a, ("__type_target_" + key), head(tail(tail(f)))) : st0a);
         const st1 = ((tps === null) ? st0 : mapPut(st0, ("__type_tparams_" + key), tps));
         const st2 = xarModPutDef(st1, modPfx, tlow);
         return xarPrescanTypeHdrsLoop(rem, st2, cases, modPfx);
@@ -4508,14 +4785,193 @@ export function xarPrescanTopLoopMod(forms: unknown, df: unknown, st: unknown, e
 }
 
 /**
- * Run the three-phase pre-scan (type headers, struct fields, effect/def counts) and return the
- * summary stats vector.
+ * Record every variadic `&rest` function as `__varfn_<key>` -> fixed leading parameter count, so a
+ * target without variadics (Rust) can pack a call's trailing arguments into the single tail argument
+ * its rendered parameter list declares.
+ */
+export function xarPrescanVarfnsLoop(forms: unknown, stbl: unknown, modPfx: unknown): unknown {
+  if ((!pairp(forms))) {
+    return stbl;
+  } else {
+    const f = head(forms);
+    const rem = tail(forms);
+    if ((!(pairp(f) && symbolp(head(f))))) {
+      return xarPrescanVarfnsLoop(rem, stbl, modPfx);
+    } else {
+      const hn = stringDowncase(String(head(f)));
+      const flen = xarProperListLen(f);
+      if ((al_equal(hn, "module") && (flen >= 2n) && symbolp(head(tail(f))))) {
+        return xarPrescanVarfnsLoop(rem, xarPrescanVarfnsLoop(tail(tail(f)), stbl, stringDowncase(String(head(tail(f))))), modPfx);
+      } else if (((flen >= 3n) &&
+        (al_equal(hn, "def") ||
+          al_equal(hn, "defun") ||
+          al_equal(hn, "def-") ||
+          al_equal(hn, "defun-local")) &&
+        al_truthy(xarFnHdrP(head(tail(f)))))) {
+        const [_fsym, fraw, _tps] = xarSplitFnHdr(head(tail(f)));
+        const k = xarFnFixedArity(head(tail(tail(f))), null, 0n);
+        const low = stringDowncase(fraw);
+        const key = ((modPfx === null) ? low : (modPfx + "/" + low));
+        return xarPrescanVarfnsLoop(rem, ((k >= 0n) ? mapPut(stbl, ("__varfn_" + key), k) : stbl), modPfx);
+      } else {
+        return xarPrescanVarfnsLoop(rem, stbl, modPfx);
+      }
+    }
+  }
+}
+
+/**
+ * Fixed leading parameter count of a `(lambda (... &rest tail) ...)` form, or -1 when the
+ * expression is not a variadic lambda, so a target without variadic closures can pack its tail.
+ */
+export function xarLambdaRestK(e: unknown): unknown {
+  if ((pairp(e) &&
+    symbolp(head(e)) &&
+    (!(head(e) === null)) &&
+    al_equal(stringDowncase(String(head(e))), "lambda") &&
+    pairp(tail(e)) &&
+    pairp(head(tail(e))))) {
+    return xarFnFixedArity(head(tail(e)), null, 0n);
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * Record one local binder in the `__lamvar_` table, poisoning the entry to -1 as soon as the same
+ * name is bound twice with different shapes so no call site is ever packed on a guess.
+ */
+export function xarPrescanLamvarsPut(stbl: unknown, nm: unknown, k: unknown): unknown {
+  const key = ("__lamvar_" + stringDowncase(nm));
+  const prev = stbl.get(key);
+  if ((prev === null)) {
+    return mapPut(stbl, key, k);
+  } else if ((prev === k)) {
+    return stbl;
+  } else {
+    return mapPut(stbl, key, -1n);
+  }
+}
+
+/**
+ * Record every `let`/`let*`/`bind` binder, mapping a name bound to a variadic `&rest` lambda to its
+ * fixed arity and poisoning every other binder of that name.
+ */
+export function xarPrescanLamvarsBinds(bs: unknown, stbl: unknown): unknown {
+  if ((!pairp(bs))) {
+    return stbl;
+  } else {
+    const b = head(bs);
+    const s1 = ((pairp(b) && symbolp(head(b)) && (!(head(b) === null)) && pairp(tail(b))) ? xarPrescanLamvarsPut(stbl, String(head(b)), xarLambdaRestK(head(tail(b)))) : ((symbolp(b) && (!(b === null))) ? xarPrescanLamvarsPut(stbl, String(b), -1n) : stbl));
+    return xarPrescanLamvarsBinds(tail(bs), s1);
+  }
+}
+
+/**
+ * Poison every function or lambda parameter name, since a parameter holding a closure carries no
+ * statically known rest arity.
+ */
+export function xarPrescanLamvarsParams(ps: unknown, stbl: unknown): unknown {
+  if ((!pairp(ps))) {
+    if ((symbolp(ps) && (!(ps === null)))) {
+      return xarPrescanLamvarsPut(stbl, String(ps), -1n);
+    } else {
+      return stbl;
+    }
+  } else {
+    const p = head(ps);
+    const nm = ((symbolp(p) && (!(p === null))) ? String(p) : ((pairp(p) && symbolp(head(p)) && (!(head(p) === null))) ? String(head(p)) : null));
+    const s1 = ((nm === null) ? stbl : xarPrescanLamvarsPut(stbl, nm, -1n));
+    return xarPrescanLamvarsParams(tail(ps), s1);
+  }
+}
+
+/**
+ * Push a form's children onto the pre-scan work list, skipping the improper lists the typed
+ * append rejects (quoted dotted pairs reach this walk as ordinary data).
+ */
+export function xarPrescanLamvarsPush(xs: unknown, rem: unknown): unknown {
+  if (al_truthy(xarProperListP(xs))) {
+    return xarAppendFast(xs, rem);
+  } else {
+    return rem;
+  }
+}
+
+/**
+ * Walk every form recording which local names always hold a variadic `&rest` lambda, so Rust, C++20
+ * and Erlang can pack the trailing arguments of a `funcall` on such a name into the single list or
+ * vector parameter their rendered closure signature declares.
+ */
+export function xarPrescanLamvarsLoop(stk: unknown, stbl: unknown): unknown {
+  if ((!pairp(stk))) {
+    return stbl;
+  } else {
+    const f = head(stk);
+    const rem = tail(stk);
+    if ((!pairp(f))) {
+      return xarPrescanLamvarsLoop(rem, stbl);
+    } else if ((!(symbolp(head(f)) && (!(head(f) === null))))) {
+      return xarPrescanLamvarsLoop(xarPrescanLamvarsPush(f, rem), stbl);
+    } else {
+      const hn = stringDowncase(String(head(f)));
+      if ((pairp(tail(f)) &&
+        (al_equal(hn, "let") ||
+          al_equal(hn, "let*") ||
+          al_equal(hn, "par-let") ||
+          al_equal(hn, "bind") ||
+          al_equal(hn, "mv-let")))) {
+        return xarPrescanLamvarsLoop(xarPrescanLamvarsPush(tail(tail(f)), rem), xarPrescanLamvarsBinds(head(tail(f)), stbl));
+      } else if ((al_equal(hn, "lambda") && pairp(tail(f)))) {
+        return xarPrescanLamvarsLoop(xarPrescanLamvarsPush(tail(tail(f)), rem), xarPrescanLamvarsParams(head(tail(f)), stbl));
+      } else if ((pairp(tail(f)) &&
+        pairp(tail(tail(f))) &&
+        (al_equal(hn, "def") ||
+          al_equal(hn, "def-") ||
+          al_equal(hn, "defun") ||
+          al_equal(hn, "defun-local") ||
+          al_equal(hn, "defmacro")))) {
+        return xarPrescanLamvarsLoop(xarPrescanLamvarsPush(tail(tail(tail(f))), rem), xarPrescanLamvarsParams(head(tail(tail(f))), stbl));
+      } else if (al_truthy(xarStrEq2(hn, "quote", "quasiquote"))) {
+        return xarPrescanLamvarsLoop(rem, stbl);
+      } else {
+        return xarPrescanLamvarsLoop(xarPrescanLamvarsPush(tail(f), rem), stbl);
+      }
+    }
+  }
+}
+
+/**
+ * Fixed leading parameter count of the variadic `&rest` lambda a `funcall` targets, whether written
+ * inline or named by a local binding the pre-scan proved always holds one; -1 when neither applies.
+ */
+export function xarLamvarCallK(callee: unknown, stbl: unknown): unknown {
+  const k = xarLambdaRestK(callee);
+  if ((k >= 0n)) {
+    return k;
+  } else if (((stbl === null) || (callee === null) || (!symbolp(callee)))) {
+    return -1n;
+  } else {
+    const hit = stbl.get(("__lamvar_" + stringDowncase(String(callee))));
+    if ((hit === null)) {
+      return -1n;
+    } else {
+      return hit;
+    }
+  }
+}
+
+/**
+ * Run the four-phase pre-scan (type headers, struct fields, variadic functions, effect/def counts)
+ * and return the summary stats vector.
  */
 export function xarPrescanTopLoop(forms: unknown, df: unknown, st: unknown, ef: unknown, sx: unknown, jt: unknown, sp: unknown, pm: unknown, io: unknown, stbl: unknown, cases: unknown): unknown {
   const s1 = xarPrescanTypeHdrsLoop(forms, stbl, cases, null);
   const s1b = (s1.has("__has_adt") ? s1 : mapPut(s1, "__no_adt", true));
   const s2 = xarPrescanTypeFieldsLoop(forms, s1b, new Map(), null);
-  return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s2, cases, new Map(), null);
+  const s3 = xarPrescanVarfnsLoop(forms, s2, null);
+  const s4 = xarPrescanLamvarsLoop(forms, s3);
+  return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s4, cases, new Map(), null);
 }
 
 /** Pre-scan parsed forms using a pre-extracted raw-source declaration casing table. */
@@ -6536,7 +6992,9 @@ export function xarRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknown,
   const hn = String(hd);
   const n = xarProperListLen(args);
   if (((!al_truthy(xarSpecialHeadP(hn))) && (!(xarEnvRmap(env).get(hn) === null)))) {
-    return (xarEnvLookupIn(hn, env, stbl, lang) + "(" + stringJoin(xarRenderExprList(args, env, stbl, lang, null), ", ") + ")");
+    const vals0 = xarRenderExprList(args, env, stbl, lang, null);
+    const vals = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) : vals0);
+    return (xarEnvLookupIn(hn, env, stbl, lang) + "(" + stringJoin(vals, ", ") + ")");
   } else if (al_equal(hn, "quote")) {
     if (pairp(args)) {
       return xarRenderQuote(head(args), lang);
@@ -6792,7 +7250,8 @@ export function xarRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknown,
     return xarRenderMapExpr(args, env, stbl, lang);
   } else if ((al_equal(hn, "funcall") && (n >= 1n))) {
     const f = xarWrapRecv(xarRenderExpr(head(args), env, stbl, lang));
-    const restVals = xarRenderExprList(tail(args), env, stbl, lang, null);
+    const vals0 = xarRenderExprList(tail(args), env, stbl, lang, null);
+    const restVals = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarLamvarCallK(head(args), stbl)) : vals0);
     return (f + "(" + stringJoin(restVals, ", ") + ")");
   } else if ((al_equal(hn, "apply") && (n === 2n))) {
     const f = xarWrapRecv(xarRenderExpr(head(args), env, stbl, lang));
@@ -6876,8 +7335,102 @@ export function xarRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknown,
     }
   } else {
     const fn = xarEnvLookupIn(String(hd), env, stbl, lang);
-    const vals = xarRenderExprList(args, env, stbl, lang, null);
+    const vals0 = xarRenderExprList(args, env, stbl, lang, null);
+    const vals = (
+      al_equal(lang, "rust")
+        ? xarRustPackArgs(vals0, xarVarfnCallK(String(hd), env, stbl, lang))
+        : vals0
+    );
     return xarFmtDelim((fn + "("), ")", vals, xarLangUnit(lang), null, 100n);
+  }
+}
+
+/**
+ * Resolve a call head to the fixed leading parameter count of a variadic `&rest` function in scope
+ * (qualified, module-local, unqualified import, or top level), or -1 when the callee is not variadic.
+ */
+export function xarVarfnFixedK(hn: unknown, env: unknown, stbl: unknown): unknown {
+  if (((stbl === null) || (!stringp(hn)))) {
+    return -1n;
+  } else {
+    const n = al_len(hn);
+    const sl = (
+      (al_equal(hn, "/") || al_equal(hn, "fx/") || al_equal(hn, "f64/"))
+        ? -1n
+        : xarLastSlashLoop(hn, 0n, n, -1n)
+    );
+    if (((sl > 0n) && (al_wrap((sl + 1n)) < n))) {
+      const pfx = stringDowncase(al_sub(hn, 0n, sl));
+      const meml = stringDowncase(al_sub(hn, al_wrap((sl + 1n)), n));
+      const al = ((env === null) ? null : xarEnvAliases(env));
+      const tm = ((al === null) ? pfx : al_map_get_or(al, pfx, pfx));
+      const hit = stbl.get(("__varfn_" + tm + "/" + meml));
+      if ((hit === null)) {
+        return -1n;
+      } else {
+        return hit;
+      }
+    } else {
+      const low = stringDowncase(hn);
+      const cm = ((env === null) ? null : xarEnvCurmod(env));
+      const hitCm = ((cm === null) ? null : stbl.get(("__varfn_" + cm + "/" + low)));
+      if ((!(hitCm === null))) {
+        return hitCm;
+      } else {
+        const uq = ((env === null) ? null : xarEnvUnqual(env));
+        const tm = ((uq === null) ? null : uq.get(low));
+        const hitUq = ((tm === null) ? null : stbl.get(("__varfn_" + tm + "/" + low)));
+        const hit = ((hitUq === null) ? stbl.get(("__varfn_" + low)) : hitUq);
+        if ((hit === null)) {
+          return -1n;
+        } else {
+          return hit;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Split rendered Rust call arguments into `k` fixed leading arguments plus one `vec![...]` tail, so a
+ * call to a variadic `&rest` function matches the `xs: Vec<T>` parameter Rust renders for it.
+ */
+export function xarRustPackArgsLoop(vals: unknown, k: unknown, acc: unknown): unknown {
+  if ((k <= 0n)) {
+    return reverse(cons(("vec![" + stringJoin(vals, ", ") + "]"), acc));
+  } else {
+    return xarRustPackArgsLoop(tail(vals), al_wrap((k - 1n)), cons(head(vals), acc));
+  }
+}
+
+/**
+ * Pack a Rust call's variadic tail, leaving the arguments untouched for fixed-arity callees and for
+ * calls that supply fewer arguments than the callee's fixed parameters.
+ */
+export function xarRustPackArgs(vals: unknown, k: unknown): unknown {
+  if (((k < 0n) || (xarProperListLen(vals) < k))) {
+    return vals;
+  } else {
+    return xarRustPackArgsLoop(vals, k, null);
+  }
+}
+
+/**
+ * Fixed parameter count of a variadic callee for a Rust call site, or -1 when the target is not a
+ * variadic function or when a lexical binding shadows it (a shadowing binder renders under a
+ * deduplicated name, so an unchanged spelling proves the call still reaches the global function).
+ */
+export function xarVarfnCallK(hn: unknown, env: unknown, stbl: unknown, lang: unknown): unknown {
+  const k = xarVarfnFixedK(hn, env, stbl);
+  if (((k < 0n) ||
+    ((!(env === null)) &&
+      al_truthy((() => {
+        const u = xarEnvUsed(env);
+        return (al_bool((!(u === null))) && al_bool(u.has(("__xar_loc_" + hn))));
+      })())))) {
+    return -1n;
+  } else {
+    return k;
   }
 }
 
@@ -9916,22 +10469,53 @@ export function xarRenderStmts(stmts: unknown, mode: unknown, lvl: unknown, env:
 }
 
 /**
- * Bind function parameters in lexical scope while collecting rendered types, macro-only `&rest`/dotted
+ * Unwrap a typed `&rest` annotation to the per-element type every target's variadic syntax expects:
+ * a bare type alias is expanded first (so `(type Ids (list i64))` yields `i64`, never `Vec<Ids>`),
+ * `(list T)`, `(vec T)`, and `(pvec T)` yield `T`, and a bare or empty sequence annotation yields
+ * `any` so the element type is never wrapped in a sequence twice.
+ */
+export function xarRestElemTy(ty: unknown, env: unknown, stbl: unknown): unknown {
+  const ety = xarExpandTyAlias(ty, env, stbl, 8n);
+  if ((symbolp(ety) &&
+    al_truthy((() => {
+      const nm = stringDowncase(String(ety));
+      return (
+        al_equal(nm, "list") ||
+        (al_equal(nm, "vec") || (al_equal(nm, "vector") || al_equal(nm, "pvec")))
+      );
+    })()))) {
+    return sym("any");
+  } else if ((pairp(ety) &&
+    symbolp(head(ety)) &&
+    al_truthy(xarProperListP(ety)) &&
+    al_truthy((() => {
+      const hn = stringDowncase(String(head(ety)));
+      return (al_equal(hn, "list") || (al_equal(hn, "vec") || al_equal(hn, "pvec")));
+    })()))) {
+    if (pairp(tail(ety))) {
+      return head(tail(ety));
+    } else {
+      return sym("any");
+    }
+  } else {
+    return ty;
+  }
+}
+
+/**
+ * Bind function parameters in lexical scope while collecting rendered types, `&rest`/dotted
  * variadic flags, parameter refinement predicates, and `!unique` notes.
  */
 export function xarBindTypedParamsRest(ps: unknown, isMacro: unknown, env: unknown, stbl: unknown, lang: unknown, accN: unknown, accT: unknown, accP: unknown, accU: unknown): unknown {
   const kw = xarEnvKw(env);
   if ((ps === null)) {
     return [reverse(accN), reverse(accT), null, reverse(accP), reverse(accU), env];
-  } else if ((al_truthy(isMacro) &&
-    pairp(ps) &&
-    symbolp(head(ps)) &&
-    al_equal(stringDowncase(String(head(ps))), "&rest"))) {
+  } else if ((pairp(ps) && symbolp(head(ps)) && al_equal(stringDowncase(String(head(ps))), "&rest"))) {
     if (pairp(tail(ps))) {
       const [sym_2, hasTy, ty, hasPred, pred] = xarSplitTypedParam(head(tail(ps)));
       const [nm, env2] = xarEnvAllocWild(sym_2, env, lang, true);
       const stblR = (al_equal(lang, "rust") ? xarStblRustDyn(stbl, lang) : stbl);
-      const tys = (al_truthy(hasTy) ? xarRenderTypeIn(ty, lang, kw, env, stblR) : null);
+      const tys = (al_truthy(hasTy) ? xarRenderTypeIn(xarRestElemTy(ty, env, stbl), lang, kw, env, stblR) : null);
       const naccP = (al_truthy(hasPred) ? cons(pred, accP) : accP);
       const naccU = (
         (al_truthy(hasTy) && al_truthy(xarTyIsUniqueP(ty)))
@@ -9963,7 +10547,7 @@ export function xarBindTypedParamsRest(ps: unknown, isMacro: unknown, env: unkno
 
 /**
  * Bind function parameters in lexical scope while collecting rendered types, parameter refinement
- * predicates, and `!unique` notes (treating `&rest` as an ordinary parameter).
+ * predicates, and `!unique` notes (discarding the variadic `&rest` flag).
  */
 export function xarBindTypedParamsEx(ps: unknown, env: unknown, stbl: unknown, lang: unknown, accN: unknown, accT: unknown, accP: unknown, accU: unknown): unknown {
   const [nms, tys, _hr, preqs, uniqs, env2] = xarBindTypedParamsRest(ps, null, env, stbl, lang, accN, accT, accP, accU);
@@ -10278,10 +10862,10 @@ export function xarJsdocContractTags(exprs: unknown, tag: unknown, env: unknown,
 }
 
 /**
- * Assemble a single-line JSDoc `/** ... * /` block combining `@param`, `@returns`, `@caps`, `@unique`,
- * and contract tags.
+ * Assemble a single-line JSDoc `/** ... * /` block combining `@param` (with a `...` rest marker on a
+ * variadic tail), `@returns`, `@caps`, `@unique`, and contract tags.
  */
-export function xarJsJsdocTags(pnames: unknown, ptypes: unknown, hasRet: unknown, retTy: unknown, extraTags: unknown, acc: unknown): unknown {
+export function xarJsJsdocTags(pnames: unknown, ptypes: unknown, hasRet: unknown, retTy: unknown, hasRest: unknown, extraTags: unknown, acc: unknown): unknown {
   if ((pnames === null)) {
     const acc1 = xarRevAppend(extraTags, acc);
     const acc2 = (al_truthy(hasRet) ? cons(("@returns {" + retTy + "}"), acc1) : acc1);
@@ -10293,7 +10877,8 @@ export function xarJsJsdocTags(pnames: unknown, ptypes: unknown, hasRet: unknown
   } else {
     const nm = head(pnames);
     const ty = head(ptypes);
-    return xarJsJsdocTags(tail(pnames), tail(ptypes), hasRet, retTy, extraTags, ((ty === null) ? acc : cons(("@param {" + ty + "} " + nm), acc)));
+    const dots = ((al_truthy(hasRest) && (tail(pnames) === null)) ? "..." : "");
+    return xarJsJsdocTags(tail(pnames), tail(ptypes), hasRet, retTy, hasRest, extraTags, ((ty === null) ? acc : cons(("@param {" + dots + ty + "} " + nm), acc)));
   }
 }
 
@@ -10339,13 +10924,14 @@ export function xarRenderUniqComment(uniqNotes: unknown, lang: unknown): unknown
 
 /**
  * Allocate function parameters cleanly without colliding with top-level `used` names, then merge
- * top-level `used` back for the body (honoring `&rest` only for `defmacro`).
+ * top-level `used` back for the body, keeping the parameter env's own entries (including the
+ * `__xar_loc_*` shadow markers) so a parameter always masks a same-named global.
  */
 export function xarBindDefunParamsKeepUsed(params: unknown, isMacro: unknown, env0: unknown, stbl: unknown, lang: unknown): unknown {
   const topUsed = xarEnvUsed(env0);
   const paramEnv0 = xarEnvWithUsed(env0, new Map());
   const [pnames, ptypes, hasRest, paramReqs, uniqPs, env1Raw] = xarBindTypedParamsRest(params, isMacro, paramEnv0, stbl, lang, null, null, null, null);
-  const env1 = xarEnvWithUsed(env1Raw, xarMergeUsedLoop(pnames, topUsed));
+  const env1 = xarEnvWithUsed(env1Raw, xarMergeUsedLoop(pnames, xarMergeUsedLoop(xarEnvLocMarks(xarEnvUsed(env1Raw)), topUsed)));
   return [pnames, ptypes, hasRest, paramReqs, uniqPs, env1];
 }
 
@@ -10413,7 +10999,7 @@ export function xarRenderDefunEnvEx(form: unknown, isLocal: unknown, isMacro: un
     return (locCmt + capCmt + uniqCmt + "def " + fnName + tgenPy + "(" + pstr + ")" + retAnn + ":\n" + decS + reqS + bstr + "\n");
   } else if (al_equal(lang, "js")) {
     const ctags = xarAppendFast(capTag, xarAppendFast(uniqTag, xarAppendFast(xarJsdocContractTags(reqs, "requires", env1, stblTp, "js", null), xarJsdocContractTags(ens, "ensures", ensEnv, stblTp, "js", null))));
-    const jsdoc = xarJsJsdocTags(pnames, ptypes, hasRet, retTy, ctags, tmplAcc);
+    const jsdoc = xarJsJsdocTags(pnames, ptypes, hasRet, retTy, hasRest, ctags, tmplAcc);
     const bstr = xarRenderStmts(body, "ret", 1n, env1, stblTp, lang, null);
     return (locCmt + jsdoc + "function " + fnName + "(" + pstr + ") {\n" + decS + bstr + "}\n\n");
   } else if (al_equal(lang, "ts")) {
@@ -14890,8 +15476,12 @@ export function xarGoRenderTypeList(tys: unknown, kw: unknown, env: unknown, stb
   }
 }
 
-/** Translate an Alien gradual type (primitives, slices, maps, pairs, funcs, generic ADTs) into Go type syntax. */
-export function xarGoRenderTypeTp(ty: unknown, kw: unknown, env: unknown, stbl: unknown, tpset: unknown): unknown {
+/**
+ * Translate an Alien gradual type (primitives, slices, maps, pairs, closed unions, typed actor
+ * handles, funcs, generic ADTs) into Go type syntax.
+ */
+export function xarGoRenderTypeTp(ty0: unknown, kw: unknown, env: unknown, stbl: unknown, tpset: unknown): unknown {
+  const ty = xarCanonOrNilTy(ty0);
   const effTp = xarEffTpset(tpset, stbl);
   if (symbolp(ty)) {
     const [isb, nm] = xarStripBang(stringDowncase(String(ty)));
@@ -14924,7 +15514,7 @@ export function xarGoRenderTypeTp(ty: unknown, kw: unknown, env: unknown, stbl: 
     } else if (al_equal(nm, "u8-vec")) {
       return "[]uint8";
     } else if (al_equal(nm, "pid")) {
-      return "AlPid";
+      return "AlPid[any]";
     } else if ((al_equal(nm, "any") || al_equal(nm, "val") || al_equal(nm, "t"))) {
       return "any";
     } else if ((al_equal(nm, "list") || al_equal(nm, "vec") || al_equal(nm, "vector") || al_equal(nm, "pvec"))) {
@@ -14945,7 +15535,9 @@ export function xarGoRenderTypeTp(ty: unknown, kw: unknown, env: unknown, stbl: 
     const args = tail(ty);
     if (al_equal(hn, "?")) {
       const inner = (pairp(args) ? xarGoRenderTypeTp(head(args), kw, env, stbl, tpset) : "any");
-      if ((al_equal(inner, "any") || ((al_len(inner) > 0n) && (al_at(inner, 0n) === 42n)))) {
+      if ((al_equal(inner, "any") ||
+        ((al_len(inner) >= 4n) && al_equal(al_sub(inner, 0n, 4n), "any ")) ||
+        ((al_len(inner) > 0n) && (al_at(inner, 0n) === 42n)))) {
         return inner;
       } else {
         return ("*" + inner);
@@ -15000,6 +15592,21 @@ export function xarGoRenderTypeTp(ty: unknown, kw: unknown, env: unknown, stbl: 
         return xarGoRenderTypeTp(head(args), kw, env, stbl, tpset);
       } else {
         return "any";
+      }
+    } else if (al_equal(hn, "or")) {
+      const ts = xarDedupStrs(xarStripBlkCmtsList(xarGoRenderTypeList(xarFlattenOrArgs(args), kw, env, stbl, tpset, null), null));
+      if ((ts === null)) {
+        return "any";
+      } else if ((tail(ts) === null)) {
+        return head(ts);
+      } else {
+        return ("any /* " + stringJoin(ts, " | ") + " */");
+      }
+    } else if (al_equal(hn, "pid")) {
+      if (pairp(args)) {
+        return ("AlPid[" + xarGoRenderTypeTp(head(args), kw, env, stbl, tpset) + "]");
+      } else {
+        return "AlPid[any]";
       }
     } else {
       const cname = xarGoLookupPascal(String(head(ty)), env, stbl, kw);
@@ -15541,7 +16148,7 @@ export function xarGoRenderCallArgs(xs: unknown, ptys: unknown, env: unknown, st
   } else if (pairp(xs)) {
     const a = head(xs);
     const et = (pairp(ptys) ? head(ptys) : null);
-    const remPt = (pairp(ptys) ? tail(ptys) : null);
+    const remPt = ((pairp(ptys) && pairp(tail(ptys))) ? tail(ptys) : ptys);
     const s = (((!(et === null)) &&
       pairp(a) &&
       symbolp(head(a)) &&
@@ -17071,21 +17678,18 @@ export function xarGoRenderStmts(stmts: unknown, mode: unknown, lvl: unknown, en
 }
 
 /**
- * Bind function or lambda parameters into Go scope, collecting Go types, macro-only `&rest`/dotted
+ * Bind function or lambda parameters into Go scope, collecting Go types, `&rest`/dotted
  * variadic flags, refinements, and `!unique` notes.
  */
 export function xarGoBindParamsLoop(ps: unknown, isMacro: unknown, env: unknown, stbl: unknown, accN: unknown, accT: unknown, accP: unknown, accU: unknown): unknown {
   const kw = xarEnvKw(env);
   if ((ps === null)) {
     return [reverse(accN), reverse(accT), null, reverse(accP), reverse(accU), env];
-  } else if ((al_truthy(isMacro) &&
-    pairp(ps) &&
-    symbolp(head(ps)) &&
-    al_equal(stringDowncase(String(head(ps))), "&rest"))) {
+  } else if ((pairp(ps) && symbolp(head(ps)) && al_equal(stringDowncase(String(head(ps))), "&rest"))) {
     if (pairp(tail(ps))) {
       const [sym_2, hasTy, ty, hasPred, pred] = xarSplitTypedParam(head(tail(ps)));
       const [nm, env2] = xarGoEnvAllocWild(sym_2, env);
-      const tys = (al_truthy(hasTy) ? xarGoRenderType(ty, kw, env, stbl) : "any");
+      const tys = (al_truthy(hasTy) ? xarGoRenderType(xarRestElemTy(ty, env, stbl), kw, env, stbl) : "any");
       const naccP = (al_truthy(hasPred) ? cons(pred, accP) : accP);
       return [reverse(cons(nm, accN)), reverse(cons(tys, accT)), true, reverse(naccP), reverse(accU), env2];
     } else {
@@ -17535,7 +18139,7 @@ export function xarGoRenderTopLoop(forms: unknown, stbl: unknown, annotate: unkn
 
 /** Emit Go source definitions for only the `Al*` types and `al*` runtime helper functions present in the used set. */
 export function xarGoPreludeCode(used: unknown): unknown {
-  return (((used.has("AlSym") || used.has("alSym")) ? "type AlSym string\n\n" : "") + (used.has("AlPid") ? "type AlPid any\n\n" : "") + (
+  return (((used.has("AlSym") || used.has("alSym")) ? "type AlSym string\n\n" : "") + (used.has("AlPid") ? "type AlPid[M any] any\n\n" : "") + (
     (used.has("AlPair") ||
       used.has("alCons") ||
       used.has("alHead") ||
@@ -17693,12 +18297,19 @@ export function xarGoRenderBanner(stats: unknown, pkgName: unknown): unknown {
 }
 
 /** Extract raw parameter type annotations (or nil for untyped params) from a Go function parameter list. */
-export function xarGoExtractParamTys(ps: unknown, acc: unknown): unknown {
+export function xarGoExtractParamTys(ps: unknown, stbl: unknown, acc: unknown): unknown {
   if ((!pairp(ps))) {
     return reverse(acc);
+  } else if ((symbolp(head(ps)) && al_equal(stringDowncase(String(head(ps))), "&rest"))) {
+    if (pairp(tail(ps))) {
+      const [_sym, hasTy, ty, _hp, _pred] = xarSplitTypedParam(head(tail(ps)));
+      return reverse(cons((al_truthy(hasTy) ? xarRestElemTy(ty, null, stbl) : null), acc));
+    } else {
+      return reverse(acc);
+    }
   } else {
     const [_sym, hasTy, ty, _hp, _pred] = xarSplitTypedParam(head(ps));
-    return xarGoExtractParamTys(tail(ps), cons((al_truthy(hasTy) ? ty : null), acc));
+    return xarGoExtractParamTys(tail(ps), stbl, cons((al_truthy(hasTy) ? ty : null), acc));
   }
 }
 
@@ -17761,7 +18372,7 @@ export function xarGoPrescanExtras(forms: unknown, modPfx: unknown, kw: unknown,
         al_truthy(xarFnHdrP(head(tail(f)))))) {
         const [_fsym, fraw, _tps] = xarSplitFnHdr(head(tail(f)));
         const params = head(tail(tail(f)));
-        const ptys = (pairp(params) ? xarGoExtractParamTys(params, null) : null);
+        const ptys = (pairp(params) ? xarGoExtractParamTys(params, stbl, null) : null);
         const flow = stringDowncase(fraw);
         const fkey = ((modPfx === null) ? flow : (modPfx + "/" + flow));
         const s1 = ((ptys === null) ? stbl : mapPut(stbl, ("__go_fn_ptys_" + fkey), ptys));
@@ -18595,14 +19206,14 @@ export function xarErlFlatFnName(raw: unknown, curmod: unknown, kw: unknown, stb
 }
 
 /**
- * Compute a function's Erlang arity from its parameter list, skipping the `&rest` marker only for
- * `defmacro` so ordinary functions treat `&rest` as a normal parameter.
+ * Compute a function's Erlang arity from its parameter list, skipping the `&rest` marker itself so a
+ * variadic tail counts as the single list argument callers pack it into.
  */
 export function xarErlCountParamsLoop(ps: unknown, isMacro: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
   } else if (pairp(ps)) {
-    if ((al_truthy(isMacro) && symbolp(head(ps)) && al_equal(stringDowncase(String(head(ps))), "&rest"))) {
+    if ((symbolp(head(ps)) && al_equal(stringDowncase(String(head(ps))), "&rest"))) {
       return xarErlCountParamsLoop(tail(ps), isMacro, acc);
     } else {
       return xarErlCountParamsLoop(tail(ps), isMacro, al_wrap((acc + 1n)));
@@ -18615,10 +19226,11 @@ export function xarErlCountParamsLoop(ps: unknown, isMacro: unknown, acc: unknow
 }
 
 /**
- * Return the number of fixed leading parameters of a variadic `defmacro` (`&rest` or dotted tail),
- * or -1 if the macro parameter list is fixed-arity.
+ * Return the number of fixed leading parameters of a variadic function or `defmacro`, or -1 when the
+ * parameter list is fixed-arity. A dotted tail `(a . xs)` counts as variadic only for `defmacro`, so
+ * ordinary dotted-tail functions keep the same shape Python, JS, TS, Rust, and Go give them.
  */
-export function xarErlMacroFixedArity(ps: unknown, acc: unknown): unknown {
+export function xarFnFixedArity(ps: unknown, allowDot: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return -1n;
   } else if (pairp(ps)) {
@@ -18629,10 +19241,14 @@ export function xarErlMacroFixedArity(ps: unknown, acc: unknown): unknown {
         return -1n;
       }
     } else {
-      return xarErlMacroFixedArity(tail(ps), al_wrap((acc + 1n)));
+      return xarFnFixedArity(tail(ps), allowDot, al_wrap((acc + 1n)));
     }
   } else if (symbolp(ps)) {
-    return acc;
+    if (al_truthy(allowDot)) {
+      return acc;
+    } else {
+      return -1n;
+    }
   } else {
     return -1n;
   }
@@ -18640,13 +19256,13 @@ export function xarErlMacroFixedArity(ps: unknown, acc: unknown): unknown {
 
 /**
  * Bind function or lambda parameters to fresh Erlang variables while collecting `-spec` types,
- * refinement predicates, and `!unique` notes (skipping `&rest` only when `is-macro` is true).
+ * refinement predicates, and `!unique` notes (skipping the `&rest` marker itself).
  */
 export function xarErlBindParamsEx(ps: unknown, isMacro: unknown, env: unknown, stbl: unknown, accN: unknown, accT: unknown, accP: unknown, accU: unknown): unknown {
   if ((ps === null)) {
     return [reverse(accN), reverse(accT), reverse(accP), reverse(accU), env];
   } else if (pairp(ps)) {
-    if ((al_truthy(isMacro) && symbolp(head(ps)) && al_equal(stringDowncase(String(head(ps))), "&rest"))) {
+    if ((symbolp(head(ps)) && al_equal(stringDowncase(String(head(ps))), "&rest"))) {
       return xarErlBindParamsEx(tail(ps), isMacro, env, stbl, accN, accT, accP, accU);
     } else {
       const [sym_2, hasTy, ty, hasPred, pred] = xarSplitTypedParam(head(ps));
@@ -18734,7 +19350,8 @@ export function xarErlTvarName(tp: unknown): unknown {
 }
 
 /** Translate an Alien gradual type expression into idiomatic Erlang Dialyzer type syntax (`integer()`, `list(...)`, `fun(...)`, etc.). */
-export function xarErlRenderType(ty: unknown, env: unknown, stbl: unknown, tpset: unknown): unknown {
+export function xarErlRenderType(ty0: unknown, env: unknown, stbl: unknown, tpset: unknown): unknown {
+  const ty = xarCanonOrNilTy(ty0);
   const effTp = xarEffTpset(tpset, stbl);
   if (symbolp(ty)) {
     const [isb, nm] = xarStripBang(stringDowncase(String(ty)));
@@ -18831,6 +19448,15 @@ export function xarErlRenderType(ty: unknown, env: unknown, stbl: unknown, tpset
       } else {
         return "any()";
       }
+    } else if (al_equal(hn, "or")) {
+      const ts = xarDedupStrs(xarErlRenderTypeList(xarFlattenOrArgs(args), env, stbl, effTp, null));
+      if ((ts === null)) {
+        return "any()";
+      } else {
+        return stringJoin(ts, " | ");
+      }
+    } else if (al_equal(hn, "pid")) {
+      return "pid()";
     } else {
       const [tatom, _rem] = xarErlResolveTypeAtom(rawHd, env, stbl);
       const ts = xarErlRenderTypeList(args, env, stbl, effTp, null);
@@ -18871,7 +19497,7 @@ export function xarErlCollectFunsLoop(forms: unknown, curmod: unknown, kw: unkno
         const isMac = al_equal(hn, "defmacro");
         const plist = head(tail(tail(f)));
         const arity = xarErlCountParamsLoop(plist, isMac, 0n);
-        const fixK = (al_truthy(isMac) ? xarErlMacroFixedArity(plist, 0n) : -1n);
+        const fixK = xarFnFixedArity(plist, isMac, 0n);
         const ename = xarErlFlatFnName(raw, curmod, kw, stbl);
         const key = ((curmod === null) ? low : (curmod + "/" + low));
         const eaKey = (ename + "/" + String(arity));
@@ -18984,8 +19610,8 @@ export function xarErlLookupFunEntry(raw: unknown, env: unknown, stbl: unknown):
 }
 
 /**
- * Look up the fixed leading parameter count of a variadic `defmacro` (`&rest` or dotted tail) in scope,
- * returning nil for fixed-arity functions and macros.
+ * Look up the fixed leading parameter count of a variadic function or `defmacro` (`&rest` or dotted
+ * tail) in scope, returning nil for fixed-arity callees.
  */
 export function xarErlLookupVarMacro(raw: unknown, env: unknown, stbl: unknown): unknown {
   const funs = xarErlEnvFuns(env);
@@ -19034,6 +19660,18 @@ export function xarErlPackVarArgs(avals: unknown, k: unknown, acc: unknown): unk
     return xarErlPackVarArgs(null, al_wrap((k - 1n)), cons("nil", acc));
   } else {
     return xarErlPackVarArgs(tail(avals), al_wrap((k - 1n)), cons(head(avals), acc));
+  }
+}
+
+/**
+ * Pack an Erlang call's trailing arguments into one list after `k` fixed leading arguments, leaving
+ * a fixed-arity callee and an under-applied call untouched.
+ */
+export function xarErlPackRestArgs(avals: unknown, k: unknown): unknown {
+  if (((k < 0n) || (xarProperListLen(avals) < k))) {
+    return avals;
+  } else {
+    return xarErlPackVarArgs(avals, k, null);
   }
 }
 
@@ -20319,7 +20957,8 @@ export function xarErlCallExpr(expr: unknown, env: unknown, stbl: unknown, inSeq
   const u = xarErlEnvUsed(env);
   const lhit = xarErlEnvRmap(env).get(hn);
   if (((!al_truthy(xarSpecialHeadP(hn))) && (!(lhit === null)))) {
-    const [avals, u1] = xarErlExprList(args, env, stbl, null);
+    const [avals0, u1] = xarErlExprList(args, env, stbl, null);
+    const avals = xarErlPackRestArgs(avals0, xarLamvarCallK(hd, stbl));
     return [(lhit + "(" + stringJoin(avals, ", ") + ")"), u1];
   } else if (al_equal(hn, "quote")) {
     return [(pairp(args) ? xarIndentCont(xarErlRenderQuote(head(args), kw), xarIndent(lvl)) : "nil"), u];
@@ -20419,12 +21058,13 @@ export function xarErlCallExpr(expr: unknown, env: unknown, stbl: unknown, inSeq
     return [("fun(" + stringJoin(pnames, ", ") + ") -> " + bstr + " end"), u1];
   } else if ((al_equal(hn, "funcall") && (n >= 1n))) {
     const [fs, u1] = xarErlExpr(head(args), env, stbl, null, 0n);
-    const [avals, u2] = xarErlExprList(tail(args), xarErlEnvWithUsed(env, u1), stbl, null);
+    const [avals0, u2] = xarErlExprList(tail(args), xarErlEnvWithUsed(env, u1), stbl, null);
     const fcall = (
       (symbolp(head(args)) && (!(xarErlEnvRmap(env).get(String(head(args))) === null)))
         ? fs
         : ("(" + fs + ")")
     );
+    const avals = xarErlPackRestArgs(avals0, xarLamvarCallK(head(args), stbl));
     return [(fcall + "(" + stringJoin(avals, ", ") + ")"), u2];
   } else if ((al_equal(hn, "apply") && (n === 2n))) {
     const [fs, u1] = xarErlExpr(head(args), env, stbl, null, 0n);
@@ -21229,6 +21869,10 @@ export function xarErlTvarUsedP(tp: unknown, ty: unknown): unknown {
       );
     } else if (al_equal(hn, "struct")) {
       return (pairp(args) ? ((tail(args) === null) ? xarErlTvarUsedP(tp, head(args)) : null) : null);
+    } else if (al_equal(hn, "or")) {
+      return (al_truthy(xarProperListP(args)) ? xarErlTvarUsedListP(tp, args) : null);
+    } else if (al_equal(hn, "pid")) {
+      return null;
     } else {
       return (al_truthy(xarProperListP(args)) ? xarErlTvarUsedListP(tp, args) : null);
     }
@@ -21325,6 +21969,10 @@ export function xarErlTypeSafeP(ty: unknown, env: unknown, stbl: unknown, tpset:
       } else {
         return true;
       }
+    } else if (al_equal(hn, "or")) {
+      return (al_truthy(xarProperListP(args)) ? xarErlTypeSafeListP(args, env, stbl, tpset, safeSet) : null);
+    } else if (al_equal(hn, "pid")) {
+      return true;
     } else {
       const [tatom, isRem] = xarErlResolveTypeAtom(rawHd, env, stbl);
       const n = xarProperListLen(args);
@@ -22264,6 +22912,7 @@ export function xarCppHelperNames(): XarStrList {
     "al_print",
     "al_get_if",
     "al_is",
+    "al_narrow",
     "al_sha256",
     "al_hmac_sha256",
     "al_bytes_concat",
@@ -22847,7 +23496,8 @@ export function xarCppRenderTypeList(tys: unknown, kw: unknown, env: unknown, st
 }
 
 /** Translate an Alien gradual type into idiomatic C++20 type syntax (`int64_t`, `double`, `std::vector`, `std::optional`, `AlBox`, etc.). */
-export function xarCppRenderTypeTp(ty: unknown, kw: unknown, env: unknown, stbl: unknown, tpset: unknown): unknown {
+export function xarCppRenderTypeTp(ty0: unknown, kw: unknown, env: unknown, stbl: unknown, tpset: unknown): unknown {
+  const ty = xarCanonOrNilTy(ty0);
   const effTp = xarEffTpset(tpset, stbl);
   const boxSet = ((stbl === null) ? null : stbl.get("__cpp_box_types"));
   if (symbolp(ty)) {
@@ -22891,7 +23541,7 @@ export function xarCppRenderTypeTp(ty: unknown, kw: unknown, env: unknown, stbl:
     } else if (al_equal(nm, "u8-vec")) {
       return "std::vector<uint8_t>";
     } else if (al_equal(nm, "pid")) {
-      return "AlPid";
+      return "AlPid<>";
     } else if ((al_equal(nm, "any") || al_equal(nm, "val") || al_equal(nm, "t"))) {
       return "AlVal";
     } else if ((al_equal(nm, "list") || al_equal(nm, "vec") || al_equal(nm, "vector") || al_equal(nm, "pvec"))) {
@@ -22973,6 +23623,21 @@ export function xarCppRenderTypeTp(ty: unknown, kw: unknown, env: unknown, stbl:
         return xarCppRenderTypeTp(head(args), kw, env, stbl, tpset);
       } else {
         return "AlVal";
+      }
+    } else if (al_equal(hn, "or")) {
+      const ts = xarDedupStrs(xarStripBlkCmtsList(xarCppRenderTypeList(xarFlattenOrArgs(args), kw, env, stbl, tpset, null), null));
+      if ((ts === null)) {
+        return "AlVal";
+      } else if ((tail(ts) === null)) {
+        return head(ts);
+      } else {
+        return ("AlVal /* " + stringJoin(ts, " | ") + " */");
+      }
+    } else if (al_equal(hn, "pid")) {
+      if (pairp(args)) {
+        return ("AlPid<" + xarCppRenderTypeTp(head(args), kw, env, stbl, tpset) + ">");
+      } else {
+        return "AlPid<>";
       }
     } else {
       const cname = xarCppLookupPascal(String(head(ty)), env, stbl, kw);
@@ -24402,10 +25067,151 @@ export function xarCppRenderTypedExpr(expr: unknown, rty: unknown, env: unknown,
 /** Render a C++20 expression in tail return position, propagating the enclosing function's concrete return type. */
 export function xarCppRenderRetExpr(expr: unknown, env: unknown, stbl: unknown): unknown {
   const rty = ((stbl === null) ? null : stbl.get("__cpp_cur_ret_ty"));
-  return xarCppRenderTypedExpr(expr, rty, env, stbl);
+  const s = xarCppRenderTypedExpr(expr, rty, env, stbl);
+  if (al_truthy(xarCppRetNeedsNarrowP(expr, rty, s, env, stbl))) {
+    return ("al_narrow<" + rty + ">(" + s + ")");
+  } else {
+    return s;
+  }
 }
 
-/** Render a user function call in C++20, passing prescanned parameter types (in callee module scope) for typed arguments. */
+/**
+ * Declared C++20 type of a bound name, preferring the `match`-visible local type and falling back to
+ * the parameter type recorded for the dynamic `AlVal` bindings `match` deliberately skips.
+ */
+export function xarCppBindingTy(nm: unknown, stbl: unknown): unknown {
+  if (((stbl === null) || (!stringp(nm)))) {
+    return null;
+  } else {
+    const lt = stbl.get(("__cpp_ltype_" + nm));
+    if (stringp(lt)) {
+      return lt;
+    } else {
+      return stbl.get(("__cpp_vty_" + nm));
+    }
+  }
+}
+
+/**
+ * True when a rendered C++20 type name is a declared alias of a closed union, so its spelling is an
+ * `AlVal` whose scalar conversions are `explicit` even though the alias name hides that.
+ */
+export function xarCppDynAliasP(lt: unknown, stbl: unknown): unknown {
+  return (
+    stringp(lt)
+      ? (
+        (!(stbl === null))
+          ? (() => {
+            const tgt = stbl.get(("__type_target_" + stringDowncase(lt)));
+            return (
+              (!(tgt === null))
+                ? (() => {
+                  const c = xarCanonOrNilTy(tgt);
+                  return al_or(
+                    xarTyOptP(c),
+                    () => (
+                      pairp(c) &&
+                      (
+                        symbolp(head(c)) &&
+                        (al_bool((!(head(c) === null))) && al_equal(stringDowncase(String(head(c))), "or"))
+                      )
+                    )
+                  );
+                })()
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when a tail `return <name>;` needs an explicit `al_narrow<R>` conversion: C++20 declares the
+ * `AlVal` scalar conversions `explicit` and `std::optional<T>` never converts to `T` at all, so a
+ * union or nullable binding that a preceding predicate test narrowed would not compile bare.
+ */
+export function xarCppRetNeedsNarrowP(expr: unknown, rty: unknown, s: unknown, env: unknown, stbl: unknown): unknown {
+  return (
+    stringp(rty)
+      ? (
+        (al_len(rty) > 0n)
+          ? (
+            (!(al_equal(rty, "auto")))
+              ? (
+                (!(al_equal(rty, "void")))
+                  ? (
+                    (!(al_truthy(stringEqAt(rty, 0n, "AlVal"))))
+                      ? (
+                        (!(expr === null))
+                          ? (
+                            symbolp(expr)
+                              ? (
+                                al_equal(s, xarCppEnvLookup(String(expr), env, stbl))
+                                  ? (() => {
+                                    const lt = xarCppBindingTy(s, stbl);
+                                    return (
+                                      stringp(lt)
+                                        ? (
+                                          (!(al_equal(lt, rty)))
+                                            ? al_or(
+                                              stringEqAt(lt, 0n, "AlVal"),
+                                              () => al_or(stringEqAt(lt, 0n, "std::optional<"), () => xarCppDynAliasP(lt, stbl))
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    );
+                                  })()
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Split rendered C++20 call arguments into `k` fixed leading arguments plus one braced
+ * `{...}` tail, so a call to a variadic `&rest` function matches the single
+ * `const std::vector<T>&` parameter its rendered signature declares.
+ */
+export function xarCppPackArgsLoop(vals: unknown, k: unknown, acc: unknown): unknown {
+  if ((k <= 0n)) {
+    return reverse(cons(("{" + stringJoin(vals, ", ") + "}"), acc));
+  } else {
+    return xarCppPackArgsLoop(tail(vals), al_wrap((k - 1n)), cons(head(vals), acc));
+  }
+}
+
+/**
+ * Pack a C++20 call's variadic tail, leaving the arguments untouched for fixed-arity callees and for
+ * calls that supply fewer arguments than the callee's fixed parameters.
+ */
+export function xarCppPackArgs(vals: unknown, k: unknown): unknown {
+  if (((k < 0n) || (xarProperListLen(vals) < k))) {
+    return vals;
+  } else {
+    return xarCppPackArgsLoop(vals, k, null);
+  }
+}
+
+/**
+ * Render a call to a user-defined function, resolving the callee's prescanned parameter types (in
+ * callee module scope) so bare ADT variant arguments and variadic `&rest` tails render against the
+ * signature they target.
+ */
 export function xarCppRenderUserCall(hn: unknown, args: unknown, env: unknown, stbl: unknown): unknown {
   const fn = xarCppEnvLookup(hn, env, stbl);
   const ptmap = ((stbl === null) ? null : stbl.get("__cpp_fn_ptys"));
@@ -24442,7 +25248,7 @@ export function xarCppRenderUserCall(hn: unknown, args: unknown, env: unknown, s
         }
       })()
   );
-  const vals = (
+  const vals0 = (
     (entry === null)
       ? xarCppRenderExprList(args, env, stbl, null)
       : (() => {
@@ -24450,6 +25256,7 @@ export function xarCppRenderUserCall(hn: unknown, args: unknown, env: unknown, s
         return xarCppRenderCallArgs(args, al_at(entry, 2n), al_at(entry, 1n), env, tyEnv, stbl, null);
       })()
   );
+  const vals = xarCppPackArgs(vals0, xarVarfnCallK(hn, env, stbl, "cpp"));
   return xarFmtDelim((fn + "("), ")", vals, "  ", null, 88n);
 }
 
@@ -24841,7 +25648,8 @@ export function xarCppRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unkno
     return xarCppRenderMapExpr(args, env, stbl);
   } else if ((al_equal(hn, "funcall") && (n >= 1n))) {
     const f = xarCppWrapRecv(xarCppRenderExpr(head(args), env, stbl));
-    const restVals = xarCppRenderExprList(tail(args), env, stbl, null);
+    const vals0 = xarCppRenderExprList(tail(args), env, stbl, null);
+    const restVals = xarCppPackArgs(vals0, xarLamvarCallK(head(args), stbl));
     return (f + "(" + stringJoin(restVals, ", ") + ")");
   } else if ((al_equal(hn, "apply") && (n === 2n))) {
     if ((symbolp(head(args)) &&
@@ -26417,14 +27225,11 @@ export function xarCppRenderStmts(stmts: unknown, mode: unknown, lvl: unknown, e
   }
 }
 
-/** Extract raw parameter name strings matching `xar-cpp-bind-params-loop` order for unused-parameter detection. */
+/** Extract raw parameter name strings matching `xar-cpp-bind-params-loop` order (its `&rest` tail binds one name, macro or not) for unused-parameter detection. */
 export function xarCppRawParamNamesLoop(ps: unknown, isMacro: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return reverse(acc);
-  } else if ((al_truthy(isMacro) &&
-    pairp(ps) &&
-    symbolp(head(ps)) &&
-    al_equal(stringDowncase(String(head(ps))), "&rest"))) {
+  } else if ((pairp(ps) && symbolp(head(ps)) && al_equal(stringDowncase(String(head(ps))), "&rest"))) {
     if (pairp(tail(ps))) {
       const [sym_2, _ht, _ty, _hp, _pr] = xarSplitTypedParam(head(tail(ps)));
       return reverse(cons((symbolp(sym_2) ? String(sym_2) : "_"), acc));
@@ -26441,19 +27246,20 @@ export function xarCppRawParamNamesLoop(ps: unknown, isMacro: unknown, acc: unkn
   }
 }
 
-/** Bind function or lambda parameters into C++20 scope, emitting `auto` for untyped params and typed C++20 names when annotated. */
+/**
+ * Bind function or lambda parameters into C++20 scope, emitting `auto` for untyped params, typed
+ * C++20 names when annotated, and the per-element type of a `&rest` tail its `std::vector<T>`
+ * parameter is built from.
+ */
 export function xarCppBindParamsLoop(ps: unknown, isMacro: unknown, env: unknown, stbl: unknown, accN: unknown, accT: unknown, accP: unknown, accU: unknown): unknown {
   const kw = xarEnvKw(env);
   if ((ps === null)) {
     return [reverse(accN), reverse(accT), null, reverse(accP), reverse(accU), env];
-  } else if ((al_truthy(isMacro) &&
-    pairp(ps) &&
-    symbolp(head(ps)) &&
-    al_equal(stringDowncase(String(head(ps))), "&rest"))) {
+  } else if ((pairp(ps) && symbolp(head(ps)) && al_equal(stringDowncase(String(head(ps))), "&rest"))) {
     if (pairp(tail(ps))) {
       const [sym_2, hasTy, ty, hasPred, pred] = xarSplitTypedParam(head(tail(ps)));
       const [nm, env2] = xarCppEnvAllocWild(sym_2, env);
-      const tys = (al_truthy(hasTy) ? xarCppRenderType(ty, kw, env, stbl) : "auto");
+      const tys = (al_truthy(hasTy) ? xarCppRenderType(xarRestElemTy(ty, env, stbl), kw, env, stbl) : "AlVal");
       const naccP = (al_truthy(hasPred) ? cons(pred, accP) : accP);
       return [reverse(cons(nm, accN)), reverse(cons(tys, accT)), true, reverse(naccP), reverse(accU), env2];
     } else {
@@ -26495,17 +27301,22 @@ export function xarCppRecordParamTypes(pnames: unknown, ptypes: unknown, stbl: u
     const nm = head(pnames);
     const ty = head(ptypes);
     return xarCppRecordParamTypes(tail(pnames), tail(ptypes), (
-      (stringp(ty) &&
-        (!(al_equal(ty, "auto"))) &&
-        (!(al_equal(ty, "AlVal"))) &&
-        (!(al_equal(nm, "_"))))
-        ? mapPut(stbl, ("__cpp_ltype_" + nm), ty)
+      (stringp(ty) && (!(al_equal(ty, "auto"))) && (!(al_equal(nm, "_"))))
+        ? (
+          al_equal(ty, "AlVal")
+            ? mapPut(stbl, ("__cpp_vty_" + nm), ty)
+            : mapPut(mapPut(stbl, ("__cpp_ltype_" + nm), ty), ("__cpp_vty_" + nm), ty)
+        )
         : stbl
     ));
   }
 }
 
-/** Format bound parameter names and C++20 types for forward prototypes. */
+/**
+ * Format bound parameter names and C++20 types for forward prototypes, collecting a variadic `&rest`
+ * tail into one `const std::vector<T>& nm` parameter (`T` is `AlVal` when the tail is untyped) and
+ * emitting unnamed types for `_`.
+ */
 export function xarCppFmtParams(pnames: unknown, ptypes: unknown, hasRest: unknown, acc: unknown): unknown {
   if ((pnames === null)) {
     return stringJoin(reverse(acc), ", ");
@@ -26513,12 +27324,13 @@ export function xarCppFmtParams(pnames: unknown, ptypes: unknown, hasRest: unkno
     const nm = head(pnames);
     const ty = head(ptypes);
     const isLast = al_bool((tail(pnames) === null));
-    const entry = ((al_truthy(hasRest) && al_truthy(isLast)) ? ("const std::vector<AlVal>&" + (al_equal(nm, "_") ? "" : (" " + nm))) : (al_equal(nm, "_") ? ty : (ty + " " + nm)));
+    const restTy = (((ty === null) || al_equal(ty, "auto")) ? "AlVal" : ty);
+    const entry = ((al_truthy(hasRest) && al_truthy(isLast)) ? ("const std::vector<" + restTy + ">&" + (al_equal(nm, "_") ? "" : (" " + nm))) : (al_equal(nm, "_") ? ty : (ty + " " + nm)));
     return xarCppFmtParams(tail(pnames), tail(ptypes), hasRest, cons(entry, acc));
   }
 }
 
-/** Format parameter declarations for function/lambda definitions, marking unused parameters `[[maybe_unused]]` for `-Werror=unused-parameter`. */
+/** Format parameter declarations for function/lambda definitions, marking unused parameters `[[maybe_unused]]` for `-Werror=unused-parameter` and keeping the typed `&rest` element type the prototype declares. */
 export function xarCppFmtParamsDefLoop(pnames: unknown, ptypes: unknown, raws: unknown, hasRest: unknown, usedSyms: unknown, acc: unknown): unknown {
   if ((pnames === null)) {
     return stringJoin(reverse(acc), ", ");
@@ -26528,12 +27340,13 @@ export function xarCppFmtParamsDefLoop(pnames: unknown, ptypes: unknown, raws: u
     const raw = (pairp(raws) ? head(raws) : "_");
     const remR = (pairp(raws) ? tail(raws) : null);
     const isLast = al_bool((tail(pnames) === null));
+    const restTy = (((ty === null) || al_equal(ty, "auto")) ? "AlVal" : ty);
     const isUnused = (
       al_bool((!(al_equal(nm, "_")))) &&
       (al_bool((!(usedSyms === null))) && al_bool((!usedSyms.has(raw))))
     );
     const mu = (al_truthy(isUnused) ? "[[maybe_unused]] " : "");
-    const entry = ((al_truthy(hasRest) && al_truthy(isLast)) ? ((al_equal(nm, "_") ? "" : mu) + "const std::vector<AlVal>&" + (al_equal(nm, "_") ? "" : (" " + nm))) : (al_equal(nm, "_") ? ty : (mu + ty + " " + nm)));
+    const entry = ((al_truthy(hasRest) && al_truthy(isLast)) ? ((al_equal(nm, "_") ? "" : mu) + "const std::vector<" + restTy + ">&" + (al_equal(nm, "_") ? "" : (" " + nm))) : (al_equal(nm, "_") ? ty : (mu + ty + " " + nm)));
     return xarCppFmtParamsDefLoop(tail(pnames), tail(ptypes), remR, hasRest, usedSyms, cons(entry, acc));
   }
 }
@@ -27718,7 +28531,11 @@ export function xarCppPreludeCode(used: unknown): unknown {
     (used.has("AlSym") || used.has("al_sym"))
       ? ("struct AlSym {\n" + "  std::string name;\n" + "  bool operator==(const AlSym&) const = default;\n" + "};\n" + "template <> struct std::hash<AlSym> {\n" + "  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n" + "};\n\n")
       : ""
-  ) + (used.has("AlPid") ? "using AlPid = int64_t;\n\n" : "") + (
+  ) + (
+    used.has("AlPid")
+      ? ("template <typename M = void>\n" + "struct AlPid {\n" + "  int64_t id{};\n" + "  AlPid() = default;\n" + "  AlPid(int64_t v) : id(v) {}\n" + "  operator int64_t() const { return id; }\n" + "  bool operator==(const AlPid&) const = default;\n" + "};\n\n")
+      : ""
+  ) + (
     (used.has("AlBox") || used.has("al_unbox"))
       ? ("template <typename T, typename U> struct al_box_accepts : std::is_same<T, U> {};\n" + "template <typename... Alts, typename U>\n" + "struct al_box_accepts<std::variant<Alts...>, U>\n" + "  : std::bool_constant<std::is_same_v<std::variant<Alts...>, U> || (std::is_same_v<Alts, U> || ...)> {};\n" + "template <typename T> struct AlBox {\n" + "  std::shared_ptr<T> ptr;\n" + "  AlBox() = default;\n" + "  AlBox(std::nullptr_t) : ptr(nullptr) {}\n" + "  AlBox(std::shared_ptr<T> p) : ptr(std::move(p)) {}\n" + "  template <typename U, std::enable_if_t<al_box_accepts<T, std::decay_t<U>>::value, int> = 0>\n" + "  AlBox(U&& v) : ptr(std::make_shared<T>(std::forward<U>(v))) {}\n" + "  const T& operator*() const { return *ptr; }\n" + "  T& operator*() { return *ptr; }\n" + "  const T* operator->() const { return ptr.get(); }\n" + "  T* operator->() { return ptr.get(); }\n" + "  explicit operator bool() const { return ptr != nullptr; }\n" + "  bool is_null() const { return ptr == nullptr; }\n" + "  operator const T&() const { return *ptr; }\n" + "};\n\n")
       : ""
@@ -27753,6 +28570,10 @@ export function xarCppPreludeCode(used: unknown): unknown {
   ) + (
     used.has("al_truthy")
       ? "template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }\n"
+      : ""
+  ) + (
+    used.has("al_narrow")
+      ? ("template <typename R, typename T> inline R al_narrow(T&& x) {\n" + "  if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n" + "  else if constexpr (requires { *x; }) return al_narrow<R>(*x);\n" + "  else return R{};\n" + "}\n")
       : ""
   ) + (
     used.has("al_and")
@@ -28923,7 +29744,7 @@ export function xarCppPrescanExtrasLoop(forms: unknown, modPfx: unknown, kw: unk
         const rest = tail(tail(tail(f)));
         const evset = ((evs === null) ? null : xarTparamStrsToSet(evs, new Map()));
         const vtpset = ((vtps === null) ? null : xarTparamStrsToSet(vtps, new Map()));
-        const ptys = (pairp(params) ? xarGoExtractParamTys(params, null) : null);
+        const ptys = (pairp(params) ? xarGoExtractParamTys(params, stbl, null) : null);
         const flow = stringDowncase(fraw);
         const fkey = ((modPfx === null) ? flow : (modPfx + "/" + flow));
         const s1 = (
@@ -32728,14 +33549,18 @@ export function xarStNeonR1R9(td: unknown): unknown {
                                 ? (
                                   al_truthy(xarStrContainsP(r8Go, "alVecFromList("))
                                     ? (
-                                      al_truthy(xarStrContainsP(r9Py, "def sum_all(a, _rest, xs):"))
+                                      al_truthy(xarStrContainsP(r9Py, "def sum_all(a, *xs):"))
                                         ? (
                                           al_truthy(xarStrContainsP(r9Py, "def m_var(*xs):"))
                                             ? (
-                                              al_truthy(xarStrContainsP(r9Go, "func sumAll(a any, _rest any, xs any) any"))
+                                              al_truthy(xarStrContainsP(r9Go, "func sumAll(a any, xs ...any) any"))
                                                 ? (
                                                   al_truthy(xarStrContainsP(r9Go, "func mVar(xs ...any) any"))
-                                                    ? xarStrContainsP(r9Erl, "m_var([4, 5, 6])")
+                                                    ? (
+                                                      al_truthy(xarStrContainsP(r9Erl, "sum_all(1, [2, 3])"))
+                                                        ? xarStrContainsP(r9Erl, "m_var([4, 5, 6])")
+                                                        : null
+                                                    )
                                                     : null
                                                 )
                                                 : null
@@ -33736,6 +34561,310 @@ export function xarStW8BugRender(td: unknown): unknown {
   }
 }
 
+/**
+ * Alien source exercising every Wave-T9A typing form: closed unions `(or T1 T2 ...)` (bare, nested,
+ * generic, and inside `list`/`fn`/`pid`), typed actor handles `(pid M)`, and typed plus untyped
+ * `&rest` variadics.
+ */
+export function xarStT9aSrc(): unknown {
+  return ("(type IntOrStr (or i64 str))\n" + "(type IntWorker (pid i64))\n" + "(type (OrFirst a) (or a i64))\n" + "(type (PidOf a) (pid a))\n" + "(type UnionList (list (or i64 str)))\n" + "(type UnionFn (fn ((or i64 str)) (or i64 str)))\n" + "(type SymOrStr (or sym str))\n" + "(def t9a-tag ((x (or i64 str))) -> str\n" + "  (if (stringp x) \"str\" \"int\"))\n" + "(def t9a-echo-pid ((p (pid i64))) -> (pid i64) p)\n" + "(def t9a-pid-ok ((p (pid (or i64 str)))) -> bool\n" + "  (pidp p))\n" + "(def t9a-union-len ((xs (list (or i64 str)))) -> i64\n" + "  (len xs))\n" + "(def t9a-count-rest ((a i64) &rest (xs (list i64))) -> i64\n" + "  (+ a (len xs)))\n" + "(def t9a-str-rest (&rest (ss (list str))) -> i64\n" + "  (len ss))\n" + "(def t9a-plain-rest ((a i64) &rest xs) -> i64\n" + "  (+ a (len xs)))\n" + "(def (t9a-first-or a) ((x (or a i64))) -> (or a i64) x)\n" + "(def t9a-demo () -> i64\n" + "  (+ (+ (t9a-count-rest 1 2 3 4) (t9a-str-rest \"a\" \"b\"))\n" + "     (+ (+ (t9a-union-len (list 1 \"x\" 2)) (len (t9a-tag 7)))\n" + "        (t9a-plain-rest 5 7 8))))\n");
+}
+
+/**
+ * Fully typed Wave-T9A source whose Rust view is self-contained, so `rustc` can type-check the
+ * rendered `AlienVal` union, `Pid<M>` handle, and `Vec<T>` variadic signatures for real.
+ */
+export function xarStT9aRsSrc(): unknown {
+  return ("(type IntOrStr (or i64 str))\n" + "(type IntWorker (pid i64))\n" + "(type (PidOf a) (pid a))\n" + "(type (OrFirst a) (or a i64))\n" + "(type Nested (or i64 (or str bool)))\n" + "(def t9a-rs-pid ((p (pid i64))) -> (pid i64) p)\n" + "(def t9a-rs-union ((x (or i64 str))) -> (or i64 str) x)\n" + "(def t9a-rs-rest ((a i64) &rest (xs (list i64))) -> i64 a)\n" + "(def t9a-rs-call () -> i64 (+ (t9a-rs-rest 1 2 3 4) (t9a-rs-rest 5)))\n");
+}
+
+/**
+ * Host-view shim supplying the ambient `Pid<M>` handle and `AlienVal` closed-union value the Rust
+ * view is written against (the Rust target is a view over the host's value type, as `Val` already is).
+ */
+export function xarStT9aRsShim(): unknown {
+  return ("use core::marker::PhantomData;\n" + "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n" + "pub struct Pid<M>(pub i64, pub PhantomData<M>);\n" + "#[derive(Debug, Clone, PartialEq)]\n" + "pub struct AlienVal<T>(pub i64, pub PhantomData<T>);\n");
+}
+
+/**
+ * Python/JavaScript definitions for the Alien predicates the Wave-T9A source narrows unions with, so
+ * the rendered views run end to end under python3 and node.
+ */
+export function xarStT9aPyTail(): unknown {
+  return ("def stringp(x): return isinstance(x, str)\n" + "def pidp(x): return isinstance(x, int)\n" + "print(t9a_demo())\n");
+}
+
+/** Node tail defining the same narrowing predicates before invoking the rendered demo. */
+export function xarStT9aJsTail(): unknown {
+  return ("const stringp = (x) => typeof x === \"string\";\n" + "const pidp = (x) => typeof x === \"bigint\";\n" + "console.log(String(t9aDemo()));\n");
+}
+
+/**
+ * Assert the Python view renders unions as PEP 604 alternatives, typed actors as `Pid[M]`, and typed
+ * `&rest` as a per-element `*xs: T` variadic (never the old `_rest` placeholder parameter).
+ */
+export function xarStT9aPyOk(py: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(py, ", _rest"))))
+      ? (
+        (!(al_truthy(xarStrContainsP(py, "Or["))))
+          ? xarHasAll(py, "type IntOrStr = int | str", "type IntWorker = Pid[int]", "type OrFirst[A] = A | int", "type PidOf[A] = Pid[A]", "type UnionList = list[int | str]", "type SymOrStr = str", "def t9a_tag(x: int | str) -> str:", "def t9a_echo_pid(p: Pid[int]) -> Pid[int]:", "def t9a_pid_ok(p: Pid[int | str]) -> bool:", "def t9a_count_rest(a: int, *xs: int) -> int:", "def t9a_str_rest(*ss: str) -> int:", "def t9a_plain_rest(a: int, *xs) -> int:", "def t9a_first_or[A](x: A | int) -> A | int:")
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Assert the JSDoc view spells unions as parenthesized alternatives, typed actors as `Pid<M>`, and
+ * variadics with the native `...xs` rest form.
+ */
+export function xarStT9aJsOk(js: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(js, ", _rest"))))
+      ? xarHasAll(js, "@typedef {(bigint | string)} IntOrStr", "@typedef {Pid<bigint>} IntWorker", "@typedef {Pid<A>} PidOf", "@param {(bigint | string)} x", "@param {Pid<bigint>} p", "function t9aCountRest(a, ...xs)", "@param {...bigint} xs", "function t9aStrRest(...ss)", "function t9aPlainRest(a, ...xs)")
+      : null
+  );
+}
+
+/**
+ * Assert the TypeScript view renders unions as `T1 | T2` (parenthesized inside array element
+ * position), typed actors as `Pid<M>`, and typed `&rest` as `...xs: readonly T[]`.
+ */
+export function xarStT9aTsOk(ts: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(ts, ", _rest"))))
+      ? xarHasAll(ts, "export type IntOrStr = bigint | string;", "export type IntWorker = Pid<bigint>;", "export type OrFirst<A> = A | bigint;", "export type PidOf<A> = Pid<A>;", "export type UnionList = readonly (bigint | string)[];", "export type UnionFn = ((a0: bigint | string) => bigint | string);", "export type SymOrStr = string;", "export function t9aTag(x: bigint | string): string {", "export function t9aPidOk(p: Pid<bigint | string>): boolean {", "export function t9aCountRest(a: bigint, ...xs: readonly bigint[]): bigint {", "export function t9aStrRest(...ss: readonly string[]): bigint {", "export function t9aPlainRest(a: bigint, ...xs: readonly unknown[]): bigint {")
+      : null
+  );
+}
+
+/**
+ * Assert the Rust view renders unions as a commented `AlienVal`, typed actors as `Pid<M>`, and typed
+ * `&rest` as an owned `Vec<T>` tail.
+ */
+export function xarStT9aRsOk(rs: unknown): unknown {
+  return xarHasAll(rs, "pub type IntOrStr = AlienVal<(i64, String)>;", "pub type IntWorker = Pid<i64>;", "pub type OrFirst<A> = AlienVal<(A, i64)>;", "pub type PidOf<A> = Pid<A>;", "pub type UnionList = Vec<AlienVal<(i64, String)>>;", "pub type SymOrStr = AlienVal<(Symbol, String)>;", "pub fn t9a_pid_ok(p: Pid<AlienVal<(i64, String)>>) -> bool {", "pub fn t9a_count_rest(a: i64, xs: Vec<i64>) -> i64 {", "pub fn t9a_str_rest(ss: Vec<String>) -> i64 {");
+}
+
+/**
+ * Assert the Go view documents unions in an `any` comment, instantiates the generic `AlPid[M]`
+ * handle, and emits native `xs ...T` variadics.
+ */
+export function xarStT9aGoOk(goOut: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(goOut, "type AlPid any"))))
+      ? xarHasAll(goOut, "type AlPid[M any] any", "type IntOrStr = any /* int64 | string */", "type IntWorker = AlPid[int64]", "type OrFirst[A any] = any /* A | int64 */", "type PidOf[A any] = AlPid[A]", "type UnionList = []any /* int64 | string */", "type SymOrStr = any /* AlSym | string */", "func t9aPidOk(p AlPid[any /* int64 | string */]) bool {", "func t9aCountRest(a int64, xs ...int64) int64 {", "func t9aStrRest(ss ...string) int64 {", "func t9aPlainRest(a int64, xs ...any) int64 {")
+      : null
+  );
+}
+
+/**
+ * Assert the Erlang view emits real `-type` attributes for unions, erases the message type of
+ * `(pid M)` to `pid()`, and packs a variadic tail into the single list argument its arity declares.
+ */
+export function xarStT9aErlOk(erlOut: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(erlOut, "pid(integer())"))))
+      ? (
+        (!(al_truthy(xarStrContainsP(erlOut, "%% -type intorstr"))))
+          ? xarHasAll(erlOut, "-type intorstr() :: integer() | string().", "-type intworker() :: pid().", "-type orfirst(A) :: A | integer().", "-type pidof(_A) :: pid().", "-type unionlist() :: list(integer() | string()).", "-type unionfn() :: fun((integer() | string()) -> integer() | string()).", "-type symorstr() :: atom() | string().", "t9a_count_rest/2", "t9a_str_rest/1", "% -spec t9a_count_rest(integer(), list(integer())) -> integer().", "% -spec t9a_echo_pid(pid()) -> pid().", "t9a_count_rest(1, [2, 3, 4])", "t9a_str_rest([\"a\", \"b\"])", "t9a_plain_rest(5, [7, 8])")
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Extra Alien source pinning the two Wave-T9A spellings the shared fixture never reaches in the
+ * C++20 view: the untyped `pid` handle (`AlPid<>`) and a nested union, which flattens into one
+ * comment because C++ block comments do not nest.
+ */
+export function xarStT9aCppExtraSrc(): unknown {
+  return ("(type AnyWorker pid)\n" + "(type Nested (or i64 (or str bool)))\n" + "(def t9a-cpp-any-pid ((p pid)) -> pid p)\n" + "(def t9a-cpp-nested ((x (or i64 (or str bool)))) -> (or i64 (or str bool)) x)\n");
+}
+
+/**
+ * Assert the C++20 view spells closed unions as an `AlVal` value plus an alternatives comment,
+ * typed actors as the generic `AlPid<M>` handle, and a typed `&rest` tail as one
+ * `const std::vector<T>&` parameter the call site fills with a braced list.
+ */
+export function xarStT9aCppOk(cppOut: unknown, cppX: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(cppOut, "Or<"))))
+      ? (
+        (!(al_truthy(xarStrContainsP(cppOut, ", _rest"))))
+          ? (
+            (!(al_truthy(xarStrContainsP(cppOut, "using AlPid = int64_t;"))))
+              ? (
+                al_truthy(xarHasAll(cppOut, "template <typename M = void>\nstruct AlPid {", "using IntOrStr = AlVal /* int64_t | std::string */;", "using IntWorker = AlPid<int64_t>;", "template <typename A = AlVal>\nusing OrFirst = AlVal /* A | int64_t */;", "template <typename A = AlVal>\nusing PidOf = AlPid<A>;", "using UnionList = std::vector<AlVal /* int64_t | std::string */>;", "using UnionFn = std::function<AlVal /* int64_t | std::string */(AlVal /* int64_t | std::string */)>;", "using SymOrStr = AlVal /* AlSym | std::string */;", "[[nodiscard]] std::string t9a_tag(AlVal /* int64_t | std::string */ x) {", "[[nodiscard]] AlPid<int64_t> t9a_echo_pid(AlPid<int64_t> p) {", "[[nodiscard]] bool t9a_pid_ok(AlPid<AlVal /* int64_t | std::string */> p) {", "al_is_pid(p)", "[[nodiscard]] int64_t t9a_count_rest(int64_t a, const std::vector<int64_t>& xs) {", "[[nodiscard]] int64_t t9a_str_rest(const std::vector<std::string>& ss) {", "[[nodiscard]] int64_t t9a_plain_rest(int64_t a, const std::vector<AlVal>& xs) {", "t9a_count_rest(int64_t{1}, {int64_t{2}, int64_t{3}, int64_t{4}})", "t9a_str_rest({\"a\", \"b\"})", "t9a_plain_rest(int64_t{5}, {int64_t{7}, int64_t{8}})"))
+                  ? xarHasAll(cppX, "using AnyWorker = AlPid<>;", "using Nested = AlVal /* int64_t | std::string | bool */;", "[[nodiscard]] AlPid<> t9a_cpp_any_pid(AlPid<> p) {")
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Assert both compact rewriters round-trip every Wave-T9A form verbatim and still re-read as Alien. */
+export function xarStT9aCmpOk(cmpSrc: unknown, cmpAst: unknown): unknown {
+  return (
+    (!(head(xarParseLisp(cmpSrc)) === null))
+      ? (
+        (!(head(xarParseLisp(cmpAst)) === null))
+          ? (
+            al_truthy(xarHasAll(cmpSrc, "(type IntOrStr (or i64 str))", "(type IntWorker (pid i64))", "(type (OrFirst a) (or a i64))", "(def t9a-pid-ok ((p (pid (or i64 str)))) -> bool", "&rest (xs (list i64))", "(def t9a-str-rest (&rest (ss (list str))) -> i64", "(def t9a-plain-rest ((a i64) &rest xs) -> i64"))
+              ? xarHasAll(cmpAst, "(type intorstr (or i64 str))", "(type intworker (pid i64))", "(type (orfirst a) (or a i64))", "&rest (xs (list i64))", "(def t9a-str-rest (&rest (ss (list str))) -> i64", "(def t9a-plain-rest ((a i64) &rest xs) -> i64")
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Wave-T9A typing parity: closed unions `(or T1 T2 ...)`, typed actor handles `(pid M)`, and typed
+ * `&rest (xs (list T))` variadics rendered idiomatically across all 7 targets, with live python3 and
+ * node runs (`19`), Node TS stripping, `rustc`, `gofmt`, `erlc`, and compact round-trip checks.
+ */
+/** @caps (!io !fs !exec) */
+export function xarStT9aTypesAllLangs(td: unknown): unknown {
+  const src = xarStT9aSrc();
+  const rsSrc = xarStT9aRsSrc();
+  const cxSrc = xarStT9aCppExtraSrc();
+  const pres = xarParseLisp(src);
+  const rsPres = xarParseLisp(rsSrc);
+  const cxPres = xarParseLisp(cxSrc);
+  if (((head(pres) === null) || (head(rsPres) === null) || (head(cxPres) === null))) {
+    return xarStReport("t9a-types-all-langs", null, "parse error in t9a-types-all-langs fixtures");
+  } else {
+    const forms = tail(pres);
+    const rsForms = tail(rsPres);
+    const cxForms = tail(cxPres);
+    const [py, _a1, _b1, _c1, _d1] = xarRenderProgramSrc(src, forms, "py", null);
+    const [js, _a2, _b2, _c2, _d2] = xarRenderProgramSrc(src, forms, "js", null);
+    const [ts, _a3, _b3, _c3, _d3] = xarRenderProgramSrc(src, forms, "ts", null);
+    const [rs, _a4, _b4, _c4, _d4] = xarRenderProgramSrc(src, forms, "rust", null);
+    const [goOut, _a5, _b5, _c5, _d5] = xarRenderGoProgramSrc(src, forms, null);
+    const [erlOut, _a6, _b6, _c6, _d6] = xarRenderProgramSrc(src, forms, "erl", null);
+    const [cmpSrc, _a7, _b7, _c7, _d7] = xarRenderCompactSrc(src, forms, new Map());
+    const [cmpAst, _a8, _b8, _c8, _d8] = xarRenderCompact(forms, "", new Map());
+    const [rsLive, _a9, _b9, _c9, _d9] = xarRenderProgramSrc(rsSrc, rsForms, "rust", null);
+    const [cppOut, _a10, _b10, _c10, _d10] = xarRenderProgramSrc(src, forms, "cpp", null);
+    const [cppX, _a11, _b11, _c11, _d11] = xarRenderProgramSrc(cxSrc, cxForms, "cpp", null);
+    return xarWithPyJsCheck(td, "t9aty", py, js, pySynOk, pySynErr, jsSynOk, jsSynErr, (() => {
+      const tsp = xarPathJoin(td, "t9a_typing.ts");
+      const gp = xarPathJoin(td, "t9a_typing.go");
+      const rsp = xarPathJoin(td, "t9a_typing.rs");
+      const ep = xarPathJoin(td, "alien_mod.erl");
+      writeFile(tsp, ts);
+      writeFile(gp, goOut);
+      writeFile(rsp, (xarStT9aRsShim() + rsLive));
+      writeFile(ep, erlOut);
+      const [tsOk, tsErr] = xarValidateTs(tsp);
+      const [goOk, goErr] = xarValidateGo(gp);
+      const [rsOk, rsErr] = xarValidateRust(rsp, td);
+      const [erlOk, erlErr] = xarValidateErl(ep, td);
+      const [cppOk, cppErr] = xarStCppCheckOne(td, "t9a_cpp", cppOut);
+      const [cppxOk, cppxErr] = xarStCppCheckOne(td, "t9a_cpp_x", cppX);
+      xarSafeUnlink(tsp);
+      xarSafeUnlink(gp);
+      xarSafeUnlink(rsp);
+      xarSafeUnlink(ep);
+      xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"));
+      const nodeb = xarWhichCached("node", td);
+      const jr = (
+        al_equal(nodeb, "")
+          ? (() => {
+            xarSkip("node", "t9a-types node", (td + "/x"));
+            return [0n, "19", ""];
+          })()
+          : sysExec([nodeb, "-"], (js + "\n" + xarStT9aJsTail()))
+      );
+      const pyRun = xarStRunPy(td, "t9a-types python", py, xarStT9aPyTail(), "19");
+      const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), "19"));
+      const pyChk = xarStT9aPyOk(py);
+      const jsChk = xarStT9aJsOk(js);
+      const tsChk = xarStT9aTsOk(ts);
+      const rsChk = (
+        al_truthy(xarStT9aRsOk(rs))
+          ? xarHasAll(rsLive, "pub type Nested = AlienVal<(i64, String, bool)>;", "pub fn t9a_rs_union(x: AlienVal<(i64, String)>) -> AlienVal<(i64, String)> {", "pub fn t9a_rs_pid(p: Pid<i64>) -> Pid<i64> {", "pub fn t9a_rs_rest(a: i64, xs: Vec<i64>) -> i64 {", "(t9a_rs_rest(1, vec![2, 3, 4]) + t9a_rs_rest(5, vec![]))")
+          : null
+      );
+      const goChk = xarStT9aGoOk(goOut);
+      const erlChk = xarStT9aErlOk(erlOut);
+      const cmpOk = xarStT9aCmpOk(cmpSrc, cmpAst);
+      const cppChk = xarStT9aCppOk(cppOut, cppX);
+      const ok = (
+        al_truthy(pySynOk)
+          ? (
+            al_truthy(jsSynOk)
+              ? (
+                al_truthy(tsOk)
+                  ? (
+                    al_truthy(goOk)
+                      ? (
+                        al_truthy(rsOk)
+                          ? (
+                            al_truthy(erlOk)
+                              ? (
+                                al_truthy(cppOk)
+                                  ? (
+                                    al_truthy(cppxOk)
+                                      ? (
+                                        al_truthy(pyRun)
+                                          ? (
+                                            al_truthy(jsRun)
+                                              ? (
+                                                al_truthy(pyChk)
+                                                  ? (
+                                                    al_truthy(jsChk)
+                                                      ? (
+                                                        al_truthy(tsChk)
+                                                          ? (
+                                                            al_truthy(rsChk)
+                                                              ? (al_truthy(goChk) ? (al_truthy(erlChk) ? (al_truthy(cppChk) ? cmpOk : null) : null) : null)
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      return xarStReport("t9a-types-all-langs", ok, (
+        al_truthy(ok)
+          ? "closed unions, typed (pid M) actors and typed &rest across all 8 targets + py/js run=19 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
+          : ("py-syn=" + xarOkstr(pySynOk, pySynErr) + " js-syn=" + xarOkstr(jsSynOk, jsSynErr) + " ts=" + xarOkstr(tsOk, tsErr) + " go=" + xarOkstr(goOk, goErr) + " rs=" + xarOkstr(rsOk, rsErr) + " erl=" + xarOkstr(erlOk, erlErr) + " cpp=" + xarOkstr(cppOk, cppErr) + " cppx=" + xarOkstr(cppxOk, cppxErr) + " py-run=" + (al_truthy(pyRun) ? "t" : "nil") + " js-run=" + (al_truthy(jsRun) ? "t" : ("nil(" + head(tail(jr)) + "|" + nth(2n, jr) + ")")) + " py=" + (al_truthy(pyChk) ? "t" : "nil") + " js=" + (al_truthy(jsChk) ? "t" : "nil") + " ts-c=" + (al_truthy(tsChk) ? "t" : "nil") + " rs-c=" + (al_truthy(rsChk) ? "t" : "nil") + " go-c=" + (al_truthy(goChk) ? "t" : "nil") + " erl-c=" + (al_truthy(erlChk) ? "t" : "nil") + " cpp-c=" + (al_truthy(cppChk) ? "t" : "nil") + " cmp=" + (al_truthy(cmpOk) ? "t" : "nil"))
+      ));
+    })());
+  }
+}
+
 /** Write one rendered C++20 test program to a temporary `.cpp` file, syntax-check via `g++ -std=c++20 -fsyntax-only`, and unlink it. */
 /** @caps (!io !fs !exec) */
 export function xarStCppCheckOne(td: unknown, stem: unknown, srcCpp: unknown): unknown {
@@ -33807,6 +34936,267 @@ export function xarStCpp(td: unknown): unknown {
   }
 }
 
+/**
+ * Alien source pinning the Wave-T9A renderer fixes: a type alias on a `&rest` binder (H14), narrowed
+ * closed-union and nullable returns (H15), `&rest` lambdas packed at their call sites (H16), and
+ * `(or T nil)` / `(or nil T)` canonicalized to the nullable wrapper (H17).
+ */
+export function xarStT9aFixSrc(): unknown {
+  return ("(type T9afIds (list i64))\n" + "(type T9afNullI (or i64 nil))\n" + "(type T9afScalar (or i64 str))\n" + "(def t9af-head-alias ((a i64) &rest (xs T9afIds)) -> i64 (fx+ a (len xs)))\n" + "(def t9af-or-nil ((x (or i64 nil))) -> i64 (if (null x) 0 x))\n" + "(def t9af-nil-or ((x (or nil str))) -> i64 (if (null x) 0 (string-length x)))\n" + "(def t9af-alias-nil ((x T9afNullI)) -> i64 (if (null x) 7 x))\n" + "(def t9af-narrow ((x (or i64 str))) -> i64 (if (stringp x) (string-length x) x))\n" + "(def t9af-alias-narrow ((x T9afScalar)) -> i64 (if (numberp x) x 0))\n" + "(def t9af-opt-union ((x (? (or i64 str)))) -> i64\n" + "  (cond ((null x) -1) ((stringp x) (string-length x)) (t x)))\n" + "(def t9af-lam ((n i64)) -> i64\n" + "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n" + "    (fx+ (funcall f n 1 2 3)\n" + "         (funcall (lambda ((a i64) &rest (ws (list i64))) -> i64 (fx+ a (len ws))) n 4 5))))\n" + "(def t9af-demo () -> i64\n" + "  (let* ((v1 (t9af-head-alias 1 2 3))\n" + "         (v2 (t9af-or-nil 4))\n" + "         (v3 (t9af-nil-or \"ab\"))\n" + "         (v4 (t9af-alias-nil 7))\n" + "         (v5 (t9af-narrow 9))\n" + "         (v6 (t9af-alias-narrow 5))\n" + "         (v7 (t9af-opt-union 8))\n" + "         (v8 (t9af-opt-union nil))\n" + "         (v9 (t9af-lam 1)))\n" + "    (fx+ v1 (fx+ v2 (fx+ v3 (fx+ v4 (fx+ v5 (fx+ v6 (fx+ v7 (fx+ v8 v9))))))))))\n");
+}
+
+/**
+ * Self-contained Wave-T9A fix source whose Rust view type-checks under `rustc` on its own: aliased
+ * and plain `&rest` tails, nullable unions in both member orders, and packed `&rest` lambda calls.
+ */
+export function xarStT9aFixRsSrc(): unknown {
+  return ("(type T9afRsIds (list i64))\n" + "(def t9af-rs-rest ((a i64) &rest (xs T9afRsIds)) -> i64 a)\n" + "(def t9af-rs-null ((x (or i64 nil))) -> (or nil i64) x)\n" + "(def t9af-rs-lam ((n i64)) -> i64\n" + "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 a)))\n" + "    (fx+ (funcall f n 1 2 3) (t9af-rs-rest n 4 5))))\n");
+}
+
+/**
+ * Wave-T9A closed-union regression source (`tests/regress/t9a_or_basic_ok.aln`) whose C++20 view must
+ * pass `g++ -std=c++20 -fsyntax-only` with zero errors now that narrowed union returns convert.
+ */
+export function xarStT9aFixOrSrc(): unknown {
+  return ("(type Scalar (or i64 str))\n" + "(def wrap-i ((n i64)) -> (or i64 str) n)\n" + "(def wrap-s ((s str)) -> (or i64 str) s)\n" + "(def size ((x (or i64 str))) -> i64\n" + "  (if (stringp x) (string-length x) x))\n" + "(def nested ((x (or i64 (or str (or i64 sym))))) -> i64\n" + "  (cond ((stringp x) 1) ((symbolp x) 2) (t x)))\n" + "(def nullable ((x (? (or i64 str)))) -> i64\n" + "  (cond ((null x) -1) ((stringp x) (string-length x)) (t x)))\n" + "(def via-alias ((x Scalar)) -> i64\n" + "  (if (numberp x) x 0))\n" + "(def pick ((n i64)) -> (or i64 str)\n" + "  (cond ((> n 0) n) ((equal n 0) \"zero\") (t -1)))\n");
+}
+
+/** Python tail defining the narrowing predicates the fix fixture uses before printing the demo total. */
+export function xarStT9aFixPyTail(): unknown {
+  return ("def stringp(x): return isinstance(x, str)\n" + "def numberp(x): return isinstance(x, int) and not isinstance(x, bool)\n" + "print(t9af_demo())\n");
+}
+
+/** Node tail defining the same predicates over the BigInt integer model before printing the total. */
+export function xarStT9aFixJsTail(): unknown {
+  return ("const stringp = (x) => typeof x === \"string\";\n" + "const numberp = (x) => typeof x === \"bigint\";\n" + "console.log(String(t9afDemo()));\n");
+}
+
+/**
+ * Assert the Python view unwraps an aliased `&rest` element type and spells both nil-union orders
+ * with `| None` instead of the dynamic `Any` fallback.
+ */
+export function xarStT9aFixPyOk(py: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(py, "T9afIds]"))))
+      ? (
+        (!(al_truthy(xarStrContainsP(py, "*xs: T9afIds"))))
+          ? (
+            (!(al_truthy(xarStrContainsP(py, "| Any"))))
+              ? xarHasAll(py, "type T9afIds = list[int]", "type T9afNullI = int | None", "def t9af_head_alias(a: int, *xs: int) -> int:", "def t9af_or_nil(x: int | None) -> int:", "def t9af_nil_or(x: str | None) -> int:", "def t9af_opt_union(x: int | str | None) -> int:")
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Assert the JSDoc view documents the aliased variadic per element and both nil-union orders as
+ * `| null`, never the dynamic `*` / `unknown` fallback.
+ */
+export function xarStT9aFixJsOk(js: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(js, "...T9afIds"))))
+      ? xarHasAll(js, "@typedef {(bigint | null)} T9afNullI", "@param {bigint} a @param {...bigint} xs", "@param {(bigint | null)} x", "@param {(string | null)} x", "@param {((bigint | string) | null)} x")
+      : null
+  );
+}
+
+/**
+ * Assert the TypeScript view spells the aliased variadic as `...xs: readonly bigint[]` and the
+ * nil unions as `T | null`.
+ */
+export function xarStT9aFixTsOk(ts: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(ts, "readonly T9afIds[]"))))
+      ? xarHasAll(ts, "export type T9afNullI = bigint | null;", "export function t9afHeadAlias(a: bigint, ...xs: readonly bigint[]): bigint {", "export function t9afOrNil(x: bigint | null): bigint {", "export function t9afNilOr(x: string | null): bigint {")
+      : null
+  );
+}
+
+/**
+ * Assert the Rust view owns the aliased `&rest` tail as `Vec<i64>`, renders both nil-union orders as
+ * `Option<T>`, and packs every variadic call (top level, let-bound lambda, inline lambda).
+ */
+export function xarStT9aFixRsOk(rs: unknown, rsLive: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(rs, "Vec<T9afIds>"))))
+      ? (
+        al_truthy(xarHasAll(rs, "pub type T9afIds = Vec<i64>;", "pub type T9afNullI = Option<i64>;", "pub fn t9af_head_alias(a: i64, xs: Vec<i64>) -> i64 {", "pub fn t9af_or_nil(x: Option<i64>) -> i64 {", "pub fn t9af_nil_or(x: Option<String>) -> i64 {", "f(n, vec![1, 2, 3])", "})(n, vec![4, 5])"))
+          ? xarHasAll(rsLive, "pub fn t9af_rs_rest(a: i64, xs: Vec<i64>) -> i64 {", "pub fn t9af_rs_null(x: Option<i64>) -> Option<i64> {", "t9af_rs_rest(n, vec![4, 5])")
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Assert the Go view keeps the aliased `&rest` tail as a native `...int64` variadic and renders both
+ * nil-union orders as pointer nullables.
+ */
+export function xarStT9aFixGoOk(goOut: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(goOut, "...T9afIds"))))
+      ? xarHasAll(goOut, "type T9afIds = []int64", "type T9afNullI = *int64", "func t9afHeadAlias(a int64, xs ...int64) int64 {", "func t9afOrNil(x *int64) int64 {", "func t9afNilOr(x *string) int64 {")
+      : null
+  );
+}
+
+/**
+ * Assert the Erlang view declares the nil unions through its `nil` alternative and packs every
+ * `&rest` lambda call into the single list argument the rendered `fun` takes.
+ */
+export function xarStT9aFixErlOk(erlOut: unknown): unknown {
+  return xarHasAll(erlOut, "-type t9afnulli() :: integer() | nil.", "t9af_head_alias(1, [2, 3])", "F(N, [1, 2, 3])", "end)(N, [4, 5])");
+}
+
+/**
+ * Assert the C++20 view unwraps the aliased `&rest` element type, spells both nil-union orders as
+ * `std::optional<T>`, narrows every dynamic return through `al_narrow`, and packs `&rest` lambdas.
+ */
+export function xarStT9aFixCppOk(cppOut: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(cppOut, "std::vector<T9afIds>"))))
+      ? xarHasAll(cppOut, "using T9afIds = std::vector<int64_t>;", "using T9afNullI = std::optional<int64_t>;", "template <typename R, typename T> inline R al_narrow(T&& x) {", "[[nodiscard]] int64_t t9af_head_alias(int64_t a, const std::vector<int64_t>& xs) {", "[[nodiscard]] int64_t t9af_or_nil(std::optional<int64_t> x) {", "[[nodiscard]] int64_t t9af_nil_or(std::optional<std::string> x) {", "return al_narrow<int64_t>(x);", "f(n, {int64_t{1}, int64_t{2}, int64_t{3}})", "})(n, {int64_t{4}, int64_t{5}})")
+      : null
+  );
+}
+
+/**
+ * Wave-T9A fix regressions (H14 aliased `&rest` element types, H15 narrowed union and nullable
+ * returns in C++20, H16 packed `&rest` lambda call sites, H17 `(or T nil)` nullable canonicalization)
+ * across all 8 targets, with live python3, node, TypeScript, gofmt, erlc, rustc and g++ -std=c++20.
+ */
+/** @caps (!io !fs !exec) */
+export function xarStT9aFixes(td: unknown): unknown {
+  const src = xarStT9aFixSrc();
+  const rsSrc = xarStT9aFixRsSrc();
+  const orSrc = xarStT9aFixOrSrc();
+  const pres = xarParseLisp(src);
+  const rsPres = xarParseLisp(rsSrc);
+  const orPres = xarParseLisp(orSrc);
+  if (((head(pres) === null) || (head(rsPres) === null) || (head(orPres) === null))) {
+    return xarStReport("t9a-fixes", null, "parse error in t9a-fixes fixtures");
+  } else {
+    const forms = tail(pres);
+    const rsForms = tail(rsPres);
+    const orForms = tail(orPres);
+    const [py, _a1, _b1, _c1, _d1] = xarRenderProgramSrc(src, forms, "py", null);
+    const [js, _a2, _b2, _c2, _d2] = xarRenderProgramSrc(src, forms, "js", null);
+    const [ts, _a3, _b3, _c3, _d3] = xarRenderProgramSrc(src, forms, "ts", null);
+    const [rs, _a4, _b4, _c4, _d4] = xarRenderProgramSrc(src, forms, "rust", null);
+    const [goOut, _a5, _b5, _c5, _d5] = xarRenderGoProgramSrc(src, forms, null);
+    const [erlOut, _a6, _b6, _c6, _d6] = xarRenderProgramSrc(src, forms, "erl", null);
+    const [cppOut, _a7, _b7, _c7, _d7] = xarRenderProgramSrc(src, forms, "cpp", null);
+    const [rsLive, _a8, _b8, _c8, _d8] = xarRenderProgramSrc(rsSrc, rsForms, "rust", null);
+    const [orCpp, _a9, _b9, _c9, _d9] = xarRenderProgramSrc(orSrc, orForms, "cpp", null);
+    const [cmpSrc, _a10, _b10, _c10, _d10] = xarRenderCompactSrc(src, forms, new Map());
+    return xarWithPyJsCheck(td, "t9afix", py, js, pySynOk, pySynErr, jsSynOk, jsSynErr, (() => {
+      const tsp = xarPathJoin(td, "t9a_fix.ts");
+      const gp = xarPathJoin(td, "t9a_fix.go");
+      const rsp = xarPathJoin(td, "t9a_fix.rs");
+      const ep = xarPathJoin(td, "alien_mod.erl");
+      writeFile(tsp, ts);
+      writeFile(gp, goOut);
+      writeFile(rsp, rsLive);
+      writeFile(ep, erlOut);
+      const [tsOk, tsErr] = xarValidateTs(tsp);
+      const [goOk, goErr] = xarValidateGo(gp);
+      const [rsOk, rsErr] = xarValidateRust(rsp, td);
+      const [erlOk, erlErr] = xarValidateErl(ep, td);
+      const [cppOk, cppErr] = xarStCppCheckOne(td, "t9a_fix_cpp", cppOut);
+      const [orcOk, orcErr] = xarStCppCheckOne(td, "t9a_fix_or", orCpp);
+      xarSafeUnlink(tsp);
+      xarSafeUnlink(gp);
+      xarSafeUnlink(rsp);
+      xarSafeUnlink(ep);
+      xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"));
+      const nodeb = xarWhichCached("node", td);
+      const jr = (
+        al_equal(nodeb, "")
+          ? (() => {
+            xarSkip("node", "t9a-fixes node", (td + "/x"));
+            return [0n, "44", ""];
+          })()
+          : sysExec([nodeb, "-"], (js + "\n" + xarStT9aFixJsTail()))
+      );
+      const pyRun = xarStRunPy(td, "t9a-fixes python", py, xarStT9aFixPyTail(), "44");
+      const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), "44"));
+      const pyChk = xarStT9aFixPyOk(py);
+      const jsChk = xarStT9aFixJsOk(js);
+      const tsChk = xarStT9aFixTsOk(ts);
+      const rsChk = xarStT9aFixRsOk(rs, rsLive);
+      const goChk = xarStT9aFixGoOk(goOut);
+      const erlChk = xarStT9aFixErlOk(erlOut);
+      const cppChk = xarStT9aFixCppOk(cppOut);
+      const cmpChk = xarHasAll(cmpSrc, "(type T9afNullI (or i64 nil))", "((a i64) &rest (xs T9afIds))");
+      const ok = (
+        al_truthy(pySynOk)
+          ? (
+            al_truthy(jsSynOk)
+              ? (
+                al_truthy(tsOk)
+                  ? (
+                    al_truthy(goOk)
+                      ? (
+                        al_truthy(rsOk)
+                          ? (
+                            al_truthy(erlOk)
+                              ? (
+                                al_truthy(cppOk)
+                                  ? (
+                                    al_truthy(orcOk)
+                                      ? (
+                                        al_truthy(pyRun)
+                                          ? (
+                                            al_truthy(jsRun)
+                                              ? (
+                                                al_truthy(pyChk)
+                                                  ? (
+                                                    al_truthy(jsChk)
+                                                      ? (
+                                                        al_truthy(tsChk)
+                                                          ? (
+                                                            al_truthy(rsChk)
+                                                              ? (al_truthy(goChk) ? (al_truthy(erlChk) ? (al_truthy(cppChk) ? cmpChk : null) : null) : null)
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      return xarStReport("t9a-fixes", ok, (
+        al_truthy(ok)
+          ? "H14 aliased &rest elements, H15 narrowed union/nullable returns, H16 packed &rest lambdas, H17 (or T nil) nullables across all 8 targets + py/js run=44 + TS/gofmt/rustc/erlc/g++ -std=c++20 (t9a_or_basic_ok too)"
+          : ("py-syn=" + xarOkstr(pySynOk, pySynErr) + " js-syn=" + xarOkstr(jsSynOk, jsSynErr) + " ts=" + xarOkstr(tsOk, tsErr) + " go=" + xarOkstr(goOk, goErr) + " rs=" + xarOkstr(rsOk, rsErr) + " erl=" + xarOkstr(erlOk, erlErr) + " cpp=" + xarOkstr(cppOk, cppErr) + " or-cpp=" + xarOkstr(orcOk, orcErr) + " py-run=" + (al_truthy(pyRun) ? "t" : "nil") + " js-run=" + (al_truthy(jsRun) ? "t" : ("nil(" + head(tail(jr)) + "|" + nth(2n, jr) + ")")) + " py=" + (al_truthy(pyChk) ? "t" : "nil") + " js=" + (al_truthy(jsChk) ? "t" : "nil") + " ts-c=" + (al_truthy(tsChk) ? "t" : "nil") + " rs-c=" + (al_truthy(rsChk) ? "t" : "nil") + " go-c=" + (al_truthy(goChk) ? "t" : "nil") + " erl-c=" + (al_truthy(erlChk) ? "t" : "nil") + " cpp-c=" + (al_truthy(cppChk) ? "t" : "nil") + " cmp=" + (al_truthy(cmpChk) ? "t" : "nil"))
+      ));
+    })());
+  }
+}
+
 /** Build a `depth`-deep nested `(pt-x (pt-x ... p))` Alien expression to verify O(N) rendering (C-C7 regression guard). */
 export function xarStCppNestAcc(depth: unknown, inner: unknown): unknown {
   if ((depth <= 0n)) {
@@ -33866,7 +35256,7 @@ export function xarStCppRegress(td: unknown): unknown {
   }
 }
 
-/** Dispatch one numbered self-test case (1..39) in an isolated temp directory for `--st-case` worker subprocesses. */
+/** Dispatch one numbered self-test case (1..41) in an isolated temp directory for `--st-case` worker subprocesses. */
 /** @caps (!io !fs !exec !try) */
 export function xarStRunOne(idx: unknown, td: unknown): unknown {
   switch (idx) {
@@ -34024,6 +35414,14 @@ export function xarStRunOne(idx: unknown, td: unknown): unknown {
     }
     case 39n:
     {
+      return xarStT9aTypesAllLangs(td);
+    }
+    case 40n:
+    {
+      return xarStT9aFixes(td);
+    }
+    case 41n:
+    {
       return xarStCppRegress(td);
     }
     default:
@@ -34158,7 +35556,7 @@ export function xarStCollect(i: unknown, n: unknown, td: unknown, rmap: unknown,
 }
 
 /**
- * Orchestrate all 20 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+ * Orchestrate all 41 built-in `--self-test` checks, report optional-tool skip counts and elapsed
  * time, clean up the temp dir, and return exit code 0 or 1.
  */
 /** @caps (!io !fs !exec !actors !try) */
@@ -34175,8 +35573,10 @@ export function xarRunSelfTest(): unknown {
     const selfExe = ((stringp(argv0) && (stringFind(argv0, "/", 0n) >= 0n)) ? argv0 : "/proc/self/exe");
     const order = [
       15n,
-      39n,
+      41n,
+      40n,
       38n,
+      39n,
       37n,
       35n,
       36n,
@@ -34217,7 +35617,7 @@ export function xarRunSelfTest(): unknown {
     const pids = xarStSpawnWorkers(self(), selfExe, td, 6n, null);
     const [rem, pend, active] = xarStDispatchInit(pids, order, 0n, new Map());
     const rmap = xarStPoolLoop(rem, pend, 6n, new Map(), active);
-    const [allOk, nskip] = xarStCollect(1n, 39n, td, rmap, true, 0n);
+    const [allOk, nskip] = xarStCollect(1n, 41n, td, rmap, true, 0n);
     const ms = xarFormatMs((sysTimeNs() - t0));
     print(("SUMMARY: " + (al_truthy(allOk) ? "all checks PASS" : "FAIL present") + "; SKIP=" + String(nskip) + " optional-tool checks skipped (not counted as PASS)"));
     xarRmTempDir(td);
@@ -34437,8 +35837,8 @@ export function xaCliMain(): unknown {
       return xarErr(("invalid --st-case index: " + sidx));
     } else {
       const idx = al_int(sidx);
-      if (((idx < 1n) || (idx > 39n))) {
-        return xarErr(("invalid --st-case index (expected 1..39): " + sidx));
+      if (((idx < 1n) || (idx > 41n))) {
+        return xarErr(("invalid --st-case index (expected 1..41): " + sidx));
       } else if (al_truthy(xarStRunOne(idx, nth(2n, args)))) {
         return 0n;
       } else {

@@ -5,7 +5,7 @@ package alien
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -235,7 +235,7 @@ func callClient(f func(Port) TcpReplyTuple, serverPort Port) TcpReplyTuple {
 
 // Background actor that launches a server command and forwards its exit tuple.
 // !caps: (!actors !exec)
-func spawnServer(parent AlPid, argv []string, serverPort Port, clientPort Port) any {
+func spawnServer(parent AlPid[any], argv []string, serverPort Port, clientPort Port) any {
 	return send(
 		parent,
 		sysExec(

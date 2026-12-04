@@ -26,11 +26,15 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Parameterized Built-In Containers](#parameterized-built-in-containers)
    - [Fixed-Arity Heterogeneous Tuples (`tuple`)](#fixed-arity-heterogeneous-tuples-tuple)
    - [Nullable Types (`(? T)`) & Flow-Sensitive Narrowing](#nullable-types--t--flow-sensitive-narrowing)
+   - [Closed Unions (`or`)](#closed-unions-or)
    - [Statically Checked Multiple Values (`values`) & Typed `bind`/`mv-let`](#statically-checked-multiple-values-values--typed-bindmv-let)
    - [Optional Typed `lambda` Parameters & Return Types](#optional-typed-lambda-parameters--return-types)
    - [Explicit Function-Level Type Parameters](#explicit-function-level-type-parameters)
    - [Statically Checked, Effect-Annotated & Effect-Polymorphic Function Types](#statically-checked-effect-annotated--effect-polymorphic-function-types)
    - [Parameterized Futures (`(future T)`)](#parameterized-futures-future-t)
+   - [Typed Actors (`(pid M)`)](#typed-actors-pid-m)
+   - [Typed Variadic Rest Parameters (`&rest`)](#typed-variadic-rest-parameters-rest)
+   - [Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)](#renderer-and-formatter-mapping-alien-render-alien-fmt)
    - [Opt-In Strict Typing (`--strict-types`)](#opt-in-strict-typing---strict-types)
    - [Type Aliases (`type`)](#type-aliases-type)
    - [Immutable Records (`struct`)](#immutable-records-struct)
@@ -156,7 +160,7 @@ Key rules for `f64` literals:
 - **No `case` float keys**: Using a float literal as a `case` key (alone or inside a key list) is a **compile error** (`Float literal not allowed as a case key ...`; `alien-eval` raises the same message when it reaches the `case`). Because `eq`/`equal` on floats has edge cases (`0.0 = -0.0`, `NaN != NaN`), compare floats with `f64=` in an `if` or `cond`.
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
-  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4079) model bars float-like symbols identically to the runtime.
+  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4347) model bars float-like symbols identically to the runtime.
   - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang and keeps them verbatim in `compact`.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
@@ -189,7 +193,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4079) / [`aSymRepr`](../tools/xa_lean.aln#L4065)).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4347) / [`aSymRepr`](../tools/xa_lean.aln#L4333)).
 
 ### One-Reader Parity Across the Toolchain
 
@@ -272,11 +276,11 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 | Category | Type Names |
 |---|---|
 | Scalars & atoms | `i64` (alias `int`), `f64`, `bool`, `str`, `sym`, `pid`, `any` |
-| Nullable types | `(? T)` (`T \| nil`; nested `(? (? T))` collapses to `(? T)`) |
+| Nullable & closed union types | `(? T)` (`T \| nil`; nested `(? (? T))` collapses to `(? T)`), `(or T1 T2 ...)` (closed union of alternative types) |
 | Persistent / boxed collections (bare & parameterized) | `vec` / `(vec T)`, `list` / `(list T)`, `pvec` / `(pvec T)`, `map` / `(map K V)`, `pair` / `(pair A B)`, `slice` |
 | Fixed-arity heterogeneous tuples | `(tuple T1 T2 ...)` (erased to `vec` with runtime length-`N` guard) |
 | Multiple return values | `(values T1 T2 ...)` (return-type position; 1-arg `(values T)` unifies with `T`) |
-| Parameterized futures | `future` (gradual), `(future T)` |
+| Parameterized futures & typed actors | `future` (gradual), `(future T)`, `pid` (gradual), `(pid M)` |
 | Packed SIMD vectors | [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-8) |
 | Affine unique handles | `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
 | Function types (gradual, pure, concrete, effect-poly) | `fn` (gradual), `(fn (A ...) R)` (2-argument, gradual effect), `(fn (A ...) R ())` / `(fn (A ...) R !pure)` (pure), `(fn (A ...) R !io)` / `(fn (A ...) R (!io !fs))` (concrete cap bound), `(fn (A ...) R !e)` (effect-polymorphic) |
@@ -297,10 +301,13 @@ Use this table as a mental translation (run `build/alien --file app.aln --render
 | `(vec T)`, `(list T)`, `(pvec T)` | `readonly T[]` | `Vec<T>` | `List AVal` / `AVal` (`pvec` guarded) |
 | `(map K V)`, `(pair A B)` | `ReadonlyMap<K, V>`, `[A, B]` | `HashMap<K, V>`, `(A, B)` | Pure finite map / pair in `AVal` |
 | `(? T)` | `T \| null` (flow-narrowed in `if`/`cond`/`and`/`or`) | `Option<T>` (extract with `if let Some(value) = s`) | Nullable `AVal` (`nil` or guarded `T`) |
+| `(or T1 T2 ...)` | `T1 \| T2 \| ...` | `AlienVal<(T1, T2, ...)>` | Guarded `AVal` disjunction across alternatives |
 | `(tuple T1 T2 ...)` | `[T1, T2, ...]` | `(T1, T2, ...)` (erased to `vec` of len `N`) | `AVal.vec` with exact length `N` guard |
 | `(values T1 T2 ...)` + `(bind ((a T1) (b T2)) ...)` | `[T1, T2, ...]`, `const [a, b]: [T1, T2] = ...` | `(T1, T2, ...)`, `let (a, b): (T1, T2) = ...` | Direct `bind` destructuring with `AVal` guards |
 | `(lambda ((x T1)) -> T2 ...)` | `(x: T1): T2 => { ... }` | `\|x: T1\| -> T2 { ... }` | Pure closure with `AVal` param/return guards |
 | `(future T)` / `(force f)` | `Promise<T>` / `force(f)` | `Future<T>` / `force(f)` | Fail-closed (impure concurrency rejected in pure Lean) |
+| `(pid M)` | `Pid<M>` | `Pid<M>` | Fail-closed / unmodelled (pure Lean model has no actors) |
+| `&rest (xs (list T))` | `...xs: readonly T[]` | `xs: Vec<T>` | `List AVal` tail argument |
 | `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` | `function swap<A, B>(p: [A, B]): [B, A]` | `fn swap<A, B>(p: (A, B)) -> (B, A)` | Polymorphic extracted `def` over `AVal` |
 | `(fn (A B) R)` / `(fn (A) R !pure)` / `(fn (A) R !io)` | `(a0: A, a1: B) => R` (`/** @caps ... */`) | `impl Fn(A, B) -> R` (`// !caps: ...`) | Pure `fn` admitted; concrete impure `fn` fail-closed |
 | `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` | `/** @caps !e */ function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B>` | `// !caps: !e fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B>` | Pure instantiation (`!e = ()`) validated cleanly |
@@ -524,6 +531,13 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 ; => (5 0 8)
 ```
 
+### Closed Unions (`or`)
+
+`(or T1 T2 ...)` in type position declares a closed set of alternative types, for example `(type IntOrStr (or i64 str))` or `(def classify ((x (or i64 str))) -> str ...)`.
+
+- **Tagged runtime guards**: Membership is enforced at parameter and return boundaries by a tagged runtime guard over the union's alternatives.
+- **Flow-sensitive narrowing**: Narrowing works like `(? T)` narrowing in `if`, `cond`, `and`, and `or` branches via unshadowed type predicates (`numberp`, `stringp`, `f64p`, `symbolp`, `pidp`, `<struct>-p`, `<data>-p`, and other built-in predicates), refining the binding to the matching alternative in the true branch and excluding it in the false branch.
+
 ### Statically Checked Multiple Values (`values`) & Typed `bind`/`mv-let`
 
 Functions returning multiple values can declare `-> (values T1 T2 ...)`, and callers can optionally annotate binders in `(bind ...)` (or `(mv-let ...)`):
@@ -694,6 +708,36 @@ Asynchronous pure computations carry their result type directly in `(future T)`:
         (await-opt nil)))
 ; => (42 15 -1)
 ```
+
+### Typed Actors (`(pid M)`)
+
+`(pid M)` types an actor handle that accepts messages of type `M`, for example `(def notify ((p (pid Msg)) (m Msg)) !actors (send p m))`.
+
+- **Checked sends**: `(send p msg)` requires `msg` to match `M` when `p` is typed `(pid M)`.
+- **Predicate & narrowing**: `(pidp x)` is the runtime predicate for both `pid` and `(pid M)`, narrowing `(? (pid M))`, closed unions `(or ...)`, and `any`.
+- **Gradual interop**: Bare `pid` remains the untyped actor handle type.
+
+### Typed Variadic Rest Parameters (`&rest`)
+
+Variadic functions accept a trailing `&rest` parameter that collects all remaining arguments into a proper list, either typed or untyped:
+
+- **Typed form**: `(def sum-all ((a i64) &rest (xs (list i64))) -> i64 ...)` declares a variadic tail whose collected arguments have type `(list T)`, checking each trailing argument at call sites against `T`.
+- **Untyped form**: `&rest xs` remains valid for gradual variadic functions, collecting trailing arguments as an untyped `list`.
+- **Placement**: `&rest` must introduce the single final parameter of the parameter list.
+
+### Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)
+
+`alien-render` maps closed unions, typed actor handles, and typed `&rest` parameters across all 7 targets as follows:
+
+| Alien | Python | JS (JSDoc) | TypeScript | Rust | Go | Erlang | compact |
+|---|---|---|---|---|---|---|---|
+| `(or T1 T2)` | `T1 \| T2` | `(T1 \| T2)` | `T1 \| T2` | `AlienVal<(T1, T2)>` | `any /* T1 \| T2 */` | `T1 \| T2` | `(or T1 T2)` preserved |
+| `(pid M)` | `Pid[M]` | `Pid<M>` | `Pid<M>` | `Pid<M>` | `AlPid[M]` | `pid()` (message type erased) | `(pid M)` preserved |
+| `&rest (xs (list T))` | `*xs: T` | `...xs` | `...xs: readonly T[]` | `xs: Vec<T>` | `xs ...T` | `Xs` (callers pack the tail into one list) | preserved verbatim |
+
+Rust and Erlang have no variadic calls, so a call to a variadic function packs its trailing arguments into the single tail argument those views declare (`sum_all(1, vec![2, 3])`, `sum_all(1, [2, 3])`); Python, JS, TS, and Go call such functions natively.
+
+`alien-fmt` formats all three constructs idempotently and never folds or discovers macros out of them.
 
 ### Opt-In Strict Typing (`--strict-types`)
 
@@ -1060,7 +1104,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L10548); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L10639); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
@@ -1183,8 +1227,8 @@ Every concurrent task body (`pmap`, `pmap-vec`, `pfold`, `par-let`, and `future`
 
 Functions tagged `!actors` spawn and communicate with isolated, share-nothing actors ([`examples/multicore_actors.aln`](../examples/multicore_actors.aln)) using the same core primitives on both stock OS-thread actors and ACR `--acr` green actors:
 
-- **Lifecycle & identity**: [`(spawn fn args)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) creates an isolated actor with a private heap and guarded stack; `(self)` returns the calling actor's `pid`.
-- **Mailboxes & receives**: [`(send pid msg)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) enqueues asynchronously into `pid`'s lock-free MPSC mailbox; [`(recv)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) blocks for the next message; `(recv-timeout ms)` returns `(cons 'ok msg)` or `nil` on timeout.
+- **Lifecycle & identity**: [`(spawn fn args)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) creates an isolated actor with a private heap and guarded stack; `(self)` returns the calling actor's `pid` (see [Typed Actors (`(pid M)`)](#typed-actors-pid-m) for typed actor handles).
+- **Mailboxes & receives**: [`(send pid msg)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) enqueues asynchronously into `pid`'s lock-free MPSC mailbox (checking `msg` against `M` when the target handle has type `(pid M)`); [`(recv)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) blocks for the next message; `(recv-timeout ms)` returns `(cons 'ok msg)` or `nil` on timeout.
 - **Selective [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes)**: Matches messages out of order while preserving unmatched messages in a GC-rooted FIFO stash, supporting ADT/structural patterns, `:when` guards, and monotonic `(:after ms ...)` timeouts:
 
   **Alien:**

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A merge review H12: `(pid M)` is not a vector, so `vec-len` rejects it instead of folding to `i64`.
+(def bad ((p (pid i64))) -> i64 (vec-len p))
+
+(def main () -> i64 0)

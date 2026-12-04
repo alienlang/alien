@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 827 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 854 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3265,117 +3265,297 @@ pub fn xa_air_l_emit_plain_vec_guard_br(v: Val, bok: Val, btr: Val, st: Val) -> 
     xa_air_l_close_blk(xa_air_l_emit_br_plain(head(i104), bok, btr), tail(i104))
 }
 
+/// Mint a guard's success block, reusing the caller's block when a union member supplies one.
+pub fn xa_air_l_guard_ok_blk(pfx: Val, bok0: Val, st: Val) -> Val {
+    if bok0.is_none() {
+        xa_air_l_fresh_blk(pfx, st)
+    } else {
+        cons(bok0, st)
+    }
+}
+
+/// Mint a guard's failure block: the caller's next-member block for a union member, else a private trap block.
+pub fn xa_air_l_guard_fail_blk(pfx: Val, bfail: Val, st: Val) -> Val {
+    if bfail.is_none() {
+        xa_air_l_fresh_blk(pfx, st)
+    } else {
+        cons(bfail, st)
+    }
+}
+
+/// Close a guard emitted in trapping mode by raising `Type error` on the cold failure block and opening the
+/// success block; a union member (non-nil `bfail`) leaves both blocks to the chain that owns them.
+pub fn xa_air_l_finish_guard_blks(bok: Val, btr: Val, bfail: Val, st: Val) -> Val {
+    if bfail.is_none() {
+        let __th_1 = st;
+        let __th_2 = xa_air_l_open_blk(btr, None, vec!["cold"], __th_1);
+        let __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), __th_2);
+        xa_air_l_open_blk(bok, None, None, __th_3)
+    } else {
+        st
+    }
+}
+
 /// Emit a runtime return guard validating a `(tuple ...)` plain boxed vector (subtag 104) of exact length `n`.
-pub fn xa_air_l_emit_tup_retguard(v: Val, n: Val, st: Val) -> Val {
+/// `bok0`/`bfail` are nil for a standalone guard (own success block, trap on failure) and name the chain's
+/// blocks when this is one member of a `(or ...)` union guard.
+pub fn xa_air_l_emit_tup_retguard(v: Val, n: Val, bok0: Val, bfail: Val, st: Val) -> Val {
     let bl = xa_air_l_fresh_blk("tgl_", st);
-    let bok = xa_air_l_fresh_blk("tgok_", tail(bl));
-    let btr = xa_air_l_fresh_blk("tgtr_", tail(bok));
-    let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr));
+    let okr = xa_air_l_guard_ok_blk("tgok_", bok0, tail(bl));
+    let trr = xa_air_l_guard_fail_blk("tgtr_", bfail, tail(okr));
+    let bok = head(okr);
+    let btr = head(trr);
+    let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), btr, tail(trr));
     let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
     let vvr = xa_air_l_emit1("tgv", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), vec!["kind", "vec"]]], st2);
     let lnr = xa_air_l_emit1("tgln", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), 3]], tail(vvr));
     let lck = xa_air_l_emit1("tglk", "b1", "l.eq", vec![vec![sym("var"), head(lnr)], vec![sym("imm-i"), n]], tail(lnr));
-    let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bok), head(btr)), tail(lck));
-    let __th_2 = xa_air_l_open_blk(head(btr), None, vec!["cold"], __th_1);
-    let __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), __th_2);
-    let __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3);
-    cons(head(vvr), __th_4)
+    let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), bok, btr), tail(lck));
+    let __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1);
+    cons(head(vvr), __th_2)
 }
 
-/// Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, or `tup`) on `v`.
+/// Emit a runtime guard validating an ADT value: a plain boxed vector whose slot-0 fixnum tag lies in
+/// `[base, base + nvars)`. Returns the `vec`-refined value so field reads inside the guarded region stay in bounds.
+pub fn xa_air_l_emit_adt_retguard(v: Val, base: Val, nvars: Val, bok0: Val, bfail: Val, st: Val) -> Val {
+    let bl = xa_air_l_fresh_blk("agl_", st);
+    let bt = xa_air_l_fresh_blk("agt_", tail(bl));
+    let blo = xa_air_l_fresh_blk("aglo_", tail(bt));
+    let bhi = xa_air_l_fresh_blk("aghi_", tail(blo));
+    let okr = xa_air_l_guard_ok_blk("agok_", bok0, tail(bhi));
+    let trr = xa_air_l_guard_fail_blk("agtr_", bfail, tail(okr));
+    let bok = head(okr);
+    let btr = head(trr);
+    let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), btr, tail(trr));
+    let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
+    let vvr = xa_air_l_emit1("agv", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), vec!["kind", "vec"]]], st2);
+    let lnr = xa_air_l_emit1("agln", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), 3]], tail(vvr));
+    let lck = xa_air_l_emit1("aglk", "b1", "l.ge", vec![vec![sym("var"), head(lnr)], vec![sym("imm-i"), 1]], tail(lnr));
+    let st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), btr), tail(lck));
+    let st4 = xa_air_l_open_blk(head(bt), None, None, st3);
+    let t0r = xa_air_l_emit1("agtg", "val", "l.load", vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), 11]], st4);
+    let fkr = xa_air_l_emit1("agfk", "b1", "h.is", vec![vec![sym("imm-kind"), "fix"], vec![sym("var"), head(t0r)]], tail(t0r));
+    let st5 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(fkr), head(blo), btr), tail(fkr));
+    let st6 = xa_air_l_open_blk(head(blo), None, None, st5);
+    let tfr = xa_air_l_emit1("agtf", "val", "h.refine", vec![vec![sym("var"), head(t0r)], vec![sym("imm-fact"), "fix"]], st6);
+    let cbr = xa_air_l_emit_int(base, tail(tfr));
+    let g1r = xa_air_l_emit1("agg1", "b1", "h.fx.ge", vec![vec![sym("var"), head(tfr)], vec![sym("var"), head(cbr)]], tail(cbr));
+    let st7 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(g1r), head(bhi), btr), tail(g1r));
+    let st8 = xa_air_l_open_blk(head(bhi), None, None, st7);
+    let cer = xa_air_l_emit_int(al_wrap((base + nvars)), st8);
+    let g2r = xa_air_l_emit1("agg2", "b1", "h.fx.lt", vec![vec![sym("var"), head(tfr)], vec![sym("var"), head(cer)]], tail(cer));
+    let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(g2r), bok, btr), tail(g2r));
+    let __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1);
+    cons(head(vvr), __th_2)
+}
+
+/// Emit a runtime guard validating a boxed (`struct`) or raw (`raw-f64-struct` / `raw-i64-struct`) struct value:
+/// its kind, its exact field count, and its slot-0 tag symbol. The field reads go through an `h.refine` justified
+/// by the kind test just branched on, so the header and slot offsets stay in bounds for `xa-air-verify-mod` even
+/// when `v` still carries a disjoint fact such as `(kind pair)` (a union member sees exactly that).
+pub fn xa_air_l_emit_struct_retguard(v: Val, gk: Val, bok0: Val, bfail: Val, st: Val) -> Val {
+    let is_boxed = al_eq(head(gk), sym("struct"));
+    let kstr = (if al_eq(head(gk), sym("raw-f64-struct")) { "raw-f64-struct" } else { (if al_eq(head(gk), sym("raw-i64-struct")) { "raw-i64-struct" } else { "vec" }) });
+    let nf = nth(1, gk);
+    let tsym_str = nth(2, gk);
+    let bl = xa_air_l_fresh_blk("sgl_", st);
+    let bt = xa_air_l_fresh_blk("sgt_", tail(bl));
+    let okr = xa_air_l_guard_ok_blk("sgok_", bok0, tail(bt));
+    let trr = xa_air_l_guard_fail_blk("sgtr_", bfail, tail(okr));
+    let bok = head(okr);
+    let btr = head(trr);
+    let st1 = if al_truthy(is_boxed) {
+        xa_air_l_emit_plain_vec_guard_br(v, head(bl), btr, tail(trr))
+    } else {
+        {
+            let kr = xa_air_l_emit1("sgk", "b1", "h.is", vec![vec![sym("imm-kind"), kstr], vec![sym("var"), v]], tail(trr));
+            xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), btr), tail(kr))
+        }
+    };
+    let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
+    let vvr = xa_air_l_emit1("sgv", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), vec!["kind", kstr]]], st2);
+    let sv = head(vvr);
+    let raw_p = (!(al_eq(head(gk), sym("struct"))));
+    let lck = if al_truthy(raw_p) {
+        {
+            let hdr = xa_air_l_emit1("sghd", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), sv], vec![sym("imm-i"), -5]], tail(vvr));
+            let szr = xa_air_l_emit1("sgsz", "i64", "l.shr", vec![vec![sym("var"), head(hdr)], vec![sym("imm-i"), 8]], tail(hdr));
+            xa_air_l_emit1("sglk", "b1", "l.eq", vec![vec![sym("var"), head(szr)], vec![sym("imm-i"), al_wrap((8 * al_wrap((nf + 2))))]], tail(szr))
+        }
+    } else {
+        {
+            let lnr = xa_air_l_emit1("sgln", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), sv], vec![sym("imm-i"), 3]], tail(vvr));
+            xa_air_l_emit1("sglk", "b1", "l.eq", vec![vec![sym("var"), head(lnr)], vec![sym("imm-i"), al_wrap((nf + 1))]], tail(lnr))
+        }
+    };
+    let st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), btr), tail(lck));
+    let st4 = xa_air_l_open_blk(head(bt), None, None, st3);
+    let t0r = xa_air_l_emit1("sgt0", "val", "l.load", vec![
+        vec![sym("imm-type"), "val"],
+        vec![sym("var"), sv],
+        vec![sym("imm-i"), (if al_truthy(raw_p) { 3 } else { 11 })]
+    ], st4);
+    let tgr = xa_air_l_quote_eval(string_to_symbol(tsym_str), tail(t0r));
+    let tck = xa_air_l_emit1("sgtk", "b1", "h.eq", vec![vec![sym("var"), head(t0r)], vec![sym("var"), head(tgr)]], tail(tgr));
+    let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tck), bok, btr), tail(tck));
+    let __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1);
+    cons(sv, __th_2)
+}
+
+/// Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, `tup`, or `(or ...)`
+/// union) on `v`; a nested `(opt ...)` descriptor goes back through the nullable wrapper.
 pub fn xa_air_l_emit_one_retguard_nonopt(v: Val, gk: Val, st: Val) -> Val {
     if stringp(gk) {
         xa_air_l_emit1("rg", "val", "h.check", vec![vec![sym("imm-kind"), gk], vec![sym("var"), v]], st)
+    } else if al_truthy(xa_air_l_gk_or_p(gk)) {
+        xa_air_l_emit_or_retguard(v, tail(gk), st)
+    } else if (pairp(gk) && al_eq(head(gk), sym("opt"))) {
+        xa_air_l_emit_one_retguard(v, gk, st)
     } else if (pairp(gk) && al_eq(head(gk), sym("adt"))) {
-        let base = nth(1, gk);
-        let nvars = nth(2, gk);
-        let bl = xa_air_l_fresh_blk("agl_", st);
-        let bt = xa_air_l_fresh_blk("agt_", tail(bl));
-        let blo = xa_air_l_fresh_blk("aglo_", tail(bt));
-        let bhi = xa_air_l_fresh_blk("aghi_", tail(blo));
-        let bok = xa_air_l_fresh_blk("agok_", tail(bhi));
-        let btr = xa_air_l_fresh_blk("agtr_", tail(bok));
-        let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr));
-        let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
-        let vvr = xa_air_l_emit1("agv", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), vec!["kind", "vec"]]], st2);
-        let lnr = xa_air_l_emit1("agln", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), 3]], tail(vvr));
-        let lck = xa_air_l_emit1("aglk", "b1", "l.ge", vec![vec![sym("var"), head(lnr)], vec![sym("imm-i"), 1]], tail(lnr));
-        let st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), head(btr)), tail(lck));
-        let st4 = xa_air_l_open_blk(head(bt), None, None, st3);
-        let t0r = xa_air_l_emit1("agtg", "val", "l.load", vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), 11]], st4);
-        let fkr = xa_air_l_emit1("agfk", "b1", "h.is", vec![vec![sym("imm-kind"), "fix"], vec![sym("var"), head(t0r)]], tail(t0r));
-        let st5 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(fkr), head(blo), head(btr)), tail(fkr));
-        let st6 = xa_air_l_open_blk(head(blo), None, None, st5);
-        let tfr = xa_air_l_emit1("agtf", "val", "h.refine", vec![vec![sym("var"), head(t0r)], vec![sym("imm-fact"), "fix"]], st6);
-        let cbr = xa_air_l_emit_int(base, tail(tfr));
-        let g1r = xa_air_l_emit1("agg1", "b1", "h.fx.ge", vec![vec![sym("var"), head(tfr)], vec![sym("var"), head(cbr)]], tail(cbr));
-        let st7 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(g1r), head(bhi), head(btr)), tail(g1r));
-        let st8 = xa_air_l_open_blk(head(bhi), None, None, st7);
-        let cer = xa_air_l_emit_int(al_wrap((base + nvars)), st8);
-        let g2r = xa_air_l_emit1("agg2", "b1", "h.fx.lt", vec![vec![sym("var"), head(tfr)], vec![sym("var"), head(cer)]], tail(cer));
-        let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(g2r), head(bok), head(btr)), tail(g2r));
-        let __th_2 = xa_air_l_open_blk(head(btr), None, vec!["cold"], __th_1);
-        let __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), __th_2);
-        let __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3);
-        cons(head(vvr), __th_4)
+        xa_air_l_emit_adt_retguard(v, nth(1, gk), nth(2, gk), None, None, st)
     } else if (pairp(gk) &&
         (al_eq(head(gk), sym("struct")) ||
             al_eq(head(gk), sym("raw-f64-struct")) ||
             al_eq(head(gk), sym("raw-i64-struct")))) {
-        let is_boxed = al_eq(head(gk), sym("struct"));
-        let kstr = (if al_eq(head(gk), sym("raw-f64-struct")) { "raw-f64-struct" } else { (if al_eq(head(gk), sym("raw-i64-struct")) { "raw-i64-struct" } else { "vec" }) });
-        let nf = nth(1, gk);
-        let tsym_str = nth(2, gk);
-        let bl = xa_air_l_fresh_blk("sgl_", st);
-        let bt = xa_air_l_fresh_blk("sgt_", tail(bl));
-        let bok = xa_air_l_fresh_blk("sgok_", tail(bt));
-        let btr = xa_air_l_fresh_blk("sgtr_", tail(bok));
-        let st1 = if al_truthy(is_boxed) {
-            xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr))
-        } else {
-            {
-                let kr = xa_air_l_emit1("sgk", "b1", "h.is", vec![vec![sym("imm-kind"), kstr], vec![sym("var"), v]], tail(btr));
-                xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(kr))
-            }
-        };
-        let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
-        let vvr = xa_air_l_emit1("sgv", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), vec!["kind", kstr]]], st2);
-        let rv = head(vvr);
-        let st2b = tail(vvr);
-        let raw_p = (!(al_eq(head(gk), sym("struct"))));
-        let lck = if al_truthy(raw_p) {
-            {
-                let hdr = xa_air_l_emit1("sghd", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), rv], vec![sym("imm-i"), -5]], st2b);
-                let szr = xa_air_l_emit1("sgsz", "i64", "l.shr", vec![vec![sym("var"), head(hdr)], vec![sym("imm-i"), 8]], tail(hdr));
-                xa_air_l_emit1("sglk", "b1", "l.eq", vec![vec![sym("var"), head(szr)], vec![sym("imm-i"), al_wrap((8 * al_wrap((nf + 2))))]], tail(szr))
-            }
-        } else {
-            {
-                let lnr = xa_air_l_emit1("sgln", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), rv], vec![sym("imm-i"), 3]], st2b);
-                xa_air_l_emit1("sglk", "b1", "l.eq", vec![vec![sym("var"), head(lnr)], vec![sym("imm-i"), al_wrap((nf + 1))]], tail(lnr))
-            }
-        };
-        let st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), head(btr)), tail(lck));
-        let st4 = xa_air_l_open_blk(head(bt), None, None, st3);
-        let t0r = xa_air_l_emit1("sgt0", "val", "l.load", vec![
-            vec![sym("imm-type"), "val"],
-            vec![sym("var"), rv],
-            vec![sym("imm-i"), (if al_truthy(raw_p) { 3 } else { 11 })]
-        ], st4);
-        let tgr = xa_air_l_quote_eval(string_to_symbol(tsym_str), tail(t0r));
-        let tck = xa_air_l_emit1("sgtk", "b1", "h.eq", vec![vec![sym("var"), head(t0r)], vec![sym("var"), head(tgr)]], tail(tgr));
-        let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tck), head(bok), head(btr)), tail(tck));
-        let __th_2 = xa_air_l_open_blk(head(btr), None, vec!["cold"], __th_1);
-        let __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), __th_2);
-        let __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3);
-        cons(rv, __th_4)
+        xa_air_l_emit_struct_retguard(v, gk, None, None, st)
     } else if (pairp(gk) && al_eq(head(gk), sym("pvec"))) {
-        xa_air_l_emit_pvec_retguard(v, st)
+        xa_air_l_emit_pvec_retguard(v, None, None, st)
     } else if (pairp(gk) && al_eq(head(gk), sym("tup"))) {
-        xa_air_l_emit_tup_retguard(v, nth(1, gk), st)
+        xa_air_l_emit_tup_retguard(v, nth(1, gk), None, None, st)
     } else {
         cons(v, st)
     }
+}
+
+/// True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member.
+pub fn xa_air_l_gk_or_p(gk: Val) -> Val {
+    (pairp(gk) && al_eq(head(gk), sym("or")))
+}
+
+/// True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
+/// `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.
+pub fn xa_air_l_gk_head_p(h: Val) -> Val {
+    (
+        al_eq(h, sym("or")) ||
+        (
+            al_eq(h, sym("opt")) ||
+            (
+                al_eq(h, sym("pvec")) ||
+                (
+                    al_eq(h, sym("tup")) ||
+                    (
+                        al_eq(h, sym("adt")) ||
+                        (
+                            al_eq(h, sym("struct")) ||
+                            (al_eq(h, sym("raw-f64-struct")) || al_eq(h, sym("raw-i64-struct")))
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Inner descriptor of a nullable guard descriptor, accepting the canonical `(list 'opt inner)` spelling and the
+/// dotted `(cons 'opt inner)` one a normalized `(? T)` type carries.
+pub fn xa_air_l_gk_opt_inner(gk: Val) -> Val {
+    let d = tail(gk);
+    if (!pairp(d)) {
+        d
+    } else if al_truthy(xa_air_l_gk_head_p(head(d))) {
+        d
+    } else if tail(d).is_none() {
+        head(d)
+    } else {
+        d
+    }
+}
+
+/// True for an AIR kind name `h.is` can test (exactly the names `xa-air-h2l-kind-spec` lowers); an unknown name
+/// would lower to a constant-false test, so a guard naming one is elided instead of rejecting every value.
+pub fn xa_air_l_kind_testable_p(k: Val) -> Val {
+    (stringp(k) && (!xa_air_h2l_kind_spec(k).is_none()))
+}
+
+/// Emit an unconditional jump to `blk`, used when a guard descriptor carries no runtime check.
+pub fn xa_air_l_emit_guard_jump(v: Val, blk: Val, st: Val) -> Val {
+    cons(
+        v,
+        xa_air_l_close_blk(xa_air_mk_term("jump", vec![vec![sym("blk-ref"), blk, None]], None, None), st)
+    )
+}
+
+/// Emit a scalar kind test on `v` branching to `bok` or `bfail` (the non-trapping `h.is` form of `h.check`).
+pub fn xa_air_l_emit_kind_test_br(v: Val, k: Val, bok: Val, bfail: Val, st: Val) -> Val {
+    if xa_air_l_kind_testable_p(k).is_none() {
+        xa_air_l_emit_guard_jump(v, bok, st)
+    } else {
+        let kr = xa_air_l_emit1("mgk", "b1", "h.is", vec![vec![sym("imm-kind"), k], vec![sym("var"), v]], st);
+        cons(v, xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), bok, bfail), tail(kr)))
+    }
+}
+
+/// Emit a nullable guard test: `nil` short-circuits to `bok`, any other value must satisfy `inner`.
+pub fn xa_air_l_emit_opt_test_br(v: Val, inner: Val, bok: Val, bfail: Val, st: Val) -> Val {
+    let knil = xa_air_l_emit1("ogn", "b1", "h.null?", vec![vec![sym("var"), v]], st);
+    let bchk = xa_air_l_fresh_blk("ogc_", tail(knil));
+    let st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(knil), bok, head(bchk)), tail(bchk));
+    xa_air_l_emit_guard_test_br(v, inner, bok, bfail, xa_air_l_open_blk(head(bchk), None, None, st1))
+}
+
+/// Emit one guard descriptor as a test on `v` branching to `bok` (passes) or `bfail` (fails), never trapping:
+/// the building block union members chain through. An unrecognized descriptor jumps to `bok` (no check).
+pub fn xa_air_l_emit_guard_test_br(v: Val, gk: Val, bok: Val, bfail: Val, st: Val) -> Val {
+    if (gk == 1) {
+        xa_air_l_emit_kind_test_br(v, "fix", bok, bfail, st)
+    } else if stringp(gk) {
+        xa_air_l_emit_kind_test_br(v, gk, bok, bfail, st)
+    } else if (!pairp(gk)) {
+        xa_air_l_emit_guard_jump(v, bok, st)
+    } else if al_eq(head(gk), sym("or")) {
+        xa_air_l_emit_or_members_br(v, tail(gk), bok, bfail, st)
+    } else if al_eq(head(gk), sym("opt")) {
+        xa_air_l_emit_opt_test_br(v, xa_air_l_gk_opt_inner(gk), bok, bfail, st)
+    } else if al_eq(head(gk), sym("adt")) {
+        xa_air_l_emit_adt_retguard(v, nth(1, gk), nth(2, gk), bok, bfail, st)
+    } else if (al_eq(head(gk), sym("struct")) ||
+        al_eq(head(gk), sym("raw-f64-struct")) ||
+        al_eq(head(gk), sym("raw-i64-struct"))) {
+        xa_air_l_emit_struct_retguard(v, gk, bok, bfail, st)
+    } else if al_eq(head(gk), sym("pvec")) {
+        xa_air_l_emit_pvec_retguard(v, bok, bfail, st)
+    } else if al_eq(head(gk), sym("tup")) {
+        xa_air_l_emit_tup_retguard(v, nth(1, gk), bok, bfail, st)
+    } else {
+        xa_air_l_emit_guard_jump(v, bok, st)
+    }
+}
+
+/// Emit a short-circuiting chain of union member tests: the first member that accepts `v` jumps to `bok`, and
+/// the last member's failure falls through to `bfail`. An empty member list carries no check.
+pub fn xa_air_l_emit_or_members_br(v: Val, ms: Val, bok: Val, bfail: Val, st: Val) -> Val {
+    if ms.is_none() {
+        xa_air_l_emit_guard_jump(v, bok, st)
+    } else if tail(ms).is_none() {
+        xa_air_l_emit_guard_test_br(v, head(ms), bok, bfail, st)
+    } else {
+        let bn = xa_air_l_fresh_blk("orn_", st);
+        let r = xa_air_l_emit_guard_test_br(v, head(ms), bok, head(bn), tail(bn));
+        xa_air_l_emit_or_members_br(v, tail(ms), bok, bfail, xa_air_l_open_blk(head(bn), None, None, tail(r)))
+    }
+}
+
+/// Emit a union return guard: `v` must satisfy at least one member descriptor, else it raises `Type error`.
+/// The result keeps the unrefined value because each member proves a different kind on its own edge.
+pub fn xa_air_l_emit_or_retguard(v: Val, ms: Val, st: Val) -> Val {
+    let bok = xa_air_l_fresh_blk("orok_", st);
+    let btr = xa_air_l_fresh_blk("ortr_", tail(bok));
+    let r = xa_air_l_emit_or_members_br(v, ms, head(bok), head(btr), tail(btr));
+    let __th_1 = tail(r);
+    let __th_2 = xa_air_l_open_blk(head(btr), None, vec!["cold"], __th_1);
+    let __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), __th_2);
+    let __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3);
+    cons(v, __th_4)
 }
 
 /// Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.
@@ -3386,7 +3566,7 @@ pub fn xa_air_l_emit_one_retguard(v: Val, gk: Val, st: Val) -> Val {
         let bok = xa_air_l_fresh_blk("ogok_", tail(bchk));
         let st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(knil), head(bok), head(bchk)), tail(bok));
         let st2 = xa_air_l_open_blk(head(bchk), None, None, st1);
-        let ir = xa_air_l_emit_one_retguard_nonopt(v, nth(1, gk), st2);
+        let ir = xa_air_l_emit_one_retguard_nonopt(v, xa_air_l_gk_opt_inner(gk), st2);
         let __th_1 = xa_air_l_close_blk(xa_air_mk_term("jump", vec![vec![sym("blk-ref"), head(bok), None]], None, None), tail(ir));
         let __th_2 = xa_air_l_open_blk(head(bok), None, None, __th_1);
         cons(v, __th_2)
@@ -3397,8 +3577,9 @@ pub fn xa_air_l_emit_one_retguard(v: Val, gk: Val, st: Val) -> Val {
 
 /// Emit a full AIR-H return guard validating all `xa-pvec-ok-p` invariants (N-10) on value `v`:
 /// 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
-/// 32-slot `tail` vec, and `nil` or 32-slot `root` vec.
-pub fn xa_air_l_emit_pvec_retguard(v: Val, st: Val) -> Val {
+/// 32-slot `tail` vec, and `nil` or 32-slot `root` vec. `bok0`/`bfail` name the chain's blocks when this is
+/// one member of a `(or ...)` union guard, and are nil for a standalone trapping guard.
+pub fn xa_air_l_emit_pvec_retguard(v: Val, bok0: Val, bfail: Val, st: Val) -> Val {
     let bl = xa_air_l_fresh_blk("pvl_", st);
     let bt = xa_air_l_fresh_blk("pvt_", tail(bl));
     let bc = xa_air_l_fresh_blk("pvc_", tail(bt));
@@ -3412,42 +3593,44 @@ pub fn xa_air_l_emit_pvec_retguard(v: Val, st: Val) -> Val {
     let br = xa_air_l_fresh_blk("pvr_", tail(btll));
     let brv = xa_air_l_fresh_blk("pvrv_", tail(br));
     let brvl = xa_air_l_fresh_blk("pvrvl_", tail(brv));
-    let bok = xa_air_l_fresh_blk("pvok_", tail(brvl));
-    let btr = xa_air_l_fresh_blk("pvtr_", tail(bok));
-    let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr));
+    let okr = xa_air_l_guard_ok_blk("pvok_", bok0, tail(brvl));
+    let trr = xa_air_l_guard_fail_blk("pvtr_", bfail, tail(okr));
+    let bok = head(okr);
+    let btr = head(trr);
+    let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), btr, tail(trr));
     let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
     let lnr = xa_air_l_emit1("pvln", "val", "h.vec.len", vec![vec![sym("var"), v]], st2);
     let c5 = xa_air_l_emit_int(5, tail(lnr));
     let lck = xa_air_l_emit1("pvlk", "b1", "h.fx.eq", vec![vec![sym("var"), head(lnr)], vec![sym("var"), head(c5)]], tail(c5));
-    let st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), head(btr)), tail(lck));
+    let st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), btr), tail(lck));
     let st4 = xa_air_l_open_blk(head(bt), None, None, st3);
     let c0 = xa_air_l_emit_int(0, st4);
     let t0r = xa_air_l_emit1("pvt0", "val", "h.vec.ref", vec![vec![sym("var"), v], vec![sym("var"), head(c0)]], tail(c0));
     let tgr = xa_air_l_quote_eval(sym("__pvec"), tail(t0r));
     let tck = xa_air_l_emit1("pvtk", "b1", "h.eq", vec![vec![sym("var"), head(t0r)], vec![sym("var"), head(tgr)]], tail(tgr));
-    let st5 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tck), head(bc), head(btr)), tail(tck));
+    let st5 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tck), head(bc), btr), tail(tck));
     let st6 = xa_air_l_open_blk(head(bc), None, None, st5);
     let c1 = xa_air_l_emit_int(1, st6);
     let cntr = xa_air_l_emit1("pvcnt", "val", "h.vec.ref", vec![vec![sym("var"), v], vec![sym("var"), head(c1)]], tail(c1));
     let cfix = xa_air_l_emit1("pvcf", "b1", "h.is", vec![vec![sym("imm-kind"), "fix"], vec![sym("var"), head(cntr)]], tail(cntr));
-    let st7 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(cfix), head(bcg), head(btr)), tail(cfix));
+    let st7 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(cfix), head(bcg), btr), tail(cfix));
     let st8 = xa_air_l_open_blk(head(bcg), None, None, st7);
     let z0 = xa_air_l_emit_int(0, st8);
     let cge = xa_air_l_emit1("pvcg", "b1", "h.fx.ge", vec![vec![sym("var"), head(cntr)], vec![sym("var"), head(z0)]], tail(z0));
-    let st9 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(cge), head(bs), head(btr)), tail(cge));
+    let st9 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(cge), head(bs), btr), tail(cge));
     let st10 = xa_air_l_open_blk(head(bs), None, None, st9);
     let c2 = xa_air_l_emit_int(2, st10);
     let shfr = xa_air_l_emit1("pvshf", "val", "h.vec.ref", vec![vec![sym("var"), v], vec![sym("var"), head(c2)]], tail(c2));
     let sfix = xa_air_l_emit1("pvsf", "b1", "h.is", vec![vec![sym("imm-kind"), "fix"], vec![sym("var"), head(shfr)]], tail(shfr));
-    let st11 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(sfix), head(bsg), head(btr)), tail(sfix));
+    let st11 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(sfix), head(bsg), btr), tail(sfix));
     let st12 = xa_air_l_open_blk(head(bsg), None, None, st11);
     let k5 = xa_air_l_emit_int(5, st12);
     let sge5 = xa_air_l_emit1("pvsg5", "b1", "h.fx.ge", vec![vec![sym("var"), head(shfr)], vec![sym("var"), head(k5)]], tail(k5));
-    let st13 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(sge5), head(bsl), head(btr)), tail(sge5));
+    let st13 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(sge5), head(bsl), btr), tail(sge5));
     let st14 = xa_air_l_open_blk(head(bsl), None, None, st13);
     let k60 = xa_air_l_emit_int(60, st14);
     let sle60 = xa_air_l_emit1("pvsl60", "b1", "h.fx.le", vec![vec![sym("var"), head(shfr)], vec![sym("var"), head(k60)]], tail(k60));
-    let st15 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(sle60), head(bsm), head(btr)), tail(sle60));
+    let st15 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(sle60), head(bsm), btr), tail(sle60));
     let st16 = xa_air_l_open_blk(head(bsm), None, None, st15);
     let k60b = xa_air_l_emit_int(60, st16);
     let seq60 = xa_air_l_emit1("pvse60", "b1", "h.fx.eq", vec![vec![sym("var"), head(shfr)], vec![sym("var"), head(k60b)]], tail(k60b));
@@ -3459,34 +3642,32 @@ pub fn xa_air_l_emit_pvec_retguard(v: Val, st: Val) -> Val {
     let shr1 = xa_air_l_emit1("pvshr", "val", "h.fx.shr", vec![vec![sym("var"), head(km)], vec![sym("var"), head(shfr)]], tail(k1));
     let and1 = xa_air_l_emit1("pvand", "val", "h.fx.and", vec![vec![sym("var"), head(shr1)], vec![sym("var"), head(k1)]], tail(shr1));
     let meq1 = xa_air_l_emit1("pvmeq", "b1", "h.fx.eq", vec![vec![sym("var"), head(and1)], vec![sym("var"), head(k1)]], tail(and1));
-    let st19 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(meq1), head(btl), head(btr)), tail(meq1));
+    let st19 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(meq1), head(btl), btr), tail(meq1));
     let st20 = xa_air_l_open_blk(head(btl), None, None, st19);
     let c4 = xa_air_l_emit_int(4, st20);
     let tlr = xa_air_l_emit1("pvtl", "val", "h.vec.ref", vec![vec![sym("var"), v], vec![sym("var"), head(c4)]], tail(c4));
     let tlvec = xa_air_l_emit1("pvtlv", "b1", "h.is", vec![vec![sym("imm-kind"), "vec"], vec![sym("var"), head(tlr)]], tail(tlr));
-    let st21 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tlvec), head(btll), head(btr)), tail(tlvec));
+    let st21 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tlvec), head(btll), btr), tail(tlvec));
     let st22 = xa_air_l_open_blk(head(btll), None, None, st21);
     let tlln = xa_air_l_emit1("pvtll", "val", "h.vec.len", vec![vec![sym("var"), head(tlr)]], st22);
     let k32a = xa_air_l_emit_int(32, tail(tlln));
     let tllck = xa_air_l_emit1("pvtlk", "b1", "h.fx.eq", vec![vec![sym("var"), head(tlln)], vec![sym("var"), head(k32a)]], tail(k32a));
-    let st23 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tllck), head(br), head(btr)), tail(tllck));
+    let st23 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tllck), head(br), btr), tail(tllck));
     let st24 = xa_air_l_open_blk(head(br), None, None, st23);
     let c3 = xa_air_l_emit_int(3, st24);
     let rtr = xa_air_l_emit1("pvrt", "val", "h.vec.ref", vec![vec![sym("var"), v], vec![sym("var"), head(c3)]], tail(c3));
     let rtnil = xa_air_l_emit1("pvrn", "b1", "h.null?", vec![vec![sym("var"), head(rtr)]], tail(rtr));
-    let st25 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtnil), head(bok), head(brv)), tail(rtnil));
+    let st25 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtnil), bok, head(brv)), tail(rtnil));
     let st26 = xa_air_l_open_blk(head(brv), None, None, st25);
     let rtvec = xa_air_l_emit1("pvrv", "b1", "h.is", vec![vec![sym("imm-kind"), "vec"], vec![sym("var"), head(rtr)]], st26);
-    let st27 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtvec), head(brvl), head(btr)), tail(rtvec));
+    let st27 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtvec), head(brvl), btr), tail(rtvec));
     let st28 = xa_air_l_open_blk(head(brvl), None, None, st27);
     let rtln = xa_air_l_emit1("pvrl", "val", "h.vec.len", vec![vec![sym("var"), head(rtr)]], st28);
     let k32b = xa_air_l_emit_int(32, tail(rtln));
     let rtlck = xa_air_l_emit1("pvrlk", "b1", "h.fx.eq", vec![vec![sym("var"), head(rtln)], vec![sym("var"), head(k32b)]], tail(k32b));
-    let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtlck), head(bok), head(btr)), tail(rtlck));
-    let __th_2 = xa_air_l_open_blk(head(btr), None, vec!["cold"], __th_1);
-    let __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), __th_2);
-    let __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3);
-    cons(v, __th_4)
+    let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtlck), bok, btr), tail(rtlck));
+    let __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1);
+    cons(v, __th_2)
 }
 
 /// Emit return type guards for each non-nil guard slot before a function returns.
@@ -3502,7 +3683,8 @@ pub fn xa_air_l_apply_retguards_loop(rvars: Val, rguards: Val, st: Val, acc: Val
 }
 
 /// Classify the current function's tail-call return guard for `rt_tail_guard`: nil (var-results, direct tailcall),
-/// `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation), or `'unsupported` (struct/ADT/MV).
+/// `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation, which `(pid M)` normalizes into),
+/// or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard).
 pub fn xa_air_l_tail_retguard_kind(st: Val) -> Val {
     let rcnt = xa_air_l_st_retcnt(st);
     let rguards = xa_air_l_st_retguards(st);
@@ -7829,6 +8011,8 @@ pub fn xa_air_l_emit_plain_vec_p(v: Val, in_tail: Val, want_mv: Val, rem: Val, s
 
 /// Lower `__xa_raw_{f64,i64}_struct_p`: emit short-circuiting kind (`h.is`, foldable by facts), exact header size
 /// (`8 * (nf + 2)` bytes, i.e. `nf + 1` slots) and slot-0 tag checks, reading the object directly; returns `t` or `nil`.
+/// The header and slot reads go through an `h.refine` justified by the kind test just branched on, so their negative
+/// and positive offsets stay in bounds for `xa-air-verify-mod` even when `v` still carries a disjoint static kind.
 pub fn xa_air_l_emit_raw_struct_p(v: Val, sub: Val, nf: Val, tag_sym: Val, in_tail: Val, want_mv: Val, rem: Val, st: Val) -> Val {
     let kind_str = (if (sub == 120) { "raw-f64-struct" } else { "raw-i64-struct" });
     let kr = xa_air_l_emit1("rk", "b1", "h.is", vec![vec![sym("imm-kind"), kind_str], vec![sym("var"), v]], st);
@@ -7840,12 +8024,13 @@ pub fn xa_air_l_emit_raw_struct_p(v: Val, sub: Val, nf: Val, tag_sym: Val, in_ta
     let st1 = xa_air_l_close_blk(xa_air_l_br_term(head(kr), head(bl), head(bf), tail(bj)), tail(bj));
     let st2 = xa_air_l_open_blk_mut(head(bl), None, None, st1);
     let vvr = xa_air_l_emit1("rsv", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), vec!["kind", kind_str]]], st2);
-    let hdr = xa_air_l_emit1("rhd", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), -5]], tail(vvr));
+    let sv = head(vvr);
+    let hdr = xa_air_l_emit1("rhd", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), sv], vec![sym("imm-i"), -5]], tail(vvr));
     let szr = xa_air_l_emit1("rsz", "i64", "l.shr", vec![vec![sym("var"), head(hdr)], vec![sym("imm-i"), 8]], tail(hdr));
     let lck = xa_air_l_emit1("rlk", "b1", "l.eq", vec![vec![sym("var"), head(szr)], vec![sym("imm-i"), al_wrap((8 * al_wrap((nf + 2))))]], tail(szr));
     let st3 = xa_air_l_close_blk(xa_air_l_br_term(head(lck), head(bt), head(bf), tail(lck)), tail(lck));
     let st4 = xa_air_l_open_blk_mut(head(bt), None, None, st3);
-    let t0r = xa_air_l_emit1("rt0_", "val", "l.load", vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), 3]], st4);
+    let t0r = xa_air_l_emit1("rt0_", "val", "l.load", vec![vec![sym("imm-type"), "val"], vec![sym("var"), sv], vec![sym("imm-i"), 3]], st4);
     let tgr = xa_air_l_quote_eval(tag_sym, tail(t0r));
     let tck = xa_air_l_emit1("rtk", "b1", "h.eq", vec![vec![sym("var"), head(t0r)], vec![sym("var"), head(tgr)]], tail(tgr));
     let st5 = xa_air_l_close_blk(xa_air_l_br_term(head(tck), head(bok), head(bf), tail(tck)), tail(tck));
@@ -8084,12 +8269,13 @@ pub fn xa_air_l_cont(vres: Val, kstk: Val, st: Val) -> Val {
             let st1 = xa_air_l_close_blk(xa_air_l_br_term(head(kr), head(bl), fb, tail(bt)), tail(bt));
             let st2 = xa_air_l_open_blk_mut(head(bl), None, None, st1);
             let vvr = xa_air_l_emit1("rsv", "val", "h.refine", vec![vec![sym("var"), va], vec![sym("imm-fact"), vec!["kind", kind_str]]], st2);
-            let hdr = xa_air_l_emit1("rhd", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), -5]], tail(vvr));
+            let sv = head(vvr);
+            let hdr = xa_air_l_emit1("rhd", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), sv], vec![sym("imm-i"), -5]], tail(vvr));
             let szr = xa_air_l_emit1("rsz", "i64", "l.shr", vec![vec![sym("var"), head(hdr)], vec![sym("imm-i"), 8]], tail(hdr));
             let lck = xa_air_l_emit1("rlk", "b1", "l.eq", vec![vec![sym("var"), head(szr)], vec![sym("imm-i"), al_wrap((8 * al_wrap((nf + 2))))]], tail(szr));
             let st3 = xa_air_l_close_blk(xa_air_l_br_term(head(lck), head(bt), fb, tail(lck)), tail(lck));
             let st4 = xa_air_l_open_blk_mut(head(bt), None, None, st3);
-            let t0r = xa_air_l_emit1("rt0_", "val", "l.load", vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), 3]], st4);
+            let t0r = xa_air_l_emit1("rt0_", "val", "l.load", vec![vec![sym("imm-type"), "val"], vec![sym("var"), sv], vec![sym("imm-i"), 3]], st4);
             let tgr = xa_air_l_quote_eval(tag_sym, tail(t0r));
             let tck = xa_air_l_emit1("rtk", "b1", "h.eq", vec![vec![sym("var"), head(t0r)], vec![sym("var"), head(tgr)]], tail(tgr));
             let st5 = xa_air_l_close_blk(xa_air_l_br_term(head(tck), tb, fb, tail(tck)), tail(tck));
@@ -9762,12 +9948,100 @@ pub fn xa_air_l_cmod_struct_guard_nonopt(var_sym: Val, pt: Val, cmod: Val) -> Va
     }
 }
 
-/// Synthesize a source-level runtime guard expression validating a struct, ADT, `pvec`, `future`,
-/// `tup:<N>`, or `opt:<inner>` value.
-pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val {
-    if (!stringp(pt)) {
+/// True for a normalized union type `(cons 'or members)`: a value satisfying any member satisfies the union.
+pub fn xa_air_l_ty_or_p(pt: Val) -> Val {
+    (pairp(pt) && al_eq(head(pt), sym("or")))
+}
+
+/// True for a normalized nullable type `(cons 'opt inner)`.
+pub fn xa_air_l_ty_opt_p(pt: Val) -> Val {
+    (pairp(pt) && al_eq(head(pt), sym("opt")))
+}
+
+/// Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
+/// `(list 'opt inner)` one.
+pub fn xa_air_l_ty_opt_inner(pt: Val) -> Val {
+    let d = tail(pt);
+    if (!pairp(d)) {
+        d
+    } else if (al_eq(head(d), sym("or")) || al_eq(head(d), sym("opt"))) {
+        d
+    } else if tail(d).is_none() {
+        head(d)
+    } else {
+        d
+    }
+}
+
+/// Worklist flattening of a normalized union or nullable type into `(nullable . member-types)`: nested
+/// `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
+/// single `nil` short-circuit, so one guard chain covers the whole type.
+pub fn xa_air_l_ty_flatten_loop(stk: Val, nullable: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        cons(nullable, reverse(acc))
+    } else if al_truthy(xa_air_l_ty_or_p(head(stk))) {
+        let ms = tail(head(stk));
+        if al_truthy(xa_air_proper_list_p(ms)) {
+            xa_air_l_ty_flatten_loop(xa_append_fast(ms, tail(stk)), nullable, acc)
+        } else {
+            xa_air_l_ty_flatten_loop(tail(stk), nullable, cons(0, acc))
+        }
+    } else if al_truthy(xa_air_l_ty_opt_p(head(stk))) {
+        xa_air_l_ty_flatten_loop(cons(xa_air_l_ty_opt_inner(head(stk)), tail(stk)), true, acc)
+    } else if (stringp(head(stk)) &&
+        (head(stk).len() >= 5) &&
+        ((&head(stk)[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:")) {
+        xa_air_l_ty_flatten_loop(cons(xa_air_l_strip_opt_pfx(head(stk)), tail(stk)), true, acc)
+    } else {
+        xa_air_l_ty_flatten_loop(tail(stk), nullable, cons(head(stk), acc))
+    }
+}
+
+/// Flatten a normalized union or nullable type into `(nullable . member-types)`.
+pub fn xa_air_l_ty_flatten(pt: Val) -> Val {
+    xa_air_l_ty_flatten_loop(vec![pt], None, None)
+}
+
+/// Source-level guard expression for one flattened union member: `1` is a fixnum, a primitive type its own
+/// predicate (a `!T` unique annotation guards as its base type), and anything else its struct, ADT, `pvec` or
+/// tuple shape check (nil when it has no guard).
+pub fn xa_air_l_cmod_member_guard_expr(var_sym: Val, m: Val, cmod: Val) -> Val {
+    if (m == 1) {
+        vec![sym("__xa_fixp"), var_sym]
+    } else if (!stringp(m)) {
         None
-    } else if ((pt.len() >= 5) &&
+    } else {
+        let b = if ((m.len() > 1) && (al_at(m, 0) == 33)) {
+            (&m[1..m.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            m
+        };
+        al_or(
+            xa_air_l_cmod_prim_guard_expr(var_sym, b),
+            || xa_air_l_cmod_struct_guard_nonopt(var_sym, b, cmod)
+        )
+    }
+}
+
+/// Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
+/// an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
+pub fn xa_air_l_cmod_or_guard_loop(var_sym: Val, ms: Val, cmod: Val, acc: Val) -> Val {
+    if ms.is_none() {
+        reverse(acc)
+    } else {
+        let g = xa_air_l_cmod_member_guard_expr(var_sym, head(ms), cmod);
+        if g.is_none() {
+            None
+        } else {
+            xa_air_l_cmod_or_guard_loop(var_sym, tail(ms), cmod, cons(g, acc))
+        }
+    }
+}
+
+/// Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
+/// `tup:<N>`, `pvec`, struct or ADT).
+pub fn xa_air_l_cmod_str_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val {
+    if ((pt.len() >= 5) &&
         ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:")) {
         let inner = xa_air_l_strip_opt_pfx(pt);
         let ig = al_or(
@@ -9781,6 +10055,30 @@ pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val 
         }
     } else {
         xa_air_l_cmod_struct_guard_nonopt(var_sym, pt, cmod)
+    }
+}
+
+/// Synthesize a source-level runtime guard expression validating a struct, ADT, `pvec`, `future`,
+/// `tup:<N>`, `opt:<inner>`, `(or ...)` union, or `(opt ...)` nullable value.
+pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val {
+    if stringp(pt) {
+        xa_air_l_cmod_str_guard_expr(var_sym, pt, cmod)
+    } else if (al_truthy(xa_air_l_ty_or_p(pt)) || al_truthy(xa_air_l_ty_opt_p(pt))) {
+        let fl = xa_air_l_ty_flatten(pt);
+        let gs = xa_air_l_cmod_or_guard_loop(var_sym, tail(fl), cmod, None);
+        if gs.is_none() {
+            None
+        } else if head(fl).is_none() {
+            if tail(gs).is_none() {
+                head(gs)
+            } else {
+                cons(sym("or"), gs)
+            }
+        } else {
+            cons(sym("or"), cons(vec![sym("__xa_b_null"), var_sym], gs))
+        }
+    } else {
+        None
     }
 }
 
@@ -9800,14 +10098,14 @@ pub fn xa_air_l_cmod_wrap_ret_guard(body: Val, rtype: Val, cmod: Val) -> Val {
     }
 }
 
-/// Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT
+/// Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
 /// runtime guard.
 pub fn xa_air_l_cmod_has_struct_param_p(ptypes: Val, cmod: Val) -> Val {
     if ptypes.is_none() {
         None
     } else {
         let pt = head(ptypes);
-        if (stringp(pt) && (!(xa_air_l_cmod_struct_guard_expr(sym("p"), pt, cmod)).is_none())) {
+        if (!(xa_air_l_cmod_struct_guard_expr(sym("p"), pt, cmod)).is_none()) {
             true
         } else {
             xa_air_l_cmod_has_struct_param_p(tail(ptypes), cmod)
@@ -10065,9 +10363,51 @@ pub fn xa_air_l_cmod_struct_ret_guard_nonopt(pt: Val, cmod: Val) -> Val {
     }
 }
 
-/// Build a structured return-guard descriptor for a struct, `pvec`, `future`, `tup:<N>`, `opt:<inner>`, or ADT return type.
+/// Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
+/// descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
+pub fn xa_air_l_cmod_member_ret_guard(m: Val, cmod: Val) -> Val {
+    if (m == 1) {
+        "fix"
+    } else if (!stringp(m)) {
+        None
+    } else {
+        al_or(xa_air_l_cmod_struct_ret_guard_nonopt(m, cmod), || xa_air_l_cmod_guard_kind_str(m))
+    }
+}
+
+/// Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
+/// unconstrained, so no guard may be emitted for it).
+pub fn xa_air_l_cmod_or_ret_guard_loop(ms: Val, cmod: Val, acc: Val) -> Val {
+    if ms.is_none() {
+        reverse(acc)
+    } else {
+        let d = xa_air_l_cmod_member_ret_guard(head(ms), cmod);
+        if d.is_none() {
+            None
+        } else {
+            xa_air_l_cmod_or_ret_guard_loop(tail(ms), cmod, cons(d, acc))
+        }
+    }
+}
+
+/// Build a structured return-guard descriptor for a struct, `pvec`, `future`, `tup:<N>`, `opt:<inner>`, ADT,
+/// `(or ...)` union, or `(opt ...)` nullable return type.
 pub fn xa_air_l_cmod_struct_ret_guard(pt: Val, cmod: Val) -> Val {
-    if (!stringp(pt)) {
+    if (al_truthy(xa_air_l_ty_or_p(pt)) || al_truthy(xa_air_l_ty_opt_p(pt))) {
+        let fl = xa_air_l_ty_flatten(pt);
+        let ds = xa_air_l_cmod_or_ret_guard_loop(tail(fl), cmod, None);
+        if ds.is_none() {
+            None
+        } else if head(fl).is_none() {
+            if tail(ds).is_none() {
+                head(ds)
+            } else {
+                cons(sym("or"), ds)
+            }
+        } else {
+            vec![sym("opt"), (if tail(ds).is_none() { head(ds) } else { cons(sym("or"), ds) })]
+        }
+    } else if (!stringp(pt)) {
         None
     } else if ((pt.len() >= 5) &&
         ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:")) {
@@ -10154,7 +10494,11 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
                 cr
             } else {
                 let pinfo = xa_air_l_finalize_params_loop(head(tail(pr)), tail(tail(pr)), 0, None, None, None);
-                let rsym_str = (if (!sguard.is_none()) { None } else { (if ((rtype == 1) && al_truthy(xa_air_l_cmod_raw_i64_ref_p(fname, obody1, cmod))) { None } else { (if (((rtype == 0) || (rtype == "bool")) && (xa_cmod_declared_retcnt(fname, cmod) == 1)) { "any" } else { xa_air_l_cmod_type_sym_name(rtype, None) }) }) });
+                let rsym_str = (if (!sguard.is_none()) { None } else { (if ((rtype == 1) && al_truthy(xa_air_l_cmod_raw_i64_ref_p(fname, obody1, cmod))) { None } else { (if (((rtype == 0) ||
+                        (rtype == "bool") ||
+                        al_truthy(xa_air_l_ty_or_p(rtype)) ||
+                        al_truthy(xa_air_l_ty_opt_p(rtype))) &&
+                    (xa_cmod_declared_retcnt(fname, cmod) == 1)) { "any" } else { xa_air_l_cmod_type_sym_name(rtype, None) }) }) });
                 let has_ret = ((!sguard.is_none()) || (!rsym_str.is_none()));
                 let rgk = (if (!sguard.is_none()) { sguard } else { (if al_truthy(has_ret) { xa_air_l_cmod_guard_kind_str(rsym_str) } else { None }) });
                 let rguards = (if rgk.is_none() { None } else { vec![rgk] });
@@ -10372,10 +10716,14 @@ pub fn xa_air_l_cw_st_base(k: Val) -> Val {
     }
 }
 
-/// Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`), else `'none`.
+/// Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`), else
+/// `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately unknown here: no
+/// caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
 pub fn xa_air_l_cw_desc_kind_nonopt(d: Val) -> Val {
     if stringp(d) {
         d
+    } else if al_truthy(xa_air_l_gk_or_p(d)) {
+        sym("none")
     } else if (pairp(d) &&
         (al_eq(head(d), sym("raw-f64-struct")) ||
             al_eq(head(d), sym("raw-i64-struct")) ||
@@ -10392,7 +10740,7 @@ pub fn xa_air_l_cw_desc_kind_nonopt(d: Val) -> Val {
 /// Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `opt`), else `'none`.
 pub fn xa_air_l_cw_desc_kind(d: Val) -> Val {
     if (pairp(d) && al_eq(head(d), sym("opt"))) {
-        let ik = xa_air_l_cw_desc_kind_nonopt(nth(1, d));
+        let ik = xa_air_l_cw_desc_kind_nonopt(xa_air_l_gk_opt_inner(d));
         if (al_eq(ik, sym("none")) || (ik == "nil")) {
             sym("none")
         } else {
@@ -12768,7 +13116,8 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
 
 /// Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 /// and resolve return arities.
-pub fn xa_air_l_scan_cmod(cmod: Val, top_fn: Val, ext_sigs: Val) -> Val {
+pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
+    let cmod = xa_rstl_lower_cmod(cmod0);
     let tfn = (if top_fn.is_none() { "xa_main" } else { (if (stringp(top_fn) && (top_fn.len() > 0)) { top_fn } else { {
         let ts = xa_air_ident_str(top_fn);
         if stringp(ts) {
@@ -13445,6 +13794,21 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
     }
 }
 
+/// True when an `h.refine` re-proves a heap kind contradicting the static kind its input already carries, so
+/// collapsing the refinement into that input would strip the justification a guarded header or field read at a
+/// negative offset needs to pass `xa-air-verify-mod` on the AIR-L module. Such a refinement is lowered as a
+/// real AIR-L instruction (both backend kits emit it as a move) instead of being substituted away.
+pub fn xa_air_h2l_refine_narrows_p(args: Val, kind_map: Val) -> Val {
+    if ((!pairp(args)) || (!pairp(tail(args))) || (!(al_eq(xa_air_v_op_tag(head(args)), sym("var"))))) {
+        None
+    } else {
+        let f1 = xa_air_v_op_arg1(nth(1, args));
+        let rk = (if f1.is_none() { None } else { xa_air_h2l_extract_fact_kind(vec![f1]) });
+        let pk = xa_sb_get_val(xa_air_v_op_arg1(head(args)), kind_map);
+        ((!rk.is_none()) && ((!pk.is_none()) && (!(rk == pk))))
+    }
+}
+
 /// Seed the kind map from function and block parameter facts, in lowering order.
 // local
 fn xa_air_h2l_seed_params(ps: Val, kind_map: Val) -> Val {
@@ -13509,7 +13873,11 @@ fn xa_air_h2l_seed_insts(insts: Val, i: Val, n: Val, b: Val, subst: Val, kind_ma
             let op0 = xa_air_inst_op(ins);
             let op = (if stringp(op0) { op0 } else { op0.to_string() });
             let args = xa_air_inst_args(ins);
-            let ns = (if ((op == "h.refine") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) { map_put(subst, dnm, xa_air_v_op_arg1(head(args))) } else { (if ((op == "h.check") && pairp(tail(args)) && al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) { map_put(subst, dnm, xa_air_v_op_arg1(nth(1, args))) } else { subst }) });
+            let ns = (if ((op == "h.refine") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) { if al_truthy(xa_air_h2l_refine_narrows_p(args, kind_map)) {
+                subst
+            } else {
+                map_put(subst, dnm, xa_air_v_op_arg1(head(args)))
+            } } else { (if ((op == "h.check") && pairp(tail(args)) && al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) { map_put(subst, dnm, xa_air_v_op_arg1(nth(1, args))) } else { subst }) });
             let ik = xa_air_h2l_inst_kind(op, args, xa_air_inst_facts(ins), kind_map, data_map);
             let nkm = (if ik.is_none() { kind_map } else { map_put(kind_map, dnm, ik) });
             let nl = (if (op == "h.f64.unbox") { map_put(localf, dnm, b) } else { localf });
@@ -14031,6 +14399,19 @@ pub fn xa_air_h2l_kind_spec(k: Val) -> Val {
     }
 }
 
+/// Refine a value on the edge where its 3-bit pointer tag was just proven to be 5, so the header read at `-5`
+/// stays inside the window `xa-air-verify-mod` checks even when the value still carries a disjoint static kind
+/// fact. A union member guard reaches exactly that: `(or f64 str)` tests the `f64` subtag on a value the
+/// compiler already knows is a string. Non-variable operands carry no facts and pass through unchanged.
+pub fn xa_air_h2l_refine_tag5(x_op: Val, st: Val) -> Val {
+    if (!(al_eq(xa_air_v_op_tag(x_op), sym("var")))) {
+        cons(x_op, st)
+    } else {
+        let rr = xa_air_h2l_emit_fresh("val", "h.refine", vec![x_op, vec![sym("imm-fact"), vec!["tag", 5]]], st);
+        cons(vec![sym("var"), head(rr)], tail(rr))
+    }
+}
+
 /// Emit a short-circuiting chain of `l.eq` branches checking an object's masked header subtag against one
 /// or more valid subtag codes.
 pub fn xa_air_h2l_emit_subtag_loop(subv: Val, subtags: Val, jblk: Val, src: Val, st: Val) -> Val {
@@ -14122,7 +14503,8 @@ pub fn xa_air_h2l_emit_is(kind: Val, x_op: Val, dst_opt: Val, st: Val) -> Val {
         let jblk = head(brj);
         let st2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(is_t5, hblk, None, jblk, vec![is_t5], src), tail(brj));
         let st3 = xa_air_h2l_open_blk(hblk, None, None, st2);
-        let hr = xa_air_h2l_emit_fresh("i64", "l.load", vec![vec![sym("imm-type"), "i64"], x_op, vec![sym("imm-i"), -5]], st3);
+        let rfr = xa_air_h2l_refine_tag5(x_op, st3);
+        let hr = xa_air_h2l_emit_fresh("i64", "l.load", vec![vec![sym("imm-type"), "i64"], head(rfr), vec![sym("imm-i"), -5]], tail(rfr));
         let sr = xa_air_h2l_emit_fresh("i64", "l.and", vec![vec![sym("var"), head(hr)], vec![sym("imm-i"), 248]], tail(hr));
         let st4 = xa_air_h2l_emit_subtag_loop(head(sr), tail(spec), jblk, src, tail(sr));
         let rr = xa_air_h2l_emit_is_join_res(dst_opt, st4);
@@ -14149,7 +14531,8 @@ pub fn xa_air_h2l_emit_is(kind: Val, x_op: Val, dst_opt: Val, st: Val) -> Val {
         let t5r = xa_air_h2l_emit_fresh("b1", "l.eq", vec![vec![sym("var"), tg], vec![sym("imm-i"), 5]], st5);
         let st6 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(t5r), hblk, None, jblk, vec![head(t5r)], src), tail(t5r));
         let st7 = xa_air_h2l_open_blk(hblk, None, None, st6);
-        let hr = xa_air_h2l_emit_fresh("i64", "l.load", vec![vec![sym("imm-type"), "i64"], x_op, vec![sym("imm-i"), -5]], st7);
+        let rfr = xa_air_h2l_refine_tag5(x_op, st7);
+        let hr = xa_air_h2l_emit_fresh("i64", "l.load", vec![vec![sym("imm-type"), "i64"], head(rfr), vec![sym("imm-i"), -5]], tail(rfr));
         let sr = xa_air_h2l_emit_fresh("i64", "l.and", vec![vec![sym("var"), head(hr)], vec![sym("imm-i"), 248]], tail(hr));
         let f64r = xa_air_h2l_emit_fresh("b1", "l.eq", vec![vec![sym("var"), head(sr)], vec![sym("imm-i"), 216]], tail(sr));
         let st8 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(f64r)], src), tail(f64r));
@@ -16389,7 +16772,11 @@ pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
         xa_air_h2l_emit_inst((if al_eq(args, orig_args) { ins } else { xa_air_mk_inst(dsts, op0, args, facts, src, attrs) }), st0)
     } else if (op == "h.refine") {
         let a0 = nth(0, args);
-        if al_eq(xa_air_v_op_tag(a0), sym("var")) {
+        if (al_eq(xa_air_v_op_tag(a0), sym("var")) &&
+            pairp(dsts) &&
+            (xa_sb_get_val(head(head(dsts)), subst)).is_none()) {
+            xa_air_h2l_emit_inst((if al_eq(args, orig_args) { ins } else { xa_air_mk_inst(dsts, op0, args, facts, src, attrs) }), st0)
+        } else if al_eq(xa_air_v_op_tag(a0), sym("var")) {
             st0
         } else {
             let d0ty = (if pairp(dsts) { xa_air_v_dst_type(head(dsts)) } else { None });

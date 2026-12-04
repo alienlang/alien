@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 818 fns, 0 structs | 97 effectful]
+// [Alien pure view (go) | 826 fns, 0 structs | 97 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -4623,7 +4623,7 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e)
-	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
+	mod1 := xaRstlLowerCmod(func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }())
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
 	mod1s := func() any { if alEq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) { return mod1s0 }; return xaCheckFnCapsMod(mod1s0, nil) }()
@@ -5036,7 +5036,7 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e)
-	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
+	mod1 := xaRstlLowerCmod(func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }())
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
 	mod1s := func() any { if alEq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) { return mod1s0 }; return xaCheckFnCapsMod(mod1s0, nil) }()
@@ -5284,6 +5284,24 @@ func xaXifStripParams(ps any, acc any) any {
 	}
 }
 
+// Test whether a parameter-list entry is the `&rest` marker, which names no parameter of its own: the spec after
+// it (bare `xs` or typed `(xs (list T))`) is the one bound parameter the tail contributes.
+func xaXifRestMarkerP(p any) any {
+	return (symbolp(p) && (!(p == nil)) && alEqual(stringDowncase(alStr(p)), "&rest"))
+}
+
+// Count the parameters an XIF1 `S` line declares, skipping `&rest` markers so a typed `&rest (xs (list T))` tail
+// is counted once, as the definition itself binds it.
+func xaXifParamCount(ps any, n any) any {
+	if (pairp(ps) == nil) {
+		return n
+	} else if alTruthy(xaXifRestMarkerP(alHead(ps))) {
+		return xaXifParamCount(alTail(ps), n)
+	} else {
+		return xaXifParamCount(alTail(ps), (n + 1))
+	}
+}
+
 // Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
 func xaXifParamsTypedP(ps any) any {
 	if (pairp(ps) == nil) {
@@ -5296,6 +5314,11 @@ func xaXifParamsTypedP(ps any) any {
 }
 
 // Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
+// `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
+// round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
+// a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
+// (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
+// predicate, and only the predicate mentions `result`.
 func xaXifStripRetRef(rawret any, fntpset any) any {
 	if (pairp(rawret) &&
 		alTruthy(xaProperListP(rawret)) &&
@@ -5311,8 +5334,11 @@ func xaXifStripRetRef(rawret any, fntpset any) any {
 				alEqual(stringDowncase(alStr(t0)), "fn") ||
 				alEqual(stringDowncase(alStr(t0)), "struct") ||
 				alEqual(stringDowncase(alStr(t0)), "?") ||
+				alEqual(stringDowncase(alStr(t0)), "or") ||
 				alEqual(stringDowncase(alStr(t0)), "tuple") ||
 				alEqual(stringDowncase(alStr(t0)), "future"))) {
+			return rawret
+		} else if alTruthy(xaXifUnionTypeArgP(p0, mentRes)) {
 			return rawret
 		} else if (alTruthy(mentRes) || alTruthy(xaRetPredHeadP(p0))) {
 			return t0
@@ -5322,6 +5348,15 @@ func xaXifStripRetRef(rawret any, fntpset any) any {
 	} else {
 		return rawret
 	}
+}
+
+// True when the second item of a 2-element return spec is a closed union type argument rather than a
+// refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
+func xaXifUnionTypeArgP(p0 any, mentRes any) any {
+	return ((mentRes == nil) &&
+		pairp(p0) &&
+		symbolp(alHead(p0)) &&
+		alEqual(stringDowncase(alStr(alHead(p0))), "or"))
 }
 
 // Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars.
@@ -5481,8 +5516,10 @@ func xaXifBodyMvCount(body any) any {
 	}
 }
 
-// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
 // without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
+// A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
+// has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
 func xaXifSigLine(f any, stypes any, isgen any) any {
 	hdr := nth(1, f)
 	isgenfn := pairp(hdr)
@@ -5499,7 +5536,8 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 	if (alTruthy(isgen) ||
 		alTruthy(isgenfn) ||
 		alTruthy(hasret) ||
-		alTruthy(xaXifParamsTypedP(params))) {
+		alTruthy(xaXifParamsTypedP(params)) ||
+		(xaRestMarkerIdx(params, 0) >= 0)) {
 		sp := xaXifStripParams(params, nil)
 		pts := xaXifParamRawTypes(sp, nil)
 		rawtypes := func() any { if alTruthy(hasret) { return alCons(rawret, pts) }; return pts }()
@@ -5541,7 +5579,7 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 			"S ",
 			xaXaoEsc(fname),
 			" ",
-			alStr(xaListLen(params)),
+			alStr(xaXifParamCount(params, 0)),
 			alCat(" ", xaXifEscLine(xaStdFormatSexp(stub)), "\n"),
 		)
 	} else if (mvCnt > 1) {
@@ -5551,7 +5589,7 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 			"S ",
 			xaXaoEsc(fname),
 			" ",
-			alStr(xaListLen(params)),
+			alStr(xaXifParamCount(params, 0)),
 			alCat(" ", xaXifEscLine(xaStdFormatSexp(stub)), "\n"),
 		)
 	} else {
@@ -6095,11 +6133,31 @@ func xaXifApplySigIf(name any, stub0 any, ifm any, mod any) any {
 	mod4 := xaXifRecordGfn(name, rawptypes, rawret, retOk, fntps, needGen, mod3)
 	mod5 := func() any { if alEqual(sname, name) { return mod4 }; return xaXifRecordGfn(sname, rawptypes, rawret, retOk, fntps, needGen, mod4) }()
 	mod6 := xaScanRecordFneff(name, fneff, fneffdecl, mod5)
+	ridx := xaRestMarkerIdx(rawparams, 0)
+	mod7 := func() any { if (ridx < 0) { return mod6 }; return xaXifRecordRest(name, ridx, mod6) }()
 	if alEqual(sname, name) {
-		return mod6
+		return mod7
 	} else {
-		return xaScanRecordFneff(sname, fneff, fneffdecl, mod6)
+		mod8 := xaScanRecordFneff(sname, fneff, fneffdecl, mod7)
+		if (ridx < 0) {
+			return mod8
+		} else {
+			return xaXifRecordRest(sname, ridx, mod8)
+		}
 	}
+}
+
+// Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
+// the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
+func xaXifRecordRest(name any, ridx any, mod any) any {
+	tt := xaCmodTyptbl(mod)
+	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
+	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	st1 := xaSbPut(alCat(" ?rest:", name), ridx, st)
+	return xaCmodSetTyptbl(
+		mod,
+		[]any{ft, xaSbPut(" ?rest_ext", alCons(name, xaSbGetVal(" ?rest_ext", st1)), st1)},
+	)
 }
 
 // Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
@@ -11018,6 +11076,34 @@ func xaXaoParamNamesOnly(ps any, acc any) any {
 	}
 }
 
+// Argument list a forwarding alias passes on: the bound parameter names only. The `&rest` marker names no
+// value, so it is dropped here while the alias keeps it in its own parameter list, and the rest parameter
+// (`&rest (xs (list T))` -> `xs`) forwards as the one positional slot that holds its list.
+func xaXaoParamArgsOnly(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaXifRestMarkerP(alHead(ps))) {
+		return xaXaoParamArgsOnly(alTail(ps), acc)
+	} else {
+		p := alHead(ps)
+		return xaXaoParamArgsOnly(
+			alTail(ps),
+			alCons(func() any { if pairp(p) { return alHead(p) }; return p }(), acc),
+		)
+	}
+}
+
+// Body a forwarding alias calls its target with. A variadic alias forwards through `apply` so the rest
+// list it received is spread back into the target's rest slot; a plain call would hand that list on as
+// one more extra argument and the variadic lowering would pack it a second time.
+func xaXaoAliasCall(msym any, ps any, pargs any) any {
+	if (xaRestMarkerIdx(ps, 0) < 0) {
+		return alCons(msym, pargs)
+	} else {
+		return alCons(alSym("apply"), alCons(msym, pargs))
+	}
+}
+
 // Generate `xao-pre-alias` forwarding stubs for public helpers referenced by macro-generating macros.
 func xaXaoCollectMgPubSyms(syms any, pubRaw any, seen any, extraTodo any, aliases any) any {
 	if (syms == nil) {
@@ -11035,8 +11121,9 @@ func xaXaoCollectMgPubSyms(syms any, pubRaw any, seen any, extraTodo any, aliase
 				huid := nth(0, info)
 				onm := nth(1, info)
 				ps := xaXaoParamNamesOnly(nth(2, info), nil)
+				pargs := xaXaoParamArgsOnly(nth(2, info), nil)
 				msym := nth(3, info)
-				fdef := []any{alSym("def"), alSym(onm), ps, alCons(msym, ps)}
+				fdef := []any{alSym("def"), alSym(onm), ps, xaXaoAliasCall(msym, ps, pargs)}
 				aitem := []any{alSym("xao-pre-alias"), huid, onm, fdef}
 				return xaXaoCollectMgPubSyms(
 					alTail(syms),
@@ -11106,8 +11193,9 @@ func xaXaoCollectMgPrivSyms(syms any, muid any, privRaw any, pubRaw any, seen an
 			} else {
 				onm := nth(1, info)
 				ps := xaXaoParamNamesOnly(nth(2, info), nil)
+				pargs := xaXaoParamArgsOnly(nth(2, info), nil)
 				msym := nth(3, info)
-				fdef := []any{alSym("def"), alSym(onm), ps, alCons(msym, ps)}
+				fdef := []any{alSym("def"), alSym(onm), ps, xaXaoAliasCall(msym, ps, pargs)}
 				aitem := []any{alSym("xao-pre-alias"), huid, onm, fdef}
 				return xaXaoCollectMgPrivSyms(
 					alTail(syms),
@@ -11216,8 +11304,9 @@ func xaXaoCollectPubAliases(helpers any, pubRaw any, seen any, acc any) any {
 					info := alTail(hit)
 					huid := nth(0, info)
 					ps := xaXaoParamNamesOnly(nth(2, info), nil)
+					pargs := xaXaoParamArgsOnly(nth(2, info), nil)
 					msym := nth(3, info)
-					fdef := []any{alSym("def"), alSym(onm), ps, alCons(msym, ps)}
+					fdef := []any{alSym("def"), alSym(onm), ps, xaXaoAliasCall(msym, ps, pargs)}
 					aitem := []any{alSym("xao-pre-alias"), huid, onm, fdef}
 					return xaXaoCollectPubAliases(alTail(helpers), pubRaw, xaAvlPut(onm, true, seen), alCons(aitem, acc))
 				}
@@ -11781,6 +11870,31 @@ func xaAirNeededHookMask(forms any, noStdHooksP any, hasUserStd any) any {
 	}
 }
 
+// Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
+// proper-list guard.
+func xaAirHasApplyLoop(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if (symbolp(e) && alEqual(stringDowncase(alStr(e)), "apply")) {
+			return true
+		} else if pairp(e) {
+			return xaAirHasApplyLoop(alCons(alHead(e), alCons(alTail(e), rem)))
+		} else {
+			return xaAirHasApplyLoop(rem)
+		}
+	}
+}
+
+// True when a program can make the variadic lowering emit its runtime proper-list guard, which calls the
+// embedded `xa-std-proper-list-p`: that happens only for an `apply` whose callee is a `&rest` function or
+// lambda, so a program carrying both a `&rest` marker and an `apply` has to keep the prelude alive.
+func xaAirRestApplyPlpP(forms any) any {
+	return alAnd(xaRstlHasRestLoop([]any{forms}), func() any { return xaAirHasApplyLoop([]any{forms}) })
+}
+
 // Derive the minimal list of embedded stdlib root functions to keep alive during AIR tree-shaking.
 func xaAirStdRoots(noStdHooksP any, mask any, tfn any) any {
 	r0 := func() any { if ((!(tfn == nil)) && (alLen(tfn) > 0)) { return []any{"xa-std-json-str"} }; return nil }()
@@ -11959,14 +12073,21 @@ func xaAirPrepCmodCore(forms any, capsStr any, shk any, prof any, pure any, o2 a
 	uforms := func() any { if alTruthy(preP) { return forms }; return xaExpandUserMacrosOpts(forms, allowStash) }()
 	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
 	hmask := xaAirNeededHookMask(uforms, noStdHooksP, hasUserStd)
+	needsPlp := xaAirRestApplyPlpP(uforms)
 	needEmbed := alOr(
 		(noStdHooksP == nil),
 		func() any {
-			return alOr(hasUserStd, func() any { return ((!(tfn == nil)) || (!((hmask & 96) == 0))) })
+			return alOr(
+				hasUserStd,
+				func() any {
+					return alOr(needsPlp, func() any { return ((!(tfn == nil)) || (!((hmask & 96) == 0))) })
+				},
+			)
 		},
 	)
 	pforms := xaPrepFormsOpts(uforms, needEmbed, allowStash)
-	stdRoots := xaAirStdRoots(noStdHooksP, hmask, tfn)
+	stdRoots0 := xaAirStdRoots(noStdHooksP, hmask, tfn)
+	stdRoots := func() any { if alTruthy(needsPlp) { return alCons("xa-std-proper-list-p", stdRoots0) }; return stdRoots0 }()
 	mod0a := xaCmodNew()
 	xcmo2 := func() any { if (alTruthy(o2) || (!(cflags == nil))) { return []any{o2, nil, nil, cflags} }; return nil }()
 	mod0 := xaCmodUpd(
@@ -11978,7 +12099,8 @@ func xaAirPrepCmodCore(forms any, capsStr any, shk any, prof any, pure any, o2 a
 		_o2,
 		xcmo2,
 	)
-	mod1 := xaScanTopLoopPre(pforms, mod0)
+	mod1r := xaScanTopLoopPre(pforms, mod0)
+	mod1 := xaRstlLowerCmod(mod1r)
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk == nil)))
 	mod1s := xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd)
 	_dead := xaAirCheckDroppedUserFns(mod1u, mod1s)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 455 fns, 0 structs | 170 effectful]
+// [Alien pure view (rust) | 457 fns, 0 structs | 170 effectful]
 // effects: sys-exec=58, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1392,7 +1392,7 @@ pub fn xac_print_help() -> i64 {
     print("  --verify-native           Verify pure compilation + zero-dep native certifying verifier (alien-verify)");
     print("  --native                  Use native verifier backend with --verify (alias for --verify-native)");
     print("  --lean                    Extract pure Alien --file to Lean 4 via alien-lean");
-    print("  --render <py|js|ts|rust|go|erl|compact>");
+    print("  --render <py|js|ts|rust|go|erl|cpp|compact>");
     print("                            Render Alien --file to human-readable or compact Alien syntax via alien-render");
     print("  --fmt                     Format/flatten Alien --file (let->let*, ->>, cond, and/or) via alien-fmt");
     print("  --fmt-in-place, -i        Format --file in place (implies --fmt; requires regular file)");
@@ -1581,7 +1581,7 @@ pub fn xac_take_target(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
     }
 }
 
-/// Validate a --render target language alias (py, js, ts, rust, go, erl, compact/alien).
+/// Validate a --render target language alias (py, js, ts, rust, go, erl, cpp/c++/cxx, compact/alien).
 pub fn xac_valid_render_lang_p(raw: String) -> bool {
     let low = string_downcase(raw);
     (
@@ -1604,7 +1604,16 @@ pub fn xac_valid_render_lang_p(raw: String) -> bool {
                                         (low == "go") ||
                                         (
                                             (low == "golang") ||
-                                            ((low == "erl") || ((low == "erlang") || ((low == "compact") || (low == "alien"))))
+                                            (
+                                                (low == "erl") ||
+                                                (
+                                                    (low == "erlang") ||
+                                                    (
+                                                        (low == "cpp") ||
+                                                        ((low == "c++") || ((low == "cxx") || ((low == "compact") || (low == "alien"))))
+                                                    )
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -1620,7 +1629,7 @@ pub fn xac_valid_render_lang_p(raw: String) -> bool {
 /// Consume and validate the --render language option.
 pub fn xac_take_render(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
     if rest.is_none() {
-        cons(None, "missing value for --render (expected py, js, ts, rust, go, erl, or compact)")
+        cons(None, "missing value for --render (expected py, js, ts, rust, go, erl, cpp, or compact)")
     } else {
         let lang = head(rest);
         if al_truthy(xac_valid_render_lang_p(lang)) {
@@ -1628,7 +1637,7 @@ pub fn xac_take_render(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
         } else {
             cons(
                 None,
-                concat("invalid --render value: ", lang, " (expected py, js, ts, rust, go, erl, or compact)")
+                concat("invalid --render value: ", lang, " (expected py, js, ts, rust, go, erl, cpp, or compact)")
             )
         }
     }
@@ -4072,7 +4081,7 @@ pub fn xac_do_lean(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     }
 }
 
-/// Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, or compact syntax.
+/// Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, go, erl, cpp, or compact syntax.
 // !caps: (!io !fs !exec !try)
 pub fn xac_run_render_on(opts: XacOpts, self_dir: String, src_path: String, orig_path: String, t0: i64) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "render", e, 1, t0)), (render_bin(xac_resolve_render_bin(opts, self_dir)))(), {
@@ -6848,6 +6857,34 @@ pub fn xac_type_expr_list_p(xs: Val, tmap: XacStrIntMap) -> bool {
     }
 }
 
+/// Check closed-union members, where the nullable `nil` member is legal beside ordinary type expressions.
+pub fn xac_union_member_list_p(xs: Val, tmap: XacStrIntMap) -> bool {
+    if xs.is_none() {
+        true
+    } else if (pairp(xs) && (head(xs).is_none() || al_truthy(xac_type_expr_p(head(xs), tmap)))) {
+        xac_union_member_list_p(tail(xs), tmap)
+    } else {
+        None
+    }
+}
+
+/// Recognize a well-formed closed union so `(list (or i64 str))` is read as a type, never as a refinement predicate.
+pub fn xac_or_type_expr_p(p0: Val, tmap: XacStrIntMap) -> bool {
+    if pairp(p0) {
+        if symbolp(head(p0)) {
+            if (!head(p0).is_none()) {
+                (if (string_downcase(head(p0).to_string()) == "or") { xac_type_expr_p(p0, tmap) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Check whether an AST node is a syntactically valid `!cap` or `!e` effect symbol inside a 3-arg `fn` type.
 pub fn xac_fn_eff_sym_p(x: Val, allow_pure: bool) -> bool {
     if (!symbolp(x)) {
@@ -6933,6 +6970,10 @@ pub fn xac_type_expr_p(expr: Val, tmap: XacStrIntMap) -> bool {
             (if (n == 1) { xac_type_expr_p(head(args), tmap) } else { None })
         } else if ((hs == "pair") || (s == "map")) {
             (if (n == 2) { xac_type_expr_list_p(args, tmap) } else { None })
+        } else if (hs == "pid") {
+            (if (n == 1) { xac_type_expr_p(head(args), tmap) } else { None })
+        } else if (hs == "or") {
+            (if (n >= 2) { xac_union_member_list_p(args, tmap) } else { None })
         } else if (hs == "values") {
             xac_type_expr_list_p(args, tmap)
         } else if (hs == "tuple") {
@@ -7099,10 +7140,20 @@ pub fn xac_ret_has_refinement_p(rawret: Val, tmap: XacStrIntMap, res_is_tp: bool
             let ar = al_map_get_or(tmap, ts, -1);
             if ((ts == "values") || (ts == "fn") || (ts == "struct") || (ts == "?") || (ts == "tuple")) {
                 None
+            } else if ((ts == "or") || (ts == "pid")) {
+                (!(al_truthy(xac_type_expr_p(rawret, tmap))))
             } else if (ar > 0) {
                 ment
             } else if ((ts == "list") || (ts == "vec") || (ts == "pvec") || (ts == "!vec") || (ts == "future")) {
-                (if al_truthy(ment) { ment } else { xac_ret_pred_head_p(p0) })
+                if al_truthy(ment) {
+                    ment
+                } else {
+                    if al_truthy(xac_ret_pred_head_p(p0)) {
+                        (!(al_truthy(xac_or_type_expr_p(p0, tmap))))
+                    } else {
+                        None
+                    }
+                }
             } else {
                 true
             }
@@ -8069,24 +8120,27 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
     (
         (tname == "aTruth_aBool") ||
         (
-            (tname == "aMapGetList_remove_ne") ||
+            (tname == "aTruth_if_true_nil") ||
             (
-                (tname == "aMapGetOrList_remove_ne") ||
+                (tname == "aMapGetList_remove_ne") ||
                 (
-                    (tname == "aMapHasList_put_eq") ||
+                    (tname == "aMapGetOrList_remove_ne") ||
                     (
-                        (tname == "aMapHasList_put_ne") ||
+                        (tname == "aMapHasList_put_eq") ||
                         (
-                            (tname == "aMapHasList_remove_eq") ||
+                            (tname == "aMapHasList_put_ne") ||
                             (
-                                (tname == "aMapHasList_remove_ne") ||
+                                (tname == "aMapHasList_remove_eq") ||
                                 (
-                                    (tname == "aI64VecLenTyped_set") ||
+                                    (tname == "aMapHasList_remove_ne") ||
                                     (
-                                        (tname == "aI32VecLenTyped_set") ||
+                                        (tname == "aI64VecLenTyped_set") ||
                                         (
-                                            (tname == "aU8VecLenTyped_set") ||
-                                            ((tname == "aF32VecLenTyped_set") || (tname == "aF32VecLenTyped_scale"))
+                                            (tname == "aI32VecLenTyped_set") ||
+                                            (
+                                                (tname == "aU8VecLenTyped_set") ||
+                                                ((tname == "aF32VecLenTyped_set") || (tname == "aF32VecLenTyped_scale"))
+                                            )
                                         )
                                     )
                                 )

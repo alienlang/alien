@@ -1,11 +1,11 @@
-// [Alien pure view (go) | 1056 fns, 0 structs | 143 effectful]
+// [Alien pure view (go) | 1082 fns, 0 structs | 143 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -435,21 +435,22 @@ func xaeToFix61(n any) any {
 // Interpreted closures and builtins are represented as native 0-arg pure closures
 // returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 // all behave with 100% exact parity without tag collisions or escaping effects.
-// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type.
-func xaeCloFlags(reqs any, ens any, decs any, ptypes any, rt any) int64 {
+// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic.
+func xaeCloFlags(reqs any, ens any, decs any, ptypes any, rt any, restIdx int64) int64 {
 	f0 := func() any { if ((!(reqs == nil)) || (!(ens == nil)) || (!(decs == nil))) { return 1 }; return 0 }()
 	f1 := func() any { if (!(ptypes == nil)) { return (f0 | 2) }; return f0 }()
 	hasRt := ((!(rt == nil)) &&
 		(alEqual(rt, "any") || alEqual(rt, "bool") || (!alTruthy(xaePtTrivialP(rt)))))
-	if alTruthy(hasRt) {
-		return (f1 | 4)
+	f2 := func() any { if alTruthy(hasRt) { return (f1 | 4) }; return f1 }()
+	if (restIdx >= 0) {
+		return (f2 | 16)
 	} else {
-		return f1
+		return f2
 	}
 }
 
-// Builds an interpreted closure carrying contracts plus parameter/return runtime type guards in a uniform 12-slot vector.
-func xaeMakeCloT(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any, ptypes any, rt any) XaeCallable {
+// Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector.
+func xaeMakeCloTr(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any, ptypes any, rt any, restIdx int64) XaeCallable {
 	desc := []any{
 		alSym("xae-clo"),
 		params,
@@ -462,17 +463,23 @@ func xaeMakeCloT(params any, body any, lenv XaeLenv, genv []any, name any, reqs 
 		decs,
 		ptypes,
 		rt,
-		xaeCloFlags(reqs, ens, decs, ptypes, rt),
+		xaeCloFlags(reqs, ens, decs, ptypes, rt, restIdx),
+		restIdx,
 	}
 	return func() any {
 		return desc
 	}
 }
 
+// Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards.
+func xaeMakeCloT(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any, ptypes any, rt any) XaeCallable {
+	return xaeMakeCloTr(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, -1)
+}
+
 // Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
 // code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
-func xaeMakeLamClo(params any, body any, lenv XaeLenv, genv []any, ptypes any, rt any) XaeCallable {
-	f0 := xaeCloFlags(nil, nil, nil, ptypes, rt)
+func xaeMakeLamClo(params any, body any, lenv XaeLenv, genv []any, ptypes any, rt any, restIdx int64) XaeCallable {
+	f0 := xaeCloFlags(nil, nil, nil, ptypes, rt, restIdx)
 	desc := []any{
 		alSym("xae-clo"),
 		params,
@@ -486,6 +493,7 @@ func xaeMakeLamClo(params any, body any, lenv XaeLenv, genv []any, ptypes any, r
 		ptypes,
 		rt,
 		func() any { if (ptypes == nil) { return f0 }; return (f0 | 8) }(),
+		restIdx,
 	}
 	return func() any {
 		return desc
@@ -2309,14 +2317,14 @@ func xaeWireUnpack(val any) any {
 }
 
 // Extracts the numeric node id from a formatted #<pid node.local> value.
-func xaePidNodeId(pid AlPid) int64 {
+func xaePidNodeId(pid AlPid[any]) int64 {
 	s := formatSexp(pid)
 	dot := stringFind(s, ".", 6)
 	return alInt(alSub(s, 6, dot))
 }
 
 // Extracts the numeric local actor id from a formatted #<pid node.local> value.
-func xaePidLocalId(pid AlPid) int64 {
+func xaePidLocalId(pid AlPid[any]) int64 {
 	s := formatSexp(pid)
 	dot := stringFind(s, ".", 6)
 	n := alLen(s)
@@ -2339,6 +2347,7 @@ func xaeSnapClo(desc []any, sub XaeLenv) []any {
 		alVecGetOr(desc, 9, nil),
 		rtWire,
 		isLam,
+		alVecGetOr(desc, 12, -1),
 	}
 }
 
@@ -2476,10 +2485,11 @@ func xaeRestoreVal(sval []any, genv []any) any {
 		rtWire := alVecGetOr(sval, 8, nil)
 		rt := func() any { if (pairp(rtWire) && alEq(alHead(rtWire), alSym("__xae_wire_lamrt"))) { return alCons(xaeLamRetTag, alTail(rtWire)) }; return rtWire }()
 		isLam := alVecGetOr(sval, 9, nil)
+		restIdx := alVecGetOr(sval, 10, -1)
 		if alTruthy(isLam) {
-			return xaeMakeLamClo(alAt(sval, 1), alAt(sval, 2), rlenv, genv, ptypes, rt)
+			return xaeMakeLamClo(alAt(sval, 1), alAt(sval, 2), rlenv, genv, ptypes, rt, restIdx)
 		} else {
-			return xaeMakeCloT(
+			return xaeMakeCloTr(
 				alAt(sval, 1),
 				alAt(sval, 2),
 				rlenv,
@@ -2490,6 +2500,7 @@ func xaeRestoreVal(sval []any, genv []any) any {
 				nil,
 				ptypes,
 				rt,
+				restIdx,
 			)
 		}
 	}
@@ -2985,7 +2996,30 @@ func xaeBindParams(params XaeSymList, args []any, lenv XaeLenv, fnName any) XaeL
 	return xaeBindParamsLoop(params, args, lenv, fnName, 0)
 }
 
-// Identifies variadic builtins (+, *, list, vec, append, string-append, cat) exempt from the 1030-arg apply cap.
+// Splits call arguments at fixed-param count k, packing any trailing arguments into one final list
+// and raising a minimum-arity error when fewer than k arguments are supplied.
+func xaePackRestArgsLoop(args []any, k int64, i int64, acc []any, fnName any) []any {
+	if (i >= k) {
+		return xaeRevAppend(acc, []any{args})
+	} else if (args == nil) {
+		return xaeRaiseArityMin(fnName, k, i)
+	} else {
+		return xaePackRestArgsLoop(alTail(args), k, alWrap((i + 1)), alCons(alHead(args), acc), fnName)
+	}
+}
+
+// Packs trailing arguments of a variadic &rest call into the final positional slot after k fixed args.
+func xaePackRestArgs(args []any, k int64, fnName any) []any {
+	if (k == 0) {
+		return []any{args}
+	} else {
+		return xaePackRestArgsLoop(args, k, 0, nil, fnName)
+	}
+}
+
+// Identifies apply targets exempt from the 1030-argument cap: the variadic builtins (+, *, list, vec,
+// append, string-append, cat) and any &rest callee, whose arguments collapse into the single packed rest
+// slot before the call, exactly as the compiled front end packs them.
 func xaeLargeApplyBuiltinP(fn any) bool {
 	if ((!alTruthy(functionp(fn))) || alTruthy(xaeFuturep(fn))) {
 		return nil
@@ -3000,8 +3034,10 @@ func xaeLargeApplyBuiltinP(fn any) bool {
 				alEq(bn, alSym("append")) ||
 				alEq(bn, alSym("string-append")) ||
 				alEq(bn, alSym("cat")))
+		} else if alEq(alAt(desc, 0), alSym("xae-clo")) {
+			return (alVecGetOr(desc, 12, -1) >= 0)
 		} else {
-			panic("non-exhaustive")
+			return nil
 		}
 	}
 }
@@ -3267,12 +3303,13 @@ func xaeApplyTailD(fn any, argVals any, genv any, d int64) any {
 				}()
 				chkCtr := xaeGenvCtr(useGenv)
 				hasRt := (!((flags & 4) == 0))
-				callLenv := xaeBindParamsFast(params, argVals, clenv, cname)
+				effArgs := func() any { if ((flags & 16) == 0) { return argVals }; return xaePackRestArgs(argVals, alAt(desc, 12), cname) }()
+				callLenv := xaeBindParamsFast(params, effArgs, clenv, cname)
 				if (!((flags & 2) == 0)) {
 					if ((flags & 8) == 0) {
-						xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname)
+						xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname)
 					} else {
-						xaeCheckLamPtypes(params, ptypes, argVals, xaeGenvStructs(useGenv))
+						xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv))
 					}
 				}
 				if (((chkCtr == nil) || ((flags & 1) == 0)) && alTruthy(sameEnv)) {
@@ -4180,6 +4217,18 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any, allowVal any) any {
 				} else {
 					return xaeValidateTypeExprList(args, nil)
 				}
+			} else if alEqual(s, "pid") {
+				if (!(n == 1)) {
+					return xaeRaise("Type error: pid expects 1 type argument")
+				} else {
+					return xaeValidateTypeExprList(args, nil)
+				}
+			} else if alEqual(s, "or") {
+				if (n < 2) {
+					return xaeRaise("Type error: or expects at least 2 type arguments")
+				} else {
+					return xaeValidateUnionMembersShape(args)
+				}
 			} else if alEqual(s, "values") {
 				if (!alTruthy(allowVal)) {
 					return xaeRaise(alCat("Type error: (values ...) is only allowed as a return type, got ", xaeFormatSexp(texpr)))
@@ -4232,7 +4281,7 @@ func xaeValidateTypeExprBangs(texpr any) any {
 	return xaeValidateTypeExprBangsIn(texpr, true, nil)
 }
 
-// Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future).
+// Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future, pid, or).
 func xaeBuiltinTypeCtorP(s any) any {
 	return (alEqual(s, "vec") ||
 		alEqual(s, "pvec") ||
@@ -4245,7 +4294,9 @@ func xaeBuiltinTypeCtorP(s any) any {
 		alEqual(s, "struct") ||
 		alEqual(s, "?") ||
 		alEqual(s, "tuple") ||
-		alEqual(s, "future"))
+		alEqual(s, "future") ||
+		alEqual(s, "pid") ||
+		alEqual(s, "or"))
 }
 
 // Validates and lowercases generic type parameters for struct/data/type headers, rejecting reserved names, slashes, !-prefixes, and duplicates.
@@ -4531,6 +4582,39 @@ func xaeAliasCheckAll(names XaeStrList, done XaeStrSet, smap XaeSymMap) XaeStrSe
 	}
 }
 
+// Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
+// type argument (so a !unique member is rejected like any other nested uniqueness annotation).
+func xaeValidateUnionMembers(xs any, smap any, tpset any, effset any) any {
+	if (xs == nil) {
+		return true
+	} else if pairp(xs) {
+		if (alHead(xs) == nil) {
+			_ = true
+		} else {
+			xaeValidateTypeExpr(alHead(xs), smap, tpset, effset, true, nil)
+		}
+		return xaeValidateUnionMembers(alTail(xs), smap, tpset, effset)
+	} else {
+		return xaeRaise("Type error: malformed type argument list")
+	}
+}
+
+// Shape-only closed-union member check for the !-annotation pass, keeping the nullable `nil` member legal.
+func xaeValidateUnionMembersShape(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if pairp(xs) {
+		if (alHead(xs) == nil) {
+			_ = true
+		} else {
+			xaeValidateTypeExprBangsIn(alHead(xs), nil, nil)
+		}
+		return xaeValidateUnionMembersShape(alTail(xs))
+	} else {
+		return xaeRaise("Type error: malformed type argument list")
+	}
+}
+
 // Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters (forbidding nested (values ...)).
 func xaeValidateTypeList(xs any, smap any, tpset any, effset any, intarg any) any {
 	if (xs == nil) {
@@ -4620,6 +4704,18 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any,
 					return xaeRaise(alCat("Type error: ", s, " expects 2 type arguments"))
 				} else {
 					return xaeValidateTypeList(args, smap, tpset, effset, true)
+				}
+			} else if alEqual(s, "pid") {
+				if (!(n == 1)) {
+					return xaeRaise("Type error: pid expects 1 type argument")
+				} else {
+					return xaeValidateTypeExpr(alHead(args), smap, tpset, effset, true, nil)
+				}
+			} else if alEqual(s, "or") {
+				if (n < 2) {
+					return xaeRaise("Type error: or expects at least 2 type arguments")
+				} else {
+					return xaeValidateUnionMembers(args, smap, tpset, effset)
 				}
 			} else if alEqual(s, "values") {
 				if (!alTruthy(allowVal)) {
@@ -5202,6 +5298,10 @@ func xaeTypeExprP(expr any, smap any, tpset any) any {
 			return alAnd((n == 1), func() any { return xaeTypeExprP(alHead(args), smap, tpset) })
 		} else if (alEqual(s, "map") || alEqual(s, "pair")) {
 			return alAnd((n == 2), func() any { return xaeTypeExprListP(args, smap, tpset) })
+		} else if alEqual(s, "pid") {
+			return alAnd((n == 1), func() any { return xaeTypeExprP(alHead(args), smap, tpset) })
+		} else if alEqual(s, "or") {
+			return alAnd((n >= 2), func() any { return xaeTypeExprListP(args, smap, tpset) })
 		} else if (alEqual(s, "values") || alEqual(s, "tuple")) {
 			return alAnd((n >= 1), func() any { return xaeTypeExprListP(args, smap, tpset) })
 		} else if alEqual(s, "struct") {
@@ -5333,6 +5433,32 @@ func xaeRetPredHeadP(p0 any) any {
 	)
 }
 
+// True for a well-formed closed-union type expression, so a `-> (list (or i64 str))` annotation is never mistaken
+// for a `(T pred)` return refinement just because `or` also heads refinement predicates.
+func xaeOrTypeExprP(p0 any, smap any, tpset any) bool {
+	return alAnd(
+		pairp(p0),
+		func() any {
+			return alAnd(
+				symbolp(alHead(p0)),
+				func() any {
+					return alAnd(
+						(!(alHead(p0) == nil)),
+						func() any {
+							return alAnd(
+								alEqual(stringDowncase(alStr(alHead(p0))), "or"),
+								func() any {
+									return xaeTypeExprP(p0, smap, tpset)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
 func xaeSplitRetRefinement(rawret any, smap any, tpset any) any {
 	if (pairp(rawret) && (xaeProperListLenLoop(rawret, 0) == 2)) {
@@ -5387,7 +5513,8 @@ func xaeSplitRetRefinement(rawret any, smap any, tpset any) any {
 				alEqual(ts, "!map") ||
 				alEqual(ts, "pair") ||
 				alEqual(ts, "future")) {
-				if (alTruthy(hasRes) || alTruthy(xaeRetPredHeadP(p0))) {
+				if (alTruthy(hasRes) ||
+					(alTruthy(xaeRetPredHeadP(p0)) && (!(alTruthy(xaeOrTypeExprP(p0, smap, tpset)))))) {
 					return alCons(t0, p0)
 				} else {
 					return alCons(rawret, nil)
@@ -5535,6 +5662,73 @@ func xaeSplitContractsLoop(forms any, reqsRev any, ensRev any, decsRev any) any 
 	}
 }
 
+// Recognizes the &rest marker that introduces a function's rest parameter in a def/def-/lambda parameter list.
+func xaeRestMarkerP(x any) bool {
+	return (symbolp(x) && (!(x == nil)) && alEqual(stringDowncase(alStr(x)), "&rest"))
+}
+
+// Checks whether an alias-expanded type expression is a list type, the only annotation a typed &rest binder accepts.
+func xaeListTypeP(texpr any) bool {
+	if symbolp(texpr) {
+		return ((!(texpr == nil)) && alEqual(stringDowncase(alStr(texpr)), "list"))
+	} else if (pairp(texpr) && symbolp(alHead(texpr)) && (!(alHead(texpr) == nil))) {
+		return (alEqual(stringDowncase(alStr(alHead(texpr))), "list") &&
+			pairp(alTail(texpr)) &&
+			(alTail(alTail(texpr)) == nil))
+	} else {
+		return nil
+	}
+}
+
+// Validates a typed &rest binder's annotation: !unique is rejected outright and the expanded type must stay a list type,
+// so the collected rest arguments always keep their (list T) representation.
+func xaeValidateRestType(texpr any, nm any, who string, smap any, tpset any, effset any) any {
+	if alTruthy(xaeTypeHasTopBangP(texpr)) {
+		return xaeRaise(alCat("Type error: &rest parameter ", alStr(nm), " in ", who, " cannot be a !unique type"))
+	} else {
+		et := xaeValidateAndExpandType(texpr, smap, tpset, effset)
+		if alTruthy(xaeListTypeP(et)) {
+			return et
+		} else {
+			return xaeRaise(alCat("Type error: &rest parameter ", alStr(nm), " in ", who, " expects a list type"))
+		}
+	}
+}
+
+// Extracts the single binder that must close a parameter list after &rest, validating a typed
+// (xs (list T)) annotation plus, where the caller admits inline refinements as AOT does, a trailing
+// (xs (list T) pred) predicate; returns the binder name and that predicate (nil when unrefined).
+func xaeParseRestBinder(xs any, who string, smap any, tpset any, effset any, allowPred any) any {
+	if ((!pairp(xs)) || (!(alTail(xs) == nil))) {
+		return xaeRaise(alCat("Invalid &rest parameter in ", who, ": &rest expects exactly one trailing parameter"))
+	} else {
+		p := alHead(xs)
+		if (symbolp(p) && (!(p == nil)) && (!alTruthy(xaeRestMarkerP(p)))) {
+			return alValues(p, nil)
+		} else if (pairp(p) &&
+			symbolp(alHead(p)) &&
+			(!(alHead(p) == nil)) &&
+			pairp(alTail(p)) &&
+			(alTail(alTail(p)) == nil) &&
+			(!alTruthy(xaeRestMarkerP(alHead(p))))) {
+			xaeValidateRestType(alHead(alTail(p)), alHead(p), who, smap, tpset, effset)
+			return alValues(alHead(p), nil)
+		} else if (alTruthy(allowPred) &&
+			pairp(p) &&
+			symbolp(alHead(p)) &&
+			(!(alHead(p) == nil)) &&
+			pairp(alTail(p)) &&
+			pairp(alTail(alTail(p))) &&
+			(alTail(alTail(alTail(p))) == nil) &&
+			(!alTruthy(xaeRestMarkerP(alHead(p))))) {
+			xaeValidateRestType(alHead(alTail(p)), alHead(p), who, smap, tpset, effset)
+			return alValues(alHead(p), nth(2, p))
+		} else {
+			return xaeRaise(alCat("Invalid &rest parameter in ", who, ": expects symbol or (name (list T))", func() any { if alTruthy(allowPred) { return " or (name (list T) pred)" }; return "" }()))
+		}
+	}
+}
+
 // Strips type annotations from parameter or field declarations while validating and expanding types in scope.
 func xaeStripParamTypesLoop(xs any, who string, smap XaeSymMap, tpset XaeStrSet, acc XaeSymList) XaeSymList {
 	if (xs == nil) {
@@ -5560,17 +5754,42 @@ func xaeStripParamTypes(xs any, who string, smap XaeSymMap, tpset XaeStrSet) Xae
 }
 
 // Parses def parameters of shape x, (x T), or refined (x T pred), validating types/effects and collecting inline requires;
-// any other entry raises the compiler's xa-parse-typed-params-tp diagnostic (a dotted entry, its frontend-scan one).
-func xaeParseParamsWithReqsLoop(xs any, who any, smap any, tpset any, effset any, pacc any, racc any) any {
+// returns #(params reqs rest-idx) where rest-idx is the 0-based fixed-param count or -1 when non-variadic.
+func xaeParseParamsWithReqsLoop(xs any, who any, smap any, tpset any, effset any, pacc any, racc any, idx int64) any {
 	if (xs == nil) {
-		return alCons(reverse(pacc), reverse(racc))
+		return []any{reverse(pacc), reverse(racc), -1}
 	} else if pairp(xs) {
 		p := alHead(xs)
-		if symbolp(p) {
-			return xaeParseParamsWithReqsLoop(alTail(xs), who, smap, tpset, effset, alCons(p, pacc), racc)
+		if alTruthy(xaeRestMarkerP(p)) {
+			rnm, rpred := xaeParseRestBinder(alTail(xs), who, smap, tpset, effset, true)
+			return []any{
+				reverse(alCons(rnm, pacc)),
+				reverse(func() any { if (rpred == nil) { return racc }; return alCons(rpred, racc) }()),
+				idx,
+			}
+		} else if symbolp(p) {
+			return xaeParseParamsWithReqsLoop(
+				alTail(xs),
+				who,
+				smap,
+				tpset,
+				effset,
+				alCons(p, pacc),
+				racc,
+				alWrap((idx + 1)),
+			)
 		} else if (pairp(p) && symbolp(alHead(p)) && pairp(alTail(p)) && (alTail(alTail(p)) == nil)) {
 			xaeChkNotValuesType(xaeValidateAndExpandType(alHead(alTail(p)), smap, tpset, effset))
-			return xaeParseParamsWithReqsLoop(alTail(xs), who, smap, tpset, effset, alCons(alHead(p), pacc), racc)
+			return xaeParseParamsWithReqsLoop(
+				alTail(xs),
+				who,
+				smap,
+				tpset,
+				effset,
+				alCons(alHead(p), pacc),
+				racc,
+				alWrap((idx + 1)),
+			)
 		} else if (pairp(p) &&
 			symbolp(alHead(p)) &&
 			pairp(alTail(p)) &&
@@ -5585,6 +5804,7 @@ func xaeParseParamsWithReqsLoop(xs any, who any, smap any, tpset any, effset any
 				effset,
 				alCons(alHead(p), pacc),
 				alCons(nth(2, p), racc),
+				alWrap((idx + 1)),
 			)
 		} else if (pairp(p) && (!alTruthy(xaeProperListP(p)))) {
 			return xaeRaise("Malformed expression: improper argument list")
@@ -5596,13 +5816,23 @@ func xaeParseParamsWithReqsLoop(xs any, who any, smap any, tpset any, effset any
 	}
 }
 
-// Parses lambda/bind/mv-let binders (bare non-nil symbol or (var Type)), rejecting duplicates, malformed entries, and ! unique types.
-func xaeParseLambdaBindParamsLoop(xs any, who any, smap any, tpset any, effset any, seen any, acc any) any {
+// Parses lambda/bind/mv-let binders (bare non-nil symbol or (var Type)), rejecting duplicates, malformed entries, and ! unique types;
+// returns (params . rest-idx) where rest-idx is the fixed-param count before &rest or -1 when non-variadic.
+func xaeParseLambdaBindParamsLoop(xs any, who any, smap any, tpset any, effset any, seen any, acc any, idx int64) any {
 	if (xs == nil) {
-		return reverse(acc)
+		return alCons(reverse(acc), -1)
 	} else if pairp(xs) {
 		p := alHead(xs)
-		if (symbolp(p) && (!(p == nil))) {
+		if (alTruthy(xaeRestMarkerP(p)) && alEqual(who, "lambda")) {
+			rnm, _rpred := xaeParseRestBinder(alTail(xs), who, smap, tpset, effset, nil)
+			nm := rnm
+			key := stringDowncase(alStr(nm))
+			if alHas(seen, key) {
+				return xaeRaise(alCat("Duplicate parameter ", alStr(nm), " in ", who))
+			} else {
+				return alCons(reverse(alCons(nm, acc)), idx)
+			}
+		} else if (symbolp(p) && (!(p == nil))) {
 			key := stringDowncase(alStr(p))
 			if alHas(seen, key) {
 				return xaeRaise(alCat("Duplicate ", func() any { if alEqual(who, "lambda") { return "parameter " }; return "variable " }(), alStr(p), " in ", who))
@@ -5615,6 +5845,7 @@ func xaeParseLambdaBindParamsLoop(xs any, who any, smap any, tpset any, effset a
 					effset,
 					alPut(seen, key, true),
 					alCons(p, acc),
+					alWrap((idx + 1)),
 				)
 			}
 		} else if (pairp(p) &&
@@ -5636,6 +5867,7 @@ func xaeParseLambdaBindParamsLoop(xs any, who any, smap any, tpset any, effset a
 					effset,
 					alPut(seen, key, true),
 					alCons(nm, acc),
+					alWrap((idx + 1)),
 				)
 			}
 		} else {
@@ -5646,14 +5878,19 @@ func xaeParseLambdaBindParamsLoop(xs any, who any, smap any, tpset any, effset a
 	}
 }
 
-// Extracts validated bare binder symbol names from a lambda, bind, or mv-let parameter list.
-func xaeParseLambdaBindParams(xs any, who any, smap any, tpset any, effset any) any {
-	return xaeParseLambdaBindParamsLoop(xs, who, smap, tpset, effset, map[any]any{}, nil)
+// Extracts validated bare binder symbol names plus the &rest fixed-param count (-1 when non-variadic) from a lambda param list.
+func xaeParseLambdaParamsRest(xs any, who any, smap any, tpset any, effset any) any {
+	return xaeParseLambdaBindParamsLoop(xs, who, smap, tpset, effset, map[any]any{}, nil, 0)
 }
 
-// Extracts parameter names and any inline refinement predicates from a function parameter list.
+// Extracts validated bare binder symbol names from a lambda, bind, or mv-let parameter list.
+func xaeParseLambdaBindParams(xs any, who any, smap any, tpset any, effset any) any {
+	return alHead(xaeParseLambdaParamsRest(xs, who, smap, tpset, effset))
+}
+
+// Extracts parameter names, inline refinement predicates, and &rest fixed-param count from a function parameter list.
 func xaeParseParamsWithReqs(xs any, who any, smap any, tpset any, effset any) any {
-	return xaeParseParamsWithReqsLoop(xs, who, smap, tpset, effset, nil, nil)
+	return xaeParseParamsWithReqsLoop(xs, who, smap, tpset, effset, nil, nil, 0)
 }
 
 // Runtime type descriptors (mirror of the compiler's normalised types):
@@ -5709,6 +5946,116 @@ func xaeStrPfxP(s any, pfx string) bool {
 	return (stringp(s) && (alLen(s) >= alLen(pfx)) && alEqual(alSub(s, 0, alLen(pfx)), pfx))
 }
 
+// Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
+func xaeOptInnerPt(pt string) any {
+	inS := alSub(pt, 4, alLen(pt))
+	if alEqual(inS, "i64") {
+		return 1
+	} else if ((alLen(inS) > 7) && alEqual(alSub(inS, 0, 7), "struct:")) {
+		return xaeStructPt(alSub(inS, 7, alLen(inS)))
+	} else {
+		return inS
+	}
+}
+
+// Recognizes a closed-union (or m ...) runtime descriptor, distinct from (name . __dtype:name) struct pairs.
+func xaeOrPtP(pt any) bool {
+	return (pairp(pt) && alEq(alHead(pt), alSym("or")) && pairp(alTail(pt)))
+}
+
+// Recognizes a nullable closed-union (opt or m ...) runtime descriptor.
+func xaeOptPtP(pt any) bool {
+	return (pairp(pt) && alEq(alHead(pt), alSym("opt")) && pairp(alTail(pt)))
+}
+
+// Recognizes either union descriptor flavour so diagnostics can print a readable expected type.
+func xaeUnionPtP(pt any) bool {
+	return alOr(xaeOrPtP(pt), func() any { return xaeOptPtP(pt) })
+}
+
+// Tests membership of a normalized descriptor in a member list by value equality (union deduplication).
+func xaePtMemberP(pt any, xs any) bool {
+	return alAnd(
+		pairp(xs),
+		func() any {
+			return alOr(alEqual(pt, alHead(xs)), func() any { return xaePtMemberP(pt, alTail(xs)) })
+		},
+	)
+}
+
+// Deduplicates union member descriptors while preserving their declaration order.
+func xaePtDedup(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaePtDedup(
+			alTail(xs),
+			func() any { if alTruthy(xaePtMemberP(alHead(xs), acc)) { return acc }; return alCons(alHead(xs), acc) }(),
+		)
+	}
+}
+
+// Detects a union member that imposes no runtime check, which makes the whole union unchecked.
+func xaePtsAnyTrivialP(pts any) bool {
+	return alAnd(
+		pairp(pts),
+		func() any {
+			return alOr(xaePtTrivialP(alHead(pts)), func() any { return xaePtsAnyTrivialP(alTail(pts)) })
+		},
+	)
+}
+
+// Normalizes a (? T) inner descriptor into the union member list, reporting the hoisted nullability separately.
+func xaeUnionAddMember(nt any, opt any, acc any) any {
+	if alTruthy(xaeOrPtP(nt)) {
+		return alCons(opt, xaeRevAppend(alTail(nt), acc))
+	} else if alTruthy(xaeOptPtP(nt)) {
+		return alCons(true, xaeRevAppend(alTail(alTail(nt)), acc))
+	} else if (stringp(nt) && alTruthy(xaeStrPfxP(nt, "opt:"))) {
+		return alCons(true, alCons(xaeOptInnerPt(nt), acc))
+	} else {
+		return alCons(opt, alCons(nt, acc))
+	}
+}
+
+// Normalizes every closed-union member, flattening nested unions and hoisting nil/(? T) members into one optional flag.
+func xaeNormUnionMembers(ms any, tpset any, smap any, opt any, acc any) any {
+	if (ms == nil) {
+		return alCons(opt, reverse(acc))
+	} else {
+		m := alHead(ms)
+		if ((m == nil) || (symbolp(m) && alEqual(stringDowncase(alStr(m)), "nil"))) {
+			return xaeNormUnionMembers(alTail(ms), tpset, smap, true, acc)
+		} else {
+			pr := xaeUnionAddMember(xaeNormType(m, tpset, smap), opt, acc)
+			return xaeNormUnionMembers(alTail(ms), tpset, smap, alHead(pr), alTail(pr))
+		}
+	}
+}
+
+// Builds the runtime descriptor of a closed union: an unchecked 0 when any member is unchecked, the bare member when
+// one survives deduplication, and an (or ...) / nullable (opt or ...) descriptor otherwise.
+func xaeNormUnionType(ms any, tpset any, smap any) any {
+	pr := xaeNormUnionMembers(ms, tpset, smap, nil, nil)
+	opt := alHead(pr)
+	mems := xaePtDedup(alTail(pr), nil)
+	if (mems == nil) {
+		return 0
+	} else if alTruthy(xaePtsAnyTrivialP(mems)) {
+		return 0
+	} else if (alTail(mems) == nil) {
+		if alTruthy(opt) {
+			return xaeNormOptType(alHead(mems))
+		} else {
+			return alHead(mems)
+		}
+	} else if alTruthy(opt) {
+		return alCons(alSym("opt"), alCons(alSym("or"), mems))
+	} else {
+		return alCons(alSym("or"), mems)
+	}
+}
+
 // Normalizes the inner runtime descriptor of an optional (? T) type, collapsing nested optionals and preserving nil-compatible types.
 func xaeNormOptType(inner any) any {
 	if (alEqual(inner, 0) || alEqual(inner, "bool") || alEqual(inner, "list")) {
@@ -5719,6 +6066,10 @@ func xaeNormOptType(inner any) any {
 		return inner
 	} else if stringp(inner) {
 		return alCat("opt:", inner)
+	} else if alTruthy(xaeOrPtP(inner)) {
+		return alCons(alSym("opt"), inner)
+	} else if alTruthy(xaeOptPtP(inner)) {
+		return inner
 	} else if pairp(inner) {
 		return alCat("opt:struct:", alStr(alHead(inner)))
 	} else {
@@ -5749,6 +6100,10 @@ func xaeNormType(typ0 any, tpset any, smap any) any {
 			alEqual(hs, "pair") ||
 			alEqual(hs, "future")) {
 			return hs
+		} else if alEqual(hs, "pid") {
+			return "pid"
+		} else if alEqual(hs, "or") {
+			return xaeNormUnionType(alTail(typ), tpset, smap)
 		} else if (alEqual(hs, "fn") || alEqual(hs, "function")) {
 			return "fn"
 		} else if alEqual(hs, "values") {
@@ -5893,6 +6248,56 @@ func xaeRawStructFieldsOkP(v []any, i int64, nf int64, rkind AlSym) bool {
 	}
 }
 
+// Succeeds when a value satisfies at least one member of a closed union, mirroring the compiled union guard.
+func xaeUnionOkP(ms any, v any, smap any) bool {
+	return alAnd(
+		pairp(ms),
+		func() any {
+			return alOr(xaeTypeOkP(alHead(ms), v, smap), func() any { return xaeUnionOkP(alTail(ms), v, smap) })
+		},
+	)
+}
+
+// Joins union member names with " | " so a failed union guard can name every accepted alternative.
+func xaeUnionName(ms any, acc string) string {
+	if (ms == nil) {
+		return acc
+	} else {
+		return xaeUnionName(
+			alTail(ms),
+			func() any { if alEqual(acc, "") { return xaeTypeExpectedName(alHead(ms)) }; return alCat(acc, " | ", xaeTypeExpectedName(alHead(ms))) }(),
+		)
+	}
+}
+
+// Renders a normalized runtime descriptor as the readable type name used in union type-error diagnostics
+// ("i64 | str", "(? (i64 | str))"), falling back to the descriptor's own spelling for atomic types.
+func xaeTypeExpectedName(pt any) string {
+	if (pt == nil) {
+		return "any"
+	} else if alEqual(pt, 0) {
+		return "any"
+	} else if alEqual(pt, 1) {
+		return "i64"
+	} else if alEqual(pt, "i64raw") {
+		return "i64"
+	} else if alTruthy(xaeOrPtP(pt)) {
+		return xaeUnionName(alTail(pt), "")
+	} else if alTruthy(xaeOptPtP(pt)) {
+		return alCat("(? (", xaeTypeExpectedName(alTail(pt)), "))")
+	} else if pairp(pt) {
+		return alStr(alHead(pt))
+	} else if alTruthy(xaeStrPfxP(pt, "opt:")) {
+		return alCat("(? ", xaeTypeExpectedName(xaeOptInnerPt(pt)), ")")
+	} else if alTruthy(xaeStrPfxP(pt, "tup:")) {
+		return alCat("(tuple ", alSub(pt, 4, alLen(pt)), ")")
+	} else if stringp(pt) {
+		return pt
+	} else {
+		return "any"
+	}
+}
+
 // Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks.
 func xaeTypeOkP(pt any, v any, smap any) any {
 	if alEqual(pt, 0) {
@@ -5901,6 +6306,10 @@ func xaeTypeOkP(pt any, v any, smap any) any {
 		return true
 	} else if alEqual(pt, 1) {
 		return alAnd(numberp(v), func() any { return xaeFix61p(v) })
+	} else if alTruthy(xaeOrPtP(pt)) {
+		return xaeUnionOkP(alTail(pt), v, smap)
+	} else if alTruthy(xaeOptPtP(pt)) {
+		return alOr((v == nil), func() any { return xaeTypeOkP(alTail(pt), v, smap) })
 	} else if pairp(pt) {
 		st := alGet(smap, alHead(pt))
 		if ((!(st == nil)) && symbolp(alHead(st))) {
@@ -6052,6 +6461,8 @@ func xaeCheckPtypes(pts any, vals any, smap any, cname any) any {
 		} else {
 			return xaeRaise(alCat("Type error: expected i64, got ", xaeTypeName(alHead(vals))))
 		}
+	} else if alTruthy(xaeUnionPtP(alHead(pts))) {
+		return xaeRaise(alCat("Type error: expected ", xaeTypeExpectedName(alHead(pts)), ", got ", xaeTypeName(alHead(vals))))
 	} else {
 		return xaeRaise("Runtime type error")
 	}
@@ -6139,6 +6550,8 @@ func xaeCheckRets(pend any, v any, smap any, cname any) any {
 				} else {
 					return xaeRaise(alCat("Type error: expected i64, got ", xaeTypeName(sv)))
 				}
+			} else if alTruthy(xaeUnionPtP(pt)) {
+				return xaeRaise(alCat("Type error: expected ", xaeTypeExpectedName(pt), ", got ", xaeTypeName(sv)))
 			} else {
 				return xaeRaise("Runtime type error")
 			}
@@ -6191,12 +6604,32 @@ func xaeEvalSeqRt(body any, lenv any, cgenv any, rt any, cname any) any {
 	return xaeEvalSeqRtD(body, lenv, cgenv, rt, cname, xaeGenvDepth(cgenv))
 }
 
-// Extracts normalized runtime type descriptors for each parameter in a function signature.
-func xaeParamsPtypes(xs any, tpset any, smap any) any {
-	if pairp(xs) {
-		return alCons(func() any { if (pairp(alHead(xs)) && pairp(alTail(alHead(xs)))) { return xaeNormType(alHead(alTail(alHead(xs))), tpset, smap) }; return 0 }(), xaeParamsPtypes(alTail(xs), tpset, smap))
+// Normalizes a `&rest` binder's annotation to the packed-list runtime descriptor: `0` when unannotated and
+// gradual, else `"list"`. Elements are not checked one by one: a non-rest `(list T)` parameter is guarded
+// the same way in both engines, so checking rest elements here would make `alien-eval` reject gradual
+// programs that compile and run. The annotation is still expanded so an invalid one is rejected.
+func xaeNormRestPtype(rp any, tpset any, smap any) any {
+	if (pairp(rp) && pairp(alTail(rp))) {
+		_et := xaeExpandType(alHead(alTail(rp)), smap, tpset, map[any]any{}, map[any]any{})
+		return "list"
 	} else {
+		return 0
+	}
+}
+
+// Extracts normalized runtime type descriptors for each parameter in a function signature, mapping a &rest binder's
+// annotation onto the packed-list slot so descriptors stay aligned with the parsed binder names.
+func xaeParamsPtypes(xs any, tpset any, smap any) any {
+	if (!pairp(xs)) {
 		return nil
+	} else if alTruthy(xaeRestMarkerP(alHead(xs))) {
+		if pairp(alTail(xs)) {
+			return []any{xaeNormRestPtype(alHead(alTail(xs)), tpset, smap)}
+		} else {
+			return nil
+		}
+	} else {
+		return alCons(func() any { if (pairp(alHead(xs)) && pairp(alTail(alHead(xs)))) { return xaeNormType(alHead(alTail(alHead(xs))), tpset, smap) }; return 0 }(), xaeParamsPtypes(alTail(xs), tpset, smap))
 	}
 }
 
@@ -7615,7 +8048,9 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			tsent := xaeLenvFind(alSym("__xa_tscope"), lenv)
 			tpset := func() any { if (tsent == nil) { return map[any]any{} }; return alHead(alTail(tsent)) }()
 			effset := func() any { if (tsent == nil) { return map[any]any{} }; return alTail(alTail(tsent)) }()
-			params := xaeParseLambdaBindParams(alHead(args), "lambda", smap, tpset, effset)
+			pinfo := xaeParseLambdaParamsRest(alHead(args), "lambda", smap, tpset, effset)
+			params := alHead(pinfo)
+			restIdx := alTail(pinfo)
 			after := alTail(args)
 			hasRet := (pairp(after) && symbolp(alHead(after)) && alEqual(stringDowncase(alStr(alHead(after))), "->"))
 			rawret := func() any { if alTruthy(hasRet) { return func() any { if (pairp(alTail(after)) && pairp(alTail(alTail(after)))) { return alHead(alTail(after)) }; return xaeRaise("lambda -> requires return type and body") }() }; return nil }()
@@ -7624,7 +8059,7 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			body := func() any { if alTruthy(hasRet) { return alTail(alTail(after)) }; return after }()
 			ptypes := xaeOptPts(xaeParamsPtypes(alHead(args), tpset, smap))
 			rt := func() any { if alTruthy(hasRet) { return xaeLamRetMarker(rawret, tpset, smap) }; return nil }()
-			return alValues(xaeMakeLamClo(params, body, lenv, genv, ptypes, rt), genv)
+			return alValues(xaeMakeLamClo(params, body, lenv, genv, ptypes, rt, restIdx), genv)
 		}
 	case alSym("let*"):
 		if ((!pairp(args)) || (!pairp(alTail(args)))) {
@@ -7689,8 +8124,9 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
 			effset := alAt(hinfo, 4)
 			pinfo := xaeParseParamsWithReqs(alHead(alTail(args)), "defun", smap, tpset, effset)
-			params := alHead(pinfo)
-			preqs := alTail(pinfo)
+			params := alAt(pinfo, 0)
+			preqs := alAt(pinfo, 1)
+			restIdx := alAt(pinfo, 2)
 			after := alTail(alTail(args))
 			hasRet := (pairp(after) && symbolp(alHead(after)) && alEqual(stringDowncase(alStr(alHead(after))), "->"))
 			rawret := func() any { if alTruthy(hasRet) { return func() any { if (pairp(alTail(after)) && pairp(alTail(alTail(after)))) { return alHead(alTail(after)) }; return xaeRaise("defun -> requires return type and body") }() }; return nil }()
@@ -7710,7 +8146,7 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			_echk := xaeValidateExprsTypes(ens, smap, tpset, effset)
 			_dchk := xaeValidateExprsTypes(decs, smap, tpset, effset)
 			clenv := func() any { if ((!(alLen(tpset) == 0)) || (!(alLen(effset) == 0))) { return alCons(alCons(alSym("__xa_tscope"), alCons(tpset, effset)), lenv) }; return lenv }()
-			clo := xaeMakeCloT(
+			clo := xaeMakeCloTr(
 				params,
 				body,
 				clenv,
@@ -7721,6 +8157,7 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 				decs,
 				xaeOptPts(xaeParamsPtypes(alHead(alTail(args)), tpset, smap)),
 				func() any { if alTruthy(hasRet) { return xaeRetMarker(alHead(rpair), tpset, smap) }; return nil }(),
+				restIdx,
 			)
 			ng := xaeEnvDefineGlobal(fname, clo, genv)
 			return alValues(fname, ng)
@@ -11185,8 +11622,19 @@ func xaeModRwMatchCls(cls any, isrecv any, lex any, env any, acc any) any {
 // Extends lexical scope with function parameter names and rewrites parameter type/refinement expressions (a bare-symbol
 // or dotted parameter list adds no names and keeps its tail, so the post-expansion validation rejects it like the compiler).
 func xaeModRwParams(ps any, lex any, env any) any {
-	nlex := func() any { if alTruthy(xaeProperListP(ps)) { return xaeModAddSymsLex(ps, lex) }; return lex }()
+	nlex := func() any { if alTruthy(xaeProperListP(ps)) { return xaeModAddSymsLex(xaeModParamsBinders(ps, nil), lex) }; return lex }()
 	return alCons(xaeModRwParamsLoop(ps, nlex, env, nil), nlex)
+}
+
+// Drops the &rest marker from a parameter list so only real binders (the typed rest binder included) shadow module names.
+func xaeModParamsBinders(ps []any, acc []any) []any {
+	if (!pairp(ps)) {
+		return reverse(acc)
+	} else if alTruthy(xaeRestMarkerP(alHead(ps))) {
+		return xaeModParamsBinders(alTail(ps), acc)
+	} else {
+		return xaeModParamsBinders(alTail(ps), alCons(alHead(ps), acc))
+	}
 }
 
 // Rewrites parameter type annotations and optional refinement predicates for each parameter entry, keeping a
@@ -25547,11 +25995,373 @@ func xaeParityT7Types() any {
 																																																																																																																																																																																			xaeMakeEnv(),
 																																																																																																																																																																																		),
 																																																																																																																																																																																		func() any {
-																																																																																																																																																																																			return xaeAssertRun(
-																																																																																																																																																																																				"w8-rev4-equal-depth-512-boundary",
-																																																																																																																																																																																				"(def mk-car (n acc) (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))\n       (def mk-vec (n acc) (if (= n 0) acc (mk-vec (- n 1) (vec acc))))\n       (def eq-car (n) (at (xa-try (lambda () (equal (mk-car n 1) (mk-car n 1)))) 0))\n       (def eq-vec (n) (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))\n       (list (eq-car 511) (eq-car 512) (eq-car 513)\n             (eq-vec 511) (eq-vec 512) (eq-vec 513))",
-																																																																																																																																																																																				[]any{alSym("ok"), alSym("ok"), alSym("err"), alSym("ok"), alSym("ok"), alSym("err")},
-																																																																																																																																																																																				xaeMakeEnv(),
+																																																																																																																																																																																			return alAnd(
+																																																																																																																																																																																				xaeAssertRun(
+																																																																																																																																																																																					"w8-rev4-equal-depth-512-boundary",
+																																																																																																																																																																																					"(def mk-car (n acc) (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))\n       (def mk-vec (n acc) (if (= n 0) acc (mk-vec (- n 1) (vec acc))))\n       (def eq-car (n) (at (xa-try (lambda () (equal (mk-car n 1) (mk-car n 1)))) 0))\n       (def eq-vec (n) (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))\n       (list (eq-car 511) (eq-car 512) (eq-car 513)\n             (eq-vec 511) (eq-vec 512) (eq-vec 513))",
+																																																																																																																																																																																					[]any{alSym("ok"), alSym("ok"), alSym("err"), alSym("ok"), alSym("ok"), alSym("err")},
+																																																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																																																				),
+																																																																																																																																																																																				func() any {
+																																																																																																																																																																																					return alAnd(
+																																																																																																																																																																																						xaeAssertRun(
+																																																																																																																																																																																							"t9a-types",
+																																																																																																																																																																																							"(struct RawPt (x i64) (y i64))\n       (type U (or i64 str))\n       (type OptU (? U))\n       (def pick ((x (or i64 str))) -> (or i64 str) x)\n       (def pick-opt ((x (? (or i64 str)))) -> (? (or i64 str)) x)\n       (def pick-nil ((x (or i64 nil))) -> (or nil i64) x)\n       (def pick-alias ((x U)) -> OptU x)\n       (def pick-dup ((x (or i64 i64))) -> i64 x)\n       (def pick-any ((x (or i64 any))) -> bool t)\n       (def shape ((x (or RawPt (tuple i64 str)))) -> bool t)\n       (def pid-arg ((p (pid i64))) -> bool (pidp p))\n       (def rest-def ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n       (def rest-bare ((a i64) &rest xs) -> i64 (+ a (len xs)))\n       (def rest-alias ((a i64) &rest (xs (list U))) -> i64 (+ a (len xs)))\n       (defmacro mk-rest-lam ()\n         `(lambda ((a i64) &rest (ys (list i64))) -> i64 (+ a (len ys))))\n       (module TM\n         (export pick-m rest-m)\n         (def pick-m ((x (or i64 str))) -> (or i64 str) x)\n         (def rest-m ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs))))\n       (import TM :as tm)\n       (let ((lam-rest (mk-rest-lam))\n             (lam-union (lambda ((x (or i64 str))) -> (or i64 str) x)))\n         (list (pick 7) (pick \"s\")\n               (pick-opt nil) (pick-opt 3) (pick-opt \"t\")\n               (pick-nil nil) (pick-nil 5)\n               (pick-alias 9) (pick-dup 4) (pick-any \"anything\")\n               (shape (make-rawpt 1 2)) (shape (vec 3 \"s\"))\n               (pid-arg (self))\n               (rest-def 1 2 3) (rest-bare 1 2 3 4) (rest-alias 2 1)\n               (lam-rest 10 1 2) (lam-union \"u\")\n               (tm/pick-m 4) (tm/rest-m 1 9)))",
+																																																																																																																																																																																							[]any{7, "s", nil, 3, "t", nil, 5, 9, 4, true, true, true, true, 3, 4, 3, 12, "u", 4, 2},
+																																																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																																																						),
+																																																																																																																																																																																						func() any {
+																																																																																																																																																																																							return alAnd(
+																																																																																																																																																																																								xaeAssertRun(
+																																																																																																																																																																																									"t9a-union-in-ret-type-not-refinement",
+																																																																																																																																																																																									"(def f ((xs (list i64))) -> (list (or i64 str)) xs)\n       (def g ((x i64)) -> (pid (tuple i64 str)) (self))\n       (list (len (f '(1 2))) (pidp (g 1)))",
+																																																																																																																																																																																									[]any{2, true},
+																																																																																																																																																																																									xaeMakeEnvCt(),
+																																																																																																																																																																																								),
+																																																																																																																																																																																								func() any {
+																																																																																																																																																																																									return alAnd(
+																																																																																																																																																																																										xaeAssertErrMsg(
+																																																																																																																																																																																											"t9a-union-param-guard",
+																																																																																																																																																																																											"(def f ((x (or i64 str))) -> (or i64 str) x) (f 'sym)",
+																																																																																																																																																																																											"Type error: expected i64 | str, got symbol",
+																																																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																																																										),
+																																																																																																																																																																																										func() any {
+																																																																																																																																																																																											return alAnd(
+																																																																																																																																																																																												xaeAssertErrMsg(
+																																																																																																																																																																																													"t9a-union-ret-guard",
+																																																																																																																																																																																													"(def f (x) -> (or i64 str) x) (f 1.5)",
+																																																																																																																																																																																													"Type error: expected i64 | str, got f64",
+																																																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																																																												),
+																																																																																																																																																																																												func() any {
+																																																																																																																																																																																													return alAnd(
+																																																																																																																																																																																														xaeAssertErrMsg(
+																																																																																																																																																																																															"t9a-opt-union-param-guard",
+																																																																																																																																																																																															"(def f ((x (? (or i64 str)))) -> (? (or i64 str)) x) (f 1.5)",
+																																																																																																																																																																																															"Type error: expected (? (i64 | str)), got f64",
+																																																																																																																																																																																															xaeMakeEnv(),
+																																																																																																																																																																																														),
+																																																																																																																																																																																														func() any {
+																																																																																																																																																																																															return alAnd(
+																																																																																																																																																																																																xaeAssertErrMsg(
+																																																																																																																																																																																																	"t9a-union-struct-tuple-forged-rejected",
+																																																																																																																																																																																																	"(struct RawPt (x i64) (y i64))\n       (def f ((x (or RawPt (tuple i64 str)))) -> bool t)\n       (f (vec '__struct_rawpt 1 2))",
+																																																																																																																																																																																																	"Type error: expected rawpt | (tuple 2), got vec",
+																																																																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																																																																),
+																																																																																																																																																																																																func() any {
+																																																																																																																																																																																																	return alAnd(
+																																																																																																																																																																																																		xaeAssertErr(
+																																																																																																																																																																																																			"t9a-union-struct-tuple-wrong-len-rejected",
+																																																																																																																																																																																																			"(struct RawPt (x i64) (y i64))\n       (def f ((x (or RawPt (tuple i64 str)))) -> bool t)\n       (f (vec 1 2 3))",
+																																																																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																																																																		),
+																																																																																																																																																																																																		func() any {
+																																																																																																																																																																																																			return alAnd(
+																																																																																																																																																																																																				xaeAssertErrMsg(
+																																																																																																																																																																																																					"t9a-union-arity-rejected",
+																																																																																																																																																																																																					"(def f ((x (or i64))) x) 1",
+																																																																																																																																																																																																					"Type error: or expects at least 2 type arguments",
+																																																																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																																																																				),
+																																																																																																																																																																																																				func() any {
+																																																																																																																																																																																																					return alAnd(
+																																																																																																																																																																																																						xaeAssertErrMsg(
+																																																																																																																																																																																																							"t9a-union-unique-member-rejected",
+																																																																																																																																																																																																							"(def f ((x (or i64 !vec))) x) 1",
+																																																																																																																																																																																																							"Type error:",
+																																																																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																																																																						),
+																																																																																																																																																																																																						func() any {
+																																																																																																																																																																																																							return alAnd(
+																																																																																																																																																																																																								xaeAssertErrMsg(
+																																																																																																																																																																																																									"t9a-union-unknown-member-rejected",
+																																																																																																																																																																																																									"(def f ((x (or i64 UnknownT))) x) 1",
+																																																																																																																																																																																																									"Type error: unknown type unknownt",
+																																																																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																																																																								),
+																																																																																																																																																																																																								func() any {
+																																																																																																																																																																																																									return alAnd(
+																																																																																																																																																																																																										xaeAssertErrMsg(
+																																																																																																																																																																																																											"t9a-pid-guard",
+																																																																																																																																																																																																											"(def f ((p (pid i64))) -> bool t) (f 42)",
+																																																																																																																																																																																																											"Runtime type error",
+																																																																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																																																																										),
+																																																																																																																																																																																																										func() any {
+																																																																																																																																																																																																											return alAnd(
+																																																																																																																																																																																																												xaeAssertErrMsg(
+																																																																																																																																																																																																													"t9a-pid-arity0-rejected",
+																																																																																																																																																																																																													"(def f ((x (pid))) x) 1",
+																																																																																																																																																																																																													"Type error: pid expects 1 type argument",
+																																																																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																																																																												),
+																																																																																																																																																																																																												func() any {
+																																																																																																																																																																																																													return alAnd(
+																																																																																																																																																																																																														xaeAssertErrMsg(
+																																																																																																																																																																																																															"t9a-pid-arity2-rejected",
+																																																																																																																																																																																																															"(def f ((x (pid i64 str))) x) 1",
+																																																																																																																																																																																																															"Type error: pid expects 1 type argument",
+																																																																																																																																																																																																															xaeMakeEnv(),
+																																																																																																																																																																																																														),
+																																																																																																																																																																																																														func() any {
+																																																																																																																																																																																																															return alAnd(
+																																																																																																																																																																																																																xaeAssertErrMsg(
+																																																																																																																																																																																																																	"t9a-pid-unique-arg-rejected",
+																																																																																																																																																																																																																	"(def f ((x (pid !vec))) x) 1",
+																																																																																																																																																																																																																	"Type error:",
+																																																																																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																																																																																),
+																																																																																																																																																																																																																func() any {
+																																																																																																																																																																																																																	return alAnd(
+																																																																																																																																																																																																																		xaeAssertErrMsg(
+																																																																																																																																																																																																																			"t9a-rest-non-list-rejected",
+																																																																																																																																																																																																																			"(def f ((a i64) &rest (xs i64)) a) 1",
+																																																																																																																																																																																																																			"Type error: &rest parameter xs in defun expects a list type",
+																																																																																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																																																																																		),
+																																																																																																																																																																																																																		func() any {
+																																																																																																																																																																																																																			return alAnd(
+																																																																																																																																																																																																																				xaeAssertErrMsg(
+																																																																																																																																																																																																																					"t9a-rest-vec-rejected",
+																																																																																																																																																																																																																					"(def f (&rest (xs (vec i64))) xs) 1",
+																																																																																																																																																																																																																					"Type error: &rest parameter xs in defun expects a list type",
+																																																																																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																																																																																				),
+																																																																																																																																																																																																																				func() any {
+																																																																																																																																																																																																																					return alAnd(
+																																																																																																																																																																																																																						xaeAssertErrMsg(
+																																																																																																																																																																																																																							"t9a-rest-unique-rejected",
+																																																																																																																																																																																																																							"(def f (&rest (xs !vec)) xs) 1",
+																																																																																																																																																																																																																							"Type error: &rest parameter xs in defun cannot be a !unique type",
+																																																																																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																																																																																						),
+																																																																																																																																																																																																																						func() any {
+																																																																																																																																																																																																																							return alAnd(
+																																																																																																																																																																																																																								xaeAssertErrMsg(
+																																																																																																																																																																																																																									"t9a-rest-unique-alias-rejected",
+																																																																																																																																																																																																																									"(type UV (!vec i64)) (def f (&rest (xs UV)) xs) 1",
+																																																																																																																																																																																																																									"Type error: &rest parameter xs in defun expects a list type",
+																																																																																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																																																																																								),
+																																																																																																																																																																																																																								func() any {
+																																																																																																																																																																																																																									return alAnd(
+																																																																																																																																																																																																																										xaeAssertErrMsg(
+																																																																																																																																																																																																																											"t9a-rest-trailing-param-rejected",
+																																																																																																																																																																																																																											"(def f ((a i64) &rest xs y) a) 1",
+																																																																																																																																																																																																																											"Invalid &rest parameter in defun",
+																																																																																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																																																																																										),
+																																																																																																																																																																																																																										func() any {
+																																																																																																																																																																																																																											return alAnd(
+																																																																																																																																																																																																																												xaeAssertErrMsg(
+																																																																																																																																																																																																																													"t9a-rest-missing-binder-rejected",
+																																																																																																																																																																																																																													"(def f ((a i64) &rest) a) 1",
+																																																																																																																																																																																																																													"Invalid &rest parameter in defun",
+																																																																																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																																																																																												),
+																																																																																																																																																																																																																												func() any {
+																																																																																																																																																																																																																													return alAnd(
+																																																																																																																																																																																																																														xaeAssertRun(
+																																																																																																																																																																																																																															"t9a-rest-inline-refinement",
+																																																																																																																																																																																																																															"(def sum-rest ((a i64) &rest (xs (list i64) (>= (len xs) 0))) -> i64 (+ a (len xs)))\n       (list (sum-rest 1) (sum-rest 1 2 3))",
+																																																																																																																																																																																																																															[]any{1, 3},
+																																																																																																																																																																																																																															xaeMakeEnv(),
+																																																																																																																																																																																																																														),
+																																																																																																																																																																																																																														func() any {
+																																																																																																																																																																																																																															return alAnd(
+																																																																																																																																																																																																																																xaeAssertRun(
+																																																																																																																																																																																																																																	"t9a-rest-inline-refinement-contract-ok",
+																																																																																																																																																																																																																																	"(def need1 ((a i64) &rest (xs (list i64) (>= (len xs) 1))) -> i64 (+ a (len xs)))\n       (list (need1 1 2))",
+																																																																																																																																																																																																																																	[]any{2},
+																																																																																																																																																																																																																																	xaeMakeEnvCt(),
+																																																																																																																																																																																																																																),
+																																																																																																																																																																																																																																func() any {
+																																																																																																																																																																																																																																	return alAnd(
+																																																																																																																																																																																																																																		xaeAssertErrMsg(
+																																																																																																																																																																																																																																			"t9a-rest-inline-refinement-contract-violation",
+																																																																																																																																																																																																																																			"(def need1 ((a i64) &rest (xs (list i64) (>= (len xs) 1))) -> i64 (+ a (len xs)))\n       (need1 1)",
+																																																																																																																																																																																																																																			"Contract violation (requires) in need1",
+																																																																																																																																																																																																																																			xaeMakeEnvCt(),
+																																																																																																																																																																																																																																		),
+																																																																																																																																																																																																																																		func() any {
+																																																																																																																																																																																																																																			return alAnd(
+																																																																																																																																																																																																																																				xaeAssertErrMsg(
+																																																																																																																																																																																																																																					"t9a-rest-refined-non-list-rejected",
+																																																																																																																																																																																																																																					"(def f ((a i64) &rest (xs i64 (>= (len xs) 0))) a) 1",
+																																																																																																																																																																																																																																					"Type error: &rest parameter xs in defun expects a list type",
+																																																																																																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																																																																																																				),
+																																																																																																																																																																																																																																				func() any {
+																																																																																																																																																																																																																																					return alAnd(
+																																																																																																																																																																																																																																						xaeAssertErrMsg(
+																																																																																																																																																																																																																																							"t9a-rest-four-element-binder-rejected",
+																																																																																																																																																																																																																																							"(def f ((a i64) &rest (xs (list i64) (>= (len xs) 0) extra)) a) 1",
+																																																																																																																																																																																																																																							"Invalid &rest parameter in defun",
+																																																																																																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																																																																																																						),
+																																																																																																																																																																																																																																						func() any {
+																																																																																																																																																																																																																																							return alAnd(
+																																																																																																																																																																																																																																								xaeAssertErrMsg(
+																																																																																																																																																																																																																																									"t9a-lam-rest-refinement-rejected",
+																																																																																																																																																																																																																																									"(lambda ((a i64) &rest (xs (list i64) (>= (len xs) 0))) a)",
+																																																																																																																																																																																																																																									"Malformed argument list",
+																																																																																																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																																																																																																								),
+																																																																																																																																																																																																																																								func() any {
+																																																																																																																																																																																																																																									return alAnd(
+																																																																																																																																																																																																																																										xaeAssertErrMsg(
+																																																																																																																																																																																																																																											"t9a-lam-rest-non-list-rejected",
+																																																																																																																																																																																																																																											"(lambda ((a i64) &rest (xs (vec i64))) a)",
+																																																																																																																																																																																																																																											"Type error: &rest parameter xs in lambda expects a list type",
+																																																																																																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																																																																																																										),
+																																																																																																																																																																																																																																										func() any {
+																																																																																																																																																																																																																																											return alAnd(
+																																																																																																																																																																																																																																												xaeAssertRun(
+																																																																																																																																																																																																																																													"t9a-lam-rest-packed-list-guard",
+																																																																																																																																																																																																																																													"(list ((lambda ((a i64) &rest (xs (list i64))) xs) 1 \"bad\")\n             ((lambda ((a i64) &rest (xs (list i64))) xs) 1))",
+																																																																																																																																																																																																																																													[]any{[]any{"bad"}, nil},
+																																																																																																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																																																																																																												),
+																																																																																																																																																																																																																																												func() any {
+																																																																																																																																																																																																																																													return alAnd(
+																																																																																																																																																																																																																																														xaeAssertRun(
+																																																																																																																																																																																																																																															"t9a-rest-runtime",
+																																																																																																																																																																																																																																															"(def lsum ((xs (list i64)) (acc i64)) -> i64\n         (if (null xs) acc (lsum (cdr xs) (+ acc (car xs)))))\n       (def sum-all ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0)))\n       (def- priv-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0)))\n       (defun old-sum ((a i64) (b i64) &rest (xs (list i64))) -> i64 (+ a (+ b (lsum xs 0))))\n       (defun-local loc-sum (&rest (xs (list i64))) -> i64 (lsum xs 0))\n       (def g (&rest xs) xs)\n       (def bare-fix (a &rest xs) (cons a xs))\n       (let ((f (lambda ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0))))\n             (bf (lambda (a &rest xs) (cons a xs))))\n         (list (sum-all 10)\n               (sum-all 10 1 2 3)\n               (apply sum-all 10 (list 1 2 3))\n               (apply sum-all 10 1 2 (list 3))\n               (apply sum-all (list 10 1 2 3))\n               (apply sum-all (list 10))\n               (apply sum-all 10 nil)\n               (priv-sum 5 2 3)\n               (old-sum 1 2 3 4)\n               (apply old-sum 1 (list 2 3 4))\n               (loc-sum)\n               (loc-sum 1 2 3)\n               (g)\n               (g 1 \"x\" 'y)\n               (apply g (list 7 8))\n               (bare-fix 1 \"mixed\" 'k)\n               (funcall f 10)\n               (funcall f 10 1 2 3)\n               (apply f 10 (list 1 2 3))\n               (apply f (list 10 1 2 3))\n               (funcall bf 1 \"a\" 2)\n               (apply bf (list 1 \"a\" 2))))",
+																																																																																																																																																																																																																																															[]any{
+																																																																																																																																																																																																																																																10,
+																																																																																																																																																																																																																																																16,
+																																																																																																																																																																																																																																																16,
+																																																																																																																																																																																																																																																16,
+																																																																																																																																																																																																																																																16,
+																																																																																																																																																																																																																																																10,
+																																																																																																																																																																																																																																																10,
+																																																																																																																																																																																																																																																10,
+																																																																																																																																																																																																																																																10,
+																																																																																																																																																																																																																																																10,
+																																																																																																																																																																																																																																																0,
+																																																																																																																																																																																																																																																6,
+																																																																																																																																																																																																																																																nil,
+																																																																																																																																																																																																																																																[]any{1, "x", alSym("y")},
+																																																																																																																																																																																																																																																[]any{7, 8},
+																																																																																																																																																																																																																																																[]any{1, "mixed", alSym("k")},
+																																																																																																																																																																																																																																																10,
+																																																																																																																																																																																																																																																16,
+																																																																																																																																																																																																																																																16,
+																																																																																																																																																																																																																																																16,
+																																																																																																																																																																																																																																																[]any{1, "a", 2},
+																																																																																																																																																																																																																																																[]any{1, "a", 2},
+																																																																																																																																																																																																																																															},
+																																																																																																																																																																																																																																															xaeMakeEnv(),
+																																																																																																																																																																																																																																														),
+																																																																																																																																																																																																																																														func() any {
+																																																																																																																																																																																																																																															return alAnd(
+																																																																																																																																																																																																																																																xaeAssertRun(
+																																																																																																																																																																																																																																																	"t9a-rest-def-packed-list-guard",
+																																																																																																																																																																																																																																																	"(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a)\n       (list (sum-all 10 1 \"bad\") (apply sum-all 10 (list 1 \"bad\"))\n             (apply (lambda ((a i64) &rest (xs (list i64))) a) 1 (list 5 \"bad\")))",
+																																																																																																																																																																																																																																																	[]any{10, 10, 1},
+																																																																																																																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																																																																																																																),
+																																																																																																																																																																																																																																																func() any {
+																																																																																																																																																																																																																																																	return alAnd(
+																																																																																																																																																																																																																																																		xaeAssertErrMsg(
+																																																																																																																																																																																																																																																			"t9a-rest-apply-non-list-rejected",
+																																																																																																																																																																																																																																																			"(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (apply sum-all 10 7)",
+																																																																																																																																																																																																																																																			"apply expects a proper list as its last argument",
+																																																																																																																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																																																																																																																		),
+																																																																																																																																																																																																																																																		func() any {
+																																																																																																																																																																																																																																																			return alAnd(
+																																																																																																																																																																																																																																																				xaeAssertErrMsg(
+																																																																																																																																																																																																																																																					"t9a-rest-arity-def-err",
+																																																																																																																																																																																																																																																					"(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (sum-all)",
+																																																																																																																																																																																																																																																					"Arity mismatch: sum-all expects at least 1 argument, got 0",
+																																																																																																																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																																																																																																																				),
+																																																																																																																																																																																																																																																				func() any {
+																																																																																																																																																																																																																																																					return alAnd(
+																																																																																																																																																																																																																																																						xaeAssertErrMsg(
+																																																																																																																																																																																																																																																							"t9a-rest-arity-apply-err",
+																																																																																																																																																																																																																																																							"(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (apply sum-all nil)",
+																																																																																																																																																																																																																																																							"Arity mismatch: sum-all expects at least 1 argument, got 0",
+																																																																																																																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																																																																																																																						),
+																																																																																																																																																																																																																																																						func() any {
+																																																																																																																																																																																																																																																							return xaeAssertErrMsg(
+																																																																																																																																																																																																																																																								"t9a-rest-arity-lam-err",
+																																																																																																																																																																																																																																																								"((lambda ((a i64) (b i64) &rest (xs (list i64))) a) 1)",
+																																																																																																																																																																																																																																																								"Arity mismatch: function expects at least 2 arguments, got 1",
+																																																																																																																																																																																																																																																								xaeMakeEnv(),
+																																																																																																																																																																																																																																																							)
+																																																																																																																																																																																																																																																						},
+																																																																																																																																																																																																																																																					)
+																																																																																																																																																																																																																																																				},
+																																																																																																																																																																																																																																																			)
+																																																																																																																																																																																																																																																		},
+																																																																																																																																																																																																																																																	)
+																																																																																																																																																																																																																																																},
+																																																																																																																																																																																																																																															)
+																																																																																																																																																																																																																																														},
+																																																																																																																																																																																																																																													)
+																																																																																																																																																																																																																																												},
+																																																																																																																																																																																																																																											)
+																																																																																																																																																																																																																																										},
+																																																																																																																																																																																																																																									)
+																																																																																																																																																																																																																																								},
+																																																																																																																																																																																																																																							)
+																																																																																																																																																																																																																																						},
+																																																																																																																																																																																																																																					)
+																																																																																																																																																																																																																																				},
+																																																																																																																																																																																																																																			)
+																																																																																																																																																																																																																																		},
+																																																																																																																																																																																																																																	)
+																																																																																																																																																																																																																																},
+																																																																																																																																																																																																																															)
+																																																																																																																																																																																																																														},
+																																																																																																																																																																																																																													)
+																																																																																																																																																																																																																												},
+																																																																																																																																																																																																																											)
+																																																																																																																																																																																																																										},
+																																																																																																																																																																																																																									)
+																																																																																																																																																																																																																								},
+																																																																																																																																																																																																																							)
+																																																																																																																																																																																																																						},
+																																																																																																																																																																																																																					)
+																																																																																																																																																																																																																				},
+																																																																																																																																																																																																																			)
+																																																																																																																																																																																																																		},
+																																																																																																																																																																																																																	)
+																																																																																																																																																																																																																},
+																																																																																																																																																																																																															)
+																																																																																																																																																																																																														},
+																																																																																																																																																																																																													)
+																																																																																																																																																																																																												},
+																																																																																																																																																																																																											)
+																																																																																																																																																																																																										},
+																																																																																																																																																																																																									)
+																																																																																																																																																																																																								},
+																																																																																																																																																																																																							)
+																																																																																																																																																																																																						},
+																																																																																																																																																																																																					)
+																																																																																																																																																																																																				},
+																																																																																																																																																																																																			)
+																																																																																																																																																																																																		},
+																																																																																																																																																																																																	)
+																																																																																																																																																																																																},
+																																																																																																																																																																																															)
+																																																																																																																																																																																														},
+																																																																																																																																																																																													)
+																																																																																																																																																																																												},
+																																																																																																																																																																																											)
+																																																																																																																																																																																										},
+																																																																																																																																																																																									)
+																																																																																																																																																																																								},
+																																																																																																																																																																																							)
+																																																																																																																																																																																						},
+																																																																																																																																																																																					)
+																																																																																																																																																																																				},
 																																																																																																																																																																																			)
 																																																																																																																																																																																		},
 																																																																																																																																																																																	)

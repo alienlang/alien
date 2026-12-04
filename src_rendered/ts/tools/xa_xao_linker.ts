@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 690 fns, 0 structs | 193 effectful]
+// [Alien pure view (ts) | 692 fns, 0 structs | 193 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3756,7 +3756,7 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
         }
       } else if ((hst === 4n)) {
         if ((depth === al_wrap((bdepth + 2n)))) {
-          const npc = (al_truthy(isSym) ? al_wrap((pc + 1n)) : pc);
+          const npc = ((al_truthy(isSym) && (!(al_equal(tok, "&rest")))) ? al_wrap((pc + 1n)) : pc);
           return xalScanLoop(s, e, n, depth, null, 4n, hkind, hname, npc, defuns, ldefuns, topOrd, nrefs, mstTr);
         } else {
           const nmst = ((depth === al_wrap((bdepth + 3n))) ? (() => {
@@ -8659,6 +8659,19 @@ export function xalXifProperListP(xs: unknown): boolean {
   }
 }
 
+/** Count bound parameters in an XIF1 stub parameter list, excluding the `&rest` variadic marker. */
+export function xalXifParamCount(ps: unknown, acc: bigint): bigint {
+  if ((ps === null)) {
+    return acc;
+  } else if ((symbolp(head(ps)) &&
+    (!(head(ps) === null)) &&
+    al_equal(stringDowncase(String(head(ps))), "&rest"))) {
+    return xalXifParamCount(tail(ps), acc);
+  } else {
+    return xalXifParamCount(tail(ps), al_wrap((acc + 1n)));
+  }
+}
+
 /** Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name, with optional expected arity (`< 0` skips arity match). */
 export function xalXifValidStubArP(name: string, ar: bigint, stub: string): boolean {
   const r = tryParseLisp(stub);
@@ -8692,7 +8705,7 @@ export function xalXifValidStubArP(name: string, ar: bigint, stub: string): bool
                                           ? (
                                             al_truthy(xalXifProperListP(nth(2n, f)))
                                               ? (
-                                                ((ar < 0n) || (xalListLen(nth(2n, f)) === ar))
+                                                ((ar < 0n) || (xalXifParamCount(nth(2n, f), 0n) === ar))
                                                   ? (() => {
                                                     const hdr = nth(1n, f);
                                                     if ((symbolp(hdr) && (!(hdr === null)))) {
@@ -9034,6 +9047,9 @@ export function xalXifPushTok(acc: unknown, tok: unknown): unknown {
 /**
  * Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/type/module/export/import + def/defun headers & caps),
  * skipping function bodies and comments while failing closed to full-h16 on defmacro, |...|, escapes, control bytes, or unusual syntax.
+ * A bare `&rest` parameter marker counts as interface, even with no typed parameter and no return type: the
+ * marker is what tells a dependent unit to pack its call sites, so a unit that gains or loses one must
+ * produce a different header key instead of being written off as interface-free.
  * Modes: 0=skip body, 1=form head at bdepth+1, 2=record full decl form, 3=module name, 4=def header start, 5=def params start,
  * 6=def params body, 7=after def params (expect -> or !cap or skip), 8=return-type start, 9=return-type list body,
  * 10=after return-type (expect !cap or skip), 11=tentative cap list start, 12=generic def header body, 13=cap list body.
@@ -9224,7 +9240,8 @@ export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unkno
           return [null, true];
         }
       } else if ((mode === 6n)) {
-        return xalIfaceHdrLoop(s, e, n, depth, bdepth, 6n, (al_truthy(mayIf) ? mayIf : al_bool((c === 33n))), xalXifPushTok(acc, stringDowncase(al_sub(s, i, e))));
+        const ptok = stringDowncase(al_sub(s, i, e));
+        return xalIfaceHdrLoop(s, e, n, depth, bdepth, 6n, (al_truthy(mayIf) ? mayIf : (al_bool((c === 33n)) || al_equal(ptok, "&rest"))), xalXifPushTok(acc, ptok));
       } else if ((mode === 7n)) {
         if (((al_wrap((e - i)) === 2n) && (c === 45n) && (al_at(s, al_wrap((i + 1n))) === 62n))) {
           return xalIfaceHdrLoop(s, e, n, depth, bdepth, 8n, true, xalXifPushTok(acc, "->"));
@@ -13045,7 +13062,79 @@ export function xalRunSelfTestW8Fixes(): unknown {
   } else if (((e2 === null) || (e4 === null))) {
     return "Self-test failed: xal-parse-cli did not reject --strict-types with --no-typecheck";
   } else {
-    return null;
+    return xalRunSelfTestT9aTypes();
+  }
+}
+
+/**
+ * Verify XIF1 stub validation/serialization, XSG8 arity scanning, and header-key invalidation for the Wave-T9A
+ * surface types: typed &rest binders, typed actors (pid M), and closed unions (or T1 T2 ...).
+ */
+export function xalRunSelfTestT9aTypes(): unknown {
+  const stubRest = "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 nil)";
+  const stubBare = "(def bare-rest (a &rest xs) nil)";
+  const stubPid = "(def ping ((p (pid Msg)) (x (or i64 str))) -> (pid Msg) nil)";
+  const stubUnion = "(def pick ((x (? (or i64 str)))) -> (or i64 str (list i64)) nil)";
+  const metaUnion = "(__xa_type_meta \"u\" 0 (or i64 str) nil)";
+  const srcRest = "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n";
+  const srcRest2 = "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs) 1))\n";
+  const srcRest3 = "(def rest-sum ((a i64) &rest (xs (list str))) -> i64 (+ a (len xs)))\n";
+  const srcBare = "(def bare-rest (a &rest xs) (list a xs))\n";
+  const srcBare2 = "(def bare-rest (a b) (list a b))\n";
+  const srcUnion = "(def pick ((x (or i64 str))) -> (or i64 str) x)\n";
+  const srcUnion2 = "(def pick ((x (or i64 sym))) -> (or i64 str) x)\n";
+  const srcPid = "(def ping ((p (pid i64))) -> (pid i64) p)\n";
+  const srcPid2 = "(def ping ((p (pid str))) -> (pid i64) p)\n";
+  const xifTxt = ("XIF1\nT rest-sum ping pick\n" + "M " + metaUnion + "\n" + "S rest-sum 2 " + stubRest + "\n" + "S ping 2 " + stubPid + "\n" + "S pick 1 " + stubUnion + "\n");
+  const dfRest = al_at(xalScanSigs(srcRest), 0n);
+  const dfBare = al_at(xalScanSigs(srcBare), 0n);
+  const dfPid = al_at(xalScanSigs(srcPid), 0n);
+  const dfUnion = al_at(xalScanSigs(srcUnion), 0n);
+  const [rec, perr] = xalXifParse(xifTxt);
+  if (al_truthy(perr)) {
+    return ("Self-test failed: T9A interface parse: " + perr);
+  } else if ((!(al_truthy(xalXifValidStubP("rest-sum", stubRest)) &&
+    al_truthy(xalXifValidStubP("bare-rest", stubBare)) &&
+    al_truthy(xalXifValidStubP("ping", stubPid)) &&
+    al_truthy(xalXifValidStubP("pick", stubUnion)) &&
+    al_truthy(xalXifValidMetaP(metaUnion))))) {
+    return "Self-test failed: XIF1 rejected a T9A typed &rest / bare &rest / (pid M) / (or ...) stub";
+  } else if ((!((xalListLen(al_at(rec, 2n)) === 3n) &&
+    al_equal(al_at(head(al_at(rec, 2n)), 0n), "rest-sum") &&
+    (al_at(head(al_at(rec, 2n)), 1n) === 2n) &&
+    al_equal(al_at(head(al_at(rec, 2n)), 2n), stubRest)))) {
+    return "Self-test failed: XIF1 did not round-trip the T9A typed &rest stub";
+  } else if ((!(al_map_get_or(dfRest, "rest-sum", -1n) === 2n))) {
+    return "Self-test failed: XSG8 sig scan counted the &rest marker as a parameter";
+  } else if ((!(al_map_get_or(dfBare, "bare-rest", -1n) === 2n))) {
+    return "Self-test failed: XSG8 sig scan miscounted a bare &rest parameter list";
+  } else if ((!((al_map_get_or(dfPid, "ping", -1n) === 1n) && (al_map_get_or(dfUnion, "pick", -1n) === 1n)))) {
+    return "Self-test failed: XSG8 sig scan miscounted (pid M) / (or ...) parameters";
+  } else {
+    const [kr1, mr1] = xalIfaceHeaderKey(srcRest, "r1");
+    const [kr2, mr2] = xalIfaceHeaderKey(srcRest2, "r2");
+    const [kr3, mr3] = xalIfaceHeaderKey(srcRest3, "r3");
+    const [kb1, mb1] = xalIfaceHeaderKey(srcBare, "b1");
+    const [kb2, mb2] = xalIfaceHeaderKey(srcBare2, "b2");
+    const [ku1, mu1] = xalIfaceHeaderKey(srcUnion, "u1");
+    const [ku2, mu2] = xalIfaceHeaderKey(srcUnion2, "u2");
+    const [kp1, mp1] = xalIfaceHeaderKey(srcPid, "p1");
+    const [kp2, mp2] = xalIfaceHeaderKey(srcPid2, "p2");
+    if ((!(al_truthy(mr1) && al_truthy(mr2) && al_equal(kr1, kr2) && (!(al_equal(kr1, "r1")))))) {
+      return "Self-test failed: xal-iface-header-key changed on a typed &rest body-only edit";
+    } else if (((!al_truthy(mr3)) || al_equal(kr1, kr3))) {
+      return "Self-test failed: xal-iface-header-key missed &rest (list i64) -> (list str) change";
+    } else if ((!al_truthy(mb1))) {
+      return "Self-test failed: xal-iface-header-key treated a bare &rest unit as interface-free";
+    } else if (al_equal(kb1, kb2)) {
+      return "Self-test failed: xal-iface-header-key missed bare (a &rest xs) -> (a b) change";
+    } else if (((!al_truthy(mu1)) || (!al_truthy(mu2)) || al_equal(ku1, ku2))) {
+      return "Self-test failed: xal-iface-header-key missed (or i64 str) -> (or i64 sym) change";
+    } else if (((!al_truthy(mp1)) || (!al_truthy(mp2)) || al_equal(kp1, kp2))) {
+      return "Self-test failed: xal-iface-header-key missed (pid i64) -> (pid str) change";
+    } else {
+      return null;
+    }
   }
 }
 
@@ -15677,11 +15766,18 @@ export function xalStXifResolution(comp: string): unknown {
                                         "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))",
                                         "(def main () -> i64 (mh/apply1 mio/bump-io 41))"
                                       ], "requires !io", true),
-                                      () => xalStXifBuild(comp, "untyped cross-unit multiple values", [
-                                        "(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))\n         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))",
-                                        "(def fwd () (two)) (def spin-b (n) (spin-a n))",
-                                        "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))"
-                                      ], "((1 2) (1 2) (5 6 7) done)", null)
+                                      () => al_or(
+                                        xalStXifBuild(comp, "untyped cross-unit multiple values", [
+                                          "(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))\n         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))",
+                                          "(def fwd () (two)) (def spin-b (n) (spin-a n))",
+                                          "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))"
+                                        ], "((1 2) (1 2) (5 6 7) done)", null),
+                                        () => xalStXifBuild(comp, "cross-unit &rest packing (bare and typed, direct and apply)", [
+                                          "(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
+                                          "(def fwd (q) (g q 20 30))",
+                                          "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
+                                        ], "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))", null)
+                                      )
                                     )
                                   )
                                 )

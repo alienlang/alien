@@ -5,7 +5,7 @@ package alien
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -166,7 +166,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 type WorkerId = int64
 
 // Ordered list of spawned worker actor PIDs.
-type WorkerPids = []AlPid
+type WorkerPids = []AlPid[any]
 
 // Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 type EchoTuple = []any
@@ -255,7 +255,7 @@ func awaitOptFuture(f any) int64 {
 // Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 // local
 // !caps: !actors
-func worker(parent AlPid, id WorkerId, n int64) AlSym {
+func worker(parent AlPid[any], id WorkerId, n int64) AlSym {
 	send(parent, WorkResult{Id: id, Val: fib(n, 0, 1)})
 	return alSym("sent")
 }
@@ -263,7 +263,7 @@ func worker(parent AlPid, id WorkerId, n int64) AlSym {
 // Spawns one Fibonacci worker actor per worker id and returns their collected pids.
 // local
 // !caps: !actors
-func spawnFibWorkers(parent AlPid, ids []WorkerId, n int64, acc WorkerPids) WorkerPids {
+func spawnFibWorkers(parent AlPid[any], ids []WorkerId, n int64, acc WorkerPids) WorkerPids {
 	if (ids == nil) {
 		return reverse(acc)
 	} else {
@@ -305,7 +305,7 @@ func collectResults(k int64, acc int64) int64 {
 // Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 // local
 // !caps: !actors
-func echoBin(parent AlPid) AlSym {
+func echoBin(parent AlPid[any]) AlSym {
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		panic("Timed out waiting for BinBatch")

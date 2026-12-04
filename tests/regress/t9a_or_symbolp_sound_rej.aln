@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; SOUNDNESS: `symbolp` is not guaranteed true for `bool`, so a false `symbolp` branch keeps `bool`.
+(def bad ((x (or sym bool))) -> sym
+  (if (symbolp x) (quote a) x))
+
+(def main () -> i64 0)

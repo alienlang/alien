@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to at expected indexable, got (or i64 str)

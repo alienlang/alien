@@ -5,7 +5,7 @@ package alien
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -12293,7 +12293,7 @@ func xavStInitLive(pids any, m any) any {
 
 // Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers.
 // !caps: !actors
-func xavStDispatchInit(pids []AlPid, jobs []any, pend int64, active map[AlPid][]any) ([]any, int64, map[AlPid][]any) {
+func xavStDispatchInit(pids []AlPid[any], jobs []any, pend int64, active map[AlPid[any]][]any) ([]any, int64, map[AlPid[any]][]any) {
 	if (pids == nil) {
 		return jobs, pend, active
 	} else if (jobs == nil) {

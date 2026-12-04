@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 690 fns, 0 structs | 193 effectful]
+// [Alien pure view (rust) | 692 fns, 0 structs | 193 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3634,7 +3634,7 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
                 }
             } else if (hst == 4) {
                 if (depth == al_wrap((bdepth + 2))) {
-                    let npc = (if al_truthy(is_sym) { al_wrap((pc + 1)) } else { pc });
+                    let npc = (if (al_truthy(is_sym) && (!(tok == "&rest"))) { al_wrap((pc + 1)) } else { pc });
                     xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, npc, defuns, ldefuns, top_ord, nrefs, mst_tr)
                 } else {
                     let nmst = (if (depth == al_wrap((bdepth + 3))) { {
@@ -8630,6 +8630,19 @@ pub fn xal_xif_proper_list_p(xs: Val) -> bool {
     }
 }
 
+/// Count bound parameters in an XIF1 stub parameter list, excluding the `&rest` variadic marker.
+pub fn xal_xif_param_count(ps: Val, acc: i64) -> i64 {
+    if ps.is_none() {
+        acc
+    } else if (symbolp(head(ps)) &&
+        (!head(ps).is_none()) &&
+        (string_downcase(head(ps).to_string()) == "&rest")) {
+        xal_xif_param_count(tail(ps), acc)
+    } else {
+        xal_xif_param_count(tail(ps), al_wrap((acc + 1)))
+    }
+}
+
 /// Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name, with optional expected arity (`< 0` skips arity match).
 pub fn xal_xif_valid_stub_ar_p(name: String, ar: i64, stub: String) -> bool {
     let r = try_parse_lisp(stub);
@@ -8652,7 +8665,7 @@ pub fn xal_xif_valid_stub_ar_p(name: String, ar: i64, stub: String) -> bool {
                                         if pairp(tail(tail(f))) {
                                             if pairp(tail(tail(tail(f)))) {
                                                 if al_truthy(xal_xif_proper_list_p(nth(2, f))) {
-                                                    if ((ar < 0) || (xal_list_len(nth(2, f)) == ar)) {
+                                                    if ((ar < 0) || (xal_xif_param_count(nth(2, f), 0) == ar)) {
                                                         {
                                                             let hdr = nth(1, f);
                                                             if (symbolp(hdr) && (!hdr.is_none())) {
@@ -8992,6 +9005,9 @@ pub fn xal_xif_push_tok(acc: Val, tok: Val) -> Val {
 
 /// Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/type/module/export/import + def/defun headers & caps),
 /// skipping function bodies and comments while failing closed to full-h16 on defmacro, |...|, escapes, control bytes, or unusual syntax.
+/// A bare `&rest` parameter marker counts as interface, even with no typed parameter and no return type: the
+/// marker is what tells a dependent unit to pack its call sites, so a unit that gains or loses one must
+/// produce a different header key instead of being written off as interface-free.
 /// Modes: 0=skip body, 1=form head at bdepth+1, 2=record full decl form, 3=module name, 4=def header start, 5=def params start,
 /// 6=def params body, 7=after def params (expect -> or !cap or skip), 8=return-type start, 9=return-type list body,
 /// 10=after return-type (expect !cap or skip), 11=tentative cap list start, 12=generic def header body, 13=cap list body.
@@ -9175,7 +9191,8 @@ pub fn xal_iface_hdr_loop(s: Val, i: Val, n: Val, depth: Val, bdepth: Val, mode:
                     (None, true)
                 }
             } else if (mode == 6) {
-                xal_iface_hdr_loop(s, e, n, depth, bdepth, 6, (if al_truthy(may_if) { may_if } else { (c == 33) }), xal_xif_push_tok(acc, string_downcase((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
+                let ptok = string_downcase((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                xal_iface_hdr_loop(s, e, n, depth, bdepth, 6, (if al_truthy(may_if) { may_if } else { ((c == 33) || (ptok == "&rest")) }), xal_xif_push_tok(acc, ptok))
             } else if (mode == 7) {
                 if ((al_wrap((e - i)) == 2) && (c == 45) && (al_at(s, al_wrap((i + 1))) == 62)) {
                     xal_iface_hdr_loop(s, e, n, depth, bdepth, 8, true, xal_xif_push_tok(acc, "->"))
@@ -12960,7 +12977,77 @@ pub fn xal_run_self_test_w8_fixes() -> Val {
     } else if (e2.is_none() || e4.is_none()) {
         "Self-test failed: xal-parse-cli did not reject --strict-types with --no-typecheck"
     } else {
-        None
+        xal_run_self_test_t9a_types()
+    }
+}
+
+/// Verify XIF1 stub validation/serialization, XSG8 arity scanning, and header-key invalidation for the Wave-T9A
+/// surface types: typed &rest binders, typed actors (pid M), and closed unions (or T1 T2 ...).
+pub fn xal_run_self_test_t9a_types() -> Val {
+    let stub_rest = "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 nil)";
+    let stub_bare = "(def bare-rest (a &rest xs) nil)";
+    let stub_pid = "(def ping ((p (pid Msg)) (x (or i64 str))) -> (pid Msg) nil)";
+    let stub_union = "(def pick ((x (? (or i64 str)))) -> (or i64 str (list i64)) nil)";
+    let meta_union = "(__xa_type_meta \"u\" 0 (or i64 str) nil)";
+    let src_rest = "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n";
+    let src_rest2 = "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs) 1))\n";
+    let src_rest3 = "(def rest-sum ((a i64) &rest (xs (list str))) -> i64 (+ a (len xs)))\n";
+    let src_bare = "(def bare-rest (a &rest xs) (list a xs))\n";
+    let src_bare2 = "(def bare-rest (a b) (list a b))\n";
+    let src_union = "(def pick ((x (or i64 str))) -> (or i64 str) x)\n";
+    let src_union2 = "(def pick ((x (or i64 sym))) -> (or i64 str) x)\n";
+    let src_pid = "(def ping ((p (pid i64))) -> (pid i64) p)\n";
+    let src_pid2 = "(def ping ((p (pid str))) -> (pid i64) p)\n";
+    let xif_txt = concat("XIF1\nT rest-sum ping pick\n", "M ", meta_union, "\n", "S rest-sum 2 ", stub_rest, "\n", "S ping 2 ", stub_pid, "\n", "S pick 1 ", stub_union, "\n");
+    let df_rest = al_at(xal_scan_sigs(src_rest), 0);
+    let df_bare = al_at(xal_scan_sigs(src_bare), 0);
+    let df_pid = al_at(xal_scan_sigs(src_pid), 0);
+    let df_union = al_at(xal_scan_sigs(src_union), 0);
+    let (rec, perr) = xal_xif_parse(xif_txt);
+    if al_truthy(perr) {
+        concat("Self-test failed: T9A interface parse: ", perr)
+    } else if (!(al_truthy(xal_xif_valid_stub_p("rest-sum", stub_rest)) &&
+        al_truthy(xal_xif_valid_stub_p("bare-rest", stub_bare)) &&
+        al_truthy(xal_xif_valid_stub_p("ping", stub_pid)) &&
+        al_truthy(xal_xif_valid_stub_p("pick", stub_union)) &&
+        al_truthy(xal_xif_valid_meta_p(meta_union)))) {
+        "Self-test failed: XIF1 rejected a T9A typed &rest / bare &rest / (pid M) / (or ...) stub"
+    } else if (!((xal_list_len(al_at(rec, 2)) == 3) &&
+        (al_at(head(al_at(rec, 2)), 0) == "rest-sum") &&
+        (al_at(head(al_at(rec, 2)), 1) == 2) &&
+        (al_at(head(al_at(rec, 2)), 2) == stub_rest))) {
+        "Self-test failed: XIF1 did not round-trip the T9A typed &rest stub"
+    } else if (!(al_map_get_or(df_rest, "rest-sum", -1) == 2)) {
+        "Self-test failed: XSG8 sig scan counted the &rest marker as a parameter"
+    } else if (!(al_map_get_or(df_bare, "bare-rest", -1) == 2)) {
+        "Self-test failed: XSG8 sig scan miscounted a bare &rest parameter list"
+    } else if (!((al_map_get_or(df_pid, "ping", -1) == 1) && (al_map_get_or(df_union, "pick", -1) == 1))) {
+        "Self-test failed: XSG8 sig scan miscounted (pid M) / (or ...) parameters"
+    } else {
+        let (kr1, mr1) = xal_iface_header_key(src_rest, "r1");
+        let (kr2, mr2) = xal_iface_header_key(src_rest2, "r2");
+        let (kr3, mr3) = xal_iface_header_key(src_rest3, "r3");
+        let (kb1, mb1) = xal_iface_header_key(src_bare, "b1");
+        let (kb2, mb2) = xal_iface_header_key(src_bare2, "b2");
+        let (ku1, mu1) = xal_iface_header_key(src_union, "u1");
+        let (ku2, mu2) = xal_iface_header_key(src_union2, "u2");
+        let (kp1, mp1) = xal_iface_header_key(src_pid, "p1");
+        let (kp2, mp2) = xal_iface_header_key(src_pid2, "p2");
+        if (!(al_truthy(mr1) && al_truthy(mr2) && (kr1 == kr2) && (!(kr1 == "r1")))) {
+            "Self-test failed: xal-iface-header-key changed on a typed &rest body-only edit"
+        } else if ((!al_truthy(mr3)) || (kr1 == kr3)) {
+            "Self-test failed: xal-iface-header-key missed &rest (list i64) -> (list str) change"
+        } else if (!al_truthy(mb1)) {
+            "Self-test failed: xal-iface-header-key treated a bare &rest unit as interface-free"
+        } else if (kb1 == kb2) {
+            "Self-test failed: xal-iface-header-key missed bare (a &rest xs) -> (a b) change"
+        } else if ((!al_truthy(mu1)) || (!al_truthy(mu2)) || (ku1 == ku2)) {
+            "Self-test failed: xal-iface-header-key missed (or i64 str) -> (or i64 sym) change"
+        } else if ((!al_truthy(mp1)) || (!al_truthy(mp2)) || (kp1 == kp2)) {
+            "Self-test failed: xal-iface-header-key missed (pid i64) -> (pid str) change"
+        } else {
+            None
+        }
     }
 }
 
@@ -15605,11 +15692,18 @@ pub fn xal_st_xif_resolution(comp: String) -> Val {
                                                                                 "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))",
                                                                                 "(def main () -> i64 (mh/apply1 mio/bump-io 41))"
                                                                             ], "requires !io", true),
-                                                                            || xal_st_xif_build(comp, "untyped cross-unit multiple values", vec![
-                                                                                "(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))\n         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))",
-                                                                                "(def fwd () (two)) (def spin-b (n) (spin-a n))",
-                                                                                "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))"
-                                                                            ], "((1 2) (1 2) (5 6 7) done)", None)
+                                                                            || al_or(
+                                                                                xal_st_xif_build(comp, "untyped cross-unit multiple values", vec![
+                                                                                    "(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))\n         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))",
+                                                                                    "(def fwd () (two)) (def spin-b (n) (spin-a n))",
+                                                                                    "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))"
+                                                                                ], "((1 2) (1 2) (5 6 7) done)", None),
+                                                                                || xal_st_xif_build(comp, "cross-unit &rest packing (bare and typed, direct and apply)", vec![
+                                                                                    "(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
+                                                                                    "(def fwd (q) (g q 20 30))",
+                                                                                    "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
+                                                                                ], "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))", None)
+                                                                            )
                                                                         )
                                                                     )
                                                                 )

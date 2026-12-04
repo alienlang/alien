@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1056 fns, 0 structs | 143 effectful]
+// [Alien pure view (rust) | 1082 fns, 0 structs | 143 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -214,20 +214,21 @@ pub fn xae_to_fix61(n: Val) -> Val {
 /// Interpreted closures and builtins are represented as native 0-arg pure closures
 /// returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 /// all behave with 100% exact parity without tag collisions or escaping effects.
-/// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type.
-pub fn xae_clo_flags(reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val) -> i64 {
+/// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic.
+pub fn xae_clo_flags(reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val, rest_idx: i64) -> i64 {
     let f0 = (if ((!reqs.is_none()) || (!ens.is_none()) || (!decs.is_none())) { 1 } else { 0 });
     let f1 = (if (!ptypes.is_none()) { (f0 | 2) } else { f0 });
     let has_rt = ((!rt.is_none()) && ((rt == "any") || ((rt == "bool") || (!al_truthy(xae_pt_trivial_p(rt))))));
-    if al_truthy(has_rt) {
-        (f1 | 4)
+    let f2 = (if al_truthy(has_rt) { (f1 | 4) } else { f1 });
+    if (rest_idx >= 0) {
+        (f2 | 16)
     } else {
-        f1
+        f2
     }
 }
 
-/// Builds an interpreted closure carrying contracts plus parameter/return runtime type guards in a uniform 12-slot vector.
-pub fn xae_make_clo_t(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, name: Val, reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val) -> XaeCallable {
+/// Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector.
+pub fn xae_make_clo_tr(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, name: Val, reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val, rest_idx: i64) -> XaeCallable {
     let desc = vec![
         sym("xae-clo"),
         params,
@@ -240,17 +241,23 @@ pub fn xae_make_clo_t(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, nam
         decs,
         ptypes,
         rt,
-        xae_clo_flags(reqs, ens, decs, ptypes, rt)
+        xae_clo_flags(reqs, ens, decs, ptypes, rt, rest_idx),
+        rest_idx
     ];
     (|| {
         desc
     })
 }
 
+/// Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards.
+pub fn xae_make_clo_t(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, name: Val, reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val) -> XaeCallable {
+    xae_make_clo_tr(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, -1)
+}
+
 /// Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
 /// code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
-pub fn xae_make_lam_clo(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, ptypes: Val, rt: Val) -> XaeCallable {
-    let f0 = xae_clo_flags(None, None, None, ptypes, rt);
+pub fn xae_make_lam_clo(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, ptypes: Val, rt: Val, rest_idx: i64) -> XaeCallable {
+    let f0 = xae_clo_flags(None, None, None, ptypes, rt, rest_idx);
     let desc = vec![
         sym("xae-clo"),
         params,
@@ -263,7 +270,8 @@ pub fn xae_make_lam_clo(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, p
         None,
         ptypes,
         rt,
-        (if ptypes.is_none() { f0 } else { (f0 | 8) })
+        (if ptypes.is_none() { f0 } else { (f0 | 8) }),
+        rest_idx
     ];
     (|| {
         desc
@@ -2077,7 +2085,8 @@ pub fn xae_snap_clo(desc: Vec<Val>, sub: XaeLenv) -> Vec<Val> {
         al_at(desc, 7),
         al_vec_get_or(desc, 9, None),
         rt_wire,
-        is_lam
+        is_lam,
+        al_vec_get_or(desc, 12, -1)
     ]
 }
 
@@ -2213,10 +2222,11 @@ pub fn xae_restore_val(sval: Vec<Val>, genv: Vec<Val>) -> Val {
             rt_wire
         };
         let is_lam = al_vec_get_or(sval, 9, None);
+        let rest_idx = al_vec_get_or(sval, 10, -1);
         if al_truthy(is_lam) {
-            xae_make_lam_clo(al_at(sval, 1), al_at(sval, 2), rlenv, genv, ptypes, rt)
+            xae_make_lam_clo(al_at(sval, 1), al_at(sval, 2), rlenv, genv, ptypes, rt, rest_idx)
         } else {
-            xae_make_clo_t(al_at(sval, 1), al_at(sval, 2), rlenv, genv, al_at(sval, 4), reqs, ens, None, ptypes, rt)
+            xae_make_clo_tr(al_at(sval, 1), al_at(sval, 2), rlenv, genv, al_at(sval, 4), reqs, ens, None, ptypes, rt, rest_idx)
         }
     }
 }
@@ -2697,7 +2707,30 @@ pub fn xae_bind_params(params: XaeSymList, args: Vec<Val>, lenv: XaeLenv, fn_nam
     xae_bind_params_loop(params, args, lenv, fn_name, 0)
 }
 
-/// Identifies variadic builtins (+, *, list, vec, append, string-append, cat) exempt from the 1030-arg apply cap.
+/// Splits call arguments at fixed-param count k, packing any trailing arguments into one final list
+/// and raising a minimum-arity error when fewer than k arguments are supplied.
+pub fn xae_pack_rest_args_loop(args: Vec<Val>, k: i64, i: i64, acc: Vec<Val>, fn_name: Val) -> Vec<Val> {
+    if (i >= k) {
+        xae_rev_append(acc, vec![args])
+    } else if args.is_none() {
+        xae_raise_arity_min(fn_name, k, i)
+    } else {
+        xae_pack_rest_args_loop(tail(args), k, al_wrap((i + 1)), cons(head(args), acc), fn_name)
+    }
+}
+
+/// Packs trailing arguments of a variadic &rest call into the final positional slot after k fixed args.
+pub fn xae_pack_rest_args(args: Vec<Val>, k: i64, fn_name: Val) -> Vec<Val> {
+    if (k == 0) {
+        vec![args]
+    } else {
+        xae_pack_rest_args_loop(args, k, 0, None, fn_name)
+    }
+}
+
+/// Identifies apply targets exempt from the 1030-argument cap: the variadic builtins (+, *, list, vec,
+/// append, string-append, cat) and any &rest callee, whose arguments collapse into the single packed rest
+/// slot before the call, exactly as the compiled front end packs them.
 pub fn xae_large_apply_builtin_p(fn_: Val) -> bool {
     if ((!al_truthy(functionp(fn_))) || al_truthy(xae_futurep(fn_))) {
         None
@@ -2718,6 +2751,8 @@ pub fn xae_large_apply_builtin_p(fn_: Val) -> bool {
                     )
                 )
             )
+        } else if al_eq(al_at(desc, 0), sym("xae-clo")) {
+            (al_vec_get_or(desc, 12, -1) >= 0)
         } else {
             None
         }
@@ -2984,12 +3019,17 @@ fn xae_apply_tail_d(fn_: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
                 };
                 let chk_ctr = xae_genv_ctr(use_genv);
                 let has_rt = (!((flags & 4) == 0));
-                let call_lenv = xae_bind_params_fast(params, arg_vals, clenv, cname);
+                let eff_args = if ((flags & 16) == 0) {
+                    arg_vals
+                } else {
+                    xae_pack_rest_args(arg_vals, al_at(desc, 12), cname)
+                };
+                let call_lenv = xae_bind_params_fast(params, eff_args, clenv, cname);
                 if (!((flags & 2) == 0)) {
                     if ((flags & 8) == 0) {
-                        xae_check_ptypes(ptypes, arg_vals, xae_genv_structs(use_genv), cname);
+                        xae_check_ptypes(ptypes, eff_args, xae_genv_structs(use_genv), cname);
                     } else {
-                        xae_check_lam_ptypes(params, ptypes, arg_vals, xae_genv_structs(use_genv));
+                        xae_check_lam_ptypes(params, ptypes, eff_args, xae_genv_structs(use_genv));
                     }
                 }
                 if ((chk_ctr.is_none() || ((flags & 1) == 0)) && al_truthy(same_env)) {
@@ -4010,6 +4050,18 @@ pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val, allow_val: V
                 } else {
                     xae_validate_type_expr_list(args, None)
                 }
+            } else if (s == "pid") {
+                if (!(n == 1)) {
+                    xae_raise("Type error: pid expects 1 type argument")
+                } else {
+                    xae_validate_type_expr_list(args, None)
+                }
+            } else if (s == "or") {
+                if (n < 2) {
+                    xae_raise("Type error: or expects at least 2 type arguments")
+                } else {
+                    xae_validate_union_members_shape(args)
+                }
             } else if (s == "values") {
                 if (!al_truthy(allow_val)) {
                     xae_raise(concat("Type error: (values ...) is only allowed as a return type, got ", xae_format_sexp(texpr)))
@@ -4062,7 +4114,7 @@ pub fn xae_validate_type_expr_bangs(texpr: Val) -> Val {
     xae_validate_type_expr_bangs_in(texpr, true, None)
 }
 
-/// Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future).
+/// Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future, pid, or).
 pub fn xae_builtin_type_ctor_p(s: Val) -> Val {
     (
         (s == "vec") ||
@@ -4078,7 +4130,13 @@ pub fn xae_builtin_type_ctor_p(s: Val) -> Val {
                             (s == "values") ||
                             (
                                 (s == "fn") ||
-                                ((s == "function") || ((s == "struct") || ((s == "?") || ((s == "tuple") || (s == "future")))))
+                                (
+                                    (s == "function") ||
+                                    (
+                                        (s == "struct") ||
+                                        ((s == "?") || ((s == "tuple") || ((s == "future") || ((s == "pid") || (s == "or")))))
+                                    )
+                                )
                             )
                         )
                     )
@@ -4364,6 +4422,39 @@ pub fn xae_alias_check_all(names: XaeStrList, done: XaeStrSet, smap: XaeSymMap) 
     }
 }
 
+/// Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
+/// type argument (so a !unique member is rejected like any other nested uniqueness annotation).
+pub fn xae_validate_union_members(xs: Val, smap: Val, tpset: Val, effset: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs) {
+        if head(xs).is_none() {
+            true;
+        } else {
+            xae_validate_type_expr(head(xs), smap, tpset, effset, true, None);
+        }
+        xae_validate_union_members(tail(xs), smap, tpset, effset)
+    } else {
+        xae_raise("Type error: malformed type argument list")
+    }
+}
+
+/// Shape-only closed-union member check for the !-annotation pass, keeping the nullable `nil` member legal.
+pub fn xae_validate_union_members_shape(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs) {
+        if head(xs).is_none() {
+            true;
+        } else {
+            xae_validate_type_expr_bangs_in(head(xs), None, None);
+        }
+        xae_validate_union_members_shape(tail(xs))
+    } else {
+        xae_raise("Type error: malformed type argument list")
+    }
+}
+
 /// Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters (forbidding nested (values ...)).
 pub fn xae_validate_type_list(xs: Val, smap: Val, tpset: Val, effset: Val, intarg: Val) -> Val {
     if xs.is_none() {
@@ -4449,6 +4540,18 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                     xae_raise(concat("Type error: ", s, " expects 2 type arguments"))
                 } else {
                     xae_validate_type_list(args, smap, tpset, effset, true)
+                }
+            } else if (s == "pid") {
+                if (!(n == 1)) {
+                    xae_raise("Type error: pid expects 1 type argument")
+                } else {
+                    xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
+                }
+            } else if (s == "or") {
+                if (n < 2) {
+                    xae_raise("Type error: or expects at least 2 type arguments")
+                } else {
+                    xae_validate_union_members(args, smap, tpset, effset)
                 }
             } else if (s == "values") {
                 if (!al_truthy(allow_val)) {
@@ -5000,6 +5103,10 @@ pub fn xae_type_expr_p(expr: Val, smap: Val, tpset: Val) -> Val {
             (if (n == 1) { xae_type_expr_p(head(args), smap, tpset) } else { None })
         } else if ((s == "map") || (s == "pair")) {
             (if (n == 2) { xae_type_expr_list_p(args, smap, tpset) } else { None })
+        } else if (s == "pid") {
+            (if (n == 1) { xae_type_expr_p(head(args), smap, tpset) } else { None })
+        } else if (s == "or") {
+            (if (n >= 2) { xae_type_expr_list_p(args, smap, tpset) } else { None })
         } else if ((s == "values") || (s == "tuple")) {
             (if (n >= 1) { xae_type_expr_list_p(args, smap, tpset) } else { None })
         } else if (s == "struct") {
@@ -5163,6 +5270,28 @@ pub fn xae_ret_pred_head_p(p0: Val) -> Val {
     }
 }
 
+/// True for a well-formed closed-union type expression, so a `-> (list (or i64 str))` annotation is never mistaken
+/// for a `(T pred)` return refinement just because `or` also heads refinement predicates.
+pub fn xae_or_type_expr_p(p0: Val, smap: Val, tpset: Val) -> bool {
+    if pairp(p0) {
+        if symbolp(head(p0)) {
+            if (!head(p0).is_none()) {
+                if (string_downcase(head(p0).to_string()) == "or") {
+                    xae_type_expr_p(p0, smap, tpset)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
 pub fn xae_split_ret_refinement(rawret: Val, smap: Val, tpset: Val) -> Val {
     if (pairp(rawret) && (xae_proper_list_len_loop(rawret, 0) == 2)) {
@@ -5213,7 +5342,8 @@ pub fn xae_split_ret_refinement(rawret: Val, smap: Val, tpset: Val) -> Val {
                 (ts == "!map") ||
                 (ts == "pair") ||
                 (ts == "future")) {
-                if (al_truthy(has_res) || al_truthy(xae_ret_pred_head_p(p0))) {
+                if (al_truthy(has_res) ||
+                    (al_truthy(xae_ret_pred_head_p(p0)) && (!(al_truthy(xae_or_type_expr_p(p0, smap, tpset)))))) {
                     cons(t0, p0)
                 } else {
                     cons(rawret, None)
@@ -5355,6 +5485,74 @@ pub fn xae_split_contracts_loop(forms: Val, reqs_rev: Val, ens_rev: Val, decs_re
     }
 }
 
+/// Recognizes the &rest marker that introduces a function's rest parameter in a def/def-/lambda parameter list.
+pub fn xae_rest_marker_p(x: Val) -> bool {
+    (symbolp(x) && ((!x.is_none()) && (string_downcase(x.to_string()) == "&rest")))
+}
+
+/// Checks whether an alias-expanded type expression is a list type, the only annotation a typed &rest binder accepts.
+pub fn xae_list_type_p(texpr: Val) -> bool {
+    if symbolp(texpr) {
+        ((!texpr.is_none()) && (string_downcase(texpr.to_string()) == "list"))
+    } else if (pairp(texpr) && symbolp(head(texpr)) && (!head(texpr).is_none())) {
+        (
+            (string_downcase(head(texpr).to_string()) == "list") &&
+            (pairp(tail(texpr)) && tail(tail(texpr)).is_none())
+        )
+    } else {
+        None
+    }
+}
+
+/// Validates a typed &rest binder's annotation: !unique is rejected outright and the expanded type must stay a list type,
+/// so the collected rest arguments always keep their (list T) representation.
+pub fn xae_validate_rest_type(texpr: Val, nm: Val, who: String, smap: Val, tpset: Val, effset: Val) -> Val {
+    if al_truthy(xae_type_has_top_bang_p(texpr)) {
+        xae_raise(concat("Type error: &rest parameter ", nm.to_string(), " in ", who, " cannot be a !unique type"))
+    } else {
+        let et = xae_validate_and_expand_type(texpr, smap, tpset, effset);
+        if al_truthy(xae_list_type_p(et)) {
+            et
+        } else {
+            xae_raise(concat("Type error: &rest parameter ", nm.to_string(), " in ", who, " expects a list type"))
+        }
+    }
+}
+
+/// Extracts the single binder that must close a parameter list after &rest, validating a typed
+/// (xs (list T)) annotation plus, where the caller admits inline refinements as AOT does, a trailing
+/// (xs (list T) pred) predicate; returns the binder name and that predicate (nil when unrefined).
+pub fn xae_parse_rest_binder(xs: Val, who: String, smap: Val, tpset: Val, effset: Val, allow_pred: Val) -> Val {
+    if ((!pairp(xs)) || (!tail(xs).is_none())) {
+        xae_raise(concat("Invalid &rest parameter in ", who, ": &rest expects exactly one trailing parameter"))
+    } else {
+        let p = head(xs);
+        if (symbolp(p) && (!p.is_none()) && (!al_truthy(xae_rest_marker_p(p)))) {
+            (p, None)
+        } else if (pairp(p) &&
+            symbolp(head(p)) &&
+            (!head(p).is_none()) &&
+            pairp(tail(p)) &&
+            tail(tail(p)).is_none() &&
+            (!al_truthy(xae_rest_marker_p(head(p))))) {
+            xae_validate_rest_type(head(tail(p)), head(p), who, smap, tpset, effset);
+            (head(p), None)
+        } else if (al_truthy(allow_pred) &&
+            pairp(p) &&
+            symbolp(head(p)) &&
+            (!head(p).is_none()) &&
+            pairp(tail(p)) &&
+            pairp(tail(tail(p))) &&
+            tail(tail(tail(p))).is_none() &&
+            (!al_truthy(xae_rest_marker_p(head(p))))) {
+            xae_validate_rest_type(head(tail(p)), head(p), who, smap, tpset, effset);
+            (head(p), nth(2, p))
+        } else {
+            xae_raise(concat("Invalid &rest parameter in ", who, ": expects symbol or (name (list T))", (if al_truthy(allow_pred) { " or (name (list T) pred)" } else { "" })))
+        }
+    }
+}
+
 /// Strips type annotations from parameter or field declarations while validating and expanding types in scope.
 pub fn xae_strip_param_types_loop(xs: Val, who: String, smap: XaeSymMap, tpset: XaeStrSet, acc: XaeSymList) -> XaeSymList {
     if xs.is_none() {
@@ -5380,24 +5578,31 @@ pub fn xae_strip_param_types(xs: Val, who: String, smap: XaeSymMap, tpset: XaeSt
 }
 
 /// Parses def parameters of shape x, (x T), or refined (x T pred), validating types/effects and collecting inline requires;
-/// any other entry raises the compiler's xa-parse-typed-params-tp diagnostic (a dotted entry, its frontend-scan one).
-pub fn xae_parse_params_with_reqs_loop(xs: Val, who: Val, smap: Val, tpset: Val, effset: Val, pacc: Val, racc: Val) -> Val {
+/// returns #(params reqs rest-idx) where rest-idx is the 0-based fixed-param count or -1 when non-variadic.
+pub fn xae_parse_params_with_reqs_loop(xs: Val, who: Val, smap: Val, tpset: Val, effset: Val, pacc: Val, racc: Val, idx: i64) -> Val {
     if xs.is_none() {
-        cons(reverse(pacc), reverse(racc))
+        vec![reverse(pacc), reverse(racc), -1]
     } else if pairp(xs) {
         let p = head(xs);
-        if symbolp(p) {
-            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(p, pacc), racc)
+        if al_truthy(xae_rest_marker_p(p)) {
+            let (rnm, rpred) = xae_parse_rest_binder(tail(xs), who, smap, tpset, effset, true);
+            vec![
+                reverse(cons(rnm, pacc)),
+                reverse((if rpred.is_none() { racc } else { cons(rpred, racc) })),
+                idx
+            ]
+        } else if symbolp(p) {
+            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(p, pacc), racc, al_wrap((idx + 1)))
         } else if (pairp(p) && symbolp(head(p)) && pairp(tail(p)) && tail(tail(p)).is_none()) {
             xae_chk_not_values_type(xae_validate_and_expand_type(head(tail(p)), smap, tpset, effset));
-            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), racc)
+            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), racc, al_wrap((idx + 1)))
         } else if (pairp(p) &&
             symbolp(head(p)) &&
             pairp(tail(p)) &&
             pairp(tail(tail(p))) &&
             tail(tail(tail(p))).is_none()) {
             xae_chk_not_values_type(xae_validate_and_expand_type(head(tail(p)), smap, tpset, effset));
-            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), cons(nth(2, p), racc))
+            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), cons(nth(2, p), racc), al_wrap((idx + 1)))
         } else if (pairp(p) && (!al_truthy(xae_proper_list_p(p)))) {
             xae_raise("Malformed expression: improper argument list")
         } else {
@@ -5408,18 +5613,28 @@ pub fn xae_parse_params_with_reqs_loop(xs: Val, who: Val, smap: Val, tpset: Val,
     }
 }
 
-/// Parses lambda/bind/mv-let binders (bare non-nil symbol or (var Type)), rejecting duplicates, malformed entries, and ! unique types.
-pub fn xae_parse_lambda_bind_params_loop(xs: Val, who: Val, smap: Val, tpset: Val, effset: Val, seen: Val, acc: Val) -> Val {
+/// Parses lambda/bind/mv-let binders (bare non-nil symbol or (var Type)), rejecting duplicates, malformed entries, and ! unique types;
+/// returns (params . rest-idx) where rest-idx is the fixed-param count before &rest or -1 when non-variadic.
+pub fn xae_parse_lambda_bind_params_loop(xs: Val, who: Val, smap: Val, tpset: Val, effset: Val, seen: Val, acc: Val, idx: i64) -> Val {
     if xs.is_none() {
-        reverse(acc)
+        cons(reverse(acc), -1)
     } else if pairp(xs) {
         let p = head(xs);
-        if (symbolp(p) && (!p.is_none())) {
+        if (al_truthy(xae_rest_marker_p(p)) && (who == "lambda")) {
+            let (rnm, _rpred) = xae_parse_rest_binder(tail(xs), who, smap, tpset, effset, None);
+            let nm = rnm;
+            let key = string_downcase(nm.to_string());
+            if seen.contains_key(key) {
+                xae_raise(concat("Duplicate parameter ", nm.to_string(), " in ", who))
+            } else {
+                cons(reverse(cons(nm, acc)), idx)
+            }
+        } else if (symbolp(p) && (!p.is_none())) {
             let key = string_downcase(p.to_string());
             if seen.contains_key(key) {
                 xae_raise(concat("Duplicate ", (if (who == "lambda") { "parameter " } else { "variable " }), p.to_string(), " in ", who))
             } else {
-                xae_parse_lambda_bind_params_loop(tail(xs), who, smap, tpset, effset, map_put(seen, key, true), cons(p, acc))
+                xae_parse_lambda_bind_params_loop(tail(xs), who, smap, tpset, effset, map_put(seen, key, true), cons(p, acc), al_wrap((idx + 1)))
             }
         } else if (pairp(p) &&
             symbolp(head(p)) &&
@@ -5432,7 +5647,7 @@ pub fn xae_parse_lambda_bind_params_loop(xs: Val, who: Val, smap: Val, tpset: Va
                 xae_raise(concat("Duplicate ", (if (who == "lambda") { "parameter " } else { "variable " }), nm.to_string(), " in ", who))
             } else {
                 xae_chk_not_values_type(xae_validate_type_nobang(head(tail(p)), smap, tpset, effset));
-                xae_parse_lambda_bind_params_loop(tail(xs), who, smap, tpset, effset, map_put(seen, key, true), cons(nm, acc))
+                xae_parse_lambda_bind_params_loop(tail(xs), who, smap, tpset, effset, map_put(seen, key, true), cons(nm, acc), al_wrap((idx + 1)))
             }
         } else {
             xae_raise(concat(who, " expects symbol or (name type), got ", xae_format_sexp(p)))
@@ -5442,14 +5657,19 @@ pub fn xae_parse_lambda_bind_params_loop(xs: Val, who: Val, smap: Val, tpset: Va
     }
 }
 
-/// Extracts validated bare binder symbol names from a lambda, bind, or mv-let parameter list.
-pub fn xae_parse_lambda_bind_params(xs: Val, who: Val, smap: Val, tpset: Val, effset: Val) -> Val {
-    xae_parse_lambda_bind_params_loop(xs, who, smap, tpset, effset, HashMap::new(), None)
+/// Extracts validated bare binder symbol names plus the &rest fixed-param count (-1 when non-variadic) from a lambda param list.
+pub fn xae_parse_lambda_params_rest(xs: Val, who: Val, smap: Val, tpset: Val, effset: Val) -> Val {
+    xae_parse_lambda_bind_params_loop(xs, who, smap, tpset, effset, HashMap::new(), None, 0)
 }
 
-/// Extracts parameter names and any inline refinement predicates from a function parameter list.
+/// Extracts validated bare binder symbol names from a lambda, bind, or mv-let parameter list.
+pub fn xae_parse_lambda_bind_params(xs: Val, who: Val, smap: Val, tpset: Val, effset: Val) -> Val {
+    head(xae_parse_lambda_params_rest(xs, who, smap, tpset, effset))
+}
+
+/// Extracts parameter names, inline refinement predicates, and &rest fixed-param count from a function parameter list.
 pub fn xae_parse_params_with_reqs(xs: Val, who: Val, smap: Val, tpset: Val, effset: Val) -> Val {
-    xae_parse_params_with_reqs_loop(xs, who, smap, tpset, effset, None, None)
+    xae_parse_params_with_reqs_loop(xs, who, smap, tpset, effset, None, None, 0)
 }
 
 /// Runtime type descriptors (mirror of the compiler's normalised types):
@@ -5511,6 +5731,112 @@ pub fn xae_str_pfx_p(s: Val, pfx: String) -> bool {
     )
 }
 
+/// Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
+pub fn xae_opt_inner_pt(pt: String) -> Val {
+    let in_s = (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+    if (in_s == "i64") {
+        1
+    } else if ((in_s.len() > 7) &&
+        ((&in_s[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) {
+        xae_struct_pt((&in_s[7..in_s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        in_s
+    }
+}
+
+/// Recognizes a closed-union (or m ...) runtime descriptor, distinct from (name . __dtype:name) struct pairs.
+pub fn xae_or_pt_p(pt: Val) -> bool {
+    (pairp(pt) && (al_eq(head(pt), sym("or")) && pairp(tail(pt))))
+}
+
+/// Recognizes a nullable closed-union (opt or m ...) runtime descriptor.
+pub fn xae_opt_pt_p(pt: Val) -> bool {
+    (pairp(pt) && (al_eq(head(pt), sym("opt")) && pairp(tail(pt))))
+}
+
+/// Recognizes either union descriptor flavour so diagnostics can print a readable expected type.
+pub fn xae_union_pt_p(pt: Val) -> bool {
+    al_or(xae_or_pt_p(pt), || xae_opt_pt_p(pt))
+}
+
+/// Tests membership of a normalized descriptor in a member list by value equality (union deduplication).
+pub fn xae_pt_member_p(pt: Val, xs: Val) -> bool {
+    if pairp(xs) {
+        (if (pt == head(xs)) { true } else { xae_pt_member_p(pt, tail(xs)) })
+    } else {
+        None
+    }
+}
+
+/// Deduplicates union member descriptors while preserving their declaration order.
+pub fn xae_pt_dedup(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xae_pt_dedup(tail(xs), (if al_truthy(xae_pt_member_p(head(xs), acc)) { acc } else { cons(head(xs), acc) }))
+    }
+}
+
+/// Detects a union member that imposes no runtime check, which makes the whole union unchecked.
+pub fn xae_pts_any_trivial_p(pts: Val) -> bool {
+    if pairp(pts) {
+        al_or(xae_pt_trivial_p(head(pts)), || xae_pts_any_trivial_p(tail(pts)))
+    } else {
+        None
+    }
+}
+
+/// Normalizes a (? T) inner descriptor into the union member list, reporting the hoisted nullability separately.
+pub fn xae_union_add_member(nt: Val, opt: Val, acc: Val) -> Val {
+    if al_truthy(xae_or_pt_p(nt)) {
+        cons(opt, xae_rev_append(tail(nt), acc))
+    } else if al_truthy(xae_opt_pt_p(nt)) {
+        cons(true, xae_rev_append(tail(tail(nt)), acc))
+    } else if (stringp(nt) && al_truthy(xae_str_pfx_p(nt, "opt:"))) {
+        cons(true, cons(xae_opt_inner_pt(nt), acc))
+    } else {
+        cons(opt, cons(nt, acc))
+    }
+}
+
+/// Normalizes every closed-union member, flattening nested unions and hoisting nil/(? T) members into one optional flag.
+pub fn xae_norm_union_members(ms: Val, tpset: Val, smap: Val, opt: Val, acc: Val) -> Val {
+    if ms.is_none() {
+        cons(opt, reverse(acc))
+    } else {
+        let m = head(ms);
+        if (m.is_none() || (symbolp(m) && (string_downcase(m.to_string()) == "nil"))) {
+            xae_norm_union_members(tail(ms), tpset, smap, true, acc)
+        } else {
+            let pr = xae_union_add_member(xae_norm_type(m, tpset, smap), opt, acc);
+            xae_norm_union_members(tail(ms), tpset, smap, head(pr), tail(pr))
+        }
+    }
+}
+
+/// Builds the runtime descriptor of a closed union: an unchecked 0 when any member is unchecked, the bare member when
+/// one survives deduplication, and an (or ...) / nullable (opt or ...) descriptor otherwise.
+pub fn xae_norm_union_type(ms: Val, tpset: Val, smap: Val) -> Val {
+    let pr = xae_norm_union_members(ms, tpset, smap, None, None);
+    let opt = head(pr);
+    let mems = xae_pt_dedup(tail(pr), None);
+    if mems.is_none() {
+        0
+    } else if al_truthy(xae_pts_any_trivial_p(mems)) {
+        0
+    } else if tail(mems).is_none() {
+        if al_truthy(opt) {
+            xae_norm_opt_type(head(mems))
+        } else {
+            head(mems)
+        }
+    } else if al_truthy(opt) {
+        cons(sym("opt"), cons(sym("or"), mems))
+    } else {
+        cons(sym("or"), mems)
+    }
+}
+
 /// Normalizes the inner runtime descriptor of an optional (? T) type, collapsing nested optionals and preserving nil-compatible types.
 pub fn xae_norm_opt_type(inner: Val) -> Val {
     if ((inner == 0) || (inner == "bool") || (inner == "list")) {
@@ -5521,6 +5847,10 @@ pub fn xae_norm_opt_type(inner: Val) -> Val {
         inner
     } else if stringp(inner) {
         concat("opt:", inner)
+    } else if al_truthy(xae_or_pt_p(inner)) {
+        cons(sym("opt"), inner)
+    } else if al_truthy(xae_opt_pt_p(inner)) {
+        inner
     } else if pairp(inner) {
         concat("opt:struct:", head(inner).to_string())
     } else {
@@ -5551,6 +5881,10 @@ pub fn xae_norm_type(typ0: Val, tpset: Val, smap: Val) -> Val {
             (hs == "pair") ||
             (hs == "future")) {
             hs
+        } else if (hs == "pid") {
+            "pid"
+        } else if (hs == "or") {
+            xae_norm_union_type(tail(typ), tpset, smap)
         } else if ((hs == "fn") || (hs == "function")) {
             "fn"
         } else if (hs == "values") {
@@ -5693,6 +6027,56 @@ pub fn xae_raw_struct_fields_ok_p(v: Vec<Val>, i: i64, nf: i64, rkind: Symbol) -
     }
 }
 
+/// Succeeds when a value satisfies at least one member of a closed union, mirroring the compiled union guard.
+pub fn xae_union_ok_p(ms: Val, v: Val, smap: Val) -> bool {
+    if pairp(ms) {
+        al_or(xae_type_ok_p(head(ms), v, smap), || xae_union_ok_p(tail(ms), v, smap))
+    } else {
+        None
+    }
+}
+
+/// Joins union member names with " | " so a failed union guard can name every accepted alternative.
+pub fn xae_union_name(ms: Val, acc: String) -> String {
+    if ms.is_none() {
+        acc
+    } else {
+        xae_union_name(tail(ms), if (acc == "") {
+            xae_type_expected_name(head(ms))
+        } else {
+            concat(acc, " | ", xae_type_expected_name(head(ms)))
+        })
+    }
+}
+
+/// Renders a normalized runtime descriptor as the readable type name used in union type-error diagnostics
+/// ("i64 | str", "(? (i64 | str))"), falling back to the descriptor's own spelling for atomic types.
+pub fn xae_type_expected_name(pt: Val) -> String {
+    if pt.is_none() {
+        "any"
+    } else if (pt == 0) {
+        "any"
+    } else if (pt == 1) {
+        "i64"
+    } else if (pt == "i64raw") {
+        "i64"
+    } else if al_truthy(xae_or_pt_p(pt)) {
+        xae_union_name(tail(pt), "")
+    } else if al_truthy(xae_opt_pt_p(pt)) {
+        concat("(? (", xae_type_expected_name(tail(pt)), "))")
+    } else if pairp(pt) {
+        head(pt).to_string()
+    } else if al_truthy(xae_str_pfx_p(pt, "opt:")) {
+        concat("(? ", xae_type_expected_name(xae_opt_inner_pt(pt)), ")")
+    } else if al_truthy(xae_str_pfx_p(pt, "tup:")) {
+        concat("(tuple ", (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ")")
+    } else if stringp(pt) {
+        pt
+    } else {
+        "any"
+    }
+}
+
 /// Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks.
 pub fn xae_type_ok_p(pt: Val, v: Val, smap: Val) -> Val {
     if (pt == 0) {
@@ -5701,6 +6085,10 @@ pub fn xae_type_ok_p(pt: Val, v: Val, smap: Val) -> Val {
         true
     } else if (pt == 1) {
         (if numberp(v) { xae_fix61p(v) } else { None })
+    } else if al_truthy(xae_or_pt_p(pt)) {
+        xae_union_ok_p(tail(pt), v, smap)
+    } else if al_truthy(xae_opt_pt_p(pt)) {
+        (if v.is_none() { true } else { xae_type_ok_p(tail(pt), v, smap) })
     } else if pairp(pt) {
         let st = smap.get(head(pt));
         if ((!st.is_none()) && symbolp(head(st))) {
@@ -5847,6 +6235,8 @@ pub fn xae_check_ptypes(pts: Val, vals: Val, smap: Val, cname: Val) -> Val {
         } else {
             xae_raise(concat("Type error: expected i64, got ", xae_type_name(head(vals))))
         }
+    } else if al_truthy(xae_union_pt_p(head(pts))) {
+        xae_raise(concat("Type error: expected ", xae_type_expected_name(head(pts)), ", got ", xae_type_name(head(vals))))
     } else {
         xae_raise("Runtime type error")
     }
@@ -5934,6 +6324,8 @@ pub fn xae_check_rets(pend: Val, v: Val, smap: Val, cname: Val) -> Val {
                 } else {
                     xae_raise(concat("Type error: expected i64, got ", xae_type_name(sv)))
                 }
+            } else if al_truthy(xae_union_pt_p(pt)) {
+                xae_raise(concat("Type error: expected ", xae_type_expected_name(pt), ", got ", xae_type_name(sv)))
             } else {
                 xae_raise("Runtime type error")
             }
@@ -5990,9 +6382,31 @@ pub fn xae_eval_seq_rt(body: Val, lenv: Val, cgenv: Val, rt: Val, cname: Val) ->
     xae_eval_seq_rt_d(body, lenv, cgenv, rt, cname, xae_genv_depth(cgenv))
 }
 
-/// Extracts normalized runtime type descriptors for each parameter in a function signature.
+/// Normalizes a `&rest` binder's annotation to the packed-list runtime descriptor: `0` when unannotated and
+/// gradual, else `"list"`. Elements are not checked one by one: a non-rest `(list T)` parameter is guarded
+/// the same way in both engines, so checking rest elements here would make `alien-eval` reject gradual
+/// programs that compile and run. The annotation is still expanded so an invalid one is rejected.
+pub fn xae_norm_rest_ptype(rp: Val, tpset: Val, smap: Val) -> Val {
+    if (pairp(rp) && pairp(tail(rp))) {
+        let _et = xae_expand_type(head(tail(rp)), smap, tpset, HashMap::new(), HashMap::new());
+        "list"
+    } else {
+        0
+    }
+}
+
+/// Extracts normalized runtime type descriptors for each parameter in a function signature, mapping a &rest binder's
+/// annotation onto the packed-list slot so descriptors stay aligned with the parsed binder names.
 pub fn xae_params_ptypes(xs: Val, tpset: Val, smap: Val) -> Val {
-    if pairp(xs) {
+    if (!pairp(xs)) {
+        None
+    } else if al_truthy(xae_rest_marker_p(head(xs))) {
+        if pairp(tail(xs)) {
+            vec![xae_norm_rest_ptype(head(tail(xs)), tpset, smap)]
+        } else {
+            None
+        }
+    } else {
         cons(
             if (pairp(head(xs)) && pairp(tail(head(xs)))) {
                 xae_norm_type(head(tail(head(xs))), tpset, smap)
@@ -6001,8 +6415,6 @@ pub fn xae_params_ptypes(xs: Val, tpset: Val, smap: Val) -> Val {
             },
             xae_params_ptypes(tail(xs), tpset, smap)
         )
-    } else {
-        None
     }
 }
 
@@ -7210,7 +7622,9 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
             let tsent = xae_lenv_find(sym("__xa_tscope"), lenv);
             let tpset = (if tsent.is_none() { HashMap::new() } else { head(tail(tsent)) });
             let effset = (if tsent.is_none() { HashMap::new() } else { tail(tail(tsent)) });
-            let params = xae_parse_lambda_bind_params(head(args), "lambda", smap, tpset, effset);
+            let pinfo = xae_parse_lambda_params_rest(head(args), "lambda", smap, tpset, effset);
+            let params = head(pinfo);
+            let rest_idx = tail(pinfo);
             let after = tail(args);
             let has_ret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
             let rawret = if al_truthy(has_ret) {
@@ -7231,7 +7645,7 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
             let body = (if al_truthy(has_ret) { tail(tail(after)) } else { after });
             let ptypes = xae_opt_pts(xae_params_ptypes(head(args), tpset, smap));
             let rt = (if al_truthy(has_ret) { xae_lam_ret_marker(rawret, tpset, smap) } else { None });
-            (xae_make_lam_clo(params, body, lenv, genv, ptypes, rt), genv)
+            (xae_make_lam_clo(params, body, lenv, genv, ptypes, rt, rest_idx), genv)
         }
     } else if __xar_case_k == sym("let*") {
         if ((!pairp(args)) || (!pairp(tail(args)))) {
@@ -7300,8 +7714,9 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
             };
             let effset = al_at(hinfo, 4);
             let pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset, effset);
-            let params = head(pinfo);
-            let preqs = tail(pinfo);
+            let params = al_at(pinfo, 0);
+            let preqs = al_at(pinfo, 1);
+            let rest_idx = al_at(pinfo, 2);
             let after = tail(tail(args));
             let has_ret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
             let rawret = if al_truthy(has_ret) {
@@ -7341,7 +7756,7 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
             } else {
                 lenv
             };
-            let clo = xae_make_clo_t(params, body, clenv, genv, fname.to_string(), reqs, ens, decs, xae_opt_pts(xae_params_ptypes(head(tail(args)), tpset, smap)), (if al_truthy(has_ret) { xae_ret_marker(head(rpair), tpset, smap) } else { None }));
+            let clo = xae_make_clo_tr(params, body, clenv, genv, fname.to_string(), reqs, ens, decs, xae_opt_pts(xae_params_ptypes(head(tail(args)), tpset, smap)), (if al_truthy(has_ret) { xae_ret_marker(head(rpair), tpset, smap) } else { None }), rest_idx);
             let ng = xae_env_define_global(fname, clo, genv);
             (fname, ng)
         }
@@ -10467,8 +10882,23 @@ pub fn xae_mod_rw_match_cls(cls: Val, isrecv: Val, lex: Val, env: Val, acc: Val)
 /// Extends lexical scope with function parameter names and rewrites parameter type/refinement expressions (a bare-symbol
 /// or dotted parameter list adds no names and keeps its tail, so the post-expansion validation rejects it like the compiler).
 pub fn xae_mod_rw_params(ps: Val, lex: Val, env: Val) -> Val {
-    let nlex = (if al_truthy(xae_proper_list_p(ps)) { xae_mod_add_syms_lex(ps, lex) } else { lex });
+    let nlex = if al_truthy(xae_proper_list_p(ps)) {
+        xae_mod_add_syms_lex(xae_mod_params_binders(ps, None), lex)
+    } else {
+        lex
+    };
     cons(xae_mod_rw_params_loop(ps, nlex, env, None), nlex)
+}
+
+/// Drops the &rest marker from a parameter list so only real binders (the typed rest binder included) shadow module names.
+pub fn xae_mod_params_binders(ps: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(ps)) {
+        reverse(acc)
+    } else if al_truthy(xae_rest_marker_p(head(ps))) {
+        xae_mod_params_binders(tail(ps), acc)
+    } else {
+        xae_mod_params_binders(tail(ps), cons(head(ps), acc))
+    }
 }
 
 /// Rewrites parameter type annotations and optional refinement predicates for each parameter entry, keeping a
@@ -22126,7 +22556,166 @@ pub fn xae_parity_t7_types() -> Val {
                                                                                                                                                                                                                                                                                                                                                                             vec![sym("err"), "Type error: lambda return slot 0 failed runtime type check"],
                                                                                                                                                                                                                                                                                                                                                                             vec![sym("err"), "Type error: expected i64, got string\n"]
                                                                                                                                                                                                                                                                                                                                                                         ], xae_make_env())) {
-                                                                                                                                                                                                                                                                                                                                                                        xae_assert_run("w8-rev4-equal-depth-512-boundary", "(def mk-car (n acc) (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))\n       (def mk-vec (n acc) (if (= n 0) acc (mk-vec (- n 1) (vec acc))))\n       (def eq-car (n) (at (xa-try (lambda () (equal (mk-car n 1) (mk-car n 1)))) 0))\n       (def eq-vec (n) (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))\n       (list (eq-car 511) (eq-car 512) (eq-car 513)\n             (eq-vec 511) (eq-vec 512) (eq-vec 513))", vec![sym("ok"), sym("ok"), sym("err"), sym("ok"), sym("ok"), sym("err")], xae_make_env())
+                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_run("w8-rev4-equal-depth-512-boundary", "(def mk-car (n acc) (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))\n       (def mk-vec (n acc) (if (= n 0) acc (mk-vec (- n 1) (vec acc))))\n       (def eq-car (n) (at (xa-try (lambda () (equal (mk-car n 1) (mk-car n 1)))) 0))\n       (def eq-vec (n) (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))\n       (list (eq-car 511) (eq-car 512) (eq-car 513)\n             (eq-vec 511) (eq-vec 512) (eq-vec 513))", vec![sym("ok"), sym("ok"), sym("err"), sym("ok"), sym("ok"), sym("err")], xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_run("t9a-types", "(struct RawPt (x i64) (y i64))\n       (type U (or i64 str))\n       (type OptU (? U))\n       (def pick ((x (or i64 str))) -> (or i64 str) x)\n       (def pick-opt ((x (? (or i64 str)))) -> (? (or i64 str)) x)\n       (def pick-nil ((x (or i64 nil))) -> (or nil i64) x)\n       (def pick-alias ((x U)) -> OptU x)\n       (def pick-dup ((x (or i64 i64))) -> i64 x)\n       (def pick-any ((x (or i64 any))) -> bool t)\n       (def shape ((x (or RawPt (tuple i64 str)))) -> bool t)\n       (def pid-arg ((p (pid i64))) -> bool (pidp p))\n       (def rest-def ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n       (def rest-bare ((a i64) &rest xs) -> i64 (+ a (len xs)))\n       (def rest-alias ((a i64) &rest (xs (list U))) -> i64 (+ a (len xs)))\n       (defmacro mk-rest-lam ()\n         `(lambda ((a i64) &rest (ys (list i64))) -> i64 (+ a (len ys))))\n       (module TM\n         (export pick-m rest-m)\n         (def pick-m ((x (or i64 str))) -> (or i64 str) x)\n         (def rest-m ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs))))\n       (import TM :as tm)\n       (let ((lam-rest (mk-rest-lam))\n             (lam-union (lambda ((x (or i64 str))) -> (or i64 str) x)))\n         (list (pick 7) (pick \"s\")\n               (pick-opt nil) (pick-opt 3) (pick-opt \"t\")\n               (pick-nil nil) (pick-nil 5)\n               (pick-alias 9) (pick-dup 4) (pick-any \"anything\")\n               (shape (make-rawpt 1 2)) (shape (vec 3 \"s\"))\n               (pid-arg (self))\n               (rest-def 1 2 3) (rest-bare 1 2 3 4) (rest-alias 2 1)\n               (lam-rest 10 1 2) (lam-union \"u\")\n               (tm/pick-m 4) (tm/rest-m 1 9)))", vec![7, "s", None, 3, "t", None, 5, 9, 4, true, true, true, true, 3, 4, 3, 12, "u", 4, 2], xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("t9a-union-in-ret-type-not-refinement", "(def f ((xs (list i64))) -> (list (or i64 str)) xs)\n       (def g ((x i64)) -> (pid (tuple i64 str)) (self))\n       (list (len (f '(1 2))) (pidp (g 1)))", vec![2, true], xae_make_env_ct())) {
+                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9a-union-param-guard", "(def f ((x (or i64 str))) -> (or i64 str) x) (f 'sym)", "Type error: expected i64 | str, got symbol", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9a-union-ret-guard", "(def f (x) -> (or i64 str) x) (f 1.5)", "Type error: expected i64 | str, got f64", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t9a-opt-union-param-guard", "(def f ((x (? (or i64 str)))) -> (? (or i64 str)) x) (f 1.5)", "Type error: expected (? (i64 | str)), got f64", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t9a-union-struct-tuple-forged-rejected", "(struct RawPt (x i64) (y i64))\n       (def f ((x (or RawPt (tuple i64 str)))) -> bool t)\n       (f (vec '__struct_rawpt 1 2))", "Type error: expected rawpt | (tuple 2), got vec", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err("t9a-union-struct-tuple-wrong-len-rejected", "(struct RawPt (x i64) (y i64))\n       (def f ((x (or RawPt (tuple i64 str)))) -> bool t)\n       (f (vec 1 2 3))", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9a-union-arity-rejected", "(def f ((x (or i64))) x) 1", "Type error: or expects at least 2 type arguments", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t9a-union-unique-member-rejected", "(def f ((x (or i64 !vec))) x) 1", "Type error:", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t9a-union-unknown-member-rejected", "(def f ((x (or i64 UnknownT))) x) 1", "Type error: unknown type unknownt", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9a-pid-guard", "(def f ((p (pid i64))) -> bool t) (f 42)", "Runtime type error", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9a-pid-arity0-rejected", "(def f ((x (pid))) x) 1", "Type error: pid expects 1 type argument", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t9a-pid-arity2-rejected", "(def f ((x (pid i64 str))) x) 1", "Type error: pid expects 1 type argument", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t9a-pid-unique-arg-rejected", "(def f ((x (pid !vec))) x) 1", "Type error:", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9a-rest-non-list-rejected", "(def f ((a i64) &rest (xs i64)) a) 1", "Type error: &rest parameter xs in defun expects a list type", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9a-rest-vec-rejected", "(def f (&rest (xs (vec i64))) xs) 1", "Type error: &rest parameter xs in defun expects a list type", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t9a-rest-unique-rejected", "(def f (&rest (xs !vec)) xs) 1", "Type error: &rest parameter xs in defun cannot be a !unique type", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t9a-rest-unique-alias-rejected", "(type UV (!vec i64)) (def f (&rest (xs UV)) xs) 1", "Type error: &rest parameter xs in defun expects a list type", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9a-rest-trailing-param-rejected", "(def f ((a i64) &rest xs y) a) 1", "Invalid &rest parameter in defun", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9a-rest-missing-binder-rejected", "(def f ((a i64) &rest) a) 1", "Invalid &rest parameter in defun", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_run("t9a-rest-inline-refinement", "(def sum-rest ((a i64) &rest (xs (list i64) (>= (len xs) 0))) -> i64 (+ a (len xs)))\n       (list (sum-rest 1) (sum-rest 1 2 3))", vec![1, 3], xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("t9a-rest-inline-refinement-contract-ok", "(def need1 ((a i64) &rest (xs (list i64) (>= (len xs) 1))) -> i64 (+ a (len xs)))\n       (list (need1 1 2))", vec![2], xae_make_env_ct())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9a-rest-inline-refinement-contract-violation", "(def need1 ((a i64) &rest (xs (list i64) (>= (len xs) 1))) -> i64 (+ a (len xs)))\n       (need1 1)", "Contract violation (requires) in need1", xae_make_env_ct())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9a-rest-refined-non-list-rejected", "(def f ((a i64) &rest (xs i64 (>= (len xs) 0))) a) 1", "Type error: &rest parameter xs in defun expects a list type", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t9a-rest-four-element-binder-rejected", "(def f ((a i64) &rest (xs (list i64) (>= (len xs) 0) extra)) a) 1", "Invalid &rest parameter in defun", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t9a-lam-rest-refinement-rejected", "(lambda ((a i64) &rest (xs (list i64) (>= (len xs) 0))) a)", "Malformed argument list", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9a-lam-rest-non-list-rejected", "(lambda ((a i64) &rest (xs (vec i64))) a)", "Type error: &rest parameter xs in lambda expects a list type", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_run("t9a-lam-rest-packed-list-guard", "(list ((lambda ((a i64) &rest (xs (list i64))) xs) 1 \"bad\")\n             ((lambda ((a i64) &rest (xs (list i64))) xs) 1))", vec![vec!["bad"], None], xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_run("t9a-rest-runtime", "(def lsum ((xs (list i64)) (acc i64)) -> i64\n         (if (null xs) acc (lsum (cdr xs) (+ acc (car xs)))))\n       (def sum-all ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0)))\n       (def- priv-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0)))\n       (defun old-sum ((a i64) (b i64) &rest (xs (list i64))) -> i64 (+ a (+ b (lsum xs 0))))\n       (defun-local loc-sum (&rest (xs (list i64))) -> i64 (lsum xs 0))\n       (def g (&rest xs) xs)\n       (def bare-fix (a &rest xs) (cons a xs))\n       (let ((f (lambda ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0))))\n             (bf (lambda (a &rest xs) (cons a xs))))\n         (list (sum-all 10)\n               (sum-all 10 1 2 3)\n               (apply sum-all 10 (list 1 2 3))\n               (apply sum-all 10 1 2 (list 3))\n               (apply sum-all (list 10 1 2 3))\n               (apply sum-all (list 10))\n               (apply sum-all 10 nil)\n               (priv-sum 5 2 3)\n               (old-sum 1 2 3 4)\n               (apply old-sum 1 (list 2 3 4))\n               (loc-sum)\n               (loc-sum 1 2 3)\n               (g)\n               (g 1 \"x\" 'y)\n               (apply g (list 7 8))\n               (bare-fix 1 \"mixed\" 'k)\n               (funcall f 10)\n               (funcall f 10 1 2 3)\n               (apply f 10 (list 1 2 3))\n               (apply f (list 10 1 2 3))\n               (funcall bf 1 \"a\" 2)\n               (apply bf (list 1 \"a\" 2))))", vec![
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    10,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    16,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    16,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    16,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    16,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    10,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    10,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    10,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    10,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    10,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    0,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    6,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    None,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    vec![1, "x", sym("y")],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    vec![7, 8],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    vec![1, "mixed", sym("k")],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    10,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    16,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    16,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    16,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    vec![1, "a", 2],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    vec![1, "a", 2]
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                ], xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("t9a-rest-def-packed-list-guard", "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a)\n       (list (sum-all 10 1 \"bad\") (apply sum-all 10 (list 1 \"bad\"))\n             (apply (lambda ((a i64) &rest (xs (list i64))) a) 1 (list 5 \"bad\")))", vec![10, 10, 1], xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9a-rest-apply-non-list-rejected", "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (apply sum-all 10 7)", "apply expects a proper list as its last argument", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9a-rest-arity-def-err", "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (sum-all)", "Arity mismatch: sum-all expects at least 1 argument, got 0", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t9a-rest-arity-apply-err", "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (apply sum-all nil)", "Arity mismatch: sum-all expects at least 1 argument, got 0", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xae_assert_err_msg("t9a-rest-arity-lam-err", "((lambda ((a i64) (b i64) &rest (xs (list i64))) a) 1)", "Arity mismatch: function expects at least 2 arguments, got 1", xae_make_env())
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                        None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                    None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                        None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                    None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                None
+                                                                                                                                                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                        None
+                                                                                                                                                                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                                                                                                                                                                } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                    None
+                                                                                                                                                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                                None
+                                                                                                                                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                        None
+                                                                                                                                                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                                                                                                                                                } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                    None
+                                                                                                                                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                                                                                                                                                                                                                None
+                                                                                                                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                                                                                                                                                                                                                        None
+                                                                                                                                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                                                                                                                                } else {
+                                                                                                                                                                                                                                                                                                                                                                                                    None
+                                                                                                                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                                                                                                                                                                                                None
+                                                                                                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                                                                                                                                                                                                        None
+                                                                                                                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                                                                                                                } else {
+                                                                                                                                                                                                                                                                                                                                                                                    None
+                                                                                                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                                                                                                                                                                                None
+                                                                                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                                                                                                                                                                        }
                                                                                                                                                                                                                                                                                                                                                                     } else {
                                                                                                                                                                                                                                                                                                                                                                         None
                                                                                                                                                                                                                                                                                                                                                                     }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 674 fns, 0 structs | 69 effectful]
+// [Alien pure view (go) | 761 fns, 0 structs | 70 effectful]
 // effects: sys-exec=26
 package alien
 
@@ -2137,6 +2137,8 @@ func xaoPureOpP(sym any) any {
 		return true
 	case alSym("mapp"):
 		return true
+	case alSym("pidp"):
+		return true
 	case alSym("cons"):
 		return true
 	case alSym("list"):
@@ -2278,17 +2280,20 @@ func xaoListTypeP(ty any) any {
 		(pairp(ty) && symbolp(alHead(ty)) && alEqual(stringDowncase(alStr(alHead(ty))), "list")))
 }
 
-// Extract the bound variable symbol from an untyped or typed let/let* binding pair.
+// Extract the bound variable symbol from an untyped or typed let/let* binding pair (rejecting `&rest` and malformed shapes).
 func xaoBindVarSym(b any) any {
 	if (!pairp(b)) {
 		return nil
 	} else if (alHead(b) == nil) {
 		return alSym("__xa_nil_sym")
-	} else if symbolp(alHead(b)) {
+	} else if (symbolp(alHead(b)) && (!alTruthy(xaoRestKwP(alHead(b))))) {
 		return alHead(b)
-	} else if (pairp(alHead(b)) && (alHead(alHead(b)) == nil)) {
+	} else if (pairp(alHead(b)) && alTruthy(xaoListLenEq(alHead(b), 2)) && (alHead(alHead(b)) == nil)) {
 		return alSym("__xa_nil_sym")
-	} else if (pairp(alHead(b)) && symbolp(alHead(alHead(b)))) {
+	} else if (pairp(alHead(b)) &&
+		alTruthy(xaoListLenEq(alHead(b), 2)) &&
+		symbolp(alHead(alHead(b))) &&
+		(!alTruthy(xaoRestKwP(alHead(alHead(b)))))) {
 		return alHead(alHead(b))
 	} else {
 		return nil
@@ -2304,14 +2309,27 @@ func xaoBindVarType(b any) any {
 	}
 }
 
-// Extract the parameter symbol from a bare, typed, or refined function parameter spec.
+// Return true if a form is the `&rest` variadic parameter keyword symbol.
+func xaoRestKwP(x any) bool {
+	return alAnd(xaoNonNilSymP(x), func() any { return alEqual(stringDowncase(alStr(x)), "&rest") })
+}
+
+// Return true if a declared type annotation is non-empty and not a plain integer type (i64, int, fixnum).
+func xaoNonIntTypeP(ty any) bool {
+	return ((!(ty == nil)) && (!alTruthy(xaoIntTypeP(ty))))
+}
+
+// Extract the parameter symbol from a bare, typed, or refined function parameter spec, skipping `&rest`.
 func xaoParamSym(p any) any {
 	if (p == nil) {
 		return alSym("__xa_nil_sym")
+	} else if alTruthy(xaoRestKwP(p)) {
+		return nil
 	} else if symbolp(p) {
 		return p
 	} else if (pairp(p) &&
 		((alHead(p) == nil) || symbolp(alHead(p))) &&
+		(!alTruthy(xaoRestKwP(alHead(p)))) &&
 		pairp(alTail(p)) &&
 		((alTail(alTail(p)) == nil) || (pairp(alTail(alTail(p))) && (alTail(alTail(alTail(p))) == nil)))) {
 		if (alHead(p) == nil) {
@@ -2328,6 +2346,7 @@ func xaoParamSym(p any) any {
 func xaoParamType(p any) any {
 	if (pairp(p) &&
 		((alHead(p) == nil) || symbolp(alHead(p))) &&
+		(!alTruthy(xaoRestKwP(alHead(p)))) &&
 		pairp(alTail(p)) &&
 		((alTail(alTail(p)) == nil) || (pairp(alTail(alTail(p))) && (alTail(alTail(alTail(p))) == nil)))) {
 		return alHead(alTail(p))
@@ -2366,7 +2385,7 @@ func xaoShadowAddSyms(syms []any, shadow XaoShadowSet) XaoShadowSet {
 	}
 }
 
-// Remove shadowed or setq-mutated symbols from the known integer/list type environment.
+// Remove shadowed symbols from the known integer/list/non-int type environment.
 func xaoIntvarsDelSyms(syms []any, iv XaoSymAnyMap) XaoSymAnyMap {
 	if (syms == nil) {
 		return iv
@@ -2376,6 +2395,34 @@ func xaoIntvarsDelSyms(syms []any, iv XaoSymAnyMap) XaoSymAnyMap {
 			return xaoIntvarsDelSyms(alTail(syms), alDel(iv, s))
 		} else {
 			return xaoIntvarsDelSyms(alTail(syms), iv)
+		}
+	}
+}
+
+// Mark setq-mutated symbols as `'non-int` so mutation invalidates integer/list facts and blocks i64 laws on reassigned variables.
+func xaoIntvarsDelMutSyms(syms []any, iv XaoSymAnyMap) XaoSymAnyMap {
+	if (syms == nil) {
+		return iv
+	} else {
+		s := alHead(syms)
+		if symbolp(s) {
+			return xaoIntvarsDelMutSyms(alTail(syms), alPut(iv, s, alSym("non-int")))
+		} else {
+			return xaoIntvarsDelMutSyms(alTail(syms), iv)
+		}
+	}
+}
+
+// Mark a list of newly bound pattern or binder symbols as `'non-int` in the type environment.
+func xaoIntvarsMarkNonIntSyms(syms []any, iv XaoSymAnyMap) XaoSymAnyMap {
+	if (syms == nil) {
+		return iv
+	} else {
+		s := alHead(syms)
+		if symbolp(s) {
+			return xaoIntvarsMarkNonIntSyms(alTail(syms), alPut(iv, s, alSym("non-int")))
+		} else {
+			return xaoIntvarsMarkNonIntSyms(alTail(syms), iv)
 		}
 	}
 }
@@ -2392,6 +2439,35 @@ func xaoIntvarsDelParams(params []any, iv XaoSymAnyMap) XaoSymAnyMap {
 			return xaoIntvarsDelParams(alTail(params), alDel(iv, ps))
 		}
 	}
+}
+
+// Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`.
+func xaoIntvarsUpdateBinderParamsLoop(params []any, iv XaoSymAnyMap, afterRest bool) XaoSymAnyMap {
+	if (params == nil) {
+		return iv
+	} else {
+		p := alHead(params)
+		if alTruthy(xaoRestKwP(p)) {
+			return xaoIntvarsUpdateBinderParamsLoop(alTail(params), iv, true)
+		} else {
+			ps := xaoParamSym(p)
+			pt := xaoParamType(p)
+			if (ps == nil) {
+				return xaoIntvarsUpdateBinderParamsLoop(alTail(params), iv, afterRest)
+			} else {
+				return xaoIntvarsUpdateBinderParamsLoop(
+					alTail(params),
+					func() any { if (alTruthy(afterRest) || alTruthy(xaoNonIntTypeP(pt))) { return alPut(iv, ps, alSym("non-int")) }; return alDel(iv, ps) }(),
+					afterRest,
+				)
+			}
+		}
+	}
+}
+
+// Update the type environment on lambda or bind/mv-let entry: drop outer facts and mark rest or non-int binders as `'non-int`.
+func xaoIntvarsUpdateBinderParams(params []any, iv XaoSymAnyMap) XaoSymAnyMap {
+	return xaoIntvarsUpdateBinderParamsLoop(params, iv, nil)
 }
 
 // Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals. A bare
@@ -2516,7 +2592,8 @@ func xaoBuiltinTypeNameP(s any) any {
 		alEqual(s, "struct") ||
 		alEqual(s, "future") ||
 		alEqual(s, "tuple") ||
-		alEqual(s, "?"))
+		alEqual(s, "?") ||
+		alEqual(s, "or"))
 }
 
 // Recognize container base types eligible for the ! uniqueness prefix.
@@ -2530,7 +2607,7 @@ func xaoTypeFbipBaseP(s any) any {
 		alEqual(s, "u8-vec"))
 }
 
-// Recognize built-in parameterized type constructors (vec, !vec, list, pvec, map, !map, pair, values, fn, struct, ?, tuple, future).
+// Recognize built-in parameterized type constructors (vec, !vec, list, pvec, map, !map, pair, values, fn, struct, ?, tuple, future, pid, or).
 func xaoBuiltinTypeCtorP(s any) any {
 	return (alEqual(s, "vec") ||
 		alEqual(s, "!vec") ||
@@ -2544,7 +2621,71 @@ func xaoBuiltinTypeCtorP(s any) any {
 		alEqual(s, "struct") ||
 		alEqual(s, "?") ||
 		alEqual(s, "tuple") ||
-		alEqual(s, "future"))
+		alEqual(s, "future") ||
+		alEqual(s, "pid") ||
+		alEqual(s, "or"))
+}
+
+// Extract the effect-parameter set from either a bare `epset` map or a `(epset . aliases)` type context pair.
+func xaoTctxEpset(tctx any) any {
+	if pairp(tctx) {
+		return alHead(tctx)
+	} else {
+		return tctx
+	}
+}
+
+// Extract the type-alias map from a `(epset . aliases)` type context pair, or nil for a bare `epset` map.
+func xaoTctxAliases(tctx any) any {
+	if pairp(tctx) {
+		return alTail(tctx)
+	} else {
+		return nil
+	}
+}
+
+// Build a compact `(epset . aliases)` type context pair (nil when both components are absent).
+func xaoMakeTctx(epset any, aliases any) any {
+	if ((epset == nil) && (aliases == nil)) {
+		return nil
+	} else {
+		return alCons(epset, aliases)
+	}
+}
+
+// Iterative worklist checking that an `(or ...)` union contains at least one non-nil member after flattening nested `(or ...)`.
+func xaoOrHasNonNilLoop(stk any) bool {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if (e == nil) {
+			return xaoOrHasNonNilLoop(rem)
+		} else if (pairp(e) &&
+			alTruthy(xaoProperListP(e)) &&
+			symbolp(alHead(e)) &&
+			(!(alHead(e) == nil)) &&
+			alEqual(stringDowncase(alStr(alHead(e))), "or")) {
+			return xaoOrHasNonNilLoop(xaoAppendFast(alTail(e), rem))
+		} else {
+			return true
+		}
+	}
+}
+
+// Return true if a union member list contains at least one non-nil type member (rejecting all-nil `(or nil nil)`).
+func xaoOrHasNonNilP(args any) bool {
+	return xaoOrHasNonNilLoop(args)
+}
+
+// Lowercase a list of type-parameter symbols into a string list for generic alias instantiation.
+func xaoLowerSymsLoop(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaoLowerSymsLoop(alTail(xs), alCons(stringDowncase(alStr(alHead(xs))), acc))
+	}
 }
 
 // Push type arguments onto an explicit validation worklist tagged with inner-argument context.
@@ -2556,20 +2697,144 @@ func xaoPushTargsTag[A any, B any](xs []A, tag B, stk []struct{ Head A; Tail B }
 	}
 }
 
-// Explicit-stack validator checking syntactic well-formedness, arity, and effect specs of surface type expressions.
-func xaoTypeExprLoopEff(stk any, tpset any, epset any, allowUser any) any {
+// Push type arguments onto the alias-aware validation worklist, preserving each item's subst, visiting set, and depth.
+func xaoPushTargsCtx(xs any, tag any, subst any, visiting any, depth int64, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else {
+		return xaoPushTargsCtx(
+			alTail(xs),
+			tag,
+			subst,
+			visiting,
+			depth,
+			alCons([]any{alHead(xs), tag, subst, visiting, depth}, stk),
+		)
+	}
+}
+
+// Convert a legacy `(expr . intarg)` stack list into alias-aware worklist entries.
+func xaoLiftTargsStk(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(xs)
+		return xaoLiftTargsStk(alTail(xs), alCons([]any{alHead(it), alTail(it), nil, map[any]any{}, 0}, acc))
+	}
+}
+
+// Bind generic alias parameters to their concrete argument expressions, capturing the caller's substitution map per arg.
+func xaoBindAliasSubst(aparams any, args any, callerSubst any, acc any) any {
+	if ((aparams == nil) && (args == nil)) {
+		return alCons(true, acc)
+	} else if ((aparams == nil) || (args == nil)) {
+		return alCons(nil, acc)
+	} else {
+		return xaoBindAliasSubst(
+			alTail(aparams),
+			alTail(args),
+			callerSubst,
+			alPut(acc, alHead(aparams), alCons(alHead(args), callerSubst)),
+		)
+	}
+}
+
+// Follow top-level `(type ...)` aliases (with cycle and depth guard) to test whether a type resolves to `list` or `(list T)`.
+func xaoExpandAliasForListLoop(ty any, aliases any, visiting any, depth int64) bool {
+	if alTruthy(xaoListTypeP(ty)) {
+		return true
+	} else if ((aliases == nil) || (depth >= 32)) {
+		return nil
+	} else if (symbolp(ty) && (!(ty == nil))) {
+		s := stringDowncase(alStr(ty))
+		if (alHas(visiting, s) || (!(alHas(aliases, s)))) {
+			return nil
+		} else {
+			entry := alGet(aliases, s)
+			if (alHead(entry) == nil) {
+				return xaoExpandAliasForListLoop(alTail(entry), aliases, alPut(visiting, s, true), alWrap((depth + 1)))
+			} else {
+				panic("non-exhaustive")
+			}
+		}
+	} else if (pairp(ty) && alTruthy(xaoProperListP(ty)) && symbolp(alHead(ty)) && (!(alHead(ty) == nil))) {
+		s := stringDowncase(alStr(alHead(ty)))
+		argc := xaoProperListLen(alTail(ty))
+		if (alHas(visiting, s) || (!(alHas(aliases, s)))) {
+			return nil
+		} else {
+			entry := alGet(aliases, s)
+			if (argc == xaoProperListLen(alHead(entry))) {
+				return xaoExpandAliasForListLoop(alTail(entry), aliases, alPut(visiting, s, true), alWrap((depth + 1)))
+			} else {
+				panic("non-exhaustive")
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Return true when `ty` is directly a list type or expands via `aliases` to `list` or `(list T)`.
+func xaoExpandAliasForListP(ty any, aliases any) bool {
+	return xaoExpandAliasForListLoop(ty, aliases, map[any]any{}, 0)
+}
+
+// Return true if a lowercased name is reserved and cannot be redefined by `(type ...)`.
+func xaoReservedTypeAliasNameP(s string) bool {
+	return alOr(
+		xaoBuiltinTypeNameP(s),
+		func() any {
+			return alOr(
+				xaoBuiltinTypeCtorP(s),
+				func() any {
+					return (alEqual(s, "_") ||
+						alEqual(s, "data") ||
+						alEqual(s, "module") ||
+						alEqual(s, "import") ||
+						alEqual(s, "type"))
+				},
+			)
+		},
+	)
+}
+
+// Explicit-stack validator checking well-formedness, arity, effect specs, and validation-only `(type ...)` alias expansion.
+func xaoTypeExprLoopEffCtx(stk any, tpset any, epset any, allowUser any, aliases any) any {
 	if (stk == nil) {
 		return true
 	} else {
 		item := alHead(stk)
-		expr := alHead(item)
-		intarg := alTail(item)
+		expr := alAt(item, 0)
+		intarg := alAt(item, 1)
+		subst := alAt(item, 2)
+		visiting := alAt(item, 3)
+		depth := alAt(item, 4)
 		rem := alTail(stk)
-		if (symbolp(expr) && (!(expr == nil))) {
+		if (expr == nil) {
+			if alEq(intarg, alSym("or")) {
+				return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
+			} else {
+				return nil
+			}
+		} else if (symbolp(expr) && (!(expr == nil))) {
 			s := stringDowncase(alStr(expr))
-			if ((alLen(s) >= 1) && (alAt(s, 0) == 33)) {
+			if ((!(subst == nil)) && alHas(subst, s)) {
+				if (depth >= 32) {
+					return nil
+				} else {
+					bnd := alGet(subst, s)
+					return xaoTypeExprLoopEffCtx(
+						alCons([]any{alHead(bnd), intarg, alTail(bnd), visiting, alWrap((depth + 1))}, rem),
+						tpset,
+						epset,
+						allowUser,
+						aliases,
+					)
+				}
+			} else if ((alLen(s) >= 1) && (alAt(s, 0) == 33)) {
 				if ((intarg == nil) && (alLen(s) > 1) && alTruthy(xaoTypeFbipBaseP(alSub(s, 1, alLen(s))))) {
-					return xaoTypeExprLoopEff(rem, tpset, epset, allowUser)
+					return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 				} else {
 					return nil
 				}
@@ -2579,13 +2844,31 @@ func xaoTypeExprLoopEff(stk any, tpset any, epset any, allowUser any) any {
 					alEqual(s, "t") ||
 					alEqual(s, "nil") ||
 					alEqual(s, "?") ||
-					alEqual(s, "tuple")) {
+					alEqual(s, "tuple") ||
+					alEqual(s, "or")) {
 					return nil
 				} else {
-					return xaoTypeExprLoopEff(rem, tpset, epset, allowUser)
+					return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 				}
 			} else if ((!(tpset == nil)) && alHas(tpset, s)) {
-				return xaoTypeExprLoopEff(rem, tpset, epset, allowUser)
+				return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
+			} else if ((!(aliases == nil)) && alHas(aliases, s)) {
+				if ((depth >= 32) || alHas(visiting, s)) {
+					return nil
+				} else {
+					entry := alGet(aliases, s)
+					if (!(alHead(entry) == nil)) {
+						return nil
+					} else {
+						return xaoTypeExprLoopEffCtx(
+							alCons([]any{alTail(entry), intarg, nil, alPut(visiting, s, true), alWrap((depth + 1))}, rem),
+							tpset,
+							epset,
+							allowUser,
+							aliases,
+						)
+					}
+				}
 			} else if (alTruthy(allowUser) &&
 				(alLen(s) > 0) &&
 				(!(alEqual(s, "_"))) &&
@@ -2593,7 +2876,7 @@ func xaoTypeExprLoopEff(stk any, tpset any, epset any, allowUser any) any {
 				(!(alEqual(s, "module"))) &&
 				(!(alEqual(s, "import"))) &&
 				(!(alEqual(s, "type")))) {
-				return xaoTypeExprLoopEff(rem, tpset, epset, allowUser)
+				return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 			} else {
 				return nil
 			}
@@ -2607,13 +2890,25 @@ func xaoTypeExprLoopEff(stk any, tpset any, epset any, allowUser any) any {
 			argc := xaoProperListLen(args)
 			if alEqual(s, "!vec") {
 				if ((intarg == nil) && (argc == 1)) {
-					return xaoTypeExprLoopEff(xaoPushTargsTag(reverse(args), true, rem), tpset, epset, allowUser)
+					return xaoTypeExprLoopEffCtx(
+						xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem),
+						tpset,
+						epset,
+						allowUser,
+						aliases,
+					)
 				} else {
 					return nil
 				}
 			} else if alEqual(s, "!map") {
 				if ((intarg == nil) && (argc == 2)) {
-					return xaoTypeExprLoopEff(xaoPushTargsTag(reverse(args), true, rem), tpset, epset, allowUser)
+					return xaoTypeExprLoopEffCtx(
+						xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem),
+						tpset,
+						epset,
+						allowUser,
+						aliases,
+					)
 				} else {
 					return nil
 				}
@@ -2621,21 +2916,64 @@ func xaoTypeExprLoopEff(stk any, tpset any, epset any, allowUser any) any {
 				alEqual(s, "list") ||
 				alEqual(s, "pvec") ||
 				alEqual(s, "?") ||
-				alEqual(s, "future")) {
+				alEqual(s, "future") ||
+				alEqual(s, "pid")) {
 				if (argc == 1) {
-					return xaoTypeExprLoopEff(xaoPushTargsTag(reverse(args), true, rem), tpset, epset, allowUser)
+					return xaoTypeExprLoopEffCtx(
+						xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem),
+						tpset,
+						epset,
+						allowUser,
+						aliases,
+					)
+				} else {
+					return nil
+				}
+			} else if alEqual(s, "or") {
+				if ((argc >= 2) && alTruthy(xaoOrHasNonNilP(args))) {
+					return xaoTypeExprLoopEffCtx(
+						xaoPushTargsCtx(reverse(args), alSym("or"), subst, visiting, depth, rem),
+						tpset,
+						epset,
+						allowUser,
+						aliases,
+					)
 				} else {
 					return nil
 				}
 			} else if (alEqual(s, "map") || alEqual(s, "pair")) {
 				if (argc == 2) {
-					return xaoTypeExprLoopEff(xaoPushTargsTag(reverse(args), true, rem), tpset, epset, allowUser)
+					return xaoTypeExprLoopEffCtx(
+						xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem),
+						tpset,
+						epset,
+						allowUser,
+						aliases,
+					)
 				} else {
 					return nil
 				}
-			} else if (alEqual(s, "values") || alEqual(s, "tuple")) {
+			} else if alEqual(s, "values") {
+				if ((intarg == nil) && (argc >= 1)) {
+					return xaoTypeExprLoopEffCtx(
+						xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem),
+						tpset,
+						epset,
+						allowUser,
+						aliases,
+					)
+				} else {
+					return nil
+				}
+			} else if alEqual(s, "tuple") {
 				if (argc >= 1) {
-					return xaoTypeExprLoopEff(xaoPushTargsTag(reverse(args), true, rem), tpset, epset, allowUser)
+					return xaoTypeExprLoopEffCtx(
+						xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem),
+						tpset,
+						epset,
+						allowUser,
+						aliases,
+					)
 				} else {
 					return nil
 				}
@@ -2645,29 +2983,65 @@ func xaoTypeExprLoopEff(stk any, tpset any, epset any, allowUser any) any {
 					(!(alHead(args) == nil)) &&
 					(alLen(alStr(alHead(args))) > 0) &&
 					(!alTruthy(xaoSymBangP(alHead(args))))) {
-					return xaoTypeExprLoopEff(rem, tpset, epset, allowUser)
+					return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 				} else {
 					return nil
 				}
 			} else if alEqual(s, "fn") {
 				if ((argc == 2) && alTruthy(xaoProperListP(alHead(args)))) {
-					return xaoTypeExprLoopEff(
-						xaoPushTargsTag(reverse(alHead(args)), true, alCons(alCons(alHead(alTail(args)), true), rem)),
+					return xaoTypeExprLoopEffCtx(
+						xaoPushTargsCtx(
+							reverse(alHead(args)),
+							true,
+							subst,
+							visiting,
+							depth,
+							alCons([]any{alHead(alTail(args)), true, subst, visiting, depth}, rem),
+						),
 						tpset,
 						epset,
 						allowUser,
+						aliases,
 					)
 				} else if ((argc == 3) &&
 					alTruthy(xaoProperListP(alHead(args))) &&
 					alTruthy(xaoValidFnEffSpecP(nth(2, args), epset))) {
-					return xaoTypeExprLoopEff(
-						xaoPushTargsTag(reverse(alHead(args)), true, alCons(alCons(alHead(alTail(args)), true), rem)),
+					return xaoTypeExprLoopEffCtx(
+						xaoPushTargsCtx(
+							reverse(alHead(args)),
+							true,
+							subst,
+							visiting,
+							depth,
+							alCons([]any{alHead(alTail(args)), true, subst, visiting, depth}, rem),
+						),
 						tpset,
 						epset,
 						allowUser,
+						aliases,
 					)
 				} else {
 					return nil
+				}
+			} else if ((!(aliases == nil)) && alHas(aliases, s)) {
+				if ((depth >= 32) || alHas(visiting, s)) {
+					return nil
+				} else {
+					entry := alGet(aliases, s)
+					aparams := alHead(entry)
+					arhs := alTail(entry)
+					bs := xaoBindAliasSubst(aparams, args, subst, map[any]any{})
+					if ((aparams == nil) || (alHead(bs) == nil)) {
+						return nil
+					} else {
+						return xaoTypeExprLoopEffCtx(
+							alCons([]any{arhs, intarg, alTail(bs), alPut(visiting, s, true), alWrap((depth + 1))}, rem),
+							tpset,
+							epset,
+							allowUser,
+							aliases,
+						)
+					}
 				}
 			} else if (alTruthy(allowUser) &&
 				(argc >= 1) &&
@@ -2683,9 +3057,14 @@ func xaoTypeExprLoopEff(stk any, tpset any, epset any, allowUser any) any {
 				(!alTruthy(xaoPureOpP(hd))) &&
 				(!alTruthy(xaoSpecialOpaqueHeadP(hd))) &&
 				(!alTruthy(xaoDefunHeadP(hd))) &&
-				(!(alEq(hd, alSym("if")))) &&
-				(!alTruthy(xaoRetMentionsResultP(expr)))) {
-				return xaoTypeExprLoopEff(xaoPushTargsTag(reverse(args), true, rem), tpset, epset, allowUser)
+				(!(alEq(hd, alSym("if"))))) {
+				return xaoTypeExprLoopEffCtx(
+					xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem),
+					tpset,
+					epset,
+					allowUser,
+					aliases,
+				)
 			} else {
 				return nil
 			}
@@ -2695,14 +3074,25 @@ func xaoTypeExprLoopEff(stk any, tpset any, epset any, allowUser any) any {
 	}
 }
 
+// Explicit-stack validator checking syntactic well-formedness, arity, and effect specs of surface type expressions (accepting bare `epset` or `(epset . aliases)`).
+func xaoTypeExprLoopEff(stk any, tpset any, tctx any, allowUser any) any {
+	return xaoTypeExprLoopEffCtx(
+		xaoLiftTargsStk(stk, nil),
+		tpset,
+		xaoTctxEpset(tctx),
+		allowUser,
+		xaoTctxAliases(tctx),
+	)
+}
+
 // Explicit-stack validator checking syntactic well-formedness and arity of surface type expressions without effect vars.
 func xaoTypeExprLoop(stk any, tpset any, allowUser any) any {
 	return xaoTypeExprLoopEff(stk, tpset, nil, allowUser)
 }
 
-// Check whether an expression is a well-formed surface type within type-parameter scope `tpset` and effect scope `epset`.
-func xaoTypeExprPWithEff(expr any, tpset any, epset any, allowUser any) any {
-	return xaoTypeExprLoopEff([]any{alCons(expr, nil)}, tpset, epset, allowUser)
+// Check whether an expression is a well-formed surface type within type-parameter scope `tpset` and effect/alias context `tctx`.
+func xaoTypeExprPWithEff(expr any, tpset any, tctx any, allowUser any) any {
+	return xaoTypeExprLoopEff([]any{alCons(expr, nil)}, tpset, tctx, allowUser)
 }
 
 // Check whether an expression is a well-formed built-in/parameterized type within type-parameter scope `tpset`.
@@ -2710,7 +3100,82 @@ func xaoTypeExprPWith(expr any, tpset any, allowUser any) any {
 	return xaoTypeExprLoopEff([]any{alCons(expr, nil)}, tpset, nil, allowUser)
 }
 
-// Explicit-stack walk checking whether an expression contains an unquoted reference to `result`.
+// Collect top-level `(type hdr rhs)` declarations into an alias map, rejecting malformed headers or reserved names.
+func xaoCollectTypeAliasesLoop(forms any, aliases any) any {
+	if (forms == nil) {
+		return alCons(true, aliases)
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && alEq(alHead(f), alSym("type"))) {
+			if (!(alTruthy(xaoProperListP(f)) &&
+				alTruthy(xaoListLenEq(f, 3)) &&
+				alTruthy(xaoTypeHdrValidP(alHead(alTail(f)))))) {
+				return alCons(nil, aliases)
+			} else {
+				hdr := alHead(alTail(f))
+				name := stringDowncase(alStr(xaoTypeHdrName(hdr)))
+				tps := xaoLowerSymsLoop(xaoTypeHdrTparams(hdr), nil)
+				rhs := nth(2, f)
+				if alTruthy(xaoReservedTypeAliasNameP(name)) {
+					return alCons(nil, aliases)
+				} else {
+					return xaoCollectTypeAliasesLoop(alTail(forms), alPut(aliases, name, alCons(tps, rhs)))
+				}
+			}
+		} else {
+			return xaoCollectTypeAliasesLoop(alTail(forms), aliases)
+		}
+	}
+}
+
+// Build a lowercased string set from a list of lowercased type-parameter names.
+func xaoStrListToSet(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaoStrListToSet(alTail(xs), alPut(acc, alHead(xs), true))
+	}
+}
+
+// Validate every collected `(type ...)` alias RHS for syntax, non-cyclicity, and nested `!unique` / union rules.
+func xaoValidateTypeAliasesLoop(ks any, aliases any) bool {
+	if (ks == nil) {
+		return true
+	} else {
+		k := alHead(ks)
+		entry := alGet(aliases, k)
+		tpset := xaoStrListToSet(alHead(entry), map[any]any{})
+		rhs := alTail(entry)
+		if alTruthy(xaoTypeExprLoopEffCtx(
+			[]any{[]any{rhs, nil, nil, alPut(map[any]any{}, k, true), 0}},
+			tpset,
+			nil,
+			true,
+			aliases,
+		)) {
+			return xaoValidateTypeAliasesLoop(alTail(ks), aliases)
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Collect and validate all `(type ...)` declarations in `forms` over `base-aliases`, returning `(ok-p . aliases)`.
+func xaoCollectAndValidateAliases(forms any, baseAliases any) any {
+	r := xaoCollectTypeAliasesLoop(forms, baseAliases)
+	if (alHead(r) == nil) {
+		return r
+	} else {
+		al := alTail(r)
+		if alTruthy(xaoValidateTypeAliasesLoop(mapKeys(al), al)) {
+			return alCons(true, al)
+		} else {
+			return alCons(nil, al)
+		}
+	}
+}
+
+// Explicit-stack walk checking whether an expression contains an unquoted reference to `result` (excluding `(Result T ...)` ADT type heads).
 func xaoRetMentionsResultLoop(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -2732,6 +3197,13 @@ func xaoRetMentionsResultLoop(stk any) any {
 					return (alEqual(hs, "quote") || alEqual(hs, "__xa_vec_lit") || alEqual(hs, "%f64"))
 				}())) {
 				return xaoRetMentionsResultLoop(rem)
+			} else if (symbolp(hd) &&
+				(!(hd == nil)) &&
+				alEqual(stringDowncase(alStr(hd)), "result") &&
+				pairp(alTail(expr)) &&
+				alTruthy(xaoProperListP(alTail(expr))) &&
+				alTruthy(xaoTypeExprLoopEff(xaoPushTargsTag(reverse(alTail(expr)), true, nil), nil, nil, true))) {
+				return xaoRetMentionsResultLoop(alCons(alTail(expr), rem))
 			} else {
 				return xaoRetMentionsResultLoop(alCons(alHead(expr), alCons(alTail(expr), rem)))
 			}
@@ -2782,6 +3254,7 @@ func xaoRetPredHeadP(p0 any) any {
 									alEqual(s, "vecp") ||
 									alEqual(s, "pvecp") ||
 									alEqual(s, "mapp") ||
+									alEqual(s, "pidp") ||
 									alEqual(s, "numberp") ||
 									alEqual(s, "stringp") ||
 									alEqual(s, "symbolp") ||
@@ -2793,6 +3266,79 @@ func xaoRetPredHeadP(p0 any) any {
 			)
 		},
 	)
+}
+
+// Tail-recursive check whether an `(or ...)` form contains an expression/predicate branch (including nested call arguments or defined functions in `val-env`) rather than type arguments.
+func xaoOrLooksLikePredLoop(stk any, valEnv any) bool {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if (numberp(e) || stringp(e) || alEq(e, true) || alTruthy(xaoFlFormP(e))) {
+			return true
+		} else if (e == nil) {
+			return xaoOrLooksLikePredLoop(rem, valEnv)
+		} else if symbolp(e) {
+			if alEqual(stringDowncase(alStr(e)), "result") {
+				return true
+			} else {
+				return xaoOrLooksLikePredLoop(rem, valEnv)
+			}
+		} else if (pairp(e) && alTruthy(xaoProperListP(e)) && symbolp(alHead(e)) && (!(alHead(e) == nil))) {
+			hd := alHead(e)
+			hs := stringDowncase(alStr(hd))
+			if alEqual(hs, "or") {
+				return xaoOrLooksLikePredLoop(xaoAppendFast(alTail(e), rem), valEnv)
+			} else if (alTruthy(xaoRetPredHeadP(e)) ||
+				alTruthy(xaoPureOpP(hd)) ||
+				alTruthy(xaoSpecialOpaqueHeadP(hd)) ||
+				alTruthy(xaoDefunHeadP(hd)) ||
+				alEq(hd, alSym("if"))) {
+				return true
+			} else if alEqual(hs, "fn") {
+				return xaoOrLooksLikePredLoop(rem, valEnv)
+			} else if ((!(valEnv == nil)) &&
+				(!alTruthy(xaoBuiltinTypeCtorP(hs))) &&
+				alEq(alMapGetOr(valEnv, hd, nil), true)) {
+				return true
+			} else {
+				return xaoOrLooksLikePredLoop(xaoAppendFast(alTail(e), rem), valEnv)
+			}
+		} else {
+			return true
+		}
+	}
+}
+
+// Return true when an `(or ...)` return subform looks like a boolean refinement predicate rather than a union type.
+func xaoOrLooksLikePredWithP(p0 any, valEnv any) bool {
+	return xaoOrLooksLikePredLoop(alTail(p0), valEnv)
+}
+
+// Return true when an `(or ...)` return subform looks like a boolean refinement predicate without value-scope lookup.
+func xaoOrLooksLikePredP(p0 any) bool {
+	return xaoOrLooksLikePredLoop(alTail(p0), nil)
+}
+
+// Distinguish a refinement predicate from a nested type argument using optional `val-env` for defined predicate functions.
+func xaoRetIsPredWithP(p0 any, _tpset any, _epset any, valEnv any) bool {
+	if alTruthy(xaoRetMentionsResultP(p0)) {
+		return true
+	} else if (pairp(p0) &&
+		alTruthy(xaoProperListP(p0)) &&
+		symbolp(alHead(p0)) &&
+		(!(alHead(p0) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(p0))), "or")) {
+		return xaoOrLooksLikePredWithP(p0, valEnv)
+	} else {
+		return xaoRetPredHeadP(p0)
+	}
+}
+
+// Distinguish a refinement predicate from a nested type argument, treating type-like `(or ...)` forms as union types so invalid unions stay in the base type.
+func xaoRetIsPredP(p0 any, tpset any, epset any) bool {
+	return xaoRetIsPredWithP(p0, tpset, epset, nil)
 }
 
 // Validate generic type parameters in a struct, data, or type header, rejecting empty, ! effect, and duplicate params.
@@ -2855,8 +3401,8 @@ func xaoTypeHdrTparams(hdr any) any {
 	}
 }
 
-// Split a return spec into (base-type . pred-or-nil), respecting parameterized containers, type params, and effect params.
-func xaoSplitRetRefinementWithEff(rawret any, tpset any, epset any) any {
+// Split a return spec into (base-type . pred-or-nil), respecting parameterized containers, unions, pids, type/effect scopes, aliases, and defined predicate functions in `val-env`.
+func xaoSplitRetRefinementWithCtx(rawret any, tpset any, epset any, valEnv any) any {
 	if (pairp(rawret) && alTruthy(xaoListLenEq(rawret, 2)) && pairp(alHead(alTail(rawret)))) {
 		t0 := alHead(rawret)
 		p0 := alHead(alTail(rawret))
@@ -2866,14 +3412,16 @@ func xaoSplitRetRefinementWithEff(rawret any, tpset any, epset any) any {
 				alEqual(ts, "fn") ||
 				alEqual(ts, "struct") ||
 				alEqual(ts, "?") ||
-				alEqual(ts, "tuple")) {
+				alEqual(ts, "tuple") ||
+				alEqual(ts, "or")) {
 				return alCons(rawret, nil)
 			} else if (alEqual(ts, "list") ||
 				alEqual(ts, "vec") ||
 				alEqual(ts, "pvec") ||
 				alEqual(ts, "!vec") ||
-				alEqual(ts, "future")) {
-				if (alTruthy(xaoRetMentionsResultP(p0)) || alTruthy(xaoRetPredHeadP(p0))) {
+				alEqual(ts, "future") ||
+				alEqual(ts, "pid")) {
+				if alTruthy(xaoRetIsPredWithP(p0, tpset, epset, valEnv)) {
 					return alCons(t0, p0)
 				} else {
 					return alCons(rawret, nil)
@@ -2882,8 +3430,13 @@ func xaoSplitRetRefinementWithEff(rawret any, tpset any, epset any) any {
 				alTruthy(xaoBuiltinTypeNameP(ts)) ||
 				((!(tpset == nil)) && alHas(tpset, ts))) {
 				return alCons(t0, p0)
-			} else if (alTruthy(xaoRetMentionsResultP(p0)) || alTruthy(xaoRetPredHeadP(p0))) {
+			} else if alTruthy(xaoRetIsPredWithP(p0, tpset, epset, valEnv)) {
 				return alCons(t0, p0)
+			} else if (pairp(p0) &&
+				symbolp(alHead(p0)) &&
+				(!(alHead(p0) == nil)) &&
+				alEqual(stringDowncase(alStr(alHead(p0))), "or")) {
+				return alCons(rawret, nil)
 			} else if alTruthy(xaoTypeExprLoopEff([]any{alCons(p0, true)}, tpset, epset, true)) {
 				return alCons(rawret, nil)
 			} else {
@@ -2895,6 +3448,11 @@ func xaoSplitRetRefinementWithEff(rawret any, tpset any, epset any) any {
 	} else {
 		return alCons(rawret, nil)
 	}
+}
+
+// Split a return spec into (base-type . pred-or-nil), respecting parameterized containers, unions, pids, type params, and effect params.
+func xaoSplitRetRefinementWithEff(rawret any, tpset any, epset any) any {
+	return xaoSplitRetRefinementWithCtx(rawret, tpset, epset, nil)
 }
 
 // Split a return spec into (base-type . pred-or-nil), respecting parameterized containers and in-scope type params.
@@ -3013,22 +3571,41 @@ func xaoPrefixRetType(prefix any) any {
 	}
 }
 
-// Extend lexical shadow and known integer-type maps from a defun's parameter list.
-func xaoSplitParamInfo(params any, shadow any, iv any, allowBig any) (any, any) {
+// Tail-recursive parameter info collector tracking `&rest` so both typed and bare rest params are marked `'non-int`.
+func xaoSplitParamInfoLoop(params any, shadow any, iv any, allowBig any, afterRest bool) (any, any) {
 	if (params == nil) {
 		return shadow, iv
 	} else {
 		p := alHead(params)
-		ps := xaoParamSym(p)
-		pt := xaoParamType(p)
-		if (ps == nil) {
-			return xaoSplitParamInfo(alTail(params), shadow, iv, allowBig)
+		if alTruthy(xaoRestKwP(p)) {
+			return xaoSplitParamInfoLoop(alTail(params), shadow, iv, allowBig, true)
 		} else {
-			sh1 := alPut(shadow, ps, true)
-			iv1 := func() any { if alTruthy(xaoIntTypeP(pt)) { return alPut(iv, ps, func() any { if alTruthy(allowBig) { return alSym("int") }; return alSym("fix") }()) }; return alDel(iv, ps) }()
-			return xaoSplitParamInfo(alTail(params), sh1, iv1, allowBig)
+			ps := xaoParamSym(p)
+			pt := xaoParamType(p)
+			if (ps == nil) {
+				return xaoSplitParamInfoLoop(alTail(params), shadow, iv, allowBig, afterRest)
+			} else {
+				sh1 := alPut(shadow, ps, true)
+				iv1 := func() any {
+					if alTruthy(afterRest) {
+						return alPut(iv, ps, alSym("non-int"))
+					} else if alTruthy(xaoIntTypeP(pt)) {
+						return alPut(iv, ps, func() any { if alTruthy(allowBig) { return alSym("int") }; return alSym("fix") }())
+					} else if alTruthy(xaoNonIntTypeP(pt)) {
+						return alPut(iv, ps, alSym("non-int"))
+					} else {
+						return alDel(iv, ps)
+					}
+				}()
+				return xaoSplitParamInfoLoop(alTail(params), sh1, iv1, allowBig, afterRest)
+			}
 		}
 	}
+}
+
+// Extend lexical shadow and known integer/non-int type maps from a defun's parameter list (skipping `&rest`).
+func xaoSplitParamInfo(params any, shadow any, iv any, allowBig any) any {
+	return xaoSplitParamInfoLoop(params, shadow, iv, allowBig, nil)
 }
 
 // Return true if a form head introduces a top-level function definition (defun, defun-local, def, def-).
@@ -3257,11 +3834,13 @@ func xaoBinderTypeOkP(ty any) bool {
 	return xaoBinderTypeOkWithP(ty, nil)
 }
 
-// Validate one bare or typed (sym T) binder for lambda or bind/mv-let under effect scope `epset` (rejecting ! unique types).
+// Validate one bare or typed (sym T) binder for lambda or bind/mv-let under effect scope `epset` (rejecting ! unique types and `&rest`).
 func xaoValidTypedBinderWithP(b any, epset any) bool {
-	if ((b == nil) || symbolp(b)) {
+	if ((b == nil) || (symbolp(b) && (!alTruthy(xaoRestKwP(b))))) {
 		return true
-	} else if (pairp(b) && alTruthy(xaoListLenEq(b, 2)) && ((alHead(b) == nil) || symbolp(alHead(b)))) {
+	} else if (pairp(b) &&
+		alTruthy(xaoListLenEq(b, 2)) &&
+		((alHead(b) == nil) || (symbolp(alHead(b)) && (!alTruthy(xaoRestKwP(alHead(b))))))) {
 		return xaoBinderTypeOkWithP(alHead(alTail(b)), epset)
 	} else {
 		return nil
@@ -3289,13 +3868,128 @@ func xaoValidTypedBindersP(bs any) bool {
 	return xaoValidTypedBindersWithP(bs, nil)
 }
 
-// Split a lambda form into (values valid-p params ret-prefix body) under effect scope `epset`, validating typed params and optional -> RetType.
+// Validate a trailing `&rest` parameter spec (`xs`, `(xs (list T))`, `(xs list)`, aliased list types, or refined in def), rejecting `t`, `&rest`, non-list, or `!unique` types.
+func xaoValidRestParamWithP(p any, allowRef bool, tpset any, epset any) bool {
+	if (alTruthy(xaoNonNilSymP(p)) && (!(alEq(p, true))) && (!alTruthy(xaoRestKwP(p)))) {
+		return true
+	} else if (pairp(p) &&
+		alTruthy(xaoProperListP(p)) &&
+		alTruthy(xaoNonNilSymP(alHead(p))) &&
+		(!(alEq(alHead(p), true))) &&
+		(!alTruthy(xaoRestKwP(alHead(p))))) {
+		n := xaoProperListLen(p)
+		return alAnd(
+			alOr((n == 2), func() any { return alAnd(allowRef, func() any { return (n == 3) }) }),
+			func() any {
+				return alAnd(
+					xaoExpandAliasForListP(alHead(alTail(p)), xaoTctxAliases(epset)),
+					func() any {
+						return xaoTypeExprLoopEff([]any{alCons(alHead(alTail(p)), true)}, tpset, epset, true)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Validate one fixed def/defun parameter spec (bare, typed `(sym T)`, or refined `(sym T pred)`) under type/effect scopes.
+func xaoValidDefParamWithP(p any, tpset any, epset any) bool {
+	if ((p == nil) || (symbolp(p) && (!alTruthy(xaoRestKwP(p))))) {
+		return true
+	} else if (pairp(p) &&
+		alTruthy(xaoProperListP(p)) &&
+		((alHead(p) == nil) || (symbolp(alHead(p)) && (!alTruthy(xaoRestKwP(alHead(p))))))) {
+		n := xaoProperListLen(p)
+		return alAnd(
+			((n == 2) || (n == 3)),
+			func() any {
+				return xaoTypeExprPWithEff(alHead(alTail(p)), tpset, epset, true)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Check whether a parameter name duplicates a prior non-`_` parameter (case-insensitively) and extend `seen`.
+func xaoParamSeenAdd(p any, seen XaoStrSet) struct{ Head bool; Tail XaoStrSet } {
+	ps := xaoParamSym(p)
+	if (ps == nil) {
+		return alCons(nil, seen)
+	} else {
+		low := stringDowncase(alStr(ps))
+		if alEqual(low, "_") {
+			return alCons(true, seen)
+		} else if alHas(seen, low) {
+			return alCons(nil, seen)
+		} else {
+			return alCons(true, alPut(seen, low, true))
+		}
+	}
+}
+
+// Tail-recursive parser for fixed parameters plus an optional trailing `&rest <param>` entry, rejecting duplicate parameter names.
+func xaoParseParamsLoop(rem any, allowRef bool, allowUniq bool, tpset any, epset any, seen XaoStrSet, acc any) any {
+	if (rem == nil) {
+		return alValues(true, reverse(acc), nil)
+	} else if (!pairp(rem)) {
+		return alValues(nil, nil, nil)
+	} else {
+		p := alHead(rem)
+		if alTruthy(xaoRestKwP(p)) {
+			if (pairp(alTail(rem)) &&
+				(alTail(alTail(rem)) == nil) &&
+				alTruthy(xaoValidRestParamWithP(alHead(alTail(rem)), allowRef, tpset, epset)) &&
+				alTruthy(alHead(xaoParamSeenAdd(alHead(alTail(rem)), seen)))) {
+				return alValues(true, reverse(acc), alHead(alTail(rem)))
+			} else {
+				return alValues(nil, nil, nil)
+			}
+		} else {
+			ok := func() any { if alTruthy(allowUniq) { return xaoValidDefParamWithP(p, tpset, epset) }; return xaoValidTypedBinderWithP(p, epset) }()
+			if (ok == nil) {
+				return alValues(nil, nil, nil)
+			} else {
+				sr := xaoParamSeenAdd(p, seen)
+				if (alHead(sr) == nil) {
+					return alValues(nil, nil, nil)
+				} else {
+					return xaoParseParamsLoop(alTail(rem), allowRef, allowUniq, tpset, epset, alTail(sr), alCons(p, acc))
+				}
+			}
+		}
+	}
+}
+
+// Parse and validate a function or lambda parameter list into `(values ok-p fixed-params rest-param)`, accepting trailing `&rest (xs (list T))`.
+func xaoParseParamsWith(params any, allowRef bool, allowUniq bool, tpset any, epset any) (any, any, any) {
+	if (!alTruthy(xaoProperListP(params))) {
+		return nil, nil, nil
+	} else {
+		return xaoParseParamsLoop(params, allowRef, allowUniq, tpset, epset, map[any]any{}, nil)
+	}
+}
+
+// Parse and validate a parameter list with def-style options (refinements and top-level `!unique` allowed, trailing `&rest (xs (list T))` supported).
+func xaoParseParams(params any) any {
+	return xaoParseParamsWith(params, true, true, nil, nil)
+}
+
+// Validate a lambda parameter list under effect scope `epset`, accepting typed binders and optional trailing `&rest (xs (list T))`.
+func xaoValidLambdaParamsWithP(params any, epset any) bool {
+	ok, _fps, _rp := xaoParseParamsWith(params, nil, nil, nil, epset)
+	return ok
+}
+
+// Split a lambda form into (values valid-p params ret-prefix body) under effect scope `epset`, validating typed/rest params and optional -> RetType.
 func xaoSplitLambdaPartsWith(expr any, epset any) (any, any, any, any) {
 	if (!(pairp(expr) &&
 		alTruthy(xaoProperListP(expr)) &&
 		(xaoProperListLen(expr) >= 3) &&
 		alTruthy(xaoProperListP(alHead(alTail(expr)))) &&
-		alTruthy(xaoValidTypedBindersWithP(alHead(alTail(expr)), epset)))) {
+		alTruthy(xaoValidLambdaParamsWithP(alHead(alTail(expr)), epset)))) {
 		return nil, nil, nil, nil
 	} else {
 		params := alHead(alTail(expr))
@@ -3413,20 +4107,40 @@ func xaoNonzeroIntLitP(x any) any {
 	return (numberp(x) && (!f64p(x)) && (!(x == 0)))
 }
 
-// Verify that a let/let* binding list consists solely of well-formed 2-element (var rhs) entries.
-func xaoValidLetBindsP(binds any) any {
-	if (binds == nil) {
-		return true
-	} else if (!pairp(binds)) {
+// Validate one let/let*/par-let binding pair `(var rhs)` or `((var T) rhs)` under type/effect scopes (allowing top-level `!unique`, rejecting `&rest` and invalid types).
+func xaoValidLetBindWithP(b any, tpset any, epset any) bool {
+	if (!(pairp(b) && alTruthy(xaoListLenEq(b, 2)))) {
 		return nil
 	} else {
-		b := alHead(binds)
-		if (pairp(b) && alTruthy(xaoListLenEq(b, 2)) && (!(xaoBindVarSym(b) == nil))) {
-			return xaoValidLetBindsP(alTail(binds))
+		lhs := alHead(b)
+		if ((lhs == nil) || (symbolp(lhs) && (!alTruthy(xaoRestKwP(lhs))))) {
+			return true
+		} else if (pairp(lhs) &&
+			alTruthy(xaoListLenEq(lhs, 2)) &&
+			((alHead(lhs) == nil) || (symbolp(alHead(lhs)) && (!alTruthy(xaoRestKwP(alHead(lhs))))))) {
+			return xaoTypeExprPWithEff(alHead(alTail(lhs)), tpset, epset, true)
 		} else {
 			return nil
 		}
 	}
+}
+
+// Verify that a let/let*/par-let binding list has valid binder shapes and valid type annotations under `tpset`/`epset`.
+func xaoValidLetBindsWithP(binds any, tpset any, epset any) bool {
+	if (binds == nil) {
+		return true
+	} else if (!pairp(binds)) {
+		return nil
+	} else if alTruthy(xaoValidLetBindWithP(alHead(binds), tpset, epset)) {
+		return xaoValidLetBindsWithP(alTail(binds), tpset, epset)
+	} else {
+		return nil
+	}
+}
+
+// Verify that a let/let* binding list consists solely of well-formed 2-element (var rhs) or ((var T) rhs) entries.
+func xaoValidLetBindsP(binds any) bool {
+	return xaoValidLetBindsWithP(binds, nil, nil)
 }
 
 // Verify that every cond clause is a non-empty proper list.
@@ -3518,8 +4232,8 @@ func xaoPushMatchClausesSh(clauses any, sh any, stk any) any {
 	}
 }
 
-// Iterative shadow- and impurity-aware classifier certifying expressions are non-effectful (totality is checked separately by xao-total-expr-p).
-func xaoPureExprLoop(stk any, impureFns any) any {
+// Iterative shadow-, impurity-, and type-context-aware classifier certifying expressions are non-effectful (totality is checked separately by xao-total-expr-ctx-p).
+func xaoPureExprLoopCtx(stk any, impureFns any, tctx any) any {
 	if (stk == nil) {
 		return true
 	} else {
@@ -3528,16 +4242,16 @@ func xaoPureExprLoop(stk any, impureFns any) any {
 		sh := alTail(item)
 		rem := alTail(stk)
 		if (!pairp(expr)) {
-			return xaoPureExprLoop(rem, impureFns)
+			return xaoPureExprLoopCtx(rem, impureFns, tctx)
 		} else {
 			hd := alHead(expr)
 			if (!symbolp(hd)) {
 				return nil
 			} else if alEq(hd, alSym("quote")) {
-				return xaoPureExprLoop(rem, impureFns)
+				return xaoPureExprLoopCtx(rem, impureFns, tctx)
 			} else if alEq(hd, alSym("lambda")) {
-				if alTruthy(xaoValidLambdaFormP(expr)) {
-					return xaoPureExprLoop(rem, impureFns)
+				if alTruthy(xaoValidLambdaFormWithP(expr, tctx)) {
+					return xaoPureExprLoopCtx(rem, impureFns, tctx)
 				} else {
 					return nil
 				}
@@ -3552,11 +4266,11 @@ func xaoPureExprLoop(stk any, impureFns any) any {
 				body := alTail(alTail(expr))
 				if (alTruthy(xaoProperListP(binds)) &&
 					alTruthy(xaoProperListP(body)) &&
-					alTruthy(xaoValidLetBindsP(binds))) {
+					alTruthy(xaoValidLetBindsWithP(binds, nil, tctx))) {
 					bsh := xaoExtendBindShadow(binds, sh)
 					stk1 := xaoPushExprsSh(body, bsh, rem)
 					stk2 := xaoPushBindValsSh(binds, sh, stk1)
-					return xaoPureExprLoop(stk2, impureFns)
+					return xaoPureExprLoopCtx(stk2, impureFns, tctx)
 				} else {
 					return nil
 				}
@@ -3565,8 +4279,8 @@ func xaoPureExprLoop(stk any, impureFns any) any {
 				body := alTail(alTail(expr))
 				if (alTruthy(xaoProperListP(binds)) &&
 					alTruthy(xaoProperListP(body)) &&
-					alTruthy(xaoValidLetBindsP(binds))) {
-					return xaoPureExprLoop(xaoPushLetstarSh(binds, sh, body, rem), impureFns)
+					alTruthy(xaoValidLetBindsWithP(binds, nil, tctx))) {
+					return xaoPureExprLoopCtx(xaoPushLetstarSh(binds, sh, body, rem), impureFns, tctx)
 				} else {
 					return nil
 				}
@@ -3579,16 +4293,16 @@ func xaoPureExprLoop(stk any, impureFns any) any {
 				if (alTruthy(xaoProperListP(vars)) &&
 					alTruthy(xaoProperListP(body)) &&
 					pairp(body) &&
-					alTruthy(xaoValidTypedBindersP(vars))) {
+					alTruthy(xaoValidTypedBindersWithP(vars, tctx))) {
 					bsh := xaoShadowAddParams(vars, sh)
 					stk1 := xaoPushExprsSh(body, bsh, rem)
-					return xaoPureExprLoop(alCons(alCons(rhs, sh), stk1), impureFns)
+					return xaoPureExprLoopCtx(alCons(alCons(rhs, sh), stk1), impureFns, tctx)
 				} else {
 					return nil
 				}
 			} else if alEq(hd, alSym("cond")) {
 				if (alTruthy(xaoProperListP(alTail(expr))) && alTruthy(xaoValidCondClausesP(alTail(expr)))) {
-					return xaoPureExprLoop(xaoPushCondClausesSh(alTail(expr), sh, rem), impureFns)
+					return xaoPureExprLoopCtx(xaoPushCondClausesSh(alTail(expr), sh, rem), impureFns, tctx)
 				} else {
 					return nil
 				}
@@ -3597,7 +4311,7 @@ func xaoPureExprLoop(stk any, impureFns any) any {
 					alTruthy(xaoValidCaseClausesP(alTail(alTail(expr))))) {
 					scrut := alHead(alTail(expr))
 					stk1 := xaoPushCaseClausesSh(alTail(alTail(expr)), sh, rem)
-					return xaoPureExprLoop(alCons(alCons(scrut, sh), stk1), impureFns)
+					return xaoPureExprLoopCtx(alCons(alCons(scrut, sh), stk1), impureFns, tctx)
 				} else {
 					return nil
 				}
@@ -3606,7 +4320,7 @@ func xaoPureExprLoop(stk any, impureFns any) any {
 					alTruthy(xaoValidMatchClausesP(alTail(alTail(expr))))) {
 					scrut := alHead(alTail(expr))
 					stk1 := xaoPushMatchClausesSh(alTail(alTail(expr)), sh, rem)
-					return xaoPureExprLoop(alCons(alCons(scrut, sh), stk1), impureFns)
+					return xaoPureExprLoopCtx(alCons(alCons(scrut, sh), stk1), impureFns, tctx)
 				} else {
 					return nil
 				}
@@ -3616,7 +4330,7 @@ func xaoPureExprLoop(stk any, impureFns any) any {
 				alEq(hd, alSym("progn")) ||
 				alEq(hd, alSym("with-arena"))) {
 				if alTruthy(xaoProperListP(alTail(expr))) {
-					return xaoPureExprLoop(xaoPushExprsSh(alTail(expr), sh, rem), impureFns)
+					return xaoPureExprLoopCtx(xaoPushExprsSh(alTail(expr), sh, rem), impureFns, tctx)
 				} else {
 					return nil
 				}
@@ -3625,10 +4339,10 @@ func xaoPureExprLoop(stk any, impureFns any) any {
 			} else if ((alEq(hd, alSym("/")) || alEq(hd, alSym("mod"))) &&
 				alTruthy(xaoListLenEq(alTail(expr), 2)) &&
 				alTruthy(xaoNonzeroIntLitP(nth(2, expr)))) {
-				return xaoPureExprLoop(xaoPushExprsSh(alTail(expr), sh, rem), impureFns)
+				return xaoPureExprLoopCtx(xaoPushExprsSh(alTail(expr), sh, rem), impureFns, tctx)
 			} else if alTruthy(xaoPureOpP(hd)) {
 				if alTruthy(xaoProperListP(alTail(expr))) {
-					return xaoPureExprLoop(xaoPushExprsSh(alTail(expr), sh, rem), impureFns)
+					return xaoPureExprLoopCtx(xaoPushExprsSh(alTail(expr), sh, rem), impureFns, tctx)
 				} else {
 					return nil
 				}
@@ -3639,23 +4353,33 @@ func xaoPureExprLoop(stk any, impureFns any) any {
 	}
 }
 
+// Iterative shadow- and impurity-aware classifier certifying expressions are non-effectful without extra effect/alias context.
+func xaoPureExprLoop(stk any, impureFns any) any {
+	return xaoPureExprLoopCtx(stk, impureFns, nil)
+}
+
+// Check expression purity under a given lexical shadow map, impure-function set, and effect/alias context `tctx`.
+func xaoPureExprShCtxP(expr any, sh any, impureFns any, tctx any) any {
+	return xaoPureExprLoopCtx([]any{alCons(expr, sh)}, impureFns, tctx)
+}
+
 // Check expression purity under a given lexical shadow map and interprocedural impure-function set.
 func xaoPureExprShP(expr any, sh any, impureFns any) any {
-	return xaoPureExprLoop([]any{alCons(expr, sh)}, impureFns)
+	return xaoPureExprLoopCtx([]any{alCons(expr, sh)}, impureFns, nil)
 }
 
 // Check expression purity with an empty shadow map and a given interprocedural impure-function set.
 func xaoPureExprWithP(expr any, impureFns any) any {
-	return xaoPureExprLoop([]any{alCons(expr, map[any]any{})}, impureFns)
+	return xaoPureExprLoopCtx([]any{alCons(expr, map[any]any{})}, impureFns, nil)
 }
 
 // Check expression purity using only built-in pure operators and empty shadowing.
 func xaoPureExprP(expr any) any {
-	return xaoPureExprLoop([]any{alCons(expr, map[any]any{})}, nil)
+	return xaoPureExprLoopCtx([]any{alCons(expr, map[any]any{})}, nil, nil)
 }
 
-// Inter-procedural impurity fixpoint across top-level def/defun forms in a program
-func xaoScanDefunsImpurePassMod(forms []any, modPfx any, imp XaoSymSet, chg bool) struct{ Head bool; Tail XaoSymSet } {
+// Inter-procedural impurity fixpoint across top-level def/defun forms with `(type ...)` alias scope `aliases`.
+func xaoScanDefunsImpurePassModA(forms []any, modPfx any, imp XaoSymSet, chg bool, aliases any) struct{ Head bool; Tail XaoSymSet } {
 	if (forms == nil) {
 		return alCons(chg, imp)
 	} else {
@@ -3665,12 +4389,18 @@ func xaoScanDefunsImpurePassMod(forms []any, modPfx any, imp XaoSymSet, chg bool
 			(xaoProperListLen(f) >= 2) &&
 			symbolp(alHead(alTail(f)))) {
 			mpfx := stringDowncase(alStr(alHead(alTail(f))))
-			sub := xaoScanDefunsImpurePassMod(alTail(alTail(f)), mpfx, imp, chg)
-			return xaoScanDefunsImpurePassMod(
+			mar := xaoCollectAndValidateAliases(
+				alTail(alTail(f)),
+				func() any { if (aliases == nil) { return map[any]any{} }; return aliases }(),
+			)
+			mal := func() any { if alTruthy(alHead(mar)) { return alTail(mar) }; return aliases }()
+			sub := xaoScanDefunsImpurePassModA(alTail(alTail(f)), mpfx, imp, chg, mal)
+			return xaoScanDefunsImpurePassModA(
 				alTail(forms),
 				modPfx,
 				alTail(sub),
 				alOr(chg, func() any { return alHead(sub) }),
+				aliases,
 			)
 		} else if (pairp(f) &&
 			alTruthy(xaoDefunHeadP(alHead(f))) &&
@@ -3680,53 +4410,83 @@ func xaoScanDefunsImpurePassMod(forms []any, modPfx any, imp XaoSymSet, chg bool
 			fname := xaoFnHdrName(fhdr)
 			eparams := xaoFnHdrEparams(fhdr)
 			epset := xaoEparamsSet(eparams, map[any]any{})
+			tctx := xaoMakeTctx(epset, aliases)
 			qsym := func() any { if (modPfx == nil) { return fname }; return alSym(alCat(modPfx, "/", stringDowncase(alStr(fname)))) }()
 			params := nth(2, f)
 			if (alHas(imp, fname) && alHas(imp, qsym)) {
-				return xaoScanDefunsImpurePassMod(alTail(forms), modPfx, imp, chg)
+				return xaoScanDefunsImpurePassModA(alTail(forms), modPfx, imp, chg, aliases)
 			} else {
 				pre, body := xaoSplitDefPartsWith(alTail(alTail(alTail(f))), epset)
-				sh := func() any { if alTruthy(xaoProperListP(params)) { return xaoShadowAddParams(params, map[any]any{}) }; return map[any]any{} }()
+				tpset := xaoTparamsSet(xaoFnHdrTparams(fhdr), map[any]any{})
+				pok := func() any {
+					ok, _fps, _rp := xaoParseParamsWith(params, true, true, tpset, tctx)
+					return ok
+				}()
+				sh := func() any { if alTruthy(pok) { return xaoShadowAddParams(params, map[any]any{}) }; return map[any]any{} }()
 				hasEff := alOr((!(eparams == nil)), func() any { return xaoPrefixHasCapP(pre, epset) })
-				if ((hasEff == nil) && alTruthy(xaoPureExprLoop(xaoPushExprsSh(body, sh, nil), imp))) {
-					return xaoScanDefunsImpurePassMod(alTail(forms), modPfx, imp, chg)
+				if (alTruthy(pok) &&
+					(hasEff == nil) &&
+					alTruthy(xaoPureExprLoopCtx(xaoPushExprsSh(body, sh, nil), imp, tctx))) {
+					return xaoScanDefunsImpurePassModA(alTail(forms), modPfx, imp, chg, aliases)
 				} else {
-					return xaoScanDefunsImpurePassMod(
+					return xaoScanDefunsImpurePassModA(
 						alTail(forms),
 						modPfx,
 						alPut(alPut(imp, fname, true), qsym, true),
 						true,
+						aliases,
 					)
 				}
 			}
 		} else {
-			return xaoScanDefunsImpurePassMod(alTail(forms), modPfx, imp, chg)
+			return xaoScanDefunsImpurePassModA(alTail(forms), modPfx, imp, chg, aliases)
 		}
 	}
+}
+
+// Inter-procedural impurity fixpoint across top-level def/defun forms without pre-collected aliases.
+func xaoScanDefunsImpurePassMod(forms []any, modPfx any, imp XaoSymSet, chg bool) struct{ Head bool; Tail XaoSymSet } {
+	return xaoScanDefunsImpurePassModA(forms, modPfx, imp, chg, nil)
 }
 
 // Run one top-level pass marking functions with impure bodies in the interprocedural impurity map.
-func xaoScanDefunsImpurePass(forms []any, imp XaoSymSet, chg bool) struct{ Head bool; Tail XaoSymSet } {
-	return xaoScanDefunsImpurePassMod(forms, nil, imp, chg)
+func xaoScanDefunsImpurePassA(forms []any, imp XaoSymSet, chg bool, aliases any) struct{ Head bool; Tail XaoSymSet } {
+	return xaoScanDefunsImpurePassModA(forms, nil, imp, chg, aliases)
 }
 
-// Iterate the interprocedural impurity scan until fixed point or pass cap.
-func xaoFindImpureDefunsLoop(forms []any, imp XaoSymSet, lim int64) XaoSymSet {
+// Run one top-level pass marking functions with impure bodies without alias context.
+func xaoScanDefunsImpurePass(forms []any, imp XaoSymSet, chg bool) struct{ Head bool; Tail XaoSymSet } {
+	return xaoScanDefunsImpurePassModA(forms, nil, imp, chg, nil)
+}
+
+// Iterate the interprocedural impurity scan until fixed point or pass cap with alias context `aliases`.
+func xaoFindImpureDefunsLoopA(forms []any, imp XaoSymSet, lim int64, aliases any) XaoSymSet {
 	if (lim <= 0) {
 		return imp
 	} else {
-		res := xaoScanDefunsImpurePass(forms, imp, nil)
+		res := xaoScanDefunsImpurePassA(forms, imp, nil, aliases)
 		if (alHead(res) == nil) {
 			return alTail(res)
 		} else {
-			return xaoFindImpureDefunsLoop(forms, alTail(res), alWrap((lim - 1)))
+			return xaoFindImpureDefunsLoopA(forms, alTail(res), alWrap((lim - 1)), aliases)
 		}
 	}
 }
 
-// Compute the set of top-level and module-qualified functions that may have side effects.
+// Compute the set of top-level and module-qualified functions that may have side effects under `aliases`.
+func xaoFindImpureDefunsWith(forms []any, aliases any) XaoSymSet {
+	return xaoFindImpureDefunsLoopA(forms, map[any]any{}, 16, aliases)
+}
+
+// Compute the set of top-level and module-qualified functions that may have side effects (auto-collecting top-level aliases).
 func xaoFindImpureDefuns(forms []any) XaoSymSet {
-	return xaoFindImpureDefunsLoop(forms, map[any]any{}, 16)
+	ar := xaoCollectAndValidateAliases(forms, map[any]any{})
+	return xaoFindImpureDefunsLoopA(
+		forms,
+		map[any]any{},
+		16,
+		func() any { if alTruthy(alHead(ar)) { return alTail(ar) }; return nil }(),
+	)
 }
 
 // Recursively compile each argument pattern of an operator application pattern.
@@ -4904,6 +5664,8 @@ func xaoTotalPred1OpP(op any) any {
 		return true
 	case alSym("mapp"):
 		return true
+	case alSym("pidp"):
+		return true
 	case alSym("f64p"):
 		return true
 	case alSym("f32-vecp"):
@@ -4957,22 +5719,24 @@ func xaoTotalCmpFixOpP(op any) any {
 	}
 }
 
-// Verify that every expression in a list is guaranteed not to trap.
-func xaoTotalExprListP(args any, shadow any, intVars any) any {
+// Verify that every expression in a list is guaranteed not to trap under type/effect context `tctx`.
+func xaoTotalExprListCtxP(args any, shadow any, intVars any, tctx any) any {
 	if (args == nil) {
 		return true
-	} else if alTruthy(xaoTotalExprP(alHead(args), shadow, intVars)) {
-		return xaoTotalExprListP(alTail(args), shadow, intVars)
+	} else if alTruthy(xaoTotalExprCtxP(alHead(args), shadow, intVars, tctx)) {
+		return xaoTotalExprListCtxP(alTail(args), shadow, intVars, tctx)
 	} else {
 		return nil
 	}
 }
 
-// Conservatively prove that an expression terminates without trapping and references only in-scope variables (safe to drop or reorder).
-func xaoTotalExprP(expr any, shadow any, intVars any) any {
+// Conservatively prove that an expression terminates without trapping and references only in-scope variables under `tctx`.
+func xaoTotalExprCtxP(expr any, shadow any, intVars any, tctx any) any {
 	if (!pairp(expr)) {
 		if (symbolp(expr) && (!(alEq(expr, true))) && (!(expr == nil))) {
-			return (alEq(alMapGetOr(shadow, expr, nil), true) || alHas(intVars, expr))
+			ivk := alMapGetOr(intVars, expr, nil)
+			return (alEq(alMapGetOr(shadow, expr, nil), true) ||
+				((!(ivk == nil)) && (!(alEq(ivk, alSym("non-int"))))))
 		} else {
 			return true
 		}
@@ -4984,32 +5748,32 @@ func xaoTotalExprP(expr any, shadow any, intVars any) any {
 		if alEq(op, alSym("quote")) {
 			return true
 		} else if alEq(op, alSym("lambda")) {
-			return xaoValidLambdaFormP(expr)
+			return xaoValidLambdaFormWithP(expr, tctx)
 		} else if alEq(op, alSym("if")) {
 			alen := xaoProperListLen(args)
 			return alAnd(
 				((alen == 2) || (alen == 3)),
 				func() any {
-					return xaoTotalExprListP(args, shadow, intVars)
+					return xaoTotalExprListCtxP(args, shadow, intVars, tctx)
 				},
 			)
 		} else if (alEq(op, alSym("and")) || alEq(op, alSym("or")) || alEq(op, alSym("progn"))) {
-			return xaoTotalExprListP(args, shadow, intVars)
+			return xaoTotalExprListCtxP(args, shadow, intVars, tctx)
 		} else if alHas(shadow, op) {
 			return nil
 		} else {
 			alen := xaoProperListLen(args)
 			if alTruthy(xaoTotalPred1OpP(op)) {
-				return alAnd((alen == 1), func() any { return xaoTotalExprListP(args, shadow, intVars) })
+				return alAnd((alen == 1), func() any { return xaoTotalExprListCtxP(args, shadow, intVars, tctx) })
 			} else if (alEq(op, alSym("eq")) ||
 				alEq(op, alSym("equal")) ||
 				alEq(op, alSym("cons")) ||
 				alEq(op, alSym("append"))) {
-				return alAnd((alen == 2), func() any { return xaoTotalExprListP(args, shadow, intVars) })
+				return alAnd((alen == 2), func() any { return xaoTotalExprListCtxP(args, shadow, intVars, tctx) })
 			} else if alEq(op, alSym("reverse")) {
-				return alAnd((alen == 1), func() any { return xaoTotalExprListP(args, shadow, intVars) })
+				return alAnd((alen == 1), func() any { return xaoTotalExprListCtxP(args, shadow, intVars, tctx) })
 			} else if (alEq(op, alSym("list")) || alEq(op, alSym("vec"))) {
-				return xaoTotalExprListP(args, shadow, intVars)
+				return xaoTotalExprListCtxP(args, shadow, intVars, tctx)
 			} else if (alEq(op, alSym("+")) || alEq(op, alSym("-")) || alEq(op, alSym("*"))) {
 				return alAnd(
 					((alen == 2) || (alEq(op, alSym("-")) && (alen == 1))),
@@ -5035,8 +5799,13 @@ func xaoTotalExprP(expr any, shadow any, intVars any) any {
 	}
 }
 
-// Dispatch a law's type/totality guard kind (int, fix, total-int, total-fix, list, total) on an expression.
-func xaoExprSatisfiesReqP(e any, kind any, shadow any, intVars any) any {
+// Conservatively prove that an expression terminates without trapping and references only in-scope variables (default empty type context).
+func xaoTotalExprP(expr any, shadow any, intVars any) any {
+	return xaoTotalExprCtxP(expr, shadow, intVars, nil)
+}
+
+// Dispatch a law's type/totality guard kind under type/effect context `tctx`.
+func xaoExprSatisfiesReqCtxP(e any, kind any, shadow any, intVars any, tctx any) any {
 	if alEq(kind, alSym("int")) {
 		return xaoIntResultP(e, shadow, intVars)
 	} else if alEq(kind, alSym("fix")) {
@@ -5048,10 +5817,15 @@ func xaoExprSatisfiesReqP(e any, kind any, shadow any, intVars any) any {
 	} else if alEq(kind, alSym("list")) {
 		return xaoListResultP(e, shadow, intVars)
 	} else if alEq(kind, alSym("total")) {
-		return xaoTotalExprP(e, shadow, intVars)
+		return xaoTotalExprCtxP(e, shadow, intVars, tctx)
 	} else {
 		return nil
 	}
+}
+
+// Dispatch a law's type/totality guard kind (int, fix, total-int, total-fix, list, total) on an expression.
+func xaoExprSatisfiesReqP(e any, kind any, shadow any, intVars any) any {
+	return xaoExprSatisfiesReqCtxP(e, kind, shadow, intVars, nil)
 }
 
 // Return true if any pattern in a list references a lexically shadowed operator or literal symbol.
@@ -5093,24 +5867,29 @@ func xaoPatUsesShadowP(pat any, shadow any) any {
 	}
 }
 
-// Verify that every matched variable requiring purity bound a pure expression.
-func xaoCheckEnvPure(pvars any, env any, impureFns any, shadow any) any {
+// Verify that every matched variable requiring purity bound a pure expression under type/effect context `tctx`.
+func xaoCheckEnvPureCtx(pvars any, env any, impureFns any, shadow any, tctx any) any {
 	if (pvars == nil) {
 		return true
 	} else {
 		v := alHead(pvars)
 		if (!(alHas(env, v))) {
 			return nil
-		} else if alTruthy(xaoPureExprShP(alGet(env, v), shadow, impureFns)) {
-			return xaoCheckEnvPure(alTail(pvars), env, impureFns, shadow)
+		} else if alTruthy(xaoPureExprShCtxP(alGet(env, v), shadow, impureFns, tctx)) {
+			return xaoCheckEnvPureCtx(alTail(pvars), env, impureFns, shadow, tctx)
 		} else {
 			return nil
 		}
 	}
 }
 
-// Verify that every matched variable satisfies its law's type and totality guard requirements.
-func xaoCheckEnvReqs(reqs any, env any, shadow any, intVars any) any {
+// Verify that every matched variable requiring purity bound a pure expression.
+func xaoCheckEnvPure(pvars any, env any, impureFns any, shadow any) any {
+	return xaoCheckEnvPureCtx(pvars, env, impureFns, shadow, nil)
+}
+
+// Verify that every matched variable satisfies its law's type and totality guard requirements under `tctx`.
+func xaoCheckEnvReqsCtx(reqs any, env any, shadow any, intVars any, tctx any) any {
 	if (reqs == nil) {
 		return true
 	} else {
@@ -5119,12 +5898,17 @@ func xaoCheckEnvReqs(reqs any, env any, shadow any, intVars any) any {
 		kind := alTail(rq)
 		if (!(alHas(env, v))) {
 			return nil
-		} else if alTruthy(xaoExprSatisfiesReqP(alGet(env, v), kind, shadow, intVars)) {
-			return xaoCheckEnvReqs(alTail(reqs), env, shadow, intVars)
+		} else if alTruthy(xaoExprSatisfiesReqCtxP(alGet(env, v), kind, shadow, intVars, tctx)) {
+			return xaoCheckEnvReqsCtx(alTail(reqs), env, shadow, intVars, tctx)
 		} else {
 			return nil
 		}
 	}
+}
+
+// Verify that every matched variable satisfies its law's type and totality guard requirements.
+func xaoCheckEnvReqs(reqs any, env any, shadow any, intVars any) any {
+	return xaoCheckEnvReqsCtx(reqs, env, shadow, intVars, nil)
 }
 
 // Built-in laws whose result is statically narrower than the redex: the compiler types and/or forms, car/cdr of a
@@ -5279,10 +6063,339 @@ func xaoRootNarrowOkP(rname any, env any, res any, shadow any, intVars XaoSymAny
 	)
 }
 
-// Static-type guard for one law instance (env maps law variables to expressions, res is the rewritten result). k is
-// nil (no exception), the declared return class at a def body root, or 'untyped (proof emission of verified steps).
-func xaoLawTypeOkKP(rname any, env any, res any, shadow any, intVars XaoSymAnyMap, k any) bool {
-	if alEq(k, alSym("untyped")) {
+// Return true if a built-in rewrite law is an i64/integer-specific algebraic rule.
+func xaoI64LawP(rname any) bool {
+	return (alEq(rname, alSym("fxmul-2-r")) ||
+		alEq(rname, alSym("fxmul-4-r")) ||
+		alEq(rname, alSym("fxmul-8-r")) ||
+		alEq(rname, alSym("fxmul-2-l")) ||
+		alEq(rname, alSym("fxmul-4-l")) ||
+		alEq(rname, alSym("fxmul-8-l")) ||
+		alEq(rname, alSym("fxadd-zero-r")) ||
+		alEq(rname, alSym("fxadd-zero-l")) ||
+		alEq(rname, alSym("fxsub-zero-r")) ||
+		alEq(rname, alSym("fxsub-self")) ||
+		alEq(rname, alSym("fxadd-sub-cancel")) ||
+		alEq(rname, alSym("fxsub-add-cancel")) ||
+		alEq(rname, alSym("fxmul-one-r")) ||
+		alEq(rname, alSym("fxmul-one-l")) ||
+		alEq(rname, alSym("fxmul-zero-r")) ||
+		alEq(rname, alSym("fxmul-zero-l")) ||
+		alEq(rname, alSym("fxand-zero-r")) ||
+		alEq(rname, alSym("fxand-zero-l")) ||
+		alEq(rname, alSym("fxor-zero-r")) ||
+		alEq(rname, alSym("fxor-zero-l")) ||
+		alEq(rname, alSym("fxxor-zero-r")) ||
+		alEq(rname, alSym("fxxor-zero-l")) ||
+		alEq(rname, alSym("fxxor-self")) ||
+		alEq(rname, alSym("fxshl-zero")) ||
+		alEq(rname, alSym("fxshr-zero")) ||
+		alEq(rname, alSym("fxadd-comm")) ||
+		alEq(rname, alSym("fxadd-assoc")) ||
+		alEq(rname, alSym("fxmul-comm")) ||
+		alEq(rname, alSym("fxmul-distrib")) ||
+		alEq(rname, alSym("add-zero-r")) ||
+		alEq(rname, alSym("add-zero-l")) ||
+		alEq(rname, alSym("sub-zero-r")) ||
+		alEq(rname, alSym("sub-self")) ||
+		alEq(rname, alSym("mul-one-r")) ||
+		alEq(rname, alSym("mul-one-l")) ||
+		alEq(rname, alSym("mul-zero-r")) ||
+		alEq(rname, alSym("mul-zero-l")) ||
+		alEq(rname, alSym("add-sub-cancel")) ||
+		alEq(rname, alSym("sub-add-cancel")) ||
+		alEq(rname, alSym("add-comm")) ||
+		alEq(rname, alSym("add-assoc")) ||
+		alEq(rname, alSym("mul-comm")) ||
+		alEq(rname, alSym("mul-distrib")))
+}
+
+// Push a list of expressions paired with a shared `(sh, iv)` environment onto the non-int analysis worklist.
+func xaoPushNiExprs(xs any, sh any, iv any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else {
+		return xaoPushNiExprs(alTail(xs), sh, iv, alCons([]any{alHead(xs), sh, iv}, stk))
+	}
+}
+
+// Push result-position cond clause tails onto the non-int worklist and report whether a catch-all clause was seen.
+func xaoPushNiCond(clauses any, sh any, iv any, stk any, hasCa any) any {
+	if (clauses == nil) {
+		return alCons(hasCa, stk)
+	} else {
+		cl := alHead(clauses)
+		if (!(pairp(cl) && alTruthy(xaoProperListP(cl)))) {
+			return alCons(nil, nil)
+		} else {
+			tst := alHead(cl)
+			ca := alOr(
+				hasCa,
+				func() any {
+					return alAnd(
+						symbolp(tst),
+						func() any {
+							return alAnd((!(alHas(sh, tst))), func() any { return xaoCondMarkerP(tst) })
+						},
+					)
+				},
+			)
+			return xaoPushNiCond(alTail(clauses), sh, iv, alCons([]any{xaoLastElem(cl), sh, iv}, stk), ca)
+		}
+	}
+}
+
+// Push result-position case clause tails onto the non-int worklist and report whether an else/otherwise clause was seen.
+func xaoPushNiCase(clauses any, sh any, iv any, stk any, hasCa any) any {
+	if (clauses == nil) {
+		return alCons(hasCa, stk)
+	} else {
+		cl := alHead(clauses)
+		if (!(pairp(cl) && alTruthy(xaoProperListP(cl)) && pairp(alTail(cl)))) {
+			return alCons(nil, nil)
+		} else {
+			ca := alOr(
+				hasCa,
+				func() any {
+					return (alEq(alHead(cl), alSym("else")) || alEq(alHead(cl), alSym("otherwise")))
+				},
+			)
+			return xaoPushNiCase(alTail(clauses), sh, iv, alCons([]any{xaoLastElem(alTail(cl)), sh, iv}, stk), ca)
+		}
+	}
+}
+
+// Push result-position match clause tails onto the non-int worklist, marking pattern vars `'non-int` when scrutinee may be non-int.
+func xaoPushNiMatch(clauses any, sh any, iv any, scrutNi bool, stk any) any {
+	if (clauses == nil) {
+		return alCons(true, stk)
+	} else {
+		cl := alHead(clauses)
+		if (!(pairp(cl) && alTruthy(xaoProperListP(cl)) && pairp(alTail(cl)))) {
+			return alCons(nil, nil)
+		} else {
+			pat, _hg, _g, body, _wkw := xaoSplitMatchClause(cl)
+			if (body == nil) {
+				return alCons(nil, nil)
+			} else {
+				pvars := xaoCollectMatchPatVars(pat, nil)
+				csh := xaoShadowAddSyms(pvars, sh)
+				civ := func() any { if alTruthy(scrutNi) { return xaoIntvarsMarkNonIntSyms(pvars, iv) }; return xaoIntvarsDelSyms(pvars, iv) }()
+				return xaoPushNiMatch(
+					alTail(clauses),
+					sh,
+					iv,
+					scrutNi,
+					alCons([]any{xaoLastElem(body), csh, civ}, stk),
+				)
+			}
+		}
+	}
+}
+
+// Propagate positional `'non-int` facts from `(values e1 ...)` into `bind`/`mv-let` binders.
+func xaoBindMvValuesLoop(vars any, vals any, shadow any, evalIv any, targetIv any, tctx any) any {
+	if (vars == nil) {
+		return targetIv
+	} else {
+		v := alHead(vars)
+		ps := xaoParamSym(v)
+		pt := xaoParamType(v)
+		hasVal := pairp(vals)
+		nvals := func() any { if alTruthy(hasVal) { return alTail(vals) }; return nil }()
+		if (ps == nil) {
+			return xaoBindMvValuesLoop(alTail(vars), nvals, shadow, evalIv, targetIv, tctx)
+		} else {
+			iv1 := func() any {
+				if (alTruthy(xaoNonIntTypeP(pt)) ||
+					(!alTruthy(hasVal)) ||
+					alTruthy(xaoExprMayBeNonIntCtxP(alHead(vals), shadow, evalIv, tctx))) {
+					return alPut(targetIv, ps, alSym("non-int"))
+				} else {
+					return alDel(targetIv, ps)
+				}
+			}()
+			return xaoBindMvValuesLoop(alTail(vars), nvals, shadow, evalIv, iv1, tctx)
+		}
+	}
+}
+
+// Propagate non-int status from a single-expression `bind`/`mv-let` RHS into its binders.
+func xaoBindMvSingleLoop(vars any, rhsNi bool, targetIv any) any {
+	if (vars == nil) {
+		return targetIv
+	} else {
+		v := alHead(vars)
+		ps := xaoParamSym(v)
+		pt := xaoParamType(v)
+		if (ps == nil) {
+			return xaoBindMvSingleLoop(alTail(vars), rhsNi, targetIv)
+		} else {
+			iv1 := func() any { if (alTruthy(rhsNi) || alTruthy(xaoNonIntTypeP(pt))) { return alPut(targetIv, ps, alSym("non-int")) }; return alDel(targetIv, ps) }()
+			return xaoBindMvSingleLoop(alTail(vars), rhsNi, iv1)
+		}
+	}
+}
+
+// Update `target-iv` for `bind`/`mv-let` binders, propagating union/pid/non-int status precisely from `(values ...)` or single-expr RHS.
+func xaoBindUpdateMvIntvars(vars any, rhs any, shadow any, evalIv any, targetIv any, tctx any) any {
+	if (pairp(rhs) &&
+		alTruthy(xaoProperListP(rhs)) &&
+		alEq(alHead(rhs), alSym("values")) &&
+		(!(alHas(shadow, alSym("values"))))) {
+		return xaoBindMvValuesLoop(vars, alTail(rhs), shadow, evalIv, targetIv, tctx)
+	} else {
+		return xaoBindMvSingleLoop(vars, xaoExprMayBeNonIntCtxP(rhs, shadow, evalIv, tctx), targetIv)
+	}
+}
+
+// Conservative tail-recursive worklist checking whether an expression may evaluate to a non-integer value under type/effect context `tctx`.
+func xaoExprMayBeNonIntLoopCtx(stk any, tctx any) bool {
+	if (stk == nil) {
+		return nil
+	} else {
+		item := alHead(stk)
+		e := alAt(item, 0)
+		sh := alAt(item, 1)
+		iv := alAt(item, 2)
+		rem := alTail(stk)
+		if alTruthy(xaoIntLitP(e)) {
+			return xaoExprMayBeNonIntLoopCtx(rem, tctx)
+		} else if ((e == nil) || alEq(e, true) || stringp(e) || f64p(e) || alTruthy(xaoFlFormP(e))) {
+			return true
+		} else if symbolp(e) {
+			k := alMapGetOr(iv, e, nil)
+			if (alEq(k, alSym("non-int")) || alEq(k, alSym("list"))) {
+				return true
+			} else {
+				return xaoExprMayBeNonIntLoopCtx(rem, tctx)
+			}
+		} else if (!(pairp(e) && alTruthy(xaoProperListP(e)) && symbolp(alHead(e)))) {
+			return true
+		} else {
+			hd := alHead(e)
+			args := alTail(e)
+			if alTruthy(xaoIntResultP(e, sh, iv)) {
+				return xaoExprMayBeNonIntLoopCtx(rem, tctx)
+			} else if alHas(sh, hd) {
+				return true
+			} else if alEq(hd, alSym("if")) {
+				if alTruthy(xaoListLenEq(args, 3)) {
+					return xaoExprMayBeNonIntLoopCtx(
+						alCons([]any{alHead(alTail(args)), sh, iv}, alCons([]any{nth(2, args), sh, iv}, rem)),
+						tctx,
+					)
+				} else {
+					return true
+				}
+			} else if (alEq(hd, alSym("progn")) || alEq(hd, alSym("with-arena")) || alEq(hd, alSym("catch-return"))) {
+				if pairp(args) {
+					return xaoExprMayBeNonIntLoopCtx(alCons([]any{xaoLastElem(args), sh, iv}, rem), tctx)
+				} else {
+					return true
+				}
+			} else if alEq(hd, alSym("or")) {
+				if pairp(args) {
+					return xaoExprMayBeNonIntLoopCtx(xaoPushNiExprs(args, sh, iv, rem), tctx)
+				} else {
+					return true
+				}
+			} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("par-let"))) &&
+				(xaoProperListLen(e) >= 3) &&
+				alTruthy(xaoProperListP(alHead(alTail(e)))) &&
+				alTruthy(xaoValidLetBindsWithP(alHead(alTail(e)), nil, tctx))) {
+				bnds := alHead(alTail(e))
+				body := alTail(alTail(e))
+				muts := xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, nil))
+				iv0 := xaoIntvarsDelMutSyms(muts, iv)
+				bsh, biv0 := xaoLetUpdateEnvsCtx(bnds, sh, iv0, sh, iv0, tctx)
+				biv := xaoIntvarsDelMutSyms(muts, biv0)
+				return xaoExprMayBeNonIntLoopCtx(alCons([]any{xaoLastElem(body), bsh, biv}, rem), tctx)
+			} else if (alEq(hd, alSym("let*")) &&
+				(xaoProperListLen(e) >= 3) &&
+				alTruthy(xaoProperListP(alHead(alTail(e)))) &&
+				alTruthy(xaoValidLetBindsWithP(alHead(alTail(e)), nil, tctx))) {
+				bnds := alHead(alTail(e))
+				body := alTail(alTail(e))
+				muts := xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, nil))
+				iv0 := xaoIntvarsDelMutSyms(muts, iv)
+				bsh, biv := xaoLetstarFinalEnvsCtx(bnds, sh, iv0, muts, tctx)
+				return xaoExprMayBeNonIntLoopCtx(alCons([]any{xaoLastElem(body), bsh, biv}, rem), tctx)
+			} else if ((alEq(hd, alSym("bind")) || alEq(hd, alSym("mv-let"))) &&
+				(xaoProperListLen(e) >= 4) &&
+				alTruthy(xaoProperListP(alHead(alTail(e)))) &&
+				alTruthy(xaoValidTypedBindersWithP(alHead(alTail(e)), tctx))) {
+				vars := alHead(alTail(e))
+				rhs := nth(2, e)
+				body := alTail(alTail(alTail(e)))
+				bsh := xaoShadowAddParams(vars, sh)
+				iv0 := xaoIntvarsDelMutSyms(xaoCollectSetqVars(rhs, nil), iv)
+				biv := xaoBindUpdateMvIntvars(vars, rhs, sh, iv, iv0, tctx)
+				return xaoExprMayBeNonIntLoopCtx(alCons([]any{xaoLastElem(body), bsh, biv}, rem), tctx)
+			} else if alEq(hd, alSym("cond")) {
+				r := xaoPushNiCond(args, sh, iv, rem, nil)
+				if alTruthy(alHead(r)) {
+					return xaoExprMayBeNonIntLoopCtx(alTail(r), tctx)
+				} else {
+					return true
+				}
+			} else if (alEq(hd, alSym("case")) && pairp(args)) {
+				iv0 := xaoIntvarsDelMutSyms(xaoCollectSetqVars(alHead(args), nil), iv)
+				r := xaoPushNiCase(alTail(args), sh, iv0, rem, nil)
+				if alTruthy(alHead(r)) {
+					return xaoExprMayBeNonIntLoopCtx(alTail(r), tctx)
+				} else {
+					return true
+				}
+			} else if (alEq(hd, alSym("match")) && pairp(args) && pairp(alTail(args))) {
+				scrut := alHead(args)
+				scrutNi := xaoExprMayBeNonIntCtxP(scrut, sh, iv, tctx)
+				iv0 := xaoIntvarsDelMutSyms(xaoCollectSetqVars(scrut, nil), iv)
+				r := xaoPushNiMatch(alTail(args), sh, iv0, scrutNi, rem)
+				if alTruthy(alHead(r)) {
+					return xaoExprMayBeNonIntLoopCtx(alTail(r), tctx)
+				} else {
+					return true
+				}
+			} else {
+				return true
+			}
+		}
+	}
+}
+
+// Return true if an expression may evaluate to a non-i64 value under type/effect context `tctx`.
+func xaoExprMayBeNonIntCtxP(e any, shadow any, intVars XaoSymAnyMap, tctx any) bool {
+	return xaoExprMayBeNonIntLoopCtx([]any{[]any{e, shadow, intVars}}, tctx)
+}
+
+// Return true if an expression may evaluate to a non-i64 value (default empty type context).
+func xaoExprMayBeNonIntP(e any, shadow any, intVars XaoSymAnyMap) bool {
+	return xaoExprMayBeNonIntLoopCtx([]any{[]any{e, shadow, intVars}}, nil)
+}
+
+// Return true if any law-matched substitution entry maps to a potentially non-i64 expression under `shadow`, `int-vars`, and `tctx`.
+func xaoEnvHasNonIntCtxP(ks any, env any, shadow any, intVars XaoSymAnyMap, tctx any) bool {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(xaoExprMayBeNonIntCtxP(alGet(env, alHead(ks)), shadow, intVars, tctx)) {
+		return true
+	} else {
+		return xaoEnvHasNonIntCtxP(alTail(ks), env, shadow, intVars, tctx)
+	}
+}
+
+// Return true if any law-matched substitution entry maps to a potentially non-i64 expression under `shadow` and `int-vars`.
+func xaoEnvHasNonIntP(ks any, env any, shadow any, intVars XaoSymAnyMap) bool {
+	return xaoEnvHasNonIntCtxP(ks, env, shadow, intVars, nil)
+}
+
+// Static-type guard for one law instance under type/effect context `tctx`.
+func xaoLawTypeOkKCtxP(rname any, env any, res any, shadow any, intVars XaoSymAnyMap, k any, tctx any) bool {
+	if (alTruthy(xaoI64LawP(rname)) &&
+		alTruthy(xaoEnvHasNonIntCtxP(mapKeys(env), env, shadow, intVars, tctx))) {
+		return nil
+	} else if alEq(k, alSym("untyped")) {
 		return true
 	} else if alTruthy(xaoTypeNarrowingLawP(rname)) {
 		return xaoRootNarrowOkP(rname, env, res, shadow, intVars, k)
@@ -5315,14 +6428,29 @@ func xaoLawTypeOkKP(rname any, env any, res any, shadow any, intVars XaoSymAnyMa
 	}
 }
 
-// Independently verify a single root-level rewrite step (const-fold or forward/backward law) with full guards.
-func xaoVerifyRootStep(subFrom any, subTo any, ruleName any, dir any, lawMap any, impureFns any, shadow any, intVars any) any {
-	return xaoVerifyRootStepK(subFrom, subTo, ruleName, dir, lawMap, impureFns, shadow, intVars, nil)
+// Static-type guard for one law instance (default empty type context).
+func xaoLawTypeOkKP(rname any, env any, res any, shadow any, intVars XaoSymAnyMap, k any) bool {
+	return xaoLawTypeOkKCtxP(rname, env, res, shadow, intVars, k, nil)
 }
 
-// Root step verifier under type mode k (see xao-law-type-ok-k-p); generic + - * folds verify only when k is 'i64
-// (a fixnum result at a declared-i64 def body root) or 'untyped.
-func xaoVerifyRootStepK(subFrom any, subTo any, ruleName any, dir any, lawMap any, impureFns any, shadow any, intVars any, k any) any {
+// Independently verify a single root-level rewrite step (const-fold or forward/backward law) with full guards.
+func xaoVerifyRootStep(subFrom any, subTo any, ruleName any, dir any, lawMap any, impureFns any, shadow any, intVars any) any {
+	return xaoVerifyRootStepKCtx(
+		subFrom,
+		subTo,
+		ruleName,
+		dir,
+		lawMap,
+		impureFns,
+		shadow,
+		intVars,
+		nil,
+		nil,
+	)
+}
+
+// Root step verifier under type mode `k` and effect/alias context `tctx`.
+func xaoVerifyRootStepKCtx(subFrom any, subTo any, ruleName any, dir any, lawMap any, impureFns any, shadow any, intVars any, k any, tctx any) any {
 	if alEq(ruleName, alSym("const-fold")) {
 		if (alEq(dir, alSym("fwd")) &&
 			pairp(subFrom) &&
@@ -5348,9 +6476,9 @@ func xaoVerifyRootStepK(subFrom any, subTo any, ruleName any, dir any, lawMap an
 				return nil
 			} else {
 				env := alTail(m)
-				if (!(alTruthy(xaoCheckEnvPure(xaoLawFwdPure(law), env, impureFns, shadow)) &&
-					alTruthy(xaoCheckEnvReqs(xaoLawFwdReqs(law), env, shadow, intVars)) &&
-					alTruthy(xaoLawTypeOkKP(ruleName, env, subTo, shadow, intVars, k)))) {
+				if (!(alTruthy(xaoCheckEnvPureCtx(xaoLawFwdPure(law), env, impureFns, shadow, tctx)) &&
+					alTruthy(xaoCheckEnvReqsCtx(xaoLawFwdReqs(law), env, shadow, intVars, tctx)) &&
+					alTruthy(xaoLawTypeOkKCtxP(ruleName, env, subTo, shadow, intVars, k, tctx)))) {
 					return nil
 				} else {
 					inst := xaoSubstSexp(xaoLawRhs(law), env)
@@ -5363,9 +6491,9 @@ func xaoVerifyRootStepK(subFrom any, subTo any, ruleName any, dir any, lawMap an
 				return nil
 			} else {
 				env := alTail(m)
-				if (!(alTruthy(xaoCheckEnvPure(xaoLawBwdPure(law), env, impureFns, shadow)) &&
-					alTruthy(xaoCheckEnvReqs(xaoLawBwdReqs(law), env, shadow, intVars)) &&
-					alTruthy(xaoLawTypeOkKP(ruleName, env, subTo, shadow, intVars, k)))) {
+				if (!(alTruthy(xaoCheckEnvPureCtx(xaoLawBwdPure(law), env, impureFns, shadow, tctx)) &&
+					alTruthy(xaoCheckEnvReqsCtx(xaoLawBwdReqs(law), env, shadow, intVars, tctx)) &&
+					alTruthy(xaoLawTypeOkKCtxP(ruleName, env, subTo, shadow, intVars, k, tctx)))) {
 					return nil
 				} else {
 					inst := xaoSubstSexp(xaoLawLhs(law), env)
@@ -5376,6 +6504,11 @@ func xaoVerifyRootStepK(subFrom any, subTo any, ruleName any, dir any, lawMap an
 			return nil
 		}
 	}
+}
+
+// Root step verifier under type mode k (see xao-law-type-ok-k-p) without extra effect/alias context.
+func xaoVerifyRootStepK(subFrom any, subTo any, ruleName any, dir any, lawMap any, impureFns any, shadow any, intVars any, k any) any {
+	return xaoVerifyRootStepKCtx(subFrom, subTo, ruleName, dir, lawMap, impureFns, shadow, intVars, k, nil)
 }
 
 // Find exact single differing pair in two equal-length lists; returns (nil) if 0 or >1 diffs,
@@ -5427,49 +6560,76 @@ func xaoFindSingleBindDiff(b1 any, b2 any, found any) any {
 	}
 }
 
-// Infer fix/int/list type knowledge for a binding's RHS and store it into the target type map.
-func xaoBindUpdateIntvarsInto(b any, shadow any, evalIv any, targetIv any) any {
+// Infer fix/int/list/non-int type knowledge for a binding under `tctx`, respecting declared non-int annotations and RHS non-int propagation.
+func xaoBindUpdateIntvarsIntoCtx(b any, shadow any, evalIv any, targetIv any, tctx any) any {
 	vs := xaoBindVarSym(b)
 	if (vs == nil) {
 		return targetIv
 	} else {
 		hasRhs := alAnd(pairp(b), func() any { return xaoListLenEq(b, 2) })
-		if (alTruthy(hasRhs) && alTruthy(xaoFixResultP(alHead(alTail(b)), shadow, evalIv))) {
+		bt := xaoBindVarType(b)
+		if alTruthy(xaoNonIntTypeP(bt)) {
+			if (alTruthy(hasRhs) &&
+				alTruthy(xaoListTypeP(bt)) &&
+				alTruthy(xaoListResultP(alHead(alTail(b)), shadow, evalIv))) {
+				return alPut(targetIv, vs, alSym("list"))
+			} else {
+				return alPut(targetIv, vs, alSym("non-int"))
+			}
+		} else if (alTruthy(hasRhs) && alTruthy(xaoFixResultP(alHead(alTail(b)), shadow, evalIv))) {
 			return alPut(targetIv, vs, alSym("fix"))
 		} else if (alTruthy(hasRhs) && alTruthy(xaoIntResultP(alHead(alTail(b)), shadow, evalIv))) {
 			return alPut(targetIv, vs, alSym("int"))
 		} else if (alTruthy(hasRhs) && alTruthy(xaoListResultP(alHead(alTail(b)), shadow, evalIv))) {
 			return alPut(targetIv, vs, alSym("list"))
+		} else if (alTruthy(hasRhs) && alTruthy(xaoExprMayBeNonIntCtxP(alHead(alTail(b)), shadow, evalIv, tctx))) {
+			return alPut(targetIv, vs, alSym("non-int"))
 		} else {
 			return alDel(targetIv, vs)
 		}
 	}
 }
 
-// Update an integer/list type environment in place from one let* binding.
-func xaoBindUpdateIntvars(b any, shadow any, iv any) any {
-	return xaoBindUpdateIntvarsInto(b, shadow, iv, iv)
+// Infer fix/int/list/non-int type knowledge for a binding without extra effect/alias context.
+func xaoBindUpdateIntvarsInto(b any, shadow any, evalIv any, targetIv any) any {
+	return xaoBindUpdateIntvarsIntoCtx(b, shadow, evalIv, targetIv, nil)
 }
 
-// Extend shadow and type environments for a parallel let/par-let body using the outer evaluation scope.
-func xaoLetUpdateEnvs(binds any, shadow any, iv any, bsh any, biv any) (any, any) {
+// Update an integer/list type environment in place from one let* binding under `tctx`.
+func xaoBindUpdateIntvarsCtx(b any, shadow any, iv any, tctx any) any {
+	return xaoBindUpdateIntvarsIntoCtx(b, shadow, iv, iv, tctx)
+}
+
+// Update an integer/list type environment in place from one let* binding.
+func xaoBindUpdateIntvars(b any, shadow any, iv any) any {
+	return xaoBindUpdateIntvarsIntoCtx(b, shadow, iv, iv, nil)
+}
+
+// Extend shadow and type environments for a parallel let/par-let body under `tctx`.
+func xaoLetUpdateEnvsCtx(binds any, shadow any, iv any, bsh any, biv any, tctx any) (any, any) {
 	if (binds == nil) {
 		return bsh, biv
 	} else {
 		b := alHead(binds)
 		vs := xaoBindVarSym(b)
 		if (vs == nil) {
-			return xaoLetUpdateEnvs(alTail(binds), shadow, iv, bsh, biv)
+			return xaoLetUpdateEnvsCtx(alTail(binds), shadow, iv, bsh, biv, tctx)
 		} else {
-			return xaoLetUpdateEnvs(
+			return xaoLetUpdateEnvsCtx(
 				alTail(binds),
 				shadow,
 				iv,
 				alPut(bsh, vs, true),
-				xaoBindUpdateIntvarsInto(b, shadow, iv, biv),
+				xaoBindUpdateIntvarsIntoCtx(b, shadow, iv, biv, tctx),
+				tctx,
 			)
 		}
 	}
+}
+
+// Extend shadow and type environments for a parallel let/par-let body using the outer evaluation scope.
+func xaoLetUpdateEnvs(binds any, shadow any, iv any, bsh any, biv any) any {
+	return xaoLetUpdateEnvsCtx(binds, shadow, iv, bsh, biv, nil)
 }
 
 // Advance shadow and type environments through sequential let* bindings up to a target binding.
@@ -5500,7 +6660,7 @@ func xaoFindSingleDiffPrefix(xs any, ys any, iv any, found any) any {
 	} else if ((!pairp(xs)) || (!pairp(ys))) {
 		return nil
 	} else if alEqual(alHead(xs), alHead(ys)) {
-		iv1 := func() any { if (found == nil) { return xaoIntvarsDelSyms(xaoCollectSetqVars(alHead(xs), nil), iv) }; return iv }()
+		iv1 := func() any { if (found == nil) { return xaoIntvarsDelMutSyms(xaoCollectSetqVars(alHead(xs), nil), iv) }; return iv }()
 		return xaoFindSingleDiffPrefix(alTail(xs), alTail(ys), iv1, found)
 	} else if (!(found == nil)) {
 		return nil
@@ -5529,7 +6689,7 @@ func xaoFindSingleBindDiffIv(b1 any, b2 any, iv any, found any) any {
 			alEqual(alHead(p1), alHead(p2)))) {
 			return nil
 		} else if alEqual(alHead(alTail(p1)), alHead(alTail(p2))) {
-			iv1 := func() any { if (found == nil) { return xaoIntvarsDelSyms(xaoCollectSetqVars(alHead(alTail(p1)), nil), iv) }; return iv }()
+			iv1 := func() any { if (found == nil) { return xaoIntvarsDelMutSyms(xaoCollectSetqVars(alHead(alTail(p1)), nil), iv) }; return iv }()
 			return xaoFindSingleBindDiffIv(alTail(b1), alTail(b2), iv1, found)
 		} else if (!(found == nil)) {
 			return nil
@@ -5544,8 +6704,8 @@ func xaoFindSingleBindDiffIv(b1 any, b2 any, iv any, found any) any {
 	}
 }
 
-// Find the single differing let* binding RHS while tracking sequential shadowing and setq invalidation.
-func xaoFindLetstarBindDiff(b1 any, b2 any, shadow any, iv any, muts any, found any) any {
+// Find the single differing let* binding RHS while tracking sequential shadowing, setq invalidation, and `tctx`.
+func xaoFindLetstarBindDiffCtx(b1 any, b2 any, shadow any, iv any, muts any, found any, tctx any) any {
 	if ((b1 == nil) && (b2 == nil)) {
 		if (found == nil) {
 			return nil
@@ -5566,30 +6726,40 @@ func xaoFindLetstarBindDiff(b1 any, b2 any, shadow any, iv any, muts any, found 
 		} else if alEqual(alHead(alTail(p1)), alHead(alTail(p2))) {
 			vs := xaoBindVarSym(p1)
 			sh1 := func() any { if (vs == nil) { return shadow }; return alPut(shadow, vs, true) }()
-			iv0 := xaoIntvarsDelSyms(xaoCollectSetqVars(alHead(alTail(p1)), nil), iv)
-			iv1 := xaoIntvarsDelSyms(muts, xaoBindUpdateIntvars(p1, shadow, iv0))
-			return xaoFindLetstarBindDiff(alTail(b1), alTail(b2), sh1, iv1, muts, found)
+			iv0 := xaoIntvarsDelMutSyms(xaoCollectSetqVars(alHead(alTail(p1)), nil), iv)
+			iv1 := xaoIntvarsDelMutSyms(muts, xaoBindUpdateIntvarsCtx(p1, shadow, iv0, tctx))
+			return xaoFindLetstarBindDiffCtx(alTail(b1), alTail(b2), sh1, iv1, muts, found, tctx)
 		} else if (!(found == nil)) {
 			return nil
 		} else {
 			rec := []any{alHead(alTail(p1)), alHead(alTail(p2)), shadow, iv}
-			return xaoFindLetstarBindDiff(alTail(b1), alTail(b2), shadow, iv, muts, rec)
+			return xaoFindLetstarBindDiffCtx(alTail(b1), alTail(b2), shadow, iv, muts, rec, tctx)
 		}
 	}
 }
 
-// Compute the shadow and type environments active in a let* body after all sequential bindings.
-func xaoLetstarFinalEnvs(binds any, shadow any, iv any, muts any) (any, any) {
+// Find the single differing let* binding RHS without extra effect/alias context.
+func xaoFindLetstarBindDiff(b1 any, b2 any, shadow any, iv any, muts any, found any) any {
+	return xaoFindLetstarBindDiffCtx(b1, b2, shadow, iv, muts, found, nil)
+}
+
+// Compute the shadow and type environments active in a let* body after all sequential bindings under `tctx`.
+func xaoLetstarFinalEnvsCtx(binds any, shadow any, iv any, muts any, tctx any) (any, any) {
 	if (binds == nil) {
 		return shadow, iv
 	} else {
 		b := alHead(binds)
 		vs := xaoBindVarSym(b)
 		sh1 := func() any { if (vs == nil) { return shadow }; return alPut(shadow, vs, true) }()
-		iv0 := func() any { if (pairp(b) && pairp(alTail(b))) { return xaoIntvarsDelSyms(xaoCollectSetqVars(alHead(alTail(b)), nil), iv) }; return iv }()
-		iv1 := xaoIntvarsDelSyms(muts, xaoBindUpdateIntvars(b, shadow, iv0))
-		return xaoLetstarFinalEnvs(alTail(binds), sh1, iv1, muts)
+		iv0 := func() any { if (pairp(b) && pairp(alTail(b))) { return xaoIntvarsDelMutSyms(xaoCollectSetqVars(alHead(alTail(b)), nil), iv) }; return iv }()
+		iv1 := xaoIntvarsDelMutSyms(muts, xaoBindUpdateIntvarsCtx(b, shadow, iv0, tctx))
+		return xaoLetstarFinalEnvsCtx(alTail(binds), sh1, iv1, muts, tctx)
 	}
+}
+
+// Compute the shadow and type environments active in a let* body after all sequential bindings.
+func xaoLetstarFinalEnvs(binds any, shadow any, iv any, muts any) any {
+	return xaoLetstarFinalEnvsCtx(binds, shadow, iv, muts, nil)
 }
 
 // Collect all variables mutated by setq inside the RHS expressions of a binding list.
@@ -5606,11 +6776,11 @@ func xaoBindsRhsSetqSyms(binds any, acc any) any {
 	}
 }
 
-// Zero-trust congruence step verifier locating the single rewritten subterm across scoping and control forms.
-func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, impureFns any, shadow any, intVars any) any {
+// Zero-trust congruence step verifier locating the single rewritten subterm across scoping, control forms, and effect/alias context `tctx`.
+func xaoVerifyOneStepCtxEff(from any, to_2 any, ruleName any, dir any, lawMap any, impureFns any, shadow any, intVars any, tctx any) any {
 	if alEqual(from, to_2) {
 		return nil
-	} else if alTruthy(xaoVerifyRootStep(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars)) {
+	} else if alTruthy(xaoVerifyRootStepKCtx(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, nil, tctx)) {
 		return true
 	} else if (!(pairp(from) &&
 		pairp(to_2) &&
@@ -5630,7 +6800,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 		} else if (alEq(hd, alSym("future")) &&
 			alTruthy(xaoListLenEq(from, 2)) &&
 			alTruthy(xaoListLenEq(to_2, 2))) {
-			return xaoVerifyOneStepCtx(
+			return xaoVerifyOneStepCtxEff(
 				alHead(alTail(from)),
 				alHead(alTail(to_2)),
 				ruleName,
@@ -5639,6 +6809,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 				impureFns,
 				shadow,
 				intVars,
+				tctx,
 			)
 		} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("par-let"))) &&
 			(xaoProperListLen(from) >= 3) &&
@@ -5648,20 +6819,20 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 			body1 := alTail(alTail(from))
 			body2 := alTail(alTail(to_2))
 			if alEqual(b1, b2) {
-				if (!alTruthy(xaoProperListP(b1))) {
+				if (!(alTruthy(xaoProperListP(b1)) && alTruthy(xaoValidLetBindsWithP(b1, nil, tctx)))) {
 					return nil
 				} else {
 					muts := xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, nil))
-					iv0 := xaoIntvarsDelSyms(muts, intVars)
-					bsh, biv0 := xaoLetUpdateEnvs(b1, shadow, iv0, shadow, iv0)
-					biv := xaoIntvarsDelSyms(muts, biv0)
+					iv0 := xaoIntvarsDelMutSyms(muts, intVars)
+					bsh, biv0 := xaoLetUpdateEnvsCtx(b1, shadow, iv0, shadow, iv0, tctx)
+					biv := xaoIntvarsDelMutSyms(muts, biv0)
 					d := xaoFindSingleDiffPrefix(body1, body2, biv, nil)
 					return alAnd(
 						(!(d == nil)),
 						func() any {
 							return func() any {
 								rec := alTail(d)
-								return xaoVerifyOneStepCtx(
+								return xaoVerifyOneStepCtxEff(
 									alAt(rec, 0),
 									alAt(rec, 1),
 									ruleName,
@@ -5670,33 +6841,39 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 									impureFns,
 									bsh,
 									alAt(rec, 2),
+									tctx,
 								)
 							}()
 						},
 					)
 				}
 			} else if alEqual(body1, body2) {
-				muts := xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, nil))
-				iv0 := xaoIntvarsDelSyms(muts, intVars)
-				d := xaoFindSingleBindDiffIv(b1, b2, iv0, nil)
-				return alAnd(
-					(!(d == nil)),
-					func() any {
-						return func() any {
-							rec := alTail(d)
-							return xaoVerifyOneStepCtx(
-								alAt(rec, 0),
-								alAt(rec, 1),
-								ruleName,
-								dir,
-								lawMap,
-								impureFns,
-								shadow,
-								alAt(rec, 2),
-							)
-						}()
-					},
-				)
+				if (!(alTruthy(xaoProperListP(b1)) && alTruthy(xaoValidLetBindsWithP(b1, nil, tctx)))) {
+					return nil
+				} else {
+					muts := xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, nil))
+					iv0 := xaoIntvarsDelMutSyms(muts, intVars)
+					d := xaoFindSingleBindDiffIv(b1, b2, iv0, nil)
+					return alAnd(
+						(!(d == nil)),
+						func() any {
+							return func() any {
+								rec := alTail(d)
+								return xaoVerifyOneStepCtxEff(
+									alAt(rec, 0),
+									alAt(rec, 1),
+									ruleName,
+									dir,
+									lawMap,
+									impureFns,
+									shadow,
+									alAt(rec, 2),
+									tctx,
+								)
+							}()
+						},
+					)
+				}
 			} else {
 				return nil
 			}
@@ -5708,19 +6885,19 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 			body1 := alTail(alTail(from))
 			body2 := alTail(alTail(to_2))
 			if alEqual(b1, b2) {
-				if (!alTruthy(xaoProperListP(b1))) {
+				if (!(alTruthy(xaoProperListP(b1)) && alTruthy(xaoValidLetBindsWithP(b1, nil, tctx)))) {
 					return nil
 				} else {
 					muts := xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, nil))
-					iv0 := xaoIntvarsDelSyms(muts, intVars)
-					bsh, biv := xaoLetstarFinalEnvs(b1, shadow, iv0, muts)
+					iv0 := xaoIntvarsDelMutSyms(muts, intVars)
+					bsh, biv := xaoLetstarFinalEnvsCtx(b1, shadow, iv0, muts, tctx)
 					d := xaoFindSingleDiffPrefix(body1, body2, biv, nil)
 					return alAnd(
 						(!(d == nil)),
 						func() any {
 							return func() any {
 								rec := alTail(d)
-								return xaoVerifyOneStepCtx(
+								return xaoVerifyOneStepCtxEff(
 									alAt(rec, 0),
 									alAt(rec, 1),
 									ruleName,
@@ -5729,33 +6906,39 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 									impureFns,
 									bsh,
 									alAt(rec, 2),
+									tctx,
 								)
 							}()
 						},
 					)
 				}
 			} else if alEqual(body1, body2) {
-				muts := xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, nil))
-				iv0 := xaoIntvarsDelSyms(muts, intVars)
-				d := xaoFindLetstarBindDiff(b1, b2, shadow, iv0, muts, nil)
-				return alAnd(
-					(!(d == nil)),
-					func() any {
-						return func() any {
-							rec := alTail(d)
-							return xaoVerifyOneStepCtx(
-								alAt(rec, 0),
-								alAt(rec, 1),
-								ruleName,
-								dir,
-								lawMap,
-								impureFns,
-								alAt(rec, 2),
-								alAt(rec, 3),
-							)
-						}()
-					},
-				)
+				if (!(alTruthy(xaoProperListP(b1)) && alTruthy(xaoValidLetBindsWithP(b1, nil, tctx)))) {
+					return nil
+				} else {
+					muts := xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, nil))
+					iv0 := xaoIntvarsDelMutSyms(muts, intVars)
+					d := xaoFindLetstarBindDiffCtx(b1, b2, shadow, iv0, muts, nil, tctx)
+					return alAnd(
+						(!(d == nil)),
+						func() any {
+							return func() any {
+								rec := alTail(d)
+								return xaoVerifyOneStepCtxEff(
+									alAt(rec, 0),
+									alAt(rec, 1),
+									ruleName,
+									dir,
+									lawMap,
+									impureFns,
+									alAt(rec, 2),
+									alAt(rec, 3),
+									tctx,
+								)
+							}()
+						},
+					)
+				}
 			} else {
 				return nil
 			}
@@ -5763,21 +6946,21 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 			if (!((xaoProperListLen(from) >= 3) && alTruthy(xaoListLenEq(from, xaoProperListLen(to_2))))) {
 				return nil
 			} else {
-				ok1, ps1, rpre1, body1 := xaoSplitLambdaParts(from)
-				ok2, ps2, rpre2, body2 := xaoSplitLambdaParts(to_2)
+				ok1, ps1, rpre1, body1 := xaoSplitLambdaPartsWith(from, tctx)
+				ok2, ps2, rpre2, body2 := xaoSplitLambdaPartsWith(to_2, tctx)
 				if (!(alTruthy(ok1) && alTruthy(ok2) && alEqual(ps1, ps2) && alEqual(rpre1, rpre2))) {
 					return nil
 				} else {
 					psh := xaoShadowAddParams(ps1, shadow)
 					muts := xaoCollectSetqVarsList(body1, nil)
-					piv := xaoIntvarsDelSyms(muts, xaoIntvarsDelParams(ps1, intVars))
+					piv := xaoIntvarsDelMutSyms(muts, xaoIntvarsUpdateBinderParams(ps1, intVars))
 					d := xaoFindSingleDiffPrefix(body1, body2, piv, nil)
 					return alAnd(
 						(!(d == nil)),
 						func() any {
 							return func() any {
 								rec := alTail(d)
-								return xaoVerifyOneStepCtx(
+								return xaoVerifyOneStepCtxEff(
 									alAt(rec, 0),
 									alAt(rec, 1),
 									ruleName,
@@ -5786,6 +6969,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 									impureFns,
 									psh,
 									alAt(rec, 2),
+									tctx,
 								)
 							}()
 						},
@@ -5797,7 +6981,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 				alTruthy(xaoListLenEq(from, xaoProperListLen(to_2))) &&
 				alEqual(alHead(alTail(from)), alHead(alTail(to_2))) &&
 				alTruthy(xaoProperListP(alHead(alTail(from)))) &&
-				alTruthy(xaoValidTypedBindersP(alHead(alTail(from)))))) {
+				alTruthy(xaoValidTypedBindersWithP(alHead(alTail(from)), tctx)))) {
 				return nil
 			} else {
 				rhs1 := nth(2, from)
@@ -5805,18 +6989,18 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 				body1 := alTail(alTail(alTail(from)))
 				body2 := alTail(alTail(alTail(to_2)))
 				if alEqual(body1, body2) {
-					return xaoVerifyOneStepCtx(rhs1, rhs2, ruleName, dir, lawMap, impureFns, shadow, intVars)
+					return xaoVerifyOneStepCtxEff(rhs1, rhs2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
 				} else if alEqual(rhs1, rhs2) {
 					bsh := xaoShadowAddParams(alHead(alTail(from)), shadow)
-					iv0 := xaoIntvarsDelSyms(xaoCollectSetqVars(rhs1, nil), intVars)
-					biv := xaoIntvarsDelParams(alHead(alTail(from)), iv0)
+					iv0 := xaoIntvarsDelMutSyms(xaoCollectSetqVars(rhs1, nil), intVars)
+					biv := xaoBindUpdateMvIntvars(alHead(alTail(from)), rhs1, shadow, intVars, iv0, tctx)
 					d := xaoFindSingleDiffPrefix(body1, body2, biv, nil)
 					return alAnd(
 						(!(d == nil)),
 						func() any {
 							return func() any {
 								rec := alTail(d)
-								return xaoVerifyOneStepCtx(
+								return xaoVerifyOneStepCtxEff(
 									alAt(rec, 0),
 									alAt(rec, 1),
 									ruleName,
@@ -5825,6 +7009,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 									impureFns,
 									bsh,
 									alAt(rec, 2),
+									tctx,
 								)
 							}()
 						},
@@ -5841,7 +7026,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 			cs1 := alTail(alTail(from))
 			cs2 := alTail(alTail(to_2))
 			if alEqual(cs1, cs2) {
-				return xaoVerifyOneStepCtx(s1, s2, ruleName, dir, lawMap, impureFns, shadow, intVars)
+				return xaoVerifyOneStepCtxEff(s1, s2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
 			} else if alEqual(s1, s2) {
 				d := xaoFindSingleDiffLoop(cs1, cs2, nil)
 				if (d == nil) {
@@ -5858,14 +7043,14 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 						alEqual(alHead(c1), alHead(c2)))) {
 						return nil
 					} else {
-						iv0 := xaoIntvarsDelSyms(xaoCollectSetqVars(s1, nil), intVars)
+						iv0 := xaoIntvarsDelMutSyms(xaoCollectSetqVars(s1, nil), intVars)
 						db := xaoFindSingleDiffPrefix(alTail(c1), alTail(c2), iv0, nil)
 						return alAnd(
 							(!(db == nil)),
 							func() any {
 								return func() any {
 									rec := alTail(db)
-									return xaoVerifyOneStepCtx(
+									return xaoVerifyOneStepCtxEff(
 										alAt(rec, 0),
 										alAt(rec, 1),
 										ruleName,
@@ -5874,6 +7059,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 										impureFns,
 										shadow,
 										alAt(rec, 2),
+										tctx,
 									)
 								}()
 							},
@@ -5892,7 +7078,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 			cs1 := func() any { if alTruthy(isM) { return alTail(alTail(from)) }; return alTail(from) }()
 			cs2 := func() any { if alTruthy(isM) { return alTail(alTail(to_2)) }; return alTail(to_2) }()
 			if (alTruthy(isM) && alEqual(cs1, cs2)) {
-				return xaoVerifyOneStepCtx(s1, s2, ruleName, dir, lawMap, impureFns, shadow, intVars)
+				return xaoVerifyOneStepCtxEff(s1, s2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
 			} else if ((!alTruthy(isM)) || alEqual(s1, s2)) {
 				d := xaoFindSingleDiffLoop(cs1, cs2, nil)
 				if (d == nil) {
@@ -5919,7 +7105,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 							pairp(alTail(a1)) &&
 							pairp(alTail(a2)) &&
 							alEqual(alTail(alTail(a1)), alTail(alTail(a2)))) {
-							return xaoVerifyOneStepCtx(
+							return xaoVerifyOneStepCtxEff(
 								alHead(alTail(a1)),
 								alHead(alTail(a2)),
 								ruleName,
@@ -5928,16 +7114,17 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 								impureFns,
 								shadow,
 								intVars,
+								tctx,
 							)
 						} else if alEqual(a1, a2) {
-							iv0 := xaoIntvarsDelSyms(xaoCollectSetqVarsList(alTail(a1), nil), intVars)
+							iv0 := xaoIntvarsDelMutSyms(xaoCollectSetqVarsList(alTail(a1), nil), intVars)
 							db := xaoFindSingleDiffPrefix(alTail(c1), alTail(c2), iv0, nil)
 							return alAnd(
 								(!(db == nil)),
 								func() any {
 									return func() any {
 										rec := alTail(db)
-										return xaoVerifyOneStepCtx(
+										return xaoVerifyOneStepCtxEff(
 											alAt(rec, 0),
 											alAt(rec, 1),
 											ruleName,
@@ -5946,6 +7133,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 											impureFns,
 											shadow,
 											alAt(rec, 2),
+											tctx,
 										)
 									}()
 								},
@@ -5958,8 +7146,9 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 					} else {
 						pvars := xaoCollectMatchPatVars(alHead(c1), nil)
 						csh := xaoShadowAddSyms(pvars, shadow)
-						iv0 := func() any { if alTruthy(isM) { return xaoIntvarsDelSyms(xaoCollectSetqVars(s1, nil), intVars) }; return intVars }()
-						civ := xaoIntvarsDelSyms(pvars, iv0)
+						scrutNi := alOr((!alTruthy(isM)), func() any { return xaoExprMayBeNonIntCtxP(s1, shadow, intVars, tctx) })
+						iv0 := func() any { if alTruthy(isM) { return xaoIntvarsDelMutSyms(xaoCollectSetqVars(s1, nil), intVars) }; return intVars }()
+						civ := func() any { if alTruthy(scrutNi) { return xaoIntvarsMarkNonIntSyms(pvars, iv0) }; return xaoIntvarsDelSyms(pvars, iv0) }()
 						db := xaoFindSingleDiffPrefix(alTail(c1), alTail(c2), civ, nil)
 						return alAnd(
 							(!(db == nil)),
@@ -5970,7 +7159,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 									func() any {
 										return func() any {
 											rec := alTail(db)
-											return xaoVerifyOneStepCtx(
+											return xaoVerifyOneStepCtxEff(
 												alAt(rec, 0),
 												alAt(rec, 1),
 												ruleName,
@@ -5979,6 +7168,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 												impureFns,
 												csh,
 												alAt(rec, 2),
+												tctx,
 											)
 										}()
 									},
@@ -6015,7 +7205,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 							(alEq(alHead(c1), alSym("else")) || alEq(alHead(c1), true))) {
 							return nil
 						} else {
-							return xaoVerifyOneStepCtx(
+							return xaoVerifyOneStepCtxEff(
 								alAt(crec, 0),
 								alAt(crec, 1),
 								ruleName,
@@ -6024,18 +7214,19 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 								impureFns,
 								shadow,
 								alAt(crec, 2),
+								tctx,
 							)
 						}
 					}
 				}
 			}
 		} else if alEq(hd, alSym("while")) {
-			ivW := xaoIntvarsDelSyms(xaoCollectSetqVarsList(alTail(from), nil), intVars)
+			ivW := xaoIntvarsDelMutSyms(xaoCollectSetqVarsList(alTail(from), nil), intVars)
 			d := xaoFindSingleDiffLoop(alTail(from), alTail(to_2), nil)
 			return alAnd(
 				(!(d == nil)),
 				func() any {
-					return xaoVerifyOneStepCtx(
+					return xaoVerifyOneStepCtxEff(
 						alHead(alTail(d)),
 						alTail(alTail(d)),
 						ruleName,
@@ -6044,6 +7235,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 						impureFns,
 						shadow,
 						ivW,
+						tctx,
 					)
 				},
 			)
@@ -6051,7 +7243,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 			alTruthy(xaoListLenEq(from, 3)) &&
 			alTruthy(xaoListLenEq(to_2, 3)) &&
 			alEqual(alHead(alTail(from)), alHead(alTail(to_2)))) {
-			return xaoVerifyOneStepCtx(
+			return xaoVerifyOneStepCtxEff(
 				nth(2, from),
 				nth(2, to_2),
 				ruleName,
@@ -6060,6 +7252,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 				impureFns,
 				shadow,
 				intVars,
+				tctx,
 			)
 		} else {
 			d := xaoFindSingleDiffPrefix(alTail(from), alTail(to_2), intVars, nil)
@@ -6068,7 +7261,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 				func() any {
 					return func() any {
 						rec := alTail(d)
-						return xaoVerifyOneStepCtx(
+						return xaoVerifyOneStepCtxEff(
 							alAt(rec, 0),
 							alAt(rec, 1),
 							ruleName,
@@ -6077,6 +7270,7 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 							impureFns,
 							shadow,
 							alAt(rec, 2),
+							tctx,
 						)
 					}()
 				},
@@ -6085,19 +7279,33 @@ func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, 
 	}
 }
 
+// Zero-trust congruence step verifier without extra effect/alias context.
+func xaoVerifyOneStepCtx(from any, to_2 any, ruleName any, dir any, lawMap any, impureFns any, shadow any, intVars any) any {
+	return xaoVerifyOneStepCtxEff(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, nil)
+}
+
 // Verify a single equational rewrite step under empty lexical shadow and type environments.
 func xaoVerifyOneStep(from any, to_2 any, ruleName any, dir any, lawMap any, impureFns any) any {
-	return xaoVerifyOneStepCtx(from, to_2, ruleName, dir, lawMap, impureFns, map[any]any{}, map[any]any{})
+	return xaoVerifyOneStepCtxEff(
+		from,
+		to_2,
+		ruleName,
+		dir,
+		lawMap,
+		impureFns,
+		map[any]any{},
+		map[any]any{},
+		nil,
+	)
 }
 
 // Replay and verify a sequential chain of proof steps from source expression to target expression.
 func xaoVerifyChainLoop(cur any, target any, steps any, lawMap any, impureFns any, shadow any, intVars any) any {
-	return xaoVerifyChainLoopK(cur, target, steps, lawMap, impureFns, shadow, intVars, nil)
+	return xaoVerifyChainLoopKCtx(cur, target, steps, lawMap, impureFns, shadow, intVars, nil, nil)
 }
 
-// Chain verifier for a def body root of declared class k: a step is accepted by the ordinary verifier, or (k set) as a
-// narrowing step on the whole expression under the root exception; nothing below the root may narrow.
-func xaoVerifyChainLoopK(cur any, target any, steps any, lawMap any, impureFns any, shadow any, intVars any, k any) any {
+// Chain verifier for a def body root of declared class `k` under effect/alias context `tctx`.
+func xaoVerifyChainLoopKCtx(cur any, target any, steps any, lawMap any, impureFns any, shadow any, intVars any, k any, tctx any) any {
 	if (steps == nil) {
 		return alEqual(cur, target)
 	} else {
@@ -6108,14 +7316,19 @@ func xaoVerifyChainLoopK(cur any, target any, steps any, lawMap any, impureFns a
 		sdir := nth(3, st)
 		if (!(alEqual(cur, sfrom))) {
 			return nil
-		} else if (!(alTruthy(xaoVerifyOneStepCtx(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars)) ||
+		} else if (!(alTruthy(xaoVerifyOneStepCtxEff(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, tctx)) ||
 			((!(k == nil)) &&
-				alTruthy(xaoVerifyRootStepK(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, k))))) {
+				alTruthy(xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, k, tctx))))) {
 			return nil
 		} else {
-			return xaoVerifyChainLoopK(sto, target, alTail(steps), lawMap, impureFns, shadow, intVars, k)
+			return xaoVerifyChainLoopKCtx(sto, target, alTail(steps), lawMap, impureFns, shadow, intVars, k, tctx)
 		}
 	}
+}
+
+// Chain verifier for a def body root of declared class k without extra effect/alias context.
+func xaoVerifyChainLoopK(cur any, target any, steps any, lawMap any, impureFns any, shadow any, intVars any, k any) any {
+	return xaoVerifyChainLoopKCtx(cur, target, steps, lawMap, impureFns, shadow, intVars, k, nil)
 }
 
 // Independently verify an entire e-graph proof certificate under a lexical shadow and type context.
@@ -7275,8 +8488,8 @@ func xaoConcretizeEnvLoop(keys XaoSymList, env XaoSymIntMap, eg []any, acc XaoUn
 	}
 }
 
-// Verify cached purity of all concretized pattern variables required pure by a rewrite rule.
-func xaoCheckCenvPure(pvars XaoSymList, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, impureFns any) bool {
+// Verify cached purity of all concretized pattern variables required pure by a rewrite rule under `tctx`.
+func xaoCheckCenvPureCtx(pvars XaoSymList, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, impureFns any, tctx any) bool {
 	if (pvars == nil) {
 		return true
 	} else {
@@ -7288,11 +8501,11 @@ func xaoCheckCenvPure(pvars XaoSymList, cenv XaoSymIntMap, rawtbl XaoRawTable, s
 			nd := alGet(rawtbl, nid)
 			p := xaoNdPure(nd)
 			if alEq(p, true) {
-				return xaoCheckCenvPure(alTail(pvars), cenv, rawtbl, shadow, impureFns)
-			} else if (p == nil) {
+				return xaoCheckCenvPureCtx(alTail(pvars), cenv, rawtbl, shadow, impureFns, tctx)
+			} else if ((p == nil) && (tctx == nil)) {
 				return nil
-			} else if alTruthy(xaoPureExprShP(xaoNdExpr(nd), shadow, impureFns)) {
-				return xaoCheckCenvPure(alTail(pvars), cenv, rawtbl, shadow, impureFns)
+			} else if alTruthy(xaoPureExprShCtxP(xaoNdExpr(nd), shadow, impureFns, tctx)) {
+				return xaoCheckCenvPureCtx(alTail(pvars), cenv, rawtbl, shadow, impureFns, tctx)
 			} else {
 				return nil
 			}
@@ -7300,8 +8513,13 @@ func xaoCheckCenvPure(pvars XaoSymList, cenv XaoSymIntMap, rawtbl XaoRawTable, s
 	}
 }
 
-// Verify type and totality guards on the concrete expressions chosen for a matched rewrite.
-func xaoCheckCenvReqs(reqs XaoReqList, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, intVars XaoSymAnyMap) bool {
+// Verify cached purity of all concretized pattern variables required pure by a rewrite rule.
+func xaoCheckCenvPure(pvars XaoSymList, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, impureFns any) bool {
+	return xaoCheckCenvPureCtx(pvars, cenv, rawtbl, shadow, impureFns, nil)
+}
+
+// Verify type and totality guards on the concrete expressions chosen for a matched rewrite under `tctx`.
+func xaoCheckCenvReqsCtx(reqs XaoReqList, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, intVars XaoSymAnyMap, tctx any) bool {
 	if (reqs == nil) {
 		return true
 	} else {
@@ -7315,13 +8533,18 @@ func xaoCheckCenvReqs(reqs XaoReqList, cenv XaoSymIntMap, rawtbl XaoRawTable, sh
 			nd := alGet(rawtbl, nid)
 			if (nd == nil) {
 				return nil
-			} else if alTruthy(xaoExprSatisfiesReqP(xaoNdExpr(nd), kind, shadow, intVars)) {
-				return xaoCheckCenvReqs(alTail(reqs), cenv, rawtbl, shadow, intVars)
+			} else if alTruthy(xaoExprSatisfiesReqCtxP(xaoNdExpr(nd), kind, shadow, intVars, tctx)) {
+				return xaoCheckCenvReqsCtx(alTail(reqs), cenv, rawtbl, shadow, intVars, tctx)
 			} else {
 				return nil
 			}
 		}
 	}
+}
+
+// Verify type and totality guards on the concrete expressions chosen for a matched rewrite.
+func xaoCheckCenvReqs(reqs XaoReqList, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, intVars XaoSymAnyMap) bool {
+	return xaoCheckCenvReqsCtx(reqs, cenv, rawtbl, shadow, intVars, nil)
 }
 
 // Concrete expression of every bound law variable of a concretized e-match.
@@ -7339,10 +8562,31 @@ func xaoCenvExprs(ks any, cenv XaoSymIntMap, rawtbl XaoRawTable, acc any) any {
 	}
 }
 
-// E-graph form of xao-law-type-ok-k-p on the match's concrete expressions; k is the declared return class when the
-// matched class is the root e-class of a def body root, else nil.
-func xaoMatchTypeOkP(rname any, repl any, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, intVars XaoSymAnyMap, k any) bool {
-	if (alTruthy(xaoTypeNarrowingLawP(rname)) && (k == nil)) {
+// Return true if any concretized e-match variable maps to a potentially non-i64 expression under `shadow`, `int-vars`, and `tctx`.
+func xaoCenvHasNonIntCtxP(ks any, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, intVars XaoSymAnyMap, tctx any) bool {
+	if (ks == nil) {
+		return nil
+	} else {
+		nd := alGet(rawtbl, alGet(cenv, alHead(ks)))
+		if ((!(nd == nil)) && alTruthy(xaoExprMayBeNonIntCtxP(xaoNdExpr(nd), shadow, intVars, tctx))) {
+			return true
+		} else {
+			return xaoCenvHasNonIntCtxP(alTail(ks), cenv, rawtbl, shadow, intVars, tctx)
+		}
+	}
+}
+
+// Return true if any concretized e-match variable maps to a potentially non-i64 expression under `shadow` and `int-vars`.
+func xaoCenvHasNonIntP(ks any, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, intVars XaoSymAnyMap) bool {
+	return xaoCenvHasNonIntCtxP(ks, cenv, rawtbl, shadow, intVars, nil)
+}
+
+// E-graph form of xao-law-type-ok-k-ctx-p on the match's concrete expressions under `tctx`.
+func xaoMatchTypeOkCtxP(rname any, repl any, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, intVars XaoSymAnyMap, k any, tctx any) bool {
+	if (alTruthy(xaoI64LawP(rname)) &&
+		alTruthy(xaoCenvHasNonIntCtxP(mapKeys(cenv), cenv, rawtbl, shadow, intVars, tctx))) {
+		return nil
+	} else if (alTruthy(xaoTypeNarrowingLawP(rname)) && (k == nil)) {
 		return nil
 	} else if (alTruthy(xaoTypeNarrowingLawP(rname)) ||
 		alEq(rname, alSym("if-true")) ||
@@ -7352,12 +8596,17 @@ func xaoMatchTypeOkP(rname any, repl any, cenv XaoSymIntMap, rawtbl XaoRawTable,
 		return alAnd(
 			alHead(res),
 			func() any {
-				return xaoLawTypeOkKP(rname, xenv, alTail(res), shadow, intVars, k)
+				return xaoLawTypeOkKCtxP(rname, xenv, alTail(res), shadow, intVars, k, tctx)
 			},
 		)
 	} else {
 		return true
 	}
+}
+
+// E-graph form of xao-law-type-ok-k-p without extra effect/alias context.
+func xaoMatchTypeOkP(rname any, repl any, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, intVars XaoSymAnyMap, k any) bool {
+	return xaoMatchTypeOkCtxP(rname, repl, cenv, rawtbl, shadow, intVars, k, nil)
 }
 
 // Recursively intern substituted argument patterns into the e-graph.
@@ -7402,9 +8651,8 @@ func xaoMarkReduced(nid int64, eg []any) []any {
 	}
 }
 
-// Guard-check, concretize, intern, and union one e-match under the node cap, recording its rule proof edge (rctx is
-// (root-nid . k) for a def body root with declared return class k, else nil).
-func xaoApplyOneMatch(m any, nodeCap any, eg any, impureFns any, shadow any, intVars any, rctx any) (any, any) {
+// Guard-check, concretize, intern, and union one e-match under the node cap and effect/alias context `tctx`.
+func xaoApplyOneMatchCtx(m any, nodeCap any, eg any, impureFns any, shadow any, intVars any, rctx any, tctx any) (any, any) {
 	hardcap := alWrap((nodeCap * 4))
 	if ((nodeCap <= 0) || (xaoEgNext(eg) >= hardcap)) {
 		return nil, eg
@@ -7425,9 +8673,9 @@ func xaoApplyOneMatch(m any, nodeCap any, eg any, impureFns any, shadow any, int
 			return nil, eg
 		} else {
 			cenv := xaoConcretizeEnvLoop(mapKeys(env), env, eg, map[any]any{})
-			if (!(alTruthy(xaoCheckCenvPure(pvars, cenv, xaoEgRaw(eg), shadow, impureFns)) &&
-				alTruthy(xaoCheckCenvReqs(reqs, cenv, xaoEgRaw(eg), shadow, intVars)) &&
-				alTruthy(xaoMatchTypeOkP(
+			if (!(alTruthy(xaoCheckCenvPureCtx(pvars, cenv, xaoEgRaw(eg), shadow, impureFns, tctx)) &&
+				alTruthy(xaoCheckCenvReqsCtx(reqs, cenv, xaoEgRaw(eg), shadow, intVars, tctx)) &&
+				alTruthy(xaoMatchTypeOkCtxP(
 					rname,
 					repl,
 					cenv,
@@ -7435,6 +8683,7 @@ func xaoApplyOneMatch(m any, nodeCap any, eg any, impureFns any, shadow any, int
 					shadow,
 					intVars,
 					func() any { if ((!(rctx == nil)) && (cid == xaoFind(alHead(rctx), xaoEgUf(eg)))) { return alTail(rctx) }; return nil }(),
+					tctx,
 				)))) {
 				return nil, eg
 			} else {
@@ -7454,13 +8703,18 @@ func xaoApplyOneMatch(m any, nodeCap any, eg any, impureFns any, shadow any, int
 	}
 }
 
-// Apply a batch of tiered e-matches to the e-graph and report whether any union occurred.
-func xaoApplyMatchesLoop(matches any, nodeCap any, eg any, impureFns any, shadow any, intVars any, rctx any, chg any) (any, any) {
+// Guard-check, concretize, intern, and union one e-match without extra effect/alias context.
+func xaoApplyOneMatch(m any, nodeCap any, eg any, impureFns any, shadow any, intVars any, rctx any) any {
+	return xaoApplyOneMatchCtx(m, nodeCap, eg, impureFns, shadow, intVars, rctx, nil)
+}
+
+// Apply a batch of tiered e-matches to the e-graph under `tctx` and report whether any union occurred.
+func xaoApplyMatchesLoopCtx(matches any, nodeCap any, eg any, impureFns any, shadow any, intVars any, rctx any, tctx any, chg any) (any, any) {
 	if (matches == nil) {
 		return chg, eg
 	} else {
-		schg, eg1 := xaoApplyOneMatch(alHead(matches), nodeCap, eg, impureFns, shadow, intVars, rctx)
-		return xaoApplyMatchesLoop(
+		schg, eg1 := xaoApplyOneMatchCtx(alHead(matches), nodeCap, eg, impureFns, shadow, intVars, rctx, tctx)
+		return xaoApplyMatchesLoopCtx(
 			alTail(matches),
 			nodeCap,
 			eg1,
@@ -7468,9 +8722,15 @@ func xaoApplyMatchesLoop(matches any, nodeCap any, eg any, impureFns any, shadow
 			shadow,
 			intVars,
 			rctx,
+			tctx,
 			alOr(chg, func() any { return schg }),
 		)
 	}
+}
+
+// Apply a batch of tiered e-matches to the e-graph and report whether any union occurred.
+func xaoApplyMatchesLoop(matches any, nodeCap any, eg any, impureFns any, shadow any, intVars any, rctx any, chg any) any {
+	return xaoApplyMatchesLoopCtx(matches, nodeCap, eg, impureFns, shadow, intVars, rctx, nil, chg)
 }
 
 // Safe constant folding pass inside e-graph saturation
@@ -7678,9 +8938,8 @@ func xaoRootOptimalP(rootNid int64, eg []any) bool {
 	return xaoRootConstOptLoop(nids, xaoEgRaw(eg), xaoEgReduced(eg))
 }
 
-// Drive equality saturation (e-match, constant fold, apply, rebuild) until fixed point, leaf optimality, or cap; rctx
-// is (root-nid . k) for a def body root with declared return class k (root exception), else nil.
-func xaoSatLoop(eg any, rootNid any, lawIdx any, iter any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, rctx any) any {
+// Drive equality saturation under effect/alias context `tctx` until fixed point, leaf optimality, or cap.
+func xaoSatLoopCtx(eg any, rootNid any, lawIdx any, iter any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, rctx any, tctx any) any {
 	if ((maxIters <= 0) || (nodeCap <= 0) || (iter >= maxIters)) {
 		return alValues(iter, eg)
 	} else if alTruthy(xaoRootOptimalP(rootNid, eg)) {
@@ -7689,12 +8948,12 @@ func xaoSatLoop(eg any, rootNid any, lawIdx any, iter any, maxIters any, nodeCap
 		matches := xaoCollectMatchesIndexed(lawIdx, eg, shadow)
 		fchg0, eg0 := xaoConstFoldPass(nodeCap, eg, impureFns, shadow)
 		gchg, eg1 := xaoRootFoldPass(rctx, nodeCap, eg0, impureFns, shadow)
-		mchg, eg2 := xaoApplyMatchesLoop(matches, nodeCap, eg1, impureFns, shadow, intVars, rctx, nil)
+		mchg, eg2 := xaoApplyMatchesLoopCtx(matches, nodeCap, eg1, impureFns, shadow, intVars, rctx, tctx, nil)
 		if (!(alTruthy(fchg0) || alTruthy(gchg) || alTruthy(mchg))) {
 			return alValues(iter, eg2)
 		} else {
 			eg3 := xaoRebuild(eg2)
-			return xaoSatLoop(
+			return xaoSatLoopCtx(
 				eg3,
 				rootNid,
 				lawIdx,
@@ -7705,9 +8964,27 @@ func xaoSatLoop(eg any, rootNid any, lawIdx any, iter any, maxIters any, nodeCap
 				shadow,
 				intVars,
 				rctx,
+				tctx,
 			)
 		}
 	}
+}
+
+// Drive equality saturation without extra effect/alias context.
+func xaoSatLoop(eg any, rootNid any, lawIdx any, iter any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, rctx any) any {
+	return xaoSatLoopCtx(
+		eg,
+		rootNid,
+		lawIdx,
+		iter,
+		maxIters,
+		nodeCap,
+		impureFns,
+		shadow,
+		intVars,
+		rctx,
+		nil,
+	)
 }
 
 // Cost model (scaled x10 so directional reduced tie-break +1 never alters real costs):
@@ -8581,8 +9858,8 @@ func xaoEgraphOptimizeSingle(expr any, laws any, maxIters any, nodeCap any, impu
 	return xaoEgraphOptimizeSingleK(expr, laws, maxIters, nodeCap, impureFns, shadow, intVars, nil)
 }
 
-// E-graph optimization where k (nil or the declared return class) marks expr as a def body root for the root exception.
-func xaoEgraphOptimizeSingleK(expr any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, k any) (any, any, any, any) {
+// E-graph optimization under root class `k` and effect/alias context `tctx`.
+func xaoEgraphOptimizeSingleKCtx(expr any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, k any, tctx any) (any, any, any, any) {
 	if ((!pairp(expr)) ||
 		(!symbolp(alHead(expr))) ||
 		(!alTruthy(xaoProperListP(expr))) ||
@@ -8599,7 +9876,7 @@ func xaoEgraphOptimizeSingleK(expr any, laws any, maxIters any, nodeCap any, imp
 			ares := func() any {
 				// with-arena
 				rootNid, eg1 := xaoAddExpr(expr, xaoEgEmpty(), impureFns, shadow)
-				_iters, eg2 := xaoSatLoop(
+				_iters, eg2 := xaoSatLoopCtx(
 				eg1,
 				rootNid,
 				lawIdx,
@@ -8610,6 +9887,7 @@ func xaoEgraphOptimizeSingleK(expr any, laws any, maxIters any, nodeCap any, imp
 				shadow,
 				intVars,
 				func() any { if (k == nil) { return nil }; return alCons(rootNid, k) }(),
+				tctx,
 			)
 				if (xaoEgPedges(eg2) == nil) {
 					return nil
@@ -8626,7 +9904,7 @@ func xaoEgraphOptimizeSingleK(expr any, laws any, maxIters any, nodeCap any, imp
 							return nil
 						} else {
 							steps := xaoExplain(rootNid, bestNid, eg3)
-							ok := func() any { if (steps == nil) { return alEqual(expr, cand) }; return xaoVerifyChainLoopK(expr, cand, steps, alAt(lawIdx, 4), impureFns, shadow, intVars, k) }()
+							ok := func() any { if (steps == nil) { return alEqual(expr, cand) }; return xaoVerifyChainLoopKCtx(expr, cand, steps, alAt(lawIdx, 4), impureFns, shadow, intVars, k, tctx) }()
 							if alTruthy(ok) {
 								return []any{cand, steps}
 							} else {
@@ -8647,6 +9925,11 @@ func xaoEgraphOptimizeSingleK(expr any, laws any, maxIters any, nodeCap any, imp
 	}
 }
 
+// E-graph optimization where k (nil or the declared return class) marks expr as a def body root for the root exception.
+func xaoEgraphOptimizeSingleK(expr any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, k any) any {
+	return xaoEgraphOptimizeSingleKCtx(expr, laws, maxIters, nodeCap, impureFns, shadow, intVars, k, nil)
+}
+
 // Recursive bottom-up optimizer preserving quote, let/let* bindings, lambda params,
 // mv-let vars, case keys, setq target, etc., while tracking lexical shadowing, types & proof certs.
 // Extract non-nil per-binding proof certificates from a list of let/let* binding cert records.
@@ -8663,21 +9946,21 @@ func xaoBcertsPcerts(bcerts any, acc any) any {
 	}
 }
 
-// Remove any variables mutated by `setq` inside `expr` from the known-integer-variable map so rewrite preconditions never assume stale types.
+// Remove any variables mutated by `setq` inside `expr` from the known-integer-variable map (preserving `'non-int` guards).
 func xaoDropSetqIv(expr any, hasSetq any, iv any) any {
 	if ((hasSetq == nil) || (alLen(iv) == 0)) {
 		return iv
 	} else {
-		return xaoIntvarsDelSyms(xaoCollectSetqVars(expr, nil), iv)
+		return xaoIntvarsDelMutSyms(xaoCollectSetqVars(expr, nil), iv)
 	}
 }
 
-// Remove variables mutated by `setq` across a list of expressions from the known-integer-variable map.
+// Remove variables mutated by `setq` across a list of expressions from the known-integer-variable map (preserving `'non-int` guards).
 func xaoDropSetqIvList(exprs any, hasSetq any, iv any) any {
 	if ((hasSetq == nil) || (alLen(iv) == 0)) {
 		return iv
 	} else {
-		return xaoIntvarsDelSyms(xaoCollectSetqVarsList(exprs, nil), iv)
+		return xaoIntvarsDelMutSyms(xaoCollectSetqVarsList(exprs, nil), iv)
 	}
 }
 
@@ -8735,7 +10018,7 @@ func xaoOptBindings(binds any, laws any, maxIters any, nodeCap any, impureFns an
 	epset,
 )
 			iv1 := xaoDropSetqIv(alHead(alTail(b)), hasSetq, intVars)
-			bc := []any{xaoBindVarSym(b), alHead(alTail(b)), ov, pcert}
+			bc := []any{xaoBindVarSym(b), alHead(alTail(b)), ov, pcert, alHead(b)}
 			return xaoOptBindings(
 				alTail(binds),
 				laws,
@@ -8793,8 +10076,8 @@ func xaoOptLetstarBindings(binds any, laws any, maxIters any, nodeCap any, impur
 			vs := xaoBindVarSym(nb)
 			sh1 := func() any { if (vs == nil) { return shadow }; return alPut(shadow, vs, true) }()
 			iv0 := xaoDropSetqIv(alHead(alTail(b)), hasSetq, intVars)
-			iv1 := func() any { if (muts == nil) { return xaoBindUpdateIntvars(nb, shadow, iv0) }; return xaoIntvarsDelSyms(muts, xaoBindUpdateIntvars(nb, shadow, iv0)) }()
-			bc := []any{vs, alHead(alTail(b)), ov, pcert}
+			iv1 := func() any { if (muts == nil) { return xaoBindUpdateIntvarsCtx(nb, shadow, iv0, epset) }; return xaoIntvarsDelMutSyms(muts, xaoBindUpdateIntvarsCtx(nb, shadow, iv0, epset)) }()
+			bc := []any{vs, alHead(alTail(b)), ov, pcert, alHead(b)}
 			return xaoOptLetstarBindings(
 				alTail(binds),
 				laws,
@@ -9012,8 +10295,8 @@ func xaoOptCaseClauses(clauses any, laws any, maxIters any, nodeCap any, impureF
 	}
 }
 
-// Optimize match :when guards and bodies with pattern-bound variables shadowed.
-func xaoOptMatchClauses(clauses any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, hasSetq any, epset any, acc any, certs any, allOk any, anyChg any) (any, any, any, any) {
+// Optimize match :when guards and bodies with pattern-bound variables shadowed (and marked `'non-int` when scrutinee may be non-int).
+func xaoOptMatchClauses(clauses any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, hasSetq any, epset any, scrutNi bool, acc any, certs any, allOk any, anyChg any) (any, any, any, any) {
 	if (clauses == nil) {
 		return reverse(acc), allOk, anyChg, []any{alSym("opaque"), certs}
 	} else {
@@ -9022,7 +10305,7 @@ func xaoOptMatchClauses(clauses any, laws any, maxIters any, nodeCap any, impure
 			pat, hasG, guard, body, wkw := xaoSplitMatchClause(cl)
 			pvars := xaoCollectMatchPatVars(pat, nil)
 			csh := xaoShadowAddSyms(pvars, shadow)
-			civ := xaoIntvarsDelSyms(pvars, intVars)
+			civ := func() any { if alTruthy(scrutNi) { return xaoIntvarsMarkNonIntSyms(pvars, intVars) }; return xaoIntvarsDelSyms(pvars, intVars) }()
 			if alTruthy(hasG) {
 				og, _gs, ok1, chg1, gpc := xaoOptimizeExprRec(guard, laws, maxIters, nodeCap, impureFns, csh, civ, hasSetq, epset)
 				civ1 := xaoDropSetqIv(guard, hasSetq, civ)
@@ -9051,6 +10334,7 @@ func xaoOptMatchClauses(clauses any, laws any, maxIters any, nodeCap any, impure
 					intVars,
 					hasSetq,
 					epset,
+					scrutNi,
 					alCons(alCons(pat, alCons(wkw, alCons(og, obody))), acc),
 					xaoAppendFast(alCons(gpc, bcerts), certs),
 					alAnd(allOk, func() any { return alAnd(ok1, func() any { return ok2 }) }),
@@ -9085,6 +10369,7 @@ func xaoOptMatchClauses(clauses any, laws any, maxIters any, nodeCap any, impure
 					intVars,
 					hasSetq,
 					epset,
+					scrutNi,
 					alCons(alCons(pat, obody), acc),
 					xaoAppendFast(bcerts1, certs),
 					alAnd(allOk, func() any { return ok }),
@@ -9102,6 +10387,7 @@ func xaoOptMatchClauses(clauses any, laws any, maxIters any, nodeCap any, impure
 				intVars,
 				hasSetq,
 				epset,
+				scrutNi,
 				alCons(cl, acc),
 				certs,
 				allOk,
@@ -9203,7 +10489,7 @@ func xaoOptRecvClauses(clauses any, laws any, maxIters any, nodeCap any, impureF
 				pat, hasG, guard, body, wkw := xaoSplitMatchClause(cl)
 				pvars := xaoCollectMatchPatVars(pat, nil)
 				csh := xaoShadowAddSyms(pvars, shadow)
-				civ := xaoIntvarsDelSyms(pvars, intVars)
+				civ := xaoIntvarsMarkNonIntSyms(pvars, intVars)
 				if alTruthy(hasG) {
 					og, _gs, ok1, chg1, gpc := xaoOptimizeExprRec(guard, laws, maxIters, nodeCap, impureFns, csh, civ, hasSetq, epset)
 					civ1 := xaoDropSetqIv(guard, hasSetq, civ)
@@ -9394,11 +10680,12 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 			alEq(hd, alSym("unquote-splicing"))) {
 			return expr, nil, true, nil, nil
 		} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("par-let"))) && (xaoProperListLen(expr) >= 3)) {
-			if (!alTruthy(xaoProperListP(alHead(alTail(expr))))) {
+			if (!(alTruthy(xaoProperListP(alHead(alTail(expr)))) &&
+				alTruthy(xaoValidLetBindsWithP(alHead(alTail(expr)), nil, epset)))) {
 				return expr, nil, true, nil, nil
 			} else {
 				muts := func() any { if alTruthy(hasSetq) { return xaoCollectSetqVarsList(alTail(alTail(expr)), xaoBindsRhsSetqSyms(alHead(alTail(expr)), nil)) }; return nil }()
-				iv0 := func() any { if (muts == nil) { return intVars }; return xaoIntvarsDelSyms(muts, intVars) }()
+				iv0 := func() any { if (muts == nil) { return intVars }; return xaoIntvarsDelMutSyms(muts, intVars) }()
 				obinds, ok1, chg1, bcerts := xaoOptBindings(
 	alHead(alTail(expr)),
 	laws,
@@ -9414,8 +10701,8 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 	true,
 	nil,
 )
-				bsh, biv0 := xaoLetUpdateEnvs(obinds, shadow, iv0, shadow, iv0)
-				biv := func() any { if (muts == nil) { return biv0 }; return xaoIntvarsDelSyms(muts, biv0) }()
+				bsh, biv0 := xaoLetUpdateEnvsCtx(obinds, shadow, iv0, shadow, iv0, epset)
+				biv := func() any { if (muts == nil) { return biv0 }; return xaoIntvarsDelMutSyms(muts, biv0) }()
 				obody, ok2, chg2, bodyCerts := xaoOptExprList(
 	alTail(alTail(expr)),
 	laws,
@@ -9437,7 +10724,7 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 						return nil
 					} else if (alEq(hd, alSym("let")) &&
 						alTruthy(xaoListLenEqFast(obody, 1)) &&
-						alTruthy(xaoValidLetBindsP(alHead(alTail(expr))))) {
+						alTruthy(xaoValidLetBindsWithP(alHead(alTail(expr)), nil, epset))) {
 						return []any{alSym("let"), bcerts, alHead(bodyCerts)}
 					} else {
 						return []any{alSym("opaque"), xaoAppendFast(xaoBcertsPcerts(bcerts, nil), bodyCerts)}
@@ -9465,11 +10752,12 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 		} else if alEq(hd, alSym("->>")) {
 			return expr, nil, true, nil, nil
 		} else if (alEq(hd, alSym("let*")) && (xaoProperListLen(expr) >= 3)) {
-			if (!alTruthy(xaoProperListP(alHead(alTail(expr))))) {
+			if (!(alTruthy(xaoProperListP(alHead(alTail(expr)))) &&
+				alTruthy(xaoValidLetBindsWithP(alHead(alTail(expr)), nil, epset)))) {
 				return expr, nil, true, nil, nil
 			} else {
 				muts := func() any { if alTruthy(hasSetq) { return xaoCollectSetqVarsList(alTail(alTail(expr)), xaoBindsRhsSetqSyms(alHead(alTail(expr)), nil)) }; return nil }()
-				iv0 := func() any { if (muts == nil) { return intVars }; return xaoIntvarsDelSyms(muts, intVars) }()
+				iv0 := func() any { if (muts == nil) { return intVars }; return xaoIntvarsDelMutSyms(muts, intVars) }()
 				obinds, bsh, biv, binfo := xaoOptLetstarBindings(
 	alHead(alTail(expr)),
 	laws,
@@ -9508,7 +10796,8 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 				pc := func() any {
 					if (!alTruthy(anyc)) {
 						return nil
-					} else if (alTruthy(xaoListLenEqFast(obody, 1)) && alTruthy(xaoValidLetBindsP(alHead(alTail(expr))))) {
+					} else if (alTruthy(xaoListLenEqFast(obody, 1)) &&
+						alTruthy(xaoValidLetBindsWithP(alHead(alTail(expr)), nil, epset))) {
 						return []any{alSym("let*"), bcerts, alHead(bodyCerts)}
 					} else {
 						return []any{alSym("opaque"), xaoAppendFast(xaoBcertsPcerts(bcerts, nil), bodyCerts)}
@@ -9522,7 +10811,7 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 				return expr, nil, true, nil, nil
 			} else {
 				psh := xaoShadowAddParams(params, shadow)
-				piv0 := xaoIntvarsDelParams(params, intVars)
+				piv0 := xaoIntvarsUpdateBinderParams(params, intVars)
 				piv := xaoDropSetqIvList(body, hasSetq, piv0)
 				obody0, ok, chg0, certs0 := xaoOptExprList(
 	body,
@@ -9573,7 +10862,7 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 )
 				bsh := xaoShadowAddParams(alHead(alTail(expr)), shadow)
 				iv0 := xaoDropSetqIv(nth(2, expr), hasSetq, intVars)
-				biv := xaoIntvarsDelParams(alHead(alTail(expr)), iv0)
+				biv := xaoBindUpdateMvIntvars(alHead(alTail(expr)), nth(2, expr), shadow, intVars, iv0, epset)
 				obody, ok2, chg2, bcerts := xaoOptExprList(
 	alTail(alTail(alTail(expr))),
 	laws,
@@ -9651,6 +10940,7 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 	hasSetq,
 	epset,
 )
+			scrutNi := xaoExprMayBeNonIntCtxP(alHead(alTail(expr)), shadow, intVars, epset)
 			iv0 := xaoDropSetqIv(alHead(alTail(expr)), hasSetq, intVars)
 			ocl, ok2, chg2, cpc := xaoOptMatchClauses(
 	alTail(alTail(expr)),
@@ -9662,6 +10952,7 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 	iv0,
 	hasSetq,
 	epset,
+	scrutNi,
 	nil,
 	nil,
 	true,
@@ -9789,11 +11080,31 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 				argCerts := func() any { if alEq(oargs, oargs0) { return argCerts0 }; return alCons(nil, alTail(argCerts0)) }()
 				rebuilt := func() any { if alTruthy(chg1) { return alCons(hd, oargs) }; return expr }()
 				ivOuter := xaoDropSetqIvList(oargs, hasSetq, intVars)
-				opt2, steps2, ok2, chg2 := xaoEgraphOptimizeSingleK(rebuilt, lawIdx, maxIters, nodeCap, impureFns, shadow, ivOuter, rootK)
+				opt2, steps2, ok2, chg2 := xaoEgraphOptimizeSingleKCtx(
+	rebuilt,
+	lawIdx,
+	maxIters,
+	nodeCap,
+	impureFns,
+	shadow,
+	ivOuter,
+	rootK,
+	epset,
+)
 				anyc := alOr(chg1, func() any { return chg2 })
 				return opt2, steps2, alAnd(ok1, func() any { return ok2 }), anyc, func() any { if alTruthy(anyc) { return []any{alSym("app"), hd, alTail(expr), oargs, argCerts, steps2} }; return nil }()
 			} else {
-				opt1, steps1, ok1, chg1 := xaoEgraphOptimizeSingleK(expr, lawIdx, maxIters, nodeCap, impureFns, shadow, intVars, rootK)
+				opt1, steps1, ok1, chg1 := xaoEgraphOptimizeSingleKCtx(
+	expr,
+	lawIdx,
+	maxIters,
+	nodeCap,
+	impureFns,
+	shadow,
+	intVars,
+	rootK,
+	epset,
+)
 				return opt1, steps1, ok1, chg1, func() any { if alTruthy(chg1) { return []any{alSym("steps"), steps1} }; return nil }()
 			}
 		}
@@ -10530,6 +11841,7 @@ func xaoCertShadowKeys() []any {
 		alSym("symbolp"),
 		alSym("vecp"),
 		alSym("mapp"),
+		alSym("pidp"),
 		alSym("f64p"),
 		alSym("f32-vecp"),
 		alSym("f64-vecp"),
@@ -10572,22 +11884,49 @@ func xaoNarrowCertShadow(sh any) XaoShadowSet {
 	}
 }
 
-// Pure per-defun optimizer returning (values opt-form dcnt rcnt vcnt crecs-list)
-func xaoOptOneDefunForm(f any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, requireLeanCert any, bmap any) (any, any, any, any, any) {
+// Check whether an already-split return base type names a user-defined struct, ADT, or type parameter.
+func xaoUserStructBaseP(base any) bool {
+	if (base == nil) {
+		return nil
+	} else if alTruthy(xaoSymBangP(base)) {
+		return nil
+	} else if symbolp(base) {
+		return (!alTruthy(xaoBuiltinTypeNameP(stringDowncase(alStr(base)))))
+	} else if (pairp(base) && symbolp(alHead(base))) {
+		hs := stringDowncase(alStr(alHead(base)))
+		return (alEqual(hs, "struct") || (!alTruthy(xaoBuiltinTypeCtorP(hs))))
+	} else {
+		return nil
+	}
+}
+
+// Pure per-defun optimizer with `(type ...)` alias map `aliases`, returning (values opt-form dcnt rcnt vcnt crecs-list).
+func xaoOptOneDefunFormA(f any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, requireLeanCert any, bmap any, aliases any) (any, any, any, any, any) {
 	kw := nth(0, f)
 	fhdr := nth(1, f)
 	fname := xaoFnHdrName(fhdr)
 	tpset := xaoTparamsSet(xaoFnHdrTparams(fhdr), map[any]any{})
 	epset := xaoEparamsSet(xaoFnHdrEparams(fhdr), map[any]any{})
+	tctx := xaoMakeTctx(epset, aliases)
 	params := nth(2, f)
 	rest := alTail(alTail(alTail(f)))
-	prefix, body := xaoSplitDefPartsWith(rest, epset)
-	allowBig := xaoUserStructRetPWithEff(xaoPrefixRetType(prefix), tpset, epset)
-	psh, piv0 := xaoSplitParamInfo(params, topShadow, map[any]any{}, allowBig)
-	setqVars := xaoCollectSetqVarsList(body, nil)
-	hasSetq := (!(setqVars == nil))
-	piv := func() any { if alTruthy(hasSetq) { return xaoIntvarsDelSyms(setqVars, piv0) }; return piv0 }()
-	obody0, ok, chg0, bodyCerts0 := func() any {
+	pok, _fps, _rp := xaoParseParamsWith(params, true, true, tpset, tctx)
+	if (pok == nil) {
+		return f, 1, 0, 0, nil
+	} else {
+		prefix, body := xaoSplitDefPartsWith(rest, epset)
+		rawret := xaoPrefixRetType(prefix)
+		rbase := func() any { if (rawret == nil) { return nil }; return alHead(xaoSplitRetRefinementWithCtx(rawret, tpset, tctx, topShadow)) }()
+		rok := alOr((rawret == nil), func() any { return xaoTypeExprPWithEff(rbase, tpset, tctx, true) })
+		if (rok == nil) {
+			return f, 1, 0, 0, nil
+		} else {
+			allowBig := xaoUserStructBaseP(rbase)
+			psh, piv0 := xaoSplitParamInfo(params, topShadow, map[any]any{}, allowBig)
+			setqVars := xaoCollectSetqVarsList(body, nil)
+			hasSetq := (!(setqVars == nil))
+			piv := func() any { if alTruthy(hasSetq) { return xaoIntvarsDelMutSyms(setqVars, piv0) }; return piv0 }()
+			obody0, ok, chg0, bodyCerts0 := func() any {
 	rootK := xaoDefRootClass(fhdr, prefix, body)
 	if (rootK == nil) {
 		return xaoOptExprList(
@@ -10599,81 +11938,94 @@ func xaoOptOneDefunForm(f any, laws any, maxIters any, nodeCap any, impureFns an
 			psh,
 			piv,
 			hasSetq,
-			epset,
+			tctx,
 			nil,
 			nil,
 			true,
 			nil,
 		)
 	} else {
-		return xaoOptRootBody(
-			alHead(body),
-			laws,
-			maxIters,
-			nodeCap,
-			impureFns,
-			psh,
-			piv,
-			hasSetq,
-			epset,
-			rootK,
-		)
+		return xaoOptRootBody(alHead(body), laws, maxIters, nodeCap, impureFns, psh, piv, hasSetq, tctx, rootK)
 	}
 }()
-	obody := func() any { if alTruthy(chg0) { return xaoDefBodyKeepHeader(prefix, body, obody0) }; return obody0 }()
-	chg := alAnd(chg0, func() any { return (alEq(obody, obody0) || (!(alEqual(obody, body)))) })
-	bodyCerts := func() any {
-		if alEq(obody, obody0) {
-			return bodyCerts0
-		} else if alEq(obody, body) {
-			return nil
-		} else {
-			return alCons(nil, alTail(bodyCerts0))
-		}
-	}()
-	certPsh := func() any { if (alTruthy(requireLeanCert) && alTruthy(chg)) { return xaoNarrowCertShadow(psh) }; return nil }()
-	revertP := alAnd(
-		requireLeanCert,
-		func() any {
-			return alAnd(
-				chg,
+			obody := func() any { if alTruthy(chg0) { return xaoDefBodyKeepHeader(prefix, body, obody0) }; return obody0 }()
+			chg := alAnd(chg0, func() any { return (alEq(obody, obody0) || (!(alEqual(obody, body)))) })
+			bodyCerts := func() any {
+				if alEq(obody, obody0) {
+					return bodyCerts0
+				} else if alEq(obody, body) {
+					return nil
+				} else {
+					return alCons(nil, alTail(bodyCerts0))
+				}
+			}()
+			certPsh := func() any { if (alTruthy(requireLeanCert) && alTruthy(chg)) { return xaoNarrowCertShadow(psh) }; return nil }()
+			revertP := alAnd(
+				requireLeanCert,
 				func() any {
-					return (!(alTruthy(xaoDefunCertifiableP(params, allowBig, body, obody, bodyCerts, chg, ok, certPsh, bmap))))
+					return alAnd(
+						chg,
+						func() any {
+							return (!(alTruthy(xaoDefunCertifiableP(params, allowBig, body, obody, bodyCerts, chg, ok, certPsh, bmap))))
+						},
+					)
 				},
 			)
-		},
-	)
-	useObody := func() any { if alTruthy(revertP) { return body }; return obody }()
-	useCerts := func() any { if alTruthy(revertP) { return nil }; return bodyCerts }()
-	useChg := func() any { if alTruthy(revertP) { return nil }; return chg }()
-	useOk := func() any { if alTruthy(revertP) { return true }; return ok }()
-	nf := func() any { if (alTruthy(revertP) || (chg == nil)) { return f }; return alCons(kw, alCons(fhdr, alCons(params, xaoAppendFast(prefix, useObody)))) }()
-	nrcnt := func() any { if alTruthy(useChg) { return 1 }; return 0 }()
-	customP := alAnd(
-		useChg,
-		func() any {
-			return alAnd(useOk, func() any { return xaoCertsUseCustomP(bodyCerts, bmap) })
-		},
-	)
-	nvcnt := func() any {
-		if (!(alTruthy(useChg) && alTruthy(useOk))) {
-			return 0
-		} else if alTruthy(customP) {
-			return 1000000
-		} else {
-			return 1
+			useObody := func() any { if alTruthy(revertP) { return body }; return obody }()
+			useCerts := func() any { if alTruthy(revertP) { return nil }; return bodyCerts }()
+			useChg := func() any { if alTruthy(revertP) { return nil }; return chg }()
+			useOk := func() any { if alTruthy(revertP) { return true }; return ok }()
+			nf := func() any { if (alTruthy(revertP) || (chg == nil)) { return f }; return alCons(kw, alCons(fhdr, alCons(params, xaoAppendFast(prefix, useObody)))) }()
+			nrcnt := func() any { if alTruthy(useChg) { return 1 }; return 0 }()
+			customP := alAnd(
+				useChg,
+				func() any {
+					return alAnd(useOk, func() any { return xaoCertsUseCustomP(bodyCerts, bmap) })
+				},
+			)
+			nvcnt := func() any {
+				if (!(alTruthy(useChg) && alTruthy(useOk))) {
+					return 0
+				} else if alTruthy(customP) {
+					return 1000000
+				} else {
+					return 1
+				}
+			}()
+			crecs := func() any { if (alTruthy(requireLeanCert) && alTruthy(useChg) && alTruthy(useOk)) { return []any{[]any{fname, params, allowBig, body, useObody, useCerts, useChg, useOk, certPsh, piv}} }; return nil }()
+			return nf, 1, nrcnt, nvcnt, crecs
 		}
-	}()
-	crecs := func() any { if (alTruthy(requireLeanCert) && alTruthy(useChg) && alTruthy(useOk)) { return []any{[]any{fname, params, allowBig, body, useObody, useCerts, useChg, useOk, certPsh, piv}} }; return nil }()
-	return nf, 1, nrcnt, nvcnt, crecs
+	}
 }
 
-// Pure per-form optimizer returning (values opt-form dcnt rcnt vcnt crecs-list)
-func xaoOptOneTopForm(f any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, modExps any, requireLeanCert any, bmap any, allowPar any) any {
+// Pure per-defun optimizer without pre-collected aliases.
+func xaoOptOneDefunForm(f any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, requireLeanCert any, bmap any) any {
+	return xaoOptOneDefunFormA(
+		f,
+		laws,
+		maxIters,
+		nodeCap,
+		impureFns,
+		topShadow,
+		requireLeanCert,
+		bmap,
+		nil,
+	)
+}
+
+// Pure per-form optimizer with alias map `aliases`, returning (values opt-form dcnt rcnt vcnt crecs-list).
+func xaoOptOneTopFormA(f any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, modExps any, requireLeanCert any, bmap any, allowPar any, aliases any) any {
 	if alTruthy(xaoOptModuleFormP(f)) {
-		modShadow0 := xaoShadowMerge(topShadow, xaoCollectTopShadow(alTail(alTail(f)), map[any]any{}))
-		modShadow := xaoApplyImportsInBody(alTail(alTail(f)), modExps, modShadow0)
-		mobody, mcnts, mcrecs := xaoOptProgramLoopEx(
+		mar := xaoCollectAndValidateAliases(
+			alTail(alTail(f)),
+			func() any { if (aliases == nil) { return map[any]any{} }; return aliases }(),
+		)
+		if (alHead(mar) == nil) {
+			return alValues(f, xaoCountDefuns(alTail(alTail(f)), 0), 0, 0, nil)
+		} else {
+			modShadow0 := xaoShadowMerge(topShadow, xaoCollectTopShadow(alTail(alTail(f)), map[any]any{}))
+			modShadow := xaoApplyImportsInBody(alTail(alTail(f)), modExps, modShadow0)
+			mobody, mcnts, mcrecs := xaoOptProgramLoopExA(
 	alTail(alTail(f)),
 	laws,
 	maxIters,
@@ -10684,22 +12036,51 @@ func xaoOptOneTopForm(f any, laws any, maxIters any, nodeCap any, impureFns any,
 	requireLeanCert,
 	bmap,
 	allowPar,
+	alTail(mar),
 )
-		return alValues(alCons(alSym("module"), alCons(alHead(alTail(f)), mobody)), alAt(mcnts, 0), alAt(mcnts, 1), alAt(mcnts, 2), mcrecs)
+			return alValues(alCons(alSym("module"), alCons(alHead(alTail(f)), mobody)), alAt(mcnts, 0), alAt(mcnts, 1), alAt(mcnts, 2), mcrecs)
+		}
 	} else if (pairp(f) &&
 		alTruthy(xaoDefunHeadP(alHead(f))) &&
 		(xaoProperListLen(f) >= 4) &&
 		alTruthy(xaoFnHdrValidP(alHead(alTail(f)))) &&
 		alTruthy(xaoProperListP(nth(2, f)))) {
-		return xaoOptOneDefunForm(f, laws, maxIters, nodeCap, impureFns, topShadow, requireLeanCert, bmap)
+		return xaoOptOneDefunFormA(
+			f,
+			laws,
+			maxIters,
+			nodeCap,
+			impureFns,
+			topShadow,
+			requireLeanCert,
+			bmap,
+			aliases,
+		)
 	} else {
 		return alValues(f, 0, 0, 0, nil)
 	}
 }
 
+// Pure per-form optimizer returning (values opt-form dcnt rcnt vcnt crecs-list)
+func xaoOptOneTopForm(f any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, modExps any, requireLeanCert any, bmap any, allowPar any) any {
+	return xaoOptOneTopFormA(
+		f,
+		laws,
+		maxIters,
+		nodeCap,
+		impureFns,
+		topShadow,
+		modExps,
+		requireLeanCert,
+		bmap,
+		allowPar,
+		nil,
+	)
+}
+
 // Packed single-form task wrapper returning (vec opt-form dcnt rcnt vcnt crecs-list)
 func xaoOptOneFormTask(f any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, requireLeanCert any, bmap any) any {
-	nf, dd, dr, dv, fcrecs := xaoOptOneTopForm(
+	nf, dd, dr, dv, fcrecs := xaoOptOneTopFormA(
 	f,
 	laws,
 	maxIters,
@@ -10710,19 +12091,20 @@ func xaoOptOneFormTask(f any, laws any, maxIters any, nodeCap any, impureFns any
 	requireLeanCert,
 	bmap,
 	nil,
+	nil,
 )
 	return []any{nf, dd, dr, dv, fcrecs}
 }
 
-// Sequential program loop returning (values opt-forms (vec dcnt rcnt vcnt) cert-recs)
-func xaoOptProgramSeqLoopM(forms any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, modExps any, requireLeanCert any, bmap any, allowPar any, acc any, crecs any, dcnt any, rcnt any, vcnt any) (any, any, any) {
+// Sequential program loop with alias map `aliases`, returning (values opt-forms (vec dcnt rcnt vcnt) cert-recs).
+func xaoOptProgramSeqLoopMA(forms any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, modExps any, requireLeanCert any, bmap any, allowPar any, aliases any, acc any, crecs any, dcnt any, rcnt any, vcnt any) (any, any, any) {
 	if (forms == nil) {
 		return reverse(acc), []any{dcnt, rcnt, vcnt}, reverse(crecs)
 	} else {
 		f := alHead(forms)
 		if (pairp(f) && alEq(alHead(f), alSym("import"))) {
 			nshadow := xaoApplyImportShadow(f, modExps, topShadow)
-			return xaoOptProgramSeqLoopM(
+			return xaoOptProgramSeqLoopMA(
 				alTail(forms),
 				laws,
 				maxIters,
@@ -10733,6 +12115,7 @@ func xaoOptProgramSeqLoopM(forms any, laws any, maxIters any, nodeCap any, impur
 				requireLeanCert,
 				bmap,
 				allowPar,
+				aliases,
 				alCons(f, acc),
 				crecs,
 				dcnt,
@@ -10740,7 +12123,7 @@ func xaoOptProgramSeqLoopM(forms any, laws any, maxIters any, nodeCap any, impur
 				vcnt,
 			)
 		} else {
-			nf, dd, dr, dv, fcrecs := xaoOptOneTopForm(
+			nf, dd, dr, dv, fcrecs := xaoOptOneTopFormA(
 	f,
 	laws,
 	maxIters,
@@ -10751,8 +12134,9 @@ func xaoOptProgramSeqLoopM(forms any, laws any, maxIters any, nodeCap any, impur
 	requireLeanCert,
 	bmap,
 	allowPar,
+	aliases,
 )
-			return xaoOptProgramSeqLoopM(
+			return xaoOptProgramSeqLoopMA(
 				alTail(forms),
 				laws,
 				maxIters,
@@ -10763,6 +12147,7 @@ func xaoOptProgramSeqLoopM(forms any, laws any, maxIters any, nodeCap any, impur
 				requireLeanCert,
 				bmap,
 				allowPar,
+				aliases,
 				alCons(nf, acc),
 				func() any { if (fcrecs == nil) { return crecs }; return xaoRevAppend(fcrecs, crecs) }(),
 				alWrap((dcnt + dd)),
@@ -10773,25 +12158,53 @@ func xaoOptProgramSeqLoopM(forms any, laws any, maxIters any, nodeCap any, impur
 	}
 }
 
-// Sequential whole-program optimization driver collecting in-file module exports first.
-func xaoOptProgramSeqLoop(forms any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, requireLeanCert any, bmap any, allowPar any, acc any, crecs any, dcnt any, rcnt any, vcnt any) any {
-	return xaoOptProgramSeqLoopM(
+// Sequential program loop returning (values opt-forms (vec dcnt rcnt vcnt) cert-recs)
+func xaoOptProgramSeqLoopM(forms any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, modExps any, requireLeanCert any, bmap any, allowPar any, acc any, crecs any, dcnt any, rcnt any, vcnt any) any {
+	return xaoOptProgramSeqLoopMA(
 		forms,
-		xaoEnsureLawIndex(laws),
+		laws,
 		maxIters,
 		nodeCap,
 		impureFns,
 		topShadow,
-		xaoCollectModExports(forms, map[any]any{}),
+		modExps,
 		requireLeanCert,
 		bmap,
 		allowPar,
+		nil,
 		acc,
 		crecs,
 		dcnt,
 		rcnt,
 		vcnt,
 	)
+}
+
+// Sequential whole-program optimization driver collecting in-file module exports first.
+func xaoOptProgramSeqLoop(forms any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, requireLeanCert any, bmap any, allowPar any, acc any, crecs any, dcnt any, rcnt any, vcnt any) (any, any, any) {
+	ar := xaoCollectAndValidateAliases(forms, map[any]any{})
+	if (alHead(ar) == nil) {
+		return forms, []any{xaoCountDefuns(forms, 0), 0, 0}, nil
+	} else {
+		return xaoOptProgramSeqLoopMA(
+			forms,
+			xaoEnsureLawIndex(laws),
+			maxIters,
+			nodeCap,
+			impureFns,
+			topShadow,
+			xaoCollectModExports(forms, map[any]any{}),
+			requireLeanCert,
+			bmap,
+			allowPar,
+			alTail(ar),
+			acc,
+			crecs,
+			dcnt,
+			rcnt,
+			vcnt,
+		)
+	}
 }
 
 // Pre-tag each top-level form with its effective shadow map across sequential (import ...) forms
@@ -10809,15 +12222,15 @@ func xaoPairFormsWithShadow(forms any, shadow any, modExps any, acc any) any {
 	}
 }
 
-// Optimize a chunk of shadow-tagged top-level forms sequentially and accumulate counts and proof records.
-func xaoOptPformsSeqLoop(pforms any, laws any, maxIters any, nodeCap any, impureFns any, modExps any, requireLeanCert any, bmap any, acc any, crecs any, dcnt any, rcnt any, vcnt any) (any, any, any) {
+// Optimize a chunk of shadow-tagged top-level forms sequentially under `aliases` and accumulate counts and proof records.
+func xaoOptPformsSeqLoopA(pforms any, laws any, maxIters any, nodeCap any, impureFns any, modExps any, requireLeanCert any, bmap any, aliases any, acc any, crecs any, dcnt any, rcnt any, vcnt any) (any, any, any) {
 	if (pforms == nil) {
 		return reverse(acc), []any{dcnt, rcnt, vcnt}, reverse(crecs)
 	} else {
 		pf := alHead(pforms)
 		fshadow := alHead(pf)
 		f := alTail(pf)
-		nf, dd, dr, dv, fcrecs := xaoOptOneTopForm(
+		nf, dd, dr, dv, fcrecs := xaoOptOneTopFormA(
 	f,
 	laws,
 	maxIters,
@@ -10828,8 +12241,9 @@ func xaoOptPformsSeqLoop(pforms any, laws any, maxIters any, nodeCap any, impure
 	requireLeanCert,
 	bmap,
 	nil,
+	aliases,
 )
-		return xaoOptPformsSeqLoop(
+		return xaoOptPformsSeqLoopA(
 			alTail(pforms),
 			laws,
 			maxIters,
@@ -10838,6 +12252,7 @@ func xaoOptPformsSeqLoop(pforms any, laws any, maxIters any, nodeCap any, impure
 			modExps,
 			requireLeanCert,
 			bmap,
+			aliases,
 			alCons(nf, acc),
 			func() any { if (fcrecs == nil) { return crecs }; return xaoRevAppend(fcrecs, crecs) }(),
 			alWrap((dcnt + dd)),
@@ -10847,9 +12262,9 @@ func xaoOptPformsSeqLoop(pforms any, laws any, maxIters any, nodeCap any, impure
 	}
 }
 
-// Worker entrypoint optimizing one AST-weighted chunk of top-level forms for pmap-vec parallel execution.
-func xaoOptProgramChunk(pforms any, laws any, maxIters any, nodeCap any, impureFns any, modExps any, requireLeanCert any, bmap any) any {
-	oforms, cnts, crecs := xaoOptPformsSeqLoop(
+// Worker entrypoint optimizing one AST-weighted chunk of top-level forms under `aliases` for pmap-vec parallel execution.
+func xaoOptProgramChunkA(pforms any, laws any, maxIters any, nodeCap any, impureFns any, modExps any, requireLeanCert any, bmap any, aliases any) any {
+	oforms, cnts, crecs := xaoOptPformsSeqLoopA(
 	pforms,
 	laws,
 	maxIters,
@@ -10858,6 +12273,7 @@ func xaoOptProgramChunk(pforms any, laws any, maxIters any, nodeCap any, impureF
 	modExps,
 	requireLeanCert,
 	bmap,
+	aliases,
 	nil,
 	nil,
 	0,
@@ -10865,6 +12281,21 @@ func xaoOptProgramChunk(pforms any, laws any, maxIters any, nodeCap any, impureF
 	0,
 )
 	return []any{oforms, cnts, crecs}
+}
+
+// Worker entrypoint optimizing one AST-weighted chunk of top-level forms without pre-collected aliases.
+func xaoOptProgramChunk(pforms any, laws any, maxIters any, nodeCap any, impureFns any, modExps any, requireLeanCert any, bmap any) any {
+	return xaoOptProgramChunkA(
+		pforms,
+		laws,
+		maxIters,
+		nodeCap,
+		impureFns,
+		modExps,
+		requireLeanCert,
+		bmap,
+		nil,
+	)
 }
 
 // AST-weighted 4-chunk deterministic splitter for balanced 4-core pmap-vec dispatch
@@ -10973,9 +12404,9 @@ func xaoHasTopImportP(forms []any) bool {
 	}
 }
 
-// Optimize one chunk of top-level forms sharing a uniform `top-shadow` map (used when no top-level `import` alters shadowing mid-file).
-func xaoOptFormsChunkUniform(forms []any, laws any, maxIters int64, nodeCap int64, impureFns any, topShadow XaoShadowSet, modExps XaoModExports, requireLeanCert bool, bmap XaoSymSet) []any {
-	oforms, cnts, crecs := xaoOptProgramSeqLoopM(
+// Optimize one chunk of top-level forms sharing a uniform `top-shadow` map and `aliases`.
+func xaoOptFormsChunkUniformA(forms []any, laws any, maxIters int64, nodeCap int64, impureFns any, topShadow XaoShadowSet, modExps XaoModExports, requireLeanCert bool, bmap XaoSymSet, aliases any) []any {
+	oforms, cnts, crecs := xaoOptProgramSeqLoopMA(
 	forms,
 	laws,
 	maxIters,
@@ -10986,6 +12417,7 @@ func xaoOptFormsChunkUniform(forms []any, laws any, maxIters int64, nodeCap int6
 	requireLeanCert,
 	bmap,
 	nil,
+	aliases,
 	nil,
 	nil,
 	0,
@@ -10995,15 +12427,31 @@ func xaoOptFormsChunkUniform(forms []any, laws any, maxIters int64, nodeCap int6
 	return []any{oforms, cnts, crecs}
 }
 
+// Optimize one chunk of top-level forms sharing a uniform `top-shadow` map without pre-collected aliases.
+func xaoOptFormsChunkUniform(forms []any, laws any, maxIters int64, nodeCap int64, impureFns any, topShadow XaoShadowSet, modExps XaoModExports, requireLeanCert bool, bmap XaoSymSet) []any {
+	return xaoOptFormsChunkUniformA(
+		forms,
+		laws,
+		maxIters,
+		nodeCap,
+		impureFns,
+		topShadow,
+		modExps,
+		requireLeanCert,
+		bmap,
+		nil,
+	)
+}
+
 // Partition plain top-level forms into 4 weight-balanced chunks for parallel optimization via `pmap-vec`.
 func xaoSplit4ChunksPlain(forms []any) [][]any {
 	return xaoSplit4ChunksBy(forms, xaoFormOptWeight)
 }
 
-// Whole-program optimizer returning (values opt-forms (vec dcnt rcnt vcnt) cert-recs)
-func xaoOptProgramLoopEx(forms []any, laws any, maxIters int64, nodeCap int64, impureFns any, topShadow XaoShadowSet, modExps XaoModExports, requireLeanCert bool, bmap XaoSymSet, allowPar bool) any {
+// Whole-program optimizer with alias map `aliases`, returning (values opt-forms (vec dcnt rcnt vcnt) cert-recs).
+func xaoOptProgramLoopExA(forms []any, laws any, maxIters int64, nodeCap int64, impureFns any, topShadow XaoShadowSet, modExps XaoModExports, requireLeanCert bool, bmap XaoSymSet, allowPar bool, aliases any) any {
 	if ((allowPar == nil) || (xaoProperListLen(forms) < 8)) {
-		return xaoOptProgramSeqLoopM(
+		return xaoOptProgramSeqLoopMA(
 			forms,
 			laws,
 			maxIters,
@@ -11014,6 +12462,7 @@ func xaoOptProgramLoopEx(forms []any, laws any, maxIters int64, nodeCap int64, i
 			requireLeanCert,
 			bmap,
 			allowPar,
+			aliases,
 			nil,
 			nil,
 			0,
@@ -11026,7 +12475,17 @@ func xaoOptProgramLoopEx(forms []any, laws any, maxIters int64, nodeCap int64, i
 		__th_3 := xaoSplit4Chunks(__th_2)
 		__th_4 := xaoPmapChunks(
 			func(ch any) any {
-				return xaoOptProgramChunk(ch, laws, maxIters, nodeCap, impureFns, modExps, requireLeanCert, bmap)
+				return xaoOptProgramChunkA(
+					ch,
+					laws,
+					maxIters,
+					nodeCap,
+					impureFns,
+					modExps,
+					requireLeanCert,
+					bmap,
+					aliases,
+				)
 			},
 			__th_3,
 		)
@@ -11036,7 +12495,7 @@ func xaoOptProgramLoopEx(forms []any, laws any, maxIters int64, nodeCap int64, i
 		__th_2 := xaoSplit4ChunksPlain(__th_1)
 		__th_3 := xaoPmapChunks(
 			func(ch any) any {
-				return xaoOptFormsChunkUniform(
+				return xaoOptFormsChunkUniformA(
 					ch,
 					laws,
 					maxIters,
@@ -11046,6 +12505,7 @@ func xaoOptProgramLoopEx(forms []any, laws any, maxIters int64, nodeCap int64, i
 					modExps,
 					requireLeanCert,
 					bmap,
+					aliases,
 				)
 			},
 			__th_2,
@@ -11054,29 +12514,57 @@ func xaoOptProgramLoopEx(forms []any, laws any, maxIters int64, nodeCap int64, i
 	}
 }
 
-// Top-level program optimization loop with module-export resolution and parallel dispatch enabled.
-func xaoOptProgramLoop(forms []any, laws any, maxIters int64, nodeCap int64, impureFns any, topShadow XaoShadowSet, requireLeanCert bool, bmap XaoSymSet) any {
-	return xaoOptProgramLoopEx(
+// Whole-program optimizer without pre-collected aliases, returning (values opt-forms (vec dcnt rcnt vcnt) cert-recs).
+func xaoOptProgramLoopEx(forms []any, laws any, maxIters int64, nodeCap int64, impureFns any, topShadow XaoShadowSet, modExps XaoModExports, requireLeanCert bool, bmap XaoSymSet, allowPar bool) any {
+	return xaoOptProgramLoopExA(
 		forms,
 		laws,
 		maxIters,
 		nodeCap,
 		impureFns,
 		topShadow,
-		xaoCollectModExports(forms, map[any]any{}),
+		modExps,
 		requireLeanCert,
 		bmap,
-		true,
+		allowPar,
+		nil,
 	)
+}
+
+// Top-level program optimization loop with module-export resolution and parallel dispatch enabled.
+func xaoOptProgramLoop(forms []any, laws any, maxIters int64, nodeCap int64, impureFns any, topShadow XaoShadowSet, requireLeanCert bool, bmap XaoSymSet) (any, any, any) {
+	ar := xaoCollectAndValidateAliases(forms, map[any]any{})
+	if (alHead(ar) == nil) {
+		return forms, []any{xaoCountDefuns(forms, 0), 0, 0}, nil
+	} else {
+		return xaoOptProgramLoopExA(
+			forms,
+			laws,
+			maxIters,
+			nodeCap,
+			impureFns,
+			topShadow,
+			xaoCollectModExports(forms, map[any]any{}),
+			requireLeanCert,
+			bmap,
+			true,
+			alTail(ar),
+		)
+	}
 }
 
 // Optimize a whole program under an initial `top-shadow` map and return rewritten forms, node/rewrite statistics, and Lean certificate records.
 func xaoOptimizeProgramCertWithShadowEx(forms []any, laws any, maxIters int64, nodeCap int64, requireLeanCert bool, topShadow XaoShadowSet, modExps XaoModExports) (any, any, any) {
 	origNodes := xaoProgAstSize(forms)
-	impureFns := xaoFindImpureDefuns(forms)
-	lawIdx := xaoEnsureLawIndex(laws)
-	bmap := xaoBuiltinLawNamesMap()
-	oforms, cnts, crecs := xaoOptProgramLoopEx(
+	ar := xaoCollectAndValidateAliases(forms, map[any]any{})
+	if (alHead(ar) == nil) {
+		return forms, []any{xaoCountDefuns(forms, 0), 0, 0, origNodes, origNodes, 0}, nil
+	} else {
+		aliases := alTail(ar)
+		impureFns := xaoFindImpureDefunsWith(forms, aliases)
+		lawIdx := xaoEnsureLawIndex(laws)
+		bmap := xaoBuiltinLawNamesMap()
+		oforms, cnts, crecs := xaoOptProgramLoopExA(
 	forms,
 	lawIdx,
 	maxIters,
@@ -11087,17 +12575,19 @@ func xaoOptimizeProgramCertWithShadowEx(forms []any, laws any, maxIters int64, n
 	requireLeanCert,
 	bmap,
 	true,
+	aliases,
 )
-	rcnt := alAt(cnts, 1)
-	optNodes := func() any { if (rcnt == 0) { return origNodes }; return xaoProgAstSize(oforms) }()
-	return oforms, []any{
-		alAt(cnts, 0),
-		rcnt,
-		alMod(alAt(cnts, 2), 1000000),
-		origNodes,
-		optNodes,
-		alDiv(alAt(cnts, 2), 1000000),
-	}, crecs
+		rcnt := alAt(cnts, 1)
+		optNodes := func() any { if (rcnt == 0) { return origNodes }; return xaoProgAstSize(oforms) }()
+		return oforms, []any{
+			alAt(cnts, 0),
+			rcnt,
+			alMod(alAt(cnts, 2), 1000000),
+			origNodes,
+			optNodes,
+			alDiv(alAt(cnts, 2), 1000000),
+		}, crecs
+	}
 }
 
 // Optimize a whole program under a given `top-shadow` map while computing in-file module exports on demand.
@@ -12339,7 +13829,8 @@ func xaoEmitCertLetstarProof(bcerts any, origBody any, optBody any, bodyPc any, 
 		vm1 := alPut(vmap, vs, alCat("(.ok ", lid, ")"))
 		pm1 := alPut(pmap, vs, xaoCertPromoteLetPred(pk))
 		sh1 := alPut(shadow, vs, true)
-		iv1 := xaoBindUpdateIntvars([]any{vs, rn}, shadow, intVars)
+		blhs := alVecGetOr(bc, 4, vs)
+		iv1 := xaoBindUpdateIntvars([]any{blhs, rn}, shadow, intVars)
 		restT, c2 := xaoEmitCertLetstarProof(
 	alTail(bcerts),
 	origBody,
@@ -12378,7 +13869,8 @@ func xaoEmitCertLetProof(bcerts any, origBody any, optBody any, bodyPc any, eval
 		bvm1 := alPut(bodyVm, vs, alCat("(.ok ", lid, ")"))
 		bpm1 := alPut(bodyPm, vs, xaoCertPromoteLetPred(pk))
 		bsh1 := alPut(bodySh, vs, true)
-		biv1 := xaoBindUpdateIntvarsInto([]any{vs, rn}, evalSh, evalIv, bodyIv)
+		blhs := alVecGetOr(bc, 4, vs)
+		biv1 := xaoBindUpdateIntvarsInto([]any{blhs, rn}, evalSh, evalIv, bodyIv)
 		restT, c2 := xaoEmitCertLetProof(
 	alTail(bcerts),
 	origBody,
@@ -12462,57 +13954,67 @@ func xaoEmitCertProof(orig any, opt any, pcert any, vmap any, pmap any, shadow a
 	}
 }
 
-// Build Lean 4 theorem parameter binders, value mappings, and initial semantic predicates for a defun.
+// Build Lean 4 theorem parameter binders, value mappings, and initial semantic predicates for a defun (skipping valid `&rest`).
 func xaoBuildParamCertEnvs(params []any, allowBig bool, seenLids XaoStrSet, binders XaoStrList, vmap XaoSymStrMap, pmap XaoSymAnyMap) (bool, XaoStrList, XaoSymStrMap, XaoSymAnyMap) {
 	if (params == nil) {
 		return true, reverse(binders), vmap, pmap
 	} else {
 		p := alHead(params)
-		ps := xaoParamSym(p)
-		pt := xaoParamType(p)
-		if ((ps == nil) || alEq(ps, alSym("__xa_nil_sym"))) {
-			return nil, nil, vmap, pmap
+		if alTruthy(xaoRestKwP(p)) {
+			if (pairp(alTail(params)) &&
+				(alTail(alTail(params)) == nil) &&
+				(!alTruthy(xaoRestKwP(alHead(alTail(params)))))) {
+				return xaoBuildParamCertEnvs(alTail(params), allowBig, seenLids, binders, vmap, pmap)
+			} else {
+				return nil, nil, vmap, pmap
+			}
 		} else {
-			lid := alCat("p_", xaoLeanIdent(ps))
-			if (alHas(seenLids, lid) || alHas(vmap, ps)) {
+			ps := xaoParamSym(p)
+			pt := xaoParamType(p)
+			if ((ps == nil) || alEq(ps, alSym("__xa_nil_sym"))) {
 				return nil, nil, vmap, pmap
 			} else {
-				isInt := xaoIntTypeP(pt)
-				bstr := func() any {
-					if (alTruthy(isInt) && (allowBig == nil)) {
-						return alCat("(", lid, " : BitVec 61)")
-					} else if alTruthy(isInt) {
-						return alCat("(", lid, " : Int)")
-					} else {
-						return alCat("(", lid, " : OptVal)")
-					}
-				}()
-				vexpr := func() any {
-					if (alTruthy(isInt) && (allowBig == nil)) {
-						return alCat("(.ok (.fix ", lid, "))")
-					} else if alTruthy(isInt) {
-						return alCat("(.ok (ofInt ", lid, "))")
-					} else {
-						return alCat("(.ok ", lid, ")")
-					}
-				}()
-				pk := func() any {
-					if (alTruthy(isInt) && (allowBig == nil)) {
-						return alSym("tfix")
-					} else if alTruthy(isInt) {
-						return alSym("tint")
-					} else {
-						return alSym("total")
-					}
-				}()
-				return xaoBuildParamCertEnvs(
-					alTail(params),
-					allowBig,
-					alPut(seenLids, lid, true),
-					alCons(bstr, binders),
-					alPut(vmap, ps, vexpr),
-					alPut(pmap, ps, pk),
-				)
+				lid := alCat("p_", xaoLeanIdent(ps))
+				if (alHas(seenLids, lid) || alHas(vmap, ps)) {
+					return nil, nil, vmap, pmap
+				} else {
+					isInt := xaoIntTypeP(pt)
+					bstr := func() any {
+						if (alTruthy(isInt) && (allowBig == nil)) {
+							return alCat("(", lid, " : BitVec 61)")
+						} else if alTruthy(isInt) {
+							return alCat("(", lid, " : Int)")
+						} else {
+							return alCat("(", lid, " : OptVal)")
+						}
+					}()
+					vexpr := func() any {
+						if (alTruthy(isInt) && (allowBig == nil)) {
+							return alCat("(.ok (.fix ", lid, "))")
+						} else if alTruthy(isInt) {
+							return alCat("(.ok (ofInt ", lid, "))")
+						} else {
+							return alCat("(.ok ", lid, ")")
+						}
+					}()
+					pk := func() any {
+						if (alTruthy(isInt) && (allowBig == nil)) {
+							return alSym("tfix")
+						} else if alTruthy(isInt) {
+							return alSym("tint")
+						} else {
+							return alSym("total")
+						}
+					}()
+					return xaoBuildParamCertEnvs(
+						alTail(params),
+						allowBig,
+						alPut(seenLids, lid, true),
+						alCons(bstr, binders),
+						alPut(vmap, ps, vexpr),
+						alPut(pmap, ps, pk),
+					)
+				}
 			}
 		}
 	}
@@ -19869,6 +21371,1722 @@ func xaoStTestW8Fixes(laws any, tmpDir any) any {
 	)
 }
 
+// Self-test Wave-T9A support: (pid M), (or T1 T2 ...) unions, &rest (xs (list T)), return-type vs refinement split, purity, i64 law guards, and round-trip preservation.
+// !caps: (!io !fs !try)
+func xaoStTestT9a(laws any, tmpDir any) any {
+	tpA := alPut(map[any]any{}, "a", true)
+	epE := alPut(map[any]any{}, "!e", true)
+	tTypesOk := alAnd(
+		xaoBuiltinTypeCtorP("pid"),
+		func() any {
+			return alAnd(
+				xaoBuiltinTypeCtorP("or"),
+				func() any {
+					return alAnd(
+						xaoTypeExprPWith(alSym("pid"), nil, nil),
+						func() any {
+							return alAnd(
+								xaoTypeExprPWith([]any{alSym("pid"), alSym("i64")}, nil, nil),
+								func() any {
+									return alAnd(
+										xaoTypeExprPWith([]any{alSym("pid"), []any{alSym("or"), alSym("i64"), alSym("str")}}, nil, nil),
+										func() any {
+											return alAnd(
+												xaoTypeExprPWith([]any{alSym("pid"), alSym("a")}, tpA, nil),
+												func() any {
+													return alAnd(
+														xaoTypeExprPWith([]any{alSym("or"), alSym("i64"), alSym("str")}, nil, nil),
+														func() any {
+															return alAnd(
+																xaoTypeExprPWith([]any{alSym("or"), alSym("i64"), alSym("str"), alSym("bool")}, nil, nil),
+																func() any {
+																	return alAnd(
+																		xaoTypeExprPWith(
+																			[]any{alSym("or"), []any{alSym("or"), alSym("i64"), alSym("str")}, alSym("bool")},
+																			nil,
+																			nil,
+																		),
+																		func() any {
+																			return alAnd(
+																				xaoTypeExprPWith([]any{alSym("or"), alSym("i64"), nil}, nil, nil),
+																				func() any {
+																					return alAnd(
+																						xaoTypeExprPWith([]any{alSym("or"), nil, alSym("i64")}, nil, nil),
+																						func() any {
+																							return alAnd(
+																								xaoTypeExprPWith(
+																									[]any{alSym("or"), []any{alSym("or"), alSym("i64"), nil}, alSym("str")},
+																									nil,
+																									nil,
+																								),
+																								func() any {
+																									return alAnd(
+																										xaoTypeExprPWith([]any{alSym("or"), []any{alSym("pid"), alSym("i64")}, alSym("str")}, nil, nil),
+																										func() any {
+																											return alAnd(
+																												xaoTypeExprPWithEff(
+																													[]any{
+																														alSym("or"),
+																														[]any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")},
+																														alSym("str"),
+																													},
+																													nil,
+																													epE,
+																													nil,
+																												),
+																												func() any {
+																													return alAnd(
+																														xaoTypeExprPWithEff(
+																															[]any{alSym("pid"), []any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")}},
+																															nil,
+																															epE,
+																															nil,
+																														),
+																														func() any {
+																															return ((xaoTypeExprPWith(alSym("or"), nil, true) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("or")}, nil, true) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("or"), alSym("i64")}, nil, true) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("or"), nil, nil}, nil, true) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("or"), nil, []any{alSym("or"), nil, nil}}, nil, true) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("or"), alSym("!vec"), alSym("i64")}, nil, true) == nil) &&
+																																(xaoTypeExprPWith(
+																																	[]any{alSym("or"), alSym("i64"), []any{alSym("!vec"), alSym("i64")}},
+																																	nil,
+																																	true,
+																																) == nil) &&
+																																(xaoTypeExprPWith(
+																																	[]any{alSym("or"), alSym("i64"), []any{alSym("or"), alSym("str"), alSym("!map")}},
+																																	nil,
+																																	true,
+																																) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("or"), []any{alSym("list"), nil}, alSym("i64")}, nil, true) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("pid")}, nil, true) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("pid"), alSym("i64"), alSym("str")}, nil, true) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("pid"), nil}, nil, true) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("pid"), alSym("!vec")}, nil, true) == nil) &&
+																																(xaoTypeExprPWith([]any{alSym("pid"), []any{alSym("!vec"), alSym("i64")}}, nil, true) == nil) &&
+																																(xaoTypeExprPWith(
+																																	[]any{alSym("pid"), []any{alSym("or"), alSym("!vec"), alSym("i64")}},
+																																	nil,
+																																	true,
+																																) == nil) &&
+																																(xaoTypeExprPWithEff(
+																																	[]any{
+																																		alSym("or"),
+																																		[]any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")},
+																																		alSym("str"),
+																																	},
+																																	nil,
+																																	nil,
+																																	true,
+																																) == nil) &&
+																																(xaoTypeExprPWithEff(
+																																	[]any{alSym("pid"), []any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")}},
+																																	nil,
+																																	nil,
+																																	true,
+																																) == nil))
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	r1 := xaoStReport(
+		"t9a-type-validation",
+		tTypesOk,
+		"(pid M) and (or T1 T2 ...) validation, nested or, (or T nil), and !unique/arity rejections",
+	)
+	retOk := (alEqual(xaoSplitRetRefinementWith([]any{alSym("or"), alSym("i64"), alSym("str")}, nil), alCons([]any{alSym("or"), alSym("i64"), alSym("str")}, nil)) &&
+		alEqual(xaoSplitRetRefinementWith([]any{alSym("or"), alSym("i64"), alSym("str"), alSym("bool")}, nil), alCons([]any{alSym("or"), alSym("i64"), alSym("str"), alSym("bool")}, nil)) &&
+		alEqual(xaoSplitRetRefinementWith([]any{alSym("or"), alSym("i64"), nil}, nil), alCons([]any{alSym("or"), alSym("i64"), nil}, nil)) &&
+		alEqual(xaoSplitRetRefinementWith(
+			[]any{
+				[]any{alSym("or"), alSym("i64"), alSym("str")},
+				[]any{alSym("not"), []any{alSym("null"), alSym("result")}},
+			},
+			nil,
+		), alCons([]any{alSym("or"), alSym("i64"), alSym("str")}, []any{alSym("not"), []any{alSym("null"), alSym("result")}})) &&
+		alEqual(xaoSplitRetRefinementWith([]any{alSym("pid"), alSym("i64")}, nil), alCons([]any{alSym("pid"), alSym("i64")}, nil)) &&
+		alEqual(xaoSplitRetRefinementWith([]any{alSym("pid"), []any{alSym("list"), alSym("i64")}}, nil), alCons([]any{alSym("pid"), []any{alSym("list"), alSym("i64")}}, nil)) &&
+		alEqual(xaoSplitRetRefinementWith(
+			[]any{alSym("pid"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+			nil,
+		), alCons([]any{alSym("pid"), []any{alSym("or"), alSym("i64"), alSym("str")}}, nil)) &&
+		alEqual(xaoSplitRetRefinementWith(
+			[]any{alSym("list"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+			nil,
+		), alCons([]any{alSym("list"), []any{alSym("or"), alSym("i64"), alSym("str")}}, nil)) &&
+		alEqual(xaoSplitRetRefinementWith(
+			[]any{alSym("option"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+			nil,
+		), alCons([]any{alSym("option"), []any{alSym("or"), alSym("i64"), alSym("str")}}, nil)) &&
+		alEqual(xaoSplitRetRefinementWith(
+			[]any{
+				[]any{alSym("pid"), alSym("i64")},
+				[]any{alSym("not"), []any{alSym("null"), alSym("result")}},
+			},
+			nil,
+		), alCons([]any{alSym("pid"), alSym("i64")}, []any{alSym("not"), []any{alSym("null"), alSym("result")}})) &&
+		alEqual(xaoSplitRetRefinementWith(
+			[]any{alSym("pid"), []any{alSym("not"), []any{alSym("null"), alSym("result")}}},
+			nil,
+		), alCons(alSym("pid"), []any{alSym("not"), []any{alSym("null"), alSym("result")}})) &&
+		alEqual(xaoSplitRetRefinementWith(
+			[]any{
+				alSym("pid"),
+				[]any{
+					alSym("or"),
+					[]any{alSym("eq"), alSym("result"), alSym("p")},
+					[]any{alSym("null"), alSym("result")},
+				},
+			},
+			nil,
+		), alCons(alSym("pid"), []any{
+			alSym("or"),
+			[]any{alSym("eq"), alSym("result"), alSym("p")},
+			[]any{alSym("null"), alSym("result")},
+		})) &&
+		alEqual(xaoSplitRetRefinementWith(
+			[]any{
+				alSym("list"),
+				[]any{alSym("or"), []any{alSym(">"), alSym("x"), 0}, []any{alSym("<"), alSym("x"), 10}},
+			},
+			nil,
+		), alCons(alSym("list"), []any{alSym("or"), []any{alSym(">"), alSym("x"), 0}, []any{alSym("<"), alSym("x"), 10}})) &&
+		alEqual(xaoSplitRetRefinementWith(
+			[]any{
+				alSym("i64"),
+				[]any{
+					alSym("or"),
+					[]any{alSym(">"), alSym("result"), 0},
+					[]any{alSym("="), alSym("result"), -1},
+				},
+			},
+			nil,
+		), alCons(alSym("i64"), []any{
+			alSym("or"),
+			[]any{alSym(">"), alSym("result"), 0},
+			[]any{alSym("="), alSym("result"), -1},
+		})) &&
+		(xaoUserStructRetP([]any{alSym("or"), alSym("i64"), alSym("str")}) == nil) &&
+		(xaoUserStructRetP([]any{alSym("pid"), alSym("i64")}) == nil) &&
+		(xaoUserStructRetP(
+			[]any{
+				[]any{alSym("or"), alSym("i64"), alSym("str")},
+				[]any{alSym("not"), []any{alSym("null"), alSym("result")}},
+			},
+		) == nil) &&
+		(!(alHead(xaoParseProgram("(def f ((x i64)) -> (or i64 str) (->> x (+ 1)))")) == nil)) &&
+		(alHead(xaoParseProgram("(def f ((x i64)) -> ((or i64 str) (->>)) x)")) == nil))
+	r2 := xaoStReport(
+		"t9a-ret-union-vs-refinement",
+		retOk,
+		"-> (or i64 str) and -> (pid M) parsed as types, not refinements; true refinements preserved",
+	)
+	paramsOk := alAnd(
+		func() any {
+			ok, fp, rp := xaoParseParams(
+			[]any{
+				[]any{alSym("a"), alSym("i64")},
+				alSym("&rest"),
+				[]any{alSym("xs"), []any{alSym("list"), alSym("str")}},
+			},
+		)
+			return alAnd(
+				ok,
+				func() any {
+					return (alEqual(fp, []any{[]any{alSym("a"), alSym("i64")}}) &&
+						alEqual(rp, []any{alSym("xs"), []any{alSym("list"), alSym("str")}}))
+				},
+			)
+		}(),
+		func() any {
+			return alAnd(
+				func() any {
+					ok, fp, rp := xaoParseParams(
+					[]any{
+						alSym("&rest"),
+						[]any{alSym("xs"), []any{alSym("list"), []any{alSym("or"), alSym("i64"), alSym("str")}}},
+					},
+				)
+					return alAnd(
+						ok,
+						func() any {
+							return ((fp == nil) &&
+								alEqual(rp, []any{alSym("xs"), []any{alSym("list"), []any{alSym("or"), alSym("i64"), alSym("str")}}}))
+						},
+					)
+				}(),
+				func() any {
+					return alAnd(
+						func() any {
+							ok, fp, rp := xaoParseParams([]any{alSym("a"), alSym("&rest"), alSym("xs")})
+							return alAnd(ok, func() any { return (alEqual(fp, []any{alSym("a")}) && alEqual(rp, alSym("xs"))) })
+						}(),
+						func() any {
+							return alAnd(
+								func() any {
+									ok, fp, rp := xaoParseParams(
+									[]any{
+										[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}},
+										alSym("&rest"),
+										[]any{alSym("xs"), alSym("list")},
+									},
+								)
+									return alAnd(
+										ok,
+										func() any {
+											return (alEqual(fp, []any{[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}}}) &&
+												alEqual(rp, []any{alSym("xs"), alSym("list")}))
+										},
+									)
+								}(),
+								func() any {
+									return alAnd(
+										func() any {
+											ok, _fp, _rp := xaoParseParams([]any{alSym("a"), alSym("&rest")})
+											return (ok == nil)
+										}(),
+										func() any {
+											return alAnd(
+												func() any {
+													ok, _fp, _rp := xaoParseParams([]any{alSym("&rest"), alSym("a"), alSym("b")})
+													return (ok == nil)
+												}(),
+												func() any {
+													return alAnd(
+														func() any {
+															ok, _fp, _rp := xaoParseParams([]any{alSym("&rest"), alSym("&rest")})
+															return (ok == nil)
+														}(),
+														func() any {
+															return alAnd(
+																func() any {
+																	ok, _fp, _rp := xaoParseParams([]any{alSym("a"), alSym("&rest"), []any{alSym("xs"), alSym("i64")}})
+																	return (ok == nil)
+																}(),
+																func() any {
+																	return alAnd(
+																		func() any {
+																			ok, _fp, _rp := xaoParseParams([]any{alSym("a"), alSym("&rest"), []any{alSym("xs"), []any{alSym("list"), alSym("!vec")}}})
+																			return (ok == nil)
+																		}(),
+																		func() any {
+																			return alAnd(
+																				func() any {
+																					ok, _fp, _rp := xaoParseParams(
+																					[]any{
+																						alSym("a"),
+																						alSym("&rest"),
+																						[]any{alSym("xs"), []any{alSym("list"), alSym("i64"), alSym("str")}},
+																					},
+																				)
+																					return (ok == nil)
+																				}(),
+																				func() any {
+																					return alAnd(
+																						xaoValidLambdaFormP(
+																							[]any{
+																								alSym("lambda"),
+																								[]any{
+																									[]any{alSym("x"), alSym("i64")},
+																									alSym("&rest"),
+																									[]any{alSym("xs"), []any{alSym("list"), alSym("str")}},
+																								},
+																								alSym("->"),
+																								[]any{alSym("or"), alSym("i64"), alSym("str")},
+																								alSym("x"),
+																							},
+																						),
+																						func() any {
+																							return alAnd(
+																								xaoValidLambdaFormP(
+																									[]any{
+																										alSym("lambda"),
+																										[]any{
+																											[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}},
+																											alSym("&rest"),
+																											[]any{alSym("xs"), []any{alSym("list"), []any{alSym("pid"), alSym("i64")}}},
+																										},
+																										alSym("->"),
+																										[]any{alSym("pid"), alSym("i64")},
+																										alSym("p"),
+																									},
+																								),
+																								func() any {
+																									return alAnd(
+																										xaoValidLambdaFormP([]any{alSym("lambda"), []any{alSym("x"), alSym("&rest"), alSym("xs")}, alSym("xs")}),
+																										func() any {
+																											return alAnd(
+																												(xaoValidLambdaFormP([]any{alSym("lambda"), []any{alSym("x"), alSym("&rest")}, alSym("x")}) == nil),
+																												func() any {
+																													return alAnd(
+																														(xaoValidLambdaFormP([]any{alSym("lambda"), []any{alSym("&rest"), []any{alSym("xs"), alSym("i64")}}, alSym("xs")}) == nil),
+																														func() any {
+																															return alAnd(
+																																(xaoValidLambdaFormP(
+																																	[]any{
+																																		alSym("lambda"),
+																																		[]any{alSym("&rest"), []any{alSym("xs"), []any{alSym("list"), alSym("!vec")}}},
+																																		alSym("xs"),
+																																	},
+																																) == nil),
+																																func() any {
+																																	return alAnd(
+																																		(xaoValidLambdaFormP(
+																																			[]any{
+																																				alSym("lambda"),
+																																				[]any{[]any{alSym("x"), []any{alSym("or"), alSym("!vec"), alSym("i64")}}},
+																																				alSym("x"),
+																																			},
+																																		) == nil),
+																																		func() any {
+																																			return alAnd(
+																																				(xaoValidLambdaFormP([]any{alSym("lambda"), []any{[]any{alSym("p"), []any{alSym("pid"), alSym("!vec")}}}, alSym("p")}) == nil),
+																																				func() any {
+																																					return alAnd(
+																																						(xaoValidLambdaFormP(
+																																							[]any{
+																																								alSym("lambda"),
+																																								[]any{[]any{alSym("x"), alSym("i64")}},
+																																								alSym("->"),
+																																								[]any{alSym("or"), alSym("!vec"), alSym("i64")},
+																																								alSym("x"),
+																																							},
+																																						) == nil),
+																																						func() any {
+																																							return alAnd(
+																																								(xaoValidLambdaFormP(
+																																									[]any{
+																																										alSym("lambda"),
+																																										[]any{[]any{alSym("x"), alSym("i64")}},
+																																										alSym("->"),
+																																										[]any{alSym("pid"), alSym("!vec")},
+																																										alSym("x"),
+																																									},
+																																								) == nil),
+																																								func() any {
+																																									return alAnd(
+																																										xaoValidLambdaFormWithP(
+																																											[]any{
+																																												alSym("lambda"),
+																																												[]any{
+																																													[]any{
+																																														alSym("f"),
+																																														[]any{
+																																															alSym("or"),
+																																															[]any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")},
+																																															alSym("str"),
+																																														},
+																																													},
+																																													alSym("&rest"),
+																																													[]any{alSym("xs"), []any{alSym("list"), alSym("i64")}},
+																																												},
+																																												alSym("->"),
+																																												alSym("i64"),
+																																												1,
+																																											},
+																																											epE,
+																																										),
+																																										func() any {
+																																											return (xaoValidLambdaFormP(
+																																												[]any{
+																																													alSym("lambda"),
+																																													[]any{
+																																														[]any{
+																																															alSym("f"),
+																																															[]any{
+																																																alSym("or"),
+																																																[]any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")},
+																																																alSym("str"),
+																																															},
+																																														},
+																																													},
+																																													alSym("->"),
+																																													alSym("i64"),
+																																													1,
+																																												},
+																																											) == nil)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	impForms := alTail(xaoParseProgram(alCat("(def pid-pass ((p (pid i64))) -> (pid i64) p)\n", "(def rest-pure ((n i64) &rest (xs (list (or i64 str)))) -> i64 n)\n", "(def actor-send ((p (pid i64)) (m i64)) !actors (send p m))\n", "(def bad-rest ((n i64) &rest (xs i64)) n)\n")))
+	impMap := xaoFindImpureDefuns(impForms)
+	pureOk := alAnd(
+		xaoPureExprP([]any{alSym("pidp"), alSym("p")}),
+		func() any {
+			return alAnd(
+				xaoPureExprP([]any{alSym("list"), alSym("p"), alSym("q")}),
+				func() any {
+					return alAnd(
+						xaoPureExprP(
+							[]any{
+								alSym("lambda"),
+								[]any{[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}}},
+								alSym("->"),
+								[]any{alSym("pid"), alSym("i64")},
+								alSym("p"),
+							},
+						),
+						func() any {
+							return alAnd(
+								xaoPureExprP(
+									[]any{
+										alSym("lambda"),
+										[]any{[]any{alSym("x"), []any{alSym("or"), alSym("i64"), alSym("str")}}},
+										alSym("->"),
+										[]any{alSym("or"), alSym("i64"), alSym("str")},
+										alSym("x"),
+									},
+								),
+								func() any {
+									return alAnd(
+										xaoPureExprP(
+											[]any{
+												alSym("lambda"),
+												[]any{
+													[]any{alSym("n"), alSym("i64")},
+													alSym("&rest"),
+													[]any{alSym("xs"), []any{alSym("list"), alSym("i64")}},
+												},
+												alSym("->"),
+												[]any{alSym("list"), alSym("i64")},
+												alSym("xs"),
+											},
+										),
+										func() any {
+											return alAnd(
+												xaoPureExprP(
+													[]any{
+														alSym("let"),
+														[]any{
+															[]any{[]any{alSym("x"), []any{alSym("or"), alSym("i64"), alSym("str")}}, 1},
+															[]any{[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}}, alSym("q")},
+														},
+														[]any{alSym("list"), alSym("x"), alSym("p")},
+													},
+												),
+												func() any {
+													return alAnd(
+														xaoPureExprP(
+															[]any{
+																alSym("bind"),
+																[]any{
+																	[]any{alSym("x"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+																	[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}},
+																},
+																alSym("q"),
+																[]any{alSym("list"), alSym("x"), alSym("p")},
+															},
+														),
+														func() any {
+															return ((xaoPureExprP(
+																	[]any{
+																		alSym("bind"),
+																		[]any{[]any{alSym("x"), []any{alSym("or"), alSym("!vec"), alSym("i64")}}},
+																		alSym("q"),
+																		alSym("x"),
+																	},
+																) == nil) &&
+																(xaoPureExprP(
+																	[]any{
+																		alSym("bind"),
+																		[]any{[]any{alSym("p"), []any{alSym("pid"), alSym("!vec")}}},
+																		alSym("q"),
+																		alSym("p"),
+																	},
+																) == nil) &&
+																(xaoPureExprP([]any{alSym("send"), alSym("p"), 1}) == nil) &&
+																(xaoPureExprP([]any{alSym("recv")}) == nil) &&
+																(xaoPureExprP([]any{alSym("recv-match"), []any{alSym("m"), alSym("m")}}) == nil) &&
+																(xaoPureExprP([]any{alSym("spawn"), alSym("worker"), 0}) == nil) &&
+																(xaoPureExprP([]any{alSym("self")}) == nil) &&
+																(xaoPureExprP([]any{alSym("lambda"), []any{[]any{alSym("p"), []any{alSym("pid"), alSym("!vec")}}}, alSym("p")}) == nil) &&
+																(xaoPureExprP([]any{alSym("lambda"), []any{alSym("x"), alSym("&rest")}, alSym("x")}) == nil) &&
+																(!(alHas(impMap, alSym("pid-pass")))) &&
+																(!(alHas(impMap, alSym("rest-pure")))) &&
+																alHas(impMap, alSym("actor-send")) &&
+																alHas(impMap, alSym("bad-rest")))
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	r3 := xaoStReport(
+		"t9a-params-lambda-purity",
+		alAnd(paramsOk, func() any { return pureOk }),
+		func() any { if (alTruthy(paramsOk) && alTruthy(pureOk)) { return "&rest params, lambda forms, pure (pid M)/union/rest values, and impure actor ops classified" }; return alCat("params=", alStr(paramsOk), " pure=", alStr(pureOk)) }(),
+	)
+	lawSrc := alCat("(def u-union ((x (or i64 str))) (list (fx+ x 0) (fx* x 1) (fx* x 0) (fx* x 8) (fx- x x) (+ x 0)))\n", "(def u-opt ((x (or i64 nil))) (list (fx+ x 0) (fx* x 8)))\n", "(def u-pid ((p (pid i64))) (list (fx+ p 0) (fx* p 8) (fx* p 0)))\n", "(def u-pid-bare ((p pid)) (list (fx+ p 0) (fx* p 8)))\n", "(def u-let () (let (((x (or i64 str)) 5)) (list (fx+ x 0) (fx* x 8))))\n", "(def u-lam () (lambda ((x (or i64 str)) (p (pid i64))) -> (or i64 str) (list (fx+ x 0) (fx* x 8) (fx* p 8))))\n", "(def u-bind ((q (pid i64))) (bind ((x (or i64 str)) (p (pid i64))) (values 5 q) (list (fx+ x 0) (fx* x 8) (fx* p 8))))\n", "(def u-setq ((x (or i64 str))) (progn (setq x 5) (fx* x 8)))\n", "(def ok-i64 ((x i64) (u (or i64 str)) (p (pid i64))) -> (or i64 str) (if (null u) (fx+ x 0) (fx* x 8)))\n", "(def ok-rest ((n i64) &rest (xs (list i64))) -> i64 (if (null xs) (fx+ n 0) (fx* n 8)))\n", "(def keep-rest-var ((n i64) &rest (xs (list i64))) (fx* xs 8))\n", "(def bad-def-union ((x (or !vec i64)) (n i64)) -> i64 (fx+ n 0))\n", "(def bad-def-pid ((p (pid !vec)) (n i64)) -> i64 (fx+ n 0))\n", "(def bad-def-rest ((n i64) &rest (xs i64)) -> i64 (fx+ n 0))\n")
+	lawExp := []any{
+		[]any{
+			alSym("def"),
+			alSym("u-union"),
+			[]any{[]any{alSym("x"), []any{alSym("or"), alSym("i64"), alSym("str")}}},
+			[]any{
+				alSym("list"),
+				[]any{alSym("fx+"), alSym("x"), 0},
+				[]any{alSym("fx*"), alSym("x"), 1},
+				[]any{alSym("fx*"), alSym("x"), 0},
+				[]any{alSym("fx*"), alSym("x"), 8},
+				[]any{alSym("fx-"), alSym("x"), alSym("x")},
+				[]any{alSym("+"), alSym("x"), 0},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("u-opt"),
+			[]any{[]any{alSym("x"), []any{alSym("or"), alSym("i64"), nil}}},
+			[]any{alSym("list"), []any{alSym("fx+"), alSym("x"), 0}, []any{alSym("fx*"), alSym("x"), 8}},
+		},
+		[]any{
+			alSym("def"),
+			alSym("u-pid"),
+			[]any{[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}}},
+			[]any{
+				alSym("list"),
+				[]any{alSym("fx+"), alSym("p"), 0},
+				[]any{alSym("fx*"), alSym("p"), 8},
+				[]any{alSym("fx*"), alSym("p"), 0},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("u-pid-bare"),
+			[]any{[]any{alSym("p"), alSym("pid")}},
+			[]any{alSym("list"), []any{alSym("fx+"), alSym("p"), 0}, []any{alSym("fx*"), alSym("p"), 8}},
+		},
+		[]any{
+			alSym("def"),
+			alSym("u-let"),
+			nil,
+			[]any{
+				alSym("let"),
+				[]any{[]any{[]any{alSym("x"), []any{alSym("or"), alSym("i64"), alSym("str")}}, 5}},
+				[]any{alSym("list"), []any{alSym("fx+"), alSym("x"), 0}, []any{alSym("fx*"), alSym("x"), 8}},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("u-lam"),
+			nil,
+			[]any{
+				alSym("lambda"),
+				[]any{
+					[]any{alSym("x"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+					[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}},
+				},
+				alSym("->"),
+				[]any{alSym("or"), alSym("i64"), alSym("str")},
+				[]any{
+					alSym("list"),
+					[]any{alSym("fx+"), alSym("x"), 0},
+					[]any{alSym("fx*"), alSym("x"), 8},
+					[]any{alSym("fx*"), alSym("p"), 8},
+				},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("u-bind"),
+			[]any{[]any{alSym("q"), []any{alSym("pid"), alSym("i64")}}},
+			[]any{
+				alSym("bind"),
+				[]any{
+					[]any{alSym("x"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+					[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}},
+				},
+				[]any{alSym("values"), 5, alSym("q")},
+				[]any{
+					alSym("list"),
+					[]any{alSym("fx+"), alSym("x"), 0},
+					[]any{alSym("fx*"), alSym("x"), 8},
+					[]any{alSym("fx*"), alSym("p"), 8},
+				},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("u-setq"),
+			[]any{[]any{alSym("x"), []any{alSym("or"), alSym("i64"), alSym("str")}}},
+			[]any{alSym("progn"), []any{alSym("setq"), alSym("x"), 5}, []any{alSym("fx*"), alSym("x"), 8}},
+		},
+		[]any{
+			alSym("def"),
+			alSym("ok-i64"),
+			[]any{
+				[]any{alSym("x"), alSym("i64")},
+				[]any{alSym("u"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+				[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}},
+			},
+			alSym("->"),
+			[]any{alSym("or"), alSym("i64"), alSym("str")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("null"), alSym("u")},
+				alSym("x"),
+				[]any{alSym("fxshl"), alSym("x"), 3},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("ok-rest"),
+			[]any{
+				[]any{alSym("n"), alSym("i64")},
+				alSym("&rest"),
+				[]any{alSym("xs"), []any{alSym("list"), alSym("i64")}},
+			},
+			alSym("->"),
+			alSym("i64"),
+			[]any{
+				alSym("if"),
+				[]any{alSym("null"), alSym("xs")},
+				alSym("n"),
+				[]any{alSym("fxshl"), alSym("n"), 3},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("keep-rest-var"),
+			[]any{
+				[]any{alSym("n"), alSym("i64")},
+				alSym("&rest"),
+				[]any{alSym("xs"), []any{alSym("list"), alSym("i64")}},
+			},
+			[]any{alSym("fx*"), alSym("xs"), 8},
+		},
+		[]any{
+			alSym("def"),
+			alSym("bad-def-union"),
+			[]any{
+				[]any{alSym("x"), []any{alSym("or"), alSym("!vec"), alSym("i64")}},
+				[]any{alSym("n"), alSym("i64")},
+			},
+			alSym("->"),
+			alSym("i64"),
+			[]any{alSym("fx+"), alSym("n"), 0},
+		},
+		[]any{
+			alSym("def"),
+			alSym("bad-def-pid"),
+			[]any{[]any{alSym("p"), []any{alSym("pid"), alSym("!vec")}}, []any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			alSym("i64"),
+			[]any{alSym("fx+"), alSym("n"), 0},
+		},
+		[]any{
+			alSym("def"),
+			alSym("bad-def-rest"),
+			[]any{[]any{alSym("n"), alSym("i64")}, alSym("&rest"), []any{alSym("xs"), alSym("i64")}},
+			alSym("->"),
+			alSym("i64"),
+			[]any{alSym("fx+"), alSym("n"), 0},
+		},
+	}
+	lawProgOk := xaoStCheckProg("t9a-law-guards-prog", lawSrc, lawExp, laws)
+	lmap := xaoBuildLawMap(laws)
+	ivNonint := alPut(alPut(map[any]any{}, alSym("u"), alSym("non-int")), alSym("n"), alSym("fix"))
+	verOk := alAnd(
+		(xaoVerifyOneStepCtx(
+			[]any{alSym("fx*"), alSym("u"), 8},
+			[]any{alSym("fxshl"), alSym("u"), 3},
+			alSym("fxmul-8-r"),
+			alSym("fwd"),
+			lmap,
+			nil,
+			map[any]any{},
+			ivNonint,
+		) == nil),
+		func() any {
+			return alAnd(
+				(xaoVerifyOneStepCtx(
+					[]any{alSym("fx+"), alSym("u"), 0},
+					alSym("u"),
+					alSym("fxadd-zero-r"),
+					alSym("fwd"),
+					lmap,
+					nil,
+					map[any]any{},
+					ivNonint,
+				) == nil),
+				func() any {
+					return alAnd(
+						xaoVerifyOneStepCtx(
+							[]any{alSym("fx*"), alSym("n"), 8},
+							[]any{alSym("fxshl"), alSym("n"), 3},
+							alSym("fxmul-8-r"),
+							alSym("fwd"),
+							lmap,
+							nil,
+							map[any]any{},
+							ivNonint,
+						),
+						func() any {
+							return xaoVerifyOneStepCtx(
+								[]any{
+									alSym("lambda"),
+									[]any{
+										[]any{alSym("x"), alSym("i64")},
+										alSym("&rest"),
+										[]any{alSym("xs"), []any{alSym("list"), alSym("str")}},
+									},
+									alSym("->"),
+									[]any{alSym("or"), alSym("i64"), alSym("str")},
+									[]any{alSym("fx+"), alSym("n"), 0},
+								},
+								[]any{
+									alSym("lambda"),
+									[]any{
+										[]any{alSym("x"), alSym("i64")},
+										alSym("&rest"),
+										[]any{alSym("xs"), []any{alSym("list"), alSym("str")}},
+									},
+									alSym("->"),
+									[]any{alSym("or"), alSym("i64"), alSym("str")},
+									alSym("n"),
+								},
+								alSym("fxadd-zero-r"),
+								alSym("fwd"),
+								lmap,
+								nil,
+								map[any]any{},
+								ivNonint,
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	r4 := xaoStReport(
+		"t9a-law-guards-and-verifier",
+		alAnd(lawProgOk, func() any { return verOk }),
+		"i64 laws blocked on union/pid/rest vars, active on plain i64, verifier consistent",
+	)
+	rtSrc := alCat("(type msg-t (or i64 str))\n", "(struct box-t (val (or i64 str)) (dst (pid msg-t)))\n", "(data ev-t (ping (p (pid i64))) (val-ev (v (or i64 str nil))))\n", "(def rt-fn ((n i64) (p (pid msg-t)) &rest (xs (list (or i64 str)))) -> (or i64 str) (let (((u (or i64 str)) \"ok\")) (bind ((v (or i64 str)) (q (pid msg-t))) (values u p) (funcall (lambda ((k i64) &rest (ys (list i64))) -> (or i64 str) (if (null ys) v (fx+ n 0))) (fx+ n 0)))))\n")
+	rtExp := alCat("(type msg-t (or i64 str))\n\n", "(struct box-t (val (or i64 str)) (dst (pid msg-t)))\n\n", "(data ev-t (ping (p (pid i64))) (val-ev (v (or i64 str nil))))\n\n", "(def rt-fn ((n i64) (p (pid msg-t)) &rest (xs (list (or i64 str)))) -> (or i64 str) (let (((u (or i64 str)) \"ok\")) (bind ((v (or i64 str)) (q (pid msg-t))) (values u p) (funcall (lambda ((k i64) &rest (ys (list i64))) -> (or i64 str) (if (null ys) v n)) n))))\n")
+	rtOk := xaoStCheckText("t9a-round-trip-text", rtSrc, rtExp, laws)
+	certP := xaoParseProgram(alCat("(def cert-t9a ((n i64) (u (or i64 str)) (p (pid i64)) &rest (xs (list str))) -> i64 (fx+ n 0))\n", "(def cert-t9a-let ((n i64)) -> i64 (let (((u (or i64 str)) 5)) (fx+ n 0)))\n"))
+	certOk := alAnd(
+		alHead(certP),
+		func() any {
+			return func() any {
+				of, _sv, cr := xaoOptimizeProgramCertEx(alTail(certP), laws, 4, 250, true)
+				leanTxt := xaoEmitLeanProofText(cr, laws)
+				return alAnd(
+					alEqual(of, []any{
+						[]any{
+							alSym("def"),
+							alSym("cert-t9a"),
+							[]any{
+								[]any{alSym("n"), alSym("i64")},
+								[]any{alSym("u"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+								[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}},
+								alSym("&rest"),
+								[]any{alSym("xs"), []any{alSym("list"), alSym("str")}},
+							},
+							alSym("->"),
+							alSym("i64"),
+							alSym("n"),
+						},
+						[]any{
+							alSym("def"),
+							alSym("cert-t9a-let"),
+							[]any{[]any{alSym("n"), alSym("i64")}},
+							alSym("->"),
+							alSym("i64"),
+							[]any{
+								alSym("let"),
+								[]any{[]any{[]any{alSym("u"), []any{alSym("or"), alSym("i64"), alSym("str")}}, 5}},
+								alSym("n"),
+							},
+						},
+					}),
+					func() any {
+						return alAnd(
+							xaoStrContainsP(leanTxt, "theorem opt_cert_t9a_sound"),
+							func() any {
+								return alAnd(
+									xaoStrContainsP(leanTxt, "theorem opt_cert_t9a_let_sound"),
+									func() any {
+										return alAnd(
+											xaoStrContainsP(leanTxt, "(p_n : BitVec 61)"),
+											func() any {
+												return alAnd(
+													xaoStrContainsP(leanTxt, "(p_u : OptVal)"),
+													func() any {
+														return alAnd(
+															xaoStrContainsP(leanTxt, "(p_p : OptVal)"),
+															func() any {
+																return alAnd(
+																	xaoStrContainsP(leanTxt, "(p_xs : OptVal)"),
+																	func() any {
+																		return (!(alTruthy(xaoStrContainsP(leanTxt, "p___rest"))))
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			}()
+		},
+	)
+	r5 := xaoStReport(
+		"t9a-round-trip-and-lean-cert",
+		alAnd(rtOk, func() any { return certOk }),
+		"byte-identical annotation round-trip across def/lambda/let/bind/struct/data/type and Lean cert ok",
+	)
+	advUnitOk := alAnd(
+		xaoTypeExprPWith([]any{alSym("result"), alSym("i64"), alSym("str")}, nil, true),
+		func() any {
+			return alAnd(
+				xaoTypeExprPWith(
+					[]any{alSym("pid"), []any{alSym("result"), alSym("i64"), alSym("str")}},
+					nil,
+					true,
+				),
+				func() any {
+					return alAnd(
+						xaoTypeExprPWith(
+							[]any{alSym("or"), []any{alSym("result"), alSym("i64"), alSym("str")}, nil},
+							nil,
+							true,
+						),
+						func() any {
+							return alAnd(
+								alEqual(xaoSplitRetRefinementWith(
+									[]any{alSym("pid"), []any{alSym("result"), alSym("i64"), alSym("str")}},
+									nil,
+								), alCons([]any{alSym("pid"), []any{alSym("result"), alSym("i64"), alSym("str")}}, nil)),
+								func() any {
+									return alAnd(
+										alEqual(xaoSplitRetRefinementWith(
+											[]any{alSym("list"), []any{alSym("result"), alSym("i64"), alSym("str")}},
+											nil,
+										), alCons([]any{alSym("list"), []any{alSym("result"), alSym("i64"), alSym("str")}}, nil)),
+										func() any {
+											return alAnd(
+												alEqual(xaoSplitRetRefinementWith(
+													[]any{alSym("option"), []any{alSym("result"), alSym("i64"), alSym("str")}},
+													nil,
+												), alCons([]any{alSym("option"), []any{alSym("result"), alSym("i64"), alSym("str")}}, nil)),
+												func() any {
+													return alAnd(
+														alEqual(xaoSplitRetRefinementWith(
+															[]any{alSym("pid"), []any{alSym("or"), alSym("!vec"), alSym("i64")}},
+															nil,
+														), alCons([]any{alSym("pid"), []any{alSym("or"), alSym("!vec"), alSym("i64")}}, nil)),
+														func() any {
+															return alAnd(
+																alEqual(xaoSplitRetRefinementWith(
+																	[]any{alSym("option"), []any{alSym("or"), alSym("!vec"), alSym("i64")}},
+																	nil,
+																), alCons([]any{alSym("option"), []any{alSym("or"), alSym("!vec"), alSym("i64")}}, nil)),
+																func() any {
+																	return alAnd(
+																		func() any {
+																			ok, _fp, _rp := xaoParseParams([]any{alSym("a"), alSym("&rest"), true})
+																			return (ok == nil)
+																		}(),
+																		func() any {
+																			return alAnd(
+																				(xaoValidLambdaFormP(
+																					[]any{
+																						alSym("lambda"),
+																						[]any{alSym("a"), alSym("&rest"), []any{true, []any{alSym("list"), alSym("i64")}}},
+																						alSym("a"),
+																					},
+																				) == nil),
+																				func() any {
+																					return alAnd(
+																						func() any {
+																							ok, _fp, _rp := xaoParseParams([]any{alSym("xs"), alSym("&rest"), []any{alSym("xs"), []any{alSym("list"), alSym("i64")}}})
+																							return (ok == nil)
+																						}(),
+																						func() any {
+																							return alAnd(
+																								(xaoValidLambdaFormP([]any{alSym("lambda"), []any{alSym("xs"), alSym("&rest"), alSym("xs")}, alSym("xs")}) == nil),
+																								func() any {
+																									return alAnd(
+																										func() any {
+																											ok, _fp, _rp := xaoParseParams(
+																											[]any{
+																												alSym("_"),
+																												alSym("_"),
+																												alSym("&rest"),
+																												[]any{alSym("xs"), []any{alSym("list"), alSym("i64")}},
+																											},
+																										)
+																											return ok
+																										}(),
+																										func() any {
+																											return ((xaoPureExprP(
+																													[]any{
+																														alSym("let"),
+																														[]any{[]any{[]any{alSym("x"), []any{alSym("or"), alSym("!vec"), alSym("i64")}}, 1}},
+																														alSym("x"),
+																													},
+																												) == nil) &&
+																												(xaoPureExprP(
+																													[]any{
+																														alSym("let"),
+																														[]any{[]any{[]any{alSym("p"), []any{alSym("pid"), alSym("!vec")}}, alSym("q")}},
+																														alSym("p"),
+																													},
+																												) == nil) &&
+																												(xaoPureExprP(
+																													[]any{
+																														alSym("let*"),
+																														[]any{[]any{[]any{alSym("x"), []any{alSym("or"), nil, nil}}, 1}},
+																														alSym("x"),
+																													},
+																												) == nil) &&
+																												(xaoPureExprP([]any{alSym("let"), []any{[]any{[]any{alSym("&rest"), alSym("i64")}, 1}}, 1}) == nil) &&
+																												(xaoPureExprP(
+																													[]any{
+																														alSym("let"),
+																														[]any{[]any{[]any{alSym("x"), alSym("i64"), alSym("extra")}}, 1},
+																														alSym("x"),
+																													},
+																												) == nil))
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	advSrc := alCat("(type msg-t (or i64 str))\n", "(def c1-compound ((u (or i64 str)) (p (pid i64)) &rest (xs (list (or i64 str)))) (list (fx* (let ((y u)) y) 8) (fx* (cond (t u)) 8) (fx* (match u (v v)) 8) (fx* (car xs) 8) (fx* (or u \"hi\") 8) (fx* (and t u) 8) (fx* (case 1 (1 p)) 8) (fx* (bind (a) u a) 8) (fx* (with-arena u) 8) (fx* (pidp p) 8) (fx* (list p) 8) (fx* 'foo 8)))\n", "(def c2-alias ((c bool) (u (or i64 str)) (p (pid i64)) &rest xs) (list (let ((y u)) (fx* y 8)) (let* ((y p)) (fx* y 8)) (let ((y xs)) (fx* y 8)) (let ((y (if c u 5))) (fx* y 8)) (fx* xs 8) (lambda ((n i64) &rest ys) (fx* ys 8))))\n", "(def c2-type-alias ((m msg-t)) (list (fx* m 8) (let (((k msg-t) 5)) (fx+ k 0))))\n", "(def c2-match-setq ((u (or i64 str))) !actors (list (match u (v (fx* v 8))) (match u (u (fx* u 8))) (recv-match (m (fx* m 8))) (let ((y 5)) (setq y u) (fx* y 8))))\n", "(def h1-result-param ((r (Result i64 str)) (n i64)) -> i64 (fx+ n 0))\n", "(def h1-result-ret ((r (Result i64 str)) (n i64)) -> (Result i64 str) (Ok (fx+ 2 3)))\n", "(def h2-bad1 ((n i64)) -> (pid (or !vec i64)) (fx+ n 0))\n", "(def h2-bad2 ((n i64)) -> (list (or !vec i64)) (fx+ n 0))\n", "(def h2-bad3 ((n i64)) -> (pid (or nil nil)) (fx+ n 0))\n", "(def h2-bad4 ((n i64)) -> (pid (or i64)) (fx+ n 0))\n", "(def h2-bad5 ((n i64)) -> (pid (or (fn (i64) i64 !e) str)) (fx+ n 0))\n", "(def h2-bad6 ((n i64)) -> (Option (or !vec i64)) (fx+ n 0))\n", "(def h3-bad-let ((n i64)) -> i64 (let (((x (or !vec i64)) 1)) (fx+ n 0)))\n")
+	advExp := []any{
+		[]any{alSym("type"), alSym("msg-t"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+		[]any{
+			alSym("def"),
+			alSym("c1-compound"),
+			[]any{
+				[]any{alSym("u"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+				[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}},
+				alSym("&rest"),
+				[]any{alSym("xs"), []any{alSym("list"), []any{alSym("or"), alSym("i64"), alSym("str")}}},
+			},
+			[]any{
+				alSym("list"),
+				[]any{alSym("fx*"), []any{alSym("let"), []any{[]any{alSym("y"), alSym("u")}}, alSym("y")}, 8},
+				[]any{alSym("fx*"), []any{alSym("cond"), []any{true, alSym("u")}}, 8},
+				[]any{alSym("fx*"), []any{alSym("match"), alSym("u"), []any{alSym("v"), alSym("v")}}, 8},
+				[]any{alSym("fx*"), []any{alSym("car"), alSym("xs")}, 8},
+				[]any{alSym("fx*"), []any{alSym("or"), alSym("u"), "hi"}, 8},
+				[]any{alSym("fx*"), []any{alSym("and"), true, alSym("u")}, 8},
+				[]any{alSym("fx*"), []any{alSym("case"), 1, []any{1, alSym("p")}}, 8},
+				[]any{alSym("fx*"), []any{alSym("bind"), []any{alSym("a")}, alSym("u"), alSym("a")}, 8},
+				[]any{alSym("fx*"), []any{alSym("with-arena"), alSym("u")}, 8},
+				[]any{alSym("fx*"), []any{alSym("pidp"), alSym("p")}, 8},
+				[]any{alSym("fx*"), []any{alSym("list"), alSym("p")}, 8},
+				[]any{alSym("fx*"), []any{alSym("quote"), alSym("foo")}, 8},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("c2-alias"),
+			[]any{
+				[]any{alSym("c"), alSym("bool")},
+				[]any{alSym("u"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+				[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}},
+				alSym("&rest"),
+				alSym("xs"),
+			},
+			[]any{
+				alSym("list"),
+				[]any{alSym("let"), []any{[]any{alSym("y"), alSym("u")}}, []any{alSym("fx*"), alSym("y"), 8}},
+				[]any{alSym("let*"), []any{[]any{alSym("y"), alSym("p")}}, []any{alSym("fx*"), alSym("y"), 8}},
+				[]any{alSym("let"), []any{[]any{alSym("y"), alSym("xs")}}, []any{alSym("fx*"), alSym("y"), 8}},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("y"), []any{alSym("if"), alSym("c"), alSym("u"), 5}}},
+					[]any{alSym("fx*"), alSym("y"), 8},
+				},
+				[]any{alSym("fx*"), alSym("xs"), 8},
+				[]any{
+					alSym("lambda"),
+					[]any{[]any{alSym("n"), alSym("i64")}, alSym("&rest"), alSym("ys")},
+					[]any{alSym("fx*"), alSym("ys"), 8},
+				},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("c2-type-alias"),
+			[]any{[]any{alSym("m"), alSym("msg-t")}},
+			[]any{
+				alSym("list"),
+				[]any{alSym("fx*"), alSym("m"), 8},
+				[]any{
+					alSym("let"),
+					[]any{[]any{[]any{alSym("k"), alSym("msg-t")}, 5}},
+					[]any{alSym("fx+"), alSym("k"), 0},
+				},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("c2-match-setq"),
+			[]any{[]any{alSym("u"), []any{alSym("or"), alSym("i64"), alSym("str")}}},
+			alSym("!actors"),
+			[]any{
+				alSym("list"),
+				[]any{alSym("match"), alSym("u"), []any{alSym("v"), []any{alSym("fx*"), alSym("v"), 8}}},
+				[]any{alSym("match"), alSym("u"), []any{alSym("u"), []any{alSym("fx*"), alSym("u"), 8}}},
+				[]any{alSym("recv-match"), []any{alSym("m"), []any{alSym("fx*"), alSym("m"), 8}}},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("y"), 5}},
+					[]any{alSym("setq"), alSym("y"), alSym("u")},
+					[]any{alSym("fx*"), alSym("y"), 8},
+				},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h1-result-param"),
+			[]any{
+				[]any{alSym("r"), []any{alSym("result"), alSym("i64"), alSym("str")}},
+				[]any{alSym("n"), alSym("i64")},
+			},
+			alSym("->"),
+			alSym("i64"),
+			alSym("n"),
+		},
+		[]any{
+			alSym("def"),
+			alSym("h1-result-ret"),
+			[]any{
+				[]any{alSym("r"), []any{alSym("result"), alSym("i64"), alSym("str")}},
+				[]any{alSym("n"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("result"), alSym("i64"), alSym("str")},
+			[]any{alSym("ok"), 5},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h2-bad1"),
+			[]any{[]any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("pid"), []any{alSym("or"), alSym("!vec"), alSym("i64")}},
+			[]any{alSym("fx+"), alSym("n"), 0},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h2-bad2"),
+			[]any{[]any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("list"), []any{alSym("or"), alSym("!vec"), alSym("i64")}},
+			[]any{alSym("fx+"), alSym("n"), 0},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h2-bad3"),
+			[]any{[]any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("pid"), []any{alSym("or"), nil, nil}},
+			[]any{alSym("fx+"), alSym("n"), 0},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h2-bad4"),
+			[]any{[]any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("pid"), []any{alSym("or"), alSym("i64")}},
+			[]any{alSym("fx+"), alSym("n"), 0},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h2-bad5"),
+			[]any{[]any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{
+				alSym("pid"),
+				[]any{
+					alSym("or"),
+					[]any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")},
+					alSym("str"),
+				},
+			},
+			[]any{alSym("fx+"), alSym("n"), 0},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h2-bad6"),
+			[]any{[]any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("option"), []any{alSym("or"), alSym("!vec"), alSym("i64")}},
+			[]any{alSym("fx+"), alSym("n"), 0},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h3-bad-let"),
+			[]any{[]any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			alSym("i64"),
+			[]any{
+				alSym("let"),
+				[]any{[]any{[]any{alSym("x"), []any{alSym("or"), alSym("!vec"), alSym("i64")}}, 1}},
+				[]any{alSym("fx+"), alSym("n"), 0},
+			},
+		},
+	}
+	advProgOk := xaoStCheckProg("t9a-adv-regressions-prog", advSrc, advExp, laws)
+	resImpMap := xaoFindImpureDefuns(alTail(xaoParseProgram("(def h1-pure ((r (Result i64 str))) -> (Result i64 str) r)")))
+	advImpOk := (!(alHas(resImpMap, alSym("h1-pure"))))
+	r6 := xaoStReport(
+		"t9a-adversarial-regressions",
+		alAnd(advUnitOk, func() any { return alAnd(advProgOk, func() any { return advImpOk }) }),
+		func() any { if (alTruthy(advUnitOk) && alTruthy(advProgOk) && alTruthy(advImpOk)) { return "CRITICAL-1/2, HIGH-1/2/3, MEDIUM-1/2 regressions all verified" }; return alCat("unit=", alStr(advUnitOk), " prog=", alStr(advProgOk), " imp=", alStr(advImpOk)) }(),
+	)
+	h2Src := alCat("(def (f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 (let (((h (fn (i64) i64 !e)) g)) (fx+ n 0)))\n", "(def (f2 !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 (fx* (let (((h (fn (i64) i64 !e)) g)) n) 8))\n", "(def (f3 !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 (let* (((h (fn (i64) i64 !e)) g)) (fx+ n 0)))\n")
+	h2Exp := []any{
+		[]any{
+			alSym("def"),
+			[]any{alSym("f"), alSym("!e")},
+			[]any{
+				[]any{alSym("g"), []any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")}},
+				[]any{alSym("n"), alSym("i64")},
+			},
+			alSym("->"),
+			alSym("i64"),
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						[]any{alSym("h"), []any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")}},
+						alSym("g"),
+					},
+				},
+				alSym("n"),
+			},
+		},
+		[]any{
+			alSym("def"),
+			[]any{alSym("f2"), alSym("!e")},
+			[]any{
+				[]any{alSym("g"), []any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")}},
+				[]any{alSym("n"), alSym("i64")},
+			},
+			alSym("->"),
+			alSym("i64"),
+			[]any{
+				alSym("fxshl"),
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							[]any{alSym("h"), []any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")}},
+							alSym("g"),
+						},
+					},
+					alSym("n"),
+				},
+				3,
+			},
+		},
+		[]any{
+			alSym("def"),
+			[]any{alSym("f3"), alSym("!e")},
+			[]any{
+				[]any{alSym("g"), []any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")}},
+				[]any{alSym("n"), alSym("i64")},
+			},
+			alSym("->"),
+			alSym("i64"),
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{
+						[]any{alSym("h"), []any{alSym("fn"), []any{alSym("i64")}, alSym("i64"), alSym("!e")}},
+						alSym("g"),
+					},
+				},
+				alSym("n"),
+			},
+		},
+	}
+	h2P := xaoParseProgram(h2Src)
+	h2Ok := alAnd(
+		alHead(h2P),
+		func() any {
+			return func() any {
+				of1, sv1, _cr1 := xaoOptimizeProgramCertEx(alTail(h2P), laws, 4, 250, nil)
+				of2, sv2, cr2 := xaoOptimizeProgramCertEx(alTail(h2P), laws, 4, 250, true)
+				lt := xaoEmitLeanProofText(cr2, laws)
+				return alAnd(
+					alEqual(of1, h2Exp),
+					func() any {
+						return alAnd(
+							alEqual(of2, h2Exp),
+							func() any {
+								return alAnd(
+									(alAt(sv1, 1) == 3),
+									func() any {
+										return alAnd(
+											(alAt(sv2, 1) == 3),
+											func() any {
+												return alAnd(
+													(alAt(sv2, 2) == 3),
+													func() any {
+														return alAnd(
+															xaoStrContainsP(lt, "theorem opt_f_sound"),
+															func() any {
+																return alAnd(
+																	xaoStrContainsP(lt, "theorem opt_f2_sound"),
+																	func() any {
+																		return xaoStrContainsP(lt, "theorem opt_f3_sound")
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			}()
+		},
+	)
+	h1Src := alCat("(def h1-a ((u (or i64 str))) (bind (x) (values u) (fx* x 8)))\n", "(def h1-b ((p (pid i64))) (bind (x) (values p) (fx* x 8)))\n", "(def h1-c ((u (or i64 str))) (mv-let (x) (values u) (fx* x 8)))\n", "(def h1-d ((u (or i64 str)) (n i64)) (bind (x y) (values u n) (list (fx* x 8) (fx* y 8))))\n")
+	h1Exp := []any{
+		[]any{
+			alSym("def"),
+			alSym("h1-a"),
+			[]any{[]any{alSym("u"), []any{alSym("or"), alSym("i64"), alSym("str")}}},
+			[]any{
+				alSym("bind"),
+				[]any{alSym("x")},
+				[]any{alSym("values"), alSym("u")},
+				[]any{alSym("fx*"), alSym("x"), 8},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h1-b"),
+			[]any{[]any{alSym("p"), []any{alSym("pid"), alSym("i64")}}},
+			[]any{
+				alSym("bind"),
+				[]any{alSym("x")},
+				[]any{alSym("values"), alSym("p")},
+				[]any{alSym("fx*"), alSym("x"), 8},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h1-c"),
+			[]any{[]any{alSym("u"), []any{alSym("or"), alSym("i64"), alSym("str")}}},
+			[]any{
+				alSym("mv-let"),
+				[]any{alSym("x")},
+				[]any{alSym("values"), alSym("u")},
+				[]any{alSym("fx*"), alSym("x"), 8},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("h1-d"),
+			[]any{
+				[]any{alSym("u"), []any{alSym("or"), alSym("i64"), alSym("str")}},
+				[]any{alSym("n"), alSym("i64")},
+			},
+			[]any{
+				alSym("bind"),
+				[]any{alSym("x"), alSym("y")},
+				[]any{alSym("values"), alSym("u"), alSym("n")},
+				[]any{alSym("list"), []any{alSym("fx*"), alSym("x"), 8}, []any{alSym("fxshl"), alSym("y"), 3}},
+			},
+		},
+	}
+	h1Ok := xaoStCheckProg("t9a-r2-h1-bind-mv-prog", h1Src, h1Exp, laws)
+	m1Src := alCat("(def ok-p ((x i64)) -> bool t)\n", "(def m1-f ((p pid) (n i64)) -> (pid (or (ok-p n) (= n 0))) (progn (fx+ n 0) p))\n", "(def m1-g ((p pid) (n i64)) -> (pid (or (ok-p n) (ok-p 1))) (progn (fx+ n 0) p))\n", "(def m1-g2 ((p pid) (n i64)) -> (pid (or (ok-p n) (ok-p n))) (progn (fx+ n 0) p))\n", "(def m1-h ((p pid)) -> (pid (or t)) p)\n")
+	m1Exp := []any{
+		[]any{
+			alSym("def"),
+			alSym("ok-p"),
+			[]any{[]any{alSym("x"), alSym("i64")}},
+			alSym("->"),
+			alSym("bool"),
+			true,
+		},
+		[]any{
+			alSym("def"),
+			alSym("m1-f"),
+			[]any{[]any{alSym("p"), alSym("pid")}, []any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{
+				alSym("pid"),
+				[]any{alSym("or"), []any{alSym("ok-p"), alSym("n")}, []any{alSym("="), alSym("n"), 0}},
+			},
+			[]any{alSym("progn"), alSym("n"), alSym("p")},
+		},
+		[]any{
+			alSym("def"),
+			alSym("m1-g"),
+			[]any{[]any{alSym("p"), alSym("pid")}, []any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{
+				alSym("pid"),
+				[]any{alSym("or"), []any{alSym("ok-p"), alSym("n")}, []any{alSym("ok-p"), 1}},
+			},
+			[]any{alSym("progn"), alSym("n"), alSym("p")},
+		},
+		[]any{
+			alSym("def"),
+			alSym("m1-g2"),
+			[]any{[]any{alSym("p"), alSym("pid")}, []any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{
+				alSym("pid"),
+				[]any{alSym("or"), []any{alSym("ok-p"), alSym("n")}, []any{alSym("ok-p"), alSym("n")}},
+			},
+			[]any{alSym("progn"), alSym("n"), alSym("p")},
+		},
+		[]any{
+			alSym("def"),
+			alSym("m1-h"),
+			[]any{[]any{alSym("p"), alSym("pid")}},
+			alSym("->"),
+			[]any{alSym("pid"), []any{alSym("or"), true}},
+			alSym("p"),
+		},
+	}
+	m1Ok := xaoStCheckProg("t9a-r2-m1-or-pred-prog", m1Src, m1Exp, laws)
+	m3Ok := alAnd(
+		xaoStCheckProg(
+			"t9a-r2-m3a-alias-uniq-reject",
+			"(type UV (!vec i64))\n(def f ((n i64) (x (or i64 UV)) (p (pid UV))) -> i64 (fx+ n 0))\n",
+			[]any{
+				[]any{alSym("type"), alSym("uv"), []any{alSym("!vec"), alSym("i64")}},
+				[]any{
+					alSym("def"),
+					alSym("f"),
+					[]any{
+						[]any{alSym("n"), alSym("i64")},
+						[]any{alSym("x"), []any{alSym("or"), alSym("i64"), alSym("uv")}},
+						[]any{alSym("p"), []any{alSym("pid"), alSym("uv")}},
+					},
+					alSym("->"),
+					alSym("i64"),
+					[]any{alSym("fx+"), alSym("n"), 0},
+				},
+			},
+			laws,
+		),
+		func() any {
+			return alAnd(
+				xaoStCheckProg(
+					"t9a-r2-m3b-alias-rest-list",
+					"(type StrList (list str))\n(def f ((n i64) &rest (xs StrList)) -> i64 !io (fx+ n 0))\n",
+					[]any{
+						[]any{alSym("type"), alSym("strlist"), []any{alSym("list"), alSym("str")}},
+						[]any{
+							alSym("def"),
+							alSym("f"),
+							[]any{[]any{alSym("n"), alSym("i64")}, alSym("&rest"), []any{alSym("xs"), alSym("strlist")}},
+							alSym("->"),
+							alSym("i64"),
+							alSym("!io"),
+							alSym("n"),
+						},
+					},
+					laws,
+				),
+				func() any {
+					return alAnd(
+						xaoStCheckProg(
+							"t9a-r2-m3c-reserved-pid-alias",
+							"(type (pid a) (list a))\n(def f ((n i64) (p (pid i64))) -> i64 (fx+ n 0))\n",
+							[]any{
+								[]any{alSym("type"), []any{alSym("pid"), alSym("a")}, []any{alSym("list"), alSym("a")}},
+								[]any{
+									alSym("def"),
+									alSym("f"),
+									[]any{[]any{alSym("n"), alSym("i64")}, []any{alSym("p"), []any{alSym("pid"), alSym("i64")}}},
+									alSym("->"),
+									alSym("i64"),
+									[]any{alSym("fx+"), alSym("n"), 0},
+								},
+							},
+							laws,
+						),
+						func() any {
+							return alAnd(
+								xaoStCheckProg(
+									"t9a-r2-m3d-bad-alias-nil-nil",
+									"(type U (or nil nil))\n(def f ((n i64)) -> i64 (fx+ n 0))\n",
+									[]any{
+										[]any{alSym("type"), alSym("u"), []any{alSym("or"), nil, nil}},
+										[]any{
+											alSym("def"),
+											alSym("f"),
+											[]any{[]any{alSym("n"), alSym("i64")}},
+											alSym("->"),
+											alSym("i64"),
+											[]any{alSym("fx+"), alSym("n"), 0},
+										},
+									},
+									laws,
+								),
+								func() any {
+									return alAnd(
+										xaoStCheckProg(
+											"t9a-r2-m3e-bad-alias-arity",
+											"(type U (or i64))\n(def f ((n i64)) -> i64 (fx+ n 0))\n",
+											[]any{
+												[]any{alSym("type"), alSym("u"), []any{alSym("or"), alSym("i64")}},
+												[]any{
+													alSym("def"),
+													alSym("f"),
+													[]any{[]any{alSym("n"), alSym("i64")}},
+													alSym("->"),
+													alSym("i64"),
+													[]any{alSym("fx+"), alSym("n"), 0},
+												},
+											},
+											laws,
+										),
+										func() any {
+											return xaoStCheckProg(
+												"t9a-r2-m3f-cyclic-alias",
+												"(type A B)\n(type B A)\n(def f ((n i64) (x A)) -> i64 (fx+ n 0))\n",
+												[]any{
+													[]any{alSym("type"), alSym("a"), alSym("b")},
+													[]any{alSym("type"), alSym("b"), alSym("a")},
+													[]any{
+														alSym("def"),
+														alSym("f"),
+														[]any{[]any{alSym("n"), alSym("i64")}, []any{alSym("x"), alSym("a")}},
+														alSym("->"),
+														alSym("i64"),
+														[]any{alSym("fx+"), alSym("n"), 0},
+													},
+												},
+												laws,
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	m4L1Ok := alAnd(
+		(xaoTypeExprPWith(
+			[]any{alSym("or"), alSym("i64"), []any{alSym("values"), alSym("i64"), alSym("str")}},
+			nil,
+			true,
+		) == nil),
+		func() any {
+			return alAnd(
+				(xaoTypeExprPWith(
+					[]any{alSym("pid"), []any{alSym("values"), alSym("i64"), alSym("str")}},
+					nil,
+					true,
+				) == nil),
+				func() any {
+					return alAnd(
+						(xaoTypeExprPWith([]any{alSym("or"), alSym("i64"), alSym("nil")}, nil, true) == nil),
+						func() any {
+							return alAnd(
+								xaoStCheckProg(
+									"t9a-r2-m4-nested-values-reject",
+									"(def f ((n i64) (x (or i64 (values i64 str))) (p (pid (values i64 str)))) -> i64 (fx+ n 0))\n",
+									[]any{
+										[]any{
+											alSym("def"),
+											alSym("f"),
+											[]any{
+												[]any{alSym("n"), alSym("i64")},
+												[]any{
+													alSym("x"),
+													[]any{alSym("or"), alSym("i64"), []any{alSym("values"), alSym("i64"), alSym("str")}},
+												},
+												[]any{alSym("p"), []any{alSym("pid"), []any{alSym("values"), alSym("i64"), alSym("str")}}},
+											},
+											alSym("->"),
+											alSym("i64"),
+											[]any{alSym("fx+"), alSym("n"), 0},
+										},
+									},
+									laws,
+								),
+								func() any {
+									return xaoStCheckProg(
+										"t9a-r2-l1-escaped-nil-reject",
+										"(def f ((n i64) (x (or i64 |nil|))) -> i64 (fx+ n 0))\n",
+										[]any{
+											[]any{
+												alSym("def"),
+												alSym("f"),
+												[]any{
+													[]any{alSym("n"), alSym("i64")},
+													[]any{alSym("x"), []any{alSym("or"), alSym("i64"), alSym("nil")}},
+												},
+												alSym("->"),
+												alSym("i64"),
+												[]any{alSym("fx+"), alSym("n"), 0},
+											},
+										},
+										laws,
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	r7 := xaoStReport(
+		"t9a-round2-cross-tool-regressions",
+		alAnd(
+			h2Ok,
+			func() any {
+				return alAnd(
+					h1Ok,
+					func() any {
+						return alAnd(m1Ok, func() any { return alAnd(m3Ok, func() any { return m4L1Ok }) })
+					},
+				)
+			},
+		),
+		func() any { if (alTruthy(h2Ok) && alTruthy(h1Ok) && alTruthy(m1Ok) && alTruthy(m3Ok) && alTruthy(m4L1Ok)) { return "HIGH-2, HIGH-1, MEDIUM-1, MEDIUM-3, MEDIUM-4, LOW-1 all verified" }; return alCat("h2=", alStr(h2Ok), " h1=", alStr(h1Ok), " m1=", alStr(m1Ok), " m3=", alStr(m3Ok), " m4l1=", alStr(m4L1Ok)) }(),
+	)
+	return alAnd(
+		r1,
+		func() any {
+			return alAnd(
+				r2,
+				func() any {
+					return alAnd(
+						r3,
+						func() any {
+							return alAnd(
+								r4,
+								func() any {
+									return alAnd(r5, func() any { return alAnd(r6, func() any { return r7 }) })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 // !caps: (!io !fs !exec !try)
 func xaoRunSelfTestIn(tmpDir any) any {
@@ -20184,6 +23402,7 @@ func xaoRunSelfTestIn(tmpDir any) any {
 		xaoStTestOptE2e(laws, tmpDir),
 		xaoStTestOptE2eLean(laws, tmpDir),
 		xaoStTestW8Fixes(laws, tmpDir),
+		xaoStTestT9a(laws, tmpDir),
 		func() any {
 			badVer := xaoVerifyOneStepCtx(
 				[]any{alSym("->>"), 5, []any{alSym("-"), alSym("x"), 0}},

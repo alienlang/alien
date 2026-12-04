@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1056 fns, 0 structs | 143 effectful]
+// [Alien pure view (ts) | 1082 fns, 0 structs | 143 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -296,24 +296,25 @@ export function xaeToFix61(n: unknown): unknown {
  * Interpreted closures and builtins are represented as native 0-arg pure closures
  * returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
  * all behave with 100% exact parity without tag collisions or escaping effects.
- * Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type.
+ * Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic.
  */
-export function xaeCloFlags(reqs: unknown, ens: unknown, decs: unknown, ptypes: unknown, rt: unknown): bigint {
+export function xaeCloFlags(reqs: unknown, ens: unknown, decs: unknown, ptypes: unknown, rt: unknown, restIdx: bigint): bigint {
   const f0 = (((!(reqs === null)) || (!(ens === null)) || (!(decs === null))) ? 1n : 0n);
   const f1 = ((!(ptypes === null)) ? (f0 | 2n) : f0);
   const hasRt = (
     al_bool((!(rt === null))) &&
     (al_equal(rt, "any") || (al_equal(rt, "bool") || al_bool((!al_truthy(xaePtTrivialP(rt))))))
   );
-  if (al_truthy(hasRt)) {
-    return (f1 | 4n);
+  const f2 = (al_truthy(hasRt) ? (f1 | 4n) : f1);
+  if ((restIdx >= 0n)) {
+    return (f2 | 16n);
   } else {
-    return f1;
+    return f2;
   }
 }
 
-/** Builds an interpreted closure carrying contracts plus parameter/return runtime type guards in a uniform 12-slot vector. */
-export function xaeMakeCloT(params: unknown, body: unknown, lenv: XaeLenv, genv: readonly unknown[], name: unknown, reqs: unknown, ens: unknown, decs: unknown, ptypes: unknown, rt: unknown): XaeCallable {
+/** Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector. */
+export function xaeMakeCloTr(params: unknown, body: unknown, lenv: XaeLenv, genv: readonly unknown[], name: unknown, reqs: unknown, ens: unknown, decs: unknown, ptypes: unknown, rt: unknown, restIdx: bigint): XaeCallable {
   const desc = [
     sym("xae-clo"),
     params,
@@ -326,19 +327,25 @@ export function xaeMakeCloT(params: unknown, body: unknown, lenv: XaeLenv, genv:
     decs,
     ptypes,
     rt,
-    xaeCloFlags(reqs, ens, decs, ptypes, rt)
+    xaeCloFlags(reqs, ens, decs, ptypes, rt, restIdx),
+    restIdx
   ];
   return (() => {
     return desc;
   });
 }
 
+/** Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards. */
+export function xaeMakeCloT(params: unknown, body: unknown, lenv: XaeLenv, genv: readonly unknown[], name: unknown, reqs: unknown, ens: unknown, decs: unknown, ptypes: unknown, rt: unknown): XaeCallable {
+  return xaeMakeCloTr(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, -1n);
+}
+
 /**
  * Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
  * code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
  */
-export function xaeMakeLamClo(params: unknown, body: unknown, lenv: XaeLenv, genv: readonly unknown[], ptypes: unknown, rt: unknown): XaeCallable {
-  const f0 = xaeCloFlags(null, null, null, ptypes, rt);
+export function xaeMakeLamClo(params: unknown, body: unknown, lenv: XaeLenv, genv: readonly unknown[], ptypes: unknown, rt: unknown, restIdx: bigint): XaeCallable {
+  const f0 = xaeCloFlags(null, null, null, ptypes, rt, restIdx);
   const desc = [
     sym("xae-clo"),
     params,
@@ -351,7 +358,8 @@ export function xaeMakeLamClo(params: unknown, body: unknown, lenv: XaeLenv, gen
     null,
     ptypes,
     rt,
-    ((ptypes === null) ? f0 : (f0 | 8n))
+    ((ptypes === null) ? f0 : (f0 | 8n)),
+    restIdx
   ];
   return (() => {
     return desc;
@@ -2247,7 +2255,8 @@ export function xaeSnapClo(desc: readonly unknown[], sub: XaeLenv): readonly unk
     al_at(desc, 7n),
     al_vec_get_or(desc, 9n, null),
     rtWire,
-    isLam
+    isLam,
+    al_vec_get_or(desc, 12n, -1n)
   ];
 }
 
@@ -2383,10 +2392,11 @@ export function xaeRestoreVal(sval: readonly unknown[], genv: readonly unknown[]
         : rtWire
     );
     const isLam = al_vec_get_or(sval, 9n, null);
+    const restIdx = al_vec_get_or(sval, 10n, -1n);
     if (al_truthy(isLam)) {
-      return xaeMakeLamClo(al_at(sval, 1n), al_at(sval, 2n), rlenv, genv, ptypes, rt);
+      return xaeMakeLamClo(al_at(sval, 1n), al_at(sval, 2n), rlenv, genv, ptypes, rt, restIdx);
     } else {
-      return xaeMakeCloT(al_at(sval, 1n), al_at(sval, 2n), rlenv, genv, al_at(sval, 4n), reqs, ens, null, ptypes, rt);
+      return xaeMakeCloTr(al_at(sval, 1n), al_at(sval, 2n), rlenv, genv, al_at(sval, 4n), reqs, ens, null, ptypes, rt, restIdx);
     }
   }
 }
@@ -2873,7 +2883,34 @@ export function xaeBindParams(params: XaeSymList, args: readonly unknown[], lenv
   return xaeBindParamsLoop(params, args, lenv, fnName, 0n);
 }
 
-/** Identifies variadic builtins (+, *, list, vec, append, string-append, cat) exempt from the 1030-arg apply cap. */
+/**
+ * Splits call arguments at fixed-param count k, packing any trailing arguments into one final list
+ * and raising a minimum-arity error when fewer than k arguments are supplied.
+ */
+export function xaePackRestArgsLoop(args: readonly unknown[], k: bigint, i: bigint, acc: readonly unknown[], fnName: unknown): readonly unknown[] {
+  if ((i >= k)) {
+    return xaeRevAppend(acc, [args]);
+  } else if ((args === null)) {
+    return xaeRaiseArityMin(fnName, k, i);
+  } else {
+    return xaePackRestArgsLoop(tail(args), k, al_wrap((i + 1n)), cons(head(args), acc), fnName);
+  }
+}
+
+/** Packs trailing arguments of a variadic &rest call into the final positional slot after k fixed args. */
+export function xaePackRestArgs(args: readonly unknown[], k: bigint, fnName: unknown): readonly unknown[] {
+  if ((k === 0n)) {
+    return [args];
+  } else {
+    return xaePackRestArgsLoop(args, k, 0n, null, fnName);
+  }
+}
+
+/**
+ * Identifies apply targets exempt from the 1030-argument cap: the variadic builtins (+, *, list, vec,
+ * append, string-append, cat) and any &rest callee, whose arguments collapse into the single packed rest
+ * slot before the call, exactly as the compiled front end packs them.
+ */
 export function xaeLargeApplyBuiltinP(fn: unknown): boolean {
   if (((!al_truthy(functionp(fn))) || al_truthy(xaeFuturep(fn)))) {
     return null;
@@ -2894,6 +2931,8 @@ export function xaeLargeApplyBuiltinP(fn: unknown): boolean {
           )
         )
       );
+    } else if (al_eq(al_at(desc, 0n), sym("xae-clo"))) {
+      return al_bool((al_vec_get_or(desc, 12n, -1n) >= 0n));
     } else {
       return null;
     }
@@ -3221,12 +3260,13 @@ function xaeApplyTailD(fn: unknown, argVals: unknown, genv: unknown, d: bigint):
         );
         const chkCtr = xaeGenvCtr(useGenv);
         const hasRt = al_bool((!((flags & 4n) === 0n)));
-        const callLenv = xaeBindParamsFast(params, argVals, clenv, cname);
+        const effArgs = (((flags & 16n) === 0n) ? argVals : xaePackRestArgs(argVals, al_at(desc, 12n), cname));
+        const callLenv = xaeBindParamsFast(params, effArgs, clenv, cname);
         if ((!((flags & 2n) === 0n))) {
           if (((flags & 8n) === 0n)) {
-            xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname);
+            xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname);
           } else {
-            xaeCheckLamPtypes(params, ptypes, argVals, xaeGenvStructs(useGenv));
+            xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv));
           }
         }
         if ((((chkCtr === null) || ((flags & 1n) === 0n)) && al_truthy(sameEnv))) {
@@ -4268,6 +4308,18 @@ export function xaeValidateTypeExprBangsIn(texpr: unknown, allowBang: unknown, a
         } else {
           return xaeValidateTypeExprList(args, null);
         }
+      } else if (al_equal(s, "pid")) {
+        if ((!(n === 1n))) {
+          return xaeRaise("Type error: pid expects 1 type argument");
+        } else {
+          return xaeValidateTypeExprList(args, null);
+        }
+      } else if (al_equal(s, "or")) {
+        if ((n < 2n)) {
+          return xaeRaise("Type error: or expects at least 2 type arguments");
+        } else {
+          return xaeValidateUnionMembersShape(args);
+        }
       } else if (al_equal(s, "values")) {
         if ((!al_truthy(allowVal))) {
           return xaeRaise(("Type error: (values ...) is only allowed as a return type, got " + xaeFormatSexp(texpr)));
@@ -4320,7 +4372,7 @@ export function xaeValidateTypeExprBangs(texpr: unknown): unknown {
   return xaeValidateTypeExprBangsIn(texpr, true, null);
 }
 
-/** Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future). */
+/** Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future, pid, or). */
 export function xaeBuiltinTypeCtorP(s: unknown): unknown {
   return (
     al_equal(s, "vec") ||
@@ -4338,7 +4390,13 @@ export function xaeBuiltinTypeCtorP(s: unknown): unknown {
                 al_equal(s, "fn") ||
                 (
                   al_equal(s, "function") ||
-                  (al_equal(s, "struct") || (al_equal(s, "?") || (al_equal(s, "tuple") || al_equal(s, "future"))))
+                  (
+                    al_equal(s, "struct") ||
+                    (
+                      al_equal(s, "?") ||
+                      (al_equal(s, "tuple") || (al_equal(s, "future") || (al_equal(s, "pid") || al_equal(s, "or"))))
+                    )
+                  )
                 )
               )
             )
@@ -4614,6 +4672,41 @@ export function xaeAliasCheckAll(names: XaeStrList, done: XaeStrSet, smap: XaeSy
   }
 }
 
+/**
+ * Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
+ * type argument (so a !unique member is rejected like any other nested uniqueness annotation).
+ */
+export function xaeValidateUnionMembers(xs: unknown, smap: unknown, tpset: unknown, effset: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if (pairp(xs)) {
+    if ((head(xs) === null)) {
+      true;
+    } else {
+      xaeValidateTypeExpr(head(xs), smap, tpset, effset, true, null);
+    }
+    return xaeValidateUnionMembers(tail(xs), smap, tpset, effset);
+  } else {
+    return xaeRaise("Type error: malformed type argument list");
+  }
+}
+
+/** Shape-only closed-union member check for the !-annotation pass, keeping the nullable `nil` member legal. */
+export function xaeValidateUnionMembersShape(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if (pairp(xs)) {
+    if ((head(xs) === null)) {
+      true;
+    } else {
+      xaeValidateTypeExprBangsIn(head(xs), null, null);
+    }
+    return xaeValidateUnionMembersShape(tail(xs));
+  } else {
+    return xaeRaise("Type error: malformed type argument list");
+  }
+}
+
 /** Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters (forbidding nested (values ...)). */
 export function xaeValidateTypeList(xs: unknown, smap: unknown, tpset: unknown, effset: unknown, intarg: unknown): unknown {
   if ((xs === null)) {
@@ -4703,6 +4796,18 @@ export function xaeValidateTypeExpr(texpr: unknown, smap: unknown, tpset: unknow
           return xaeRaise(("Type error: " + s + " expects 2 type arguments"));
         } else {
           return xaeValidateTypeList(args, smap, tpset, effset, true);
+        }
+      } else if (al_equal(s, "pid")) {
+        if ((!(n === 1n))) {
+          return xaeRaise("Type error: pid expects 1 type argument");
+        } else {
+          return xaeValidateTypeExpr(head(args), smap, tpset, effset, true, null);
+        }
+      } else if (al_equal(s, "or")) {
+        if ((n < 2n)) {
+          return xaeRaise("Type error: or expects at least 2 type arguments");
+        } else {
+          return xaeValidateUnionMembers(args, smap, tpset, effset);
         }
       } else if (al_equal(s, "values")) {
         if ((!al_truthy(allowVal))) {
@@ -5260,6 +5365,10 @@ export function xaeTypeExprP(expr: unknown, smap: unknown, tpset: unknown): unkn
       return ((n === 1n) ? xaeTypeExprP(head(args), smap, tpset) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
       return ((n === 2n) ? xaeTypeExprListP(args, smap, tpset) : null);
+    } else if (al_equal(s, "pid")) {
+      return ((n === 1n) ? xaeTypeExprP(head(args), smap, tpset) : null);
+    } else if (al_equal(s, "or")) {
+      return ((n >= 2n) ? xaeTypeExprListP(args, smap, tpset) : null);
     } else if ((al_equal(s, "values") || al_equal(s, "tuple"))) {
       return ((n >= 1n) ? xaeTypeExprListP(args, smap, tpset) : null);
     } else if (al_equal(s, "struct")) {
@@ -5422,6 +5531,26 @@ export function xaeRetPredHeadP(p0: unknown): unknown {
   );
 }
 
+/**
+ * True for a well-formed closed-union type expression, so a `-> (list (or i64 str))` annotation is never mistaken
+ * for a `(T pred)` return refinement just because `or` also heads refinement predicates.
+ */
+export function xaeOrTypeExprP(p0: unknown, smap: unknown, tpset: unknown): boolean {
+  return (
+    pairp(p0)
+      ? (
+        symbolp(head(p0))
+          ? (
+            (!(head(p0) === null))
+              ? (al_equal(stringDowncase(String(head(p0))), "or") ? xaeTypeExprP(p0, smap, tpset) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations. */
 export function xaeSplitRetRefinement(rawret: unknown, smap: unknown, tpset: unknown): unknown {
   if ((pairp(rawret) && (xaeProperListLenLoop(rawret, 0n) === 2n))) {
@@ -5478,7 +5607,8 @@ export function xaeSplitRetRefinement(rawret: unknown, smap: unknown, tpset: unk
         al_equal(ts, "!map") ||
         al_equal(ts, "pair") ||
         al_equal(ts, "future"))) {
-        if ((al_truthy(hasRes) || al_truthy(xaeRetPredHeadP(p0)))) {
+        if ((al_truthy(hasRes) ||
+          (al_truthy(xaeRetPredHeadP(p0)) && (!(al_truthy(xaeOrTypeExprP(p0, smap, tpset))))))) {
           return cons(t0, p0);
         } else {
           return cons(rawret, null);
@@ -5623,6 +5753,78 @@ export function xaeSplitContractsLoop(forms: unknown, reqsRev: unknown, ensRev: 
   }
 }
 
+/** Recognizes the &rest marker that introduces a function's rest parameter in a def/def-/lambda parameter list. */
+export function xaeRestMarkerP(x: unknown): boolean {
+  return (symbolp(x) && (al_bool((!(x === null))) && al_equal(stringDowncase(String(x)), "&rest")));
+}
+
+/** Checks whether an alias-expanded type expression is a list type, the only annotation a typed &rest binder accepts. */
+export function xaeListTypeP(texpr: unknown): boolean {
+  if (symbolp(texpr)) {
+    return (al_bool((!(texpr === null))) && al_equal(stringDowncase(String(texpr)), "list"));
+  } else if ((pairp(texpr) && symbolp(head(texpr)) && (!(head(texpr) === null)))) {
+    return (
+      al_equal(stringDowncase(String(head(texpr))), "list") &&
+      (pairp(tail(texpr)) && al_bool((tail(tail(texpr)) === null)))
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Validates a typed &rest binder's annotation: !unique is rejected outright and the expanded type must stay a list type,
+ * so the collected rest arguments always keep their (list T) representation.
+ */
+export function xaeValidateRestType(texpr: unknown, nm: unknown, who: string, smap: unknown, tpset: unknown, effset: unknown): unknown {
+  if (al_truthy(xaeTypeHasTopBangP(texpr))) {
+    return xaeRaise(("Type error: &rest parameter " + String(nm) + " in " + who + " cannot be a !unique type"));
+  } else {
+    const et = xaeValidateAndExpandType(texpr, smap, tpset, effset);
+    if (al_truthy(xaeListTypeP(et))) {
+      return et;
+    } else {
+      return xaeRaise(("Type error: &rest parameter " + String(nm) + " in " + who + " expects a list type"));
+    }
+  }
+}
+
+/**
+ * Extracts the single binder that must close a parameter list after &rest, validating a typed
+ * (xs (list T)) annotation plus, where the caller admits inline refinements as AOT does, a trailing
+ * (xs (list T) pred) predicate; returns the binder name and that predicate (nil when unrefined).
+ */
+export function xaeParseRestBinder(xs: unknown, who: string, smap: unknown, tpset: unknown, effset: unknown, allowPred: unknown): unknown {
+  if (((!pairp(xs)) || (!(tail(xs) === null)))) {
+    return xaeRaise(("Invalid &rest parameter in " + who + ": &rest expects exactly one trailing parameter"));
+  } else {
+    const p = head(xs);
+    if ((symbolp(p) && (!(p === null)) && (!al_truthy(xaeRestMarkerP(p))))) {
+      return [p, null];
+    } else if ((pairp(p) &&
+      symbolp(head(p)) &&
+      (!(head(p) === null)) &&
+      pairp(tail(p)) &&
+      (tail(tail(p)) === null) &&
+      (!al_truthy(xaeRestMarkerP(head(p)))))) {
+      xaeValidateRestType(head(tail(p)), head(p), who, smap, tpset, effset);
+      return [head(p), null];
+    } else if ((al_truthy(allowPred) &&
+      pairp(p) &&
+      symbolp(head(p)) &&
+      (!(head(p) === null)) &&
+      pairp(tail(p)) &&
+      pairp(tail(tail(p))) &&
+      (tail(tail(tail(p))) === null) &&
+      (!al_truthy(xaeRestMarkerP(head(p)))))) {
+      xaeValidateRestType(head(tail(p)), head(p), who, smap, tpset, effset);
+      return [head(p), nth(2n, p)];
+    } else {
+      return xaeRaise(("Invalid &rest parameter in " + who + ": expects symbol or (name (list T))" + (al_truthy(allowPred) ? " or (name (list T) pred)" : "")));
+    }
+  }
+}
+
 /** Strips type annotations from parameter or field declarations while validating and expanding types in scope. */
 export function xaeStripParamTypesLoop(xs: unknown, who: string, smap: XaeSymMap, tpset: XaeStrSet, acc: XaeSymList): XaeSymList {
   if ((xs === null)) {
@@ -5649,25 +5851,28 @@ export function xaeStripParamTypes(xs: unknown, who: string, smap: XaeSymMap, tp
 
 /**
  * Parses def parameters of shape x, (x T), or refined (x T pred), validating types/effects and collecting inline requires;
- * any other entry raises the compiler's xa-parse-typed-params-tp diagnostic (a dotted entry, its frontend-scan one).
+ * returns #(params reqs rest-idx) where rest-idx is the 0-based fixed-param count or -1 when non-variadic.
  */
-export function xaeParseParamsWithReqsLoop(xs: unknown, who: unknown, smap: unknown, tpset: unknown, effset: unknown, pacc: unknown, racc: unknown): unknown {
+export function xaeParseParamsWithReqsLoop(xs: unknown, who: unknown, smap: unknown, tpset: unknown, effset: unknown, pacc: unknown, racc: unknown, idx: bigint): unknown {
   if ((xs === null)) {
-    return cons(reverse(pacc), reverse(racc));
+    return [reverse(pacc), reverse(racc), -1n];
   } else if (pairp(xs)) {
     const p = head(xs);
-    if (symbolp(p)) {
-      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, effset, cons(p, pacc), racc);
+    if (al_truthy(xaeRestMarkerP(p))) {
+      const [rnm, rpred] = xaeParseRestBinder(tail(xs), who, smap, tpset, effset, true);
+      return [reverse(cons(rnm, pacc)), reverse(((rpred === null) ? racc : cons(rpred, racc))), idx];
+    } else if (symbolp(p)) {
+      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, effset, cons(p, pacc), racc, al_wrap((idx + 1n)));
     } else if ((pairp(p) && symbolp(head(p)) && pairp(tail(p)) && (tail(tail(p)) === null))) {
       xaeChkNotValuesType(xaeValidateAndExpandType(head(tail(p)), smap, tpset, effset));
-      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), racc);
+      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), racc, al_wrap((idx + 1n)));
     } else if ((pairp(p) &&
       symbolp(head(p)) &&
       pairp(tail(p)) &&
       pairp(tail(tail(p))) &&
       (tail(tail(tail(p))) === null))) {
       xaeChkNotValuesType(xaeValidateAndExpandType(head(tail(p)), smap, tpset, effset));
-      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), cons(nth(2n, p), racc));
+      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), cons(nth(2n, p), racc), al_wrap((idx + 1n)));
     } else if ((pairp(p) && (!al_truthy(xaeProperListP(p))))) {
       return xaeRaise("Malformed expression: improper argument list");
     } else {
@@ -5678,18 +5883,30 @@ export function xaeParseParamsWithReqsLoop(xs: unknown, who: unknown, smap: unkn
   }
 }
 
-/** Parses lambda/bind/mv-let binders (bare non-nil symbol or (var Type)), rejecting duplicates, malformed entries, and ! unique types. */
-export function xaeParseLambdaBindParamsLoop(xs: unknown, who: unknown, smap: unknown, tpset: unknown, effset: unknown, seen: unknown, acc: unknown): unknown {
+/**
+ * Parses lambda/bind/mv-let binders (bare non-nil symbol or (var Type)), rejecting duplicates, malformed entries, and ! unique types;
+ * returns (params . rest-idx) where rest-idx is the fixed-param count before &rest or -1 when non-variadic.
+ */
+export function xaeParseLambdaBindParamsLoop(xs: unknown, who: unknown, smap: unknown, tpset: unknown, effset: unknown, seen: unknown, acc: unknown, idx: bigint): unknown {
   if ((xs === null)) {
-    return reverse(acc);
+    return cons(reverse(acc), -1n);
   } else if (pairp(xs)) {
     const p = head(xs);
-    if ((symbolp(p) && (!(p === null)))) {
+    if ((al_truthy(xaeRestMarkerP(p)) && al_equal(who, "lambda"))) {
+      const [rnm, _rpred] = xaeParseRestBinder(tail(xs), who, smap, tpset, effset, null);
+      const nm = rnm;
+      const key = stringDowncase(String(nm));
+      if (seen.has(key)) {
+        return xaeRaise(("Duplicate parameter " + String(nm) + " in " + who));
+      } else {
+        return cons(reverse(cons(nm, acc)), idx);
+      }
+    } else if ((symbolp(p) && (!(p === null)))) {
       const key = stringDowncase(String(p));
       if (seen.has(key)) {
         return xaeRaise(("Duplicate " + (al_equal(who, "lambda") ? "parameter " : "variable ") + String(p) + " in " + who));
       } else {
-        return xaeParseLambdaBindParamsLoop(tail(xs), who, smap, tpset, effset, mapPut(seen, key, true), cons(p, acc));
+        return xaeParseLambdaBindParamsLoop(tail(xs), who, smap, tpset, effset, mapPut(seen, key, true), cons(p, acc), al_wrap((idx + 1n)));
       }
     } else if ((pairp(p) &&
       symbolp(head(p)) &&
@@ -5702,7 +5919,7 @@ export function xaeParseLambdaBindParamsLoop(xs: unknown, who: unknown, smap: un
         return xaeRaise(("Duplicate " + (al_equal(who, "lambda") ? "parameter " : "variable ") + String(nm) + " in " + who));
       } else {
         xaeChkNotValuesType(xaeValidateTypeNobang(head(tail(p)), smap, tpset, effset));
-        return xaeParseLambdaBindParamsLoop(tail(xs), who, smap, tpset, effset, mapPut(seen, key, true), cons(nm, acc));
+        return xaeParseLambdaBindParamsLoop(tail(xs), who, smap, tpset, effset, mapPut(seen, key, true), cons(nm, acc), al_wrap((idx + 1n)));
       }
     } else {
       return xaeRaise((who + " expects symbol or (name type), got " + xaeFormatSexp(p)));
@@ -5712,14 +5929,19 @@ export function xaeParseLambdaBindParamsLoop(xs: unknown, who: unknown, smap: un
   }
 }
 
-/** Extracts validated bare binder symbol names from a lambda, bind, or mv-let parameter list. */
-export function xaeParseLambdaBindParams(xs: unknown, who: unknown, smap: unknown, tpset: unknown, effset: unknown): unknown {
-  return xaeParseLambdaBindParamsLoop(xs, who, smap, tpset, effset, new Map(), null);
+/** Extracts validated bare binder symbol names plus the &rest fixed-param count (-1 when non-variadic) from a lambda param list. */
+export function xaeParseLambdaParamsRest(xs: unknown, who: unknown, smap: unknown, tpset: unknown, effset: unknown): unknown {
+  return xaeParseLambdaBindParamsLoop(xs, who, smap, tpset, effset, new Map(), null, 0n);
 }
 
-/** Extracts parameter names and any inline refinement predicates from a function parameter list. */
+/** Extracts validated bare binder symbol names from a lambda, bind, or mv-let parameter list. */
+export function xaeParseLambdaBindParams(xs: unknown, who: unknown, smap: unknown, tpset: unknown, effset: unknown): unknown {
+  return head(xaeParseLambdaParamsRest(xs, who, smap, tpset, effset));
+}
+
+/** Extracts parameter names, inline refinement predicates, and &rest fixed-param count from a function parameter list. */
 export function xaeParseParamsWithReqs(xs: unknown, who: unknown, smap: unknown, tpset: unknown, effset: unknown): unknown {
-  return xaeParseParamsWithReqsLoop(xs, who, smap, tpset, effset, null, null);
+  return xaeParseParamsWithReqsLoop(xs, who, smap, tpset, effset, null, null, 0n);
 }
 
 /**
@@ -5780,6 +6002,105 @@ export function xaeStrPfxP(s: unknown, pfx: string): boolean {
   );
 }
 
+/** Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding. */
+export function xaeOptInnerPt(pt: string): unknown {
+  const inS = al_sub(pt, 4n, al_len(pt));
+  if (al_equal(inS, "i64")) {
+    return 1n;
+  } else if (((al_len(inS) > 7n) && al_equal(al_sub(inS, 0n, 7n), "struct:"))) {
+    return xaeStructPt(al_sub(inS, 7n, al_len(inS)));
+  } else {
+    return inS;
+  }
+}
+
+/** Recognizes a closed-union (or m ...) runtime descriptor, distinct from (name . __dtype:name) struct pairs. */
+export function xaeOrPtP(pt: unknown): boolean {
+  return (pairp(pt) && (al_eq(head(pt), sym("or")) && pairp(tail(pt))));
+}
+
+/** Recognizes a nullable closed-union (opt or m ...) runtime descriptor. */
+export function xaeOptPtP(pt: unknown): boolean {
+  return (pairp(pt) && (al_eq(head(pt), sym("opt")) && pairp(tail(pt))));
+}
+
+/** Recognizes either union descriptor flavour so diagnostics can print a readable expected type. */
+export function xaeUnionPtP(pt: unknown): boolean {
+  return al_or(xaeOrPtP(pt), () => xaeOptPtP(pt));
+}
+
+/** Tests membership of a normalized descriptor in a member list by value equality (union deduplication). */
+export function xaePtMemberP(pt: unknown, xs: unknown): boolean {
+  return (pairp(xs) ? (al_equal(pt, head(xs)) ? true : xaePtMemberP(pt, tail(xs))) : null);
+}
+
+/** Deduplicates union member descriptors while preserving their declaration order. */
+export function xaePtDedup(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaePtDedup(tail(xs), (al_truthy(xaePtMemberP(head(xs), acc)) ? acc : cons(head(xs), acc)));
+  }
+}
+
+/** Detects a union member that imposes no runtime check, which makes the whole union unchecked. */
+export function xaePtsAnyTrivialP(pts: unknown): boolean {
+  return (pairp(pts) ? al_or(xaePtTrivialP(head(pts)), () => xaePtsAnyTrivialP(tail(pts))) : null);
+}
+
+/** Normalizes a (? T) inner descriptor into the union member list, reporting the hoisted nullability separately. */
+export function xaeUnionAddMember(nt: unknown, opt: unknown, acc: unknown): unknown {
+  if (al_truthy(xaeOrPtP(nt))) {
+    return cons(opt, xaeRevAppend(tail(nt), acc));
+  } else if (al_truthy(xaeOptPtP(nt))) {
+    return cons(true, xaeRevAppend(tail(tail(nt)), acc));
+  } else if ((stringp(nt) && al_truthy(xaeStrPfxP(nt, "opt:")))) {
+    return cons(true, cons(xaeOptInnerPt(nt), acc));
+  } else {
+    return cons(opt, cons(nt, acc));
+  }
+}
+
+/** Normalizes every closed-union member, flattening nested unions and hoisting nil/(? T) members into one optional flag. */
+export function xaeNormUnionMembers(ms: unknown, tpset: unknown, smap: unknown, opt: unknown, acc: unknown): unknown {
+  if ((ms === null)) {
+    return cons(opt, reverse(acc));
+  } else {
+    const m = head(ms);
+    if (((m === null) || (symbolp(m) && al_equal(stringDowncase(String(m)), "nil")))) {
+      return xaeNormUnionMembers(tail(ms), tpset, smap, true, acc);
+    } else {
+      const pr = xaeUnionAddMember(xaeNormType(m, tpset, smap), opt, acc);
+      return xaeNormUnionMembers(tail(ms), tpset, smap, head(pr), tail(pr));
+    }
+  }
+}
+
+/**
+ * Builds the runtime descriptor of a closed union: an unchecked 0 when any member is unchecked, the bare member when
+ * one survives deduplication, and an (or ...) / nullable (opt or ...) descriptor otherwise.
+ */
+export function xaeNormUnionType(ms: unknown, tpset: unknown, smap: unknown): unknown {
+  const pr = xaeNormUnionMembers(ms, tpset, smap, null, null);
+  const opt = head(pr);
+  const mems = xaePtDedup(tail(pr), null);
+  if ((mems === null)) {
+    return 0n;
+  } else if (al_truthy(xaePtsAnyTrivialP(mems))) {
+    return 0n;
+  } else if ((tail(mems) === null)) {
+    if (al_truthy(opt)) {
+      return xaeNormOptType(head(mems));
+    } else {
+      return head(mems);
+    }
+  } else if (al_truthy(opt)) {
+    return cons(sym("opt"), cons(sym("or"), mems));
+  } else {
+    return cons(sym("or"), mems);
+  }
+}
+
 /** Normalizes the inner runtime descriptor of an optional (? T) type, collapsing nested optionals and preserving nil-compatible types. */
 export function xaeNormOptType(inner: unknown): unknown {
   if ((al_equal(inner, 0n) || al_equal(inner, "bool") || al_equal(inner, "list"))) {
@@ -5790,6 +6111,10 @@ export function xaeNormOptType(inner: unknown): unknown {
     return inner;
   } else if (stringp(inner)) {
     return ("opt:" + inner);
+  } else if (al_truthy(xaeOrPtP(inner))) {
+    return cons(sym("opt"), inner);
+  } else if (al_truthy(xaeOptPtP(inner))) {
+    return inner;
   } else if (pairp(inner)) {
     return ("opt:struct:" + String(head(inner)));
   } else {
@@ -5820,6 +6145,10 @@ export function xaeNormType(typ0: unknown, tpset: unknown, smap: unknown): unkno
       al_equal(hs, "pair") ||
       al_equal(hs, "future"))) {
       return hs;
+    } else if (al_equal(hs, "pid")) {
+      return "pid";
+    } else if (al_equal(hs, "or")) {
+      return xaeNormUnionType(tail(typ), tpset, smap);
     } else if ((al_equal(hs, "fn") || al_equal(hs, "function"))) {
       return "fn";
     } else if (al_equal(hs, "values")) {
@@ -5968,6 +6297,54 @@ export function xaeRawStructFieldsOkP(v: readonly unknown[], i: bigint, nf: bigi
   }
 }
 
+/** Succeeds when a value satisfies at least one member of a closed union, mirroring the compiled union guard. */
+export function xaeUnionOkP(ms: unknown, v: unknown, smap: unknown): boolean {
+  return (pairp(ms) ? al_or(xaeTypeOkP(head(ms), v, smap), () => xaeUnionOkP(tail(ms), v, smap)) : null);
+}
+
+/** Joins union member names with " | " so a failed union guard can name every accepted alternative. */
+export function xaeUnionName(ms: unknown, acc: string): string {
+  if ((ms === null)) {
+    return acc;
+  } else {
+    return xaeUnionName(tail(ms), (
+      al_equal(acc, "")
+        ? xaeTypeExpectedName(head(ms))
+        : (acc + " | " + xaeTypeExpectedName(head(ms)))
+    ));
+  }
+}
+
+/**
+ * Renders a normalized runtime descriptor as the readable type name used in union type-error diagnostics
+ * ("i64 | str", "(? (i64 | str))"), falling back to the descriptor's own spelling for atomic types.
+ */
+export function xaeTypeExpectedName(pt: unknown): string {
+  if ((pt === null)) {
+    return "any";
+  } else if (al_equal(pt, 0n)) {
+    return "any";
+  } else if (al_equal(pt, 1n)) {
+    return "i64";
+  } else if (al_equal(pt, "i64raw")) {
+    return "i64";
+  } else if (al_truthy(xaeOrPtP(pt))) {
+    return xaeUnionName(tail(pt), "");
+  } else if (al_truthy(xaeOptPtP(pt))) {
+    return ("(? (" + xaeTypeExpectedName(tail(pt)) + "))");
+  } else if (pairp(pt)) {
+    return String(head(pt));
+  } else if (al_truthy(xaeStrPfxP(pt, "opt:"))) {
+    return ("(? " + xaeTypeExpectedName(xaeOptInnerPt(pt)) + ")");
+  } else if (al_truthy(xaeStrPfxP(pt, "tup:"))) {
+    return ("(tuple " + al_sub(pt, 4n, al_len(pt)) + ")");
+  } else if (stringp(pt)) {
+    return pt;
+  } else {
+    return "any";
+  }
+}
+
 /** Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks. */
 export function xaeTypeOkP(pt: unknown, v: unknown, smap: unknown): unknown {
   if (al_equal(pt, 0n)) {
@@ -5976,6 +6353,10 @@ export function xaeTypeOkP(pt: unknown, v: unknown, smap: unknown): unknown {
     return true;
   } else if (al_equal(pt, 1n)) {
     return (numberp(v) ? xaeFix61p(v) : null);
+  } else if (al_truthy(xaeOrPtP(pt))) {
+    return xaeUnionOkP(tail(pt), v, smap);
+  } else if (al_truthy(xaeOptPtP(pt))) {
+    return ((v === null) ? true : xaeTypeOkP(tail(pt), v, smap));
   } else if (pairp(pt)) {
     const st = smap.get(head(pt));
     if (((!(st === null)) && symbolp(head(st)))) {
@@ -6111,6 +6492,8 @@ export function xaeCheckPtypes(pts: unknown, vals: unknown, smap: unknown, cname
     } else {
       return xaeRaise(("Type error: expected i64, got " + xaeTypeName(head(vals))));
     }
+  } else if (al_truthy(xaeUnionPtP(head(pts)))) {
+    return xaeRaise(("Type error: expected " + xaeTypeExpectedName(head(pts)) + ", got " + xaeTypeName(head(vals))));
   } else {
     return xaeRaise("Runtime type error");
   }
@@ -6202,6 +6585,8 @@ export function xaeCheckRets(pend: unknown, v: unknown, smap: unknown, cname: un
         } else {
           return xaeRaise(("Type error: expected i64, got " + xaeTypeName(sv)));
         }
+      } else if (al_truthy(xaeUnionPtP(pt))) {
+        return xaeRaise(("Type error: expected " + xaeTypeExpectedName(pt) + ", got " + xaeTypeName(sv)));
       } else {
         return xaeRaise("Runtime type error");
       }
@@ -6260,9 +6645,35 @@ export function xaeEvalSeqRt(body: unknown, lenv: unknown, cgenv: unknown, rt: u
   return xaeEvalSeqRtD(body, lenv, cgenv, rt, cname, xaeGenvDepth(cgenv));
 }
 
-/** Extracts normalized runtime type descriptors for each parameter in a function signature. */
+/**
+ * Normalizes a `&rest` binder's annotation to the packed-list runtime descriptor: `0` when unannotated and
+ * gradual, else `"list"`. Elements are not checked one by one: a non-rest `(list T)` parameter is guarded
+ * the same way in both engines, so checking rest elements here would make `alien-eval` reject gradual
+ * programs that compile and run. The annotation is still expanded so an invalid one is rejected.
+ */
+export function xaeNormRestPtype(rp: unknown, tpset: unknown, smap: unknown): unknown {
+  if ((pairp(rp) && pairp(tail(rp)))) {
+    const _et = xaeExpandType(head(tail(rp)), smap, tpset, new Map(), new Map());
+    return "list";
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Extracts normalized runtime type descriptors for each parameter in a function signature, mapping a &rest binder's
+ * annotation onto the packed-list slot so descriptors stay aligned with the parsed binder names.
+ */
 export function xaeParamsPtypes(xs: unknown, tpset: unknown, smap: unknown): unknown {
-  if (pairp(xs)) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if (al_truthy(xaeRestMarkerP(head(xs)))) {
+    if (pairp(tail(xs))) {
+      return [xaeNormRestPtype(head(tail(xs)), tpset, smap)];
+    } else {
+      return null;
+    }
+  } else {
     return cons(
       (
         (pairp(head(xs)) && pairp(tail(head(xs))))
@@ -6271,8 +6682,6 @@ export function xaeParamsPtypes(xs: unknown, tpset: unknown, smap: unknown): unk
       ),
       xaeParamsPtypes(tail(xs), tpset, smap)
     );
-  } else {
-    return null;
   }
 }
 
@@ -7577,7 +7986,9 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
         const tsent = xaeLenvFind(sym("__xa_tscope"), lenv);
         const tpset = ((tsent === null) ? new Map() : head(tail(tsent)));
         const effset = ((tsent === null) ? new Map() : tail(tail(tsent)));
-        const params = xaeParseLambdaBindParams(head(args), "lambda", smap, tpset, effset);
+        const pinfo = xaeParseLambdaParamsRest(head(args), "lambda", smap, tpset, effset);
+        const params = head(pinfo);
+        const restIdx = tail(pinfo);
         const after = tail(args);
         const hasRet = (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(String(head(after))), "->")));
         const rawret = (
@@ -7594,7 +8005,7 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
         const body = (al_truthy(hasRet) ? tail(tail(after)) : after);
         const ptypes = xaeOptPts(xaeParamsPtypes(head(args), tpset, smap));
         const rt = (al_truthy(hasRet) ? xaeLamRetMarker(rawret, tpset, smap) : null);
-        return [xaeMakeLamClo(params, body, lenv, genv, ptypes, rt), genv];
+        return [xaeMakeLamClo(params, body, lenv, genv, ptypes, rt, restIdx), genv];
       }
     }
     case sym("let*"):
@@ -7684,8 +8095,9 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
         const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : al_map_get_or(smap, sym("__all_tparams"), new Map()));
         const effset = al_at(hinfo, 4n);
         const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset, effset);
-        const params = head(pinfo);
-        const preqs = tail(pinfo);
+        const params = al_at(pinfo, 0n);
+        const preqs = al_at(pinfo, 1n);
+        const restIdx = al_at(pinfo, 2n);
         const after = tail(tail(args));
         const hasRet = (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(String(head(after))), "->")));
         const rawret = (
@@ -7717,7 +8129,7 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
             ? cons(cons(sym("__xa_tscope"), cons(tpset, effset)), lenv)
             : lenv
         );
-        const clo = xaeMakeCloT(params, body, clenv, genv, String(fname), reqs, ens, decs, xaeOptPts(xaeParamsPtypes(head(tail(args)), tpset, smap)), (al_truthy(hasRet) ? xaeRetMarker(head(rpair), tpset, smap) : null));
+        const clo = xaeMakeCloTr(params, body, clenv, genv, String(fname), reqs, ens, decs, xaeOptPts(xaeParamsPtypes(head(tail(args)), tpset, smap)), (al_truthy(hasRet) ? xaeRetMarker(head(rpair), tpset, smap) : null), restIdx);
         const ng = xaeEnvDefineGlobal(fname, clo, genv);
         return [fname, ng];
       }
@@ -11075,8 +11487,19 @@ export function xaeModRwMatchCls(cls: unknown, isrecv: unknown, lex: unknown, en
  * or dotted parameter list adds no names and keeps its tail, so the post-expansion validation rejects it like the compiler).
  */
 export function xaeModRwParams(ps: unknown, lex: unknown, env: unknown): unknown {
-  const nlex = (al_truthy(xaeProperListP(ps)) ? xaeModAddSymsLex(ps, lex) : lex);
+  const nlex = (al_truthy(xaeProperListP(ps)) ? xaeModAddSymsLex(xaeModParamsBinders(ps, null), lex) : lex);
   return cons(xaeModRwParamsLoop(ps, nlex, env, null), nlex);
+}
+
+/** Drops the &rest marker from a parameter list so only real binders (the typed rest binder included) shadow module names. */
+export function xaeModParamsBinders(ps: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
+  if ((!pairp(ps))) {
+    return reverse(acc);
+  } else if (al_truthy(xaeRestMarkerP(head(ps)))) {
+    return xaeModParamsBinders(tail(ps), acc);
+  } else {
+    return xaeModParamsBinders(tail(ps), cons(head(ps), acc));
+  }
 }
 
 /**
@@ -23602,7 +24025,166 @@ export function xaeParityT7Types(): unknown {
                                                                                                                                                                                                                                                                                                                                                                       [sym("err"), "Type error: lambda return slot 0 failed runtime type check"],
                                                                                                                                                                                                                                                                                                                                                                       [sym("err"), "Type error: expected i64, got string\n"]
                                                                                                                                                                                                                                                                                                                                                                     ], xaeMakeEnv()))
-                                                                                                                                                                                                                                                                                                                                                                      ? xaeAssertRun("w8-rev4-equal-depth-512-boundary", "(def mk-car (n acc) (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))\n       (def mk-vec (n acc) (if (= n 0) acc (mk-vec (- n 1) (vec acc))))\n       (def eq-car (n) (at (xa-try (lambda () (equal (mk-car n 1) (mk-car n 1)))) 0))\n       (def eq-vec (n) (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))\n       (list (eq-car 511) (eq-car 512) (eq-car 513)\n             (eq-vec 511) (eq-vec 512) (eq-vec 513))", [sym("ok"), sym("ok"), sym("err"), sym("ok"), sym("ok"), sym("err")], xaeMakeEnv())
+                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("w8-rev4-equal-depth-512-boundary", "(def mk-car (n acc) (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))\n       (def mk-vec (n acc) (if (= n 0) acc (mk-vec (- n 1) (vec acc))))\n       (def eq-car (n) (at (xa-try (lambda () (equal (mk-car n 1) (mk-car n 1)))) 0))\n       (def eq-vec (n) (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))\n       (list (eq-car 511) (eq-car 512) (eq-car 513)\n             (eq-vec 511) (eq-vec 512) (eq-vec 513))", [sym("ok"), sym("ok"), sym("err"), sym("ok"), sym("ok"), sym("err")], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("t9a-types", "(struct RawPt (x i64) (y i64))\n       (type U (or i64 str))\n       (type OptU (? U))\n       (def pick ((x (or i64 str))) -> (or i64 str) x)\n       (def pick-opt ((x (? (or i64 str)))) -> (? (or i64 str)) x)\n       (def pick-nil ((x (or i64 nil))) -> (or nil i64) x)\n       (def pick-alias ((x U)) -> OptU x)\n       (def pick-dup ((x (or i64 i64))) -> i64 x)\n       (def pick-any ((x (or i64 any))) -> bool t)\n       (def shape ((x (or RawPt (tuple i64 str)))) -> bool t)\n       (def pid-arg ((p (pid i64))) -> bool (pidp p))\n       (def rest-def ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n       (def rest-bare ((a i64) &rest xs) -> i64 (+ a (len xs)))\n       (def rest-alias ((a i64) &rest (xs (list U))) -> i64 (+ a (len xs)))\n       (defmacro mk-rest-lam ()\n         `(lambda ((a i64) &rest (ys (list i64))) -> i64 (+ a (len ys))))\n       (module TM\n         (export pick-m rest-m)\n         (def pick-m ((x (or i64 str))) -> (or i64 str) x)\n         (def rest-m ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs))))\n       (import TM :as tm)\n       (let ((lam-rest (mk-rest-lam))\n             (lam-union (lambda ((x (or i64 str))) -> (or i64 str) x)))\n         (list (pick 7) (pick \"s\")\n               (pick-opt nil) (pick-opt 3) (pick-opt \"t\")\n               (pick-nil nil) (pick-nil 5)\n               (pick-alias 9) (pick-dup 4) (pick-any \"anything\")\n               (shape (make-rawpt 1 2)) (shape (vec 3 \"s\"))\n               (pid-arg (self))\n               (rest-def 1 2 3) (rest-bare 1 2 3 4) (rest-alias 2 1)\n               (lam-rest 10 1 2) (lam-union \"u\")\n               (tm/pick-m 4) (tm/rest-m 1 9)))", [7n, "s", null, 3n, "t", null, 5n, 9n, 4n, true, true, true, true, 3n, 4n, 3n, 12n, "u", 4n, 2n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertRun("t9a-union-in-ret-type-not-refinement", "(def f ((xs (list i64))) -> (list (or i64 str)) xs)\n       (def g ((x i64)) -> (pid (tuple i64 str)) (self))\n       (list (len (f '(1 2))) (pidp (g 1)))", [2n, true], xaeMakeEnvCt()))
+                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9a-union-param-guard", "(def f ((x (or i64 str))) -> (or i64 str) x) (f 'sym)", "Type error: expected i64 | str, got symbol", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t9a-union-ret-guard", "(def f (x) -> (or i64 str) x) (f 1.5)", "Type error: expected i64 | str, got f64", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t9a-opt-union-param-guard", "(def f ((x (? (or i64 str)))) -> (? (or i64 str)) x) (f 1.5)", "Type error: expected (? (i64 | str)), got f64", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t9a-union-struct-tuple-forged-rejected", "(struct RawPt (x i64) (y i64))\n       (def f ((x (or RawPt (tuple i64 str)))) -> bool t)\n       (f (vec '__struct_rawpt 1 2))", "Type error: expected rawpt | (tuple 2), got vec", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("t9a-union-struct-tuple-wrong-len-rejected", "(struct RawPt (x i64) (y i64))\n       (def f ((x (or RawPt (tuple i64 str)))) -> bool t)\n       (f (vec 1 2 3))", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t9a-union-arity-rejected", "(def f ((x (or i64))) x) 1", "Type error: or expects at least 2 type arguments", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t9a-union-unique-member-rejected", "(def f ((x (or i64 !vec))) x) 1", "Type error:", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t9a-union-unknown-member-rejected", "(def f ((x (or i64 UnknownT))) x) 1", "Type error: unknown type unknownt", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9a-pid-guard", "(def f ((p (pid i64))) -> bool t) (f 42)", "Runtime type error", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t9a-pid-arity0-rejected", "(def f ((x (pid))) x) 1", "Type error: pid expects 1 type argument", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t9a-pid-arity2-rejected", "(def f ((x (pid i64 str))) x) 1", "Type error: pid expects 1 type argument", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t9a-pid-unique-arg-rejected", "(def f ((x (pid !vec))) x) 1", "Type error:", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9a-rest-non-list-rejected", "(def f ((a i64) &rest (xs i64)) a) 1", "Type error: &rest parameter xs in defun expects a list type", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t9a-rest-vec-rejected", "(def f (&rest (xs (vec i64))) xs) 1", "Type error: &rest parameter xs in defun expects a list type", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t9a-rest-unique-rejected", "(def f (&rest (xs !vec)) xs) 1", "Type error: &rest parameter xs in defun cannot be a !unique type", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t9a-rest-unique-alias-rejected", "(type UV (!vec i64)) (def f (&rest (xs UV)) xs) 1", "Type error: &rest parameter xs in defun expects a list type", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9a-rest-trailing-param-rejected", "(def f ((a i64) &rest xs y) a) 1", "Invalid &rest parameter in defun", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t9a-rest-missing-binder-rejected", "(def f ((a i64) &rest) a) 1", "Invalid &rest parameter in defun", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("t9a-rest-inline-refinement", "(def sum-rest ((a i64) &rest (xs (list i64) (>= (len xs) 0))) -> i64 (+ a (len xs)))\n       (list (sum-rest 1) (sum-rest 1 2 3))", [1n, 3n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertRun("t9a-rest-inline-refinement-contract-ok", "(def need1 ((a i64) &rest (xs (list i64) (>= (len xs) 1))) -> i64 (+ a (len xs)))\n       (list (need1 1 2))", [2n], xaeMakeEnvCt()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9a-rest-inline-refinement-contract-violation", "(def need1 ((a i64) &rest (xs (list i64) (>= (len xs) 1))) -> i64 (+ a (len xs)))\n       (need1 1)", "Contract violation (requires) in need1", xaeMakeEnvCt()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t9a-rest-refined-non-list-rejected", "(def f ((a i64) &rest (xs i64 (>= (len xs) 0))) a) 1", "Type error: &rest parameter xs in defun expects a list type", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t9a-rest-four-element-binder-rejected", "(def f ((a i64) &rest (xs (list i64) (>= (len xs) 0) extra)) a) 1", "Invalid &rest parameter in defun", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t9a-lam-rest-refinement-rejected", "(lambda ((a i64) &rest (xs (list i64) (>= (len xs) 0))) a)", "Malformed argument list", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9a-lam-rest-non-list-rejected", "(lambda ((a i64) &rest (xs (vec i64))) a)", "Type error: &rest parameter xs in lambda expects a list type", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("t9a-lam-rest-packed-list-guard", "(list ((lambda ((a i64) &rest (xs (list i64))) xs) 1 \"bad\")\n             ((lambda ((a i64) &rest (xs (list i64))) xs) 1))", [["bad"], null], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("t9a-rest-runtime", "(def lsum ((xs (list i64)) (acc i64)) -> i64\n         (if (null xs) acc (lsum (cdr xs) (+ acc (car xs)))))\n       (def sum-all ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0)))\n       (def- priv-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0)))\n       (defun old-sum ((a i64) (b i64) &rest (xs (list i64))) -> i64 (+ a (+ b (lsum xs 0))))\n       (defun-local loc-sum (&rest (xs (list i64))) -> i64 (lsum xs 0))\n       (def g (&rest xs) xs)\n       (def bare-fix (a &rest xs) (cons a xs))\n       (let ((f (lambda ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0))))\n             (bf (lambda (a &rest xs) (cons a xs))))\n         (list (sum-all 10)\n               (sum-all 10 1 2 3)\n               (apply sum-all 10 (list 1 2 3))\n               (apply sum-all 10 1 2 (list 3))\n               (apply sum-all (list 10 1 2 3))\n               (apply sum-all (list 10))\n               (apply sum-all 10 nil)\n               (priv-sum 5 2 3)\n               (old-sum 1 2 3 4)\n               (apply old-sum 1 (list 2 3 4))\n               (loc-sum)\n               (loc-sum 1 2 3)\n               (g)\n               (g 1 \"x\" 'y)\n               (apply g (list 7 8))\n               (bare-fix 1 \"mixed\" 'k)\n               (funcall f 10)\n               (funcall f 10 1 2 3)\n               (apply f 10 (list 1 2 3))\n               (apply f (list 10 1 2 3))\n               (funcall bf 1 \"a\" 2)\n               (apply bf (list 1 \"a\" 2))))", [
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              10n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              16n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              16n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              16n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              16n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              10n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              10n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              10n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              10n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              10n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              0n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              6n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              null,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              [1n, "x", sym("y")],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              [7n, 8n],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              [1n, "mixed", sym("k")],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              10n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              16n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              16n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              16n,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              [1n, "a", 2n],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              [1n, "a", 2n]
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            ], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertRun("t9a-rest-def-packed-list-guard", "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a)\n       (list (sum-all 10 1 \"bad\") (apply sum-all 10 (list 1 \"bad\"))\n             (apply (lambda ((a i64) &rest (xs (list i64))) a) 1 (list 5 \"bad\")))", [10n, 10n, 1n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9a-rest-apply-non-list-rejected", "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (apply sum-all 10 7)", "apply expects a proper list as its last argument", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t9a-rest-arity-def-err", "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (sum-all)", "Arity mismatch: sum-all expects at least 1 argument, got 0", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t9a-rest-arity-apply-err", "(def sum-all ((a i64) &rest (xs (list i64))) -> i64 a) (apply sum-all nil)", "Arity mismatch: sum-all expects at least 1 argument, got 0", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              ? xaeAssertErrMsg("t9a-rest-arity-lam-err", "((lambda ((a i64) (b i64) &rest (xs (list i64))) a) 1)", "Arity mismatch: function expects at least 2 arguments, got 1", xaeMakeEnv())
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                      )
                                                                                                                                                                                                                                                                                                                                                                       : null
                                                                                                                                                                                                                                                                                                                                                                   )
                                                                                                                                                                                                                                                                                                                                                                   : null

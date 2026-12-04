@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 511 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 512 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5965,6 +5965,32 @@ func xaAirVMemOperands(args any) any {
 	}
 }
 
+// Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
+// refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
+// this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
+// header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
+// applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+func xaAirVOffsetWindow(bname any, valtbl any, blocks any) any {
+	kf := xaAirVChainGetFactLoop(bname, "kind", valtbl, blocks, map[any]any{}, 0)
+	if (kf == nil) {
+		return nil
+	} else {
+		kname := alTail(kf)
+		kinfo := xaAirKindInfo(kname)
+		if (kinfo == nil) {
+			return nil
+		} else {
+			tf := xaAirVChainGetFactLoop(bname, "tag", valtbl, blocks, map[any]any{}, 0)
+			tg := func() any { if (tf == nil) { return nil }; return alTail(tf) }()
+			if (numberp(tg) && (!(tg == nth(1, kinfo)))) {
+				return []any{alCat("tag ", alStr(tg)), tg, (0 - tg), -1, true}
+			} else {
+				return []any{kname, nth(1, kinfo), nth(2, kinfo), nth(3, kinfo), nth(4, kinfo)}
+			}
+		}
+	}
+}
+
 // Verifies constant byte offsets against known heap object kind bounds (min-off..max-off) and access width.
 func xaAirVCheckConstOffset(opstr any, args any, valtbl any, blocks any, fnName any, blkName any, src any, errs any) any {
 	if (xaAirVMemOpP(opstr) == nil) {
@@ -5978,46 +6004,41 @@ func xaAirVCheckConstOffset(opstr any, args any, valtbl any, blocks any, fnName 
 			bname := xaAirVOpArg1(baseOp)
 			bty := xaAirVValType(bname, valtbl)
 			off := xaAirVOpArg1(offOp)
-			kf := xaAirVChainGetFactLoop(bname, "kind", valtbl, blocks, map[any]any{}, 0)
-			if (kf == nil) {
+			win := xaAirVOffsetWindow(bname, valtbl, blocks)
+			if (win == nil) {
 				return errs
 			} else {
-				kname := alTail(kf)
-				kinfo := xaAirKindInfo(kname)
-				if (kinfo == nil) {
-					return errs
-				} else {
-					tag := nth(1, kinfo)
-					minOff := nth(2, kinfo)
-					maxOff := nth(3, kinfo)
-					varP := nth(4, kinfo)
-					tb := func() any { if (mty == nil) { return 8 }; return xaAirTypeBytes(mty) }()
-					w := func() any { if (tb > 0) { return tb }; return 8 }()
-					lo := func() any { if alTruthy(xaAirVTypeIsP(bty, "ptr")) { return (minOff + tag) }; return minOff }()
-					hiEnd := func() any { if alTruthy(xaAirVTypeIsP(bty, "ptr")) { return ((maxOff + tag) + 8) }; return (maxOff + 8) }()
-					if ((off < lo) || ((varP == nil) && ((off + w) > hiEnd))) {
-						return xaAirVPushErr(
-							errs,
-							fnName,
-							blkName,
-							src,
+				kname := nth(0, win)
+				tag := nth(1, win)
+				minOff := nth(2, win)
+				maxOff := nth(3, win)
+				varP := nth(4, win)
+				tb := func() any { if (mty == nil) { return 8 }; return xaAirTypeBytes(mty) }()
+				w := func() any { if (tb > 0) { return tb }; return 8 }()
+				lo := func() any { if alTruthy(xaAirVTypeIsP(bty, "ptr")) { return (minOff + tag) }; return minOff }()
+				hiEnd := func() any { if alTruthy(xaAirVTypeIsP(bty, "ptr")) { return ((maxOff + tag) + 8) }; return (maxOff + 8) }()
+				if ((off < lo) || ((varP == nil) && ((off + w) > hiEnd))) {
+					return xaAirVPushErr(
+						errs,
+						fnName,
+						blkName,
+						src,
+						xaCat5(
+							"Constant offset ",
+							alStr(off),
+							" (width ",
+							alStr(w),
 							xaCat5(
-								"Constant offset ",
-								alStr(off),
-								" (width ",
-								alStr(w),
-								xaCat5(
-									") out of bounds for kind ",
-									alStr(kname),
-									" [",
-									alStr(lo),
-									alCat("..", alCat(alStr((hiEnd - w)), "]")),
-								),
+								") out of bounds for kind ",
+								alStr(kname),
+								" [",
+								alStr(lo),
+								alCat("..", alCat(alStr((hiEnd - w)), "]")),
 							),
-						)
-					} else {
-						return errs
-					}
+						),
+					)
+				} else {
+					return errs
 				}
 			}
 		} else {

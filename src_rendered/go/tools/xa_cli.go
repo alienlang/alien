@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 455 fns, 0 structs | 170 effectful]
+// [Alien pure view (go) | 457 fns, 0 structs | 170 effectful]
 // effects: sys-exec=58, io=3
 package alien
 
@@ -1539,7 +1539,7 @@ func xacPrintHelp() int64 {
 	print("  --verify-native           Verify pure compilation + zero-dep native certifying verifier (alien-verify)")
 	print("  --native                  Use native verifier backend with --verify (alias for --verify-native)")
 	print("  --lean                    Extract pure Alien --file to Lean 4 via alien-lean")
-	print("  --render <py|js|ts|rust|go|erl|compact>")
+	print("  --render <py|js|ts|rust|go|erl|cpp|compact>")
 	print("                            Render Alien --file to human-readable or compact Alien syntax via alien-render")
 	print("  --fmt                     Format/flatten Alien --file (let->let*, ->>, cond, and/or) via alien-fmt")
 	print("  --fmt-in-place, -i        Format --file in place (implies --fmt; requires regular file)")
@@ -1731,7 +1731,7 @@ func xacTakeTarget(rest XacStrList, opts XacOpts) XacResult[any] {
 	}
 }
 
-// Validate a --render target language alias (py, js, ts, rust, go, erl, compact/alien).
+// Validate a --render target language alias (py, js, ts, rust, go, erl, cpp/c++/cxx, compact/alien).
 func xacValidRenderLangP(raw string) bool {
 	low := stringDowncase(raw)
 	return (alEqual(low, "py") ||
@@ -1746,6 +1746,9 @@ func xacValidRenderLangP(raw string) bool {
 		alEqual(low, "golang") ||
 		alEqual(low, "erl") ||
 		alEqual(low, "erlang") ||
+		alEqual(low, "cpp") ||
+		alEqual(low, "c++") ||
+		alEqual(low, "cxx") ||
 		alEqual(low, "compact") ||
 		alEqual(low, "alien"))
 }
@@ -1753,13 +1756,13 @@ func xacValidRenderLangP(raw string) bool {
 // Consume and validate the --render language option.
 func xacTakeRender(rest XacStrList, opts XacOpts) XacResult[any] {
 	if (rest == nil) {
-		return alCons(nil, "missing value for --render (expected py, js, ts, rust, go, erl, or compact)")
+		return alCons(nil, "missing value for --render (expected py, js, ts, rust, go, erl, cpp, or compact)")
 	} else {
 		lang := alHead(rest)
 		if alTruthy(xacValidRenderLangP(lang)) {
 			return xacParseArgsLoop(alTail(rest), alPut(opts, "render", lang))
 		} else {
-			return alCons(nil, alCat("invalid --render value: ", lang, " (expected py, js, ts, rust, go, erl, or compact)"))
+			return alCons(nil, alCat("invalid --render value: ", lang, " (expected py, js, ts, rust, go, erl, cpp, or compact)"))
 		}
 	}
 }
@@ -4373,7 +4376,7 @@ func xacDoLean(opts XacOpts, selfDir string, t0 int64) int64 {
 	}
 }
 
-// Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, or compact syntax.
+// Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, go, erl, cpp, or compact syntax.
 // !caps: (!io !fs !exec !try)
 func xacRunRenderOn(opts XacOpts, selfDir string, srcPath string, origPath string, t0 int64) int64 {
 	return xacLetOkWith(
@@ -7313,6 +7316,42 @@ func xacTypeExprListP(xs any, tmap XacStrIntMap) bool {
 	}
 }
 
+// Check closed-union members, where the nullable `nil` member is legal beside ordinary type expressions.
+func xacUnionMemberListP(xs any, tmap XacStrIntMap) bool {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) && ((alHead(xs) == nil) || alTruthy(xacTypeExprP(alHead(xs), tmap)))) {
+		return xacUnionMemberListP(alTail(xs), tmap)
+	} else {
+		return nil
+	}
+}
+
+// Recognize a well-formed closed union so `(list (or i64 str))` is read as a type, never as a refinement predicate.
+func xacOrTypeExprP(p0 any, tmap XacStrIntMap) bool {
+	return alAnd(
+		pairp(p0),
+		func() any {
+			return alAnd(
+				symbolp(alHead(p0)),
+				func() any {
+					return alAnd(
+						(!(alHead(p0) == nil)),
+						func() any {
+							return alAnd(
+								alEqual(stringDowncase(alStr(alHead(p0))), "or"),
+								func() any {
+									return xacTypeExprP(p0, tmap)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Check whether an AST node is a syntactically valid `!cap` or `!e` effect symbol inside a 3-arg `fn` type.
 func xacFnEffSymP(x any, allowPure bool) bool {
 	if (!symbolp(x)) {
@@ -7409,6 +7448,10 @@ func xacTypeExprP(expr any, tmap XacStrIntMap) bool {
 			return alAnd((n == 1), func() any { return xacTypeExprP(alHead(args), tmap) })
 		} else if (alEqual(hs, "pair") || alEqual(s, "map")) {
 			return alAnd((n == 2), func() any { return xacTypeExprListP(args, tmap) })
+		} else if alEqual(hs, "pid") {
+			return alAnd((n == 1), func() any { return xacTypeExprP(alHead(args), tmap) })
+		} else if alEqual(hs, "or") {
+			return alAnd((n >= 2), func() any { return xacUnionMemberListP(args, tmap) })
 		} else if alEqual(hs, "values") {
 			return xacTypeExprListP(args, tmap)
 		} else if alEqual(hs, "tuple") {
@@ -7543,6 +7586,8 @@ func xacRetHasRefinementP(rawret any, tmap XacStrIntMap, resIsTp bool) bool {
 				alEqual(ts, "?") ||
 				alEqual(ts, "tuple")) {
 				return nil
+			} else if (alEqual(ts, "or") || alEqual(ts, "pid")) {
+				return (!(alTruthy(xacTypeExprP(rawret, tmap))))
 			} else if (ar > 0) {
 				return ment
 			} else if (alEqual(ts, "list") ||
@@ -7550,7 +7595,12 @@ func xacRetHasRefinementP(rawret any, tmap XacStrIntMap, resIsTp bool) bool {
 				alEqual(ts, "pvec") ||
 				alEqual(ts, "!vec") ||
 				alEqual(ts, "future")) {
-				return alOr(ment, func() any { return xacRetPredHeadP(p0) })
+				return alOr(
+					ment,
+					func() any {
+						return alAnd(xacRetPredHeadP(p0), func() any { return (!(alTruthy(xacOrTypeExprP(p0, tmap)))) })
+					},
+				)
 			} else {
 				return true
 			}
@@ -8659,6 +8709,7 @@ func xacLeanScanLoop(s string, i int64, n int64, thm int64, thmNames XacStrList,
 // Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts.
 func xacPreludeThmP(tname string) bool {
 	return (alEqual(tname, "aTruth_aBool") ||
+		alEqual(tname, "aTruth_if_true_nil") ||
 		alEqual(tname, "aMapGetList_remove_ne") ||
 		alEqual(tname, "aMapGetOrList_remove_ne") ||
 		alEqual(tname, "aMapHasList_put_eq") ||
