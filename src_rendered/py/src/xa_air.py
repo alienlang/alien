@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 498 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 500 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7319,15 +7319,51 @@ def xa_air_v_rev_map_lists(b, nb, m):
         return m
     else:
         xs = xa_sb_get_val(b, m)
-        if (xs is None):
+        if ((xs is None) or (tail(xs) is None)):
             return xa_air_v_rev_map_lists(al_wrap((b + 1)), nb, m)
         else:
             return xa_air_v_rev_map_lists(al_wrap((b + 1)), nb, xa_sb_put(b, reverse(xs), m))
 
 # Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks.
-# Callers without a structural scan must always allow handler edges.
+# A fresh build can prepend from the last block down; incremental callers retain the original accumulation order.
 def xa_air_v_build_cfg_loop(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m):
-    return xa_air_v_build_cfg_opts(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, True)
+    if (al_num_eq(b, 0) and
+        mapp(edges_m) and
+        mapp(succs_m) and
+        mapp(preds_m) and
+        mapp(in_edges_m) and
+        mapp(htargets_m) and
+        al_num_eq(al_len(edges_m), 0) and
+        al_num_eq(al_len(succs_m), 0) and
+        al_num_eq(al_len(preds_m), 0) and
+        al_num_eq(al_len(in_edges_m), 0) and
+        al_num_eq(al_len(htargets_m), 0)):
+        return xa_air_v_build_cfg_desc(blocks, al_wrap((nb - 1)), blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, True)
+    else:
+        return xa_air_v_build_cfg_opts(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, True)
+
+# Build fresh predecessor and incoming-edge tables directly in canonical order. Reverse just a source's
+# edges when it has more than one: duplicate-target switch arms and handler edges must keep their order.
+# local
+def xa_air_v_build_cfg_desc(blocks, b, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, catch_p):
+    if (b < 0):
+        return [edges_m, succs_m, preds_m, in_edges_m, htargets_m]
+    else:
+        blk = xa_air_v_blk_at(blocks, b)
+        term = xa_air_blk_term(blk)
+        tedges = (None if (term is None) else xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None))
+        cres = (
+            (
+                lambda insts:
+                    xa_air_v_catch_edges_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, None, htargets_m)
+            )(xa_air_blk_insts(blk))
+            if al_truthy(catch_p)
+            else None
+        )
+        alledges = (tedges if (cres is None) else xa_append_fast(tedges, head(cres)))
+        succs = xa_air_v_edges_to_succs(alledges, None)
+        incoming = (reverse(alledges) if (pairp(alledges) and pairp(tail(alledges))) else alledges)
+        return xa_air_v_build_cfg_desc(blocks, al_wrap((b - 1)), blkidx, xa_sb_put(b, alledges, edges_m), xa_sb_put(b, succs, succs_m), xa_air_v_add_preds(b, succs, preds_m), xa_air_v_add_in_edges(b, incoming, in_edges_m), (htargets_m if (cres is None) else tail(cres)), catch_p)
 
 # Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function.
 def xa_air_v_build_cfg_opts(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, catch_p):
@@ -7361,18 +7397,26 @@ def xa_air_v_dfs_rpo_loop(stk, visited, post, succs_m):
         return post
     else:
         top = head(stk)
-        b = head(top)
-        rem_s = tail(top)
-        if (rem_s is None):
-            return xa_air_v_dfs_rpo_loop(tail(stk), visited, cons(b, post), succs_m)
+        return xa_air_v_dfs_rpo_cursor(head(top), tail(top), tail(stk), visited, post, succs_m)
+
+# Keep the current DFS frame in arguments. Only descent saves a frame; already-visited edges
+# advance their cursor without allocating, preserving the original successor and RPO order.
+# local
+def xa_air_v_dfs_rpo_cursor(b, rem_s, parents, visited, post, succs_m):
+    if (rem_s is None):
+        next = cons(b, post)
+        if (parents is None):
+            return next
         else:
-            s = head(rem_s)
-            nstk = cons(cons(b, tail(rem_s)), tail(stk))
-            if (not al_truthy(xa_sb_has_p(s, visited))):
-                ss = xa_sb_get_val(s, succs_m)
-                return xa_air_v_dfs_rpo_loop(cons(cons(s, ss), nstk), xa_sb_put(s, True, visited), post, succs_m)
-            else:
-                return xa_air_v_dfs_rpo_loop(nstk, visited, post, succs_m)
+            top = head(parents)
+            return xa_air_v_dfs_rpo_cursor(head(top), tail(top), tail(parents), visited, next, succs_m)
+    else:
+        s = head(rem_s)
+        rest = tail(rem_s)
+        if al_truthy(xa_sb_has_p(s, visited)):
+            return xa_air_v_dfs_rpo_cursor(b, rest, parents, visited, post, succs_m)
+        else:
+            return xa_air_v_dfs_rpo_cursor(s, xa_sb_get_val(s, succs_m), cons(cons(b, rest), parents), xa_sb_put(s, True, visited), post, succs_m)
 
 # Maps each reachable block ID to its 0-based RPO index for Cooper-Harvey-Kennedy dominator computation.
 def xa_air_v_build_rpo_num(rpo, idx, m):

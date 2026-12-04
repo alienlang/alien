@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 670 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 671 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2860,22 +2860,22 @@ pub fn xa_air_ra_liv_bm_precompute_loop(blks: Val, i: Val, nblks: Val, use_acc: 
     }
 }
 
-/// Evaluates `live-out(B)` via O(1) bitwise `andnot`/`or` operations over successor bitmasks.
-pub fn xa_air_ra_liv_bm_compute_out(succs: Val, nblks: Val, live_in: Val, param_vec: Val, ec_map: Val, acc: Val) -> Val {
+/// Evaluates `live-out(B)` from a shared block-id table of `(in-mask . out-mask)` states.
+pub fn xa_air_ra_liv_bm_compute_out(succs: Val, nblks: Val, states: Val, param_vec: Val, ec_map: Val, acc: Val) -> Val {
     if succs.is_none() {
         acc
     } else {
         let s = head(succs);
         if ((s >= 0) && (s < nblks)) {
-            let s_in0 = live_in.get(s);
-            let s_in = (if s_in0.is_none() { 0 } else { s_in0 });
+            let st = states.get(s);
+            let s_in = (if st.is_none() { 0 } else { head(st) });
             let s_params = al_vec_ref(param_vec, s);
             let ec0 = (if vecp(ec_map) { None } else { xa_air_ra_alist_get_int(s, ec_map) });
             let ec_srcs = (if ec0.is_none() { 0 } else { ec0 });
             let edge_live = (xa_air_ra_bm_andnot(s_in, s_params) | ec_srcs);
-            xa_air_ra_liv_bm_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, (acc | edge_live))
+            xa_air_ra_liv_bm_compute_out(tail(succs), nblks, states, param_vec, ec_map, (acc | edge_live))
         } else {
-            xa_air_ra_liv_bm_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, acc)
+            xa_air_ra_liv_bm_compute_out(tail(succs), nblks, states, param_vec, ec_map, acc)
         }
     }
 }
@@ -2901,12 +2901,13 @@ pub fn xa_air_ra_liv_bm_q_push(bs: Val, q: Val, in_wl: Val, bm_wl_p: Val) -> Val
     }
 }
 
-/// Backward FIFO worklist solving liveness fixpoints using 60-bit integer bitmasks and bounded iterations.
-pub fn xa_air_ra_liv_bm_wl_loop(q: Val, in_wl: Val, bm_wl_p: Val, blks: Val, nblks: Val, use_vec: Val, def_vec: Val, param_vec: Val, ec_vec: Val, preds_vec: Val, live_in: Val, live_out: Val, iters: Val, max_iters: Val) -> Val {
+/// The 60-bit solver shares one `(in . out)` entry for each block: one lookup and at most
+/// one update per work item. The FIFO and its truncation/reenqueue rule are unchanged.
+pub fn xa_air_ra_liv_bm_wl_loop(q: Val, in_wl: Val, bm_wl_p: Val, blks: Val, nblks: Val, use_vec: Val, def_vec: Val, param_vec: Val, ec_vec: Val, preds_vec: Val, states: Val, iters: Val, max_iters: Val) -> Val {
     if al_truthy(xa_air_ra_q_empty_p(q)) {
-        vec![live_in, live_out, iters, None]
+        vec![states, iters, None]
     } else if ((max_iters > 0) && (iters >= max_iters)) {
-        vec![live_in, live_out, iters, true]
+        vec![states, iters, true]
     } else {
         let pop = xa_air_ra_q_pop(q);
         let bid = head(pop);
@@ -2919,29 +2920,37 @@ pub fn xa_air_ra_liv_bm_wl_loop(q: Val, in_wl: Val, bm_wl_p: Val, blks: Val, nbl
         let blk = al_vec_ref(blks, bid);
         let succs = xa_air_ra_mblk_succs(blk);
         let ec_map = al_vec_ref(ec_vec, bid);
-        let new_out = xa_air_ra_liv_bm_compute_out(succs, nblks, live_in, param_vec, ec_map, 0);
+        let new_out = xa_air_ra_liv_bm_compute_out(succs, nblks, states, param_vec, ec_map, 0);
         let new_in = (al_vec_ref(use_vec, bid) | xa_air_ra_bm_andnot(new_out, al_vec_ref(def_vec, bid)));
-        let old_in0 = live_in.get(bid);
-        let old_in = (if old_in0.is_none() { 0 } else { old_in0 });
-        let old_out0 = live_out.get(bid);
-        let old_out = (if old_out0.is_none() { 0 } else { old_out0 });
-        let live_out1 = (if (old_out == new_out) { live_out } else { map_put(live_out, bid, new_out) });
-        if (old_in == new_in) {
-            xa_air_ra_liv_bm_wl_loop(q1, in_wl1, bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in, live_out1, al_wrap((iters + 1)), max_iters)
+        let old = states.get(bid);
+        let same_in = (new_in == (if old.is_none() { 0 } else { head(old) }));
+        let same_out = (new_out == (if old.is_none() { 0 } else { tail(old) }));
+        let next = if (al_truthy(same_in) && al_truthy(same_out)) {
+            states
         } else {
-            let live_in1 = map_put(live_in, bid, new_in);
+            map_put(states, bid, cons(new_in, new_out))
+        };
+        if al_truthy(same_in) {
+            xa_air_ra_liv_bm_wl_loop(q1, in_wl1, bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, next, al_wrap((iters + 1)), max_iters)
+        } else {
             let pr = xa_air_ra_liv_bm_q_push(al_vec_ref(preds_vec, bid), q1, in_wl1, bm_wl_p);
-            xa_air_ra_liv_bm_wl_loop(head(pr), tail(pr), bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in1, live_out1, al_wrap((iters + 1)), max_iters)
+            xa_air_ra_liv_bm_wl_loop(head(pr), tail(pr), bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, next, al_wrap((iters + 1)), max_iters)
         }
     }
 }
 
-/// Decodes each block's converged bitmask back into a canonical sorted integer-set list vector.
-pub fn xa_air_ra_liv_bm_map_to_vec_loop(i: Val, n: Val, m: Val, acc: Val) -> Val {
+/// Decode both mask columns in block order, sharing one table lookup for each pair of sets.
+// local
+fn xa_air_ra_liv_bm_decode(i: Val, n: Val, states: Val, ins: Val, outs: Val) -> Val {
     if (i >= n) {
-        xa_air_list_to_vec(reverse(acc))
+        cons(xa_air_list_to_vec(reverse(ins)), xa_air_list_to_vec(reverse(outs)))
     } else {
-        xa_air_ra_liv_bm_map_to_vec_loop(al_wrap((i + 1)), n, m, cons(xa_air_ra_bm_to_list(m.get(i)), acc))
+        let st = states.get(i);
+        if st.is_none() {
+            xa_air_ra_liv_bm_decode(al_wrap((i + 1)), n, states, cons(None, ins), cons(None, outs))
+        } else {
+            xa_air_ra_liv_bm_decode(al_wrap((i + 1)), n, states, cons(xa_air_ra_bm_to_list(head(st)), ins), cons(xa_air_ra_bm_to_list(tail(st)), outs))
+        }
     }
 }
 
@@ -3497,14 +3506,9 @@ pub fn xa_air_ra_liveness(mfn: Val, order: Val, max_iters: Val) -> Val {
             };
             let eff_bm_wl_p = (if al_truthy(bm_wl_p) { numberp(init_in_wl) } else { None });
             let eff_max = (if (numberp(max_iters) && (max_iters > 0)) { max_iters } else { al_wrap((nblks * 32)) });
-            let res = xa_air_ra_liv_bm_wl_loop(init_q, init_in_wl, eff_bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, HashMap::new(), HashMap::new(), 0, eff_max);
-            vec![
-                xa_air_ra_liv_bm_map_to_vec_loop(0, nblks, nth(0, res), None),
-                xa_air_ra_liv_bm_map_to_vec_loop(0, nblks, nth(1, res), None),
-                nth(2, res),
-                nth(3, res),
-                nth(5, bm_pre)
-            ]
+            let res = xa_air_ra_liv_bm_wl_loop(init_q, init_in_wl, eff_bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, HashMap::new(), 0, eff_max);
+            let sets = xa_air_ra_liv_bm_decode(0, nblks, head(res), None, None);
+            vec![head(sets), tail(sets), nth(1, res), nth(2, res), nth(5, bm_pre)]
         }
     } else if ((nv <= 120) && al_truthy(xa_air_ra_liv_vregs_lim_ok_p(vregs, 0, nv, 120))) {
         let pre = xa_air_ra_liv_bm2_precompute(blks, 0, nblks, None, None, None, None, HashMap::new(), None);
@@ -6270,14 +6274,20 @@ pub fn xa_air_ra_occ_live(occ: Val, s: Val, acc: Val) -> Val {
     }
 }
 
-/// Unexpired occupants whose live ranges meet `rs` (those a new interval starting at `s` conflicts with), reversed.
-pub fn xa_air_ra_lx_conflicts(occ: Val, rs: Val, s: Val, acc: Val) -> Val {
+/// Returns nil for no conflict, the only conflicting occupancy record, or 'many. Eviction can never
+/// take a second conflicting occupant, so stop there instead of materializing and traversing a list.
+// local
+fn xa_air_ra_lx_conflict(occ: Val, rs: Val, s: Val, first: Val) -> Val {
     if occ.is_none() {
-        acc
+        first
     } else if ((head(head(occ)) >= s) && al_truthy(xa_air_ra_ranges_meet_p(head(tail(head(occ))), rs))) {
-        xa_air_ra_lx_conflicts(tail(occ), rs, s, cons(head(occ), acc))
+        if first.is_none() {
+            xa_air_ra_lx_conflict(tail(occ), rs, s, head(occ))
+        } else {
+            sym("many")
+        }
     } else {
-        xa_air_ra_lx_conflicts(tail(occ), rs, s, acc)
+        xa_air_ra_lx_conflict(tail(occ), rs, s, first)
     }
 }
 
@@ -6383,13 +6393,12 @@ pub fn xa_air_ra_ls_spill_iv(iv: Val, st: Val) -> Val {
 pub fn xa_air_ra_lx_evict_and_take(iv: Val, rs: Val, i: Val, nm: Val, st: Val) -> Val {
     let s = xa_air_ra_iv_start(iv);
     let occ = al_vec_ref(st[1], i);
-    let conf = xa_air_ra_lx_conflicts(occ, rs, s, None);
-    if conf.is_none() {
+    let ent = xa_air_ra_lx_conflict(occ, rs, s, None);
+    if ent.is_none() {
         xa_air_ra_lx_assign(iv, rs, i, nm, st)
-    } else if (!tail(conf).is_none()) {
+    } else if al_eq(ent, sym("many")) {
         None
     } else {
-        let ent = head(conf);
         let other = tail(tail(ent));
         if (!xa_air_ra_iv_fixed(other).is_none()) {
             None
@@ -6631,16 +6640,14 @@ pub fn xa_air_ra_lx_assign(iv: Val, rs: Val, i: Val, nm: Val, st: Val) -> Val {
     ]
 }
 
-/// Density of the single non-fixed occupant in conflict set `conf` when evicting it for an interval of end `e` and
-/// density `iv-w` is worthwhile (`(oend > e && ow <= iv-w)` or `2 * ow < iv-w`), else -1.
-pub fn xa_air_ra_evict_one_w(conf: Val, e: Val, iv_w: Val, weight_m: Val) -> Val {
-    if (conf.is_none() ||
-        (!tail(conf).is_none()) ||
-        (!xa_air_ra_iv_fixed(tail(tail(head(conf)))).is_none())) {
+/// Density of the sole non-fixed conflict `ent` when spilling it is worthwhile, or -1 when
+/// `ent` is nil, 'many, fixed, or too valuable to evict.
+pub fn xa_air_ra_evict_one_w(ent: Val, e: Val, iv_w: Val, weight_m: Val) -> Val {
+    if ((!pairp(ent)) || (!xa_air_ra_iv_fixed(tail(tail(ent))).is_none())) {
         -1
     } else {
-        let oend = head(head(conf));
-        let ow = xa_air_ra_iv_density(tail(tail(head(conf))), weight_m);
+        let oend = head(ent);
+        let ow = xa_air_ra_iv_density(tail(tail(ent)), weight_m);
         if (((oend > e) && (ow <= iv_w)) || (al_wrap((ow * 2)) < iv_w)) {
             ow
         } else {
@@ -6657,15 +6664,14 @@ pub fn xa_air_ra_lx_find_evict(cands: Val, active: Val, rs: Val, s: Val, cm: Val
         best
     } else {
         let i = head(cands);
-        let conf = if ((cm & al_wrap((1 << (i & 63)))) == 0) {
-            xa_air_ra_lx_conflicts(al_vec_ref(active, i), rs, s, None)
+        let ent = if ((cm & al_wrap((1 << (i & 63)))) == 0) {
+            xa_air_ra_lx_conflict(al_vec_ref(active, i), rs, s, None)
         } else {
             None
         };
-        let ow = xa_air_ra_evict_one_w(conf, e, iv_w, weight_m);
-        if ((ow >= 0) &&
-            ((best < 0) || (ow < best_w) || ((ow == best_w) && (head(head(conf)) > best_end)))) {
-            xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_w, weight_m, i, ow, head(head(conf)))
+        let ow = xa_air_ra_evict_one_w(ent, e, iv_w, weight_m);
+        if ((ow >= 0) && ((best < 0) || (ow < best_w) || ((ow == best_w) && (head(ent) > best_end)))) {
+            xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_w, weight_m, i, ow, head(ent))
         } else {
             xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_w, weight_m, best, best_w, best_end)
         }
@@ -6782,7 +6788,28 @@ pub fn xa_air_ra_lx_partner(iv: Val, cmask: Val, active: Val, rs: Val, s: Val, c
         if locs.is_none() {
             -1
         } else {
-            xa_air_ra_lx_partner_best(reverse(locs), locs, cmask, active, rs, s, cm, -1, 0)
+            let eligible = xa_air_ra_bm_andnot(cmask, cm);
+            if (eligible == 0) {
+                -1
+            } else if tail(locs).is_none() {
+                let i = head(locs);
+                if ((!((eligible & al_wrap((1 << (i & 63)))) == 0)) &&
+                    al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s))) {
+                    i
+                } else {
+                    -1
+                }
+            } else {
+                let counts = if (nth(8, locs)).is_none() {
+                    locs
+                } else {
+                    {
+                        let a: Vec<i64> = vec![0; (active.len()) as usize]; // !unique
+                        xa_air_ra_lx_partner_hist(locs, a)
+                    }
+                };
+                xa_air_ra_lx_partner_best(reverse(locs), counts, eligible, active, rs, s, -1, 0)
+            }
         }
     }
 }
@@ -6798,7 +6825,7 @@ pub fn xa_air_ra_lx_partner_idxs(ps: Val, loc_map: Val, idx_m: Val, acc: Val) ->
     }
 }
 
-/// Number of occurrences of register index `x` in `xs`.
+/// Number of occurrences of register index `x` in a short partner list.
 pub fn xa_air_ra_lx_count_eq(x: Val, xs: Val, k: Val) -> Val {
     if xs.is_none() {
         k
@@ -6809,21 +6836,37 @@ pub fn xa_air_ra_lx_count_eq(x: Val, xs: Val, k: Val) -> Val {
     }
 }
 
-/// Scans partner registers `ps` (first-listed first) for the candidate (mask `cmask`), unclobbered (mask `cm`), fitting
-/// one with the highest partner count over `all`.
-pub fn xa_air_ra_lx_partner_best(ps: Val, all: Val, cmask: Val, active: Val, rs: Val, s: Val, cm: Val, best: Val, best_k: Val) -> Val {
+/// Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
+// local
+// !unique: counts: !i64-vec, -> !i64-vec
+fn xa_air_ra_lx_partner_hist(ps: Val, counts: Vec<i64>) -> Vec<i64> {
     if ps.is_none() {
+        counts
+    } else {
+        let i = head(ps);
+        let n = al_vec_ref(counts, i);
+        xa_air_ra_lx_partner_hist(tail(ps), i64_vec_set(counts, i, al_wrap((n + 1))))
+    }
+}
+
+/// Visit only the first occurrence of each eligible register. A strict count comparison preserves
+/// the original edge order as the tie breaker, including when some candidate registers do not fit.
+pub fn xa_air_ra_lx_partner_best(ps: Val, all: Val, eligible: Val, active: Val, rs: Val, s: Val, best: Val, best_k: Val) -> Val {
+    if (ps.is_none() || (eligible == 0)) {
         best
     } else {
         let i = head(ps);
-        let k = xa_air_ra_lx_count_eq(i, all, 0);
-        if ((k > best_k) &&
-            (!((cmask & al_wrap((1 << (i & 63)))) == 0)) &&
-            ((cm & al_wrap((1 << (i & 63)))) == 0) &&
-            al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s))) {
-            xa_air_ra_lx_partner_best(tail(ps), all, cmask, active, rs, s, cm, i, k)
+        let bit = al_wrap((1 << (i & 63)));
+        if ((eligible & bit) == 0) {
+            xa_air_ra_lx_partner_best(tail(ps), all, eligible, active, rs, s, best, best_k)
         } else {
-            xa_air_ra_lx_partner_best(tail(ps), all, cmask, active, rs, s, cm, best, best_k)
+            let k = (if pairp(all) { xa_air_ra_lx_count_eq(i, all, 0) } else { al_vec_ref(all, i) });
+            let rest_mask = al_wrap((eligible - bit));
+            if ((k > best_k) && al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s))) {
+                xa_air_ra_lx_partner_best(tail(ps), all, rest_mask, active, rs, s, i, k)
+            } else {
+                xa_air_ra_lx_partner_best(tail(ps), all, rest_mask, active, rs, s, best, best_k)
+            }
         }
     }
 }
@@ -7047,7 +7090,7 @@ pub fn xa_air_ra_lx_step_live(iv: Val, s: Val, cands: Val, cmask: Val, cx: Val, 
                 let wm = xa_air_ra_lx_weights(st);
                 let st1 = xa_air_ra_lx_with_weights(st, wm);
                 let iv_w = xa_air_ra_iv_density(iv, wm);
-                let fconf = xa_air_ra_lx_conflicts(al_vec_ref(active, fi), rs, s, None);
+                let fconf = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, None);
                 let ev = if (xa_air_ra_evict_one_w(fconf, e, iv_w, wm) >= 0) {
                     fi
                 } else {

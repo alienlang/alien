@@ -3499,7 +3499,8 @@
       (cons (xa-pk4 rex 131 mrm imm) acc)
       (cons (xa-pk3-u32 rex 129 mrm (xa-chk-i32 imm "alu-ri")) acc))))
 
-;; Assembler pass 1: walk an IR stream computing exact section size and recording label virtual addresses.
+;; Assembler pass 1: walk numeric IR computing exact section size and recording label addresses.
+;; Return nil on a symbolic opcode so callers with mixed input can normalize and retry.
 (def xa-pass1-loop (insts pos vbase tbl)
   (if (null insts)
     (cons pos tbl)
@@ -3512,7 +3513,16 @@
         (48 (xa-pass1-loop rest (fx+ pos (len (car (cdr ins)))) vbase tbl))
         (49 (xa-pass1-loop rest (fx+ pos (car (cdr ins))) vbase tbl))
         (50 (xa-pass1-loop rest (fx+ pos (xa-align8-pad pos)) vbase tbl))
-        (else (xa-pass1-loop rest (fx+ pos (xa-inst-size ins pos)) vbase tbl))))))
+        (else (if (numberp op) (xa-pass1-loop rest (fx+ pos (xa-inst-size ins pos)) vbase tbl) nil))))))
+
+;; Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
+;; position and label table, returning `(numeric-insts size . labels)` for pass 2.
+(def- xa-pass1-data (insts pos vbase tbl)
+  (let ((p1 (xa-pass1-loop insts pos vbase tbl)))
+    (if (null p1)
+      (let ((norm (xa-norm-insts-loop insts nil)))
+        (cons norm (xa-pass1-loop norm pos vbase tbl)))
+      (cons insts p1))))
 
 ;; Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
 (def xa-push-data-u64-raw (n acc)
@@ -4292,15 +4302,15 @@
          (codeend (car sst))
          (tbl1 (nth 1 sst))
          (codeacc (nth 2 sst))
-         (rtnorm (xa-norm-insts rtdata))
-         (unorm (xa-norm-insts udata))
          (dataoff (xa-page-align codeend))
          (datavaddr (+ vbase dataoff))
-         (p1rd (xa-pass1-loop rtnorm 0 datavaddr tbl1))
-         (rtdsz (car p1rd))
-         (p1ud (xa-pass1-loop unorm rtdsz datavaddr (cdr p1rd)))
-         (datasz (car p1ud))
-         (tbl2 (cdr p1ud))
+         (prd (xa-pass1-data rtdata 0 datavaddr tbl1))
+         (rtnorm (car prd))
+         (rtdsz (cadr prd))
+         (pud (xa-pass1-data udata rtdsz datavaddr (cddr prd)))
+         (unorm (car pud))
+         (datasz (cadr pud))
+         (tbl2 (cddr pud))
          (bsspad (xa-align8-pad datasz))
          (bssvaddr (+ (+ datavaddr datasz) bsspad))
          (tbl3 (xa-lbl-put "xa_bss_base" bssvaddr tbl2))

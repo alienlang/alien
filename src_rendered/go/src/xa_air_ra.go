@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 670 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 671 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3357,22 +3357,22 @@ func xaAirRaLivBmPrecomputeLoop(blks any, i any, nblks any, useAcc any, defAcc a
 	}
 }
 
-// Evaluates `live-out(B)` via O(1) bitwise `andnot`/`or` operations over successor bitmasks.
-func xaAirRaLivBmComputeOut(succs any, nblks any, liveIn any, paramVec any, ecMap any, acc any) any {
+// Evaluates `live-out(B)` from a shared block-id table of `(in-mask . out-mask)` states.
+func xaAirRaLivBmComputeOut(succs any, nblks any, states any, paramVec any, ecMap any, acc any) any {
 	if (succs == nil) {
 		return acc
 	} else {
 		s := alHead(succs)
 		if ((s >= 0) && (s < nblks)) {
-			sIn0 := alGet(liveIn, s)
-			sIn := func() any { if (sIn0 == nil) { return 0 }; return sIn0 }()
+			st := alGet(states, s)
+			sIn := func() any { if (st == nil) { return 0 }; return alHead(st) }()
 			sParams := alVecRef(paramVec, s)
 			ec0 := func() any { if vecp(ecMap) { return nil }; return xaAirRaAlistGetInt(s, ecMap) }()
 			ecSrcs := func() any { if (ec0 == nil) { return 0 }; return ec0 }()
 			edgeLive := (xaAirRaBmAndnot(sIn, sParams) | ecSrcs)
-			return xaAirRaLivBmComputeOut(alTail(succs), nblks, liveIn, paramVec, ecMap, (acc | edgeLive))
+			return xaAirRaLivBmComputeOut(alTail(succs), nblks, states, paramVec, ecMap, (acc | edgeLive))
 		} else {
-			return xaAirRaLivBmComputeOut(alTail(succs), nblks, liveIn, paramVec, ecMap, acc)
+			return xaAirRaLivBmComputeOut(alTail(succs), nblks, states, paramVec, ecMap, acc)
 		}
 	}
 }
@@ -3398,12 +3398,13 @@ func xaAirRaLivBmQPush(bs any, q any, inWl any, bmWlP any) any {
 	}
 }
 
-// Backward FIFO worklist solving liveness fixpoints using 60-bit integer bitmasks and bounded iterations.
-func xaAirRaLivBmWlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec any, defVec any, paramVec any, ecVec any, predsVec any, liveIn any, liveOut any, iters any, maxIters any) any {
+// The 60-bit solver shares one `(in . out)` entry for each block: one lookup and at most
+// one update per work item. The FIFO and its truncation/reenqueue rule are unchanged.
+func xaAirRaLivBmWlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec any, defVec any, paramVec any, ecVec any, predsVec any, states any, iters any, maxIters any) any {
 	if alTruthy(xaAirRaQEmptyP(q)) {
-		return []any{liveIn, liveOut, iters, nil}
+		return []any{states, iters, nil}
 	} else if ((maxIters > 0) && (iters >= maxIters)) {
-		return []any{liveIn, liveOut, iters, true}
+		return []any{states, iters, true}
 	} else {
 		pop := xaAirRaQPop(q)
 		bid := alHead(pop)
@@ -3412,14 +3413,13 @@ func xaAirRaLivBmWlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec 
 		blk := alVecRef(blks, bid)
 		succs := xaAirRaMblkSuccs(blk)
 		ecMap := alVecRef(ecVec, bid)
-		newOut := xaAirRaLivBmComputeOut(succs, nblks, liveIn, paramVec, ecMap, 0)
+		newOut := xaAirRaLivBmComputeOut(succs, nblks, states, paramVec, ecMap, 0)
 		newIn := (alVecRef(useVec, bid) | xaAirRaBmAndnot(newOut, alVecRef(defVec, bid)))
-		oldIn0 := alGet(liveIn, bid)
-		oldIn := func() any { if (oldIn0 == nil) { return 0 }; return oldIn0 }()
-		oldOut0 := alGet(liveOut, bid)
-		oldOut := func() any { if (oldOut0 == nil) { return 0 }; return oldOut0 }()
-		liveOut1 := func() any { if (oldOut == newOut) { return liveOut }; return alPut(liveOut, bid, newOut) }()
-		if (oldIn == newIn) {
+		old := alGet(states, bid)
+		sameIn := (newIn == func() any { if (old == nil) { return 0 }; return alHead(old) }())
+		sameOut := (newOut == func() any { if (old == nil) { return 0 }; return alTail(old) }())
+		next := func() any { if (alTruthy(sameIn) && alTruthy(sameOut)) { return states }; return alPut(states, bid, alCons(newIn, newOut)) }()
+		if alTruthy(sameIn) {
 			return xaAirRaLivBmWlLoop(
 				q1,
 				inWl1,
@@ -3431,13 +3431,11 @@ func xaAirRaLivBmWlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec 
 				paramVec,
 				ecVec,
 				predsVec,
-				liveIn,
-				liveOut1,
+				next,
 				alWrap((iters + 1)),
 				maxIters,
 			)
 		} else {
-			liveIn1 := alPut(liveIn, bid, newIn)
 			pr := xaAirRaLivBmQPush(alVecRef(predsVec, bid), q1, inWl1, bmWlP)
 			return xaAirRaLivBmWlLoop(
 				alHead(pr),
@@ -3450,8 +3448,7 @@ func xaAirRaLivBmWlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec 
 				paramVec,
 				ecVec,
 				predsVec,
-				liveIn1,
-				liveOut1,
+				next,
 				alWrap((iters + 1)),
 				maxIters,
 			)
@@ -3459,12 +3456,24 @@ func xaAirRaLivBmWlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec 
 	}
 }
 
-// Decodes each block's converged bitmask back into a canonical sorted integer-set list vector.
-func xaAirRaLivBmMapToVecLoop(i any, n any, m any, acc any) any {
+// Decode both mask columns in block order, sharing one table lookup for each pair of sets.
+// local
+func xaAirRaLivBmDecode(i any, n any, states any, ins any, outs any) any {
 	if (i >= n) {
-		return xaAirListToVec(reverse(acc))
+		return alCons(xaAirListToVec(reverse(ins)), xaAirListToVec(reverse(outs)))
 	} else {
-		return xaAirRaLivBmMapToVecLoop(alWrap((i + 1)), n, m, alCons(xaAirRaBmToList(alGet(m, i)), acc))
+		st := alGet(states, i)
+		if (st == nil) {
+			return xaAirRaLivBmDecode(alWrap((i + 1)), n, states, alCons(nil, ins), alCons(nil, outs))
+		} else {
+			return xaAirRaLivBmDecode(
+				alWrap((i + 1)),
+				n,
+				states,
+				alCons(xaAirRaBmToList(alHead(st)), ins),
+				alCons(xaAirRaBmToList(alTail(st)), outs),
+			)
+		}
 	}
 }
 
@@ -4256,17 +4265,11 @@ func xaAirRaLiveness(mfn any, order any, maxIters any) any {
 				ecVec,
 				predsVec,
 				map[any]any{},
-				map[any]any{},
 				0,
 				effMax,
 			)
-			return []any{
-				xaAirRaLivBmMapToVecLoop(0, nblks, nth(0, res), nil),
-				xaAirRaLivBmMapToVecLoop(0, nblks, nth(1, res), nil),
-				nth(2, res),
-				nth(3, res),
-				nth(5, bmPre),
-			}
+			sets := xaAirRaLivBmDecode(0, nblks, alHead(res), nil, nil)
+			return []any{alHead(sets), alTail(sets), nth(1, res), nth(2, res), nth(5, bmPre)}
 		}
 	} else if ((nv <= 120) && alTruthy(xaAirRaLivVregsLimOkP(vregs, 0, nv, 120))) {
 		pre := xaAirRaLivBm2Precompute(blks, 0, nblks, nil, nil, nil, nil, map[any]any{}, nil)
@@ -7677,14 +7680,20 @@ func xaAirRaOccLive(occ any, s any, acc any) any {
 	}
 }
 
-// Unexpired occupants whose live ranges meet `rs` (those a new interval starting at `s` conflicts with), reversed.
-func xaAirRaLxConflicts(occ any, rs any, s any, acc any) any {
+// Returns nil for no conflict, the only conflicting occupancy record, or 'many. Eviction can never
+// take a second conflicting occupant, so stop there instead of materializing and traversing a list.
+// local
+func xaAirRaLxConflict(occ any, rs any, s any, first any) any {
 	if (occ == nil) {
-		return acc
+		return first
 	} else if ((alHead(alHead(occ)) >= s) && alTruthy(xaAirRaRangesMeetP(alHead(alTail(alHead(occ))), rs))) {
-		return xaAirRaLxConflicts(alTail(occ), rs, s, alCons(alHead(occ), acc))
+		if (first == nil) {
+			return xaAirRaLxConflict(alTail(occ), rs, s, alHead(occ))
+		} else {
+			return alSym("many")
+		}
 	} else {
-		return xaAirRaLxConflicts(alTail(occ), rs, s, acc)
+		return xaAirRaLxConflict(alTail(occ), rs, s, first)
 	}
 }
 
@@ -7796,13 +7805,12 @@ func xaAirRaLsSpillIv(iv any, st any) any {
 func xaAirRaLxEvictAndTake(iv any, rs any, i any, nm any, st any) any {
 	s := xaAirRaIvStart(iv)
 	occ := alVecRef(alVecRef(st, 1), i)
-	conf := xaAirRaLxConflicts(occ, rs, s, nil)
-	if (conf == nil) {
+	ent := xaAirRaLxConflict(occ, rs, s, nil)
+	if (ent == nil) {
 		return xaAirRaLxAssign(iv, rs, i, nm, st)
-	} else if (!(alTail(conf) == nil)) {
+	} else if alEq(ent, alSym("many")) {
 		return nil
 	} else {
-		ent := alHead(conf)
 		other := alTail(alTail(ent))
 		if (!(xaAirRaIvFixed(other) == nil)) {
 			return nil
@@ -8091,16 +8099,14 @@ func xaAirRaLxAssign(iv any, rs any, i any, nm any, st any) any {
 	}
 }
 
-// Density of the single non-fixed occupant in conflict set `conf` when evicting it for an interval of end `e` and
-// density `iv-w` is worthwhile (`(oend > e && ow <= iv-w)` or `2 * ow < iv-w`), else -1.
-func xaAirRaEvictOneW(conf any, e any, ivW any, weightM any) any {
-	if ((conf == nil) ||
-		(!(alTail(conf) == nil)) ||
-		(!(xaAirRaIvFixed(alTail(alTail(alHead(conf)))) == nil))) {
+// Density of the sole non-fixed conflict `ent` when spilling it is worthwhile, or -1 when
+// `ent` is nil, 'many, fixed, or too valuable to evict.
+func xaAirRaEvictOneW(ent any, e any, ivW any, weightM any) any {
+	if ((!pairp(ent)) || (!(xaAirRaIvFixed(alTail(alTail(ent))) == nil))) {
 		return -1
 	} else {
-		oend := alHead(alHead(conf))
-		ow := xaAirRaIvDensity(alTail(alTail(alHead(conf))), weightM)
+		oend := alHead(ent)
+		ow := xaAirRaIvDensity(alTail(alTail(ent)), weightM)
 		if (((oend > e) && (ow <= ivW)) || (alWrap((ow * 2)) < ivW)) {
 			return ow
 		} else {
@@ -8117,23 +8123,10 @@ func xaAirRaLxFindEvict(cands any, active any, rs any, s any, cm any, e any, ivW
 		return best
 	} else {
 		i := alHead(cands)
-		conf := func() any { if ((cm & alWrap(alShl(1, i))) == 0) { return xaAirRaLxConflicts(alVecRef(active, i), rs, s, nil) }; return nil }()
-		ow := xaAirRaEvictOneW(conf, e, ivW, weightM)
-		if ((ow >= 0) &&
-			((best < 0) || (ow < bestW) || ((ow == bestW) && (alHead(alHead(conf)) > bestEnd)))) {
-			return xaAirRaLxFindEvict(
-				alTail(cands),
-				active,
-				rs,
-				s,
-				cm,
-				e,
-				ivW,
-				weightM,
-				i,
-				ow,
-				alHead(alHead(conf)),
-			)
+		ent := func() any { if ((cm & alWrap(alShl(1, i))) == 0) { return xaAirRaLxConflict(alVecRef(active, i), rs, s, nil) }; return nil }()
+		ow := xaAirRaEvictOneW(ent, e, ivW, weightM)
+		if ((ow >= 0) && ((best < 0) || (ow < bestW) || ((ow == bestW) && (alHead(ent) > bestEnd)))) {
+			return xaAirRaLxFindEvict(alTail(cands), active, rs, s, cm, e, ivW, weightM, i, ow, alHead(ent))
 		} else {
 			return xaAirRaLxFindEvict(alTail(cands), active, rs, s, cm, e, ivW, weightM, best, bestW, bestEnd)
 		}
@@ -8272,7 +8265,28 @@ func xaAirRaLxPartner(iv any, cmask any, active any, rs any, s any, cm any, locM
 		if (locs == nil) {
 			return -1
 		} else {
-			return xaAirRaLxPartnerBest(reverse(locs), locs, cmask, active, rs, s, cm, -1, 0)
+			eligible := xaAirRaBmAndnot(cmask, cm)
+			if (eligible == 0) {
+				return -1
+			} else if (alTail(locs) == nil) {
+				i := alHead(locs)
+				if ((!((eligible & alWrap(alShl(1, i))) == 0)) &&
+					alTruthy(xaAirRaLxFitsP(alVecRef(active, i), rs, s))) {
+					return i
+				} else {
+					return -1
+				}
+			} else {
+				counts := func() any {
+					if (nth(8, locs) == nil) {
+						return locs
+					} else {
+						var a []int64 = i64VecMake(alLen(active), 0) // !unique
+						return xaAirRaLxPartnerHist(locs, a)
+					}
+				}()
+				return xaAirRaLxPartnerBest(reverse(locs), counts, eligible, active, rs, s, -1, 0)
+			}
 		}
 	}
 }
@@ -8293,7 +8307,7 @@ func xaAirRaLxPartnerIdxs(ps any, locMap any, idxM any, acc any) any {
 	}
 }
 
-// Number of occurrences of register index `x` in `xs`.
+// Number of occurrences of register index `x` in a short partner list.
 func xaAirRaLxCountEq(x any, xs any, k any) any {
 	if (xs == nil) {
 		return k
@@ -8304,21 +8318,37 @@ func xaAirRaLxCountEq(x any, xs any, k any) any {
 	}
 }
 
-// Scans partner registers `ps` (first-listed first) for the candidate (mask `cmask`), unclobbered (mask `cm`), fitting
-// one with the highest partner count over `all`.
-func xaAirRaLxPartnerBest(ps any, all any, cmask any, active any, rs any, s any, cm any, best any, bestK any) any {
+// Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
+// local
+// !unique: counts: !i64-vec, -> !i64-vec
+func xaAirRaLxPartnerHist(ps any, counts []int64) []int64 {
 	if (ps == nil) {
+		return counts
+	} else {
+		i := alHead(ps)
+		n := alVecRef(counts, i)
+		return xaAirRaLxPartnerHist(alTail(ps), i64VecSet(counts, i, alWrap((n + 1))))
+	}
+}
+
+// Visit only the first occurrence of each eligible register. A strict count comparison preserves
+// the original edge order as the tie breaker, including when some candidate registers do not fit.
+func xaAirRaLxPartnerBest(ps any, all any, eligible any, active any, rs any, s any, best any, bestK any) any {
+	if ((ps == nil) || (eligible == 0)) {
 		return best
 	} else {
 		i := alHead(ps)
-		k := xaAirRaLxCountEq(i, all, 0)
-		if ((k > bestK) &&
-			(!((cmask & alWrap(alShl(1, i))) == 0)) &&
-			((cm & alWrap(alShl(1, i))) == 0) &&
-			alTruthy(xaAirRaLxFitsP(alVecRef(active, i), rs, s))) {
-			return xaAirRaLxPartnerBest(alTail(ps), all, cmask, active, rs, s, cm, i, k)
+		bit := alWrap(alShl(1, i))
+		if ((eligible & bit) == 0) {
+			return xaAirRaLxPartnerBest(alTail(ps), all, eligible, active, rs, s, best, bestK)
 		} else {
-			return xaAirRaLxPartnerBest(alTail(ps), all, cmask, active, rs, s, cm, best, bestK)
+			k := func() any { if pairp(all) { return xaAirRaLxCountEq(i, all, 0) }; return alVecRef(all, i) }()
+			restMask := alWrap((eligible - bit))
+			if ((k > bestK) && alTruthy(xaAirRaLxFitsP(alVecRef(active, i), rs, s))) {
+				return xaAirRaLxPartnerBest(alTail(ps), all, restMask, active, rs, s, i, k)
+			} else {
+				return xaAirRaLxPartnerBest(alTail(ps), all, restMask, active, rs, s, best, bestK)
+			}
 		}
 	}
 }
@@ -8554,7 +8584,7 @@ func xaAirRaLxStepLive(iv any, s any, cands any, cmask any, cx any, st any) any 
 				wm := xaAirRaLxWeights(st)
 				st1 := xaAirRaLxWithWeights(st, wm)
 				ivW := xaAirRaIvDensity(iv, wm)
-				fconf := xaAirRaLxConflicts(alVecRef(active, fi), rs, s, nil)
+				fconf := xaAirRaLxConflict(alVecRef(active, fi), rs, s, nil)
 				ev := func() any { if (xaAirRaEvictOneW(fconf, e, ivW, wm) >= 0) { return fi }; return xaAirRaLxFindEvict(cands, active, rs, s, cm, e, ivW, wm, -1, 0, -1) }()
 				return xaAirRaLxEvictOrSpill(iv, rs, ev, cx, st1)
 			}

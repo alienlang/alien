@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 354 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 355 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -6255,7 +6255,8 @@ pub fn xa_enc_aluri_raw(op: Val, dst: Val, imm: Val, acc: Val) -> Val {
     }
 }
 
-/// Assembler pass 1: walk an IR stream computing exact section size and recording label virtual addresses.
+/// Assembler pass 1: walk numeric IR computing exact section size and recording label addresses.
+/// Return nil on a symbolic opcode so callers with mixed input can normalize and retry.
 pub fn xa_pass1_loop(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
     if insts.is_none() {
         cons(pos, tbl)
@@ -6280,9 +6281,26 @@ pub fn xa_pass1_loop(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
                 xa_pass1_loop(rest, al_wrap((pos + xa_align8_pad(pos))), vbase, tbl)
             }
             _ => {
-                xa_pass1_loop(rest, al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
+                if numberp(op) {
+                    xa_pass1_loop(rest, al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
+                } else {
+                    None
+                }
             }
         }
+    }
+}
+
+/// Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
+/// position and label table, returning `(numeric-insts size . labels)` for pass 2.
+// local
+fn xa_pass1_data(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
+    let p1 = xa_pass1_loop(insts, pos, vbase, tbl);
+    if p1.is_none() {
+        let norm = xa_norm_insts_loop(insts, None);
+        cons(norm, xa_pass1_loop(norm, pos, vbase, tbl))
+    } else {
+        cons(insts, p1)
     }
 }
 
@@ -7410,15 +7428,15 @@ pub fn xa_stream_finish_elf_opts(sst: Val, rtdata: Val, udata: Val, bsssize: Val
     let codeend = head(sst);
     let tbl1 = nth(1, sst);
     let codeacc = nth(2, sst);
-    let rtnorm = xa_norm_insts(rtdata);
-    let unorm = xa_norm_insts(udata);
     let dataoff = xa_page_align(codeend);
     let datavaddr = (vbase + dataoff);
-    let p1rd = xa_pass1_loop(rtnorm, 0, datavaddr, tbl1);
-    let rtdsz = head(p1rd);
-    let p1ud = xa_pass1_loop(unorm, rtdsz, datavaddr, tail(p1rd));
-    let datasz = head(p1ud);
-    let tbl2 = tail(p1ud);
+    let prd = xa_pass1_data(rtdata, 0, datavaddr, tbl1);
+    let rtnorm = head(prd);
+    let rtdsz = head(tail(prd));
+    let pud = xa_pass1_data(udata, rtdsz, datavaddr, tail(tail(prd)));
+    let unorm = head(pud);
+    let datasz = head(tail(pud));
+    let tbl2 = tail(tail(pud));
     let bsspad = xa_align8_pad(datasz);
     let bssvaddr = ((datavaddr + datasz) + bsspad);
     let tbl3 = xa_lbl_put("xa_bss_base", bssvaddr, tbl2);

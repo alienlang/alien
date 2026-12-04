@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 498 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 500 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -8136,7 +8136,7 @@ pub fn xa_air_v_rev_map_lists(b: Val, nb: Val, m: Val) -> Val {
         m
     } else {
         let xs = xa_sb_get_val(b, m);
-        if xs.is_none() {
+        if (xs.is_none() || tail(xs).is_none()) {
             xa_air_v_rev_map_lists(al_wrap((b + 1)), nb, m)
         } else {
             xa_air_v_rev_map_lists(al_wrap((b + 1)), nb, xa_sb_put(b, reverse(xs), m))
@@ -8145,9 +8145,52 @@ pub fn xa_air_v_rev_map_lists(b: Val, nb: Val, m: Val) -> Val {
 }
 
 /// Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks.
-/// Callers without a structural scan must always allow handler edges.
+/// A fresh build can prepend from the last block down; incremental callers retain the original accumulation order.
 pub fn xa_air_v_build_cfg_loop(blocks: Val, b: Val, nb: Val, blkidx: Val, edges_m: Val, succs_m: Val, preds_m: Val, in_edges_m: Val, htargets_m: Val) -> Val {
-    xa_air_v_build_cfg_opts(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, true)
+    if ((b == 0) &&
+        mapp(edges_m) &&
+        mapp(succs_m) &&
+        mapp(preds_m) &&
+        mapp(in_edges_m) &&
+        mapp(htargets_m) &&
+        (edges_m.len() == 0) &&
+        (succs_m.len() == 0) &&
+        (preds_m.len() == 0) &&
+        (in_edges_m.len() == 0) &&
+        (htargets_m.len() == 0)) {
+        xa_air_v_build_cfg_desc(blocks, al_wrap((nb - 1)), blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, true)
+    } else {
+        xa_air_v_build_cfg_opts(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, true)
+    }
+}
+
+/// Build fresh predecessor and incoming-edge tables directly in canonical order. Reverse just a source's
+/// edges when it has more than one: duplicate-target switch arms and handler edges must keep their order.
+// local
+fn xa_air_v_build_cfg_desc(blocks: Val, b: Val, blkidx: Val, edges_m: Val, succs_m: Val, preds_m: Val, in_edges_m: Val, htargets_m: Val, catch_p: Val) -> Val {
+    if (b < 0) {
+        vec![edges_m, succs_m, preds_m, in_edges_m, htargets_m]
+    } else {
+        let blk = xa_air_v_blk_at(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let tedges = if term.is_none() {
+            None
+        } else {
+            xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None)
+        };
+        let cres = if al_truthy(catch_p) {
+            {
+                let insts = xa_air_blk_insts(blk);
+                xa_air_v_catch_edges_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, None, htargets_m)
+            }
+        } else {
+            None
+        };
+        let alledges = (if cres.is_none() { tedges } else { xa_append_fast(tedges, head(cres)) });
+        let succs = xa_air_v_edges_to_succs(alledges, None);
+        let incoming = (if (pairp(alledges) && pairp(tail(alledges))) { reverse(alledges) } else { alledges });
+        xa_air_v_build_cfg_desc(blocks, al_wrap((b - 1)), blkidx, xa_sb_put(b, alledges, edges_m), xa_sb_put(b, succs, succs_m), xa_air_v_add_preds(b, succs, preds_m), xa_air_v_add_in_edges(b, incoming, in_edges_m), (if cres.is_none() { htargets_m } else { tail(cres) }), catch_p)
+    }
 }
 
 /// Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function.
@@ -8188,19 +8231,29 @@ pub fn xa_air_v_dfs_rpo_loop(stk: Val, visited: Val, post: Val, succs_m: Val) ->
         post
     } else {
         let top = head(stk);
-        let b = head(top);
-        let rem_s = tail(top);
-        if rem_s.is_none() {
-            xa_air_v_dfs_rpo_loop(tail(stk), visited, cons(b, post), succs_m)
+        xa_air_v_dfs_rpo_cursor(head(top), tail(top), tail(stk), visited, post, succs_m)
+    }
+}
+
+/// Keep the current DFS frame in arguments. Only descent saves a frame; already-visited edges
+/// advance their cursor without allocating, preserving the original successor and RPO order.
+// local
+fn xa_air_v_dfs_rpo_cursor(b: Val, rem_s: Val, parents: Val, visited: Val, post: Val, succs_m: Val) -> Val {
+    if rem_s.is_none() {
+        let next = cons(b, post);
+        if parents.is_none() {
+            next
         } else {
-            let s = head(rem_s);
-            let nstk = cons(cons(b, tail(rem_s)), tail(stk));
-            if (!(al_truthy(xa_sb_has_p(s, visited)))) {
-                let ss = xa_sb_get_val(s, succs_m);
-                xa_air_v_dfs_rpo_loop(cons(cons(s, ss), nstk), xa_sb_put(s, true, visited), post, succs_m)
-            } else {
-                xa_air_v_dfs_rpo_loop(nstk, visited, post, succs_m)
-            }
+            let top = head(parents);
+            xa_air_v_dfs_rpo_cursor(head(top), tail(top), tail(parents), visited, next, succs_m)
+        }
+    } else {
+        let s = head(rem_s);
+        let rest = tail(rem_s);
+        if al_truthy(xa_sb_has_p(s, visited)) {
+            xa_air_v_dfs_rpo_cursor(b, rest, parents, visited, post, succs_m)
+        } else {
+            xa_air_v_dfs_rpo_cursor(s, xa_sb_get_val(s, succs_m), cons(cons(b, rest), parents), xa_sb_put(s, true, visited), post, succs_m)
         }
     }
 }

@@ -424,9 +424,13 @@
     ((fx>= (at s i) 128) i)
     (t (xar-find-non-ascii-tail s (fx+ i 1) n))))
 
-;; Tail-recursively pass valid UTF-8 spans through verbatim while escaping every ill-formed byte and
-;; stripping raw NUL bytes that break host parsers such as Python.
-(def xar-fix-bytes-loop (s i n seg lang acc)
+;; Find the next NUL once per span; n is the sentinel when no more remain.
+(def- xar-find-nul ((s str) (i i64) (n i64)) -> i64
+  (let ((p (bytes-find-byte s i 0)))
+    (if (fx< p 0) n p)))
+
+;; Preserve valid UTF-8, escaping malformed bytes and replacing raw NULs without rescanning the suffix.
+(def- xar-fix-bytes-loop ((s str) (i i64) (n i64) (seg i64) (nul i64) (lang str) (acc xar-StrList)) -> str
   (if (fx>= i n)
     (if (and (null acc) (fx= seg 0))
       s
@@ -434,31 +438,28 @@
     (let ((c (at s i)))
       (cond
         ((fx= c 0)
-         (xar-fix-bytes-loop s (fx+ i 1) n (fx+ i 1) lang
-           (cons "?" (if (fx> i seg) (cons (sub s seg i) acc) acc))))
+         (let ((next (fx+ i 1)))
+           (xar-fix-bytes-loop s next n next (xar-find-nul s next n) lang
+             (cons "?" (if (fx> i seg) (cons (sub s seg i) acc) acc)))))
         ((fx< c 128)
-         (let* ((p-hi (xar-find-non-ascii s (fx+ i 1) n))
-                (p-nul (bytes-find-byte s (fx+ i 1) 0))
-                (nxt (if (and (fx>= p-nul 0) (fx< p-nul p-hi)) p-nul p-hi)))
-           (xar-fix-bytes-loop s nxt n seg lang acc)))
+         (xar-fix-bytes-loop s (xar-find-non-ascii s (fx+ i 1) nul) n seg nul lang acc))
         (t
          (let ((k (xar-utf8-seq-len s i n)))
            (if (fx> k 0)
-             (xar-fix-bytes-loop s (fx+ i k) n seg lang acc)
-             (xar-fix-bytes-loop s (fx+ i 1) n (fx+ i 1) lang
+             (xar-fix-bytes-loop s (fx+ i k) n seg nul lang acc)
+             (xar-fix-bytes-loop s (fx+ i 1) n (fx+ i 1) nul lang
                (cons (xar-bad-byte-esc c lang)
                      (if (fx> i seg) (cons (sub s seg i) acc) acc))))))))))
 
 ;; Sanitize rendered target source so every non-UTF-8 byte becomes a valid host escape sequence and
 ;; zero raw NUL bytes remain.
-(def xar-fix-bytes (s lang)
+(def xar-fix-bytes ((s str) (lang str)) -> str
   (let* ((n (len s))
-         (p-hi (xar-find-non-ascii s 0 n))
-         (p-nul (bytes-find-byte s 0 0))
-         (p (if (and (fx>= p-nul 0) (fx< p-nul p-hi)) p-nul p-hi)))
+         (nul (xar-find-nul s 0 n))
+         (p (xar-find-non-ascii s 0 nul)))
     (if (fx>= p n)
       s
-      (xar-fix-bytes-loop s p n 0 lang nil))))
+      (xar-fix-bytes-loop s p n 0 nul lang nil))))
 
 ;; Tail-recursively populate a unique map-backed membership set from a list of keys.
 (def (xar-list-to-set-loop a) ((xs (list a)) (m (!map a bool))) -> (!map a bool)
@@ -586,33 +587,6 @@
            (xar-skip-ws s (fx+ nl 1) n))))
       (t p))))
 
-;; Decode a single backslash-escaped character inside an Alien string literal.
-(def xar-unesc-char (ncc s idx1)
-  (case ncc
-    (110 "\n")
-    (116 "\t")
-    (114 "\r")
-    (34 "\"")
-    (92 "\\")
-    (else (string-ref s idx1))))
-
-;; Slow-path string literal scanner handling backslash escapes after a `\` is encountered.
-(def xar-scan-str-esc (s idx n seg-start acc)
-  (if (fx>= idx n)
-    (cons nil "unterminated string literal")
-    (let ((cc (at s idx)))
-      (cond
-        ((fx= cc 34)
-         (let ((acc2 (if (fx> idx seg-start) (cons (sub s seg-start idx) acc) acc)))
-           (cons t (cons (fx+ idx 1) (bytes-concat (reverse acc2))))))
-        ((and (fx= cc 92) (fx< (fx+ idx 1) n))
-         (let* ((acc2 (if (fx> idx seg-start) (cons (sub s seg-start idx) acc) acc))
-                (idx1 (fx+ idx 1))
-                (rep (xar-unesc-char (at s idx1) s idx1))
-                (nxt (fx+ idx 2)))
-           (xar-scan-str-esc s nxt n nxt (cons rep acc2))))
-        (t (xar-scan-str-esc s (fx+ idx 1) n seg-start acc))))))
-
 ;; Locate the first backslash before a closing quote, or return -1 when the string needs no
 ;; unescaping.
 (def xar-find-bs-before (s idx end)
@@ -620,16 +594,6 @@
     ((fx>= idx end) -1)
     ((fx= (at s idx) 92) idx)
     (t (xar-find-bs-before s (fx+ idx 1) end))))
-
-;; Fast-path string literal scanner that slices directly when no backslash precedes the closing quote.
-(def xar-scan-str-fast (s start n)
-  (let ((q (bytes-find-byte s start 34)))
-    (if (fx< q 0)
-      (cons nil "unterminated string literal")
-      (let ((bs (xar-find-bs-before s start q)))
-        (if (fx< bs 0)
-          (cons t (cons (fx+ q 1) (sub s start q)))
-          (xar-scan-str-esc s bs n start nil))))))
 
 ;; |...| raw-text token scanner for the span-preserving rewriters below: at a token start `|` the token runs to the matching
 ;; unescaped `|` (backslash escapes the next byte), exactly like the compiler's reader; elsewhere `|` is an ordinary atom byte.
@@ -1208,26 +1172,30 @@
 ;;; marks for every final name (so fresh local names never reuse one).
 ;;; ---------------------------------------------------------------------------
 
-;; Depth-first worklist walk collecting every unique symbol in first-occurrence order for
-;; deterministic injective mangling.
-(def xar-collect-syms-loop (stk seen acc)
-  (if (null stk)
-    (reverse acc)
-    (let ((x (car stk))
-          (rest (cdr stk)))
-      (cond
-        ((null x) (xar-collect-syms-loop rest seen acc))
-        ((eq x t) (xar-collect-syms-loop rest seen acc))
-        ((symbolp x)
-         (let ((nm (str x)))
-           (if (has seen nm)
-             (xar-collect-syms-loop rest seen acc)
-             (xar-collect-syms-loop rest (put seen nm t) (cons nm acc)))))
-        ((pairp x)
-         (xar-collect-syms-loop (cons (car x) (cons (cdr x) rest)) seen acc))
-        ((vecp x)
-         (xar-collect-syms-loop (xar-append-fast (xar-vec-to-list x) rest) seen acc))
-        (t (xar-collect-syms-loop rest seen acc))))))
+;; Exclude the reader's two distinguished constants from identifier mangling.
+(def- xar-mangle-symbol-p (x) -> bool
+  (and (symbolp x) (not (null x)) (not (eq x t))))
+
+;; Walk list spines directly, saving a continuation only for a compound child with remaining siblings.
+(def- xar-collect-syms (x (stk (list any)) (seen (!map any bool)) (acc xar-StrList)) -> xar-StrList
+  (cond
+    ((pairp x)
+     (let ((head (car x)) (tail (cdr x)))
+       (cond
+         ((or (pairp head) (vecp head))
+          (xar-collect-syms head (if (null tail) stk (cons tail stk)) seen acc))
+         ((and (xar-mangle-symbol-p head) (not (has seen head)))
+          (xar-collect-syms tail stk (put seen head t) (cons (str head) acc)))
+         (t (xar-collect-syms tail stk seen acc)))))
+    ((vecp x) (xar-collect-syms (xar-vec-to-list x) stk seen acc))
+    (t
+     ;; This also visits the terminal atom of a dotted pair.
+     (let ((found (and (xar-mangle-symbol-p x) (not (has seen x)))))
+       (cond
+         ((null stk) (reverse (if found (cons (str x) acc) acc)))
+         (found
+          (xar-collect-syms (car stk) (cdr stk) (put seen x t) (cons (str x) acc)))
+         (t (xar-collect-syms (car stk) (cdr stk) seen acc)))))))
 
 ;; Precompute the set of all base-sanitized identifiers so fresh `_N` suffixes never collide with
 ;; another symbol's base.
@@ -1426,7 +1394,7 @@
 (def xar-build-mangle (forms (lang str) stbl) -> map
   (let* ((kw00 (put (xar-kw-map lang) "qm-on" t))
          (kw0 (xar-top-slash-marks stbl (xar-merge-map kw00 (xar-qual-mods-loop forms (map)))))
-         (names0 (xar-collect-syms-loop (list forms) (map) nil))
+         (names0 (xar-collect-syms forms nil (map) nil))
          ;; Appended last, so every source symbol keeps the base name it would otherwise get and only the
          ;; synthesized constructor is pushed to a fresh `_N` spelling when it collides.
          (names (if (equal lang "rust")
@@ -2276,9 +2244,14 @@
                               (and (pairp ty) (symbolp (car ty)) (equal (string-downcase (str (car ty))) tlow))))))
         (xar-data-self-flags (cdr fields) tlow (cons is-self acc))))))
 
+;; Record the original spelling only for tokens that contribute to the casing map.
+(def- xar-decl-case-put ((src str) (start i64) (end i64) (cases map)) -> map
+  (let ((tok (sub src start end)))
+    (put cases (string-downcase tok) tok)))
+
 ;; Single-pass raw-source scanner capturing original declaration casing of `data`, `struct`, and
 ;; variant names before reader case-folding.
-(def xar-scan-decl-cases-loop (src idx n depth kind inmod quoted cases)
+(def- xar-scan-decl-cases-loop ((src str) (idx i64) (n i64) (depth i64) (kind i64) (inmod bool) (quoted bool) (cases map)) -> map
   (let ((p (xar-skip-ws src idx n)))
     (if (fx>= p n)
       cases
@@ -2290,11 +2263,9 @@
            (xar-scan-decl-cases-loop src (fx+ p 1) n depth kind inmod
              (if (fx= depth 0) t quoted) cases))
           ((fx= cc 34)
-           (let ((sr (xar-scan-str-fast src (fx+ p 1) n)))
-             (if (null (car sr))
-               cases
-               (let ((nkind (if (and (fx= depth d-top) (or (fx= kind 1) (fx= kind 2) (fx= kind 3))) 0 kind)))
-                 (xar-scan-decl-cases-loop src (cadr sr) n depth nkind inmod nil cases)))))
+           (let ((end (xar-cs-skip-str src (fx+ p 1) n))
+                 (nkind (if (and (fx= depth d-top) (or (fx= kind 1) (fx= kind 2) (fx= kind 3))) 0 kind)))
+             (xar-scan-decl-cases-loop src end n depth nkind inmod nil cases)))
           ((and (fx= cc 35) (fx< (fx+ p 1) n) (fx= (at src (fx+ p 1)) 40))
            (let ((nkind (cond
                           ((fx= depth 0) 0)
@@ -2327,32 +2298,30 @@
                (xar-scan-decl-cases-loop src (fx+ p 1) n nd nkind ninmod nil cases))))
           (t
            (let* ((end0 (xar-atom-end src p n p))
-                  (end (if (fx<= end0 p) (fx+ p 1) end0))
-                  (tok (sub src p end))
-                  (low (string-downcase tok)))
+                  (end (if (fx<= end0 p) (fx+ p 1) end0)))
              (cond
                ((and (fx= depth d-top) (fx= kind 1))
-                (let ((nk
-                        (cond
-                          ((equal low "data") 2)
-                          ((or (equal low "struct") (equal low "defstruct") (equal low "type")) 3)
-                          ((and (fx= depth 1) (equal low "module")) 10)
-                          (t 0))))
+                (let* ((low (string-downcase (sub src p end)))
+                       (nk (cond
+                             ((equal low "data") 2)
+                             ((or (equal low "struct") (equal low "defstruct") (equal low "type")) 3)
+                             ((and (fx= depth 1) (equal low "module")) 10)
+                             (t 0))))
                   (xar-scan-decl-cases-loop src end n depth nk inmod nil cases)))
                ((and (fx= depth 1) (fx= kind 10))
                 (xar-scan-decl-cases-loop src end n depth 11 t nil cases))
                ((and (fx= depth d-top) (fx= kind 2))
-                (xar-scan-decl-cases-loop src end n depth 4 inmod nil (put cases low tok)))
+                (xar-scan-decl-cases-loop src end n depth 4 inmod nil (xar-decl-case-put src p end cases)))
                ((and (fx= depth d-top) (fx= kind 3))
-                (xar-scan-decl-cases-loop src end n depth 0 inmod nil (put cases low tok)))
+                (xar-scan-decl-cases-loop src end n depth 0 inmod nil (xar-decl-case-put src p end cases)))
                ((and (fx= depth d-hdr) (fx= kind 7))
-                (xar-scan-decl-cases-loop src end n depth 9 inmod nil (put cases low tok)))
+                (xar-scan-decl-cases-loop src end n depth 9 inmod nil (xar-decl-case-put src p end cases)))
                ((and (fx= depth d-hdr) (fx= kind 8))
-                (xar-scan-decl-cases-loop src end n depth 0 inmod nil (put cases low tok)))
+                (xar-scan-decl-cases-loop src end n depth 0 inmod nil (xar-decl-case-put src p end cases)))
                ((and (fx= depth d-top) (fx= kind 4))
-                (xar-scan-decl-cases-loop src end n depth 4 inmod nil (put cases low tok)))
+                (xar-scan-decl-cases-loop src end n depth 4 inmod nil (xar-decl-case-put src p end cases)))
                ((and (fx= depth d-hdr) (fx= kind 5))
-                (xar-scan-decl-cases-loop src end n depth 6 inmod nil (put cases low tok)))
+                (xar-scan-decl-cases-loop src end n depth 6 inmod nil (xar-decl-case-put src p end cases)))
                (t
                 (xar-scan-decl-cases-loop src end n depth kind inmod nil cases))))))))))
 
@@ -9691,26 +9660,40 @@
     ((pairp (cdr e)) (cons (car e) (cons (cadr e) (xar-mnorm-clauses (cddr e) vars lang nil))))
     (t e)))
 
-;; Explicit-stack rewriter applying `xar-mnorm-match-form` to every `match`/`recv-match`; quoted data untouched.
-(def xar-mnorm-eval (e vars lang kstk)
-  (cond
-    ((or (not (pairp e)) (not (xar-proper-list-p e))
-         (eq (car e) 'quote) (eq (car e) '__xa_vec_lit) (eq (car e) 'quasiquote))
-     (xar-mnorm-cont e vars lang kstk))
-    (t
-     (let ((e2 (if (or (eq (car e) 'match) (eq (car e) 'recv-match)) (xar-mnorm-match-form e vars lang) e)))
-       (xar-mnorm-eval (car e2) vars lang (cons (vec nil (cdr e2)) kstk))))))
+;; Walk proper lists in depth-first order, retaining the original spine unless a descendant changed.
+(def- xar-mnorm-eval (e (vars map) (lang str) (kstk (list vec)))
+  (if (or (not (pairp e)) (not (xar-proper-list-p e))
+          (eq (car e) 'quote) (eq (car e) '__xa_vec_lit) (eq (car e) 'quasiquote))
+    (xar-mnorm-cont e vars lang kstk)
+    (let ((forms (if (or (eq (car e) 'match) (eq (car e) 'recv-match)) (xar-mnorm-match-form e vars lang) e)))
+      (xar-mnorm-items forms forms nil vars lang kstk))))
 
-;; Continuation step of `xar-mnorm-eval` rebuilding normalized lists bottom-up.
-(def xar-mnorm-cont (val vars lang kstk)
+;; Visit only compound children; atoms never need match normalization or a continuation frame.
+(def- xar-mnorm-items (forms rest (edits (list pair)) (vars map) (lang str) (kstk (list vec)))
+  (cond
+    ((null rest)
+     (xar-mnorm-cont (if (null edits) forms (xar-mnorm-patch forms (reverse edits) nil)) vars lang kstk))
+    ((pairp (car rest))
+     (xar-mnorm-eval (car rest) vars lang (cons (vec forms rest edits) kstk)))
+    (t (xar-mnorm-items forms (cdr rest) edits vars lang kstk))))
+
+;; Record just the changed child and the identity of its original list cell.
+(def- xar-mnorm-cont (val (vars map) (lang str) (kstk (list vec)))
   (if (null kstk)
     val
     (let* ((fr (car kstk))
-           (done (cons val (at fr 0)))
-           (todo (at fr 1)))
-      (if (null todo)
-        (xar-mnorm-cont (reverse done) vars lang (cdr kstk))
-        (xar-mnorm-eval (car todo) vars lang (cons (vec done (cdr todo)) (cdr kstk)))))))
+           (cell (at fr 1))
+           (edits (at fr 2))
+           (next (if (eq val (car cell)) edits (cons (cons cell val) edits))))
+      (xar-mnorm-items (at fr 0) (cdr cell) next vars lang (cdr kstk)))))
+
+;; Rebuild through the last edited cell, sharing the untouched suffix with the input.
+(def- xar-mnorm-patch (forms (edits (list pair)) (acc (list any)))
+  (cond
+    ((null edits) (xar-rev-append acc forms))
+    ((eq forms (caar edits))
+     (xar-mnorm-patch (cdr forms) (cdr edits) (cons (cdar edits) acc)))
+    (t (xar-mnorm-patch (cdr forms) edits (cons (car forms) acc)))))
 
 ;; Normalizes every match clause pattern of a program before rendering it in `lang`.
 (def xar-mnorm-forms (forms lang)
@@ -10095,7 +10078,7 @@
 (def xar-go-build-mangle (forms stbl)
   (let* ((kw00 (put (xar-go-kw-map) "qm-on" t))
          (kw0 (xar-top-slash-marks stbl (xar-merge-map kw00 (xar-qual-mods-loop forms (map)))))
-         (names (xar-collect-syms-loop (list forms) (map) nil))
+         (names (xar-collect-syms forms nil (map) nil))
          (bases (xar-go-mangle-bases names kw0 (map)))
          (udefs (xar-go-user-defs-loop forms (map)))
          (inames (xar-go-internal-names))
@@ -13118,7 +13101,7 @@
 (def xar-erl-build-mangle (forms stbl)
   (let* ((kw00 (put (xar-erl-kw) "qm-on" t))
          (kw0 (xar-top-slash-marks stbl (xar-merge-map kw00 (xar-qual-mods-loop forms (map)))))
-         (names (xar-collect-syms-loop (list forms) (map) nil))
+         (names (xar-collect-syms forms nil (map) nil))
          (bases (xar-erl-mangle-bases names kw0 (map)))
          (udefs (xar-erl-collect-all-udefs forms (map)))
          (bifs (xar-erl-bifs))
@@ -16008,7 +15991,7 @@
 (def xar-cpp-build-mangle (forms)
   (let* ((kw00 (put (xar-cpp-kw-map) "qm-on" t))
          (kw0 (xar-merge-map kw00 (xar-qual-mods-loop forms (map))))
-         (names (xar-collect-syms-loop (list forms) (map) nil))
+         (names (xar-collect-syms forms nil (map) nil))
          (bases (xar-cpp-mangle-bases names kw0 (map)))
          (udefs (xar-cpp-user-defs-loop forms (map)))
          (inames (xar-cpp-internal-names))

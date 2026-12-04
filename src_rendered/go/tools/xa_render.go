@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1288 fns, 0 structs | 101 effectful]
+// [Alien pure view (go) | 1290 fns, 0 structs | 101 effectful]
 // effects: sys-exec=49, spawn=1
 package alien
 
@@ -919,9 +919,20 @@ func xarFindNonAsciiTail(s any, i any, n any) any {
 	}
 }
 
-// Tail-recursively pass valid UTF-8 spans through verbatim while escaping every ill-formed byte and
-// stripping raw NUL bytes that break host parsers such as Python.
-func xarFixBytesLoop(s any, i any, n any, seg any, lang any, acc any) any {
+// Find the next NUL once per span; n is the sentinel when no more remain.
+// local
+func xarFindNul(s string, i int64, n int64) int64 {
+	p := bytesFindByte(s, i, 0)
+	if (p < 0) {
+		return n
+	} else {
+		return p
+	}
+}
+
+// Preserve valid UTF-8, escaping malformed bytes and replacing raw NULs without rescanning the suffix.
+// local
+func xarFixBytesLoop(s string, i int64, n int64, seg int64, nul int64, lang string, acc XarStrList) string {
 	if (i >= n) {
 		if ((acc == nil) && (seg == 0)) {
 			return s
@@ -931,29 +942,29 @@ func xarFixBytesLoop(s any, i any, n any, seg any, lang any, acc any) any {
 	} else {
 		c := alAt(s, i)
 		if (c == 0) {
+			next := alWrap((i + 1))
 			return xarFixBytesLoop(
 				s,
-				alWrap((i + 1)),
+				next,
 				n,
-				alWrap((i + 1)),
+				next,
+				xarFindNul(s, next, n),
 				lang,
 				alCons("?", func() any { if (i > seg) { return alCons(alSub(s, seg, i), acc) }; return acc }()),
 			)
 		} else if (c < 128) {
-			pHi := xarFindNonAscii(s, alWrap((i + 1)), n)
-			pNul := bytesFindByte(s, alWrap((i + 1)), 0)
-			nxt := func() any { if ((pNul >= 0) && (pNul < pHi)) { return pNul }; return pHi }()
-			return xarFixBytesLoop(s, nxt, n, seg, lang, acc)
+			return xarFixBytesLoop(s, xarFindNonAscii(s, alWrap((i + 1)), nul), n, seg, nul, lang, acc)
 		} else {
 			k := xarUtf8SeqLen(s, i, n)
 			if (k > 0) {
-				return xarFixBytesLoop(s, alWrap((i + k)), n, seg, lang, acc)
+				return xarFixBytesLoop(s, alWrap((i + k)), n, seg, nul, lang, acc)
 			} else {
 				return xarFixBytesLoop(
 					s,
 					alWrap((i + 1)),
 					n,
 					alWrap((i + 1)),
+					nul,
 					lang,
 					alCons(xarBadByteEsc(c, lang), func() any { if (i > seg) { return alCons(alSub(s, seg, i), acc) }; return acc }()),
 				)
@@ -964,15 +975,14 @@ func xarFixBytesLoop(s any, i any, n any, seg any, lang any, acc any) any {
 
 // Sanitize rendered target source so every non-UTF-8 byte becomes a valid host escape sequence and
 // zero raw NUL bytes remain.
-func xarFixBytes(s any, lang any) any {
+func xarFixBytes(s string, lang string) string {
 	n := alLen(s)
-	pHi := xarFindNonAscii(s, 0, n)
-	pNul := bytesFindByte(s, 0, 0)
-	p := func() any { if ((pNul >= 0) && (pNul < pHi)) { return pNul }; return pHi }()
+	nul := xarFindNul(s, 0, n)
+	p := xarFindNonAscii(s, 0, nul)
 	if (p >= n) {
 		return s
 	} else {
-		return xarFixBytesLoop(s, p, n, 0, lang, nil)
+		return xarFixBytesLoop(s, p, n, 0, nul, lang, nil)
 	}
 }
 
@@ -1147,46 +1157,6 @@ func xarSkipWs(s any, idx any, n any) any {
 	}
 }
 
-// Decode a single backslash-escaped character inside an Alien string literal.
-func xarUnescChar(ncc any, s any, idx1 any) any {
-	__xar_case_k := ncc
-	switch __xar_case_k {
-	case 110:
-		return "\n"
-	case 116:
-		return "\t"
-	case 114:
-		return "\r"
-	case 34:
-		return "\""
-	case 92:
-		return "\\"
-	default:
-		return stringRef(s, idx1)
-	}
-}
-
-// Slow-path string literal scanner handling backslash escapes after a `\` is encountered.
-func xarScanStrEsc(s any, idx any, n any, segStart any, acc any) any {
-	if (idx >= n) {
-		return alCons(nil, "unterminated string literal")
-	} else {
-		cc := alAt(s, idx)
-		if (cc == 34) {
-			acc2 := func() any { if (idx > segStart) { return alCons(alSub(s, segStart, idx), acc) }; return acc }()
-			return alCons(true, alCons(alWrap((idx + 1)), bytesConcat(reverse(acc2))))
-		} else if ((cc == 92) && (alWrap((idx + 1)) < n)) {
-			acc2 := func() any { if (idx > segStart) { return alCons(alSub(s, segStart, idx), acc) }; return acc }()
-			idx1 := alWrap((idx + 1))
-			rep := xarUnescChar(alAt(s, idx1), s, idx1)
-			nxt := alWrap((idx + 2))
-			return xarScanStrEsc(s, nxt, n, nxt, alCons(rep, acc2))
-		} else {
-			return xarScanStrEsc(s, alWrap((idx + 1)), n, segStart, acc)
-		}
-	}
-}
-
 // Locate the first backslash before a closing quote, or return -1 when the string needs no
 // unescaping.
 func xarFindBsBefore(s any, idx any, end any) any {
@@ -1196,21 +1166,6 @@ func xarFindBsBefore(s any, idx any, end any) any {
 		return idx
 	} else {
 		return xarFindBsBefore(s, alWrap((idx + 1)), end)
-	}
-}
-
-// Fast-path string literal scanner that slices directly when no backslash precedes the closing quote.
-func xarScanStrFast(s any, start any, n any) any {
-	q := bytesFindByte(s, start, 34)
-	if (q < 0) {
-		return alCons(nil, "unterminated string literal")
-	} else {
-		bs := xarFindBsBefore(s, start, q)
-		if (bs < 0) {
-			return alCons(true, alCons(alWrap((q + 1)), alSub(s, start, q)))
-		} else {
-			return xarScanStrEsc(s, bs, n, start, nil)
-		}
 	}
 }
 
@@ -2189,31 +2144,41 @@ func xarEnvLookupStr(raw any, env any, lang any) any {
 	return xarEnvLookupIn(raw, env, nil, lang)
 }
 
-// Depth-first worklist walk collecting every unique symbol in first-occurrence order for
-// deterministic injective mangling.
-func xarCollectSymsLoop(stk any, seen any, acc any) any {
-	if (stk == nil) {
-		return reverse(acc)
-	} else {
-		x := alHead(stk)
-		rest := alTail(stk)
-		if (x == nil) {
-			return xarCollectSymsLoop(rest, seen, acc)
-		} else if alEq(x, true) {
-			return xarCollectSymsLoop(rest, seen, acc)
-		} else if symbolp(x) {
-			nm := alStr(x)
-			if alHas(seen, nm) {
-				return xarCollectSymsLoop(rest, seen, acc)
-			} else {
-				return xarCollectSymsLoop(rest, alPut(seen, nm, true), alCons(nm, acc))
-			}
-		} else if pairp(x) {
-			return xarCollectSymsLoop(alCons(alHead(x), alCons(alTail(x), rest)), seen, acc)
-		} else if vecp(x) {
-			return xarCollectSymsLoop(xarAppendFast(xarVecToList(x), rest), seen, acc)
+// Exclude the reader's two distinguished constants from identifier mangling.
+// local
+func xarMangleSymbolP(x any) bool {
+	return (symbolp(x) && (!(x == nil)) && (!(alEq(x, true))))
+}
+
+// Walk list spines directly, saving a continuation only for a compound child with remaining siblings.
+// local
+// !unique: seen: (!map any bool)
+func xarCollectSyms(x any, stk []any, seen map[any]bool, acc XarStrList) XarStrList {
+	if pairp(x) {
+		head := alHead(x)
+		tail := alTail(x)
+		if (pairp(head) || vecp(head)) {
+			return xarCollectSyms(
+				head,
+				func() any { if (tail == nil) { return stk }; return alCons(tail, stk) }(),
+				seen,
+				acc,
+			)
+		} else if (alTruthy(xarMangleSymbolP(head)) && (!(alHas(seen, head)))) {
+			return xarCollectSyms(tail, stk, alPut(seen, head, true), alCons(alStr(head), acc))
 		} else {
-			return xarCollectSymsLoop(rest, seen, acc)
+			return xarCollectSyms(tail, stk, seen, acc)
+		}
+	} else if vecp(x) {
+		return xarCollectSyms(xarVecToList(x), stk, seen, acc)
+	} else {
+		found := alAnd(xarMangleSymbolP(x), func() any { return (!(alHas(seen, x))) })
+		if (stk == nil) {
+			return reverse(func() any { if alTruthy(found) { return alCons(alStr(x), acc) }; return acc }())
+		} else if alTruthy(found) {
+			return xarCollectSyms(alHead(stk), alTail(stk), alPut(seen, x, true), alCons(alStr(x), acc))
+		} else {
+			return xarCollectSyms(alHead(stk), alTail(stk), seen, acc)
 		}
 	}
 }
@@ -2593,7 +2558,7 @@ func xarNameSet(names XarStrList, acc XarStrSet) XarStrSet {
 func xarBuildMangle(forms any, lang string, stbl any) map[any]any {
 	kw00 := alPut(xarKwMap(lang), "qm-on", true)
 	kw0 := xarTopSlashMarks(stbl, xarMergeMap(kw00, xarQualModsLoop(forms, map[any]any{})))
-	names0 := xarCollectSymsLoop([]any{forms}, map[any]any{}, nil)
+	names0 := xarCollectSyms(forms, nil, map[any]any{}, nil)
 	names := func() any { if alEqual(lang, "rust") { return xarAppendFast(names0, xarSynthCtorNames(forms, xarNameSet(names0, map[any]any{}), nil)) }; return names0 }()
 	udefs := xarUserDefsLoop(forms, map[any]any{})
 	inames := xarInternalNames()
@@ -3934,9 +3899,17 @@ func xarDataSelfFlags(fields any, tlow any, acc any) any {
 	}
 }
 
+// Record the original spelling only for tokens that contribute to the casing map.
+// local
+func xarDeclCasePut(src string, start int64, end int64, cases map[any]any) map[any]any {
+	tok := alSub(src, start, end)
+	return alPut(cases, stringDowncase(tok), tok)
+}
+
 // Single-pass raw-source scanner capturing original declaration casing of `data`, `struct`, and
 // variant names before reader case-folding.
-func xarScanDeclCasesLoop(src any, idx any, n any, depth any, kind any, inmod any, quoted any, cases any) any {
+// local
+func xarScanDeclCasesLoop(src string, idx int64, n int64, depth int64, kind int64, inmod bool, quoted bool, cases map[any]any) map[any]any {
 	p := xarSkipWs(src, idx, n)
 	if (p >= n) {
 		return cases
@@ -3956,13 +3929,9 @@ func xarScanDeclCasesLoop(src any, idx any, n any, depth any, kind any, inmod an
 				cases,
 			)
 		} else if (cc == 34) {
-			sr := xarScanStrFast(src, alWrap((p + 1)), n)
-			if (alHead(sr) == nil) {
-				return cases
-			} else {
-				nkind := func() any { if ((depth == dTop) && ((kind == 1) || (kind == 2) || (kind == 3))) { return 0 }; return kind }()
-				return xarScanDeclCasesLoop(src, alHead(alTail(sr)), n, depth, nkind, inmod, nil, cases)
-			}
+			end := xarCsSkipStr(src, alWrap((p + 1)), n)
+			nkind := func() any { if ((depth == dTop) && ((kind == 1) || (kind == 2) || (kind == 3))) { return 0 }; return kind }()
+			return xarScanDeclCasesLoop(src, end, n, depth, nkind, inmod, nil, cases)
 		} else if ((cc == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40)) {
 			nkind := func() any {
 				if (depth == 0) {
@@ -4024,9 +3993,8 @@ func xarScanDeclCasesLoop(src any, idx any, n any, depth any, kind any, inmod an
 		} else {
 			end0 := xarAtomEnd(src, p, n, p)
 			end := func() any { if (end0 <= p) { return alWrap((p + 1)) }; return end0 }()
-			tok := alSub(src, p, end)
-			low := stringDowncase(tok)
 			if ((depth == dTop) && (kind == 1)) {
+				low := stringDowncase(alSub(src, p, end))
 				nk := func() any {
 					if alEqual(low, "data") {
 						return 2
@@ -4042,17 +4010,17 @@ func xarScanDeclCasesLoop(src any, idx any, n any, depth any, kind any, inmod an
 			} else if ((depth == 1) && (kind == 10)) {
 				return xarScanDeclCasesLoop(src, end, n, depth, 11, true, nil, cases)
 			} else if ((depth == dTop) && (kind == 2)) {
-				return xarScanDeclCasesLoop(src, end, n, depth, 4, inmod, nil, alPut(cases, low, tok))
+				return xarScanDeclCasesLoop(src, end, n, depth, 4, inmod, nil, xarDeclCasePut(src, p, end, cases))
 			} else if ((depth == dTop) && (kind == 3)) {
-				return xarScanDeclCasesLoop(src, end, n, depth, 0, inmod, nil, alPut(cases, low, tok))
+				return xarScanDeclCasesLoop(src, end, n, depth, 0, inmod, nil, xarDeclCasePut(src, p, end, cases))
 			} else if ((depth == dHdr) && (kind == 7)) {
-				return xarScanDeclCasesLoop(src, end, n, depth, 9, inmod, nil, alPut(cases, low, tok))
+				return xarScanDeclCasesLoop(src, end, n, depth, 9, inmod, nil, xarDeclCasePut(src, p, end, cases))
 			} else if ((depth == dHdr) && (kind == 8)) {
-				return xarScanDeclCasesLoop(src, end, n, depth, 0, inmod, nil, alPut(cases, low, tok))
+				return xarScanDeclCasesLoop(src, end, n, depth, 0, inmod, nil, xarDeclCasePut(src, p, end, cases))
 			} else if ((depth == dTop) && (kind == 4)) {
-				return xarScanDeclCasesLoop(src, end, n, depth, 4, inmod, nil, alPut(cases, low, tok))
+				return xarScanDeclCasesLoop(src, end, n, depth, 4, inmod, nil, xarDeclCasePut(src, p, end, cases))
 			} else if ((depth == dHdr) && (kind == 5)) {
-				return xarScanDeclCasesLoop(src, end, n, depth, 6, inmod, nil, alPut(cases, low, tok))
+				return xarScanDeclCasesLoop(src, end, n, depth, 6, inmod, nil, xarDeclCasePut(src, p, end, cases))
 			} else {
 				return xarScanDeclCasesLoop(src, end, n, depth, kind, inmod, nil, cases)
 			}
@@ -14242,8 +14210,9 @@ func xarMnormMatchForm(e any, vars any, lang any) any {
 	}
 }
 
-// Explicit-stack rewriter applying `xar-mnorm-match-form` to every `match`/`recv-match`; quoted data untouched.
-func xarMnormEval(e any, vars any, lang any, kstk any) any {
+// Walk proper lists in depth-first order, retaining the original spine unless a descendant changed.
+// local
+func xarMnormEval(e any, vars map[any]any, lang string, kstk [][]any) any {
 	if ((!pairp(e)) ||
 		(!alTruthy(xarProperListP(e))) ||
 		alEq(alHead(e), alSym("quote")) ||
@@ -14251,24 +14220,51 @@ func xarMnormEval(e any, vars any, lang any, kstk any) any {
 		alEq(alHead(e), alSym("quasiquote"))) {
 		return xarMnormCont(e, vars, lang, kstk)
 	} else {
-		e2 := func() any { if (alEq(alHead(e), alSym("match")) || alEq(alHead(e), alSym("recv-match"))) { return xarMnormMatchForm(e, vars, lang) }; return e }()
-		return xarMnormEval(alHead(e2), vars, lang, alCons([]any{nil, alTail(e2)}, kstk))
+		forms := func() any { if (alEq(alHead(e), alSym("match")) || alEq(alHead(e), alSym("recv-match"))) { return xarMnormMatchForm(e, vars, lang) }; return e }()
+		return xarMnormItems(forms, forms, nil, vars, lang, kstk)
 	}
 }
 
-// Continuation step of `xar-mnorm-eval` rebuilding normalized lists bottom-up.
-func xarMnormCont(val any, vars any, lang any, kstk any) any {
+// Visit only compound children; atoms never need match normalization or a continuation frame.
+// local
+func xarMnormItems(forms any, rest any, edits []AlPair, vars map[any]any, lang string, kstk [][]any) any {
+	if (rest == nil) {
+		return xarMnormCont(
+			func() any { if (edits == nil) { return forms }; return xarMnormPatch(forms, reverse(edits), nil) }(),
+			vars,
+			lang,
+			kstk,
+		)
+	} else if pairp(alHead(rest)) {
+		return xarMnormEval(alHead(rest), vars, lang, alCons([]any{forms, rest, edits}, kstk))
+	} else {
+		return xarMnormItems(forms, alTail(rest), edits, vars, lang, kstk)
+	}
+}
+
+// Record just the changed child and the identity of its original list cell.
+// local
+func xarMnormCont(val any, vars map[any]any, lang string, kstk [][]any) any {
 	if (kstk == nil) {
 		return val
 	} else {
 		fr := alHead(kstk)
-		done := alCons(val, alAt(fr, 0))
-		todo := alAt(fr, 1)
-		if (todo == nil) {
-			return xarMnormCont(reverse(done), vars, lang, alTail(kstk))
-		} else {
-			return xarMnormEval(alHead(todo), vars, lang, alCons([]any{done, alTail(todo)}, alTail(kstk)))
-		}
+		cell := alAt(fr, 1)
+		edits := alAt(fr, 2)
+		next := func() any { if alEq(val, alHead(cell)) { return edits }; return alCons(alCons(cell, val), edits) }()
+		return xarMnormItems(alAt(fr, 0), alTail(cell), next, vars, lang, alTail(kstk))
+	}
+}
+
+// Rebuild through the last edited cell, sharing the untouched suffix with the input.
+// local
+func xarMnormPatch(forms any, edits []AlPair, acc []any) any {
+	if (edits == nil) {
+		return xarRevAppend(acc, forms)
+	} else if alEq(forms, caar(edits)) {
+		return xarMnormPatch(alTail(forms), alTail(edits), alCons(cdar(edits), acc))
+	} else {
+		return xarMnormPatch(alTail(forms), edits, alCons(alHead(forms), acc))
 	}
 }
 
@@ -14970,7 +14966,7 @@ func xarGoMangleAssign(names any, kw any, bases any, taken any, ov any, udefs an
 func xarGoBuildMangle(forms any, stbl any) any {
 	kw00 := alPut(xarGoKwMap(), "qm-on", true)
 	kw0 := xarTopSlashMarks(stbl, xarMergeMap(kw00, xarQualModsLoop(forms, map[any]any{})))
-	names := xarCollectSymsLoop([]any{forms}, map[any]any{}, nil)
+	names := xarCollectSyms(forms, nil, map[any]any{}, nil)
 	bases := xarGoMangleBases(names, kw0, map[any]any{})
 	udefs := xarGoUserDefsLoop(forms, map[any]any{})
 	inames := xarGoInternalNames()
@@ -18939,7 +18935,7 @@ func xarErlCollectAllUdefs(stk any, acc any) any {
 func xarErlBuildMangle(forms any, stbl any) any {
 	kw00 := alPut(xarErlKw(), "qm-on", true)
 	kw0 := xarTopSlashMarks(stbl, xarMergeMap(kw00, xarQualModsLoop(forms, map[any]any{})))
-	names := xarCollectSymsLoop([]any{forms}, map[any]any{}, nil)
+	names := xarCollectSyms(forms, nil, map[any]any{}, nil)
 	bases := xarErlMangleBases(names, kw0, map[any]any{})
 	udefs := xarErlCollectAllUdefs(forms, map[any]any{})
 	bifs := xarErlBifs()
@@ -23059,7 +23055,7 @@ func xarCppMangleAssign(names any, kw any, bases any, taken any, ov any, udefs a
 func xarCppBuildMangle(forms any) any {
 	kw00 := alPut(xarCppKwMap(), "qm-on", true)
 	kw0 := xarMergeMap(kw00, xarQualModsLoop(forms, map[any]any{}))
-	names := xarCollectSymsLoop([]any{forms}, map[any]any{}, nil)
+	names := xarCollectSyms(forms, nil, map[any]any{}, nil)
 	bases := xarCppMangleBases(names, kw0, map[any]any{})
 	udefs := xarCppUserDefsLoop(forms, map[any]any{})
 	inames := xarCppInternalNames()

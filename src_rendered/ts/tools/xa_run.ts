@@ -1852,28 +1852,39 @@ export function xarImportAtP(s: string, i: bigint, n: bigint): boolean {
   );
 }
 
-/** Conservative prescan for any potential import form or '|'/'\' escape that requires full parsing. */
-export function xarMayHaveImportLoop(s: string, i: bigint, n: bigint): boolean {
-  if ((i >= n)) {
-    return null;
-  } else if (al_truthy(xarImportAtP(s, i, n))) {
-    return true;
-  } else if ((al_at(s, i) === 124n)) {
-    return true;
-  } else if ((al_at(s, i) === 92n)) {
-    return true;
-  } else {
-    return xarMayHaveImportLoop(s, al_wrap((i + 1n)), n);
-  }
+/** Probe only possible initial bytes of a mixed-case import token, skipping intervening bytes natively. */
+// local
+function xarFindImportLoop(s: string, i: bigint, n: bigint, initial: bigint): boolean {
+  const p = bytesFindByte(s, i, initial);
+  return (
+    (p >= 0n)
+      ? (
+        (al_wrap((p + 6n)) <= n)
+          ? al_or(xarImportAtP(s, p, n), () => xarFindImportLoop(s, al_wrap((p + 1n)), n, initial))
+          : null
+      )
+      : null
+  );
 }
 
-/** Return true if source text could contain an (import ...) form and needs AST import scanning. */
+/** Fall back to AST scanning on any case of `import` or a possible escaped symbol. */
 export function xarMayHaveImportP(s: unknown): boolean {
-  if ((s === null)) {
-    return null;
-  } else {
-    return xarMayHaveImportLoop(s, 0n, al_len(s));
-  }
+  return (
+    (!(s === null))
+      ? (
+        (bytesFindByte(s, 0n, 124n) >= 0n)
+          ? true
+          : (
+            (bytesFindByte(s, 0n, 92n) >= 0n)
+              ? true
+              : (() => {
+                const n = al_len(s);
+                return al_or(xarFindImportLoop(s, 0n, n, 105n), () => xarFindImportLoop(s, 0n, n, 73n));
+              })()
+          )
+      )
+      : null
+  );
 }
 
 /** Check whether a byte is a valid leading character of a module segment (letter or underscore). */

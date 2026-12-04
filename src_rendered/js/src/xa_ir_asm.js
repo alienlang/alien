@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 354 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 355 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7759,7 +7759,10 @@ function xaEncAluriRaw(op, dst, imm, acc) {
   }
 }
 
-/** Assembler pass 1: walk an IR stream computing exact section size and recording label virtual addresses. */
+/**
+ * Assembler pass 1: walk numeric IR computing exact section size and recording label addresses.
+ * Return nil on a symbolic opcode so callers with mixed input can normalize and retry.
+ */
 function xaPass1Loop(insts, pos, vbase, tbl) {
   if ((insts === null)) {
     return cons(pos, tbl);
@@ -7791,9 +7794,28 @@ function xaPass1Loop(insts, pos, vbase, tbl) {
       }
       default:
       {
-        return xaPass1Loop(rest, al_wrap((pos + xaInstSize(ins, pos))), vbase, tbl);
+        if (numberp(op)) {
+          return xaPass1Loop(rest, al_wrap((pos + xaInstSize(ins, pos))), vbase, tbl);
+        } else {
+          return null;
+        }
       }
     }
+  }
+}
+
+/**
+ * Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
+ * position and label table, returning `(numeric-insts size . labels)` for pass 2.
+ */
+// local
+function xaPass1Data(insts, pos, vbase, tbl) {
+  const p1 = xaPass1Loop(insts, pos, vbase, tbl);
+  if ((p1 === null)) {
+    const norm = xaNormInstsLoop(insts, null);
+    return cons(norm, xaPass1Loop(norm, pos, vbase, tbl));
+  } else {
+    return cons(insts, p1);
   }
 }
 
@@ -9056,15 +9078,15 @@ function xaStreamFinishElfOpts(sst, rtdata, udata, bsssize, noteDesc) {
   const codeend = head(sst);
   const tbl1 = nth(1n, sst);
   const codeacc = nth(2n, sst);
-  const rtnorm = xaNormInsts(rtdata);
-  const unorm = xaNormInsts(udata);
   const dataoff = xaPageAlign(codeend);
   const datavaddr = (vbase + dataoff);
-  const p1rd = xaPass1Loop(rtnorm, 0n, datavaddr, tbl1);
-  const rtdsz = head(p1rd);
-  const p1ud = xaPass1Loop(unorm, rtdsz, datavaddr, tail(p1rd));
-  const datasz = head(p1ud);
-  const tbl2 = tail(p1ud);
+  const prd = xaPass1Data(rtdata, 0n, datavaddr, tbl1);
+  const rtnorm = head(prd);
+  const rtdsz = head(tail(prd));
+  const pud = xaPass1Data(udata, rtdsz, datavaddr, tail(tail(prd)));
+  const unorm = head(pud);
+  const datasz = head(tail(pud));
+  const tbl2 = tail(tail(pud));
   const bsspad = xaAlign8Pad(datasz);
   const bssvaddr = ((datavaddr + datasz) + bsspad);
   const tbl3 = xaLblPut("xa_bss_base", bssvaddr, tbl2);
