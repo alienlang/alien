@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 847 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 859 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -33300,12 +33300,402 @@ func xaBeA64Cmp0TstSelftest() any {
 	}
 }
 
+// Add one write to each of `k` consecutive 8-byte frame slots starting at offset `off` in the write-count map `m`.
+func xaBeA64R11NilBump(m any, off any, k any) any {
+	if (k <= 0) {
+		return m
+	} else {
+		c := alGet(m, off)
+		return xaBeA64R11NilBump(
+			alPut(m, off, func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }()),
+			alWrap((off + 8)),
+			alWrap((k - 1)),
+		)
+	}
+}
+
+// Record the slots one entry nil-init store writes, tracking the `x17 = x29 - k` base of large offsets; returns
+// `(cons m x17)`, or nil for a form, register or out-of-range immediate the prologue must never emit.
+func xaBeA64R11NilMark(ins any, m any, x17 any) any {
+	op := alHead(ins)
+	if (alEq(op, alSym("stur-x")) &&
+		alEqual(nth(1, ins), 16) &&
+		alEqual(nth(2, ins), 29) &&
+		(nth(3, ins) >= -256) &&
+		(nth(3, ins) <= 255)) {
+		return alCons(xaBeA64R11NilBump(m, nth(3, ins), 1), x17)
+	} else if (alEq(op, alSym("stp-off")) &&
+		alEqual(nth(1, ins), 16) &&
+		alEqual(nth(2, ins), 16) &&
+		alEqual(nth(3, ins), 29) &&
+		(nth(4, ins) >= -64) &&
+		(nth(4, ins) <= 63)) {
+		return alCons(xaBeA64R11NilBump(m, alWrap((nth(4, ins) * 8)), 2), x17)
+	} else if (alEq(op, alSym("stp-q-off")) &&
+		alEqual(nth(1, ins), 31) &&
+		alEqual(nth(2, ins), 31) &&
+		alEqual(nth(3, ins), 29) &&
+		(nth(4, ins) >= -64) &&
+		(nth(4, ins) <= 63)) {
+		return alCons(xaBeA64R11NilBump(m, alWrap((nth(4, ins) * 16)), 4), x17)
+	} else if (alEq(op, alSym("sub-i")) && alEqual(nth(1, ins), 17) && alEqual(nth(2, ins), 29)) {
+		return alCons(m, alWrap((0 - nth(3, ins))))
+	} else if (alEq(op, alSym("str-x")) &&
+		alEqual(nth(1, ins), 16) &&
+		alEqual(nth(2, ins), 17) &&
+		(!(x17 == nil))) {
+		return alCons(xaBeA64R11NilBump(m, alWrap((x17 + nth(3, ins))), 1), x17)
+	} else {
+		return nil
+	}
+}
+
+// Walk emitted nil-init instructions in order, requiring the nil broadcast before any vector pair store.
+// Returns the slot write-count map, or nil when any instruction is rejected.
+func xaBeA64R11NilWalk(xs any, m any, x17 any, dup any) any {
+	if (xs == nil) {
+		return m
+	} else if alEqual(alHead(xs), []any{alSym("v-dup-gpr"), alSym("d2"), 31, 16}) {
+		return xaBeA64R11NilWalk(alTail(xs), m, x17, true)
+	} else if (alEq(alHead(alHead(xs)), alSym("stp-q-off")) && (!alTruthy(dup))) {
+		return nil
+	} else {
+		r := xaBeA64R11NilMark(alHead(xs), m, x17)
+		if (r == nil) {
+			return nil
+		} else {
+			return xaBeA64R11NilWalk(alTail(xs), alHead(r), alTail(r), dup)
+		}
+	}
+}
+
+// True when counted slots `idx..lim-1` each have exactly one write in `m`.
+func xaBeA64R11NilOnceP(m any, idx any, lim any) any {
+	if (idx >= lim) {
+		return true
+	} else if alEqual(alGet(m, xaBeA64GcSlotOff(idx)), 1) {
+		return xaBeA64R11NilOnceP(m, alWrap((idx + 1)), lim)
+	} else {
+		return nil
+	}
+}
+
+// True when nil initialization of slots `idx..lim-1` writes each slot once and nothing else: no `N % 4` tail is
+// missed and no store lands past the counted frame.
+func xaBeA64R11NilExactP(idx any, lim any) any {
+	m := xaBeA64R11NilWalk(
+		reverse(nth(0, xaBeA64InitNilSlots(idx, lim, []any{nil, nil, nil}))),
+		map[any]any{},
+		nil,
+		nil,
+	)
+	return alAnd(
+		(!(m == nil)),
+		func() any {
+			return alAnd((alLen(m) == alWrap((lim - idx))), func() any { return xaBeA64R11NilOnceP(m, idx, lim) })
+		},
+	)
+}
+
+// Check every root-slot start `idx..9` against every frame size from `lim` through 140 (past the 127-slot imm7 edge).
+func xaBeA64R11NilSweep(idx any, lim any) any {
+	if (idx > 9) {
+		return true
+	} else if (lim > 140) {
+		return xaBeA64R11NilSweep(alWrap((idx + 1)), alWrap((idx + 1)))
+	} else if alTruthy(xaBeA64R11NilExactP(idx, lim)) {
+		return xaBeA64R11NilSweep(idx, alWrap((lim + 1)))
+	} else {
+		return nil
+	}
+}
+
+// Build `n` placeholder instructions so latch-search bounds can be exercised.
+func xaBeA64R11Nops(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaBeA64R11Nops(alWrap((n - 1)), alCons([]any{alSym("nop")}, acc))
+	}
+}
+
+// Exercise branch-to-select acceptance for every arm form and each rejection guard (al/nv, cbz, non-unit or SP
+// adds, shifted or wide constants, SP destinations and arms longer than one instruction).
+func xaBeA64R11SelectEdgeP() any {
+	j := []any{[]any{alSym("lbl"), 12}}
+	return (alEqual(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "lt", 12},
+			alCons([]any{alSym("mov-rr"), 3, 4}, j),
+			12,
+		), []any{alSym("csel"), 3, 3, 4, "lt"}) &&
+		alEqual(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "hi", 12},
+			alCons([]any{alSym("neg-r"), 3, 4}, j),
+			12,
+		), []any{alSym("csneg"), 3, 3, 4, "hi"}) &&
+		alEqual(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "vs", 12},
+			alCons([]any{alSym("mvn-r"), 3, 3}, j),
+			12,
+		), []any{alSym("csinv"), 3, 3, 3, "vs"}) &&
+		alEqual(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "mi", 12},
+			alCons([]any{alSym("movz"), 5, 0, 0}, j),
+			12,
+		), []any{alSym("csel"), 5, 5, 31, "mi"}) &&
+		alEqual(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "pl", 12},
+			alCons([]any{alSym("movz"), 5, 1, 0}, j),
+			12,
+		), []any{alSym("csinc"), 5, 5, 31, "pl"}) &&
+		alEqual(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "ne", 12},
+			[]any{[]any{alSym("mov-rr"), 3, 4}, []any{alSym("lbl"), 13}, []any{alSym("lbl"), 12}},
+			12,
+		), []any{alSym("csel"), 3, 3, 4, "ne"}) &&
+		(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "al", 12},
+			alCons([]any{alSym("mov-rr"), 3, 4}, j),
+			12,
+		) == nil) &&
+		(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "nv", 12},
+			alCons([]any{alSym("mov-rr"), 3, 4}, j),
+			12,
+		) == nil) &&
+		(xaBeA64PeepBranchSelect([]any{alSym("cbz"), 3, 12}, alCons([]any{alSym("mov-rr"), 3, 4}, j), 12) == nil) &&
+		(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "eq", 12},
+			alCons([]any{alSym("add-i"), 3, 4, 2}, j),
+			12,
+		) == nil) &&
+		(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "eq", 12},
+			alCons([]any{alSym("add-i"), 3, 31, 1}, j),
+			12,
+		) == nil) &&
+		(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "eq", 12},
+			alCons([]any{alSym("mov-rr"), 31, 4}, j),
+			12,
+		) == nil) &&
+		(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "eq", 12},
+			alCons([]any{alSym("movz"), 3, 1, 1}, j),
+			12,
+		) == nil) &&
+		(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "eq", 12},
+			alCons([]any{alSym("movz"), 3, 2, 0}, j),
+			12,
+		) == nil) &&
+		(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "eq", 12},
+			alCons([]any{alSym("movn"), 3, 1, 0}, j),
+			12,
+		) == nil) &&
+		(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "eq", 12},
+			alCons([]any{alSym("sub-i"), 3, 4, 1}, j),
+			12,
+		) == nil) &&
+		(xaBeA64PeepBranchSelect(
+			[]any{alSym("bcond"), "eq", 12},
+			[]any{[]any{alSym("mov-rr"), 3, 4}, []any{alSym("add-i"), 3, 3, 1}, []any{alSym("lbl"), 12}},
+			12,
+		) == nil))
+}
+
+// Exercise loop rotation for cbz tests and terminator predecessors, and its al, compare-fuel, foreign-label,
+// latch-adjacency and latch-distance guards.
+func xaBeA64R11RotateEdgeP() any {
+	cbzIr := []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("movz"), 0, 3, 0},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("cbz"), 0, 12},
+		[]any{alSym("lbl"), 11},
+		[]any{alSym("sub-i"), 0, 0, 1},
+		[]any{alSym("b"), 10},
+		[]any{alSym("lbl"), 12},
+		[]any{alSym("ret")},
+	}
+	cbzOut := []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("movz"), 0, 3, 0},
+		[]any{alSym("b"), 10},
+		[]any{alSym("lbl"), 11},
+		[]any{alSym("sub-i"), 0, 0, 1},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("cbnz"), 0, 11},
+		[]any{alSym("lbl"), 12},
+		[]any{alSym("ret")},
+	}
+	retIr := []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("cmp-i"), 0, 3},
+		[]any{alSym("bcond"), "ge", 12},
+		[]any{alSym("lbl"), 11},
+		[]any{alSym("add-i"), 0, 0, 1},
+		[]any{alSym("b"), 10},
+		[]any{alSym("lbl"), 12},
+		[]any{alSym("ret")},
+	}
+	retOut := []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), 11},
+		[]any{alSym("add-i"), 0, 0, 1},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("cmp-i"), 0, 3},
+		[]any{alSym("bcond"), "lt", 11},
+		[]any{alSym("lbl"), 12},
+		[]any{alSym("ret")},
+	}
+	alIr := []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("cmp-i"), 0, 3},
+		[]any{alSym("bcond"), "al", 12},
+		[]any{alSym("lbl"), 11},
+		[]any{alSym("add-i"), 0, 0, 1},
+		[]any{alSym("b"), 10},
+		[]any{alSym("lbl"), 12},
+		[]any{alSym("ret")},
+	}
+	fuelIr := []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("cmp-i"), 0, 3},
+		[]any{alSym("cmp-i"), 1, 3},
+		[]any{alSym("tst-r"), 0, 1},
+		[]any{alSym("bcond"), "ge", 12},
+		[]any{alSym("lbl"), 11},
+		[]any{alSym("b"), 10},
+		[]any{alSym("lbl"), 12},
+		[]any{alSym("ret")},
+	}
+	extIr := []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("cmp-i"), 0, 3},
+		[]any{alSym("bcond"), "ge", 12},
+		[]any{alSym("lbl"), 11},
+		[]any{alSym("lbl"), "g"},
+		[]any{alSym("b"), 10},
+		[]any{alSym("lbl"), 12},
+		[]any{alSym("ret")},
+	}
+	gapIr := []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("cmp-i"), 0, 3},
+		[]any{alSym("bcond"), "ge", 12},
+		[]any{alSym("lbl"), 11},
+		[]any{alSym("b"), 10},
+		[]any{alSym("nop")},
+		[]any{alSym("lbl"), 12},
+		[]any{alSym("ret")},
+	}
+	farIr := alCons([]any{alSym("lbl"), "f"}, alCons([]any{alSym("lbl"), 10}, alCons([]any{alSym("cbz"), 0, 12}, alCons([]any{alSym("lbl"), 11}, xaBeA64R11Nops(96, []any{[]any{alSym("b"), 10}, []any{alSym("lbl"), 12}, []any{alSym("ret")}})))))
+	return (alEqual(xaBeA64PeepRotateLoops(cbzIr, nil), cbzOut) &&
+		alEqual(xaBeA64PeepRotateLoops(retIr, nil), retOut) &&
+		alEqual(xaBeA64PeepRotateLoops(alIr, nil), alIr) &&
+		alEqual(xaBeA64PeepRotateLoops(fuelIr, nil), fuelIr) &&
+		alEqual(xaBeA64PeepRotateLoops(extIr, nil), extIr) &&
+		alEqual(xaBeA64PeepRotateLoops(gapIr, nil), gapIr) &&
+		alEqual(xaBeA64PeepRotateLoops(farIr, nil), farIr))
+}
+
+// Exercise address folding across an independent load against aliasing middles (writes to an address component,
+// index reads of the temporary, stores), a stored address, nonzero displacements and a shift/width mismatch.
+func xaBeA64R11AddrEdgeP() any {
+	adr := []any{alSym("add-r"), 13, 8, 12}
+	mem := []any{alSym("ldur-x"), 15, 13, 0}
+	return (alEqual(xaBeA64PeepBwdFoldAddrMiddle(adr, []any{alSym("ldur-x"), 14, 9, 8}, mem, 0), []any{alSym("ldr-rx"), 15, 8, 12, 0}) &&
+		(xaBeA64PeepBwdFoldAddrMiddle(adr, []any{alSym("ldur-x"), 12, 9, 8}, mem, 0) == nil) &&
+		(xaBeA64PeepBwdFoldAddrMiddle(adr, []any{alSym("ldur-x"), 13, 9, 8}, mem, 0) == nil) &&
+		(xaBeA64PeepBwdFoldAddrMiddle(adr, []any{alSym("ldr-rx"), 14, 9, 13, 1}, mem, 0) == nil) &&
+		(xaBeA64PeepBwdFoldAddrMiddle(adr, []any{alSym("str-x"), 14, 9, 8}, mem, 0) == nil) &&
+		(xaBeA64PeepBwdFoldAddrMiddle(
+			adr,
+			[]any{alSym("ldur-x"), 14, 9, 8},
+			[]any{alSym("stur-x"), 13, 13, 0},
+			0,
+		) == nil) &&
+		(xaBeA64PeepBwdFoldAddrMiddle(
+			adr,
+			[]any{alSym("ldur-x"), 14, 9, 8},
+			[]any{alSym("ldur-x"), 15, 13, 8},
+			0,
+		) == nil) &&
+		(xaBeA64PeepBwdFoldAddrMiddle(
+			[]any{alSym("add-r-lsl"), 13, 8, 12, 2},
+			[]any{alSym("ldur-x"), 14, 9, 8},
+			mem,
+			0,
+		) == nil))
+}
+
+// Exercise adjacent frame reload removal against register, width, pair-slot, header-word and alloca-floor mismatches.
+func xaBeA64R11ReloadEdgeP() any {
+	keep := []any{
+		[]any{alSym("stur-x"), 0, 29, -24},
+		[]any{alSym("ldur-x"), 1, 29, -24},
+		[]any{alSym("stur-w"), 2, 29, -32},
+		[]any{alSym("ldur-x"), 2, 29, -32},
+		[]any{alSym("stp-off"), 3, 4, 29, -6},
+		[]any{alSym("ldur-x"), 3, 29, -40},
+		[]any{alSym("stur-x"), 5, 29, -8},
+		[]any{alSym("ldur-x"), 5, 29, -8},
+		[]any{alSym("stur-x"), 6, 29, -72},
+		[]any{alSym("ldur-x"), 6, 29, -72},
+		[]any{alSym("ret")},
+	}
+	drop := []any{
+		[]any{alSym("stp-off"), 3, 3, 29, -6},
+		[]any{alSym("ldur-x"), 3, 29, -40},
+		[]any{alSym("ldur-x"), 3, 29, -48},
+		[]any{alSym("ret")},
+	}
+	return (alEqual(xaBeA64PeepFinalReloads(keep, -64, nil), keep) &&
+		alEqual(xaBeA64PeepFinalReloads(drop, -64, nil), []any{[]any{alSym("stp-off"), 3, 3, 29, -6}, []any{alSym("ret")}}))
+}
+
+// Exhaustive and edge-case checks for the R5 late peepholes; returns the name of the first failing family, or nil.
+func xaBeA64R11PeepEdgeSelftest() any {
+	if (!(alTruthy(xaBeA64R11NilSweep(0, 0)))) {
+		return "nil-init sweep"
+	} else if (!(alTruthy(xaBeA64R11NilExactP(0, 257)) &&
+		alTruthy(xaBeA64R11NilExactP(3, 300)) &&
+		alTruthy(xaBeA64R11NilExactP(119, 127)) &&
+		alTruthy(xaBeA64R11NilExactP(122, 140)) &&
+		alTruthy(xaBeA64R11NilExactP(126, 131)) &&
+		alTruthy(xaBeA64R11NilExactP(127, 135)))) {
+		return "nil-init edges"
+	} else if (!alTruthy(xaBeA64R11SelectEdgeP())) {
+		return "branch-select"
+	} else if (!alTruthy(xaBeA64R11RotateEdgeP())) {
+		return "loop rotation"
+	} else if (!alTruthy(xaBeA64R11AddrEdgeP())) {
+		return "address folding"
+	} else if (!alTruthy(xaBeA64R11ReloadEdgeP())) {
+		return "frame reloads"
+	} else {
+		return nil
+	}
+}
+
 // Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 // full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 func xaBeA64Selftest() any {
 	_tailFrameCheck := xaBeX64TailFrameSelftest(true)
 	_localPeepCheck := func() any { if alTruthy(xaBeA64R5LocalPeepSelftest()) { return true }; return func() any { panic("a64 R5 local peephole selftest failed") }() }()
 	_cmp0TstCheck := xaBeA64Cmp0TstSelftest()
+	_r11PeepFail := xaBeA64R11PeepEdgeSelftest()
+	_r11PeepCheck := func() any { if (_r11PeepFail == nil) { return true }; return func() any { panic(alCat("a64 R11 peephole edge selftest failed: ", _r11PeepFail)) }() }()
 	wRet := xaBeA64InstWord([]any{alSym("ret")}, 4194480, nil)
 	wSvc := xaBeA64InstWord([]any{alSym("svc"), 0}, 4194480, nil)
 	wCmpAsr63 := xaBeA64InstWord([]any{alSym("cmp-r-asr63"), 16, 0}, 4194480, nil)

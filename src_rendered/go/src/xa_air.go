@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 500 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 510 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5974,6 +5974,83 @@ func xaAirVCheckTcIdx(idxOp any, opstr any, sname any, qwords any, privP any, va
 	}
 }
 
+// Loads that copy a memory word into their destination (plain, indexed, ordered, TC, and atomic old-value reads).
+func xaAirVPtrMemLoadOpP(opstr any) any {
+	return (alEqual(opstr, "l.load") ||
+		alEqual(opstr, "l.load.imm") ||
+		alEqual(opstr, "l.load.vol") ||
+		alEqual(opstr, "l.load.acq") ||
+		alEqual(opstr, "l.load.sc") ||
+		alEqual(opstr, "l.loadx") ||
+		alEqual(opstr, "l.tc.load") ||
+		alEqual(opstr, "l.cas") ||
+		alEqual(opstr, "l.xchg") ||
+		alEqual(opstr, "l.xadd"))
+}
+
+// Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
+func xaAirVPtrMemStoreOpP(opstr any) any {
+	return (alEqual(opstr, "l.store") ||
+		alEqual(opstr, "l.storex") ||
+		alEqual(opstr, "l.store.rel") ||
+		alEqual(opstr, "l.store.sc") ||
+		alEqual(opstr, "l.tc.store") ||
+		alEqual(opstr, "l.cas") ||
+		alEqual(opstr, "l.xchg") ||
+		alEqual(opstr, "l.xadd"))
+}
+
+// Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
+func xaAirVLastArg(args any) any {
+	if (!pairp(args)) {
+		return nil
+	} else if (alTail(args) == nil) {
+		return alHead(args)
+	} else {
+		return xaAirVLastArg(alTail(args))
+	}
+}
+
+// True when any instruction destination is declared with type `ptr`.
+func xaAirVAnyPtrDstP(dsts any) any {
+	if (dsts == nil) {
+		return nil
+	} else if alTruthy(xaAirVTypeIsP(xaAirVDstType(alHead(dsts)), "ptr")) {
+		return true
+	} else {
+		return xaAirVAnyPtrDstP(alTail(dsts))
+	}
+}
+
+// Rejects a raw `ptr` moved through memory (a `(type ptr)` access, a ptr loaded into a dst, or a ptr operand stored)
+// outside privileged modules: Rule P1 sees only SSA values there (mirrors alien-ir-verify; lowering never emits one).
+func xaAirVCheckPtrMem(opstr any, args any, dsts any, valtbl any, privP any, fnName any, blkName any, src any, errs any) any {
+	if (alTruthy(privP) ||
+		(!(alTruthy(xaAirVPtrMemLoadOpP(opstr)) || alTruthy(xaAirVPtrMemStoreOpP(opstr))))) {
+		return errs
+	} else {
+		mty := func() any { if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type"))) { return xaAirVOpArg1(alHead(args)) }; return nil }()
+		ldPtr := alAnd(xaAirVPtrMemLoadOpP(opstr), func() any { return xaAirVAnyPtrDstP(dsts) })
+		stPtr := alAnd(
+			xaAirVPtrMemStoreOpP(opstr),
+			func() any {
+				return xaAirVTypeIsP(xaAirVOpType(xaAirVLastArg(args), valtbl), "ptr")
+			},
+		)
+		if (alTruthy(xaAirVTypeIsP(mty, "ptr")) || alTruthy(ldPtr) || alTruthy(stPtr)) {
+			return xaAirVPushErr(
+				errs,
+				fnName,
+				blkName,
+				src,
+				alCat(opstr, " moves a raw ptr through memory, which requires a privileged module (Rule P1 cannot track it)"),
+			)
+		} else {
+			return errs
+		}
+	}
+}
+
 // Verifies l.tc.load/l.tc.store slot existence, privilege level, GC-scanned val typing, and index bounds.
 // Sandboxed builtin fast paths may read the sandbox mode, but only privileged code can write it.
 func xaAirVCheckTcOp(opstr any, args any, dsts any, valtbl any, privP any, fnName any, blkName any, src any, errs any) any {
@@ -8072,9 +8149,10 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 			}
 		}()
 		__th_2 := xaAirVCheckTcOp(opstr, args, dsts, valtbl, privP, fnName, blkName, src, __th_1)
-		__th_3 := xaAirVCheckConstOffset(opstr, args, valtbl, blocks, fnName, blkName, src, __th_2)
-		__th_4 := xaAirVCheckAtomic(opstr, flags, args, attrs, valtbl, blocks, fnName, blkName, src, __th_3)
-		__th_5 := xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, __th_4)
+		__th_3 := xaAirVCheckPtrMem(opstr, args, dsts, valtbl, privP, fnName, blkName, src, __th_2)
+		__th_4 := xaAirVCheckConstOffset(opstr, args, valtbl, blocks, fnName, blkName, src, __th_3)
+		__th_5 := xaAirVCheckAtomic(opstr, flags, args, attrs, valtbl, blocks, fnName, blkName, src, __th_4)
+		__th_6 := xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, __th_5)
 		return xaAirVCheckInstsStruct(
 			insts,
 			alWrap((i + 1)),
@@ -8091,7 +8169,7 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 			fnName,
 			blkName,
 			privP,
-			__th_5,
+			__th_6,
 		)
 	}
 }
@@ -10924,6 +11002,25 @@ func xaAirVPoisonPtrDsts(dsts any, poisoned any) any {
 	}
 }
 
+// Rule P1 pseudo-root standing for every memory word that may hold a stored raw ptr: a safepoint poisons it like a
+// live SSA ptr, and a ptr reloaded from memory afterwards inherits that poison ("(mem)" is never an AIR SSA name).
+func xaAirVP1MemKey() any {
+	return "(mem)"
+}
+
+// True when a store or atomic writes a live SSA ptr (a member of `defd`) into memory.
+func xaAirVP1StoresPtrP(opstr any, args any, defd any) any {
+	return alAnd(
+		xaAirVPtrMemStoreOpP(opstr),
+		func() any {
+			return func() any {
+				v := xaAirVLastArg(args)
+				return alAnd(alEq(xaAirVOpTag(v), alSym("var")), func() any { return xaSbHasP(xaAirVOpArg1(v), defd) })
+			}()
+		},
+	)
+}
+
 // Abstractly executes Rule P1 across a block, poisoning raw ptrs at safepoints and snapshotting catch edges.
 func xaAirVStepP1Insts(insts any, i any, n any, rstk any, defd any, poisoned any, fnMap any, privP any, orderedVars any, blkidx any, emitP any, fnName any, blkName any, errs any, handlerStates any) any {
 	if (i >= n) {
@@ -10953,8 +11050,16 @@ func xaAirVStepP1Insts(insts any, i any, n any, rstk any, defd any, poisoned any
 		p1 := func() any { if alTruthy(spP) { return func() any { if ((defd == nil) || (alLen(defd) == 0)) { return poisoned }; return xaAirVPoisonAll(mapKeys(defd), defd, poisoned) }() }; return poisoned }()
 		p2 := xaAirVSetDelDsts(dsts, p1)
 		defdBase := func() any { if alTruthy(spP) { return map[any]any{} }; return defd }()
-		d1 := xaAirVAddPtrDsts(dsts, defdBase)
-		p3 := func() any { if alTruthy(xaAirVArgsAnyInMapP(args, poisoned)) { return xaAirVPoisonPtrDsts(dsts, p2) }; return p2 }()
+		d0 := xaAirVAddPtrDsts(dsts, defdBase)
+		d1 := func() any { if alTruthy(xaAirVP1StoresPtrP(opstr, args, defd)) { return xaSbPut(xaAirVP1MemKey(), true, d0) }; return d0 }()
+		p3 := func() any {
+			if (alTruthy(xaAirVArgsAnyInMapP(args, poisoned)) ||
+				(alTruthy(xaAirVPtrMemLoadOpP(opstr)) && alTruthy(xaSbHasP(xaAirVP1MemKey(), poisoned)))) {
+				return xaAirVPoisonPtrDsts(dsts, p2)
+			} else {
+				return p2
+			}
+		}()
 		cf := xaAirVStackCatchFrame(rstk)
 		isCe := ((!((flags & 128) == 0)) || alEqual(opstr, "h.catch.enter"))
 		needHs := alOr(
@@ -13994,6 +14099,96 @@ func xaAirM4aCheckParseReject(cases any, errs any) any {
 	}
 }
 
+// True when some verifier error string in `vr-errs` contains `needle`.
+func xaAirM4aErrsHaveP(vrErrs any, needle any) any {
+	if (!pairp(vrErrs)) {
+		return nil
+	} else if (stringp(alHead(vrErrs)) && (stringFind(alHead(vrErrs), needle, 0) >= 0)) {
+		return true
+	} else {
+		return xaAirM4aErrsHaveP(alTail(vrErrs), needle)
+	}
+}
+
+// Self-test helper asserting each `(tag src needle)` case is rejected with an error containing `needle`, so an
+// unrelated rejection cannot mask a missing check.
+func xaAirM4aCheckRejectMsg(cases any, privOpt any, errs any) any {
+	if (cases == nil) {
+		return errs
+	} else {
+		c := alHead(cases)
+		tag := alHead(c)
+		pr := xaAirParseStr(nth(1, c))
+		e1 := func() any {
+			if (alHead(pr) == nil) {
+				return alCons(alCat(tag, ": parse failed"), errs)
+			} else {
+				vr := xaAirVerifyModOpts(alTail(pr), privOpt)
+				if alTruthy(alHead(vr)) {
+					return alCons(alCat(tag, ": expected reject, got pass"), errs)
+				} else if alTruthy(xaAirM4aErrsHaveP(nth(1, vr), nth(2, c))) {
+					return errs
+				} else {
+					return alCons(xaCat3(tag, ": rejected without the expected error: ", alStr(nth(1, vr))), errs)
+				}
+			}
+		}()
+		return xaAirM4aCheckRejectMsg(alTail(cases), privOpt, e1)
+	}
+}
+
+// Raw ptr moved through memory: unprivileged rejects at the access, privileged Rule P1 poisons the reload after a
+// safepoint, and a reload before any safepoint (or as a laundered i64) stays legal privileged runtime code.
+func xaAirM4aPtrMemErrs(errs any) any {
+	helper := "(func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps)) (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))"
+	sig := "(func f ((x val)) -> (i64) (attrs (effects read write alloc move hp trap) (caps)) (block entry ((x val)) "
+	viaMem := alCat(sig, "(= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) (= (_c val) (call helper x)) ", "(= (p2 ptr) (l.load (type ptr) x (i 8))) (= (w i64) (l.load (type i64) p2 (i 0))) (ret w)))")
+	negUnpriv := []any{
+		[]any{
+			"unpriv-ptr-through-memory",
+			alCat("(air-module m ", helper, " ", viaMem, ")"),
+			"moves a raw ptr through memory",
+		},
+		[]any{
+			"unpriv-ptr-loadx",
+			alCat("(air-module m ", sig, "(= (q ptr) (l.loadx (type ptr) x (i 0) (i 8) (i 7))) ", "(= (w i64) (l.load (type i64) q (i 0))) (ret w))))"),
+			"l.loadx moves a raw ptr",
+		},
+		[]any{
+			"unpriv-ptr-storex",
+			alCat("(air-module m ", sig, "(= (p ptr) (l.addr x)) (l.storex (type ptr) x (i 0) (i 8) (i 7) p) (ret (i 0)))))"),
+			"l.storex moves a raw ptr",
+		},
+	}
+	negPriv := []any{
+		[]any{
+			"p1-ptr-through-memory",
+			alCat("(air-module m (attrs privileged) ", helper, " ", viaMem, ")"),
+			"Rule P1 violation: ptr p2 used after a safepoint",
+		},
+		[]any{
+			"p1-ptr-through-memory-join",
+			alCat("(air-module m (attrs privileged) ", helper, " ", "(func f ((x val) (k i64)) -> (i64) (attrs (effects read write alloc move hp trap) (caps)) ", "(block entry ((x val) (k i64)) (= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) ", "(= (c b1) (l.eq k (i 0))) (br c sp nosp)) ", "(block sp () (= (_c val) (call helper x)) (jump j)) (block nosp () (jump j)) ", "(block j () (= (p2 ptr) (l.load (type ptr) x (i 8))) (= (w i64) (l.load (type i64) p2 (i 0))) (ret w))))"),
+			"Rule P1 violation: ptr p2 used after a safepoint",
+		},
+	}
+	posPriv := []any{
+		[]any{
+			"p1-ptr-memory-before-safepoint",
+			alCat("(air-module m (attrs privileged) ", helper, " ", sig, "(= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) (= (p2 ptr) (l.load (type ptr) x (i 8))) ", "(= (w i64) (l.load (type i64) p2 (i 0))) (= (_c val) (call helper x)) (ret w))))"),
+		},
+		[]any{
+			"p1-ptr-memory-laundered-i64",
+			alCat("(air-module m (attrs privileged) ", helper, " ", sig, "(= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) (= (_c val) (call helper x)) ", "(= (w i64) (l.load (type i64) x (i 8))) (ret w))))"),
+		},
+	}
+	return xaAirM4aCheckPassAll(
+		posPriv,
+		true,
+		xaAirM4aCheckRejectMsg(negPriv, true, xaAirM4aCheckRejectMsg(negUnpriv, nil, errs)),
+	)
+}
+
 // End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
 func xaAirM4aSelftest() any {
 	e0 := xaAirM4aCheckTcSlots(
@@ -14227,7 +14422,7 @@ func xaAirM4aSelftest() any {
 			"(air-module m (attrs privileged)\n                  (func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps)) (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))\n                  (func f ((x val)) -> (i64)\n                    (attrs (effects read alloc move hp trap) (caps))\n                    (block entry ((x val))\n                      (= (p ptr) (l.alloca (i 16)))\n                      (= (_c val) (call helper x))\n                      (= (w i64) (l.load i64 p (i 0)))\n                      (ret w))))",
 		},
 	}
-	e3 := xaAirM4aCheckRejectAll(negPriv, true, e2)
+	e3 := xaAirM4aPtrMemErrs(xaAirM4aCheckRejectAll(negPriv, true, e2))
 	badDataParse := []any{
 		[]any{
 			"bad-bytes-int",

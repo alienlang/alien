@@ -9390,7 +9390,8 @@
      (if (has am (sub s 0 i)) t (xae-mac-derived-p s am (fx+ i 1) n)))
     (t (xae-mac-derived-p s am (fx+ i 1) n))))
 
-;; Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
+;; Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, forged/colliding __mg_ gensyms and values with
+;; no source syntax (maps, packed vectors, closures, futures; as the compiler's sandbox walker); returns the gensym map.
 (def xae-mac-chk-out-loop ((stk (list any)) args mid am (dids xae-str-list) (gm (map str any))) -> (map str any)
   (if (null stk)
     gm
@@ -9424,9 +9425,40 @@
                         (not (null (xae-shielded-bi-alias-name sh))))))
            (xae-mac-chk-out-loop (cons (cdr x) rem) args mid am dids gm)
            (xae-mac-chk-out-loop (cons (car x) (cons (cdr x) rem)) args mid am dids gm)))
+        ((xae-raw-struct-p x)
+         (xae-mac-chk-out-loop (cons (xae-raw-struct-inner x) rem) args mid am dids gm))
         ((vecp x)
          (xae-mac-chk-out-loop (xae-push-vec-work x (fx- (len x) 1) rem) args mid am dids gm))
-        (t (xae-mac-chk-out-loop rem args mid am dids gm))))))
+        ((or (null x) (numberp x) (f64p x) (stringp x)) (xae-mac-chk-out-loop rem args mid am dids gm))
+        (t (xae-raise (cat "Macro output cannot contain a value with no source syntax: "
+                           (if (xae-futurep x) "#<future>" (format-sexp x)))))))))
+
+;; Push each form of a proper or dotted list onto `stk` as `(in-progn . form)` for `xae-mac-chk-progn-defmacro`.
+(def xae-mac-tag-forms (xs in-pg stk)
+  (cond
+    ((pairp xs) (xae-mac-tag-forms (cdr xs) in-pg (cons (cons in-pg (car xs)) stk)))
+    ((null xs) stk)
+    (t (cons (cons in-pg xs) stk))))
+
+;; Rejects a user `defmacro` inside a top-level or module-level (progn ...), which macro collection never sees, with the
+;; compiler's message (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
+(def xae-mac-chk-progn-defmacro (stk)
+  (if (not (pairp stk))
+    t
+    (let* ((it (car stk))
+           (f (cdr it))
+           (rem (cdr stk)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((and (car it) (equal hn "defmacro"))
+             (xae-raise (cat "defmacro must be a top-level form, not inside (progn ...): " (format-sexp (cadr f)))))
+            ((and (equal hn "module") (pairp (cddr f)))
+             (xae-mac-chk-progn-defmacro (xae-mac-tag-forms (cddr f) (car it) rem)))
+            ((equal hn "progn")
+             (xae-mac-chk-progn-defmacro (xae-mac-tag-forms (cdr f) t rem)))
+            (t (xae-mac-chk-progn-defmacro rem))))
+        (xae-mac-chk-progn-defmacro rem)))))
 
 ;; Verifies user source code contains no forbidden __xam_ internal macro symbols.
 (def xae-mac-chk-no-xam (stk)
@@ -10015,7 +10047,7 @@
         t))
     nil))
 
-;; Expands top-level forms (splicing progn outputs, rejecting emitted modules, and expanding defs/laws).
+;; Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
 (def xae-mac-exp-top-loop (todo mmap mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
   (if (null todo)
     (values (reverse acc) mid tot)
@@ -10026,6 +10058,8 @@
           (cond
             ((equal hn "module")
              (xae-raise "Macro expansion cannot emit (module ...) declarations"))
+            ((equal hn "import")
+             (xae-raise "Macro expansion cannot emit (import ...) declarations"))
             ((equal hn "defmacro")
              (cond
                ((and (pairp (cdr f)) (symbolp (cadr f)) (has mmap (string-downcase (str (cadr f)))))
@@ -11536,6 +11570,7 @@
 ;; compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 (def xae-eval-program (forms0 genv) (!io !fs !net !exec !actors !jit !try)
   (let* ((forms (xae-norm-f64-lits forms0))
+         (_pgdm (xae-mac-chk-progn-defmacro (xae-mac-tag-forms forms nil nil)))
          (_nxam (if (xae-has-defmacro-p forms) (xae-mac-chk-no-xam forms) t))
          (hasmac (xae-has-defmacro-p forms))
          (_pv0 (if hasmac (xae-pvi-forms forms) (xae-prevalidate forms)))

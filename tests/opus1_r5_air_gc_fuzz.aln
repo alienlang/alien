@@ -3,9 +3,10 @@
 ;;; Usage: [COMPILER=build/alien-compiler] ./tests/opus1_r5_air_gc_fuzz.aln [--seed N] [--count K]
 ;;;                                                   [--compiler PATH] [--timeout SECS] [--keep] [--quiet]
 ;;; Why: tools/xa_fuzz.aln compares -O1 / -O2 / GC64K / alien-opt / alien-eval on x86-64 only, and alien-test
-;;; phase 23 runs the AArch64 modes only at the default 32 MiB heap. Nothing therefore exercises the AIR register
-;;; allocator, counted frames, cold-safepoint save plans, catch handlers and arena scrubbing on both targets while
-;;; collections actually run (the Opus-1 R4 sandbox stale-root bug lived in exactly that gap).
+;;; phase 23 runs the AArch64 modes only on its fixed corpus (with a 64 KiB heap only for gc64k cases). Nothing
+;;; else exercises the AIR register allocator, counted frames, cold-safepoint save plans, catch handlers and arena
+;;; scrubbing on both targets while collections actually run (the Opus-1 R4 sandbox stale-root bug lived in exactly
+;;; that gap).
 ;;; This harness generates random allocation-heavy programs and requires byte-identical output from
 ;;; x86-64 -O1 (reference), x86-64 -O2, aarch64 and aarch64 -O2, each run at the default heap and again under
 ;;; --gc-size 65536 (AArch64 via qemu-aarch64 when present, else skipped).

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 444 fns, 0 structs | 168 effectful]
+// [Alien pure view (go) | 451 fns, 0 structs | 169 effectful]
 // effects: sys-exec=58, io=3
 package alien
 
@@ -3520,6 +3520,8 @@ func xacDoJit(opts XacOpts, selfDir string, t0 int64) int64 {
 		return xacErrOpts(opts, "jit", "--jit-aln does not support --bench", 1, t0)
 	} else if alTruthy(alGet(opts, "profile")) {
 		return xacErrOpts(opts, "jit", "--jit-aln does not support --profile / --profile-json", 1, t0)
+	} else if (!(alGet(opts, "trace") == nil)) {
+		return xacErrOpts(opts, "jit", "--jit-aln does not support --trace", 1, t0)
 	} else if alTruthy(alGet(opts, "format-program")) {
 		return xacErrOpts(opts, "jit", "--jit-aln does not support --format-program", 1, t0)
 	} else if (alTruthy(a64) && alTruthy(safeJit) && (!alTruthy(xacJitHostA64P()))) {
@@ -4619,6 +4621,8 @@ func xacAcrNoNeedlesP(src string, needles XacStrList) bool {
 }
 
 // Conservatively check whether single-file source path is strictly actor-free for stock delegation under --acr.
+// The reader folds ASCII case in every symbol (`SPAWN`, `|Import|` and `DefMacro` name the lowercase forms), so the
+// lowercase needles are matched against an ASCII-lowercased copy of the source.
 // !caps: (!fs-ro !try)
 func xacAcrSourceActorFreeP(path string) bool {
 	r := xaTry(
@@ -4630,7 +4634,7 @@ func xacAcrSourceActorFreeP(path string) bool {
 		return nil
 	} else {
 		return xacAcrNoNeedlesP(
-			alAt(r, 1),
+			stringDowncase(alAt(r, 1)),
 			[]any{
 				"import",
 				"load",
@@ -4975,7 +4979,114 @@ func xacManifestDupErr(manifest string, strict bool) any {
 	)
 }
 
-// Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, and output aliasing before building.
+// Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil.
+func xacTopDefName(f any) any {
+	if (pairp(f) &&
+		symbolp(alHead(f)) &&
+		pairp(alTail(f)) &&
+		alTruthy(xacStrListContainsP([]any{"def", "defun", "def-", "defun-local"}, alStr(alHead(f))))) {
+		nm := nth(1, f)
+		if symbolp(nm) {
+			return alStr(nm)
+		} else if (pairp(nm) && symbolp(alHead(nm)) && pairp(alTail(nm))) {
+			return alStr(alHead(nm))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when a top-level `(export ...)` form's symbol list names `nm`.
+func xacExportNamesP(syms any, nm string) bool {
+	if (!pairp(syms)) {
+		return nil
+	} else if (symbolp(alHead(syms)) && alEqual(alStr(alHead(syms)), nm)) {
+		return true
+	} else {
+		return xacExportNamesP(alTail(syms), nm)
+	}
+}
+
+// Scan top-level forms into `#(cli-main-public fn-defined exports-seen cli-main-listed)` for `xac-run-shadowed-p`.
+func xacRunShadowScan(forms any, fn string, acc []any) []any {
+	if (!pairp(forms)) {
+		return acc
+	} else {
+		f := alHead(forms)
+		hd := func() any { if (pairp(f) && symbolp(alHead(f))) { return alStr(alHead(f)) }; return "" }()
+		nm := xacTopDefName(f)
+		return xacRunShadowScan(
+			alTail(forms),
+			fn,
+			func() any {
+				if alEqual(hd, "export") {
+					return []any{
+						alAt(acc, 0),
+						alAt(acc, 1),
+						true,
+						alOr(alAt(acc, 3), func() any { return xacExportNamesP(alTail(f), "xa-cli-main") }),
+					}
+				} else if (nm == nil) {
+					return acc
+				} else {
+					return []any{
+						alOr(
+							alAt(acc, 0),
+							func() any {
+								return (alEqual(nm, "xa-cli-main") && (alEqual(hd, "def") || alEqual(hd, "defun")))
+							},
+						),
+						alOr(alAt(acc, 1), func() any { return alEqual(nm, fn) }),
+						alAt(acc, 2),
+						alAt(acc, 3),
+					}
+				}
+			}(),
+		)
+	}
+}
+
+// A compiled program whose exported `xa-cli-main` owns argv ignores `--call`, so `--run <fn>` naming another
+// top-level function of the entry file would silently run `xa-cli-main` instead (`--jit-aln` calls `fn`).
+// !caps: (!fs-ro !try)
+func xacRunShadowedP(path string, fn any) bool {
+	if ((!stringp(fn)) || alEqual(stringDowncase(fn), "xa-cli-main")) {
+		return nil
+	} else {
+		r := xaTry(
+			func() any {
+				return readFile(path)
+			},
+		)
+		txt := func() any { if alEq(alAt(r, 0), alSym("ok")) { return alAt(r, 1) }; return "" }()
+		if (stringFind(stringDowncase(txt), "xa-cli-main", 0) < 0) {
+			return nil
+		} else {
+			pr := tryParseLisp(txt)
+			if (!(alEq(alAt(pr, 0), alSym("ok")))) {
+				return nil
+			} else {
+				acc := xacRunShadowScan(alAt(pr, 1), stringDowncase(fn), []any{nil, nil, nil, nil})
+				return alAnd(
+					alAt(acc, 0),
+					func() any {
+						return alAnd(
+							alAt(acc, 1),
+							func() any {
+								return alOr((!(alTruthy(alAt(acc, 2)))), func() any { return alAt(acc, 3) })
+							},
+						)
+					},
+				)
+			}
+		}
+	}
+}
+
+// Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output
+// aliasing before building.
 // !caps: (!io !fs !net !exec !try)
 func xacDoCompile(opts XacOpts, selfDir string, t0 int64) int64 {
 	fileP := alGet(opts, "file")
@@ -4994,6 +5105,14 @@ func xacDoCompile(opts XacOpts, selfDir string, t0 int64) int64 {
 		return xacErrOpts(opts, "cli", alCat("input file not found: ", fileP), 1, t0)
 	} else if ((!(manP == nil)) && (!alTruthy(xacRegularFileP(manP)))) {
 		return xacErrOpts(opts, "cli", alCat("manifest file not found: ", manP), 1, t0)
+	} else if ((!(fileP == nil)) && alTruthy(xacRunShadowedP(fileP, alGet(opts, "run")))) {
+		return xacErrOpts(
+			opts,
+			"run",
+			alCat("--run ", alGet(opts, "run"), " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv", " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call ", alGet(opts, "run"), ")"),
+			1,
+			t0,
+		)
 	} else {
 		dupErr := func() any { if (manP == nil) { return nil }; return xacManifestDupErr(manP, (alGet(opts, "xao-cache") == nil)) }()
 		if stringp(dupErr) {
@@ -10298,6 +10417,70 @@ func xacAcrConflictErr(opts XacOpts) any {
 	}
 }
 
+// Name the batch-compile, daemon-control or warm-eval mode selected in opts (the CLI stage label), or nil.
+func xacDaemonLikeMode(opts XacOpts) any {
+	if alTruthy(alGet(opts, "compile-daemon")) {
+		return "compile-daemon"
+	} else if alTruthy(alGet(opts, "daemon-start")) {
+		return "daemon-start"
+	} else if alTruthy(alGet(opts, "daemon-stop")) {
+		return "daemon-stop"
+	} else if alTruthy(alGet(opts, "daemon-status")) {
+		return "daemon-status"
+	} else if (!(alGet(opts, "eval-fast") == nil)) {
+		return "eval-fast"
+	} else {
+		return nil
+	}
+}
+
+// First per-build flag in opts that mode cannot honor, as it would be spelled on the command line, or nil:
+// `--compile-daemon` serves every batch request with the default packed x86-64 `-O1` shaken build and all capabilities,
+// the daemon controls build nothing, and `--eval-fast` runs in the daemon's sandboxed eval worker (which validates
+// `--caps` itself).
+func xacDaemonDroppedFlag(opts XacOpts, mode string) any {
+	caps := alGet(opts, "caps")
+	if ((!(caps == nil)) && (!(alEqual(mode, "eval-fast"))) && (!(alEqual(caps, "all")))) {
+		return alCat("--caps ", caps)
+	} else if alTruthy(alGet(opts, "check-contracts")) {
+		return "--check-contracts"
+	} else if (!(alGet(opts, "trace") == nil)) {
+		return "--trace"
+	} else if alTruthy(alGet(opts, "profile")) {
+		if alTruthy(alGet(opts, "profile-json")) {
+			return "--profile-json"
+		} else {
+			return "--profile"
+		}
+	} else if alTruthy(alGet(opts, "o2")) {
+		return "-O2"
+	} else if alTruthy(xacA64TargetP(opts)) {
+		return "--target aarch64-linux"
+	} else if alTruthy(alGet(opts, "no-shake")) {
+		return "--no-shake"
+	} else if (alTruthy(alGet(opts, "shake")) && (!(alEqual(mode, "compile-daemon")))) {
+		return "--shake"
+	} else {
+		return nil
+	}
+}
+
+// Fail closed instead of silently dropping a capability restriction, contract checks, tracing, profiling, -O2, an
+// AArch64 target or a shake setting that the batch compile daemon, the daemon controls or `--eval-fast` cannot apply.
+func xacDaemonFlagsConflictErr(opts XacOpts) any {
+	mode := xacDaemonLikeMode(opts)
+	bad := func() any { if (mode == nil) { return nil }; return xacDaemonDroppedFlag(opts, mode) }()
+	if (bad == nil) {
+		return nil
+	} else if alEqual(mode, "compile-daemon") {
+		return alCons(mode, alCat("--compile-daemon does not support ", bad, " (batch requests always build the default x86-64 -O1 binary with all capabilities)"))
+	} else if alEqual(mode, "eval-fast") {
+		return alCons(mode, alCat("--eval-fast does not support ", bad))
+	} else {
+		return alCons(mode, alCat("--", mode, " does not support ", bad, " (pass build flags per request on --fast)"))
+	}
+}
+
 // Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes.
 func xacNoTypecheckConflictErr(opts XacOpts) any {
 	if (alGet(opts, "no-typecheck") == nil) {
@@ -10371,6 +10554,8 @@ func xaCliMain() int64 {
 						return xacStrictTypesConflictErr(opts0)
 					} else if (!(xacAcrConflictErr(opts0) == nil)) {
 						return xacAcrConflictErr(opts0)
+					} else if (!(xacDaemonFlagsConflictErr(opts0) == nil)) {
+						return xacDaemonFlagsConflictErr(opts0)
 					} else if (!(xacNoTypecheckConflictErr(opts0) == nil)) {
 						return xacNoTypecheckConflictErr(opts0)
 					} else if (!(xacFmtOnlyOptErr(opts0) == nil)) {

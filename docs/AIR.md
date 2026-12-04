@@ -198,7 +198,7 @@ Every target uses the same tagged-word model.
 | `(vec T N)` | SIMD vector of `N` lanes of `T` (`i8`..`i64`, `f32`, `f64`) |
 
 - `val` is the only traced type and is always GC-safe.
-- `ptr` covers interior or derived pointers, mmap memory, stack addresses and code. **Rule P1:** a `ptr` derived from a `val` (or from `l.alloc`) must not be live across a safepoint (§6.1). The verifier enforces it.
+- `ptr` covers interior or derived pointers, mmap memory, stack addresses and code. **Rule P1:** a `ptr` derived from a `val` (or from `l.alloc`) must not be live across a safepoint (§6.1). The verifier enforces it, also through memory: only privileged modules may load or store a `ptr`-typed word, and there a `ptr` stored before a safepoint and reloaded after it counts as live across it.
 - Raw values are never stored where the GC scans (GC slots, root registers, scanned TC areas).
 - `b1` is produced by compares and consumed by `br`, `l.select` and `l.zext`; backends fuse compare and branch.
 - `i8`/`i16`/`i32` appear at loads and stores and in a few 32-bit ops (`l.rotr32`, `l.bswap` for SHA-256); general arithmetic is on `i64`.
@@ -502,7 +502,7 @@ Instruction selection runs **before** register allocation and produces target MI
 | `reserved` | reload/cycle/veneer temps |
 
 - At a safepoint or call, live `val`s are in `root` registers or GC slots, and live raws in `rawsave`/`fpsave` or the raw area (except across a cold-safepoint `l.alloc`, whose slow path spills and reloads live caller-saved registers per the RA save plan; §6.3). Spill slots are typed and recycled; 16-byte SIMD raw slots are tracked separately. SIMD values always spill around calls (only the low 64 bits of AArch64 `d8–d15` are callee-saved).
-- Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (§6.1).
+- Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (§6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/xa_air_rt_w1_sys.aln#L1195) resets them to `nil` before it can rewind the heap over the region.
 - Block-parameter edges become parallel copies on MIR edges, resolved by a class-partitioned, cycle-safe resolver using the reserved temp. Edge-copy partner maps (`ein`/`eout`) give linear scan copy-coalescing hints, preferring adjacent copy sources that end at the block-parameter boundary and protecting adjacent register ownership against conflicting evictions.
 - Sandbox JIT compiles use a guaranteed `O(N)` single-pass local allocator with no backward liveness fixpoint (§5.6).
 - A post-RA checker ([`xa-air-ra-check-result`](../src/xa_air_ra.aln#L6976)) independently re-verifies hole-aware crossing and interference over every block.

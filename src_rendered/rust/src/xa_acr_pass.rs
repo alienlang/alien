@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 66 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 72 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1367,17 +1367,92 @@ fn xa_acr_cfg_collect_indeg(raw_vec: Val, succs_v: Val, i: Val, nb: Val, has_in:
     }
 }
 
-/// Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads).
+/// True iff lbl is function-local: a number (the encoder resolves numeric labels only inside their own
+/// function) or a ".L" string. Any other string label is global and can be entered from outside.
 // local
-fn xa_acr_cfg_collect_roots(raw_vec: Val, i: Val, nb: Val, has_in: Val, acc: Val) -> Val {
+fn xa_acr_cfg_local_lbl_p(lbl: Val) -> Val {
+    (if numberp(lbl) { true } else { xa_acr_p_starts_with_p(lbl, ".L") })
+}
+
+/// True iff a block's labels include a global entry label other than an xjta_/xjtd_ jump-table target, which
+/// is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
+// local
+fn xa_acr_cfg_lbls_global_p(lbls: Val) -> Val {
+    if lbls.is_none() {
+        None
+    } else if ((!al_truthy(xa_acr_cfg_local_lbl_p(head(lbls)))) &&
+        (!(al_truthy(xa_acr_p_starts_with_p(head(lbls), "xjta_")))) &&
+        (!(al_truthy(xa_acr_p_starts_with_p(head(lbls), "xjtd_"))))) {
+        true
+    } else {
+        xa_acr_cfg_lbls_global_p(tail(lbls))
+    }
+}
+
+/// Add every string operand of one instruction to refs. A string always names a label; a number in a non-label
+/// op is a register or an immediate that the encoder never resolves as a label.
+// local
+fn xa_acr_cfg_add_str_operands(ops: Val, refs: Val) -> Val {
+    if ops.is_none() {
+        refs
+    } else if stringp(head(ops)) {
+        xa_acr_cfg_add_str_operands(tail(ops), xa_sb_put(head(ops), true, refs))
+    } else {
+        xa_acr_cfg_add_str_operands(tail(ops), refs)
+    }
+}
+
+/// Collect address-taken labels over every instruction, dead blocks included: the label operand of each non-branch
+/// label op (call 9, lea/load/store-rip 15-17, quad-label 47) plus any string operand of other non-label ops. A
+/// catch frame's handler lea makes its landing pad enterable by runtime unwind. Branch targets (ops 5-8) are CFG
+/// edges, not entries, and label definitions (op 0) are not references.
+// local
+fn xa_acr_cfg_addr_refs(xs: Val, refs: Val) -> Val {
+    if xs.is_none() {
+        refs
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        if ((op <= 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8)) {
+            xa_acr_cfg_addr_refs(tail(xs), refs)
+        } else if ((op == 15) || (op == 16)) {
+            xa_acr_cfg_addr_refs(tail(xs), xa_sb_put(nth(2, ins), true, refs))
+        } else if ((op == 9) || (op == 17) || (op == 47)) {
+            xa_acr_cfg_addr_refs(tail(xs), xa_sb_put(nth(1, ins), true, refs))
+        } else {
+            xa_acr_cfg_addr_refs(tail(xs), xa_acr_cfg_add_str_operands(tail(ins), refs))
+        }
+    }
+}
+
+/// True iff any label in lbls is in the address-taken label set refs.
+// local
+fn xa_acr_cfg_lbls_in_refs_p(lbls: Val, refs: Val) -> Val {
+    if lbls.is_none() {
+        None
+    } else if al_truthy(xa_sb_has_p(head(lbls), refs)) {
+        true
+    } else {
+        xa_acr_cfg_lbls_in_refs_p(tail(lbls), refs)
+    }
+}
+
+/// Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
+/// address-taken label, regardless of incoming edges. An edge from a dead block or a polled path never shields a
+/// landing pad that runtime unwind enters directly. An unreferenced local label (dead code left behind by -O2
+/// jump threading) never executes, so its block is not a root.
+// local
+fn xa_acr_cfg_collect_roots(raw_vec: Val, i: Val, nb: Val, refs: Val, acc: Val) -> Val {
     if (i >= nb) {
         reverse(acc)
     } else {
         let lbls = nth(6, al_at(raw_vec, i));
-        if ((i == 0) || ((!lbls.is_none()) && (!(al_truthy(xa_sb_has_p(i, has_in)))))) {
-            xa_acr_cfg_collect_roots(raw_vec, al_wrap((i + 1)), nb, has_in, cons(i, acc))
+        if ((i == 0) ||
+            al_truthy(xa_acr_cfg_lbls_global_p(lbls)) ||
+            al_truthy(xa_acr_cfg_lbls_in_refs_p(lbls, refs))) {
+            xa_acr_cfg_collect_roots(raw_vec, al_wrap((i + 1)), nb, refs, cons(i, acc))
         } else {
-            xa_acr_cfg_collect_roots(raw_vec, al_wrap((i + 1)), nb, has_in, acc)
+            xa_acr_cfg_collect_roots(raw_vec, al_wrap((i + 1)), nb, refs, acc)
         }
     }
 }
@@ -1488,7 +1563,7 @@ pub fn xa_acr_verify_post_ra_cfg_norm(fn_name: Val, insts: Val, jtbl_map: Val) -
             let ext_v = nth(2, rr);
             let has_in = xa_acr_cfg_collect_indeg(raw_vec, succs_v, 0, nb, HashMap::new());
             let _jcov = xa_acr_cfg_check_jtbl_covered(raw_vec, 0, nb, has_in, fn_name);
-            let roots = xa_acr_cfg_collect_roots(raw_vec, 0, nb, has_in, None);
+            let roots = xa_acr_cfg_collect_roots(raw_vec, 0, nb, xa_acr_cfg_addr_refs(insts_2, HashMap::new()), None);
             let _e = xa_acr_cfg_check_entry_tail(roots, HashMap::new(), succs_v, ext_v, fn_name);
             let mx = xa_acr_cfg_all_paths(0, nb, None, 0, icnt_v, succs_v, fn_name, "acr-cfg: poll-free cycle detected in ");
             if (mx > 100000) {
@@ -1560,9 +1635,16 @@ fn xa_acr_st_expect_audit_err(label: Val, forms: Val) -> Val {
 // local
 // !caps: !try
 fn xa_acr_st_expect_cfg_err(label: Val, fn_name: Val, ir: Val) -> Val {
+    xa_acr_st_expect_cfg_err_jt(label, fn_name, ir, None)
+}
+
+/// Run xa-acr-verify-post-ra-cfg-opts with jump-table map jm on a mutant IR list and assert that acr-cfg fails closed.
+// local
+// !caps: !try
+fn xa_acr_st_expect_cfg_err_jt(label: Val, fn_name: Val, ir: Val, jm: Val) -> Val {
     let r = xa_try(
         (|| {
-            xa_acr_verify_post_ra_cfg(fn_name, ir)
+            xa_acr_verify_post_ra_cfg_opts(fn_name, ir, jm)
         })
     );
     if (al_eq(al_at(r, 0), sym("err")) && al_truthy(xa_acr_p_starts_with_p(al_at(r, 1), "acr-cfg:"))) {
@@ -1622,9 +1704,11 @@ fn xa_acr_st_scan_mod(fns: Val, rt_m: Val, clo_m: Val) -> Val {
     }
 }
 
-/// Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG.
+/// Compile every AIR-L function via xa-be-x64-compile-fn, apply the production peephole (xa-peephole-o2 when o2-p,
+/// else the module's tier) and verify its post-RA machine CFG with its exact jump tables, as
+/// xa-acr-c-compile-user-fns does.
 // local
-fn xa_acr_st_compile_and_verify(fns: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, cnt: Val, max_np: Val) -> Val {
+fn xa_acr_st_compile_and_verify(fns: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, o2_p: Val, cnt: Val, max_np: Val) -> Val {
     if fns.is_none() {
         cons(cnt, max_np)
     } else {
@@ -1635,14 +1719,15 @@ fn xa_acr_st_compile_and_verify(fns: Val, fn_lbl_map: Val, data_map: Val, cmod: 
         if al_truthy(xa_air_err_p(cr)) {
             panic!("{}", xa_cat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", tail(cr)));
         } else {
-            let ir = nth(0, tail(cr));
+            let ir0 = nth(0, tail(cr));
             let ncmod = nth(1, tail(cr));
+            let ir = (if al_truthy(o2_p) { xa_peephole_o2(ir0) } else { xa_peephole_for_mod(ir0, ncmod) });
             let jtbl_map = xa_acr_extract_jtbls(xa_cmod_xcmdata(ncmod), old_data, None, HashMap::new());
             let vr = xa_acr_verify_post_ra_cfg_opts(fname, ir, jtbl_map);
             if (head(vr).is_none() || (tail(vr) <= 0)) {
                 panic!("{}", concat("acr-pass-selftest: bad CFG verifier result for ", fname));
             } else {
-                xa_acr_st_compile_and_verify(tail(fns), fn_lbl_map, data_map, ncmod, al_wrap((cnt + 1)), (if (tail(vr) > max_np) { tail(vr) } else { max_np }))
+                xa_acr_st_compile_and_verify(tail(fns), fn_lbl_map, data_map, ncmod, o2_p, al_wrap((cnt + 1)), (if (tail(vr) > max_np) { tail(vr) } else { max_np }))
             }
         }
     }
@@ -1817,6 +1902,31 @@ pub fn xa_acr_selftest_pass() -> Val {
         ],
         vec![
             sym("def"),
+            sym("mixed-switch"),
+            vec![sym("x"), sym("y")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("r"),
+                        vec![
+                            sym("case"),
+                            sym("x"),
+                            vec![0, vec![sym("fx+"), sym("y"), 1]],
+                            vec![1, sym("y")],
+                            vec![2, vec![sym("fx*"), sym("y"), 2]],
+                            vec![3, 7],
+                            vec![4, sym("y")],
+                            vec![5, vec![sym("fx-"), sym("y"), 3]],
+                            vec![sym("else"), 0]
+                        ]
+                    ]
+                ],
+                vec![sym("fx+"), sym("r"), 1]
+            ]
+        ],
+        vec![
+            sym("def"),
             sym("make-adder"),
             vec![sym("k")],
             vec![sym("lambda"), vec![sym("x")], vec![sym("fx+"), sym("x"), sym("k")]]
@@ -1986,11 +2096,35 @@ pub fn xa_acr_selftest_pass() -> Val {
     xa_acr_st_assert(xa_sb_has_p("__acr_b_recv", clo_seen), "missing __acr_b_recv");
     xa_acr_st_assert(xa_sb_has_p("__acr_b_recv_timeout", clo_seen), "missing __acr_b_recv_timeout");
     xa_acr_st_assert(xa_sb_has_p("__acr_b_monitor", clo_seen), "missing __acr_b_monitor");
-    let cv = xa_acr_st_compile_and_verify(xa_air_mod_funcs(lmod_new), fn_lbl_map, data_map, cmod0b, 0, 0);
+    let cv = xa_acr_st_compile_and_verify(xa_air_mod_funcs(lmod_new), fn_lbl_map, data_map, cmod0b, None, 0, 0);
     let s1_o2 = xa_air_m4b_stage1_user(forms, "all", true, None, true);
     let pre_o2 = xa_acr_audit_and_rewrite_mod(nth(4, s1_o2), nth(2, s1_o2), nth(6, s1_o2), true);
-    let cv_o2 = xa_acr_st_compile_and_verify(xa_air_mod_funcs(nth(0, pre_o2)), xa_acr_st_add_acr_bclos(nth(1, s1_o2)), nth(3, s1_o2), nth(2, s1_o2), 0, 0);
+    let cv_o2 = xa_acr_st_compile_and_verify(xa_air_mod_funcs(nth(0, pre_o2)), xa_acr_st_add_acr_bclos(nth(1, s1_o2)), nth(3, s1_o2), nth(2, s1_o2), true, 0, 0);
+    let dt_s1 = xa_air_m4b_stage1_user(
+        vec![
+            vec![
+                sym("def"),
+                sym("g"),
+                vec![sym("b"), sym("x"), sym("n")],
+                vec![sym("list"), sym("b"), sym("x"), sym("n")]
+            ],
+            vec![
+                sym("def-"),
+                sym("f"),
+                vec![vec![sym("b"), sym("str")], vec![sym("m"), sym("map")]],
+                vec![sym("g"), sym("b"), vec![sym("get"), sym("m"), 51], 3]
+            ],
+            vec![sym("def"), sym("use-f"), vec![sym("b"), sym("m")], vec![sym("f"), sym("b"), sym("m")]]
+        ],
+        "all",
+        true,
+        true,
+        true
+    );
+    let dt_pre = xa_acr_audit_and_rewrite_mod(nth(4, dt_s1), nth(2, dt_s1), nth(6, dt_s1), true);
+    let dt_cv = xa_acr_st_compile_and_verify(xa_air_mod_funcs(nth(0, dt_pre)), xa_acr_st_add_acr_bclos(nth(1, dt_s1)), nth(3, dt_s1), nth(2, dt_s1), true, 0, 0);
     xa_acr_st_assert((head(cv_o2) > 0), "-O2 compile-and-verify returned 0 funcs");
+    xa_acr_st_assert((head(dt_cv) > 0), "-O2 dead-trampoline program returned 0 funcs");
     {
         let ptr_fn = xa_air_opt_rebuild_fn(
             xa_air_mk_fn(
@@ -2064,6 +2198,118 @@ pub fn xa_acr_selftest_pass() -> Val {
         vec![11, 7, 8],
         vec![7, ".Lafter"]
     ]);
+    xa_acr_st_expect_cfg_err("address-taken-pad-ext-tail-jmp", "mut_pad", vec![
+        vec![0, "xfn_mut_pad"],
+        vec![15, 0, 90000002],
+        vec![9, "rt_acr_poll"],
+        vec![21],
+        vec![0, 90000002],
+        vec![7, "xfn_other"]
+    ]);
+    xa_acr_st_expect_cfg_err("shield-bypass-dead-edge-into-pad", "shield_bypass", vec![
+        vec![0, "xfn_shield"],
+        vec![15, 0, 90000002],
+        vec![9, "rt_acr_poll"],
+        vec![21],
+        vec![0, 90000001],
+        vec![7, 90000002],
+        vec![0, 90000002],
+        vec![7, "xfn_other"]
+    ]);
+    xa_acr_st_expect_cfg_err("polled-edge-into-pad", "mut_polled_pad", vec![
+        vec![0, "xfn_mut_pp"],
+        vec![15, 0, 90000002],
+        vec![9, "rt_acr_poll"],
+        vec![7, 90000002],
+        vec![0, 90000002],
+        vec![7, "xfn_other"]
+    ]);
+    xa_acr_st_expect_cfg_err("rip-load-addr-taken-pad", "mut_rip_pad", vec![
+        vec![0, "xfn_mut_rp"],
+        vec![16, 1, 90000002],
+        vec![9, "rt_acr_poll"],
+        vec![0, 90000002],
+        vec![7, "xfn_other"]
+    ]);
+    xa_acr_st_expect_cfg_err("local-call-target-entry", "mut_lcall", vec![
+        vec![0, "xfn_mut_lc"],
+        vec![9, "rt_acr_poll"],
+        vec![9, 90000002],
+        vec![21],
+        vec![0, 90000002],
+        vec![7, "xfn_other"]
+    ]);
+    xa_acr_st_expect_cfg_err("global-entry-after-poll", "mut_global", vec![vec![0, "xfn_mut_ge"], vec![9, "rt_acr_poll"], vec![0, "xfn_mut_ge_alt"], vec![7, "xfn_other"]]);
+    {
+        let dead_r = xa_acr_verify_post_ra_cfg("dead_tramp", vec![
+            vec![0, "xfn_dead_tramp"],
+            vec![9, "rt_acr_poll"],
+            vec![10, 1, 7],
+            vec![5, "ne", 90000040],
+            vec![7, 90000042],
+            vec![0, 90000039],
+            vec![7, 90000040],
+            vec![0, 90000042],
+            vec![7, "xfn_other"],
+            vec![0, 90000040],
+            vec![9, "rt_b_map_get_raw"],
+            vec![7, 90000042]
+        ]);
+        let imm_r = xa_acr_verify_post_ra_cfg("dead_tramp_imm", vec![
+            vec![0, "xfn_dead_imm"],
+            vec![9, "rt_acr_poll"],
+            vec![4, 1, 90000042],
+            vec![10, 1, 90000039],
+            vec![5, "ne", 90000040],
+            vec![7, 90000042],
+            vec![0, 90000039],
+            vec![7, 90000040],
+            vec![0, 90000042],
+            vec![7, "xfn_other"],
+            vec![0, 90000040],
+            vec![9, "rt_b_map_get_raw"],
+            vec![7, 90000042]
+        ]);
+        xa_acr_st_assert(al_eq(head(dead_r), true), "dead -O2 trampoline label wrongly treated as an entry root");
+        xa_acr_st_assert(al_eq(head(imm_r), true), "numeric immediate wrongly treated as a label reference");
+    }
+    {
+        let jt_ir = vec![
+            vec![0, "xfn_jt"],
+            vec![9, "rt_acr_poll"],
+            vec![10, 0, 0],
+            vec![5, "e", "xjta_b_1"],
+            vec![0, ".Ldisp"],
+            vec![15, 11, "xjtbl_7"],
+            vec![44, 11, 11, 0],
+            vec![60, 11],
+            vec![0, "xjta_b_2"],
+            vec![21],
+            vec![4, 0, 1],
+            vec![21],
+            vec![0, "xjta_b_1"],
+            vec![7, ".Ldisp"]
+        ];
+        let jt_ok_ir = vec![
+            vec![0, "xfn_jt_ok"],
+            vec![9, "rt_acr_poll"],
+            vec![15, 11, "xjtbl_8"],
+            vec![44, 11, 11, 0],
+            vec![60, 11],
+            vec![0, "xjta_b_3"],
+            vec![21],
+            vec![4, 0, 1],
+            vec![21],
+            vec![0, "xjta_b_4"],
+            vec![4, 0, 2],
+            vec![21]
+        ];
+        let jt_ok = xa_acr_verify_post_ra_cfg_opts("jt_ok", jt_ok_ir, xa_sb_put("xjtbl_8", vec!["xjta_b_3", "xjta_b_4"], HashMap::new()));
+        xa_acr_st_expect_cfg_err_jt("jtbl-exact-target-poll-free-cycle", "jt_cycle", jt_ir, xa_sb_put("xjtbl_7", vec!["xjta_b_2", "xjta_b_1"], HashMap::new()));
+        xa_acr_st_expect_cfg_err_jt("jtbl-nonlocal-target", "jt_ext", jt_ok_ir, xa_sb_put("xjtbl_8", vec!["xjta_b_3", "xfn_other"], HashMap::new()));
+        xa_acr_st_expect_cfg_err_jt("jtbl-missing-table", "jt_missing", jt_ok_ir, xa_sb_put("xjtbl_9", vec!["xjta_b_3"], HashMap::new()));
+        xa_acr_st_assert(al_eq(head(jt_ok), true), "exact jump-table wiring rejected a valid dispatch");
+    }
     concat("acr-pass-selftest ok: funcs=", head(cv).to_string(), " rewrites=", (nth(1, stats)).to_string(), " polls=", (nth(2, stats)).to_string(), " max_nonpoll=", tail(cv).to_string())
 }
 

@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 640 fns, 0 structs | 312 effectful]
-// effects: sys-exec=117, spawn=14, io=2
+// [Alien pure view (go) | 646 fns, 0 structs | 317 effectful]
+// effects: sys-exec=118, spawn=14, io=2
 package alien
 
 // Alien semantics helpers used below
@@ -23565,36 +23565,86 @@ func xatRgTimeout(secs any, argv any) any {
 	return alCons("/usr/bin/timeout", alCons("-k", alCons("5", alCons(secs, argv))))
 }
 
-// One a64 run: compile with the AArch64 entry the CLI uses for `--target aarch64-linux`, then run under qemu-aarch64.
-// Unlinks bp immediately after execution. Returns nil on success, else an error string.
-// !caps: (!fs !exec)
-func xatRgRunA64(comp any, qemu any, name any, lp any, bp any, exp any, cerr any, sub any) any {
-	label := alCat("regress ", name, " [a64]")
+// Compile a case for AArch64 with `entry`; returns (values err runnable), checking a COMPILE-ERROR case's substring.
+// !caps: !exec
+func xatRgA64Build(comp any, entry any, lp any, bp any, label any, cerr any, sub any) any {
 	r := sysExec(
-		xatRgTimeout(
-			"300",
-			[]any{comp, "--call", "xa-compile-air-a64-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp},
-		),
+		xatRgTimeout("300", []any{comp, "--call", entry, "--aln-file-arg", lp, "--out-elf", bp}),
 		"",
 	)
 	comb := alCat(alHead(alTail(r)), nth(2, r))
-	err := func() any {
-		if alTruthy(cerr) {
-			if (alHead(r) == 0) {
-				return alCat(label, " expected compile failure containing '", sub, "' but compilation succeeded")
-			} else if alTruthy(xatContains(comb, sub)) {
-				return nil
-			} else {
-				return alCat(label, " compile failed without '", sub, "': ", xatTrunc(comb, 200))
-			}
-		} else if (!(alHead(r) == 0)) {
-			return alCat(label, " compile failed rc=", alStr(alHead(r)), ": ", xatTrunc(comb, 200))
+	if alTruthy(cerr) {
+		if (alHead(r) == 0) {
+			return alValues(alCat(label, " expected compile failure containing '", sub, "' but compilation succeeded"), nil)
+		} else if alTruthy(xatContains(comb, sub)) {
+			return alValues(nil, nil)
 		} else {
-			return xatRgExpectLine(xatRgTimeout("120", []any{qemu, bp, "--call", "main"}), exp, label)
+			return alValues(alCat(label, " compile failed without '", sub, "': ", xatTrunc(comb, 200)), nil)
 		}
-	}()
+	} else if (!(alHead(r) == 0)) {
+		return alValues(alCat(label, " compile failed rc=", alStr(alHead(r)), ": ", xatTrunc(comb, 200)), nil)
+	} else {
+		return alValues(nil, true)
+	}
+}
+
+// Run a built AArch64 binary under qemu-aarch64 on the default heap and, when `gc` is set, again on a 64 KiB heap.
+// !caps: !exec
+func xatRgA64Exec(qemu any, bp any, exp any, label any, gc any) any {
+	e1 := xatRgExpectLine(xatRgTimeout("120", []any{qemu, bp, "--call", "main"}), exp, label)
+	if ((!(e1 == nil)) || (!alTruthy(gc))) {
+		return e1
+	} else {
+		return xatRgExpectLine(
+			xatRgTimeout("120", []any{qemu, bp, "--gc-size", "65536", "--call", "main"}),
+			exp,
+			alCat(label, " GC64K"),
+		)
+	}
+}
+
+// Build and run one AArch64 optimization tier, unlinking bp afterwards. Returns nil on success, else an error string.
+// !caps: (!fs !exec)
+func xatRgRunA64Tier(comp any, qemu any, entry any, label any, lp any, bp any, exp any, cerr any, sub any, gc any) any {
+	e, runnable := xatRgA64Build(comp, entry, lp, bp, label, cerr, sub)
+	err := func() any { if ((e == nil) && alTruthy(runnable)) { return xatRgA64Exec(qemu, bp, exp, label, gc) }; return e }()
 	xatSafeUnlink(bp)
 	return err
+}
+
+// One a64 unit: compile with the AArch64 entry the CLI uses for `--target aarch64-linux` and run under qemu-aarch64,
+// mirroring the header's x86-64 modes (`gc64k` adds a 64 KiB heap run, `o2` adds the -O2 entry). Returns nil or an error.
+// !caps: (!fs !exec)
+func xatRgRunA64(comp any, qemu any, name any, lp any, bp any, exp any, cerr any, sub any, modes any) any {
+	gc := xatRgHas(modes, "gc64k")
+	e1 := xatRgRunA64Tier(
+		comp,
+		qemu,
+		"xa-compile-air-a64-to-elf-packed",
+		alCat("regress ", name, " [a64]"),
+		lp,
+		bp,
+		exp,
+		cerr,
+		sub,
+		gc,
+	)
+	if ((!(e1 == nil)) || (!(alTruthy(xatRgHas(modes, "o2"))))) {
+		return e1
+	} else {
+		return xatRgRunA64Tier(
+			comp,
+			qemu,
+			"xa-compile-air-a64-to-elf-o2",
+			alCat("regress ", name, " [a64 -O2]"),
+			lp,
+			bp,
+			exp,
+			cerr,
+			sub,
+			gc,
+		)
+	}
 }
 
 // Print the per-mode log lines of one case.
@@ -23660,14 +23710,15 @@ func xatSortStrs(xs any) any {
 	}
 }
 
-// Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `a64`, `noa64`).
+// Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `a64`, `noa64`, `notc`).
 func xatRgModeValid(m any) any {
 	return (alEqual(m, "o1") ||
 		alEqual(m, "o2") ||
 		alEqual(m, "gc64k") ||
 		alEqual(m, "eval") ||
 		alEqual(m, "a64") ||
-		alEqual(m, "noa64"))
+		alEqual(m, "noa64") ||
+		alEqual(m, "notc"))
 }
 
 // Strict parse of "a,b,c": returns (err . modes); err non-nil on empty/unknown token or no mode.
@@ -23675,7 +23726,7 @@ func xatRgModesLoop(s any, acc any) any {
 	c := stringFind(s, ",", 0)
 	tok := xatTrim(func() any { if (c < 0) { return s }; return alSub(s, 0, c) }())
 	if (!alTruthy(xatRgModeValid(tok))) {
-		return alCons(alCat("unknown or empty mode '", xatTrunc(tok, 40), "' (valid: o1,o2,gc64k,eval,a64,noa64, lowercase)"), nil)
+		return alCons(alCat("unknown or empty mode '", xatTrunc(tok, 40), "' (valid: o1,o2,gc64k,eval,a64,noa64,notc, lowercase)"), nil)
 	} else if (c < 0) {
 		return alCons(nil, reverse(alCons(tok, acc)))
 	} else {
@@ -23834,7 +23885,18 @@ func xatRgPrepareLoop(files any, dir any, qemu any, specsRev any, bkts any) (any
 						return b3
 					}
 				}()
-				return xatRgPrepareLoop(alTail(files), dir, qemu, alCons(spec, specsRev), b4)
+				b5 := func() any {
+					if alTruthy(xatRgHas(modes, "notc")) {
+						return xatRgPushBkt(
+							b4,
+							func() any { if alTruthy(heavy) { return 2 }; return 8 }(),
+							[]any{alSym("rg"), alCat(name, ":notc"), alSym("notc"), name, lp, exp, cerr, sub, modes},
+						)
+					} else {
+						return b4
+					}
+				}()
+				return xatRgPrepareLoop(alTail(files), dir, qemu, alCons(spec, specsRev), b5)
 			}
 		}
 	}
@@ -23989,6 +24051,80 @@ func xatRgExecO2(dm any, comp any, td any, name any, lp any, exp any, cerr any, 
 	return []any{alCons("o2", xatRgNoteLine(name, "O2", e2))}, dmh
 }
 
+// Compile a value case with `--no-typecheck` through compiler `entry`, run it (under `runner`, e.g. qemu-aarch64,
+// when non-empty) and, when `gc` is set, again on a 64 KiB heap; unlinks `bp`. Returns nil or an error string.
+// !caps: (!fs !exec)
+func xatRgNotcTier(comp any, runner any, entry any, label any, lp any, bp any, exp any, gc any) any {
+	r := sysExec(
+		xatRgTimeout(
+			"300",
+			[]any{comp, "--call", entry, "--aln-file-arg", lp, "--out-elf", bp, "--no-typecheck"},
+		),
+		"",
+	)
+	pre := func() any { if alEqual(runner, "") { return []any{bp} }; return []any{runner, bp} }()
+	err := func() any {
+		if (!(alHead(r) == 0)) {
+			return alCat(label, " compile failed rc=", alStr(alHead(r)), ": ", xatTrunc(alCat(alHead(alTail(r)), nth(2, r)), 200))
+		} else {
+			e1 := xatRgExpectLine(xatRgTimeout("120", append(pre, []any{"--call", "main"})), exp, label)
+			if ((!(e1 == nil)) || (!alTruthy(gc))) {
+				return e1
+			} else {
+				return xatRgExpectLine(
+					xatRgTimeout("120", append(pre, []any{"--gc-size", "65536", "--call", "main"})),
+					exp,
+					alCat(label, " GC64K"),
+				)
+			}
+		}
+	}()
+	xatSafeUnlink(bp)
+	return err
+}
+
+// The notc unit reruns a value case with `--no-typecheck`, which skips static checking but keeps every runtime
+// guard: x86-64 -O1 and -O2, then AArch64 -O1 and -O2 under qemu-aarch64 when present (`gc64k` in the header also
+// runs each -O1 binary on a 64 KiB heap). Returns nil or the first error string.
+// !caps: (!fs !exec)
+func xatRgExecNotc(comp any, qemu any, td any, name any, lp any, exp any, cerr any, modes any) any {
+	gc := xatRgHas(modes, "gc64k")
+	bp := xatPathJoin(td, alCat("rg_", name, "_notc"))
+	lbl := alCat("regress ", name, " [notc")
+	e1 := func() any { if alTruthy(cerr) { return alCat(lbl, "]: notc needs a value case (--no-typecheck turns static type errors into runtime traps)") }; return xatRgNotcTier(comp, "", "xa-compile-air-m4b-elf-packed", alCat(lbl, " -O1]"), lp, bp, exp, gc) }()
+	e2 := func() any { if (!(e1 == nil)) { return e1 }; return xatRgNotcTier(comp, "", "xa-compile-air-m4b-elf-o2", alCat(lbl, " -O2]"), lp, bp, exp, nil) }()
+	e3 := func() any {
+		if ((!(e2 == nil)) || alEqual(qemu, "")) {
+			return e2
+		} else {
+			return xatRgNotcTier(
+				comp,
+				qemu,
+				"xa-compile-air-a64-to-elf-packed",
+				alCat(lbl, " a64 -O1]"),
+				lp,
+				bp,
+				exp,
+				gc,
+			)
+		}
+	}()
+	if ((!(e3 == nil)) || alEqual(qemu, "")) {
+		return e3
+	} else {
+		return xatRgNotcTier(
+			comp,
+			qemu,
+			"xa-compile-air-a64-to-elf-o2",
+			alCat(lbl, " a64 -O2]"),
+			lp,
+			bp,
+			exp,
+			nil,
+		)
+	}
+}
+
 // Return true when a regression work unit (`'o1` or `'o2`) benefits from a warm x86-64 compiler daemon.
 func xatRgUnitNeedsDmP(unit any) any {
 	k := alAt(unit, 2)
@@ -24013,8 +24149,20 @@ func xatRgExecUnit(dm any, comp any, evalBin any, qemu any, td any, unit any) an
 	} else if alEq(kind, alSym("o2")) {
 		ps, h := xatRgExecO2(dm, comp, td, name, lp, exp, cerr, sub)
 		return alCons(ps, h)
+	} else if alEq(kind, alSym("notc")) {
+		return alCons([]any{alCons("notc", xatRgNoteLine(name, "notc", xatRgExecNotc(comp, qemu, td, name, lp, exp, cerr, modes)))}, (!(dm == nil)))
 	} else {
-		e := xatRgRunA64(comp, qemu, name, lp, xatPathJoin(td, alCat("rg_", name, "_a64")), exp, cerr, sub)
+		e := xatRgRunA64(
+			comp,
+			qemu,
+			name,
+			lp,
+			xatPathJoin(td, alCat("rg_", name, "_a64")),
+			exp,
+			cerr,
+			sub,
+			modes,
+		)
 		return alCons([]any{alCons("a64", xatRgNoteLine(name, "a64", e))}, (!(dm == nil)))
 	}
 }
@@ -24044,6 +24192,8 @@ func xatRgUnitFailPairs(unit any, msg any) any {
 		}
 	} else if alEq(kind, alSym("o2")) {
 		return []any{alCons("o2", alCons(msg, nil))}
+	} else if alEq(kind, alSym("notc")) {
+		return []any{alCons("notc", alCons(msg, nil))}
 	} else {
 		return []any{alCons("a64", alCons(msg, nil))}
 	}
@@ -24203,11 +24353,12 @@ func xatRgPoolLoop(remJobs any, pending any, alive any, resMap any, active any) 
 	}
 }
 
-// Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, then `a64` when qemu-aarch64 is
-// present) for deterministic result reporting.
+// Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, `notc`, then `a64` when
+// qemu-aarch64 is present) for deterministic result reporting.
 func xatRgDisplayModes(modes any, qemu any) any {
 	tail := func() any { if (alTruthy(xatRgHas(modes, "a64")) && (!(alEqual(qemu, "")))) { return []any{"a64"} }; return nil }()
-	a := func() any { if alTruthy(xatRgHas(modes, "eval")) { return alCons("eval", tail) }; return tail }()
+	n := func() any { if alTruthy(xatRgHas(modes, "notc")) { return alCons("notc", tail) }; return tail }()
+	a := func() any { if alTruthy(xatRgHas(modes, "eval")) { return alCons("eval", n) }; return n }()
 	b := func() any { if alTruthy(xatRgHas(modes, "gc64k")) { return alCons("gc64k", a) }; return a }()
 	c := func() any { if alTruthy(xatRgHas(modes, "o2")) { return alCons("o2", b) }; return b }()
 	if alTruthy(xatRgHas(modes, "o1")) {
@@ -24277,12 +24428,24 @@ func xatRgFinishSpecs(specs any, resMap any, qemu any, npass any, errs any) any 
 	}
 }
 
+// True iff any prepared regression case lists the `notc` mode (whose AArch64 builds need qemu-aarch64).
+func xatRgAnyNotcP(specs any) any {
+	if (specs == nil) {
+		return nil
+	} else if alTruthy(xatRgHas(alAt(alHead(specs), 3), "notc")) {
+		return true
+	} else {
+		return xatRgAnyNotcP(alTail(specs))
+	}
+}
+
 // Aggregate Phase 23 results in deterministic sorted order, printing [SKIP] / lines / [PASS].
 // !caps: (!io !fs)
 func xatRgAggregate(prep any, resMap any, td any, t0 any) any {
 	specs := alAt(prep, 1)
 	qemu := alAt(prep, 3)
 	_qsk := func() any { if alEqual(qemu, "") { return xatSkip("qemu-aarch64", "regress a64", td) }; return nil }()
+	_nsk := func() any { if (alEqual(qemu, "") && alTruthy(xatRgAnyNotcP(specs))) { return xatSkip("qemu-aarch64", "regress notc a64", td) }; return nil }()
 	res := xatRgFinishSpecs(specs, resMap, qemu, 0, "")
 	n := alHead(res)
 	errs := nth(1, res)
@@ -24291,7 +24454,7 @@ func xatRgAggregate(prep any, resMap any, td any, t0 any) any {
 	} else if (n == 0) {
 		return "Regress: 0 cases passed"
 	} else {
-		print(alCat("  [PASS] Regress (", alStr(xatMsSince(t0)), " ms): ", alStr(n), " tests/regress cases (-O1/-O2/GC64K/eval + a64 per header) OK"))
+		print(alCat("  [PASS] Regress (", alStr(xatMsSince(t0)), " ms): ", alStr(n), " tests/regress cases (-O1/-O2/GC64K/eval + a64/notc per header) OK"))
 		return nil
 	}
 }

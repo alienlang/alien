@@ -3594,6 +3594,45 @@
          (cat opstr " dynamic TC index requires privileged module")))
       (t e0))))
 
+;; Loads that copy a memory word into their destination (plain, indexed, ordered, TC, and atomic old-value reads).
+(def xa-air-v-ptr-mem-load-op-p (opstr)
+  (or (equal opstr "l.load") (equal opstr "l.load.imm") (equal opstr "l.load.vol") (equal opstr "l.load.acq")
+      (equal opstr "l.load.sc") (equal opstr "l.loadx") (equal opstr "l.tc.load") (equal opstr "l.cas")
+      (equal opstr "l.xchg") (equal opstr "l.xadd")))
+
+;; Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
+(def xa-air-v-ptr-mem-store-op-p (opstr)
+  (or (equal opstr "l.store") (equal opstr "l.storex") (equal opstr "l.store.rel") (equal opstr "l.store.sc")
+      (equal opstr "l.tc.store") (equal opstr "l.cas") (equal opstr "l.xchg") (equal opstr "l.xadd")))
+
+;; Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
+(def xa-air-v-last-arg (args)
+  (cond
+    ((not (pairp args)) nil)
+    ((null (cdr args)) (car args))
+    (t (xa-air-v-last-arg (cdr args)))))
+
+;; True when any instruction destination is declared with type `ptr`.
+(def xa-air-v-any-ptr-dst-p (dsts)
+  (cond
+    ((null dsts) nil)
+    ((xa-air-v-type-is-p (xa-air-v-dst-type (car dsts)) "ptr") t)
+    (t (xa-air-v-any-ptr-dst-p (cdr dsts)))))
+
+;; Rejects a raw `ptr` moved through memory (a `(type ptr)` access, a ptr loaded into a dst, or a ptr operand stored)
+;; outside privileged modules: Rule P1 sees only SSA values there (mirrors alien-ir-verify; lowering never emits one).
+(def xa-air-v-check-ptr-mem (opstr args dsts valtbl priv-p fn-name blk-name src errs)
+  (if (or priv-p (not (or (xa-air-v-ptr-mem-load-op-p opstr) (xa-air-v-ptr-mem-store-op-p opstr))))
+    errs
+    (let* ((mty (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)) (xa-air-v-op-arg1 (car args)) nil))
+           (ld-ptr (and (xa-air-v-ptr-mem-load-op-p opstr) (xa-air-v-any-ptr-dst-p dsts)))
+           (st-ptr (and (xa-air-v-ptr-mem-store-op-p opstr)
+                        (xa-air-v-type-is-p (xa-air-v-op-type (xa-air-v-last-arg args) valtbl) "ptr"))))
+      (if (or (xa-air-v-type-is-p mty "ptr") ld-ptr st-ptr)
+        (xa-air-v-push-err errs fn-name blk-name src
+          (cat opstr " moves a raw ptr through memory, which requires a privileged module (Rule P1 cannot track it)"))
+        errs))))
+
 ;; Verifies l.tc.load/l.tc.store slot existence, privilege level, GC-scanned val typing, and index bounds.
 ;; Sandboxed builtin fast paths may read the sandbox mode, but only privileged code can write it.
 (def xa-air-v-check-tc-op (opstr args dsts valtbl priv-p fn-name blk-name src errs)
@@ -4856,6 +4895,7 @@
               "h.catch.enter requires exactly 1 (blk HANDLER) argument"))
           e6)
         (xa-air-v-check-tc-op opstr args dsts valtbl priv-p fn-name blk-name src)
+        (xa-air-v-check-ptr-mem opstr args dsts valtbl priv-p fn-name blk-name src)
         (xa-air-v-check-const-offset opstr
           args
           valtbl
@@ -6301,6 +6341,16 @@
                  poisoned)))
       (xa-air-v-poison-ptr-dsts (cdr dsts) np))))
 
+;; Rule P1 pseudo-root standing for every memory word that may hold a stored raw ptr: a safepoint poisons it like a
+;; live SSA ptr, and a ptr reloaded from memory afterwards inherits that poison ("(mem)" is never an AIR SSA name).
+(def xa-air-v-p1-mem-key () "(mem)")
+
+;; True when a store or atomic writes a live SSA ptr (a member of `defd`) into memory.
+(def xa-air-v-p1-stores-ptr-p (opstr args defd)
+  (and (xa-air-v-ptr-mem-store-op-p opstr)
+       (let ((v (xa-air-v-last-arg args)))
+         (and (eq (xa-air-v-op-tag v) 'var) (xa-sb-has-p (xa-air-v-op-arg1 v) defd)))))
+
 ;; Abstractly executes Rule P1 across a block, poisoning raw ptrs at safepoints and snapshotting catch edges.
 (def xa-air-v-step-p1-insts (insts i n rstk defd poisoned fn-map priv-p ordered-vars blkidx emit-p fn-name blk-name errs handler-states)
   (if (fx>= i n)
@@ -6329,8 +6379,10 @@
                  poisoned))
            (p2 (xa-air-v-set-del-dsts dsts p1))
            (defd-base (if sp-p (map) defd))
-           (d1 (xa-air-v-add-ptr-dsts dsts defd-base))
-           (p3 (if (xa-air-v-args-any-in-map-p args poisoned)
+           (d0 (xa-air-v-add-ptr-dsts dsts defd-base))
+           (d1 (if (xa-air-v-p1-stores-ptr-p opstr args defd) (xa-sb-put (xa-air-v-p1-mem-key) t d0) d0))
+           (p3 (if (or (xa-air-v-args-any-in-map-p args poisoned)
+                       (and (xa-air-v-ptr-mem-load-op-p opstr) (xa-sb-has-p (xa-air-v-p1-mem-key) poisoned)))
                  (xa-air-v-poison-ptr-dsts dsts p2)
                  p2))
            (cf (xa-air-v-stack-catch-frame rstk))
@@ -7775,6 +7827,73 @@
                  (cons (cat tag ": expected parse reject, got pass") errs))))
       (xa-air-m4a-check-parse-reject (cdr cases) e1))))
 
+;; True when some verifier error string in `vr-errs` contains `needle`.
+(def xa-air-m4a-errs-have-p (vr-errs needle)
+  (cond
+    ((not (pairp vr-errs)) nil)
+    ((and (stringp (car vr-errs)) (fx>= (string-find (car vr-errs) needle 0) 0)) t)
+    (t (xa-air-m4a-errs-have-p (cdr vr-errs) needle))))
+
+;; Self-test helper asserting each `(tag src needle)` case is rejected with an error containing `needle`, so an
+;; unrelated rejection cannot mask a missing check.
+(def xa-air-m4a-check-reject-msg (cases priv-opt errs)
+  (if (null cases)
+    errs
+    (let* ((c (car cases))
+           (tag (car c))
+           (pr (xa-air-parse-str (nth 1 c)))
+           (e1 (if (null (car pr))
+                 (cons (cat tag ": parse failed") errs)
+                 (let ((vr (xa-air-verify-mod-opts (cdr pr) priv-opt)))
+                   (cond
+                     ((car vr) (cons (cat tag ": expected reject, got pass") errs))
+                     ((xa-air-m4a-errs-have-p (nth 1 vr) (nth 2 c)) errs)
+                     (t (cons (xa-cat3 tag ": rejected without the expected error: " (str (nth 1 vr))) errs)))))))
+      (xa-air-m4a-check-reject-msg (cdr cases) priv-opt e1))))
+
+;; Raw ptr moved through memory: unprivileged rejects at the access, privileged Rule P1 poisons the reload after a
+;; safepoint, and a reload before any safepoint (or as a laundered i64) stays legal privileged runtime code.
+(def xa-air-m4a-ptr-mem-errs (errs)
+  (let* ((helper "(func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps)) (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))")
+         (sig "(func f ((x val)) -> (i64) (attrs (effects read write alloc move hp trap) (caps)) (block entry ((x val)) ")
+         (via-mem (cat sig "(= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) (= (_c val) (call helper x)) "
+                       "(= (p2 ptr) (l.load (type ptr) x (i 8))) (= (w i64) (l.load (type i64) p2 (i 0))) (ret w)))"))
+         (neg-unpriv
+           (list
+             (list "unpriv-ptr-through-memory" (cat "(air-module m " helper " " via-mem ")") "moves a raw ptr through memory")
+             (list "unpriv-ptr-loadx"
+               (cat "(air-module m " sig "(= (q ptr) (l.loadx (type ptr) x (i 0) (i 8) (i 7))) "
+                    "(= (w i64) (l.load (type i64) q (i 0))) (ret w))))")
+               "l.loadx moves a raw ptr")
+             (list "unpriv-ptr-storex"
+               (cat "(air-module m " sig "(= (p ptr) (l.addr x)) (l.storex (type ptr) x (i 0) (i 8) (i 7) p) (ret (i 0)))))")
+               "l.storex moves a raw ptr")))
+         (neg-priv
+           (list
+             (list "p1-ptr-through-memory" (cat "(air-module m (attrs privileged) " helper " " via-mem ")")
+               "Rule P1 violation: ptr p2 used after a safepoint")
+             (list "p1-ptr-through-memory-join"
+               (cat "(air-module m (attrs privileged) " helper " "
+                    "(func f ((x val) (k i64)) -> (i64) (attrs (effects read write alloc move hp trap) (caps)) "
+                    "(block entry ((x val) (k i64)) (= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) "
+                    "(= (c b1) (l.eq k (i 0))) (br c sp nosp)) "
+                    "(block sp () (= (_c val) (call helper x)) (jump j)) (block nosp () (jump j)) "
+                    "(block j () (= (p2 ptr) (l.load (type ptr) x (i 8))) (= (w i64) (l.load (type i64) p2 (i 0))) (ret w))))")
+               "Rule P1 violation: ptr p2 used after a safepoint")))
+         (pos-priv
+           (list
+             (list "p1-ptr-memory-before-safepoint"
+               (cat "(air-module m (attrs privileged) " helper " " sig
+                    "(= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) (= (p2 ptr) (l.load (type ptr) x (i 8))) "
+                    "(= (w i64) (l.load (type i64) p2 (i 0))) (= (_c val) (call helper x)) (ret w))))"))
+             (list "p1-ptr-memory-laundered-i64"
+               (cat "(air-module m (attrs privileged) " helper " " sig
+                    "(= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) (= (_c val) (call helper x)) "
+                    "(= (w i64) (l.load (type i64) x (i 8))) (ret w))))")))))
+    (xa-air-m4a-check-pass-all pos-priv t
+      (xa-air-m4a-check-reject-msg neg-priv t
+        (xa-air-m4a-check-reject-msg neg-unpriv nil errs)))))
+
 ;; End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
 (def xa-air-m4a-selftest ()
   (let* ((e0 (xa-air-m4a-check-tc-slots
@@ -8044,7 +8163,7 @@
                       (= (_c val) (call helper x))
                       (= (w i64) (l.load i64 p (i 0)))
                       (ret w))))")))
-         (e3 (xa-air-m4a-check-reject-all neg-priv t e2))
+         (e3 (xa-air-m4a-ptr-mem-errs (xa-air-m4a-check-reject-all neg-priv t e2)))
          (bad-data-parse
            (list
              (list "bad-bytes-int" "(air-module m (data b bytes 123) (func f () -> () (attrs (effects)) (block entry () (ret))))")

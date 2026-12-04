@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Macro output nested past the sandbox result copy's 256-level limit (300 `+` levels plus a 300-deep vector chain)
+;; expands through the flat batch fallback instead of failing with "Maximum recursion depth exceeded".
+(def- mk (n acc) (if (= n 0) acc (mk (- n 1) (list '+ 1 acc))))
+(def- mkv (n acc) (if (= n 0) acc (mkv (- n 1) (vec acc n))))
+(defmacro nest (n) (mk n 0))
+(defmacro vnest (n) (list 'quote (mkv n 'leaf)))
+(def vdepth (x n) (if (vecp x) (vdepth (at x 0) (+ n 1)) (list x n)))
+(def main () (list (nest 300) (vdepth (vnest 300) 0)))

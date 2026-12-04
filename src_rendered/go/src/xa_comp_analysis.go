@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1949 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1951 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -43487,6 +43487,42 @@ func xaO2ComputeTotaltblWith(mod any, mresTbl any) any {
 	}
 }
 
+// True iff no declared parameter type in `ptypes` carries a runtime guard: absent or `0` is `any`, and `bool`
+// accepts every value, so the compiled entry checks nothing.
+func xaO2PtypesGuardFreeP(ptypes any) any {
+	if (ptypes == nil) {
+		return true
+	} else if ((alHead(ptypes) == nil) || alEqual(alHead(ptypes), 0) || alEqual(alHead(ptypes), "bool")) {
+		return xaO2PtypesGuardFreeP(alTail(ptypes))
+	} else {
+		return nil
+	}
+}
+
+// Restricts `totaltbl` to callees whose declared parameters carry no runtime guard. A `--no-typecheck` rewriter
+// runs without a type table, so it cannot match call arguments against parameter guards that every compiled
+// build still emits; a call to a guarded total function stays (its guard may trap) instead of being dropped.
+func xaO2TotalGuardFree(names any, totaltbl any, ftypes any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		fn := alHead(names)
+		fhit := xaSbGetVal(fn, ftypes)
+		keep := alAnd(
+			xaSbHasP(fn, totaltbl),
+			func() any {
+				return xaO2PtypesGuardFreeP(func() any { if (fhit == nil) { return nil }; return alHead(fhit) }())
+			},
+		)
+		return xaO2TotalGuardFree(
+			alTail(names),
+			totaltbl,
+			ftypes,
+			func() any { if alTruthy(keep) { return xaSbPut(fn, true, acc) }; return acc }(),
+		)
+	}
+}
+
 // Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
 // bounds-check elimination.
 func xaO2BceCtrTypP(tp any) any {
@@ -46272,6 +46308,19 @@ func xaO2TransformModMresOpts(mod0 any, mres0 any, skipGchk any) any {
 	mr0 := func() any { if ((!(mres0 == nil)) && alEq(mod, mod0)) { return mres0 }; return xaO2MresBuild(names, funs0, nil) }()
 	fseed := xaO2BshadFns(names, nil)
 	totaltbl0 := xaO2ComputeTotaltblWith(mod, mr0)
+	rwTotal := func() any {
+		if alTruthy(notc) {
+			tt := xaCmodTyptbl(mod)
+			return xaO2TotalGuardFree(
+				names,
+				totaltbl0,
+				func() any { if (tt == nil) { return nil }; return alHead(tt) }(),
+				nil,
+			)
+		} else {
+			return totaltbl0
+		}
+	}()
 	hasraw := xaO2ModHasRawStructP(mod)
 	sr0 := xaO2NoallocSeedWith(names, funs0, hasraw, mr0, nil, nil)
 	noalloc0 := xaO2NoallocFixpt(alTail(sr0), funs0, alHead(sr0), hasraw)
@@ -46282,7 +46331,7 @@ func xaO2TransformModMresOpts(mod0 any, mres0 any, skipGchk any) any {
 		fseed,
 		xaCmodTraceFn(mod),
 		func() any { if alTruthy(notc) { return nil }; return xaCmodTyptbl(mod) }(),
-		totaltbl0,
+		rwTotal,
 		noalloc0,
 		xaCmodFncaps(mod),
 		hasraw,

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,notc
 ;; Regression: undeclared type annotations must not constant-fold type predicates or drop vec guards on compiled backends.
 (defstruct pt x y)
 

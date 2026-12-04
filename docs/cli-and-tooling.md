@@ -96,7 +96,9 @@ PATH="$PWD/build:$PATH" ./tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|exam
 
 ### Regression Corpus & `alien-test`
 
-Regression cases live in [`tests/regress/`](../tests/regress/README) (`NAME.aln` + `NAME.expected`) and run inside `build/alien-test`. A first-line header `;; regress: modes=...` picks a subset of the modes `o1`, `o2`, `gc64k` (the `-O1` binary on a 64 KiB heap), `eval` (`alien-eval`), and `a64` (`--target aarch64-linux`); a case that names an x86-64 compiled mode also runs `a64` unless it adds `noa64`.
+Regression cases live in [`tests/regress/`](../tests/regress/README) (`NAME.aln` + `NAME.expected`) and run inside `build/alien-test`. A first-line header `;; regress: modes=...` picks a subset of the modes `o1`, `o2`, `gc64k` (the `-O1` binary on a 64 KiB heap), `eval` (`alien-eval`), and `a64` (`--target aarch64-linux`, which mirrors the listed x86-64 modes: `-O1`, plus `-O2` when `o2` is listed and a 64 KiB heap rerun when `gc64k` is listed); a case that names an x86-64 compiled mode also runs `a64` unless it adds `noa64`.
+
+A value case can also list `notc`, which rebuilds it with `--no-typecheck` (no static checking, every runtime guard kept) at `-O1` and `-O2` on x86-64 and, under `qemu-aarch64`, on AArch64; every build must print the expected line.
 
 ```bash
 # Run the full 24-phase test suite (phase 6 requires ALIEN_NODE_COOKIE)
@@ -223,9 +225,9 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 | `--bin`, `--out-elf <path>` | Output ELF64 path (default: temp file cleaned up after run). |
 | `-O1`, `--O1` | Default fast optimization tier (full AIR-H/AIR-L optimizer and register allocator). |
 | `-O2`, `--O2` | Release optimization tier (AST CSE/SRA/BCE/inlining, FBIP reuse, known-closure specialization, running GC-slot counts). |
-| `--shake` / `--no-shake` | Dead-code elimination (tree-shaken ELF64) is on by default; `--no-shake` disables it. |
+| `--shake` / `--no-shake` | Dead-code elimination (tree-shaken ELF64) is on by default; `--no-shake` disables it. Dropped user definitions are still validated (compile-time name/arity checks, static types and `--strict-types` rules), so shaking never hides an error that `--no-shake` or `--jit-aln` reports. |
 | `--caps <list>` | Restrict static capabilities: `none`, `all`, or a comma list of `io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`, `jit`, `try` (unknown names are an error). |
-| `--check-contracts` | Enable runtime `requires`/`ensures` contract checks (both targets; rejected with `--xao-cache` and `--jit-aln`). |
+| `--check-contracts` | Enable runtime `requires`/`ensures` contract checks (both targets; rejected with `--xao-cache`, `--jit-aln`, `--eval-fast`, `--compile-daemon` and the daemon controls). |
 | `--no-typecheck` | Skip offline static type checking and type-inference rounds for fast scripting/JIT iteration (see [`--no-typecheck` Reference](#--no-typecheck-reference--compatibility)). |
 | `--strict-types` | Require explicit type annotations on all top-level user defs and forbid implicit/explicit `any`, bare containers/generics, and unconstrained untyped lambdas (see [`--strict-types` Reference](#--strict-types-reference--compatibility)). |
 | `--opt` | Run proof-carrying E-Graph AST optimizer (`alien-opt`) before compile or verify. |
@@ -258,7 +260,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 
 | Flag | Description |
 |---|---|
-| `--run`, `--call <fn>` | Exported function to invoke on the compiled binary or JIT. |
+| `--run`, `--call <fn>` | Exported function to invoke on the compiled binary or JIT. A compiled program that exports `(def xa-cli-main () ...)` owns its argv and ignores `--call`, so `--run <fn>` naming another top-level function of such a `--file` is rejected instead of silently running `xa-cli-main` (use `--run xa-cli-main`, or `--jit-aln` to call `fn`). |
 | `--args <sexp>` | S-expression argument list for `--run`/`--call` (e.g. `'("hello" 42)'`). |
 | `--file-arg <path>` | Pass raw file contents as a string argument to `--run`/`--call`. |
 | `--aln-file-arg <path>` | Pass parsed Alien forms from file as an argument to `--run`/`--call`. |
@@ -369,7 +371,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L8465)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L8568)) accept the following runtime flags directly:
 
 | Runtime Flag | Value / Range | Description |
 |---|---|---|
@@ -394,8 +396,8 @@ Standalone ELF64 executables produced by Alien (for programs that do not define 
 
 ### Telemetry & Tracing
 
-- **`--profile` / `--profile-json`**: Compiles an instrumented ELF64 and outputs text (`PROFILE_TOP:`) or structured JSON timing/call counts on exit (cycle counter: `rdtsc` on x86-64, `CNTVCT_EL0` on AArch64). Supported on both targets (rejected with `--xao-cache` and `--jit-aln`).
-- **`--trace <fn|*>`**: Emits UTF-8-safe JSON call trace events to `stderr` via raw `write(2)` on both targets. Any invalid UTF-8 bytes in traced values are escaped as `\u00xx`.
+- **`--profile` / `--profile-json`**: Compiles an instrumented ELF64 and outputs text (`PROFILE_TOP:`) or structured JSON timing/call counts on exit (cycle counter: `rdtsc` on x86-64, `CNTVCT_EL0` on AArch64). Supported on both targets (rejected with `--xao-cache`, `--jit-aln`, `--eval-fast`, `--compile-daemon` and the daemon controls).
+- **`--trace <fn|*>`**: Emits UTF-8-safe JSON call trace events to `stderr` via raw `write(2)` on both targets. Any invalid UTF-8 bytes in traced values are escaped as `\u00xx`. Rejected with `--xao-cache`, `--jit-aln`, `--eval-fast`, `--compile-daemon` and the daemon controls, which cannot instrument the code they run.
 - **Environment variables**:
   - `ALIEN_GC_STATS=1`: Enables GC statistics output without changing CLI arguments.
   - `ALIEN_PROFILE_JSON=1`: Enables JSON profile output on instrumented binaries.
@@ -424,12 +426,12 @@ build/alien --daemon-stop
 ### Operational Details & Security
 
 - **Speed**: Warm `--fast` compiles skip compiler start-up, and `--eval-fast` evaluates over zero-fork RPC; measured latencies are in [Benchmarks & Charts](benchmarks.md).
-- **Supported compile flags**: `--fast` supports the full daemon compile flag set (`-O1`, `-O2`, `--shake`/`--no-shake`, `--caps`, `--check-contracts`, `--trace`, and per-request `--no-typecheck` / `--strict-types`) and falls back cleanly to a cold compile when ineligible (e.g. `--profile*`, `--gc-size`, `--xao-cache`, `--target aarch64-linux`). `--eval-fast` likewise accepts per-request `--no-typecheck` or `--strict-types`.
+- **Supported compile flags**: `--fast` supports the full daemon compile flag set (`-O1`, `-O2`, `--shake`/`--no-shake`, `--caps`, `--check-contracts`, `--trace`, and per-request `--no-typecheck` / `--strict-types`) and falls back cleanly to a cold compile when ineligible (e.g. `--profile*`, `--gc-size`, `--xao-cache`, `--target aarch64-linux`). `--eval-fast` likewise accepts per-request `--no-typecheck` or `--strict-types`, and fails closed on build-only flags it cannot apply (`--check-contracts`, `--trace`, `--profile*`, `-O2`, `--target aarch64-linux`, `--shake`/`--no-shake`). The daemon controls (`--daemon-start`, `--daemon-stop`, `--daemon-status`) build nothing, so they reject those flags and any restrictive `--caps` too: pass build flags per request on `--fast`.
 - **Socket & process isolation**: Uses a private per-user mode-`0700` `--daemon-dir` and **generation-pinned bounded Unix socket FDs**. `--eval-fast` executes in a subprocess-isolated sandbox guarded with `prlimit`/`timeout`.
 - **Lazy sibling resolution**: Sibling tool binaries are resolved lazily via `/proc/<pid>/exe`.
 - **Source-path resolution**: `--fast` resolves relative source paths from the **invoking checkout**, not the daemon's startup directory.
 - **Compiler upgrades**: After rebuilding or replacing `build/alien-compiler`, stop and restart the daemon (`build/alien --daemon-stop && build/alien --daemon-start`) to resume warm builds.
-- **Batch stdin mode**: `--compile-daemon` with `--daemon-input <file>` drives the native compiler's batch compile daemon over stdin.
+- **Batch stdin mode**: `--compile-daemon` with `--daemon-input <file>` drives the native compiler's batch compile daemon over stdin. Every batch request is built with the default flags (x86-64, `-O1`, shaken, all capabilities), so a restrictive `--caps`, `--check-contracts`, `--trace`, `--profile*`, `-O2`, `--target aarch64-linux` or `--no-shake` is rejected rather than silently dropped; `--no-typecheck`, `--strict-types`, `--gc-size` and `--gc-stats` still apply.
 
 ---
 

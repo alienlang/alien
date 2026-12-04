@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 66 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 72 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1489,17 +1489,90 @@ func xaAcrCfgCollectIndeg(rawVec any, succsV any, i any, nb any, hasIn any) any 
 	}
 }
 
-// Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads).
+// True iff lbl is function-local: a number (the encoder resolves numeric labels only inside their own
+// function) or a ".L" string. Any other string label is global and can be entered from outside.
 // local
-func xaAcrCfgCollectRoots(rawVec any, i any, nb any, hasIn any, acc any) any {
+func xaAcrCfgLocalLblP(lbl any) any {
+	return alOr(numberp(lbl), func() any { return xaAcrPStartsWithP(lbl, ".L") })
+}
+
+// True iff a block's labels include a global entry label other than an xjta_/xjtd_ jump-table target, which
+// is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
+// local
+func xaAcrCfgLblsGlobalP(lbls any) any {
+	if (lbls == nil) {
+		return nil
+	} else if ((!alTruthy(xaAcrCfgLocalLblP(alHead(lbls)))) &&
+		(!(alTruthy(xaAcrPStartsWithP(alHead(lbls), "xjta_")))) &&
+		(!(alTruthy(xaAcrPStartsWithP(alHead(lbls), "xjtd_"))))) {
+		return true
+	} else {
+		return xaAcrCfgLblsGlobalP(alTail(lbls))
+	}
+}
+
+// Add every string operand of one instruction to refs. A string always names a label; a number in a non-label
+// op is a register or an immediate that the encoder never resolves as a label.
+// local
+func xaAcrCfgAddStrOperands(ops any, refs any) any {
+	if (ops == nil) {
+		return refs
+	} else if stringp(alHead(ops)) {
+		return xaAcrCfgAddStrOperands(alTail(ops), xaSbPut(alHead(ops), true, refs))
+	} else {
+		return xaAcrCfgAddStrOperands(alTail(ops), refs)
+	}
+}
+
+// Collect address-taken labels over every instruction, dead blocks included: the label operand of each non-branch
+// label op (call 9, lea/load/store-rip 15-17, quad-label 47) plus any string operand of other non-label ops. A
+// catch frame's handler lea makes its landing pad enterable by runtime unwind. Branch targets (ops 5-8) are CFG
+// edges, not entries, and label definitions (op 0) are not references.
+// local
+func xaAcrCfgAddrRefs(xs any, refs any) any {
+	if (xs == nil) {
+		return refs
+	} else {
+		ins := alHead(xs)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
+		if ((op <= 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8)) {
+			return xaAcrCfgAddrRefs(alTail(xs), refs)
+		} else if ((op == 15) || (op == 16)) {
+			return xaAcrCfgAddrRefs(alTail(xs), xaSbPut(nth(2, ins), true, refs))
+		} else if ((op == 9) || (op == 17) || (op == 47)) {
+			return xaAcrCfgAddrRefs(alTail(xs), xaSbPut(nth(1, ins), true, refs))
+		} else {
+			return xaAcrCfgAddrRefs(alTail(xs), xaAcrCfgAddStrOperands(alTail(ins), refs))
+		}
+	}
+}
+
+// True iff any label in lbls is in the address-taken label set refs.
+// local
+func xaAcrCfgLblsInRefsP(lbls any, refs any) any {
+	if (lbls == nil) {
+		return nil
+	} else if alTruthy(xaSbHasP(alHead(lbls), refs)) {
+		return true
+	} else {
+		return xaAcrCfgLblsInRefsP(alTail(lbls), refs)
+	}
+}
+
+// Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
+// address-taken label, regardless of incoming edges. An edge from a dead block or a polled path never shields a
+// landing pad that runtime unwind enters directly. An unreferenced local label (dead code left behind by -O2
+// jump threading) never executes, so its block is not a root.
+// local
+func xaAcrCfgCollectRoots(rawVec any, i any, nb any, refs any, acc any) any {
 	if (i >= nb) {
 		return reverse(acc)
 	} else {
 		lbls := nth(6, alAt(rawVec, i))
-		if ((i == 0) || ((!(lbls == nil)) && (!(alTruthy(xaSbHasP(i, hasIn)))))) {
-			return xaAcrCfgCollectRoots(rawVec, alWrap((i + 1)), nb, hasIn, alCons(i, acc))
+		if ((i == 0) || alTruthy(xaAcrCfgLblsGlobalP(lbls)) || alTruthy(xaAcrCfgLblsInRefsP(lbls, refs))) {
+			return xaAcrCfgCollectRoots(rawVec, alWrap((i + 1)), nb, refs, alCons(i, acc))
 		} else {
-			return xaAcrCfgCollectRoots(rawVec, alWrap((i + 1)), nb, hasIn, acc)
+			return xaAcrCfgCollectRoots(rawVec, alWrap((i + 1)), nb, refs, acc)
 		}
 	}
 }
@@ -1643,7 +1716,7 @@ func xaAcrVerifyPostRaCfgNorm(fnName any, insts any, jtblMap any) any {
 			extV := nth(2, rr)
 			hasIn := xaAcrCfgCollectIndeg(rawVec, succsV, 0, nb, map[any]any{})
 			_jcov := xaAcrCfgCheckJtblCovered(rawVec, 0, nb, hasIn, fnName)
-			roots := xaAcrCfgCollectRoots(rawVec, 0, nb, hasIn, nil)
+			roots := xaAcrCfgCollectRoots(rawVec, 0, nb, xaAcrCfgAddrRefs(insts_2, map[any]any{}), nil)
 			_e := xaAcrCfgCheckEntryTail(roots, map[any]any{}, succsV, extV, fnName)
 			mx := xaAcrCfgAllPaths(0, nb, nil, 0, icntV, succsV, fnName, "acr-cfg: poll-free cycle detected in ")
 			if (mx > 100000) {
@@ -1723,9 +1796,16 @@ func xaAcrStExpectAuditErr(label any, forms any) any {
 // local
 // !caps: !try
 func xaAcrStExpectCfgErr(label any, fnName any, ir any) any {
+	return xaAcrStExpectCfgErrJt(label, fnName, ir, nil)
+}
+
+// Run xa-acr-verify-post-ra-cfg-opts with jump-table map jm on a mutant IR list and assert that acr-cfg fails closed.
+// local
+// !caps: !try
+func xaAcrStExpectCfgErrJt(label any, fnName any, ir any, jm any) any {
 	r := xaTry(
 		func() any {
-			return xaAcrVerifyPostRaCfg(fnName, ir)
+			return xaAcrVerifyPostRaCfgOpts(fnName, ir, jm)
 		},
 	)
 	if (alEq(alAt(r, 0), alSym("err")) && alTruthy(xaAcrPStartsWithP(alAt(r, 1), "acr-cfg:"))) {
@@ -1781,9 +1861,11 @@ func xaAcrStScanMod(fns any, rtM any, cloM any) any {
 	}
 }
 
-// Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG.
+// Compile every AIR-L function via xa-be-x64-compile-fn, apply the production peephole (xa-peephole-o2 when o2-p,
+// else the module's tier) and verify its post-RA machine CFG with its exact jump tables, as
+// xa-acr-c-compile-user-fns does.
 // local
-func xaAcrStCompileAndVerify(fns any, fnLblMap any, dataMap any, cmod any, cnt any, maxNp any) any {
+func xaAcrStCompileAndVerify(fns any, fnLblMap any, dataMap any, cmod any, o2P any, cnt any, maxNp any) any {
 	if (fns == nil) {
 		return alCons(cnt, maxNp)
 	} else {
@@ -1794,8 +1876,9 @@ func xaAcrStCompileAndVerify(fns any, fnLblMap any, dataMap any, cmod any, cnt a
 		if alTruthy(xaAirErrP(cr)) {
 			panic(xaCat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", alTail(cr)))
 		} else {
-			ir := nth(0, alTail(cr))
+			ir0 := nth(0, alTail(cr))
 			ncmod := nth(1, alTail(cr))
+			ir := func() any { if alTruthy(o2P) { return xaPeepholeO2(ir0) }; return xaPeepholeForMod(ir0, ncmod) }()
 			jtblMap := xaAcrExtractJtbls(xaCmodXcmdata(ncmod), oldData, nil, map[any]any{})
 			vr := xaAcrVerifyPostRaCfgOpts(fname, ir, jtblMap)
 			if ((alHead(vr) == nil) || (alTail(vr) <= 0)) {
@@ -1806,6 +1889,7 @@ func xaAcrStCompileAndVerify(fns any, fnLblMap any, dataMap any, cmod any, cnt a
 					fnLblMap,
 					dataMap,
 					ncmod,
+					o2P,
 					alWrap((cnt + 1)),
 					func() any { if (alTail(vr) > maxNp) { return alTail(vr) }; return maxNp }(),
 				)
@@ -2000,6 +2084,31 @@ func xaAcrSelftestPass() any {
 					},
 				},
 				[]any{alSym("fx+"), alSym("a"), alSym("b")},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("mixed-switch"),
+			[]any{alSym("x"), alSym("y")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("r"),
+						[]any{
+							alSym("case"),
+							alSym("x"),
+							[]any{0, []any{alSym("fx+"), alSym("y"), 1}},
+							[]any{1, alSym("y")},
+							[]any{2, []any{alSym("fx*"), alSym("y"), 2}},
+							[]any{3, 7},
+							[]any{4, alSym("y")},
+							[]any{5, []any{alSym("fx-"), alSym("y"), 3}},
+							[]any{alSym("else"), 0},
+						},
+					},
+				},
+				[]any{alSym("fx+"), alSym("r"), 1},
 			},
 		},
 		[]any{
@@ -2224,7 +2333,7 @@ func xaAcrSelftestPass() any {
 	xaAcrStAssert(xaSbHasP("__acr_b_recv", cloSeen), "missing __acr_b_recv")
 	xaAcrStAssert(xaSbHasP("__acr_b_recv_timeout", cloSeen), "missing __acr_b_recv_timeout")
 	xaAcrStAssert(xaSbHasP("__acr_b_monitor", cloSeen), "missing __acr_b_monitor")
-	cv := xaAcrStCompileAndVerify(xaAirModFuncs(lmodNew), fnLblMap, dataMap, cmod0b, 0, 0)
+	cv := xaAcrStCompileAndVerify(xaAirModFuncs(lmodNew), fnLblMap, dataMap, cmod0b, nil, 0, 0)
 	s1O2 := xaAirM4bStage1User(forms, "all", true, nil, true)
 	preO2 := xaAcrAuditAndRewriteMod(nth(4, s1O2), nth(2, s1O2), nth(6, s1O2), true)
 	cvO2 := xaAcrStCompileAndVerify(
@@ -2232,10 +2341,48 @@ func xaAcrSelftestPass() any {
 		xaAcrStAddAcrBclos(nth(1, s1O2)),
 		nth(3, s1O2),
 		nth(2, s1O2),
+		true,
+		0,
+		0,
+	)
+	dtS1 := xaAirM4bStage1User(
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("g"),
+				[]any{alSym("b"), alSym("x"), alSym("n")},
+				[]any{alSym("list"), alSym("b"), alSym("x"), alSym("n")},
+			},
+			[]any{
+				alSym("def-"),
+				alSym("f"),
+				[]any{[]any{alSym("b"), alSym("str")}, []any{alSym("m"), alSym("map")}},
+				[]any{alSym("g"), alSym("b"), []any{alSym("get"), alSym("m"), 51}, 3},
+			},
+			[]any{
+				alSym("def"),
+				alSym("use-f"),
+				[]any{alSym("b"), alSym("m")},
+				[]any{alSym("f"), alSym("b"), alSym("m")},
+			},
+		},
+		"all",
+		true,
+		true,
+		true,
+	)
+	dtPre := xaAcrAuditAndRewriteMod(nth(4, dtS1), nth(2, dtS1), nth(6, dtS1), true)
+	dtCv := xaAcrStCompileAndVerify(
+		xaAirModFuncs(nth(0, dtPre)),
+		xaAcrStAddAcrBclos(nth(1, dtS1)),
+		nth(3, dtS1),
+		nth(2, dtS1),
+		true,
 		0,
 		0,
 	)
 	xaAcrStAssert((alHead(cvO2) > 0), "-O2 compile-and-verify returned 0 funcs")
+	xaAcrStAssert((alHead(dtCv) > 0), "-O2 dead-trampoline program returned 0 funcs")
 	{
 		ptrFn := xaAirOptRebuildFn(
 			xaAirMkFn(
@@ -2358,6 +2505,178 @@ func xaAcrSelftestPass() any {
 			[]any{7, ".Lafter"},
 		},
 	)
+	xaAcrStExpectCfgErr(
+		"address-taken-pad-ext-tail-jmp",
+		"mut_pad",
+		[]any{
+			[]any{0, "xfn_mut_pad"},
+			[]any{15, 0, 90000002},
+			[]any{9, "rt_acr_poll"},
+			[]any{21},
+			[]any{0, 90000002},
+			[]any{7, "xfn_other"},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"shield-bypass-dead-edge-into-pad",
+		"shield_bypass",
+		[]any{
+			[]any{0, "xfn_shield"},
+			[]any{15, 0, 90000002},
+			[]any{9, "rt_acr_poll"},
+			[]any{21},
+			[]any{0, 90000001},
+			[]any{7, 90000002},
+			[]any{0, 90000002},
+			[]any{7, "xfn_other"},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"polled-edge-into-pad",
+		"mut_polled_pad",
+		[]any{
+			[]any{0, "xfn_mut_pp"},
+			[]any{15, 0, 90000002},
+			[]any{9, "rt_acr_poll"},
+			[]any{7, 90000002},
+			[]any{0, 90000002},
+			[]any{7, "xfn_other"},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"rip-load-addr-taken-pad",
+		"mut_rip_pad",
+		[]any{
+			[]any{0, "xfn_mut_rp"},
+			[]any{16, 1, 90000002},
+			[]any{9, "rt_acr_poll"},
+			[]any{0, 90000002},
+			[]any{7, "xfn_other"},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"local-call-target-entry",
+		"mut_lcall",
+		[]any{
+			[]any{0, "xfn_mut_lc"},
+			[]any{9, "rt_acr_poll"},
+			[]any{9, 90000002},
+			[]any{21},
+			[]any{0, 90000002},
+			[]any{7, "xfn_other"},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"global-entry-after-poll",
+		"mut_global",
+		[]any{
+			[]any{0, "xfn_mut_ge"},
+			[]any{9, "rt_acr_poll"},
+			[]any{0, "xfn_mut_ge_alt"},
+			[]any{7, "xfn_other"},
+		},
+	)
+	{
+		deadR := xaAcrVerifyPostRaCfg(
+			"dead_tramp",
+			[]any{
+				[]any{0, "xfn_dead_tramp"},
+				[]any{9, "rt_acr_poll"},
+				[]any{10, 1, 7},
+				[]any{5, "ne", 90000040},
+				[]any{7, 90000042},
+				[]any{0, 90000039},
+				[]any{7, 90000040},
+				[]any{0, 90000042},
+				[]any{7, "xfn_other"},
+				[]any{0, 90000040},
+				[]any{9, "rt_b_map_get_raw"},
+				[]any{7, 90000042},
+			},
+		)
+		immR := xaAcrVerifyPostRaCfg(
+			"dead_tramp_imm",
+			[]any{
+				[]any{0, "xfn_dead_imm"},
+				[]any{9, "rt_acr_poll"},
+				[]any{4, 1, 90000042},
+				[]any{10, 1, 90000039},
+				[]any{5, "ne", 90000040},
+				[]any{7, 90000042},
+				[]any{0, 90000039},
+				[]any{7, 90000040},
+				[]any{0, 90000042},
+				[]any{7, "xfn_other"},
+				[]any{0, 90000040},
+				[]any{9, "rt_b_map_get_raw"},
+				[]any{7, 90000042},
+			},
+		)
+		xaAcrStAssert(
+			alEq(alHead(deadR), true),
+			"dead -O2 trampoline label wrongly treated as an entry root",
+		)
+		xaAcrStAssert(
+			alEq(alHead(immR), true),
+			"numeric immediate wrongly treated as a label reference",
+		)
+	}
+	{
+		jtIr := []any{
+			[]any{0, "xfn_jt"},
+			[]any{9, "rt_acr_poll"},
+			[]any{10, 0, 0},
+			[]any{5, "e", "xjta_b_1"},
+			[]any{0, ".Ldisp"},
+			[]any{15, 11, "xjtbl_7"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjta_b_2"},
+			[]any{21},
+			[]any{4, 0, 1},
+			[]any{21},
+			[]any{0, "xjta_b_1"},
+			[]any{7, ".Ldisp"},
+		}
+		jtOkIr := []any{
+			[]any{0, "xfn_jt_ok"},
+			[]any{9, "rt_acr_poll"},
+			[]any{15, 11, "xjtbl_8"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjta_b_3"},
+			[]any{21},
+			[]any{4, 0, 1},
+			[]any{21},
+			[]any{0, "xjta_b_4"},
+			[]any{4, 0, 2},
+			[]any{21},
+		}
+		jtOk := xaAcrVerifyPostRaCfgOpts(
+			"jt_ok",
+			jtOkIr,
+			xaSbPut("xjtbl_8", []any{"xjta_b_3", "xjta_b_4"}, map[any]any{}),
+		)
+		xaAcrStExpectCfgErrJt(
+			"jtbl-exact-target-poll-free-cycle",
+			"jt_cycle",
+			jtIr,
+			xaSbPut("xjtbl_7", []any{"xjta_b_2", "xjta_b_1"}, map[any]any{}),
+		)
+		xaAcrStExpectCfgErrJt(
+			"jtbl-nonlocal-target",
+			"jt_ext",
+			jtOkIr,
+			xaSbPut("xjtbl_8", []any{"xjta_b_3", "xfn_other"}, map[any]any{}),
+		)
+		xaAcrStExpectCfgErrJt(
+			"jtbl-missing-table",
+			"jt_missing",
+			jtOkIr,
+			xaSbPut("xjtbl_9", []any{"xjta_b_3"}, map[any]any{}),
+		)
+		xaAcrStAssert(alEq(alHead(jtOk), true), "exact jump-table wiring rejected a valid dispatch")
+	}
 	return alCat("acr-pass-selftest ok: funcs=", alStr(alHead(cv)), " rewrites=", alStr(nth(1, stats)), " polls=", alStr(nth(2, stats)), " max_nonpoll=", alStr(alTail(cv)))
 }
 

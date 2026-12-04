@@ -16327,6 +16327,7 @@ xa_air_opt_st_w8_fd_joins_kept_p(M, Names) ->
         end
     end.
 
+%% Filters a list of self-test check outcomes to collect only non-nil failure names.
 xa_air_opt_st_collect_fails(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);

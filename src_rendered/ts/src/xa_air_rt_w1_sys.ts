@@ -3312,6 +3312,10 @@ export function xaAirRtW1sGcArenaRoutines(): unknown {
               [sym("u<="), sym("cur_hp"), sym("saved_hp")],
               [sym("tailcall"), "rt_w1s_arena_exit_dirty", sym("v")]
             ],
+            [sym("tc-store"), sym("mv-roots"), 0n, [null]],
+            [sym("tc-store"), sym("mv-roots"), 1n, [null]],
+            [sym("tc-store"), sym("mv-roots"), 2n, [null]],
+            [sym("tc-store"), sym("mv-roots"), 3n, [null]],
             [
               sym("if"),
               [sym("!="), [sym("and"), sym("flags"), 2n], 0n],
@@ -14506,6 +14510,176 @@ export function xaAirRtW1sLispIoRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_w1s_pl_err_suffix",
+      [
+        [sym("src"), sym("val")],
+        [sym("idx_in"), sym("i64")],
+        [sym("slen"), sym("i64")],
+        [sym("msg"), sym("val")]
+      ],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [
+        sym("let"),
+        [
+          [sym("idx"), sym("i64"), sym("idx_in")],
+          [sym("delim_p"), sym("i64"), [sym("val->i64"), [sym("data"), "rt_d_w1s_pl_delim"]]],
+          [sym("is_sb"), sym("b1"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2n]]
+        ],
+        [
+          sym("while"),
+          [sym("<"), sym("idx"), sym("slen")],
+          [sym("if"), sym("is_sb"), [sym("call-void"), "rt_w1s_sb_tick"]],
+          [
+            sym("let*"),
+            [
+              [sym("base_p"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("src")], 2n], 16n]],
+              [
+                sym("c"),
+                sym("i64"),
+                [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("base_p")], sym("idx")]]
+              ]
+            ],
+            [
+              sym("if"),
+              [sym("=="), sym("c"), 59n],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("nl"),
+                    sym("i64"),
+                    [
+                      sym("sar"),
+                      [
+                        sym("val->i64"),
+                        [
+                          sym("call"),
+                          "rt_w1d_find_byte_short",
+                          [sym("i64->ptr"), sym("base_p")],
+                          [sym("+"), sym("idx"), 1n],
+                          sym("slen"),
+                          10n
+                        ]
+                      ],
+                      3n
+                    ]
+                  ]
+                ],
+                [
+                  sym("set!"),
+                  sym("idx"),
+                  [sym("if"), [sym("<"), sym("nl"), 0n], sym("slen"), [sym("+"), sym("nl"), 1n]]
+                ],
+                [sym("continue")]
+              ]
+            ],
+            [
+              sym("if"),
+              [sym("or"), [sym("=="), sym("c"), 34n], [sym("=="), sym("c"), 124n]],
+              [
+                sym("let"),
+                [[sym("term"), sym("i64"), sym("c")], [sym("j"), sym("i64"), [sym("+"), sym("idx"), 1n]]],
+                [
+                  sym("while"),
+                  [sym("<"), sym("j"), sym("slen")],
+                  [
+                    sym("let"),
+                    [
+                      [
+                        sym("ch"),
+                        sym("i64"),
+                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("base_p")], sym("j")]]
+                      ]
+                    ],
+                    [sym("if"), [sym("=="), sym("ch"), sym("term")], [sym("break")]],
+                    [
+                      sym("if"),
+                      [sym("=="), sym("ch"), 92n],
+                      [sym("set!"), sym("j"), [sym("+"), sym("j"), 2n]],
+                      [sym("set!"), sym("j"), [sym("+"), sym("j"), 1n]]
+                    ]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym(">="), sym("j"), sym("slen")],
+                  [
+                    sym("progn"),
+                    [
+                      sym("if"),
+                      [sym("=="), sym("term"), 34n],
+                      [sym("call-void"), "rt_w1s_pl_err", [sym("data"), "rt_d_w1s_pl_ustr"]],
+                      [sym("call-void"), "rt_w1s_pl_err", [sym("data"), "rt_d_w1s_pl_ubar"]]
+                    ],
+                    [sym("ret")]
+                  ]
+                ],
+                [sym("set!"), sym("idx"), [sym("+"), sym("j"), 1n]],
+                [sym("continue")]
+              ]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), sym("c"), 44n],
+                [sym("<"), [sym("+"), sym("idx"), 1n], sym("slen")],
+                [
+                  sym("=="),
+                  [
+                    sym("zext"),
+                    sym("i64"),
+                    [sym("load"), sym("i8"), [sym("i64->ptr"), sym("base_p")], [sym("+"), sym("idx"), 1n]]
+                  ],
+                  64n
+                ]
+              ],
+              [sym("progn"), [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 2n]], [sym("continue")]]
+            ],
+            [
+              sym("if"),
+              [
+                sym("!="),
+                [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("delim_p")], sym("c")]],
+                0n
+              ],
+              [sym("progn"), [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 1n]], [sym("continue")]]
+            ],
+            [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 1n]],
+            [
+              sym("while"),
+              [sym("<"), sym("idx"), sym("slen")],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("ch"),
+                    sym("i64"),
+                    [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("base_p")], sym("idx")]]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [
+                    sym("!="),
+                    [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("delim_p")], sym("ch")]],
+                    0n
+                  ],
+                  [sym("break")]
+                ],
+                [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 1n]]
+              ]
+            ]
+          ]
+        ],
+        [sym("call-void"), "rt_w1s_pl_err", sym("msg")],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_w1s_parse_lisp_core",
       [[sym("src"), sym("val")], [sym("as_val"), sym("i64")]],
       sym("->"),
@@ -14874,7 +15048,14 @@ export function xaAirRtW1sLispIoRoutines(): unknown {
                         [sym("=="), sym("depth"), 0n],
                         [
                           sym("progn"),
-                          [sym("call-void"), "rt_w1s_pl_err", [sym("data"), "rt_d_w1s_pl_unexp"]],
+                          [
+                            sym("call-void"),
+                            "rt_w1s_pl_err_suffix",
+                            sym("src"),
+                            sym("idx"),
+                            sym("slen"),
+                            [sym("data"), "rt_d_w1s_pl_unexp"]
+                          ],
                           [sym("ret"), [null]]
                         ]
                       ],
@@ -14883,7 +15064,14 @@ export function xaAirRtW1sLispIoRoutines(): unknown {
                         [sym("!="), [sym("val->i64"), sym("cur_q")], 7n],
                         [
                           sym("progn"),
-                          [sym("call-void"), "rt_w1s_pl_err", [sym("data"), "rt_d_w1s_pl_dang"]],
+                          [
+                            sym("call-void"),
+                            "rt_w1s_pl_err_suffix",
+                            sym("src"),
+                            sym("idx"),
+                            sym("slen"),
+                            [sym("data"), "rt_d_w1s_pl_dang"]
+                          ],
                           [sym("ret"), [null]]
                         ]
                       ],
@@ -14928,7 +15116,14 @@ export function xaAirRtW1sLispIoRoutines(): unknown {
                               sym("dot_penult"),
                               [
                                 sym("progn"),
-                                [sym("call-void"), "rt_w1s_pl_err", [sym("data"), "rt_d_w1s_pl_vdot"]],
+                                [
+                                  sym("call-void"),
+                                  "rt_w1s_pl_err_suffix",
+                                  sym("src"),
+                                  sym("idx"),
+                                  sym("slen"),
+                                  [sym("data"), "rt_d_w1s_pl_vdot"]
+                                ],
                                 [sym("ret"), [null]]
                               ]
                             ],

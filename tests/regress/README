@@ -3,7 +3,7 @@ Alien regression corpus (run by `alien-test`, phase "Regress", and `build/alien-
 Each case is a pair of files:
 
   NAME.aln      first line:  ;; regress: modes=o1,o2,gc64k,eval
-                 (modes is a comma-separated subset of o1,o2,gc64k,eval,a64,noa64,
+                 (modes is a comma-separated subset of o1,o2,gc64k,eval,a64,noa64,notc,
                  lowercase; omitted "modes=" means all; an empty/unknown token such as
                  O1 or a trailing comma FAILS the case. A header that names an x86-64
                  compiled mode (o1/o2/gc64k) and not a64 ALSO runs a64 (cross-target
@@ -22,8 +22,17 @@ Modes:
   eval   build/alien-eval --eval-file NAME.aln --call main; for COMPILE-ERROR
          cases the evaluator must reject the program (rc != 0) with <substring>
   a64    --target aarch64-linux (xa-compile-air-a64-to-elf-packed), run as
-         `qemu-aarch64 bin --call main`. Without qemu-aarch64 the mode prints
+         `qemu-aarch64 bin --call main`, mirroring the header's x86-64 modes: a
+         header with gc64k also runs that binary with `--gc-size 65536`, and one
+         with o2 also compiles xa-compile-air-a64-to-elf-o2 and runs it the same
+         way. Without qemu-aarch64 the mode prints
          `[SKIP] regress a64: qemu-aarch64 not found` once and is never counted as run.
+  notc   the value case recompiled with --no-typecheck (no static checking, every runtime
+         guard kept) at x86-64 -O1 and -O2, then, when qemu-aarch64 is present, AArch64
+         -O1 and -O2 (xa-compile-air-a64-to-elf-o2); with gc64k in the header each -O1
+         binary also runs on a 64 KiB heap. Every build must print the expected line.
+         A COMPILE-ERROR case cannot list notc. Without qemu-aarch64 the AArch64 builds
+         are skipped and `[SKIP] regress notc a64: qemu-aarch64 not found` is printed once.
   The o1/o2 modes compile through a warm compile daemon (falling back to a cold compile);
   each a64 compile/run is wrapped in timeout(1) (300 s / 120 s).
 

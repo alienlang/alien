@@ -4958,7 +4958,14 @@ function xaAcrSelftestDirtyIo() {
     const optRforms = nth(1n, vv);
     const optSigs = nth(2n, vv);
     const stockRaw = xaAirRtFullRawAndLblMap();
-    const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
+    const mergedSigs = (() => {
+      const __th_1 = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
+      const __th_2 = xaSbPut("rt_acr_reactor_ensure", null, __th_1);
+      const __th_3 = xaSbPut("rt_acr_node_send_remote", ["val"], __th_2);
+      const __th_4 = xaSbPut("rt_acr_node_send_mon_req", ["i64"], __th_3);
+      const __th_5 = xaSbPut("rt_acr_node_send_down_async", null, __th_4);
+      return xaSbPut("rt_acr_node_send_demon_async", null, __th_5);
+    })();
     const optFns0 = xaAirRtLowerRoutines(optRforms, "x86-64", mergedSigs);
     const optFns = xaAirLFixEffectsOpts(optFns0, true);
     const _asmOk = xaAcrCheckAsmCalls(optFns, xaAcrManAsmRoots(man));

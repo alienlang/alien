@@ -3,7 +3,8 @@
 ;;;   1. --check-contracts, 2. --trace <fn>|'*', 3. --profile / --profile-json / ALIEN_PROFILE_JSON=1 (incl. >=160-fn
 ;;;      fused parallel builds and JSON symbol escaping), 4. runtime CLI driver flags (--aln-manifest, REPL,
 ;;;      --format-program, --compile-daemon xa-daemon-* hooks, unknown/invalid flag exit 2), 5. x86-64 XAO via
-;;;      alien-link / --xao-cache (incl. the whole compiler linked through XAO), 6. stage0_vm.c --bootstrap-entry,
+;;;      alien-link / --xao-cache (incl. the whole compiler linked through XAO), 6. stage0_vm.c --bootstrap-entry and
+;;;      the in-VM defmacro expander,
 ;;;   7. the warm AF_UNIX daemon: `--fast` served byte-identically to cold builds, protocol refusals, and --daemon-dir
 ;;;      symlink guards.
 ;;; AArch64 runs need qemu-aarch64 and the stage0_vm.c checks need cc; each prints [SKIP] when its tool is missing.
@@ -765,7 +766,8 @@
 ;; Section 6: bootstrap/stage0_vm.c --bootstrap-entry / ALIEN_BOOTSTRAP_ENTRY
 ;; ============================================================================
 
-;; Run section 6 when a C compiler is available: warning-free C11 build, --self-test, and entry-flag handling.
+;; Run section 6 when a C compiler is available: warning-free C11 build, --self-test, entry-flag handling, and the
+;; compiler's sandboxed defmacro expander running inside the VM (the path every cold bootstrap takes).
 (def- section-stage0 (ctx fail) (!io !fs !exec)
   (if (null (ctx-cc ctx))
     (skip "bootstrap/stage0_vm.c --bootstrap-entry checks" "cc" fail)
@@ -788,8 +790,13 @@
                (renv (run-env (list (cons "ALIEN_BOOTSTRAP_ENTRY" "my-env-entry")) (list vm "--bootstrap" dummy out)))
                (f5 (chk (and (not (fx= (at renv 0) 0)) (s/contains (at renv 2) "Missing my-env-entry"))
                         "stage0_vm honours ALIEN_BOOTSTRAP_ENTRY" (both renv) f4))
-               (rout (run (list vm "--bootstrap-entry" "foo" dummy "(dummy)"))))
-          (chk (fx= (at rout 0) 2) "stage0_vm rejects --bootstrap-entry outside --bootstrap" (both rout) f5))))))
+               (rout (run (list vm "--bootstrap-entry" "foo" dummy "(dummy)")))
+               (f6 (chk (fx= (at rout 0) 2) "stage0_vm rejects --bootstrap-entry outside --bootstrap" (both rout) f5))
+               (rmac (run (list vm (sh/path-join (ctx-repo ctx) "src/xa_compiler_all.aln")
+                                "(xa-expand-user-macros '((defmacro m (x) (list '+ x 1)) (def main () (m 2))))"))))
+          ;; the cold bootstrap expands the compiler's own defmacros through this sandbox path in the Stage-0 VM
+          (chk (and (fx= (at rmac 0) 0) (s/contains (at rmac 1) "((def main nil (+ 2 1)))"))
+               "stage0_vm runs the compiler's sandboxed defmacro expander (Stage-0 caps string)" (both rmac) f6))))))
 
 ;; ============================================================================
 ;; Section 7: warm AF_UNIX compile daemon with `--fast`

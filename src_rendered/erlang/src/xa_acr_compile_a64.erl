@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 40 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 42 fns, 0 structs | 6 effectful]
 -module(alien_mod).
 -export([xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_compile_user_forms_a64/3, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_selftest_a64/0]).
 
@@ -306,7 +306,7 @@ xa_acr_a64_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc) ->
                         false -> case ((Op =:= tbz) orelse (Op =:= tbnz) orelse (Op =:= 'tbz-far') orelse (Op =:= 'tbnz-far')) of
                             true -> Blk_4 = xa_acr_a64_mk_raw(Bid, al_wrap((Icnt + 1)), nil, jcc, al_nth(3, Ins), true, LblsRev),
                             xa_acr_a64_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_4, RawAcc));
-                            false -> case (Op =:= b) of
+                            false -> case ((Op =:= b) orelse (Op =:= 'b-far')) of
                                 true -> Blk_5 = xa_acr_a64_mk_raw(Bid, al_wrap((Icnt + 1)), nil, jmp, al_nth(1, Ins), nil, LblsRev),
                                 xa_acr_a64_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_5, RawAcc));
                                 false -> case (Op =:= ret) of
@@ -518,48 +518,81 @@ xa_acr_a64_cfg_resolve(RawVec, I, Nb, LblMap, JtblMap, FnName, IcAcc, ScAcc, ExA
             )
     end.
 
-%% Mark all successor block IDs in has-in as having an incoming edge in the poll-free CFG.
+%% True iff an AArch64 label is function-local: a number or a ".L" string (as xa-be-a64-peep-local-lbl-p);
+%% any other string label is global and can be entered from outside the function.
 % local
-xa_acr_a64_mark_succs(Succs, HasIn) ->
-    case (Succs =:= nil orelse Succs =:= []) of
-        true -> HasIn;
-        false -> xa_acr_a64_mark_succs(al_cdr(Succs), xa_sb_put(al_car(Succs), true, HasIn))
+xa_acr_a64_local_lbl_p(Lbl) ->
+    case is_number(Lbl) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_acr_a64_starts_with_p(Lbl, ".L")
     end.
 
-%% Collect in-degree presence map across all blocks in the poll-free CFG.
+%% True iff a block's labels include a global entry label other than a jump-table target (xjta_/xjtd_ trampolines and
+%% xjtb_ direct targets), which is entered only through a jtbl edge.
 % local
-xa_acr_a64_collect_indeg(RawVec, SuccsV, I, Nb, HasIn) ->
-    case (I >= Nb) of
-        true -> HasIn;
+xa_acr_a64_lbls_global_p(Lbls) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> nil;
+        false -> case ((not al_truthy(xa_acr_a64_local_lbl_p(al_car(Lbls)))) andalso
+            (not al_truthy(xa_acr_a64_starts_with_p(al_car(Lbls), "xjta_"))) andalso
+            (not al_truthy(xa_acr_a64_starts_with_p(al_car(Lbls), "xjtd_"))) andalso
+            (not al_truthy(xa_acr_a64_starts_with_p(al_car(Lbls), "xjtb_")))) of
+            true -> true;
+            false -> xa_acr_a64_lbls_global_p(al_cdr(Lbls))
+        end
+    end.
+
+%% Collect AArch64 address-taken labels over every instruction, dead blocks included: the label operand of
+%% adr-lbl/adr-lbl-add/adr-ldr-x (2), adr-str-x (3), and u64-lbl/addr/bl (1). A catch frame's handler adr makes
+%% its landing pad enterable by runtime unwind; branch targets are CFG edges, not entries.
+% local
+xa_acr_a64_addr_refs(Xs, Refs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Refs;
         false ->
-            Rb = al_at(RawVec, I),
-            Has1 = case (al_truthy(al_nth(2, Rb)) andalso (al_wrap((I + 1)) < Nb)) of
-                true -> xa_sb_put(al_wrap((I + 1)), true, HasIn);
-                false -> HasIn
+            Ins = al_car(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> nil
             end,
-            xa_acr_a64_collect_indeg(
-                RawVec,
-                SuccsV,
-                al_wrap((I + 1)),
-                Nb,
-                xa_acr_a64_mark_succs(al_at(SuccsV, I), Has1)
-            )
+            case ((Op =:= 'adr-lbl') orelse (Op =:= 'adr-lbl-add') orelse (Op =:= 'adr-ldr-x')) of
+                true -> xa_acr_a64_addr_refs(al_cdr(Xs), xa_sb_put(al_nth(2, Ins), true, Refs));
+                false -> case (Op =:= 'adr-str-x') of
+                    true -> xa_acr_a64_addr_refs(al_cdr(Xs), xa_sb_put(al_nth(3, Ins), true, Refs));
+                    false -> case ((Op =:= 'u64-lbl') orelse (Op =:= addr) orelse (Op =:= bl)) of
+                        true -> xa_acr_a64_addr_refs(al_cdr(Xs), xa_sb_put(al_nth(1, Ins), true, Refs));
+                        false -> xa_acr_a64_addr_refs(al_cdr(Xs), Refs)
+                    end
+                end
+            end
     end.
 
-%% Collect entry roots (block 0 plus any other non-jtbl block with in-degree 0).
+%% True iff any label in lbls is in the address-taken label set refs.
 % local
-xa_acr_a64_collect_roots(RawVec, I, Nb, HasIn, Acc) ->
+xa_acr_a64_lbls_in_refs_p(Lbls, Refs) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_sb_has_p(al_car(Lbls), Refs)) of
+            true -> true;
+            false -> xa_acr_a64_lbls_in_refs_p(al_cdr(Lbls), Refs)
+        end
+    end.
+
+%% Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
+%% address-taken label, regardless of incoming edges (an edge from a dead block or a polled path never shields a
+%% landing pad that runtime unwind enters directly). An unreferenced local label never executes: not a root.
+% local
+xa_acr_a64_collect_roots(RawVec, I, Nb, Refs, Acc) ->
     case (I >= Nb) of
         true -> lists:reverse(Acc);
         false ->
             Lbls = al_nth(6, al_at(RawVec, I)),
             case ((I =:= 0) orelse
-                ((not al_truthy(xa_sb_has_p(I, HasIn))) andalso
-                    (not (Lbls =:= nil orelse Lbls =:= [])) andalso
-                    (not al_truthy(xa_acr_a64_lbls_has_pfx_p(Lbls, "xjta_"))) andalso
-                    (not al_truthy(xa_acr_a64_lbls_has_pfx_p(Lbls, "xjtd_"))))) of
-                true -> xa_acr_a64_collect_roots(RawVec, al_wrap((I + 1)), Nb, HasIn, al_cons(I, Acc));
-                false -> xa_acr_a64_collect_roots(RawVec, al_wrap((I + 1)), Nb, HasIn, Acc)
+                al_truthy(xa_acr_a64_lbls_global_p(Lbls)) orelse
+                al_truthy(xa_acr_a64_lbls_in_refs_p(Lbls, Refs))) of
+                true -> xa_acr_a64_collect_roots(RawVec, al_wrap((I + 1)), Nb, Refs, al_cons(I, Acc));
+                false -> xa_acr_a64_collect_roots(RawVec, al_wrap((I + 1)), Nb, Refs, Acc)
             end
     end.
 
@@ -607,8 +640,7 @@ xa_acr_verify_post_ra_cfg_a64_opts(FnName, IrList, JtblMap) ->
                     IcntV = al_nth(0, Rr),
                     SuccsV = al_nth(1, Rr),
                     ExtV = al_nth(2, Rr),
-                    HasIn = xa_acr_a64_collect_indeg(RawVec, SuccsV, 0, Nb, #{}),
-                    Roots = xa_acr_a64_collect_roots(RawVec, 0, Nb, HasIn, nil),
+                    Roots = xa_acr_a64_collect_roots(RawVec, 0, Nb, xa_acr_a64_addr_refs(IrList, #{}), nil),
                     _E = xa_acr_a64_check_entry_tail(Roots, #{}, SuccsV, ExtV, FnName),
                     Mx = xa_acr_cfg_all_paths(
                         0,
@@ -1007,7 +1039,70 @@ xa_acr_selftest_a64() ->
                         ]
                     ),
                     _M2 = xa_acr_a64_st_expect_cfg_err("unpolled-tail", "f_bad_tail", [[lbl, "f_bad_tail"], [b, "other_fn"]]),
-                    case (not ((is_list(POk) andalso POk =/= []) andalso al_truthy(al_car(POk)))) of
+                    _M3 = xa_acr_a64_st_expect_cfg_err(
+                        "shield-bypass-dead-edge-into-pad",
+                        "f_shield",
+                        [
+                            [lbl, "f_shield"],
+                            ['adr-lbl', 0, 90000002],
+                            [bl, "rt_acr_poll"],
+                            [ret],
+                            [lbl, 90000001],
+                            [b, 90000002],
+                            [lbl, 90000002],
+                            [b, "other_fn"]
+                        ]
+                    ),
+                    _M4 = xa_acr_a64_st_expect_cfg_err(
+                        "polled-edge-into-pad",
+                        "f_polled_pad",
+                        [
+                            [lbl, "f_polled_pad"],
+                            ['adr-lbl', 0, 90000002],
+                            [bl, "rt_acr_poll"],
+                            [b, 90000002],
+                            [lbl, 90000002],
+                            [b, "other_fn"]
+                        ]
+                    ),
+                    DtOk = xa_acr_verify_post_ra_cfg_a64(
+                        "f_dead_tramp",
+                        [
+                            [lbl, "f_dead_tramp"],
+                            [bl, "rt_acr_poll"],
+                            ['subs-i', 0, 0, 7],
+                            [bcond, "ne", 90000040],
+                            [b, 90000042],
+                            [lbl, 90000039],
+                            [b, 90000040],
+                            [lbl, 90000042],
+                            [b, "other_fn"],
+                            [lbl, 90000040],
+                            [bl, "rt_b_map_get_raw"],
+                            [b, 90000042]
+                        ]
+                    ),
+                    JtOk = xa_acr_verify_post_ra_cfg_a64_opts(
+                        "f_jt",
+                        [
+                            [lbl, "f_jt"],
+                            [bl, "rt_acr_poll"],
+                            ['adr-lbl', 16, "xjtbl_1"],
+                            ['ldr-rx', 16, 16, 0, 1],
+                            [br, 16],
+                            [lbl, "xjtb_2"],
+                            [b, "other_fn"],
+                            [lbl, "xjtb_3"],
+                            [ret]
+                        ],
+                        xa_sb_put("xjtbl_1", ["xjtb_2", "xjtb_3"], #{})
+                    ),
+                    case (not ((is_list(POk) andalso POk =/= []) andalso
+                        al_truthy(al_car(POk)) andalso
+                        (is_list(DtOk) andalso DtOk =/= []) andalso
+                        al_truthy(al_car(DtOk)) andalso
+                        (is_list(JtOk) andalso JtOk =/= []) andalso
+                        al_truthy(al_car(JtOk)))) of
                         true -> error("acr-a64-selftest: positive CFG check failed");
                         false ->
                             FgIr = [

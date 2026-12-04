@@ -6311,6 +6311,19 @@ func xavAmirStepAux(ins []any, prevIns any, prevAux int64, aux int64, vk int64, 
 		} else if ((op == 37) &&
 			(alTruthy(xavAmirFxHasP(aux, nth(1, ins))) || alTruthy(xavAmirFxHasP(aux, nth(2, ins))))) {
 			return (fx0 | xavBit(nth(1, ins)))
+		} else if ((op == 26) &&
+			(alTruthy(xavAmirFxHasP(aux, nth(1, ins))) || alTruthy(xavAmirFxHasP(aux, nth(2, ins))))) {
+			return (fx0 | xavBit(nth(1, ins)))
+		} else if (((op == 23) || (op == 24) || (op == 25) || (op == 27)) &&
+			alTruthy(xavAmirFxHasP(aux, nth(1, ins))) &&
+			alTruthy(xavAmirFxHasP(aux, nth(2, ins)))) {
+			return (fx0 | xavBit(nth(1, ins)))
+		} else if (((op == 11) || (op == 12)) &&
+			((nth(2, ins) & 7) == 0) &&
+			alTruthy(xavAmirFxHasP(aux, nth(1, ins)))) {
+			return (fx0 | xavBit(nth(1, ins)))
+		} else if ((op == 14) && ((nth(3, ins) & 7) == 0) && alTruthy(xavAmirFxHasP(aux, nth(2, ins)))) {
+			return (fx0 | xavBit(nth(1, ins)))
 		} else if ((op == 12) &&
 			(nth(2, ins) == 8) &&
 			(!(prevIns == nil)) &&
@@ -9229,6 +9242,53 @@ func xavAirNegativeTests() any {
 			[]any{21},
 		),
 		xavAmirNeg(
+			"air-mir-neg-launder-or-fx-nil",
+			"xfn_aneg24b",
+			2,
+			true,
+			[]any{0, "xfn_aneg24b"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 8},
+			[]any{4, 1, 7},
+			[]any{25, 0, 1},
+			[]any{4, 11, 1},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-launder-lea-fx-disp",
+			"xfn_aneg24c",
+			2,
+			true,
+			[]any{0, "xfn_aneg24c"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 8},
+			[]any{14, 0, 0, 3},
+			[]any{4, 11, 1},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
 			"air-mir-neg-jtbl-clobber-spoof",
 			"xfn_aneg25",
 			1,
@@ -11630,6 +11690,8 @@ func xavAirNegExpected() XaiStrPairList {
 		alCons("air-mir-neg-r4-nslots-oob", "xfn_aneg22@5: R4 violation: nslots=40 exceeds allocated stack"),
 		alCons("air-mir-neg-launder-shr8-sub8", "xfn_aneg23@11: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-launder-nil-imul", "xfn_aneg24@11: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-launder-or-fx-nil", "xfn_aneg24b@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-launder-lea-fx-disp", "xfn_aneg24c@12: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25@9: R3 violation: indirect tail jmp-r with rsp=-88"),
 		alCons("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26@16: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27@9: R1 violation: raw/uninit value live in GC-root slot"),

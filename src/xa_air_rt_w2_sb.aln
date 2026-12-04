@@ -2187,6 +2187,8 @@
           (set! i (+ i 1)))
         (ret 0)))
 
+    ;; `t` is an interned symbol, so it takes the tag-4 symbol path: the parent pre-validates replies with
+    ;; rt_w2p_validate_wire, where wire op 11 is an 8-byte f64 box, so a payload-less op-11 `t` was rejected.
     (routine "rt_w2s_iso_enc_val" ((cur_ptr i64) (v val) (d i64)) -> (i64)
       (attrs noguard)
       (if (> d 256) (ret -1))
