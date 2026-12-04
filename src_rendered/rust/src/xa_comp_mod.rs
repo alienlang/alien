@@ -7585,7 +7585,8 @@ pub fn xa_umac_allow(stk: Val, rset: Val) -> Val {
     }
 }
 
-/// Run macro-expansion batches inside `--caps none` `xa-jit-sandbox-stats`, halving batch size on OOM and accounting fuel.
+/// Run macro-expansion batches inside capability-free (`xa-macro-scratch-caps`) `xa-jit-sandbox-stats`, halving batch
+/// size on OOM and accounting fuel.
 // !caps: !jit
 pub fn xa_umac_exec_batches(bundle: Val, work: Val, cur_id: Val, cur_tot: Val, amap: Val, first_p: Val, bsize: Val, left: Val, rset: Val, seed_mgs: Val) -> Val {
     if (work.is_none() && first_p.is_none()) {
@@ -7608,7 +7609,7 @@ pub fn xa_umac_exec_batches(bundle: Val, work: Val, cur_id: Val, cur_tot: Val, a
         let res = if (cap <= 0) {
             vec![sym("err"), "Macro expansion step budget exceeded", 0, 0]
         } else {
-            xa_jit_sandbox_stats(bundle, "__xam_expand_batch", vec![chunk, cur_id, cur_tot, seed_mgs], "none", 67108864, cap)
+            xa_jit_sandbox_stats(bundle, "__xam_expand_batch", vec![chunk, cur_id, cur_tot, seed_mgs], xa_macro_scratch_caps(), 67108864, cap)
         };
         let used = (if (vecp(res) && (res.len() > 2) && numberp(al_at(res, 2))) { al_at(res, 2) } else { 0 });
         let left2 = (avail - used);

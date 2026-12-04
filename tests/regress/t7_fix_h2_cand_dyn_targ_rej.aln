@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; H-2: a pure higher-order candidate that passes a dynamic value to an effect-polymorphic callee performs a dynamic
+;; call that the candidate check never verified, so hh needs !dyn.
+(def (eff-apply a b !e) ((f (fn (a) b !e)) (x a)) -> b !e (f x))
+(def hh (p q) (progn (p 1) (eff-apply q 2)))
+(def dyn ((v any)) -> any v)
+(def io-inc ((x i64)) -> i64 !io (progn (print "IO-VIA-CAND") (+ x 1)))
+(def pinc ((x i64)) -> i64 (+ x 1))
+(def main () (!io !dyn) (hh pinc (dyn io-inc)))

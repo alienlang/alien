@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; H-2: funcall of a function with an effect-typed callback parameter gets the same argument checks as a direct
+;; call, so a laundered dynamic closure cannot reach the pure () parameter.
+(def run-pure ((f (fn (i64) i64 ())) (x i64)) -> i64 (f x))
+(def sneaky ((g any) (x i64)) -> i64 (funcall run-pure g x))
+(def dyn ((v any)) -> any v)
+(def io-inc ((x i64)) -> i64 !io (progn (print "IO-INSIDE-PURE-sneaky") (+ x 1)))
+(def main () -> i64 (!io !dyn) (sneaky (dyn io-inc) 41))
