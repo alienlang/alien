@@ -6108,7 +6108,8 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                 sym("let"),
                 vec![
                     vec![sym("scan"), sym("i64"), sym("scan_s")],
-                    vec![sym("to_p"), sym("ptr"), vec![sym("i64->ptr"), sym("to_p_in")]]
+                    vec![sym("to_p"), sym("ptr"), vec![sym("i64->ptr"), sym("to_p_in")]],
+                    vec![sym("tagged_span"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("nsz"), 7], -8]]
                 ],
                 vec![
                     sym("while"),
@@ -6212,7 +6213,7 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                                 vec![vec![sym("ov"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]]],
                                 vec![
                                     sym("if"),
-                                    vec![sym("u<"), vec![sym("-"), sym("ov"), sym("ns")], sym("nsz")],
+                                    vec![sym("u<"), vec![sym("-"), sym("ov"), sym("ns")], sym("tagged_span")],
                                     vec![
                                         sym("let"),
                                         vec![vec![sym("tg"), sym("i64"), vec![sym("and"), sym("ov"), 7]]],
@@ -6222,7 +6223,7 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                                             vec![
                                                 sym("let*"),
                                                 vec![
-                                                    vec![sym("op"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("-"), sym("ov"), sym("tg")]]],
+                                                    vec![sym("op"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("and"), sym("ov"), -8]]],
                                                     vec![sym("chdr"), sym("i64"), vec![sym("load"), sym("i64"), sym("op"), 0]]
                                                 ],
                                                 vec![
@@ -16384,30 +16385,32 @@ pub fn xa_air_rt_w1s_lisp_io_routines() -> Val {
                                     sym("if"),
                                     vec![sym("=="), sym("c"), 59],
                                     vec![
-                                        sym("progn"),
-                                        vec![sym("set!"), sym("idx"), vec![sym("+"), sym("idx"), 1]],
+                                        sym("let"),
                                         vec![
-                                            sym("while"),
-                                            vec![sym("<"), sym("idx"), sym("slen")],
                                             vec![
-                                                sym("if"),
+                                                sym("nl"),
+                                                sym("i64"),
                                                 vec![
-                                                    sym("=="),
+                                                    sym("sar"),
                                                     vec![
-                                                        sym("zext"),
-                                                        sym("i64"),
-                                                        vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("base_p")], sym("idx")]
+                                                        sym("val->i64"),
+                                                        vec![
+                                                            sym("call"),
+                                                            "rt_w1d_find_byte_short",
+                                                            vec![sym("i64->ptr"), sym("base_p")],
+                                                            vec![sym("+"), sym("idx"), 1],
+                                                            sym("slen"),
+                                                            10
+                                                        ]
                                                     ],
-                                                    10
-                                                ],
-                                                vec![sym("break")]
-                                            ],
-                                            vec![sym("set!"), sym("idx"), vec![sym("+"), sym("idx"), 1]]
+                                                    3
+                                                ]
+                                            ]
                                         ],
                                         vec![
-                                            sym("if"),
-                                            vec![sym("<"), sym("idx"), sym("slen")],
-                                            vec![sym("set!"), sym("idx"), vec![sym("+"), sym("idx"), 1]]
+                                            sym("set!"),
+                                            sym("idx"),
+                                            vec![sym("if"), vec![sym("<"), sym("nl"), 0], sym("slen"), vec![sym("+"), sym("nl"), 1]]
                                         ],
                                         vec![sym("continue")]
                                     ]
@@ -16834,7 +16837,10 @@ pub fn xa_air_rt_w1s_lisp_io_routines() -> Val {
                                         vec![sym("=="), sym("have_item"), 0],
                                         vec![
                                             sym("let"),
-                                            vec![vec![sym("beg"), sym("i64"), sym("idx")], vec![sym("j"), sym("i64"), sym("idx")]],
+                                            vec![
+                                                vec![sym("beg"), sym("i64"), sym("idx")],
+                                                vec![sym("j"), sym("i64"), vec![sym("+"), sym("idx"), 1]]
+                                            ],
                                             vec![
                                                 sym("while"),
                                                 vec![sym("<"), sym("j"), sym("slen")],
@@ -16873,11 +16879,7 @@ pub fn xa_air_rt_w1s_lisp_io_routines() -> Val {
                                                 vec![
                                                     vec![sym("alen"), sym("i64"), vec![sym("-"), sym("j"), sym("beg")]],
                                                     vec![sym("ap"), sym("i64"), vec![sym("+"), sym("base_p"), sym("beg")]],
-                                                    vec![
-                                                        sym("c0"),
-                                                        sym("i64"),
-                                                        vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("ap")], 0]]
-                                                    ]
+                                                    vec![sym("c0"), sym("i64"), sym("c")]
                                                 ],
                                                 vec![
                                                     sym("if"),

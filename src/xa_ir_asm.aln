@@ -2714,11 +2714,12 @@
 ;; Push a non-empty raw byte string directly onto the packed machine-code chunk list.
 (def xa-push-ascii-raw (s acc) (if (fx= (len s) 0) acc (cons s acc)))
 
-;; Pack a REX.W register-register encoding directly; its prefix and ModR/M fields already fit in one byte.
+;; Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately.
 (def xa-enc-rr-word ((opc i64) (dst i64) (src i64)) -> i64
-  (let* ((rex (xa-rex-w1 (xa-reg-hi src) (xa-reg-hi dst)))
-         (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
-    (fxor 216172782113783808 (fxor rex (fxor (fxshl opc 8) (fxshl mrm 16))))))
+  (fxor 216172782126366792
+    (fxor (if (fx>= src 8) 4 0)
+      (fxor (if (fx>= dst 8) 1 0)
+        (fxor (fxshl opc 8) (fxor (fxshl (fxand src 7) 19) (fxshl (fxand dst 7) 16)))))))
 
 ;; Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
 (def xa-enc-movrr-raw (dst src acc)
@@ -3795,12 +3796,16 @@
              (pad (fx* dac 15)))
         (fx<= (fx+ dist pad) 120)))))
 
-;; Fused pass-1 scan over one function's numeric IR that sizes instructions and records compact label,
-;; relaxable-branch, and align events in 5 registers (`meta` packs hasbr|acnt<<1|nlbls<<21); returns `nil`
-;; if symbolic opcodes require normalization.
+;; Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
+;; the inner loop keeps the run's origin fixed and only computes its length when it records an event.
 (def xa-stream-pass1-align-fn (insts pos run evts meta)
+  (xa-stream-pass1-align-cursor insts pos (fx- pos run) evts meta))
+
+;; Sizes instructions and records compact label, branch and alignment events. `meta` packs
+;; hasbr|acnt<<1|nlbls<<21. Returns nil if symbolic opcodes require normalization.
+(def- xa-stream-pass1-align-cursor (insts pos origin evts meta)
   (if (null insts)
-    (list pos run evts (fxshr meta 21) (not (fx= (fxand meta 1) 0)))
+    (list pos (fx- pos origin) evts (fxshr meta 21) (not (fx= (fxand meta 1) 0)))
     (let* ((ins (car insts))
            (rest (cdr insts))
            (op (car ins)))
@@ -3808,8 +3813,9 @@
         (0
          (let* ((lbl (car (cdr ins)))
                 (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575))))
-           (xa-stream-pass1-align-fn rest pos 0 (cons (cons (fxshl run 6) (cons pa lbl)) evts) (fx+ meta 2097152))))
-        (1 (xa-stream-pass1-align-fn rest (fx+ pos 3) (fx+ run 3) evts meta))
+           (xa-stream-pass1-align-cursor rest pos pos
+             (cons (cons (fxshl (fx- pos origin) 6) (cons pa lbl)) evts) (fx+ meta 2097152))))
+        ((1 22 23 24 25 26 27 28 29 30) (xa-stream-pass1-align-cursor rest (fx+ pos 3) origin evts meta))
         ((2 14)
          (let* ((t1 (cdr ins)) (t2 (cdr t1)) (bl (fxand (car t2) 7)) (disp (car (cdr t2)))
                 (sib (if (fx= bl 4) 1 0))
@@ -3817,7 +3823,7 @@
                       ((and (fx= disp 0) (not (fx= bl 5))) (fx+ 3 sib))
                       ((and (fx>= disp -128) (fx<= disp 127)) (fx+ 4 sib))
                       (t (fx+ 7 sib)))))
-           (xa-stream-pass1-align-fn rest (fx+ pos sz) (fx+ run sz) evts meta)))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
         ((3 39)
          (let* ((t1 (cdr ins)) (bl (fxand (car t1) 7)) (disp (car (cdr t1)))
                 (sib (if (fx= bl 4) 1 0))
@@ -3825,39 +3831,43 @@
                       ((and (fx= disp 0) (not (fx= bl 5))) (fx+ 3 sib))
                       ((and (fx>= disp -128) (fx<= disp 127)) (fx+ 4 sib))
                       (t (fx+ 7 sib)))))
-           (xa-stream-pass1-align-fn rest (fx+ pos sz) (fx+ run sz) evts meta)))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
         (4
          (let* ((t1 (cdr ins)) (sz (xa-movri-size (car t1) (car (cdr t1)))))
-           (xa-stream-pass1-align-fn rest (fx+ pos sz) (fx+ run sz) evts meta)))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
         (5
          (let* ((lbl (car (cdr (cdr ins))))
-                (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575))))
-           (xa-stream-pass1-align-fn rest (fx+ pos 6) 0 (cons (cons (fxor (fxshl run 6) 5) (cons pa lbl)) evts) (fxor meta 1))))
-        ((6 8 52 53 54 68 75) (xa-stream-pass1-align-fn rest (fx+ pos 2) (fx+ run 2) evts meta))
+                (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575)))
+                (next (fx+ pos 6)))
+           (xa-stream-pass1-align-cursor rest next next
+             (cons (cons (fxor (fxshl (fx- pos origin) 6) 5) (cons pa lbl)) evts) (fxor meta 1))))
+        ((6 8 52 53 54 68 75) (xa-stream-pass1-align-cursor rest (fx+ pos 2) origin evts meta))
         (7
          (let* ((lbl (car (cdr ins)))
-                (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575))))
-           (xa-stream-pass1-align-fn rest (fx+ pos 5) 0 (cons (cons (fxor (fxshl run 6) 7) (cons pa lbl)) evts) (fxor meta 1))))
-        ((9 69 79 80 92 93) (xa-stream-pass1-align-fn rest (fx+ pos 5) (fx+ run 5) evts meta))
+                (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575)))
+                (next (fx+ pos 5)))
+           (xa-stream-pass1-align-cursor rest next next
+             (cons (cons (fxor (fxshl (fx- pos origin) 6) 7) (cons pa lbl)) evts) (fxor meta 1))))
+        ((9 69 79 80 92 93) (xa-stream-pass1-align-cursor rest (fx+ pos 5) origin evts meta))
         ((10 11 12 31 32 33)
          (let* ((imm (car (cdr (cdr ins)))) (sz (if (and (fx>= imm -128) (fx<= imm 127)) 4 7)))
-           (xa-stream-pass1-align-fn rest (fx+ pos sz) (fx+ run sz) evts meta)))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
         (13
          (let* ((t1 (cdr ins)) (sz (xa-testri-size (car t1) (car (cdr t1)))))
-           (xa-stream-pass1-align-fn rest (fx+ pos sz) (fx+ run sz) evts meta)))
-        ((15 16 17) (xa-stream-pass1-align-fn rest (fx+ pos 7) (fx+ run 7) evts meta))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
+        ((15 16 17) (xa-stream-pass1-align-cursor rest (fx+ pos 7) origin evts meta))
         ((18 19)
          (let ((sz (if (fx>= (car (cdr ins)) 8) 2 1)))
-           (xa-stream-pass1-align-fn rest (fx+ pos sz) (fx+ run sz) evts meta)))
-        (21 (xa-stream-pass1-align-fn rest (fx+ pos 1) (fx+ run 1) evts meta))
-        ((22 23 24 25 26 27 28 29 30) (xa-stream-pass1-align-fn rest (fx+ pos 3) (fx+ run 3) evts meta))
-        ((34 35 36 37 76 78 139) (xa-stream-pass1-align-fn rest (fx+ pos 4) (fx+ run 4) evts meta))
-        (51 (xa-stream-pass1-align-fn rest (fx+ pos (xa-align16-pad pos)) 0 (cons (fxor (fxshl run 6) 51) evts) (fx+ meta 2)))
-        (50 (xa-stream-pass1-align-fn rest (fx+ pos (xa-align8-pad pos)) 0 (cons (fxor (fxshl run 6) 50) evts) (fx+ meta 2)))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
+        (21 (xa-stream-pass1-align-cursor rest (fx+ pos 1) origin evts meta))
+        ((34 35 36 37 76 78 139) (xa-stream-pass1-align-cursor rest (fx+ pos 4) origin evts meta))
+        ((50 51)
+         (let ((next (fx+ pos (if (fx= op 51) (xa-align16-pad pos) (xa-align8-pad pos)))))
+           (xa-stream-pass1-align-cursor rest next next
+             (cons (fxor (fxshl (fx- pos origin) 6) op) evts) (fx+ meta 2))))
         (else
          (if (numberp op)
-           (let ((sz (xa-inst-size ins pos)))
-             (xa-stream-pass1-align-fn rest (fx+ pos sz) (fx+ run sz) evts meta))
+           (xa-stream-pass1-align-cursor rest (fx+ pos (xa-inst-size ins pos)) origin evts meta)
            nil))))))
 
 ;; Populates a hash map of label -> packed `(pos, acnt)` from compact pass-1 events for branch-relaxation lookup (>8 labels).
@@ -3964,10 +3974,9 @@
       (case op
         (0 (xa-stream-fn-pass2-loop rest va gtbl ltbl brflags acc))
         (1
-         (let* ((t1 (cdr ins)) (dst (car t1)) (src (car (cdr t1)))
-                (rex (xa-rex-w1 (xa-reg-hi src) (xa-reg-hi dst)))
-                (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
-           (xa-stream-fn-pass2-loop rest (fx+ va 3) gtbl ltbl brflags (cons (fxor 216172782113818880 (fxor rex (fxshl mrm 16))) acc))))
+         (let ((fields (cdr ins)))
+           (xa-stream-fn-pass2-loop rest (fx+ va 3) gtbl ltbl brflags
+             (cons (xa-enc-rr-word 137 (car fields) (car (cdr fields))) acc))))
         ((2 14)
          (let* ((t1 (cdr ins)) (t2 (cdr t1))
                 (r (car t1)) (base (car t2)) (disp (car (cdr t2)))
@@ -4089,11 +4098,9 @@
              (xa-stream-fn-pass2-loop rest (fx+ va 1) gtbl ltbl brflags (cons (xa-pk1 opb) acc)))))
         (21 (xa-stream-fn-pass2-loop rest (fx+ va 1) gtbl ltbl brflags (cons (xa-pk1 195) acc)))
         ((22 23 24 25 26 27 28 29 30)
-         (let* ((t1 (cdr ins)) (dst (car t1)) (src (car (cdr t1)))
-                (opc (xa-alu-rr-opcode op))
-                (rex (xa-rex-w1 (xa-reg-hi src) (xa-reg-hi dst)))
-                (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
-           (xa-stream-fn-pass2-loop rest (fx+ va 3) gtbl ltbl brflags (cons (fxor 216172782113783808 (fxor rex (fxor (fxshl opc 8) (fxshl mrm 16)))) acc))))
+         (let ((fields (cdr ins)))
+           (xa-stream-fn-pass2-loop rest (fx+ va 3) gtbl ltbl brflags
+             (cons (xa-enc-rr-word (xa-alu-rr-opcode op) (car fields) (car (cdr fields))) acc))))
         ((34 35 36)
          (let* ((t1 (cdr ins)) (dst (car t1)) (cnt (car (cdr t1)))
                 (ext (case op (34 4) (35 5) (else 7)))

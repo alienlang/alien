@@ -3603,7 +3603,11 @@ xa_air_rt_w1s_gc_arena_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[scan, i64, scan_s], [to_p, ptr, ['i64->ptr', to_p_in]]],
+                [
+                    [scan, i64, scan_s],
+                    [to_p, ptr, ['i64->ptr', to_p_in]],
+                    [tagged_span, i64, ['and', ['+', nsz, 7], -8]]
+                ],
                 [
                     while,
                     ['u<', scan, ['ptr->i64', to_p]],
@@ -3674,7 +3678,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                 [[ov, i64, [load, i64, ['i64->ptr', sb], 0]]],
                                 [
                                     'if',
-                                    ['u<', ['-', ov, ns], nsz],
+                                    ['u<', ['-', ov, ns], tagged_span],
                                     [
                                         'let',
                                         [[tg, i64, ['and', ov, 7]]],
@@ -3683,7 +3687,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                             ['u<', ['-', tg, 1], 6],
                                             [
                                                 'let*',
-                                                [[op, ptr, ['i64->ptr', ['-', ov, tg]]], [chdr, i64, [load, i64, op, 0]]],
+                                                [[op, ptr, ['i64->ptr', ['and', ov, -8]]], [chdr, i64, [load, i64, op, 0]]],
                                                 [
                                                     'if',
                                                     ['!=', ['and', chdr, 1], 0],
@@ -9328,15 +9332,19 @@ xa_air_rt_w1s_lisp_io_routines() ->
                                     'if',
                                     ['==', c, 59],
                                     [
-                                        progn,
-                                        ['set!', idx, ['+', idx, 1]],
+                                        'let',
                                         [
-                                            while,
-                                            ['<', idx, slen],
-                                            ['if', ['==', [zext, i64, [load, i8, ['i64->ptr', base_p], idx]], 10], [break]],
-                                            ['set!', idx, ['+', idx, 1]]
+                                            [
+                                                nl,
+                                                i64,
+                                                [
+                                                    sar,
+                                                    ['val->i64', [call, "rt_w1d_find_byte_short", ['i64->ptr', base_p], ['+', idx, 1], slen, 10]],
+                                                    3
+                                                ]
+                                            ]
                                         ],
-                                        ['if', ['<', idx, slen], ['set!', idx, ['+', idx, 1]]],
+                                        ['set!', idx, ['if', ['<', nl, 0], slen, ['+', nl, 1]]],
                                         [continue]
                                     ]
                                 ],
@@ -9589,7 +9597,7 @@ xa_air_rt_w1s_lisp_io_routines() ->
                                         ['==', have_item, 0],
                                         [
                                             'let',
-                                            [[beg, i64, idx], [j, i64, idx]],
+                                            [[beg, i64, idx], [j, i64, ['+', idx, 1]]],
                                             [
                                                 while,
                                                 ['<', j, slen],
@@ -9603,11 +9611,7 @@ xa_air_rt_w1s_lisp_io_routines() ->
                                             ['set!', idx, j],
                                             [
                                                 'let*',
-                                                [
-                                                    [alen, i64, ['-', j, beg]],
-                                                    [ap, i64, ['+', base_p, beg]],
-                                                    [c0, i64, [zext, i64, [load, i8, ['i64->ptr', ap], 0]]]
-                                                ],
+                                                [[alen, i64, ['-', j, beg]], [ap, i64, ['+', base_p, beg]], [c0, i64, c]],
                                                 [
                                                     'if',
                                                     ['and', ['==', alen, 1], ['==', ['or', c0, 32], 116]],

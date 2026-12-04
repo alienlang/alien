@@ -7535,6 +7535,11 @@ func xaAirRtW1sGcArenaRoutines() any {
 				[]any{
 					[]any{alSym("scan"), alSym("i64"), alSym("scan_s")},
 					[]any{alSym("to_p"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("to_p_in")}},
+					[]any{
+						alSym("tagged_span"),
+						alSym("i64"),
+						[]any{alSym("and"), []any{alSym("+"), alSym("nsz"), 7}, -8},
+					},
 				},
 				[]any{
 					alSym("while"),
@@ -7654,7 +7659,7 @@ func xaAirRtW1sGcArenaRoutines() any {
 								},
 								[]any{
 									alSym("if"),
-									[]any{alSym("u<"), []any{alSym("-"), alSym("ov"), alSym("ns")}, alSym("nsz")},
+									[]any{alSym("u<"), []any{alSym("-"), alSym("ov"), alSym("ns")}, alSym("tagged_span")},
 									[]any{
 										alSym("let"),
 										[]any{[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("ov"), 7}}},
@@ -7664,11 +7669,7 @@ func xaAirRtW1sGcArenaRoutines() any {
 											[]any{
 												alSym("let*"),
 												[]any{
-													[]any{
-														alSym("op"),
-														alSym("ptr"),
-														[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("ov"), alSym("tg")}},
-													},
+													[]any{alSym("op"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("and"), alSym("ov"), -8}}},
 													[]any{alSym("chdr"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("op"), 0}},
 												},
 												[]any{
@@ -20166,30 +20167,37 @@ func xaAirRtW1sLispIoRoutines() any {
 									alSym("if"),
 									[]any{alSym("=="), alSym("c"), 59},
 									[]any{
-										alSym("progn"),
-										[]any{alSym("set!"), alSym("idx"), []any{alSym("+"), alSym("idx"), 1}},
+										alSym("let"),
 										[]any{
-											alSym("while"),
-											[]any{alSym("<"), alSym("idx"), alSym("slen")},
 											[]any{
-												alSym("if"),
+												alSym("nl"),
+												alSym("i64"),
 												[]any{
-													alSym("=="),
+													alSym("sar"),
 													[]any{
-														alSym("zext"),
-														alSym("i64"),
-														[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("base_p")}, alSym("idx")},
+														alSym("val->i64"),
+														[]any{
+															alSym("call"),
+															"rt_w1d_find_byte_short",
+															[]any{alSym("i64->ptr"), alSym("base_p")},
+															[]any{alSym("+"), alSym("idx"), 1},
+															alSym("slen"),
+															10,
+														},
 													},
-													10,
+													3,
 												},
-												[]any{alSym("break")},
 											},
-											[]any{alSym("set!"), alSym("idx"), []any{alSym("+"), alSym("idx"), 1}},
 										},
 										[]any{
-											alSym("if"),
-											[]any{alSym("<"), alSym("idx"), alSym("slen")},
-											[]any{alSym("set!"), alSym("idx"), []any{alSym("+"), alSym("idx"), 1}},
+											alSym("set!"),
+											alSym("idx"),
+											[]any{
+												alSym("if"),
+												[]any{alSym("<"), alSym("nl"), 0},
+												alSym("slen"),
+												[]any{alSym("+"), alSym("nl"), 1},
+											},
 										},
 										[]any{alSym("continue")},
 									},
@@ -20670,7 +20678,7 @@ func xaAirRtW1sLispIoRoutines() any {
 											alSym("let"),
 											[]any{
 												[]any{alSym("beg"), alSym("i64"), alSym("idx")},
-												[]any{alSym("j"), alSym("i64"), alSym("idx")},
+												[]any{alSym("j"), alSym("i64"), []any{alSym("+"), alSym("idx"), 1}},
 											},
 											[]any{
 												alSym("while"),
@@ -20710,15 +20718,7 @@ func xaAirRtW1sLispIoRoutines() any {
 												[]any{
 													[]any{alSym("alen"), alSym("i64"), []any{alSym("-"), alSym("j"), alSym("beg")}},
 													[]any{alSym("ap"), alSym("i64"), []any{alSym("+"), alSym("base_p"), alSym("beg")}},
-													[]any{
-														alSym("c0"),
-														alSym("i64"),
-														[]any{
-															alSym("zext"),
-															alSym("i64"),
-															[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("ap")}, 0},
-														},
-													},
+													[]any{alSym("c0"), alSym("i64"), alSym("c")},
 												},
 												[]any{
 													alSym("if"),
