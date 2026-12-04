@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 458 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 460 fns, 0 structs | 29 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2134,7 +2134,11 @@ export function xaireDeepEqualWl(wl: XaaePairList<unknown, unknown>, deadGens: X
         return [true, null];
       } else if ((al_truthy(xaireTagHeadP(dx, sym("xaire-href"))) &&
         al_truthy(xaireTagHeadP(dy, sym("xaire-href"))))) {
-        if (((nth(1n, dx) === nth(1n, dy)) && (nth(2n, dx) === nth(2n, dy)))) {
+        if (((nth(1n, dx) === nth(1n, dy)) &&
+          (nth(2n, dx) === nth(2n, dy)) &&
+          (!((nth(2n, dx) === 5n) &&
+            (!(mem === null)) &&
+            al_equal(xaireHrefHdrKind(nth(1n, dx), mem), 120n))))) {
           return xaireDeepEqualWl(rem, deadGens, mem);
         } else if (((nth(2n, dx) === 5n) && (nth(2n, dy) === 5n) && (!(mem === null)))) {
           const a1 = nth(1n, dx);
@@ -2918,8 +2922,8 @@ export function xaireValIsKindP(v: unknown, kname: string, deadGens: XaaeGenSet,
   }
 }
 
-/** Computes logical length of a collection, string, struct, or list for dynamic (len-of ...) fact verification. */
-export function xaireValLen(v: unknown, deadGens: XaaeGenSet): unknown {
+/** Computes logical length of a collection, string, struct, href, or list for dynamic (len-of ...) fact verification. */
+export function xaireValLen(v: unknown, deadGens: XaaeGenSet, mem: XaaeMemMap): unknown {
   const [ok, dv] = xaireDeref(v, deadGens);
   if ((ok === null)) {
     return [null, dv];
@@ -2943,6 +2947,36 @@ export function xaireValLen(v: unknown, deadGens: XaaeGenSet): unknown {
     return [true, al_len(dv)];
   } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))) {
     return [true, xaireListLen(nth(2n, dv))];
+  } else if ((al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) && (!(mem === null)))) {
+    const addr = nth(1n, dv);
+    const htag = nth(2n, dv);
+    if ((htag === 1n)) {
+      const [okl, rlen] = xaireRtListLength(dv, deadGens, mem, 0n);
+      if ((okl === null)) {
+        return [null, rlen];
+      } else {
+        return [true, head(rlen)];
+      }
+    } else if ((htag === 5n)) {
+      const hk = xaireHrefHdrKind(addr, mem);
+      if ((al_equal(hk, 104n) ||
+        al_equal(hk, 168n) ||
+        al_equal(hk, 56n) ||
+        al_equal(hk, 88n) ||
+        al_equal(hk, 136n) ||
+        al_equal(hk, 184n) ||
+        al_equal(hk, 248n))) {
+        return [true, xaireUnwrapInt(xaireMemLoad(mem, (addr + 8n), "i64"))];
+      } else if ((al_equal(hk, 120n) || al_equal(hk, 152n))) {
+        return [true, al_div((xaireHrefTotb(addr, mem) - 8n), 8n)];
+      } else if (al_equal(hk, 200n)) {
+        return [true, xaireUnwrapInt(xaireMemLoad(mem, (addr + 24n), "i64"))];
+      } else {
+        return [true, null];
+      }
+    } else {
+      return [true, null];
+    }
   } else if ((pairp(dv) && (!al_truthy(xaireRawP(dv))) && (!al_truthy(xaireSpecialValP(dv))))) {
     return xaireListLenDeref(dv, deadGens, 0n);
   } else if ((dv === null)) {
@@ -3026,7 +3060,7 @@ export function xaireCheckFact(v: unknown, fact: unknown, env: XaaeEnvMap, deadG
       if ((!al_truthy(th))) {
         return [null, [sym("fact-fail"), (ctx + ": len-of target not in scope: " + tname)]];
       } else {
-        const [ok, tlen] = xaireValLen(env.get(tname), deadGens);
+        const [ok, tlen] = xaireValLen(env.get(tname), deadGens, mem);
         if ((ok === null)) {
           return [null, tlen];
         } else if ((numberp(nv) && numberp(tlen) && (nv === tlen))) {
@@ -10840,6 +10874,112 @@ export function xaireReturnRvals(rvals: XaaeAnyList, dsts: XaaeAnyList, isTail: 
   }
 }
 
+/**
+ * Updates a raw-f64-struct (hk=120) or raw-i64-struct (hk=152) heap href per rt_vec_set_raw: preserves raw storage
+ * in a fresh virtual-heap copy for representable field writes (idx > 0), or materializes a boxed vector otherwise.
+ */
+export function xaireRawStructSet(addr: unknown, hk: bigint, idxV: unknown, repV: unknown, opname: string, st: XaaeState): unknown {
+  const mem = xaireStMem(st);
+  const dgen = xaireStDgen(st);
+  const astk = xaireStAstk(st);
+  const totb = xaireHrefTotb(addr, mem);
+  const nfields = al_div((totb - 8n), 8n);
+  if ((totb < 16n)) {
+    return [null, [sym("trap"), "type", (opname + " expects vec or struct")], st];
+  } else {
+    const [oki, idx] = xaireResolveIdx(idxV, nfields, opname);
+    if ((oki === null)) {
+      return [null, idx, st];
+    } else {
+      const [okv, drep] = xaireDerefMem(repV, dgen, mem);
+      if ((okv === null)) {
+        return [null, drep, st];
+      } else {
+        const isF64 = al_bool((hk === 120n));
+        const rawOk = (
+          (idx > 0n)
+            ? (
+              al_truthy(isF64)
+                ? f64p(drep)
+                : (
+                  numberp(drep) &&
+                  (
+                    al_bool((!f64p(drep))) &&
+                    (al_bool((drep >= xaireI64Min())) && al_bool((drep <= xaireI64Max())))
+                  )
+                )
+            )
+            : null
+        );
+        if (al_truthy(rawOk)) {
+          const base = xaireStHp(st);
+          const nhp = (base + totb);
+          const m1 = xaireMemcpyWordsLoop(mem, base, addr, 0n, totb);
+          const m2 = xaireMemStore(m1, (base + 8n + (idx * 8n)), (al_truthy(isF64) ? "f64" : "i64"), (al_truthy(isF64) ? xaireMkF64(drep) : xaireMkI64(drep)));
+          const agen0 = xaireStAgen(st);
+          const agen1 = ((astk === null) ? agen0 : xaireRecordAllocGen(agen0, base, 0n, totb, head(head(astk))));
+          const asize1 = mapPut(xaireStAsize(st), base, totb);
+          const st1 = xaireStWithMem(st, xaireStPc(st), xaireStEnv(st), agen1, m2, nhp, xaireStTc(st), 0n, asize1);
+          return [true, xaireMkHref(base, 5n), st1];
+        } else {
+          const tagV = xaireMemLoad(mem, (addr + 8n), "val");
+          const fs = cons(tagV, xaireHrefRawStructFields(mem, addr, 16n, totb, isF64, null));
+          const nv = xaireListToVec(xaireListSet(fs, idx, repV));
+          return [true, xaireWrapArena(nv, astk), st];
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Executes rt_b_vec_set / rt_fbip_vec_set / rt_b_put with virtual-heap state updates for raw-struct hrefs,
+ * delegating all other receivers to xaire-call-rt.
+ */
+/** @caps !try */
+export function xaireExecVecSetOrPut(rname: string, vals: XaaeAnyList, dsts: XaaeAnyList, isTail: boolean, st: XaaeState): unknown {
+  if ((xaireListLen(vals) === 3n)) {
+    const [okd, dv] = xaireDerefLiveHref(nth(0n, vals), xaireStDgen(st), xaireStAgen(st));
+    if ((okd === null)) {
+      return [null, dv];
+    } else if ((al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) &&
+      (nth(2n, dv) === 5n) &&
+      (!(xaireStMem(st) === null)))) {
+      const addr = nth(1n, dv);
+      const hk = xaireHrefHdrKind(addr, xaireStMem(st));
+      if ((al_equal(hk, 120n) || al_equal(hk, 152n))) {
+        const [oks, res, st1] = xaireRawStructSet(addr, hk, nth(1n, vals), nth(2n, vals), rname, st);
+        if ((oks === null)) {
+          return [null, res];
+        } else {
+          return xaireReturnRvals([res], dsts, isTail, st1);
+        }
+      } else {
+        const [okr, rvals] = xaireCallRt(rname, vals, st);
+        if ((okr === null)) {
+          return [null, rvals];
+        } else {
+          return xaireReturnRvals(rvals, dsts, isTail, st);
+        }
+      }
+    } else {
+      const [okr, rvals] = xaireCallRt(rname, vals, st);
+      if ((okr === null)) {
+        return [null, rvals];
+      } else {
+        return xaireReturnRvals(rvals, dsts, isTail, st);
+      }
+    }
+  } else {
+    const [okr, rvals] = xaireCallRt(rname, vals, st);
+    if ((okr === null)) {
+      return [null, rvals];
+    } else {
+      return xaireReturnRvals(rvals, dsts, isTail, st);
+    }
+  }
+}
+
 /** Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`. */
 /** @caps !io */
 export function xaireExecWriteStdout(vals: XaaeAnyList, dsts: XaaeAnyList, isTail: boolean, st: XaaeState): unknown {
@@ -10990,6 +11130,10 @@ export function xaireExecCloCall(cloV: unknown, callArgs: XaaeAnyList, dsts: Xaa
         return xaireExecXaTry(bargs, dsts, isTail, st);
       } else if (al_equal(cname, "force")) {
         return xaireExecForce(bargs, dsts, isTail, st);
+      } else if (al_equal(cname, "vec-set")) {
+        return xaireExecVecSetOrPut("rt_b_vec_set", bargs, dsts, isTail, st);
+      } else if (al_equal(cname, "put")) {
+        return xaireExecVecSetOrPut("rt_b_put", bargs, dsts, isTail, st);
       } else if (al_equal(cname, "funcall")) {
         if ((bargs === null)) {
           return [null, [sym("trap"), "arity", "rt_b_funcall expects closure"]];
@@ -11582,7 +11726,7 @@ function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         if ((ok === null)) {
           return [null, vals];
         } else {
-          const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
+          const [okd, dv] = xaireDerefLiveHref(nth(0n, vals), dgen, xaireStAgen(st));
           if ((okd === null)) {
             return [null, dv];
           } else if (vecp(dv)) {
@@ -11600,17 +11744,67 @@ function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
             }
           } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))) {
             const fs = nth(2n, dv);
+            const sk = nth(1n, dv);
             const [oki, idx] = xaireResolveIdx(nth(1n, vals), xaireListLen(fs), op);
             if ((oki === null)) {
               return [null, idx];
             } else {
-              const res = xaireWrapArena(xaireMkStruct(nth(1n, dv), xaireListSet(fs, idx, nth(2n, vals))), astk);
-              const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-              if ((ok2 === null)) {
-                return [null, nenv];
+              const [okv, drep] = xaireDerefMem(nth(2n, vals), dgen, mem);
+              if ((okv === null)) {
+                return [null, drep];
               } else {
-                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+                const keepRaw = (al_equal(sk, "raw-f64-struct") ? (al_bool((idx > 0n)) && f64p(drep)) : (al_equal(sk, "raw-i64-struct") ? (
+                  al_bool((idx > 0n)) &&
+                  (
+                    numberp(drep) &&
+                    (
+                      al_bool((!f64p(drep))) &&
+                      (al_bool((drep >= xaireI64Min())) && al_bool((drep <= xaireI64Max())))
+                    )
+                  )
+                ) : true));
+                const nfs = xaireListSet(fs, idx, nth(2n, vals));
+                const res = xaireWrapArena((al_truthy(keepRaw) ? xaireMkStruct(sk, nfs) : xaireListToVec(nfs)), astk);
+                const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+                if ((ok2 === null)) {
+                  return [null, nenv];
+                } else {
+                  return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+                }
               }
+            }
+          } else if ((al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) && (nth(2n, dv) === 5n) && (!(mem === null)))) {
+            const addr = nth(1n, dv);
+            const hk = xaireHrefHdrKind(addr, mem);
+            if ((numberp(hk) && (hk === 104n))) {
+              const vlen = xaireUnwrapInt(xaireMemLoad(mem, (addr + 8n), "i64"));
+              const [oki, idx] = xaireResolveIdx(nth(1n, vals), vlen, op);
+              if ((oki === null)) {
+                return [null, idx];
+              } else {
+                const nv = xaireListToVec(xaireHrefVecToList(mem, addr, 0n, vlen, null));
+                const res = xaireWrapArena(vecSet(nv, idx, nth(2n, vals)), astk);
+                const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+                if ((ok2 === null)) {
+                  return [null, nenv];
+                } else {
+                  return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+                }
+              }
+            } else if ((numberp(hk) && ((hk === 120n) || (hk === 152n)))) {
+              const [oks, res, st1] = xaireRawStructSet(addr, hk, nth(1n, vals), nth(2n, vals), op, st);
+              if ((oks === null)) {
+                return [null, res];
+              } else {
+                const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, xaireStMem(st1), nth(1n, fn));
+                if ((ok2 === null)) {
+                  return [null, nenv];
+                } else {
+                  return [true, xaireStWithPc(st1, fn, blk, al_wrap((pc + 1n)), nenv)];
+                }
+              }
+            } else {
+              return [null, [sym("trap"), "type", (op + " expects vec or struct")]];
             }
           } else {
             return [null, [sym("trap"), "type", (op + " expects vec or struct")]];
@@ -12214,6 +12408,10 @@ function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
           return xaireExecXaTry(vals, dsts, null, st);
         } else if (al_equal(rname, "rt_b_force")) {
           return xaireExecForce(vals, dsts, null, st);
+        } else if ((al_equal(rname, "rt_b_vec_set") ||
+          al_equal(rname, "rt_fbip_vec_set") ||
+          al_equal(rname, "rt_b_put"))) {
+          return xaireExecVecSetOrPut(rname, vals, dsts, null, st);
         } else {
           const [okr, rvals] = xaireCallRt(rname, vals, st);
           if ((okr === null)) {
@@ -13330,6 +13528,10 @@ function xaireExecTerm(term: XaaeAnyList, st: XaaeState): unknown {
             return xaireExecXaTry(vals, null, true, st1);
           } else if (al_equal(rname, "rt_b_force")) {
             return xaireExecForce(vals, null, true, st1);
+          } else if ((al_equal(rname, "rt_b_vec_set") ||
+            al_equal(rname, "rt_fbip_vec_set") ||
+            al_equal(rname, "rt_b_put"))) {
+            return xaireExecVecSetOrPut(rname, vals, null, true, st1);
           } else {
             const [okr, rvals] = xaireCallRt(rname, vals, st1);
             if ((okr === null)) {
@@ -13967,6 +14169,7 @@ export function xaireRunAllSelfTests(): XaaeStList {
   const m58 = "(air-module m58\n                  (func big_maps () -> (val val val val)\n                    (block entry ()\n                      (= (p1 ptr) (l.alloc (i 24) (i 6313)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= (p2 ptr) (l.alloc (i 24) (i 6312)))\n                      (l.store i64 p2 (i 8) (i 1000000))\n                      (= (m2 val) (l.tag p2 (i 5)))\n                      (= n1 (call.rt (sym rt_b_map_len) m1))\n                      (= n2 (call.rt (sym rt_b_len) m1))\n                      (= s1 (call.rt (sym rt_b_str) m1))\n                      (= s2 (call.rt (sym rt_b_format_sexp) m2))\n                      (ret n1 n2 s1 s2)))\n                  (func big_map_nested () -> (val val val val)\n                    (block entry ()\n                      (= (p1 ptr) (l.alloc (i 24) (i 6313)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= vnil (h.const nil))\n                      (= c1 (h.const 1))\n                      (= lst (h.cons m1 vnil))\n                      (= dot (h.cons c1 m1))\n                      (= v (h.vec.new m1))\n                      (= s_lst (call.rt (sym rt_b_str) lst))\n                      (= s_dot (call.rt (sym rt_b_format_sexp) dot))\n                      (= s_vec (call.rt (sym rt_b_str) v))\n                      (= s_prg (call.rt (sym rt_b_format_program) lst))\n                      (ret s_lst s_dot s_vec s_prg)))\n                  (func big_map_dead () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p1 ptr) (l.alloc (i 24) (i 6312)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= (out val) (h.arena.exit nil))\n                      (= s (call.rt (sym rt_b_str) m1))\n                      (ret s))))";
   const m59 = "(air-module m59\n                  (func xa_main () -> (val val val val val val val val)\n                    (block entry ()\n                      (= vnil (h.const nil))\n                      (= c10 (h.const 10))\n                      (= c20 (h.const 20))\n                      (= cm1 (h.const -1))\n                      (= c0 (h.const 0))\n                      (= c1 (h.const 1))\n                      (= c4 (h.const 4))\n                      (= c305 (h.const 305419896))\n                      (= t1 (h.cons c20 vnil))\n                      (= xs (h.cons c10 t1))\n                      (= iv (call.rt (sym rt_b_i64_vec_from_list) xs))\n                      (= iv_len (call.rt (sym rt_b_len) iv))\n                      (= iv_last (call.rt (sym rt_b_at) iv cm1))\n                      (= s0 (h.const (str \"xabc\")))\n                      (= sl (call.rt (sym rt_b_slice) s0 c1 c4))\n                      (= sl_len (call.rt (sym rt_b_len) sl))\n                      (= sl_last (call.rt (sym rt_b_at) sl cm1))\n                      (= el_last (call.rt (sym rt_b_elt) s0 cm1))\n                      (= b4 (call.rt (sym rt_b_bytes_u32) c305))\n                      (= u32v (call.rt (sym rt_b_bytes_u32_at) b4 c0))\n                      (= w1 (h.const (str \"ab\")))\n                      (= w2 (h.const (str \"cd\")))\n                      (= sep (h.const (str \"-\")))\n                      (= wt (h.cons w2 vnil))\n                      (= ws (h.cons w1 wt))\n                      (= bc (call.rt (sym rt_b_bytes_concat) ws))\n                      (= sj (call.rt (sym rt_b_string_join) ws sep))\n                      (ret iv_len iv_last sl_len sl_last el_last u32v bc sj))))";
   const m60 = "(air-module m60\n                  (func thunk_add () -> (val)\n                    (block entry ()\n                      (= sclo (l.clo.self))\n                      (= c0 (l.load val sclo (i 36)))\n                      (= c1 (h.const 10))\n                      (= r (h.fx.add c0 c1))\n                      (ret r)))\n                  (func xa_main () -> (val val val val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= x (h.const 32))\n                      (= clo (h.clo.new thunk_add x))\n                      (= f0 (call.rt (sym rt_b_future) clo))\n                      (= f (h.arena.exit f0))\n                      (= fc (h.check (kind future) f))\n                      (= p1 (call.rt (sym rt_b_futurep) fc))\n                      (= p2 (call.rt (sym rt_b_futurep) x))\n                      (= v (call.rt (sym rt_b_force) fc))\n                      (= fs (call.rt (sym rt_b_str) fc))\n                      (ret p1 p2 v fs)))\n                  (func bad_force () -> (val)\n                    (block entry ()\n                      (= x (h.const 7))\n                      (= v (call.rt (sym rt_b_force) x))\n                      (ret v))))";
+  const m61 = "(air-module m61\n                  (func raw_nan_eq () -> (val val val)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 6264)))\n                      (= tg (h.const (sym __struct_fp)))\n                      (l.store val p (i 8) tg)\n                      (= (nan f64) (l.fdiv (f 0.0) (f 0.0)))\n                      (l.store f64 p (i 16) nan)\n                      (= (fp val) (l.tag p (i 5)))\n                      (= (eq1 b1) (h.equal fp fp))\n                      (= eq2 (call.rt (sym rt_b_equal) fp fp))\n                      (= (p2 ptr) (l.alloc (i 24) (i 6264)))\n                      (l.store val p2 (i 8) tg)\n                      (l.store f64 p2 (i 16) (f 1.0))\n                      (= (fp2 val) (l.tag p2 (i 5)))\n                      (= eq3 (call.rt (sym rt_b_equal) fp2 fp2))\n                      (= vt (h.const t))\n                      (= vf (h.const nil))\n                      (= b1v (l.select eq1 vt vf))\n                      (ret b1v eq2 eq3)))\n                  (func raw_vec_set () -> (val val val val val val)\n                    (block entry ()\n                      (= (pi ptr) (l.alloc (i 32) (i 8344)))\n                      (= tgi (h.const (sym __struct_pt)))\n                      (l.store val pi (i 8) tgi)\n                      (l.store i64 pi (i 16) (i 10))\n                      (l.store i64 pi (i 24) (i 20))\n                      (= (pt val) (l.tag pi (i 5)))\n                      (= c0 (h.const 0))\n                      (= c1 (h.const 1))\n                      (= c2 (h.const 2))\n                      (= c99 (h.const 99))\n                      (= c88 (h.const 88))\n                      (= sbad (h.const (str \"hi\")))\n                      (= oth (h.const (sym other)))\n                      (= pt1 (h.vec.set pt c1 c99))\n                      (= pt2 (call.rt (sym rt_b_put) pt c2 c88))\n                      (= pt3 (call.rt (sym rt_b_vec_set) pt c1 sbad))\n                      (= pt4 (call.rt (sym rt_b_vec_set) pt c0 oth))\n                      (= (pf ptr) (l.alloc (i 32) (i 8312)))\n                      (= tgf (h.const (sym __struct_fp)))\n                      (l.store val pf (i 8) tgf)\n                      (l.store f64 pf (i 16) (f 1.5))\n                      (l.store f64 pf (i 24) (f 2.5))\n                      (= (fp val) (l.tag pf (i 5)))\n                      (= f9 (h.f64.box (f 9.5)))\n                      (= fp1 (call.rt (sym rt_b_vec_set) fp c1 f9))\n                      (= fp2 (call.rt (sym rt_b_put) fp c2 c99))\n                      (ret pt1 pt2 pt3 pt4 fp1 fp2)))\n                  (func href_len_fact () -> (val val)\n                    (block entry ()\n                      (= (pi ptr) (l.alloc (i 32) (i 8344)))\n                      (= tgi (h.const (sym __struct_pt)))\n                      (l.store val pi (i 8) tgi)\n                      (l.store i64 pi (i 16) (i 1))\n                      (l.store i64 pi (i 24) (i 2))\n                      (= (pt val) (l.tag pi (i 5)))\n                      (= n (h.const 3) (facts (len-of pt)))\n                      (= (pv ptr) (l.alloc (i 32) (i 8296)))\n                      (l.store i64 pv (i 8) (i 2))\n                      (l.store val pv (i 16) tgi)\n                      (l.store val pv (i 24) n)\n                      (= (v val) (l.tag pv (i 5)))\n                      (= nv (h.const 2) (facts (len-of v)))\n                      (ret n nv))))";
   const exp200 = xaireRepeatWrap(200n, "7");
   const __th_1 = acc_91;
   const __th_2 = xaireStCheck("53a.rt_map_len_href", m53, "heap_count", null, 1000n, null, sym("done"), "3", __th_1);
@@ -13987,7 +14190,10 @@ export function xaireRunAllSelfTests(): XaaeStList {
   const __th_17 = xaireStCheck("59.seq_packed_slice_byte_compose", m59, "xa_main", null, 2000n, null, sym("done"), "(values 2 20 3 99 \"c\" 305419896 \"abcd\" \"ab-cd\")", __th_16);
   const __th_18 = xaireStCheck("60a.future_force_futurep", m60, "xa_main", null, 2000n, null, sym("done"), "(values t nil 42 \"#<future>\")", __th_17);
   const __th_19 = xaireStCheck("60b.force_non_future_trap", m60, "bad_force", null, 2000n, null, sym("trap"), "type", __th_18);
-  return reverse(__th_19);
+  const __th_20 = xaireStCheck("61a.raw_f64_struct_same_addr_nan_eq", m61, "raw_nan_eq", null, 1000n, null, sym("done"), "(values nil nil t)", __th_19);
+  const __th_21 = xaireStCheck("61b.raw_struct_vec_set_and_put", m61, "raw_vec_set", null, 1000n, null, sym("done"), "(values #(__struct_pt 99 20) #(__struct_pt 10 88) #(__struct_pt \"hi\" 20) #(other 10 20) #(__struct_fp 9.5 2.5) #(__struct_fp 1.5 99))", __th_20);
+  const __th_22 = xaireStCheck("61c.href_len_of_fact_check", m61, "href_len_fact", null, 1000n, true, sym("done"), "(values 3 2)", __th_21);
+  return reverse(__th_22);
 }
 
 /** Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations. */

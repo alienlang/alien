@@ -17268,21 +17268,19 @@ def xa_sandbox_caps_spec(caps):
         else:
             return cons(True, xa_caps_drop_jit(tail(cspec), None))
 
-# Private zero-arg sentinel function whose closure identity authenticates internal macro-scratch sandbox compiles.
-def xa_macro_scratch_token():
+# Unforgeable compiler-private sentinel closure for defmacro scratch sandbox compiles (never exported).
+# local
+def xa_macro_scratch_sentinel():
     return None
 
-# Caps value of the defmacro expander's scratch sandbox compile: the runtime and `xa-parse-caps-spec` read a vector as
-# "none", and slot 0 holds the compiler-private `xa-macro-scratch-token` closure, which user code cannot forge.
+# Returns the unforgeable compiler-private sentinel closure for defmacro scratch sandboxes: the runtime treats
+# non-string/non-list caps as "none" (zero capabilities), and untrusted callers cannot forge `eq` identity with it.
 def xa_macro_scratch_caps():
-    return [xa_macro_scratch_token]
+    return xa_macro_scratch_sentinel
 
-# Recognizes `xa-macro-scratch-caps` by compiler-private closure identity (`eq` to `xa-macro-scratch-token`).
+# Recognizes `xa-macro-scratch-caps` by exact static closure pointer identity (`eq`).
 def xa_macro_scratch_caps_p(caps):
-    return (
-        vecp(caps) and
-        (al_bool(al_num_eq(al_len(caps), 1)) and al_eq(caps[0], xa_macro_scratch_token))
-    )
+    return al_eq(caps, xa_macro_scratch_sentinel)
 
 # Extracts bound variable symbols from `let` bindings for lexical shadowing during static capability checking.
 def xa_cap_let_names(bnds, acc):

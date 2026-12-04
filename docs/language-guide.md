@@ -1061,9 +1061,9 @@ Six embedded public stdlib helpers are available everywhere (AOT, `--jit-aln`, a
 
 For typed, composable error handling, import the standard modules with `--lib-dir lib`:
 
-- **Pure [`lib/result.aln`](../lib/result.aln)** (`--caps none` and sandbox safe; see [API Reference: `result`](api-reference.md#result-libresultaln-pure---caps-none)):
+- **Pure [`lib/result.aln`](../lib/result.aln)** (`--caps none`; see [API Reference: `result`](api-reference.md#result-libresultaln-pure---caps-none)):
   - ADTs: `(data (Option a) (None) (Some (val a)))` and `(data (Result ok err) (Ok (val ok)) (Err (err err)))`.
-  - Combinators: `option-unwrap-or`, `option-map`, `option-and-then`, `option-or`, `result-unwrap-or`, `result-map`, `result-map-err`, `result-and-then`, `result-to-option`, `option-to-result`.
+  - Combinators: `option-unwrap-or`, `option-map`, `option-and-then`, `option-or`, `result-unwrap-or`, `result-map`, `result-map-err`, `result-and-then`, `result-or-else`, `result-to-option`, `option-to-result`. `result-or-else` calls its recovery function only for `Err`, so `Ok nil` is still a success.
   - Safe container lookups & wrappers: `map-get-opt`, `vec-get-opt`, `pvec-get-opt`, `list-head-opt`, `from-try` (adapts `#(ok v)` / `#(err msg)` into `Result`), and `parse-lisp-result`.
 - **Effectful [`lib/result_io.aln`](../lib/result_io.aln)** (separated so pure callers of [`lib/result.aln`](../lib/result.aln) stay `--caps none`; see [API Reference: `result_io`](api-reference.md#result_io-libresult_ioaln-effectful-try--fs--exec-macros)):
   - `try-result` is an effect-polymorphic function. Importing its module requires `--caps try` or a superset. A direct call propagates the thunk's effects without `!dyn`; storing the wrapper itself as a function value requires `!dyn`.

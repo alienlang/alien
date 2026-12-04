@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 26 fns, 0 structs | 19 effectful]
-% effects: spawn=3
+% [Alien pure view (erlang) | 30 fns, 0 structs | 20 effectful]
+% effects: spawn=2
 -module(acr_supervisor).
 -export([link_2/1, unlink_2/1, trap_exit/1, exit_actor/2, start_supervisor_opts/4, start_supervisor/3]).
 -export_type([childentry/1, childsummaryitem/1, childsplit/1]).
@@ -72,7 +72,7 @@ unlink_2(P) ->
 trap_exit(Flag) ->
     a___acr_rt_trap_exit(Flag).
 
-%% Send an supervision exit signal with reason to target pid p.
+%% Send a supervision exit signal with reason to target pid p.
 % !caps: !actors
 % -spec exit_actor(pid(), A) -> boolean().
 exit_actor(P, Reason) ->
@@ -89,7 +89,48 @@ sup_spawn_child(Fn, Args) ->
     (P ! start),
     P.
 
-%% Spawn and link every child spec (list id fn args), returning list of ChildEntry tuples.
+%% Check that apply can consume the argument list before starting any actors.
+% local
+% -spec sup_proper_list_p(A) -> boolean().
+sup_proper_list_p(Xs0) ->
+    Xs = case (0 =:= 1) of
+        true -> xs;
+        false -> Xs0
+    end,
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> sup_proper_list_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+%% A child spec is exactly three fields, with a callable and proper argument list.
+% local
+% -spec sup_child_spec_p(A) -> boolean().
+sup_child_spec_p(Spec0) ->
+    Spec = case (0 =:= 1) of
+        true -> spec;
+        false -> Spec0
+    end,
+    case Spec of
+        [_, Fn, Args] -> case al_truthy(functionp(Fn)) of true -> sup_proper_list_p(Args); false -> nil end;
+        _ -> nil
+    end.
+
+%% Reject a malformed child spec before starting the supervisor or any of its children.
+% local
+% -spec sup_check_child_specs(list(E)) -> boolean().
+sup_check_child_specs(Specs) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> true;
+        false -> case al_truthy(sup_child_spec_p(al_car(Specs))) of
+            true -> sup_check_child_specs(al_cdr(Specs));
+            false -> error("supervisor: child spec must be (list id fn args)")
+        end
+    end.
+
+%% Spawn and link every validated child spec (list id fn args), preserving order.
 % local
 % !caps: (!actors !dyn)
 % -spec sup_spawn_all(list(E), list(childentry(E))) -> list(childentry(E)).
@@ -397,14 +438,20 @@ sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
     (Parent ! ['sup-ready', self(), sup_child_summary(Children, nil)]),
     sup_loop(Parent, Strategy, Children, nil, MaxRestarts, MaxSeconds).
 
+%% Validate the complete child list in the caller, then spawn with the requested notification parent.
+% local
+% !caps: (!io !actors !dyn)
+% -spec sup_start(pid(), atom(), list(E), integer(), integer()) -> pid().
+sup_start(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
+    sup_check_child_specs(ChildSpecs),
+    spawn(fun() -> al_apply(fun() -> sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) end, nil) end).
+
 %% Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
 %% child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
 % !caps: (!io !actors !dyn)
 % -spec start_supervisor_opts(atom(), list(E), integer(), integer()) -> pid().
 start_supervisor_opts(Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
-    Strat = sup_check_strategy(Strategy),
-    Parent = self(),
-    spawn(fun() -> al_apply(fun() -> sup_entry(Parent, Strat, ChildSpecs, MaxRestarts, MaxSeconds) end, nil) end).
+    sup_start(self(), sup_check_strategy(Strategy), ChildSpecs, MaxRestarts, MaxSeconds).
 
 %% Start a supervisor actor with a default 60-second sliding restart-intensity window.
 %% Accepts (strategy specs max-restarts) or legacy (parent-pid specs max-restarts) as one-for-one.
@@ -413,7 +460,7 @@ start_supervisor_opts(Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
 start_supervisor(StrategyOrParent, ChildSpecs, MaxRestarts) ->
     case is_pid(StrategyOrParent) of
         true -> Parent = al_nth(0, [StrategyOrParent, pid]),
-        spawn(fun() -> al_apply(fun() -> sup_entry(Parent, 'one-for-one', ChildSpecs, MaxRestarts, 60) end, nil) end);
+        sup_start(Parent, 'one-for-one', ChildSpecs, MaxRestarts, 60);
         false -> case is_atom(StrategyOrParent) of
             true -> start_supervisor_opts(al_sym(al_str(StrategyOrParent)), ChildSpecs, MaxRestarts, 60);
             false -> error(("supervisor: expected strategy symbol or parent pid, got: " ++ al_str(StrategyOrParent)))

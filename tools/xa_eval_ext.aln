@@ -2418,7 +2418,7 @@
 ;; Evaluates match arms in order with explicit unboxed depth `d`, preserving tail-call optimization for arm bodies.
 (def xae-eval-match-clauses-d (scrut cls lenv genv is-adt (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
-    ((null cls) (if is-adt (xae-raise "Match failure") (values nil genv)))
+    ((null cls) (if is-adt (xae-raise-nonl "Match failure") (values nil genv)))
     ((not (pairp cls)) (xae-raise "Malformed match clauses"))
     (t
      (let* ((sc (xae-split-match-clause (car cls)))
@@ -4359,7 +4359,7 @@
                       (list 'and (list '__xae_b_fx= (list '__xae_b_vec-len 'v) (fx+ nf 1))
                             (list '__xae_b_eq (list '__xae_b_vec-ref 'v 0) vtag))))
            (body (list 'if chk (list '__xae_b_vec-ref 'v idx)
-                       (list '__xa_b_error (cat vlow "-" fstr ": wrong variant"))))
+                       (list '__xa_b_error (cat "ADT accessor tag mismatch: " vlow "-" fstr))))
            (g1 (xae-env-define-global accsym
                  (xae-make-clo-t '(v) (list body) nil genv (str accsym) nil nil nil
                    (list tpt) (car pts))
@@ -6031,8 +6031,8 @@
 (def xae-b-string-eq-at (args genv)
   (xae-arity3 args "string-eq-at")
   (let ((s (xae-expect-str (car args) "string-eq-at"))
-        (off (xae-expect-int (cadr args) "string-eq-at"))
-        (pat (xae-expect-str (nth 2 args) "string-eq-at")))
+        (pat (xae-expect-str (nth 2 args) "string-eq-at"))
+        (off (xae-expect-int (cadr args) "string-eq-at")))
     (if (or (< off 0) (not (xae-fix61p off)))
       nil
       (string-eq-at s off pat))))
