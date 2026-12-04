@@ -16,6 +16,20 @@
 (import acr_net :as net)
 (import acr_tls :as tls)
 
+;; Final report the W=1 fairness ticker sends its parent on 'stop: (list 'ticks n).
+(type TickReport (list (or sym i64)))
+
+;; Reply the calc service sends to a request's reply-to handle: (list 'sum n).
+(type SumReply (list (or sym i64)))
+
+;; Requests the registered calc service accepts: 'quit, or (list 'add reply-to a b) built with cons so each
+;; element checks against the union.
+(type CalcMsg (or sym (list (or sym i64 (pid SumReply)))))
+
+;; Progress notes the rogue peer server sends its parent: (list 'rogue-err detail) or
+;; (list 'rogue-forgeries-sent ref).
+(type RogueNote (list (or sym str i64)))
+
 ;; Assert that ok is true, raising a descriptive error with label otherwise.
 (def- assert-ok ((label str) (ok bool)) -> bool
   (if ok
@@ -35,13 +49,32 @@
 (def- parse-dec ((s str)) -> i64
   (parse-dec-loop s 0 (len s) 0))
 
+;; Value of the NUL-separated /proc/self/environ entry starting with prefix at or after byte i, or nil.
+(def- environ-find ((buf str) (prefix str) (i i64)) -> (? str)
+  (if (fx>= i (len buf))
+    nil
+    (let* ((e (bytes-find-byte buf i 0))
+           (end (if (fx< e 0) (len buf) e)))
+      (if (string-eq-at buf i prefix)
+        (sub buf (fx+ i (len prefix)) end)
+        (environ-find buf prefix (fx+ end 1))))))
+
+;; qemu-aarch64 that re-executes an AArch64 build of this test: the absolute path run-acr-a64-tests.aln exports as
+;; ALIEN_QEMU_AARCH64, else the conventional /usr/local/bin install.
+(def- qemu-aarch64-path () -> str (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file "/proc/self/environ"))))
+         (v (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)))
+              (environ-find (at r 1) "ALIEN_QEMU_AARCH64=" 0)
+              nil)))
+    (if (and (stringp v) (fx> (len v) 1) (fx= (byte v 0) 47)) v "/usr/local/bin/qemu-aarch64")))
+
 ;; Build argv prefix to re-exec this binary (wrapping with qemu-aarch64 for AArch64 ELFs on x86-64).
 (def- self-exec-prefix ((exe str)) -> (list str) (!fs-ro !try)
   (let* ((r (xa-try (lambda () (read-file exe))))
          (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
                       (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183))))
     (if is-a64
-      (list "/usr/local/bin/qemu-aarch64" exe)
+      (list (qemu-aarch64-path) exe)
       (list exe))))
 
 ;; Read remaining stdout lines from a child process handle until EOF.
@@ -52,9 +85,9 @@
       (drain-proc-loop h (cat acc ln "\n")))))
 
 ;; Background W=1 fairness ticker actor verifying scheduler responsiveness during distributed RPC.
-(def- ticker-loop ((parent pid) (n i64)) -> sym (!io !actors)
+(def- ticker-loop ((parent (pid TickReport)) (n i64)) -> sym (!io !actors)
   (recv-match
-    ('stop (send parent (list 'ticks n)) 'stopped)
+    ('stop (send parent (cons 'ticks (cons n nil))) 'stopped)
     ((:after 25) (ticker-loop parent (fx+ n 1)))))
 
 ;; Remote worker that waits for 'go and exits normally.
@@ -91,7 +124,7 @@
       (t (ping-worker-loop)))))
 
 ;; Wait for (:DOWN expected-ref expected-pid expected-reason) within 5 seconds.
-(def- expect-remote-down ((label str) (expected-ref i64) (expected-pid pid) (expected-reason sym)) -> bool (!actors !dyn)
+(def- (expect-remote-down w) ((label str) (expected-ref i64) (expected-pid (pid w)) (expected-reason sym)) -> bool (!actors !dyn)
   (let ((m (recv-match
              ((list ':DOWN r p reason) :when (fx= r expected-ref) (list 'got p reason))
              ((:after 5000) 'timeout))))
@@ -111,8 +144,8 @@
           (recv-timeout 25)
           (wait-evicted c name (fx- tries 1)))))))
 
-;; Poll cluster-whereis until name appears via peer gossip or retries exhaust.
-(def- wait-registered ((c cluster/ClusterNode) (name str) (tries i64)) -> (? pid) (!actors !dyn)
+;; Poll cluster-whereis until the calc service registered as name appears via peer gossip or retries exhaust.
+(def- wait-registered ((c cluster/ClusterNode) (name str) (tries i64)) -> (? (pid CalcMsg)) (!actors !dyn)
   (if (fx<= tries 0)
     nil
     (let ((p (cluster/cluster-whereis c name)))
@@ -130,7 +163,7 @@
     (t (list-has-i64 (cdr xs) target))))
 
 ;; Find the local actor ID of target on node nid by scanning [cur, limit].
-(def- find-local-id ((nid i64) (target pid) (cur i64) (limit i64)) -> i64 !net
+(def- (find-local-id m) ((nid i64) (target (pid m)) (cur i64) (limit i64)) -> i64 !net
   (cond
     ((fx> cur limit) -1)
     ((equal (make-pid nid cur) target) cur)
@@ -204,7 +237,7 @@
 
 ;; Spawn n short-lived watcher actors monitoring target and exiting immediately without demonitor,
 ;; waiting for all n watchers to finish their monitor call before returning.
-(def- run-watcher-batch ((target pid) (n i64) (parent pid)) -> bool !actors
+(def- (run-watcher-batch m) ((target (pid m)) (n i64) (parent (pid sym))) -> bool !actors
   (if (fx<= n 0)
     t
     (progn
@@ -226,7 +259,7 @@
       (wait-watcher-batch (fx- n 1)))))
 
 ;; Run total short-lived watchers in batches of bsz (> 4096 total) to prove exiting watchers send DEMON_REQ.
-(def- run-short-watchers ((target pid) (rem i64) (bsz i64) (parent pid)) -> bool (!actors !dyn)
+(def- (run-short-watchers m) ((target (pid m)) (rem i64) (bsz i64) (parent (pid sym))) -> bool (!actors !dyn)
   (if (fx<= rem 0)
     t
     (let ((k (if (fx< rem bsz) rem bsz)))
@@ -237,22 +270,22 @@
 ;; Rogue ALNODE02 server actor (node 98): completes server handshake, reads Node 1's MON_REQ for ref-98,
 ;; sends cross-peer forged MON_DOWN (for ref-real on node 2) and wrong-pid forged MON_DOWN (for ref-98),
 ;; then waits for 'send-real-down from parent and sends the genuine MON_DOWN for ref-98.
-(def- rogue-peer-server ((lfd i64) (cookie str) (parent pid) (ref-real i64) (w-stay-raw i64)) -> bool (!io !actors !dyn)
+(def- rogue-peer-server ((lfd i64) (cookie str) (parent (pid RogueNote)) (ref-real i64) (w-stay-raw i64)) -> bool (!io !actors !dyn)
   (let ((fd (net/acr-tcp-accept-opt lfd 10000)))
     (if (null fd)
-      (progn (send parent (list 'rogue-err "accept-timeout")) nil)
+      (progn (send parent (cons 'rogue-err (cons "accept-timeout" nil))) nil)
       (let* ((ns "fedcba9876543210fedcba9876543210")
              (_w1 (net/acr-tcp-write-opt fd (cat "ALNODE02" ns) 5000))
              (cresp (tcp-read-exact fd 64 5000 "")))
         (if (null cresp)
-          (progn (net/acr-tcp-close fd) (send parent (list 'rogue-err "hs-read")) nil)
+          (progn (net/acr-tcp-close fd) (send parent (cons 'rogue-err (cons "hs-read" nil))) nil)
           (let* ((nc (sub cresp 0 32))
                  (smac (hmac-sha256 cookie (cat "ALNODE-S" nc ns)))
                  (_w2 (net/acr-tcp-write-opt fd smac 5000))
                  ;; Read the 44B ACR_CTRL_MON_REQ frame from Node 1 for (make-pid 98 1).
                  (mreq (tcp-read-exact fd 44 5000 "")))
             (if (null mreq)
-              (progn (net/acr-tcp-close fd) (send parent (list 'rogue-err "monreq-read")) nil)
+              (progn (net/acr-tcp-close fd) (send parent (cons 'rogue-err (cons "monreq-read" nil))) nil)
               (let* ((rpid98 (bytes-u64-at mreq 4))
                      (wl98 (bytes-u64-at mreq 20))
                      (ref98 (bytes-u64-at mreq 28))
@@ -261,7 +294,7 @@
                 (net/acr-tcp-write-opt fd (build-mon-down-frame w-stay-raw wl98 ref-real 0) 5000)
                 ;; 2. Wrong-pid forged MON_DOWN targeting ref98 on Node 98 with wrong local pid!
                 (net/acr-tcp-write-opt fd (build-mon-down-frame wrong-rpid wl98 ref98 0) 5000)
-                (send parent (list 'rogue-forgeries-sent ref98))
+                (send parent (cons 'rogue-forgeries-sent (cons ref98 nil)))
                 ;; Wait for parent to confirm neither forgery triggered or removed real entries,
                 ;; then send the genuine MON_DOWN for ref98.
                 (let ((go (recv-match
@@ -478,7 +511,7 @@
           (error "t30 FAIL: cluster-whereis-remote returned nil")
           (progn
             (assert-ok "cluster-whereis-remote-pid" (equal found-svc w-svc))
-            (send found-svc (list 'add me 19 23))
+            (send found-svc (cons 'add (cons me (cons 19 (cons 23 nil)))))
             (let ((srep (recv-match
                           ((list 'sum v) v)
                           ((:after 5000) -1))))

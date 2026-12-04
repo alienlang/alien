@@ -48,6 +48,13 @@
     explicit
     (find-first-exec (list (sh/path-join "build" name)))))
 
+;; Use an explicit --qemu path, else the first qemu-aarch64 exp.sh finds in /usr/bin, /bin, /usr/local/bin, an
+;; owner-verified ~/.local/bin, or a vetted absolute $PATH entry (the policy build/alien applies); nil when none.
+(def- resolve-qemu (explicit) (!fs-ro !exec)
+  (if (and (stringp explicit) (fx> (len explicit) 0))
+    explicit
+    (sh/find-qemu-aarch64)))
+
 ;; Truncate verbose command output for concise failure diagnostics.
 (def- short-diag ((out str) (err str)) -> str
   (let ((joined (s/trim (cat out (if (and (fx> (len out) 0) (fx> (len err) 0)) " | " "") err))))
@@ -181,13 +188,16 @@
 (def- run-a64-lib-case ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)) -> Tally (!io !fs-ro !exec)
   (run-a64-lib-case-flags tly acr-comp alien-cli name workers tsecs verbose nil))
 
-;; Like run-a64-lib-case, passing extra compiler flags (e.g. --strict-types) to build/alien.
+;; Like run-a64-lib-case, passing extra compiler flags (e.g. --strict-types) to build/alien. Exports the qemu-aarch64
+;; build/alien runs under as ALIEN_QEMU_AARCH64 so multi-process fixtures re-exec their child nodes under it too.
 (def- run-a64-lib-case-flags ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)
                               (flags StrList)) -> Tally (!io !fs-ro !exec)
   (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
          (label (cat name " [aarch64 O1 via alien --acr" (if (null flags) "" " --strict-types") " --lib-dir lib]"))
+         (qemu (resolve-qemu nil))
+         (env (if (null qemu) nil (list (cons "ALIEN_QEMU_AARCH64" qemu))))
          (t0 (sys-time-ns))
-         (rr (sh/exec-timeout tsecs nil
+         (rr (sh/exec-timeout tsecs env
                (append (list alien-cli "--acr" "--target" "aarch64-linux" "--compiler" acr-comp)
                        (append flags (list "--lib-dir" "lib" "--acr-workers" workers "--file" src)))
                ""))
@@ -210,14 +220,14 @@
 
 ;; Execute all AArch64 ACR QEMU tests inside work-dir and return 0 iff zero failures occurred.
 (def- run-suite ((opts (map str any)) (work-dir str)) -> i64 (!io !fs !exec !try)
-  (let* ((qemu (get opts "qemu"))
+  (let* ((qemu (resolve-qemu (get opts "qemu")))
          (acr-comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
          (alien-cli (resolve-tool (get opts "cli") "alien"))
          (verbose (get opts "verbose")))
     (cond
-      ((not (sh/exec-p qemu))
+      ((or (null qemu) (not (sh/exec-p qemu)))
        (progn
-         (print-err (cat "ERROR: qemu-aarch64 is missing or not executable: " qemu))
+         (print-err (cat "ERROR: qemu-aarch64 is missing or not executable: " (if (null qemu) "(not found; pass --qemu)" qemu)))
          1))
       ((or (null acr-comp) (not (sh/exec-p acr-comp)))
        (progn
@@ -404,7 +414,7 @@
     (list "acr-compiler" 'str nil nil "Override build/alien-compiler ELF path")
     (list "stock-compiler" 'str nil nil "Path to alien-compiler binary (default: build/alien-compiler)")
     (list "cli" 'str nil nil "Path to alien CLI binary (default: build/alien)")
-    (list "qemu" 'str nil "/usr/local/bin/qemu-aarch64" "Path to qemu-aarch64 user-mode emulator")
+    (list "qemu" 'str nil nil "Path to qemu-aarch64 user-mode emulator (default: found like build/alien finds it)")
     (list "work-dir" 'str nil nil "Scratch output directory (auto-created temp dir if omitted)")
     (list "keep-tmp" 'flag nil nil "Keep auto-created temporary scratch directory on exit")
     (list "verbose" 'flag "-v" nil "Print extra fixture diagnostics on pass")))

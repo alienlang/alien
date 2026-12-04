@@ -12,7 +12,7 @@
 
 (module acr_cluster
   (export
-    ClusterNode ClusterTlsListener
+    ClusterNode ClusterTlsListener RegPid
     demonitor
     cluster-start cluster-reg-pid cluster-connect cluster-register cluster-whereis
     cluster-unregister cluster-nodes cluster-stop
@@ -25,15 +25,39 @@
   (struct ClusterNode
     (node-id i64)
     (port i64)
-    (reg-pid pid))
+    (reg-pid RegPid))
 
-  ;; Handle to a running TLS 1.3 encrypted inter-node RPC listener.
+  ;; Handle to a running TLS 1.3 encrypted inter-node RPC listener (its accept actor only takes 'stop).
   (struct ClusterTlsListener
     (lfd i64)
     (port i64)
     (cert-der str)
     (pub-key str)
-    (srv-pid pid))
+    (srv-pid (pid sym)))
+
+  ;; Mailbox protocol of an actor registered under a cluster name, as the registry sees it: the registry only
+  ;; monitors, compares, and hands out the handle, so no module message is ever sent to it. The marker names that
+  ;; empty protocol and closes the registry alias chain; no value of it is built or sent.
+  (data RegTargetMsg
+    (RegTargetUnmodelled))
+
+  ;; Handle to an actor registered under a cluster name.
+  (type RegTargetPid (pid RegTargetMsg))
+
+  ;; Name bindings exchanged in peer-hello / peer-hello-ack: a (list name pid) entry per registered name.
+  (type RegAlist (list (pair str (list RegTargetPid))))
+
+  ;; Replies a registry sends to a command's reply-to handle: (list 'reg-ok ok), (list 'whereis-reply pid-or-nil),
+  ;; (list 'unreg-ok had), (list 'nodes-reply node-ids), (list 'stopped ok), and (list 'peer-connected ok).
+  (type RegReply (list (? (or sym bool RegTargetPid (list i64)))))
+
+  ;; Commands and peer gossip a registry accepts, such as (list 'cmd-register reply-to name target). Typed senders
+  ;; cons them so the wire list keeps one closed-union element type; a forwarded handle travels as a RegTargetPid,
+  ;; since the registry stores actors of every protocol and an alias cannot name its own registry handle.
+  (type RegMsg (list (or sym i64 str (pid RegReply) RegTargetPid RegAlist)))
+
+  ;; Handle to a cluster registry actor.
+  (type RegPid (pid RegMsg))
 
   ;; Frame read result pairing the updated TLS connection with payload and buffered tail bytes.
   (type TlsReadChunk (pair tls/TLSConnection (pair str str)))
@@ -57,7 +81,7 @@
   ;; ============================================================================
 
   ;; Convert a name->pid registry map into a serializable list of (list name pid) entries.
-  (def- names-to-alist-loop ((ks (list str)) (names (map str pid)) (acc (list (pair str (list pid))))) -> (list (pair str (list pid)))
+  (def- names-to-alist-loop ((ks (list str)) (names (map str RegTargetPid)) (acc RegAlist)) -> RegAlist
     (if (null ks)
       acc
       (let ((k (car ks)))
@@ -66,11 +90,11 @@
           (names-to-alist-loop (cdr ks) names acc)))))
 
   ;; Serialize all active registry name bindings for initial peer synchronization.
-  (def- names-to-alist ((names (map str pid))) -> (list (pair str (list pid)))
+  (def- names-to-alist ((names (map str RegTargetPid))) -> RegAlist
     (names-to-alist-loop (map-keys names) names nil))
 
   ;; Broadcast a wire message to every connected peer registry actor in peers.
-  (def- (broadcast-peers-loop m) ((ks (list i64)) (peers (map i64 pid)) (msg m)) -> bool (!actors !try)
+  (def- broadcast-peers-loop ((ks (list i64)) (peers (map i64 RegPid)) (msg RegMsg)) -> bool (!actors !try)
     (if (null ks)
       t
       (let ((nid (car ks)))
@@ -81,7 +105,7 @@
         (broadcast-peers-loop (cdr ks) peers msg))))
 
   ;; Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
-  (def- (broadcast-peers m) ((peers (map i64 pid)) (msg m)) -> bool (!actors !try)
+  (def- broadcast-peers ((peers (map i64 RegPid)) (msg RegMsg)) -> bool (!actors !try)
     (broadcast-peers-loop (map-keys peers) peers msg))
 
   ;; Demonitor every remote monitor ref stored in a string->ref map.
@@ -101,7 +125,7 @@
         (demonitor-i64-refs (cdr ks) m))))
 
   ;; Collect all registered names currently bound to target-pid.
-  (def- find-names-for-pid ((ks (list str)) (names (map str pid)) (target pid) (acc (list str))) -> (list str)
+  (def- find-names-for-pid ((ks (list str)) (names (map str RegTargetPid)) (target RegTargetPid) (acc (list str))) -> (list str)
     (if (null ks)
       acc
       (let ((k (car ks)))
@@ -110,17 +134,19 @@
           (find-names-for-pid (cdr ks) names target acc)))))
 
   ;; Remove a list of names from names and broadcast peer-unreg notices for dead-pid.
-  (def- evict-names-loop ((ks (list str)) (names (map str pid)) (peers (map i64 pid)) (dead-pid pid)) -> (map str pid) (!actors !try)
+  (def- evict-names-loop ((ks (list str)) (names (map str RegTargetPid)) (peers (map i64 RegPid)) (dead-pid RegTargetPid))
+                        -> (map str RegTargetPid) (!actors !try)
     (if (null ks)
       names
       (let ((k (car ks)))
-        (broadcast-peers peers (list 'peer-unreg k dead-pid))
+        (broadcast-peers peers (cons 'peer-unreg (cons k (cons dead-pid nil))))
         (evict-names-loop (cdr ks) (del names k) peers dead-pid))))
 
   ;; Install a monitor on target-pid (local or remote) and update name/monitor tracking maps.
   ;; Returns (vec names2 rmon-names2 name-rmons2).
-  (def- reg-bind-name ((name str) (target pid) (names (map str pid)) (rmon-names (map i64 str)) (name-rmons (map str i64)))
-                      -> (tuple (map str pid) (map i64 str) (map str i64)) (!actors !dyn)
+  (def- reg-bind-name ((name str) (target RegTargetPid) (names (map str RegTargetPid)) (rmon-names (map i64 str))
+                       (name-rmons (map str i64)))
+                      -> (tuple (map str RegTargetPid) (map i64 str) (map str i64)) (!actors !dyn)
     (let* ((had-old (has name-rmons name))
            (old-ref (if had-old (get name-rmons name) 0))
            (_dm (if had-old (demonitor old-ref) nil))
@@ -134,11 +160,11 @@
         (vec names2 rmon-names1 name-rmons1))))
 
   ;; Merge a synced (list (list name pid) ...) alist from a peer into local registry state.
-  (def- reg-merge-alist ((entries (list (pair str (list pid))))
-                         (names (map str pid))
+  (def- reg-merge-alist ((entries RegAlist)
+                         (names (map str RegTargetPid))
                          (rmon-names (map i64 str))
                          (name-rmons (map str i64)))
-                        -> (tuple (map str pid) (map i64 str) (map str i64)) (!actors !dyn)
+                        -> (tuple (map str RegTargetPid) (map i64 str) (map str i64)) (!actors !dyn)
     (if (null entries)
       (vec names rmon-names name-rmons)
       (let ((ent (car entries)))
@@ -151,9 +177,9 @@
 
   ;; Add or replace a peer registry actor entry, installing a remote monitor on peer-reg-pid.
   ;; Returns (vec peers2 peer-rmons2 node-rmons2).
-  (def- reg-track-peer ((peer-nid i64) (peer-reg pid)
-                        (peers (map i64 pid)) (peer-rmons (map i64 i64)) (node-rmons (map i64 i64)))
-                       -> (tuple (map i64 pid) (map i64 i64) (map i64 i64)) (!actors !dyn)
+  (def- reg-track-peer ((peer-nid i64) (peer-reg RegPid)
+                        (peers (map i64 RegPid)) (peer-rmons (map i64 i64)) (node-rmons (map i64 i64)))
+                       -> (tuple (map i64 RegPid) (map i64 i64) (map i64 i64)) (!actors !dyn)
     (let* ((had-old (has node-rmons peer-nid))
            (old-ref (if had-old (get node-rmons peer-nid) 0))
            (_dm (if had-old (demonitor old-ref) nil))
@@ -173,8 +199,8 @@
   ;; Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
   (def- reg-loop ((my-nid i64)
                   (my-port i64)
-                  (names (map str pid))
-                  (peers (map i64 pid))
+                  (names (map str RegTargetPid))
+                  (peers (map i64 RegPid))
                   (rmon-names (map i64 str))
                   (name-rmons (map str i64))
                   (peer-rmons (map i64 i64))
@@ -193,7 +219,7 @@
                     (names2 (at upd 0))
                     (rmon-names2 (at upd 1))
                     (name-rmons2 (at upd 2)))
-               (broadcast-peers peers (list 'peer-reg nm tp))
+               (broadcast-peers peers (cons 'peer-reg (cons nm (cons tp nil))))
                (send reply-to (list 'reg-ok t))
                (reg-loop my-nid my-port names2 peers rmon-names2 name-rmons2 peer-rmons node-rmons)))
 
@@ -217,7 +243,7 @@
                     (names2 (if had (del names nm) names))
                     (rmon-names2 (if had-r (del rmon-names old-ref) rmon-names))
                     (name-rmons2 (if had-r (del name-rmons nm) name-rmons)))
-               (if had (broadcast-peers peers (list 'peer-unreg nm old-pid)) nil)
+               (if had (broadcast-peers peers (cons 'peer-unreg (cons nm (cons old-pid nil)))) nil)
                (send reply-to (list 'unreg-ok had))
                (reg-loop my-nid my-port names2 peers rmon-names2 name-rmons2 peer-rmons node-rmons)))
 
@@ -351,48 +377,55 @@
          (error "cluster-start: registry startup timeout")))))
 
   ;; Return the registry coordinator actor pid of a running ClusterNode.
-  (def cluster-reg-pid ((cluster ClusterNode)) -> pid
+  (def cluster-reg-pid ((cluster ClusterNode)) -> RegPid
     (clusternode-reg-pid cluster))
 
   ;; Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names.
-  (def cluster-connect ((cluster ClusterNode) (peer-node-id i64) (host str) (peer-port i64) (peer-reg-pid pid)) -> bool (!net !actors !dyn)
+  ;; The peer registry handle is forwarded gradually: RegMsg cannot name its own registry handle type.
+  (def cluster-connect ((cluster ClusterNode) (peer-node-id i64) (host str) (peer-port i64) (peer-reg-pid RegPid)) -> bool
+                       (!net !actors !dyn)
     (node-connect peer-node-id host peer-port)
-    (send (clusternode-reg-pid cluster) (list 'cmd-add-peer (self) peer-node-id host peer-reg-pid))
+    (let ((peer-reg (nth 0 (list peer-reg-pid 'pid))))
+      (send (clusternode-reg-pid cluster)
+        (cons 'cmd-add-peer (cons (self) (cons peer-node-id (cons host (cons peer-reg nil)))))))
     (recv-match
       ((list 'peer-connected ok) (not (null ok)))
       ((:after 5000) nil)))
 
-  ;; Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
-  (def cluster-register ((cluster ClusterNode) (name str) (target-pid pid)) -> bool (!actors !dyn)
-    (send (clusternode-reg-pid cluster) (list 'cmd-register (self) name target-pid))
+  ;; Register target-pid (of any protocol m, forwarded gradually since the registry stores every protocol) under
+  ;; global cluster name, replicating to peers and monitoring target-pid for exit.
+  (def (cluster-register m) ((cluster ClusterNode) (name str) (target-pid (pid m))) -> bool (!actors !dyn)
+    (let ((target (nth 0 (list target-pid 'pid))))
+      (send (clusternode-reg-pid cluster) (cons 'cmd-register (cons (self) (cons name (cons target nil))))))
     (recv-match
       ((list 'reg-ok ok) (not (null ok)))
       ((:after 5000) nil)))
 
-  ;; Look up the live pid (local or remote) registered under name across the cluster, or return nil.
-  (def cluster-whereis ((cluster ClusterNode) (name str)) -> (? pid) (!actors !dyn)
-    (send (clusternode-reg-pid cluster) (list 'cmd-whereis (self) name))
+  ;; Look up the live pid (local or remote) registered under name across the cluster, or return nil. The registry
+  ;; stores actors of every protocol, so the caller names the message protocol m it expects from the handle.
+  (def (cluster-whereis m) ((cluster ClusterNode) (name str)) -> (? (pid m)) (!actors !dyn)
+    (send (clusternode-reg-pid cluster) (cons 'cmd-whereis (cons (self) (cons name nil))))
     (recv-match
       ((list 'whereis-reply res) (if (pidp res) res nil))
       ((:after 5000) nil)))
 
   ;; Remove name from the cluster registry and propagate unregistration to connected peers.
   (def cluster-unregister ((cluster ClusterNode) (name str)) -> bool (!actors !dyn)
-    (send (clusternode-reg-pid cluster) (list 'cmd-unregister (self) name))
+    (send (clusternode-reg-pid cluster) (cons 'cmd-unregister (cons (self) (cons name nil))))
     (recv-match
       ((list 'unreg-ok ok) (not (null ok)))
       ((:after 5000) nil)))
 
   ;; Return the list of currently connected live cluster node IDs (including this node).
   (def cluster-nodes ((cluster ClusterNode)) -> (list i64) (!actors !dyn)
-    (send (clusternode-reg-pid cluster) (list 'cmd-nodes (self)))
+    (send (clusternode-reg-pid cluster) (cons 'cmd-nodes (cons (self) nil)))
     (recv-match
       ((list 'nodes-reply ns) ns)
       ((:after 5000) (list (clusternode-node-id cluster)))))
 
   ;; Cleanly stop the local cluster registry actor and cancel its active remote monitors.
   (def cluster-stop ((cluster ClusterNode)) -> bool (!actors !dyn)
-    (send (clusternode-reg-pid cluster) (list 'cmd-stop (self)))
+    (send (clusternode-reg-pid cluster) (cons 'cmd-stop (cons (self) nil)))
     (recv-match
       ((list 'stopped ok) (not (null ok)))
       ((:after 5000) nil)))

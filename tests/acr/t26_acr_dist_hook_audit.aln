@@ -46,13 +46,32 @@
 (def- parse-dec ((s str)) -> i64
   (parse-dec-loop s 0 (len s) 0))
 
+;; Value of the NUL-separated /proc/self/environ entry starting with prefix at or after byte i, or nil.
+(def- environ-find ((buf str) (prefix str) (i i64)) -> (? str)
+  (if (fx>= i (len buf))
+    nil
+    (let* ((e (bytes-find-byte buf i 0))
+           (end (if (fx< e 0) (len buf) e)))
+      (if (string-eq-at buf i prefix)
+        (sub buf (fx+ i (len prefix)) end)
+        (environ-find buf prefix (fx+ end 1))))))
+
+;; qemu-aarch64 that re-executes an AArch64 build of this test: the absolute path run-acr-a64-tests.aln exports as
+;; ALIEN_QEMU_AARCH64, else the conventional /usr/local/bin install.
+(def- qemu-aarch64-path () -> str (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file "/proc/self/environ"))))
+         (v (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)))
+              (environ-find (at r 1) "ALIEN_QEMU_AARCH64=" 0)
+              nil)))
+    (if (and (stringp v) (fx> (len v) 1) (fx= (byte v 0) 47)) v "/usr/local/bin/qemu-aarch64")))
+
 ;; Build argv prefix to re-exec this binary (wrapping with qemu-aarch64 when running an AArch64 ELF on x86-64).
 (def- self-exec-prefix ((exe str)) (!fs-ro !try)
   (let* ((r (xa-try (lambda () (read-file exe))))
          (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
                       (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183))))
     (if is-a64
-      (list "/usr/local/bin/qemu-aarch64" exe)
+      (list (qemu-aarch64-path) exe)
       (list exe))))
 
 ;; Read remaining stdout lines from a child process handle until EOF.

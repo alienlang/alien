@@ -4,6 +4,10 @@
 ;;; iterations on the default 256 KiB ACR actor stack.
 ;;; Run: alien --acr --file tests/acr/t27_recv_match_tco.aln --bin /tmp/t26 && /tmp/t26
 
+;; Result reports each phase actor sends its parent, such as (list 'after-result 'done) or (list 'guard-result n),
+;; built with cons so every element checks against the one closed-union element type.
+(type ResultMsg (list (or sym i64)))
+
 ;; Assert that cond-ok is truthy or abort with a clear label.
 (def- assert-ok ((label str) (cond-ok bool)) -> bool
   (if cond-ok
@@ -20,9 +24,9 @@
     ((:after 0) (if (fx= n 0) 'done (loop-after (fx- n 1))))))
 
 ;; Spawns loop-after and collects the result.
-(def- test-after-tco ((parent pid) (iters i64)) -> bool !actors
+(def- test-after-tco ((parent (pid ResultMsg)) (iters i64)) -> bool !actors
   (let ((r (loop-after iters)))
-    (send parent (list 'after-result r))))
+    (send parent (cons 'after-result (cons r nil)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 2: message-driven self-recursive loop (50 000 iterations)
@@ -36,10 +40,10 @@
                         (loop-msg (fx- n 1)))))))
 
 ;; Spawns loop-msg: pre-fills mailbox then loops.
-(def- test-msg-tco ((parent pid) (iters i64)) -> bool !actors
+(def- test-msg-tco ((parent (pid ResultMsg)) (iters i64)) -> bool !actors
   (send (self) (list 'tick iters))
   (let ((r (loop-msg iters)))
-    (send parent (list 'msg-result r))))
+    (send parent (cons 'msg-result (cons r nil)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 3: multi-clause + :when guard + pattern vars + stash preservation
@@ -56,12 +60,12 @@
     ((:after 500) (fx* acc (fx- 0 1)))))
 
 ;; Spawns loop-guarded: sends noise then step messages, verifies stash + guard + TCO.
-(def- test-guard-tco ((parent pid) (iters i64)) -> bool !actors
+(def- test-guard-tco ((parent (pid ResultMsg)) (iters i64)) -> bool !actors
   (let ((me (self)))
     (send me 'noise)
     (send me (list 'step iters))
     (let ((r (loop-guarded iters 0)))
-      (send parent (list 'guard-result r)))))
+      (send parent (cons 'guard-result (cons r nil))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 4: nested recv-match inside a clause body
@@ -78,10 +82,10 @@
             (loop-nested (fx- n 1))))))))
 
 ;; Spawns loop-nested: verifies nested recv-match inside a clause body with TCO.
-(def- test-nested-tco ((parent pid) (iters i64)) -> bool !actors
+(def- test-nested-tco ((parent (pid ResultMsg)) (iters i64)) -> bool !actors
   (send (self) (list 'go 0))
   (let ((r (loop-nested iters)))
-    (send parent (list 'nested-result r))))
+    (send parent (cons 'nested-result (cons r nil)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 5: multiple body forms  (pat e1 e2 ... (loop ...))
@@ -97,24 +101,24 @@
           (loop-multi-body (fx- n 1) (fxxor acc n)))))))
 
 ;; Spawns loop-multi-body and collects the result.
-(def- test-multi-body ((parent pid) (iters i64)) -> bool !actors
+(def- test-multi-body ((parent (pid ResultMsg)) (iters i64)) -> bool !actors
   (let ((r (loop-multi-body iters 0)))
-    (send parent (list 'multi-result r))))
+    (send parent (cons 'multi-result (cons r nil)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 6: out-of-order stash preservation across TCO
 ;; ---------------------------------------------------------------------------
 
 ;; Receives messages selectively, skipping non-matching ones into the stash.
-(def- stash-consumer ((parent pid) (remaining i64)) -> symbol !actors
+(def- stash-consumer ((parent (pid ResultMsg)) (remaining i64)) -> symbol !actors
   (if (fx= remaining 0)
-    (let ((_ (send parent (list 'stash-done 'ok)))) 'ok)
+    (let ((_ (send parent (cons 'stash-done (cons 'ok nil))))) 'ok)
     (recv-match
       ((list 'want k) (stash-consumer parent (fx- remaining 1)))
-      ((:after 2000) (let ((_ (send parent (list 'stash-done 'timeout)))) 'timeout)))))
+      ((:after 2000) (let ((_ (send parent (cons 'stash-done (cons 'timeout nil))))) 'timeout)))))
 
 ;; Tests that stash (skipped messages) is correctly preserved during TCO recv-match loops.
-(def- test-stash-order ((parent pid)) -> bool !actors
+(def- test-stash-order ((parent (pid ResultMsg))) -> bool !actors
   (let ((c (spawn (lambda () (stash-consumer parent 3)) nil)))
     (send c (list 'skip 1))
     (send c (list 'want 1))
