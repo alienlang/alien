@@ -3785,6 +3785,11 @@ def xa_air_rt_w2s_sb_routines():
                         ],
                         [
                             sym("if"),
+                            [sym("and"), [sym("=="), sym("c0"), 102], [sym("=="), sym("c1"), 102], [sym("=="), sym("c2"), 105]],
+                            [sym("ret"), 0]
+                        ],
+                        [
+                            sym("if"),
                             [sym("and"), [sym("=="), sym("c0"), 116], [sym("=="), sym("c1"), 114], [sym("=="), sym("c2"), 121]],
                             [sym("ret"), 128]
                         ],

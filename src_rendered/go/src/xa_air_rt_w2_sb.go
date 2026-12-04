@@ -5399,6 +5399,16 @@ func xaAirRtW2sSbRoutines() any {
 							alSym("if"),
 							[]any{
 								alSym("and"),
+								[]any{alSym("=="), alSym("c0"), 102},
+								[]any{alSym("=="), alSym("c1"), 102},
+								[]any{alSym("=="), alSym("c2"), 105},
+							},
+							[]any{alSym("ret"), 0},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
 								[]any{alSym("=="), alSym("c0"), 116},
 								[]any{alSym("=="), alSym("c1"), 114},
 								[]any{alSym("=="), alSym("c2"), 121},

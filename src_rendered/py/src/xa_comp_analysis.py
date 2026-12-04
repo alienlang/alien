@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2125 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2134 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -373,9 +373,9 @@ def xa_cmod_utbl(mod):
     else:
         return None
 
-# Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps`.
+# Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps` and `ffi`.
 def xa_cmod_set_utbl(mod, utbl):
-    return xa_cmod_set_extra(mod, [utbl, xa_cmod_fncaps(mod)])
+    return xa_cmod_set_extra(mod, [utbl, xa_cmod_fncaps(mod), xa_cmod_ffi(mod)])
 
 # Extracts the per-function capability table from slot 1 of the module's extra payload.
 def xa_cmod_fncaps(mod):
@@ -385,9 +385,21 @@ def xa_cmod_fncaps(mod):
     else:
         return None
 
-# Updates the per-function capability table in the module's extra payload while keeping `utbl`.
+# Updates the per-function capability table in the module's extra payload while keeping `utbl` and `ffi`.
 def xa_cmod_set_fncaps(mod, fncaps):
-    return xa_cmod_set_extra(mod, [xa_cmod_utbl(mod), fncaps])
+    return xa_cmod_set_extra(mod, [xa_cmod_utbl(mod), fncaps, xa_cmod_ffi(mod)])
+
+# Extracts the FFI declarations pair `(externs . exports)` from slot 2 of the module's extra payload.
+def xa_cmod_ffi(mod):
+    ex = xa_cmod_extra(mod)
+    if (pairp(ex) and pairp(tail(ex)) and pairp(tail(tail(ex)))):
+        return head(tail(tail(ex)))
+    else:
+        return None
+
+# Updates the FFI declarations pair `(externs . exports)` in the module's extra payload while keeping `utbl` and `fncaps`.
+def xa_cmod_set_ffi(mod, ffi):
+    return xa_cmod_set_extra(mod, [xa_cmod_utbl(mod), xa_cmod_fncaps(mod), ffi])
 
 # Constructs the 14-slot per-function codegen context tracking stack layout, lexical env, TCO/leaf state, and regs.
 def make_xa_fnctx(xfcfn, xfcbodylbl, xfcenv, xfcparlocs, xfcslot, xfcmaxslot, xfcboxed, xfccapt, xfcparams, xfcmut, xfcleaf, xfcfreeregs, xfcinlinedepth, xfcfix):
@@ -926,13 +938,42 @@ def xa_builtin_info_f32(name):
     else:
         return None
 
-# Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, function/future/format/force).
+# Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
+def xa_builtin_info_ffi(name):
+    if al_equal(name, "ffi-null-ptr"):
+        return [0, "rt_ffi_null_ptr", "rt_clo_ffi_null_ptr"]
+    elif al_equal(name, "ffi-ptr-null?"):
+        return [1, "rt_ffi_ptr_null_p", "rt_clo_ffi_ptr_null_p"]
+    elif al_equal(name, "ffi-ptr-add"):
+        return [2, "rt_ffi_ptr_add", "rt_clo_ffi_ptr_add"]
+    elif al_equal(name, "ffi-read-bytes"):
+        return [2, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes"]
+    elif al_equal(name, "ffi-write-bytes"):
+        return [3, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes"]
+    elif al_equal(name, "ffi-read-str"):
+        return [2, "rt_ffi_read_str", "rt_clo_ffi_read_str"]
+    elif al_equal(name, "ffi-read-cstr"):
+        return [2, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"]
+    elif al_equal(name, "ffi-read-i64"):
+        return [2, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"]
+    elif al_equal(name, "ffi-write-i64"):
+        return [3, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"]
+    elif al_equal(name, "ffi-read-f64"):
+        return [2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
+    elif al_equal(name, "ffi-write-f64"):
+        return [3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
+    else:
+        return None
+
+# Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
 def xa_builtin_info_f(name):
     if (al_len(name) < 2):
         return None
     else:
         __xar_case_k = al_at(name, 1)
-        if al_equal(__xar_case_k, 120):
+        if al_equal(__xar_case_k, 102):
+            return xa_builtin_info_ffi(name)
+        elif al_equal(__xar_case_k, 120):
             return xa_builtin_info_fx(name)
         elif al_equal(__xar_case_k, 54):
             return xa_builtin_info_f64(name)
@@ -2536,18 +2577,23 @@ def xa_typ_struct_all_i64_p(st, mod):
 
 # Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
 def xa_typ_builtin_ret_fix(hname, argc):
-    if al_equal(argc, 1):
+    if al_equal(argc, 0):
+        if al_equal(hname, "ffi-null-ptr"):
+            return 1
+        else:
+            return 0
+    elif al_equal(argc, 1):
         if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum")):
             return 1
         else:
             return 0
     elif al_equal(argc, 2):
-        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref")):
+        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64")):
             return 1
         else:
             return 0
     elif al_equal(argc, 3):
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find")):
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")):
             return 1
         else:
             return 0
@@ -2557,7 +2603,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
 # Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 def xa_typ_builtin_ret_bool(hname, argc):
     if al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close")):
+        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?")):
             return "bool"
         else:
             return 0
@@ -2579,7 +2625,7 @@ def xa_typ_builtin_ret_str(hname, argc):
         else:
             return 0
     elif al_equal(argc, 2):
-        if al_truthy(xa_str_in(hname, "hmac-sha256", "string-ref")):
+        if al_truthy(xa_str_in(hname, "hmac-sha256", "string-ref", "ffi-read-str")):
             return "str"
         else:
             return 0
@@ -2607,7 +2653,7 @@ def xa_typ_builtin_ret(hname, argc):
             elif ((al_equal(argc, 1) and
                     al_truthy(xa_str_in(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) or
                 (al_equal(argc, 2) and
-                    al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot")))):
+                    al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64")))):
                 return "f64"
             elif ((al_equal(argc, 1) and al_equal(hname, "f64-vec-from-list")) or
                 (al_equal(argc, 2) and
@@ -2628,9 +2674,11 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 3) and al_equal(hname, "i32-vec-set"))):
                 return "i32-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "u8-vec-from-list")) or
-                (al_equal(argc, 2) and al_equal(hname, "u8-vec-make")) or
+                (al_equal(argc, 2) and al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes"))) or
                 (al_equal(argc, 3) and al_equal(hname, "u8-vec-set"))):
                 return "u8-vec"
+            elif (al_equal(argc, 2) and al_equal(hname, "ffi-read-cstr")):
+                return "opt:str"
             elif (al_equal(argc, 1) and
                 al_truthy(xa_str_in(hname, "string-to-symbol", "slice-to-symbol", "sym"))):
                 return "sym"
@@ -3079,7 +3127,7 @@ def xa_split_ret_refinement_in(rawret, stbl, isstypes):
     return xa_split_ret_refinement_tp(rawret, stbl, isstypes, None)
 
 # Whitelist of valid capability annotation names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`,
-# `jit`, `try`, `dyn`).
+# `jit`, `try`, `dyn`, `ffi`).
 def xa_cap_name_valid_p(low):
     return (
         al_equal(low, "io") or
@@ -3095,7 +3143,10 @@ def xa_cap_name_valid_p(low):
                             al_equal(low, "exec") or
                             (
                                 al_equal(low, "actors") or
-                                (al_equal(low, "jit") or (al_equal(low, "try") or al_equal(low, "dyn")))
+                                (
+                                    al_equal(low, "jit") or
+                                    (al_equal(low, "try") or (al_equal(low, "dyn") or al_equal(low, "ffi")))
+                                )
                             )
                         )
                     )
@@ -3716,7 +3767,7 @@ def xa_mac_top_needs_p(forms):
                 al_equal(hn, "__xa_mod_priv_meta") or
                 al_equal(hn, "__xa_mod_top")):
                 return True
-            elif al_equal(hn, "export"):
+            elif (al_equal(hn, "export") or al_equal(hn, "extern-c") or al_equal(hn, "export-c")):
                 return xa_mac_top_needs_p(tail(forms))
             elif (al_equal(hn, "defun") or al_equal(hn, "defun-local")):
                 sig = xa_split_defun_sig(tail(tail(tail(f))))
@@ -7453,7 +7504,11 @@ def xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt):
                 return xa_mac_top_next(rem, stbl, gid, xa_mac_expand_defstruct(f, stbl, acc), acc, lim, cnt)
             elif al_equal(hn, "data"):
                 return xa_mac_top_next(rem, stbl, gid, xa_mac_expand_data(f, stbl, acc), acc, lim, cnt)
-            elif (al_equal(hn, "export") or al_equal(hn, "__xa_mod_priv_meta") or al_equal(hn, "__xa_type_meta")):
+            elif (al_equal(hn, "export") or
+                al_equal(hn, "extern-c") or
+                al_equal(hn, "export-c") or
+                al_equal(hn, "__xa_mod_priv_meta") or
+                al_equal(hn, "__xa_type_meta")):
                 return xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
             elif al_equal(hn, "__xa_mod_top"):
                 inner = nth(2, f)
@@ -8508,6 +8563,9 @@ def xa_chk_internal_form_b(hd, hn, args, istop, rem, allow_stash):
         return xa_check_internal_loop(rem, allow_stash)
     elif (al_truthy(istop) and al_equal(hn, "export")):
         return xa_check_internal_loop(xa_chk_syms_or_exprs(args, None, rem), allow_stash)
+    elif (al_truthy(istop) and (al_equal(hn, "extern-c") or al_equal(hn, "export-c"))):
+        _dok = xa_chk_decl_loop(xa_chk_push_list(args, None))
+        return xa_check_internal_loop(rem, allow_stash)
     elif (al_truthy(istop) and
         al_equal(hn, "module") and
         pairp(args) and
@@ -9259,18 +9317,24 @@ def xa_pure_top_skip_p(hn):
         (
             al_equal(hn, "export") or
             (
-                al_equal(hn, "defstruct") or
+                al_equal(hn, "extern-c") or
                 (
-                    al_equal(hn, "struct") or
+                    al_equal(hn, "export-c") or
                     (
-                        al_equal(hn, "data") or
+                        al_equal(hn, "defstruct") or
                         (
-                            al_equal(hn, "type") or
+                            al_equal(hn, "struct") or
                             (
-                                al_equal(hn, "__xa_struct_meta") or
+                                al_equal(hn, "data") or
                                 (
-                                    al_equal(hn, "__xa_data_meta") or
-                                    (al_equal(hn, "__xa_type_meta") or al_equal(hn, "__xa_mod_priv_meta"))
+                                    al_equal(hn, "type") or
+                                    (
+                                        al_equal(hn, "__xa_struct_meta") or
+                                        (
+                                            al_equal(hn, "__xa_data_meta") or
+                                            (al_equal(hn, "__xa_type_meta") or al_equal(hn, "__xa_mod_priv_meta"))
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -14326,6 +14390,8 @@ def xa_ta_rw_top_loop(forms, sdmap, declstbl, tamap, tlim, acc):
             if (al_equal(hn, "type") or al_equal(hn, "__xa_type_meta")):
                 return xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, acc)
             elif (al_equal(hn, "export") or
+                al_equal(hn, "extern-c") or
+                al_equal(hn, "export-c") or
                 al_equal(hn, "__xa_mod_priv_meta") or
                 al_equal(hn, "__xa_struct_meta") or
                 al_equal(hn, "__xa_data_meta")):
@@ -15474,6 +15540,9 @@ def xa_fe_scan_form_b(hd, hn, args, istop, rem, flags):
     elif (al_truthy(istop) and al_equal(hn, "export")):
         f1 = xa_fe_flag_set(flags, 1, (xa_nvl_has_vec(args) if al_equal((flags & 1), 0) else None))
         return xa_fe_scan_loop(xa_chk_syms_or_exprs(args, None, rem), f1)
+    elif (al_truthy(istop) and (al_equal(hn, "extern-c") or al_equal(hn, "export-c"))):
+        _dok = xa_chk_decl_loop(xa_chk_push_list(args, None))
+        return xa_fe_scan_loop(rem, flags)
     elif (al_truthy(istop) and
         (al_equal(hn, "defun") or
             al_equal(hn, "defun-local") or
@@ -16146,11 +16215,13 @@ def xa_scan_top_loop(forms, mod):
 def xa_scan_top_loop_pre(forms, mod):
     return xa_scan_top_raw(forms, xa_scan_pre_metas(forms, mod))
 
-# Walks already-expanded top-level forms to register functions, exports, and top-level expressions in `xa-cmod`.
+# Walks already-expanded top-level forms to register functions, exports, FFI declarations, and top-level expressions in `xa-cmod`.
 def xa_scan_top_raw(forms, mod):
     if (forms is None):
         v = tail(tail(tail(mod)))
-        mod1 = xa_cmod_with_v(mod, map_put(map_put(map_put(v, 1, reverse(al_at(v, 1))), 4, reverse(al_at(v, 4))), 16, reverse(al_at(v, 16))))
+        ffi0 = xa_cmod_ffi(mod)
+        mod0 = xa_cmod_with_v(mod, map_put(map_put(map_put(v, 1, reverse(al_at(v, 1))), 4, reverse(al_at(v, 4))), 16, reverse(al_at(v, 16))))
+        mod1 = (xa_cmod_set_ffi(mod0, cons(reverse(head(ffi0)), reverse(tail(ffi0)))) if pairp(ffi0) else mod0)
         return xa_scan_finish_pending_contracts(mod1)
     else:
         f = head(forms)
@@ -16172,12 +16243,54 @@ def xa_scan_top_raw(forms, mod):
             return xa_scan_defun(f, True, rem, mod)
         elif (pairp(f) and al_equal(head(f), sym("export"))):
             return xa_scan_export(tail(f), rem, mod)
+        elif (pairp(f) and al_equal(head(f), sym("extern-c"))):
+            return xa_scan_extern_c(f, rem, mod)
+        elif (pairp(f) and al_equal(head(f), sym("export-c"))):
+            return xa_scan_export_c(f, rem, mod)
         elif (pairp(f) and al_equal(head(f), sym("defvar"))):
             return xa_scan_defvar(f, rem, mod)
         else:
             v = tail(tail(tail(mod)))
             mod2 = xa_cmod_with_v(mod, map_put(v, 4, cons(f, al_at(v, 4))))
             return xa_scan_top_raw(rem, mod2)
+
+# Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`.
+def xa_scan_ffi_param_norms(ps, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        return xa_scan_ffi_param_norms(tail(ps), cons(xa_ffi_type_to_alien_norm(tail(head(ps))), acc))
+
+# Parses and registers a top-level `(extern-c ...)` declaration in `xa-cmod`'s FFI list, `ftypes`, and `stypes`.
+def xa_scan_extern_c(f, rem, mod):
+    decl = xa_ffi_parse_extern(f)
+    anm = xa_ffi_ext_alien_name(decl)
+    ps = xa_ffi_ext_params(decl)
+    rty = xa_ffi_ext_ret(decl)
+    ffi0 = xa_cmod_ffi(mod)
+    exts0 = (head(ffi0) if pairp(ffi0) else None)
+    exps0 = (tail(ffi0) if pairp(ffi0) else None)
+    mod1 = xa_cmod_set_ffi(mod, cons(cons(decl, exts0), exps0))
+    pnorms = xa_scan_ffi_param_norms(ps, None)
+    rnorm = xa_ffi_type_to_alien_norm(rty)
+    mod2 = xa_scan_record_fntype(anm, pnorms, rnorm, True, mod1)
+    tt = xa_cmod_typtbl(mod2)
+    ft = (None if (tt is None) else head(tt))
+    st = (None if (tt is None) else head(tail(tt)))
+    mod3 = xa_cmod_set_typtbl(mod2, [ft, xa_sb_put((" ?extern_c:" + anm), True, st)])
+    return xa_scan_top_raw(rem, mod3)
+
+# Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots.
+def xa_scan_export_c(f, rem, mod):
+    decl = xa_ffi_parse_export(f)
+    afn = xa_ffi_exp_alien_fn(decl)
+    ffi0 = xa_cmod_ffi(mod)
+    exts0 = (head(ffi0) if pairp(ffi0) else None)
+    exps0 = (tail(ffi0) if pairp(ffi0) else None)
+    mod1 = xa_cmod_set_ffi(mod, cons(exts0, cons(decl, exps0)))
+    v = tail(tail(tail(mod1)))
+    mod2 = xa_cmod_with_v(mod1, map_put(v, 16, cons(afn, al_at(v, 16))))
+    return xa_scan_top_raw(rem, mod2)
 
 # Maps each ADT variant's integer discriminant tag under `"datatag:<tag>"` in `stypes` for type inference.
 def xa_scan_data_put_tags(vmeta, tkey, st):
@@ -16355,18 +16468,38 @@ def xa_scan_record_fneff(fname, fneffparams, fneffdecl, mod):
         st2 = (st1 if (fneffdecl is None) else xa_sb_put((" ?fneffdecl:" + fname), fneffdecl, st1))
         return xa_cmod_set_typtbl(mod, [ft, st2])
 
-# Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..8 (`no-tc`, `pend`, `strict-tc`).
+# Records raw parameter and return type annotations under `" ?ffi_raw:<name>"` in `stypes` for exact `export-c` checking.
+def xa_scan_record_ffi_raw_fntype(fname, rawptypes, rawrtype, hasret, mod):
+    tt = xa_cmod_typtbl(mod)
+    ft = (None if (tt is None) else head(tt))
+    st = (None if (tt is None) else head(tail(tt)))
+    nst = xa_sb_put((" ?ffi_raw:" + fname), cons(rawptypes, (rawrtype if al_truthy(hasret) else None)), st)
+    return xa_cmod_set_typtbl(mod, [ft, nst])
+
+# Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
 def xa_scan_record_declared_retcnt(fname, hasret, rawret, mod):
     cf = xa_cmod_cflags(mod)
     declared = xa_nth_safe(5, cf)
     pend = xa_nth_safe(7, cf)
     strict = xa_nth_safe(8, cf)
+    mt = xa_nth_safe(9, cf)
     if ((hasret is None) and (not al_truthy(xa_sb_has_p(fname, declared)))):
         return mod
     else:
         arity = (xa_air_l_ret_count_from_type(rawret) if al_truthy(hasret) else None)
         updated = xa_sb_put(fname, arity, declared)
         ncf = ([
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            None,
+            updated,
+            xa_nth_safe(6, cf),
+            pend,
+            strict,
+            mt
+        ] if (not (mt is None)) else ([
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -16393,42 +16526,50 @@ def xa_scan_record_declared_retcnt(fname, hasret, rawret, mod):
             None,
             updated,
             xa_nth_safe(6, cf)
-        ]))
+        ])))
         return xa_cmod_set_cflags(mod, ncf)
 
-# Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slot 8 (`strict-tc`).
+# Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`).
 def xa_scan_record_pending_contract(fname, spec, mod):
     cf = xa_cmod_cflags(mod)
     pend = xa_nth_safe(7, cf)
     strict = xa_nth_safe(8, cf)
+    mt = xa_nth_safe(9, cf)
     if ((spec is None) and ((pend is None) or (not al_truthy(xa_sb_has_p(fname, pend))))):
         return mod
     else:
         updated = xa_sb_put(fname, spec, pend)
-        return xa_cmod_set_cflags(mod, (
-            [
-                xa_nth_safe(0, cf),
-                xa_nth_safe(1, cf),
-                xa_nth_safe(2, cf),
-                xa_nth_safe(3, cf),
-                xa_nth_safe(4, cf),
-                xa_nth_safe(5, cf),
-                xa_nth_safe(6, cf),
-                updated,
-                strict
-            ]
-            if (not (strict is None))
-            else [
-                xa_nth_safe(0, cf),
-                xa_nth_safe(1, cf),
-                xa_nth_safe(2, cf),
-                xa_nth_safe(3, cf),
-                xa_nth_safe(4, cf),
-                xa_nth_safe(5, cf),
-                xa_nth_safe(6, cf),
-                updated
-            ]
-        ))
+        return xa_cmod_set_cflags(mod, ([
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            updated,
+            strict,
+            mt
+        ] if (not (mt is None)) else ([
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            updated,
+            strict
+        ] if (not (strict is None)) else [
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            updated
+        ])))
 
 # Builds AIR return-arity definition records from scanned module functions for deferred multi-value contract wrapping.
 def xa_contract_retcnt_defs(names, funs, declarations, acc):
@@ -16636,7 +16777,12 @@ def xa_scan_defun(f, isloc, rem, mod):
     mod0r = xa_scan_record_raw_i64_fn(fname, real_body, rtype, mod0a)
     mod0g = xa_scan_record_fneff(fname, fneffparams, fneffdecl, xa_scan_record_fntparams(fname, fntparams, mod0r))
     mod0b = xa_scan_record_raw_fntype(fname, rawptypes, rawret, head(sig), xa_scan_record_rest(fname, nth(2, f), mod0g))
-    mod0t = xa_scan_record_declared_retcnt(fname, head(sig), rawret, mod0b)
+    mod0f = (
+        xa_scan_record_ffi_raw_fntype(fname, rawptypes, rawret, head(sig), mod0b)
+        if (al_truthy(hastyp) or al_truthy(head(sig)))
+        else mod0b
+    )
+    mod0t = xa_scan_record_declared_retcnt(fname, head(sig), rawret, mod0f)
     mod0p = xa_scan_record_pending_contract(fname, ([reqs, enss, decs, puniq, runiq] if al_truthy(defer_ens) else None), mod0t)
     mod0 = xa_scan_record_fnmeta(fname, cons(tail(pu), head(pu)), runiq, cspec, mod0p)
     hit = xa_sb_get(fname, xa_cmod_xcmfuns(mod0))
@@ -17084,6 +17230,19 @@ def xa_op_required_cap(hname0):
                 return "io"
             else:
                 return None
+        elif al_equal(__xar_case_k, 102):
+            if (al_equal(nm, "ffi-ptr-add") or
+                al_equal(nm, "ffi-read-bytes") or
+                al_equal(nm, "ffi-write-bytes") or
+                al_equal(nm, "ffi-read-str") or
+                al_equal(nm, "ffi-read-cstr") or
+                al_equal(nm, "ffi-read-i64") or
+                al_equal(nm, "ffi-write-i64") or
+                al_equal(nm, "ffi-read-f64") or
+                al_equal(nm, "ffi-write-f64")):
+                return "ffi"
+            else:
+                return None
         elif al_equal(__xar_case_k, 109):
             if al_equal(nm, "mmap-file"):
                 return "fs-ro"
@@ -17170,12 +17329,11 @@ def xa_op_required_cap(hname0):
         else:
             return None
 
-# A sandbox can never be granted "jit": xa-jit-call / nested xa-jit-sandbox would compile code outside the
-# sandbox's caps + pure + fuel/memory limits (they are also refused at runtime while sandboxed code runs).
+# A sandbox can never be granted "jit" or "ffi": both escape sandbox containment.
 def xa_caps_drop_jit(xs: XaCompAnaStrList, acc: XaCompAnaStrList) -> XaCompAnaStrList:
     if (xs is None):
         return reverse(acc)
-    elif al_equal(head(xs), "jit"):
+    elif (al_equal(head(xs), "jit") or al_equal(head(xs), "ffi")):
         return xa_caps_drop_jit(tail(xs), acc)
     else:
         return xa_caps_drop_jit(tail(xs), cons(head(xs), acc))
@@ -17441,16 +17599,43 @@ def xa_cap_check_funs(names, funs, allowed):
             else:
                 return None
 
-# Module-level static `--caps` gate checking `--trace` (`io`), all functions, and top-level forms.
+# Compute an allowlist of all non-denied capabilities from a target `deny-mask` (10-bit mask 0..1023).
+def xa_caps_from_deny_mask(deny_mask):
+    return xa_mask_to_caps((1023 & (1023 ^ deny_mask)))
+
+# Module-level static `--caps`, target-denied capability, and FFI validation gate.
 def xa_check_caps_mod(mod):
+    _fok = xa_ffi_validate_mod(mod)
+    td = xa_cmod_target_desc(mod)
+    deny_mask = xa_tgt_caps_deny(td)
+    out_obj_p = xa_cmod_out_obj_p(mod)
+    eff_deny = (deny_mask if al_truthy(out_obj_p) else (deny_mask | 512))
+    _tok = (
+        True
+        if al_num_eq(eff_deny, 0)
+        else (
+            lambda tallow:
+                (
+                    lambda _t1:
+                        (
+                            lambda _t2:
+                                True
+                        )(xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod)), tallow, "<top-level>"))
+                )(xa_cap_check_funs(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), tallow))
+        )(xa_caps_from_deny_mask(eff_deny))
+    )
     cspec = xa_cmod_caps(mod)
     if (cspec is None):
         return mod
     else:
         allowed = tail(cspec)
         tfn = xa_cmod_trace_fn(mod)
+        ffi = xa_cmod_ffi(mod)
+        has_exts = (pairp(ffi) and al_bool((not (head(ffi) is None))))
         if ((not (tfn is None)) and (xa_cap_allowed_p("io", allowed) is None)):
             raise RuntimeError("Capability error: --trace requires capability io")
+        elif (al_truthy(has_exts) and (xa_cap_allowed_p("ffi", allowed) is None)):
+            raise RuntimeError("Capability error: extern-c requires capability ffi")
         else:
             ok1 = xa_cap_check_funs(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), allowed)
             ok2 = xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod)), allowed, "<top-level>")
@@ -38087,13 +38272,25 @@ def xa_o2_pre_check_defuns_with(names, funs, globs, cspec, mres_tbl):
                     _ok = xa_o2_pre_loop(xa_push_exprs_with(lex0, None, body), funs, globs, cspec, None)
                     return xa_o2_pre_check_defuns_with(tail(names), funs, globs, cspec, mres_tbl)
 
+# Seed -O2 pre-check function table with (extern-c ...) declarations so FFI calls validate arity cleanly.
+def xa_o2_pre_seed_ffi_externs(exts, funs):
+    if (exts is None):
+        return funs
+    else:
+        d = head(exts)
+        anm = xa_ffi_ext_alien_name(d)
+        ar = xa_ffi_list_len(xa_ffi_ext_params(d))
+        return xa_o2_pre_seed_ffi_externs(tail(exts), xa_sb_put(anm, [None, ar], funs))
+
 # Entry point running `-O1`-equivalent compile-time validation reusing precomputed `mres-tbl`.
 def xa_o2_precheck_mod_with(mod, mres_tbl):
     gord = xa_cmod_xcmglobord(mod)
     if (not (gord is None)):
         raise RuntimeError(("Pure error: mutable globals are not supported: " + tail(head(gord))))
     else:
-        funs = xa_cmod_xcmfuns(mod)
+        ffi = xa_cmod_ffi(mod)
+        exts = (head(ffi) if pairp(ffi) else None)
+        funs = xa_o2_pre_seed_ffi_externs(exts, xa_cmod_xcmfuns(mod))
         globs = xa_cmod_xcmglobs(mod)
         cspec = xa_cmod_caps(mod)
         _ok1 = xa_o2_pre_check_defuns_with(xa_cmod_xcmfunord(mod), funs, globs, cspec, mres_tbl)
@@ -39004,9 +39201,9 @@ def xa_o2_function_single_ret_p(callee, funs, globs, retcnts):
         return xa_o2_single_ret_loop([[xa_o2_mv_last_expr(nth(3, frec)), callee, 0, xa_sym_set_add_list(nth(2, frec), None)]], xa_avl_put(callee, True, None), [funs, globs, retcnts])
 
 # Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
-# `actors`=32, `jit`=64, `try`=128, `dyn`=256).
+# `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
 def xa_cap_one_mask(c):
-    return xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), t(0))
+    return xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), t(0))
 
 # Folds a list of capability names into a combined capability bitmask.
 def xa_caps_to_mask_loop(caps, acc):
@@ -39021,7 +39218,8 @@ def xa_caps_to_mask(caps):
 
 # Decodes a capability bitmask back into its ordered list of capability name strings.
 def xa_mask_to_caps(mask):
-    c8 = (["dyn"] if (not al_equal((mask & 256), 0)) else None)
+    c9 = (["ffi"] if (not al_equal((mask & 512), 0)) else None)
+    c8 = (cons("dyn", c9) if (not al_equal((mask & 256), 0)) else c9)
     c7 = (cons("try", c8) if (not al_equal((mask & 128), 0)) else c8)
     c6 = (cons("jit", c7) if (not al_equal((mask & 64), 0)) else c7)
     c5 = (cons("actors", c6) if (not al_equal((mask & 32), 0)) else c6)
@@ -39909,7 +40107,16 @@ def xa_fncap_scan_call(hn, args, bnd, rem, funs, st, effctx):
                         (not (xa_fncap_bnd_peff(str(head(args)), bnd) is None)))
                     else s1
                 )
-                return xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, xa_op_required_cap(hn)), effctx)
+                rc = al_or(
+                    xa_op_required_cap(hn),
+                    lambda: (
+                        "ffi"
+                        if ((not (nth(0, effctx) is None)) and
+                            al_truthy(xa_sb_has_p((" ?extern_c:" + hn), nth(0, effctx))))
+                        else None
+                    )
+                )
+                return xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, rc), effctx)
 
 # Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
 def xa_fncap_sym_in_list_p(nm, syms):

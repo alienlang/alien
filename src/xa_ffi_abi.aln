@@ -1,0 +1,594 @@
+;;; src/xa_ffi_abi.aln -- C-ABI FFI Declarations, Validation, and C99 Header Generation
+;;; Stage-0 compliant, pure Alien.
+
+;; Construct a normalized extern-c declaration record: (extern-c alien-name c-sym params-typed ret-type).
+(def xa-ffi-mk-extern (alien-name c-sym params-typed ret-type)
+  (list 'extern-c alien-name c-sym params-typed ret-type))
+
+;; Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type).
+(def xa-ffi-mk-export (c-sym alien-fn params-typed ret-type)
+  (list 'export-c c-sym alien-fn params-typed ret-type))
+
+;; Return the Alien-side binding name of an extern-c declaration.
+(def xa-ffi-ext-alien-name (d) (nth 1 d))
+;; Return the logical C linker symbol name of an extern-c declaration.
+(def xa-ffi-ext-c-sym (d) (nth 2 d))
+;; Return the typed parameter list ((name . ffi-ty) ...) of an extern-c declaration.
+(def xa-ffi-ext-params (d) (nth 3 d))
+;; Return the FFI return type string of an extern-c declaration.
+(def xa-ffi-ext-ret (d) (nth 4 d))
+
+;; Return the logical C linker symbol name of an export-c declaration.
+(def xa-ffi-exp-c-sym (d) (nth 1 d))
+;; Return the target Alien function name of an export-c declaration.
+(def xa-ffi-exp-alien-fn (d) (nth 2 d))
+;; Return the typed parameter list ((name . ffi-ty) ...) of an export-c declaration.
+(def xa-ffi-exp-params (d) (nth 3 d))
+;; Return the FFI return type string of an export-c declaration.
+(def xa-ffi-exp-ret (d) (nth 4 d))
+
+;; Check whether an ASCII byte code is a valid C identifier leading character (`A-Z`, `a-z`, `_`).
+(def xa-ffi-c-ident-start-p (c)
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (fx= c 95)))
+
+;; Check whether an ASCII byte code is a valid C identifier continuation character (`A-Z`, `a-z`, `0-9`, `_`).
+(def xa-ffi-c-ident-cont-p (c)
+  (or (xa-ffi-c-ident-start-p c)
+      (and (fx>= c 48) (fx<= c 57))))
+
+;; Tail-recursively verify every character in `s` from index `i` to `n` is a valid C identifier continuation.
+(def xa-ffi-c-ident-loop (s i n)
+  (cond
+    ((fx>= i n) t)
+    ((xa-ffi-c-ident-cont-p (at s i)) (xa-ffi-c-ident-loop s (fx+ i 1) n))
+    (t nil)))
+
+;; Return true when `s` is a non-empty string matching `^[A-Za-z_][A-Za-z0-9_]*$`.
+(def xa-ffi-c-ident-p (s)
+  (if (or (null (stringp s)) (fx= (len s) 0))
+    nil
+    (if (xa-ffi-c-ident-start-p (at s 0))
+      (xa-ffi-c-ident-loop s 1 (len s))
+      nil)))
+
+;; Return true when `--lib-prefix` is empty or a valid C identifier.
+(def xa-ffi-lib-prefix-valid-p (pfx)
+  (and (stringp pfx)
+       (or (fx= (len pfx) 0) (xa-ffi-c-ident-p pfx))))
+
+;; Tail-recursively compute the length of a proper list, returning -1 for improper lists.
+(def xa-ffi-list-len-loop (xs n)
+  (cond
+    ((null xs) n)
+    ((pairp xs) (xa-ffi-list-len-loop (cdr xs) (fx+ n 1)))
+    (t -1)))
+
+;; Return the length of proper list `xs`, or -1 if `xs` is improper.
+(def xa-ffi-list-len (xs)
+  (xa-ffi-list-len-loop xs 0))
+
+;; Test whether string `s` appears in string list `xs`.
+(def xa-ffi-str-in-p (s xs)
+  (cond
+    ((null xs) nil)
+    ((equal s (car xs)) t)
+    (t (xa-ffi-str-in-p s (cdr xs)))))
+
+;; Normalize an FFI type token (symbol or string) to a lowercase string, or nil if invalid.
+(def xa-ffi-type-tok (x)
+  (cond
+    ((symbolp x) (string-downcase (str x)))
+    ((stringp x) (string-downcase x))
+    (t nil)))
+
+;; Return true when `ty` is in the v1 closed FFI parameter type subset (excludes `void`).
+(def xa-ffi-param-type-valid-p (ty)
+  (and (stringp ty)
+       (or (equal ty "i64")
+           (equal ty "u64")
+           (equal ty "i32")
+           (equal ty "u32")
+           (equal ty "f64")
+           (equal ty "f32")
+           (equal ty "bool")
+           (equal ty "c-ptr")
+           (equal ty "c-str"))))
+
+;; Return true when `ty` is in the v1 closed FFI return type subset (excludes `c-str`).
+(def xa-ffi-ret-type-valid-p (ty)
+  (and (stringp ty)
+       (or (equal ty "i64")
+           (equal ty "u64")
+           (equal ty "i32")
+           (equal ty "u32")
+           (equal ty "f64")
+           (equal ty "f32")
+           (equal ty "bool")
+           (equal ty "c-ptr")
+           (equal ty "void"))))
+
+;; Return true when FFI type `ty` is passed/returned in a floating-point register (`f64` or `f32`).
+(def xa-ffi-type-is-fpr-p (ty)
+  (or (equal ty "f64") (equal ty "f32")))
+
+;; Map an FFI boundary type string to its gradual-type normal form (`1`=int/i64, `"f64"`, `"bool"`, `"str"`, `0`=any).
+(def xa-ffi-type-to-alien-norm (ty)
+  (cond
+    ((or (equal ty "i64") (equal ty "u64") (equal ty "i32") (equal ty "u32") (equal ty "c-ptr")) 1)
+    ((or (equal ty "f64") (equal ty "f32")) "f64")
+    ((equal ty "bool") "bool")
+    ((equal ty "c-str") "str")
+    (t 0)))
+
+;; Extract the lowercased atomic raw type symbol string from `raw-ty`, or nil if absent/compound.
+(def xa-ffi-raw-type-atom (raw-ty)
+  (cond
+    ((null raw-ty) nil)
+    ((symbolp raw-ty) (string-downcase (str raw-ty)))
+    ((stringp raw-ty) (string-downcase raw-ty))
+    (t nil)))
+
+;; Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation.
+(def xa-ffi-alien-type-compat-p (ffi-ty norm-ty raw-ty is-ret-p)
+  (let ((ratom (xa-ffi-raw-type-atom raw-ty)))
+    (cond
+      ((and is-ret-p (equal ffi-ty "void")) t)
+      ((and (equal norm-ty 0) (or (null ratom) (equal ratom "any"))) t)
+      ((equal ffi-ty "i64")
+       (and (equal norm-ty 1)
+            (or (null ratom) (equal ratom "int") (equal ratom "i64") (equal ratom "fixnum"))))
+      ((or (equal ffi-ty "u64") (equal ffi-ty "c-ptr"))
+       (and (equal norm-ty 1)
+            (or (null ratom) (equal ratom "int"))))
+      ((or (equal ffi-ty "i32") (equal ffi-ty "u32"))
+       (and (equal norm-ty 1)
+            (or (null ratom) (equal ratom "i64") (equal ratom "int") (equal ratom "fixnum"))))
+      ((or (equal ffi-ty "f64") (equal ffi-ty "f32"))
+       (equal norm-ty "f64"))
+      ((equal ffi-ty "bool")
+       (equal norm-ty "bool"))
+      ((equal ffi-ty "c-str")
+       (equal norm-ty "str"))
+      (t nil))))
+
+;; Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)`.
+(def xa-ffi-parse-params-loop (ps seen acc ctx)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (if (or (null (pairp p)) (not (fx= (xa-ffi-list-len p) 2)) (null (symbolp (car p))))
+        (error (cat "FFI error in " (cat ctx ": parameter must be (name type)")))
+        (let* ((pnm (str (car p)))
+               (ty (xa-ffi-type-tok (nth 1 p))))
+          (cond
+            ((xa-ffi-str-in-p pnm seen)
+             (error (cat "FFI error in " (cat ctx (cat ": duplicate parameter name " pnm)))))
+            ((equal ty "void")
+             (error (cat "FFI error in " (cat ctx ": void is only allowed as a return type"))))
+            ((null (xa-ffi-param-type-valid-p ty))
+             (error (cat "FFI error in " (cat ctx (cat ": invalid FFI parameter type " (str (nth 1 p)))))))
+            (t
+             (xa-ffi-parse-params-loop (cdr ps) (cons pnm seen) (cons (cons pnm ty) acc) ctx))))))))
+
+;; Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form.
+(def xa-ffi-parse-extern (form)
+  (if (or (null (pairp form)) (not (fx= (xa-ffi-list-len form) 6)))
+    (error "FFI error: extern-c requires (extern-c alien-name \"c_sym\" ((p0 ty0) ...) -> ret-ty)")
+    (let* ((aname-sym (nth 1 form))
+           (c-sym (nth 2 form))
+           (raw-ps (nth 3 form))
+           (arrow (nth 4 form))
+           (raw-ret (nth 5 form)))
+      (cond
+        ((or (null (symbolp aname-sym)) (null aname-sym) (eq aname-sym t))
+         (error "FFI error: extern-c alien-name must be a non-reserved symbol"))
+        ((let ((low (string-downcase (str aname-sym))))
+           (and (fx>= (len low) 5) (equal (sub low 0 5) "__xa_")))
+         (error (cat "FFI error: extern-c alien-name cannot start with __xa_: " (str aname-sym))))
+        ((null (xa-ffi-c-ident-p c-sym))
+         (error (cat "FFI error: extern-c C symbol must be a valid C identifier: " (str c-sym))))
+        ((fx< (xa-ffi-list-len raw-ps) 0)
+         (error (cat "FFI error in extern-c " (cat (str aname-sym) ": parameter list must be a proper list"))))
+        ((or (null (symbolp arrow)) (not (equal (str arrow) "->")))
+         (error (cat "FFI error in extern-c " (cat (str aname-sym) ": expected -> before return type"))))
+        (t
+         (let* ((ctx (cat "extern-c " (str aname-sym)))
+                (params (xa-ffi-parse-params-loop raw-ps nil nil ctx))
+                (rty (xa-ffi-type-tok raw-ret)))
+           (cond
+             ((equal rty "c-str")
+              (error (cat "FFI error in " (cat ctx ": c-str is param-only and disallowed as return type in v1"))))
+             ((null (xa-ffi-ret-type-valid-p rty))
+              (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
+             (t
+              (xa-ffi-mk-extern (str aname-sym) c-sym params rty)))))))))
+
+;; Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty)` form.
+(def xa-ffi-parse-export (form)
+  (if (or (null (pairp form)) (not (fx= (xa-ffi-list-len form) 6)))
+    (error "FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty)")
+    (let* ((c-sym (nth 1 form))
+           (afn-sym (nth 2 form))
+           (raw-ps (nth 3 form))
+           (arrow (nth 4 form))
+           (raw-ret (nth 5 form)))
+      (cond
+        ((null (xa-ffi-c-ident-p c-sym))
+         (error (cat "FFI error: export-c C symbol must be a valid C identifier: " (str c-sym))))
+        ((or (null (symbolp afn-sym)) (null afn-sym) (eq afn-sym t))
+         (error "FFI error: export-c target function must be a non-reserved symbol"))
+        ((fx< (xa-ffi-list-len raw-ps) 0)
+         (error (cat "FFI error in export-c " (cat c-sym ": parameter list must be a proper list"))))
+        ((or (null (symbolp arrow)) (not (equal (str arrow) "->")))
+         (error (cat "FFI error in export-c " (cat c-sym ": expected -> before return type"))))
+        (t
+         (let* ((ctx (cat "export-c " c-sym))
+                (params (xa-ffi-parse-params-loop raw-ps nil nil ctx))
+                (rty (xa-ffi-type-tok raw-ret)))
+           (cond
+             ((equal rty "c-str")
+              (error (cat "FFI error in " (cat ctx ": c-str is param-only and disallowed as return type in v1"))))
+             ((null (xa-ffi-ret-type-valid-p rty))
+              (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
+             (t
+              (xa-ffi-mk-export c-sym (str afn-sym) params rty)))))))))
+
+;; Tail-recursively count GPR and FPR arguments in a typed FFI parameter list.
+(def xa-ffi-count-regs-loop (params gpr fpr)
+  (if (null params)
+    (cons gpr fpr)
+    (let ((ty (cdr (car params))))
+      (if (xa-ffi-type-is-fpr-p ty)
+        (xa-ffi-count-regs-loop (cdr params) gpr (fx+ fpr 1))
+        (xa-ffi-count-regs-loop (cdr params) (fx+ gpr 1) fpr)))))
+
+;; Enforce v1 register-only C ABI parameter limits (6 GPR + 8 FPR on x86-64; 8 GPR + 8 FPR on AArch64).
+(def xa-ffi-check-abi-regs (params isa ctx)
+  (let* ((rc (xa-ffi-count-regs-loop params 0 0))
+         (gpr (car rc))
+         (fpr (cdr rc))
+         (max-gpr (if (equal isa "aarch64") 8 6)))
+    (cond
+      ((fx> gpr max-gpr)
+       (error (cat "FFI error in " (cat ctx (cat ": too many integer/pointer params (" (cat (str gpr) (cat ", max " (cat (str max-gpr) (cat " on " (cat isa ")"))))))))))
+      ((fx> fpr 8)
+       (error (cat "FFI error in " (cat ctx (cat ": too many floating-point params (" (cat (str fpr) ", max 8)"))))))
+      (t t))))
+
+;; Return the 5 logical C lifecycle export names with `--lib-prefix` applied.
+(def xa-ffi-lifecycle-names (lib-pfx)
+  (list (cat lib-pfx "alien_abi_version")
+        (cat lib-pfx "alien_lib_init")
+        (cat lib-pfx "alien_lib_thread_detach")
+        (cat lib-pfx "alien_lib_shutdown")
+        (cat lib-pfx "alien_last_error")))
+
+;; Normalize a logical C symbol name to its target linker symbol name by prepending `sym-pfx`.
+(def xa-ffi-norm-sym (sym-pfx c-name)
+  (cat sym-pfx c-name))
+
+;; Compare two FFI parameter lists for identical boundary type sequences.
+(def xa-ffi-param-types-eq-p (p1 p2)
+  (cond
+    ((and (null p1) (null p2)) t)
+    ((or (null p1) (null p2)) nil)
+    ((equal (cdr (car p1)) (cdr (car p2)))
+     (xa-ffi-param-types-eq-p (cdr p1) (cdr p2)))
+    (t nil)))
+
+;; Return true when two FFI declarations have identical C parameter types and return type.
+(def xa-ffi-sigs-equal-p (p1 r1 p2 r2)
+  (and (equal r1 r2) (xa-ffi-param-types-eq-p p1 p2)))
+
+;; Seed a symbol collision map with a list of normalized reserved/lifecycle symbol names.
+(def xa-ffi-seed-sym-map (names sym-pfx tag tbl)
+  (if (null names)
+    tbl
+    (let* ((nsym (xa-ffi-norm-sym sym-pfx (car names)))
+           (hit (xa-sb-get-val nsym tbl)))
+      (if (not (null hit))
+        (error (cat "FFI error: linker symbol collision on " nsym))
+        (xa-ffi-seed-sym-map (cdr names) sym-pfx tag (xa-sb-put nsym (cons tag (car names)) tbl))))))
+
+;; Validate all `(extern-c ...)` declarations for ABI limits and linker symbol collisions.
+(def xa-ffi-validate-externs-loop (exts isa sym-pfx tbl)
+  (if (null exts)
+    tbl
+    (let* ((d (car exts))
+           (anm (xa-ffi-ext-alien-name d))
+           (csym (xa-ffi-ext-c-sym d))
+           (ps (xa-ffi-ext-params d))
+           (rty (xa-ffi-ext-ret d))
+           (nsym (xa-ffi-norm-sym sym-pfx csym))
+           (_rok (xa-ffi-check-abi-regs ps isa (cat "extern-c " anm)))
+           (hit (xa-sb-get-val nsym tbl)))
+      (cond
+        ((null hit)
+         (xa-ffi-validate-externs-loop (cdr exts) isa sym-pfx
+           (xa-sb-put nsym (list 'extern-c ps rty anm) tbl)))
+        ((eq (car hit) 'extern-c)
+         (if (xa-ffi-sigs-equal-p ps rty (nth 1 hit) (nth 2 hit))
+           (xa-ffi-validate-externs-loop (cdr exts) isa sym-pfx tbl)
+           (error (cat "FFI error: conflicting extern-c signatures for C symbol " csym))))
+        (t
+         (error (cat "FFI error: extern-c symbol collides with " (cat (str (car hit)) (cat " symbol " nsym)))))))))
+
+;; Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
+(def xa-ffi-check-exp-params-loop (ffi-ps norm-ps raw-ps idx csym afn)
+  (if (null ffi-ps)
+    t
+    (let* ((fty (cdr (car ffi-ps)))
+           (nty (if (pairp norm-ps) (car norm-ps) 0))
+           (rty (if (pairp raw-ps) (car raw-ps) nil)))
+      (if (xa-ffi-alien-type-compat-p fty nty rty nil)
+        (xa-ffi-check-exp-params-loop (cdr ffi-ps)
+          (if (pairp norm-ps) (cdr norm-ps) nil)
+          (if (pairp raw-ps) (cdr raw-ps) nil)
+          (fx+ idx 1) csym afn)
+        (error (cat "FFI error in export-c "
+                 (cat csym (cat ": parameter " (cat (str idx) (cat " of " (cat afn (cat " is incompatible with FFI type " fty))))))))))))
+
+;; Validate all `(export-c ...)` declarations against target functions, ABI limits, and linker symbol uniqueness.
+(def xa-ffi-validate-exports-loop (exps mod isa sym-pfx funs ftypes stypes utbl tbl)
+  (if (null exps)
+    tbl
+    (let* ((d (car exps))
+           (csym (xa-ffi-exp-c-sym d))
+           (afn (xa-ffi-exp-alien-fn d))
+           (ps (xa-ffi-exp-params d))
+           (rty (xa-ffi-exp-ret d))
+           (nsym (xa-ffi-norm-sym sym-pfx csym))
+           (_rok (xa-ffi-check-abi-regs ps isa (cat "export-c " csym)))
+           (hit (xa-sb-get-val nsym tbl)))
+      (if (not (null hit))
+        (error (cat "FFI error: export-c symbol collides with " (cat (str (car hit)) (cat " symbol " nsym))))
+        (let ((frec (xa-sb-get-val afn funs)))
+          (cond
+            ((null frec)
+             (error (cat "FFI error in export-c " (cat csym (cat ": undefined target function " afn)))))
+            ((or (not (null (xa-sb-get-val (cat " ?gfntp:" afn) stypes)))
+                 (not (null (xa-sb-get-val (cat " ?gfneff:" afn) stypes))))
+             (error (cat "FFI error in export-c " (cat csym (cat ": target function " (cat afn " cannot be generic"))))))
+            ((let ((rc (xa-cmod-declared-retcnt afn mod)))
+               (and (numberp rc) (not (fx= rc 1))))
+             (error (cat "FFI error in export-c " (cat csym (cat ": target function " (cat afn " cannot return multiple values"))))))
+            ((not (fx= (nth 1 frec) (xa-ffi-list-len ps)))
+             (error (cat "FFI error in export-c " (cat csym (cat ": arity mismatch for " (cat afn (cat " (expected " (cat (str (nth 1 frec)) (cat ", got " (cat (str (xa-ffi-list-len ps)) ")"))))))))))
+            ((not (null (xa-sb-get-val afn utbl)))
+             (error (cat "FFI error in export-c " (cat csym (cat ": target function " (cat afn " cannot use affine !T types"))))))
+            (t
+             (let* ((ft (if (null ftypes) nil (xa-sb-get-val afn ftypes)))
+                    (norm-ps (if (pairp ft) (car ft) nil))
+                    (norm-ret (if (pairp ft) (cdr ft) 0))
+                    (raw-rec (if (null stypes) nil (xa-sb-get-val (cat " ?ffi_raw:" afn) stypes)))
+                    (raw-ps (if (pairp raw-rec) (car raw-rec) nil))
+                    (raw-ret (if (pairp raw-rec) (cdr raw-rec) nil))
+                    (_pok (xa-ffi-check-exp-params-loop ps norm-ps raw-ps 0 csym afn)))
+               (if (null (xa-ffi-alien-type-compat-p rty norm-ret raw-ret t))
+                 (error (cat "FFI error in export-c "
+                          (cat csym (cat ": return type of " (cat afn (cat " is incompatible with FFI type " rty))))))
+                 (xa-ffi-validate-exports-loop (cdr exps) mod isa sym-pfx funs ftypes stypes utbl
+                   (xa-sb-put nsym (list 'export-c ps rty afn) tbl)))))))))))
+
+;; Convert a bitmask of target-denied capabilities into a list of capability name strings.
+(def xa-ffi-check-denied-caps-loop (names fncaps deny-mask)
+  (if (null names)
+    t
+    (let* ((fn (car names))
+           (cs (xa-sb-get-val fn fncaps))
+           (caps (if (pairp cs) (car cs) nil))
+           (cmask (xa-caps-to-mask caps))
+           (bad (fxand cmask deny-mask)))
+      (if (not (fx= bad 0))
+        (error (cat "Target error in " (cat fn (cat ": capability not supported on target: " (car (xa-mask-to-caps bad))))))
+        (xa-ffi-check-denied-caps-loop (cdr names) fncaps deny-mask)))))
+
+;; Run full §2.1 and §3.3 static validation for FFI declarations, `--lib-prefix`, target-denied caps, and `--out-elf` gates.
+(def xa-ffi-validate-mod (mod)
+  (let* ((td (xa-cmod-target-desc mod))
+         (isa (xa-tgt-isa td))
+         (sym-pfx (xa-tgt-sym-pfx td))
+         (deny-mask (xa-tgt-caps-deny td))
+         (out-obj-p (xa-cmod-out-obj-p mod))
+         (lib-p (xa-cmod-lib-mode-p mod))
+         (lib-pfx (xa-cmod-lib-prefix mod))
+         (ffi (xa-cmod-ffi mod))
+         (exts (if (pairp ffi) (car ffi) nil))
+         (exps (if (pairp ffi) (cdr ffi) nil)))
+    (cond
+      ((null (xa-ffi-lib-prefix-valid-p lib-pfx))
+       (error (cat "FFI error: invalid --lib-prefix identifier: " (str lib-pfx))))
+      ((and lib-p (not out-obj-p))
+       (error "Target error: --lib requires --out-obj <path.o>"))
+      ((and lib-p (not (null (xa-cmod-xcmglobord mod))))
+       (error "FFI error: --lib mode forbids mutable defvar globals"))
+      ((and (not out-obj-p) (not (null exts)))
+       (error "FFI error: extern-c requires --out-obj <path.o> (not supported in static --out-elf mode)"))
+      (t
+       (let* ((_dok (if (fx= deny-mask 0)
+                      t
+                      (xa-ffi-check-denied-caps-loop (xa-cmod-xcmfunord mod) (xa-cmod-fncaps mod) deny-mask)))
+              (has-ffi (or (not (null exts)) (not (null exps)) lib-p)))
+         (if (null has-ffi)
+           mod
+           (let* ((t0 (xa-ffi-seed-sym-map (list "main" "_start") sym-pfx 'reserved (map)))
+                  (t1 (xa-ffi-seed-sym-map (xa-ffi-lifecycle-names lib-pfx) sym-pfx 'lifecycle t0))
+                  (t2 (xa-ffi-validate-externs-loop exts isa sym-pfx t1))
+                  (tt (xa-cmod-typtbl mod))
+                  (ftypes (if (null tt) nil (car tt)))
+                  (stypes (if (null tt) nil (car (cdr tt))))
+                  (_t3 (xa-ffi-validate-exports-loop exps mod isa sym-pfx
+                         (xa-cmod-xcmfuns mod) ftypes stypes (xa-cmod-utbl mod) t2)))
+             mod)))))))
+
+;; Tail-recursively collect and parse `(extern-c ...)` and `(export-c ...)` forms from a top-level form list.
+(def xa-ffi-collect-decls-loop (forms exts exps)
+  (if (null forms)
+    (cons (reverse exts) (reverse exps))
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (if (and (pairp f) (symbolp (car f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((equal hn "extern-c")
+             (xa-ffi-collect-decls-loop rem (cons (xa-ffi-parse-extern f) exts) exps))
+            ((equal hn "export-c")
+             (xa-ffi-collect-decls-loop rem exts (cons (xa-ffi-parse-export f) exps)))
+            (t (xa-ffi-collect-decls-loop rem exts exps))))
+        (xa-ffi-collect-decls-loop rem exts exps)))))
+
+;; Collect and parse all `(extern-c ...)` and `(export-c ...)` declarations from `forms`, returning `(externs . exports)`.
+(def xa-ffi-collect-decls (forms)
+  (xa-ffi-collect-decls-loop forms nil nil))
+
+;; Convert an ASCII string to uppercase for deterministic C header include guards.
+(def xa-ffi-upper-ascii-loop (s i n acc)
+  (if (fx>= i n)
+    acc
+    (let* ((c (at s i))
+           (ch (if (and (fx>= c 97) (fx<= c 122))
+                 (sub "ABCDEFGHIJKLMNOPQRSTUVWXYZ" (fx- c 97) (fx- c 96))
+                 (sub s i (fx+ i 1)))))
+      (xa-ffi-upper-ascii-loop s (fx+ i 1) n (cat acc ch)))))
+
+;; Return the uppercase ASCII version of string `s`.
+(def xa-ffi-upper-ascii (s)
+  (xa-ffi-upper-ascii-loop s 0 (len s) ""))
+
+;; Map an FFI boundary type string to its C99 type spelling for `--emit-header`.
+(def xa-ffi-type-to-c99 (ty)
+  (cond
+    ((equal ty "i64") "int64_t")
+    ((equal ty "u64") "uint64_t")
+    ((equal ty "i32") "int32_t")
+    ((equal ty "u32") "uint32_t")
+    ((equal ty "f64") "double")
+    ((equal ty "f32") "float")
+    ((equal ty "bool") "bool")
+    ((equal ty "c-ptr") "void *")
+    ((equal ty "c-str") "const char *")
+    ((equal ty "void") "void")
+    (t (error (cat "FFI error: unknown FFI type for C99 header: " (str ty))))))
+
+;; Test whether `s` is a C99 or C++ keyword that cannot be used bare as a parameter name in a header.
+(def xa-ffi-c-keyword-p (s)
+  (xa-ffi-str-in-p s
+    (list "auto" "break" "case" "char" "const" "continue" "default" "do" "double" "else"
+          "enum" "extern" "float" "for" "goto" "if" "inline" "int" "long" "register"
+          "restrict" "return" "short" "signed" "sizeof" "static" "struct" "switch"
+          "typedef" "union" "unsigned" "void" "volatile" "while" "bool" "true" "false"
+          "class" "namespace" "template" "typename" "new" "delete" "operator" "private"
+          "protected" "public" "virtual" "this" "try" "catch" "throw" "using" "nullptr")))
+
+;; Replace non-C-identifier characters in parameter name `s` with `_` for clean C99/C++ prototypes.
+(def xa-ffi-sanitize-param-loop (s i n acc)
+  (if (fx>= i n)
+    acc
+    (let* ((c (at s i))
+           (ch (if (xa-ffi-c-ident-cont-p c) (sub s i (fx+ i 1)) "_")))
+      (xa-ffi-sanitize-param-loop s (fx+ i 1) n (cat acc ch)))))
+
+;; Produce a valid, non-keyword C99/C++ parameter identifier from an Alien parameter name and index.
+(def xa-ffi-c-param-name (raw idx)
+  (let* ((s0 (if (and (stringp raw) (fx> (len raw) 0))
+               (xa-ffi-sanitize-param-loop raw 0 (len raw) "")
+               (cat "arg" (str idx))))
+         (s1 (if (xa-ffi-c-ident-start-p (at s0 0)) s0 (cat "p_" s0))))
+    (if (xa-ffi-c-keyword-p s1) (cat "p_" s1) s1)))
+
+;; Format a C99 declaration pair (`type` + `name`) without a redundant space after `*`.
+(def xa-ffi-c99-decl (cty name)
+  (let ((n (len cty)))
+    (if (and (fx> n 0) (fx= (at cty (fx- n 1)) 42))
+      (cat cty name)
+      (cat cty (cat " " name)))))
+
+;; Suffix a colliding C99 parameter candidate with _<k> until unique in seen.
+(def xa-ffi-c99-dedup-param-k (cand k seen)
+  (let ((nm (cat cand (cat "_" (str k)))))
+    (if (not (has seen nm))
+      nm
+      (xa-ffi-c99-dedup-param-k cand (fx+ k 1) seen))))
+
+;; Resolve a sanitized C99 parameter name against seen names, appending _<idx> on collision.
+(def xa-ffi-c99-dedup-param (base idx seen)
+  (if (not (has seen base))
+    base
+    (let ((cand (cat base (cat "_" (str idx)))))
+      (if (not (has seen cand))
+        cand
+        (xa-ffi-c99-dedup-param-k cand 1 seen)))))
+
+;; Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty).
+(def xa-ffi-c99-params-loop (ps idx seen acc)
+  (if (null ps)
+    (if (fx= idx 0) "void" acc)
+    (let* ((p (car ps))
+           (pnm0 (xa-ffi-c-param-name (car p) idx))
+           (pnm (xa-ffi-c99-dedup-param pnm0 idx seen))
+           (nseen (put seen pnm t))
+           (cty (xa-ffi-type-to-c99 (cdr p)))
+           (decl (xa-ffi-c99-decl cty pnm))
+           (nacc (if (fx= idx 0) decl (cat acc (cat ", " decl)))))
+      (xa-ffi-c99-params-loop (cdr ps) (fx+ idx 1) nseen nacc))))
+
+;; Format all `(export-c ...)` entries into C99 function prototype lines.
+(def xa-ffi-emit-exports-loop (exps acc)
+  (if (null exps)
+    acc
+    (let* ((d (car exps))
+           (csym (xa-ffi-exp-c-sym d))
+           (ps (xa-ffi-exp-params d))
+           (rty (xa-ffi-exp-ret d))
+           (ret-c (xa-ffi-type-to-c99 rty))
+           (ps-c (xa-ffi-c99-params-loop ps 0 (map) ""))
+           (line (cat (xa-ffi-c99-decl ret-c csym) (cat "(" (cat ps-c ");\n")))))
+      (xa-ffi-emit-exports-loop (cdr exps) (cat acc line)))))
+
+;; Concatenate a list of strings in order into a single string.
+(def xa-ffi-join-strs (xs acc)
+  (if (null xs)
+    acc
+    (xa-ffi-join-strs (cdr xs) (cat acc (car xs)))))
+
+;; Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
+(def xa-ffi-emit-header (exports lib-pfx)
+  (let ((pfx (if (null lib-pfx) "" lib-pfx)))
+    (if (null (xa-ffi-lib-prefix-valid-p pfx))
+      (error (cat "FFI error: invalid --lib-prefix identifier: " (str pfx)))
+      (let* ((guard (if (fx> (len pfx) 0)
+                      (cat "ALIEN_FFI_" (cat (xa-ffi-upper-ascii pfx) "_EXPORTS_H"))
+                      "ALIEN_FFI_EXPORTS_H"))
+             (hdr (xa-ffi-join-strs
+                    (list "/* Auto-generated by Alien (--emit-header). Do not edit by hand.\n"
+                          " *\n"
+                          " * Safety and ABI Contract (v1):\n"
+                          " * - c-str is param-only in v1 (disallowed as return values).\n"
+                          " * - " pfx "alien_last_error() returns a thread-local NUL-terminated UTF-8\n"
+                          " *   error string (or NULL) valid until the next Alien call or thread\n"
+                          " *   detach on the same thread.\n"
+                          " * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n"
+                          " *   cancellation across active Alien frames is Undefined Behavior.\n"
+                          " * - The host must quiesce all concurrent calls into this library and\n"
+                          " *   detach or join all worker threads before calling\n"
+                          " *   " pfx "alien_lib_shutdown() or dlclose().\n"
+                          " */\n#ifndef " guard "\n#define " guard "\n\n")
+                    ""))
+             (incs (cat "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n"
+                     "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"))
+             (life (xa-ffi-join-strs
+                    (list "/* Alien library lifecycle and error-reporting exports */\n"
+                          "uint32_t " pfx "alien_abi_version(void);\n"
+                          "int32_t " pfx "alien_lib_init(void);\n"
+                          "int32_t " pfx "alien_lib_thread_detach(void);\n"
+                          "int32_t " pfx "alien_lib_shutdown(void);\n"
+                          "const char *" pfx "alien_last_error(void);\n\n")
+                    ""))
+             (body (if (null exports)
+                     ""
+                     (cat "/* User-exported Alien functions (export-c) */\n"
+                       (cat (xa-ffi-emit-exports-loop exports "") "\n"))))
+             (ftr (cat "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " (cat guard " */\n"))))
+        (xa-ffi-join-strs (list hdr incs life body ftr) "")))))

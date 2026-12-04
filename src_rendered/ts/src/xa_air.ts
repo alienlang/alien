@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 512 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 530 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -645,7 +645,7 @@ export function xaAirEffNames(mask: unknown): XaAirStrList {
   }
 }
 
-/** Maps a capability name (io, fs-ro, fs-rw, fs, net, etc.) to its bitmask value. */
+/** Maps a capability name (io, fs-ro, fs-rw, fs, net, ..., ffi) to its bitmask value. */
 export function xaAirCapBit(name: string): bigint {
   if (al_equal(name, "io")) {
     return 1n;
@@ -667,17 +667,20 @@ export function xaAirCapBit(name: string): bigint {
     return 128n;
   } else if (al_equal(name, "dyn")) {
     return 256n;
+  } else if (al_equal(name, "ffi")) {
+    return 512n;
   } else {
     return 0n;
   }
 }
 
-/** Decodes a 9-bit capability bitmask into its canonical ordered list of capability names. */
+/** Decodes a 10-bit capability bitmask (0..1023) into its canonical ordered list of capability names. */
 export function xaAirCapNames(mask: unknown): XaAirStrList {
-  if (((!numberp(mask)) || (mask < 0n) || (mask > 511n))) {
+  if (((!numberp(mask)) || (mask < 0n) || (mask > 1023n))) {
     return null;
   } else {
-    const c8 = ((!(al_equal((mask & 256n), 0n))) ? ["dyn"] : null);
+    const c9 = ((!(al_equal((mask & 512n), 0n))) ? ["ffi"] : null);
+    const c8 = ((!(al_equal((mask & 256n), 0n))) ? cons("dyn", c9) : c9);
     const c7 = ((!(al_equal((mask & 128n), 0n))) ? cons("try", c8) : c8);
     const c6 = ((!(al_equal((mask & 64n), 0n))) ? cons("jit", c7) : c7);
     const c5 = ((!(al_equal((mask & 32n), 0n))) ? cons("actors", c6) : c6);
@@ -698,14 +701,153 @@ export function xaAirCapAllowedP(req: unknown, allowed: unknown): boolean {
   if (((!numberp(req)) ||
     (!numberp(allowed)) ||
     (req < 0n) ||
-    (req > 511n) ||
+    (req > 1023n) ||
     (allowed < 0n) ||
-    (allowed > 511n))) {
+    (allowed > 1023n))) {
     return null;
   } else {
     const eff = ((!(al_equal((allowed & 4n), 0n))) ? (allowed | 2n) : allowed);
     return al_equal((req & eff), req);
   }
+}
+
+/** Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil. */
+export function xaTgtLookup(rawName: unknown): unknown {
+  if ((!stringp(rawName))) {
+    return null;
+  } else {
+    const s = stringDowncase(rawName);
+    if ((al_equal(s, "x86-64-linux") || al_equal(s, "x86_64-linux") || al_equal(s, "x86-64"))) {
+      return [
+        "x86-64-linux",
+        "x86-64",
+        "linux",
+        "elf64",
+        "",
+        0n,
+        0n,
+        ["x86-64-linux", "linux", "x86-64", "portable"]
+      ];
+    } else if ((al_equal(s, "aarch64-linux") || al_equal(s, "arm64-linux") || al_equal(s, "aarch64"))) {
+      return [
+        "aarch64-linux",
+        "aarch64",
+        "linux",
+        "elf64",
+        "",
+        0n,
+        0n,
+        ["aarch64-linux", "linux", "aarch64", "portable"]
+      ];
+    } else if ((al_equal(s, "aarch64-apple-darwin") ||
+      al_equal(s, "arm64-apple-darwin") ||
+      al_equal(s, "arm64-macos"))) {
+      return [
+        "aarch64-apple-darwin",
+        "aarch64",
+        "darwin",
+        "macho64",
+        "_",
+        1n,
+        0n,
+        ["aarch64-apple-darwin", "darwin", "apple", "aarch64", "portable"]
+      ];
+    } else if ((al_equal(s, "aarch64-apple-ios") || al_equal(s, "arm64-ios"))) {
+      return [
+        "aarch64-apple-ios",
+        "aarch64",
+        "ios",
+        "macho64",
+        "_",
+        2n,
+        80n,
+        ["aarch64-apple-ios", "ios", "apple", "aarch64", "portable"]
+      ];
+    } else if ((al_equal(s, "aarch64-apple-ios-sim") || al_equal(s, "arm64-ios-sim"))) {
+      return [
+        "aarch64-apple-ios-sim",
+        "aarch64",
+        "ios-sim",
+        "macho64",
+        "_",
+        7n,
+        80n,
+        ["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
+      ];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Return the canonical triple name string of a target descriptor. */
+export function xaTgtName(td: unknown): unknown {
+  return nth(0n, td);
+}
+
+/** Return the ISA string ("x86-64" or "aarch64") of a target descriptor. */
+export function xaTgtIsa(td: unknown): unknown {
+  return nth(1n, td);
+}
+
+/** Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor. */
+export function xaTgtOs(td: unknown): unknown {
+  return nth(2n, td);
+}
+
+/** Return the object format string ("elf64" or "macho64") of a target descriptor. */
+export function xaTgtObjFmt(td: unknown): unknown {
+  return nth(3n, td);
+}
+
+/** Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor. */
+export function xaTgtSymPfx(td: unknown): unknown {
+  return nth(4n, td);
+}
+
+/** Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim). */
+export function xaTgtMachoPlat(td: unknown): unknown {
+  return nth(5n, td);
+}
+
+/** Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS). */
+export function xaTgtCapsDeny(td: unknown): unknown {
+  return nth(6n, td);
+}
+
+/** Return the ordered (impl ...) fallback key chain for this target descriptor. */
+export function xaTgtImplChain(td: unknown): unknown {
+  return nth(7n, td);
+}
+
+/** Return true when target descriptor represents any Apple OS (macOS, iOS, or iOS Simulator). */
+export function xaTgtAppleP(td: unknown): unknown {
+  return al_equal(nth(3n, td), "macho64");
+}
+
+/** Return true when target descriptor represents macOS (aarch64-apple-darwin). */
+export function xaTgtDarwinP(td: unknown): unknown {
+  return al_equal(nth(2n, td), "darwin");
+}
+
+/** Return true when target descriptor represents iOS device or iOS Simulator. */
+export function xaTgtIosP(td: unknown): unknown {
+  return (al_equal(nth(2n, td), "ios") || al_equal(nth(2n, td), "ios-sim"));
+}
+
+/** Return true when target descriptor represents Linux (x86-64 or AArch64). */
+export function xaTgtLinuxP(td: unknown): unknown {
+  return al_equal(nth(2n, td), "linux");
+}
+
+/** Return true when target descriptor uses the x86-64 ISA. */
+export function xaTgtX64P(td: unknown): unknown {
+  return al_equal(nth(1n, td), "x86-64");
+}
+
+/** Return true when target descriptor uses the AArch64 ISA. */
+export function xaTgtA64P(td: unknown): unknown {
+  return al_equal(nth(1n, td), "aarch64");
 }
 
 /** Validates that a trap reason name belongs to the fixed set of AIR runtime traps. */
@@ -845,6 +987,22 @@ export function xaAirTcSlotInfoLo(name: unknown): unknown {
     return [200n, null];
   } else if (al_equal(name, "extra-args")) {
     return [512n, true];
+  } else if (al_equal(name, "ffi-cleanup-top")) {
+    return [70064n, null];
+  } else if (al_equal(name, "ffi-depth")) {
+    return [70040n, null];
+  } else if (al_equal(name, "ffi-host-gs")) {
+    return [70032n, null];
+  } else if (al_equal(name, "ffi-last-err")) {
+    return [70048n, null];
+  } else if (al_equal(name, "ffi-saved-fp")) {
+    return [70056n, null];
+  } else if (al_equal(name, "ffi-saved-hl")) {
+    return [70024n, null];
+  } else if (al_equal(name, "ffi-saved-hp")) {
+    return [70016n, null];
+  } else if (al_equal(name, "ffi-tramp-prev")) {
+    return [70072n, null];
   } else if (al_equal(name, "fmt-depth")) {
     return [448n, null];
   } else if (al_equal(name, "gc-bytes-alloc")) {
@@ -1478,7 +1636,7 @@ export function xaAirOpInfoV(op: unknown): unknown {
   }
 }
 
-/** Operation metadata table for direct, unboxed, closure, and runtime call instructions. */
+/** Operation metadata table for direct, unboxed, closure, runtime, and external C call instructions. */
 export function xaAirOpInfoCall(op: unknown): unknown {
   if (al_equal(op, "call")) {
     return ["both", "op", 1n, -1n, 127n, 17n];
@@ -1488,6 +1646,10 @@ export function xaAirOpInfoCall(op: unknown): unknown {
     return ["both", "op", 1n, -1n, 127n, 17n];
   } else if (al_equal(op, "call.rt")) {
     return ["both", "op", 1n, -1n, 127n, 17n];
+  } else if (al_equal(op, "call.ext")) {
+    return ["l", "op", 2n, -1n, 127n, 1041n];
+  } else if (al_equal(op, "call.ext.raw")) {
+    return ["l", "op", 2n, -1n, 35n, 1040n];
   } else {
     return null;
   }
@@ -1770,17 +1932,17 @@ export function xaAirParseEffsLoop(xs: unknown, mask: unknown): unknown {
   }
 }
 
-/** Folds a list of capability names or integer masks into a validated 9-bit capability bitmask. */
+/** Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023). */
 export function xaAirParseCapsLoop(xs: unknown, mask: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(mask);
   } else {
     const x = head(xs);
     if (numberp(x)) {
-      if (((x >= 0n) && (x <= 511n))) {
+      if (((x >= 0n) && (x <= 1023n))) {
         return xaAirParseCapsLoop(tail(xs), (mask | x));
       } else {
-        return xaAirErr("air-parse: cap mask out of range 0..511");
+        return xaAirErr("air-parse: cap mask out of range 0..1023");
       }
     } else {
       const s = xaAirIdentStr(x);
@@ -2178,16 +2340,22 @@ export function xaAirOpTakesSym0P(op: unknown): unknown {
       (
         al_equal(op, "call.rt") ||
         (
-          al_equal(op, "tailcall") ||
+          al_equal(op, "call.ext") ||
           (
-            al_equal(op, "tailcall.u") ||
+            al_equal(op, "call.ext.raw") ||
             (
-              al_equal(op, "tailcall.rt") ||
+              al_equal(op, "tailcall") ||
               (
-                al_equal(op, "h.clo.new") ||
+                al_equal(op, "tailcall.u") ||
                 (
-                  al_equal(op, "l.cpu.has") ||
-                  (al_equal(op, "l.sys") || (al_equal(op, "l.sym.addr") || al_equal(op, "trap")))
+                  al_equal(op, "tailcall.rt") ||
+                  (
+                    al_equal(op, "h.clo.new") ||
+                    (
+                      al_equal(op, "l.cpu.has") ||
+                      (al_equal(op, "l.sys") || (al_equal(op, "l.sym.addr") || al_equal(op, "trap")))
+                    )
+                  )
                 )
               )
             )
@@ -4801,13 +4969,22 @@ export function xaAirVCallOpP(opstr: unknown): unknown {
   );
 }
 
-/** Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, h.mv.call). */
+/** Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call). */
 export function xaAirVAnyCallOpP(opstr: unknown): unknown {
   return (
     al_equal(opstr, "call") ||
     (
       al_equal(opstr, "call.u") ||
-      (al_equal(opstr, "call.clo") || (al_equal(opstr, "call.rt") || al_equal(opstr, "h.mv.call")))
+      (
+        al_equal(opstr, "call.clo") ||
+        (
+          al_equal(opstr, "call.rt") ||
+          (
+            al_equal(opstr, "call.ext") ||
+            (al_equal(opstr, "call.ext.raw") || al_equal(opstr, "h.mv.call"))
+          )
+        )
+      )
     )
   );
 }
@@ -4861,6 +5038,10 @@ export function xaAirVSafepointOpP(inst: unknown, opstr: unknown, flags: unknown
     }
   } else if ((al_equal(opstr, "call.clo") || al_equal(opstr, "h.mv.call"))) {
     return true;
+  } else if (al_equal(opstr, "call.ext")) {
+    return true;
+  } else if (al_equal(opstr, "call.ext.raw")) {
+    return null;
   } else if (al_equal(opstr, "call.rt")) {
     if ((privP === null)) {
       return true;
@@ -7540,27 +7721,117 @@ export function xaAirVCheckInstTyping(inst: unknown, valtbl: unknown, blocks: un
       return xaAirVPushErr(e3, fnName, blkName, src, "l.memset size must be i64");
     }
   } else if (al_truthy(xaAirVAnyCallOpP(opstr))) {
-    const mvc = xaAirVCountMvDsts(dsts, 0n, 0n);
-    const e0 = xaAirVCheckMvCounts(head(mvc), tail(mvc), (opstr + " result"), fnName, blkName, src, errs);
-    const xargs = (al_equal(opstr, "call.rt") ? (
-      (al_equal(xaAirVCalleeName(args), "rt_b_funcall") && pairp(args) && pairp(tail(args)))
-        ? tail(tail(args))
-        : null
-    ) : (pairp(args) ? tail(args) : null));
-    const exqw = ((xargs === null) ? 0n : xaAirVExtraQwordsOps(xargs, valtbl, 0n, 0n, 0n));
-    const e1 = xaAirVCheckExtraArgs(exqw, opstr, fnName, blkName, src, e0);
-    if ((al_equal(opstr, "call") || al_equal(opstr, "call.u"))) {
-      const cname = xaAirVCalleeName(args);
-      const callee = ((cname === null) ? null : xaSbGetVal(cname, fnMap));
-      if ((callee === null)) {
-        return e1;
-      } else {
-        const e2 = xaAirVCheckCallSigArgs(tail(args), xaAirFnParams(callee), 0n, cname, valtbl, fnName, blkName, src, opstr, e1);
-        return xaAirVCheckCallSigRets(dsts, xaAirFnRets(callee), 0n, cname, fnName, blkName, src, opstr, e2);
-      }
+    if ((al_equal(opstr, "call.ext") || al_equal(opstr, "call.ext.raw"))) {
+      return xaAirVCheckInstTypesCallExtHook(opstr, args, dsts, valtbl, fnName, blkName, src, errs);
     } else {
-      return e1;
+      const mvc = xaAirVCountMvDsts(dsts, 0n, 0n);
+      const e0 = xaAirVCheckMvCounts(head(mvc), tail(mvc), (opstr + " result"), fnName, blkName, src, errs);
+      const xargs = (al_equal(opstr, "call.rt") ? (
+        (al_equal(xaAirVCalleeName(args), "rt_b_funcall") && pairp(args) && pairp(tail(args)))
+          ? tail(tail(args))
+          : null
+      ) : (pairp(args) ? tail(args) : null));
+      const exqw = ((xargs === null) ? 0n : xaAirVExtraQwordsOps(xargs, valtbl, 0n, 0n, 0n));
+      const e1 = xaAirVCheckExtraArgs(exqw, opstr, fnName, blkName, src, e0);
+      if ((al_equal(opstr, "call") || al_equal(opstr, "call.u"))) {
+        const cname = xaAirVCalleeName(args);
+        const callee = ((cname === null) ? null : xaSbGetVal(cname, fnMap));
+        if ((callee === null)) {
+          return e1;
+        } else {
+          const e2 = xaAirVCheckCallSigArgs(tail(args), xaAirFnParams(callee), 0n, cname, valtbl, fnName, blkName, src, opstr, e1);
+          return xaAirVCheckCallSigRets(dsts, xaAirFnRets(callee), 0n, cname, fnName, blkName, src, opstr, e2);
+        }
+      } else {
+        return e1;
+      }
     }
+  } else {
+    return errs;
+  }
+}
+
+/** Validate that every argument of call.ext/call.ext.raw is a raw machine scalar (never val), and variadic tail args are promoted (i64/ptr/f64). */
+export function xaAirVCheckExtArgs(cargs: unknown, idx: unknown, nfixed: unknown, valtbl: unknown, fnName: unknown, blkName: unknown, src: unknown, opstr: unknown, errs: unknown): unknown {
+  if ((cargs === null)) {
+    return errs;
+  } else {
+    const a = head(cargs);
+    const aty = xaAirVOpType(a, valtbl);
+    const rawOk = (
+      (!(aty === null))
+        ? al_or(
+          xaAirVTypeIsP(aty, "i64"),
+          () => al_or(
+            xaAirVTypeIsP(aty, "ptr"),
+            () => al_or(xaAirVTypeIsP(aty, "f64"), () => xaAirVTypeIsP(aty, "f32"))
+          )
+        )
+        : null
+    );
+    const e1 = (
+      al_truthy(rawOk)
+        ? errs
+        : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " arg must be raw i64/ptr/f64/f32 (never val)"))
+    );
+    const e2 = (
+      ((nfixed > 0n) && (idx >= nfixed) && (!(aty === null)) && al_truthy(xaAirVTypeIsP(aty, "f32")))
+        ? xaAirVPushErr(e1, fnName, blkName, src, (opstr + " variadic arg must be promoted (i64/ptr/f64, not f32)"))
+        : e1
+    );
+    return xaAirVCheckExtArgs(tail(cargs), al_wrap((idx + 1n)), nfixed, valtbl, fnName, blkName, src, opstr, e2);
+  }
+}
+
+/** Validate call.ext / call.ext.raw metadata (sym name, non-negative i nfixed), raw args, and optional single raw return. */
+export function xaAirVCheckExtCall(args: unknown, dsts: unknown, valtbl: unknown, fnName: unknown, blkName: unknown, src: unknown, opstr: unknown, errs: unknown): unknown {
+  const a0 = (pairp(args) ? head(args) : null);
+  const a1 = ((pairp(args) && pairp(tail(args))) ? nth(1n, args) : null);
+  const e0 = (
+    ((!(a0 === null)) && al_eq(xaAirVOpTag(a0), sym("imm-sym")))
+      ? errs
+      : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " arg0 must be (sym C_NAME)"))
+  );
+  const nfOk = (
+    al_bool((!(a1 === null))) &&
+    (
+      al_eq(xaAirVOpTag(a1), sym("imm-i")) &&
+      (numberp(xaAirVOpArg1(a1)) && al_bool((xaAirVOpArg1(a1) >= 0n)))
+    )
+  );
+  const nfixed = (al_truthy(nfOk) ? xaAirVOpArg1(a1) : 0n);
+  const e1 = (
+    al_truthy(nfOk)
+      ? e0
+      : xaAirVPushErr(e0, fnName, blkName, src, (opstr + " arg1 must be non-negative (i nfixed)"))
+  );
+  const e2 = (
+    (pairp(dsts) && pairp(tail(dsts)))
+      ? xaAirVPushErr(e1, fnName, blkName, src, (opstr + " supports at most 1 return value"))
+      : (
+        pairp(dsts)
+          ? (() => {
+            const rty = xaAirVDstType(head(dsts));
+            if ((al_truthy(xaAirVTypeIsP(rty, "i64")) ||
+              al_truthy(xaAirVTypeIsP(rty, "ptr")) ||
+              al_truthy(xaAirVTypeIsP(rty, "f64")) ||
+              al_truthy(xaAirVTypeIsP(rty, "f32")))) {
+              return e1;
+            } else {
+              return xaAirVPushErr(e1, fnName, blkName, src, (opstr + " return must be raw i64/ptr/f64/f32 (never val)"));
+            }
+          })()
+          : e1
+      )
+  );
+  const cargs = ((pairp(args) && pairp(tail(args))) ? tail(tail(args)) : null);
+  return xaAirVCheckExtArgs(cargs, 0n, nfixed, valtbl, fnName, blkName, src, opstr, e2);
+}
+
+/** Verifies instruction operand/result types across arithmetic, memory, control, and call operations. */
+export function xaAirVCheckInstTypesCallExtHook(opstr: unknown, args: unknown, dsts: unknown, valtbl: unknown, fnName: unknown, blkName: unknown, src: unknown, errs: unknown): unknown {
+  if ((al_equal(opstr, "call.ext") || al_equal(opstr, "call.ext.raw"))) {
+    return xaAirVCheckExtCall(args, dsts, valtbl, fnName, blkName, src, opstr, errs);
   } else {
     return errs;
   }

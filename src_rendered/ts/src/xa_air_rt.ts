@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 294 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 300 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -657,7 +657,9 @@ export function xaAirRtDefaultSigs(): unknown {
   const m_10 = xaSbPut("rt_sha256_blocks_shani", null, m_9);
   const m_11 = xaSbPut("rt_b_xa_try", ["val"], m_10);
   const m_12 = xaSbPut("rt_unwind_return", null, m_11);
-  return m_12;
+  const m_13 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_12);
+  const m_14 = xaSbPut("xa_init_program", null, m_13);
+  return m_14;
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */
@@ -2059,26 +2061,169 @@ export function xaAirRtFcmpOp(hd: unknown): unknown {
   }
 }
 
-/** Selects the matching target arm (or portable fallback) from an (impl ...) form. */
-export function xaAirRtPickImpl(arms: unknown, target: unknown): unknown {
-  return xaAirRtPickImplLoop(arms, target, null);
+/**
+ * Resolves an ISA string, canonical target triple, or target descriptor to its ordered (impl ...) fallback chain.
+ * Legacy ISA strings ("x86-64", "aarch64") prepend "static" so zero-libc --out-elf builds emit zero external C calls.
+ */
+export function xaAirRtTargetChain(target: unknown): unknown {
+  if ((pairp(target) && (xaListLen(target) >= 8n))) {
+    return xaTgtImplChain(target);
+  } else if (al_equal(target, "x86-64")) {
+    return ["static", "x86-64-linux", "linux", "x86-64", "portable"];
+  } else if (al_equal(target, "aarch64")) {
+    return ["static", "aarch64-linux", "linux", "aarch64", "portable"];
+  } else if (stringp(target)) {
+    const td = xaTgtLookup(target);
+    if ((!(td === null))) {
+      return xaTgtImplChain(td);
+    } else {
+      return [target, "portable"];
+    }
+  } else {
+    return ["portable"];
+  }
 }
 
-/** Scans (impl ...) target arms, returning an exact target match immediately or the portable fallback. */
-export function xaAirRtPickImplLoop(arms: unknown, target: unknown, fallback: unknown): unknown {
+/** Reports whether a target string or descriptor belongs to the Apple (Darwin/iOS) target family. */
+export function xaAirRtTargetAppleP(target: unknown): unknown {
+  return al_bool((!(xaAirRtInListP("apple", xaAirRtTargetChain(target)) === null)));
+}
+
+/** Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS. */
+export function xaAirRtAppleSysPalName(sname: unknown): unknown {
+  if (al_equal(sname, "mmap")) {
+    return "rt_pal_sys_mmap";
+  } else if (al_equal(sname, "munmap")) {
+    return "rt_pal_munmap";
+  } else if (al_equal(sname, "mprotect")) {
+    return "rt_pal_mprotect";
+  } else if (al_equal(sname, "close")) {
+    return "rt_pal_close";
+  } else if (al_equal(sname, "read")) {
+    return "rt_pal_read";
+  } else if (al_equal(sname, "write")) {
+    return "rt_pal_write";
+  } else if (al_equal(sname, "openat")) {
+    return "rt_pal_sys_openat";
+  } else if (al_equal(sname, "exit_group")) {
+    return "rt_pal_exit";
+  } else if (al_equal(sname, "sched_yield")) {
+    return "rt_pal_sched_yield";
+  } else if (al_equal(sname, "gettid")) {
+    return "rt_pal_tid";
+  } else if (al_equal(sname, "getrandom")) {
+    return "rt_pal_sys_getrandom";
+  } else if (al_equal(sname, "clock_gettime")) {
+    return "rt_pal_sys_clock_gettime";
+  } else if (al_equal(sname, "nanosleep")) {
+    return "rt_pal_sys_nanosleep";
+  } else if (al_equal(sname, "futex")) {
+    return "rt_pal_sys_futex";
+  } else if (al_equal(sname, "fcntl")) {
+    return "rt_pal_sys_fcntl";
+  } else if (al_equal(sname, "socket")) {
+    return "rt_pal_socket";
+  } else if (al_equal(sname, "bind")) {
+    return "rt_pal_bind";
+  } else if (al_equal(sname, "listen")) {
+    return "rt_pal_listen";
+  } else if (al_equal(sname, "accept4")) {
+    return "rt_pal_sys_accept4";
+  } else if (al_equal(sname, "connect")) {
+    return "rt_pal_connect";
+  } else if (al_equal(sname, "sendto")) {
+    return "rt_pal_sendto";
+  } else if (al_equal(sname, "recvfrom")) {
+    return "rt_pal_recvfrom";
+  } else if (al_equal(sname, "setsockopt")) {
+    return "rt_pal_setsockopt";
+  } else if (al_equal(sname, "shutdown")) {
+    return "rt_pal_shutdown";
+  } else if (al_equal(sname, "ppoll")) {
+    return "rt_pal_sys_ppoll";
+  } else if (al_equal(sname, "pipe2")) {
+    return "rt_pal_sys_pipe2";
+  } else if (al_equal(sname, "mkdirat")) {
+    return "rt_pal_sys_mkdirat";
+  } else if (al_equal(sname, "unlinkat")) {
+    return "rt_pal_sys_unlinkat";
+  } else if (al_equal(sname, "renameat")) {
+    return "rt_pal_sys_renameat";
+  } else if (al_equal(sname, "readlinkat")) {
+    return "rt_pal_sys_readlinkat";
+  } else if (al_equal(sname, "getcwd")) {
+    return "rt_pal_getcwd";
+  } else if (al_equal(sname, "fchmod")) {
+    return "rt_pal_sys_fchmod";
+  } else if (al_equal(sname, "fchmodat")) {
+    return "rt_pal_sys_fchmodat";
+  } else if (al_equal(sname, "wait4")) {
+    return "rt_pal_sys_wait4";
+  } else if (al_equal(sname, "kill")) {
+    return "rt_pal_sys_kill";
+  } else if (al_equal(sname, "dup3")) {
+    return "rt_pal_sys_dup3";
+  } else if (al_equal(sname, "ioctl")) {
+    return "rt_pal_sys_ioctl";
+  } else if (al_equal(sname, "rt_sigaction")) {
+    return "rt_pal_sys_enosys4";
+  } else if (al_equal(sname, "prlimit64")) {
+    return "rt_pal_sys_enosys4";
+  } else if (al_equal(sname, "getrlimit")) {
+    return "rt_pal_sys_enosys2";
+  } else if (al_equal(sname, "prctl")) {
+    return "rt_pal_sys_enosys5";
+  } else if (al_equal(sname, "seccomp")) {
+    return "rt_pal_sys_enosys3";
+  } else if (al_equal(sname, "close_range")) {
+    return "rt_pal_sys_enosys3";
+  } else if (al_equal(sname, "clone")) {
+    return "rt_pal_sys_enosys5";
+  } else if (al_equal(sname, "execve")) {
+    return "rt_pal_sys_enosys3";
+  } else if (al_equal(sname, "statx")) {
+    return "rt_pal_sys_enosys5";
+  } else if (al_equal(sname, "newfstatat")) {
+    return "rt_pal_sys_enosys4";
+  } else if (al_equal(sname, "getdents64")) {
+    return "rt_pal_sys_enosys3";
+  } else {
+    return "rt_pal_sys_enosys0";
+  }
+}
+
+/** Searches (impl ...) arms for the exact key string and returns its body list or nil. */
+export function xaAirRtFindImplArm(arms: unknown, key: unknown): unknown {
   if ((arms === null)) {
-    return fallback;
+    return null;
   } else {
     const a = head(arms);
     const k = (pairp(a) ? xaAirRtKwStr(head(a)) : null);
-    if (al_equal(k, target)) {
+    if (al_equal(k, key)) {
       return tail(a);
-    } else if (al_equal(k, "portable")) {
-      return xaAirRtPickImplLoop(tail(arms), target, tail(a));
     } else {
-      return xaAirRtPickImplLoop(tail(arms), target, fallback);
+      return xaAirRtFindImplArm(tail(arms), key);
     }
   }
+}
+
+/** Walks an ordered target-chain list, returning the first matching (impl ...) arm body or nil. */
+export function xaAirRtPickImplChain(arms: unknown, chain: unknown): unknown {
+  if ((chain === null)) {
+    return null;
+  } else {
+    const hit = xaAirRtFindImplArm(arms, head(chain));
+    if ((!(hit === null))) {
+      return hit;
+    } else {
+      return xaAirRtPickImplChain(arms, tail(chain));
+    }
+  }
+}
+
+/** Selects the highest-priority matching target arm from an (impl ...) form using the target's impl-chain. */
+export function xaAirRtPickImpl(arms: unknown, target: unknown): unknown {
+  return xaAirRtPickImplChain(arms, xaAirRtTargetChain(target));
 }
 
 /** Snapshots the current SSA operand for each listed slot ID to form branch/jump block arguments. */
@@ -2718,9 +2863,25 @@ export function xaAirRtFinishExprCall(kind: unknown, extra: unknown, vals: unkno
     const rty = (pairp(rets) ? head(rets) : "val");
     const ops = xaAirRtCollectOps(vals, null);
     return xaAirRtEmit1("rt_", rty, "call.rt", cons([sym("imm-sym"), fnm], ops), st);
+  } else if (al_equal(kind, sym("call-ext-expr"))) {
+    const csym = nth(0n, extra);
+    const nfixed = nth(1n, extra);
+    const rty = nth(2n, extra);
+    const ops = xaAirRtCollectOps(vals, null);
+    return xaAirRtEmit1("cx_", rty, "call.ext", cons([sym("imm-sym"), csym], cons([sym("imm-i"), nfixed], ops)), st);
+  } else if (al_equal(kind, sym("call-ext-raw-expr"))) {
+    const csym = nth(0n, extra);
+    const nfixed = nth(1n, extra);
+    const rty = nth(2n, extra);
+    const ops = xaAirRtCollectOps(vals, null);
+    return xaAirRtEmit1("cr_", rty, "call.ext.raw", cons([sym("imm-sym"), csym], cons([sym("imm-i"), nfixed], ops)), st);
   } else if (al_equal(kind, sym("sys-expr"))) {
     const ops = xaAirRtCollectOps(vals, null);
-    return xaAirRtEmit1("sy_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st);
+    if (al_truthy(xaAirRtTargetAppleP(xaAirRtStTarget(st)))) {
+      return xaAirRtEmit1("sy_", "i64", "call", cons([sym("imm-sym"), xaAirRtAppleSysPalName(extra)], ops), st);
+    } else {
+      return xaAirRtEmit1("sy_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st);
+    }
   } else if (al_equal(kind, sym("vload"))) {
     return xaAirRtEmit1("vl_", extra, "v.load", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], st);
   } else if (al_equal(kind, sym("vbin"))) {
@@ -2829,7 +2990,28 @@ export function xaAirRtFinishStmtCall(kind: unknown, extra: unknown, vals: unkno
     return xaAirRtBindListSlots(vars, st1);
   } else if (al_equal(kind, sym("sys-void"))) {
     const ops = xaAirRtCollectOps(vals, null);
-    return tail(xaAirRtEmit1("sv_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st));
+    if (al_truthy(xaAirRtTargetAppleP(xaAirRtStTarget(st)))) {
+      const pnm = xaAirRtAppleSysPalName(extra);
+      const h = xaSbGet(pnm, xaAirRtStSigs(st));
+      const rets = ((h === null) ? null : tail(h));
+      if (pairp(rets)) {
+        return tail(xaAirRtEmit1("sv_", head(rets), "call", cons([sym("imm-sym"), pnm], ops), st));
+      } else {
+        return xaAirRtEmit0("call", cons([sym("imm-sym"), pnm], ops), st);
+      }
+    } else {
+      return tail(xaAirRtEmit1("sv_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st));
+    }
+  } else if (al_equal(kind, sym("call-ext-void"))) {
+    const csym = nth(0n, extra);
+    const nfixed = nth(1n, extra);
+    const ops = xaAirRtCollectOps(vals, null);
+    return xaAirRtEmit0("call.ext", cons([sym("imm-sym"), csym], cons([sym("imm-i"), nfixed], ops)), st);
+  } else if (al_equal(kind, sym("call-ext-raw-void"))) {
+    const csym = nth(0n, extra);
+    const nfixed = nth(1n, extra);
+    const ops = xaAirRtCollectOps(vals, null);
+    return xaAirRtEmit0("call.ext.raw", cons([sym("imm-sym"), csym], cons([sym("imm-i"), nfixed], ops)), st);
   } else if (al_equal(kind, sym("call-void"))) {
     const fnm = extra;
     const h = xaSbGet(fnm, xaAirRtStSigs(st));
@@ -3439,6 +3621,14 @@ export function xaAirRtStepExpr(form: unknown, kstk: unknown, st: unknown): unkn
       return xaAirRtEvalArgs(sym("call-clo-expr"), null, tail(form), null, kstk, st);
     } else if (al_equal(hd, "call-rt")) {
       return xaAirRtEvalArgs(sym("call-rt-expr"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
+    } else if (al_equal(hd, "call-ext")) {
+      return xaAirRtEvalArgs(sym("call-ext-expr"), [xaAirRtLblStr(nth(1n, form)), nth(2n, form), "i64"], tail(tail(tail(form))), null, kstk, st);
+    } else if (al_equal(hd, "call-ext-raw")) {
+      return xaAirRtEvalArgs(sym("call-ext-raw-expr"), [xaAirRtLblStr(nth(1n, form)), nth(2n, form), "i64"], tail(tail(tail(form))), null, kstk, st);
+    } else if (al_equal(hd, "call-ext-ty")) {
+      return xaAirRtEvalArgs(sym("call-ext-expr"), [xaAirRtLblStr(nth(2n, form)), nth(3n, form), xaAirRtParseTy(nth(1n, form))], tail(tail(tail(tail(form)))), null, kstk, st);
+    } else if (al_equal(hd, "call-ext-raw-ty")) {
+      return xaAirRtEvalArgs(sym("call-ext-raw-expr"), [xaAirRtLblStr(nth(2n, form)), nth(3n, form), xaAirRtParseTy(nth(1n, form))], tail(tail(tail(tail(form)))), null, kstk, st);
     } else if (al_equal(hd, "sys")) {
       return xaAirRtEvalArgs(sym("sys-expr"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
     } else if (al_equal(hd, "vload")) {
@@ -3637,6 +3827,10 @@ export function xaAirRtStepStmt(form: unknown, kstk: unknown, st: unknown): unkn
       return xaAirRtEvalArgs(sym("ret"), null, tail(form), true, kstk, st);
     } else if ((al_equal(hd, "call") || al_equal(hd, "call-void"))) {
       return xaAirRtEvalArgs(sym("call-void"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), true, kstk, st);
+    } else if ((al_equal(hd, "call-ext") || al_equal(hd, "call-ext-void"))) {
+      return xaAirRtEvalArgs(sym("call-ext-void"), [xaAirRtLblStr(nth(1n, form)), nth(2n, form)], tail(tail(tail(form))), true, kstk, st);
+    } else if ((al_equal(hd, "call-ext-raw") || al_equal(hd, "call-ext-raw-void"))) {
+      return xaAirRtEvalArgs(sym("call-ext-raw-void"), [xaAirRtLblStr(nth(1n, form)), nth(2n, form)], tail(tail(tail(form))), true, kstk, st);
     } else if (al_equal(hd, "call-clo")) {
       return xaAirRtEvalArgs(sym("call-clo-void"), null, tail(form), true, kstk, st);
     } else if (al_equal(hd, "tailcall")) {
@@ -5554,6 +5748,54 @@ export function xaAirRtCoreGcRoutines(): unknown {
                     ]
                   ],
                   [sym("set!"), sym("cur_fp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_fp")], 0n]]
+                ]
+              ],
+              [
+                sym("let"),
+                [[sym("seg"), sym("i64"), [sym("tc-load"), sym("ffi-saved-fp")]]],
+                [
+                  sym("while"),
+                  [sym("and"), [sym("!="), sym("seg"), 0n], [sym("=="), [sym("and"), sym("seg"), 7n], 0n]],
+                  [
+                    sym("let"),
+                    [[sym("sfp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 8n]]],
+                    [
+                      sym("while"),
+                      [sym("and"), [sym("!="), sym("sfp"), 0n], [sym("=="), [sym("and"), sym("sfp"), 7n], 0n]],
+                      [
+                        sym("let"),
+                        [
+                          [
+                            sym("nslots"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("sfp"), 8n]], 0n]
+                          ]
+                        ],
+                        [
+                          sym("if"),
+                          [sym("and"), [sym(">"), sym("nslots"), 0n], [sym("<"), sym("nslots"), 65536n]],
+                          [
+                            sym("let"),
+                            [
+                              [sym("s_beg"), sym("i64"), [sym("-"), sym("sfp"), [sym("*"), [sym("+"), sym("nslots"), 1n], 8n]]],
+                              [sym("s_end"), sym("i64"), [sym("-"), sym("sfp"), 8n]]
+                            ],
+                            [
+                              sym("call-void"),
+                              "rt_gc_scan_range",
+                              sym("s_beg"),
+                              sym("s_end"),
+                              sym("from_s"),
+                              sym("from_e"),
+                              sym("to_slot")
+                            ]
+                          ]
+                        ]
+                      ],
+                      [sym("set!"), sym("sfp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sfp")], 0n]]
+                    ]
+                  ],
+                  [sym("set!"), sym("seg"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 0n]]
                 ]
               ],
               [
@@ -13354,7 +13596,7 @@ export function xaAirRtCoreFnLblMap(): unknown {
   return xaSbPut("rt_gc_entry", ["rt_gc_entry", null, 0n], m0);
 }
 
-/** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), and W2 (sb/par). */
+/** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL. */
 export function xaAirRtFullMergedForms(): unknown {
   const dataList = [
     xaAirRtCoreData(),
@@ -13362,7 +13604,8 @@ export function xaAirRtFullMergedForms(): unknown {
     xaAirRtW1dData(),
     xaAirRtW1sData(),
     xaAirRtW2sData(),
-    xaAirRtW2pData()
+    xaAirRtW2pData(),
+    xaAirRtPalData()
   ];
   const routineLists = [
     xaAirRtCoreRoutines(),
@@ -13370,7 +13613,8 @@ export function xaAirRtFullMergedForms(): unknown {
     xaAirRtW1dRoutines(),
     xaAirRtW1sRoutines(),
     xaAirRtW2sRoutines(),
-    xaAirRtW2pRoutines()
+    xaAirRtW2pRoutines(),
+    xaAirRtPalRoutines()
   ];
   const dlist = xaAirRtFlattenData(dataList, null);
   const routines = xaAirRtMergeRoutineGroups(routineLists, null);
@@ -13388,7 +13632,9 @@ export function xaAirRtAddTrampLbls(m: unknown): unknown {
   const __th_7 = xaSbPut("rt_clone_thread", ["rt_clone_thread", null, 4n], __th_6);
   const __th_8 = xaSbPut("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", null, 7n], __th_7);
   const __th_9 = xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
-  return xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_9);
+  const __th_10 = xaSbPut("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", null, 1n], __th_9);
+  const __th_11 = xaSbPut("xa_init_program", ["xa_init_program", null, 0n], __th_10);
+  return xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_11);
 }
 
 /** Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target. */
@@ -14126,6 +14372,20 @@ export function xaAirRtRawScanBody(stk: unknown, target: unknown, bcloTbl: unkno
         const nm = xaAirRtLblStr(nth(1n, form));
         const stk1 = xaAirRtRawPushList(tail(tail(form)), rem);
         return xaAirRtRawScanBody(stk1, target, bcloTbl, (stringp(nm) ? cons(nm, acc) : acc));
+      } else if ((al_equal(hd, "call-ext") ||
+        al_equal(hd, "call-ext-raw") ||
+        al_equal(hd, "call-ext-void") ||
+        al_equal(hd, "call-ext-raw-void"))) {
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(tail(form))), rem), target, bcloTbl, acc);
+      } else if ((al_equal(hd, "call-ext-ty") || al_equal(hd, "call-ext-raw-ty"))) {
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(tail(tail(form)))), rem), target, bcloTbl, acc);
+      } else if ((al_equal(hd, "sys") || al_equal(hd, "sys-void"))) {
+        const stk1 = xaAirRtRawPushList(tail(tail(form)), rem);
+        if (al_truthy(xaAirRtTargetAppleP(target))) {
+          return xaAirRtRawScanBody(stk1, target, bcloTbl, cons(xaAirRtAppleSysPalName(xaAirRtLblStr(nth(1n, form))), acc));
+        } else {
+          return xaAirRtRawScanBody(stk1, target, bcloTbl, acc);
+        }
       } else if ((al_equal(hd, "sym-addr") || al_equal(hd, "data") || al_equal(hd, "sym"))) {
         const nm = xaAirRtLblStr(nth(1n, form));
         return xaAirRtRawScanBody(rem, target, bcloTbl, (stringp(nm) ? cons(nm, acc) : acc));
@@ -14640,6 +14900,33 @@ export function xaAirRtEmitTailGuardX64Onto(acc: unknown): unknown {
   );
 }
 
+/** Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table. */
+export function xaAirRtJitSkipKeyP(s: unknown): unknown {
+  return (
+    stringp(s) &&
+    (
+      (al_bool((al_len(s) >= 7n)) && al_equal(al_sub(s, 0n, 7n), "rt_lib_")) ||
+      (
+        (al_bool((al_len(s) >= 7n)) && al_equal(al_sub(s, 0n, 7n), "rt_pal_")) ||
+        (
+          (al_bool((al_len(s) >= 7n)) && al_equal(al_sub(s, 0n, 7n), "rt_ffi_")) ||
+          al_equal(s, "rt_init_main_tc")
+        )
+      )
+    )
+  );
+}
+
+/** Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list. */
+export function xaAirRtJitFilterKeys(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const x = head(xs);
+    return xaAirRtJitFilterKeys(tail(xs), (al_truthy(xaAirRtJitSkipKeyP(x)) ? acc : cons(x, acc)));
+  }
+}
+
 /** Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures). */
 export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
   const bclo = xaAirRtBcloTable();
@@ -14761,7 +15048,10 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_has_avx2_fma",
     "rt_has_sha_ni"
   ];
-  const all = xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))));
+  const all = xaAppendFast(
+    xaAirRtJitFilterKeys(mapKeys(lmap), null),
+    xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo)))
+  );
   return xaAirRtJitSymsDedup(all, new Map(), null);
 }
 

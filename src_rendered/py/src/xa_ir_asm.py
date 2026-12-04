@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 355 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 373 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -541,6 +541,8 @@ def xa_op_id(op) -> int:
                 return 68
             elif al_equal(op, "ror-ri32"):
                 return 137
+            elif al_equal(op, "rdgsbase"):
+                return 177
             else:
                 return xa_op_id_bad(op)
         elif al_equal(__xar_case_k, 115):
@@ -563,6 +565,11 @@ def xa_op_id(op) -> int:
                 return xa_op_id_bad(op)
         elif al_equal(__xar_case_k, 118):
             return xa_op_id_v(op)
+        elif al_equal(__xar_case_k, 119):
+            if al_equal(op, "wrgsbase"):
+                return 178
+            else:
+                return xa_op_id_bad(op)
         elif al_equal(__xar_case_k, 120):
             if al_equal(op, "xor-rr"):
                 return 27
@@ -1791,9 +1798,9 @@ def xa_peep_o2_fold_lea(prev, ins, op2, acc, rem):
 def xa_peep_op_modifies_reg_p(ins, reg):
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 171) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176):
+    if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 171) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 178):
         return None
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 177):
         return al_bool(al_num_eq(nth(1, ins), reg))
     elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 145):
         return al_bool(al_num_eq(nth(2, ins), reg))
@@ -2439,7 +2446,7 @@ def xa_gcd_regpos(op):
         return None
     elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 163):
         return [1, 2]
-    elif al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 141):
+    elif al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 177) or al_equal(__xar_case_k, 178):
         return [1]
     elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143):
         return [1]
@@ -3476,6 +3483,10 @@ def xa_gas_inst(ins):
         return xa_gas_yyy("  vfmadd213pd ", nth(1, ins), nth(2, ins), nth(3, ins))
     elif al_equal(__xar_case_k, 176):
         return xa_gas_yyy("  vfmadd213ps ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 177):
+        return xa_cat3("  rdgsbase ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 178):
+        return xa_cat3("  wrgsbase ", xa_reg_name(nth(1, ins)), "\n")
     else:
         return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
 
@@ -3760,7 +3771,7 @@ def xa_inst_size(ins, pos):
             return 5
         else:
             return 4
-    elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176):
+    elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 177) or al_equal(__xar_case_k, 178):
         return 5
     elif al_equal(__xar_case_k, 168):
         if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
@@ -4257,8 +4268,16 @@ def xa_enc_inst_raw(ins, vaddr, lbls, acc):
         return xa_enc_vex_yyy_raw(2, 1, 168, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     elif al_equal(__xar_case_k, 176):
         return xa_enc_vex_yyy_pp_raw(2, 1, 0, 168, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 177):
+        return xa_enc_gsbase_raw(1, nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 178):
+        return xa_enc_gsbase_raw(3, nth(1, ins), acc)
     else:
         return xa_enc_unary_raw(op, nth(1, ins), acc)
+
+# Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
+def xa_enc_gsbase_raw(ext, r, acc):
+    return cons(xa_pk5(243, xa_rex_b(xa_reg_hi(r)), 15, 174, xa_modrm(3, ext, xa_reg_lo(r))), acc)
 
 # Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
 def xa_enc_jmps_raw_to(lbl, vaddr, lbls, acc):
@@ -6008,4 +6027,259 @@ def xa_chunks_to_hex_loop(xs: list[Any], acc: XaIrStrList) -> str:
         return xa_join_rev(acc)
     else:
         return xa_chunks_to_hex_loop(tail(xs), cons(xa_chunk_to_hex(head(xs)), acc))
+
+# Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc.
+def xa_obj_unpack_pk(val, cnt, acc):
+    if (cnt <= 0):
+        return acc
+    else:
+        return xa_obj_unpack_pk((val >> 8), al_wrap((cnt - 1)), cons((val & 255), acc))
+
+# Push n zero bytes onto reversed byte list acc.
+def xa_obj_unpack_zeros(n, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_obj_unpack_zeros(al_wrap((n - 1)), cons(0, acc))
+
+# Push raw bytes of string s[i..lim) onto reversed byte list acc.
+def xa_obj_unpack_str(s, i, lim, acc):
+    if (i >= lim):
+        return acc
+    else:
+        return xa_obj_unpack_str(s, al_wrap((i + 1)), lim, cons(al_at(s, i), acc))
+
+# Convert a forward-ordered list of packed IR byte chunks into a forward byte list (0..255).
+def xa_obj_unpack_chunks_loop(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ch = head(xs)
+        return xa_obj_unpack_chunks_loop(tail(xs), (xa_obj_unpack_str(ch, 0, al_len(ch), acc) if stringp(ch) else (xa_obj_unpack_zeros((0 - ch), acc) if (ch < 0) else xa_obj_unpack_pk(ch, (ch >> 56), acc))))
+
+# Return true when label string starts with '.' (compiler-internal basic-block label).
+def xa_obj_dot_lbl_p(s):
+    return (stringp(s) and (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 46))))
+
+# Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list.
+def xa_obj_x64_pass1(insts, pos, lmap, rev_ord):
+    if (insts is None):
+        return [pos, lmap, reverse(rev_ord)]
+    else:
+        ins = head(insts)
+        op = head(ins)
+        if al_num_eq(op, 0):
+            lbl = nth(1, ins)
+            return xa_obj_x64_pass1(tail(insts), pos, map_put(lmap, lbl, pos), cons(cons(lbl, pos), rev_ord))
+        else:
+            return xa_obj_x64_pass1(tail(insts), al_wrap((pos + xa_inst_size(ins, pos))), lmap, rev_ord)
+
+# Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
+def xa_obj_x64_next_nondot_off(ord, sec_end):
+    if (ord is None):
+        return sec_end
+    elif ((not stringp(head(head(ord)))) or al_truthy(xa_obj_dot_lbl_p(head(head(ord))))):
+        return xa_obj_x64_next_nondot_off(tail(ord), sec_end)
+    else:
+        return tail(head(ord))
+
+# Convert ordered (name . off) pairs into local symbol definitions with accurate function/object st_size.
+def xa_obj_x64_mk_sec_syms(ord, sec, sec_end, kind, acc):
+    if (ord is None):
+        return reverse(acc)
+    else:
+        cur = head(ord)
+        nm = head(cur)
+        off = tail(cur)
+        if (not stringp(nm)):
+            return xa_obj_x64_mk_sec_syms(tail(ord), sec, sec_end, kind, acc)
+        else:
+            sz = (0 if al_truthy(xa_obj_dot_lbl_p(nm)) else (al_wrap((xa_obj_x64_next_nondot_off(tail(ord), sec_end) - off)) if al_eq(kind, sym("func")) else (al_wrap((tail(head(tail(ord))) - off)) if pairp(tail(ord)) else al_wrap((sec_end - off)))))
+            return xa_obj_x64_mk_sec_syms(tail(ord), sec, sec_end, kind, cons([nm, sec, off, (0 if (sz < 0) else sz), kind], acc))
+
+# Look up which section symbol (text, data, bss, or ext) owns lbl, failing closed if undefined.
+def xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m):
+    if (lbl in text_m):
+        return sym("text")
+    elif (lbl in data_m):
+        return sym("data")
+    elif (lbl in bss_m):
+        return sym("bss")
+    elif (lbl in ext_m):
+        return sym("ext")
+    else:
+        raise RuntimeError(("xa-emit-x64-obj-bundle: undefined symbol reference: " + lbl))
+
+# Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs.
+def xa_obj_x64_pass2_code(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc):
+    if (insts is None):
+        return cons(reverse(bytes_acc), reverse(rels_acc))
+    else:
+        ins = head(insts)
+        op = head(ins)
+        sz = xa_inst_size(ins, pos)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0):
+            return xa_obj_x64_pass2_code(tail(insts), pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc)
+        elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 9):
+            lbl = nth(1, ins)
+            if (lbl in text_m):
+                return xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, xa_enc_rel5_dst((232 if al_num_eq(op, 9) else 233), lbl, text_m.get(lbl), pos, bytes_acc), rels_acc)
+            elif (lbl in ext_m):
+                return xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, cons(xa_pk1_u32((232 if al_num_eq(op, 9) else 233), 0), bytes_acc), cons([al_wrap((pos + 1)), sym("x64-plt32"), sym("ext"), lbl, 0, al_wrap((pos + 5))], rels_acc))
+            else:
+                raise RuntimeError(("xa-emit-x64-obj-bundle: undefined call/jmp target: " + lbl))
+        elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 8):
+            lbl = (nth(1, ins) if al_num_eq(op, 8) else nth(2, ins))
+            dst = text_m.get(lbl)
+            if (dst is None):
+                raise RuntimeError(("xa-emit-x64-obj-bundle: undefined intra-text branch target: " + lbl))
+            else:
+                nb = (lambda __xar_k: (xa_enc_jcc_dst(nth(1, ins), lbl, dst, pos, bytes_acc) if al_equal(__xar_k, 5) else (xa_enc_jccs_raw(nth(1, ins), lbl, pos, text_m, bytes_acc) if al_equal(__xar_k, 6) else xa_enc_jmps_raw_to(lbl, pos, text_m, bytes_acc))))(op)
+                return xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, rels_acc)
+        elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17):
+            lbl = (nth(1, ins) if al_num_eq(op, 17) else nth(2, ins))
+            r = (nth(2, ins) if al_num_eq(op, 17) else nth(1, ins))
+            opc = (lambda __xar_k: (141 if al_equal(__xar_k, 15) else (139 if al_equal(__xar_k, 16) else 137)))(op)
+            skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m)
+            nb = cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(r), 0), opc, xa_modrm(0, xa_reg_lo(r), 5), 0), bytes_acc)
+            nr = cons([al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc)
+            return xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, nr)
+        elif al_equal(__xar_case_k, 47):
+            raise RuntimeError(("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " + str(nth(1, ins))))
+        else:
+            return xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, xa_enc_inst_raw(ins, pos, text_m, bytes_acc), rels_acc)
+
+# Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
+def xa_obj_x64_pass2_data(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc):
+    if (insts is None):
+        return cons(reverse(bytes_acc), reverse(rels_acc))
+    else:
+        ins = head(insts)
+        op = head(ins)
+        sz = xa_inst_size(ins, pos)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0):
+            return xa_obj_x64_pass2_data(tail(insts), pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc)
+        elif al_equal(__xar_case_k, 46):
+            return xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + 8)), text_m, data_m, bss_m, ext_m, xa_push_data_u64_raw(nth(1, ins), bytes_acc), rels_acc)
+        elif al_equal(__xar_case_k, 47):
+            lbl = nth(1, ins)
+            skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m)
+            return xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + 8)), text_m, data_m, bss_m, ext_m, xa_push_zeros_raw(8, bytes_acc), cons([pos, skind, lbl, 0], rels_acc))
+        elif al_equal(__xar_case_k, 48):
+            s = nth(1, ins)
+            return xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + al_len(s))), text_m, data_m, bss_m, ext_m, xa_push_ascii_raw(s, bytes_acc), rels_acc)
+        elif al_equal(__xar_case_k, 49):
+            n = nth(1, ins)
+            return xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + n)), text_m, data_m, bss_m, ext_m, xa_push_zeros_raw(n, bytes_acc), rels_acc)
+        elif al_equal(__xar_case_k, 50):
+            pad = xa_align8_pad(pos)
+            return xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + pad)), text_m, data_m, bss_m, ext_m, xa_push_zeros_raw(pad, bytes_acc), rels_acc)
+        elif al_equal(__xar_case_k, 51):
+            pad = xa_align16_pad(pos)
+            return xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + pad)), text_m, data_m, bss_m, ext_m, xa_push_zeros_raw(pad, bytes_acc), rels_acc)
+        else:
+            raise RuntimeError(("xa-emit-x64-obj-bundle: unsupported .data opcode: " + str(op)))
+
+# Build a lookup map from a list of string keys to t.
+def xa_obj_x64_str_set(xs, m):
+    if (xs is None):
+        return m
+    else:
+        return xa_obj_x64_str_set(tail(xs), map_put(m, head(xs), True))
+
+# Build a lookup map from an alist of (name . off) pairs and produce corresponding .bss local symbol records.
+def xa_obj_x64_index_bss(pairs, m, syms):
+    if (pairs is None):
+        return cons(m, reverse(syms))
+    else:
+        p = head(pairs)
+        nm = head(p)
+        off = tail(p)
+        return xa_obj_x64_index_bss(tail(pairs), map_put(m, nm, off), cons([nm, sym("bss"), off, 0, sym("obj")], syms))
+
+# Build a name -> sym-record lookup map from local symbol definitions.
+def xa_obj_x64_sym_map(syms, m):
+    if (syms is None):
+        return m
+    else:
+        return xa_obj_x64_sym_map(tail(syms), map_put(m, nth(0, head(syms)), head(syms)))
+
+# Resolve global-defs entries (either symbol name strings or prebuilt 5-tuple records) against local-defs.
+def xa_obj_x64_resolve_globals(gdefs, sym_m, acc):
+    if (gdefs is None):
+        return reverse(acc)
+    else:
+        g = head(gdefs)
+        if pairp(g):
+            return xa_obj_x64_resolve_globals(tail(gdefs), sym_m, cons(g, acc))
+        else:
+            hit = sym_m.get(g)
+            if (hit is None):
+                raise RuntimeError(("xa-emit-x64-obj-bundle: exported global symbol not defined: " + str(g)))
+            else:
+                return xa_obj_x64_resolve_globals(tail(gdefs), sym_m, cons(hit, acc))
+
+# Look up an optional key in opts alist, returning default when absent.
+def xa_obj_x64_opt_get(opts, key, defval):
+    if (opts is None):
+        return defval
+    elif (pairp(head(opts)) and al_equal(head(head(opts)), key)):
+        return tail(head(opts))
+    else:
+        return xa_obj_x64_opt_get(tail(opts), key, defval)
+
+# Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
+def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_syms, opts):
+    ncode = xa_norm_insts(code_insts)
+    ndata = xa_norm_insts(data_insts)
+    cp1 = xa_obj_x64_pass1(ncode, 0, {}, None)
+    text_sz = nth(0, cp1)
+    text_m = nth(1, cp1)
+    text_ord = nth(2, cp1)
+    dp1 = xa_obj_x64_pass1(ndata, 0, {}, None)
+    data_sz = nth(0, dp1)
+    data_m = nth(1, dp1)
+    data_ord = nth(2, dp1)
+    bss_pairs0 = xa_obj_x64_opt_get(opts, sym("bss-labels"), None)
+    bss_pairs = (
+        cons(cons("xa_bss_base", 0), bss_pairs0)
+        if (assoc("xa_bss_base", bss_pairs0) is None)
+        else bss_pairs0
+    )
+    bss_r = xa_obj_x64_index_bss(bss_pairs, {}, None)
+    bss_m = head(bss_r)
+    bss_syms = tail(bss_r)
+    ext_m = xa_obj_x64_str_set(ext_syms, {})
+    text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None)
+    data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None)
+    local_defs = append(text_syms, append(data_syms, bss_syms))
+    sym_m = xa_obj_x64_sym_map(local_defs, {})
+    gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None)
+    cp2 = xa_obj_x64_pass2_code(ncode, 0, text_m, data_m, bss_m, ext_m, None, None)
+    text_bytes = xa_obj_unpack_chunks_loop(head(cp2), None)
+    trelocs = tail(cp2)
+    dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None)
+    data_bytes = xa_obj_unpack_chunks_loop(head(dp2), None)
+    drelocs = tail(dp2)
+    lib_p = xa_obj_x64_opt_get(opts, sym("lib-p"), None)
+    lib_pfx = xa_obj_x64_opt_get(opts, sym("lib-pfx"), "")
+    return [
+        "x86-64",
+        "linux",
+        "elf64",
+        lib_p,
+        lib_pfx,
+        0,
+        0,
+        text_bytes,
+        data_bytes,
+        bss_size,
+        trelocs,
+        drelocs,
+        local_defs,
+        gdefs_resolved,
+        ext_syms
+    ]
 

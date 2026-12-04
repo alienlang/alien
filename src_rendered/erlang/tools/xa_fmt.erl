@@ -867,6 +867,8 @@ xaf_thread_bad_head_p(Hn) ->
         (Hn =:= "module") orelse
         (Hn =:= "import") orelse
         (Hn =:= "export") orelse
+        (Hn =:= "extern-c") orelse
+        (Hn =:= "export-c") orelse
         (Hn =:= "setq") orelse
         (Hn =:= "defvar") orelse
         (Hn =:= "while") orelse
@@ -1711,7 +1713,7 @@ xaf_par_let_seq_safe_p(Bitems, Bound) ->
         false -> xaf_par_let_seq_safe_loop(Bitems, #{}, Bound)
     end.
 
-%% Distinguish effect capability markers (`!io`, `!fs`, etc.) from linear/unique `!Type` annotations.
+%% Distinguish effect capability markers (`!io`, `!fs`, `!ffi`, etc.) from linear/unique `!Type` annotations.
 xaf_cap_sym_p(S) ->
     ((S =:= "!io") orelse
         (S =:= "!fs") orelse
@@ -1723,6 +1725,7 @@ xaf_cap_sym_p(S) ->
         (S =:= "!jit") orelse
         (S =:= "!try") orelse
         (S =:= "!dyn") orelse
+        (S =:= "!ffi") orelse
         (S =:= "!pure")).
 
 %% Recognize built-in Alien type names and keywords so unresolved external types can be distinguished.
@@ -4405,6 +4408,8 @@ xaf_t2_bad_tmpl_head_p(Hd) ->
                                             (Hn =:= "module") orelse
                                             (Hn =:= "import") orelse
                                             (Hn =:= "export") orelse
+                                            (Hn =:= "extern-c") orelse
+                                            (Hn =:= "export-c") orelse
                                             (Hn =:= "quote") orelse
                                             (Hn =:= "quasiquote") orelse
                                             (Hn =:= "unquote") orelse
@@ -6098,6 +6103,8 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                         (Hn =:= "data") orelse
                         (Hn =:= "export") orelse
                         (Hn =:= "import") orelse
+                        (Hn =:= "extern-c") orelse
+                        (Hn =:= "export-c") orelse
                         (Hn =:= "law") orelse
                         (Hn =:= "bidi-law") orelse
                         (Hn =:= "verify-theorem") orelse
@@ -7713,43 +7720,51 @@ xaf_disc_skip_form_p(Hn, Bound) ->
                                                                                     case (Hn =:= "import") of
                                                                                         AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
                                                                                         _ ->
-                                                                                            case (Hn =:= "law") of
+                                                                                            case (Hn =:= "extern-c") of
                                                                                                 AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
                                                                                                 _ ->
-                                                                                                    case (Hn =:= "bidi-law") of
+                                                                                                    case (Hn =:= "export-c") of
                                                                                                         AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
                                                                                                         _ ->
-                                                                                                            case (Hn =:= "verify-theorem") of
+                                                                                                            case (Hn =:= "law") of
                                                                                                                 AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
                                                                                                                 _ ->
-                                                                                                                    case (Hn =:= "requires") of
+                                                                                                                    case (Hn =:= "bidi-law") of
                                                                                                                         AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
                                                                                                                         _ ->
-                                                                                                                            case (Hn =:= "ensures") of
+                                                                                                                            case (Hn =:= "verify-theorem") of
                                                                                                                                 AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
                                                                                                                                 _ ->
-                                                                                                                                    case (Hn =:= "decreases") of
+                                                                                                                                    case (Hn =:= "requires") of
                                                                                                                                         AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
                                                                                                                                         _ ->
-                                                                                                                                            case (Hn =:= "invariant") of
+                                                                                                                                            case (Hn =:= "ensures") of
                                                                                                                                                 AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
                                                                                                                                                 _ ->
-                                                                                                                                                    case (Hn =:= "def") of
+                                                                                                                                                    case (Hn =:= "decreases") of
                                                                                                                                                         AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
                                                                                                                                                         _ ->
-                                                                                                                                                            case (Hn =:= "defun") of
+                                                                                                                                                            case (Hn =:= "invariant") of
                                                                                                                                                                 AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
                                                                                                                                                                 _ ->
-                                                                                                                                                                    case (Hn =:= "def-") of
+                                                                                                                                                                    case (Hn =:= "def") of
                                                                                                                                                                         AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
                                                                                                                                                                         _ ->
-                                                                                                                                                                            case (Hn =:= "defun-local") of
+                                                                                                                                                                            case (Hn =:= "defun") of
                                                                                                                                                                                 AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
                                                                                                                                                                                 _ ->
-                                                                                                                                                                                    case xaf_is_user_mac_p(Hn, Bound) of
+                                                                                                                                                                                    case (Hn =:= "def-") of
                                                                                                                                                                                         AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
                                                                                                                                                                                         _ ->
-                                                                                                                                                                                            xaf_is_t1_active_head_p(Hn, Bound)
+                                                                                                                                                                                            case (Hn =:= "defun-local") of
+                                                                                                                                                                                                AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                    case xaf_is_user_mac_p(Hn, Bound) of
+                                                                                                                                                                                                        AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                            xaf_is_t1_active_head_p(Hn, Bound)
+                                                                                                                                                                                                    end
+                                                                                                                                                                                            end
                                                                                                                                                                                     end
                                                                                                                                                                             end
                                                                                                                                                                     end
@@ -11177,6 +11192,10 @@ xaf_run_wave_t7_self_tests() ->
         ), xaf_st_unchanged(
             "w8-fmt2-generic-type-alias-mod-local-no-fold",
             "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n",
+            AllFold
+        ), xaf_st_unchanged(
+            "ffi-extern-c-export-c-cap-preserve",
+            "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n(def my-norm ((x f64) (y f64)) -> f64 !ffi\n  (c-hypot x y))\n(def pure-add ((a i64) (b i64)) -> i64\n  (+ a b))\n(export-c \"exact_add\" pure-add ((a i64) (b i64)) -> i64)\n",
             AllFold
         )]
     ).

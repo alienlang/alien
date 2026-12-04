@@ -2682,6 +2682,22 @@ pub fn xaire_tc_slot_info(name: String) -> XaaeAnyList {
         vec![65536, None]
     } else if (name == "efw") {
         vec![66560, None]
+    } else if (name == "ffi-saved-hp") {
+        vec![70016, None]
+    } else if (name == "ffi-saved-hl") {
+        vec![70024, None]
+    } else if (name == "ffi-host-gs") {
+        vec![70032, None]
+    } else if (name == "ffi-depth") {
+        vec![70040, None]
+    } else if (name == "ffi-last-err") {
+        vec![70048, None]
+    } else if (name == "ffi-saved-fp") {
+        vec![70056, None]
+    } else if (name == "ffi-cleanup-top") {
+        vec![70064, None]
+    } else if (name == "ffi-tramp-prev") {
+        vec![70072, None]
     } else {
         None
     }
@@ -3012,7 +3028,7 @@ pub fn xaire_tc_init() -> XaaeMemMap {
     let tc_6 = map_put(tc_5, 200, 0);
     let tc_7 = map_put(tc_6, 208, 0);
     let tc_8 = map_put(tc_7, 216, 0);
-    let tc_9 = map_put(tc_8, 496, 511);
+    let tc_9 = map_put(tc_8, 496, 1023);
     let tc_10 = map_put(tc_9, 65496, 0);
     let tc_11 = map_put(tc_10, -1, 268500992);
     let tc_12 = map_put(tc_11, -2, 536870912);
@@ -3865,14 +3881,20 @@ pub fn xaire_op_takes_sym0_p(op: String) -> bool {
             (
                 (op == "call.rt") ||
                 (
-                    (op == "tailcall") ||
+                    (op == "call.ext") ||
                     (
-                        (op == "tailcall.u") ||
+                        (op == "call.ext.raw") ||
                         (
-                            (op == "tailcall.rt") ||
+                            (op == "tailcall") ||
                             (
-                                (op == "h.clo.new") ||
-                                ((op == "l.cpu.has") || ((op == "l.sys") || ((op == "l.sym.addr") || (op == "trap"))))
+                                (op == "tailcall.u") ||
+                                (
+                                    (op == "tailcall.rt") ||
+                                    (
+                                        (op == "h.clo.new") ||
+                                        ((op == "l.cpu.has") || ((op == "l.sys") || ((op == "l.sym.addr") || (op == "trap"))))
+                                    )
+                                )
                             )
                         )
                     )
@@ -12014,6 +12036,16 @@ fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             } else {
                 xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
             }
+        }
+    } else if __xar_case_k == sym("call.ext") || __xar_case_k == sym("call.ext.raw") {
+        if ((xaire_list_len(args) < 2) ||
+            (!(al_eq(head(nth(0, args)), sym("imm-sym")))) ||
+            (!(al_eq(head(nth(1, args)), sym("imm-i")))) ||
+            (nth(1, nth(1, args)) < 0)) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects (sym C_NAME) (i nfixed) metadata operands")])
+        } else {
+            let cname = nth(1, nth(0, args));
+            (None, vec![sym("trap"), "cap", concat(op, " not supported in alien-air-eval interpreter: ", cname)])
         }
     } else if __xar_case_k == sym("call.rt") {
         if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {

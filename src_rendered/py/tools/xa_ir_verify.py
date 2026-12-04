@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 390 fns, 0 structs | 49 effectful]
+# [Alien pure view (python) | 391 fns, 0 structs | 49 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4221,6 +4221,31 @@ def xav_air_parse_dsts(dspec):
             else:
                 return (True, [cons(nm, xav_air_type_str(nth(1, dspec)))], None)
 
+# Validate the 2 leading metadata operands `(sym C_NAME) (i nfixed)` for `call.ext` and `call.ext.raw`.
+def xav_air_check_call_ext_args(op, args):
+    if (not (al_equal(op, "call.ext") or al_equal(op, "call.ext.raw"))):
+        return None
+    elif (xav_list_len(args) < 2):
+        return (op + " requires at least 2 metadata operands: (sym C_NAME) (i nfixed)")
+    else:
+        a0 = nth(0, args)
+        a1 = nth(1, args)
+        if (not (pairp(a0) and
+            al_equal(xav_air_id(head(a0)), "sym") and
+            pairp(tail(a0)) and
+            (tail(tail(a0)) is None) and
+            (symbolp(nth(1, a0)) or stringp(nth(1, a0))))):
+            return (op + " operand 0 must be (sym C_NAME)")
+        elif (not (pairp(a1) and
+            al_equal(xav_air_id(head(a1)), "i") and
+            pairp(tail(a1)) and
+            (tail(tail(a1)) is None) and
+            numberp(nth(1, a1)) and
+            (nth(1, a1) >= 0))):
+            return (op + " operand 1 must be non-negative (i nfixed)")
+        else:
+            return None
+
 # Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err)
 def xav_air_parse_inst(form):
     if ((not pairp(form)) or (xav_list_len(form) < 1)):
@@ -4250,7 +4275,11 @@ def xav_air_parse_inst(form):
                             if (ok_s is None):
                                 return (None, None, err_s)
                             else:
-                                return (True, [dsts, op, args, xav_append_fast(cls0, tcls)], None)
+                                ce_err = xav_air_check_call_ext_args(op, args)
+                                if (not (ce_err is None)):
+                                    return (None, None, ce_err)
+                                else:
+                                    return (True, [dsts, op, args, xav_append_fast(cls0, tcls)], None)
         elif (hd is None):
             return (None, None, "missing op in AIR instruction")
         else:
@@ -4258,7 +4287,11 @@ def xav_air_parse_inst(form):
             if (ok_s is None):
                 return (None, None, err_s)
             else:
-                return (True, [None, hd, args, cls], None)
+                ce_err = xav_air_check_call_ext_args(hd, args)
+                if (not (ce_err is None)):
+                    return (None, None, ce_err)
+                else:
+                    return (True, [None, hd, args, cls], None)
 
 # Parse block-ref in br/switch: bare sym or (bname arg...) -> (values ok-p (cons bname args) err)
 def xav_air_parse_blk_ref(x):
@@ -4792,8 +4825,10 @@ def xav_air_inst_is_safepoint_p(ins: list[Any], fn_eff_map: XaiStrSet) -> bool:
                 return True
         else:
             return True
-    elif (al_equal(op, "call.clo") or al_equal(op, "h.mv.call")):
+    elif (al_equal(op, "call.clo") or al_equal(op, "h.mv.call") or al_equal(op, "call.ext")):
         return True
+    elif al_equal(op, "call.ext.raw"):
+        return None
     elif al_equal(op, "call.rt"):
         return al_bool((not (al_truthy(xav_air_clauses_has_attr_p(cls, "nogc")) and
             (not al_truthy(xav_air_clauses_has_attr_p(cls, "safepoint"))))))
@@ -4821,13 +4856,19 @@ def xav_air_inst_is_safepoint_p(ins: list[Any], fn_eff_map: XaiStrSet) -> bool:
     else:
         return None
 
-# Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `h.mv.call`) subject to Rule P1 call-argument checks.
+# Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `call.ext`, `call.ext.raw`, `h.mv.call`) subject to Rule P1 call-argument checks.
 def xav_air_is_any_call_p(op: str) -> bool:
     return (
         al_equal(op, "call") or
         (
             al_equal(op, "call.u") or
-            (al_equal(op, "call.clo") or (al_equal(op, "call.rt") or al_equal(op, "h.mv.call")))
+            (
+                al_equal(op, "call.clo") or
+                (
+                    al_equal(op, "call.rt") or
+                    (al_equal(op, "call.ext") or (al_equal(op, "call.ext.raw") or al_equal(op, "h.mv.call")))
+                )
+            )
         )
     )
 

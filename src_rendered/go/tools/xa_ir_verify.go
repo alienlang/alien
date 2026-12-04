@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 390 fns, 0 structs | 49 effectful]
+// [Alien pure view (go) | 391 fns, 0 structs | 49 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -5145,6 +5145,34 @@ func xavAirParseDsts(dspec any) any {
 	}
 }
 
+// Validate the 2 leading metadata operands `(sym C_NAME) (i nfixed)` for `call.ext` and `call.ext.raw`.
+func xavAirCheckCallExtArgs(op any, args any) any {
+	if (!(alEqual(op, "call.ext") || alEqual(op, "call.ext.raw"))) {
+		return nil
+	} else if (xavListLen(args) < 2) {
+		return alCat(op, " requires at least 2 metadata operands: (sym C_NAME) (i nfixed)")
+	} else {
+		a0 := nth(0, args)
+		a1 := nth(1, args)
+		if (!(pairp(a0) &&
+			alEqual(xavAirId(alHead(a0)), "sym") &&
+			pairp(alTail(a0)) &&
+			(alTail(alTail(a0)) == nil) &&
+			(symbolp(nth(1, a0)) || stringp(nth(1, a0))))) {
+			return alCat(op, " operand 0 must be (sym C_NAME)")
+		} else if (!(pairp(a1) &&
+			alEqual(xavAirId(alHead(a1)), "i") &&
+			pairp(alTail(a1)) &&
+			(alTail(alTail(a1)) == nil) &&
+			numberp(nth(1, a1)) &&
+			(nth(1, a1) >= 0))) {
+			return alCat(op, " operand 1 must be non-negative (i nfixed)")
+		} else {
+			return nil
+		}
+	}
+}
+
 // Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err)
 func xavAirParseInst(form any) (any, any, any) {
 	if ((!pairp(form)) || (xavListLen(form) < 1)) {
@@ -5174,7 +5202,12 @@ func xavAirParseInst(form any) (any, any, any) {
 							if (okS == nil) {
 								return nil, nil, errS
 							} else {
-								return true, []any{dsts, op, args, xavAppendFast(cls0, tcls)}, nil
+								ceErr := xavAirCheckCallExtArgs(op, args)
+								if (!(ceErr == nil)) {
+									return nil, nil, ceErr
+								} else {
+									return true, []any{dsts, op, args, xavAppendFast(cls0, tcls)}, nil
+								}
 							}
 						}
 					}
@@ -5187,7 +5220,12 @@ func xavAirParseInst(form any) (any, any, any) {
 			if (okS == nil) {
 				return nil, nil, errS
 			} else {
-				return true, []any{nil, hd, args, cls}, nil
+				ceErr := xavAirCheckCallExtArgs(hd, args)
+				if (!(ceErr == nil)) {
+					return nil, nil, ceErr
+				} else {
+					return true, []any{nil, hd, args, cls}, nil
+				}
 			}
 		}
 	}
@@ -5889,8 +5927,10 @@ func xavAirInstIsSafepointP(ins []any, fnEffMap XaiStrSet) bool {
 		} else {
 			return true
 		}
-	} else if (alEqual(op, "call.clo") || alEqual(op, "h.mv.call")) {
+	} else if (alEqual(op, "call.clo") || alEqual(op, "h.mv.call") || alEqual(op, "call.ext")) {
 		return true
+	} else if alEqual(op, "call.ext.raw") {
+		return nil
 	} else if alEqual(op, "call.rt") {
 		return (!(alTruthy(xavAirClausesHasAttrP(cls, "nogc")) &&
 			(!(alTruthy(xavAirClausesHasAttrP(cls, "safepoint"))))))
@@ -5920,12 +5960,14 @@ func xavAirInstIsSafepointP(ins []any, fnEffMap XaiStrSet) bool {
 	}
 }
 
-// Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `h.mv.call`) subject to Rule P1 call-argument checks.
+// Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `call.ext`, `call.ext.raw`, `h.mv.call`) subject to Rule P1 call-argument checks.
 func xavAirIsAnyCallP(op string) bool {
 	return (alEqual(op, "call") ||
 		alEqual(op, "call.u") ||
 		alEqual(op, "call.clo") ||
 		alEqual(op, "call.rt") ||
+		alEqual(op, "call.ext") ||
+		alEqual(op, "call.ext.raw") ||
 		alEqual(op, "h.mv.call"))
 }
 

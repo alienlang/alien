@@ -337,7 +337,7 @@
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw")
       (equal low "fs") (equal low "net") (equal low "exec")
       (equal low "actors") (equal low "jit") (equal low "try")
-      (equal low "dyn")))
+      (equal low "dyn") (equal low "ffi")))
 
 ;; Recognize an effect variable (!e): '!' followed by a non-builtin-cap, non-pure, non-unique-base name.
 (def xan-eff-var-p (x)
@@ -497,7 +497,7 @@
     (cond t) (case t) (match t) (lambda t) (->> t)
     (def t) (defun t) (def- t) (defun-local t) (struct t) (defstruct t) (data t)
     (law t) (bidi-law t) (verify-theorem t)
-    (module t) (import t) (export t)
+    (module t) (import t) (export t) (extern-c t) (export-c t)
     (requires t) (ensures t) (decreases t)
     (else nil)))
 
@@ -555,7 +555,11 @@
           (equal s "f64-vec-mul") (equal s "f64-vec-scale") (equal s "f64-vec-axpy")
           (equal s "f64-vec-dot") (equal s "f64-vec-sum")
           (equal s "f32-vec-dot")
-          (equal s "f32-vec-sum")))))
+          (equal s "f32-vec-sum")
+          (equal s "ffi-ptr-add") (equal s "ffi-read-bytes") (equal s "ffi-write-bytes")
+          (equal s "ffi-read-str") (equal s "ffi-read-cstr")
+          (equal s "ffi-read-i64") (equal s "ffi-write-i64")
+          (equal s "ffi-read-f64") (equal s "ffi-write-f64")))))
 
 ;; Allowlist of pure built-in functions permitted during the static purity audit.
 (def xan-pure-builtin-p (op)
@@ -2098,7 +2102,7 @@
         ((and (pairp f) (xan-proper-list-p f) (symbolp (car f)))
          (let ((hd (car f)))
            (cond
-             ((or (eq hd 'struct) (eq hd 'defstruct) (eq hd 'data) (eq hd 'type) (eq hd 'export))
+             ((or (eq hd 'struct) (eq hd 'defstruct) (eq hd 'data) (eq hd 'type) (eq hd 'export) (eq hd 'extern-c) (eq hd 'export-c))
               (xan-thread-expand-top-loop (cdr forms) n used (cons f acc)))
              ((and (xan-def-head-p hd)
                    (pairp (cdr f)) (pairp (cddr f)) (xan-proper-list-p (nth 2 f)))
@@ -3663,8 +3667,13 @@
                    (let ((nf (list (car f) (cadr f) (nth 2 f) nlhs nrhs)))
                      (xan-collect-decls (cdr forms) tmap norm-amap smap snames dmap vmap defuns fnmap
                        (cons nf laws) effects allowed used))))))
-            ((eq hd 'export)
+            ((or (eq hd 'export) (eq hd 'export-c))
              (xan-collect-decls (cdr forms) tmap norm-amap smap snames dmap vmap defuns fnmap laws effects allowed used))
+            ((eq hd 'extern-c)
+             (let ((eff1 (if (and (pairp (cdr f)) (symbolp (cadr f)))
+                           (put effects (cadr f) "!ffi")
+                           effects)))
+               (xan-collect-decls (cdr forms) tmap norm-amap smap snames dmap vmap defuns fnmap laws eff1 allowed used)))
             (t
              (cons nil (cat "Unsupported top-level form (" (str hd) ") in verified program")))))))))
 

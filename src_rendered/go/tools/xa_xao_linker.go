@@ -2302,11 +2302,11 @@ func xalValidateBtblBin(bin string, pos int64, n int64, clen int64) bool {
 	}
 }
 
-// Accept only CAP_CHECKED masks built from defined capability bits (0..8 = 511) plus optional verified
+// Accept only CAP_CHECKED masks built from defined capability bits (0..9 = 1023) plus optional verified
 // effect-poly closure bit 16, which is meaningless without a non-zero capability mask. BigInt-safe range
 // guards run first so a forged 64-bit word can never reach `fxand`.
 func xalCchkMaskValidP(v any) bool {
-	return ((v >= 0) && (v <= 131071) && ((v & 66047) == v) && (((v & 65536) == 0) || ((v & 511) > 0)))
+	return ((v >= 0) && (v <= 131071) && ((v & 66559) == v) && (((v & 65536) == 0) || ((v & 1023) > 0)))
 }
 
 // Walk a packed CAP_CHECKED section ([u32 slen, name, u64 cmask]*) rejecting bad framing, a non-zero mask
@@ -3605,7 +3605,7 @@ func xalScanLispAtom(s string, i int64, n int64, hasUp bool) (any, any) {
 	}
 }
 
-// Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn) to its bitmask.
+// Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn, ffi) to its bitmask.
 func xalCapNameMask(c string) int64 {
 	if alEqual(c, "io") {
 		return 1
@@ -3627,6 +3627,8 @@ func xalCapNameMask(c string) int64 {
 		return 128
 	} else if alEqual(c, "dyn") {
 		return 256
+	} else if alEqual(c, "ffi") {
+		return 512
 	} else {
 		return 0
 	}
@@ -4381,7 +4383,9 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 					alEqual(tok, "defstruct") ||
 					alEqual(tok, "data") ||
 					alEqual(tok, "type") ||
-					alEqual(tok, "defmacro")) {
+					alEqual(tok, "defmacro") ||
+					alEqual(tok, "extern-c") ||
+					alEqual(tok, "export-c")) {
 					return xalScanLoop(
 						s,
 						e,
@@ -4794,7 +4798,7 @@ func xalPackImportsLoop(keys XalStrList, selfMods XalStrSet, acc XalStrList) str
 // 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 // Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 func xalSigScannerVer() string {
-	return "xsg8-scan-v3"
+	return "xsg8-scan-v4"
 }
 
 // Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
@@ -9136,9 +9140,9 @@ func xalSigFileNameFor(target any) string {
 }
 
 // Single source of truth for the .xao2 cache format version; bump whenever cached object metadata changes
-// meaning (CAP_CHECKED bit 16 did), so every pre-existing cached object and plan misses instead of being reused.
+// meaning (CAP_CHECKED bit 9 !ffi and bit 16 did), so every pre-existing cached object and plan misses instead of being reused.
 func xalCacheFormatVer() string {
-	return "private-xao-v8"
+	return "private-xao-v9"
 }
 
 // Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy).
@@ -10186,7 +10190,9 @@ func xalIfaceHeadKwP(tok string) bool {
 		alEqual(tok, "struct") ||
 		alEqual(tok, "defstruct") ||
 		alEqual(tok, "data") ||
-		alEqual(tok, "type"))
+		alEqual(tok, "type") ||
+		alEqual(tok, "extern-c") ||
+		alEqual(tok, "export-c"))
 }
 
 // Conservatively scan source text to test whether xa-xao-iface could emit any non-empty triggers, metas, or sigs.
@@ -10561,7 +10567,9 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 					alEqual(tok, "data") ||
 					alEqual(tok, "type") ||
 					alEqual(tok, "export") ||
-					alEqual(tok, "import")) {
+					alEqual(tok, "import") ||
+					alEqual(tok, "extern-c") ||
+					alEqual(tok, "export-c")) {
 					return xalIfaceHdrLoop(s, e, n, depth, bdepth, 2, true, xalXifPushTok(xalXifPushTok(acc, "("), tok))
 				} else if alEqual(tok, "module") {
 					if (bdepth > 0) {
@@ -14834,11 +14842,44 @@ func xalRunSelfTestSigs() any {
 								1,
 								"9999999999999999999999999999999999999999999999999999999999999999",
 							)
+							sumFfi1 := xalScanSummary(
+								"(def f1 (p) !ffi (ffi-ptr-add p 8))\n",
+								36,
+								1,
+								"c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+							)
+							sumFfi2 := xalScanSummary(
+								"(def f2 (p) (!ffi !ffi) (ffi-read-i64 p 0))\n",
+								44,
+								1,
+								"c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+							)
+							sumFfi3 := xalScanSummary(
+								"(def f3 (p) (!io !ffi) (ffi-write-i64 p 0 1))\n",
+								46,
+								1,
+								"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+							)
+							sumExt1 := xalScanSummary(
+								"(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n",
+								52,
+								1,
+								"c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4",
+							)
+							sumExt2 := xalScanSummary(
+								"(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> i64)\n",
+								52,
+								1,
+								"c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5",
+							)
 							cpmC0 := xalUnpackU64Map(alAt(sumC0, 9))
 							cpmC1 := xalUnpackU64Map(alAt(sumC1, 9))
 							cpmC2 := xalUnpackU64Map(alAt(sumC2, 9))
 							cpmC3 := xalUnpackU64Map(alAt(sumC3, 9))
 							cpmCm := xalUnpackU64Map(alAt(sumCm, 9))
+							cpmF1 := xalUnpackU64Map(alAt(sumFfi1, 9))
+							cpmF2 := xalUnpackU64Map(alAt(sumFfi2, 9))
+							cpmF3 := xalUnpackU64Map(alAt(sumFfi3, 9))
 							ccache0 := alPut(map[any]any{}, "c.aln", sumC1)
 							cblob := xalEncSigEntries([]any{"c.aln"}, ccache0, []any{bytesU32(1), "XSG8"})
 							ccache1 := xalDecSigEntries(cblob, 8, alLen(cblob), 1, map[any]any{})
@@ -14885,8 +14926,20 @@ func xalRunSelfTestSigs() any {
 								(!(alEqual(alGet(cpmC3, "cnil"), 129))) ||
 								(!(alEqual(alGet(cpmCm, "cm/cpub"), 16))) ||
 								alHas(cpmCm, "cm/chid") ||
-								(!(alEqual(alAt(alGet(ccache1, "c.aln"), 9), alAt(sumC1, 9))))) {
-								return "Self-test failed: effect cap cmask scan, hash invalidation, or XSG8 cap round-trip"
+								(!(alEqual(alAt(alGet(ccache1, "c.aln"), 9), alAt(sumC1, 9)))) ||
+								(!(alEqual(alGet(cpmF1, "f1"), 512))) ||
+								(!(alEqual(alGet(cpmF2, "f2"), 512))) ||
+								(!(alEqual(alGet(cpmF3, "f3"), 513))) ||
+								alEqual(alAt(sumExt1, 7), alAt(sumExt2, 7)) ||
+								(!alTruthy(xalCchkMaskValidP(512))) ||
+								(!alTruthy(xalCchkMaskValidP(1023))) ||
+								alTruthy(xalCchkMaskValidP(1024)) ||
+								(!alTruthy(xalCchkMaskValidP(66048))) ||
+								(!alTruthy(xalCchkMaskValidP(66559))) ||
+								alTruthy(xalCchkMaskValidP(66560)) ||
+								(!(alTruthy(xalUnitMayHaveIfaceP("(extern-c c-h \"hypot\" ((x f64)) -> f64)\n")))) ||
+								(!(alTruthy(xalUnitMayHaveIfaceP("(export-c \"my_fn\" my-fn ((x i64)) -> i64)\n"))))) {
+								return "Self-test failed: effect cap cmask scan, !ffi bit 9, hash invalidation, or XSG8 cap round-trip"
 							} else {
 								return nil
 							}
@@ -15124,7 +15177,7 @@ func xalRunSelfTestW8Fixes() any {
 	cchkOk := alPut(map[any]any{}, "noisy", 65537)
 	cchkHi := alPut(map[any]any{}, "noisy", 131073)
 	cchkHiClo := alPut(map[any]any{}, "noisy", 196609)
-	cchkMid := alPut(map[any]any{}, "noisy", 513)
+	cchkMid := alPut(map[any]any{}, "noisy", 1025)
 	cchkBare := alPut(map[any]any{}, "noisy", 65536)
 	cchkNeg := alPut(map[any]any{}, "noisy", -1)
 	cexpIo := alPut(map[any]any{}, "noisy", alCons(1, 1))
