@@ -1,0 +1,141 @@
+;; regress: modes=o1,o2,noa64
+;; End-to-end live verification of build/alien staging, private 0700 --run isolation, --assemble alias check,
+;; RLIMIT_FSIZE partial bundle cleanup, O(n) escaped-string import prescan, and alien-fuzz fail-closed cleanup.
+
+;; Check whether any entry in xs starts with pfx.
+(def r12-any-prefix-p (xs pfx)
+  (cond
+    ((null xs) nil)
+    ((and (fx>= (len (car xs)) (len pfx)) (string-eq-at (car xs) 0 pfx)) t)
+    (t (r12-any-prefix-p (cdr xs) pfx))))
+
+;; Strip trailing LF/CR bytes from a string.
+(def r12-rstrip (s)
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (at s (fx- n 1)) 10) (fx= (at s (fx- n 1)) 13)))
+      (r12-rstrip (sub s 0 (fx- n 1)))
+      s)))
+
+;; Build a string containing 2^k repetitions of unit.
+(def r12-rep2 (u k)
+  (if (fx<= k 0) u (r12-rep2 (cat u u) (fx- k 1))))
+
+;; Locate a sibling tool binary under build/ from CWD or parent directory.
+(def r12-find-tool (name) !fs-ro
+  (let ((p1 (cat "build/" name))
+        (p2 (cat "../build/" name)))
+    (cond
+      ((not (null (sys-stat p1))) p1)
+      ((not (null (sys-stat p2))) p2)
+      (t p1))))
+
+;; Run all live CLI & fuzzer hardening checks inside a private temp directory.
+(def main () (!io !fs-ro !fs-rw !exec !try)
+  (let* ((alien (r12-find-tool "alien"))
+         (afuzz (r12-find-tool "alien-fuzz"))
+         (mk (sys-exec (list "mktemp" "-d" "--" "/tmp/neon_r12_cli.XXXXXX") ""))
+         (work (r12-rstrip (nth 1 mk)))
+         (s1 (cat work "/s1.aln"))
+         (s2 (cat work "/s2.aln"))
+         (sbad (cat work "/sbad.aln"))
+         (srun (cat work "/srun.aln"))
+         (m1 (cat work "/mhelper.aln"))
+         (mapp (cat work "/mapp.aln"))
+         (mbig (cat work "/mbig.aln"))
+         (mbig-app (cat work "/mbig_app.aln"))
+         (out1 (cat work "/out1"))
+         (tmpout (cat "/tmp/neon_r12_tmpbin_" (str (sys-time-ns))))
+         (wwdir (cat work "/ww"))
+         (wwout (cat wwdir "/wwout"))
+         (ftmp (cat work "/ftmp"))
+         (fztmp (cat work "/fztmp"))
+         (asmdir (cat work "/asm"))
+         (asmall (cat asmdir "/xa_compiler_all.aln")))
+    (write-file s1 "(def main () \"bar | inside | string\\n\")\n")
+    (write-file s2 "(def main () 20261204)\n")
+    (write-file sbad "(def main () (+ 1\n")
+    (write-file srun
+      "(def main () !fs-ro (let* ((e (sys-readlink \"/proc/self/exe\")) (p (string-find e \"/out_bin\" 0)) (d (if (fx> p 0) (sub e 0 p) \"\")) (st (if (fx> (len d) 0) (sys-lstat d) nil))) (and (not (null st)) (fx= (fxand (nth 2 st) 4095) 448))))\n")
+    (write-file m1 "(module mhelper (export val) (def val () 77))\n")
+    (write-file mapp (cat "(def pad () \"" (r12-rep2 "\\n" 14) "\")\n(import mhelper)\n(def main () (mhelper/val))\n"))
+    (write-file mbig (cat "(module mbig (export v) (def v () \"" (r12-rep2 "x" 12) "\"))\n"))
+    (write-file mbig-app "(import mbig)\n(def main () (len (mbig/v)))\n")
+    (sys-mkdir wwdir)
+    (sys-mkdir ftmp)
+    (sys-mkdir fztmp)
+    (sys-mkdir asmdir)
+    (sys-exec (list "chmod" "0777" "--" wwdir) "")
+    (sys-exec (list "/bin/sh" "-c"
+                    "sd=src; [ -f \"$sd/xa_ir_asm.aln\" ] || sd=../src; for f in \"$sd\"/xa_*.aln; do b=${f##*/}; [ \"$b\" = xa_compiler_all.aln ] && continue; cp -- \"$f\" \"$1/$b\"; done"
+                    "_" asmdir)
+              "")
+    (write-file asmall "; stale pre-existing dummy\n")
+    (let* (;; 1. Compile to private dir + sticky /tmp
+           (c1 (sys-exec (list alien "-O1" "--file" s1 "--bin" out1) ""))
+           (r1 (if (fx= (car c1) 0) (sys-exec (list out1 "--call" "main") "") (list 1 "" "")))
+           (ct (sys-exec (list alien "-O1" "--file" s1 "--bin" tmpout) ""))
+           (rt (if (fx= (car ct) 0) (sys-exec (list tmpout "--call" "main") "") (list 1 "" "")))
+           (st-t (sys-lstat tmpout))
+           ;; 2. Atomic overwrite of existing out1
+           (c2 (sys-exec (list alien "-O1" "--file" s2 "--bin" out1) ""))
+           (r2 (if (fx= (car c2) 0) (sys-exec (list out1 "--call" "main") "") (list 1 "" "")))
+           ;; 3. Syntax error must leave existing out1 intact and leak zero .alien-build.* files
+           (cb (sys-exec (list alien "-O1" "--file" sbad "--bin" out1) ""))
+           (r2b (sys-exec (list out1 "--call" "main") ""))
+           ;; 4. Fake non-writing compiler (/bin/true) must fail closed and leave out1 intact
+           (cf (sys-exec (list alien "-O1" "--compiler" "/bin/true" "--file" s2 "--bin" out1) ""))
+           (r2c (sys-exec (list out1 "--call" "main") ""))
+           (leaks1 (r12-any-prefix-p (sys-readdir work) ".alien-build."))
+           ;; 5. Output aliasing input must be rejected cleanly
+           (ca (sys-exec (list alien "-O1" "--file" s2 "--bin" s2) ""))
+           ;; 6. Non-sticky 0777 directory must fall back cleanly to mktemp -d with zero leaks
+           (cw (sys-exec (list alien "-O1" "--file" s2 "--bin" wwout) ""))
+           (rw (if (fx= (car cw) 0) (sys-exec (list wwout "--call" "main") "") (list 1 "" "")))
+           (leaks-ww (r12-any-prefix-p (sys-readdir wwdir) ".alien-build."))
+           ;; 7. Unpublished --run without --bin must run inside a private 0700 directory (Finding #2)
+           (cr (sys-exec (list alien "--file" srun "--run" "main") ""))
+           ;; 8. Multi-file import bundle with 16k \n escapes compiles & runs cleanly (Finding #3)
+           (cm (sys-exec (list alien "--file" mapp "--run" "main") ""))
+           ;; 9. RLIMIT_FSIZE partial bundle write leaves zero leaked files/dirs (Finding #4)
+           (cfsize (sys-exec
+                     (list "/bin/sh" "-c" "trap '' XFSZ; ulimit -f 1; TMPDIR=\"$1\" \"$2\" --file \"$3\" --bin \"$4\""
+                           "_" ftmp alien mbig-app (cat work "/fsize_out"))
+                     ""))
+           (fsize-clean (null (sys-readdir ftmp)))
+           ;; 10. alien-fuzz --lean /bin/true fails cleanly (no raw LispError) with zero workspace leak (Finding #6)
+           (cfz (sys-exec
+                  (list "/bin/sh" "-c"
+                        "TMPDIR=\"$1\" \"$2\" --count 2 --lean-oracle --no-ir-verify --jit-batch 0 --jobs 2 --lean /bin/true --lean-bin /bin/true"
+                        "_" fztmp afuzz)
+                  ""))
+           (fz-txt (cat (nth 1 cfz) (nth 2 cfz)))
+           (fz-clean (null (sys-readdir fztmp)))
+           ;; 11. --assemble invalidates cached --file stat so --bin cannot overwrite freshly assembled output (Finding #1)
+           (casm (sys-exec (list alien "--assemble" asmdir "--file" asmall "--bin" asmall) ""))
+           (asm-txt (cat (nth 1 casm) (nth 2 casm)))
+           (asm-st (sys-stat asmall))
+           (asm-hdr (read-file asmall))
+           (_u (xa-try (lambda () (sys-unlink tmpout))))
+           (_rm (sys-exec (list "/bin/rm" "-rf" "--" work) "")))
+      (list
+        (and (fx= (car c1) 0) (fx= (car r1) 0))
+        (and (fx= (car ct) 0) (fx= (car rt) 0) (not (null st-t)) (fx= (fxand (nth 2 st-t) 511) 493))
+        (and (fx= (car c2) 0) (fx= (car r2) 0) (equal (r12-rstrip (nth 1 r2)) "20261204"))
+        (and (not (fx= (car cb) 0)) (equal (r12-rstrip (nth 1 r2b)) "20261204"))
+        (and (not (fx= (car cf) 0)) (fx>= (string-find (cat (nth 1 cf) (nth 2 cf)) "compiler produced no output" 0) 0)
+             (equal (r12-rstrip (nth 1 r2c)) "20261204"))
+        (not leaks1)
+        (and (not (fx= (car ca) 0)) (fx>= (string-find (cat (nth 1 ca) (nth 2 ca)) "output aliases" 0) 0))
+        (and (fx= (car cw) 0) (fx= (car rw) 0) (equal (r12-rstrip (nth 1 rw)) "20261204") (not leaks-ww))
+        (and (fx= (car cr) 0) (fx>= (string-find (nth 1 cr) "\nt" 0) 0))
+        (and (fx= (car cm) 0) (fx>= (string-find (nth 1 cm) "77" 0) 0))
+        (and (not (fx= (car cfsize) 0)) fsize-clean)
+        (and (not (fx= (car cfz) 0))
+             (fx>= (string-find fz-txt "FUZZ FAIL" 0) 0)
+             (fx< (string-find fz-txt "LispError" 0) 0)
+             fz-clean)
+        (and (not (fx= (car casm) 0))
+             (fx>= (string-find asm-txt "output aliases" 0) 0)
+             (not (null asm-st))
+             (fx> (nth 0 asm-st) 1000000)
+             (not (fx= (at asm-hdr 0) 127)))))))

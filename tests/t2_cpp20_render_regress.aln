@@ -126,7 +126,15 @@
              "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n"
              "(def dup () -> i64 1)\n"
              "(def dup () -> i64 9)\n"
-             "(def kw-m ((k sym)) -> i64 (match k (:ok 7) (_ 0)))\n"))
+             "(def kw-m ((k sym)) -> i64 (match k (:ok 7) (_ 0)))\n"
+             "(def mv-mixed-if ((c bool)) -> i64 (bind (a) (if c (values 10 20) 30) a))\n"
+             "(def mv-mixed-if-str ((c bool)) -> i64 (bind (a) (if c (values \"hello\" 20) \"yo\") (len a)))\n"
+             "(def mv-mixed-if-het ((c bool)) -> i64 (bind (a) (if c (values (dyn-id \"hello\") 20) \"yo\") (len a)))\n"
+             "(def len-alval-str ((s str)) -> i64 (let ((z (dyn-id s))) (len z)))\n"
+             "(def ret-mv-single () -> i64 (values 77 88))\n"
+             "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n"
+             "(def hide-val (x) x)\n"
+             "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n"))
          (driver
            (cat
              "\n#include <cstdio>\n"
@@ -143,6 +151,12 @@
              "  ok &= (m_top::call_helper(7) == 57 && early_fn(1) == 2 && outer_m_val(make_outerm(m_inner::make_inner(19))) == 19);\n"
              "  ok &= (bind1_mv() == 11);\n"
              "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10);\n"
+             "  ok &= (mv_mixed_if(true) == 10 && mv_mixed_if(false) == 30);\n"
+             "  ok &= (mv_mixed_if_str(true) == 5 && mv_mixed_if_str(false) == 2);\n"
+             "  ok &= (mv_mixed_if_het(true) == 5 && mv_mixed_if_het(false) == 2);\n"
+             "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n"
+             "  ok &= (ret_mv_single() == 77);\n"
+             "  ok &= (!check_tup_not_int());\n"
              "  std::printf(ok ? \"OK\\n\" : \"FAIL\\n\");\n"
              "  return ok ? 0 : 1;\n"
              "}\n"))

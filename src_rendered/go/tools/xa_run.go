@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 184 fns, 0 structs | 81 effectful]
+// [Alien pure view (go) | 199 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=6
 package alien
 
@@ -794,9 +794,9 @@ func xarParseProcStatusLoop(buf any, pos any, n any, uidLine any, capLine any) a
 		end := func() any { if (nl < 0) { return n }; return nl }()
 		llen := alWrap((end - pos))
 		nxt := func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }()
-		if ((uidLine == nil) && (llen >= 4) && alTruthy(xarMatchAtLoop(buf, pos, "Uid:", 0, 4))) {
+		if ((uidLine == nil) && (llen >= 4) && alTruthy(stringEqAt(buf, pos, "Uid:"))) {
 			return xarParseProcStatusLoop(buf, nxt, n, alSub(buf, alWrap((pos + 4)), end), capLine)
-		} else if ((capLine == nil) && (llen >= 7) && alTruthy(xarMatchAtLoop(buf, pos, "CapEff:", 0, 7))) {
+		} else if ((capLine == nil) && (llen >= 7) && alTruthy(stringEqAt(buf, pos, "CapEff:"))) {
 			return xarParseProcStatusLoop(buf, nxt, n, uidLine, alSub(buf, alWrap((pos + 7)), end))
 		} else {
 			return xarParseProcStatusLoop(buf, nxt, n, uidLine, capLine)
@@ -2257,13 +2257,458 @@ func xarPushVisitFrames(imps XarStrList, depth int64, stack []any) []any {
 	}
 }
 
-// Parse an Alien source file purely and extract its inline module names and import list.
+// Test whether the 6 bytes at index i spell 'module' case-insensitively.
+// local
+func xarModuleAtP(s string, i int64, n int64) bool {
+	return ((alWrap((i + 6)) <= n) &&
+		(xarAsciiTolower(alAt(s, i)) == 109) &&
+		(xarAsciiTolower(alAt(s, alWrap((i + 1)))) == 111) &&
+		(xarAsciiTolower(alAt(s, alWrap((i + 2)))) == 100) &&
+		(xarAsciiTolower(alAt(s, alWrap((i + 3)))) == 117) &&
+		(xarAsciiTolower(alAt(s, alWrap((i + 4)))) == 108) &&
+		(xarAsciiTolower(alAt(s, alWrap((i + 5)))) == 101))
+}
+
+// Advance past optional line-0 `#!` shebang matching `try-parse-lisp`.
+// local
+func xarRawSkipShebang(s string, n int64) int64 {
+	if ((n >= 2) && (alAt(s, 0) == 35) && (alAt(s, 1) == 33)) {
+		nl := bytesFindByte(s, 2, 10)
+		if (nl < 0) {
+			return n
+		} else {
+			return alWrap((nl + 1))
+		}
+	} else {
+		return 0
+	}
+}
+
+// Skip ASCII whitespace and `;`-to-newline comments natively.
+// local
+func xarRawSkipWs(s string, i int64, n int64) int64 {
+	p := bytesSkipWs(s, i)
+	if (p >= n) {
+		return n
+	} else if (alAt(s, p) == 59) {
+		nl := bytesFindByte(s, alWrap((p + 1)), 10)
+		if (nl < 0) {
+			return n
+		} else {
+			return xarRawSkipWs(s, alWrap((nl + 1)), n)
+		}
+	} else {
+		return p
+	}
+}
+
+// Advance through a `"..."` or `|...|` literal in O(N) total bytes by retaining the next terminator offset `q` across non-terminator escapes.
+// local
+func xarRawSkipLitLoop(s string, n int64, term int64, q int64, bs int64) int64 {
+	if ((bs < 0) || (bs > q)) {
+		return alWrap((q + 1))
+	} else if (alWrap((bs + 1)) == q) {
+		next := alWrap((bs + 2))
+		if (next >= n) {
+			return -1
+		} else {
+			nq := bytesFindByte(s, next, term)
+			if (nq < 0) {
+				return -1
+			} else {
+				return xarRawSkipLitLoop(s, n, term, nq, bytesFindByte(s, next, 92))
+			}
+		}
+	} else {
+		next := alWrap((bs + 2))
+		if (next >= n) {
+			return -1
+		} else {
+			return xarRawSkipLitLoop(s, n, term, q, bytesFindByte(s, next, 92))
+		}
+	}
+}
+
+// Skip a `"..."` string or `|...|` bar-symbol literal in linear O(N) time using native `bytes-find-byte`, returning -1 if unterminated.
+// local
+func xarRawSkipLit(s string, i int64, n int64, term int64) int64 {
+	if (i >= n) {
+		return -1
+	} else {
+		q := bytesFindByte(s, i, term)
+		if (q < 0) {
+			return -1
+		} else {
+			return xarRawSkipLitLoop(s, n, term, q, bytesFindByte(s, i, 92))
+		}
+	}
+}
+
+// Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, inlining whitespace, comments, and post-atom delimiters.
+// local
+func xarRawSkipBalanced(s string, i int64, n int64, depth int64, dq bool) int64 {
+	p := func() any { if ((i < n) && (alAt(s, i) > 32)) { return i }; return bytesSkipWs(s, i) }()
+	if (p >= n) {
+		return -1
+	} else {
+		c := alAt(s, p)
+		if (c == 41) {
+			if alTruthy(dq) {
+				return -1
+			} else if (depth <= 1) {
+				return alWrap((p + 1))
+			} else {
+				return xarRawSkipBalanced(s, alWrap((p + 1)), n, alWrap((depth - 1)), nil)
+			}
+		} else if (c == 40) {
+			return xarRawSkipBalanced(s, alWrap((p + 1)), n, alWrap((depth + 1)), nil)
+		} else if (c == 59) {
+			nl := bytesFindByte(s, alWrap((p + 1)), 10)
+			if (nl < 0) {
+				return -1
+			} else {
+				return xarRawSkipBalanced(s, alWrap((nl + 1)), n, depth, dq)
+			}
+		} else if ((c == 35) && (alWrap((p + 1)) < n) && (alAt(s, alWrap((p + 1))) == 40)) {
+			return xarRawSkipBalanced(s, alWrap((p + 2)), n, alWrap((depth + 1)), nil)
+		} else if ((c == 34) || (c == 124)) {
+			end := xarRawSkipLit(s, alWrap((p + 1)), n, c)
+			if (end < 0) {
+				return -1
+			} else {
+				return xarRawSkipBalanced(s, end, n, depth, nil)
+			}
+		} else if ((c == 39) || (c == 96)) {
+			return xarRawSkipBalanced(s, alWrap((p + 1)), n, depth, true)
+		} else if (c == 44) {
+			step := func() any { if ((alWrap((p + 1)) < n) && (alAt(s, alWrap((p + 1))) == 64)) { return 2 }; return 1 }()
+			return xarRawSkipBalanced(s, alWrap((p + step)), n, depth, true)
+		} else {
+			end := bytesScanAtom(s, alWrap((p + 1)))
+			if (end >= n) {
+				return -1
+			} else {
+				c1 := alAt(s, end)
+				if (c1 == 32) {
+					return xarRawSkipBalanced(s, alWrap((end + 1)), n, depth, nil)
+				} else if (c1 == 41) {
+					if (depth <= 1) {
+						return alWrap((end + 1))
+					} else {
+						return xarRawSkipBalanced(s, alWrap((end + 1)), n, alWrap((depth - 1)), nil)
+					}
+				} else {
+					return xarRawSkipBalanced(s, end, n, depth, nil)
+				}
+			}
+		}
+	}
+}
+
+// Skip one raw S-expression datum (including leading quote prefixes), returning end offset or -1 on error.
+// local
+func xarRawSkipDatum(s string, i int64, n int64) int64 {
+	p := xarRawSkipWs(s, i, n)
+	if (p >= n) {
+		return -1
+	} else {
+		c := alAt(s, p)
+		if (c == 41) {
+			return -1
+		} else if (c == 40) {
+			return xarRawSkipBalanced(s, alWrap((p + 1)), n, 1, nil)
+		} else if ((c == 35) && (alWrap((p + 1)) < n) && (alAt(s, alWrap((p + 1))) == 40)) {
+			return xarRawSkipBalanced(s, alWrap((p + 2)), n, 1, nil)
+		} else if ((c == 34) || (c == 124)) {
+			return xarRawSkipLit(s, alWrap((p + 1)), n, c)
+		} else if ((c == 39) || (c == 96)) {
+			return xarRawSkipDatum(s, alWrap((p + 1)), n)
+		} else if (c == 44) {
+			step := func() any { if ((alWrap((p + 1)) < n) && (alAt(s, alWrap((p + 1))) == 64)) { return 2 }; return 1 }()
+			return xarRawSkipDatum(s, alWrap((p + step)), n)
+		} else {
+			end := bytesScanAtom(s, p)
+			if (end <= p) {
+				return alWrap((p + 1))
+			} else {
+				return end
+			}
+		}
+	}
+}
+
+// Parse a tiny single-form slice `(import ...)` via `try-parse-lisp` and validate it via `xar-check-import-form`.
+// local
+func xarCheckRawImport(txt string, start int64, end int64, curMod any, seenImps XarStrSet, impsRev XarStrList) (any, any, any) {
+	r := tryParseLisp(alSub(txt, start, end))
+	if (!(alEq(alVecGetOr(r, 0, alSym("err")), alSym("ok")))) {
+		return alSym("fallback"), nil, nil
+	} else {
+		fs := alVecGetOr(r, 1, nil)
+		if (pairp(fs) && (alTail(fs) == nil) && pairp(alHead(fs))) {
+			ir := xarCheckImportForm(alHead(fs), curMod, seenImps, impsRev)
+			if alTruthy(alHead(ir)) {
+				return alSym("ok"), alHead(alTail(ir)), alTail(alTail(ir))
+			} else {
+				return alSym("err"), alTail(ir), nil
+			}
+		} else {
+			return alSym("fallback"), nil, nil
+		}
+	}
+}
+
+// Parse one tiny token slice via `try-parse-lisp` to decode bar-escaped `|...|` symbols with 100% One-Reader fidelity.
+// local
+func xarParseOneSym(s string, start int64, end int64) any {
+	r := tryParseLisp(alSub(s, start, end))
+	if alEq(alVecGetOr(r, 0, alSym("err")), alSym("ok")) {
+		fs := alVecGetOr(r, 1, nil)
+		if (pairp(fs) && (alTail(fs) == nil) && symbolp(alHead(fs))) {
+			return alHead(fs)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Scan direct child forms inside a top-level `(module ...)` body, parsing only `(import ...)` forms and skipping all other forms.
+// local
+func xarFastScanModChildren(txt string, i int64, n int64, curMod any, seenImps XarStrSet, impsRev XarStrList) (any, any, any, any) {
+	p := xarRawSkipWs(txt, i, n)
+	if (p >= n) {
+		return alSym("fallback"), n, seenImps, impsRev
+	} else {
+		c := alAt(txt, p)
+		if (c == 41) {
+			return alSym("ok"), alWrap((p + 1)), seenImps, impsRev
+		} else if (c == 40) {
+			hp := xarRawSkipWs(txt, alWrap((p + 1)), n)
+			if (hp >= n) {
+				return alSym("fallback"), n, seenImps, impsRev
+			} else {
+				hc := alAt(txt, hp)
+				if (hc == 41) {
+					return xarFastScanModChildren(txt, alWrap((hp + 1)), n, curMod, seenImps, impsRev)
+				} else if (hc == 124) {
+					hend := xarRawSkipLit(txt, alWrap((hp + 1)), n, 124)
+					if (hend < 0) {
+						return alSym("fallback"), n, seenImps, impsRev
+					} else {
+						end := xarRawSkipBalanced(txt, hend, n, 1, nil)
+						if (end < 0) {
+							return alSym("fallback"), n, seenImps, impsRev
+						} else if alEq(xarParseOneSym(txt, hp, hend), alSym("import")) {
+							st, a, b := xarCheckRawImport(txt, p, end, curMod, seenImps, impsRev)
+							if alEq(st, alSym("ok")) {
+								return xarFastScanModChildren(txt, end, n, curMod, a, b)
+							} else {
+								return st, a, b, nil
+							}
+						} else {
+							return xarFastScanModChildren(txt, end, n, curMod, seenImps, impsRev)
+						}
+					}
+				} else if ((hc == 40) ||
+					(hc == 34) ||
+					(hc == 39) ||
+					(hc == 96) ||
+					(hc == 44) ||
+					((hc == 35) && (alWrap((hp + 1)) < n) && (alAt(txt, alWrap((hp + 1))) == 40))) {
+					end := xarRawSkipBalanced(txt, hp, n, 1, nil)
+					if (end < 0) {
+						return alSym("fallback"), n, seenImps, impsRev
+					} else {
+						return xarFastScanModChildren(txt, end, n, curMod, seenImps, impsRev)
+					}
+				} else {
+					hend := bytesScanAtom(txt, hp)
+					isImp := alAnd((alWrap((hend - hp)) == 6), func() any { return xarImportAtP(txt, hp, n) })
+					end := xarRawSkipBalanced(txt, hend, n, 1, nil)
+					if (end < 0) {
+						return alSym("fallback"), n, seenImps, impsRev
+					} else if alTruthy(isImp) {
+						st, a, b := xarCheckRawImport(txt, p, end, curMod, seenImps, impsRev)
+						if alEq(st, alSym("ok")) {
+							return xarFastScanModChildren(txt, end, n, curMod, a, b)
+						} else {
+							return st, a, b, nil
+						}
+					} else {
+						return xarFastScanModChildren(txt, end, n, curMod, seenImps, impsRev)
+					}
+				}
+			}
+		} else {
+			end := xarRawSkipDatum(txt, p, n)
+			if (end < 0) {
+				return alSym("fallback"), n, seenImps, impsRev
+			} else if ((alWrap((end - p)) == 1) && (c == 46)) {
+				return alSym("fallback"), n, seenImps, impsRev
+			} else {
+				return xarFastScanModChildren(txt, end, n, curMod, seenImps, impsRev)
+			}
+		}
+	}
+}
+
+// Scan top-level forms in raw source bytes without building a full AST, parsing only `(import ...)` and `(module <name> ...)` headers.
+// local
+func xarFastScanTop(txt string, i int64, n int64, inlines XarStrSet, seenImps XarStrSet, impsRev XarStrList) (any, any, any) {
+	p := xarRawSkipWs(txt, i, n)
+	if (p >= n) {
+		return alSym("ok"), inlines, reverse(impsRev)
+	} else {
+		c := alAt(txt, p)
+		if (c == 41) {
+			return alSym("fallback"), nil, nil
+		} else if (c == 40) {
+			hp := xarRawSkipWs(txt, alWrap((p + 1)), n)
+			if (hp >= n) {
+				return alSym("fallback"), nil, nil
+			} else {
+				hc := alAt(txt, hp)
+				if (hc == 41) {
+					return xarFastScanTop(txt, alWrap((hp + 1)), n, inlines, seenImps, impsRev)
+				} else if (hc == 124) {
+					hend := xarRawSkipLit(txt, alWrap((hp + 1)), n, 124)
+					if (hend < 0) {
+						return alSym("fallback"), nil, nil
+					} else {
+						hsym := xarParseOneSym(txt, hp, hend)
+						if alEq(hsym, alSym("import")) {
+							end := xarRawSkipBalanced(txt, hend, n, 1, nil)
+							if (end < 0) {
+								return alSym("fallback"), nil, nil
+							} else {
+								st, a, b := xarCheckRawImport(txt, p, end, nil, seenImps, impsRev)
+								if alEq(st, alSym("ok")) {
+									return xarFastScanTop(txt, end, n, inlines, a, b)
+								} else {
+									return st, a, nil
+								}
+							}
+						} else if alEq(hsym, alSym("module")) {
+							np := xarRawSkipWs(txt, hend, n)
+							if (np >= n) {
+								return alSym("fallback"), nil, nil
+							} else if (alAt(txt, np) == 41) {
+								return xarFastScanTop(txt, alWrap((np + 1)), n, inlines, seenImps, impsRev)
+							} else {
+								nend := xarRawSkipDatum(txt, np, n)
+								nc := alAt(txt, np)
+								if ((nend < 0) || ((alWrap((nend - np)) == 1) && (nc == 46))) {
+									return alSym("fallback"), nil, nil
+								} else {
+									msym := func() any { if ((nc == 40) || (nc == 34) || (nc == 39) || (nc == 96) || (nc == 44)) { return nil }; return xarParseOneSym(txt, np, nend) }()
+									mname := func() any { if (msym == nil) { return nil }; return alStr(msym) }()
+									in2 := func() any { if (mname == nil) { return inlines }; return alPut(inlines, mname, true) }()
+									st, mend, s2, ir2 := xarFastScanModChildren(txt, nend, n, mname, seenImps, impsRev)
+									if alEq(st, alSym("ok")) {
+										return xarFastScanTop(txt, mend, n, in2, s2, ir2)
+									} else {
+										return st, mend, nil
+									}
+								}
+							}
+						} else {
+							end := xarRawSkipBalanced(txt, hend, n, 1, nil)
+							if (end < 0) {
+								return alSym("fallback"), nil, nil
+							} else {
+								return xarFastScanTop(txt, end, n, inlines, seenImps, impsRev)
+							}
+						}
+					}
+				} else if ((hc == 40) ||
+					(hc == 34) ||
+					(hc == 39) ||
+					(hc == 96) ||
+					(hc == 44) ||
+					((hc == 35) && (alWrap((hp + 1)) < n) && (alAt(txt, alWrap((hp + 1))) == 40))) {
+					end := xarRawSkipBalanced(txt, hp, n, 1, nil)
+					if (end < 0) {
+						return alSym("fallback"), nil, nil
+					} else {
+						return xarFastScanTop(txt, end, n, inlines, seenImps, impsRev)
+					}
+				} else {
+					hend := bytesScanAtom(txt, hp)
+					hlen := alWrap((hend - hp))
+					if ((hlen == 6) && alTruthy(xarImportAtP(txt, hp, n))) {
+						end := xarRawSkipBalanced(txt, hend, n, 1, nil)
+						if (end < 0) {
+							return alSym("fallback"), nil, nil
+						} else {
+							st, a, b := xarCheckRawImport(txt, p, end, nil, seenImps, impsRev)
+							if alEq(st, alSym("ok")) {
+								return xarFastScanTop(txt, end, n, inlines, a, b)
+							} else {
+								return st, a, nil
+							}
+						}
+					} else if ((hlen == 6) && alTruthy(xarModuleAtP(txt, hp, n))) {
+						np := xarRawSkipWs(txt, hend, n)
+						if (np >= n) {
+							return alSym("fallback"), nil, nil
+						} else if (alAt(txt, np) == 41) {
+							return xarFastScanTop(txt, alWrap((np + 1)), n, inlines, seenImps, impsRev)
+						} else {
+							nend := xarRawSkipDatum(txt, np, n)
+							nc := alAt(txt, np)
+							if ((nend < 0) || ((alWrap((nend - np)) == 1) && (nc == 46))) {
+								return alSym("fallback"), nil, nil
+							} else {
+								msym := func() any { if ((nc == 40) || (nc == 34) || (nc == 39) || (nc == 96) || (nc == 44)) { return nil }; return xarParseOneSym(txt, np, nend) }()
+								mname := func() any { if (msym == nil) { return nil }; return alStr(msym) }()
+								in2 := func() any { if (mname == nil) { return inlines }; return alPut(inlines, mname, true) }()
+								st, mend, s2, ir2 := xarFastScanModChildren(txt, nend, n, mname, seenImps, impsRev)
+								if alEq(st, alSym("ok")) {
+									return xarFastScanTop(txt, mend, n, in2, s2, ir2)
+								} else {
+									return st, mend, nil
+								}
+							}
+						}
+					} else {
+						end := xarRawSkipBalanced(txt, hend, n, 1, nil)
+						if (end < 0) {
+							return alSym("fallback"), nil, nil
+						} else {
+							return xarFastScanTop(txt, end, n, inlines, seenImps, impsRev)
+						}
+					}
+				}
+			}
+		} else {
+			end := xarRawSkipDatum(txt, p, n)
+			if ((end < 0) || ((alWrap((end - p)) == 1) && (c == 46))) {
+				return alSym("fallback"), nil, nil
+			} else {
+				return xarFastScanTop(txt, end, n, inlines, seenImps, impsRev)
+			}
+		}
+	}
+}
+
+// Scan an Alien source file purely to extract its inline module names and import list, falling back to full `xar-parse-lisp` on syntax errors.
 func xarScanFileImports(path string, txt string) XarResult {
-	return xarLetOkWith(
-		e(alCons(nil, alCat("parse error in ", path, ": ", e))),
-		forms(xarParseLisp(txt))(),
-		xarScanAstModsImports(forms),
-	)
+	n := alLen(txt)
+	start := xarRawSkipShebang(txt, n)
+	st, a, b := xarFastScanTop(txt, start, n, map[any]any{}, map[any]any{}, nil)
+	if alEq(st, alSym("ok")) {
+		return alCons(true, []any{a, b})
+	} else if alEq(st, alSym("err")) {
+		return alCons(nil, a)
+	} else {
+		return xarLetOkWith(
+			e(alCons(nil, alCat("parse error in ", path, ": ", e))),
+			forms(xarParseLisp(txt))(),
+			xarScanAstModsImports(forms),
+		)
+	}
 }
 
 // Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
@@ -2380,8 +2825,32 @@ func xarKeyAppendMods(mods []XarVecRes, acc XarStrList) XarStrList {
 	}
 }
 
-// Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
-func xarComputeHintKey(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, src string, mods []XarVecRes) string {
+// Push length-framed module name and source byte pieces onto a reversed preimage list for a single `bytes-concat`.
+// local
+func xarKeyPushModsRev(mods []XarVecRes, acc XarStrList) XarStrList {
+	if (mods == nil) {
+		return acc
+	} else {
+		m := alHead(mods)
+		mname := alVecGetOr(m, 0, "")
+		mtxt := alVecGetOr(m, 2, "")
+		return xarKeyPushModsRev(
+			alTail(mods),
+			alCons("\n", alCons(mtxt, alCons(":", alCons(alStr(alLen(mtxt)), alCons(":", alCons(mname, alCons(":", alCons(alStr(alLen(mname)), alCons("mod:", acc))))))))),
+		)
+	}
+}
+
+// Pre-encode the shared `"script:<len>:<src>\n" + mods` SHA-256 preimage suffix in one flat `bytes-concat`.
+// local
+func xarBuildKeyBodyBlob(src string, mods []XarVecRes) string {
+	acc0 := []any{"\n", src, ":", alStr(alLen(src)), "script:"}
+	return bytesConcat(reverse(xarKeyPushModsRev(mods, acc0)))
+}
+
+// Compute an untrusted zero-fork speculative hint key reusing a pre-built script+mods payload blob.
+// local
+func xarComputeHintKeyBlob(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, bodyBlob string) string {
 	fastFp := alCat(rp1, ":", alStr(nth(0, st1)), ":", alStr(nth(1, st1)), ":", alStr(nth(2, st1)), "\n", rp2, ":", alStr(nth(0, st2)), ":", alStr(nth(1, st2)), ":", alStr(nth(2, st2)))
 	tier := func() any { if alTruthy(alMapGetOr(opts, "o2", nil)) { return "O2" }; return "O1" }()
 	tc := func() any {
@@ -2398,7 +2867,7 @@ func xarComputeHintKey(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, s
 	ccK := func() any { if alTruthy(alMapGetOr(opts, "check-contracts", nil)) { return "1" }; return "0" }()
 	fastK := func() any { if alTruthy(alMapGetOr(opts, "fast", nil)) { return "1" }; return "0" }()
 	shakeK := func() any { if alTruthy(alMapGetOr(opts, "shake", nil)) { return "1" }; return "0" }()
-	hdr := []any{
+	parts := []any{
 		"alien-run-hint-v1\n",
 		"tier:",
 		alStr(alLen(tier)),
@@ -2435,18 +2904,19 @@ func xarComputeHintKey(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, s
 		":",
 		fastFp,
 		"\n",
-		"script:",
-		alStr(alLen(src)),
-		":",
-		src,
-		"\n",
+		bodyBlob,
 	}
-	parts := append(hdr, xarKeyAppendMods(mods, nil))
 	return xarSha256Hex(bytesConcat(parts))
 }
 
-// Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
-func xarComputeCacheKey(opts XarOpts, toolFp string, src string, mods []XarVecRes) string {
+// Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
+func xarComputeHintKey(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, src string, mods []XarVecRes) string {
+	return xarComputeHintKeyBlob(opts, rp1, st1, rp2, st2, xarBuildKeyBodyBlob(src, mods))
+}
+
+// Compute the alien-run-v2 SHA-256 hex cache key reusing a pre-built script+mods payload blob.
+// local
+func xarComputeCacheKeyBlob(opts XarOpts, toolFp string, bodyBlob string) string {
 	tier := func() any { if alTruthy(alMapGetOr(opts, "o2", nil)) { return "O2" }; return "O1" }()
 	tc := func() any {
 		if alTruthy(alMapGetOr(opts, "no-typecheck", nil)) {
@@ -2462,7 +2932,7 @@ func xarComputeCacheKey(opts XarOpts, toolFp string, src string, mods []XarVecRe
 	ccK := func() any { if alTruthy(alMapGetOr(opts, "check-contracts", nil)) { return "1" }; return "0" }()
 	fastK := func() any { if alTruthy(alMapGetOr(opts, "fast", nil)) { return "1" }; return "0" }()
 	shakeK := func() any { if alTruthy(alMapGetOr(opts, "shake", nil)) { return "1" }; return "0" }()
-	hdr := []any{
+	parts := []any{
 		"alien-run-v2\n",
 		"tier:",
 		alStr(alLen(tier)),
@@ -2499,14 +2969,14 @@ func xarComputeCacheKey(opts XarOpts, toolFp string, src string, mods []XarVecRe
 		":",
 		toolFp,
 		"\n",
-		"script:",
-		alStr(alLen(src)),
-		":",
-		src,
-		"\n",
+		bodyBlob,
 	}
-	parts := append(hdr, xarKeyAppendMods(mods, nil))
 	return xarSha256Hex(bytesConcat(parts))
+}
+
+// Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+func xarComputeCacheKey(opts XarOpts, toolFp string, src string, mods []XarVecRes) string {
+	return xarComputeCacheKeyBlob(opts, toolFp, xarBuildKeyBodyBlob(src, mods))
 }
 
 // Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer.
@@ -3067,7 +3537,7 @@ func xarReadValidHintKey(canonDir string, hkey string) any {
 
 // Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate.
 // !caps: (!fs-ro !exec !try)
-func xarVerifyFastWarmEntry(canonDir string, stDir0 any, sent string, stSent any, rpComp string, stC1 any, rpCli string, stC2 any, candKey string, opts XarOpts, src string, mods []XarVecRes, uidStr string) XarTagResult {
+func xarVerifyFastWarmEntry(canonDir string, stDir0 any, sent string, stSent any, rpComp string, stC1 any, rpCli string, stC2 any, candKey string, opts XarOpts, bodyBlob string, uidStr string) XarTagResult {
 	entry := xarPathJoin(canonDir, alCat("script-", candKey))
 	sidecar := alCat(entry, ".sha256")
 	stBin := sysLstat(entry)
@@ -3098,7 +3568,7 @@ func xarVerifyFastWarmEntry(canonDir string, stDir0 any, sent string, stSent any
 				return alCons(alSym("miss"), nil)
 			} else {
 				toolFp := alCat(rpComp, ":", alAt(rComp, 3), "\n", rpCli, ":", alAt(rCli, 3))
-				realKey := xarComputeCacheKey(opts, toolFp, src, mods)
+				realKey := xarComputeCacheKeyBlob(opts, toolFp, bodyBlob)
 				if (!(alEqual(realKey, candKey))) {
 					return alCons(alSym("miss"), nil)
 				} else {
@@ -3164,7 +3634,8 @@ func xarTryFastWarmHit(rawDir any, opts XarOpts, compiler string, cli string, sr
 						if ((!alTruthy(xarRegStatP(stC1))) || (!alTruthy(xarRegStatP(stC2)))) {
 							return alCons(alSym("miss"), nil)
 						} else {
-							hkey := xarComputeHintKey(opts, rpComp, stC1, rpCli, stC2, src, mods)
+							bodyBlob := xarBuildKeyBodyBlob(src, mods)
+							hkey := xarComputeHintKeyBlob(opts, rpComp, stC1, rpCli, stC2, bodyBlob)
 							candKey := xarReadValidHintKey(canonDir, hkey)
 							if (candKey == nil) {
 								return alCons(alSym("miss"), nil)
@@ -3180,8 +3651,7 @@ func xarTryFastWarmHit(rawDir any, opts XarOpts, compiler string, cli string, sr
 									stC2,
 									candKey,
 									opts,
-									src,
-									mods,
+									bodyBlob,
 									uidStr,
 								)
 							}

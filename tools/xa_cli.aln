@@ -632,22 +632,40 @@
 (def xac-abs-path-p ((p any)) -> bool
   (and (not (null p)) (fx> (len p) 0) (fx= (at p 0) 47)))
 
+;; Check via a precomputed sys-stat tuple whether a path is a regular file (S_IFREG).
+(def- xac-stat-regular-p ((st any)) -> bool
+  (and (not (null st))
+       (not (nth 3 st))
+       (fx= (fxand (nth 2 st) 61440) 32768)))
+
+;; Check via a precomputed sys-stat tuple whether a path is an executable regular file (S_IFREG + x-bit).
+(def- xac-stat-regular-exec-p ((st any)) -> bool
+  (and (not (null st))
+       (not (nth 3 st))
+       (let ((mode (nth 2 st)))
+         (and (fx= (fxand mode 61440) 32768)
+              (not (fx= (fxand mode 73) 0))))))
+
 ;; Check via a single sys-stat that a path exists, is a regular file (S_IFREG), and has an execute bit.
 (def xac-regular-exec-p ((path str)) -> bool (!fs-ro !try)
-  (let ((st (xac-try-stat path)))
-    (and (not (null st))
-         (not (nth 3 st))
-         (let ((mode (nth 2 st)))
-           (and (fx= (fxand mode 61440) 32768)
-                (not (fx= (fxand mode 73) 0)))))))
+  (xac-stat-regular-exec-p (xac-try-stat path)))
+
+;; Return (path . stat-tuple) for the first absolute, regular, executable path from a candidate list, or nil.
+(def- xac-probe-exec-st ((paths xac-StrList)) -> any (!fs-ro !try)
+  (if (null paths)
+    nil
+    (let ((p (car paths)))
+      (if (xac-abs-path-p p)
+        (let ((st (xac-try-stat p)))
+          (if (xac-stat-regular-exec-p st)
+            (cons p st)
+            (xac-probe-exec-st (cdr paths))))
+        (xac-probe-exec-st (cdr paths))))))
 
 ;; Return the first absolute, regular, executable path from a candidate list.
 (def xac-probe-exec ((paths xac-StrList)) -> any (!fs-ro !try)
-  (cond
-    ((null paths) nil)
-    ((and (xac-abs-path-p (car paths)) (xac-regular-exec-p (car paths)))
-     (car paths))
-    (t (xac-probe-exec (cdr paths)))))
+  (let ((hit (xac-probe-exec-st paths)))
+    (if (null hit) nil (car hit))))
 
 ;; Security: only absolute $PATH entries without "."/".." segments are searched (never `command -v`, which in bash's
 ;; POSIX mode turns an empty or "." entry into "$PWD/./tool"), so a CWD-relative or repo-planted tool is never run.
@@ -801,12 +819,19 @@
 
 ;; The real executable (kernel view, symlinks resolved) is always consulted first;
 ;; argv0 is only a fallback when /proc is unavailable.  Never trust a dir next to a symlink.
-(def xac-find-tool ((argv0 str) (names xac-StrList)) -> any (!fs-ro !exec !try)
+;; Returns (path . stat-tuple-or-nil), or nil if no tool is found.
+(def- xac-find-tool-st ((argv0 str) (names xac-StrList)) -> any (!fs-ro !exec !try)
   (let* ((d (xac-real-self-dir argv0))
-         (hit (xac-probe-exec (xac-join-all d names))))
+         (hit (xac-probe-exec-st (xac-join-all d names))))
     (if (not (null hit))
       hit
-      (xac-which-first names))))
+      (let ((w (xac-which-first names)))
+        (if (null w) nil (cons w nil))))))
+
+;; Resolve a sibling tool next to the running binary or via trusted PATH lookup.
+(def xac-find-tool ((argv0 str) (names xac-StrList)) -> any (!fs-ro !exec !try)
+  (let ((hit (xac-find-tool-st argv0 names)))
+    (if (null hit) nil (car hit))))
 
 ;; Resolve the first candidate tool name available via trusted absolute PATH lookup.
 (def xac-which-first ((names xac-StrList)) -> any (!fs-ro !exec !try)
@@ -817,17 +842,27 @@
         hit
         (xac-which-first (cdr names))))))
 
-;; Create a mode-0700 private temporary directory under $TMPDIR or /tmp.
-(def xac-mktemp-dir ((pfx str)) -> (xac-Result str) !exec
-  (let* ((ex (sys-exec
-               (list "/bin/sh" "-c"
-                     "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf %s \"$d\""
-                     "_" pfx)
-               ""))
+;; Read $TMPDIR without forking via /proc/self/environ, defaulting to /tmp when unset or empty.
+(def- xac-tmp-base () -> str (!fs-ro !exec !try)
+  (let ((td (xac-getenv "TMPDIR")))
+    (if (and (stringp td) (fx> (len td) 0)) td "/tmp")))
+
+;; Create a mode-0700 private temporary directory under $TMPDIR or /tmp using a single mktemp exec when possible.
+(def xac-mktemp-dir ((pfx str)) -> (xac-Result str) (!fs-ro !exec !try)
+  (let* ((template (xac-path-join (xac-tmp-base) (cat pfx ".XXXXXX")))
+         (ex (sys-exec (list "mktemp" "-d" "--" template) ""))
          (rc (nth 0 ex))
          (out (xac-trim (nth 1 ex))))
     (if (and (fx= rc 0) (fx> (len out) 0))
-      (cons t out)
+      (let ((st (xac-try-lstat out)))
+        (if (and (not (null st)) (fx= (fxand (nth 2 st) 4095) 448))
+          (cons t out)
+          (let ((ch (sys-exec (list "chmod" "00700" "--" out) "")))
+            (if (fx= (nth 0 ch) 0)
+              (cons t out)
+              (progn
+                (xac-rm-temp-dir out)
+                (cons nil "failed to create private temporary directory"))))))
       (cons nil "failed to create private temporary directory"))))
 
 ;; Recursively delete a temporary directory created by the CLI.
@@ -836,6 +871,110 @@
     (let ((_ (sys-exec (list "/bin/rm" "-rf" "--" dir) "")))
       nil)
     nil))
+
+;; Return true when every byte of s is an ASCII hex digit or '-'.
+(def- xac-uuid-chars-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57))
+              (and (fx>= c 97) (fx<= c 102))
+              (and (fx>= c 65) (fx<= c 70))
+              (fx= c 45))
+        (xac-uuid-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; Read a 36-byte kernel CSPRNG UUID from /proc/sys/kernel/random/uuid without forking, or nil if unavailable.
+(def- xac-read-proc-uuid () -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/sys/kernel/random/uuid")))))
+    (if (not (eq (at r 0) 'ok))
+      nil
+      (let* ((s (xac-trim (at r 1)))
+             (n (len s)))
+        (if (and (fx>= n 36) (fx<= n 64) (xac-uuid-chars-p s 0 n))
+          s
+          nil)))))
+
+;; Parse effective UID from /proc/self/status without forking, returning true only when proven non-root.
+(def- xac-proc-euid-nonzero-p () -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+    (if (not (eq (at r 0) 'ok))
+      nil
+      (let* ((txt (at r 1))
+             (n (len txt))
+             (pos (string-find txt "\nUid:\t" 0)))
+        (if (fx< pos 0)
+          nil
+          (let* ((p0 (fx+ pos 6))
+                 (t1 (bytes-find-byte txt p0 9)))
+            (if (or (fx< t1 0) (fx>= (fx+ t1 1) n))
+              nil
+              (let* ((p1 (fx+ t1 1))
+                     (t2 (bytes-find-byte txt p1 9))
+                     (euid (if (fx> t2 p1) (sub txt p1 t2) "")))
+                (and (fx> (len euid) 0) (xac-all-digits-p euid) (not (equal euid "0")))))))))))
+
+;; Check whether Linux kernel fs.protected_symlinks is enabled ("1") via /proc without forking.
+(def- xac-protected-symlinks-p () -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/sys/fs/protected_symlinks")))))
+    (and (eq (at r 0) 'ok) (equal (xac-trim (at r 1)) "1"))))
+
+;; Verify dir is safe for a pre-created mode-0600 CSPRNG staging file without a staging subdirectory:
+;; standard root-owned sticky temp dirs (/tmp, /var/tmp, /dev/shm) verified via lstat (non-symlink + sticky bit)
+;; under a non-root EUID with kernel protected_symlinks enabled, or a non-group/world-writable dir under a non-root EUID.
+(def- xac-staging-dir-safe-for-file-p ((dir str)) -> bool (!fs-ro !try)
+  (cond
+    ((or (equal dir "/tmp") (equal dir "/var/tmp") (equal dir "/dev/shm"))
+     (let ((st (xac-try-lstat dir)))
+       (and (not (null st))
+            (not (null (nth 3 st)))
+            (let ((mode (nth 2 st)))
+              (and (fx= (fxand mode 61440) 16384)
+                   (not (fx= (fxand mode 512) 0))
+                   (xac-proc-euid-nonzero-p)
+                   (xac-protected-symlinks-p))))))
+    (t
+     (let ((st (xac-try-stat dir)))
+       (and (not (null st))
+            (not (null (nth 3 st)))
+            (let ((mode (nth 2 st)))
+              (and (fx= (fxand mode 61440) 16384)
+                   (fx= (fxand mode 18) 0)
+                   (xac-proc-euid-nonzero-p))))))))
+
+;; Pre-create a private mode-0600 staging file in dir using 122-bit kernel CSPRNG entropy before spawning the compiler.
+;; Returns ('file . path) on success, or nil to fall back to mktemp -d staging (unlinking any partial file created on failure).
+(def- xac-alloc-staging-file ((dir str)) -> any (!fs !try)
+  (if (or (fx= (len dir) 0) (not (xac-staging-dir-safe-for-file-p dir)))
+    nil
+    (let ((uuid (xac-read-proc-uuid)))
+      (if (null uuid)
+        nil
+        (let ((path (xac-path-join dir (cat ".alien-build." uuid))))
+          (if (not (null (xac-try-lstat path)))
+            nil
+            (let ((w (xa-try (lambda () (bytes-write-file "" path 384)))))
+              (if (not (eq (at w 0) 'ok))
+                (let ((st-fail (xac-try-lstat path)))
+                  (if (and (not (null st-fail))
+                           (null (nth 3 st-fail))
+                           (fx= (fxand (nth 2 st-fail) 61440) 32768))
+                    (let ((_ (xa-try (lambda () (sys-unlink path))))) nil)
+                    nil))
+                (let ((st (xac-try-lstat path)))
+                  (if (and (not (null st))
+                           (null (nth 3 st))
+                           (fx= (fxand (nth 2 st) 61440) 32768)
+                           (fx= (nth 0 st) 0)
+                           (fx= (fxand (nth 2 st) 511) 384))
+                    (cons 'file path)
+                    (progn
+                      (if (and (not (null st))
+                               (null (nth 3 st))
+                               (fx= (fxand (nth 2 st) 61440) 32768))
+                        (let ((_ (xa-try (lambda () (sys-unlink path))))) nil)
+                        nil)
+                      nil)))))))))))
 
 ;; An explicit tool path without a slash is taken relative to the CWD ("./name"): the
 ;; runtime never execs a bare name from the CWD, so make the intent explicit.
@@ -874,22 +1013,28 @@
           (cons t hit)
           (cons nil (cat "no native " (car names) " found (pass " flag " <path> or run 'make all')")))))))
 
-;; Resolve the native Alien compiler binary (alien-compiler or xa_stage2) from --compiler, sibling dir, or PATH.
-(def xac-resolve-compiler ((opts xac-Opts) (self-dir str)) -> (xac-Result str) (!fs-ro !exec !try)
+;; Resolve the native Alien compiler binary along with its cached stat tuple (when probed), avoiding redundant stats.
+(def- xac-resolve-compiler-st ((opts xac-Opts) (self-dir str)) -> (xac-Result any) (!fs-ro !exec !try)
   (let ((explicit (xac-explicit-path (get opts "compiler"))))
     (if (not (null explicit))
-      (cond
-        ((fx= (len explicit) 0)
-         (cons nil "compiler binary path cannot be empty"))
-        ((not (xac-regular-file-p explicit))
-         (cons nil (cat "compiler binary not found: " explicit)))
-        ((not (and (xac-executable-p explicit) (xac-exec-ok-p explicit)))
-         (cons nil (cat "compiler binary is not executable: " explicit)))
-        (t (cons t explicit)))
-      (let ((hit (xac-find-tool self-dir (list "alien-compiler" "xa_stage2"))))
+      (if (fx= (len explicit) 0)
+        (cons nil "compiler binary path cannot be empty")
+        (let ((st (xac-try-stat explicit)))
+          (cond
+            ((not (xac-stat-regular-p st))
+             (cons nil (cat "compiler binary not found: " explicit)))
+            ((not (and (xac-stat-regular-exec-p st) (xac-exec-ok-p explicit)))
+             (cons nil (cat "compiler binary is not executable: " explicit)))
+            (t (cons t (cons explicit st))))))
+      (let ((hit (xac-find-tool-st self-dir (list "alien-compiler" "xa_stage2"))))
         (if (not (null hit))
           (cons t hit)
           (cons nil "no native compiler found (pass --compiler <path> or run 'make all')"))))))
+
+;; Resolve the native Alien compiler binary (alien-compiler or xa_stage2) from --compiler, sibling dir, or PATH.
+(def xac-resolve-compiler ((opts xac-Opts) (self-dir str)) -> (xac-Result str) (!fs-ro !exec !try)
+  (let ((r (xac-resolve-compiler-st opts self-dir)))
+    (if (car r) (cons t (car (cdr r))) r)))
 
 ;; Resolve the native incremental XAO linker binary (alien-link or xa_xao_linker).
 (def xac-resolve-xao-linker ((opts xac-Opts) (self-dir str)) -> (xac-Result str) (!fs-ro !exec !try)
@@ -2662,10 +2807,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (list "--aln-manifest" man)
       (list "--aln-file-arg" (get opts "file")))))
 
-;; Print the human-readable build summary line with output size, backend/target, and elapsed ms.
-(def xac-build-summary ((opts xac-Opts) (bin-path str) (backend str) (t0 i64)) (!io !fs-ro !try)
+;; Print the human-readable build summary line using a precomputed byte size when >= 0 to avoid re-statting output.
+(def- xac-build-summary-sized ((opts xac-Opts) (bin-path str) (backend str) (t0 i64) (known-sz i64)) (!io !fs-ro !try)
   (let* ((t1 (sys-time-ns))
-         (sz (xac-file-size bin-path))
+         (sz (if (fx>= known-sz 0) known-sz (xac-file-size bin-path)))
          (ms (xac-format-ms (- t1 t0)))
          (desc (if (xac-non-x64-target-p opts)
                  (cat "target=" (get opts "target"))
@@ -2682,11 +2827,15 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         ms
         " ms"))))
 
-;; Emit compile-stage success output as single-line JSON or stderr diagnostics plus a build summary.
-(def xac-emit-build-ok ((opts xac-Opts) (bin-path str) (backend str) (err str) (t0 i64)) (!io !fs !try)
+;; Print the human-readable build summary line with output size, backend/target, and elapsed ms.
+(def xac-build-summary ((opts xac-Opts) (bin-path str) (backend str) (t0 i64)) (!io !fs-ro !try)
+  (xac-build-summary-sized opts bin-path backend t0 -1))
+
+;; Emit compile-stage success output as single-line JSON or stderr diagnostics plus build summary, reusing known-sz when >= 0.
+(def- xac-emit-build-ok-sized ((opts xac-Opts) (bin-path str) (backend str) (err str) (t0 i64) (known-sz i64)) (!io !fs !try)
   (if (get opts "json")
     (let* ((t1 (sys-time-ns))
-           (sz (xac-file-size bin-path))
+           (sz (if (fx>= known-sz 0) known-sz (xac-file-size bin-path)))
            (ms (xac-format-ms (- t1 t0)))
            (tgt-json (if (xac-non-x64-target-p opts)
                        (cat ",\"target\":" (xac-json-str (get opts "target")))
@@ -2703,27 +2852,35 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
             "}"))))
     (progn
       (xac-write-stderr err)
-      (xac-build-summary opts bin-path backend t0))))
+      (xac-build-summary-sized opts bin-path backend t0 known-sz))))
+
+;; Emit compile-stage success output as single-line JSON or stderr diagnostics plus a build summary.
+(def xac-emit-build-ok ((opts xac-Opts) (bin-path str) (backend str) (err str) (t0 i64)) (!io !fs !try)
+  (xac-emit-build-ok-sized opts bin-path backend err t0 -1))
 
 ;; Build next to the destination so publication is a same-filesystem rename.
-(def xac-build-staging-dir ((destination any)) -> (xac-Result str) !exec
+(def xac-build-staging-dir ((destination any)) -> (xac-Result str) (!fs-ro !exec !try)
   (if (null destination)
     (xac-mktemp-dir "xa_cli_bin")
     (let* ((template (xac-path-join (xac-dirname destination) ".alien-build.XXXXXX"))
-           (ex (sys-exec (list "/usr/bin/mktemp" "-d" "--" template) ""))
+           (ex (sys-exec (list "mktemp" "-d" "--" template) ""))
            (out (cadr ex)))
       (if (and (fx= (car ex) 0) (fx> (len out) 1))
         (cons t (sub out 0 (fx- (len out) 1)))
         (cons nil "failed to create private staging directory next to output")))))
 
-;; Atomically rename a staged binary into the requested --bin destination and emit build success output.
-(def xac-finish-build ((opts xac-Opts) (staged str) (backend str) (err str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !try)
+;; Atomically rename a staged binary into the requested --bin destination and emit build success output with known byte size.
+(def- xac-finish-build-sized ((opts xac-Opts) (staged str) (backend str) (err str) (t0 i64) (emit-ok bool) (known-sz i64)) -> i64 (!io !fs !try)
   (let ((destination (get opts "bin")))
     (if (and destination (not (sys-rename staged destination)))
       (xac-err-opts opts "compile" (cat "could not publish output: " destination) 1 t0)
       (progn
-        (if emit-ok (xac-emit-build-ok opts (or destination staged) backend err t0) nil)
+        (if emit-ok (xac-emit-build-ok-sized opts (or destination staged) backend err t0 known-sz) nil)
         0))))
+
+;; Atomically rename a staged binary into the requested --bin destination and emit build success output.
+(def xac-finish-build ((opts xac-Opts) (staged str) (backend str) (err str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !try)
+  (xac-finish-build-sized opts staged backend err t0 emit-ok -1))
 
 ;; Report a compile-stage failure via structured JSON or forwarded child stdout/stderr.
 (def xac-emit-build-fail ((opts xac-Opts) (out str) (err str) (rc i64) (fallback str) (t0 i64)) -> i64 (!io !fs)
@@ -2865,23 +3022,26 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                            tail)))))
       (sys-exec cmd ""))))
 
-;; Invoke ELF compilation, verify the staged output file exists, and publish it under the reported backend label.
+;; Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 (def xac-build-elf-as ((opts xac-Opts) (compiler str) (bin-path str) (bname str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
   (let* ((ex (xac-run-elf-compile opts compiler bin-path))
          (rc (nth 0 ex))
          (out (nth 1 ex))
          (err (nth 2 ex)))
-    (cond
-      ((not (fx= rc 0))
-       (xac-emit-build-fail opts out err rc "compiler failed" t0))
-      ((not (xac-regular-file-p bin-path))
-       (if (get opts "json")
-         (xac-emit-json-err "compile"
-           (xac-pick-err-msg out err "compiler produced no output") 1 t0)
-         (progn
-           (xac-forward-io out err)
-           (xac-err "compiler produced no output"))))
-      (t (xac-finish-build opts bin-path bname err t0 emit-ok)))))
+    (if (not (fx= rc 0))
+      (xac-emit-build-fail opts out err rc "compiler failed" t0)
+      (let ((st (xac-try-lstat bin-path)))
+        (if (or (null st)
+                (nth 3 st)
+                (not (fx= (fxand (nth 2 st) 61440) 32768))
+                (fx<= (nth 0 st) 0))
+          (if (get opts "json")
+            (xac-emit-json-err "compile"
+              (xac-pick-err-msg out err "compiler produced no output") 1 t0)
+            (progn
+              (xac-forward-io out err)
+              (xac-err "compiler produced no output")))
+          (xac-finish-build-sized opts bin-path bname err t0 emit-ok (nth 0 st)))))))
 
 ;; Compile an Alien source or manifest to an x86-64 ELF64 binary under the `x86-64` backend label.
 (def xac-build-elf ((opts xac-Opts) (compiler str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
@@ -3163,6 +3323,21 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                     (xac-run-built opts dest nil bname t0)
                     0)))))))))))
 
+;; Allocate staging for a build: returns (cons t (vec tmp-dir staged-file)) or (cons nil err).
+(def- xac-alloc-build-stage ((opts xac-Opts) (destination any) (xao-destination any)) -> (xac-Result any) (!fs !exec !try)
+  (cond
+    (xao-destination (cons t (vec nil nil)))
+    ((and (not (null destination)) (null (get opts "xao-cache")) (not (xac-fast-eligible-p opts)))
+     (let* ((stage-dir (xac-dirname destination))
+            (sf (xac-alloc-staging-file stage-dir)))
+       (if (and (pairp sf) (eq (car sf) 'file))
+         (cons t (vec nil (cdr sf)))
+         (let ((dr (xac-build-staging-dir destination)))
+           (if (car dr) (cons t (vec (cdr dr) nil)) dr)))))
+    (t
+     (let ((dr (xac-build-staging-dir destination)))
+       (if (car dr) (cons t (vec (cdr dr) nil)) dr)))))
+
 ;; Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 (def xac-do-compile-with ((opts xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (if (xac-obj-mode-p opts)
@@ -3172,8 +3347,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
          ;; its support for creating a missing destination parent.
          (xao-destination (and (get opts "xao-cache") destination)))
     (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-      ((tmp-dir (if xao-destination (cons t nil) (xac-build-staging-dir destination))))
-      (let* ((staged (or xao-destination (xac-path-join tmp-dir "out_bin")))
+      ((stage (xac-alloc-build-stage opts destination xao-destination)))
+      (let* ((tmp-dir (at stage 0))
+             (staged-file (at stage 1))
+             (staged (or xao-destination staged-file (xac-path-join tmp-dir "out_bin")))
              ;; A timed-out daemon can still finish writing to its private path
              ;; while the cold compiler writes to out_bin.
              (fast-staged (if tmp-dir (xac-path-join tmp-dir "out_fast") nil))
@@ -3202,7 +3379,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
              (rc (if (fx= brc 0)
                    (xac-run-built opts run-path (null destination) used-backend t0)
                    brc)))
-        (xac-rm-temp-dir tmp-dir)
+        (if (not (null tmp-dir))
+          (xac-rm-temp-dir tmp-dir)
+          (if (and (not (null staged-file)) (not (fx= brc 0)))
+            (let ((_ (xa-try (lambda () (sys-unlink staged-file))))) nil)
+            nil))
         rc)))))
 
 ;; Remove the temporary optimized source file and temp directory produced by alien-opt.
@@ -3514,7 +3695,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
               "proc-" "sys-exec" "read-line" "mmap-file" "xa-jit")))))
 
 ;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
-(def xac-do-compile-file ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+(def- xac-do-compile-file-ex ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
   (let* ((acr-fp (and (get opts "acr")
                       (null (get opts "acr-coop"))
                       (null (get opts "acr-workers"))
@@ -3533,7 +3714,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (let ((sec-err (xac-unsupported-xao-flags-err eff-opts (if (get eff-opts "auto-xao") "--auto-xao" "--xao-cache"))))
         (if (not (null sec-err))
           (xac-err-opts eff-opts "compile" sec-err 1 t0)
-          (let ((dres (xac-resolve-entry-deps eff-opts file-p)))
+          (let ((dres (xac-resolve-entry-deps-ex eff-opts file-p lib-ok)))
             (cond
               ((eq (car dres) 'err)
                (xac-err-opts eff-opts "compile" (cdr dres) 1 t0))
@@ -3545,7 +3726,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                    ((cached (xac-ensure-bundle-cached xao-dir bsrc)))
                    (xac-do-compile-with (put eff-opts "xao-files" (list cached)) compiler self-dir t0))))))))
       (xac-let-tagged (e (xac-err-opts eff-opts "compile" e 1 t0))
-        'bundled work-path bpair (xac-prepare-bundled-file eff-opts file-p)
+        'bundled work-path bpair (xac-prepare-bundled-file-ex eff-opts file-p lib-ok)
         (let ((opts-w (put eff-opts "file" work-path)))
           (if (get opts-w "opt")
             (xac-let-tagged (e (progn (xac-cleanup-bundle bpair)
@@ -3564,23 +3745,30 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
               (xac-cleanup-bundle bpair)
               rc)))))))
 
+;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
+(def xac-do-compile-file ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+  (xac-do-compile-file-ex opts file-p compiler self-dir t0 nil))
+
+;; Compare precomputed stat tuples for output and input, falling back to realpath / test -ef only when size/mtime/mode match.
+(def- xac-output-alias-sts-p ((output any) (out-st any) (input any) (in-st any)) -> bool (!fs-ro !exec !try)
+  (cond
+    ((or (null output) (null out-st) (null input) (null in-st)) nil)
+    ((or (not (equal (nth 0 out-st) (nth 0 in-st)))
+         (not (equal (nth 1 out-st) (nth 1 in-st)))
+         (not (fx= (nth 2 out-st) (nth 2 in-st))))
+     nil)
+    (t
+     (let ((ro (xac-realpath output))
+           (ri (xac-realpath input)))
+       (if (and ro ri (equal ro ri))
+         t
+         (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" output input) "")) 0))))))
+
 ;; Check whether output (with precomputed sys-stat tuple out-st) aliases input, falling back to shell test -ef only for distinct canonical paths sharing size/mtime/mode (hard links).
 (def xac-output-alias-st-p ((output any) (out-st any) (input any)) -> bool (!fs-ro !exec !try)
   (if (or (null output) (null out-st) (null input))
     nil
-    (let ((in-st (xac-try-stat input)))
-      (cond
-        ((null in-st) nil)
-        ((or (not (equal (nth 0 out-st) (nth 0 in-st)))
-             (not (equal (nth 1 out-st) (nth 1 in-st)))
-             (not (fx= (nth 2 out-st) (nth 2 in-st))))
-         nil)
-        (t
-         (let ((ro (xac-realpath output))
-               (ri (xac-realpath input)))
-           (if (and ro ri (equal ro ri))
-             t
-             (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" output input) "")) 0))))))))
+    (xac-output-alias-sts-p output out-st input (xac-try-stat input))))
 
 ;; Check whether two existing paths refer to the same file without forking in the common non-hardlink case.
 (def xac-output-alias-p ((output any) (input any)) -> bool (!fs-ro !exec !try)
@@ -3603,21 +3791,32 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         t
         (xac-manifest-output-alias-loop text (fx+ end 1) output out-st man-dir)))))
 
-;; Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
-(def xac-build-output-alias-p ((opts xac-Opts) (output any) (compiler str)) -> bool (!exec !fs-ro !try)
+;; Check whether a proposed build output aliases the compiler, source, manifest, or manifest members, reusing cached stat tuples.
+(def- xac-build-output-alias-with-st-p ((opts xac-Opts) (output any) (compiler str) (comp-st any) (file-st any)) -> bool (!exec !fs-ro !try)
   (if (null output)
     nil
     (let ((out-st (xac-try-stat output)))
       (if (null out-st)
         nil
-        (let ((manifest (get opts "manifest")))
-          (or (xac-output-alias-st-p output out-st compiler)
-              (xac-output-alias-st-p output out-st (get opts "file"))
-              (xac-output-alias-st-p output out-st manifest)
-              (and manifest
-                   (xac-manifest-output-alias-loop
-                     (read-file manifest) 0 output out-st
-                     (if (get opts "xao-cache") (xac-dirname manifest) nil)))))))))
+        (let ((manifest (get opts "manifest"))
+              (file-p (get opts "file")))
+          (or
+            (if (null comp-st)
+              (xac-output-alias-st-p output out-st compiler)
+              (xac-output-alias-sts-p output out-st compiler comp-st))
+            (cond
+              ((null file-p) nil)
+              ((null file-st) (xac-output-alias-st-p output out-st file-p))
+              (t (xac-output-alias-sts-p output out-st file-p file-st)))
+            (xac-output-alias-st-p output out-st manifest)
+            (and manifest
+                 (xac-manifest-output-alias-loop
+                   (read-file manifest) 0 output out-st
+                   (if (get opts "xao-cache") (xac-dirname manifest) nil)))))))))
+
+;; Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
+(def xac-build-output-alias-p ((opts xac-Opts) (output any) (compiler str)) -> bool (!exec !fs-ro !try)
+  (xac-build-output-alias-with-st-p opts output compiler nil nil))
 
 ;; Cross-file duplicate top-level definitions (`def`/`defun`/`def-`/`defun-local` directly at file level; forms inside
 ;; `module` are namespaced and never collide) are a compile error in every build mode. Repeats inside one file keep
@@ -3776,11 +3975,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        "--emit-header path aliases the primary build output")
       (t nil))))
 
-;; Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output
-;; aliasing before building.
-(def xac-do-compile ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
-  (let ((file-p (get opts "file"))
-        (man-p (get opts "manifest")))
+;; Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
+(def- xac-do-compile-st ((opts xac-Opts) (self-dir str) (t0 i64) (cached-file-st any)) -> i64 (!io !fs !net !exec !try)
+  (let* ((file-p (get opts "file"))
+         (man-p (get opts "manifest"))
+         (file-st (if (null file-p) nil (or cached-file-st (xac-try-stat file-p)))))
     (cond
       ((or (get opts "sandbox") (get opts "safe-jit"))
        (xac-err-opts opts "cli" "--sandbox and --safe-jit require --jit-aln <path>" 1 t0))
@@ -3788,7 +3987,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "cli"
          "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>"
          1 t0))
-      ((and (not (null file-p)) (not (xac-regular-file-p file-p)))
+      ((and (not (null file-p)) (not (xac-stat-regular-p file-st)))
        (xac-err-opts opts "cli" (cat "input file not found: " file-p) 1 t0))
       ((and (not (null man-p)) (not (xac-regular-file-p man-p)))
        (xac-err-opts opts "cli" (cat "manifest file not found: " man-p) 1 t0))
@@ -3806,18 +4005,24 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
              (if (not (null lib-err))
                (xac-err-opts opts "cli" lib-err 1 t0)
                (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-                 ((compiler (xac-resolve-compiler opts self-dir)))
-                 (let ((binary (get opts "bin"))
-                       (obj-err (xac-validate-obj-outputs opts compiler)))
+                 ((comp-pair (xac-resolve-compiler-st opts self-dir)))
+                 (let ((compiler (car comp-pair))
+                       (comp-st (cdr comp-pair))
+                       (binary (get opts "bin"))
+                       (obj-err (xac-validate-obj-outputs opts (car comp-pair))))
                    (cond
                      ((not (null obj-err))
                       (xac-err-opts opts "compile" obj-err 1 t0))
-                     ((xac-build-output-alias-p opts binary compiler)
+                     ((xac-build-output-alias-with-st-p opts binary compiler comp-st file-st)
                       (xac-err-opts opts "compile" "output aliases a compiler input" 1 t0))
                      (file-p
-                      (xac-do-compile-file opts file-p compiler self-dir t0))
+                      (xac-do-compile-file-ex opts file-p compiler self-dir t0 t))
                      (t
                       (xac-do-compile-with opts compiler self-dir t0)))))))))))))
+
+;; Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output aliasing before building.
+(def xac-do-compile ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+  (xac-do-compile-st opts self-dir t0 nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Mode 4b: --eval-fast <code-str> (Warm AF_UNIX Sandbox Evaluation)
@@ -4463,6 +4668,37 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                            (if (null out-p) (xac-forward-io out-txt err) nil)
                            0))))))))))))))
 
+;; Return the smaller non-negative position of a and b, or -1 when both are negative.
+(def- xac-min-pos ((a i64) (b i64)) -> i64
+  (cond
+    ((and (fx>= a 0) (fx>= b 0)) (if (fx< a b) a b))
+    ((fx>= a 0) a)
+    (t b)))
+
+;; Find earliest index >= start where s[st..st+5] matches ASCII case-insensitive "import",
+;; scanning on the rarer 'p'/'P' byte at offset +2 to minimize candidate probes.
+(def- xac-find-import-ci-from ((s str) (i i64) (last i64) (p-lo i64) (p-hi i64)) -> i64
+  (let* ((p1 (if (or (fx= p-lo -2) (and (fx>= p-lo 0) (fx< p-lo i)))
+               (bytes-find-byte s i 112)
+               p-lo))
+         (p2 (if (or (fx= p-hi -2) (and (fx>= p-hi 0) (fx< p-hi i)))
+               (bytes-find-byte s i 80)
+               p-hi))
+         (hit (xac-min-pos p1 p2)))
+    (if (or (fx< hit 0) (fx> hit last))
+      -1
+      (let ((st (fx- hit 2)))
+        (if (and (fx= (fxand (bytes-u32-at s st) 3755991007) 1330662729)
+                 (fx= (fxand (bytes-u32-at s hit) 3755991007) 1414680400))
+          st
+          (xac-find-import-ci-from s (fx+ hit 1) last p1 p2))))))
+
+;; Return earliest index >= start where case-insensitive "import" occurs in s, or -1.
+(def- xac-find-import-pos ((s str) (start i64) (n i64)) -> i64
+  (if (fx> (fx+ start 6) n)
+    -1
+    (xac-find-import-ci-from s (fx+ start 2) (fx- n 4) -2 -2)))
+
 ;; Search only at a candidate i/I. Folding bit 5 matches ASCII case pairs without copying the source.
 (def xac-find-import-case ((s str) (i i64) (last i64) (lead i64)) -> bool
   (let ((p (bytes-find-byte s i lead)))
@@ -4471,51 +4707,66 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   (fx= (fxand (bytes-u32-at s (fx+ p 2)) 3755991007) 1414680400)) ;; PORT
              (xac-find-import-case s (fx+ p 1) last lead)))))
 
-;; Advance past a double-quoted string literal body starting at i, returning the index after the closing quote or -1 on EOF.
-(def xac-skip-str-body ((s str) (i i64) (n i64)) -> i64
+;; Strictly O(n) string-body skipper retaining the next '"' position across non-quote escapes (\n, \\, etc.).
+(def- xac-skip-str-body-q ((s str) (i i64) (n i64) (q i64)) -> i64
   (if (fx>= i n)
     -1
-    (let ((c (at s i)))
-      (cond
-        ((fx= c 34) (fx+ i 1))
-        ((fx= c 92) (if (fx>= (fx+ i 1) n) -1 (xac-skip-str-body s (fx+ i 2) n)))
-        (t (xac-skip-str-body s (fx+ i 1) n))))))
+    (let ((q1 (if (or (fx= q -2) (and (fx>= q 0) (fx< q i)))
+                (bytes-find-byte s i 34)
+                q)))
+      (if (fx< q1 0)
+        -1
+        (let ((bs (bytes-find-byte s i 92)))
+          (cond
+            ((or (fx< bs 0) (fx> bs q1)) (fx+ q1 1))
+            ((fx>= (fx+ bs 1) n) -1)
+            (t (xac-skip-str-body-q s (fx+ bs 2) n q1))))))))
 
-;; Zero-allocation scan outside strings and ';' comments for '|', '\', or case-insensitive "import".
-(def xac-scan-code-import-loop ((s str) (i i64) (n i64) (last i64)) -> bool
+;; Advance past a double-quoted string literal body starting at i in O(n) time, returning index after closing '"' or -1 on EOF.
+(def xac-skip-str-body ((s str) (i i64) (n i64)) -> i64
+  (xac-skip-str-body-q s i n -2))
+
+;; Jump-scan outside strings and ';' comments for '|' or case-insensitive "import" using cached native byte-search cursors.
+(def- xac-scan-code-import-fast ((s str) (i i64) (n i64) (nq i64) (ns i64) (nb i64) (ni i64)) -> bool
   (if (fx>= i n)
     nil
-    (let ((c (at s i)))
-      (cond
-        ((fx= c 34)
-         (let ((nxt (xac-skip-str-body s (fx+ i 1) n)))
-           (if (fx< nxt 0) t (xac-scan-code-import-loop s nxt n last))))
-        ((fx= c 59)
-         (let ((nl (bytes-find-byte s (fx+ i 1) 10)))
-           (if (fx< nl 0) nil (xac-scan-code-import-loop s (fx+ nl 1) n last))))
-        ((or (fx= c 124) (fx= c 92)) t)
-        ((and (or (fx= c 105) (fx= c 73))
-              (fx<= i last)
-              (fx= (fxand (bytes-u32-at s i) 3755991007) 1330662729)
-              (fx= (fxand (bytes-u32-at s (fx+ i 2)) 3755991007) 1414680400))
-         t)
-        (t (xac-scan-code-import-loop s (fx+ i 1) n last))))))
+    (let* ((b1 (if (or (fx= nb -2) (and (fx>= nb 0) (fx< nb i)))
+                 (bytes-find-byte s i 124)
+                 nb))
+           (i1 (if (or (fx= ni -2) (and (fx>= ni 0) (fx< ni i)))
+                 (xac-find-import-pos s i n)
+                 ni))
+           (hit (xac-min-pos b1 i1)))
+      (if (fx< hit 0)
+        nil
+        (let* ((q1 (if (or (fx= nq -2) (and (fx>= nq 0) (fx< nq i)))
+                     (bytes-find-byte s i 34)
+                     nq))
+               (s1 (if (or (fx= ns -2) (and (fx>= ns 0) (fx< ns i)))
+                     (bytes-find-byte s i 59)
+                     ns))
+               (delim (xac-min-pos q1 s1)))
+          (cond
+            ((or (fx< delim 0) (fx< hit delim)) t)
+            ((fx= delim q1)
+             (let ((nxt (xac-skip-str-body s (fx+ delim 1) n)))
+               (if (fx< nxt 0) t (xac-scan-code-import-fast s nxt n -2 s1 b1 i1))))
+            (t
+             (let ((nl (bytes-find-byte s (fx+ delim 1) 10)))
+               (if (fx< nl 0) nil (xac-scan-code-import-fast s (fx+ nl 1) n q1 -2 b1 i1))))))))))
 
-;; Return nil when no '|', '\', or case-insensitive "import" occurs outside strings and comments, skipping full AST parse.
+;; Return nil when no '|' or case-insensitive "import" occurs outside strings and comments, skipping full AST parse.
 (def xac-src-may-have-import-code-p ((s str)) -> bool
   (let* ((n (len s))
          (st (xac-skip-shebang s n)))
-    (xac-scan-code-import-loop s st n (fx- n 6))))
+    (xac-scan-code-import-fast s st n -2 -2 -2 -2)))
 
 ;; Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse.
 (def xac-may-have-import-p ((s any)) -> bool
   (and (not (null s))
        (or (fx>= (bytes-find-byte s 0 124) 0)
            (fx>= (bytes-find-byte s 0 92) 0)
-           (fx>= (string-find s "import" 0) 0)
-           (let ((last (fx- (len s) 6)))
-             (or (xac-find-import-case s 0 last 73)
-                 (xac-find-import-case s 0 last 105))))))
+           (fx>= (xac-find-import-pos s 0 (len s)) 0))))
 
 ;; Check whether a byte is a valid leading character of a dotted module path segment (letter or underscore).
 (def xac-mod-seg-start-p ((c i64)) -> bool
@@ -4910,14 +5161,13 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         nil
         (xac-module-output-alias-loop output out-st modules)))))
 
-;; Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
-(def xac-resolve-entry-deps ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs-ro !exec !try)
-  (let ((lib-err (xac-validate-lib-dir opts)))
+;; Resolve transitive external imports for an entry file, skipping --lib-dir re-validation when lib-ok is true.
+(def- xac-resolve-entry-deps-ex ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs-ro !exec !try)
+  (let ((lib-err (if lib-ok nil (xac-validate-lib-dir opts))))
     (if (not (null lib-err))
       (cons 'err lib-err)
       (let ((src (read-file entry-path)))
-        (if (or (not (xac-may-have-import-p src))
-                (not (xac-src-may-have-import-code-p src)))
+        (if (not (xac-src-may-have-import-code-p src))
           (cons 'direct (cons entry-path src))
           (xac-let-ok-with (e (cons 'err e))
             ((info (xac-scan-file-imports entry-path src)))
@@ -4937,6 +5187,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                       (cons 'err "output aliases an imported source")
                       (cons 'mods (append mods (list (cons entry-path src)))))))))))))))
 
+;; Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
+(def xac-resolve-entry-deps ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs-ro !exec !try)
+  (xac-resolve-entry-deps-ex opts entry-path nil))
+
 ;; Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string,
 ;; stripping any byte-0 `#!` shebang from each file (replacing with LF so line 2 cannot become a shebang).
 (def xac-concat-pair-contents-loop ((pairs (list xac-StrPair)) (acc xac-StrList)) -> str
@@ -4951,25 +5205,68 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (acc2 (if (and (fx> tn 0) (fx= (at txt -1) 10)) acc1 (cons "\n" acc1))))
       (xac-concat-pair-contents-loop (cdr pairs) acc2))))
 
-;; Return the entry file directly when self-contained, or materialize a temp bundle combining all resolved imports.
-(def xac-prepare-bundled-file ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs !exec !try)
-  (let ((dres (xac-resolve-entry-deps opts entry-path)))
+;; Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports.
+(def- xac-prepare-bundled-file-ex ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs !exec !try)
+  (let ((dres (xac-resolve-entry-deps-ex opts entry-path lib-ok)))
     (cond
       ((eq (car dres) 'err) dres)
       ((eq (car dres) 'direct) (cons 'direct entry-path))
       (t
-       (xac-let-ok-with (e (cons 'err e))
-         ((tmp-dir (xac-mktemp-dir "xa_cli_mod")))
-         (let ((bundle-path (xac-path-join tmp-dir "bundle.aln"))
-               (bundle-src (xac-concat-pair-contents-loop (cdr dres) nil)))
-           (progn
-             (write-file bundle-path bundle-src)
-             (cons 'bundled (cons tmp-dir bundle-path)))))))))
+       (let* ((bundle-src (xac-concat-pair-contents-loop (cdr dres) nil))
+              (tbase (xac-tmp-base))
+              (sf (if (xac-staging-dir-safe-for-file-p tbase)
+                    (let ((uuid (xac-read-proc-uuid)))
+                      (if (null uuid)
+                        nil
+                        (let ((bpath (xac-path-join tbase (cat ".alien-bundle." uuid ".aln"))))
+                          (if (not (null (xac-try-lstat bpath)))
+                            nil
+                            (let ((w (xa-try (lambda () (bytes-write-file bundle-src bpath 384)))))
+                              (if (not (eq (at w 0) 'ok))
+                                (let ((st-fail (xac-try-lstat bpath)))
+                                  (if (and (not (null st-fail))
+                                           (null (nth 3 st-fail))
+                                           (fx= (fxand (nth 2 st-fail) 61440) 32768))
+                                    (let ((_ (xa-try (lambda () (sys-unlink bpath))))) nil)
+                                    nil))
+                                (let ((st (xac-try-lstat bpath)))
+                                  (if (and (not (null st))
+                                           (null (nth 3 st))
+                                           (fx= (fxand (nth 2 st) 61440) 32768)
+                                           (fx= (nth 0 st) (len bundle-src))
+                                           (fx= (fxand (nth 2 st) 511) 384))
+                                    bpath
+                                    (progn
+                                      (if (and (not (null st))
+                                               (null (nth 3 st))
+                                               (fx= (fxand (nth 2 st) 61440) 32768))
+                                        (let ((_ (xa-try (lambda () (sys-unlink bpath))))) nil)
+                                        nil)
+                                      nil)))))))))
+                    nil)))
+         (if (not (null sf))
+           (cons 'bundled (cons (cons 'file sf) sf))
+           (xac-let-ok-with (e (cons 'err e))
+             ((tmp-dir (xac-mktemp-dir "xa_cli_mod")))
+             (let* ((bundle-path (xac-path-join tmp-dir "bundle.aln"))
+                    (w (xa-try (lambda () (bytes-write-file bundle-src bundle-path 384)))))
+               (if (eq (at w 0) 'ok)
+                 (cons 'bundled (cons tmp-dir bundle-path))
+                 (progn
+                   (xac-rm-temp-dir tmp-dir)
+                   (cons 'err "cannot write temporary module bundle")))))))))))
 
-;; Remove the temporary bundle directory created by xac-prepare-bundled-file.
-(def xac-cleanup-bundle ((bpair any)) !exec
+;; Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports.
+(def xac-prepare-bundled-file ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs !exec !try)
+  (xac-prepare-bundled-file-ex opts entry-path nil))
+
+;; Remove the temporary bundle file or directory created by xac-prepare-bundled-file.
+(def xac-cleanup-bundle ((bpair any)) (!fs !exec !try)
   (if (not (null bpair))
-    (xac-rm-temp-dir (car bpair))
+    (let ((tok (car bpair)))
+      (if (and (pairp tok) (eq (car tok) 'file))
+        (let ((_ (xa-try (lambda () (sys-unlink (cdr tok)))))) nil)
+        (xac-rm-temp-dir tok)))
     nil))
 
 ;; Return the length of a proper list, or -1 if the list is dotted/improper.
@@ -6638,25 +6935,29 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-has-prefix-p ((s str) (pfx str)) -> bool
   (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
 
-;; Returns the fd number string for fd-style paths, "" for other stream
-;; paths (FIFO, char device, socket), nil for ordinary paths.
-(def xac-stream-fd ((p str)) -> any (!fs-ro !try)
+;; Return (fd-or-nil . stat-or-nil) for p so callers can reuse the sys-stat tuple on ordinary regular files.
+(def- xac-stream-fd-with-stat ((p str)) -> (pair any any) (!fs-ro !try)
   (cond
-    ((equal p "/dev/stdin") "0")
+    ((equal p "/dev/stdin") (cons "0" nil))
     ((and (xac-has-prefix-p p "/dev/fd/")
           (xac-all-digits-p (sub p 8 (len p))))
-     (sub p 8 (len p)))
+     (cons (sub p 8 (len p)) nil))
     ((and (xac-has-prefix-p p "/proc/self/fd/")
           (xac-all-digits-p (sub p 14 (len p))))
-     (sub p 14 (len p)))
+     (cons (sub p 14 (len p)) nil))
     (t
      (let ((st (xac-try-stat p)))
        (if (and (not (null st))
                 (not (nth 3 st))
                 (let ((ty (fxand (nth 2 st) 61440)))
                   (or (fx= ty 4096) (fx= ty 8192) (fx= ty 49152))))
-         ""
-         nil)))))
+         (cons "" st)
+         (cons nil st))))))
+
+;; Returns the fd number string for fd-style paths, "" for other stream
+;; paths (FIFO, char device, socket), nil for ordinary paths.
+(def xac-stream-fd ((p str)) -> any (!fs-ro !try)
+  (car (xac-stream-fd-with-stat p)))
 
 ;; fd paths are read through /proc/<our pid>/fd/N (the child sees its own fds
 ;; on /dev/fd), everything is capped with head -c.
@@ -6676,23 +6977,28 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (cons nil (cat "input " p " exceeds " (str cap) " byte limit")))
       (t (cons t out)))))
 
-;; -> (ok . (opts . tmpdir)) | (nil . (msg . tmpdir))
-;; Snapshot any non-regular stream inputs referenced by the listed CLI option keys into private temp files.
+;; -> (ok . #(opts tmpdir file-st)) | (nil . (msg . tmpdir))
+;; Snapshot any non-regular stream inputs referenced by the listed CLI option keys into private temp files,
+;; returning any cached stat tuple for ordinary --file paths separately so opts stays pure CLI flags.
 (def xac-mat-keys ((keys xac-StrList) (opts xac-Opts) (td any)) -> (xac-Result any) (!fs !exec !try)
-  (xac-mat-keys-seen keys opts td (map)))
+  (xac-mat-keys-seen keys opts td (map) nil))
 
 ;; seen: map from normalized stream key to snapshot path so each distinct stream is read once
 ;; and shared by every option that names it (a pipe cannot be read twice).
-(def xac-mat-keys-seen ((keys xac-StrList) (opts xac-Opts) (td any) (seen xac-StrMap)) -> (xac-Result any) (!fs !exec !try)
+(def xac-mat-keys-seen ((keys xac-StrList) (opts xac-Opts) (td any) (seen xac-StrMap) (file-st any)) -> (xac-Result any) (!fs !exec !try)
   (if (null keys)
-    (cons t (cons opts td))
+    (cons t (vec opts td file-st))
     (let* ((k (car keys))
            (p (get opts k))
-           (fdn (if (and (not (null p)) (stringp p) (fx> (len p) 0)) (xac-stream-fd p) nil)))
+           (sres (if (and (not (null p)) (stringp p) (fx> (len p) 0)) (xac-stream-fd-with-stat p) (cons nil nil)))
+           (fdn (car sres))
+           (st (cdr sres)))
       (cond
-        ((null fdn) (xac-mat-keys-seen (cdr keys) opts td seen))
+        ((null fdn)
+         (let ((fst1 (if (and (equal k "file") (not (null st))) st file-st)))
+           (xac-mat-keys-seen (cdr keys) opts td seen fst1)))
         ((has seen (xac-seen-key p fdn))
-         (xac-mat-keys-seen (cdr keys) (xac-mat-note k p (put opts k (get seen (xac-seen-key p fdn)))) td seen))
+         (xac-mat-keys-seen (cdr keys) (xac-mat-note k p (put opts k (get seen (xac-seen-key p fdn)))) td seen file-st))
         (t
          (xac-let-ok-with (e (cons nil (cons e td)))
            ((bytes (xac-read-stream p fdn))
@@ -6700,7 +7006,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (let* ((dest (xac-path-join dir (cat k ".in")))
                   (w (xa-try (lambda () (bytes-write-file bytes dest 384)))))
              (if (eq (at w 0) 'ok)
-               (xac-mat-keys-seen (cdr keys) (xac-mat-note k p (put opts k dest)) dir (put seen (xac-seen-key p fdn) dest))
+               (xac-mat-keys-seen (cdr keys) (xac-mat-note k p (put opts k dest)) dir (put seen (xac-seen-key p fdn) dest) file-st)
                (cons nil (cons (cat "cannot snapshot input " p) dir))))))))))
 
 ;; Remember the path the user typed (snapshot paths are temp files).
@@ -6804,8 +7110,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        "--auto-xao cannot be combined with --aln-manifest (use --file <path>)")
       (t nil))))
 
-;; Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes.
-(def xac-dispatch ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+;; Top-level mode dispatcher with optional cached sys-stat tuple for --file.
+(def- xac-dispatch-st ((opts xac-Opts) (self-dir str) (t0 i64) (file-st any)) -> i64 (!io !fs !net !exec !try)
   (cond
     ((get opts "help")
      (xac-print-help))
@@ -6821,11 +7127,16 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                 (arc (xac-do-assemble asm-dir opts emit-asm t0)))
            (if (or (not (fx= arc 0)) (not has-next))
              arc
-             (xac-dispatch-build opts self-dir t0)))
-         (xac-dispatch-build opts self-dir t0))))))
+             ;; --assemble may have rewritten the target of --file, so invalidate any pre-assembly cached stat.
+             (xac-dispatch-build-st opts self-dir t0 nil)))
+         (xac-dispatch-build-st opts self-dir t0 file-st))))))
 
-;; Dispatch parsed CLI options to the active tool, daemon, verification, JIT, formatting, or compilation handler.
-(def xac-dispatch-build ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+;; Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes.
+(def xac-dispatch ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+  (xac-dispatch-st opts self-dir t0 nil))
+
+;; Dispatch parsed CLI options with optional cached sys-stat tuple for --file.
+(def- xac-dispatch-build-st ((opts xac-Opts) (self-dir str) (t0 i64) (file-st any)) -> i64 (!io !fs !net !exec !try)
   (cond
     ((get opts "reader-self-test")
      (xac-reader-self-test))
@@ -6860,7 +7171,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     ((get opts "fmt")
      (xac-do-fmt opts self-dir t0))
     (t
-     (xac-do-compile opts self-dir t0))))
+     (xac-do-compile-st opts self-dir t0 file-st))))
+
+;; Dispatch parsed CLI options to the active tool, daemon, verification, JIT, formatting, or compilation handler.
+(def xac-dispatch-build ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+  (xac-dispatch-build-st opts self-dir t0 nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Reader-parity self-test (--reader-self-test): every reader this CLI uses for source must agree with the compiler's
@@ -7329,5 +7644,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                (if (null (car mres))
                  (let ((rc (xac-err-opts opts0 "cli" (car (cdr mres)) 1 t0)))
                    (progn (xac-rm-temp-dir (cdr (cdr mres))) rc))
-                 (let ((rc (xac-dispatch (car (cdr mres)) self-dir t0)))
-                   (progn (xac-rm-temp-dir (cdr (cdr mres))) rc)))))))))))
+                 (let* ((mp (cdr mres))
+                        (rc (xac-dispatch-st (at mp 0) self-dir t0 (at mp 2))))
+                   (progn (xac-rm-temp-dir (at mp 1)) rc)))))))))))

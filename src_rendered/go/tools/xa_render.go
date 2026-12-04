@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1462 fns, 0 structs | 105 effectful]
+// [Alien pure view (go) | 1468 fns, 0 structs | 105 effectful]
 // effects: sys-exec=53, spawn=1
 package alien
 
@@ -1196,6 +1196,52 @@ func xarAtomEnd(s any, i any, n any, from any) any {
 	}
 }
 
+// Skip a balanced S-expression body (starting with `depth >= 1` inside `(`) using native scanners.
+// local
+func xarFastSkipSexpr(src string, idx int64, n int64, depth int64) int64 {
+	p := bytesSkipWs(src, idx)
+	if (p >= n) {
+		return n
+	} else {
+		cc := alAt(src, p)
+		if (cc == 41) {
+			if (depth <= 1) {
+				return alWrap((p + 1))
+			} else {
+				return xarFastSkipSexpr(src, alWrap((p + 1)), n, alWrap((depth - 1)))
+			}
+		} else if (cc == 40) {
+			return xarFastSkipSexpr(src, alWrap((p + 1)), n, alWrap((depth + 1)))
+		} else if (cc == 59) {
+			nl := bytesFindByte(src, alWrap((p + 1)), 10)
+			if (nl < 0) {
+				return n
+			} else {
+				return xarFastSkipSexpr(src, alWrap((nl + 1)), n, depth)
+			}
+		} else if (cc == 34) {
+			return xarFastSkipSexpr(src, xarCsSkipStr(src, alWrap((p + 1)), n), n, depth)
+		} else if (cc == 124) {
+			return xarFastSkipSexpr(src, xarBarEnd(src, alWrap((p + 1)), n), n, depth)
+		} else if ((cc == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40)) {
+			return xarFastSkipSexpr(src, alWrap((p + 2)), n, alWrap((depth + 1)))
+		} else if ((cc == 39) || (cc == 96)) {
+			return xarFastSkipSexpr(src, alWrap((p + 1)), n, depth)
+		} else if (cc == 44) {
+			step := func() any { if ((alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 64)) { return 2 }; return 1 }()
+			return xarFastSkipSexpr(src, alWrap((p + step)), n, depth)
+		} else {
+			end := bytesScanAtom(src, alWrap((p + 1)))
+			return xarFastSkipSexpr(
+				src,
+				func() any { if (end <= p) { return alWrap((p + 1)) }; return end }(),
+				n,
+				depth,
+			)
+		}
+	}
+}
+
 // Reader: the compiler's own builtin parse-lisp (authoritative). The only adaptation is the renderer's AST convention for
 // vector literals: #(a b) is carried as (__xa_vec_lit a b).
 // Tail-recursively rewrite vector literals inside a cons list (preserving dotted tails) into
@@ -1239,19 +1285,18 @@ func xarLcFirst(msg any) any {
 }
 
 // Zero-allocation check: does parsed AST contain any vector literal #( ... )?
-func xarHasVecLoop(stk any) any {
-	if (stk == nil) {
-		return nil
-	} else {
-		x := alHead(stk)
-		rem := alTail(stk)
-		if vecp(x) {
+func xarHasVecLoop(x any) any {
+	if pairp(x) {
+		a := alHead(x)
+		if (vecp(a) || (pairp(a) && alTruthy(xarHasVecLoop(a)))) {
 			return true
-		} else if pairp(x) {
-			return xarHasVecLoop(alCons(alHead(x), alCons(alTail(x), rem)))
 		} else {
-			return xarHasVecLoop(rem)
+			return xarHasVecLoop(alTail(x))
 		}
+	} else if vecp(x) {
+		return true
+	} else {
+		return nil
 	}
 }
 
@@ -1261,7 +1306,7 @@ func xarParseLisp(src string) XarParseRes {
 	r := tryParseLisp(src)
 	if alEq(alAt(r, 0), alSym("ok")) {
 		ast := alAt(r, 1)
-		return alCons(true, func() any { if ((stringFind(src, "#(", 0) < 0) || (!alTruthy(xarHasVecLoop([]any{ast})))) { return ast }; return xarVl(ast) }())
+		return alCons(true, func() any { if ((stringFind(src, "#(", 0) < 0) || (!alTruthy(xarHasVecLoop(ast)))) { return ast }; return xarVl(ast) }())
 	} else {
 		return alCons(nil, xarLcFirst(alAt(r, 1)))
 	}
@@ -4194,43 +4239,63 @@ func xarScanDeclCasesLoop(src string, idx int64, n int64, depth int64, kind int6
 			nkind := func() any { if ((depth == dTop) && ((kind == 1) || (kind == 2) || (kind == 3))) { return 0 }; return kind }()
 			return xarScanDeclCasesLoop(src, end, n, depth, nkind, inmod, nil, cases)
 		} else if ((cc == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40)) {
-			nkind := func() any {
-				if (depth == 0) {
-					return 0
-				} else if ((depth == dTop) && (kind == 4)) {
-					return 6
-				} else if ((depth == dTop) && ((kind == 1) || (kind == 2) || (kind == 3))) {
-					return 0
-				} else {
-					return kind
-				}
-			}()
-			return xarScanDeclCasesLoop(src, alWrap((p + 2)), n, alWrap((depth + 1)), nkind, inmod, nil, cases)
-		} else if (cc == 40) {
-			nkind := func() any {
-				if (depth == 0) {
-					if alTruthy(quoted) {
+			if (depth == 0) {
+				return xarScanDeclCasesLoop(
+					src,
+					xarFastSkipSexpr(src, alWrap((p + 2)), n, 1),
+					n,
+					0,
+					0,
+					nil,
+					nil,
+					cases,
+				)
+			} else {
+				nkind := func() any {
+					if ((depth == dTop) && (kind == 4)) {
+						return 6
+					} else if ((depth == dTop) && ((kind == 1) || (kind == 2) || (kind == 3))) {
 						return 0
 					} else {
-						return 1
+						return kind
 					}
-				} else if ((depth == 1) && (kind == 11)) {
-					return 1
-				} else if ((depth == dTop) && (kind == 2)) {
-					return 7
-				} else if ((depth == dTop) && (kind == 3)) {
-					return 8
-				} else if ((depth == dTop) && (kind == 4)) {
-					return 5
-				} else if ((depth == dTop) && ((kind == 1) || (kind == 2) || (kind == 3))) {
-					return 0
-				} else if ((depth == dHdr) && (kind == 5)) {
-					return 6
-				} else {
-					return kind
-				}
-			}()
-			return xarScanDeclCasesLoop(src, alWrap((p + 1)), n, alWrap((depth + 1)), nkind, inmod, nil, cases)
+				}()
+				return xarScanDeclCasesLoop(src, alWrap((p + 2)), n, alWrap((depth + 1)), nkind, inmod, nil, cases)
+			}
+		} else if (cc == 40) {
+			if ((depth == 0) && alTruthy(quoted)) {
+				return xarScanDeclCasesLoop(
+					src,
+					xarFastSkipSexpr(src, alWrap((p + 1)), n, 1),
+					n,
+					0,
+					0,
+					nil,
+					nil,
+					cases,
+				)
+			} else {
+				nkind := func() any {
+					if (depth == 0) {
+						return 1
+					} else if ((depth == 1) && (kind == 11)) {
+						return 1
+					} else if ((depth == dTop) && (kind == 2)) {
+						return 7
+					} else if ((depth == dTop) && (kind == 3)) {
+						return 8
+					} else if ((depth == dTop) && (kind == 4)) {
+						return 5
+					} else if ((depth == dTop) && ((kind == 1) || (kind == 2) || (kind == 3))) {
+						return 0
+					} else if ((depth == dHdr) && (kind == 5)) {
+						return 6
+					} else {
+						return kind
+					}
+				}()
+				return xarScanDeclCasesLoop(src, alWrap((p + 1)), n, alWrap((depth + 1)), nkind, inmod, nil, cases)
+			}
 		} else if (cc == 41) {
 			if (depth <= 0) {
 				return xarScanDeclCasesLoop(src, alWrap((p + 1)), n, 0, 0, nil, nil, cases)
@@ -4267,17 +4332,48 @@ func xarScanDeclCasesLoop(src string, idx int64, n int64, depth int64, kind int6
 						return 0
 					}
 				}()
-				return xarScanDeclCasesLoop(src, end, n, depth, nk, inmod, nil, cases)
+				if (nk == 0) {
+					return xarScanDeclCasesLoop(
+						src,
+						xarFastSkipSexpr(src, end, n, 1),
+						n,
+						func() any { if alTruthy(inmod) { return 1 }; return 0 }(),
+						func() any { if alTruthy(inmod) { return 11 }; return 0 }(),
+						inmod,
+						nil,
+						cases,
+					)
+				} else {
+					return xarScanDeclCasesLoop(src, end, n, depth, nk, inmod, nil, cases)
+				}
 			} else if ((depth == 1) && (kind == 10)) {
 				return xarScanDeclCasesLoop(src, end, n, depth, 11, true, nil, cases)
 			} else if ((depth == dTop) && (kind == 2)) {
 				return xarScanDeclCasesLoop(src, end, n, depth, 4, inmod, nil, xarDeclCasePut(src, p, end, cases))
 			} else if ((depth == dTop) && (kind == 3)) {
-				return xarScanDeclCasesLoop(src, end, n, depth, 0, inmod, nil, xarDeclCasePut(src, p, end, cases))
+				return xarScanDeclCasesLoop(
+					src,
+					xarFastSkipSexpr(src, end, n, 1),
+					n,
+					func() any { if alTruthy(inmod) { return 1 }; return 0 }(),
+					func() any { if alTruthy(inmod) { return 11 }; return 0 }(),
+					inmod,
+					nil,
+					xarDeclCasePut(src, p, end, cases),
+				)
 			} else if ((depth == dHdr) && (kind == 7)) {
 				return xarScanDeclCasesLoop(src, end, n, depth, 9, inmod, nil, xarDeclCasePut(src, p, end, cases))
 			} else if ((depth == dHdr) && (kind == 8)) {
-				return xarScanDeclCasesLoop(src, end, n, depth, 0, inmod, nil, xarDeclCasePut(src, p, end, cases))
+				return xarScanDeclCasesLoop(
+					src,
+					xarFastSkipSexpr(src, end, n, 2),
+					n,
+					func() any { if alTruthy(inmod) { return 1 }; return 0 }(),
+					func() any { if alTruthy(inmod) { return 11 }; return 0 }(),
+					inmod,
+					nil,
+					xarDeclCasePut(src, p, end, cases),
+				)
 			} else if ((depth == dTop) && (kind == 4)) {
 				return xarScanDeclCasesLoop(src, end, n, depth, 4, inmod, nil, xarDeclCasePut(src, p, end, cases))
 			} else if ((depth == dHdr) && (kind == 5)) {
@@ -4458,36 +4554,85 @@ func xarScanDocblocksLoop(src any, idx any, n any, depth any, modSt any, topIdx 
 			nsub := func() any { if ((depth == 1) && (modSt == 3)) { return alWrap((subIdx + 1)) }; return subIdx }()
 			return xarScanDocblocksLoop(src, nxt, n, depth, nmod, ntop, nsub, nil, nil, nil, docmap)
 		} else if ((cc == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40)) {
-			nmod := func() any {
-				if (depth == 0) {
-					return 0
-				} else if ((depth == 1) && ((modSt == 1) || (modSt == 2))) {
-					return 0
-				} else {
-					return modSt
-				}
-			}()
-			return xarScanDocblocksLoop(
-				src,
-				alWrap((p + 2)),
-				n,
-				alWrap((depth + 1)),
-				nmod,
-				topIdx,
-				subIdx,
-				nil,
-				nil,
-				nil,
-				docmap,
-			)
+			if (depth == 0) {
+				return xarScanDocblocksLoop(
+					src,
+					xarFastSkipSexpr(src, alWrap((p + 2)), n, 1),
+					n,
+					0,
+					0,
+					alWrap((topIdx + 1)),
+					0,
+					nil,
+					nil,
+					nil,
+					docmap,
+				)
+			} else if ((depth == 1) && (modSt == 3)) {
+				return xarScanDocblocksLoop(
+					src,
+					xarFastSkipSexpr(src, alWrap((p + 2)), n, 1),
+					n,
+					1,
+					3,
+					topIdx,
+					alWrap((subIdx + 1)),
+					nil,
+					nil,
+					nil,
+					docmap,
+				)
+			} else {
+				nmod := func() any { if ((depth == 1) && ((modSt == 1) || (modSt == 2))) { return 0 }; return modSt }()
+				return xarScanDocblocksLoop(
+					src,
+					alWrap((p + 2)),
+					n,
+					alWrap((depth + 1)),
+					nmod,
+					topIdx,
+					subIdx,
+					nil,
+					nil,
+					nil,
+					docmap,
+				)
+			}
 		} else if (cc == 40) {
 			if (depth == 0) {
-				dm2 := func() any { if alTruthy(quoted) { return docmap }; return xarDocPut(docmap, alCat("t:", alStr(topIdx)), pend) }()
-				nmod := func() any { if alTruthy(quoted) { return 0 }; return 1 }()
-				return xarScanDocblocksLoop(src, alWrap((p + 1)), n, 1, nmod, topIdx, 0, nil, nil, nil, dm2)
+				if alTruthy(quoted) {
+					return xarScanDocblocksLoop(
+						src,
+						xarFastSkipSexpr(src, alWrap((p + 1)), n, 1),
+						n,
+						0,
+						0,
+						alWrap((topIdx + 1)),
+						0,
+						nil,
+						nil,
+						nil,
+						docmap,
+					)
+				} else {
+					dm2 := xarDocPut(docmap, alCat("t:", alStr(topIdx)), pend)
+					return xarScanDocblocksLoop(src, alWrap((p + 1)), n, 1, 1, topIdx, 0, nil, nil, nil, dm2)
+				}
 			} else if ((depth == 1) && (modSt == 3)) {
 				dm2 := func() any { if alTruthy(quoted) { return docmap }; return xarDocPut(docmap, alCat("m:", alStr(topIdx), ":", alStr(subIdx)), pend) }()
-				return xarScanDocblocksLoop(src, alWrap((p + 1)), n, 2, 3, topIdx, subIdx, nil, nil, nil, dm2)
+				return xarScanDocblocksLoop(
+					src,
+					xarFastSkipSexpr(src, alWrap((p + 1)), n, 1),
+					n,
+					1,
+					3,
+					topIdx,
+					alWrap((subIdx + 1)),
+					nil,
+					nil,
+					nil,
+					dm2,
+				)
 			} else {
 				nmod := func() any { if ((depth == 1) && ((modSt == 1) || (modSt == 2))) { return 0 }; return modSt }()
 				return xarScanDocblocksLoop(
@@ -4558,8 +4703,23 @@ func xarScanDocblocksLoop(src any, idx any, n any, depth any, modSt any, topIdx 
 			} else if ((depth == 1) && (modSt == 1)) {
 				tok := alSub(src, p, end)
 				low := stringDowncase(tok)
-				nmod := func() any { if (alEqual(low, "module") || alEqual(tok, "|module|")) { return 2 }; return 0 }()
-				return xarScanDocblocksLoop(src, end, n, 1, nmod, topIdx, 0, nil, nil, nil, docmap)
+				if (alEqual(low, "module") || alEqual(tok, "|module|")) {
+					return xarScanDocblocksLoop(src, end, n, 1, 2, topIdx, 0, nil, nil, nil, docmap)
+				} else {
+					return xarScanDocblocksLoop(
+						src,
+						xarFastSkipSexpr(src, end, n, 1),
+						n,
+						0,
+						0,
+						alWrap((topIdx + 1)),
+						0,
+						nil,
+						nil,
+						nil,
+						docmap,
+					)
+				}
 			} else if ((depth == 1) && (modSt == 2)) {
 				return xarScanDocblocksLoop(src, end, n, 1, 3, topIdx, 0, nil, nil, nil, docmap)
 			} else if ((depth == 1) && (modSt == 3)) {
@@ -14104,17 +14264,23 @@ func xarCsApplyPending(pending any, fq any, qq any) (any, any) {
 }
 
 // Increment a parser-stack frame's element index and clear transient `ret-ty` state after consuming
-// one form.
+// one form, reusing the frame untouched once `expr` argument index >= 1 or in `raw` mode.
 func xarCsBump(fr any) any {
+	fk := alAt(fr, 0)
+	fidx := alAt(fr, 1)
 	ctx := alAt(fr, 5)
-	return []any{
-		alAt(fr, 0),
-		alWrap((alAt(fr, 1) + 1)),
-		alAt(fr, 2),
-		alAt(fr, 3),
-		alAt(fr, 4),
-		func() any { if alEq(ctx, alSym("ret-ty")) { return nil }; return ctx }(),
-		alAt(fr, 6),
+	if ((ctx == nil) && (alEq(fk, alSym("raw")) || (alEq(fk, alSym("expr")) && (fidx >= 1)))) {
+		return fr
+	} else {
+		return []any{
+			fk,
+			alWrap((fidx + 1)),
+			alAt(fr, 2),
+			alAt(fr, 3),
+			alAt(fr, 4),
+			func() any { if alEq(ctx, alSym("ret-ty")) { return nil }; return ctx }(),
+			alAt(fr, 6),
+		}
 	}
 }
 
@@ -14130,55 +14296,67 @@ func xarCsCloseFrame(stk any) any {
 			return nil
 		} else {
 			fk := alAt(fr, 0)
-			fextra := alAt(fr, 4)
 			par := alHead(rem)
 			pk := alAt(par, 0)
-			pidx := alWrap((alAt(par, 1) + 1))
-			pq := alAt(par, 2)
-			pbound := alAt(par, 3)
-			pextra := alAt(par, 4)
-			pctx := func() any { if alEq(alAt(par, 5), alSym("ret-ty")) { return nil }; return alAt(par, 5) }()
-			pqq := alAt(par, 6)
-			npar := func() any {
-				if alEq(fk, alSym("params")) {
-					if alEq(pk, alSym("bind")) {
-						return []any{pk, pidx, pq, pbound, fextra, pctx, pqq}
-					} else {
-						return []any{pk, pidx, pq, fextra, pextra, pctx, pqq}
-					}
-				} else if alEq(fk, alSym("param-pair")) {
-					if (alEq(pk, alSym("params")) || alEq(pk, alSym("bnd"))) {
-						return []any{pk, pidx, pq, pbound, fextra, pctx, pqq}
+			if (alEq(pk, alSym("expr")) &&
+				(alAt(par, 1) >= 1) &&
+				(alAt(par, 5) == nil) &&
+				(!(alEq(fk, alSym("params")) ||
+					alEq(fk, alSym("param-pair")) ||
+					alEq(fk, alSym("bnd")) ||
+					alEq(fk, alSym("bnds")) ||
+					alEq(fk, alSym("bnds-star")) ||
+					alEq(fk, alSym("pat"))))) {
+				return rem
+			} else {
+				fextra := alAt(fr, 4)
+				pidx := alWrap((alAt(par, 1) + 1))
+				pq := alAt(par, 2)
+				pbound := alAt(par, 3)
+				pextra := alAt(par, 4)
+				pctx := func() any { if alEq(alAt(par, 5), alSym("ret-ty")) { return nil }; return alAt(par, 5) }()
+				pqq := alAt(par, 6)
+				npar := func() any {
+					if alEq(fk, alSym("params")) {
+						if alEq(pk, alSym("bind")) {
+							return []any{pk, pidx, pq, pbound, fextra, pctx, pqq}
+						} else {
+							return []any{pk, pidx, pq, fextra, pextra, pctx, pqq}
+						}
+					} else if alEq(fk, alSym("param-pair")) {
+						if (alEq(pk, alSym("params")) || alEq(pk, alSym("bnd"))) {
+							return []any{pk, pidx, pq, pbound, fextra, pctx, pqq}
+						} else {
+							return []any{pk, pidx, pq, pbound, pextra, pctx, pqq}
+						}
+					} else if alEq(fk, alSym("bnd")) {
+						if alEq(pk, alSym("bnds")) {
+							return []any{pk, pidx, pq, pbound, fextra, pctx, pqq}
+						} else if alEq(pk, alSym("bnds-star")) {
+							return []any{pk, pidx, pq, fextra, fextra, pctx, pqq}
+						} else {
+							return []any{pk, pidx, pq, pbound, pextra, pctx, pqq}
+						}
+					} else if (alEq(fk, alSym("bnds")) || alEq(fk, alSym("bnds-star"))) {
+						if (alEq(pk, alSym("let")) || alEq(pk, alSym("par-let")) || alEq(pk, alSym("let*"))) {
+							return []any{pk, pidx, pq, fextra, pextra, pctx, pqq}
+						} else {
+							return []any{pk, pidx, pq, pbound, pextra, pctx, pqq}
+						}
+					} else if alEq(fk, alSym("pat")) {
+						if alEq(pk, alSym("match-cl")) {
+							return []any{pk, pidx, pq, fextra, pextra, pctx, pqq}
+						} else if alEq(pk, alSym("pat")) {
+							return []any{pk, pidx, pq, pbound, fextra, pctx, pqq}
+						} else {
+							return []any{pk, pidx, pq, pbound, pextra, pctx, pqq}
+						}
 					} else {
 						return []any{pk, pidx, pq, pbound, pextra, pctx, pqq}
 					}
-				} else if alEq(fk, alSym("bnd")) {
-					if alEq(pk, alSym("bnds")) {
-						return []any{pk, pidx, pq, pbound, fextra, pctx, pqq}
-					} else if alEq(pk, alSym("bnds-star")) {
-						return []any{pk, pidx, pq, fextra, fextra, pctx, pqq}
-					} else {
-						return []any{pk, pidx, pq, pbound, pextra, pctx, pqq}
-					}
-				} else if (alEq(fk, alSym("bnds")) || alEq(fk, alSym("bnds-star"))) {
-					if (alEq(pk, alSym("let")) || alEq(pk, alSym("par-let")) || alEq(pk, alSym("let*"))) {
-						return []any{pk, pidx, pq, fextra, pextra, pctx, pqq}
-					} else {
-						return []any{pk, pidx, pq, pbound, pextra, pctx, pqq}
-					}
-				} else if alEq(fk, alSym("pat")) {
-					if alEq(pk, alSym("match-cl")) {
-						return []any{pk, pidx, pq, fextra, pextra, pctx, pqq}
-					} else if alEq(pk, alSym("pat")) {
-						return []any{pk, pidx, pq, pbound, fextra, pctx, pqq}
-					} else {
-						return []any{pk, pidx, pq, pbound, pextra, pctx, pqq}
-					}
-				} else {
-					return []any{pk, pidx, pq, pbound, pextra, pctx, pqq}
-				}
-			}()
-			return alCons(npar, alTail(rem))
+				}()
+				return alCons(npar, alTail(rem))
+			}
 		}
 	}
 }
@@ -14266,175 +14444,179 @@ func xarCsHandleAtom(src any, i any, end any, n any, topfns any, stk any, pendin
 		return nil, spanStart, out
 	} else {
 		fr := alHead(stk)
-		rem := alTail(stk)
 		fk := alAt(fr, 0)
 		fidx := alAt(fr, 1)
 		fq := alAt(fr, 2)
-		fbound := alAt(fr, 3)
-		fextra := alAt(fr, 4)
-		fctx := alAt(fr, 5)
 		fqq := alAt(fr, 6)
-		afq, aqq := xarCsApplyPending(pending, fq, fqq)
-		if (!(pending == nil)) {
-			return alCons(xarCsBump(fr), rem), spanStart, out
-		} else if (afq > 0) {
-			if (alEq(fk, alSym("params")) || (alEq(fk, alSym("param-pair")) && (fidx == 0))) {
-				nm := xarCsBindableSym(src, i, end)
-				if (nm == nil) {
-					return alCons(xarCsBump(fr), rem), spanStart, out
-				} else {
-					return alCons([]any{fk, alWrap((fidx + 1)), fq, fbound, alPut(fextra, nm, true), fctx, fqq}, rem), spanStart, out
-				}
-			} else if (alEq(fk, alSym("bnds")) || alEq(fk, alSym("bnds-star"))) {
-				nm := xarCsBindableSym(src, i, end)
-				if (nm == nil) {
-					return alCons(xarCsBump(fr), rem), spanStart, out
-				} else {
-					nextra := alPut(fextra, nm, true)
-					nbound := func() any { if alEq(fk, alSym("bnds-star")) { return nextra }; return fbound }()
-					return alCons([]any{fk, alWrap((fidx + 1)), fq, nbound, nextra, fctx, fqq}, rem), spanStart, out
-				}
-			} else if alEq(fk, alSym("pat")) {
-				if (fidx == 0) {
-					hn := xarCsDecodeSym(src, i, end)
-					nctx := func() any { if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, ":after")) { return alSym("no-bind") }; return fctx }()
-					return alCons([]any{fk, 1, fq, fbound, fextra, nctx, fqq}, rem), spanStart, out
-				} else if (!(alEq(fctx, alSym("no-bind")))) {
+		if ((pending == nil) && alEq(fk, alSym("expr")) && (fidx >= 1) && (fq == 0) && (fqq == 0)) {
+			return stk, spanStart, out
+		} else {
+			rem := alTail(stk)
+			fbound := alAt(fr, 3)
+			fextra := alAt(fr, 4)
+			fctx := alAt(fr, 5)
+			afq, aqq := xarCsApplyPending(pending, fq, fqq)
+			if (!(pending == nil)) {
+				return alCons(xarCsBump(fr), rem), spanStart, out
+			} else if (afq > 0) {
+				if (alEq(fk, alSym("params")) || (alEq(fk, alSym("param-pair")) && (fidx == 0))) {
 					nm := xarCsBindableSym(src, i, end)
 					if (nm == nil) {
 						return alCons(xarCsBump(fr), rem), spanStart, out
 					} else {
 						return alCons([]any{fk, alWrap((fidx + 1)), fq, fbound, alPut(fextra, nm, true), fctx, fqq}, rem), spanStart, out
 					}
+				} else if (alEq(fk, alSym("bnds")) || alEq(fk, alSym("bnds-star"))) {
+					nm := xarCsBindableSym(src, i, end)
+					if (nm == nil) {
+						return alCons(xarCsBump(fr), rem), spanStart, out
+					} else {
+						nextra := alPut(fextra, nm, true)
+						nbound := func() any { if alEq(fk, alSym("bnds-star")) { return nextra }; return fbound }()
+						return alCons([]any{fk, alWrap((fidx + 1)), fq, nbound, nextra, fctx, fqq}, rem), spanStart, out
+					}
+				} else if alEq(fk, alSym("pat")) {
+					if (fidx == 0) {
+						hn := xarCsDecodeSym(src, i, end)
+						nctx := func() any { if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, ":after")) { return alSym("no-bind") }; return fctx }()
+						return alCons([]any{fk, 1, fq, fbound, fextra, nctx, fqq}, rem), spanStart, out
+					} else if (!(alEq(fctx, alSym("no-bind")))) {
+						nm := xarCsBindableSym(src, i, end)
+						if (nm == nil) {
+							return alCons(xarCsBump(fr), rem), spanStart, out
+						} else {
+							return alCons([]any{fk, alWrap((fidx + 1)), fq, fbound, alPut(fextra, nm, true), fctx, fqq}, rem), spanStart, out
+						}
+					} else {
+						return alCons(xarCsBump(fr), rem), spanStart, out
+					}
 				} else {
 					return alCons(xarCsBump(fr), rem), spanStart, out
 				}
-			} else {
+			} else if (aqq > 0) {
+				if (alEq(fk, alSym("expr")) && (fidx == 0)) {
+					hn := xarCsDecodeSym(src, i, end)
+					if alEqual(hn, "quasiquote") {
+						return alCons([]any{alSym("qq"), 1, 0, fbound, fextra, nil, alWrap((fqq + 1))}, rem), spanStart, out
+					} else if (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) {
+						return alCons([]any{alSym("uq"), 1, 0, fbound, fextra, nil, alWrap((fqq - 1))}, rem), spanStart, out
+					} else {
+						return alCons(xarCsBump(fr), rem), spanStart, out
+					}
+				} else {
+					return alCons(xarCsBump(fr), rem), spanStart, out
+				}
+			} else if (alEq(fk, alSym("bnd")) && (fidx == 0)) {
+				nm := xarCsBindableSym(src, i, end)
+				if (nm == nil) {
+					return alCons(xarCsBump(fr), rem), spanStart, out
+				} else {
+					return alCons([]any{fk, 1, 0, fbound, alPut(fextra, nm, true), fctx, 0}, rem), spanStart, out
+				}
+			} else if (alEq(fk, alSym("match-cl")) && (fidx == 0)) {
+				nm := xarCsBindableSym(src, i, end)
+				if (nm == nil) {
+					return alCons(xarCsBump(fr), rem), spanStart, out
+				} else {
+					return alCons([]any{fk, 1, 0, alPut(fbound, nm, true), fextra, fctx, 0}, rem), spanStart, out
+				}
+			} else if (alEq(fk, alSym("case-cl")) && (fidx == 0)) {
 				return alCons(xarCsBump(fr), rem), spanStart, out
-			}
-		} else if (aqq > 0) {
-			if (alEq(fk, alSym("expr")) && (fidx == 0)) {
+			} else if ((alEq(fk, alSym("defun")) || alEq(fk, alSym("lambda"))) && alEq(fctx, alSym("ret-ty"))) {
+				return alCons([]any{fk, alWrap((fidx + 1)), 0, fbound, fextra, nil, 0}, rem), spanStart, out
+			} else if ((alEq(fk, alSym("defun")) || alEq(fk, alSym("lambda"))) &&
+				(fidx == func() any { if alEq(fk, alSym("defun")) { return 3 }; return 2 }())) {
+				if alEqual(xarCsDecodeSym(src, i, end), "->") {
+					return alCons([]any{fk, alWrap((fidx + 1)), 0, fbound, fextra, alSym("ret-ty"), 0}, rem), spanStart, out
+				} else {
+					return alCons(xarCsBump(fr), rem), spanStart, out
+				}
+			} else if (alEq(fk, alSym("expr")) && (fidx == 0)) {
 				hn := xarCsDecodeSym(src, i, end)
-				if alEqual(hn, "quasiquote") {
-					return alCons([]any{alSym("qq"), 1, 0, fbound, fextra, nil, alWrap((fqq + 1))}, rem), spanStart, out
-				} else if (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) {
-					return alCons([]any{alSym("uq"), 1, 0, fbound, fextra, nil, alWrap((fqq - 1))}, rem), spanStart, out
+				isBar := xarCsBarTokP(src, i, end)
+				if (alEqual(hn, "quote") || alEqual(hn, "export") || alEqual(hn, "import")) {
+					return alCons([]any{fk, 1, 1, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alEqual(hn, "quasiquote") {
+					return alCons([]any{alSym("qq"), 1, 0, fbound, fextra, nil, 1}, rem), spanStart, out
+				} else if alTruthy(xarStrEq2(hn, "defun", "def")) {
+					nfr := []any{alSym("defun"), 1, 0, fbound, fextra, nil, 0}
+					if ((!alTruthy(isBar)) && alEqual(hn, "defun")) {
+						return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, "def", out)
+					} else {
+						return alCons(nfr, rem), spanStart, out
+					}
+				} else if alTruthy(xarStrEq2(hn, "defun-local", "def-")) {
+					nfr := []any{alSym("defun"), 1, 0, fbound, fextra, nil, 0}
+					if ((!alTruthy(isBar)) && alEqual(hn, "defun-local")) {
+						return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, "def-", out)
+					} else {
+						return alCons(nfr, rem), spanStart, out
+					}
+				} else if alEqual(hn, "defmacro") {
+					return alCons([]any{alSym("defun"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alEqual(hn, "lambda") {
+					return alCons([]any{alSym("lambda"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alEqual(hn, "let") {
+					return alCons([]any{alSym("let"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alEqual(hn, "par-let") {
+					return alCons([]any{alSym("par-let"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alEqual(hn, "let*") {
+					return alCons([]any{alSym("let*"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alTruthy(xarStrEq2(hn, "mv-let", "bind")) {
+					nfr := []any{alSym("bind"), 1, 0, fbound, fbound, nil, 0}
+					if ((!alTruthy(isBar)) && alEqual(hn, "mv-let")) {
+						return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, "bind", out)
+					} else {
+						return alCons(nfr, rem), spanStart, out
+					}
+				} else if alEqual(hn, "case") {
+					return alCons([]any{alSym("case"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alEqual(hn, "match") {
+					return alCons([]any{alSym("match"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alEqual(hn, "recv-match") {
+					return alCons([]any{alSym("recv-match"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alTruthy(xarStrEq2(hn, "defstruct", "struct")) {
+					nfr := []any{alSym("struct"), 1, 1, fbound, fextra, nil, 0}
+					if ((!alTruthy(isBar)) && alEqual(hn, "defstruct")) {
+						return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, "struct", out)
+					} else {
+						return alCons(nfr, rem), spanStart, out
+					}
+				} else if alEqual(hn, "data") {
+					return alCons([]any{alSym("struct"), 1, 1, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alEqual(hn, "type") {
+					return alCons([]any{alSym("struct"), 1, 1, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alEqual(hn, "make-map") {
+					nfr := []any{alSym("expr"), 1, 0, fbound, fextra, nil, 0}
+					if ((!alTruthy(isBar)) &&
+						(!(alHas(fbound, "make-map"))) &&
+						(!(alHas(topfns, "make-map"))) &&
+						(!(alHas(fbound, "map"))) &&
+						(!(alHas(topfns, "map"))) &&
+						alTruthy(func() any {
+							nxt := xarSkipWs(src, end, n)
+							return ((nxt < n) && (alAt(src, nxt) == 41))
+						}())) {
+						return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, "map", out)
+					} else {
+						return alCons(nfr, rem), spanStart, out
+					}
 				} else {
-					return alCons(xarCsBump(fr), rem), spanStart, out
+					nfr := []any{alSym("expr"), 1, 0, fbound, fextra, nil, 0}
+					rep := func() any { if alTruthy(isBar) { return nil }; return xarCsRenameBuiltin(hn) }()
+					if ((!(rep == nil)) &&
+						(!(alHas(fbound, hn))) &&
+						(!(alHas(topfns, hn))) &&
+						(!(alHas(fbound, rep))) &&
+						(!(alHas(topfns, rep)))) {
+						return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, rep, out)
+					} else {
+						return alCons(nfr, rem), spanStart, out
+					}
 				}
 			} else {
 				return alCons(xarCsBump(fr), rem), spanStart, out
 			}
-		} else if (alEq(fk, alSym("bnd")) && (fidx == 0)) {
-			nm := xarCsBindableSym(src, i, end)
-			if (nm == nil) {
-				return alCons(xarCsBump(fr), rem), spanStart, out
-			} else {
-				return alCons([]any{fk, 1, 0, fbound, alPut(fextra, nm, true), fctx, 0}, rem), spanStart, out
-			}
-		} else if (alEq(fk, alSym("match-cl")) && (fidx == 0)) {
-			nm := xarCsBindableSym(src, i, end)
-			if (nm == nil) {
-				return alCons(xarCsBump(fr), rem), spanStart, out
-			} else {
-				return alCons([]any{fk, 1, 0, alPut(fbound, nm, true), fextra, fctx, 0}, rem), spanStart, out
-			}
-		} else if (alEq(fk, alSym("case-cl")) && (fidx == 0)) {
-			return alCons(xarCsBump(fr), rem), spanStart, out
-		} else if ((alEq(fk, alSym("defun")) || alEq(fk, alSym("lambda"))) && alEq(fctx, alSym("ret-ty"))) {
-			return alCons([]any{fk, alWrap((fidx + 1)), 0, fbound, fextra, nil, 0}, rem), spanStart, out
-		} else if ((alEq(fk, alSym("defun")) || alEq(fk, alSym("lambda"))) &&
-			(fidx == func() any { if alEq(fk, alSym("defun")) { return 3 }; return 2 }())) {
-			if alEqual(xarCsDecodeSym(src, i, end), "->") {
-				return alCons([]any{fk, alWrap((fidx + 1)), 0, fbound, fextra, alSym("ret-ty"), 0}, rem), spanStart, out
-			} else {
-				return alCons(xarCsBump(fr), rem), spanStart, out
-			}
-		} else if (alEq(fk, alSym("expr")) && (fidx == 0)) {
-			hn := xarCsDecodeSym(src, i, end)
-			isBar := xarCsBarTokP(src, i, end)
-			if (alEqual(hn, "quote") || alEqual(hn, "export") || alEqual(hn, "import")) {
-				return alCons([]any{fk, 1, 1, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alEqual(hn, "quasiquote") {
-				return alCons([]any{alSym("qq"), 1, 0, fbound, fextra, nil, 1}, rem), spanStart, out
-			} else if alTruthy(xarStrEq2(hn, "defun", "def")) {
-				nfr := []any{alSym("defun"), 1, 0, fbound, fextra, nil, 0}
-				if ((!alTruthy(isBar)) && alEqual(hn, "defun")) {
-					return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, "def", out)
-				} else {
-					return alCons(nfr, rem), spanStart, out
-				}
-			} else if alTruthy(xarStrEq2(hn, "defun-local", "def-")) {
-				nfr := []any{alSym("defun"), 1, 0, fbound, fextra, nil, 0}
-				if ((!alTruthy(isBar)) && alEqual(hn, "defun-local")) {
-					return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, "def-", out)
-				} else {
-					return alCons(nfr, rem), spanStart, out
-				}
-			} else if alEqual(hn, "defmacro") {
-				return alCons([]any{alSym("defun"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alEqual(hn, "lambda") {
-				return alCons([]any{alSym("lambda"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alEqual(hn, "let") {
-				return alCons([]any{alSym("let"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alEqual(hn, "par-let") {
-				return alCons([]any{alSym("par-let"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alEqual(hn, "let*") {
-				return alCons([]any{alSym("let*"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alTruthy(xarStrEq2(hn, "mv-let", "bind")) {
-				nfr := []any{alSym("bind"), 1, 0, fbound, fbound, nil, 0}
-				if ((!alTruthy(isBar)) && alEqual(hn, "mv-let")) {
-					return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, "bind", out)
-				} else {
-					return alCons(nfr, rem), spanStart, out
-				}
-			} else if alEqual(hn, "case") {
-				return alCons([]any{alSym("case"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alEqual(hn, "match") {
-				return alCons([]any{alSym("match"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alEqual(hn, "recv-match") {
-				return alCons([]any{alSym("recv-match"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alTruthy(xarStrEq2(hn, "defstruct", "struct")) {
-				nfr := []any{alSym("struct"), 1, 1, fbound, fextra, nil, 0}
-				if ((!alTruthy(isBar)) && alEqual(hn, "defstruct")) {
-					return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, "struct", out)
-				} else {
-					return alCons(nfr, rem), spanStart, out
-				}
-			} else if alEqual(hn, "data") {
-				return alCons([]any{alSym("struct"), 1, 1, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alEqual(hn, "type") {
-				return alCons([]any{alSym("struct"), 1, 1, fbound, fextra, nil, 0}, rem), spanStart, out
-			} else if alEqual(hn, "make-map") {
-				nfr := []any{alSym("expr"), 1, 0, fbound, fextra, nil, 0}
-				if ((!alTruthy(isBar)) &&
-					(!(alHas(fbound, "make-map"))) &&
-					(!(alHas(topfns, "make-map"))) &&
-					(!(alHas(fbound, "map"))) &&
-					(!(alHas(topfns, "map"))) &&
-					alTruthy(func() any {
-						nxt := xarSkipWs(src, end, n)
-						return ((nxt < n) && (alAt(src, nxt) == 41))
-					}())) {
-					return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, "map", out)
-				} else {
-					return alCons(nfr, rem), spanStart, out
-				}
-			} else {
-				nfr := []any{alSym("expr"), 1, 0, fbound, fextra, nil, 0}
-				rep := func() any { if alTruthy(isBar) { return nil }; return xarCsRenameBuiltin(hn) }()
-				if ((!(rep == nil)) &&
-					(!(alHas(fbound, hn))) &&
-					(!(alHas(topfns, hn))) &&
-					(!(alHas(fbound, rep))) &&
-					(!(alHas(topfns, rep)))) {
-					return alCons(nfr, rem), end, xarCsEmit(src, spanStart, i, rep, out)
-				} else {
-					return alCons(nfr, rem), spanStart, out
-				}
-			}
-		} else {
-			return alCons(xarCsBump(fr), rem), spanStart, out
 		}
 	}
 }
@@ -14963,9 +15145,60 @@ func xarMnormPatch(forms any, edits []AlPair, acc []any) any {
 	}
 }
 
+// Zero-allocation check whether an AST subtree contains any unquoted `match` or `recv-match` form.
+// local
+func xarMnormHasMatchP(x any) bool {
+	if (!pairp(x)) {
+		return nil
+	} else {
+		a := alHead(x)
+		if (alEq(a, alSym("quote")) || alEq(a, alSym("__xa_vec_lit")) || alEq(a, alSym("quasiquote"))) {
+			return nil
+		} else if (alEq(a, alSym("match")) || alEq(a, alSym("recv-match"))) {
+			return true
+		} else if (pairp(a) && alTruthy(xarMnormHasMatchP(a))) {
+			return true
+		} else {
+			return xarMnormHasMatchP(alTail(x))
+		}
+	}
+}
+
+// Normalize top-level forms, running the continuation-passing rewriter only on forms containing `match`/`recv-match`.
+// local
+func xarMnormTopLoop(forms any, vars any, lang any, acc any, chg any) any {
+	if (forms == nil) {
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return nil
+		}
+	} else {
+		f := alHead(forms)
+		nf := func() any { if alTruthy(xarMnormHasMatchP(f)) { return xarMnormEval(f, vars, lang, nil) }; return f }()
+		return xarMnormTopLoop(
+			alTail(forms),
+			vars,
+			lang,
+			alCons(nf, acc),
+			alOr(chg, func() any { return (!(alEq(nf, f))) }),
+		)
+	}
+}
+
 // Normalizes every match clause pattern of a program before rendering it in `lang`.
 func xarMnormForms(forms any, lang any) any {
-	return xarMnormEval(forms, xarMnormVariants(forms, map[any]any{}), lang, nil)
+	if (!alTruthy(xarMnormHasMatchP(forms))) {
+		return forms
+	} else {
+		vars := xarMnormVariants(forms, map[any]any{})
+		res := xarMnormTopLoop(forms, vars, lang, nil, nil)
+		if (res == nil) {
+			return forms
+		} else {
+			return res
+		}
+	}
 }
 
 // Return true when every byte in `s[i..end)` is a Python ASCII identifier character (`[A-Za-z0-9_]`).
@@ -15545,7 +15778,16 @@ func xarGoSanitizeIdentBase(raw any, kw any) any {
 		return "_"
 	} else {
 		n := alLen(raw)
-		sl := func() any { if (alEqual(raw, "/") || alEqual(raw, "fx/") || alEqual(raw, "f64/")) { return -1 }; return xarLastSlashLoop(raw, 0, n, -1) }()
+		sl := func() any {
+			if (alEqual(raw, "/") ||
+				alEqual(raw, "fx/") ||
+				alEqual(raw, "f64/") ||
+				(bytesFindByte(raw, 0, 47) < 0)) {
+				return -1
+			} else {
+				return xarLastSlashLoop(raw, 0, n, -1)
+			}
+		}()
 		if ((sl > 0) && (alWrap((sl + 1)) < n) && alTruthy(xarQualPrefixOk(raw, alSub(raw, 0, sl), kw))) {
 			pfx := alSub(raw, 0, sl)
 			mem := alSub(raw, alWrap((sl + 1)), n)
@@ -15556,14 +15798,23 @@ func xarGoSanitizeIdentBase(raw any, kw any) any {
 	}
 }
 
-// Look up the injective mangled Go identifier for a symbol, falling back to base sanitization when uncollided.
+// Look up the injective mangled Go identifier via `scache` fast path, `mg:` override, or base sanitization.
 func xarGoSanitizeIdent(raw any, kw any) any {
 	if alEqual(raw, "_") {
 		return "_"
-	} else if (!(alGet(kw, alCat("mg: ", raw)) == nil)) {
-		return alGet(kw, alCat("mg: ", raw))
 	} else {
-		return xarGoSanitizeIdentBase(raw, kw)
+		sc := alGet(kw, alSym("scache"))
+		hit := func() any { if (sc == nil) { return nil }; return alGet(sc, raw) }()
+		if (!(hit == nil)) {
+			return hit
+		} else {
+			mg := alGet(kw, alCat("mg: ", raw))
+			if (!(mg == nil)) {
+				return mg
+			} else {
+				return xarGoSanitizeIdentBase(raw, kw)
+			}
+		}
 	}
 }
 
@@ -15624,52 +15875,66 @@ func xarGoUserDefsLoop(stk any, acc any) any {
 	}
 }
 
-// Precompute the set of base Go identifiers in a program so collision suffixes never clash with existing symbols.
-func xarGoMangleBases(names any, kw any, acc any) any {
+// Precompute base Go identifiers and a raw-to-base map in one pass so collision assignment avoids re-sanitizing symbols.
+func xarGoMangleBasesAndMap(names any, kw any, bases any, bmap any) (any, any) {
 	if (names == nil) {
-		return acc
-	} else {
-		return xarGoMangleBases(alTail(names), kw, alPut(acc, xarGoSanitizeIdentBase(alHead(names), kw), true))
-	}
-}
-
-// Assign unique Go identifiers across all symbols, suffixing collisions while allowing unshadowed internal references.
-func xarGoMangleAssign(names any, kw any, bases any, taken any, ov any, udefs any) (any, any) {
-	if (names == nil) {
-		return taken, ov
+		return bases, bmap
 	} else {
 		raw := alHead(names)
 		b := xarGoSanitizeIdentBase(raw, kw)
+		return xarGoMangleBasesAndMap(alTail(names), kw, alPut(bases, b, true), alPut(bmap, raw, b))
+	}
+}
+
+// Assign unique Go identifiers across all symbols while populating the `scache` memo table for slash-free names.
+func xarGoMangleAssign2(names any, kw any, bases any, bmap any, taken any, ov any, scache any, udefs any) (any, any, any) {
+	if (names == nil) {
+		return taken, ov, scache
+	} else {
+		raw := alHead(names)
+		b := alGet(bmap, raw)
 		ownerOk := (alEqual(alGet(taken, b), alSym("internal")) && (alGet(udefs, raw) == nil))
+		cacheable := (bytesFindByte(raw, 0, 47) < 0)
 		if (alEqual(raw, "_") || (!(alHas(taken, b))) || alTruthy(ownerOk)) {
-			return xarGoMangleAssign(alTail(names), kw, bases, alPut(taken, b, raw), ov, udefs)
-		} else {
-			cand := xarMangleFresh(b, 2, taken, bases)
-			return xarGoMangleAssign(
+			return xarGoMangleAssign2(
 				alTail(names),
 				kw,
 				bases,
+				bmap,
+				alPut(taken, b, raw),
+				ov,
+				func() any { if alTruthy(cacheable) { return alPut(scache, raw, b) }; return scache }(),
+				udefs,
+			)
+		} else {
+			cand := xarMangleFresh(b, 2, taken, bases)
+			return xarGoMangleAssign2(
+				alTail(names),
+				kw,
+				bases,
+				bmap,
 				alPut(taken, cand, raw),
 				alPut(ov, alCat("mg: ", raw), cand),
+				func() any { if alTruthy(cacheable) { return alPut(scache, raw, cand) }; return scache }(),
 				udefs,
 			)
 		}
 	}
 }
 
-// Build the per-program Go keyword and injective mangling map preventing symbol, builtin, and helper collisions.
+// Build the per-program Go keyword, `scache`, and injective mangling map preventing symbol, builtin, and helper collisions.
 func xarGoBuildMangle(forms any, stbl any) any {
 	kw00 := alPut(xarGoKwMap(), "qm-on", true)
 	kw0 := xarTopSlashMarks(stbl, xarMergeMap(kw00, xarQualModsLoop(forms, map[any]any{})))
 	names := xarCollectSyms(forms, nil, map[any]any{}, nil)
-	bases := xarGoMangleBases(names, kw0, map[any]any{})
 	udefs := xarGoUserDefsLoop(forms, map[any]any{})
 	inames := xarGoInternalNames()
 	res0 := alPut(xarListToSet(xarGoHelperNames()), "_", true)
 	taken0 := xarMarkInternal(mapKeys(inames), res0)
 	kw1 := xarMangleMarksPfx(mapKeys(inames), "int: ", kw0)
-	taken, ov := xarGoMangleAssign(names, kw0, bases, taken0, map[any]any{}, udefs)
-	return xarMangleMarks(mapKeys(taken), xarMergeMap(kw1, ov))
+	bases, bmap := xarGoMangleBasesAndMap(names, kw0, map[any]any{}, map[any]any{})
+	taken, ov, scache := xarGoMangleAssign2(names, kw0, bases, bmap, taken0, map[any]any{}, map[any]any{}, udefs)
+	return alPut(xarMangleMarks(mapKeys(taken), xarMergeMap(kw1, ov)), alSym("scache"), scache)
 }
 
 // Fetch the prebuilt Go mangling/keyword table from the symbol table, falling back to the base keyword set.
@@ -18463,13 +18728,13 @@ func xarGoBindParamsLoop(ps any, isMacro any, env any, stbl any, accN any, accT 
 	}
 }
 
-// Bind a parameter list in a fresh local used-set before merging top-level reservations so parameters
-// shadow globals cleanly (honoring `&rest` only when `is-macro` is true).
+// Bind a parameter list in a fresh local used-set and merge those few param names into `top-used`
+// (O(|params|) instead of O(|globals|), honoring `&rest` only when `is-macro` is true).
 func xarGoBindParams(params any, isMacro any, env0 any, stbl any) (any, any, any, any, any, any) {
 	topUsed := xarEnvUsed(env0)
 	paramEnv0 := xarEnvWithUsed(env0, map[any]any{})
 	pnames, ptypes, hasRest, preqs, uniqPs, env1Raw := xarGoBindParamsLoop(params, isMacro, paramEnv0, stbl, nil, nil, nil, nil)
-	env1 := xarEnvWithUsed(env1Raw, xarMergeUsedLoop(mapKeys(topUsed), xarEnvUsed(env1Raw)))
+	env1 := xarEnvWithUsed(env1Raw, xarMergeUsedLoop(mapKeys(xarEnvUsed(env1Raw)), topUsed))
 	return pnames, ptypes, hasRest, preqs, uniqPs, env1
 }
 
@@ -19582,34 +19847,47 @@ func xarErlModAtom(mraw any, kw any) any {
 	return xarErlModSegsLoop(segs, kw, nil)
 }
 
-// Injective Erlang identifier mangling: never collapses distinct symbols (foo-bar vs foo_bar)
-func xarErlMangleBases(names any, kw any, acc any) any {
+// Precompute base Erlang atom identifiers and a raw-to-base map in one pass so collision assignment avoids re-sanitizing symbols.
+func xarErlMangleBasesAndMap(names any, kw any, bases any, bmap any) (any, any) {
 	if (names == nil) {
-		return acc
-	} else {
-		return xarErlMangleBases(alTail(names), kw, alPut(acc, xarErlSanAtomBase(alHead(names), kw), true))
-	}
-}
-
-// Assign unique Erlang atom identifiers across all program symbols, suffixing collisions while leaving unshadowed BIFs intact.
-func xarErlMangleAssign(names any, kw any, bases any, taken any, ov any, udefs any) (any, any) {
-	if (names == nil) {
-		return taken, ov
+		return bases, bmap
 	} else {
 		raw := alHead(names)
 		b := xarErlSanAtomBase(raw, kw)
+		return xarErlMangleBasesAndMap(alTail(names), kw, alPut(bases, b, true), alPut(bmap, raw, b))
+	}
+}
+
+// Assign unique Erlang atom identifiers across all symbols while populating the `scache` memo table.
+func xarErlMangleAssign2(names any, kw any, bases any, bmap any, taken any, ov any, scache any, udefs any) (any, any, any) {
+	if (names == nil) {
+		return taken, ov, scache
+	} else {
+		raw := alHead(names)
+		b := alGet(bmap, raw)
 		hit := alGet(taken, b)
 		bifOk := (alEqual(hit, alSym("bif")) && (alGet(udefs, raw) == nil))
 		if (alEqual(raw, "_") || (hit == nil) || alTruthy(bifOk)) {
-			return xarErlMangleAssign(alTail(names), kw, bases, alPut(taken, b, raw), ov, udefs)
-		} else {
-			cand := xarMangleFresh(b, 2, taken, bases)
-			return xarErlMangleAssign(
+			return xarErlMangleAssign2(
 				alTail(names),
 				kw,
 				bases,
+				bmap,
+				alPut(taken, b, raw),
+				ov,
+				alPut(scache, raw, b),
+				udefs,
+			)
+		} else {
+			cand := xarMangleFresh(b, 2, taken, bases)
+			return xarErlMangleAssign2(
+				alTail(names),
+				kw,
+				bases,
+				bmap,
 				alPut(taken, cand, raw),
 				alPut(ov, alCat("mg: ", raw), cand),
+				alPut(scache, raw, cand),
 				udefs,
 			)
 		}
@@ -19654,26 +19932,32 @@ func xarErlCollectAllUdefs(stk any, acc any) any {
 	}
 }
 
-// Build the per-program Erlang keyword and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
+// Build the per-program Erlang keyword, `scache`, and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
 func xarErlBuildMangle(forms any, stbl any) any {
 	kw00 := alPut(xarErlKw(), "qm-on", true)
 	kw0 := xarTopSlashMarks(stbl, xarMergeMap(kw00, xarQualModsLoop(forms, map[any]any{})))
 	names := xarCollectSyms(forms, nil, map[any]any{}, nil)
-	bases := xarErlMangleBases(names, kw0, map[any]any{})
 	udefs := xarErlCollectAllUdefs(forms, map[any]any{})
 	bifs := xarErlBifs()
 	taken0 := xarErlMarkBifs(mapKeys(bifs), xarListToSet(xarErlHelperNames()))
-	taken, ov := xarErlMangleAssign(names, kw0, bases, taken0, map[any]any{}, udefs)
-	return xarMangleMarks(mapKeys(taken), xarMergeMap(kw0, ov))
+	bases, bmap := xarErlMangleBasesAndMap(names, kw0, map[any]any{}, map[any]any{})
+	taken, ov, scache := xarErlMangleAssign2(names, kw0, bases, bmap, taken0, map[any]any{}, map[any]any{}, udefs)
+	return alPut(xarMangleMarks(mapKeys(taken), xarMergeMap(kw0, ov)), alSym("scache"), scache)
 }
 
-// Look up the injective mangled Erlang atom for a symbol, falling back to base atom sanitization when uncollided.
+// Look up the injective mangled Erlang atom via `scache` fast path, `mg:` override, or base atom sanitization.
 func xarErlAtomIdent(raw any, kw any) any {
-	hit := alGet(kw, alCat("mg: ", raw))
-	if (!(hit == nil)) {
-		return hit
+	sc := alGet(kw, alSym("scache"))
+	shit := func() any { if (sc == nil) { return nil }; return alGet(sc, raw) }()
+	if (!(shit == nil)) {
+		return shit
 	} else {
-		return xarErlSanAtomBase(raw, kw)
+		hit := alGet(kw, alCat("mg: ", raw))
+		if (!(hit == nil)) {
+			return hit
+		} else {
+			return xarErlSanAtomBase(raw, kw)
+		}
 	}
 }
 
@@ -19777,18 +20061,22 @@ func xarErlEnvVars(e any) any {
 	return alAt(e, 7)
 }
 
-// Return a copy of an Erlang environment with an updated set of allocated variable names.
+// Return a copy of an Erlang environment with an updated set of allocated variable names, reusing `e` when unchanged.
 func xarErlEnvWithUsed(e any, used any) any {
-	return xarErlEnvMake(
-		xarErlEnvRmap(e),
-		used,
-		xarErlEnvKw(e),
-		xarErlEnvCurmod(e),
-		xarErlEnvAliases(e),
-		xarErlEnvUnqual(e),
-		xarErlEnvFuns(e),
-		xarErlEnvVars(e),
-	)
+	if alEq(xarErlEnvUsed(e), used) {
+		return e
+	} else {
+		return xarErlEnvMake(
+			xarErlEnvRmap(e),
+			used,
+			xarErlEnvKw(e),
+			xarErlEnvCurmod(e),
+			xarErlEnvAliases(e),
+			xarErlEnvUnqual(e),
+			xarErlEnvFuns(e),
+			xarErlEnvVars(e),
+		)
+	}
 }
 
 // Return a copy of an Erlang environment with updated current module, import aliases, and unqualified imports.
@@ -20584,47 +20872,57 @@ func xarErlRenderQq(q any, env any, stbl any) any {
 	return xarErlRenderQqDepth(q, env, stbl, 1)
 }
 
-// Return the set of Alien comparison and type-predicate heads guaranteed to evaluate to Erlang `true`/`false`.
-func xarErlBoolHeads() any {
-	return xarListToSet(
-		[]any{
-			"<",
-			"<=",
-			">",
-			">=",
-			"=",
-			"fx<",
-			"fx<=",
-			"fx>",
-			"fx>=",
-			"fx=",
-			"f64<",
-			"f64>",
-			"f64<=",
-			"f64>=",
-			"f64=",
-			"eq",
-			"equal",
-			"null",
-			"not",
-			"pairp",
-			"symbolp",
-			"numberp",
-			"stringp",
-			"vecp",
-			"f64p",
-			"mapp",
-			"pidp",
-			"has",
-			"map-has",
-			"futurep",
-			"i64-vecp",
-			"f64-vecp",
-			"f32-vecp",
-			"i32-vecp",
-			"u8-vecp",
-		},
-	)
+// Zero-allocation check whether an Alien head name is guaranteed to evaluate to an Erlang boolean.
+// local
+func xarErlBoolHeadP(hn string) bool {
+	if (alLen(hn) == 0) {
+		return nil
+	} else {
+		__xar_case_k := alAt(hn, 0)
+		switch __xar_case_k {
+		case 60:
+			return (alEqual(hn, "<") || alEqual(hn, "<="))
+		case 62:
+			return (alEqual(hn, ">") || alEqual(hn, ">="))
+		case 61:
+			return alEqual(hn, "=")
+		case 102:
+			return (alEqual(hn, "fx<") ||
+				alEqual(hn, "fx<=") ||
+				alEqual(hn, "fx>") ||
+				alEqual(hn, "fx>=") ||
+				alEqual(hn, "fx=") ||
+				alEqual(hn, "f64<") ||
+				alEqual(hn, "f64>") ||
+				alEqual(hn, "f64<=") ||
+				alEqual(hn, "f64>=") ||
+				alEqual(hn, "f64=") ||
+				alEqual(hn, "f64p") ||
+				alEqual(hn, "futurep") ||
+				alEqual(hn, "f64-vecp") ||
+				alEqual(hn, "f32-vecp"))
+		case 101:
+			return (alEqual(hn, "eq") || alEqual(hn, "equal"))
+		case 110:
+			return (alEqual(hn, "null") || alEqual(hn, "not") || alEqual(hn, "numberp"))
+		case 112:
+			return (alEqual(hn, "pairp") || alEqual(hn, "pidp"))
+		case 115:
+			return (alEqual(hn, "symbolp") || alEqual(hn, "stringp"))
+		case 118:
+			return alEqual(hn, "vecp")
+		case 109:
+			return (alEqual(hn, "mapp") || alEqual(hn, "map-has"))
+		case 104:
+			return alEqual(hn, "has")
+		case 105:
+			return (alEqual(hn, "i64-vecp") || alEqual(hn, "i32-vecp"))
+		case 117:
+			return alEqual(hn, "u8-vecp")
+		default:
+			return nil
+		}
+	}
 }
 
 // Determine whether an expression statically produces an Erlang boolean so `al_truthy(...)` wrapping can be omitted.
@@ -20647,7 +20945,7 @@ func xarErlStaticBoolP(expr any, env any) any {
 				},
 			)
 		} else {
-			return alHas(xarErlBoolHeads(), hn)
+			return xarErlBoolHeadP(hn)
 		}
 	}
 }
@@ -20663,42 +20961,57 @@ func xarErlAllStaticBoolP(xs any, env any) any {
 	}
 }
 
-// Return the set of Alien comparison and arithmetic operators that translate to legal Erlang `when`
-// guard expressions in value position (excluding `not`/`and`/`or`, which are only guard-safe at
-// boolean guard top level, and unary BIF predicates checked separately for arity 1).
-func xarErlGuardOps() any {
-	return xarListToSet(
-		[]any{
-			"<",
-			"<=",
-			">",
-			">=",
-			"=",
-			"fx<",
-			"fx<=",
-			"fx>",
-			"fx>=",
-			"fx=",
-			"f64<",
-			"f64>",
-			"f64<=",
-			"f64>=",
-			"f64=",
-			"eq",
-			"equal",
-			"+",
-			"-",
-			"*",
-			"f64+",
-			"f64-",
-			"f64*",
-		},
-	)
+// Zero-allocation check whether an Alien operator lowers to a legal Erlang `when` guard expression in value position.
+// local
+func xarErlGuardOpP(hn string) bool {
+	if (alLen(hn) == 0) {
+		return nil
+	} else {
+		__xar_case_k := alAt(hn, 0)
+		switch __xar_case_k {
+		case 60:
+			return (alEqual(hn, "<") || alEqual(hn, "<="))
+		case 62:
+			return (alEqual(hn, ">") || alEqual(hn, ">="))
+		case 61:
+			return alEqual(hn, "=")
+		case 43:
+			return alEqual(hn, "+")
+		case 45:
+			return alEqual(hn, "-")
+		case 42:
+			return alEqual(hn, "*")
+		case 101:
+			return (alEqual(hn, "eq") || alEqual(hn, "equal"))
+		case 102:
+			return (alEqual(hn, "fx<") ||
+				alEqual(hn, "fx<=") ||
+				alEqual(hn, "fx>") ||
+				alEqual(hn, "fx>=") ||
+				alEqual(hn, "fx=") ||
+				alEqual(hn, "f64<") ||
+				alEqual(hn, "f64>") ||
+				alEqual(hn, "f64<=") ||
+				alEqual(hn, "f64>=") ||
+				alEqual(hn, "f64=") ||
+				alEqual(hn, "f64+") ||
+				alEqual(hn, "f64-") ||
+				alEqual(hn, "f64*"))
+		default:
+			return nil
+		}
+	}
 }
 
-// Return the set of unary type-predicate heads that map directly to legal 1-arg Erlang guard BIFs.
-func xarErlGuardUnaryPreds() any {
-	return xarListToSet([]any{"numberp", "f64p", "symbolp", "mapp", "pidp", "stringp"})
+// Zero-allocation check whether a unary predicate head maps directly to a 1-arg Erlang guard BIF.
+// local
+func xarErlGuardUnaryPredP(hn string) bool {
+	return (alEqual(hn, "numberp") ||
+		alEqual(hn, "f64p") ||
+		alEqual(hn, "symbolp") ||
+		alEqual(hn, "mapp") ||
+		alEqual(hn, "pidp") ||
+		alEqual(hn, "stringp"))
 }
 
 // Recursively verify that every argument to a candidate Erlang guard operation is itself guard-safe
@@ -20763,14 +21076,14 @@ func xarErlGuardSafeInP(expr any, env any, boolCtx any) any {
 					)
 				},
 			)
-		} else if alHas(xarErlGuardUnaryPreds(), hn) {
+		} else if alTruthy(xarErlGuardUnaryPredP(hn)) {
 			return alAnd(
 				(xarProperListLen(args) == 1),
 				func() any {
 					return xarErlGuardSafeInP(alHead(args), env, nil)
 				},
 			)
-		} else if (alHas(xarErlGuardOps(), hn) && alTruthy(xarProperListP(args))) {
+		} else if (alTruthy(xarErlGuardOpP(hn)) && alTruthy(xarProperListP(args))) {
 			return xarErlGuardArgsSafeInP(args, env, nil)
 		} else {
 			return nil
@@ -25865,10 +26178,7 @@ func xarCppMutatesOuterP(forms any, outerRmap any, localSet any) any {
 func xarCppParamRawSet(ps any, isMacro any, acc any) any {
 	if (ps == nil) {
 		return acc
-	} else if (alTruthy(isMacro) &&
-		pairp(ps) &&
-		symbolp(alHead(ps)) &&
-		alEqual(stringDowncase(alStr(alHead(ps))), "&rest")) {
+	} else if (pairp(ps) && symbolp(alHead(ps)) && alEqual(stringDowncase(alStr(alHead(ps))), "&rest")) {
 		if pairp(alTail(ps)) {
 			sym, _ht, _ty, _hp, _pr := xarSplitTypedParam(alHead(alTail(ps)))
 			if symbolp(sym) {
@@ -25902,6 +26212,7 @@ func xarCppRenderLambdaExpr(params any, rest any, env any, stbl any) any {
 	b1 := func() any { if (body == nil) { return []any{nil} }; return body }()
 	muts0 := func() any { if (stbl == nil) { return nil }; return alGet(stbl, "__cpp_muts") }()
 	lamMuts := func() any { if (muts0 == nil) { return xarCppCollectMuts(b1, map[any]any{}) }; return muts0 }()
+	pmSet := func() any { if (params == nil) { return nil }; return xarCppParamRawSet(params, nil, map[any]any{}) }()
 	needRef := alAnd(
 		xarCppInFnP(stbl),
 		func() any {
@@ -25911,7 +26222,11 @@ func xarCppRenderLambdaExpr(params any, rest any, env any, stbl any) any {
 					return alAnd(
 						(alLen(mapKeys(lamMuts)) > 0),
 						func() any {
-							return xarCppMutatesOuterP(b1, xarEnvRmap(env), xarCppParamRawSet(params, nil, map[any]any{}))
+							return xarCppMutatesOuterP(
+								b1,
+								xarEnvRmap(env),
+								func() any { if (pmSet == nil) { return map[any]any{} }; return pmSet }(),
+							)
 						},
 					)
 				},
@@ -25927,7 +26242,7 @@ func xarCppRenderLambdaExpr(params any, rest any, env any, stbl any) any {
 			return "[=]"
 		}
 	}()
-	usedSyms := xarCppCollectFormRefs(b1, map[any]any{})
+	usedSyms := func() any { if (pmSet == nil) { return map[any]any{} }; return xarCppCollectFormRefsIn(b1, pmSet, map[any]any{}) }()
 	pstr := xarCppFmtParamsDef(pnames, ptypes, params, hasRest, usedSyms, nil)
 	multiRet := alAnd(hasRet, func() any { return xarCppMultiRetTyP(retTyExpr) })
 	retAnn := func() any { if alTruthy(hasRet) { return xarCppRenderRetTypeTp(retTyExpr, kw, env2, stbl, nil) }; return "AlVal" }()
@@ -26749,7 +27064,7 @@ func xarCppRenderBuiltinExpr(expr any, env any, stbl any) any {
 		} else if (alTail(vals) == nil) {
 			return alHead(vals)
 		} else {
-			return alCat("std::make_tuple(", stringJoin(vals, ", "), ")")
+			return alCat("al_values(", stringJoin(vals, ", "), ")")
 		}
 	} else if alEqual(hn, "lambda") {
 		if pairp(args) {
@@ -27510,7 +27825,15 @@ func xarCppRenderMatchClausesLoop(scrut any, clauses any, mode any, lvl any, env
 				mark1 := func() any { if (doneVar == nil) { return "" }; return alCat(pad1, doneVar, " = true;\n") }()
 				mark2 := func() any { if (doneVar == nil) { return "" }; return alCat(pad2, doneVar, " = true;\n") }()
 				donePfx := func() any { if (doneVar == nil) { return "" }; return alCat("!", doneVar, " && ") }()
-				brefs := func() any { if alTruthy(hasG) { return xarCppCollectFormRefs(guard, xarCppCollectFormRefs(body, map[any]any{})) }; return xarCppCollectFormRefs(body, map[any]any{}) }()
+				brefs := func() any {
+					if alTruthy(isWild) {
+						return map[any]any{}
+					} else if alTruthy(hasG) {
+						return xarCppCollectFormRefs(guard, xarCppCollectFormRefs(body, map[any]any{}))
+					} else {
+						return xarCppCollectFormRefs(body, map[any]any{})
+					}
+				}()
 				isSp, spHn, sname, fields, pargs, direct, useStd := func() any { if alTruthy(isWild) { return alValues(nil, nil, nil, nil, nil, nil, nil) }; return xarCppMatchStructPatInfo(pat, scrut, env, stbl) }()
 				if alTruthy(isSp) {
 					if alTruthy(direct) {
@@ -27672,16 +27995,23 @@ func xarCppRenderMatchClauses(scrut any, clauses any, mode any, lvl any, env any
 func xarCppCollectMuts(forms any, acc any) any {
 	if (!pairp(forms)) {
 		return acc
-	} else if (symbolp(alHead(forms)) &&
-		(alEq(alHead(forms), alSym("quote")) || alEq(alHead(forms), alSym("quasiquote")))) {
-		return acc
-	} else if (symbolp(alHead(forms)) &&
-		alEq(alHead(forms), alSym("setq")) &&
-		pairp(alTail(forms)) &&
-		symbolp(alHead(alTail(forms)))) {
-		return xarCppCollectMuts(alTail(alTail(forms)), alPut(acc, alStr(alHead(alTail(forms))), true))
 	} else {
-		return xarCppCollectMuts(alTail(forms), xarCppCollectMuts(alHead(forms), acc))
+		a := alHead(forms)
+		if symbolp(a) {
+			if (alEq(a, alSym("quote")) || alEq(a, alSym("quasiquote"))) {
+				return acc
+			} else if (alEq(a, alSym("setq")) && pairp(alTail(forms)) && symbolp(alHead(alTail(forms)))) {
+				s := alStr(alHead(alTail(forms)))
+				acc1 := func() any { if alHas(acc, s) { return acc }; return alPut(acc, s, true) }()
+				return xarCppCollectMuts(alTail(alTail(forms)), acc1)
+			} else {
+				return xarCppCollectMuts(alTail(forms), acc)
+			}
+		} else if pairp(a) {
+			return xarCppCollectMuts(alTail(forms), xarCppCollectMuts(a, acc))
+		} else {
+			return xarCppCollectMuts(alTail(forms), acc)
+		}
 	}
 }
 
@@ -28891,7 +29221,7 @@ func xarCppRenderDefunProto(form any, kindTag any, env0 any, stbl any) any {
 		return ""
 	} else {
 		tvars, tpset := xarCppDisambigTparams(tparams, kw, env0, stbl, nil)
-		tdecl := xarCppFmtTparamsDecl(tvars, nil)
+		tdecl := xarCppFmtTparamsDeclOpts(tvars, true, nil)
 		evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
 		stblTp := xarStblWithTpset(stbl, tpset)
 		hasRet, rawRet, _hc, _cs, _rq, _en, _dc, body := xarSplitDefunPartsEv(rest, evset)
@@ -28912,41 +29242,119 @@ func xarCppRenderDefunProto(form any, kindTag any, env0 any, stbl any) any {
 	}
 }
 
-// Collect every non-quoted symbol inside a quasiquote template (descending into `unquote`/`unquote-splicing` at depth 1).
-func xarCppCollectQqRefs(expr any, depth any, acc any) any {
+// Collect non-quoted symbols inside a quasiquote template matching `want` (or all when `want` is `nil`), skipping leaf atoms inline.
+func xarCppCollectQqRefsIn(expr any, depth any, want any, acc any) any {
 	if (!pairp(expr)) {
 		return acc
-	} else if (symbolp(alHead(expr)) &&
-		(alEq(alHead(expr), alSym("unquote")) || alEq(alHead(expr), alSym("unquote-splicing"))) &&
-		pairp(alTail(expr))) {
-		if (depth == 1) {
-			return xarCppCollectFormRefs(alHead(alTail(expr)), acc)
-		} else {
-			return xarCppCollectQqRefs(alHead(alTail(expr)), alWrap((depth - 1)), acc)
-		}
-	} else if (symbolp(alHead(expr)) && alEq(alHead(expr), alSym("quasiquote")) && pairp(alTail(expr))) {
-		return xarCppCollectQqRefs(alHead(alTail(expr)), alWrap((depth + 1)), acc)
 	} else {
-		return xarCppCollectQqRefs(alTail(expr), depth, xarCppCollectQqRefs(alHead(expr), depth, acc))
+		a := alHead(expr)
+		if (symbolp(a) &&
+			(alEq(a, alSym("unquote")) || alEq(a, alSym("unquote-splicing"))) &&
+			pairp(alTail(expr))) {
+			if (depth == 1) {
+				return xarCppCollectFormRefsIn(alHead(alTail(expr)), want, acc)
+			} else {
+				return xarCppCollectQqRefsIn(alHead(alTail(expr)), alWrap((depth - 1)), want, acc)
+			}
+		} else if (symbolp(a) && alEq(a, alSym("quasiquote")) && pairp(alTail(expr))) {
+			return xarCppCollectQqRefsIn(alHead(alTail(expr)), alWrap((depth + 1)), want, acc)
+		} else if pairp(a) {
+			return xarCppCollectQqRefsIn(alTail(expr), depth, want, xarCppCollectQqRefsIn(a, depth, want, acc))
+		} else {
+			return xarCppCollectQqRefsIn(alTail(expr), depth, want, acc)
+		}
+	}
+}
+
+// Single-pass filtered symbol collector inserting referenced symbols matching `want` (or all when `nil`) into `acc`, handling leaf atoms inline.
+func xarCppCollectFormRefsIn(expr any, want any, acc any) any {
+	if pairp(expr) {
+		a := alHead(expr)
+		if symbolp(a) {
+			if alEq(a, alSym("quote")) {
+				return acc
+			} else if alEq(a, alSym("quasiquote")) {
+				if pairp(alTail(expr)) {
+					return xarCppCollectQqRefsIn(alHead(alTail(expr)), 1, want, acc)
+				} else {
+					return acc
+				}
+			} else {
+				s := alStr(a)
+				acc1 := func() any { if (((want == nil) || alHas(want, s)) && (!(alHas(acc, s)))) { return alPut(acc, s, true) }; return acc }()
+				return xarCppCollectFormRefsIn(alTail(expr), want, acc1)
+			}
+		} else if pairp(a) {
+			return xarCppCollectFormRefsIn(alTail(expr), want, xarCppCollectFormRefsIn(a, want, acc))
+		} else {
+			return xarCppCollectFormRefsIn(alTail(expr), want, acc)
+		}
+	} else if symbolp(expr) {
+		s := alStr(expr)
+		if (((want == nil) || alHas(want, s)) && (!(alHas(acc, s)))) {
+			return alPut(acc, s, true)
+		} else {
+			return acc
+		}
+	} else {
+		return acc
 	}
 }
 
 // Single-pass symbol collector inserting every referenced symbol name in `expr` into HAMT set `acc` (O(|expr|)).
 func xarCppCollectFormRefs(expr any, acc any) any {
-	if symbolp(expr) {
-		return alPut(acc, alStr(expr), true)
-	} else if (!pairp(expr)) {
-		return acc
-	} else if (symbolp(alHead(expr)) && alEq(alHead(expr), alSym("quote"))) {
-		return acc
-	} else if (symbolp(alHead(expr)) && alEq(alHead(expr), alSym("quasiquote"))) {
-		if pairp(alTail(expr)) {
-			return xarCppCollectQqRefs(alHead(alTail(expr)), 1, acc)
+	return xarCppCollectFormRefsIn(expr, nil, acc)
+}
+
+// Fused single-pass AST walk collecting both `(setq sym ...)` targets and referenced symbols in `want` (when non-nil).
+func xarCppCollectMutsAndUsed(expr any, want any, muts any, used any) any {
+	if pairp(expr) {
+		a := alHead(expr)
+		if symbolp(a) {
+			if alEq(a, alSym("quote")) {
+				return alValues(muts, used)
+			} else if alEq(a, alSym("quasiquote")) {
+				if ((!(want == nil)) && pairp(alTail(expr))) {
+					return alValues(muts, xarCppCollectQqRefsIn(alHead(alTail(expr)), 1, want, used))
+				} else {
+					return alValues(muts, used)
+				}
+			} else if (alEq(a, alSym("setq")) && pairp(alTail(expr)) && symbolp(alHead(alTail(expr)))) {
+				sv := alStr(alHead(alTail(expr)))
+				m1 := func() any { if alHas(muts, sv) { return muts }; return alPut(muts, sv, true) }()
+				u1 := func() any { if ((!(want == nil)) && alHas(want, sv) && (!(alHas(used, sv)))) { return alPut(used, sv, true) }; return used }()
+				u2 := func() any { if ((!(want == nil)) && alHas(want, "setq") && (!(alHas(u1, "setq")))) { return alPut(u1, "setq", true) }; return u1 }()
+				return xarCppCollectMutsAndUsed(alTail(alTail(expr)), want, m1, u2)
+			} else {
+				u1 := func() any {
+					if (!(want == nil)) {
+						s := alStr(a)
+						if (alHas(want, s) && (!(alHas(used, s)))) {
+							return alPut(used, s, true)
+						} else {
+							return used
+						}
+					} else {
+						return used
+					}
+				}()
+				return xarCppCollectMutsAndUsed(alTail(expr), want, muts, u1)
+			}
+		} else if pairp(a) {
+			m1, u1 := xarCppCollectMutsAndUsed(a, want, muts, used)
+			return xarCppCollectMutsAndUsed(alTail(expr), want, m1, u1)
 		} else {
-			return acc
+			return xarCppCollectMutsAndUsed(alTail(expr), want, muts, used)
+		}
+	} else if ((!(want == nil)) && symbolp(expr)) {
+		s := alStr(expr)
+		if (alHas(want, s) && (!(alHas(used, s)))) {
+			return alValues(muts, alPut(used, s, true))
+		} else {
+			return alValues(muts, used)
 		}
 	} else {
-		return xarCppCollectFormRefs(alTail(expr), xarCppCollectFormRefs(alHead(expr), acc))
+		return alValues(muts, used)
 	}
 }
 
@@ -28998,14 +29406,46 @@ func xarCppFnFormInfo(f any) (any, any) {
 	}
 }
 
-// Collect forward declarations in O(N) using one incremental `seen-refs` HAMT set, including `defmacro` and skipping shadowed defs.
-func xarCppCollectFwdDeclsLoop(forms any, idx any, lastVal any, seenRefs any, env any, stbl any, acc any) any {
+// Emit `struct Name;` forward declarations for surviving structs in `forms` right before function prototypes.
+func xarCppCollectStructFwdsLoop(forms any, idx any, lastTy any, env any, stbl any, acc any) any {
 	if (forms == nil) {
-		if (acc == nil) {
-			return ""
+		return bytesConcat(reverse(acc))
+	} else {
+		f := alHead(forms)
+		rem := alTail(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			(alEq(alHead(f), alSym("struct")) || alEq(alHead(f), alSym("defstruct"))) &&
+			pairp(alTail(f)) &&
+			(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
+			_ssym, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(f)))
+			kw := xarEnvKw(env)
+			cm := xarEnvCurmod(env)
+			cname := xarCppDeclPascal(snameRaw, cm, stbl, kw)
+			if (!(alEqual(alGet(lastTy, cname), idx))) {
+				return xarCppCollectStructFwdsLoop(rem, alWrap((idx + 1)), lastTy, env, stbl, acc)
+			} else {
+				tvars, _tpset := xarCppDisambigTparams(tparams, kw, env, stbl, []any{cname})
+				tdecl := xarCppFmtTparamsDecl(tvars, nil)
+				return xarCppCollectStructFwdsLoop(
+					rem,
+					alWrap((idx + 1)),
+					lastTy,
+					env,
+					stbl,
+					alCons(alCat(tdecl, "struct ", cname, ";\n"), acc),
+				)
+			}
 		} else {
-			return alCat(bytesConcat(reverse(acc)), "\n")
+			return xarCppCollectStructFwdsLoop(rem, alWrap((idx + 1)), lastTy, env, stbl, acc)
 		}
+	}
+}
+
+// Collect forward declarations and the set of forward-declared C++ function names in O(N).
+func xarCppCollectFwdDeclsLoop(forms any, idx any, lastVal any, wantFns any, seenRefs any, env any, stbl any, acc any, fwdSet any) (any, any) {
+	if (forms == nil) {
+		return func() any { if (acc == nil) { return "" }; return alCat(bytesConcat(reverse(acc)), "\n") }(), fwdSet
 	} else {
 		f := alHead(forms)
 		rem := alTail(forms)
@@ -29015,14 +29455,8 @@ func xarCppCollectFwdDeclsLoop(forms any, idx any, lastVal any, seenRefs any, en
 		kw := xarEnvKw(env)
 		cm := xarEnvCurmod(env)
 		fraw, ktag := xarCppFnFormInfo(f)
-		isSurv := func() any {
-			if (fraw == nil) {
-				return true
-			} else {
-				cn := xarCppFnNameFor(fraw, cm, kw)
-				return alEqual(alGet(lastVal, cn), idx)
-			}
-		}()
+		cn := func() any { if (fraw == nil) { return nil }; return xarCppFnNameFor(fraw, cm, kw) }()
+		isSurv := func() any { if (fraw == nil) { return true }; return alEqual(alGet(lastVal, cn), idx) }()
 		needsFwd := alAnd(
 			(!(fraw == nil)),
 			func() any {
@@ -29030,9 +29464,21 @@ func xarCppCollectFwdDeclsLoop(forms any, idx any, lastVal any, seenRefs any, en
 			},
 		)
 		proto := func() any { if alTruthy(needsFwd) { return xarCppRenderDefunProto(f, ktag, env, stbl) }; return "" }()
-		acc2 := func() any { if (alLen(proto) > 0) { return alCons(proto, acc) }; return acc }()
-		seen2 := func() any { if (alTruthy(skipSeen) || (!alTruthy(isSurv))) { return seenRefs }; return xarCppCollectFormRefs(f, seenRefs) }()
-		return xarCppCollectFwdDeclsLoop(rem, alWrap((idx + 1)), lastVal, seen2, env, stbl, acc2)
+		hasP := (alLen(proto) > 0)
+		acc2 := func() any { if alTruthy(hasP) { return alCons(proto, acc) }; return acc }()
+		fwd2 := func() any { if alTruthy(hasP) { return alPut(fwdSet, cn, true) }; return fwdSet }()
+		seen2 := func() any { if (alTruthy(skipSeen) || (!alTruthy(isSurv))) { return seenRefs }; return xarCppCollectFormRefsIn(f, wantFns, seenRefs) }()
+		return xarCppCollectFwdDeclsLoop(
+			rem,
+			alWrap((idx + 1)),
+			lastVal,
+			wantFns,
+			seen2,
+			env,
+			stbl,
+			acc2,
+			fwd2,
+		)
 	}
 }
 
@@ -29046,8 +29492,10 @@ func xarCppRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 	cm := xarEnvCurmod(env0)
 	fnName := xarCppFnNameFor(fnRaw, cm, kw)
 	modCtx := xarEnvToModCtx(env0)
+	fwdFns := alGet(stbl, "__cpp_fwd_fns")
+	wasFwd := ((!(fwdFns == nil)) && alHas(fwdFns, fnName))
 	tvars, tpset := xarCppDisambigTparams(tparams, kw, env0, stbl, nil)
-	tdecl := xarCppFmtTparamsDecl(tvars, nil)
+	tdecl := xarCppFmtTparamsDeclOpts(tvars, (!alTruthy(wasFwd)), nil)
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
 	stblTp := xarStblWithTpset(stbl, tpset)
 	if (!((params == nil) || pairp(params) || symbolp(params))) {
@@ -29059,7 +29507,8 @@ func xarCppRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 		isMac := alEqual(kindTag, "macro")
 		reqs := xarAppendFast(paramReqs, reqs0)
 		ens := func() any { if alTruthy(hasRpred) { return alCons(rpred, ens0) }; return ens0 }()
-		muts0 := xarCppCollectMuts(body, map[any]any{})
+		wantPs := func() any { if (params == nil) { return nil }; return xarCppParamRawSet(params, isMac, map[any]any{}) }()
+		muts0, used0 := xarCppCollectMutsAndUsed(body, wantPs, map[any]any{}, map[any]any{})
 		muts := func() any { if (alLen(mapKeys(muts0)) == 0) { return nil }; return muts0 }()
 		stblIn := alPut(alPut(xarCppStblInFn(stblTp), "__cpp_muts", muts), "__cpp_cur_ret_ty", nil)
 		stblFn := xarCppRecordParamTypes(pnames, ptypes, stblIn)
@@ -29102,13 +29551,9 @@ func xarCppRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 		}()
 		capCmt := func() any { if (capS == nil) { return "" }; return alCat("// effects: ", xarCppSanitizeComment(capS, nil), "\n") }()
 		uniqCmt := func() any { if (uniqAll == nil) { return "" }; return alCat("// !unique: ", xarCppSanitizeComment(stringJoin(uniqAll, ", "), nil), "\n") }()
-		usedSyms := xarCppCollectFormRefs(
-			body,
-			xarCppCollectFormRefs(
-				reqs,
-				xarCppCollectFormRefs(ens, xarCppCollectFormRefs(decs, map[any]any{})),
-			),
-		)
+		used1 := func() any { if ((wantPs == nil) || (reqs == nil)) { return used0 }; return xarCppCollectFormRefsIn(reqs, wantPs, used0) }()
+		used2 := func() any { if ((wantPs == nil) || (ens == nil)) { return used1 }; return xarCppCollectFormRefsIn(ens, wantPs, used1) }()
+		usedSyms := func() any { if ((wantPs == nil) || (decs == nil)) { return used2 }; return xarCppCollectFormRefsIn(decs, wantPs, used2) }()
 		decS := xarCppRenderContractComments(decs, "decreases", env1, stblFn, nil)
 		reqS := xarCppRenderContractAsserts(reqs, "requires", env1, stblFn, nil)
 		pstr := xarCppFmtParamsDef(pnames, ptypes, params, hasRest, usedSyms, isMac)
@@ -30180,9 +30625,29 @@ func xarCppRenderModuleP2(mstate any, stbl any, annotate any, docmap any) any {
 	msplit := alAt(mstate, 5)
 	msplitSt := alAt(mstate, 6)
 	cpfx := alAt(mstate, 7)
-	mfnFwds := xarCppCollectFwdDeclsLoop(body, 0, mlastVal, map[any]any{}, menv1, stbl, nil)
+	mfnFwds, mfwdSet := xarCppCollectFwdDeclsLoop(
+	body,
+	0,
+	mlastVal,
+	nil,
+	map[any]any{},
+	menv1,
+	stbl,
+	nil,
+	map[any]any{},
+)
 	msplitFwds := func() any { if (alLen(mapKeys(msplit)) == 0) { return "" }; return xarCppEmitSplitModFwds(body, 0, msplit, msplitSt, map[any]any{}, stbl, nil) }()
-	mp2Str := xarCppRenderPass2(mp2, mlastVal, msplitSt, stbl, annotate, menv1, docmap, cpfx, nil)
+	mp2Str := xarCppRenderPass2(
+		mp2,
+		mlastVal,
+		msplitSt,
+		alPut(stbl, "__cpp_fwd_fns", mfwdSet),
+		annotate,
+		menv1,
+		docmap,
+		cpfx,
+		nil,
+	)
 	inner := alCat(mfnFwds, msplitFwds, mp2Str)
 	if (alLen(inner) == 0) {
 		return ""
@@ -30298,7 +30763,7 @@ func xarCppRenderPass2(items any, lastVal any, splitStates any, stbl any, annota
 	}
 }
 
-// Render a full C++20 scope (top-level or namespace): type forward decls -> Pass 1 types/imports/modules -> O(N) fn/macro/split-mod forward decls -> Pass 2 defs/inits.
+// Render a full C++20 scope (top-level or namespace): type forward decls -> Pass 1 types/imports/modules -> O(N) struct/fn/macro/split-mod forward decls -> Pass 2 defs/inits.
 func xarCppRenderScope(forms any, env any, stbl any, annotate any, docmap any, docPfx any) any {
 	lastVal, lastTy, allTys, rawVals := xarCppScopeLastDefs(
 	forms,
@@ -30328,9 +30793,30 @@ func xarCppRenderScope(forms any, env any, stbl any, annotate any, docmap any, d
 	docPfx,
 	nil,
 )
-	fnFwds := xarCppCollectFwdDeclsLoop(forms, 0, lastVal, map[any]any{}, env1, stbl, nil)
+	fnFwds0, fwdSet := xarCppCollectFwdDeclsLoop(
+	forms,
+	0,
+	lastVal,
+	rawVals,
+	map[any]any{},
+	env1,
+	stbl,
+	nil,
+	map[any]any{},
+)
+	fnFwds := func() any { if (alLen(fnFwds0) == 0) { return "" }; return alCat(xarCppCollectStructFwdsLoop(forms, 0, lastTy, env1, stbl, nil), fnFwds0) }()
 	splitFwds := func() any { if (alLen(mapKeys(splitMods)) == 0) { return "" }; return xarCppEmitSplitModFwds(forms, 0, splitMods, splitStates, map[any]any{}, stbl, nil) }()
-	p2Str := xarCppRenderPass2(p2, lastVal, splitStates, stbl, annotate, env1, docmap, docPfx, nil)
+	p2Str := xarCppRenderPass2(
+		p2,
+		lastVal,
+		splitStates,
+		alPut(stbl, "__cpp_fwd_fns", fwdSet),
+		annotate,
+		env1,
+		docmap,
+		docPfx,
+		nil,
+	)
 	return alCat(typeFwds, p1Str, fnFwds, splitFwds, p2Str)
 }
 
@@ -30354,7 +30840,7 @@ func xarCppRenderModuleEnv(form any, env any, stbl any, annotate any, docmap any
 
 // Emit lightweight C++20 definitions only for the `Al*` types and `sexp`/`al_*` helpers referenced in the rendered body.
 func xarCppPreludeCode(used any) any {
-	return alCat(func() any { if (alHas(used, "AlSym") || alHas(used, "al_sym")) { return alCat("struct AlSym {\n", "  std::string name;\n", "  bool operator==(const AlSym&) const = default;\n", "};\n", "template <> struct std::hash<AlSym> {\n", "  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n", "};\n\n") }; return "" }(), func() any { if alHas(used, "AlPid") { return alCat("template <typename M = void>\n", "struct AlPid {\n", "  int64_t id{};\n", "  AlPid() = default;\n", "  AlPid(int64_t v) : id(v) {}\n", "  operator int64_t() const { return id; }\n", "  bool operator==(const AlPid&) const = default;\n", "};\n\n") }; return "" }(), func() any { if (alHas(used, "AlBox") || alHas(used, "al_unbox")) { return alCat("template <typename T, typename U> struct al_box_accepts : std::is_same<T, U> {};\n", "template <typename... Alts, typename U>\n", "struct al_box_accepts<std::variant<Alts...>, U>\n", "  : std::bool_constant<std::is_same_v<std::variant<Alts...>, U> || (std::is_same_v<Alts, U> || ...)> {};\n", "template <typename T> struct AlBox {\n", "  std::shared_ptr<T> ptr;\n", "  AlBox() = default;\n", "  AlBox(std::nullptr_t) : ptr(nullptr) {}\n", "  AlBox(std::shared_ptr<T> p) : ptr(std::move(p)) {}\n", "  template <typename U, std::enable_if_t<al_box_accepts<T, std::decay_t<U>>::value, int> = 0>\n", "  AlBox(U&& v) : ptr(std::make_shared<T>(std::forward<U>(v))) {}\n", "  const T& operator*() const { return *ptr; }\n", "  T& operator*() { return *ptr; }\n", "  const T* operator->() const { return ptr.get(); }\n", "  T* operator->() { return ptr.get(); }\n", "  explicit operator bool() const { return ptr != nullptr; }\n", "  bool is_null() const { return ptr == nullptr; }\n", "  operator const T&() const { return *ptr; }\n", "};\n\n") }; return "" }(), func() any { if alHas(used, "AlVal") { return alCat("struct AlVal {\n", "  enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;\n", "  int64_t iv = 0;\n", "  double fv = 0.0;\n", "  std::string sv{};\n", "  AlVal() = default;\n", "  AlVal(std::nullptr_t) : kind(Kind::Nil) {}\n", "  AlVal(bool b) : kind(b ? Kind::Bool : Kind::Nil), iv(b ? 1 : 0) {}\n", "  template <typename T, std::enable_if_t<std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, int> = 0>\n", "  AlVal(T x) : kind(Kind::Int), iv(static_cast<int64_t>(x)) {}\n", "  template <typename T, std::enable_if_t<std::is_floating_point_v<std::decay_t<T>>, int> = 0>\n", "  AlVal(T x) : kind(Kind::F64), fv(static_cast<double>(x)) {}\n", "  AlVal(std::string s) : kind(Kind::Str), sv(std::move(s)) {}\n", "  AlVal(const char* s) : kind(s ? Kind::Str : Kind::Nil), sv(s ? s : \"\") {}\n", "  AlVal(const AlVal&) = default;\n", "  AlVal(AlVal&&) = default;\n", "  AlVal& operator=(const AlVal&) = default;\n", "  AlVal& operator=(AlVal&&) = default;\n", "  template <typename T, std::enable_if_t<\n", "    !std::is_same_v<std::decay_t<T>, AlVal> &&\n", "    !std::is_same_v<std::decay_t<T>, std::nullptr_t> &&\n", "    !std::is_same_v<std::decay_t<T>, bool> &&\n", "    !std::is_integral_v<std::decay_t<T>> &&\n", "    !std::is_floating_point_v<std::decay_t<T>> &&\n", "    !std::is_same_v<std::decay_t<T>, std::string> &&\n", "    !std::is_same_v<std::decay_t<T>, const char*> &&\n", "    !std::is_same_v<std::decay_t<T>, char*>, int> = 0>\n", "  AlVal(T&& x) : kind(Kind::Other) {\n", "    if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) {\n", "      kind = Kind::Sym; sv = x.name;\n", "    } else { (void)x; }\n", "  }\n", "  bool is_null() const { return kind == Kind::Nil; }\n", "  bool is_int() const { return kind == Kind::Int; }\n", "  bool is_f64() const { return kind == Kind::F64; }\n", "  bool is_str() const { return kind == Kind::Str; }\n", "  bool is_sym() const { return kind == Kind::Sym; }\n", "  explicit operator bool() const { return !is_null(); }\n", "  operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }\n", "  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }\n", "  operator std::string() const { return sv; }\n", func() any { if (alHas(used, "AlSym") || alHas(used, "al_sym")) { return "  operator AlSym() const { return AlSym{sv}; }\n" }; return "" }(), "  template <typename T> operator std::vector<T>() const { return {}; }\n", "  template <typename K, typename V> operator std::unordered_map<K, V>() const { return {}; }\n", "  template <typename A, typename B> operator std::pair<A, B>() const { return {}; }\n", "  template <typename... Ts> operator std::tuple<Ts...>() const { return {}; }\n", "  template <typename T> const T* try_as() const { return nullptr; }\n", "  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n", "  AlVal operator-() const {\n", "    if (kind == Kind::Int) return AlVal(static_cast<int64_t>(0ULL - static_cast<uint64_t>(iv)));\n", "    if (kind == Kind::F64) return AlVal(-fv);\n", "    return {};\n", "  }\n", "  AlVal operator~() const { return kind == Kind::Int ? AlVal(~iv) : AlVal{}; }\n", "  bool operator!() const { return is_null(); }\n", "  template <typename T> static constexpr bool is_mix_v = std::is_arithmetic_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t> || std::is_same_v<std::decay_t<T>, std::string> || std::is_same_v<std::decay_t<T>, const char*>;\n", "  template <typename A, typename B> static constexpr bool is_mixed_pair_v = (std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>) || (is_mix_v<A> && std::is_same_v<std::decay_t<B>, AlVal>);\n", "  friend AlVal operator+(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) + static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv + b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator-(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) - static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv - b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator*(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) * static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv * b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator/(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv / b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator%(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator<<(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator>>(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator&(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv & b.iv) : AlVal{}; }\n", "  friend AlVal operator|(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv | b.iv) : AlVal{}; }\n", "  friend AlVal operator^(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv ^ b.iv) : AlVal{}; }\n", "  friend bool operator==(const AlVal& a, const AlVal& b) {\n", "    if (a.kind != b.kind) return false;\n", "    switch (a.kind) {\n", "      case Kind::Nil: return true;\n", "      case Kind::Bool:\n", "      case Kind::Int: return a.iv == b.iv;\n", "      case Kind::F64: return a.fv == b.fv;\n", "      case Kind::Str:\n", "      case Kind::Sym: return a.sv == b.sv;\n", "      default: return false;\n", "    }\n", "  }\n", "  friend bool operator<(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv < b.iv;\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv < b.fv;\n", "    return false;\n", "  }\n", "  friend bool operator<=(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv <= b.iv;\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv <= b.fv;\n", "    return false;\n", "  }\n", "  friend bool operator>(const AlVal& a, const AlVal& b) { return b < a; }\n", "  friend bool operator>=(const AlVal& a, const AlVal& b) { return b <= a; }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator+(const A& a, const B& b) { return AlVal(a) + AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator-(const A& a, const B& b) { return AlVal(a) - AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator*(const A& a, const B& b) { return AlVal(a) * AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator/(const A& a, const B& b) { return AlVal(a) / AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator%(const A& a, const B& b) { return AlVal(a) % AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator&(const A& a, const B& b) { return AlVal(a) & AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator|(const A& a, const B& b) { return AlVal(a) | AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator^(const A& a, const B& b) { return AlVal(a) ^ AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>, int> = 0> friend bool operator==(const A& a, const B& b) { return a == AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<(const A& a, const B& b) { return AlVal(a) < AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<=(const A& a, const B& b) { return AlVal(a) <= AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>(const A& a, const B& b) { return AlVal(b) < AlVal(a); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>=(const A& a, const B& b) { return AlVal(b) <= AlVal(a); }\n", "};\n", "template <> struct std::hash<AlVal> {\n", "  std::size_t operator()(const AlVal& v) const noexcept {\n", "    return std::hash<int64_t>{}(v.iv) ^ std::hash<std::string>{}(v.sv);\n", "  }\n", "};\n\n") }; return "" }(), func() any { if alHas(used, "AlPair") { return alCat("struct AlPair {\n", "  AlVal head;\n", "  AlVal tail;\n", "  template <typename A, typename B>\n", "  operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }\n", "};\n\n") }; return "" }(), func() any { if alHas(used, "AlMap") { return "using AlMap = std::unordered_map<AlVal, AlVal>;\n\n" }; return "" }(), func() any { if alHas(used, "al_sym") { return "inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }\n" }; return "" }(), func() any { if alHas(used, "sexp") { return "template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_list") { return "template <typename... Args> inline AlVal al_list(Args&&...) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_is_null") { return alCat("template <typename T> inline bool al_is_null(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }\n", "  else if constexpr (std::is_same_v<D, bool>) return !x;\n", "  else if constexpr (requires { x.is_null(); }) return x.is_null();\n", "  else if constexpr (requires { x.has_value(); }) return !x.has_value();\n", "  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_truthy") { return "template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }\n" }; return "" }(), func() any { if alHas(used, "al_narrow") { return alCat("template <typename R, typename T> inline R al_narrow(T&& x) {\n", "  if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n", "  else if constexpr (requires { *x; }) return al_narrow<R>(*x);\n", "  else return R{};\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_and") { return "template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }\n" }; return "" }(), func() any { if alHas(used, "al_or") { return "template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }\n" }; return "" }(), func() any { if alHas(used, "al_if") { return alCat("template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {\n", "  using R1 = std::decay_t<std::invoke_result_t<F1>>;\n", "  using R2 = std::decay_t<std::invoke_result_t<F2>>;\n", "  if constexpr (std::is_same_v<R1, R2>) {\n", "    return c ? a() : b();\n", "  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||\n", "                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {\n", "    return c ? std::string(a()) : std::string(b());\n", "  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&\n", "                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {\n", "    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());\n", "  } else {\n", "    return c ? AlVal(a()) : AlVal(b());\n", "  }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_first_val") { return alCat("template <typename T> struct al_is_tuple : std::false_type {};\n", "template <typename... Ts> struct al_is_tuple<std::tuple<Ts...>> : std::true_type {};\n", "template <typename T> inline auto al_first_val(T&& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (al_is_tuple<D>::value) {\n", "    if constexpr (std::tuple_size_v<D> > 0) return std::get<0>(std::forward<T>(x));\n", "    else return nullptr;\n", "  } else {\n", "    return std::forward<T>(x);\n", "  }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_unbox") { return alCat("template <typename T> inline const T& al_unbox(const T& x) { return x; }\n", "template <typename... Alts> inline const std::variant<Alts...>& al_unbox(const AlBox<std::variant<Alts...>>& x) { return *x.ptr; }\n") }; return "" }(), func() any {
+	return alCat(func() any { if (alHas(used, "AlSym") || alHas(used, "al_sym")) { return alCat("struct AlSym {\n", "  std::string name;\n", "  bool operator==(const AlSym&) const = default;\n", "};\n", "template <> struct std::hash<AlSym> {\n", "  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n", "};\n\n") }; return "" }(), func() any { if alHas(used, "AlPid") { return alCat("template <typename M = void>\n", "struct AlPid {\n", "  int64_t id{};\n", "  AlPid() = default;\n", "  AlPid(int64_t v) : id(v) {}\n", "  template <typename U, std::enable_if_t<!std::is_same_v<U, M> && (std::is_void_v<U> || std::is_void_v<M>), int> = 0>\n", "  AlPid(const AlPid<U>& o) : id(o.id) {}\n", "  operator int64_t() const { return id; }\n", "  bool operator==(const AlPid&) const = default;\n", "};\n\n") }; return "" }(), func() any { if (alHas(used, "AlBox") || alHas(used, "al_unbox")) { return alCat("template <typename T, typename U> struct al_box_accepts : std::is_same<T, U> {};\n", "template <typename... Alts, typename U>\n", "struct al_box_accepts<std::variant<Alts...>, U>\n", "  : std::bool_constant<std::is_same_v<std::variant<Alts...>, U> || (std::is_same_v<Alts, U> || ...)> {};\n", "template <typename T> struct AlBox {\n", "  std::shared_ptr<T> ptr;\n", "  AlBox() = default;\n", "  AlBox(std::nullptr_t) : ptr(nullptr) {}\n", "  AlBox(std::shared_ptr<T> p) : ptr(std::move(p)) {}\n", "  template <typename U, std::enable_if_t<al_box_accepts<T, std::decay_t<U>>::value, int> = 0>\n", "  AlBox(U&& v) : ptr(std::make_shared<T>(std::forward<U>(v))) {}\n", "  const T& operator*() const { return *ptr; }\n", "  T& operator*() { return *ptr; }\n", "  const T* operator->() const { return ptr.get(); }\n", "  T* operator->() { return ptr.get(); }\n", "  explicit operator bool() const { return ptr != nullptr; }\n", "  bool is_null() const { return ptr == nullptr; }\n", "  operator const T&() const { return *ptr; }\n", "};\n\n") }; return "" }(), func() any { if alHas(used, "AlVal") { return alCat("struct AlVal {\n", "  enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;\n", "  int64_t iv = 0;\n", "  double fv = 0.0;\n", "  std::string sv{};\n", "  AlVal() = default;\n", "  AlVal(std::nullptr_t) : kind(Kind::Nil) {}\n", "  AlVal(bool b) : kind(b ? Kind::Bool : Kind::Nil), iv(b ? 1 : 0) {}\n", "  template <typename T, std::enable_if_t<std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, int> = 0>\n", "  AlVal(T x) : kind(Kind::Int), iv(static_cast<int64_t>(x)) {}\n", "  template <typename T, std::enable_if_t<std::is_floating_point_v<std::decay_t<T>>, int> = 0>\n", "  AlVal(T x) : kind(Kind::F64), fv(static_cast<double>(x)) {}\n", "  AlVal(std::string s) : kind(Kind::Str), sv(std::move(s)) {}\n", "  AlVal(const char* s) : kind(s ? Kind::Str : Kind::Nil), sv(s ? s : \"\") {}\n", "  AlVal(const AlVal&) = default;\n", "  AlVal(AlVal&&) = default;\n", "  AlVal& operator=(const AlVal&) = default;\n", "  AlVal& operator=(AlVal&&) = default;\n", "  template <typename T, std::enable_if_t<\n", "    !std::is_same_v<std::decay_t<T>, AlVal> &&\n", "    !std::is_same_v<std::decay_t<T>, std::nullptr_t> &&\n", "    !std::is_same_v<std::decay_t<T>, bool> &&\n", "    !std::is_integral_v<std::decay_t<T>> &&\n", "    !std::is_floating_point_v<std::decay_t<T>> &&\n", "    !std::is_same_v<std::decay_t<T>, std::string> &&\n", "    !std::is_same_v<std::decay_t<T>, const char*> &&\n", "    !std::is_same_v<std::decay_t<T>, char*>, int> = 0>\n", "  AlVal(T&& x) : kind(Kind::Other) {\n", "    if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) {\n", "      kind = Kind::Sym; sv = x.name;\n", "    } else { (void)x; }\n", "  }\n", "  bool is_null() const { return kind == Kind::Nil; }\n", "  bool is_int() const { return kind == Kind::Int; }\n", "  bool is_f64() const { return kind == Kind::F64; }\n", "  bool is_str() const { return kind == Kind::Str; }\n", "  bool is_sym() const { return kind == Kind::Sym; }\n", "  explicit operator bool() const { return !is_null(); }\n", "  operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }\n", "  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }\n", "  operator std::string() const { return sv; }\n", func() any { if (alHas(used, "AlSym") || alHas(used, "al_sym")) { return "  operator AlSym() const { return AlSym{sv}; }\n" }; return "" }(), "  template <typename T> operator std::vector<T>() const { return {}; }\n", "  template <typename K, typename V> operator std::unordered_map<K, V>() const { return {}; }\n", "  template <typename A, typename B> operator std::pair<A, B>() const { return {}; }\n", "  template <typename... Ts> operator std::tuple<Ts...>() const { return {}; }\n", "  template <typename T> const T* try_as() const { return nullptr; }\n", "  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n", "  AlVal operator-() const {\n", "    if (kind == Kind::Int) return AlVal(static_cast<int64_t>(0ULL - static_cast<uint64_t>(iv)));\n", "    if (kind == Kind::F64) return AlVal(-fv);\n", "    return {};\n", "  }\n", "  AlVal operator~() const { return kind == Kind::Int ? AlVal(~iv) : AlVal{}; }\n", "  bool operator!() const { return is_null(); }\n", "  template <typename T> static constexpr bool is_mix_v = std::is_arithmetic_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t> || std::is_same_v<std::decay_t<T>, std::string> || std::is_same_v<std::decay_t<T>, const char*>;\n", "  template <typename A, typename B> static constexpr bool is_mixed_pair_v = (std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>) || (is_mix_v<A> && std::is_same_v<std::decay_t<B>, AlVal>);\n", "  friend AlVal operator+(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) + static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv + b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator-(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) - static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv - b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator*(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) * static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv * b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator/(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv / b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator%(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator<<(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator>>(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator&(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv & b.iv) : AlVal{}; }\n", "  friend AlVal operator|(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv | b.iv) : AlVal{}; }\n", "  friend AlVal operator^(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv ^ b.iv) : AlVal{}; }\n", "  friend bool operator==(const AlVal& a, const AlVal& b) {\n", "    if (a.kind != b.kind) return false;\n", "    switch (a.kind) {\n", "      case Kind::Nil: return true;\n", "      case Kind::Bool:\n", "      case Kind::Int: return a.iv == b.iv;\n", "      case Kind::F64: return a.fv == b.fv;\n", "      case Kind::Str:\n", "      case Kind::Sym: return a.sv == b.sv;\n", "      default: return false;\n", "    }\n", "  }\n", "  friend bool operator<(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv < b.iv;\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv < b.fv;\n", "    return false;\n", "  }\n", "  friend bool operator<=(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv <= b.iv;\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv <= b.fv;\n", "    return false;\n", "  }\n", "  friend bool operator>(const AlVal& a, const AlVal& b) { return b < a; }\n", "  friend bool operator>=(const AlVal& a, const AlVal& b) { return b <= a; }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator+(const A& a, const B& b) { return AlVal(a) + AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator-(const A& a, const B& b) { return AlVal(a) - AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator*(const A& a, const B& b) { return AlVal(a) * AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator/(const A& a, const B& b) { return AlVal(a) / AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator%(const A& a, const B& b) { return AlVal(a) % AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator&(const A& a, const B& b) { return AlVal(a) & AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator|(const A& a, const B& b) { return AlVal(a) | AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator^(const A& a, const B& b) { return AlVal(a) ^ AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>, int> = 0> friend bool operator==(const A& a, const B& b) { return a == AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<(const A& a, const B& b) { return AlVal(a) < AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<=(const A& a, const B& b) { return AlVal(a) <= AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>(const A& a, const B& b) { return AlVal(b) < AlVal(a); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>=(const A& a, const B& b) { return AlVal(b) <= AlVal(a); }\n", "};\n", "template <> struct std::hash<AlVal> {\n", "  std::size_t operator()(const AlVal& v) const noexcept {\n", "    return std::hash<int64_t>{}(v.iv) ^ std::hash<std::string>{}(v.sv);\n", "  }\n", "};\n\n") }; return "" }(), func() any { if alHas(used, "AlPair") { return alCat("struct AlPair {\n", "  AlVal head;\n", "  AlVal tail;\n", "  template <typename A, typename B>\n", "  operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }\n", "};\n\n") }; return "" }(), func() any { if alHas(used, "AlMap") { return "using AlMap = std::unordered_map<AlVal, AlVal>;\n\n" }; return "" }(), func() any { if alHas(used, "al_sym") { return "inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }\n" }; return "" }(), func() any { if alHas(used, "sexp") { return "template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_list") { return "template <typename... Args> inline AlVal al_list(Args&&...) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_is_null") { return alCat("template <typename T> inline bool al_is_null(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }\n", "  else if constexpr (std::is_same_v<D, bool>) return !x;\n", "  else if constexpr (requires { x.is_null(); }) return x.is_null();\n", "  else if constexpr (requires { x.has_value(); }) return !x.has_value();\n", "  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_truthy") { return "template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }\n" }; return "" }(), func() any { if alHas(used, "al_narrow") { return alCat("template <typename R, typename T> inline R al_narrow(T&& x) {\n", "  if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n", "  else if constexpr (requires { *x; }) return al_narrow<R>(*x);\n", "  else return R{};\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_and") { return "template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }\n" }; return "" }(), func() any { if alHas(used, "al_or") { return "template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }\n" }; return "" }(), func() any { if alHas(used, "al_if") { return alCat("template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {\n", "  using R1 = std::decay_t<std::invoke_result_t<F1>>;\n", "  using R2 = std::decay_t<std::invoke_result_t<F2>>;\n", "  if constexpr (std::is_same_v<R1, R2>) {\n", "    return c ? a() : b();\n", "  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||\n", "                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {\n", "    return c ? std::string(a()) : std::string(b());\n", "  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&\n", "                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {\n", "    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());\n", "  } else {\n", "    return c ? AlVal(a()) : AlVal(b());\n", "  }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_first_val") { return alCat("template <typename T> struct al_is_tuple : std::false_type {};\n", "template <typename... Ts> struct al_is_tuple<std::tuple<Ts...>> : std::true_type {};\n", "template <typename T> inline auto al_first_val(T&& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (al_is_tuple<D>::value) {\n", "    if constexpr (std::tuple_size_v<D> > 0) return std::get<0>(std::forward<T>(x));\n", "    else return nullptr;\n", "  } else {\n", "    return std::forward<T>(x);\n", "  }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_unbox") { return alCat("template <typename T> inline const T& al_unbox(const T& x) { return x; }\n", "template <typename... Alts> inline const std::variant<Alts...>& al_unbox(const AlBox<std::variant<Alts...>>& x) { return *x.ptr; }\n") }; return "" }(), func() any {
 		if (alHas(used, "al_shl") ||
 			alHas(used, "al_shr") ||
 			alHas(used, "al_fx_add") ||
@@ -30366,7 +30852,7 @@ func xarCppPreludeCode(used any) any {
 		} else {
 			return ""
 		}
-	}(), func() any { if (alHas(used, "al_div") || alHas(used, "al_fx_div")) { return alCat("template <typename A, typename B> inline auto al_div(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {\n", "    return static_cast<double>(a) / static_cast<double>(b);\n", "  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);\n", "    if (y == 0) throw std::runtime_error(\"division by zero\");\n", "    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);\n", "    const int64_t q = x / y, r = x % y;\n", "    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_fx_div") { return alCat("template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));\n", "  } else { return al_div(a, b); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_mod") { return alCat("template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);\n", "    if (y == 0) throw std::runtime_error(\"modulo by zero\");\n", "    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};\n", "    const int64_t m = x % y;\n", "    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_shl") { return alCat("template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_shr") { return alCat("template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_fx_add") { return alCat("template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));\n", "  } else { return AlVal(a) + AlVal(b); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_fx_sub") { return alCat("template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));\n", "  } else { return AlVal(a) - AlVal(b); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_fx_mul") { return alCat("template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));\n", "  } else { return AlVal(a) * AlVal(b); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_fx_neg") { return alCat("template <typename A> inline auto al_fx_neg(const A& a) {\n", "  using DA = std::decay_t<A>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool>) {\n", "    return al_fx_wrap(0ULL - static_cast<uint64_t>(static_cast<int64_t>(a)));\n", "  } else if constexpr (std::is_floating_point_v<DA>) {\n", "    return -static_cast<double>(a);\n", "  } else { return -AlVal(a); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_neg") { return alCat("template <typename A> inline auto al_neg(const A& a) {\n", "  using DA = std::decay_t<A>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool>) {\n", "    return static_cast<int64_t>(0ULL - static_cast<uint64_t>(static_cast<int64_t>(a)));\n", "  } else if constexpr (std::is_floating_point_v<DA>) {\n", "    return -static_cast<double>(a);\n", "  } else { return -AlVal(a); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_eq") { return alCat("template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }\n", "  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {\n", "    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }\n", "    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }\n", "    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }\n", "    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }\n", "    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }\n", "    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }\n", "    else { (void)a; (void)b; return false; }\n", "  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;\n", "  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);\n", "  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);\n", "  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);\n", "  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;\n", "  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);\n", "  else { (void)a; (void)b; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_equal") { return alCat("template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }\n", "  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {\n", "    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }\n", "    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }\n", "    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }\n", "    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }\n", "    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }\n", "    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }\n", "    else { (void)a; (void)b; return false; }\n", "  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;\n", "  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {\n", "    const double x = static_cast<double>(a), y = static_cast<double>(b);\n", "    return ((x != x) && (y != y)) || x == y;\n", "  } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {\n", "    return std::string_view(a) == std::string_view(b);\n", "  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);\n", "  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;\n", "  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);\n", "  else { (void)a; (void)b; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_cons") { return alCat("template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {\n", "  using DT = std::decay_t<T>;\n", "  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {\n", "    using E = typename DT::value_type;\n", "    if constexpr (std::is_constructible_v<E, H>) {\n", "      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;\n", "    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n", "  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_head") { return alCat("template <typename C> inline auto al_head(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.first; xs.second; }) return xs.first;\n", "  else if constexpr (requires { xs.head; }) return xs.head;\n", "  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : xs.front();\n", "  else { (void)xs; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_tail") { return alCat("template <typename C> inline auto al_tail(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.first; xs.second; }) return xs.second;\n", "  else if constexpr (requires { xs.tail; }) return xs.tail;\n", "  else if constexpr (requires { xs.begin(); xs.end(); xs.empty(); } && !std::is_same_v<D, std::string>) {\n", "    if (xs.empty()) return D{};\n", "    auto it = xs.begin(); ++it;\n", "    return D(it, xs.end());\n", "  } else { (void)xs; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_list_head_or") { return alCat("template <typename C, typename D> inline auto al_list_head_or(const C& xs, const D& d) {\n", "  using DC = std::decay_t<C>;\n", "  if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<DC, std::string>) {\n", "    using E = typename DC::value_type;\n", "    return xs.empty() ? static_cast<E>(d) : xs.front();\n", "  } else { (void)xs; return AlVal(d); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_pair") { return alCat("template <typename T> inline bool al_is_pair(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }\n", "  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_vec") { return alCat("template <typename T> inline bool al_is_vec(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_sym") { return alCat("template <typename T> inline bool al_is_sym(const T& x) {\n", "  if constexpr (requires { x.is_sym(); }) return x.is_sym();\n", "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_str") { return alCat("template <typename T> inline bool al_is_str(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_str(); }) return x.is_str();\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_int") { return alCat("template <typename T> inline bool al_is_int(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_int(); }) return x.is_int();\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_f64") { return alCat("template <typename T> inline bool al_is_f64(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_f64(); }) return x.is_f64();\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_map") { return alCat("template <typename T> inline bool al_is_map(const T& x) {\n", "  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_list") { return "template <typename T> inline bool al_is_list(const T& x) { return al_is_null(x) || al_is_pair(x); }\n" }; return "" }(), func() any { if alHas(used, "al_is_future") { return "template <typename T> inline bool al_is_future(const T&) { return false; }\n" }; return "" }(), func() any { if alHas(used, "al_is_pid") { return "template <typename T> inline bool al_is_pid(const T& x) { return al_is_int(x); }\n" }; return "" }(), func() any { if alHas(used, "al_is_fn") { return "template <typename T> inline bool al_is_fn(const T&) { return false; }\n" }; return "" }(), func() any { if alHas(used, "al_int") { return alCat("template <typename T> inline int64_t al_int(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);\n", "  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<int64_t>(x);\n", "  else { (void)x; return 0; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_f64") { return alCat("template <typename T> inline double al_f64(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);\n", "  else { (void)x; return 0.0; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_str") { return alCat("template <typename T> inline std::string al_str(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::string>) return x;\n", "  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);\n", "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};\n", "  else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);\n", "  else if constexpr (std::is_same_v<D, bool>) return x ? \"t\" : \"nil\";\n", "  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));\n", "  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));\n", "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<std::string>(x);\n", "  else { (void)x; return {}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_at") { return alCat("template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {\n", "  using D = std::decay_t<C>;\n", "  const int64_t raw = al_int(idx);\n", "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t k = raw < 0 ? raw + n : raw;\n", "    if (k < 0 || k >= n) throw std::out_of_range(\"al_at\");\n", "    return static_cast<int64_t>(static_cast<unsigned char>(c[static_cast<std::size_t>(k)]));\n", "  } else if constexpr (requires { c.size(); c[std::size_t{0}]; typename D::value_type; }) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t k = raw < 0 ? raw + n : raw;\n", "    if (k < 0 || k >= n) throw std::out_of_range(\"al_at\");\n", "    return c[static_cast<std::size_t>(k)];\n", "  } else { (void)c; (void)raw; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_at_c") { return alCat("template <std::size_t I, typename C> inline auto al_at_c(const C& c) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { std::tuple_size<D>::value; }) {\n", "    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);\n", "    else return AlVal{};\n", "  } else { return al_at(c, static_cast<int64_t>(I)); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_nth") { return "template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }\n" }; return "" }(), func() any { if alHas(used, "al_vec_ref") { return "template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }\n" }; return "" }(), func() any { if alHas(used, "al_vec_get_or") { return alCat("template <typename C, typename I, typename D> inline auto al_vec_get_or(const C& c, const I& idx, const D& d) {\n", "  using DC = std::decay_t<C>;\n", "  if constexpr (requires { c.size(); c[std::size_t{0}]; } && !std::is_same_v<DC, std::string>) {\n", "    using E = typename DC::value_type;\n", "    const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;\n", "    return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);\n", "  } else { (void)c; (void)idx; return AlVal(d); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_from_list") { return alCat("template <typename C> inline auto al_vec_from_list(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;\n", "  else { (void)xs; return std::vector<AlVal>{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_i64_vec_from_list") { return "template <typename C> inline std::vector<int64_t> al_i64_vec_from_list(const C&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_f64_vec_from_list") { return "template <typename C> inline std::vector<double> al_f64_vec_from_list(const C&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_f32_vec_from_list") { return "template <typename C> inline std::vector<float> al_f32_vec_from_list(const C&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_i32_vec_from_list") { return "template <typename C> inline std::vector<int32_t> al_i32_vec_from_list(const C&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_u8_vec_from_list") { return "template <typename C> inline std::vector<uint8_t> al_u8_vec_from_list(const C&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_vec_sum") { return alCat("template <typename C> inline auto al_vec_sum(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.begin(); xs.end(); typename D::value_type; requires !std::is_same_v<D, std::string> && std::is_arithmetic_v<typename D::value_type>; }) {\n", "    using R = std::conditional_t<std::is_floating_point_v<typename D::value_type>, double, int64_t>;\n", "    R acc = 0; for (const auto& v : xs) acc += static_cast<R>(v); return acc;\n", "  } else { (void)xs; return int64_t{0}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_i32_vec_make") { return "inline std::vector<int32_t> al_i32_vec_make(int64_t n, int64_t v) { return std::vector<int32_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<int32_t>(v)); }\n" }; return "" }(), func() any { if alHas(used, "al_i64_vec_make") { return "inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }\n" }; return "" }(), func() any { if alHas(used, "al_f64_vec_make") { return "inline std::vector<double> al_f64_vec_make(int64_t n, double v) { return std::vector<double>(static_cast<std::size_t>(n > 0 ? n : 0), v); }\n" }; return "" }(), func() any { if alHas(used, "al_f32_vec_make") { return "inline std::vector<float> al_f32_vec_make(int64_t n, double v) { return std::vector<float>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<float>(v)); }\n" }; return "" }(), func() any { if alHas(used, "al_u8_vec_make") { return "inline std::vector<uint8_t> al_u8_vec_make(int64_t n, int64_t v) { return std::vector<uint8_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<uint8_t>(v)); }\n" }; return "" }(), func() any { if alHas(used, "al_vec_make") { return "inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }\n" }; return "" }(), func() any { if alHas(used, "al_vec_set") { return alCat("template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {\n", "  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {\n", "    using E = typename C::value_type;\n", "    const int64_t k = al_int(idx);\n", "    if (k >= 0 && k < static_cast<int64_t>(c.size())) {\n", "      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));\n", "      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));\n", "      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);\n", "    }\n", "  } else { (void)idx; (void)v; }\n", "  return c;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_push") { return alCat("template <typename C, typename V> inline C al_vec_push(C c, V&& v) {\n", "  if constexpr (requires { typename C::value_type; c.push_back(static_cast<typename C::value_type>(v)); }) c.push_back(static_cast<typename C::value_type>(std::forward<V>(v)));\n", "  else { (void)v; }\n", "  return c;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_dot") { return alCat("template <typename C> inline auto al_vec_dot(const C& a, const C& b) {\n", "  using E = typename std::decay_t<C>::value_type;\n", "  using R = std::conditional_t<std::is_floating_point_v<E>, double, int64_t>;\n", "  R acc = 0; const std::size_t n = a.size() < b.size() ? a.size() : b.size();\n", "  for (std::size_t i = 0; i < n; ++i) acc += static_cast<R>(a[i]) * static_cast<R>(b[i]);\n", "  return acc;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_u8_vec_find") { return alCat("template <typename C> inline int64_t al_u8_vec_find(const C& v, int64_t byte_val, int64_t start) {\n", "  for (int64_t i = start < 0 ? 0 : start; i < static_cast<int64_t>(v.size()); ++i) {\n", "    if (static_cast<int64_t>(v[static_cast<std::size_t>(i)]) == byte_val) return i;\n", "  }\n", "  return -1;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_append") { return alCat("template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {\n", "  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());\n", "  else { (void)b; }\n", "  return a;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_member") { return alCat("template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n", "    for (const auto& e : xs) { if (al_equal(x, e)) return true; }\n", "    return false;\n", "  } else { (void)x; (void)xs; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_assoc") { return "template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_len") { return alCat("template <typename C> inline int64_t al_len(const C& c) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n", "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n", "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n", "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n", "  else { (void)c; return 0; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_sub") { return alCat("template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {\n", "  using D = std::decay_t<C>;\n", "  const int64_t lo0 = al_int(a), hi0 = al_int(b);\n", "  if constexpr (std::is_same_v<D, std::string>) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);\n", "    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);\n", "    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));\n", "  } else if constexpr (requires { c.begin(); c.size(); }) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);\n", "    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);\n", "    return D(c.begin() + lo, c.begin() + hi);\n", "  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_cat") { return alCat("template <typename... Args> inline std::string al_cat(const Args&... args) {\n", "  std::string out;\n", "  (out.append(al_str(args)), ...);\n", "  return out;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_get") { return alCat("template <typename M, typename K> inline auto al_get(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    auto it = m.find(static_cast<typename DM::key_type>(k));\n", "    return it != m.end() ? it->second : typename DM::mapped_type{};\n", "  } else { (void)m; (void)k; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_map_get_or") { return alCat("template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    auto it = m.find(static_cast<typename DM::key_type>(k));\n", "    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);\n", "  } else { (void)m; (void)k; return AlVal(d); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_put") { return alCat("template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    DM r = m; r[static_cast<typename DM::key_type>(k)] = static_cast<typename DM::mapped_type>(v); return r;\n", "  } else if constexpr (requires { m.size(); m[std::size_t{0}]; typename DM::value_type; } && !std::is_same_v<DM, std::string>) {\n", "    DM r = m; const int64_t idx = al_int(k);\n", "    if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);\n", "    return r;\n", "  } else { (void)m; (void)k; (void)v; return AlMap{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_has") { return alCat("template <typename M, typename K> inline bool al_has(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {\n", "    return m.find(static_cast<typename DM::key_type>(k)) != m.end();\n", "  } else { (void)m; (void)k; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_del") { return alCat("template <typename M, typename K> inline auto al_del(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;\n", "  } else { (void)m; (void)k; return AlMap{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_map_keys") { return alCat("template <typename M> inline auto al_map_keys(const M& m) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; }) {\n", "    std::vector<typename DM::key_type> out; out.reserve(m.size());\n", "    for (const auto& kv : m) out.push_back(kv.first);\n", "    return out;\n", "  } else { (void)m; return std::vector<AlVal>{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_map_vals") { return alCat("template <typename M> inline auto al_map_vals(const M& m) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::mapped_type; }) {\n", "    std::vector<typename DM::mapped_type> out; out.reserve(m.size());\n", "    for (const auto& kv : m) out.push_back(kv.second);\n", "    return out;\n", "  } else { (void)m; return std::vector<AlVal>{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_apply") { return "inline AlVal al_apply(const AlVal&, const AlVal&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_assert") { return "inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }\n" }; return "" }(), func() any { if alHas(used, "al_error") { return "[[noreturn]] inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }\n" }; return "" }(), func() any { if alHas(used, "al_big_int") { return "inline AlVal al_big_int(const char* s) { return std::string(s); }\n" }; return "" }(), func() any { if alHas(used, "al_nan") { return "inline double al_nan() { return std::numeric_limits<double>::quiet_NaN(); }\n" }; return "" }(), func() any { if alHas(used, "al_inf") { return "inline double al_inf(double sign) { return sign * std::numeric_limits<double>::infinity(); }\n" }; return "" }(), func() any { if alHas(used, "al_catch_return") { return "template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }\n" }; return "" }(), func() any { if alHas(used, "al_return_val") { return "[[noreturn]] inline AlVal al_return_val(AlVal v) { throw v; }\n" }; return "" }(), func() any { if alHas(used, "al_future") { return "template <typename F> inline AlVal al_future(F&& fn) { return fn(); }\n" }; return "" }(), func() any { if alHas(used, "al_force") { return "inline AlVal al_force(AlVal f) { return f; }\n" }; return "" }(), func() any { if alHas(used, "al_recv") { return "inline AlVal al_recv() { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_recv_timeout") { return "inline AlVal al_recv_timeout(const AlVal&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_quasiquote") { return "inline AlVal al_quasiquote(AlVal x) { return x; }\n" }; return "" }(), func() any { if alHas(used, "al_unquote") { return "inline AlVal al_unquote(AlVal x) { return x; }\n" }; return "" }(), func() any { if alHas(used, "al_unquote_splice") { return "inline AlVal al_unquote_splice(AlVal x) { return x; }\n" }; return "" }(), func() any { if alHas(used, "al_values") { return "template <typename... Args> inline AlVal al_values(Args&&...) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_reverse") { return alCat("template <typename C> inline auto al_reverse(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());\n", "  else return AlVal(xs);\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_format_sexp") { return "inline std::string al_format_sexp(const AlVal&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_string_join") { return alCat("template <typename C> inline std::string al_string_join(const C& xs, const std::string& sep) {\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n", "    std::string out; bool first = true;\n", "    for (const auto& s : xs) { if (!first) out += sep; first = false; out += al_str(s); }\n", "    return out;\n", "  } else { (void)xs; (void)sep; return {}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_string_downcase") { return alCat("inline std::string al_string_downcase(std::string s) {\n", "  for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }\n", "  return s;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_string_find") { return alCat("inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {\n", "  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;\n", "  const auto pos = s.find(pat, static_cast<std::size_t>(start));\n", "  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_string_eq_at") { return alCat("inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {\n", "  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;\n", "  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_string_ref") { return alCat("inline std::string al_string_ref(const std::string& s, int64_t idx) {\n", "  const int64_t n = static_cast<int64_t>(s.size()), k = idx < 0 ? idx + n : idx;\n", "  if (k < 0 || k >= n) throw std::out_of_range(\"al_string_ref\");\n", "  return std::string(1, s[static_cast<std::size_t>(k)]);\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_sha256") { return "inline std::string al_sha256(const std::string&) { return std::string(32, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_hmac_sha256") { return "inline std::string al_hmac_sha256(const std::string&, const std::string&) { return std::string(32, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_print") { return "inline AlVal al_print(const AlVal&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_concat") { return alCat("template <typename C> inline std::string al_bytes_concat(const C& xs) {\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n", "    std::string out; for (const auto& s : xs) out += al_str(s); return out;\n", "  } else { (void)xs; return {}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_bytes_byte") { return "inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_find_byte") { return alCat("inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b) {\n", "  if (start < 0 || static_cast<std::size_t>(start) >= s.size()) return -1;\n", "  const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));\n", "  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_bytes_skip_ws") { return alCat("inline int64_t al_bytes_skip_ws(const std::string& s, int64_t i) {\n", "  while (i >= 0 && static_cast<std::size_t>(i) < s.size()) {\n", "    const unsigned char c = static_cast<unsigned char>(s[static_cast<std::size_t>(i)]);\n", "    if (c == 32 || c == 9 || c == 10 || c == 13) ++i; else break;\n", "  }\n", "  return i;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_bytes_scan_atom") { return alCat("inline int64_t al_bytes_scan_atom(const std::string& s, int64_t i) {\n", "  while (i >= 0 && static_cast<std::size_t>(i) < s.size()) {\n", "    const unsigned char c = static_cast<unsigned char>(s[static_cast<std::size_t>(i)]);\n", "    if (c <= 32 || c == '(' || c == ')' || c == '\"' || c == ';') break;\n", "    ++i;\n", "  }\n", "  return i;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_bytes_u32_at") { return alCat("inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {\n", "  if (i < 0 || static_cast<std::size_t>(i) + 4 > s.size()) return 0;\n", "  const auto k = static_cast<std::size_t>(i);\n", "  return static_cast<int64_t>(static_cast<uint32_t>(static_cast<unsigned char>(s[k])) |\n", "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 1])) << 8) |\n", "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 2])) << 16) |\n", "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 3])) << 24));\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_bytes_u32") { return "inline std::string al_bytes_u32(int64_t) { return std::string(4, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_u64") { return "inline std::string al_bytes_u64(int64_t) { return std::string(8, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_u16") { return "inline std::string al_bytes_u16(int64_t) { return std::string(2, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_i64") { return "inline std::string al_bytes_i64(int64_t) { return std::string(8, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_write_file") { return "inline AlVal al_bytes_write_file(const std::string&, const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_read_file") { return "inline std::string al_bytes_read_file(const std::string&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_try") { return "template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }\n" }; return "" }(), func() any { if alHas(used, "al_parse_lisp") { return "inline AlVal al_parse_lisp(const std::string&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_try_parse_lisp") { return "inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_read_file") { return "inline std::string al_read_file(const std::string&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_write_file") { return "inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_write_stdout") { return "inline AlVal al_write_stdout(const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_write_stderr") { return "inline AlVal al_write_stderr(const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_print_err") { return "inline AlVal al_print_err(const AlVal&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_exec") { return "inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_time_ns") { return "inline int64_t al_sys_time_ns() { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_stat") { return "inline AlVal al_sys_stat(const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_argv") { return "inline std::vector<std::string> al_sys_argv() { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_env") { return "inline AlVal al_sys_env(const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_mkdir") { return "inline int64_t al_sys_mkdir(const std::string&) { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_unlink") { return "inline int64_t al_sys_unlink(const std::string&) { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_rmdir") { return "inline int64_t al_sys_rmdir(const std::string&) { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_exit") { return "[[noreturn]] inline void al_sys_exit(int64_t) { throw std::runtime_error(\"exit\"); }\n" }; return "" }(), func() any { if alHas(used, "al_sys_getpid") { return "inline int64_t al_sys_getpid() { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_sleep_ms") { return "inline AlVal al_sys_sleep_ms(int64_t) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_self") { return "inline AlPid al_self() { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_make_pid") { return "inline AlPid al_make_pid(int64_t, int64_t) { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_spawn") { return "template <typename... Args> inline AlPid al_spawn(Args&&...) { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_send") { return "inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_monitor") { return "inline AlVal al_monitor(const AlVal&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_node_listen") { return "template <typename... Args> inline AlVal al_node_listen(Args&&...) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_node_connect") { return "template <typename... Args> inline AlVal al_node_connect(Args&&...) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_node_send") { return "template <typename... Args> inline AlVal al_node_send(Args&&...) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_pmap") { return "inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_pfold") { return "inline AlVal al_pfold(const AlVal&, const AlVal&, const AlVal&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_abs") { return "template <typename T> inline auto al_abs(const T& x) { if constexpr (std::is_floating_point_v<std::decay_t<T>>) return std::fabs(x); else { const int64_t v = al_int(x); return v < 0 ? static_cast<int64_t>(0ULL - static_cast<uint64_t>(v)) : v; } }\n" }; return "" }(), func() any { if alHas(used, "al_min") { return "template <typename A, typename B> inline auto al_min(const A& a, const B& b) { return a < b ? a : b; }\n" }; return "" }(), func() any { if alHas(used, "al_max") { return "template <typename A, typename B> inline auto al_max(const A& a, const B& b) { return a > b ? a : b; }\n" }; return "" }(), func() any { if alHas(used, "al_sqrt") { return "inline double al_sqrt(double x) { return std::sqrt(x); }\n" }; return "" }(), func() any { if alHas(used, "al_floor") { return "inline double al_floor(double x) { return std::floor(x); }\n" }; return "" }(), func() any { if alHas(used, "al_ceil") { return "inline double al_ceil(double x) { return std::ceil(x); }\n" }; return "" }(), func() any { if alHas(used, "al_round") { return "inline double al_round(double x) { return std::round(x); }\n" }; return "" }(), func() any { if alHas(used, "al_jit_call") { return "template <typename... Args> inline AlVal al_jit_call(Args&&...) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_get_if") { return alCat("template <template <typename...> class V, typename T> struct al_is_spec_of : std::false_type {};\n", "template <template <typename...> class V, typename... Args> struct al_is_spec_of<V, V<Args...>> : std::true_type {};\n", "template <template <typename...> class V, typename... Alts> struct al_find_spec { using type = void; };\n", "template <template <typename...> class V, typename Head, typename... Tail>\n", "struct al_find_spec<V, Head, Tail...> {\n", "  using type = std::conditional_t<al_is_spec_of<V, Head>::value, Head, typename al_find_spec<V, Tail...>::type>;\n", "};\n", "template <typename T, typename U> inline const T* al_get_if(const U& x) {\n", "  using D = std::decay_t<U>;\n", "  if constexpr (std::is_same_v<D, T>) return &x;\n", "  else if constexpr (requires { std::get_if<T>(&x); }) return std::get_if<T>(&x);\n", "  else if constexpr (requires { x.ptr; std::get_if<T>(x.ptr.get()); }) return x.ptr ? std::get_if<T>(x.ptr.get()) : nullptr;\n", "  else if constexpr (requires { x.ptr; requires std::is_same_v<decltype(x.ptr), std::shared_ptr<T>>; }) return x.ptr.get();\n", "  else if constexpr (requires { x.template try_as<T>(); }) return x.template try_as<T>();\n", "  else { (void)x; return nullptr; }\n", "}\n", "template <template <typename...> class V, typename... Alts>\n", "inline auto al_get_if(const std::variant<Alts...>& x) {\n", "  using Match = typename al_find_spec<V, Alts...>::type;\n", "  if constexpr (std::is_void_v<Match>) return static_cast<const V<>*>(nullptr);\n", "  else return std::get_if<Match>(&x);\n", "}\n", "template <template <typename...> class V, typename U>\n", "inline auto al_get_if(const U& x) {\n", "  using D = std::decay_t<U>;\n", "  if constexpr (al_is_spec_of<V, D>::value) return &x;\n", "  else if constexpr (requires { x.ptr; al_get_if<V>(*x.ptr); }) {\n", "    return x.ptr ? al_get_if<V>(*x.ptr) : static_cast<decltype(al_get_if<V>(*x.ptr))>(nullptr);\n", "  } else if constexpr (requires { x.template try_as<V<>>(); }) return x.template try_as<V<>>();\n", "  else { (void)x; return static_cast<const V<>*>(nullptr); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is") { return alCat("template <typename T, typename U> inline bool al_is(const U& x) { return al_get_if<T>(x) != nullptr; }\n", "template <template <typename...> class V, typename U> inline bool al_is(const U& x) { return al_get_if<V>(x) != nullptr; }\n") }; return "" }())
+	}(), func() any { if (alHas(used, "al_div") || alHas(used, "al_fx_div")) { return alCat("template <typename A, typename B> inline auto al_div(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {\n", "    return static_cast<double>(a) / static_cast<double>(b);\n", "  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);\n", "    if (y == 0) throw std::runtime_error(\"division by zero\");\n", "    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);\n", "    const int64_t q = x / y, r = x % y;\n", "    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_fx_div") { return alCat("template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));\n", "  } else { return al_div(a, b); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_mod") { return alCat("template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);\n", "    if (y == 0) throw std::runtime_error(\"modulo by zero\");\n", "    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};\n", "    const int64_t m = x % y;\n", "    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_shl") { return alCat("template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_shr") { return alCat("template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_fx_add") { return alCat("template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));\n", "  } else { return AlVal(a) + AlVal(b); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_fx_sub") { return alCat("template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));\n", "  } else { return AlVal(a) - AlVal(b); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_fx_mul") { return alCat("template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));\n", "  } else { return AlVal(a) * AlVal(b); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_fx_neg") { return alCat("template <typename A> inline auto al_fx_neg(const A& a) {\n", "  using DA = std::decay_t<A>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool>) {\n", "    return al_fx_wrap(0ULL - static_cast<uint64_t>(static_cast<int64_t>(a)));\n", "  } else if constexpr (std::is_floating_point_v<DA>) {\n", "    return -static_cast<double>(a);\n", "  } else { return -AlVal(a); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_neg") { return alCat("template <typename A> inline auto al_neg(const A& a) {\n", "  using DA = std::decay_t<A>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool>) {\n", "    return static_cast<int64_t>(0ULL - static_cast<uint64_t>(static_cast<int64_t>(a)));\n", "  } else if constexpr (std::is_floating_point_v<DA>) {\n", "    return -static_cast<double>(a);\n", "  } else { return -AlVal(a); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_eq") { return alCat("template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }\n", "  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {\n", "    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }\n", "    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }\n", "    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }\n", "    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }\n", "    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }\n", "    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }\n", "    else { (void)a; (void)b; return false; }\n", "  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;\n", "  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);\n", "  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);\n", "  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);\n", "  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;\n", "  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);\n", "  else { (void)a; (void)b; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_equal") { return alCat("template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }\n", "  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {\n", "    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }\n", "    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }\n", "    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }\n", "    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }\n", "    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }\n", "    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }\n", "    else { (void)a; (void)b; return false; }\n", "  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;\n", "  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {\n", "    const double x = static_cast<double>(a), y = static_cast<double>(b);\n", "    return ((x != x) && (y != y)) || x == y;\n", "  } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {\n", "    return std::string_view(a) == std::string_view(b);\n", "  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);\n", "  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;\n", "  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);\n", "  else { (void)a; (void)b; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_cons") { return alCat("template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {\n", "  using DT = std::decay_t<T>;\n", "  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {\n", "    using E = typename DT::value_type;\n", "    if constexpr (std::is_constructible_v<E, H>) {\n", "      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;\n", "    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n", "  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_head") { return alCat("template <typename C> inline auto al_head(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.first; xs.second; }) return xs.first;\n", "  else if constexpr (requires { xs.head; }) return xs.head;\n", "  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : xs.front();\n", "  else { (void)xs; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_tail") { return alCat("template <typename C> inline auto al_tail(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.first; xs.second; }) return xs.second;\n", "  else if constexpr (requires { xs.tail; }) return xs.tail;\n", "  else if constexpr (requires { xs.begin(); xs.end(); xs.empty(); } && !std::is_same_v<D, std::string>) {\n", "    if (xs.empty()) return D{};\n", "    auto it = xs.begin(); ++it;\n", "    return D(it, xs.end());\n", "  } else { (void)xs; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_list_head_or") { return alCat("template <typename C, typename D> inline auto al_list_head_or(const C& xs, const D& d) {\n", "  using DC = std::decay_t<C>;\n", "  if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<DC, std::string>) {\n", "    using E = typename DC::value_type;\n", "    return xs.empty() ? static_cast<E>(d) : xs.front();\n", "  } else { (void)xs; return AlVal(d); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_pair") { return alCat("template <typename T> inline bool al_is_pair(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }\n", "  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_vec") { return alCat("template <typename T> inline bool al_is_vec(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_sym") { return alCat("template <typename T> inline bool al_is_sym(const T& x) {\n", "  if constexpr (requires { x.is_sym(); }) return x.is_sym();\n", "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_str") { return alCat("template <typename T> inline bool al_is_str(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_str(); }) return x.is_str();\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_int") { return alCat("template <typename T> inline bool al_is_int(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_int(); }) return x.is_int();\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_f64") { return alCat("template <typename T> inline bool al_is_f64(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_f64(); }) return x.is_f64();\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_map") { return alCat("template <typename T> inline bool al_is_map(const T& x) {\n", "  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }\n", "  else { (void)x; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is_list") { return "template <typename T> inline bool al_is_list(const T& x) { return al_is_null(x) || al_is_pair(x); }\n" }; return "" }(), func() any { if alHas(used, "al_is_future") { return "template <typename T> inline bool al_is_future(const T&) { return false; }\n" }; return "" }(), func() any { if alHas(used, "al_is_pid") { return "template <typename T> inline bool al_is_pid(const T& x) { return al_is_int(x); }\n" }; return "" }(), func() any { if alHas(used, "al_is_fn") { return "template <typename T> inline bool al_is_fn(const T&) { return false; }\n" }; return "" }(), func() any { if alHas(used, "al_int") { return alCat("template <typename T> inline int64_t al_int(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);\n", "  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<int64_t>(x);\n", "  else { (void)x; return 0; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_f64") { return alCat("template <typename T> inline double al_f64(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);\n", "  else { (void)x; return 0.0; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_str") { return alCat("template <typename T> inline std::string al_str(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::string>) return x;\n", "  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);\n", "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};\n", "  else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);\n", "  else if constexpr (std::is_same_v<D, bool>) return x ? \"t\" : \"nil\";\n", "  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));\n", "  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));\n", "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<std::string>(x);\n", "  else { (void)x; return {}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_at") { return alCat("template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {\n", "  using D = std::decay_t<C>;\n", "  const int64_t raw = al_int(idx);\n", "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t k = raw < 0 ? raw + n : raw;\n", "    if (k < 0 || k >= n) throw std::out_of_range(\"al_at\");\n", "    return static_cast<int64_t>(static_cast<unsigned char>(c[static_cast<std::size_t>(k)]));\n", "  } else if constexpr (requires { c.size(); c[std::size_t{0}]; typename D::value_type; }) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t k = raw < 0 ? raw + n : raw;\n", "    if (k < 0 || k >= n) throw std::out_of_range(\"al_at\");\n", "    return c[static_cast<std::size_t>(k)];\n", "  } else { (void)c; (void)raw; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_at_c") { return alCat("template <std::size_t I, typename C> inline auto al_at_c(const C& c) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { std::tuple_size<D>::value; }) {\n", "    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);\n", "    else return AlVal{};\n", "  } else { return al_at(c, static_cast<int64_t>(I)); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_nth") { return "template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }\n" }; return "" }(), func() any { if alHas(used, "al_vec_ref") { return "template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }\n" }; return "" }(), func() any { if alHas(used, "al_vec_get_or") { return alCat("template <typename C, typename I, typename D> inline auto al_vec_get_or(const C& c, const I& idx, const D& d) {\n", "  using DC = std::decay_t<C>;\n", "  if constexpr (requires { c.size(); c[std::size_t{0}]; } && !std::is_same_v<DC, std::string>) {\n", "    using E = typename DC::value_type;\n", "    const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;\n", "    return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);\n", "  } else { (void)c; (void)idx; return AlVal(d); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_from_list") { return alCat("template <typename C> inline auto al_vec_from_list(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;\n", "  else { (void)xs; return std::vector<AlVal>{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_i64_vec_from_list") { return "template <typename C> inline std::vector<int64_t> al_i64_vec_from_list(const C&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_f64_vec_from_list") { return "template <typename C> inline std::vector<double> al_f64_vec_from_list(const C&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_f32_vec_from_list") { return "template <typename C> inline std::vector<float> al_f32_vec_from_list(const C&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_i32_vec_from_list") { return "template <typename C> inline std::vector<int32_t> al_i32_vec_from_list(const C&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_u8_vec_from_list") { return "template <typename C> inline std::vector<uint8_t> al_u8_vec_from_list(const C&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_vec_sum") { return alCat("template <typename C> inline auto al_vec_sum(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.begin(); xs.end(); typename D::value_type; requires !std::is_same_v<D, std::string> && std::is_arithmetic_v<typename D::value_type>; }) {\n", "    using R = std::conditional_t<std::is_floating_point_v<typename D::value_type>, double, int64_t>;\n", "    R acc = 0; for (const auto& v : xs) acc += static_cast<R>(v); return acc;\n", "  } else { (void)xs; return int64_t{0}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_i32_vec_make") { return "inline std::vector<int32_t> al_i32_vec_make(int64_t n, int64_t v) { return std::vector<int32_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<int32_t>(v)); }\n" }; return "" }(), func() any { if alHas(used, "al_i64_vec_make") { return "inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }\n" }; return "" }(), func() any { if alHas(used, "al_f64_vec_make") { return "inline std::vector<double> al_f64_vec_make(int64_t n, double v) { return std::vector<double>(static_cast<std::size_t>(n > 0 ? n : 0), v); }\n" }; return "" }(), func() any { if alHas(used, "al_f32_vec_make") { return "inline std::vector<float> al_f32_vec_make(int64_t n, double v) { return std::vector<float>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<float>(v)); }\n" }; return "" }(), func() any { if alHas(used, "al_u8_vec_make") { return "inline std::vector<uint8_t> al_u8_vec_make(int64_t n, int64_t v) { return std::vector<uint8_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<uint8_t>(v)); }\n" }; return "" }(), func() any { if alHas(used, "al_vec_make") { return "inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }\n" }; return "" }(), func() any { if alHas(used, "al_vec_set") { return alCat("template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {\n", "  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {\n", "    using E = typename C::value_type;\n", "    const int64_t k = al_int(idx);\n", "    if (k >= 0 && k < static_cast<int64_t>(c.size())) {\n", "      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));\n", "      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));\n", "      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);\n", "    }\n", "  } else { (void)idx; (void)v; }\n", "  return c;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_push") { return alCat("template <typename C, typename V> inline C al_vec_push(C c, V&& v) {\n", "  if constexpr (requires { typename C::value_type; c.push_back(static_cast<typename C::value_type>(v)); }) c.push_back(static_cast<typename C::value_type>(std::forward<V>(v)));\n", "  else { (void)v; }\n", "  return c;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_dot") { return alCat("template <typename C> inline auto al_vec_dot(const C& a, const C& b) {\n", "  using E = typename std::decay_t<C>::value_type;\n", "  using R = std::conditional_t<std::is_floating_point_v<E>, double, int64_t>;\n", "  R acc = 0; const std::size_t n = a.size() < b.size() ? a.size() : b.size();\n", "  for (std::size_t i = 0; i < n; ++i) acc += static_cast<R>(a[i]) * static_cast<R>(b[i]);\n", "  return acc;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_u8_vec_find") { return alCat("template <typename C> inline int64_t al_u8_vec_find(const C& v, int64_t byte_val, int64_t start) {\n", "  for (int64_t i = start < 0 ? 0 : start; i < static_cast<int64_t>(v.size()); ++i) {\n", "    if (static_cast<int64_t>(v[static_cast<std::size_t>(i)]) == byte_val) return i;\n", "  }\n", "  return -1;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_append") { return alCat("template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {\n", "  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());\n", "  else { (void)b; }\n", "  return a;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_member") { return alCat("template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n", "    for (const auto& e : xs) { if (al_equal(x, e)) return true; }\n", "    return false;\n", "  } else { (void)x; (void)xs; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_assoc") { return "template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_len") { return alCat("template <typename C> inline int64_t al_len(const C& c) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n", "  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;\n", "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n", "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n", "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n", "  else { (void)c; return 0; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_sub") { return alCat("template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {\n", "  using D = std::decay_t<C>;\n", "  const int64_t lo0 = al_int(a), hi0 = al_int(b);\n", "  if constexpr (std::is_same_v<D, std::string>) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);\n", "    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);\n", "    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));\n", "  } else if constexpr (requires { c.begin(); c.size(); }) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);\n", "    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);\n", "    return D(c.begin() + lo, c.begin() + hi);\n", "  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_cat") { return alCat("template <typename... Args> inline std::string al_cat(const Args&... args) {\n", "  std::string out;\n", "  (out.append(al_str(args)), ...);\n", "  return out;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_get") { return alCat("template <typename M, typename K> inline auto al_get(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    auto it = m.find(static_cast<typename DM::key_type>(k));\n", "    return it != m.end() ? it->second : typename DM::mapped_type{};\n", "  } else { (void)m; (void)k; return AlVal{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_map_get_or") { return alCat("template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    auto it = m.find(static_cast<typename DM::key_type>(k));\n", "    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);\n", "  } else { (void)m; (void)k; return AlVal(d); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_put") { return alCat("template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    DM r = m; r[static_cast<typename DM::key_type>(k)] = static_cast<typename DM::mapped_type>(v); return r;\n", "  } else if constexpr (requires { m.size(); m[std::size_t{0}]; typename DM::value_type; } && !std::is_same_v<DM, std::string>) {\n", "    DM r = m; const int64_t idx = al_int(k);\n", "    if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);\n", "    return r;\n", "  } else { (void)m; (void)k; (void)v; return AlMap{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_has") { return alCat("template <typename M, typename K> inline bool al_has(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {\n", "    return m.find(static_cast<typename DM::key_type>(k)) != m.end();\n", "  } else { (void)m; (void)k; return false; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_del") { return alCat("template <typename M, typename K> inline auto al_del(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;\n", "  } else { (void)m; (void)k; return AlMap{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_map_keys") { return alCat("template <typename M> inline auto al_map_keys(const M& m) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; }) {\n", "    std::vector<typename DM::key_type> out; out.reserve(m.size());\n", "    for (const auto& kv : m) out.push_back(kv.first);\n", "    return out;\n", "  } else { (void)m; return std::vector<AlVal>{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_map_vals") { return alCat("template <typename M> inline auto al_map_vals(const M& m) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::mapped_type; }) {\n", "    std::vector<typename DM::mapped_type> out; out.reserve(m.size());\n", "    for (const auto& kv : m) out.push_back(kv.second);\n", "    return out;\n", "  } else { (void)m; return std::vector<AlVal>{}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_apply") { return "inline AlVal al_apply(const AlVal&, const AlVal&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_assert") { return "inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }\n" }; return "" }(), func() any { if alHas(used, "al_error") { return "[[noreturn]] inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }\n" }; return "" }(), func() any { if alHas(used, "al_big_int") { return "inline AlVal al_big_int(const char* s) { return std::string(s); }\n" }; return "" }(), func() any { if alHas(used, "al_nan") { return "inline double al_nan() { return std::numeric_limits<double>::quiet_NaN(); }\n" }; return "" }(), func() any { if alHas(used, "al_inf") { return "inline double al_inf(double sign) { return sign * std::numeric_limits<double>::infinity(); }\n" }; return "" }(), func() any { if alHas(used, "al_catch_return") { return "template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }\n" }; return "" }(), func() any { if alHas(used, "al_return_val") { return "[[noreturn]] inline AlVal al_return_val(AlVal v) { throw v; }\n" }; return "" }(), func() any { if alHas(used, "al_future") { return "template <typename F> inline AlVal al_future(F&& fn) { return fn(); }\n" }; return "" }(), func() any { if alHas(used, "al_force") { return "inline AlVal al_force(AlVal f) { return f; }\n" }; return "" }(), func() any { if alHas(used, "al_recv") { return "inline AlVal al_recv() { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_recv_timeout") { return "inline AlVal al_recv_timeout(const AlVal&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_quasiquote") { return "inline AlVal al_quasiquote(AlVal x) { return x; }\n" }; return "" }(), func() any { if alHas(used, "al_unquote") { return "inline AlVal al_unquote(AlVal x) { return x; }\n" }; return "" }(), func() any { if alHas(used, "al_unquote_splice") { return "inline AlVal al_unquote_splice(AlVal x) { return x; }\n" }; return "" }(), func() any { if alHas(used, "al_values") { return alCat("inline AlVal al_values() { return {}; }\n", "template <typename First, typename... Rest> inline std::decay_t<First> al_values(First&& first, Rest&&...) { return std::forward<First>(first); }\n") }; return "" }(), func() any { if alHas(used, "al_reverse") { return alCat("template <typename C> inline auto al_reverse(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());\n", "  else return AlVal(xs);\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_format_sexp") { return "inline std::string al_format_sexp(const AlVal&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_string_join") { return alCat("template <typename C> inline std::string al_string_join(const C& xs, const std::string& sep) {\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n", "    std::string out; bool first = true;\n", "    for (const auto& s : xs) { if (!first) out += sep; first = false; out += al_str(s); }\n", "    return out;\n", "  } else { (void)xs; (void)sep; return {}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_string_downcase") { return alCat("inline std::string al_string_downcase(std::string s) {\n", "  for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }\n", "  return s;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_string_find") { return alCat("inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {\n", "  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;\n", "  const auto pos = s.find(pat, static_cast<std::size_t>(start));\n", "  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_string_eq_at") { return alCat("inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {\n", "  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;\n", "  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_string_ref") { return alCat("inline std::string al_string_ref(const std::string& s, int64_t idx) {\n", "  const int64_t n = static_cast<int64_t>(s.size()), k = idx < 0 ? idx + n : idx;\n", "  if (k < 0 || k >= n) throw std::out_of_range(\"al_string_ref\");\n", "  return std::string(1, s[static_cast<std::size_t>(k)]);\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_sha256") { return "inline std::string al_sha256(const std::string&) { return std::string(32, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_hmac_sha256") { return "inline std::string al_hmac_sha256(const std::string&, const std::string&) { return std::string(32, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_print") { return "inline AlVal al_print(const AlVal&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_concat") { return alCat("template <typename C> inline std::string al_bytes_concat(const C& xs) {\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n", "    std::string out; for (const auto& s : xs) out += al_str(s); return out;\n", "  } else { (void)xs; return {}; }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_bytes_byte") { return "inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_find_byte") { return alCat("inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b) {\n", "  if (start < 0 || static_cast<std::size_t>(start) >= s.size()) return -1;\n", "  const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));\n", "  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_bytes_skip_ws") { return alCat("inline int64_t al_bytes_skip_ws(const std::string& s, int64_t i) {\n", "  while (i >= 0 && static_cast<std::size_t>(i) < s.size()) {\n", "    const unsigned char c = static_cast<unsigned char>(s[static_cast<std::size_t>(i)]);\n", "    if (c == 32 || c == 9 || c == 10 || c == 13) ++i; else break;\n", "  }\n", "  return i;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_bytes_scan_atom") { return alCat("inline int64_t al_bytes_scan_atom(const std::string& s, int64_t i) {\n", "  while (i >= 0 && static_cast<std::size_t>(i) < s.size()) {\n", "    const unsigned char c = static_cast<unsigned char>(s[static_cast<std::size_t>(i)]);\n", "    if (c <= 32 || c == '(' || c == ')' || c == '\"' || c == ';') break;\n", "    ++i;\n", "  }\n", "  return i;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_bytes_u32_at") { return alCat("inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {\n", "  if (i < 0 || static_cast<std::size_t>(i) + 4 > s.size()) return 0;\n", "  const auto k = static_cast<std::size_t>(i);\n", "  return static_cast<int64_t>(static_cast<uint32_t>(static_cast<unsigned char>(s[k])) |\n", "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 1])) << 8) |\n", "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 2])) << 16) |\n", "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 3])) << 24));\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_bytes_u32") { return "inline std::string al_bytes_u32(int64_t) { return std::string(4, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_u64") { return "inline std::string al_bytes_u64(int64_t) { return std::string(8, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_u16") { return "inline std::string al_bytes_u16(int64_t) { return std::string(2, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_i64") { return "inline std::string al_bytes_i64(int64_t) { return std::string(8, '\\0'); }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_write_file") { return "inline AlVal al_bytes_write_file(const std::string&, const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_bytes_read_file") { return "inline std::string al_bytes_read_file(const std::string&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_try") { return "template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }\n" }; return "" }(), func() any { if alHas(used, "al_parse_lisp") { return "inline AlVal al_parse_lisp(const std::string&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_try_parse_lisp") { return "inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_read_file") { return "inline std::string al_read_file(const std::string&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_write_file") { return "inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_write_stdout") { return "inline AlVal al_write_stdout(const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_write_stderr") { return "inline AlVal al_write_stderr(const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_print_err") { return "inline AlVal al_print_err(const AlVal&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_exec") { return "inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_time_ns") { return "inline int64_t al_sys_time_ns() { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_stat") { return "inline AlVal al_sys_stat(const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_argv") { return "inline std::vector<std::string> al_sys_argv() { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_env") { return "inline AlVal al_sys_env(const std::string&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_mkdir") { return "inline int64_t al_sys_mkdir(const std::string&) { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_unlink") { return "inline int64_t al_sys_unlink(const std::string&) { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_rmdir") { return "inline int64_t al_sys_rmdir(const std::string&) { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_exit") { return "[[noreturn]] inline void al_sys_exit(int64_t) { throw std::runtime_error(\"exit\"); }\n" }; return "" }(), func() any { if alHas(used, "al_sys_getpid") { return "inline int64_t al_sys_getpid() { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_sys_sleep_ms") { return "inline AlVal al_sys_sleep_ms(int64_t) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_self") { return "inline AlPid<> al_self() { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_make_pid") { return "inline AlPid<> al_make_pid(int64_t, int64_t) { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_spawn") { return "template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }\n" }; return "" }(), func() any { if alHas(used, "al_send") { return "inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_monitor") { return "inline AlVal al_monitor(const AlVal&) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_node_listen") { return "template <typename... Args> inline AlVal al_node_listen(Args&&...) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_node_connect") { return "template <typename... Args> inline AlVal al_node_connect(Args&&...) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_node_send") { return "template <typename... Args> inline AlVal al_node_send(Args&&...) { return nullptr; }\n" }; return "" }(), func() any { if alHas(used, "al_pmap") { return "inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_pfold") { return "inline AlVal al_pfold(const AlVal&, const AlVal&, const AlVal&) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_abs") { return "template <typename T> inline auto al_abs(const T& x) { if constexpr (std::is_floating_point_v<std::decay_t<T>>) return std::fabs(x); else { const int64_t v = al_int(x); return v < 0 ? static_cast<int64_t>(0ULL - static_cast<uint64_t>(v)) : v; } }\n" }; return "" }(), func() any { if alHas(used, "al_min") { return "template <typename A, typename B> inline auto al_min(const A& a, const B& b) { return a < b ? a : b; }\n" }; return "" }(), func() any { if alHas(used, "al_max") { return "template <typename A, typename B> inline auto al_max(const A& a, const B& b) { return a > b ? a : b; }\n" }; return "" }(), func() any { if alHas(used, "al_sqrt") { return "inline double al_sqrt(double x) { return std::sqrt(x); }\n" }; return "" }(), func() any { if alHas(used, "al_floor") { return "inline double al_floor(double x) { return std::floor(x); }\n" }; return "" }(), func() any { if alHas(used, "al_ceil") { return "inline double al_ceil(double x) { return std::ceil(x); }\n" }; return "" }(), func() any { if alHas(used, "al_round") { return "inline double al_round(double x) { return std::round(x); }\n" }; return "" }(), func() any { if alHas(used, "al_jit_call") { return "template <typename... Args> inline AlVal al_jit_call(Args&&...) { return {}; }\n" }; return "" }(), func() any { if alHas(used, "al_get_if") { return alCat("template <template <typename...> class V, typename T> struct al_is_spec_of : std::false_type {};\n", "template <template <typename...> class V, typename... Args> struct al_is_spec_of<V, V<Args...>> : std::true_type {};\n", "template <template <typename...> class V, typename... Alts> struct al_find_spec { using type = void; };\n", "template <template <typename...> class V, typename Head, typename... Tail>\n", "struct al_find_spec<V, Head, Tail...> {\n", "  using type = std::conditional_t<al_is_spec_of<V, Head>::value, Head, typename al_find_spec<V, Tail...>::type>;\n", "};\n", "template <typename T, typename U> inline const T* al_get_if(const U& x) {\n", "  using D = std::decay_t<U>;\n", "  if constexpr (std::is_same_v<D, T>) return &x;\n", "  else if constexpr (requires { std::get_if<T>(&x); }) return std::get_if<T>(&x);\n", "  else if constexpr (requires { x.ptr; std::get_if<T>(x.ptr.get()); }) return x.ptr ? std::get_if<T>(x.ptr.get()) : nullptr;\n", "  else if constexpr (requires { x.ptr; requires std::is_same_v<decltype(x.ptr), std::shared_ptr<T>>; }) return x.ptr.get();\n", "  else if constexpr (requires { x.template try_as<T>(); }) return x.template try_as<T>();\n", "  else { (void)x; return nullptr; }\n", "}\n", "template <template <typename...> class V, typename... Alts>\n", "inline auto al_get_if(const std::variant<Alts...>& x) {\n", "  using Match = typename al_find_spec<V, Alts...>::type;\n", "  if constexpr (std::is_void_v<Match>) return static_cast<const V<>*>(nullptr);\n", "  else return std::get_if<Match>(&x);\n", "}\n", "template <template <typename...> class V, typename U>\n", "inline auto al_get_if(const U& x) {\n", "  using D = std::decay_t<U>;\n", "  if constexpr (al_is_spec_of<V, D>::value) return &x;\n", "  else if constexpr (requires { x.ptr; al_get_if<V>(*x.ptr); }) {\n", "    return x.ptr ? al_get_if<V>(*x.ptr) : static_cast<decltype(al_get_if<V>(*x.ptr))>(nullptr);\n", "  } else if constexpr (requires { x.template try_as<V<>>(); }) return x.template try_as<V<>>();\n", "  else { (void)x; return static_cast<const V<>*>(nullptr); }\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_is") { return alCat("template <typename T, typename U> inline bool al_is(const U& x) { return al_get_if<T>(x) != nullptr; }\n", "template <template <typename...> class V, typename U> inline bool al_is(const U& x) { return al_get_if<V>(x) != nullptr; }\n") }; return "" }())
 }
 
 // Test whether byte `c` is a C++ identifier character (`[A-Za-z0-9_]`).
@@ -38225,8 +38711,8 @@ func xarStCppNestAcc(depth any, inner any) any {
 func xarStCppRegress(td any) any {
 	bidiRlo := alCat(bytesByte(226), bytesByte(128), bytesByte(174))
 	nulStr := alCat("a", bytesByte(0), "b")
-	regSrc := alCat(";; Trailing backslash comment should not splice the next line \\\n", ";; Trailing backslash with spaces \\   \n", "(def after-bs-doc ((x i64)) -> i64 (+ x 1))\n\n", ";; C-C6: Forward references to def, defmacro, struct, data, type, and inferred multi-return.\n", "(def call-fwd ((p LatePair)) -> i64\n", "  (bind (a b) (late-mv (latepair-x p))\n", "    (+ a b (late-mac 3))))\n", "(type LateInt i64)\n", "(struct LatePair (x LateInt) (y LateInt))\n", "(def late-mv (n) (if (> n 0) (values n (+ n 1)) (values 0 0)))\n", "(defmacro late-mac (v) (+ v 10))\n\n", ";; C-C3 & C-H6: Generic ADT whose type params match variant names + nested generic ADT match.\n", "(data (Result ok err) (Ok (val ok)) (Err (err err)))\n", "(data (Option a) (None) (Some (val a)))\n", "(def (result-unwrap-or ok err) ((r (Result ok err)) (d ok)) -> ok\n", "  (match r ((Ok v) v) ((Err _) d)))\n", "(def nested-gen-match ((o (Option (Result i64 str)))) -> i64\n", "  (match o (None -1) ((Some r) (match r ((Ok n) n) ((Err _) -2)))))\n\n", ";; C-C1: Guarded or-pattern with 4 bindings (>120 bytes, must not truncate with ...).\n", "(struct Quad (alpha-field i64) (beta-field i64) (gamma-field i64) (delta-field i64))\n", "(def guarded-or-long ((q Quad)) -> i64\n", "  (match q\n", "    ((or (Quad alpha-field beta-field gamma-field delta-field)\n", "         (Quad delta-field gamma-field beta-field alpha-field))\n", "     :when (> (+ alpha-field beta-field gamma-field delta-field) 10)\n", "     (+ alpha-field beta-field gamma-field delta-field))\n", "    (_ 0)))\n\n", ";; C-C4 & C-C5: Top-level init lambda uses [] and escaping closure captures by value [=].\n", "(defvar top-val (let ((a 20)) (+ a 22)))\n", "(def make-adder ((k i64)) -> (fn (i64) i64)\n", "  (lambda ((x i64)) -> i64 (+ x k)))\n", "(def use-future ((k i64)) (force (future (+ k 5))))\n", "(+ 1 2)\n\n", ";; C-H1 & C-H2 + MEDIUM-3: 64-bit literals, floored div/mod, 61-bit fixnum wrap, masked shifts.\n", "(def arith-check () -> i64\n", "  (let* ((big (+ 2000000000 2000000000))\n", "         (sh (fxshl 1 40))\n", "         (d1 (/ -7 2))\n", "         (m1 (mod -7 2))\n", "         (d2 (/ 7 -2))\n", "         (m2 (mod 7 -2))\n", "         (ms1 (fxshl 1 65))\n", "         (ms2 (fxshr -16 66))\n", "         (ms3 (fxshl 1 62))\n", "         (ms4 (fxshl 1 -1))\n", "         (ms5 (fxshl 1 60))\n", "         (ms6 (fxshr -16 -62))\n", "         (wrap-add (fx+ 1152921504606846975 1))\n", "         (wrap-neg (fx- -1152921504606846976))\n", "         (wrap-div (fx/ -1152921504606846976 -1))\n", "         (plain-neg (- -1152921504606846976)))\n", "    (if (and (= big 4000000000) (= sh 1099511627776)\n", "             (= d1 -4) (= m1 1) (= d2 -4) (= m2 -1)\n", "             (= ms1 2) (= ms2 -4) (= ms3 0) (= ms4 0)\n", "             (= ms5 -1152921504606846976) (= ms6 -4)\n", "             (= wrap-add -1152921504606846976)\n", "             (= wrap-neg -1152921504606846976)\n", "             (= wrap-div -1152921504606846976)\n", "             (= plain-neg 1152921504606846976))\n", "      1 0)))\n\n", ";; C-H3: Integer switch on static i64 and dynamic AlVal (non-int must NOT hit case 0).\n", "(def case-i64 ((k i64)) -> i64\n", "  (case k (0 100) (2 200) (else 300)))\n", "(def case-dyn (k) -> i64\n", "  (case k (0 100) (2 200) (else 300)))\n\n", ";; C-H4: Empty string and empty map are truthy; only nil/false are falsy.\n", "(def truthy-check () -> i64\n", "  (if (and (not (null \"\")) (not (null (map))) (not (null 0))\n", "           (null nil) (= (if \"\" 1 0) 1) (= (if (map) 1 0) 1))\n", "    1 0))\n\n", ";; C-H5: Recursive struct (AlBox + ->), recursive ADT, and forward sibling struct.\n", "(struct Chain (id i64) (next Chain))\n", "(data IList (INil) (ICons (hd i64) (tl IList)))\n", "(struct Outer (in Inner))\n", "(struct Inner (v i64))\n", "(def sum-ilist ((xs IList)) -> i64\n", "  (match xs (INil 0) ((ICons h tl) (+ h (sum-ilist tl)))))\n", "(def chain-second ((c Chain)) -> i64 (chain-id (chain-next c)))\n", "(def outer-val ((o Outer)) -> i64 (inner-v (outer-in o)))\n\n", ";; C-H7: Keyword symbols in expressions and match arms.\n", "(def kw-check ((k sym)) -> i64\n", "  (match k (:code 10) (:ok 20) (_ 0)))\n", "(def kw-val () -> sym :code)\n\n", ";; C-H8: Slash defs, C macros, qualified preds, shadowed top-level dedup.\n", "(module submod\n", "  (data Leaf (MkLeaf (x i64)))\n", "  (def val () -> i64 5))\n", "(def |submod/extra| () -> i64 9)\n", "(def macro-names ((errno i64) (NULL i64) (EOF i64) (stdin i64) (SIZE_MAX i64)) -> i64\n", "  (+ errno NULL EOF stdin SIZE_MAX))\n", "(def check-sub-pred (x) -> bool (submod/mkleaf-p x))\n", "(def dup-fn () -> i64 1)\n", "(def dup-fn () -> i64 2)\n\n", ";; C-H9 & C-M1..C-M4: Empty data, 1-var bind, mutable nil/bind/match, (or) bool, al_eq match, NUL/??/bidi, single-eval cmp.\n", "(data Empty)\n", "(def nil-ens () -> (? i64) (ensures (null result)) nil)\n", "(def noreturn-check ((b bool)) -> i64 !io\n", "  (if b (return-val 1) (if nil (error \"boom\") 42)))\n", "(def mut-checks () -> i64\n", "  (let ((x nil) (calls 0))\n", "    (setq x 7)\n", "    (bind (b1) 35\n", "      (setq b1 (+ b1 1))\n", "      (let* ((mres (let ((orig 10))\n", "                     (match orig (v (setq orig 99) (setq v (+ v 1)) v))))\n", "             (or-res (if (or) 1 2))\n", "             (eq-res (match \"hi\" (0 1) (\"hi\" 2) (_ 3)))\n", "             (cmp-ok (< 0 (progn (setq calls (+ calls 1)) 5) 10))\n", "             (nul-s \"", nulStr, "\")\n", "             (tri-s \"??=??/\")\n", "             (bidi-s \"x", bidiRlo, "y\"))\n", "        (if (and (= x 7) (= b1 36) (= mres 11) (= or-res 2) (= eq-res 2)\n", "                 cmp-ok (= calls 1) (= (len nul-s) 3) (= (byte nul-s 2) 98)\n", "                 (= (len tri-s) 6) (> (len bidi-s) 2))\n", "          1 0)))))\n\n", ";; Opus audit HIGH-1..2 & MEDIUM-1..4 regressions.\n", ";; HIGH-1: equal/eq with nil and strings must not trigger -Wnonnull or SEGV in string_view(nullptr).\n", "(def nil-eq-check ((s str)) -> i64\n", "  (if (and (equal nil nil) (not (equal s nil)) (not (equal nil s))\n", "           (eq nil nil) (not (eq s nil)) (not (eq nil s)))\n", "    1 0))\n", ";; HIGH-2: ternary with dynamic AlVal vs int64_t must not be ambiguous.\n", "(def dyn-id (x) x)\n", "(def tern-alval ((n i64)) -> i64\n", "  (let* ((y (dyn-id n))\n", "         (z (if (= y 0) 7 y)))\n", "    z))\n", ";; MEDIUM-1: module calling later top-level helper + top-level struct referencing later module type.\n", "(module mod-top-fwd\n", "  (def call-late ((x i64)) -> i64 (late-top-helper x)))\n", "(def pre-mod-fn ((x i64)) -> i64 (+ x 1))\n", "(module mod-mid-ty\n", "  (struct MidInner (v i64))\n", "  (def mk-mid ((x i64)) -> MidInner (make-midinner x)))\n", "(struct UsesMid (in mod-mid-ty/MidInner))\n", "(def late-top-helper ((x i64)) -> i64 (+ x 100))\n", "(def read-uses-mid ((u UsesMid)) -> i64 (mod-mid-ty/midinner-v (usesmid-in u)))\n", ";; MEDIUM-2: 1-var bind from tuple/multi-value extracts std::get<0>.\n", "(def two-vals () (values 1 2))\n", "(def bind-one-mv () -> i64\n", "  (bind (a) (two-vals)\n", "    (bind (b) (values 10 20)\n", "      (+ a b))))\n", ";; MEDIUM-4: concrete & generic recursive binary trees with recursive first field + 1-field nested variant.\n", "(data T2 (L2) (N2 (l T2) (v i64) (r T2)))\n", "(def build2 ((n i64)) -> T2\n", "  (if (<= n 0) (L2) (N2 (build2 (- n 1)) n (L2))))\n", "(def sum2 ((t T2)) -> i64\n", "  (match t ((L2) 0) ((N2 l v r) (+ (sum2 l) v (sum2 r)))))\n", "(data (Tree a) (TLeaf) (TBranch (l (Tree a)) (v a) (r (Tree a))))\n", "(def build-tree ((n i64)) -> (Tree i64)\n", "  (if (<= n 0) (TLeaf) (TBranch (build-tree (- n 1)) n (TLeaf))))\n", "(def (sum-tree a) ((t (Tree a))) -> i64\n", "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n", "(data Expr (Lit (n i64)) (Neg (inner Expr)))\n", "(def eval-expr ((e Expr)) -> i64\n", "  (match e ((Lit n) n) ((Neg inner) (- (eval-expr inner)))))\n", "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n")
-	driverCpp := alCat("\n#include <cstdio>\n", "int main() {\n", "  int ok = 1;\n", "  ok &= (after_bs_doc(41) == 42);\n", "  ok &= (call_fwd(make_latepair(5, 0)) == 24);\n", "  ok &= (result_unwrap_or(Result<int64_t, std::string>(Ok<int64_t, std::string>{42}), int64_t{0}) == 42);\n", "  ok &= (nested_gen_match(Option<Result<int64_t, std::string>>(Some<Result<int64_t, std::string>>{Ok<int64_t, std::string>{77}})) == 77);\n", "  ok &= (guarded_or_long(make_quad(1, 2, 3, 5)) == 11);\n", "  ok &= (guarded_or_long(make_quad(1, 1, 1, 1)) == 0);\n", "  ok &= (al_int(top_val) == 42);\n", "  auto add30 = make_adder(30);\n", "  ok &= (add30(12) == 42);\n", "  ok &= (al_int(use_future(37)) == 42);\n", "  ok &= (arith_check() == 1);\n", "  ok &= (case_i64(0) == 100 && case_i64(2) == 200 && case_i64(9) == 300);\n", "  ok &= (case_dyn(int64_t{2}) == 200 && case_dyn(AlVal(int64_t{2})) == 200 && case_dyn(AlVal(\"hi\")) == 300 && case_dyn(AlVal(nullptr)) == 300);\n", "  ok &= (truthy_check() == 1);\n", "  ok &= (chain_second(make_chain(10, make_chain(20, nullptr))) == 20);\n", "  ok &= (sum_ilist(ICons{10, ICons{32, INil{}}}) == 42);\n", "  ok &= (outer_val(make_outer(make_inner(88))) == 88);\n", "  ok &= (kw_check(kw_val()) == 10 && kw_check(al_sym(\":ok\")) == 20);\n", "  ok &= (submod_div_extra() == 9 && submod::val() == 5);\n", "  ok &= (macro_names(1, 2, 3, 4, 5) == 15);\n", "  ok &= (check_sub_pred(submod::MkLeaf{3}) && !check_sub_pred(int64_t{3}));\n", "  ok &= (dup_fn() == 2);\n", "  Empty e_val{}; (void)e_val;\n", "  ok &= (!nil_ens().has_value());\n", "  ok &= (mut_checks() == 1);\n", "  ok &= (nil_eq_check(\"hi\") == 1);\n", "  ok &= (tern_alval(0) == 7 && tern_alval(5) == 5);\n", "  ok &= (mod_top_fwd::call_late(5) == 105 && pre_mod_fn(41) == 42 && read_uses_mid(make_usesmid(mod_mid_ty::mk_mid(33))) == 33);\n", "  ok &= (bind_one_mv() == 11);\n", "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10 && double_neg() == 42);\n", "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n", "  return ok ? 0 : 1;\n", "}\n")
+	regSrc := alCat(";; Trailing backslash comment should not splice the next line \\\n", ";; Trailing backslash with spaces \\   \n", "(def after-bs-doc ((x i64)) -> i64 (+ x 1))\n\n", ";; C-C6: Forward references to def, defmacro, struct, data, type, and inferred multi-return.\n", "(def call-fwd ((p LatePair)) -> i64\n", "  (bind (a b) (late-mv (latepair-x p))\n", "    (+ a b (late-mac 3))))\n", "(type LateInt i64)\n", "(struct LatePair (x LateInt) (y LateInt))\n", "(def late-mv (n) (if (> n 0) (values n (+ n 1)) (values 0 0)))\n", "(defmacro late-mac (v) (+ v 10))\n\n", ";; C-C3 & C-H6: Generic ADT whose type params match variant names + nested generic ADT match.\n", "(data (Result ok err) (Ok (val ok)) (Err (err err)))\n", "(data (Option a) (None) (Some (val a)))\n", "(def (result-unwrap-or ok err) ((r (Result ok err)) (d ok)) -> ok\n", "  (match r ((Ok v) v) ((Err _) d)))\n", "(def nested-gen-match ((o (Option (Result i64 str)))) -> i64\n", "  (match o (None -1) ((Some r) (match r ((Ok n) n) ((Err _) -2)))))\n\n", ";; C-C1: Guarded or-pattern with 4 bindings (>120 bytes, must not truncate with ...).\n", "(struct Quad (alpha-field i64) (beta-field i64) (gamma-field i64) (delta-field i64))\n", "(def guarded-or-long ((q Quad)) -> i64\n", "  (match q\n", "    ((or (Quad alpha-field beta-field gamma-field delta-field)\n", "         (Quad delta-field gamma-field beta-field alpha-field))\n", "     :when (> (+ alpha-field beta-field gamma-field delta-field) 10)\n", "     (+ alpha-field beta-field gamma-field delta-field))\n", "    (_ 0)))\n\n", ";; C-C4 & C-C5: Top-level init lambda uses [] and escaping closure captures by value [=].\n", "(defvar top-val (let ((a 20)) (+ a 22)))\n", "(def make-adder ((k i64)) -> (fn (i64) i64)\n", "  (lambda ((x i64)) -> i64 (+ x k)))\n", "(def use-future ((k i64)) (force (future (+ k 5))))\n", "(+ 1 2)\n\n", ";; C-H1 & C-H2 + MEDIUM-3: 64-bit literals, floored div/mod, 61-bit fixnum wrap, masked shifts.\n", "(def arith-check () -> i64\n", "  (let* ((big (+ 2000000000 2000000000))\n", "         (sh (fxshl 1 40))\n", "         (d1 (/ -7 2))\n", "         (m1 (mod -7 2))\n", "         (d2 (/ 7 -2))\n", "         (m2 (mod 7 -2))\n", "         (ms1 (fxshl 1 65))\n", "         (ms2 (fxshr -16 66))\n", "         (ms3 (fxshl 1 62))\n", "         (ms4 (fxshl 1 -1))\n", "         (ms5 (fxshl 1 60))\n", "         (ms6 (fxshr -16 -62))\n", "         (wrap-add (fx+ 1152921504606846975 1))\n", "         (wrap-neg (fx- -1152921504606846976))\n", "         (wrap-div (fx/ -1152921504606846976 -1))\n", "         (plain-neg (- -1152921504606846976)))\n", "    (if (and (= big 4000000000) (= sh 1099511627776)\n", "             (= d1 -4) (= m1 1) (= d2 -4) (= m2 -1)\n", "             (= ms1 2) (= ms2 -4) (= ms3 0) (= ms4 0)\n", "             (= ms5 -1152921504606846976) (= ms6 -4)\n", "             (= wrap-add -1152921504606846976)\n", "             (= wrap-neg -1152921504606846976)\n", "             (= wrap-div -1152921504606846976)\n", "             (= plain-neg 1152921504606846976))\n", "      1 0)))\n\n", ";; C-H3: Integer switch on static i64 and dynamic AlVal (non-int must NOT hit case 0).\n", "(def case-i64 ((k i64)) -> i64\n", "  (case k (0 100) (2 200) (else 300)))\n", "(def case-dyn (k) -> i64\n", "  (case k (0 100) (2 200) (else 300)))\n\n", ";; C-H4: Empty string and empty map are truthy; only nil/false are falsy.\n", "(def truthy-check () -> i64\n", "  (if (and (not (null \"\")) (not (null (map))) (not (null 0))\n", "           (null nil) (= (if \"\" 1 0) 1) (= (if (map) 1 0) 1))\n", "    1 0))\n\n", ";; C-H5: Recursive struct (AlBox + ->), recursive ADT, and forward sibling struct.\n", "(struct Chain (id i64) (next Chain))\n", "(data IList (INil) (ICons (hd i64) (tl IList)))\n", "(struct Outer (in Inner))\n", "(struct Inner (v i64))\n", "(def sum-ilist ((xs IList)) -> i64\n", "  (match xs (INil 0) ((ICons h tl) (+ h (sum-ilist tl)))))\n", "(def chain-second ((c Chain)) -> i64 (chain-id (chain-next c)))\n", "(def outer-val ((o Outer)) -> i64 (inner-v (outer-in o)))\n\n", ";; C-H7: Keyword symbols in expressions and match arms.\n", "(def kw-check ((k sym)) -> i64\n", "  (match k (:code 10) (:ok 20) (_ 0)))\n", "(def kw-val () -> sym :code)\n\n", ";; C-H8: Slash defs, C macros, qualified preds, shadowed top-level dedup.\n", "(module submod\n", "  (data Leaf (MkLeaf (x i64)))\n", "  (def val () -> i64 5))\n", "(def |submod/extra| () -> i64 9)\n", "(def macro-names ((errno i64) (NULL i64) (EOF i64) (stdin i64) (SIZE_MAX i64)) -> i64\n", "  (+ errno NULL EOF stdin SIZE_MAX))\n", "(def check-sub-pred (x) -> bool (submod/mkleaf-p x))\n", "(def dup-fn () -> i64 1)\n", "(def dup-fn () -> i64 2)\n\n", ";; C-H9 & C-M1..C-M4: Empty data, 1-var bind, mutable nil/bind/match, (or) bool, al_eq match, NUL/??/bidi, single-eval cmp.\n", "(data Empty)\n", "(def nil-ens () -> (? i64) (ensures (null result)) nil)\n", "(def noreturn-check ((b bool)) -> i64 !io\n", "  (if b (return-val 1) (if nil (error \"boom\") 42)))\n", "(def mut-checks () -> i64\n", "  (let ((x nil) (calls 0))\n", "    (setq x 7)\n", "    (bind (b1) 35\n", "      (setq b1 (+ b1 1))\n", "      (let* ((mres (let ((orig 10))\n", "                     (match orig (v (setq orig 99) (setq v (+ v 1)) v))))\n", "             (or-res (if (or) 1 2))\n", "             (eq-res (match \"hi\" (0 1) (\"hi\" 2) (_ 3)))\n", "             (cmp-ok (< 0 (progn (setq calls (+ calls 1)) 5) 10))\n", "             (nul-s \"", nulStr, "\")\n", "             (tri-s \"??=??/\")\n", "             (bidi-s \"x", bidiRlo, "y\"))\n", "        (if (and (= x 7) (= b1 36) (= mres 11) (= or-res 2) (= eq-res 2)\n", "                 cmp-ok (= calls 1) (= (len nul-s) 3) (= (byte nul-s 2) 98)\n", "                 (= (len tri-s) 6) (> (len bidi-s) 2))\n", "          1 0)))))\n\n", ";; Opus audit HIGH-1..2 & MEDIUM-1..4 regressions.\n", ";; HIGH-1: equal/eq with nil and strings must not trigger -Wnonnull or SEGV in string_view(nullptr).\n", "(def nil-eq-check ((s str)) -> i64\n", "  (if (and (equal nil nil) (not (equal s nil)) (not (equal nil s))\n", "           (eq nil nil) (not (eq s nil)) (not (eq nil s)))\n", "    1 0))\n", ";; HIGH-2: ternary with dynamic AlVal vs int64_t must not be ambiguous.\n", "(def dyn-id (x) x)\n", "(def tern-alval ((n i64)) -> i64\n", "  (let* ((y (dyn-id n))\n", "         (z (if (= y 0) 7 y)))\n", "    z))\n", ";; MEDIUM-1: module calling later top-level helper + top-level struct referencing later module type.\n", "(module mod-top-fwd\n", "  (def call-late ((x i64)) -> i64 (late-top-helper x)))\n", "(def pre-mod-fn ((x i64)) -> i64 (+ x 1))\n", "(module mod-mid-ty\n", "  (struct MidInner (v i64))\n", "  (def mk-mid ((x i64)) -> MidInner (make-midinner x)))\n", "(struct UsesMid (in mod-mid-ty/MidInner))\n", "(def late-top-helper ((x i64)) -> i64 (+ x 100))\n", "(def read-uses-mid ((u UsesMid)) -> i64 (mod-mid-ty/midinner-v (usesmid-in u)))\n", ";; MEDIUM-2: 1-var bind from tuple/multi-value extracts std::get<0>.\n", "(def two-vals () (values 1 2))\n", "(def bind-one-mv () -> i64\n", "  (bind (a) (two-vals)\n", "    (bind (b) (values 10 20)\n", "      (+ a b))))\n", ";; MEDIUM-4: concrete & generic recursive binary trees with recursive first field + 1-field nested variant.\n", "(data T2 (L2) (N2 (l T2) (v i64) (r T2)))\n", "(def build2 ((n i64)) -> T2\n", "  (if (<= n 0) (L2) (N2 (build2 (- n 1)) n (L2))))\n", "(def sum2 ((t T2)) -> i64\n", "  (match t ((L2) 0) ((N2 l v r) (+ (sum2 l) v (sum2 r)))))\n", "(data (Tree a) (TLeaf) (TBranch (l (Tree a)) (v a) (r (Tree a))))\n", "(def build-tree ((n i64)) -> (Tree i64)\n", "  (if (<= n 0) (TLeaf) (TBranch (build-tree (- n 1)) n (TLeaf))))\n", "(def (sum-tree a) ((t (Tree a))) -> i64\n", "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n", "(data Expr (Lit (n i64)) (Neg (inner Expr)))\n", "(def eval-expr ((e Expr)) -> i64\n", "  (match e ((Lit n) n) ((Neg inner) (- (eval-expr inner)))))\n", "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n", ";; R12 AlVal multi-value mixed if + len on AlVal holding std::string.\n", "(def mv-mixed-if ((c bool)) -> i64\n", "  (bind (a) (if c (values 10 20) 30) a))\n", "(def mv-mixed-if-str ((c bool)) -> i64\n", "  (bind (a) (if c (values \"hello\" 20) \"yo\") (len a)))\n", "(def mv-mixed-if-het ((c bool)) -> i64\n", "  (bind (a) (if c (values (dyn-id \"hello\") 20) \"yo\") (len a)))\n", "(def len-alval-str ((s str)) -> i64\n", "  (let ((z (dyn-id s))) (len z)))\n", "(def ret-mv-single () -> i64 (values 77 88))\n", "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n", "(def hide-val (x) x)\n", "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n")
+	driverCpp := alCat("\n#include <cstdio>\n", "int main() {\n", "  int ok = 1;\n", "  ok &= (after_bs_doc(41) == 42);\n", "  ok &= (call_fwd(make_latepair(5, 0)) == 24);\n", "  ok &= (result_unwrap_or(Result<int64_t, std::string>(Ok<int64_t, std::string>{42}), int64_t{0}) == 42);\n", "  ok &= (nested_gen_match(Option<Result<int64_t, std::string>>(Some<Result<int64_t, std::string>>{Ok<int64_t, std::string>{77}})) == 77);\n", "  ok &= (guarded_or_long(make_quad(1, 2, 3, 5)) == 11);\n", "  ok &= (guarded_or_long(make_quad(1, 1, 1, 1)) == 0);\n", "  ok &= (al_int(top_val) == 42);\n", "  auto add30 = make_adder(30);\n", "  ok &= (add30(12) == 42);\n", "  ok &= (al_int(use_future(37)) == 42);\n", "  ok &= (arith_check() == 1);\n", "  ok &= (case_i64(0) == 100 && case_i64(2) == 200 && case_i64(9) == 300);\n", "  ok &= (case_dyn(int64_t{2}) == 200 && case_dyn(AlVal(int64_t{2})) == 200 && case_dyn(AlVal(\"hi\")) == 300 && case_dyn(AlVal(nullptr)) == 300);\n", "  ok &= (truthy_check() == 1);\n", "  ok &= (chain_second(make_chain(10, make_chain(20, nullptr))) == 20);\n", "  ok &= (sum_ilist(ICons{10, ICons{32, INil{}}}) == 42);\n", "  ok &= (outer_val(make_outer(make_inner(88))) == 88);\n", "  ok &= (kw_check(kw_val()) == 10 && kw_check(al_sym(\":ok\")) == 20);\n", "  ok &= (submod_div_extra() == 9 && submod::val() == 5);\n", "  ok &= (macro_names(1, 2, 3, 4, 5) == 15);\n", "  ok &= (check_sub_pred(submod::MkLeaf{3}) && !check_sub_pred(int64_t{3}));\n", "  ok &= (dup_fn() == 2);\n", "  Empty e_val{}; (void)e_val;\n", "  ok &= (!nil_ens().has_value());\n", "  ok &= (mut_checks() == 1);\n", "  ok &= (nil_eq_check(\"hi\") == 1);\n", "  ok &= (tern_alval(0) == 7 && tern_alval(5) == 5);\n", "  ok &= (mod_top_fwd::call_late(5) == 105 && pre_mod_fn(41) == 42 && read_uses_mid(make_usesmid(mod_mid_ty::mk_mid(33))) == 33);\n", "  ok &= (bind_one_mv() == 11);\n", "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10 && double_neg() == 42);\n", "  ok &= (mv_mixed_if(true) == 10 && mv_mixed_if(false) == 30);\n", "  ok &= (mv_mixed_if_str(true) == 5 && mv_mixed_if_str(false) == 2);\n", "  ok &= (mv_mixed_if_het(true) == 5 && mv_mixed_if_het(false) == 2);\n", "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n", "  ok &= (ret_mv_single() == 77);\n", "  ok &= (!check_tup_not_int());\n", "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n", "  return ok ? 0 : 1;\n", "}\n")
 	dosSrc := alCat("(struct Pt (x Pt))\n(def deep ((p Pt)) ", xarStCppNestAcc(24, "p"), ")\n")
 	presReg := xarParseLisp(regSrc)
 	presDos := xarParseLisp(dosSrc)

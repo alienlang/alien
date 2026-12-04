@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 76 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 79 effectful]
 // effects: spawn=1
 package alien
 
@@ -441,10 +441,65 @@ func xrtListMatchingFiles(repoRoot any, relDir any, pfx any, sfx any, excl any) 
 	}
 }
 
-// Load runner environment variables in a single subprocess call and construct the immutable config map.
-// !caps: (!fs-ro !exec)
+// Parse NUL-delimited /proc/self/environ into a map keeping only keys in want-set (zero forks).
+// local
+func xrtParseProcEnvLoop(buf string, pos int64, n int64, want XrtStrSet, acc map[string]string) map[string]string {
+	if (pos >= n) {
+		return acc
+	} else {
+		nul := bytesFindByte(buf, pos, 0)
+		end := func() any { if (nul < 0) { return n }; return nul }()
+		eqp := bytesFindByte(buf, pos, 61)
+		if ((eqp > pos) && (eqp < end)) {
+			k := alSub(buf, pos, eqp)
+			if alHas(want, k) {
+				return xrtParseProcEnvLoop(
+					buf,
+					alWrap((end + 1)),
+					n,
+					want,
+					alPut(acc, k, alSub(buf, alWrap((eqp + 1)), end)),
+				)
+			} else {
+				return xrtParseProcEnvLoop(buf, alWrap((end + 1)), n, want, acc)
+			}
+		} else {
+			return xrtParseProcEnvLoop(buf, alWrap((end + 1)), n, want, acc)
+		}
+	}
+}
+
+// Build a membership map from a list of environment variable names.
+// local
+func xrtStrListToSet(xs XrtStrList, acc XrtStrSet) XrtStrSet {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xrtStrListToSet(alTail(xs), alPut(acc, alHead(xs), true))
+	}
+}
+
+// Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many.
+// local
+// !caps: (!fs-ro !exec !try)
+func xrtGetenvMany(names XrtStrList) map[string]string {
+	r := xaTry(
+		func() string {
+			return readFile("/proc/self/environ")
+		},
+	)
+	if (vecp(r) && alEq(alAt(r, 0), alSym("ok"))) {
+		buf := alAt(r, 1)
+		return xrtParseProcEnvLoop(buf, 0, alLen(buf), xrtStrListToSet(names, map[any]any{}), map[any]any{})
+	} else {
+		return sh.getenvMany(names)
+	}
+}
+
+// Load runner environment variables without forking when procfs is available and construct the immutable config map.
+// !caps: (!fs-ro !exec !try)
 func xrtBuildConfig(argv0 any) any {
-	envm := sh.getenvMany(
+	envm := xrtGetenvMany(
 		[]any{
 			"HOME",
 			"PATH",
@@ -455,6 +510,8 @@ func xrtBuildConfig(argv0 any) any {
 			"FULL_A64_COMPILER",
 			"ALIEN_REPO_ROOT",
 			"ALIEN_SCRIPT_PATH",
+			"OMP_NUM_THREADS",
+			"OMP_THREAD_LIMIT",
 		},
 	)
 	cur := sysGetcwd()
@@ -472,6 +529,8 @@ func xrtBuildConfig(argv0 any) any {
 	depsDone := (alHas(envm, "ALIEN_DEPS_DONE") && (alLen(alGet(envm, "ALIEN_DEPS_DONE")) > 0))
 	hasEnvJobs := alHas(envm, "ALIEN_TEST_JOBS")
 	envJobs := func() any { if alTruthy(hasEnvJobs) { return alGet(envm, "ALIEN_TEST_JOBS") }; return nil }()
+	hasOmpEnv := ((alHas(envm, "OMP_NUM_THREADS") && (alLen(alGet(envm, "OMP_NUM_THREADS")) > 0)) ||
+		(alHas(envm, "OMP_THREAD_LIMIT") && (alLen(alGet(envm, "OMP_THREAD_LIMIT")) > 0)))
 	needCd := (!(alEqual(cur, repo)))
 	return map[any]any{
 		"repo": repo,
@@ -487,6 +546,7 @@ func xrtBuildConfig(argv0 any) any {
 		"deps-done": depsDone,
 		"has-env-jobs": hasEnvJobs,
 		"env-jobs": envJobs,
+		"has-omp-env": hasOmpEnv,
 	}
 }
 
@@ -579,10 +639,167 @@ func xrtCheckRawGcEq(args any) any {
 	}
 }
 
-// Auto-detect default parallel job count via exp.sh/nproc clamped to 1..8.
-// !caps: (!fs-ro !exec)
-func xrtDetectJobs() any {
-	n := sh.nproc()
+// Parse comma-separated strictly ascending Linux CPU range tokens (e.g. "0,2-3") into inclusive (lo . hi) pairs, or nil on invalid syntax.
+// local
+func xrtParseCpuRangeList(parts XrtStrList, prevHi int64, acc []struct{ Head int64; Tail int64 }) *[]struct{ Head int64; Tail int64 } {
+	if (parts == nil) {
+		if (acc == nil) {
+			return nil
+		} else {
+			return reverse(acc)
+		}
+	} else {
+		seg := s.trim(alHead(parts))
+		dash := s.indexOf(seg, "-")
+		if (alLen(seg) == 0) {
+			return nil
+		} else if (dash < 0) {
+			if alTruthy(s.digitsP(seg)) {
+				v := stringToNumber(seg)
+				if ((v >= 0) && (v <= 65536) && (v > prevHi)) {
+					return xrtParseCpuRangeList(alTail(parts), v, alCons(alCons(v, v), acc))
+				} else {
+					panic("non-exhaustive")
+				}
+			} else {
+				panic("non-exhaustive")
+			}
+		} else {
+			loS := alSub(seg, 0, dash)
+			hiS := alSub(seg, alWrap((dash + 1)), alLen(seg))
+			if ((alLen(loS) > 0) && (alLen(hiS) > 0) && alTruthy(s.digitsP(loS)) && alTruthy(s.digitsP(hiS))) {
+				lo := stringToNumber(loS)
+				hi := stringToNumber(hiS)
+				if ((lo >= 0) && (hi >= lo) && (hi <= 65536) && (lo > prevHi)) {
+					return xrtParseCpuRangeList(alTail(parts), hi, alCons(alCons(lo, hi), acc))
+				} else {
+					panic("non-exhaustive")
+				}
+			} else {
+				panic("non-exhaustive")
+			}
+		}
+	}
+}
+
+// Sum the number of CPUs covered by a list of inclusive (lo . hi) ranges.
+// local
+func xrtSumCpuRanges(rs []struct{ Head int64; Tail int64 }, acc int64) int64 {
+	if (rs == nil) {
+		return acc
+	} else {
+		r := alHead(rs)
+		return xrtSumCpuRanges(alTail(rs), alWrap((acc + alWrap((alWrap((alTail(r) - alHead(r))) + 1)))))
+	}
+}
+
+// Count CPUs in the intersection of two sorted disjoint inclusive (lo . hi) range lists in O(|a| + |b|).
+// local
+func xrtIntersectCpuRanges(a []struct{ Head int64; Tail int64 }, b []struct{ Head int64; Tail int64 }, acc int64) int64 {
+	if ((a == nil) || (b == nil)) {
+		return acc
+	} else {
+		ra := alHead(a)
+		rb := alHead(b)
+		alo := alHead(ra)
+		ahi := alTail(ra)
+		blo := alHead(rb)
+		bhi := alTail(rb)
+		lo := func() any { if (alo > blo) { return alo }; return blo }()
+		hi := func() any { if (ahi < bhi) { return ahi }; return bhi }()
+		add := func() any { if (lo <= hi) { return alWrap((alWrap((hi - lo)) + 1)) }; return 0 }()
+		if (ahi <= bhi) {
+			return xrtIntersectCpuRanges(alTail(a), b, alWrap((acc + add)))
+		} else {
+			return xrtIntersectCpuRanges(a, alTail(b), alWrap((acc + add)))
+		}
+	}
+}
+
+// Extract the trimmed Cpus_allowed_list value from /proc/self/status text, or nil.
+// local
+func xrtExtractCpusAllowed(txt string) *string {
+	key := "\nCpus_allowed_list:"
+	klen := alLen(key)
+	p0 := func() any {
+		if alTruthy(s.startsWith(txt, "Cpus_allowed_list:")) {
+			return 18
+		} else {
+			hit := stringFind(txt, key, 0)
+			if (hit < 0) {
+				return -1
+			} else {
+				return alWrap((hit + klen))
+			}
+		}
+	}()
+	if (p0 < 0) {
+		return nil
+	} else {
+		nl := bytesFindByte(txt, p0, 10)
+		end := func() any { if (nl < 0) { return alLen(txt) }; return nl }()
+		val := s.trim(alSub(txt, p0, end))
+		if (alLen(val) > 0) {
+			return val
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Count effective affinity-allowed online CPUs via /proc/self/status Cpus_allowed_list intersected with sysfs online, or -1 if unavailable.
+// local
+// !caps: (!fs-ro !try)
+func xrtDetectAffinityCpus() int64 {
+	rs := xaTry(
+		func() string {
+			return readFile("/proc/self/status")
+		},
+	)
+	if (!(vecp(rs) && alEq(alAt(rs, 0), alSym("ok")))) {
+		return -1
+	} else {
+		allowedS := xrtExtractCpusAllowed(alAt(rs, 1))
+		if (allowedS == nil) {
+			return -1
+		} else {
+			allowed := xrtParseCpuRangeList(s.splitChar(allowedS, ","), -1, nil)
+			if (allowed == nil) {
+				return -1
+			} else {
+				ro := xaTry(
+					func() string {
+						return readFile("/sys/devices/system/cpu/online")
+					},
+				)
+				online := func() any {
+					if (vecp(ro) && alEq(alAt(ro, 0), alSym("ok"))) {
+						ot := s.trim(alAt(ro, 1))
+						if (alLen(ot) > 0) {
+							return xrtParseCpuRangeList(s.splitChar(ot, ","), -1, nil)
+						} else {
+							return nil
+						}
+					} else {
+						return nil
+					}
+				}()
+				if (!(online == nil)) {
+					return xrtIntersectCpuRanges(allowed, online, 0)
+				} else {
+					return xrtSumCpuRanges(allowed, 0)
+				}
+			}
+		}
+	}
+}
+
+// Auto-detect default parallel job count honoring process CPU affinity (taskset/cpuset) and OMP_* env vars, clamped to 1..8.
+// local
+// !caps: (!fs-ro !exec !try)
+func xrtDetectJobsWith(hasOmpEnv bool) int64 {
+	fastN := func() any { if alTruthy(hasOmpEnv) { return -1 }; return xrtDetectAffinityCpus() }()
+	n := func() any { if (fastN > 0) { return fastN }; return sh.nproc() }()
 	if (n < 1) {
 		return 4
 	} else if (n > 8) {
@@ -590,6 +807,12 @@ func xrtDetectJobs() any {
 	} else {
 		return n
 	}
+}
+
+// Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8.
+// !caps: (!fs-ro !exec !try)
+func xrtDetectJobs() any {
+	return xrtDetectJobsWith(nil)
 }
 
 // Clamp a parallel worker count to the 1..16 range accepted by Alien tool --jobs flags.
@@ -1062,30 +1285,126 @@ func xrtExtractDefName(ln string) *string {
 	}
 }
 
-// Collect all column-0 top-level definition names from a list of source lines into acc.
-func xrtCollectDefNamesLines(lines XrtStrList, acc XrtStrList) XrtStrList {
-	if (lines == nil) {
-		return acc
+// Test whether byte c ends a bare atom for the builtin reader (xa-std-is-delim: tab, LF, CR, space, `"`, `'`, `(`,
+// `)`, `,`, `;`, backtick), so the duplicate-definition scanner opens literals exactly where parse-lisp does.
+func xrtReaderDelimP(c int64) bool {
+	return ((c == 9) ||
+		(c == 10) ||
+		(c == 13) ||
+		(c == 32) ||
+		(c == 34) ||
+		(c == 39) ||
+		(c == 40) ||
+		(c == 41) ||
+		(c == 44) ||
+		(c == 59) ||
+		(c == 96))
+}
+
+// Test whether ln[i] exists and is byte b.
+func xrtByteAtP(ln string, i int64, n int64, b int64) bool {
+	return ((i < n) && (alAt(ln, i) == b))
+}
+
+// Advance the reader's lexical state over ln[i..n): 0 = code, 34 = inside a "string", 124 = inside a |symbol| (both
+// span lines; a backslash escapes one byte). `at-tok` marks a token start, the only place `|` opens a symbol.
+func xrtLexLineState(ln string, i int64, n int64, st int64, atTok bool) int64 {
+	if (i >= n) {
+		return st
 	} else {
-		nm := xrtExtractDefName(alHead(lines))
+		c := alAt(ln, i)
+		if (!(st == 0)) {
+			if (c == 92) {
+				return xrtLexLineState(ln, alWrap((i + 2)), n, st, nil)
+			} else if (c == st) {
+				return xrtLexLineState(ln, alWrap((i + 1)), n, 0, true)
+			} else {
+				return xrtLexLineState(ln, alWrap((i + 1)), n, st, nil)
+			}
+		} else if (!alTruthy(atTok)) {
+			if alTruthy(xrtReaderDelimP(c)) {
+				return xrtLexLineState(ln, i, n, 0, true)
+			} else {
+				return xrtLexLineState(ln, alWrap((i + 1)), n, 0, nil)
+			}
+		} else if (c == 59) {
+			return 0
+		} else if ((c == 34) || (c == 124)) {
+			return xrtLexLineState(ln, alWrap((i + 1)), n, c, nil)
+		} else if (((c == 44) && alTruthy(xrtByteAtP(ln, alWrap((i + 1)), n, 64))) ||
+			((c == 35) && alTruthy(xrtByteAtP(ln, alWrap((i + 1)), n, 40)))) {
+			return xrtLexLineState(ln, alWrap((i + 2)), n, 0, true)
+		} else if alTruthy(xrtReaderDelimP(c)) {
+			return xrtLexLineState(ln, alWrap((i + 1)), n, 0, true)
+		} else {
+			return xrtLexLineState(ln, alWrap((i + 1)), n, 0, nil)
+		}
+	}
+}
+
+// Return the lexical state after one whole line, skipping the byte walk when no byte can change it.
+func xrtLineEndState(ln string, st int64) int64 {
+	if (st == 0) {
+		if ((bytesFindByte(ln, 0, 34) < 0) && (bytesFindByte(ln, 0, 124) < 0)) {
+			return 0
+		} else {
+			return xrtLexLineState(ln, 0, alLen(ln), 0, true)
+		}
+	} else if ((bytesFindByte(ln, 0, st) < 0) && (bytesFindByte(ln, 0, 92) < 0)) {
+		return st
+	} else {
+		return xrtLexLineState(ln, 0, alLen(ln), st, nil)
+	}
+}
+
+// Collect column-0 definition names from lines that start outside every multi-line string or |symbol| literal
+// (embedded source payloads hold column-0 `(defun ...` text), returning (values names state-at-EOF).
+func xrtCollectDefNamesLines(lines XrtStrList, st int64, acc XrtStrList) (XrtStrList, int64) {
+	if (lines == nil) {
+		return acc, st
+	} else {
+		ln := alHead(lines)
+		nm := func() any { if (st == 0) { return xrtExtractDefName(ln) }; return nil }()
 		return xrtCollectDefNamesLines(
 			alTail(lines),
+			xrtLineEndState(ln, st),
 			func() any { if (nm == nil) { return acc }; return alCons(nm, acc) }(),
 		)
 	}
 }
 
-// Collect all column-0 top-level definition names across a list of repo-relative files via pure read-file.
-// !caps: !fs-ro
-func xrtCollectDefNamesFiles(rootDir string, relFiles XrtStrList, acc XrtStrList) XrtStrList {
-	if (relFiles == nil) {
-		return acc
+// Drop a line-0 `#!` shebang, which the builtin reader skips as a comment.
+func xrtDropShebang(lines XrtStrList) XrtStrList {
+	if ((!(lines == nil)) && alTruthy(s.startsWith(alHead(lines), "#!"))) {
+		return alTail(lines)
 	} else {
-		full := sh.pathJoin(rootDir, alHead(relFiles))
-		src := func() any { if alTruthy(sh.fileP(full)) { return readFile(full) }; return "" }()
-		acc2 := xrtCollectDefNamesLines(s.splitLines(src), acc)
-		return xrtCollectDefNamesFiles(rootDir, alTail(relFiles), acc2)
+		return lines
 	}
+}
+
+// Collect column-0 definition names across repo-relative files via pure read-file, returning (values names bad)
+// where bad lists the files that end inside a string or |symbol| literal (their line states cannot be trusted).
+// !caps: !fs-ro
+func xrtCollectDefNamesFiles(rootDir string, relFiles XrtStrList, acc XrtStrList, bad XrtStrList) (XrtStrList, XrtStrList) {
+	if (relFiles == nil) {
+		return acc, bad
+	} else {
+		rel := alHead(relFiles)
+		full := sh.pathJoin(rootDir, rel)
+		src := func() any { if alTruthy(sh.fileP(full)) { return readFile(full) }; return "" }()
+		acc2, st := xrtCollectDefNamesLines(xrtDropShebang(s.splitLines(src)), 0, acc)
+		return xrtCollectDefNamesFiles(
+			rootDir,
+			alTail(relFiles),
+			acc2,
+			func() any { if (st == 0) { return bad }; return alCons(rel, bad) }(),
+		)
+	}
+}
+
+// Format the failure for files whose source ends inside a string or |symbol| literal.
+func xrtUnterminatedMsg(files XrtStrList) string {
+	return alCat("unterminated string or |symbol| literal (duplicate-definition scan cannot trust its line state) in:\n", stringJoin(reverse(files), "\n"), "\n")
 }
 
 // Scan a sorted list of strings and return sorted unique names that appear at least twice (excluding whitelist).
@@ -1111,21 +1430,23 @@ func xrtDupNamesOnly(names XrtStrList) XrtStrList {
 	return xrtFindSortedDups(s.sortStrings(names), nil, nil, xrtDupDefsAllow(), nil)
 }
 
-// Check each tools/*.aln file individually for duplicate top-level definitions.
+// Check each tools/*.aln file individually for duplicate top-level definitions and unterminated literals.
 // !caps: !fs-ro
 func xrtDupDefsToolsLoop(rootDir string, files XrtStrList, outRev XrtStrList, failP bool) (bool, XrtStrList) {
 	if (files == nil) {
 		return failP, outRev
 	} else {
 		rel := alHead(files)
-		names := xrtCollectDefNamesFiles(rootDir, []any{rel}, nil)
+		names, bad := xrtCollectDefNamesFiles(rootDir, []any{rel}, nil, nil)
 		dups := xrtDupNamesOnly(names)
-		if (dups == nil) {
-			return xrtDupDefsToolsLoop(rootDir, alTail(files), outRev, failP)
-		} else {
-			msg := alCat("duplicate top-level definition in ", rel, ":\n", stringJoin(dups, "\n"), "\n")
-			return xrtDupDefsToolsLoop(rootDir, alTail(files), alCons(msg, outRev), true)
-		}
+		out1 := func() any { if (bad == nil) { return outRev }; return alCons(xrtUnterminatedMsg(bad), outRev) }()
+		out2 := func() any { if (dups == nil) { return out1 }; return alCons(alCat("duplicate top-level definition in ", rel, ":\n", stringJoin(dups, "\n"), "\n"), out1) }()
+		return xrtDupDefsToolsLoop(
+			rootDir,
+			alTail(files),
+			out2,
+			alOr(failP, func() any { return ((!(bad == nil)) || (!(dups == nil))) }),
+		)
 	}
 }
 
@@ -1135,10 +1456,11 @@ func xrtDupDefsCheck(rootDir string) XrtCmdRes {
 	toolFiles := xrtListMatchingFiles(rootDir, "tools", "", ".aln", nil)
 	srcFiles := xrtListMatchingFiles(rootDir, "src", "xa_", ".aln", "xa_compiler_all.aln")
 	fail1, out1 := xrtDupDefsToolsLoop(rootDir, toolFiles, nil, nil)
-	srcNames := xrtCollectDefNamesFiles(rootDir, srcFiles, nil)
+	srcNames, srcBad := xrtCollectDefNamesFiles(rootDir, srcFiles, nil, nil)
 	srcDups := xrtDupNamesOnly(srcNames)
-	fail2 := alOr(fail1, func() any { return (!(srcDups == nil)) })
-	out2 := func() any { if (srcDups == nil) { return out1 }; return alCons(alCat("duplicate top-level definition across src/xa_*.aln:\n", stringJoin(srcDups, "\n"), "\n"), out1) }()
+	out1b := func() any { if (srcBad == nil) { return out1 }; return alCons(xrtUnterminatedMsg(srcBad), out1) }()
+	fail2 := alOr(fail1, func() any { return ((!(srcBad == nil)) || (!(srcDups == nil))) })
+	out2 := func() any { if (srcDups == nil) { return out1b }; return alCons(alCat("duplicate top-level definition across src/xa_*.aln:\n", stringJoin(srcDups, "\n"), "\n"), out1b) }()
 	return []any{
 		func() any { if alTruthy(fail2) { return 1 }; return 0 }(),
 		bytesConcat(reverse(out2)),
@@ -2165,7 +2487,47 @@ func xrtClampWaveJobs(n any) int64 {
 	}
 }
 
-// Execute a wave of jobs using the monitored OS-thread actor pool and record results in submission order.
+// Identify known multi-second Wave 1 and example jobs so LPT scheduling dispatches them first to minimize straggler tails.
+// local
+func xrtHeavyJobP(label string) bool {
+	return (alEqual(label, "air-m6-selfhost") ||
+		alEqual(label, "air-m4b-selftest") ||
+		alEqual(label, "air-m5b-selftest") ||
+		alEqual(label, "alien-fmt --check") ||
+		alEqual(label, "alien-ir-verify --self-test") ||
+		alEqual(label, "cli-flag-handling") ||
+		alEqual(label, "air-m3-selftest") ||
+		alEqual(label, "air-m4b-jit-selftest") ||
+		alEqual(label, "air-m6-features") ||
+		alEqual(label, "alien-s-selftest") ||
+		alEqual(label, "alien-s-num-selftest") ||
+		alEqual(label, "sync-doc-links --check") ||
+		alEqual(label, "stage0_vm --self-test") ||
+		alEqual(label, "alien-opt --self-test") ||
+		alEqual(label, "alien-render --self-test") ||
+		alEqual(label, "alien-verify --self-test") ||
+		alEqual(label, "example: remote_jit_tcp.aln") ||
+		alEqual(label, "example: macros_demo.aln") ||
+		alEqual(label, "example: tcp_actors.aln"))
+}
+
+// Partition indexed wave items into heavy-first LPT dispatch order while keeping original 0-based indices for deterministic replay.
+// local
+func xrtPrioritizeItems(items []XrtIdxJob, heavy []XrtIdxJob, light []XrtIdxJob) []XrtIdxJob {
+	if (items == nil) {
+		return append(reverse(heavy), reverse(light))
+	} else {
+		it := alHead(items)
+		lbl := alAt(alAt(it, 1), 1)
+		if alTruthy(xrtHeavyJobP(lbl)) {
+			return xrtPrioritizeItems(alTail(items), alCons(it, heavy), light)
+		} else {
+			return xrtPrioritizeItems(alTail(items), heavy, alCons(it, light))
+		}
+	}
+}
+
+// Execute a wave of jobs using the monitored OS-thread actor pool with LPT dispatch and deterministic submission-order replay.
 // !caps: (!io !fs !exec !actors !try)
 func xrtRunWaveActors(st XrtState, maxJobs any, jobs []XrtJob) XrtState {
 	if (jobs == nil) {
@@ -2173,10 +2535,11 @@ func xrtRunWaveActors(st XrtState, maxJobs any, jobs []XrtJob) XrtState {
 	} else {
 		mj := xrtClampWaveJobs(maxJobs)
 		total, items := xrtIndexJobs(jobs, 0, nil)
+		dispatchItems := xrtPrioritizeItems(items, nil, nil)
 		nw := func() any { if (mj < total) { return mj }; return total }()
 		pids := xrtSpawnWorkers(self(), nw, nil)
 		live0 := xrtInitLive(pids, map[any]any{})
-		rem, pend, active := xrtDispatchInit(pids, items, 0, map[any]any{})
+		rem, pend, active := xrtDispatchInit(pids, dispatchItems, 0, map[any]any{})
 		resMap, liveRem := xrtWaveCoordLoop(rem, pend, map[any]any{}, active, live0)
 		_drain := xrtDrainDowns(liveRem)
 		return xrtRecordActorResults(st, jobs, 0, resMap)
@@ -2599,13 +2962,15 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 	}
 }
 
-// Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie.
+// Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
 // !caps: !fs-ro
-func xrtWave2Jobs(cfg any, testConfig any, subJobs any, leanLog any) any {
+func xrtWave2Jobs(cfg any, testConfig any, testJobs any, leanJobs any, fuzzJobs any, leanLog any) any {
 	repo := alGet(cfg, "repo")
 	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()
 	scriptPath := alGet(cfg, "script-path")
-	sjStr := alStr(xrtCap16(subJobs))
+	tjStr := alStr(xrtCap16(testJobs))
+	ljStr := alStr(xrtCap16(leanJobs))
+	fjStr := alStr(xrtCap16(fuzzJobs))
 	envS := []any{alCons("PATH", scriptPath)}
 	envTest := []any{
 		alCons("PATH", scriptPath),
@@ -2620,7 +2985,7 @@ func xrtWave2Jobs(cfg any, testConfig any, subJobs any, leanLog any) any {
 			[]any{
 				"build/alien-test",
 				"--jobs",
-				sjStr,
+				tjStr,
 				"--dir",
 				"src",
 				"--compiler",
@@ -2639,7 +3004,7 @@ func xrtWave2Jobs(cfg any, testConfig any, subJobs any, leanLog any) any {
 		xrtCmdJob(
 			"alien-lean --self-test",
 			leanLog,
-			[]any{"build/alien-lean", "--self-test", "--jobs", sjStr},
+			[]any{"build/alien-lean", "--self-test", "--jobs", ljStr},
 			envS,
 			wd,
 			nil,
@@ -2647,7 +3012,7 @@ func xrtWave2Jobs(cfg any, testConfig any, subJobs any, leanLog any) any {
 		xrtCmdJob(
 			"alien-fuzz --self-test --ir-verify",
 			"",
-			[]any{"build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", sjStr},
+			[]any{"build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", fjStr},
 			envS,
 			wd,
 			nil,
@@ -2655,7 +3020,7 @@ func xrtWave2Jobs(cfg any, testConfig any, subJobs any, leanLog any) any {
 	}
 }
 
-// Run Wave 1 and Wave 2 test suites with CPU partitioning, returning updated runner state.
+// Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
 // !caps: (!io !fs !exec !actors !try)
 func xrtDoTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
 	testConfig := sh.mktempDir("alien-tcfg")
@@ -2665,12 +3030,20 @@ func xrtDoTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
 		w1 := xrtWave1Jobs(cfg, irvLog)
 		st1 := func() any { if (jobs > 1) { return xrtRunWave(st, jobs, w1) }; return xrtRunSerialList(st, w1) }()
 		st2 := func() any {
-			if (jobs >= 4) {
-				return xrtRunWave(st1, 2, xrtWave2Jobs(cfg, testConfig, alDiv(jobs, 2), leanLog))
+			if (jobs >= 6) {
+				q := alDiv(jobs, 4)
+				lj := func() any { if (q < 2) { return 2 }; return q }()
+				fj := lj
+				r := (jobs - (lj + fj))
+				tj := func() any { if (r < 2) { return 2 }; return r }()
+				return xrtRunWave(st1, 3, xrtWave2Jobs(cfg, testConfig, tj, lj, fj, leanLog))
+			} else if (jobs >= 4) {
+				sj := alDiv(jobs, 2)
+				return xrtRunWave(st1, 2, xrtWave2Jobs(cfg, testConfig, sj, sj, sj, leanLog))
 			} else if (jobs >= 2) {
-				return xrtRunWave(st1, 1, xrtWave2Jobs(cfg, testConfig, jobs, leanLog))
+				return xrtRunWave(st1, 1, xrtWave2Jobs(cfg, testConfig, jobs, jobs, jobs, leanLog))
 			} else {
-				return xrtRunSerialList(st1, xrtWave2Jobs(cfg, testConfig, 1, leanLog))
+				return xrtRunSerialList(st1, xrtWave2Jobs(cfg, testConfig, 1, 1, 1, leanLog))
 			}
 		}()
 		sh.rmRf(testConfig)
@@ -2678,15 +3051,15 @@ func xrtDoTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
 	}
 }
 
-// Build and execute the six showcase jobs inside a caller-owned private run directory.
-// !caps: (!io !fs !exec !try)
-func xrtRunExamplesWork(st any, cfg any, work any) any {
+// Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+// !caps: (!io !fs !exec !actors !try)
+func xrtRunExamplesWork(st any, cfg any, work any, jobs any) any {
 	repo := alGet(cfg, "repo")
 	needCd := alGet(cfg, "need-cd")
 	wd := func() any { if alTruthy(needCd) { return repo }; return nil }()
 	scriptPath := alGet(cfg, "script-path")
 	envS := []any{alCons("PATH", scriptPath)}
-	jobs := []any{
+	exJobs := []any{
 		xrtCmdJob(
 			"example: hello_pure.aln",
 			"",
@@ -2724,17 +3097,21 @@ func xrtRunExamplesWork(st any, cfg any, work any) any {
 			[]any{repo, needCd, scriptPath, work},
 		),
 	}
-	return xrtRunSerialList(st, jobs)
+	if (jobs > 1) {
+		return xrtRunWave(st, jobs, exJobs)
+	} else {
+		return xrtRunSerialList(st, exJobs)
+	}
 }
 
 // Clean example binaries on both passing and failing steps, keeping concurrent runs independent.
-// !caps: (!io !fs !exec !try)
-func xrtDoExamplesBody(st any, cfg any) any {
+// !caps: (!io !fs !exec !actors !try)
+func xrtDoExamplesBody(st any, cfg any, jobs any) any {
 	work := sh.mktempDir("alien-examples")
 	if (work == nil) {
 		return xrtRecordStep(st, "examples workspace", "failed to create temp dir", 1, "", "")
 	} else {
-		out := xrtRunExamplesWork(st, cfg, work)
+		out := xrtRunExamplesWork(st, cfg, work, jobs)
 		if alTruthy(sh.rmRf(work)) {
 			return out
 		} else {
@@ -2861,14 +3238,14 @@ func xrtCmdTest(cfg any, jobs any) any {
 	}
 }
 
-// Run the `examples` command: deps preflight, all 6 examples, and summary.
-// !caps: (!io !fs !exec !try)
-func xrtCmdExamples(cfg any) any {
+// Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary.
+// !caps: (!io !fs !exec !actors !try)
+func xrtCmdExamples(cfg any, jobs any) any {
 	drc := xrtEnsureDeps(cfg)
 	if (!(drc == 0)) {
 		return drc
 	} else {
-		st := xrtDoExamplesBody(xrtNewState(nil), cfg)
+		st := xrtDoExamplesBody(xrtNewState(nil), cfg, jobs)
 		return alHead(xrtSummary(st))
 	}
 }
@@ -2906,7 +3283,7 @@ func xrtCmdAll(cfg any, jobs any) any {
 			leanLog := sh.pathJoin(vdir, "alien_lean_selftest.log")
 			irvLog := sh.pathJoin(vdir, "alien_ir_verify_selftest.log")
 			st1 := xrtDoTestBody(xrtNewState(nil), cfg, jobs, leanLog, irvLog)
-			st2 := xrtDoExamplesBody(st1, cfg)
+			st2 := xrtDoExamplesBody(st1, cfg, jobs)
 			vargs1 := func() any { if alTruthy(xrtLeanLogReusableP(leanLog)) { return []any{"--lean-selftest-log", leanLog} }; return nil }()
 			vargs2 := func() any { if alTruthy(xrtIrvLogReusableP(irvLog)) { return append(vargs1, []any{"--ir-verify-log", irvLog}) }; return vargs1 }()
 			vjob := xrtMkJob(
@@ -3205,6 +3582,35 @@ func xrtCmdSummarySelftest(cfg any) any {
 			"case3b dup_defs_check missed a generic cross-module repeat in src/",
 			f14a,
 		)
+		_w7c := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n")
+		ddEmbed := alCat(";; payload whose column-0 lines are string bytes\n", "(def xa-c-embed () -> str\n", "  \"(def q () 1)\n", "(defun r () \\\"x\\\")\n", "(def s () \\\"(\\\")\")\n", ";; |bar| in a comment: \"quote\n", "(def xa-c-sym () '|a\n", "(def q () 2)|)\n", "(def xa-c-after () 1)\n")
+		_w7d := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed)
+		dd3c := xrtDupDefsCheck(ddRoot)
+		f14c := xrtStCheck(
+			(alAt(dd3c, 0) == 0),
+			"case3c dup_defs_check counted text inside a multi-line literal",
+			f14,
+		)
+		_w7e := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), alCat(ddEmbed, "(def q () 9)\n"))
+		dd3d := xrtDupDefsCheck(ddRoot)
+		f14d := xrtStCheck(
+			alAnd((!(alAt(dd3d, 0) == 0)), func() any { return s.contains(alAt(dd3d, 1), "\nq\n") }),
+			"case3d dup_defs_check missed a repeat after a multi-line literal",
+			f14c,
+		)
+		_w7f := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n")
+		dd3e := xrtDupDefsCheck(ddRoot)
+		f14e := xrtStCheck(
+			alAnd(
+				(!(alAt(dd3e, 0) == 0)),
+				func() any {
+					return s.contains(alAt(dd3e, 1), "unterminated string")
+				},
+			),
+			"case3e dup_defs_check accepted a file that ends inside a string literal",
+			f14d,
+		)
+		_w7g := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed)
 		p4Log := sh.pathJoin(tdir, "p4.log")
 		s4a := xrtRunWave(
 			xrtNewState(true),
@@ -3251,7 +3657,7 @@ func xrtCmdSummarySelftest(cfg any) any {
 		i4b := xrtLineIndex(l4, ">>> fake-p2", 0)
 		i4c := xrtLineIndex(l4, ">>> fake-p3", 0)
 		i4d := xrtLineIndex(l4, ">>> fake-p4", 0)
-		f15 := xrtStCheck(xrtHasPassDurLineP(l4, "fake-p1"), "case4 wave clean PASS", f14)
+		f15 := xrtStCheck(xrtHasPassDurLineP(l4, "fake-p1"), "case4 wave clean PASS", f14e)
 		f16 := xrtStCheck(
 			xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"),
 			"case4 wave ir skip",
@@ -3482,7 +3888,7 @@ func xaCliMain() any {
 								} else if alTruthy(alGet(cfg, "has-env-jobs")) {
 									return xrtValidateJobs(alGet(cfg, "env-jobs"))
 								} else {
-									return cli.ok(xrtDetectJobs())
+									return cli.ok(xrtDetectJobsWith(alGet(cfg, "has-omp-env")))
 								}
 							}()
 							if (!alTruthy(cli.okP(jobsRes))) {
@@ -3497,7 +3903,7 @@ func xaCliMain() any {
 								} else if alEqual(cmd, "test") {
 									return xrtCmdTest(cfg, jobs)
 								} else if alEqual(cmd, "examples") {
-									return xrtCmdExamples(cfg)
+									return xrtCmdExamples(cfg, jobs)
 								} else if alEqual(cmd, "verify") {
 									return xrtCmdVerify(cfg)
 								} else if alEqual(cmd, "all") {

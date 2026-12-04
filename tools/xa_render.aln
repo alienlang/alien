@@ -613,6 +613,37 @@
     (xar-bar-end s (fx+ i 1) n)
     (bytes-scan-atom s from)))
 
+;; Skip a balanced S-expression body (starting with `depth >= 1` inside `(`) using native scanners.
+(def- xar-fast-skip-sexpr ((src str) (idx i64) (n i64) (depth i64)) -> i64
+  (let ((p (bytes-skip-ws src idx)))
+    (if (fx>= p n)
+      n
+      (let ((cc (at src p)))
+        (cond
+          ((fx= cc 41)
+           (if (fx<= depth 1)
+             (fx+ p 1)
+             (xar-fast-skip-sexpr src (fx+ p 1) n (fx- depth 1))))
+          ((fx= cc 40)
+           (xar-fast-skip-sexpr src (fx+ p 1) n (fx+ depth 1)))
+          ((fx= cc 59)
+           (let ((nl (bytes-find-byte src (fx+ p 1) 10)))
+             (if (fx< nl 0) n (xar-fast-skip-sexpr src (fx+ nl 1) n depth))))
+          ((fx= cc 34)
+           (xar-fast-skip-sexpr src (xar-cs-skip-str src (fx+ p 1) n) n depth))
+          ((fx= cc 124)
+           (xar-fast-skip-sexpr src (xar-bar-end src (fx+ p 1) n) n depth))
+          ((and (fx= cc 35) (fx< (fx+ p 1) n) (fx= (at src (fx+ p 1)) 40))
+           (xar-fast-skip-sexpr src (fx+ p 2) n (fx+ depth 1)))
+          ((or (fx= cc 39) (fx= cc 96))
+           (xar-fast-skip-sexpr src (fx+ p 1) n depth))
+          ((fx= cc 44)
+           (let ((step (if (and (fx< (fx+ p 1) n) (fx= (at src (fx+ p 1)) 64)) 2 1)))
+             (xar-fast-skip-sexpr src (fx+ p step) n depth)))
+          (t
+           (let ((end (bytes-scan-atom src (fx+ p 1))))
+             (xar-fast-skip-sexpr src (if (fx<= end p) (fx+ p 1) end) n depth))))))))
+
 ;; Reader: the compiler's own builtin parse-lisp (authoritative). The only adaptation is the renderer's AST convention for
 ;; vector literals: #(a b) is carried as (__xa_vec_lit a b).
 ;; Tail-recursively rewrite vector literals inside a cons list (preserving dotted tails) into
@@ -643,15 +674,15 @@
     msg))
 
 ;; Zero-allocation check: does parsed AST contain any vector literal #( ... )?
-(def xar-has-vec-loop (stk)
-  (if (null stk)
-    nil
-    (let ((x (car stk))
-          (rem (cdr stk)))
-      (cond
-        ((vecp x) t)
-        ((pairp x) (xar-has-vec-loop (cons (car x) (cons (cdr x) rem))))
-        (t (xar-has-vec-loop rem))))))
+(def xar-has-vec-loop (x)
+  (cond
+    ((pairp x)
+     (let ((a (car x)))
+       (if (or (vecp a) (and (pairp a) (xar-has-vec-loop a)))
+         t
+         (xar-has-vec-loop (cdr x)))))
+    ((vecp x) t)
+    (t nil)))
 
 ;; Parse Alien source via pure `try-parse-lisp`, normalizing vector literals and
 ;; lower-casing error text.
@@ -659,7 +690,7 @@
   (let ((r (try-parse-lisp src)))
     (if (eq (at r 0) 'ok)
       (let ((ast (at r 1)))
-        (cons t (if (or (fx< (string-find src "#(" 0) 0) (not (xar-has-vec-loop (list ast))))
+        (cons t (if (or (fx< (string-find src "#(" 0) 0) (not (xar-has-vec-loop ast)))
                   ast
                   (xar-vl ast))))
       (cons nil (xar-lc-first (at r 1))))))
@@ -2435,23 +2466,26 @@
                  (nkind (if (and (fx= depth d-top) (or (fx= kind 1) (fx= kind 2) (fx= kind 3))) 0 kind)))
              (xar-scan-decl-cases-loop src end n depth nkind inmod nil cases)))
           ((and (fx= cc 35) (fx< (fx+ p 1) n) (fx= (at src (fx+ p 1)) 40))
-           (let ((nkind (cond
-                          ((fx= depth 0) 0)
-                          ((and (fx= depth d-top) (fx= kind 4)) 6)
-                          ((and (fx= depth d-top) (or (fx= kind 1) (fx= kind 2) (fx= kind 3))) 0)
-                          (t kind))))
-             (xar-scan-decl-cases-loop src (fx+ p 2) n (fx+ depth 1) nkind inmod nil cases)))
+           (if (fx= depth 0)
+             (xar-scan-decl-cases-loop src (xar-fast-skip-sexpr src (fx+ p 2) n 1) n 0 0 nil nil cases)
+             (let ((nkind (cond
+                            ((and (fx= depth d-top) (fx= kind 4)) 6)
+                            ((and (fx= depth d-top) (or (fx= kind 1) (fx= kind 2) (fx= kind 3))) 0)
+                            (t kind))))
+               (xar-scan-decl-cases-loop src (fx+ p 2) n (fx+ depth 1) nkind inmod nil cases))))
           ((fx= cc 40)
-           (let ((nkind (cond
-                          ((fx= depth 0) (if quoted 0 1))
-                          ((and (fx= depth 1) (fx= kind 11)) 1)
-                          ((and (fx= depth d-top) (fx= kind 2)) 7)
-                          ((and (fx= depth d-top) (fx= kind 3)) 8)
-                          ((and (fx= depth d-top) (fx= kind 4)) 5)
-                          ((and (fx= depth d-top) (or (fx= kind 1) (fx= kind 2) (fx= kind 3))) 0)
-                          ((and (fx= depth d-hdr) (fx= kind 5)) 6)
-                          (t kind))))
-             (xar-scan-decl-cases-loop src (fx+ p 1) n (fx+ depth 1) nkind inmod nil cases)))
+           (if (and (fx= depth 0) quoted)
+             (xar-scan-decl-cases-loop src (xar-fast-skip-sexpr src (fx+ p 1) n 1) n 0 0 nil nil cases)
+             (let ((nkind (cond
+                            ((fx= depth 0) 1)
+                            ((and (fx= depth 1) (fx= kind 11)) 1)
+                            ((and (fx= depth d-top) (fx= kind 2)) 7)
+                            ((and (fx= depth d-top) (fx= kind 3)) 8)
+                            ((and (fx= depth d-top) (fx= kind 4)) 5)
+                            ((and (fx= depth d-top) (or (fx= kind 1) (fx= kind 2) (fx= kind 3))) 0)
+                            ((and (fx= depth d-hdr) (fx= kind 5)) 6)
+                            (t kind))))
+               (xar-scan-decl-cases-loop src (fx+ p 1) n (fx+ depth 1) nkind inmod nil cases))))
           ((fx= cc 41)
            (if (fx<= depth 0)
              (xar-scan-decl-cases-loop src (fx+ p 1) n 0 0 nil nil cases)
@@ -2475,17 +2509,22 @@
                              ((or (equal low "struct") (equal low "defstruct") (equal low "type")) 3)
                              ((and (fx= depth 1) (equal low "module")) 10)
                              (t 0))))
-                  (xar-scan-decl-cases-loop src end n depth nk inmod nil cases)))
+                  (if (fx= nk 0)
+                    (xar-scan-decl-cases-loop src (xar-fast-skip-sexpr src end n 1) n
+                      (if inmod 1 0) (if inmod 11 0) inmod nil cases)
+                    (xar-scan-decl-cases-loop src end n depth nk inmod nil cases))))
                ((and (fx= depth 1) (fx= kind 10))
                 (xar-scan-decl-cases-loop src end n depth 11 t nil cases))
                ((and (fx= depth d-top) (fx= kind 2))
                 (xar-scan-decl-cases-loop src end n depth 4 inmod nil (xar-decl-case-put src p end cases)))
                ((and (fx= depth d-top) (fx= kind 3))
-                (xar-scan-decl-cases-loop src end n depth 0 inmod nil (xar-decl-case-put src p end cases)))
+                (xar-scan-decl-cases-loop src (xar-fast-skip-sexpr src end n 1) n
+                  (if inmod 1 0) (if inmod 11 0) inmod nil (xar-decl-case-put src p end cases)))
                ((and (fx= depth d-hdr) (fx= kind 7))
                 (xar-scan-decl-cases-loop src end n depth 9 inmod nil (xar-decl-case-put src p end cases)))
                ((and (fx= depth d-hdr) (fx= kind 8))
-                (xar-scan-decl-cases-loop src end n depth 0 inmod nil (xar-decl-case-put src p end cases)))
+                (xar-scan-decl-cases-loop src (xar-fast-skip-sexpr src end n 2) n
+                  (if inmod 1 0) (if inmod 11 0) inmod nil (xar-decl-case-put src p end cases)))
                ((and (fx= depth d-top) (fx= kind 4))
                 (xar-scan-decl-cases-loop src end n depth 4 inmod nil (xar-decl-case-put src p end cases)))
                ((and (fx= depth d-hdr) (fx= kind 5))
@@ -2618,22 +2657,26 @@
                     (nsub (if (and (fx= depth 1) (fx= mod-st 3)) (fx+ sub-idx 1) sub-idx)))
                (xar-scan-docblocks-loop src nxt n depth nmod ntop nsub nil nil nil docmap)))
             ((and (fx= cc 35) (fx< (fx+ p 1) n) (fx= (at src (fx+ p 1)) 40))
-             (let ((nmod (cond
-                           ((fx= depth 0) 0)
-                           ((and (fx= depth 1) (or (fx= mod-st 1) (fx= mod-st 2))) 0)
-                           (t mod-st))))
-               (xar-scan-docblocks-loop src (fx+ p 2) n (fx+ depth 1) nmod top-idx sub-idx nil nil nil docmap)))
+             (cond
+               ((fx= depth 0)
+                (xar-scan-docblocks-loop src (xar-fast-skip-sexpr src (fx+ p 2) n 1) n 0 0 (fx+ top-idx 1) 0 nil nil nil docmap))
+               ((and (fx= depth 1) (fx= mod-st 3))
+                (xar-scan-docblocks-loop src (xar-fast-skip-sexpr src (fx+ p 2) n 1) n 1 3 top-idx (fx+ sub-idx 1) nil nil nil docmap))
+               (t
+                (let ((nmod (if (and (fx= depth 1) (or (fx= mod-st 1) (fx= mod-st 2))) 0 mod-st)))
+                  (xar-scan-docblocks-loop src (fx+ p 2) n (fx+ depth 1) nmod top-idx sub-idx nil nil nil docmap)))))
             ((fx= cc 40)
              (cond
                ((fx= depth 0)
-                (let ((dm2 (if quoted docmap (xar-doc-put docmap (cat "t:" (str top-idx)) pend)))
-                      (nmod (if quoted 0 1)))
-                  (xar-scan-docblocks-loop src (fx+ p 1) n 1 nmod top-idx 0 nil nil nil dm2)))
+                (if quoted
+                  (xar-scan-docblocks-loop src (xar-fast-skip-sexpr src (fx+ p 1) n 1) n 0 0 (fx+ top-idx 1) 0 nil nil nil docmap)
+                  (let ((dm2 (xar-doc-put docmap (cat "t:" (str top-idx)) pend)))
+                    (xar-scan-docblocks-loop src (fx+ p 1) n 1 1 top-idx 0 nil nil nil dm2))))
                ((and (fx= depth 1) (fx= mod-st 3))
                 (let ((dm2 (if quoted
                              docmap
                              (xar-doc-put docmap (cat "m:" (str top-idx) ":" (str sub-idx)) pend))))
-                  (xar-scan-docblocks-loop src (fx+ p 1) n 2 3 top-idx sub-idx nil nil nil dm2)))
+                  (xar-scan-docblocks-loop src (xar-fast-skip-sexpr src (fx+ p 1) n 1) n 1 3 top-idx (fx+ sub-idx 1) nil nil nil dm2)))
                (t
                 (let ((nmod (if (and (fx= depth 1) (or (fx= mod-st 1) (fx= mod-st 2))) 0 mod-st)))
                   (xar-scan-docblocks-loop src (fx+ p 1) n (fx+ depth 1) nmod top-idx sub-idx nil nil nil docmap)))))
@@ -2655,9 +2698,10 @@
                   (xar-scan-docblocks-loop src end n 0 0 (fx+ top-idx 1) 0 nil nil nil docmap))
                  ((and (fx= depth 1) (fx= mod-st 1))
                   (let* ((tok (sub src p end))
-                         (low (string-downcase tok))
-                         (nmod (if (or (equal low "module") (equal tok "|module|")) 2 0)))
-                    (xar-scan-docblocks-loop src end n 1 nmod top-idx 0 nil nil nil docmap)))
+                         (low (string-downcase tok)))
+                    (if (or (equal low "module") (equal tok "|module|"))
+                      (xar-scan-docblocks-loop src end n 1 2 top-idx 0 nil nil nil docmap)
+                      (xar-scan-docblocks-loop src (xar-fast-skip-sexpr src end n 1) n 0 0 (fx+ top-idx 1) 0 nil nil nil docmap))))
                  ((and (fx= depth 1) (fx= mod-st 2))
                   (xar-scan-docblocks-loop src end n 1 3 top-idx 0 nil nil nil docmap))
                  ((and (fx= depth 1) (fx= mod-st 3))
@@ -8449,9 +8493,11 @@
 
 ;; Extract the lowercased return type name following optional `->` in an FFI declaration tail.
 (def xar-ffi-ret-name (tail) -> str
-  (if (and (pairp tail) (symbolp (car tail)) (equal (str (car tail)) "->") (pairp (cdr tail)))
-    (string-downcase (str (cadr tail)))
-    (if (pairp tail) (string-downcase (str (car tail))) "void")))
+  (cond
+    ((and (pairp tail) (symbolp (car tail)) (equal (str (car tail)) "->") (pairp (cdr tail)))
+     (string-downcase (str (cadr tail))))
+    ((pairp tail) (string-downcase (str (car tail))))
+    (t "void")))
 
 ;; Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
 (def xar-render-extern-c (f env lang) -> str
@@ -9611,13 +9657,17 @@
     (xar-cs-apply-pending-loop (reverse pending) fq qq)))
 
 ;; Increment a parser-stack frame's element index and clear transient `ret-ty` state after consuming
-;; one form.
+;; one form, reusing the frame untouched once `expr` argument index >= 1 or in `raw` mode.
 (def xar-cs-bump (fr)
-  (let ((ctx (at fr 5)))
-    (vec (at fr 0) (fx+ (at fr 1) 1) (at fr 2)
-         (at fr 3) (at fr 4)
-         (if (eq ctx 'ret-ty) nil ctx)
-         (at fr 6))))
+  (let ((fk (at fr 0))
+        (fidx (at fr 1))
+        (ctx (at fr 5)))
+    (if (and (null ctx) (or (eq fk 'raw) (and (eq fk 'expr) (fx>= fidx 1))))
+      fr
+      (vec fk (fx+ fidx 1) (at fr 2)
+           (at fr 3) (at fr 4)
+           (if (eq ctx 'ret-ty) nil ctx)
+           (at fr 6)))))
 
 ;; Pop a completed S-expression frame in the source rewriter and propagate bound variables (`params`,
 ;; `bnds`, `pat`) into its parent.
@@ -9629,40 +9679,44 @@
       (if (null rem)
         nil
         (let* ((fk (at fr 0))
-               (fextra (at fr 4))
                (par (car rem))
-               (pk (at par 0))
-               (pidx (fx+ (at par 1) 1))
-               (pq (at par 2))
-               (pbound (at par 3))
-               (pextra (at par 4))
-               (pctx (if (eq (at par 5) 'ret-ty) nil (at par 5)))
-               (pqq (at par 6))
-               (npar (cond
-                       ((eq fk 'params)
-                        (if (eq pk 'bind)
-                          (vec pk pidx pq pbound fextra pctx pqq)
-                          (vec pk pidx pq fextra pextra pctx pqq)))
-                       ((eq fk 'param-pair)
-                        (if (or (eq pk 'params) (eq pk 'bnd))
-                          (vec pk pidx pq pbound fextra pctx pqq)
-                          (vec pk pidx pq pbound pextra pctx pqq)))
-                       ((eq fk 'bnd)
-                        (cond
-                          ((eq pk 'bnds) (vec pk pidx pq pbound fextra pctx pqq))
-                          ((eq pk 'bnds-star) (vec pk pidx pq fextra fextra pctx pqq))
-                          (t (vec pk pidx pq pbound pextra pctx pqq))))
-                       ((or (eq fk 'bnds) (eq fk 'bnds-star))
-                        (if (or (eq pk 'let) (eq pk 'par-let) (eq pk 'let*))
-                          (vec pk pidx pq fextra pextra pctx pqq)
-                          (vec pk pidx pq pbound pextra pctx pqq)))
-                       ((eq fk 'pat)
-                        (cond
-                          ((eq pk 'match-cl) (vec pk pidx pq fextra pextra pctx pqq))
-                          ((eq pk 'pat) (vec pk pidx pq pbound fextra pctx pqq))
-                          (t (vec pk pidx pq pbound pextra pctx pqq))))
-                       (t (vec pk pidx pq pbound pextra pctx pqq)))))
-          (cons npar (cdr rem)))))))
+               (pk (at par 0)))
+          (if (and (eq pk 'expr) (fx>= (at par 1) 1) (null (at par 5))
+                   (not (or (eq fk 'params) (eq fk 'param-pair) (eq fk 'bnd)
+                            (eq fk 'bnds) (eq fk 'bnds-star) (eq fk 'pat))))
+            rem
+            (let* ((fextra (at fr 4))
+                   (pidx (fx+ (at par 1) 1))
+                   (pq (at par 2))
+                   (pbound (at par 3))
+                   (pextra (at par 4))
+                   (pctx (if (eq (at par 5) 'ret-ty) nil (at par 5)))
+                   (pqq (at par 6))
+                   (npar (cond
+                           ((eq fk 'params)
+                            (if (eq pk 'bind)
+                              (vec pk pidx pq pbound fextra pctx pqq)
+                              (vec pk pidx pq fextra pextra pctx pqq)))
+                           ((eq fk 'param-pair)
+                            (if (or (eq pk 'params) (eq pk 'bnd))
+                              (vec pk pidx pq pbound fextra pctx pqq)
+                              (vec pk pidx pq pbound pextra pctx pqq)))
+                           ((eq fk 'bnd)
+                            (cond
+                              ((eq pk 'bnds) (vec pk pidx pq pbound fextra pctx pqq))
+                              ((eq pk 'bnds-star) (vec pk pidx pq fextra fextra pctx pqq))
+                              (t (vec pk pidx pq pbound pextra pctx pqq))))
+                           ((or (eq fk 'bnds) (eq fk 'bnds-star))
+                            (if (or (eq pk 'let) (eq pk 'par-let) (eq pk 'let*))
+                              (vec pk pidx pq fextra pextra pctx pqq)
+                              (vec pk pidx pq pbound pextra pctx pqq)))
+                           ((eq fk 'pat)
+                            (cond
+                              ((eq pk 'match-cl) (vec pk pidx pq fextra pextra pctx pqq))
+                              ((eq pk 'pat) (vec pk pidx pq pbound fextra pctx pqq))
+                              (t (vec pk pidx pq pbound pextra pctx pqq))))
+                           (t (vec pk pidx pq pbound pextra pctx pqq)))))
+              (cons npar (cdr rem)))))))))
 
 ;; Push a context-typed frame (`expr`, `params`, `bnds`, `pat`, `raw`, etc.) on `(` to track lexical
 ;; scope and quote nesting.
@@ -9727,16 +9781,18 @@
   (if (null stk)
     (values nil span-start out)
     (let* ((fr (car stk))
-           (rem (cdr stk))
            (fk (at fr 0))
            (fidx (at fr 1))
            (fq (at fr 2))
-           (fbound (at fr 3))
-           (fextra (at fr 4))
-           (fctx (at fr 5))
            (fqq (at fr 6)))
-      (bind (afq aqq) (xar-cs-apply-pending pending fq fqq)
-        (cond
+      (if (and (null pending) (eq fk 'expr) (fx>= fidx 1) (fx= fq 0) (fx= fqq 0))
+        (values stk span-start out)
+        (let* ((rem (cdr stk))
+               (fbound (at fr 3))
+               (fextra (at fr 4))
+               (fctx (at fr 5)))
+          (bind (afq aqq) (xar-cs-apply-pending pending fq fqq)
+            (cond
           ((not (null pending))
            (values (cons (xar-cs-bump fr) rem) span-start out))
           ((fx> afq 0)
@@ -9874,7 +9930,7 @@
                     (values (cons nfr rem) end (xar-cs-emit src span-start i rep out))
                     (values (cons nfr rem) span-start out)))))))
           (t
-           (values (cons (xar-cs-bump fr) rem) span-start out)))))))
+           (values (cons (xar-cs-bump fr) rem) span-start out)))))))))
 
 ;; Single-pass streaming source rewriter preserving comments, whitespace, and indentation while
 ;; canonicalizing exact aliases and optionally emitting `; Alien:` annotations before top-level forms.
@@ -10169,9 +10225,32 @@
      (xar-mnorm-patch (cdr forms) (cdr edits) (cons (cdar edits) acc)))
     (t (xar-mnorm-patch (cdr forms) edits (cons (car forms) acc)))))
 
+;; Zero-allocation check whether an AST subtree contains any unquoted `match` or `recv-match` form.
+(def- xar-mnorm-has-match-p (x) -> bool
+  (if (not (pairp x))
+    nil
+    (let ((a (car x)))
+      (cond
+        ((or (eq a 'quote) (eq a '__xa_vec_lit) (eq a 'quasiquote)) nil)
+        ((or (eq a 'match) (eq a 'recv-match)) t)
+        ((and (pairp a) (xar-mnorm-has-match-p a)) t)
+        (t (xar-mnorm-has-match-p (cdr x)))))))
+
+;; Normalize top-level forms, running the continuation-passing rewriter only on forms containing `match`/`recv-match`.
+(def- xar-mnorm-top-loop (forms vars lang acc chg)
+  (if (null forms)
+    (if chg (reverse acc) nil)
+    (let* ((f (car forms))
+           (nf (if (xar-mnorm-has-match-p f) (xar-mnorm-eval f vars lang nil) f)))
+      (xar-mnorm-top-loop (cdr forms) vars lang (cons nf acc) (or chg (not (eq nf f)))))))
+
 ;; Normalizes every match clause pattern of a program before rendering it in `lang`.
 (def xar-mnorm-forms (forms lang)
-  (xar-mnorm-eval forms (xar-mnorm-variants forms (map)) lang nil))
+  (if (not (xar-mnorm-has-match-p forms))
+    forms
+    (let* ((vars (xar-mnorm-variants forms (map)))
+           (res (xar-mnorm-top-loop forms vars lang nil nil)))
+      (if (null res) forms res))))
 
 ;; Return true when every byte in `s[i..end)` is a Python ASCII identifier character (`[A-Za-z0-9_]`).
 (def xar-py-ident-span-p (s i end)
@@ -10474,7 +10553,8 @@
   (if (equal raw "_")
     "_"
     (let* ((n (len raw))
-           (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
+           (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/")
+                       (fx< (bytes-find-byte raw 0 47) 0))
                  -1
                  (xar-last-slash-loop raw 0 n -1))))
       (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
@@ -10483,12 +10563,18 @@
           (cat (xar-go-fmt-mod-path pfx kw) "." (xar-go-sanitize-ident mem kw)))
         (xar-go-fix-head (xar-go-san-loop raw 0 n nil nil) kw)))))
 
-;; Look up the injective mangled Go identifier for a symbol, falling back to base sanitization when uncollided.
+;; Look up the injective mangled Go identifier via `scache` fast path, `mg:` override, or base sanitization.
 (def xar-go-sanitize-ident (raw kw)
-  (cond
-    ((equal raw "_") "_")
-    ((not (null (get kw (cat "mg: " raw)))) (get kw (cat "mg: " raw)))
-    (t (xar-go-sanitize-ident-base raw kw))))
+  (if (equal raw "_")
+    "_"
+    (let* ((sc (get kw 'scache))
+           (hit (if (null sc) nil (get sc raw))))
+      (if (not (null hit))
+        hit
+        (let ((mg (get kw (cat "mg: " raw))))
+          (if (not (null mg))
+            mg
+            (xar-go-sanitize-ident-base raw kw)))))))
 
 ;; Convert a raw Alien name to a keyword-safe PascalCase Go identifier for types and generic parameters.
 (def xar-go-pascal-ident (raw kw)
@@ -10528,39 +10614,43 @@
          (xar-go-user-defs-loop (xar-append-fast (cddr f) rest) acc))
         (t (xar-go-user-defs-loop rest acc))))))
 
-;; Precompute the set of base Go identifiers in a program so collision suffixes never clash with existing symbols.
-(def xar-go-mangle-bases (names kw acc)
+;; Precompute base Go identifiers and a raw-to-base map in one pass so collision assignment avoids re-sanitizing symbols.
+(def xar-go-mangle-bases-and-map (names kw bases bmap)
   (if (null names)
-    acc
-    (xar-go-mangle-bases (cdr names) kw
-      (put acc (xar-go-sanitize-ident-base (car names) kw) t))))
-
-;; Assign unique Go identifiers across all symbols, suffixing collisions while allowing unshadowed internal references.
-(def xar-go-mangle-assign (names kw bases taken ov udefs)
-  (if (null names)
-    (values taken ov)
+    (values bases bmap)
     (let* ((raw (car names))
-           (b (xar-go-sanitize-ident-base raw kw))
-           (owner-ok (and (equal (get taken b) 'internal) (null (get udefs raw)))))
-      (if (or (equal raw "_") (not (has taken b)) owner-ok)
-        (xar-go-mangle-assign (cdr names) kw bases (put taken b raw) ov udefs)
-        (let ((cand (xar-mangle-fresh b 2 taken bases)))
-          (xar-go-mangle-assign (cdr names) kw bases (put taken cand raw)
-            (put ov (cat "mg: " raw) cand) udefs))))))
+           (b (xar-go-sanitize-ident-base raw kw)))
+      (xar-go-mangle-bases-and-map (cdr names) kw (put bases b t) (put bmap raw b)))))
 
-;; Build the per-program Go keyword and injective mangling map preventing symbol, builtin, and helper collisions.
+;; Assign unique Go identifiers across all symbols while populating the `scache` memo table for slash-free names.
+(def xar-go-mangle-assign2 (names kw bases bmap taken ov scache udefs)
+  (if (null names)
+    (values taken ov scache)
+    (let* ((raw (car names))
+           (b (get bmap raw))
+           (owner-ok (and (equal (get taken b) 'internal) (null (get udefs raw))))
+           (cacheable (fx< (bytes-find-byte raw 0 47) 0)))
+      (if (or (equal raw "_") (not (has taken b)) owner-ok)
+        (xar-go-mangle-assign2 (cdr names) kw bases bmap (put taken b raw) ov
+          (if cacheable (put scache raw b) scache) udefs)
+        (let ((cand (xar-mangle-fresh b 2 taken bases)))
+          (xar-go-mangle-assign2 (cdr names) kw bases bmap (put taken cand raw)
+            (put ov (cat "mg: " raw) cand)
+            (if cacheable (put scache raw cand) scache) udefs))))))
+
+;; Build the per-program Go keyword, `scache`, and injective mangling map preventing symbol, builtin, and helper collisions.
 (def xar-go-build-mangle (forms stbl)
   (let* ((kw00 (put (xar-go-kw-map) "qm-on" t))
          (kw0 (xar-top-slash-marks stbl (xar-merge-map kw00 (xar-qual-mods-loop forms (map)))))
          (names (xar-collect-syms forms nil (map) nil))
-         (bases (xar-go-mangle-bases names kw0 (map)))
          (udefs (xar-go-user-defs-loop forms (map)))
          (inames (xar-go-internal-names))
          (res0 (put (xar-list-to-set (xar-go-helper-names)) "_" t))
          (taken0 (xar-mark-internal (map-keys inames) res0))
          (kw1 (xar-mangle-marks-pfx (map-keys inames) "int: " kw0)))
-    (bind (taken ov) (xar-go-mangle-assign names kw0 bases taken0 (map) udefs)
-      (xar-mangle-marks (map-keys taken) (xar-merge-map kw1 ov)))))
+    (bind (bases bmap) (xar-go-mangle-bases-and-map names kw0 (map) (map))
+      (bind (taken ov scache) (xar-go-mangle-assign2 names kw0 bases bmap taken0 (map) (map) udefs)
+        (put (xar-mangle-marks (map-keys taken) (xar-merge-map kw1 ov)) 'scache scache)))))
 
 ;; Fetch the prebuilt Go mangling/keyword table from the symbol table, falling back to the base keyword set.
 (def xar-go-stbl-kw (stbl)
@@ -12483,15 +12573,15 @@
       (t
        (values (reverse acc-n) (reverse acc-t) nil (reverse acc-p) (reverse acc-u) env)))))
 
-;; Bind a parameter list in a fresh local used-set before merging top-level reservations so parameters
-;; shadow globals cleanly (honoring `&rest` only when `is-macro` is true).
+;; Bind a parameter list in a fresh local used-set and merge those few param names into `top-used`
+;; (O(|params|) instead of O(|globals|), honoring `&rest` only when `is-macro` is true).
 (def xar-go-bind-params (params is-macro env0 stbl)
   (let* ((top-used (xar-env-used env0))
          (param-env0 (xar-env-with-used env0 (map))))
     (bind (pnames ptypes has-rest preqs uniq-ps env1-raw)
       (xar-go-bind-params-loop params is-macro param-env0 stbl nil nil nil nil)
       (let ((env1 (xar-env-with-used env1-raw
-                    (xar-merge-used-loop (map-keys top-used) (xar-env-used env1-raw)))))
+                    (xar-merge-used-loop (map-keys (xar-env-used env1-raw)) top-used))))
         (values pnames ptypes has-rest preqs uniq-ps env1)))))
 
 ;; Record rendered Go parameter types in the function-local symbol table so `match` can recognize
@@ -13551,26 +13641,27 @@
   (let ((segs (xar-split-dot-loop mraw 0 (len mraw) 0 nil)))
     (xar-erl-mod-segs-loop segs kw nil)))
 
-;; Injective Erlang identifier mangling: never collapses distinct symbols (foo-bar vs foo_bar)
-(def xar-erl-mangle-bases (names kw acc)
+;; Precompute base Erlang atom identifiers and a raw-to-base map in one pass so collision assignment avoids re-sanitizing symbols.
+(def xar-erl-mangle-bases-and-map (names kw bases bmap)
   (if (null names)
-    acc
-    (xar-erl-mangle-bases (cdr names) kw
-      (put acc (xar-erl-san-atom-base (car names) kw) t))))
-
-;; Assign unique Erlang atom identifiers across all program symbols, suffixing collisions while leaving unshadowed BIFs intact.
-(def xar-erl-mangle-assign (names kw bases taken ov udefs)
-  (if (null names)
-    (values taken ov)
+    (values bases bmap)
     (let* ((raw (car names))
-           (b (xar-erl-san-atom-base raw kw))
+           (b (xar-erl-san-atom-base raw kw)))
+      (xar-erl-mangle-bases-and-map (cdr names) kw (put bases b t) (put bmap raw b)))))
+
+;; Assign unique Erlang atom identifiers across all symbols while populating the `scache` memo table.
+(def xar-erl-mangle-assign2 (names kw bases bmap taken ov scache udefs)
+  (if (null names)
+    (values taken ov scache)
+    (let* ((raw (car names))
+           (b (get bmap raw))
            (hit (get taken b))
            (bif-ok (and (equal hit 'bif) (null (get udefs raw)))))
       (if (or (equal raw "_") (null hit) bif-ok)
-        (xar-erl-mangle-assign (cdr names) kw bases (put taken b raw) ov udefs)
+        (xar-erl-mangle-assign2 (cdr names) kw bases bmap (put taken b raw) ov (put scache raw b) udefs)
         (let ((cand (xar-mangle-fresh b 2 taken bases)))
-          (xar-erl-mangle-assign (cdr names) kw bases (put taken cand raw)
-            (put ov (cat "mg: " raw) cand) udefs))))))
+          (xar-erl-mangle-assign2 (cdr names) kw bases bmap (put taken cand raw)
+            (put ov (cat "mg: " raw) cand) (put scache raw cand) udefs))))))
 
 ;; Seed the Erlang mangling table with auto-imported BIF names marked `'bif` so only user-defined functions of the same name get suffixed.
 (def xar-erl-mark-bifs (ks taken)
@@ -13596,24 +13687,28 @@
          (xar-erl-collect-all-udefs (xar-append-fast (cddr f) rest) acc))
         (t (xar-erl-collect-all-udefs rest acc))))))
 
-;; Build the per-program Erlang keyword and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
+;; Build the per-program Erlang keyword, `scache`, and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
 (def xar-erl-build-mangle (forms stbl)
   (let* ((kw00 (put (xar-erl-kw) "qm-on" t))
          (kw0 (xar-top-slash-marks stbl (xar-merge-map kw00 (xar-qual-mods-loop forms (map)))))
          (names (xar-collect-syms forms nil (map) nil))
-         (bases (xar-erl-mangle-bases names kw0 (map)))
          (udefs (xar-erl-collect-all-udefs forms (map)))
          (bifs (xar-erl-bifs))
          (taken0 (xar-erl-mark-bifs (map-keys bifs) (xar-list-to-set (xar-erl-helper-names)))))
-    (bind (taken ov) (xar-erl-mangle-assign names kw0 bases taken0 (map) udefs)
-      (xar-mangle-marks (map-keys taken) (xar-merge-map kw0 ov)))))
+    (bind (bases bmap) (xar-erl-mangle-bases-and-map names kw0 (map) (map))
+      (bind (taken ov scache) (xar-erl-mangle-assign2 names kw0 bases bmap taken0 (map) (map) udefs)
+        (put (xar-mangle-marks (map-keys taken) (xar-merge-map kw0 ov)) 'scache scache)))))
 
-;; Look up the injective mangled Erlang atom for a symbol, falling back to base atom sanitization when uncollided.
+;; Look up the injective mangled Erlang atom via `scache` fast path, `mg:` override, or base atom sanitization.
 (def xar-erl-atom-ident (raw kw)
-  (let ((hit (get kw (cat "mg: " raw))))
-    (if (not (null hit))
-      hit
-      (xar-erl-san-atom-base raw kw))))
+  (let* ((sc (get kw 'scache))
+         (shit (if (null sc) nil (get sc raw))))
+    (if (not (null shit))
+      shit
+      (let ((hit (get kw (cat "mg: " raw))))
+        (if (not (null hit))
+          hit
+          (xar-erl-san-atom-base raw kw))))))
 
 ;; Sanitize Alien variable name to valid Erlang variable ([A-Z_][A-Za-z0-9_]*)
 (def xar-erl-var-loop (s i n cap-next acc)
@@ -13673,11 +13768,13 @@
 ;; Read the prescanned zero-arity `defvar` thunk table slot from an Erlang environment vector.
 (def xar-erl-env-vars (e) (at e 7))
 
-;; Return a copy of an Erlang environment with an updated set of allocated variable names.
+;; Return a copy of an Erlang environment with an updated set of allocated variable names, reusing `e` when unchanged.
 (def xar-erl-env-with-used (e used)
-  (xar-erl-env-make (xar-erl-env-rmap e) used (xar-erl-env-kw e)
-    (xar-erl-env-curmod e) (xar-erl-env-aliases e) (xar-erl-env-unqual e)
-    (xar-erl-env-funs e) (xar-erl-env-vars e)))
+  (if (eq (xar-erl-env-used e) used)
+    e
+    (xar-erl-env-make (xar-erl-env-rmap e) used (xar-erl-env-kw e)
+      (xar-erl-env-curmod e) (xar-erl-env-aliases e) (xar-erl-env-unqual e)
+      (xar-erl-env-funs e) (xar-erl-env-vars e))))
 
 ;; Return a copy of an Erlang environment with updated current module, import aliases, and unqualified imports.
 (def xar-erl-env-with-mod (e curmod aliases unqual)
@@ -14249,13 +14346,27 @@
 
 ;; ---- Static boolean & Erlang guard-safety analysis ----
 
-;; Return the set of Alien comparison and type-predicate heads guaranteed to evaluate to Erlang `true`/`false`.
-(def xar-erl-bool-heads ()
-  (xar-list-to-set
-    (list "<" "<=" ">" ">=" "=" "fx<" "fx<=" "fx>" "fx>=" "fx=" "f64<" "f64>"
-          "f64<=" "f64>=" "f64=" "eq" "equal" "null" "not" "pairp" "symbolp"
-          "numberp" "stringp" "vecp" "f64p" "mapp" "pidp" "has" "map-has"
-          "futurep" "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp")))
+;; Zero-allocation check whether an Alien head name is guaranteed to evaluate to an Erlang boolean.
+(def- xar-erl-bool-head-p ((hn str)) -> bool
+  (if (fx= (len hn) 0)
+    nil
+    (case (at hn 0)
+      (60 (or (equal hn "<") (equal hn "<=")))
+      (62 (or (equal hn ">") (equal hn ">=")))
+      (61 (equal hn "="))
+      (102 (or (equal hn "fx<") (equal hn "fx<=") (equal hn "fx>") (equal hn "fx>=") (equal hn "fx=")
+               (equal hn "f64<") (equal hn "f64>") (equal hn "f64<=") (equal hn "f64>=") (equal hn "f64=")
+               (equal hn "f64p") (equal hn "futurep") (equal hn "f64-vecp") (equal hn "f32-vecp")))
+      (101 (or (equal hn "eq") (equal hn "equal")))
+      (110 (or (equal hn "null") (equal hn "not") (equal hn "numberp")))
+      (112 (or (equal hn "pairp") (equal hn "pidp")))
+      (115 (or (equal hn "symbolp") (equal hn "stringp")))
+      (118 (equal hn "vecp"))
+      (109 (or (equal hn "mapp") (equal hn "map-has")))
+      (104 (equal hn "has"))
+      (105 (or (equal hn "i64-vecp") (equal hn "i32-vecp")))
+      (117 (equal hn "u8-vecp"))
+      (else nil))))
 
 ;; Determine whether an expression statically produces an Erlang boolean so `al_truthy(...)` wrapping can be omitted.
 (def xar-erl-static-bool-p (expr env)
@@ -14269,7 +14380,7 @@
          ((not (null (get (xar-erl-env-rmap env) hn))) nil)
          ((xar-str-eq2 hn "and" "or")
           (and (xar-proper-list-p (cdr expr)) (xar-erl-all-static-bool-p (cdr expr) env)))
-         (t (has (xar-erl-bool-heads) hn)))))))
+         (t (xar-erl-bool-head-p hn)))))))
 
 ;; Check that every operand in an `and`/`or` argument list is statically boolean so Erlang `andalso`/`orelse` suffices.
 (def xar-erl-all-static-bool-p (xs env)
@@ -14278,18 +14389,27 @@
     ((xar-erl-static-bool-p (car xs) env) (xar-erl-all-static-bool-p (cdr xs) env))
     (t nil)))
 
-;; Return the set of Alien comparison and arithmetic operators that translate to legal Erlang `when`
-;; guard expressions in value position (excluding `not`/`and`/`or`, which are only guard-safe at
-;; boolean guard top level, and unary BIF predicates checked separately for arity 1).
-(def xar-erl-guard-ops ()
-  (xar-list-to-set
-    (list "<" "<=" ">" ">=" "=" "fx<" "fx<=" "fx>" "fx>=" "fx=" "f64<" "f64>"
-          "f64<=" "f64>=" "f64=" "eq" "equal" "+" "-" "*" "f64+" "f64-" "f64*")))
+;; Zero-allocation check whether an Alien operator lowers to a legal Erlang `when` guard expression in value position.
+(def- xar-erl-guard-op-p ((hn str)) -> bool
+  (if (fx= (len hn) 0)
+    nil
+    (case (at hn 0)
+      (60 (or (equal hn "<") (equal hn "<=")))
+      (62 (or (equal hn ">") (equal hn ">=")))
+      (61 (equal hn "="))
+      (43 (equal hn "+"))
+      (45 (equal hn "-"))
+      (42 (equal hn "*"))
+      (101 (or (equal hn "eq") (equal hn "equal")))
+      (102 (or (equal hn "fx<") (equal hn "fx<=") (equal hn "fx>") (equal hn "fx>=") (equal hn "fx=")
+               (equal hn "f64<") (equal hn "f64>") (equal hn "f64<=") (equal hn "f64>=") (equal hn "f64=")
+               (equal hn "f64+") (equal hn "f64-") (equal hn "f64*")))
+      (else nil))))
 
-;; Return the set of unary type-predicate heads that map directly to legal 1-arg Erlang guard BIFs.
-(def xar-erl-guard-unary-preds ()
-  (xar-list-to-set
-    (list "numberp" "f64p" "symbolp" "mapp" "pidp" "stringp")))
+;; Zero-allocation check whether a unary predicate head maps directly to a 1-arg Erlang guard BIF.
+(def- xar-erl-guard-unary-pred-p ((hn str)) -> bool
+  (or (equal hn "numberp") (equal hn "f64p") (equal hn "symbolp")
+      (equal hn "mapp") (equal hn "pidp") (equal hn "stringp")))
 
 ;; Recursively verify that every argument to a candidate Erlang guard operation is itself guard-safe
 ;; under the requested boolean-vs-value guard context.
@@ -14322,10 +14442,10 @@
           (and (fx= (xar-proper-list-len args) 1)
                (xar-atom-expr-p (car args))
                (xar-erl-guard-safe-in-p (car args) env nil)))
-         ((has (xar-erl-guard-unary-preds) hn)
+         ((xar-erl-guard-unary-pred-p hn)
           (and (fx= (xar-proper-list-len args) 1)
                (xar-erl-guard-safe-in-p (car args) env nil)))
-         ((and (has (xar-erl-guard-ops) hn) (xar-proper-list-p args))
+         ((and (xar-erl-guard-op-p hn) (xar-proper-list-p args))
           (xar-erl-guard-args-safe-in-p args env nil))
          (t nil))))
     (t nil)))
@@ -17779,7 +17899,7 @@
 (def xar-cpp-param-raw-set (ps is-macro acc)
   (cond
     ((null ps) acc)
-    ((and is-macro (pairp ps) (symbolp (car ps)) (equal (string-downcase (str (car ps))) "&rest"))
+    ((and (pairp ps) (symbolp (car ps)) (equal (string-downcase (str (car ps))) "&rest"))
      (if (pairp (cdr ps))
        (bind (sym _ht _ty _hp _pr) (xar-split-typed-param (cadr ps))
          (if (symbolp sym) (put acc (str sym) t) acc))
@@ -17803,15 +17923,16 @@
                (b1 (if (null body) (list nil) body))
                (muts0 (if (null stbl) nil (get stbl "__cpp_muts")))
                (lam-muts (if (null muts0) (xar-cpp-collect-muts b1 (map)) muts0))
+               (pm-set (if (null params) nil (xar-cpp-param-raw-set params nil (map))))
                (need-ref (and (xar-cpp-in-fn-p stbl)
                               (not (null lam-muts))
                               (fx> (len (map-keys lam-muts)) 0)
-                              (xar-cpp-mutates-outer-p b1 (xar-env-rmap env) (xar-cpp-param-raw-set params nil (map)))))
+                              (xar-cpp-mutates-outer-p b1 (xar-env-rmap env) (if (null pm-set) (map) pm-set))))
                (cap (cond
                       ((not (xar-cpp-in-fn-p stbl)) "[]")
                       (need-ref "[&]")
                       (t "[=]")))
-               (used-syms (xar-cpp-collect-form-refs b1 (map)))
+               (used-syms (if (null pm-set) (map) (xar-cpp-collect-form-refs-in b1 pm-set (map))))
                (pstr (xar-cpp-fmt-params-def pnames ptypes params has-rest used-syms nil))
                (multi-ret (and has-ret (xar-cpp-multi-ret-ty-p ret-ty-expr)))
                (ret-ann (if has-ret
@@ -18354,7 +18475,7 @@
          (cond
            ((null vals) "nullptr")
            ((null (cdr vals)) (car vals))
-           (t (cat "std::make_tuple(" (string-join vals ", ") ")")))))
+           (t (cat "al_values(" (string-join vals ", ") ")")))))
       ((equal hn "lambda")
        (if (pairp args)
          (xar-cpp-render-lambda-expr (car args) (cdr args) env stbl)
@@ -18809,9 +18930,10 @@
                      (mark1 (if (null done-var) "" (cat pad1 done-var " = true;\n")))
                      (mark2 (if (null done-var) "" (cat pad2 done-var " = true;\n")))
                      (done-pfx (if (null done-var) "" (cat "!" done-var " && ")))
-                     (brefs (if has-g
-                              (xar-cpp-collect-form-refs guard (xar-cpp-collect-form-refs body (map)))
-                              (xar-cpp-collect-form-refs body (map)))))
+                     (brefs (cond
+                              (is-wild (map))
+                              (has-g (xar-cpp-collect-form-refs guard (xar-cpp-collect-form-refs body (map))))
+                              (t (xar-cpp-collect-form-refs body (map))))))
                 (bind (is-sp sp-hn sname fields pargs direct use-std)
                   (if is-wild (values nil nil nil nil nil nil nil) (xar-cpp-match-struct-pat-info pat scrut env stbl))
                   (cond
@@ -18914,13 +19036,21 @@
 
 ;; Pre-scan an AST body once to collect every `(setq sym ...)` target symbol string into a HAMT map for O(1) mutability checks.
 (def xar-cpp-collect-muts (forms acc)
-  (cond
-    ((not (pairp forms)) acc)
-    ((and (symbolp (car forms)) (or (eq (car forms) 'quote) (eq (car forms) 'quasiquote))) acc)
-    ((and (symbolp (car forms)) (eq (car forms) 'setq)
-          (pairp (cdr forms)) (symbolp (cadr forms)))
-     (xar-cpp-collect-muts (cddr forms) (put acc (str (cadr forms)) t)))
-    (t (xar-cpp-collect-muts (cdr forms) (xar-cpp-collect-muts (car forms) acc)))))
+  (if (not (pairp forms))
+    acc
+    (let ((a (car forms)))
+      (cond
+        ((symbolp a)
+         (cond
+           ((or (eq a 'quote) (eq a 'quasiquote)) acc)
+           ((and (eq a 'setq) (pairp (cdr forms)) (symbolp (cadr forms)))
+            (let* ((s (str (cadr forms)))
+                   (acc1 (if (has acc s) acc (put acc s t))))
+              (xar-cpp-collect-muts (cddr forms) acc1)))
+           (t (xar-cpp-collect-muts (cdr forms) acc))))
+        ((pairp a)
+         (xar-cpp-collect-muts (cdr forms) (xar-cpp-collect-muts a acc)))
+        (t (xar-cpp-collect-muts (cdr forms) acc))))))
 
 ;; O(1) mutability lookup against the function body's pre-scanned `setq` target map stored in `stbl`.
 (def xar-cpp-sym-mut-in-p (sym stbl)
@@ -19789,7 +19919,7 @@
         (if (not (or (null params) (pairp params) (symbolp params)))
           ""
           (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env0 stbl nil)
-            (let* ((tdecl (xar-cpp-fmt-tparams-decl tvars nil))
+            (let* ((tdecl (xar-cpp-fmt-tparams-decl-opts tvars t nil))
                    (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
                    (stbl-tp (xar-stbl-with-tpset stbl tpset)))
               (bind (has-ret raw-ret _hc _cs _rq _en _dc body)
@@ -19806,27 +19936,88 @@
                            (pstr (xar-cpp-fmt-params pnames ptypes has-rest nil)))
                       (cat tdecl "[[nodiscard]] " ret-ann " " fn-name "(" pstr ");\n"))))))))))))
 
-;; Collect every non-quoted symbol inside a quasiquote template (descending into `unquote`/`unquote-splicing` at depth 1).
-(def xar-cpp-collect-qq-refs (expr depth acc)
+;; Collect non-quoted symbols inside a quasiquote template matching `want` (or all when `want` is `nil`), skipping leaf atoms inline.
+(def xar-cpp-collect-qq-refs-in (expr depth want acc)
+  (if (not (pairp expr))
+    acc
+    (let ((a (car expr)))
+      (cond
+        ((and (symbolp a) (or (eq a 'unquote) (eq a 'unquote-splicing)) (pairp (cdr expr)))
+         (if (fx= depth 1)
+           (xar-cpp-collect-form-refs-in (cadr expr) want acc)
+           (xar-cpp-collect-qq-refs-in (cadr expr) (fx- depth 1) want acc)))
+        ((and (symbolp a) (eq a 'quasiquote) (pairp (cdr expr)))
+         (xar-cpp-collect-qq-refs-in (cadr expr) (fx+ depth 1) want acc))
+        ((pairp a)
+         (xar-cpp-collect-qq-refs-in (cdr expr) depth want (xar-cpp-collect-qq-refs-in a depth want acc)))
+        (t (xar-cpp-collect-qq-refs-in (cdr expr) depth want acc))))))
+
+;; Single-pass filtered symbol collector inserting referenced symbols matching `want` (or all when `nil`) into `acc`, handling leaf atoms inline.
+(def xar-cpp-collect-form-refs-in (expr want acc)
   (cond
-    ((not (pairp expr)) acc)
-    ((and (symbolp (car expr)) (or (eq (car expr) 'unquote) (eq (car expr) 'unquote-splicing)) (pairp (cdr expr)))
-     (if (fx= depth 1)
-       (xar-cpp-collect-form-refs (cadr expr) acc)
-       (xar-cpp-collect-qq-refs (cadr expr) (fx- depth 1) acc)))
-    ((and (symbolp (car expr)) (eq (car expr) 'quasiquote) (pairp (cdr expr)))
-     (xar-cpp-collect-qq-refs (cadr expr) (fx+ depth 1) acc))
-    (t (xar-cpp-collect-qq-refs (cdr expr) depth (xar-cpp-collect-qq-refs (car expr) depth acc)))))
+    ((pairp expr)
+     (let ((a (car expr)))
+       (cond
+         ((symbolp a)
+          (cond
+            ((eq a 'quote) acc)
+            ((eq a 'quasiquote)
+             (if (pairp (cdr expr)) (xar-cpp-collect-qq-refs-in (cadr expr) 1 want acc) acc))
+            (t
+             (let* ((s (str a))
+                    (acc1 (if (and (or (null want) (has want s)) (not (has acc s)))
+                            (put acc s t)
+                            acc)))
+               (xar-cpp-collect-form-refs-in (cdr expr) want acc1)))))
+         ((pairp a)
+          (xar-cpp-collect-form-refs-in (cdr expr) want (xar-cpp-collect-form-refs-in a want acc)))
+         (t (xar-cpp-collect-form-refs-in (cdr expr) want acc)))))
+    ((symbolp expr)
+     (let ((s (str expr)))
+       (if (and (or (null want) (has want s)) (not (has acc s)))
+         (put acc s t)
+         acc)))
+    (t acc)))
 
 ;; Single-pass symbol collector inserting every referenced symbol name in `expr` into HAMT set `acc` (O(|expr|)).
 (def xar-cpp-collect-form-refs (expr acc)
+  (xar-cpp-collect-form-refs-in expr nil acc))
+
+;; Fused single-pass AST walk collecting both `(setq sym ...)` targets and referenced symbols in `want` (when non-nil).
+(def xar-cpp-collect-muts-and-used (expr want muts used)
   (cond
-    ((symbolp expr) (put acc (str expr) t))
-    ((not (pairp expr)) acc)
-    ((and (symbolp (car expr)) (eq (car expr) 'quote)) acc)
-    ((and (symbolp (car expr)) (eq (car expr) 'quasiquote))
-     (if (pairp (cdr expr)) (xar-cpp-collect-qq-refs (cadr expr) 1 acc) acc))
-    (t (xar-cpp-collect-form-refs (cdr expr) (xar-cpp-collect-form-refs (car expr) acc)))))
+    ((pairp expr)
+     (let ((a (car expr)))
+       (cond
+         ((symbolp a)
+          (cond
+            ((eq a 'quote) (values muts used))
+            ((eq a 'quasiquote)
+             (if (and (not (null want)) (pairp (cdr expr)))
+               (values muts (xar-cpp-collect-qq-refs-in (cadr expr) 1 want used))
+               (values muts used)))
+            ((and (eq a 'setq) (pairp (cdr expr)) (symbolp (cadr expr)))
+             (let* ((sv (str (cadr expr)))
+                    (m1 (if (has muts sv) muts (put muts sv t)))
+                    (u1 (if (and (not (null want)) (has want sv) (not (has used sv))) (put used sv t) used))
+                    (u2 (if (and (not (null want)) (has want "setq") (not (has u1 "setq"))) (put u1 "setq" t) u1)))
+               (xar-cpp-collect-muts-and-used (cddr expr) want m1 u2)))
+            (t
+             (let ((u1 (if (not (null want))
+                         (let ((s (str a)))
+                           (if (and (has want s) (not (has used s))) (put used s t) used))
+                         used)))
+               (xar-cpp-collect-muts-and-used (cdr expr) want muts u1)))))
+         ((pairp a)
+          (bind (m1 u1) (xar-cpp-collect-muts-and-used a want muts used)
+            (xar-cpp-collect-muts-and-used (cdr expr) want m1 u1)))
+         (t (xar-cpp-collect-muts-and-used (cdr expr) want muts used)))))
+    ((and (not (null want)) (symbolp expr))
+     (let ((s (str expr)))
+       (if (and (has want s) (not (has used s)))
+         (values muts (put used s t))
+         (values muts used))))
+    (t (values muts used))))
 
 ;; Check whether a form is a `def`/`defun`/`def-`/`defun-local`/`defmacro` callable declaration.
 (def xar-cpp-is-fn-or-macro-p (f)
@@ -19846,10 +20037,32 @@
         (bind (_fsym fraw _tps) (xar-split-fn-hdr (cadr f))
           (values fraw (if (or (eq hn 'def-) (eq hn 'defun-local)) "local" "pub")))))))
 
-;; Collect forward declarations in O(N) using one incremental `seen-refs` HAMT set, including `defmacro` and skipping shadowed defs.
-(def xar-cpp-collect-fwd-decls-loop (forms idx last-val seen-refs env stbl acc)
+;; Emit `struct Name;` forward declarations for surviving structs in `forms` right before function prototypes.
+(def xar-cpp-collect-struct-fwds-loop (forms idx last-ty env stbl acc)
   (if (null forms)
-    (if (null acc) "" (cat (bytes-concat (reverse acc)) "\n"))
+    (bytes-concat (reverse acc))
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (if (and (pairp f) (symbolp (car f))
+               (or (eq (car f) 'struct) (eq (car f) 'defstruct))
+               (pairp (cdr f))
+               (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+        (bind (_ssym sname-raw tparams) (xar-split-type-hdr (cadr f))
+          (let* ((kw (xar-env-kw env))
+                 (cm (xar-env-curmod env))
+                 (cname (xar-cpp-decl-pascal sname-raw cm stbl kw)))
+            (if (not (equal (get last-ty cname) idx))
+              (xar-cpp-collect-struct-fwds-loop rem (fx+ idx 1) last-ty env stbl acc)
+              (bind (tvars _tpset) (xar-cpp-disambig-tparams tparams kw env stbl (list cname))
+                (let ((tdecl (xar-cpp-fmt-tparams-decl tvars nil)))
+                  (xar-cpp-collect-struct-fwds-loop rem (fx+ idx 1) last-ty env stbl
+                    (cons (cat tdecl "struct " cname ";\n") acc)))))))
+        (xar-cpp-collect-struct-fwds-loop rem (fx+ idx 1) last-ty env stbl acc)))))
+
+;; Collect forward declarations and the set of forward-declared C++ function names in O(N).
+(def xar-cpp-collect-fwd-decls-loop (forms idx last-val want-fns seen-refs env stbl acc fwd-set)
+  (if (null forms)
+    (values (if (null acc) "" (cat (bytes-concat (reverse acc)) "\n")) fwd-set)
     (let* ((f (car forms))
            (rem (cdr forms))
            (skip-seen (and (pairp f) (symbolp (car f))
@@ -19857,17 +20070,17 @@
            (kw (xar-env-kw env))
            (cm (xar-env-curmod env)))
       (bind (fraw ktag) (xar-cpp-fn-form-info f)
-        (let* ((is-surv (if (null fraw)
-                          t
-                          (let ((cn (xar-cpp-fn-name-for fraw cm kw)))
-                            (equal (get last-val cn) idx))))
+        (let* ((cn (if (null fraw) nil (xar-cpp-fn-name-for fraw cm kw)))
+               (is-surv (if (null fraw) t (equal (get last-val cn) idx)))
                (needs-fwd (and (not (null fraw)) is-surv (has seen-refs fraw)))
                (proto (if needs-fwd (xar-cpp-render-defun-proto f ktag env stbl) ""))
-               (acc2 (if (fx> (len proto) 0) (cons proto acc) acc))
+               (has-p (fx> (len proto) 0))
+               (acc2 (if has-p (cons proto acc) acc))
+               (fwd2 (if has-p (put fwd-set cn t) fwd-set))
                (seen2 (if (or skip-seen (not is-surv))
                         seen-refs
-                        (xar-cpp-collect-form-refs f seen-refs))))
-          (xar-cpp-collect-fwd-decls-loop rem (fx+ idx 1) last-val seen2 env stbl acc2))))))
+                        (xar-cpp-collect-form-refs-in f want-fns seen-refs))))
+          (xar-cpp-collect-fwd-decls-loop rem (fx+ idx 1) last-val want-fns seen2 env stbl acc2 fwd2))))))
 
 ;; Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`.
 (def xar-cpp-render-defun-env (form kind-tag env0 stbl)
@@ -19878,9 +20091,11 @@
              (kw (xar-env-kw env0))
              (cm (xar-env-curmod env0))
              (fn-name (xar-cpp-fn-name-for fn-raw cm kw))
-             (mod-ctx (xar-env-to-mod-ctx env0)))
+             (mod-ctx (xar-env-to-mod-ctx env0))
+             (fwd-fns (get stbl "__cpp_fwd_fns"))
+             (was-fwd (and (not (null fwd-fns)) (has fwd-fns fn-name))))
         (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env0 stbl nil)
-          (let* ((tdecl (xar-cpp-fmt-tparams-decl tvars nil))
+          (let* ((tdecl (xar-cpp-fmt-tparams-decl-opts tvars (not was-fwd) nil))
                  (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
                  (stbl-tp (xar-stbl-with-tpset stbl tpset)))
             (if (not (or (null params) (pairp params) (symbolp params)))
@@ -19894,65 +20109,65 @@
                     (let* ((is-mac (equal kind-tag "macro"))
                            (reqs (xar-append-fast param-reqs reqs0))
                            (ens (if has-rpred (cons rpred ens0) ens0))
-                           (muts0 (xar-cpp-collect-muts body (map)))
-                           (muts (if (fx= (len (map-keys muts0)) 0) nil muts0))
-                           (stbl-in (put (put (xar-cpp-stbl-in-fn stbl-tp) "__cpp_muts" muts) "__cpp_cur_ret_ty" nil))
-                           (stbl-fn (xar-cpp-record-param-types pnames ptypes stbl-in))
-                           (inferred-mv (if has-ret 0 (xar-cpp-body-values-arity body)))
-                           (multi-ret (or (and has-ret (xar-cpp-multi-ret-ty-p ret-ty-expr))
-                                          (fx>= inferred-mv 2)))
-                           (ret-ann (cond
-                                      (has-ret (xar-cpp-render-ret-type-tp ret-ty-expr kw env1 stbl-fn tpset))
-                                      ((fx>= inferred-mv 2) (xar-cpp-tuple-alval-loop inferred-mv nil))
-                                      (t "AlVal")))
-                           (ret-mode (if (or (equal ret-ann "AlVal") (fx= (len ret-ann) 0)) "ret" "ret-typed"))
-                           (stbl-body (if (equal ret-mode "ret-typed")
-                                        (put stbl-fn "__cpp_cur_ret_ty" ret-ann)
-                                        (put stbl-fn "__cpp_cur_ret_ty" nil)))
-                           (uniq-all (if (and has-ret (xar-ty-is-unique-p ret-ty-expr))
-                                       (xar-append-fast uniq-ps (list (cat "-> " (str ret-ty-expr))))
-                                       uniq-ps))
-                           (cap-s (cond
-                                    (has-cap (xar-fmt-cap-spec cap-spec))
-                                    ((not (null evars)) (string-join evars " "))
-                                    (t nil)))
-                           (kind-cmt (cond
-                                       ((equal kind-tag "local") "// local\n")
-                                       (is-mac "// macro\n")
-                                       (t "")))
-                           (cap-cmt (if (null cap-s) "" (cat "// effects: " (xar-cpp-sanitize-comment cap-s nil) "\n")))
-                           (uniq-cmt (if (null uniq-all) "" (cat "// !unique: " (xar-cpp-sanitize-comment (string-join uniq-all ", ") nil) "\n")))
-                           (used-syms (xar-cpp-collect-form-refs body
-                                        (xar-cpp-collect-form-refs reqs
-                                          (xar-cpp-collect-form-refs ens
-                                            (xar-cpp-collect-form-refs decs (map))))))
-                           (dec-s (xar-cpp-render-contract-comments decs "decreases" env1 stbl-fn nil))
-                           (req-s (xar-cpp-render-contract-asserts reqs "requires" env1 stbl-fn nil))
-                           (pstr (xar-cpp-fmt-params-def pnames ptypes params has-rest used-syms is-mac))
-                           (bstr
-                             (cond
-                               ((null ens)
-                                (xar-cpp-render-stmts body ret-mode 1 env1 stbl-body multi-ret nil))
-                               (multi-ret
-                                (cat (xar-cpp-render-contract-comments ens "ensures" env1 stbl-fn nil)
-                                     (xar-cpp-render-stmts body ret-mode 1 env1 stbl-body multi-ret nil)))
-                               (t
-                                (bind (res-nm env-ens) (xar-cpp-env-alloc 'result env1)
-                                  (let* ((stbl-ens (if (and (stringp ret-ann) (not (equal ret-ann "AlVal")))
-                                                     (put stbl-fn (cat "__cpp_ltype_" res-nm) ret-ann)
-                                                     stbl-fn))
-                                         (res-bind
-                                           (if (and (pairp body) (null (cdr body)) (not (xar-cpp-compound-form-p (car body))))
-                                             (cat "  const " ret-ann " " res-nm " = " (xar-cpp-render-ret-expr (car body) env1 stbl-body) ";\n")
-                                             (cat "  const " ret-ann " " res-nm " = [&]() -> " ret-ann " {\n"
-                                               (xar-cpp-render-stmts body ret-mode 2 env1 stbl-body nil nil)
-                                               "  }();\n"))))
-                                    (cat res-bind
-                                      (xar-cpp-render-contract-asserts ens "ensures" env-ens stbl-ens nil)
-                                      "  return " res-nm ";\n")))))))
-                      (cat kind-cmt cap-cmt uniq-cmt tdecl
-                        "[[nodiscard]] " ret-ann " " fn-name "(" pstr ") {\n"
-                        dec-s req-s bstr "}\n\n"))))))))))))
+                           (want-ps (if (null params) nil (xar-cpp-param-raw-set params is-mac (map)))))
+                      (bind (muts0 used0) (xar-cpp-collect-muts-and-used body want-ps (map) (map))
+                        (let* ((muts (if (fx= (len (map-keys muts0)) 0) nil muts0))
+                               (stbl-in (put (put (xar-cpp-stbl-in-fn stbl-tp) "__cpp_muts" muts) "__cpp_cur_ret_ty" nil))
+                               (stbl-fn (xar-cpp-record-param-types pnames ptypes stbl-in))
+                               (inferred-mv (if has-ret 0 (xar-cpp-body-values-arity body)))
+                               (multi-ret (or (and has-ret (xar-cpp-multi-ret-ty-p ret-ty-expr))
+                                              (fx>= inferred-mv 2)))
+                               (ret-ann (cond
+                                          (has-ret (xar-cpp-render-ret-type-tp ret-ty-expr kw env1 stbl-fn tpset))
+                                          ((fx>= inferred-mv 2) (xar-cpp-tuple-alval-loop inferred-mv nil))
+                                          (t "AlVal")))
+                               (ret-mode (if (or (equal ret-ann "AlVal") (fx= (len ret-ann) 0)) "ret" "ret-typed"))
+                               (stbl-body (if (equal ret-mode "ret-typed")
+                                            (put stbl-fn "__cpp_cur_ret_ty" ret-ann)
+                                            (put stbl-fn "__cpp_cur_ret_ty" nil)))
+                               (uniq-all (if (and has-ret (xar-ty-is-unique-p ret-ty-expr))
+                                           (xar-append-fast uniq-ps (list (cat "-> " (str ret-ty-expr))))
+                                           uniq-ps))
+                               (cap-s (cond
+                                        (has-cap (xar-fmt-cap-spec cap-spec))
+                                        ((not (null evars)) (string-join evars " "))
+                                        (t nil)))
+                               (kind-cmt (cond
+                                           ((equal kind-tag "local") "// local\n")
+                                           (is-mac "// macro\n")
+                                           (t "")))
+                               (cap-cmt (if (null cap-s) "" (cat "// effects: " (xar-cpp-sanitize-comment cap-s nil) "\n")))
+                               (uniq-cmt (if (null uniq-all) "" (cat "// !unique: " (xar-cpp-sanitize-comment (string-join uniq-all ", ") nil) "\n")))
+                               (used1 (if (or (null want-ps) (null reqs)) used0 (xar-cpp-collect-form-refs-in reqs want-ps used0)))
+                               (used2 (if (or (null want-ps) (null ens)) used1 (xar-cpp-collect-form-refs-in ens want-ps used1)))
+                               (used-syms (if (or (null want-ps) (null decs)) used2 (xar-cpp-collect-form-refs-in decs want-ps used2)))
+                               (dec-s (xar-cpp-render-contract-comments decs "decreases" env1 stbl-fn nil))
+                               (req-s (xar-cpp-render-contract-asserts reqs "requires" env1 stbl-fn nil))
+                               (pstr (xar-cpp-fmt-params-def pnames ptypes params has-rest used-syms is-mac))
+                               (bstr
+                                 (cond
+                                   ((null ens)
+                                    (xar-cpp-render-stmts body ret-mode 1 env1 stbl-body multi-ret nil))
+                                   (multi-ret
+                                    (cat (xar-cpp-render-contract-comments ens "ensures" env1 stbl-fn nil)
+                                         (xar-cpp-render-stmts body ret-mode 1 env1 stbl-body multi-ret nil)))
+                                   (t
+                                    (bind (res-nm env-ens) (xar-cpp-env-alloc 'result env1)
+                                      (let* ((stbl-ens (if (and (stringp ret-ann) (not (equal ret-ann "AlVal")))
+                                                         (put stbl-fn (cat "__cpp_ltype_" res-nm) ret-ann)
+                                                         stbl-fn))
+                                             (res-bind
+                                               (if (and (pairp body) (null (cdr body)) (not (xar-cpp-compound-form-p (car body))))
+                                                 (cat "  const " ret-ann " " res-nm " = " (xar-cpp-render-ret-expr (car body) env1 stbl-body) ";\n")
+                                                 (cat "  const " ret-ann " " res-nm " = [&]() -> " ret-ann " {\n"
+                                                   (xar-cpp-render-stmts body ret-mode 2 env1 stbl-body nil nil)
+                                                   "  }();\n"))))
+                                        (cat res-bind
+                                          (xar-cpp-render-contract-asserts ens "ensures" env-ens stbl-ens nil)
+                                          "  return " res-nm ";\n")))))))
+                          (cat kind-cmt cap-cmt uniq-cmt tdecl
+                            "[[nodiscard]] " ret-ann " " fn-name "(" pstr ") {\n"
+                            dec-s req-s bstr "}\n\n"))))))))))))))
 
 ;; Prepare deduplicated C++20 struct field names, constructor param names, and field types (boxing recursive/incomplete types in `AlBox<T>`).
 (def xar-cpp-prep-struct-fields (fields env stbl kw tpset box-set acc-fn acc-pn acc-t seen-f)
@@ -20540,16 +20755,16 @@
          (mp2 (at mstate 4))
          (msplit (at mstate 5))
          (msplit-st (at mstate 6))
-         (cpfx (at mstate 7))
-         (mfn-fwds (xar-cpp-collect-fwd-decls-loop body 0 mlast-val (map) menv1 stbl nil))
-         (msplit-fwds (if (fx= (len (map-keys msplit)) 0)
-                        ""
-                        (xar-cpp-emit-split-mod-fwds body 0 msplit msplit-st (map) stbl nil)))
-         (mp2-str (xar-cpp-render-pass2 mp2 mlast-val msplit-st stbl annotate menv1 docmap cpfx nil))
-         (inner (cat mfn-fwds msplit-fwds mp2-str)))
-    (if (fx= (len inner) 0)
-      ""
-      (cat "namespace " ns " {\n\n" inner "}  // namespace " ns "\n\n"))))
+         (cpfx (at mstate 7)))
+    (bind (mfn-fwds mfwd-set) (xar-cpp-collect-fwd-decls-loop body 0 mlast-val nil (map) menv1 stbl nil (map))
+      (let* ((msplit-fwds (if (fx= (len (map-keys msplit)) 0)
+                            ""
+                            (xar-cpp-emit-split-mod-fwds body 0 msplit msplit-st (map) stbl nil)))
+             (mp2-str (xar-cpp-render-pass2 mp2 mlast-val msplit-st (put stbl "__cpp_fwd_fns" mfwd-set) annotate menv1 docmap cpfx nil))
+             (inner (cat mfn-fwds msplit-fwds mp2-str)))
+        (if (fx= (len inner) 0)
+          ""
+          (cat "namespace " ns " {\n\n" inner "}  // namespace " ns "\n\n"))))))
 
 ;; Render Pass 2 forms (`def`/`defmacro`/`defvar`/split module values/top-level exprs) skipping shadowed redefinitions.
 (def xar-cpp-render-pass2 (items last-val split-states stbl annotate env docmap doc-pfx acc)
@@ -20609,19 +20824,22 @@
            (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx
              (cons code (cons ann acc)))))))))
 
-;; Render a full C++20 scope (top-level or namespace): type forward decls -> Pass 1 types/imports/modules -> O(N) fn/macro/split-mod forward decls -> Pass 2 defs/inits.
+;; Render a full C++20 scope (top-level or namespace): type forward decls -> Pass 1 types/imports/modules -> O(N) struct/fn/macro/split-mod forward decls -> Pass 2 defs/inits.
 (def xar-cpp-render-scope (forms env stbl annotate docmap doc-pfx)
   (bind (last-val last-ty all-tys raw-vals) (xar-cpp-scope-last-defs forms 0 env stbl (map) (map) (map) (map))
     (bind (p1 p2 split-mods) (xar-cpp-partition-scope forms 0 raw-vals nil nil (map))
       (let* ((need-fwd (xar-cpp-find-fwd-types forms 0 last-ty all-tys (map) env stbl (map)))
              (type-fwds (xar-cpp-emit-fwd-types-loop forms 0 last-ty need-fwd env stbl nil)))
         (bind (env1 p1-str split-states) (xar-cpp-render-pass1 p1 last-ty all-tys need-fwd (map) split-mods (map) stbl annotate env docmap doc-pfx nil)
-          (let* ((fn-fwds (xar-cpp-collect-fwd-decls-loop forms 0 last-val (map) env1 stbl nil))
-                 (split-fwds (if (fx= (len (map-keys split-mods)) 0)
-                               ""
-                               (xar-cpp-emit-split-mod-fwds forms 0 split-mods split-states (map) stbl nil)))
-                 (p2-str (xar-cpp-render-pass2 p2 last-val split-states stbl annotate env1 docmap doc-pfx nil)))
-            (cat type-fwds p1-str fn-fwds split-fwds p2-str)))))))
+          (bind (fn-fwds0 fwd-set) (xar-cpp-collect-fwd-decls-loop forms 0 last-val raw-vals (map) env1 stbl nil (map))
+            (let* ((fn-fwds (if (fx= (len fn-fwds0) 0)
+                              ""
+                              (cat (xar-cpp-collect-struct-fwds-loop forms 0 last-ty env1 stbl nil) fn-fwds0)))
+                   (split-fwds (if (fx= (len (map-keys split-mods)) 0)
+                                 ""
+                                 (xar-cpp-emit-split-mod-fwds forms 0 split-mods split-states (map) stbl nil)))
+                   (p2-str (xar-cpp-render-pass2 p2 last-val split-states (put stbl "__cpp_fwd_fns" fwd-set) annotate env1 docmap doc-pfx nil)))
+              (cat type-fwds p1-str fn-fwds split-fwds p2-str))))))))
 
 ;; Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.
 (def xar-cpp-render-module-env (form env stbl annotate docmap doc-pfx)
@@ -20655,6 +20873,8 @@
            "  int64_t id{};\n"
            "  AlPid() = default;\n"
            "  AlPid(int64_t v) : id(v) {}\n"
+           "  template <typename U, std::enable_if_t<!std::is_same_v<U, M> && (std::is_void_v<U> || std::is_void_v<M>), int> = 0>\n"
+           "  AlPid(const AlPid<U>& o) : id(o.id) {}\n"
            "  operator int64_t() const { return id; }\n"
            "  bool operator==(const AlPid&) const = default;\n"
            "};\n\n")
@@ -21319,6 +21539,7 @@
       (cat "template <typename C> inline int64_t al_len(const C& c) {\n"
            "  using D = std::decay_t<C>;\n"
            "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n"
+           "  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;\n"
            "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n"
            "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n"
            "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n"
@@ -21461,7 +21682,8 @@
       "inline AlVal al_unquote_splice(AlVal x) { return x; }\n"
       "")
     (if (has used "al_values")
-      "template <typename... Args> inline AlVal al_values(Args&&...) { return {}; }\n"
+      (cat "inline AlVal al_values() { return {}; }\n"
+           "template <typename First, typename... Rest> inline std::decay_t<First> al_values(First&& first, Rest&&...) { return std::forward<First>(first); }\n")
       "")
     (if (has used "al_reverse")
       (cat "template <typename C> inline auto al_reverse(const C& xs) {\n"
@@ -21584,9 +21806,9 @@
     (if (has used "al_sys_exit") "[[noreturn]] inline void al_sys_exit(int64_t) { throw std::runtime_error(\"exit\"); }\n" "")
     (if (has used "al_sys_getpid") "inline int64_t al_sys_getpid() { return 0; }\n" "")
     (if (has used "al_sys_sleep_ms") "inline AlVal al_sys_sleep_ms(int64_t) { return nullptr; }\n" "")
-    (if (has used "al_self") "inline AlPid al_self() { return 0; }\n" "")
-    (if (has used "al_make_pid") "inline AlPid al_make_pid(int64_t, int64_t) { return 0; }\n" "")
-    (if (has used "al_spawn") "template <typename... Args> inline AlPid al_spawn(Args&&...) { return 0; }\n" "")
+    (if (has used "al_self") "inline AlPid<> al_self() { return 0; }\n" "")
+    (if (has used "al_make_pid") "inline AlPid<> al_make_pid(int64_t, int64_t) { return 0; }\n" "")
+    (if (has used "al_spawn") "template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }\n" "")
     (if (has used "al_send") "inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }\n" "")
     (if (has used "al_monitor") "inline AlVal al_monitor(const AlVal&) { return nullptr; }\n" "")
     (if (has used "al_node_listen") "template <typename... Args> inline AlVal al_node_listen(Args&&...) { return nullptr; }\n" "")
@@ -26712,7 +26934,20 @@
              "(data Expr (Lit (n i64)) (Neg (inner Expr)))\n"
              "(def eval-expr ((e Expr)) -> i64\n"
              "  (match e ((Lit n) n) ((Neg inner) (- (eval-expr inner)))))\n"
-             "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n"))
+             "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n"
+             ";; R12 AlVal multi-value mixed if + len on AlVal holding std::string.\n"
+             "(def mv-mixed-if ((c bool)) -> i64\n"
+             "  (bind (a) (if c (values 10 20) 30) a))\n"
+             "(def mv-mixed-if-str ((c bool)) -> i64\n"
+             "  (bind (a) (if c (values \"hello\" 20) \"yo\") (len a)))\n"
+             "(def mv-mixed-if-het ((c bool)) -> i64\n"
+             "  (bind (a) (if c (values (dyn-id \"hello\") 20) \"yo\") (len a)))\n"
+             "(def len-alval-str ((s str)) -> i64\n"
+             "  (let ((z (dyn-id s))) (len z)))\n"
+             "(def ret-mv-single () -> i64 (values 77 88))\n"
+             "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n"
+             "(def hide-val (x) x)\n"
+             "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n"))
          (driver-cpp
            (cat
              "\n#include <cstdio>\n"
@@ -26748,6 +26983,12 @@
              "  ok &= (mod_top_fwd::call_late(5) == 105 && pre_mod_fn(41) == 42 && read_uses_mid(make_usesmid(mod_mid_ty::mk_mid(33))) == 33);\n"
              "  ok &= (bind_one_mv() == 11);\n"
              "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10 && double_neg() == 42);\n"
+             "  ok &= (mv_mixed_if(true) == 10 && mv_mixed_if(false) == 30);\n"
+             "  ok &= (mv_mixed_if_str(true) == 5 && mv_mixed_if_str(false) == 2);\n"
+             "  ok &= (mv_mixed_if_het(true) == 5 && mv_mixed_if_het(false) == 2);\n"
+             "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n"
+             "  ok &= (ret_mv_single() == 77);\n"
+             "  ok &= (!check_tup_not_int());\n"
              "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n"
              "  return ok ? 0 : 1;\n"
              "}\n"))

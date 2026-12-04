@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 184 fns, 0 structs | 81 effectful]
+// [Alien pure view (ts) | 199 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -672,9 +672,9 @@ export function xarParseProcStatusLoop(buf: unknown, pos: unknown, n: unknown, u
     const end = ((nl < 0n) ? n : nl);
     const llen = al_wrap((end - pos));
     const nxt = ((nl < 0n) ? n : al_wrap((nl + 1n)));
-    if (((uidLine === null) && (llen >= 4n) && al_truthy(xarMatchAtLoop(buf, pos, "Uid:", 0n, 4n)))) {
+    if (((uidLine === null) && (llen >= 4n) && al_truthy(stringEqAt(buf, pos, "Uid:")))) {
       return xarParseProcStatusLoop(buf, nxt, n, al_sub(buf, al_wrap((pos + 4n)), end), capLine);
-    } else if (((capLine === null) && (llen >= 7n) && al_truthy(xarMatchAtLoop(buf, pos, "CapEff:", 0n, 7n)))) {
+    } else if (((capLine === null) && (llen >= 7n) && al_truthy(stringEqAt(buf, pos, "CapEff:")))) {
       return xarParseProcStatusLoop(buf, nxt, n, uidLine, al_sub(buf, al_wrap((pos + 7n)), end));
     } else {
       return xarParseProcStatusLoop(buf, nxt, n, uidLine, capLine);
@@ -2170,9 +2170,474 @@ export function xarPushVisitFrames(imps: XarStrList, depth: bigint, stack: reado
   }
 }
 
-/** Parse an Alien source file purely and extract its inline module names and import list. */
+/** Test whether the 6 bytes at index i spell 'module' case-insensitively. */
+// local
+function xarModuleAtP(s: string, i: bigint, n: bigint): boolean {
+  return (
+    al_bool((al_wrap((i + 6n)) <= n)) &&
+    (
+      al_bool((xarAsciiTolower(al_at(s, i)) === 109n)) &&
+      (
+        al_bool((xarAsciiTolower(al_at(s, al_wrap((i + 1n)))) === 111n)) &&
+        (
+          al_bool((xarAsciiTolower(al_at(s, al_wrap((i + 2n)))) === 100n)) &&
+          (
+            al_bool((xarAsciiTolower(al_at(s, al_wrap((i + 3n)))) === 117n)) &&
+            (
+              al_bool((xarAsciiTolower(al_at(s, al_wrap((i + 4n)))) === 108n)) &&
+              al_bool((xarAsciiTolower(al_at(s, al_wrap((i + 5n)))) === 101n))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Advance past optional line-0 `#!` shebang matching `try-parse-lisp`. */
+// local
+function xarRawSkipShebang(s: string, n: bigint): bigint {
+  if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
+    const nl = bytesFindByte(s, 2n, 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return al_wrap((nl + 1n));
+    }
+  } else {
+    return 0n;
+  }
+}
+
+/** Skip ASCII whitespace and `;`-to-newline comments natively. */
+// local
+function xarRawSkipWs(s: string, i: bigint, n: bigint): bigint {
+  const p = bytesSkipWs(s, i);
+  if ((p >= n)) {
+    return n;
+  } else if ((al_at(s, p) === 59n)) {
+    const nl = bytesFindByte(s, al_wrap((p + 1n)), 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return xarRawSkipWs(s, al_wrap((nl + 1n)), n);
+    }
+  } else {
+    return p;
+  }
+}
+
+/** Advance through a `"..."` or `|...|` literal in O(N) total bytes by retaining the next terminator offset `q` across non-terminator escapes. */
+// local
+function xarRawSkipLitLoop(s: string, n: bigint, term: bigint, q: bigint, bs: bigint): bigint {
+  if (((bs < 0n) || (bs > q))) {
+    return al_wrap((q + 1n));
+  } else if ((al_wrap((bs + 1n)) === q)) {
+    const next = al_wrap((bs + 2n));
+    if ((next >= n)) {
+      return -1n;
+    } else {
+      const nq = bytesFindByte(s, next, term);
+      if ((nq < 0n)) {
+        return -1n;
+      } else {
+        return xarRawSkipLitLoop(s, n, term, nq, bytesFindByte(s, next, 92n));
+      }
+    }
+  } else {
+    const next = al_wrap((bs + 2n));
+    if ((next >= n)) {
+      return -1n;
+    } else {
+      return xarRawSkipLitLoop(s, n, term, q, bytesFindByte(s, next, 92n));
+    }
+  }
+}
+
+/** Skip a `"..."` string or `|...|` bar-symbol literal in linear O(N) time using native `bytes-find-byte`, returning -1 if unterminated. */
+// local
+function xarRawSkipLit(s: string, i: bigint, n: bigint, term: bigint): bigint {
+  if ((i >= n)) {
+    return -1n;
+  } else {
+    const q = bytesFindByte(s, i, term);
+    if ((q < 0n)) {
+      return -1n;
+    } else {
+      return xarRawSkipLitLoop(s, n, term, q, bytesFindByte(s, i, 92n));
+    }
+  }
+}
+
+/** Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, inlining whitespace, comments, and post-atom delimiters. */
+// local
+function xarRawSkipBalanced(s: string, i: bigint, n: bigint, depth: bigint, dq: boolean): bigint {
+  const p = (((i < n) && (al_at(s, i) > 32n)) ? i : bytesSkipWs(s, i));
+  if ((p >= n)) {
+    return -1n;
+  } else {
+    const c = al_at(s, p);
+    if ((c === 41n)) {
+      if (al_truthy(dq)) {
+        return -1n;
+      } else if ((depth <= 1n)) {
+        return al_wrap((p + 1n));
+      } else {
+        return xarRawSkipBalanced(s, al_wrap((p + 1n)), n, al_wrap((depth - 1n)), null);
+      }
+    } else if ((c === 40n)) {
+      return xarRawSkipBalanced(s, al_wrap((p + 1n)), n, al_wrap((depth + 1n)), null);
+    } else if ((c === 59n)) {
+      const nl = bytesFindByte(s, al_wrap((p + 1n)), 10n);
+      if ((nl < 0n)) {
+        return -1n;
+      } else {
+        return xarRawSkipBalanced(s, al_wrap((nl + 1n)), n, depth, dq);
+      }
+    } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(s, al_wrap((p + 1n))) === 40n))) {
+      return xarRawSkipBalanced(s, al_wrap((p + 2n)), n, al_wrap((depth + 1n)), null);
+    } else if (((c === 34n) || (c === 124n))) {
+      const end = xarRawSkipLit(s, al_wrap((p + 1n)), n, c);
+      if ((end < 0n)) {
+        return -1n;
+      } else {
+        return xarRawSkipBalanced(s, end, n, depth, null);
+      }
+    } else if (((c === 39n) || (c === 96n))) {
+      return xarRawSkipBalanced(s, al_wrap((p + 1n)), n, depth, true);
+    } else if ((c === 44n)) {
+      const step = (((al_wrap((p + 1n)) < n) && (al_at(s, al_wrap((p + 1n))) === 64n)) ? 2n : 1n);
+      return xarRawSkipBalanced(s, al_wrap((p + step)), n, depth, true);
+    } else {
+      const end = bytesScanAtom(s, al_wrap((p + 1n)));
+      if ((end >= n)) {
+        return -1n;
+      } else {
+        const c1 = al_at(s, end);
+        if ((c1 === 32n)) {
+          return xarRawSkipBalanced(s, al_wrap((end + 1n)), n, depth, null);
+        } else if ((c1 === 41n)) {
+          if ((depth <= 1n)) {
+            return al_wrap((end + 1n));
+          } else {
+            return xarRawSkipBalanced(s, al_wrap((end + 1n)), n, al_wrap((depth - 1n)), null);
+          }
+        } else {
+          return xarRawSkipBalanced(s, end, n, depth, null);
+        }
+      }
+    }
+  }
+}
+
+/** Skip one raw S-expression datum (including leading quote prefixes), returning end offset or -1 on error. */
+// local
+function xarRawSkipDatum(s: string, i: bigint, n: bigint): bigint {
+  const p = xarRawSkipWs(s, i, n);
+  if ((p >= n)) {
+    return -1n;
+  } else {
+    const c = al_at(s, p);
+    if ((c === 41n)) {
+      return -1n;
+    } else if ((c === 40n)) {
+      return xarRawSkipBalanced(s, al_wrap((p + 1n)), n, 1n, null);
+    } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(s, al_wrap((p + 1n))) === 40n))) {
+      return xarRawSkipBalanced(s, al_wrap((p + 2n)), n, 1n, null);
+    } else if (((c === 34n) || (c === 124n))) {
+      return xarRawSkipLit(s, al_wrap((p + 1n)), n, c);
+    } else if (((c === 39n) || (c === 96n))) {
+      return xarRawSkipDatum(s, al_wrap((p + 1n)), n);
+    } else if ((c === 44n)) {
+      const step = (((al_wrap((p + 1n)) < n) && (al_at(s, al_wrap((p + 1n))) === 64n)) ? 2n : 1n);
+      return xarRawSkipDatum(s, al_wrap((p + step)), n);
+    } else {
+      const end = bytesScanAtom(s, p);
+      if ((end <= p)) {
+        return al_wrap((p + 1n));
+      } else {
+        return end;
+      }
+    }
+  }
+}
+
+/** Parse a tiny single-form slice `(import ...)` via `try-parse-lisp` and validate it via `xar-check-import-form`. */
+// local
+function xarCheckRawImport(txt: string, start: bigint, end: bigint, curMod: unknown, seenImps: XarStrSet, impsRev: XarStrList): unknown {
+  const r = tryParseLisp(al_sub(txt, start, end));
+  if ((!(al_eq(al_vec_get_or(r, 0n, sym("err")), sym("ok"))))) {
+    return [sym("fallback"), null, null];
+  } else {
+    const fs = al_vec_get_or(r, 1n, null);
+    if ((pairp(fs) && (tail(fs) === null) && pairp(head(fs)))) {
+      const ir = xarCheckImportForm(head(fs), curMod, seenImps, impsRev);
+      if (al_truthy(head(ir))) {
+        return [sym("ok"), head(tail(ir)), tail(tail(ir))];
+      } else {
+        return [sym("err"), tail(ir), null];
+      }
+    } else {
+      return [sym("fallback"), null, null];
+    }
+  }
+}
+
+/** Parse one tiny token slice via `try-parse-lisp` to decode bar-escaped `|...|` symbols with 100% One-Reader fidelity. */
+// local
+function xarParseOneSym(s: string, start: bigint, end: bigint): unknown {
+  const r = tryParseLisp(al_sub(s, start, end));
+  if (al_eq(al_vec_get_or(r, 0n, sym("err")), sym("ok"))) {
+    const fs = al_vec_get_or(r, 1n, null);
+    if ((pairp(fs) && (tail(fs) === null) && symbolp(head(fs)))) {
+      return head(fs);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Scan direct child forms inside a top-level `(module ...)` body, parsing only `(import ...)` forms and skipping all other forms. */
+// local
+function xarFastScanModChildren(txt: string, i: bigint, n: bigint, curMod: unknown, seenImps: XarStrSet, impsRev: XarStrList): unknown {
+  const p = xarRawSkipWs(txt, i, n);
+  if ((p >= n)) {
+    return [sym("fallback"), n, seenImps, impsRev];
+  } else {
+    const c = al_at(txt, p);
+    if ((c === 41n)) {
+      return [sym("ok"), al_wrap((p + 1n)), seenImps, impsRev];
+    } else if ((c === 40n)) {
+      const hp = xarRawSkipWs(txt, al_wrap((p + 1n)), n);
+      if ((hp >= n)) {
+        return [sym("fallback"), n, seenImps, impsRev];
+      } else {
+        const hc = al_at(txt, hp);
+        if ((hc === 41n)) {
+          return xarFastScanModChildren(txt, al_wrap((hp + 1n)), n, curMod, seenImps, impsRev);
+        } else if ((hc === 124n)) {
+          const hend = xarRawSkipLit(txt, al_wrap((hp + 1n)), n, 124n);
+          if ((hend < 0n)) {
+            return [sym("fallback"), n, seenImps, impsRev];
+          } else {
+            const end = xarRawSkipBalanced(txt, hend, n, 1n, null);
+            if ((end < 0n)) {
+              return [sym("fallback"), n, seenImps, impsRev];
+            } else if (al_eq(xarParseOneSym(txt, hp, hend), sym("import"))) {
+              const [st, a, b] = xarCheckRawImport(txt, p, end, curMod, seenImps, impsRev);
+              if (al_eq(st, sym("ok"))) {
+                return xarFastScanModChildren(txt, end, n, curMod, a, b);
+              } else {
+                return [st, a, b, null];
+              }
+            } else {
+              return xarFastScanModChildren(txt, end, n, curMod, seenImps, impsRev);
+            }
+          }
+        } else if (((hc === 40n) ||
+          (hc === 34n) ||
+          (hc === 39n) ||
+          (hc === 96n) ||
+          (hc === 44n) ||
+          ((hc === 35n) && (al_wrap((hp + 1n)) < n) && (al_at(txt, al_wrap((hp + 1n))) === 40n)))) {
+          const end = xarRawSkipBalanced(txt, hp, n, 1n, null);
+          if ((end < 0n)) {
+            return [sym("fallback"), n, seenImps, impsRev];
+          } else {
+            return xarFastScanModChildren(txt, end, n, curMod, seenImps, impsRev);
+          }
+        } else {
+          const hend = bytesScanAtom(txt, hp);
+          const isImp = ((al_wrap((hend - hp)) === 6n) ? xarImportAtP(txt, hp, n) : null);
+          const end = xarRawSkipBalanced(txt, hend, n, 1n, null);
+          if ((end < 0n)) {
+            return [sym("fallback"), n, seenImps, impsRev];
+          } else if (al_truthy(isImp)) {
+            const [st, a, b] = xarCheckRawImport(txt, p, end, curMod, seenImps, impsRev);
+            if (al_eq(st, sym("ok"))) {
+              return xarFastScanModChildren(txt, end, n, curMod, a, b);
+            } else {
+              return [st, a, b, null];
+            }
+          } else {
+            return xarFastScanModChildren(txt, end, n, curMod, seenImps, impsRev);
+          }
+        }
+      }
+    } else {
+      const end = xarRawSkipDatum(txt, p, n);
+      if ((end < 0n)) {
+        return [sym("fallback"), n, seenImps, impsRev];
+      } else if (((al_wrap((end - p)) === 1n) && (c === 46n))) {
+        return [sym("fallback"), n, seenImps, impsRev];
+      } else {
+        return xarFastScanModChildren(txt, end, n, curMod, seenImps, impsRev);
+      }
+    }
+  }
+}
+
+/** Scan top-level forms in raw source bytes without building a full AST, parsing only `(import ...)` and `(module <name> ...)` headers. */
+// local
+function xarFastScanTop(txt: string, i: bigint, n: bigint, inlines: XarStrSet, seenImps: XarStrSet, impsRev: XarStrList): unknown {
+  const p = xarRawSkipWs(txt, i, n);
+  if ((p >= n)) {
+    return [sym("ok"), inlines, reverse(impsRev)];
+  } else {
+    const c = al_at(txt, p);
+    if ((c === 41n)) {
+      return [sym("fallback"), null, null];
+    } else if ((c === 40n)) {
+      const hp = xarRawSkipWs(txt, al_wrap((p + 1n)), n);
+      if ((hp >= n)) {
+        return [sym("fallback"), null, null];
+      } else {
+        const hc = al_at(txt, hp);
+        if ((hc === 41n)) {
+          return xarFastScanTop(txt, al_wrap((hp + 1n)), n, inlines, seenImps, impsRev);
+        } else if ((hc === 124n)) {
+          const hend = xarRawSkipLit(txt, al_wrap((hp + 1n)), n, 124n);
+          if ((hend < 0n)) {
+            return [sym("fallback"), null, null];
+          } else {
+            const hsym = xarParseOneSym(txt, hp, hend);
+            if (al_eq(hsym, sym("import"))) {
+              const end = xarRawSkipBalanced(txt, hend, n, 1n, null);
+              if ((end < 0n)) {
+                return [sym("fallback"), null, null];
+              } else {
+                const [st, a, b] = xarCheckRawImport(txt, p, end, null, seenImps, impsRev);
+                if (al_eq(st, sym("ok"))) {
+                  return xarFastScanTop(txt, end, n, inlines, a, b);
+                } else {
+                  return [st, a, null];
+                }
+              }
+            } else if (al_eq(hsym, sym("module"))) {
+              const np = xarRawSkipWs(txt, hend, n);
+              if ((np >= n)) {
+                return [sym("fallback"), null, null];
+              } else if ((al_at(txt, np) === 41n)) {
+                return xarFastScanTop(txt, al_wrap((np + 1n)), n, inlines, seenImps, impsRev);
+              } else {
+                const nend = xarRawSkipDatum(txt, np, n);
+                const nc = al_at(txt, np);
+                if (((nend < 0n) || ((al_wrap((nend - np)) === 1n) && (nc === 46n)))) {
+                  return [sym("fallback"), null, null];
+                } else {
+                  const msym = (
+                    ((nc === 40n) || (nc === 34n) || (nc === 39n) || (nc === 96n) || (nc === 44n))
+                      ? null
+                      : xarParseOneSym(txt, np, nend)
+                  );
+                  const mname = ((msym === null) ? null : String(msym));
+                  const in2 = ((mname === null) ? inlines : mapPut(inlines, mname, true));
+                  const [st, mend, s2, ir2] = xarFastScanModChildren(txt, nend, n, mname, seenImps, impsRev);
+                  if (al_eq(st, sym("ok"))) {
+                    return xarFastScanTop(txt, mend, n, in2, s2, ir2);
+                  } else {
+                    return [st, mend, null];
+                  }
+                }
+              }
+            } else {
+              const end = xarRawSkipBalanced(txt, hend, n, 1n, null);
+              if ((end < 0n)) {
+                return [sym("fallback"), null, null];
+              } else {
+                return xarFastScanTop(txt, end, n, inlines, seenImps, impsRev);
+              }
+            }
+          }
+        } else if (((hc === 40n) ||
+          (hc === 34n) ||
+          (hc === 39n) ||
+          (hc === 96n) ||
+          (hc === 44n) ||
+          ((hc === 35n) && (al_wrap((hp + 1n)) < n) && (al_at(txt, al_wrap((hp + 1n))) === 40n)))) {
+          const end = xarRawSkipBalanced(txt, hp, n, 1n, null);
+          if ((end < 0n)) {
+            return [sym("fallback"), null, null];
+          } else {
+            return xarFastScanTop(txt, end, n, inlines, seenImps, impsRev);
+          }
+        } else {
+          const hend = bytesScanAtom(txt, hp);
+          const hlen = al_wrap((hend - hp));
+          if (((hlen === 6n) && al_truthy(xarImportAtP(txt, hp, n)))) {
+            const end = xarRawSkipBalanced(txt, hend, n, 1n, null);
+            if ((end < 0n)) {
+              return [sym("fallback"), null, null];
+            } else {
+              const [st, a, b] = xarCheckRawImport(txt, p, end, null, seenImps, impsRev);
+              if (al_eq(st, sym("ok"))) {
+                return xarFastScanTop(txt, end, n, inlines, a, b);
+              } else {
+                return [st, a, null];
+              }
+            }
+          } else if (((hlen === 6n) && al_truthy(xarModuleAtP(txt, hp, n)))) {
+            const np = xarRawSkipWs(txt, hend, n);
+            if ((np >= n)) {
+              return [sym("fallback"), null, null];
+            } else if ((al_at(txt, np) === 41n)) {
+              return xarFastScanTop(txt, al_wrap((np + 1n)), n, inlines, seenImps, impsRev);
+            } else {
+              const nend = xarRawSkipDatum(txt, np, n);
+              const nc = al_at(txt, np);
+              if (((nend < 0n) || ((al_wrap((nend - np)) === 1n) && (nc === 46n)))) {
+                return [sym("fallback"), null, null];
+              } else {
+                const msym = (
+                  ((nc === 40n) || (nc === 34n) || (nc === 39n) || (nc === 96n) || (nc === 44n))
+                    ? null
+                    : xarParseOneSym(txt, np, nend)
+                );
+                const mname = ((msym === null) ? null : String(msym));
+                const in2 = ((mname === null) ? inlines : mapPut(inlines, mname, true));
+                const [st, mend, s2, ir2] = xarFastScanModChildren(txt, nend, n, mname, seenImps, impsRev);
+                if (al_eq(st, sym("ok"))) {
+                  return xarFastScanTop(txt, mend, n, in2, s2, ir2);
+                } else {
+                  return [st, mend, null];
+                }
+              }
+            }
+          } else {
+            const end = xarRawSkipBalanced(txt, hend, n, 1n, null);
+            if ((end < 0n)) {
+              return [sym("fallback"), null, null];
+            } else {
+              return xarFastScanTop(txt, end, n, inlines, seenImps, impsRev);
+            }
+          }
+        }
+      }
+    } else {
+      const end = xarRawSkipDatum(txt, p, n);
+      if (((end < 0n) || ((al_wrap((end - p)) === 1n) && (c === 46n)))) {
+        return [sym("fallback"), null, null];
+      } else {
+        return xarFastScanTop(txt, end, n, inlines, seenImps, impsRev);
+      }
+    }
+  }
+}
+
+/** Scan an Alien source file purely to extract its inline module names and import list, falling back to full `xar-parse-lisp` on syntax errors. */
 export function xarScanFileImports(path: string, txt: string): XarResult {
-  return xarLetOkWith(e(cons(null, ("parse error in " + path + ": " + e))), forms(xarParseLisp(txt))(), xarScanAstModsImports(forms));
+  const n = al_len(txt);
+  const start = xarRawSkipShebang(txt, n);
+  const [st, a, b] = xarFastScanTop(txt, start, n, new Map(), new Map(), null);
+  if (al_eq(st, sym("ok"))) {
+    return cons(true, [a, b]);
+  } else if (al_eq(st, sym("err"))) {
+    return cons(null, a);
+  } else {
+    return xarLetOkWith(e(cons(null, ("parse error in " + path + ": " + e))), forms(xarParseLisp(txt))(), xarScanAstModsImports(forms));
+  }
 }
 
 /** Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards. */
@@ -2256,8 +2721,41 @@ export function xarKeyAppendMods(mods: readonly XarVecRes[], acc: XarStrList): X
   }
 }
 
-/** Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits. */
-export function xarComputeHintKey(opts: XarOpts, rp1: string, st1: unknown, rp2: string, st2: unknown, src: string, mods: readonly XarVecRes[]): string {
+/** Push length-framed module name and source byte pieces onto a reversed preimage list for a single `bytes-concat`. */
+// local
+function xarKeyPushModsRev(mods: readonly XarVecRes[], acc: XarStrList): XarStrList {
+  if ((mods === null)) {
+    return acc;
+  } else {
+    const m = head(mods);
+    const mname = al_vec_get_or(m, 0n, "");
+    const mtxt = al_vec_get_or(m, 2n, "");
+    return xarKeyPushModsRev(tail(mods), cons(
+      "\n",
+      cons(
+        mtxt,
+        cons(
+          ":",
+          cons(
+            String(al_len(mtxt)),
+            cons(":", cons(mname, cons(":", cons(String(al_len(mname)), cons("mod:", acc)))))
+          )
+        )
+      )
+    ));
+  }
+}
+
+/** Pre-encode the shared `"script:<len>:<src>\n" + mods` SHA-256 preimage suffix in one flat `bytes-concat`. */
+// local
+function xarBuildKeyBodyBlob(src: string, mods: readonly XarVecRes[]): string {
+  const acc0 = ["\n", src, ":", String(al_len(src)), "script:"];
+  return bytesConcat(reverse(xarKeyPushModsRev(mods, acc0)));
+}
+
+/** Compute an untrusted zero-fork speculative hint key reusing a pre-built script+mods payload blob. */
+// local
+function xarComputeHintKeyBlob(opts: XarOpts, rp1: string, st1: unknown, rp2: string, st2: unknown, bodyBlob: string): string {
   const fastFp = (rp1 + ":" + String(nth(0n, st1)) + ":" + String(nth(1n, st1)) + ":" + String(nth(2n, st1)) + "\n" + rp2 + ":" + String(nth(0n, st2)) + ":" + String(nth(1n, st2)) + ":" + String(nth(2n, st2)));
   const tier = (al_truthy(al_map_get_or(opts, "o2", null)) ? "O2" : "O1");
   const tc = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? "no-tc" : (al_truthy(al_map_get_or(opts, "strict-types", null)) ? "strict" : "tc"));
@@ -2266,7 +2764,7 @@ export function xarComputeHintKey(opts: XarOpts, rp1: string, st1: unknown, rp2:
   const ccK = (al_truthy(al_map_get_or(opts, "check-contracts", null)) ? "1" : "0");
   const fastK = (al_truthy(al_map_get_or(opts, "fast", null)) ? "1" : "0");
   const shakeK = (al_truthy(al_map_get_or(opts, "shake", null)) ? "1" : "0");
-  const hdr = [
+  const parts = [
     "alien-run-hint-v1\n",
     "tier:",
     String(al_len(tier)),
@@ -2303,18 +2801,19 @@ export function xarComputeHintKey(opts: XarOpts, rp1: string, st1: unknown, rp2:
     ":",
     fastFp,
     "\n",
-    "script:",
-    String(al_len(src)),
-    ":",
-    src,
-    "\n"
+    bodyBlob
   ];
-  const parts = append(hdr, xarKeyAppendMods(mods, null));
   return xarSha256Hex(bytesConcat(parts));
 }
 
-/** Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules. */
-export function xarComputeCacheKey(opts: XarOpts, toolFp: string, src: string, mods: readonly XarVecRes[]): string {
+/** Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits. */
+export function xarComputeHintKey(opts: XarOpts, rp1: string, st1: unknown, rp2: string, st2: unknown, src: string, mods: readonly XarVecRes[]): string {
+  return xarComputeHintKeyBlob(opts, rp1, st1, rp2, st2, xarBuildKeyBodyBlob(src, mods));
+}
+
+/** Compute the alien-run-v2 SHA-256 hex cache key reusing a pre-built script+mods payload blob. */
+// local
+function xarComputeCacheKeyBlob(opts: XarOpts, toolFp: string, bodyBlob: string): string {
   const tier = (al_truthy(al_map_get_or(opts, "o2", null)) ? "O2" : "O1");
   const tc = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? "no-tc" : (al_truthy(al_map_get_or(opts, "strict-types", null)) ? "strict" : "tc"));
   const caps = al_map_get_or(opts, "caps", null);
@@ -2322,7 +2821,7 @@ export function xarComputeCacheKey(opts: XarOpts, toolFp: string, src: string, m
   const ccK = (al_truthy(al_map_get_or(opts, "check-contracts", null)) ? "1" : "0");
   const fastK = (al_truthy(al_map_get_or(opts, "fast", null)) ? "1" : "0");
   const shakeK = (al_truthy(al_map_get_or(opts, "shake", null)) ? "1" : "0");
-  const hdr = [
+  const parts = [
     "alien-run-v2\n",
     "tier:",
     String(al_len(tier)),
@@ -2359,14 +2858,14 @@ export function xarComputeCacheKey(opts: XarOpts, toolFp: string, src: string, m
     ":",
     toolFp,
     "\n",
-    "script:",
-    String(al_len(src)),
-    ":",
-    src,
-    "\n"
+    bodyBlob
   ];
-  const parts = append(hdr, xarKeyAppendMods(mods, null));
   return xarSha256Hex(bytesConcat(parts));
+}
+
+/** Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules. */
+export function xarComputeCacheKey(opts: XarOpts, toolFp: string, src: string, mods: readonly XarVecRes[]): string {
+  return xarComputeCacheKeyBlob(opts, toolFp, xarBuildKeyBodyBlob(src, mods));
 }
 
 /** Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer. */
@@ -2904,7 +3403,7 @@ export function xarReadValidHintKey(canonDir: string, hkey: string): unknown {
 
 /** Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate. */
 /** @caps (!fs-ro !exec !try) */
-export function xarVerifyFastWarmEntry(canonDir: string, stDir0: unknown, sent: string, stSent: unknown, rpComp: string, stC1: unknown, rpCli: string, stC2: unknown, candKey: string, opts: XarOpts, src: string, mods: readonly XarVecRes[], uidStr: string): XarTagResult {
+export function xarVerifyFastWarmEntry(canonDir: string, stDir0: unknown, sent: string, stSent: unknown, rpComp: string, stC1: unknown, rpCli: string, stC2: unknown, candKey: string, opts: XarOpts, bodyBlob: string, uidStr: string): XarTagResult {
   const entry = xarPathJoin(canonDir, ("script-" + candKey));
   const sidecar = (entry + ".sha256");
   const stBin = sysLstat(entry);
@@ -2935,7 +3434,7 @@ export function xarVerifyFastWarmEntry(canonDir: string, stDir0: unknown, sent: 
         return cons(sym("miss"), null);
       } else {
         const toolFp = (rpComp + ":" + al_at(rComp, 3n) + "\n" + rpCli + ":" + al_at(rCli, 3n));
-        const realKey = xarComputeCacheKey(opts, toolFp, src, mods);
+        const realKey = xarComputeCacheKeyBlob(opts, toolFp, bodyBlob);
         if ((!(al_equal(realKey, candKey)))) {
           return cons(sym("miss"), null);
         } else {
@@ -3003,12 +3502,13 @@ export function xarTryFastWarmHit(rawDir: unknown, opts: XarOpts, compiler: stri
             if (((!al_truthy(xarRegStatP(stC1))) || (!al_truthy(xarRegStatP(stC2))))) {
               return cons(sym("miss"), null);
             } else {
-              const hkey = xarComputeHintKey(opts, rpComp, stC1, rpCli, stC2, src, mods);
+              const bodyBlob = xarBuildKeyBodyBlob(src, mods);
+              const hkey = xarComputeHintKeyBlob(opts, rpComp, stC1, rpCli, stC2, bodyBlob);
               const candKey = xarReadValidHintKey(canonDir, hkey);
               if ((candKey === null)) {
                 return cons(sym("miss"), null);
               } else {
-                return xarVerifyFastWarmEntry(canonDir, stDir0, sent, stSent, rpComp, stC1, rpCli, stC2, candKey, opts, src, mods, uidStr);
+                return xarVerifyFastWarmEntry(canonDir, stDir0, sent, stSent, rpComp, stC1, rpCli, stC2, candKey, opts, bodyBlob, uidStr);
               }
             }
           }
