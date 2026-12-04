@@ -1256,18 +1256,16 @@ def xa_acr_rt_sched_routines():
                         [
                             sym("if"),
                             [sym("!="), sym("notify"), 0],
-                            [
-                                sym("store"),
-                                sym("i64"),
-                                [sym("i64->ptr"), sym("act")],
-                                152,
-                                [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 152], 1]
-                            ]
+                            [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("act")], 152, 1]
                         ],
                         [sym("call-void"), "rt_spin_unlock", sym("mlk")],
                         [
                             sym("if"),
-                            [sym("!="), sym("notify"), 0],
+                            [
+                                sym("and"),
+                                [sym("!="), sym("notify"), 0],
+                                [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 120], 0]
+                            ],
                             [sym("sys-void"), sym("futex"), [sym("+"), sym("act"), 152], 129, 1, 0, 0, 0]
                         ],
                         [sym("ret"), 1]
@@ -1741,15 +1739,7 @@ def xa_acr_rt_sched_routines():
                         ],
                         [
                             sym("if"),
-                            [
-                                sym("and"),
-                                [sym("=="), sym("act"), 0],
-                                [
-                                    sym(">"),
-                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0],
-                                    1
-                                ]
-                            ],
+                            [sym("=="), sym("act"), 0],
                             [
                                 sym("let"),
                                 [[sym("sp"), sym("i64"), 0]],
@@ -3526,21 +3516,43 @@ def xa_acr_rt_abi_routines():
                                                 ]
                                             ],
                                             [
-                                                sym("if"),
-                                                [sym(">"), sym("dl_ns"), 0],
+                                                sym("let"),
+                                                [[sym("sp"), sym("i64"), 0]],
                                                 [
-                                                    sym("let*"),
+                                                    sym("while"),
                                                     [
-                                                        [sym("rem"), sym("i64"), [sym("-"), sym("dl_ns"), sym("now")]],
-                                                        [sym("sec"), sym("i64"), [sym("udiv"), sym("rem"), 1000000000]],
-                                                        [sym("nsec"), sym("i64"), [sym("-"), sym("rem"), [sym("*"), sym("sec"), 1000000000]]],
-                                                        [sym("tsp"), sym("ptr"), [sym("i64->ptr"), sym("ts_i")]]
+                                                        sym("and"),
+                                                        [sym("<"), sym("sp"), 4096],
+                                                        [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 168], 0]
                                                     ],
-                                                    [sym("store"), sym("i64"), sym("tsp"), 0, sym("sec")],
-                                                    [sym("store"), sym("i64"), sym("tsp"), 8, sym("nsec")],
-                                                    [sym("sys-void"), sym("futex"), [sym("+"), sym("act"), 152], 128, sym("mseq"), sym("ts_i"), 0, 0]
+                                                    [sym("set!"), sym("sp"), [sym("+"), sym("sp"), 1]]
                                                 ],
-                                                [sym("sys-void"), sym("futex"), [sym("+"), sym("act"), 152], 128, sym("mseq"), 0, 0, 0]
+                                                [
+                                                    sym("if"),
+                                                    [sym(">="), sym("sp"), 4096],
+                                                    [
+                                                        sym("progn"),
+                                                        [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("act")], 120, 1],
+                                                        [
+                                                            sym("if"),
+                                                            [sym(">"), sym("dl_ns"), 0],
+                                                            [
+                                                                sym("let*"),
+                                                                [
+                                                                    [sym("rem"), sym("i64"), [sym("-"), sym("dl_ns"), sym("now")]],
+                                                                    [sym("sec"), sym("i64"), [sym("udiv"), sym("rem"), 1000000000]],
+                                                                    [sym("nsec"), sym("i64"), [sym("-"), sym("rem"), [sym("*"), sym("sec"), 1000000000]]],
+                                                                    [sym("tsp"), sym("ptr"), [sym("i64->ptr"), sym("ts_i")]]
+                                                                ],
+                                                                [sym("store"), sym("i64"), sym("tsp"), 0, sym("sec")],
+                                                                [sym("store"), sym("i64"), sym("tsp"), 8, sym("nsec")],
+                                                                [sym("sys-void"), sym("futex"), [sym("+"), sym("act"), 152], 128, sym("mseq"), sym("ts_i"), 0, 0]
+                                                            ],
+                                                            [sym("sys-void"), sym("futex"), [sym("+"), sym("act"), 152], 128, sym("mseq"), 0, 0, 0]
+                                                        ],
+                                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("act")], 120, 0]
+                                                    ]
+                                                ]
                                             ]
                                         ]
                                     ],

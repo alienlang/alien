@@ -19,8 +19,35 @@
     t
     (error (cat name ": expected " (format-sexp expected) ", got " (format-sexp actual)))))
 
+;; Tests that every byte receives the same JSON treatment in each position of a scanner word.
+(def- check-json-word-bytes ((offset i64) (b i64)) -> bool
+  (cond
+    ((fx= offset 4) t)
+    ((fx= b 256) (check-json-word-bytes (fx+ offset 1) 0))
+    (t
+     (let* ((raw (cat (sub "abc" 0 offset) (bytes-byte b) "XYZ"))
+            (quoted (cat "\"" raw "\""))
+            (plain (and (fx>= b 32) (fx< b 128) (not (fx= b 34)) (not (fx= b 92)))))
+       (expect "JSON byte lane" plain (car (json/parse quoted)))
+       (expect "SJSON byte lane" (if plain 'ok 'err) (car (sj/decode quoted)))
+       (m/when plain
+         (expect "JSON plain encoding" quoted (json/quote-str raw))
+         (expect "SJSON plain encoding" quoted (sj/encode raw)))
+       (check-json-word-bytes offset (fx+ b 1))))))
+
 ;; Checks short integer boundaries, exact fallback, JSONL recovery and Unicode escape handling.
 (def check-json ()
+  (check-json-word-bytes 0 0)
+  (expect "ordinary JSON keeps the last decoded name" 2
+          (get (cdr (json/parse "{\"x\":1,\"\\u0078\":2}")) "x"))
+  (expect "strict JSON rejects the same decoded name" 'err
+          (car (sj/decode "{\"x\":1,\"\\u0078\":2}")))
+  (expect "SJSON negative 18-digit integer" (cons 'ok -999999999999999999)
+          (sj/decode "-999999999999999999"))
+  (expect "SJSON negative exact fallback" (cons 'ok -1152921504606846977)
+          (sj/decode "-1152921504606846977"))
+  (expect "JSON Unicode across scanner words" (cons t "abc雪😃xyz") (json/parse "\"abc雪😃xyz\""))
+  (expect "SJSON Unicode across scanner words" (cons 'ok "abc雪😃xyz") (sj/decode "\"abc雪😃xyz\""))
   (expect "18-digit integer" (cons t 999999999999999999) (json/parse "999999999999999999"))
   (expect "negative 18-digit integer" (cons t -999999999999999999) (json/parse "-999999999999999999"))
   (expect "minimum fixnum" (cons t -1152921504606846976) (json/parse "-1152921504606846976"))
@@ -37,7 +64,15 @@
 ;; Tests single-line batch-item validation and decoded null versus an absent member.
 (def check-rpc ()
   (let* ((frame "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"\"}")
-         (p (rpc/parse-frame frame)))
+         (p (rpc/parse-frame frame))
+         (dupe "{\"jsonrpc\":\"2.0\",\"id\":1,\"\\u0069d\":2,\"method\":\"x\"}")
+         (nested "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"x\":null,\"x\":2}]}"))
+    (expect "duplicate decoded frame member is a parse error" -32700
+            (get (cdr (rpc/parse-single-frame dupe)) "code"))
+    (expect "duplicate names in nested objects invalidate wire batch input" nil
+            (car (rpc/parse-frame (cat "[" nested "]"))))
+    (expect "duplicate names in nested objects invalidate pre-encoded batch items" nil
+            (car (rpc/try-encode-batch (list nested))))
     (expect "explicit null id is present" 'request (get (cdr p) "kind"))
     (expect "missing params are absent" nil (get (cdr p) "has-params"))
     (expect "explicit null params are invalid" nil
@@ -47,8 +82,22 @@
     (expect "a batch item must be exactly one value" nil
             (car (rpc/try-encode-batch (list (cat frame "," frame)))))))
 
+;; Exercises all byte values in each lane of the right trim fast path against the scalar contract.
+(def- check-trim-word-bytes ((offset i64) (b i64)) -> bool
+  (cond
+    ((fx= offset 4) t)
+    ((fx= b 256) (check-trim-word-bytes (fx+ offset 1) 0))
+    (t
+     (let* ((spaces (cat " \t" (bytes-byte 11) (bytes-byte 12) "\r\n "))
+            (prefix (cat "text" (sub spaces 0 offset) (bytes-byte b)))
+            (tail (sub spaces 0 (fx+ 4 offset)))
+            (ws (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))))
+       (expect "right trim byte lane" (if ws "text" prefix) (s/trim-right (cat prefix tail)))
+       (check-trim-word-bytes offset (fx+ b 1))))))
+
 ;; Checks delimiter fast paths, empty fields, byte values and multi-byte tokens.
 (def check-strings ()
+  (check-trim-word-bytes 0 0)
   (let ((z (bytes-byte 0)))
     (expect "single-byte split preserves empty fields" '("" "a" "" "") (s/split-str ",a,," ","))
     (expect "byte-zero split" '("" "a" "") (s/split-str (cat z "a" z) z))
@@ -80,11 +129,17 @@
           (m/and-let* ((x nil) (y (error "unreachable initializer"))) (error "unreachable body")))
   (expect "shadowed bindings use the preceding value" 5 (m/and-let* ((x 4) (x (+ x 1))) x))
   (expect "a present nil is Some" t (res/some-p (res/map-get-opt (map "k" nil) "k")))
-  (expect "an absent key is None" t (res/none-p (res/map-get-opt (map "k" nil) "other"))))
+  (expect "an absent key is None" t (res/none-p (res/map-get-opt (map "k" nil) "other")))
+  (expect "negative vector index returns Some" 8 (res/option-unwrap-or (res/vec-get-opt #(7 8) -1) 0))
+  (expect "wide vector index returns None, not overflow" t
+          (res/none-p (res/vec-get-opt #(7 8) 18446744073709551616)))
+  (expect "wide negative persistent vector index returns None" t
+          (res/none-p (res/pvec-get-opt (pvec-push (pvec-empty) 7) -18446744073709551616))))
 
 ;; Covers helper behavior where the faster path skips a previously required generic operation.
 (def check-tools ()
   (expect "two middle floating samples" 3.5 (bench/median-f64 '(9.0 1.0 4.0 3.0)))
+  (expect "mixed integer and float samples still widen" 3.5 (bench/median-f64 '(9.0 1.0 4.0 3)))
   (expect "non-middle NaN still propagates" nil
           (let ((mid (bench/median-f64 (list 1.0 2.0 3.0 (f64/ 0.0 0.0))))) (f64= mid mid)))
   (expect "long flag presence" t (get (cdr (cli/parse-args '("--ready") '(("ready" flag "r" nil "")))) "ready"))
@@ -92,7 +147,10 @@
   (expect "dirname preserves root" "/" (sh/dirname "////"))
   (expect "basename preserves root" "/" (sh/basename "////"))
   (expect "normalized skip deduplication" '("[SKIP] test: bin not found")
-          (tk/skip-scan "[SKIP] /tmp/first/test: bin not found\n [SKIP] /tmp/second/test: bin not found\r\n")))
+          (tk/skip-scan "[SKIP] /tmp/first/test: bin not found\n [SKIP] /tmp/second/test: bin not found\r\n"))
+  (expect "repeated raw skip preserves a distinct record of the same length"
+          '("[SKIP] test: a not found" "[SKIP] test: b not found")
+          (tk/skip-scan "[SKIP] test: a not found\nrun completed\n[SKIP] test: a not found\n[SKIP] test: b not found\n")))
 
 ;; Checks the CWD error contract when the harness has removed the empty current directory.
 (def deleted-cwd () (!fs-ro !try)

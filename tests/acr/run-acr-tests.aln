@@ -183,9 +183,9 @@
             (cdr r1)))))
 
 ;; Compile and run one module-importing ACR fixture (e.g. t12, t13) via build/alien --acr --lib-dir lib
-;; across O1/O2 and W=1/W=4.
+;; (plus --strict-types when strict-p) across O1/O2 and W=1/W=4.
 (def- run-one-lib-fixture-matrix ((tly Tally) (acr-comp str) (alien-cli str)
-                                  (work-dir str) (name str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+                                  (work-dir str) (name str) (verbose bool) (strict-p bool)) -> Tally (!io !fs-ro !exec)
   (cond
     ((or (null alien-cli) (not (sh/exec-p alien-cli)))
      (record-skip tly (cat name ": build/alien CLI not found")))
@@ -194,33 +194,37 @@
             (bin-o1 (sh/path-join work-dir (cat name "_acr_o1")))
             (bin-o2 (sh/path-join work-dir (cat name "_acr_o2")))
             (stress-p (equal name "t13_lifecycle"))
+            (flags (if strict-p (list "--acr" "--strict-types") (list "--acr")))
+            (tier1 (if strict-p "O1 strict" "O1"))
+            (tier2 (if strict-p "O2 strict" "O2"))
             (c1 (sh/exec-timeout 120 nil
-                  (list alien-cli "--acr" "--compiler" acr-comp "--lib-dir" "lib"
-                        "-O1" "--file" src "--bin" bin-o1)
+                  (append (cons alien-cli flags)
+                          (list "--compiler" acr-comp "--lib-dir" "lib" "-O1" "--file" src "--bin" bin-o1))
                   ""))
             (t1 (if (fx= (at c1 0) 0)
-                  (let* ((a (run-acr-matrix-cell tly name "O1" bin-o1 1 stress-p verbose (make-map))))
-                    (car (run-acr-matrix-cell (car a) name "O1" bin-o1 4 stress-p verbose (cdr a))))
-                  (record-fail tly (cat "compile " name " [O1]")
+                  (let* ((a (run-acr-matrix-cell tly name tier1 bin-o1 1 stress-p verbose (make-map))))
+                    (car (run-acr-matrix-cell (car a) name tier1 bin-o1 4 stress-p verbose (cdr a))))
+                  (record-fail tly (cat "compile " name " [" tier1 "]")
                     (cat "rc=" (str (at c1 0)) " " (short-diag (at c1 1) (at c1 2))))))
             (c2 (sh/exec-timeout 120 nil
-                  (list alien-cli "--acr" "--compiler" acr-comp "--lib-dir" "lib"
-                        "-O2" "--file" src "--bin" bin-o2)
+                  (append (cons alien-cli flags)
+                          (list "--compiler" acr-comp "--lib-dir" "lib" "-O2" "--file" src "--bin" bin-o2))
                   "")))
        (if (fx= (at c2 0) 0)
-         (let* ((b (run-acr-matrix-cell t1 name "O2" bin-o2 1 stress-p verbose (make-map))))
-           (car (run-acr-matrix-cell (car b) name "O2" bin-o2 4 stress-p verbose (cdr b))))
-         (record-fail t1 (cat "compile " name " [O2]")
+         (let* ((b (run-acr-matrix-cell t1 name tier2 bin-o2 1 stress-p verbose (make-map))))
+           (car (run-acr-matrix-cell (car b) name tier2 bin-o2 4 stress-p verbose (cdr b))))
+         (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
 
-;; Run a list of module-importing ACR fixtures (t12, t13) across O1/O2 and W=1/W=4.
+;; Run a list of module-importing ACR fixtures (t12, t13, ...) across O1/O2 and W=1/W=4, compiling each with
+;; --strict-types when strict-p.
 (def- run-stage-lib-loop ((tly Tally) (acr-comp str) (alien-cli str)
-                          (work-dir str) (names StrList) (verbose bool)) -> Tally (!io !fs-ro !exec)
+                          (work-dir str) (names StrList) (verbose bool) (strict-p bool)) -> Tally (!io !fs-ro !exec)
   (if (null names)
     tly
     (run-stage-lib-loop
-      (run-one-lib-fixture-matrix tly acr-comp alien-cli work-dir (car names) verbose)
-      acr-comp alien-cli work-dir (cdr names) verbose)))
+      (run-one-lib-fixture-matrix tly acr-comp alien-cli work-dir (car names) verbose strict-p)
+      acr-comp alien-cli work-dir (cdr names) verbose strict-p)))
 
 ;; Stage 3: Compile and run fixtures t01..t11 across O1/O2 and ALIEN_ACR_WORKERS=1/4.
 (def- run-stage-core-loop ((tly Tally) (acr-comp str) (work-dir str) (names StrList) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
@@ -461,9 +465,11 @@
                                  "t20_acr_hardening_regress"
                                  "t20_acr_dist_nodes"
                                  "t21_acr_tls_https"
-                                 "t22_acr_wave_t7_types"
                                  "t21_tc_lifetime_stress"
                                  "t25_reactor_dio_handoff"))
+             ;; Built with --strict-types: Wave-T7 interop and the acr_net / acr_http / acr_supervisor signatures.
+             (strict-fixtures (list "t22_acr_wave_t7_types"
+                                    "t26_acr_strict_libs"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
              (t1 (run-stage-selftests t0 acr-comp stock-cli work-dir verbose))
@@ -471,7 +477,8 @@
              (st3 (run-stage-core-loop t2 acr-comp work-dir core-fixtures verbose (make-map)))
              (t3a (car st3))
              (outputs (cdr st3))
-             (t3 (run-stage-lib-loop t3a acr-comp stock-cli work-dir lib-fixtures verbose))
+             (t3b (run-stage-lib-loop t3a acr-comp stock-cli work-dir lib-fixtures verbose nil))
+             (t3 (run-stage-lib-loop t3b acr-comp stock-cli work-dir strict-fixtures verbose t))
              (t4 (run-stage-fairness-ablation t3 acr-comp work-dir))
              (t5 (cond
                    ((get opts "skip-parity")

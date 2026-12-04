@@ -23,6 +23,26 @@
   (import acr_net :as net)
   (import acr_supervisor :as sup)
 
+  ;; Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
+  ;; detail), and rest the bytes already buffered past them.
+  (type RdRes (tuple sym str str))
+
+  ;; Parsed request line #(tag method path query version); an 'err result carries its detail as method.
+  (type ReqLine (tuple sym str str str str))
+
+  ;; Parsed status line #(tag version status reason); an 'err result carries its detail as version.
+  (type StatusLine (tuple sym str i64 str))
+
+  ;; Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host).
+  (type HdrState (tuple (list str) bool bool bool bool))
+
+  ;; Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
+  ;; --strict-types their value type is a type parameter: a record is built as a mixed literal, then
+  ;; widened here at zero cost (the constant-false join only steers the type checker).
+  (def- (hrec u v) ((m (map sym u))) -> (map sym v)
+    (let ((e (if (fx= 0 1) 'hrec m)))
+      e))
+
   ;; ---------------------------------------------------------------------------
   ;; Internal pure ASCII, parsing, formatting & HTTP framing helpers
   ;; ---------------------------------------------------------------------------
@@ -41,7 +61,7 @@
       (t (find-upper-loop s (fx+ i 1) n))))
 
   ;; Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices.
-  (def- lower-chunks-loop ((s str) (i i64) (n i64) (acc list)) -> str
+  (def- lower-chunks-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
       (bytes-concat (reverse acc))
       (let ((u (find-upper-loop s i n)))
@@ -158,7 +178,7 @@
     (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
 
   ;; Builds reversed lowercase hex digit chunks for positive integer n.
-  (def- int-to-hex-loop ((n i64) (acc list)) -> str
+  (def- int-to-hex-loop ((n i64) (acc (list str))) -> str
     (if (fx= n 0)
       (bytes-concat acc)
       (int-to-hex-loop (/ n 16) (cons (nibble-to-hex (mod n 16)) acc))))
@@ -230,10 +250,10 @@
       (503 "HTTP/1.1 503 Service Unavailable\r\n")
       (else (cat "HTTP/1.1 " (str code) " " (status-reason code) "\r\n"))))
 
-  ;; Extracts an integer option from opts map or returns default-val.
-  (def- opt-i64 (opts key (default-val i64)) -> i64
+  ;; Extracts an integer option from opts map or returns default-val (non-integer values fall back too).
+  (def- (opt-i64 u) ((opts (? (map sym u))) (key sym) (default-val i64)) -> i64
     (if (and (mapp opts) (has opts key))
-      (let ((v (get opts key)))
+      (let ((v (if (fx= 0 1) 'opt (get opts key))))
         (if (and (numberp v) (not (f64p v))) v default-val))
       default-val))
 
@@ -327,13 +347,13 @@
          (lf-paired-loop blk 0)))
 
   ;; Prefixes ", " separators onto duplicate field values given newest-first, yielding arrival order.
-  (def- dup-chunks-loop ((rev-extras list) (acc list)) -> list
+  (def- dup-chunks-loop ((rev-extras (list str)) (acc (list str))) -> (list str)
     (if (null rev-extras)
       acc
       (dup-chunks-loop (cdr rev-extras) (cons ", " (cons (car rev-extras) acc)))))
 
   ;; Rewrites each duplicated field in acc to its first value joined with later values by ", ".
-  (def- merge-dups-loop ((acc map) (dups map) (keys list)) -> map
+  (def- merge-dups-loop ((acc (map str str)) (dups (map str (list str))) (keys (list str))) -> (map str str)
     (if (null keys)
       acc
       (let ((k (car keys)))
@@ -347,7 +367,8 @@
   ;; Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
   ;; whitespace before the colon), or a control byte in a value; lenient mode (client responses)
   ;; skips lines without a colon and trims whitespace around names.
-  (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc map) (dups map) (ndups i64) (strict bool))
+  (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc (map str str)) (dups (map str (list str)))
+                            (ndups i64) (strict bool)) -> (? (map str str))
     (if (fx>= pos n)
       (if (fx= ndups 0) acc (merge-dups-loop acc dups (map-keys dups)))
       (let* ((crlf (string-find raw "\r\n" pos))
@@ -407,34 +428,34 @@
          (let ((d (char-code-at raw (fx+ lo 7))))
            (and (fx>= d 48) (fx<= d 57)))))
 
-  ;; Parses an HTTP/1.1 request line from raw[0..n) into (list 'ok method path query version) or
-  ;; (cons 'err msg), requiring a token method, a target without SP or control bytes, and HTTP/1.x.
-  (def- parse-request-line-range ((raw str) (n i64))
+  ;; Parses an HTTP/1.1 request line from raw[0..n) into #('ok method path query version) or
+  ;; #('err detail "" "" ""), requiring a token method, a target without SP or control bytes, and HTTP/1.x.
+  (def- parse-request-line-range ((raw str) (n i64)) -> ReqLine
     (let ((sp1 (bytes-find-byte raw 0 32)))
       (if (or (fx<= sp1 0) (fx>= sp1 n))
-        (cons 'err "bad request line")
+        (vec 'err "bad request line" "" "" "")
         (let ((sp2 (bytes-find-byte raw (fx+ sp1 1) 32)))
           (if (or (fx<= sp2 (fx+ sp1 1)) (fx>= (fx+ sp2 1) n))
-            (cons 'err "bad request line")
+            (vec 'err "bad request line" "" "" "")
             (let ((tlo (fx+ sp1 1)))
               (if (not (and (token-range-p raw 0 sp1)
                             (atom-loop raw tlo sp2)
                             (http1-version-range-p raw (fx+ sp2 1) n)))
-                (cons 'err "bad request line")
+                (vec 'err "bad request line" "" "" "")
                 (let* ((method (intern-method raw 0 sp1))
                        (qidx (bytes-find-byte raw tlo 63))
                        (has-q (and (fx>= qidx tlo) (fx< qidx sp2)))
                        (path (if has-q (sub raw tlo qidx) (sub raw tlo sp2)))
                        (query (if has-q (sub raw (fx+ qidx 1) sp2) ""))
                        (version (intern-version raw (fx+ sp2 1) n)))
-                  (list 'ok method path query version)))))))))
+                  (vec 'ok method path query version)))))))))
 
-  ;; Parses an HTTP/1.1 status line into (list 'ok version status-i64 reason) or (cons 'err msg).
-  (def- parse-status-line ((line str))
+  ;; Parses an HTTP/1.1 status line into #('ok version status reason) or #('err detail 0 "").
+  (def- parse-status-line ((line str)) -> StatusLine
     (let* ((n (len line))
            (sp1 (bytes-find-byte line 0 32)))
       (if (fx<= sp1 0)
-        (cons 'err "bad status line")
+        (vec 'err "bad status line" 0 "")
         (let* ((version (sub line 0 sp1))
                (sp2 (bytes-find-byte line (fx+ sp1 1) 32))
                (code-str (if (fx>= sp2 0)
@@ -445,11 +466,11 @@
                          ""))
                (code (parse-nonneg-int code-str)))
           (if (or (fx< code 100) (fx> code 999))
-            (cons 'err "invalid status code")
-            (list 'ok version code reason))))))
+            (vec 'err "invalid status code" 0 "")
+            (vec 'ok version code reason))))))
 
   ;; Determines whether an HTTP connection should be kept alive given version and lowercased headers.
-  (def- should-keep-alive-p ((version str) (headers map)) -> bool
+  (def- should-keep-alive-p ((version str) (headers (map str str))) -> bool
     (let ((conn (if (has headers "connection") (get headers "connection") "")))
       (cond
         ((fx= (len conn) 0) (not (equal version "HTTP/1.0")))
@@ -464,139 +485,139 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Reads bytes from fd until "\r\n\r\n" is found (bounded by max-bytes), returning
-  ;; (list 'ok header-block rest-buf) or (cons err-tag detail).
-  (def- read-header-block ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64) (scan-from i64)) !io
+  ;; #('ok header-block rest-buf) or #(err-tag detail "").
+  (def- read-header-block ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64) (scan-from i64)) -> RdRes !io
     (let ((blen (len buf)))
       (if (fx= blen 0)
         (let* ((rem (fx+ max-bytes 4))
                (want (if (fx< rem 4096) rem 4096))
-               (chunk (net/acr-tcp-read fd want timeout-ms)))
+               (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
           (cond
-            ((null chunk) (cons 'timeout "header read timeout"))
-            ((fx= (len chunk) 0) (cons 'eof "clean eof"))
+            ((null chunk) (vec 'timeout "header read timeout" ""))
+            ((fx= (len chunk) 0) (vec 'eof "clean eof" ""))
             (t (read-header-block fd chunk max-bytes timeout-ms 0))))
         (let ((idx (string-find buf "\r\n\r\n" scan-from)))
           (cond
             ((fx>= idx 0)
              (if (fx> idx max-bytes)
-               (cons 'too-large "header too large")
+               (vec 'too-large "header too large" "")
                (let ((after (fx+ idx 4)))
-                 (list 'ok (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
+                 (vec 'ok (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
             ((fx>= blen (fx+ max-bytes 4))
-             (cons 'too-large "header too large"))
+             (vec 'too-large "header too large" ""))
             (t
              (let* ((rem (fx- (fx+ max-bytes 4) blen))
                     (want (if (fx< rem 4096) rem 4096))
-                    (chunk (net/acr-tcp-read fd want timeout-ms)))
+                    (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
                (cond
-                 ((null chunk) (cons 'timeout "header read timeout"))
-                 ((fx= (len chunk) 0) (cons 'eof-partial "unexpected eof in headers"))
+                 ((null chunk) (vec 'timeout "header read timeout" ""))
+                 ((fx= (len chunk) 0) (vec 'eof-partial "unexpected eof in headers" ""))
                  (t
                   (let ((next-buf (cat buf chunk))
                         (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
                     (read-header-block fd next-buf max-bytes timeout-ms next-scan)))))))))))
 
   ;; Reads remaining bytes into reversed chunk list until exactly want bytes are collected.
-  (def- read-exact-loop ((fd i64) (want i64) (got i64) (timeout-ms i64) (chunks list)) !io
+  (def- read-exact-loop ((fd i64) (want i64) (got i64) (timeout-ms i64) (chunks (list str))) -> RdRes !io
     (if (fx>= got want)
-      (list 'ok (bytes-concat (reverse chunks)) "")
+      (vec 'ok (bytes-concat (reverse chunks)) "")
       (let* ((rem (fx- want got))
              (ask (if (fx< rem 16384) rem 16384))
-             (chunk (net/acr-tcp-read fd ask timeout-ms)))
+             (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
         (if (or (null chunk) (fx= (len chunk) 0))
-          (cons 'err "unexpected eof or timeout reading body")
+          (vec 'err "unexpected eof or timeout reading body" "")
           (read-exact-loop fd want (fx+ got (len chunk)) timeout-ms (cons chunk chunks))))))
 
-  ;; Reads exactly want bytes starting from buf then fd, returning (list 'ok body rest-buf) or (cons 'err msg).
-  (def- read-exact-body ((fd i64) (buf str) (want i64) (timeout-ms i64)) !io
+  ;; Reads exactly want bytes starting from buf then fd, returning #('ok body rest-buf) or #('err detail "").
+  (def- read-exact-body ((fd i64) (buf str) (want i64) (timeout-ms i64)) -> RdRes !io
     (let ((blen (len buf)))
       (cond
-        ((fx<= want 0) (list 'ok "" buf))
+        ((fx<= want 0) (vec 'ok "" buf))
         ((fx>= blen want)
-         (list 'ok (sub buf 0 want) (sub buf want blen)))
+         (vec 'ok (sub buf 0 want) (sub buf want blen)))
         ((fx= blen 0)
          (read-exact-loop fd want 0 timeout-ms nil))
         (t
          (read-exact-loop fd want blen timeout-ms (list buf))))))
 
-  ;; Reads bytes until "\r\n" (bounded by max-line), returning (list 'ok line rest-buf) or (cons 'err msg).
-  (def- read-line-crlf ((fd i64) (buf str) (max-line i64) (timeout-ms i64) (scan-from i64)) !io
+  ;; Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
+  (def- read-line-crlf ((fd i64) (buf str) (max-line i64) (timeout-ms i64) (scan-from i64)) -> RdRes !io
     (let ((idx (string-find buf "\r\n" scan-from)))
       (if (fx>= idx 0)
         (if (fx> idx max-line)
-          (cons 'err "line too long")
-          (list 'ok (sub buf 0 idx) (sub buf (fx+ idx 2) (len buf))))
+          (vec 'err "line too long" "")
+          (vec 'ok (sub buf 0 idx) (sub buf (fx+ idx 2) (len buf))))
         (let ((blen (len buf)))
           (if (fx>= blen (fx+ max-line 2))
-            (cons 'err "line too long")
+            (vec 'err "line too long" "")
             (let* ((rem (fx- (fx+ max-line 2) blen))
                    (want (if (fx< rem 1024) rem 1024))
-                   (chunk (net/acr-tcp-read fd want timeout-ms)))
+                   (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
               (if (or (null chunk) (fx= (len chunk) 0))
-                (cons 'err "unexpected eof or timeout reading line")
+                (vec 'err "unexpected eof or timeout reading line" "")
                 (let ((next-buf (if (fx= blen 0) chunk (cat buf chunk)))
                       (next-scan (if (fx> blen 1) (fx- blen 1) 0)))
                   (read-line-crlf fd next-buf max-line timeout-ms next-scan)))))))))
 
-  ;; Consumes trailing chunked headers until an empty CRLF line, returning (list 'ok rest-buf) or (cons 'err msg).
+  ;; Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
   ;; Trailer lines holding control bytes (a bare CR or LF line end) are rejected so the trailer section
   ;; cannot end at a different offset for a recipient that honors bare LF.
-  (def- consume-trailers ((fd i64) (buf str) (timeout-ms i64) (max-lines i64)) !io
+  (def- consume-trailers ((fd i64) (buf str) (timeout-ms i64) (max-lines i64)) -> RdRes !io
     (if (fx<= max-lines 0)
-      (cons 'err "too many trailer lines")
+      (vec 'err "too many trailer lines" "")
       (let ((lr (read-line-crlf fd buf 8192 timeout-ms 0)))
-        (if (not (eq (car lr) 'ok))
+        (if (not (eq (at lr 0) 'ok))
           lr
-          (let ((line (nth 1 lr))
-                (rest (nth 2 lr)))
+          (let ((line (at lr 1))
+                (rest (at lr 2)))
             (cond
-              ((fx= (len line) 0) (list 'ok rest))
-              ((not (no-ctl-loop line 0 (len line))) (cons 'err "invalid trailer line"))
+              ((fx= (len line) 0) (vec 'ok "" rest))
+              ((not (no-ctl-loop line 0 (len line))) (vec 'err "invalid trailer line" ""))
               (t (consume-trailers fd rest timeout-ms (fx- max-lines 1)))))))))
 
-  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks, returning (list 'ok body rest-buf) or (cons 'err msg).
+  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf) or #('err detail "").
   ;; The size bound is checked as sz > max-body - total so a 2^60-1 chunk size cannot wrap the sum.
-  (def- read-chunked-loop ((fd i64) (buf str) (max-body i64) (timeout-ms i64) (total i64) (parts list)) !io
+  (def- read-chunked-loop ((fd i64) (buf str) (max-body i64) (timeout-ms i64) (total i64) (parts (list str))) -> RdRes !io
     (let ((lr (read-line-crlf fd buf 1024 timeout-ms 0)))
-      (if (not (eq (car lr) 'ok))
+      (if (not (eq (at lr 0) 'ok))
         lr
-        (let* ((sz-line (nth 1 lr))
-               (buf1 (nth 2 lr))
+        (let* ((sz-line (at lr 1))
+               (buf1 (at lr 2))
                (sz (parse-hex-int sz-line)))
           (cond
-            ((fx< sz 0) (cons 'err "invalid chunk size"))
+            ((fx< sz 0) (vec 'err "invalid chunk size" ""))
             ((fx= sz 0)
              (let ((tr (consume-trailers fd buf1 timeout-ms 64)))
-               (if (not (eq (car tr) 'ok))
+               (if (not (eq (at tr 0) 'ok))
                  tr
-                 (list 'ok (bytes-concat (reverse parts)) (nth 1 tr)))))
+                 (vec 'ok (bytes-concat (reverse parts)) (at tr 2)))))
             ((fx> sz (fx- max-body total))
-             (cons 'err "chunked body too large"))
+             (vec 'err "chunked body too large" ""))
             (t
              (let ((br (read-exact-body fd buf1 sz timeout-ms)))
-               (if (not (eq (car br) 'ok))
+               (if (not (eq (at br 0) 'ok))
                  br
-                 (let* ((chunk-data (nth 1 br))
-                        (buf2 (nth 2 br))
+                 (let* ((chunk-data (at br 1))
+                        (buf2 (at br 2))
                         (cr (read-exact-body fd buf2 2 timeout-ms)))
                    (cond
-                     ((not (eq (car cr) 'ok)) cr)
-                     ((not (equal (nth 1 cr) "\r\n"))
-                      (cons 'err "missing chunk CRLF"))
+                     ((not (eq (at cr 0) 'ok)) cr)
+                     ((not (equal (at cr 1) "\r\n"))
+                      (vec 'err "missing chunk CRLF" ""))
                      (t
-                      (read-chunked-loop fd (nth 2 cr) max-body timeout-ms
+                      (read-chunked-loop fd (at cr 2) max-body timeout-ms
                         (fx+ total sz) (cons chunk-data parts)))))))))))))
 
   ;; Reads all remaining bytes from fd until clean EOF, bounded by max-body.
-  (def- read-until-eof-loop ((fd i64) (max-body i64) (timeout-ms i64) (total i64) (chunks list)) !io
+  (def- read-until-eof-loop ((fd i64) (max-body i64) (timeout-ms i64) (total i64) (chunks (list str))) -> RdRes !io
     (if (fx>= total max-body)
-      (cons 'err "body too large")
+      (vec 'err "body too large" "")
       (let* ((rem (fx- max-body total))
              (ask (if (fx< rem 16384) rem 16384))
-             (chunk (net/acr-tcp-read fd ask timeout-ms)))
+             (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
         (cond
-          ((null chunk) (cons 'err "timeout reading body"))
-          ((fx= (len chunk) 0) (list 'ok (bytes-concat (reverse chunks)) ""))
+          ((null chunk) (vec 'err "timeout reading body" ""))
+          ((fx= (len chunk) 0) (vec 'ok (bytes-concat (reverse chunks)) ""))
           (t (read-until-eof-loop fd max-body timeout-ms (fx+ total (len chunk)) (cons chunk chunks)))))))
 
   ;; ---------------------------------------------------------------------------
@@ -604,21 +625,21 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Builds an HTTP response map with :status, :headers, and :body fields.
-  (def acr-http-response ((status i64) headers (body str)) -> map
-    (map ':status status
-         ':headers (if (mapp headers) headers (map))
-         ':body (if (stringp body) body "")))
+  (def (acr-http-response k u v) ((status i64) (headers (? (map k u))) (body str)) -> (map sym v)
+    (hrec (map ':status status
+               ':headers (if (mapp headers) headers (map))
+               ':body (if (stringp body) body ""))))
 
   ;; Builds a JSON HTTP response with Content-Type: application/json; charset=utf-8.
-  (def acr-http-json ((status i64) (body str)) -> map
+  (def (acr-http-json v) ((status i64) (body str)) -> (map sym v)
     (acr-http-response status (map "content-type" "application/json; charset=utf-8") body))
 
   ;; Builds a plain-text HTTP response with Content-Type: text/plain; charset=utf-8.
-  (def acr-http-text ((status i64) (body str)) -> map
+  (def (acr-http-text v) ((status i64) (body str)) -> (map sym v)
     (acr-http-response status (map "content-type" "text/plain; charset=utf-8") body))
 
   ;; Strip CR/LF/NUL bytes from header names/values to prevent HTTP response splitting / CRLF injection.
-  (def- strip-crlf-loop ((s str) (i i64) (n i64) (acc list)) -> str
+  (def- strip-crlf-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
       (bytes-concat (reverse acc))
       (let ((c (byte s i)))
@@ -636,13 +657,14 @@
       (strip-crlf-loop s 0 (len s) nil)))
 
   ;; Serializes a headers map into reversed "Name: Value\r\n" chunks while tracking standard header presence.
-  ;; Returns (list chunks has-cl has-conn has-te has-host).
-  (def- format-headers-tracked ((hdrs map) (keys list) (acc list) (has-cl bool) (has-conn bool) (has-te bool) (has-host bool)) -> list
+  ;; Returns #(chunks has-cl has-conn has-te has-host).
+  (def- (format-headers-tracked k u) ((hdrs (map k u)) (keys (list k)) (acc (list str)) (has-cl bool) (has-conn bool)
+                                      (has-te bool) (has-host bool)) -> HdrState
     (if (null keys)
-      (list acc has-cl has-conn has-te has-host)
-      (let* ((k (car keys))
-             (ks (sanitize-hdr-str (str k)))
-             (vs (sanitize-hdr-str (str (get hdrs k))))
+      (vec acc has-cl has-conn has-te has-host)
+      (let* ((k0 (car keys))
+             (ks (sanitize-hdr-str (str k0)))
+             (vs (sanitize-hdr-str (str (get hdrs k0))))
              (klen (len ks))
              (cl1 (or has-cl (and (fx= klen 14) (eq-ci-slice-p ks 0 14 "content-length"))))
              (cn1 (or has-conn (and (fx= klen 10) (eq-ci-slice-p ks 0 10 "connection"))))
@@ -651,17 +673,19 @@
         (format-headers-tracked hdrs (cdr keys) (cons (cat ks ": " vs "\r\n") acc) cl1 cn1 te1 hs1))))
 
   ;; Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
-  (def- status-no-body-p (status) -> bool
-    (and (numberp status)
-         (not (f64p status))
-         (or (and (fx>= status 100) (fx< status 200)) (fx= status 204) (fx= status 304))))
+  (def- (status-no-body-p a) ((status a)) -> bool
+    (let ((s (if (fx= 0 1) 'status status)))
+      (and (numberp s)
+           (not (f64p s))
+           (or (and (fx>= s 100) (fx< s 200)) (fx= s 204) (fx= s 304)))))
 
   ;; Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
   ;; requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
   ;; carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
   ;; response.
-  (def- write-http-response ((fd i64) (resp map) (keep-alive bool) (timeout-ms i64) (head-p bool)) -> bool !io
-    (let* ((status (if (has resp ':status) (get resp ':status) 200))
+  (def- (write-http-response v) ((fd i64) (resp0 (map sym v)) (keep-alive bool) (timeout-ms i64) (head-p bool)) -> bool !io
+    (let* ((resp (if (fx= 0 1) 'resp resp0))
+           (status (if (has resp ':status) (get resp ':status) 200))
            (hdrs (if (and (has resp ':headers) (mapp (get resp ':headers)))
                    (get resp ':headers)
                    (map)))
@@ -683,9 +707,9 @@
                      "\r\n" cl-line conn-hdr body))
                (t
                 (let* ((ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil))
-                       (h1 (nth 0 ft))
-                       (has-cl (nth 1 ft))
-                       (has-conn (nth 2 ft))
+                       (h1 (at ft 0))
+                       (has-cl (at ft 1))
+                       (has-conn (at ft 2))
                        (h2 (if (or no-body has-cl) h1 (cons cl-line h1)))
                        (h3 (if has-conn
                              h2
@@ -694,54 +718,57 @@
                                 (cons body (cons "\r\n" h3))
                                 (cons "\r\n" h3))))
                   (bytes-concat (reverse parts))))))
-           (nw (net/acr-tcp-write fd wire timeout-ms)))
+           (nw (net/acr-tcp-write-opt fd wire timeout-ms)))
       (and (not (null nw)) (fx= nw (len wire)))))
 
   ;; Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately.
   ;; Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
-  (def acr-http-stream-start (req-or-fd (status i64) headers) -> map !io
-    (let* ((is-req (mapp req-or-fd))
-           (fd (if is-req (get req-or-fd ':fd) req-or-fd))
-           (ka (if (and is-req (has req-or-fd ':keep-alive)) (get req-or-fd ':keep-alive) nil))
-           (tmo (if (and is-req (has req-or-fd ':write-timeout-ms)) (get req-or-fd ':write-timeout-ms) 15000))
+  (def (acr-http-stream-start a k u v) ((req-or-fd a) (status i64) (headers (? (map k u)))) -> (map sym v) !io
+    (let* ((rq (if (fx= 0 1) 'req req-or-fd))
+           (is-req (mapp rq))
+           (fd (if is-req (get rq ':fd) rq))
+           (ka (if (and is-req (has rq ':keep-alive)) (get rq ':keep-alive) nil))
+           (tmo (if (and is-req (has rq ':write-timeout-ms)) (get rq ':write-timeout-ms) 15000))
            (hdrs (if (mapp headers) headers (map)))
            (status-line (format-status-line status))
            (ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil))
-           (h1 (nth 0 ft))
-           (has-conn (nth 2 ft))
-           (has-te (nth 3 ft))
+           (h1 (at ft 0))
+           (has-conn (at ft 2))
+           (has-te (at ft 3))
            (h2 (if has-te h1 (cons "transfer-encoding: chunked\r\n" h1)))
            (h3 (if has-conn
                  h2
                  (cons (if ka "connection: keep-alive\r\n" "connection: close\r\n") h2)))
            (wire (bytes-concat (reverse (cons "\r\n" h3))))
-           (nw (net/acr-tcp-write fd wire tmo))
+           (nw (net/acr-tcp-write-opt fd wire tmo))
            (ok (and (not (null nw)) (fx= nw (len wire)))))
-      (map ':fd fd ':keep-alive ka ':timeout-ms tmo ':ok ok)))
+      (hrec (map ':fd fd ':keep-alive ka ':timeout-ms tmo ':ok ok))))
 
   ;; Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st, returning t on success or nil on error.
-  (def acr-http-stream-chunk ((st map) (data str)) -> bool !io
-    (if (not (get st ':ok))
-      nil
-      (let ((n (len data)))
-        (if (fx= n 0)
-          t
-          (let* ((fd (get st ':fd))
-                 (tmo (get st ':timeout-ms))
-                 (frame (cat (int-to-hex n) "\r\n" data "\r\n"))
-                 (nw (net/acr-tcp-write fd frame tmo)))
-            (and (not (null nw)) (fx= nw (len frame))))))))
+  (def (acr-http-stream-chunk v) ((st0 (map sym v)) (data str)) -> bool !io
+    (let ((st (if (fx= 0 1) 'stream st0)))
+      (if (not (get st ':ok))
+        nil
+        (let ((n (len data)))
+          (if (fx= n 0)
+            t
+            (let* ((fd (get st ':fd))
+                   (tmo (get st ':timeout-ms))
+                   (frame (cat (int-to-hex n) "\r\n" data "\r\n"))
+                   (nw (net/acr-tcp-write-opt fd frame tmo)))
+              (and (not (null nw)) (fx= nw (len frame)))))))))
 
   ;; Finalizes a chunked HTTP/1.1 stream by writing the terminating "0\r\n\r\n" chunk.
   ;; Returns a streamed completion marker map so handlers can return it directly.
-  (def acr-http-stream-end ((st map)) -> map !io
-    (if (not (get st ':ok))
-      (map ':streamed t ':keep-alive nil ':ok nil)
-      (let* ((fd (get st ':fd))
-             (tmo (get st ':timeout-ms))
-             (nw (net/acr-tcp-write fd "0\r\n\r\n" tmo))
-             (ok (and (not (null nw)) (fx= nw 5))))
-        (map ':streamed t ':keep-alive (and ok (get st ':keep-alive)) ':ok ok))))
+  (def (acr-http-stream-end u v) ((st0 (map sym u))) -> (map sym v) !io
+    (let ((st (if (fx= 0 1) 'stream st0)))
+      (if (not (get st ':ok))
+        (hrec (map ':streamed t ':keep-alive nil ':ok nil))
+        (let* ((fd (get st ':fd))
+               (tmo (get st ':timeout-ms))
+               (nw (net/acr-tcp-write-opt fd "0\r\n\r\n" tmo))
+               (ok (and (not (null nw)) (fx= nw 5))))
+          (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive)) ':ok ok))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Route Dispatcher (Exact & Prefix Matching)
@@ -753,22 +780,23 @@
 
   ;; Dispatches req against routes list: supports (list 'prefix method prefix handler)
   ;; and (list method pattern handler) where trailing "*" denotes a prefix route.
-  (def- router-dispatch-loop (routes (req map) (method str) (path str)) (!io !actors !dyn)
+  (def- (router-dispatch-loop r v w) ((routes (list r)) (req (map sym v)) (method str) (path str)) -> (map sym w)
+                                     (!io !actors !dyn)
     (if (null routes)
       (acr-http-text 404 "Not Found")
-      (let ((r (car routes)))
+      (let ((r0 (if (fx= 0 1) 'route (car routes))))
         (cond
-          ((and (pairp r) (eq (car r) 'prefix))
-           (let ((rm (nth 1 r))
-                 (rp (nth 2 r))
-                 (rfn (nth 3 r)))
+          ((and (pairp r0) (eq (car r0) 'prefix))
+           (let ((rm (nth 1 r0))
+                 (rp (nth 2 r0))
+                 (rfn (nth 3 r0)))
              (if (and (route-method-ok-p rm method) (starts-with-p path rp))
                (rfn req)
                (router-dispatch-loop (cdr routes) req method path))))
-          ((pairp r)
-           (let* ((rm (nth 0 r))
-                  (rp (nth 1 r))
-                  (rfn (nth 2 r))
+          ((pairp r0)
+           (let* ((rm (nth 0 r0))
+                  (rp (nth 1 r0))
+                  (rfn (nth 2 r0))
                   (rplen (len rp))
                   (matched
                     (cond
@@ -783,47 +811,48 @@
            (router-dispatch-loop (cdr routes) req method path))))))
 
   ;; Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
-  (def acr-http-router ((routes list)) (!io !actors !dyn)
-    (lambda (req)
-      (router-dispatch-loop routes req (get req ':method) (get req ':path))))
+  (def (acr-http-router r v w) ((routes (list r))) -> (fn ((map sym v)) (map sym w)) (!io !actors !dyn)
+    (lambda ((req (map sym v))) -> (map sym w)
+      (let ((rq (if (fx= 0 1) 'req req)))
+        (router-dispatch-loop routes req (get rq ':method) (get rq ':path)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Server Connection Actor, Reaper & Supervised Listener
   ;; ---------------------------------------------------------------------------
 
-  ;; Parses one complete HTTP/1.1 request from fd + leftover buf, returning (list 'ok req next-buf)
-  ;; or (cons err-tag detail). The request head is validated strictly (CRLF-only framing, no NUL,
+  ;; Parses one complete HTTP/1.1 request from fd + leftover buf, returning #('ok "" req next-buf)
+  ;; or #(err-tag detail nil ""). The request head is validated strictly (CRLF-only framing, no NUL,
   ;; token field names, no obs-fold) before any framing decision is taken from its fields.
-  (def- read-http-request ((fd i64) (buf str) (cfg map)) !io
+  (def- (read-http-request v) ((fd i64) (buf str) (cfg (map sym i64))) -> (tuple sym str (? (map sym v)) str) !io
     (let* ((max-hdr (get cfg ':max-header-bytes))
            (max-body (get cfg ':max-body-bytes))
            (rd-tmo (get cfg ':read-timeout-ms))
            (wr-tmo (get cfg ':write-timeout-ms))
            (hr (read-header-block fd buf max-hdr rd-tmo 0)))
-      (if (not (eq (car hr) 'ok))
-        hr
-        (let* ((hdr-block (nth 1 hr))
-               (rest0 (nth 2 hr))
+      (if (not (eq (at hr 0) 'ok))
+        (vec (at hr 0) (at hr 1) nil "")
+        (let* ((hdr-block (at hr 1))
+               (rest0 (at hr 2))
                (hblen (len hdr-block))
                (first-crlf (string-find hdr-block "\r\n" 0))
                (rline-end (if (fx>= first-crlf 0) first-crlf hblen))
                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
                (rl (if (head-framing-ok-p hdr-block)
                      (parse-request-line-range hdr-block rline-end)
-                     (cons 'err "invalid header framing")))
-               (headers (if (eq (car rl) 'ok)
+                     (vec 'err "invalid header framing" "" "" "")))
+               (headers (if (eq (at rl 0) 'ok)
                           (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 t)
                           nil)))
           (cond
-            ((not (eq (car rl) 'ok))
-             (cons 'bad-request (cdr rl)))
+            ((not (eq (at rl 0) 'ok))
+             (vec 'bad-request (at rl 1) nil ""))
             ((null headers)
-             (cons 'bad-request "invalid header field"))
+             (vec 'bad-request "invalid header field" nil ""))
             (t
-             (let* ((method (nth 1 rl))
-                    (path (nth 2 rl))
-                    (query (nth 3 rl))
-                    (version (nth 4 rl))
+             (let* ((method (at rl 1))
+                    (path (at rl 2))
+                    (query (at rl 3))
+                    (version (at rl 4))
                     (ka (should-keep-alive-p version headers))
                     ;; Presence, not value length, decides framing: an empty Transfer-Encoding beside a
                     ;; Content-Length must be rejected (RFC 9112 6.3) rather than silently ignored.
@@ -832,46 +861,48 @@
                     (has-cl (has headers "content-length")))
                (cond
                  ((and has-te has-cl)
-                  (cons 'bad-request "conflicting transfer-encoding and content-length"))
+                  (vec 'bad-request "conflicting transfer-encoding and content-length" nil ""))
                  (has-te
                   (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
-                    (cons 'bad-request "unsupported transfer-encoding")
+                    (vec 'bad-request "unsupported transfer-encoding" nil "")
                     (let ((br (read-chunked-loop fd rest0 max-body rd-tmo 0 nil)))
-                      (if (not (eq (car br) 'ok))
-                        (cons 'bad-request (cdr br))
-                        (list 'ok
-                              (map ':method method ':path path ':query query ':version version
-                                   ':headers headers ':body (nth 1 br) ':fd fd
-                                   ':keep-alive ka ':write-timeout-ms wr-tmo)
-                              (nth 2 br))))))
+                      (if (not (eq (at br 0) 'ok))
+                        (vec 'bad-request (at br 1) nil "")
+                        (vec 'ok ""
+                             (hrec (map ':method method ':path path ':query query ':version version
+                                        ':headers headers ':body (at br 1) ':fd fd
+                                        ':keep-alive ka ':write-timeout-ms wr-tmo))
+                             (at br 2))))))
                  (has-cl
                   (let ((cl (parse-nonneg-int (get headers "content-length"))))
                     (cond
-                      ((fx< cl 0) (cons 'bad-request "invalid content-length"))
-                      ((fx> cl max-body) (cons 'too-large "body too large"))
+                      ((fx< cl 0) (vec 'bad-request "invalid content-length" nil ""))
+                      ((fx> cl max-body) (vec 'too-large "body too large" nil ""))
                       (t
                        (let ((br (read-exact-body fd rest0 cl rd-tmo)))
-                         (if (not (eq (car br) 'ok))
-                           (cons 'bad-request (cdr br))
-                           (list 'ok
-                                 (map ':method method ':path path ':query query ':version version
-                                      ':headers headers ':body (nth 1 br) ':fd fd
-                                      ':keep-alive ka ':write-timeout-ms wr-tmo)
-                                 (nth 2 br))))))))
+                         (if (not (eq (at br 0) 'ok))
+                           (vec 'bad-request (at br 1) nil "")
+                           (vec 'ok ""
+                                (hrec (map ':method method ':path path ':query query ':version version
+                                           ':headers headers ':body (at br 1) ':fd fd
+                                           ':keep-alive ka ':write-timeout-ms wr-tmo))
+                                (at br 2))))))))
                  (t
-                  (list 'ok
-                        (map ':method method ':path path ':query query ':version version
-                             ':headers headers ':body "" ':fd fd
-                             ':keep-alive ka ':write-timeout-ms wr-tmo)
-                        rest0))))))))))
+                  (vec 'ok ""
+                       (hrec (map ':method method ':path path ':query query ':version version
+                                  ':headers headers ':body "" ':fd fd
+                                  ':keep-alive ka ':write-timeout-ms wr-tmo))
+                       rest0))))))))))
 
   ;; Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection.
-  (def- conn-serve-loop ((fd i64) (buf str) (handler any) (cfg map) (rem-reqs i64)) (!io !actors !dyn)
+  (def- (conn-serve-loop v w) ((fd i64) (buf str) (handler (fn ((map sym v)) (map sym w))) (cfg (map sym i64))
+                               (rem-reqs i64)) -> sym (!io !actors !dyn)
     (if (fx<= rem-reqs 0)
       'max-requests
-      (let ((rr (read-http-request fd buf cfg)))
-        (if (not (eq (car rr) 'ok))
-          (let ((tag (car rr))
+      (let* ((rr (read-http-request fd buf cfg))
+             (req0 (at rr 2)))
+        (if (or (not (eq (at rr 0) 'ok)) (null req0))
+          (let ((tag (at rr 0))
                 (wr-tmo (get cfg ':write-timeout-ms)))
             (cond
               ((eq tag 'too-large)
@@ -880,12 +911,13 @@
                (write-http-response fd (acr-http-text 400 "Bad Request") nil wr-tmo nil))
               (t nil))
             tag)
-          (let* ((req (nth 1 rr))
-                 (next-buf (nth 2 rr))
+          (let* ((req (if (fx= 0 1) 'req req0))
+                 (next-buf (at rr 3))
                  (ka (and (get req ':keep-alive) (fx> rem-reqs 1)))
                  (wr-tmo (get cfg ':write-timeout-ms))
                  (head-p (equal (get req ':method) "HEAD"))
-                 (resp (handler req)))
+                 ;; A handler that returns a non-map gets a 500 response, so check the dynamic value.
+                 (resp (if (fx= 0 1) 'resp (handler req))))
             (cond
               ((and (mapp resp) (get resp ':streamed))
                (if (and ka (get resp ':keep-alive))
@@ -901,7 +933,8 @@
                'bad-resp)))))))
 
   ;; Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
-  (def- conn-actor ((fd i64) (handler any) (cfg map) (reaper pid)) (!io !actors !dyn)
+  (def- (conn-actor v w) ((fd i64) (handler (fn ((map sym v)) (map sym w))) (cfg (map sym i64)) (reaper pid)) -> sym
+                         (!io !actors !dyn)
     (conn-serve-loop fd "" handler cfg (get cfg ':max-keep-alive-requests))
     (net/acr-tcp-close fd)
     (send reaper (list 'closed (self)))
@@ -909,7 +942,8 @@
 
   ;; Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
   ;; and immediately closes any client fd whose connection actor crashed before normal cleanup.
-  (def- conn-reaper-loop ((handler any) (cfg map) (reaper-self pid) (active map)) (!io !actors !dyn)
+  (def- (conn-reaper-loop v w) ((handler (fn ((map sym v)) (map sym w))) (cfg (map sym i64)) (reaper-self pid)
+                                (active (map pid i64))) -> sym (!io !actors !dyn)
     (let ((msg (recv)))
       (cond
         ((and (numberp msg) (not (f64p msg)))
@@ -943,17 +977,17 @@
          (conn-reaper-loop handler cfg reaper-self active)))))
 
   ;; Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
-  (def- accept-loop-actor ((lfd i64) (reaper pid) (poll-ms i64)) (!io !actors)
-    (let ((cfd (net/acr-tcp-accept lfd poll-ms)))
+  (def- accept-loop-actor ((lfd i64) (reaper pid) (poll-ms i64)) -> sym (!io !actors)
+    (let ((cfd (net/acr-tcp-accept-opt lfd poll-ms)))
       (if (not (null cfd))
         (send reaper cfd)
         nil)
       (accept-loop-actor lfd reaper poll-ms)))
 
-  ;; Starts a supervised green-actor HTTP/1.1 server on port (0 for ephemeral 127.0.0.1 port) with opts map.
-  ;; Returns a server handle map on success, or nil if binding fails.
-  (def acr-http-start ((port i64) (handler any) opts) (!io !actors !dyn)
-    (let ((lp (net/acr-tcp-listen port)))
+  ;; Binds, supervises and wires the server actors for acr-http-start, returning the handle map or nil.
+  (def- (http-start-impl u v w x) ((port i64) (handler (fn ((map sym v)) (map sym w))) (opts (? (map sym u))))
+                                  -> (? (map sym x)) (!io !actors !dyn)
+    (let ((lp (net/acr-tcp-listen-opt port)))
       (if (null lp)
         nil
         (let* ((lfd (car lp))
@@ -970,26 +1004,35 @@
                (_ready (recv-match
                          ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
                          ((:after 5000) 'timeout))))
-          (map ':lfd lfd ':port bound-port ':sup sup-pid ':reaper reaper)))))
+          (hrec (map ':lfd lfd ':port bound-port ':sup sup-pid ':reaper reaper))))))
+
+  ;; Starts a supervised green-actor HTTP/1.1 server on port (0 for ephemeral 127.0.0.1 port) with opts map.
+  ;; Returns a server handle map on success, or nil if binding fails (gradual result, like acr_net's compat API).
+  (def (acr-http-start u v w r) ((port i64) (handler (fn ((map sym v)) (map sym w))) (opts (? (map sym u)))) -> r
+                                (!io !actors !dyn)
+    (let ((srv (if (fx= 0 1) 'server (http-start-impl port handler opts))))
+      srv))
 
   ;; Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-  (def acr-http-listen ((port i64) (handler any)) (!io !actors !dyn)
+  (def (acr-http-listen v w r) ((port i64) (handler (fn ((map sym v)) (map sym w)))) -> r (!io !actors !dyn)
     (acr-http-start port handler (map)))
 
   ;; Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-  (def acr-http-serve ((port i64) (handler any)) (!io !actors !dyn)
+  (def (acr-http-serve v w r) ((port i64) (handler (fn ((map sym v)) (map sym w)))) -> r (!io !actors !dyn)
     (acr-http-start port handler (map)))
 
   ;; Returns the bound TCP port number of a running HTTP server handle.
-  (def acr-http-port ((handle map)) -> i64
-    (get handle ':port))
+  (def (acr-http-port v) ((handle (map sym v))) -> i64
+    (let ((h (if (fx= 0 1) 'handle handle)))
+      (get h ':port)))
 
   ;; Cleanly stops a running HTTP server: shuts down supervisor, closes listener socket, and stops reaper.
-  (def acr-http-stop ((handle map)) -> bool (!io !actors)
-    (let ((sup-pid (get handle ':sup))
-          (lfd (get handle ':lfd))
-          (reaper (get handle ':reaper))
-          (me (self)))
+  (def (acr-http-stop v) ((handle0 (map sym v))) -> bool (!io !actors)
+    (let* ((handle (if (fx= 0 1) 'handle handle0))
+           (sup-pid (get handle ':sup))
+           (lfd (get handle ':lfd))
+           (reaper (get handle ':reaper))
+           (me (self)))
       (send sup-pid 'stop)
       (net/acr-tcp-close lfd)
       (recv-match
@@ -1006,58 +1049,57 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
-  (def- read-http-response ((fd i64) (method str) (timeout-ms i64)) !io
+  (def- (read-http-response v) ((fd i64) (method str) (timeout-ms i64)) -> (? (map sym v)) !io
     (let ((hr (read-header-block fd "" 65536 timeout-ms 0)))
-      (if (not (eq (car hr) 'ok))
+      (if (not (eq (at hr 0) 'ok))
         nil
-        (let* ((hdr-block (nth 1 hr))
-               (rest0 (nth 2 hr))
+        (let* ((hdr-block (at hr 1))
+               (rest0 (at hr 2))
                (hblen (len hdr-block))
                (first-crlf (string-find hdr-block "\r\n" 0))
                (sline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
                (sl (parse-status-line sline)))
-          (if (not (eq (car sl) 'ok))
+          (if (not (eq (at sl 0) 'ok))
             nil
-            (let* ((version (nth 1 sl))
-                   (status (nth 2 sl))
-                   (reason (nth 3 sl))
-                   (headers (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 nil))
+            (let* ((version (at sl 1))
+                   (status (at sl 2))
+                   (reason (at sl 3))
+                   (headers0 (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 nil))
+                   (headers (if (null headers0) (map) headers0))
                    (te (if (has headers "transfer-encoding") (get headers "transfer-encoding") ""))
                    (has-cl (has headers "content-length"))
                    (no-body (or (equal method "HEAD") (fx= status 204) (fx= status 304))))
               (cond
                 (no-body
-                 (map ':status status ':reason reason ':version version ':headers headers ':body ""))
+                 (hrec (map ':status status ':reason reason ':version version ':headers headers ':body "")))
                 ((and (fx> (len te) 0) (str-contains-ci te "chunked"))
                  (let ((br (read-chunked-loop fd rest0 16777216 timeout-ms 0 nil)))
-                   (if (not (eq (car br) 'ok))
+                   (if (not (eq (at br 0) 'ok))
                      nil
-                     (map ':status status ':reason reason ':version version
-                          ':headers headers ':body (nth 1 br)))))
+                     (hrec (map ':status status ':reason reason ':version version
+                                ':headers headers ':body (at br 1))))))
                 (has-cl
                  (let ((cl (parse-nonneg-int (get headers "content-length"))))
                    (if (or (fx< cl 0) (fx> cl 16777216))
                      nil
                      (let ((br (read-exact-body fd rest0 cl timeout-ms)))
-                       (if (not (eq (car br) 'ok))
+                       (if (not (eq (at br 0) 'ok))
                          nil
-                         (map ':status status ':reason reason ':version version
-                              ':headers headers ':body (nth 1 br)))))))
+                         (hrec (map ':status status ':reason reason ':version version
+                                    ':headers headers ':body (at br 1))))))))
                 (t
                  (let ((br (if (fx> (len rest0) 0)
                              (read-until-eof-loop fd 16777216 timeout-ms (len rest0) (list rest0))
                              (read-until-eof-loop fd 16777216 timeout-ms 0 nil))))
-                   (if (not (eq (car br) 'ok))
+                   (if (not (eq (at br 0) 'ok))
                      nil
-                     (map ':status status ':reason reason ':version version
-                          ':headers headers ':body (nth 1 br))))))))))))
+                     (hrec (map ':status status ':reason reason ':version version
+                                ':headers headers ':body (at br 1)))))))))))))
 
-  ;; Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
-  ;; Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil.
-  ;; Returns nil without connecting when method is not a token or path/host hold SP, CTL, or DEL bytes,
-  ;; so caller-supplied strings can never inject extra header lines or a second pipelined request.
-  (def acr-http-request ((host str) (port i64) (method str) (path str) headers (body str) (timeout-ms i64)) !io
+  ;; Validates the request target and performs the request for acr-http-request, returning the response or nil.
+  (def- (http-request-impl k u v) ((host str) (port i64) (method str) (path str) (headers (? (map k u))) (body str)
+                                   (timeout-ms i64)) -> (? (map sym v)) !io
     (let ((req-path (if (and (stringp path) (fx> (len path) 0)) path "/")))
       (if (not (and (stringp method)
                     (token-range-p method 0 (len method))
@@ -1066,19 +1108,30 @@
         nil
         (acr-http-send-request host port method req-path headers body timeout-ms))))
 
+  ;; Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
+  ;; Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil
+  ;; (a gradual result, like acr_net's compat API, so callers keep using it without a nil check).
+  ;; Returns nil without connecting when method is not a token or path/host hold SP, CTL, or DEL bytes,
+  ;; so caller-supplied strings can never inject extra header lines or a second pipelined request.
+  (def (acr-http-request k u r) ((host str) (port i64) (method str) (path str) (headers (? (map k u))) (body str)
+                                 (timeout-ms i64)) -> r !io
+    (let ((resp (if (fx= 0 1) 'resp (http-request-impl host port method path headers body timeout-ms))))
+      resp))
+
   ;; Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request.
-  (def- acr-http-send-request ((host str) (port i64) (method str) (req-path str) headers (body str) (timeout-ms i64)) !io
-    (let ((fd (net/acr-tcp-connect host port timeout-ms)))
+  (def- (acr-http-send-request k u v) ((host str) (port i64) (method str) (req-path str) (headers (? (map k u)))
+                                       (body str) (timeout-ms i64)) -> (? (map sym v)) !io
+    (let ((fd (net/acr-tcp-connect-opt host port timeout-ms)))
       (if (null fd)
         nil
         (let* ((hdrs (if (mapp headers) headers (map)))
                (req-body (if (stringp body) body ""))
                (req-line (cat method " " req-path " HTTP/1.1\r\n"))
                (ft (format-headers-tracked hdrs (map-keys hdrs) (list req-line) nil nil nil nil))
-               (h1 (nth 0 ft))
-               (has-cl (nth 1 ft))
-               (has-conn (nth 2 ft))
-               (has-host (nth 4 ft))
+               (h1 (at ft 0))
+               (has-cl (at ft 1))
+               (has-conn (at ft 2))
+               (has-host (at ft 4))
                (h2 (if has-host
                      h1
                      (cons (cat "Host: " host ":" (str port) "\r\n") h1)))
@@ -1094,7 +1147,7 @@
                         (cons req-body (cons "\r\n" h4))
                         (cons "\r\n" h4)))
                (wire (bytes-concat (reverse parts)))
-               (nw (net/acr-tcp-write fd wire timeout-ms)))
+               (nw (net/acr-tcp-write-opt fd wire timeout-ms)))
           (if (or (null nw) (not (fx= nw (len wire))))
             (progn
               (net/acr-tcp-close fd)
@@ -1104,9 +1157,9 @@
               resp))))))
 
   ;; Convenience HTTP/1.1 GET client returning response map or nil on error.
-  (def acr-http-get ((host str) (port i64) (path str)) !io
+  (def (acr-http-get r) ((host str) (port i64) (path str)) -> r !io
     (acr-http-request host port "GET" path (map) "" 10000))
 
   ;; Convenience HTTP/1.1 POST client returning response map or nil on error.
-  (def acr-http-post ((host str) (port i64) (path str) headers (body str)) !io
+  (def (acr-http-post k u r) ((host str) (port i64) (path str) (headers (? (map k u))) (body str)) -> r !io
     (acr-http-request host port "POST" path headers body 10000)))

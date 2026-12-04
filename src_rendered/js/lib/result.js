@@ -25,6 +25,12 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+function al_int(x) { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+  if (typeof x === "bigint") return x;
+  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
+  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
+  throw new TypeError("int: unsupported operand");
+}
 
 // module result
 
@@ -197,14 +203,15 @@ function result__mapGetOpt(m, key) {
   }
 }
 
-/** Safe vector lookup supporting negative and arbitrary-precision indices; errors on non-integer index. */
-/** @template A @param {readonly A[]} v @returns {Result__Option<A>} */
+/** Checks a generic index without narrowing exact BigInts to fixnums at the function boundary. */
+/** @template A, Index @param {readonly A[]} v @param {Index} i @returns {Result__Option<A>} */
 function result__vecGetOpt(v, i) {
   if ((numberp(i) === null)) {
     throw new Error("vec-get-opt: expected integer index");
   } else {
     const n = al_len(v);
-    const idx = ((i < 0n) ? (i + n) : i);
+    const pos = al_int(i);
+    const idx = ((pos < 0n) ? (pos + n) : pos);
     if (((idx < 0n) || (idx >= n))) {
       return Result__None();
     } else {
@@ -217,13 +224,14 @@ function result__vecGetOpt(v, i) {
  * Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
  * Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
  */
-/** @template A @param {readonly A[]} pv @returns {Result__Option<A>} */
+/** @template A, Index @param {readonly A[]} pv @param {Index} i @returns {Result__Option<A>} */
 function result__pvecGetOpt(pv, i) {
   if ((numberp(i) === null)) {
     throw new Error("pvec-get-opt: expected integer index");
   } else {
     const n = xaPvecLen(pv);
-    const idx = ((i < 0n) ? (i + n) : i);
+    const pos = al_int(i);
+    const idx = ((pos < 0n) ? (pos + n) : pos);
     if (((idx < 0n) || (idx >= n))) {
       return Result__None();
     } else {

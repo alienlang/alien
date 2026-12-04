@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 1121 fns, 0 structs | 98 effectful]
-// effects: sys-exec=48, spawn=1
+// [Alien pure view (rust) | 1288 fns, 0 structs | 101 effectful]
+// effects: sys-exec=49, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -11007,7 +11007,7 @@ pub fn xar_render_doc_jsdoc_body(lines: Val, acc: Val) -> Val {
     }
 }
 
-/// Render extracted docblock lines into native comment syntax for Python (`#`), JS/TS (`/** ... */`), Rust (`///`), Go (`//`), or Erlang (`%%`).
+/// Render extracted docblock lines into native comment syntax for Python (`#`), JS/TS (`/** ... */`), Rust/C++20 (`///`), Go (`//`), or Erlang (`%%`).
 pub fn xar_render_docblock_lines(lines: Val, lang: Val) -> Val {
     if lines.is_none() {
         ""
@@ -11019,7 +11019,7 @@ pub fn xar_render_docblock_lines(lines: Val, lang: Val) -> Val {
         } else {
             concat("/**\n", xar_render_doc_jsdoc_body(lines, None), " */\n")
         }
-    } else if (lang == "rust") {
+    } else if al_truthy(xar_str_eq2(lang, "rust", "cpp")) {
         xar_render_doc_prefix_loop(lines, "/// ", "///\n", None)
     } else if (lang == "go") {
         xar_render_doc_prefix_loop(lines, "// ", "//\n", None)
@@ -13537,7 +13537,7 @@ pub fn xar_render_program_with_cases(forms0: Val, lang: Val, annotate: Val, case
     xar_render_program_dispatch(forms, lang, annotate, cases, docmap)
 }
 
-/// Dispatches a (normalized) program to the compact, Go, Erlang or shared py/js/ts/rust renderer.
+/// Dispatches a (normalized) program to the compact, Go, Erlang, C++20, or shared py/js/ts/rust renderer.
 pub fn xar_render_program_dispatch(forms: Val, lang: Val, annotate: Val, cases: Val, docmap: Val) -> Val {
     if (lang == "compact") {
         xar_render_compact(forms, "", (if al_truthy(annotate) { map_put(HashMap::new(), "annotate", true) } else { HashMap::new() }))
@@ -13545,6 +13545,8 @@ pub fn xar_render_program_dispatch(forms: Val, lang: Val, annotate: Val, cases: 
         xar_render_go_program_full(forms, annotate, cases, docmap)
     } else if (lang == "erl") {
         xar_render_erl_program_docs(forms, annotate, cases, docmap)
+    } else if (lang == "cpp") {
+        xar_render_cpp_program_full(forms, annotate, cases, docmap)
     } else {
         let r = {
             let stats = xar_prescan_with_cases(forms, cases);
@@ -21496,6 +21498,4321 @@ pub fn xar_render_erl_program(forms: Val, annotate: Val, cases: Val) -> Val {
     xar_render_erl_program_docs(forms, annotate, cases, HashMap::new())
 }
 
+/// Build 2-space indentation strings in 8-space chunks for C++20 nesting depths beyond the fast-path cache.
+pub fn xar_cpp_spaces_loop(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        bytes_concat(acc)
+    } else if (n >= 4) {
+        xar_cpp_spaces_loop(al_wrap((n - 4)), cons("        ", acc))
+    } else {
+        xar_cpp_spaces_loop(al_wrap((n - 1)), cons("  ", acc))
+    }
+}
+
+/// Return 2-space indentation for a C++20 nesting level, fast-pathing depths 0..8.
+pub fn xar_cpp_indent(lvl: Val) -> Val {
+    match lvl {
+        0 => {
+            ""
+        }
+        1 => {
+            "  "
+        }
+        2 => {
+            "    "
+        }
+        3 => {
+            "      "
+        }
+        4 => {
+            "        "
+        }
+        5 => {
+            "          "
+        }
+        6 => {
+            "            "
+        }
+        7 => {
+            "              "
+        }
+        8 => {
+            "                "
+        }
+        _ => {
+            xar_cpp_spaces_loop(lvl, None)
+        }
+    }
+}
+
+/// Format a byte as a 3-digit C++ octal escape `\NNN` (immune to greedy hex-escape continuation).
+pub fn xar_cpp_oct_byte(cc: Val) -> Val {
+    concat("\\", bytes_byte(al_wrap((48 + ((cc >> 6) & 7)))), bytes_byte(al_wrap((48 + ((cc >> 3) & 7)))), bytes_byte(al_wrap((48 + (cc & 7)))))
+}
+
+/// Map ASCII control characters, quotes, and backslashes to canonical C++ string escapes.
+pub fn xar_cpp_esc_ascii(cc: Val) -> Val {
+    match cc {
+        10 => {
+            "\\n"
+        }
+        13 => {
+            "\\r"
+        }
+        9 => {
+            "\\t"
+        }
+        34 => {
+            "\\\""
+        }
+        92 => {
+            "\\\\"
+        }
+        _ => {
+            xar_cpp_oct_byte(cc)
+        }
+    }
+}
+
+/// Tail-recursively escape a byte string into a lossless C++20 double-quoted string literal.
+pub fn xar_cpp_escape_str_loop(s: Val, i: Val, n: Val, seg: Val, acc: Val) -> Val {
+    if (i >= n) {
+        let acc2 = if (i > seg) {
+            cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+        } else {
+            acc
+        };
+        bytes_concat(cons("\"", reverse(cons("\"", acc2))))
+    } else {
+        let cc = al_at(s, i);
+        if (cc < 128) {
+            if ((cc == 34) || (cc == 92) || (cc < 32) || (cc == 127)) {
+                let acc2 = if (i > seg) {
+                    cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+                } else {
+                    acc
+                };
+                xar_cpp_escape_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(xar_cpp_esc_ascii(cc), acc2))
+            } else {
+                xar_cpp_escape_str_loop(s, al_wrap((i + 1)), n, seg, acc)
+            }
+        } else {
+            let k = xar_utf8_seq_len(s, i, n);
+            if (k > 0) {
+                xar_cpp_escape_str_loop(s, al_wrap((i + k)), n, seg, acc)
+            } else {
+                let acc2 = if (i > seg) {
+                    cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+                } else {
+                    acc
+                };
+                xar_cpp_escape_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(xar_cpp_oct_byte(cc), acc2))
+            }
+        }
+    }
+}
+
+/// Wrap a byte string in a lossless C++20 double-quoted literal, preserving valid UTF-8 and octal-escaping raw bytes.
+pub fn xar_cpp_escape_str(s: Val) -> Val {
+    xar_cpp_escape_str_loop(s, 0, s.len(), 0, None)
+}
+
+/// Replace raw NUL and invalid UTF-8 bytes outside string literals with `?` so g++ accepts all comments cleanly.
+pub fn xar_cpp_fix_utf8(s: Val) -> Val {
+    xar_go_fix_utf8(s)
+}
+
+/// Return the set of C++20 reserved keywords and alternative operator tokens that identifiers must avoid.
+pub fn xar_cpp_kw_map() -> HashMap<Val, Val> {
+    xar_list_to_set(vec![
+        "alignas",
+        "alignof",
+        "and",
+        "and_eq",
+        "asm",
+        "auto",
+        "bitand",
+        "bitor",
+        "bool",
+        "break",
+        "case",
+        "catch",
+        "char",
+        "char8_t",
+        "char16_t",
+        "char32_t",
+        "class",
+        "compl",
+        "concept",
+        "const",
+        "consteval",
+        "constexpr",
+        "constinit",
+        "const_cast",
+        "continue",
+        "co_await",
+        "co_return",
+        "co_yield",
+        "decltype",
+        "default",
+        "delete",
+        "do",
+        "double",
+        "dynamic_cast",
+        "else",
+        "enum",
+        "explicit",
+        "export",
+        "extern",
+        "false",
+        "final",
+        "float",
+        "for",
+        "friend",
+        "goto",
+        "if",
+        "import",
+        "inline",
+        "int",
+        "long",
+        "module",
+        "mutable",
+        "namespace",
+        "new",
+        "noexcept",
+        "not",
+        "not_eq",
+        "nullptr",
+        "operator",
+        "or",
+        "or_eq",
+        "override",
+        "private",
+        "protected",
+        "public",
+        "register",
+        "reinterpret_cast",
+        "requires",
+        "return",
+        "short",
+        "signed",
+        "sizeof",
+        "static",
+        "static_assert",
+        "static_cast",
+        "struct",
+        "switch",
+        "template",
+        "this",
+        "thread_local",
+        "throw",
+        "true",
+        "try",
+        "typedef",
+        "typeid",
+        "typename",
+        "union",
+        "unsigned",
+        "using",
+        "virtual",
+        "void",
+        "volatile",
+        "wchar_t",
+        "while",
+        "xor",
+        "xor_eq"
+    ])
+}
+
+/// List all `al_*` and `sexp` C++20 runtime helper functions emitted selectively on demand.
+pub fn xar_cpp_helper_names() -> XarStrList {
+    vec![
+        "sexp",
+        "al_sym",
+        "al_list",
+        "al_is_null",
+        "al_truthy",
+        "al_and",
+        "al_or",
+        "al_eq",
+        "al_equal",
+        "al_cons",
+        "al_head",
+        "al_tail",
+        "al_list_head_or",
+        "al_is_pair",
+        "al_is_vec",
+        "al_is_sym",
+        "al_is_str",
+        "al_is_int",
+        "al_is_f64",
+        "al_at",
+        "al_nth",
+        "al_vec_ref",
+        "al_vec_get_or",
+        "al_vec_from_list",
+        "al_vec_sum",
+        "al_len",
+        "al_sub",
+        "al_int",
+        "al_f64",
+        "al_str",
+        "al_cat",
+        "al_get",
+        "al_map_get_or",
+        "al_put",
+        "al_has",
+        "al_del",
+        "al_apply",
+        "al_assert",
+        "al_error",
+        "al_big_int",
+        "al_nan",
+        "al_inf",
+        "al_catch_return",
+        "al_return_val",
+        "al_future",
+        "al_force",
+        "al_recv",
+        "al_recv_timeout",
+        "al_quasiquote",
+        "al_unquote",
+        "al_unquote_splice",
+        "al_values",
+        "al_reverse",
+        "al_format_sexp",
+        "al_string_join",
+        "al_string_downcase",
+        "al_string_find",
+        "al_string_eq_at",
+        "al_print",
+        "al_get_if",
+        "al_is"
+    ]
+}
+
+/// Return C++20 standard types, prelude types, and runtime helper names that user definitions must not shadow.
+pub fn xar_cpp_internal_names() -> XarStrSet {
+    xar_list_to_set(xar_append_fast(vec![
+        "AlVal",
+        "AlSym",
+        "AlPid",
+        "AlPair",
+        "AlMap",
+        "std",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "size_t",
+        "ptrdiff_t",
+        "nullptr_t"
+    ], xar_cpp_helper_names()))
+}
+
+/// Check whether every byte of a C++ identifier candidate is `_` so non-wildcard symbols never collapse to `_`.
+pub fn xar_cpp_all_under_p(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if (al_at(s, i) == 95) {
+        xar_cpp_all_under_p(s, al_wrap((i + 1)), n)
+    } else {
+        None
+    }
+}
+
+/// Ensure a C++ identifier is non-empty, not underscore-only, does not start with a digit, and avoids C++ keywords.
+pub fn xar_cpp_fix_head(s: Val, kw: Val) -> Val {
+    let s1 = (if ((s.len() == 0) || al_truthy(xar_cpp_all_under_p(s, 0, s.len()))) { "v_" } else { s });
+    let c0 = al_at(s1, 0);
+    let s2 = (if ((c0 >= 48) && (c0 <= 57)) { concat("v_", s1) } else { s1 });
+    if kw.contains_key(s2) {
+        concat(s2, "_")
+    } else {
+        s2
+    }
+}
+
+/// Sanitize each dot-separated segment of an Alien module path for C++20 `::` namespace formatting.
+pub fn xar_cpp_fmt_mod_segs(segs: Val, kw: Val, acc: Val) -> Val {
+    if segs.is_none() {
+        reverse(acc)
+    } else {
+        xar_cpp_fmt_mod_segs(tail(segs), kw, cons(xar_cpp_sanitize_ident(head(segs), kw), acc))
+    }
+}
+
+/// Format a dotted Alien module path as a `::`-joined C++20 nested namespace path.
+pub fn xar_cpp_fmt_mod_path(modraw: Val, kw: Val) -> Val {
+    let segs = xar_split_dot_loop(modraw, 0, modraw.len(), 0, None);
+    let fsegs = xar_cpp_fmt_mod_segs(segs, kw, None);
+    string_join(fsegs, "::")
+}
+
+/// Compute the base snake_case C++ identifier for a raw symbol, preserving qualified `mod/member` as `mod::member`.
+pub fn xar_cpp_sanitize_ident_base(raw: Val, kw: Val) -> Val {
+    if (raw == "_") {
+        "_"
+    } else {
+        let n = raw.len();
+        let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/") || (raw == "/=")) {
+            -1
+        } else {
+            xar_last_slash_loop(raw, 0, n, -1)
+        };
+        if ((sl > 0) &&
+            (al_wrap((sl + 1)) < n) &&
+            al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
+            let pfx = (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            concat(xar_cpp_fmt_mod_path(pfx, kw), "::", xar_cpp_sanitize_ident(mem, kw))
+        } else {
+            xar_cpp_fix_head(xar_san_loop(raw, 0, n, 0, None, None, None), kw)
+        }
+    }
+}
+
+/// Look up the injective mangled C++ identifier for a symbol, falling back to base sanitization when uncollided.
+pub fn xar_cpp_sanitize_ident(raw: Val, kw: Val) -> Val {
+    if (raw == "_") {
+        "_"
+    } else if (!(kw.get(concat("mg: ", raw))).is_none()) {
+        kw.get(concat("mg: ", raw))
+    } else {
+        xar_cpp_sanitize_ident_base(raw, kw)
+    }
+}
+
+/// Convert a raw Alien name to a keyword-safe PascalCase C++ identifier for structs, ADTs, and template parameters.
+pub fn xar_cpp_pascal_ident(raw: Val, kw: Val) -> Val {
+    let base = xar_pascal_loop(raw, 0, raw.len(), true, None);
+    xar_cpp_fix_head(base, kw)
+}
+
+/// Look up the scanned original PascalCase declaration name for `raw` in `curmod` (preserving `IntList`, `GirKernel`, etc.).
+pub fn xar_cpp_decl_pascal(raw: Val, curmod: Val, stbl: Val, kw: Val) -> Val {
+    let low = string_downcase(raw);
+    let qkey = (if curmod.is_none() { low } else { concat(curmod, "/", low) });
+    let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", qkey)) });
+    let hit2 = (if (hit.is_none() && (!stbl.is_none())) { stbl.get(concat("__pascal_", low)) } else { hit });
+    let base = (if stringp(hit2) { hit2 } else { xar_pascal_loop(raw, 0, raw.len(), true, None) });
+    xar_cpp_fix_head(base, kw)
+}
+
+/// Collect user-defined function and macro names across top-level and module forms to guard C++ prelude names.
+pub fn xar_cpp_user_defs_loop(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let f = head(stk);
+        let rest = tail(stk);
+        if (!(pairp(f) && symbolp(head(f)))) {
+            xar_cpp_user_defs_loop(rest, acc)
+        } else if ((al_eq(head(f), sym("def")) ||
+                al_eq(head(f), sym("defun")) ||
+                al_eq(head(f), sym("def-")) ||
+                al_eq(head(f), sym("defun-local"))) &&
+            pairp(tail(f)) &&
+            al_truthy(xar_fn_hdr_p(head(tail(f))))) {
+            let (_fsym, fraw, _tps) = xar_split_fn_hdr(head(tail(f)));
+            xar_cpp_user_defs_loop(rest, map_put(acc, fraw, true))
+        } else if (al_eq(head(f), sym("defmacro")) && pairp(tail(f)) && symbolp(head(tail(f)))) {
+            xar_cpp_user_defs_loop(rest, map_put(acc, head(tail(f)).to_string(), true))
+        } else if (al_eq(head(f), sym("module")) && pairp(tail(f))) {
+            xar_cpp_user_defs_loop(xar_append_fast(tail(tail(f)), rest), acc)
+        } else {
+            xar_cpp_user_defs_loop(rest, acc)
+        }
+    }
+}
+
+/// Precompute the set of base C++ identifiers in a program so collision suffixes never clash with existing symbols.
+pub fn xar_cpp_mangle_bases(names: Val, kw: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        xar_cpp_mangle_bases(tail(names), kw, map_put(acc, xar_cpp_sanitize_ident_base(head(names), kw), true))
+    }
+}
+
+/// Assign unique C++ identifiers across all symbols, suffixing collisions while allowing unshadowed internal references.
+pub fn xar_cpp_mangle_assign(names: Val, kw: Val, bases: Val, taken: Val, ov: Val, udefs: Val) -> Val {
+    if names.is_none() {
+        (taken, ov)
+    } else {
+        let raw = head(names);
+        let b = xar_cpp_sanitize_ident_base(raw, kw);
+        let owner_ok = ((taken.get(b) == sym("internal")) && udefs.get(raw).is_none());
+        if ((raw == "_") || (!taken.contains_key(b)) || al_truthy(owner_ok)) {
+            xar_cpp_mangle_assign(tail(names), kw, bases, map_put(taken, b, raw), ov, udefs)
+        } else {
+            let cand = xar_mangle_fresh(b, 2, taken, bases);
+            xar_cpp_mangle_assign(tail(names), kw, bases, map_put(taken, cand, raw), map_put(ov, concat("mg: ", raw), cand), udefs)
+        }
+    }
+}
+
+/// Build the per-program C++20 keyword and injective mangling map preventing symbol, keyword, and helper collisions.
+pub fn xar_cpp_build_mangle(forms: Val) -> Val {
+    let kw00 = map_put(xar_cpp_kw_map(), "qm-on", true);
+    let kw0 = xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new()));
+    let names = xar_collect_syms_loop(vec![forms], HashMap::new(), None);
+    let bases = xar_cpp_mangle_bases(names, kw0, HashMap::new());
+    let udefs = xar_cpp_user_defs_loop(forms, HashMap::new());
+    let inames = xar_cpp_internal_names();
+    let res0 = map_put(xar_list_to_set(xar_cpp_helper_names()), "_", true);
+    let taken0 = xar_mark_internal(map_keys(inames), res0);
+    let kw1 = xar_mangle_marks_pfx(map_keys(inames), "int: ", kw0);
+    let (taken, ov) = xar_cpp_mangle_assign(names, kw0, bases, taken0, HashMap::new(), udefs);
+    xar_mangle_marks(map_keys(taken), xar_merge_map(kw1, ov))
+}
+
+/// Fetch the prebuilt C++20 mangling/keyword table from the symbol table, falling back to the base keyword set.
+pub fn xar_cpp_stbl_kw(stbl: Val) -> Val {
+    let k = (if stbl.is_none() { None } else { stbl.get("__kw_cpp") });
+    if k.is_none() {
+        xar_cpp_kw_map()
+    } else {
+        k
+    }
+}
+
+/// Format a top-level function name for C++20, renaming global `::main` to `main_` to respect C++ `int main()`.
+pub fn xar_cpp_fn_name_for(raw: Val, curmod: Val, kw: Val) -> Val {
+    let base = xar_cpp_sanitize_ident(raw, kw);
+    if (curmod.is_none() && (base == "main")) {
+        "main_"
+    } else {
+        base
+    }
+}
+
+/// Create a fresh C++20 lexical scope environment backed by the symbol table's mangling map.
+pub fn xar_cpp_env_empty(stbl: Val) -> Val {
+    vec![HashMap::new(), HashMap::new(), xar_cpp_stbl_kw(stbl), None, HashMap::new(), HashMap::new()]
+}
+
+/// Allocate a collision-free C++20 local variable name, appending numeric suffixes when shadowing in-scope names.
+pub fn xar_cpp_env_alloc(raw_sym: Val, env: Val) -> Val {
+    let raw = (if symbolp(raw_sym) { raw_sym.to_string() } else { "v_" });
+    let kw = xar_env_kw(env);
+    let base = xar_cpp_sanitize_ident(raw, kw);
+    let rmap = xar_env_rmap(env);
+    let used = xar_env_used(env);
+    let need_fresh = (used.contains_key(base) || kw.contains_key(concat("int: ", base)));
+    let chosen = (if al_truthy(need_fresh) { xar_env_fresh_loop(base, 2, used, kw) } else { base });
+    let nrmap = map_put(rmap, raw, chosen);
+    let nused = map_put(used, chosen, true);
+    (chosen, vec![nrmap, nused, kw, xar_env_curmod(env), xar_env_aliases(env), xar_env_unqual(env)])
+}
+
+/// Allocate a fresh C++20 local variable name while keeping `_` intact as a discard marker.
+pub fn xar_cpp_env_alloc_wild(raw_sym: Val, env: Val) -> Val {
+    let raw = (if symbolp(raw_sym) { raw_sym.to_string() } else { "_" });
+    if (raw == "_") {
+        ("_", env)
+    } else {
+        xar_cpp_env_alloc(raw_sym, env)
+    }
+}
+
+/// Resolve a type or ADT variant name to its C++20 PascalCase identifier, qualifying cross-namespace inline modules with `::`.
+pub fn xar_cpp_lookup_pascal(raw: Val, env: Val, stbl: Val, kw: Val) -> Val {
+    let cm = xar_env_curmod(env);
+    let (tmod, mem) = xar_resolve_mod_sym(raw, true, env, stbl);
+    if (!tmod.is_none()) {
+        let qlow = concat(tmod, "/", string_downcase(mem));
+        let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", qlow)) });
+        let mbase = xar_cpp_fix_head((if hit.is_none() { xar_pascal_loop(mem, 0, mem.len(), true, None) } else { hit }), kw);
+        if ((!cm.is_none()) && (cm == tmod)) {
+            mbase
+        } else {
+            concat(xar_cpp_fmt_mod_path(tmod, kw), "::", mbase)
+        }
+    } else {
+        let n = raw.len();
+        let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/") || (raw == "/=")) {
+            -1
+        } else {
+            xar_last_slash_loop(raw, 0, n, -1)
+        };
+        if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+            let pfx = (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let mem_2 = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let low = string_downcase(raw);
+            let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", low)) });
+            let mbase = (if hit.is_none() { xar_pascal_loop(mem_2, 0, mem_2.len(), true, None) } else { hit });
+            concat(xar_cpp_fmt_mod_path(pfx, kw), "::", xar_cpp_fix_head(mbase, kw))
+        } else {
+            let low = string_downcase(raw);
+            let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", low)) });
+            let base = (if hit.is_none() { xar_pascal_loop(raw, 0, raw.len(), true, None) } else { hit });
+            xar_cpp_fix_head(base, kw)
+        }
+    }
+}
+
+/// Resolve a symbol reference in C++20 by checking local bindings, inline namespaces (`mod::fn`), and injective mangling.
+pub fn xar_cpp_env_lookup(raw: Val, env: Val, stbl: Val) -> Val {
+    let hit = xar_env_rmap(env).get(raw);
+    if al_truthy(hit) {
+        hit
+    } else {
+        let kw = xar_env_kw(env);
+        let cm = xar_env_curmod(env);
+        let (tmod, mem) = xar_resolve_mod_sym(raw, None, env, stbl);
+        if (!tmod.is_none()) {
+            let mfn = xar_cpp_sanitize_ident(mem, kw);
+            if ((!cm.is_none()) && (cm == tmod)) {
+                mfn
+            } else {
+                concat(xar_cpp_fmt_mod_path(tmod, kw), "::", mfn)
+            }
+        } else {
+            xar_cpp_sanitize_ident(raw, kw)
+        }
+    }
+}
+
+/// Mark sanitized imported symbol names as used in the C++20 scope environment to prevent local shadowing collisions.
+pub fn xar_cpp_add_used_idents(ks: Val, kw: Val, used: Val) -> Val {
+    if ks.is_none() {
+        used
+    } else {
+        xar_cpp_add_used_idents(tail(ks), kw, map_put(used, xar_cpp_sanitize_ident(head(ks), kw), true))
+    }
+}
+
+/// Update C++20 scope aliases, unqualified imports, and reserved names from an `(import ...)` form.
+pub fn xar_cpp_env_apply_import(env: Val, f: Val, stbl: Val) -> Val {
+    if (!(pairp(tail(f)) && symbolp(head(tail(f))))) {
+        env
+    } else {
+        let tm = string_downcase(head(tail(f)).to_string());
+        let (has_al, alias, has_on, onlys) = xar_parse_import_opts(tail(tail(f)), None, None, None, None);
+        let apfx = (if al_truthy(has_al) { string_downcase(alias.to_string()) } else { tm });
+        let al0 = xar_env_aliases(env);
+        let al1 = map_put((if al0.is_none() { HashMap::new() } else { al0 }), apfx, tm);
+        let uq0 = {
+            let m = xar_env_unqual(env);
+            if m.is_none() {
+                HashMap::new()
+            } else {
+                m
+            }
+        };
+        let uq1 = (if (al_truthy(has_on) && al_truthy(xar_proper_list_p(onlys))) { xar_env_add_only(uq0, tm, onlys) } else { (if al_truthy(has_al) { uq0 } else { {
+            let exp_all = (if stbl.is_none() { None } else { stbl.get(concat("__mod_exp_all_", tm)) });
+            let exps = (if stbl.is_none() { None } else { stbl.get(concat("__mod_exps_", tm)) });
+            if ((!al_truthy(exp_all)) && (!exps.is_none())) {
+                xar_env_add_keys(uq0, tm, map_keys(exps))
+            } else {
+                let defs = (if stbl.is_none() { None } else { stbl.get(concat("__mod_defs_", tm)) });
+                if defs.is_none() {
+                    uq0
+                } else {
+                    xar_env_add_keys(uq0, tm, map_keys(defs))
+                }
+            }
+        } }) });
+        let kw = xar_env_kw(env);
+        let u1 = xar_cpp_add_used_idents(map_keys(uq1), kw, xar_env_used(env));
+        let u2 = map_put(u1, xar_cpp_sanitize_ident(apfx, kw), true);
+        xar_env_with_mod(xar_env_with_used(env, u2), xar_env_curmod(env), al1, uq1)
+    }
+}
+
+/// Pre-register top-level or module function names in the C++20 used-identifier set before rendering bodies.
+pub fn xar_cpp_collect_top_defs(forms: Val, kw: Val, curmod: Val, used: Val) -> Val {
+    if forms.is_none() {
+        used
+    } else {
+        let f = head(forms);
+        let rem = tail(forms);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (xar_proper_list_len(f) >= 3) &&
+            (((al_eq(head(f), sym("defun")) ||
+                        al_eq(head(f), sym("defun-local")) ||
+                        al_eq(head(f), sym("def")) ||
+                        al_eq(head(f), sym("def-"))) &&
+                    al_truthy(xar_fn_hdr_p(head(tail(f))))) ||
+                (al_eq(head(f), sym("defmacro")) && symbolp(head(tail(f)))))) {
+            let (_fsym, fraw, _tps) = xar_split_fn_hdr(head(tail(f)));
+            xar_cpp_collect_top_defs(rem, kw, curmod, map_put(used, xar_cpp_fn_name_for(fraw, curmod, kw), true))
+        } else {
+            xar_cpp_collect_top_defs(rem, kw, curmod, used)
+        }
+    }
+}
+
+/// Populate the C++20 lexical rename map with top-level/module function and macro bindings.
+pub fn xar_cpp_seed_def_names(forms: Val, rmap: Val, kw: Val, curmod: Val) -> Val {
+    if forms.is_none() {
+        rmap
+    } else {
+        let f = head(forms);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (xar_proper_list_len(f) >= 3) &&
+            (((al_eq(head(f), sym("def")) ||
+                        al_eq(head(f), sym("defun")) ||
+                        al_eq(head(f), sym("def-")) ||
+                        al_eq(head(f), sym("defun-local"))) &&
+                    al_truthy(xar_fn_hdr_p(head(tail(f))))) ||
+                (al_eq(head(f), sym("defmacro")) && symbolp(head(tail(f)))))) {
+            let (_fsym, raw, _tps) = xar_split_fn_hdr(head(tail(f)));
+            xar_cpp_seed_def_names(tail(forms), map_put(rmap, raw, xar_cpp_fn_name_for(raw, curmod, kw)), kw, curmod)
+        } else {
+            xar_cpp_seed_def_names(tail(forms), rmap, kw, curmod)
+        }
+    }
+}
+
+/// Seed a C++20 scope environment with top-level or namespace definition names and used-identifier reservations.
+pub fn xar_cpp_env_seed_top_defs(forms: Val, env: Val) -> Val {
+    let kw = xar_env_kw(env);
+    let cm = xar_env_curmod(env);
+    let u1 = xar_cpp_collect_top_defs(forms, kw, cm, xar_env_used(env));
+    let rm = xar_cpp_seed_def_names(forms, xar_env_rmap(env), kw, cm);
+    vec![rm, u1, kw, cm, xar_env_aliases(env), xar_env_unqual(env)]
+}
+
+/// Translate a list of Alien type expressions into C++20 type strings while respecting template type parameters in scope.
+pub fn xar_cpp_render_type_list(tys: Val, kw: Val, env: Val, stbl: Val, tpset: Val, acc: Val) -> Val {
+    if tys.is_none() {
+        reverse(acc)
+    } else {
+        xar_cpp_render_type_list(tail(tys), kw, env, stbl, tpset, cons(xar_cpp_render_type_tp(head(tys), kw, env, stbl, tpset), acc))
+    }
+}
+
+/// Translate an Alien gradual type into idiomatic C++20 type syntax (`int64_t`, `double`, `std::vector`, `std::optional`, etc.).
+pub fn xar_cpp_render_type_tp(ty: Val, kw: Val, env: Val, stbl: Val, tpset: Val) -> Val {
+    let eff_tp = xar_eff_tpset(tpset, stbl);
+    if symbolp(ty) {
+        let (isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
+        let raw_sym = if al_truthy(isb) {
+            (&ty.to_string()[1..ty.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            ty.to_string()
+        };
+        if ((!eff_tp.is_none()) && eff_tp.contains_key(nm)) {
+            let hit = eff_tp.get(nm);
+            if stringp(hit) {
+                hit
+            } else {
+                xar_cpp_pascal_ident(nm, kw)
+            }
+        } else if ((nm == "i64") || (nm == "int") || (nm == "fixnum")) {
+            "int64_t"
+        } else if (nm == "i32") {
+            "int32_t"
+        } else if (nm == "u32") {
+            "uint32_t"
+        } else if (nm == "u64") {
+            "uint64_t"
+        } else if (nm == "u8") {
+            "uint8_t"
+        } else if al_truthy(xar_str_eq2(nm, "f64", "float")) {
+            "double"
+        } else if (nm == "f32") {
+            "float"
+        } else if al_truthy(xar_str_eq2(nm, "bool", "boolean")) {
+            "bool"
+        } else if ((nm == "str") || (nm == "string") || (nm == "slice")) {
+            "std::string"
+        } else if al_truthy(xar_str_eq2(nm, "sym", "symbol")) {
+            "AlSym"
+        } else if (nm == "f64-vec") {
+            "std::vector<double>"
+        } else if (nm == "i64-vec") {
+            "std::vector<int64_t>"
+        } else if (nm == "f32-vec") {
+            "std::vector<float>"
+        } else if (nm == "i32-vec") {
+            "std::vector<int32_t>"
+        } else if (nm == "u8-vec") {
+            "std::vector<uint8_t>"
+        } else if (nm == "pid") {
+            "AlPid"
+        } else if ((nm == "any") || (nm == "val") || (nm == "t")) {
+            "AlVal"
+        } else if ((nm == "list") || (nm == "vec") || (nm == "vector") || (nm == "pvec")) {
+            "std::vector<AlVal>"
+        } else if (nm == "map") {
+            "AlMap"
+        } else if (nm == "pair") {
+            "AlPair"
+        } else if (nm == "tuple") {
+            "std::vector<AlVal>"
+        } else if (nm == "future") {
+            "AlVal"
+        } else {
+            xar_cpp_lookup_pascal(raw_sym, env, stbl, kw)
+        }
+    } else if (pairp(ty) && symbolp(head(ty))) {
+        let (_isb, hn) = xar_strip_bang(string_downcase(head(ty).to_string()));
+        let args = tail(ty);
+        if (hn == "?") {
+            let inner = (if pairp(args) { xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset) } else { "AlVal" });
+            concat("std::optional<", inner, ">")
+        } else if (hn == "tuple") {
+            let ts = xar_cpp_render_type_list(args, kw, env, stbl, tpset, None);
+            if ts.is_none() {
+                "std::vector<AlVal>"
+            } else {
+                concat("std::tuple<", string_join(ts, ", "), ">")
+            }
+        } else if (hn == "future") {
+            "AlVal"
+        } else if ((hn == "list") || (hn == "vec") || (hn == "pvec")) {
+            let elem = (if pairp(args) { xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset) } else { "AlVal" });
+            concat("std::vector<", elem, ">")
+        } else if (hn == "map") {
+            let kt = (if pairp(args) { xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset) } else { "AlVal" });
+            let vt = if (pairp(args) && pairp(tail(args))) {
+                xar_cpp_render_type_tp(head(tail(args)), kw, env, stbl, tpset)
+            } else {
+                "AlVal"
+            };
+            concat("std::unordered_map<", kt, ", ", vt, ">")
+        } else if (hn == "pair") {
+            let at = (if pairp(args) { xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset) } else { "AlVal" });
+            let bt = if (pairp(args) && pairp(tail(args))) {
+                xar_cpp_render_type_tp(head(tail(args)), kw, env, stbl, tpset)
+            } else {
+                "AlVal"
+            };
+            concat("std::pair<", at, ", ", bt, ">")
+        } else if (hn == "values") {
+            let ts = xar_cpp_render_type_list(args, kw, env, stbl, tpset, None);
+            if ts.is_none() {
+                "AlVal"
+            } else if tail(ts).is_none() {
+                head(ts)
+            } else {
+                concat("std::tuple<", string_join(ts, ", "), ">")
+            }
+        } else if al_truthy(xar_str_eq2(hn, "fn", "function")) {
+            let ps = if (pairp(args) && al_truthy(xar_proper_list_p(head(args)))) {
+                xar_cpp_render_type_list(head(args), kw, env, stbl, tpset, None)
+            } else {
+                None
+            };
+            let rt = if (pairp(args) && pairp(tail(args))) {
+                xar_cpp_render_ret_type_tp(head(tail(args)), kw, env, stbl, tpset)
+            } else {
+                "AlVal"
+            };
+            concat("std::function<", rt, "(", string_join(ps, ", "), ")>")
+        } else if (hn == "struct") {
+            if (pairp(args) && tail(args).is_none()) {
+                xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset)
+            } else {
+                "AlVal"
+            }
+        } else {
+            let cname = xar_cpp_lookup_pascal(head(ty).to_string(), env, stbl, kw);
+            let ts = xar_cpp_render_type_list(args, kw, env, stbl, eff_tp, None);
+            if ts.is_none() {
+                cname
+            } else {
+                concat(cname, "<", string_join(ts, ", "), ">")
+            }
+        }
+    } else {
+        "AlVal"
+    }
+}
+
+/// Translate an Alien type expression into C++20 syntax without active generic type parameters.
+pub fn xar_cpp_render_type(ty: Val, kw: Val, env: Val, stbl: Val) -> Val {
+    xar_cpp_render_type_tp(ty, kw, env, stbl, None)
+}
+
+/// Format a C++20 function return type, mapping `(values ...)` annotations to `std::tuple<...>`.
+pub fn xar_cpp_render_ret_type_tp(ty: Val, kw: Val, env: Val, stbl: Val, tpset: Val) -> Val {
+    xar_cpp_render_type_tp(ty, kw, env, stbl, tpset)
+}
+
+/// Format a C++20 function return type without active generic type parameters.
+pub fn xar_cpp_render_ret_type(ty: Val, kw: Val, env: Val, stbl: Val) -> Val {
+    xar_cpp_render_ret_type_tp(ty, kw, env, stbl, None)
+}
+
+/// Check whether a return type annotation is a multi-value `(values ...)` of arity >= 2.
+pub fn xar_cpp_multi_ret_ty_p(ty: Val) -> Val {
+    (
+        pairp(ty) &&
+        (
+            symbolp(head(ty)) &&
+            ((string_downcase(head(ty).to_string()) == "values") && (xar_proper_list_len(tail(ty)) >= 2))
+        )
+    )
+}
+
+/// Format C++20 template header `template <typename A, typename B>\n` when type params are non-empty.
+pub fn xar_cpp_fmt_tparams_decl(tvars: Val, acc: Val) -> Val {
+    if tvars.is_none() {
+        if acc.is_none() {
+            ""
+        } else {
+            concat("template <", string_join(reverse(acc), ", "), ">\n")
+        }
+    } else {
+        xar_cpp_fmt_tparams_decl(tail(tvars), cons(concat("typename ", head(tvars)), acc))
+    }
+}
+
+/// Format C++20 template argument list `<A, B>` when type params are non-empty.
+pub fn xar_cpp_fmt_tparams_use(tvars: Val) -> Val {
+    if tvars.is_none() {
+        ""
+    } else {
+        concat("<", string_join(tvars, ", "), ">")
+    }
+}
+
+/// Render an integer literal for C++20, wrapping values outside signed 64-bit range in `al_big_int("...")`.
+pub fn xar_cpp_int_lit(q: Val) -> Val {
+    if ((q > 9223372036854775807) || (q < -9223372036854775808)) {
+        concat("al_big_int(\"", q.to_string(), "\")")
+    } else if (q == -9223372036854775808) {
+        "(-9223372036854775807LL - 1)"
+    } else {
+        q.to_string()
+    }
+}
+
+/// Render an f64 literal for C++20, mapping NaN and +/-Inf to `al_nan()` and `al_inf(...)`.
+pub fn xar_cpp_f64_lit(x: Val) -> Val {
+    let t0 = x.to_string();
+    if (!(x == x)) {
+        "al_nan()"
+    } else if (t0 == "inf") {
+        "al_inf(1.0)"
+    } else if (t0 == "-inf") {
+        "al_inf(-1.0)"
+    } else {
+        t0
+    }
+}
+
+/// Fold reversed element expressions into nested `al_cons(...)` calls to preserve dotted list tails in C++20.
+pub fn xar_cpp_fold_cons(ritems: Val, tail_str: Val) -> Val {
+    if ritems.is_none() {
+        tail_str
+    } else {
+        xar_cpp_fold_cons(tail(ritems), concat("al_cons(", head(ritems), ", ", tail_str, ")"))
+    }
+}
+
+/// Render a quoted list as a readable C++20 `sexp(...)` AST builder expression, or `al_cons` for dotted tails.
+pub fn xar_cpp_render_quote_list(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xar_fmt_delim("sexp(", ")", reverse(acc), "  ", None, 88)
+    } else if (pairp(xs) && (!(symbolp(head(xs)) && al_eq(head(xs), sym("__xa_vec_lit"))))) {
+        xar_cpp_render_quote_list(tail(xs), cons(xar_cpp_render_quote(head(xs)), acc))
+    } else {
+        xar_cpp_fold_cons(acc, xar_cpp_render_quote(xs))
+    }
+}
+
+/// Render quoted Alien data into clean C++20 literals (`nullptr`, `true`, `al_sym`, `sexp(...)`, or `al_cons`).
+pub fn xar_cpp_render_quote(q: Val) -> Val {
+    if q.is_none() {
+        "nullptr"
+    } else if al_eq(q, true) {
+        "true"
+    } else if numberp(q) {
+        xar_cpp_int_lit(q)
+    } else if f64p(q) {
+        xar_cpp_f64_lit(q)
+    } else if stringp(q) {
+        xar_cpp_escape_str(q)
+    } else if symbolp(q) {
+        concat("al_sym(", xar_cpp_escape_str(q.to_string()), ")")
+    } else if vecp(q) {
+        xar_cpp_render_quote_list(xar_vec_to_list(q), None)
+    } else if pairp(q) {
+        if (symbolp(head(q)) && al_eq(head(q), sym("__xa_vec_lit"))) {
+            xar_cpp_render_quote_list(tail(q), None)
+        } else {
+            xar_cpp_render_quote_list(q, None)
+        }
+    } else {
+        xar_cpp_escape_str(format_sexp(q))
+    }
+}
+
+/// Render a quasiquoted list via `sexp(...)` or `al_cons` chains while threading quasiquote nesting depth.
+pub fn xar_cpp_render_qq_list(xs: Val, env: Val, stbl: Val, depth: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xar_fmt_delim("sexp(", ")", reverse(acc), "  ", None, 88)
+    } else if pairp(xs) {
+        xar_cpp_render_qq_list(tail(xs), env, stbl, depth, cons(xar_cpp_render_qq(head(xs), env, stbl, depth), acc))
+    } else {
+        xar_cpp_fold_cons(acc, xar_cpp_render_qq(xs, env, stbl, depth))
+    }
+}
+
+/// Render a quasiquoted template into C++20 expressions while tracking nesting depth.
+pub fn xar_cpp_render_qq(q: Val, env: Val, stbl: Val, depth: Val) -> Val {
+    if q.is_none() {
+        "nullptr"
+    } else if al_eq(q, true) {
+        "true"
+    } else if numberp(q) {
+        xar_cpp_int_lit(q)
+    } else if f64p(q) {
+        xar_cpp_f64_lit(q)
+    } else if stringp(q) {
+        xar_cpp_escape_str(q)
+    } else if symbolp(q) {
+        concat("al_sym(", xar_cpp_escape_str(q.to_string()), ")")
+    } else if vecp(q) {
+        xar_cpp_render_qq_list(xar_vec_to_list(q), env, stbl, depth, None)
+    } else if pairp(q) {
+        if (symbolp(head(q)) && al_eq(head(q), sym("unquote")) && pairp(tail(q))) {
+            if (depth == 1) {
+                concat("al_unquote(", xar_cpp_render_expr(head(tail(q)), env, stbl), ")")
+            } else {
+                concat("sexp(al_sym(\"unquote\"), ", xar_cpp_render_qq(head(tail(q)), env, stbl, al_wrap((depth - 1))), ")")
+            }
+        } else if (symbolp(head(q)) && al_eq(head(q), sym("unquote-splicing")) && pairp(tail(q))) {
+            if (depth == 1) {
+                concat("al_unquote_splice(", xar_cpp_render_expr(head(tail(q)), env, stbl), ")")
+            } else {
+                concat("sexp(al_sym(\"unquote-splicing\"), ", xar_cpp_render_qq(head(tail(q)), env, stbl, al_wrap((depth - 1))), ")")
+            }
+        } else if (symbolp(head(q)) && al_eq(head(q), sym("quasiquote")) && pairp(tail(q))) {
+            concat("sexp(al_sym(\"quasiquote\"), ", xar_cpp_render_qq(head(tail(q)), env, stbl, al_wrap((depth + 1))), ")")
+        } else if (symbolp(head(q)) && al_eq(head(q), sym("__xa_vec_lit"))) {
+            xar_cpp_render_qq_list(tail(q), env, stbl, depth, None)
+        } else {
+            xar_cpp_render_qq_list(q, env, stbl, depth, None)
+        }
+    } else {
+        xar_cpp_escape_str(format_sexp(q))
+    }
+}
+
+/// Parenthesize a C++20 subexpression when needed so unary operators, member access, or calls bind safely.
+pub fn xar_cpp_wrap_recv(s: Val) -> Val {
+    let n = s.len();
+    if (n == 0) {
+        "nullptr"
+    } else {
+        let c0 = al_at(s, 0);
+        let c1 = al_at(s, -1);
+        if ((c0 == 45) ||
+            (c0 == 33) ||
+            (c0 == 126) ||
+            (al_truthy(xar_str_contains_p(s, " ")) &&
+                (!((c0 == 40) && (c1 == 41))) &&
+                (!((c0 == 91) && (c1 == 93))))) {
+            concat("(", s, ")")
+        } else {
+            s
+        }
+    }
+}
+
+/// Render each operand of a boolean `and`/`or` condition into C++20 boolean expressions.
+pub fn xar_cpp_render_cond_list(xs: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xar_cpp_render_cond_list(tail(xs), env, stbl, cons(xar_cpp_render_cond(head(xs), env, stbl), acc))
+    }
+}
+
+/// Render an expression in C++20 boolean context using native `!`/`&&`/`||` and `al_truthy(...)` when non-boolean.
+pub fn xar_cpp_render_cond(expr: Val, env: Val, stbl: Val) -> Val {
+    let hn = (if (pairp(expr) && symbolp(head(expr))) { head(expr).to_string() } else { "" });
+    let local = (!xar_env_rmap(env).get(hn).is_none());
+    let args = (if pairp(expr) { tail(expr) } else { None });
+    let n = xar_proper_list_len(args);
+    if ((!al_truthy(local)) && (hn == "not") && (n == 1)) {
+        concat("(!", xar_cpp_wrap_recv(xar_cpp_render_cond(head(args), env, stbl)), ")")
+    } else if ((!al_truthy(local)) && al_truthy(xar_str_eq2(hn, "and", "or")) && (n >= 2)) {
+        xar_fmt_bin_chain(xar_cpp_render_cond_list(args, env, stbl, None), (if (hn == "and") { "&&" } else { "||" }), "  ", 92)
+    } else {
+        let s = xar_cpp_render_expr(expr, env, stbl);
+        if (al_truthy(xar_static_bool_p(expr, env)) ||
+            (symbolp(expr) && (!stbl.is_none()) && (stbl.get(concat("__cpp_ltype_", s)) == "bool"))) {
+            s
+        } else {
+            concat("al_truthy(", s, ")")
+        }
+    }
+}
+
+/// Render value-producing `and`/`or` in C++20, using native `&&`/`||` when statically boolean and lazy `al_and`/`al_or` otherwise.
+pub fn xar_cpp_render_andor(hn: Val, args: Val, env: Val, stbl: Val) -> Val {
+    let n = xar_proper_list_len(args);
+    if (n == 0) {
+        if (hn == "and") {
+            "true"
+        } else {
+            "nullptr"
+        }
+    } else if (n == 1) {
+        xar_cpp_render_expr(head(args), env, stbl)
+    } else if al_truthy(xar_all_static_bool_p(args, env)) {
+        let vals = xar_cpp_render_expr_list(args, env, stbl, None);
+        xar_fmt_bin_chain(vals, (if (hn == "and") { "&&" } else { "||" }), "  ", 92)
+    } else {
+        let first_s = xar_cpp_render_expr(head(args), env, stbl);
+        let rest_s = xar_cpp_render_andor(hn, tail(args), env, stbl);
+        let fn_ = (if (hn == "and") { "al_and" } else { "al_or" });
+        let inline = concat(fn_, "(", first_s, ", [&]() -> AlVal { return ", rest_s, "; })");
+        if ((inline.len() <= 92) && (string_find(inline, "\n", 0) < 0)) {
+            inline
+        } else {
+            concat(fn_, "(\n  ", xar_indent_cont(first_s, "  "), ",\n  [&]() -> AlVal {\n    return ", xar_indent_cont(rest_s, "    "), ";\n  }\n)")
+        }
+    }
+}
+
+/// Map Alien arithmetic, bitwise, and comparison primitives to their corresponding C++20 infix operator tokens.
+pub fn xar_cpp_infix_op(hn: Val) -> Val {
+    if ((hn == "+") || (hn == "fx+") || (hn == "f64+")) {
+        "+"
+    } else if ((hn == "-") || (hn == "fx-") || (hn == "f64-")) {
+        "-"
+    } else if ((hn == "*") || (hn == "fx*") || (hn == "f64*")) {
+        "*"
+    } else if ((hn == "/") || (hn == "fx/") || (hn == "f64/")) {
+        "/"
+    } else if ((hn == "mod") || (hn == "fxmod") || (hn == "rem") || (hn == "%")) {
+        "%"
+    } else if ((hn == "fxand") || (hn == "bit-and")) {
+        "&"
+    } else if ((hn == "fxor") || (hn == "bit-or")) {
+        "|"
+    } else if ((hn == "fxxor") || (hn == "bit-xor")) {
+        "^"
+    } else if ((hn == "fxshl") || (hn == "shl") || (hn == "bit-shl")) {
+        "<<"
+    } else if ((hn == "fxshr") || (hn == "shr") || (hn == "bit-shr")) {
+        ">>"
+    } else if ((hn == "<") || (hn == "fx<") || (hn == "f64<")) {
+        "<"
+    } else if ((hn == "<=") || (hn == "fx<=") || (hn == "f64<=")) {
+        "<="
+    } else if ((hn == ">") || (hn == "fx>") || (hn == "f64>")) {
+        ">"
+    } else if ((hn == ">=") || (hn == "fx>=") || (hn == "f64>=")) {
+        ">="
+    } else if ((hn == "=") || (hn == "fx=") || (hn == "f64=")) {
+        "=="
+    } else if ((hn == "!=") || (hn == "fx!=") || (hn == "f64!=") || (hn == "/=")) {
+        "!="
+    } else {
+        None
+    }
+}
+
+/// Check whether a C++20 infix operator is a comparison requiring chained `&&` expansion for 3+ operands.
+pub fn xar_cpp_cmp_op_p(op: Val) -> Val {
+    (
+        (op == "<") ||
+        ((op == "<=") || ((op == ">") || ((op == ">=") || ((op == "==") || (op == "!=")))))
+    )
+}
+
+/// Expand variadic Alien comparisons into pairwise C++20 `&&` conjunctions.
+pub fn xar_cpp_render_cmp_chain(op: Val, vals: Val, acc: Val) -> Val {
+    if (vals.is_none() || tail(vals).is_none()) {
+        concat("(", string_join(reverse(acc), " && "), ")")
+    } else {
+        xar_cpp_render_cmp_chain(op, tail(vals), cons(concat("(", head(vals), " ", op, " ", head(tail(vals)), ")"), acc))
+    }
+}
+
+/// Render an Alien infix call in C++20, handling 0-ary identities, unary negation, and variadic comparison chains.
+pub fn xar_cpp_render_infix(hn: Val, args: Val, env: Val, stbl: Val) -> Val {
+    let op = xar_cpp_infix_op(hn);
+    let n = xar_proper_list_len(args);
+    if (n == 0) {
+        if ((hn == "+") || (hn == "fx+")) {
+            "0"
+        } else if (hn == "f64+") {
+            "0.0"
+        } else if ((hn == "*") || (hn == "fx*")) {
+            "1"
+        } else if (hn == "f64*") {
+            "1.0"
+        } else {
+            concat(xar_cpp_sanitize_ident(hn, xar_env_kw(env)), "()")
+        }
+    } else if (n == 1) {
+        let a0 = xar_cpp_render_expr(head(args), env, stbl);
+        if ((hn == "-") || (hn == "fx-") || (hn == "f64-")) {
+            concat("(-", xar_cpp_wrap_recv(a0), ")")
+        } else if ((hn == "+") ||
+            (hn == "fx+") ||
+            (hn == "f64+") ||
+            (hn == "*") ||
+            (hn == "fx*") ||
+            (hn == "f64*")) {
+            a0
+        } else {
+            concat(xar_cpp_sanitize_ident(hn, xar_env_kw(env)), "(", a0, ")")
+        }
+    } else if (al_truthy(xar_cpp_cmp_op_p(op)) && (n >= 3)) {
+        xar_cpp_render_cmp_chain(op, xar_cpp_render_expr_list(args, env, stbl, None), None)
+    } else {
+        let vals = xar_cpp_render_expr_list(args, env, stbl, None);
+        concat("(", string_join(vals, concat(" ", op, " ")), ")")
+    }
+}
+
+/// Render a list of argument expressions into C++20 expression strings, tolerating improper tails.
+pub fn xar_cpp_render_expr_list(xs: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if pairp(xs) {
+        xar_cpp_render_expr_list(tail(xs), env, stbl, cons(xar_cpp_render_expr(head(xs), env, stbl), acc))
+    } else {
+        reverse(cons(xar_cpp_render_expr(xs, env, stbl), acc))
+    }
+}
+
+/// Pair alternating key/value C++20 expressions into `{k, v}` entries for a map initializer list.
+pub fn xar_cpp_render_map_pairs(vals: XarStrList, acc: XarStrList) -> XarStrList {
+    if vals.is_none() {
+        reverse(acc)
+    } else {
+        let k = head(vals);
+        let v = al_list_head_or(tail(vals), "nullptr");
+        let rem = (if pairp(tail(vals)) { tail(tail(vals)) } else { None });
+        xar_cpp_render_map_pairs(rem, cons(concat("{", k, ", ", v, "}"), acc))
+    }
+}
+
+/// Render `(map k1 v1 ...)` as a C++20 `AlMap{{k1, v1}, ...}` initializer expression.
+pub fn xar_cpp_render_map_expr(args: Val, env: Val, stbl: Val) -> Val {
+    if args.is_none() {
+        "AlMap{}"
+    } else {
+        let vals = xar_cpp_render_expr_list(args, env, stbl, None);
+        let pairs = xar_cpp_render_map_pairs(vals, None);
+        xar_fmt_delim("AlMap{", "}", pairs, "  ", true, 88)
+    }
+}
+
+/// Resolve a C++20 ADT variant struct name, applying any `<Name>Variant` rename for colliding multi-variant ADTs.
+pub fn xar_cpp_adt_vname(hn: Val, env: Val, stbl: Val, kw: Val) -> Val {
+    let (ak, _bk, _m, _tm) = xar_resolve_adt_var(hn, env, stbl);
+    let ren = if ((!ak.is_none()) && (!stbl.is_none())) {
+        stbl.get(concat("__cpp_vrename_", ak))
+    } else {
+        None
+    };
+    if stringp(ren) {
+        ren
+    } else {
+        xar_cpp_lookup_pascal(hn, env, stbl, kw)
+    }
+}
+
+/// Extract the `<T1, T2>` template argument suffix from an instantiated C++20 type string matching `adt-name<...>`.
+pub fn xar_cpp_extract_targs(ty_str: Val, adt_name: Val) -> Val {
+    if (stringp(ty_str) &&
+        stringp(adt_name) &&
+        (ty_str.len() > adt_name.len()) &&
+        al_truthy(string_eq_at(ty_str, 0, concat(adt_name, "<")))) {
+        (&ty_str[adt_name.len()..ty_str.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        ""
+    }
+}
+
+/// Return the unqualified trailing identifier after the last `::` in a C++20 qualified name.
+pub fn xar_cpp_short_type_name(s: Val) -> Val {
+    if (!stringp(s)) {
+        ""
+    } else {
+        let pos = xar_cpp_last_colons(s, 0, s.len(), -1);
+        if (pos < 0) {
+            s
+        } else {
+            (&s[al_wrap((pos + 2))..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
+    }
+}
+
+/// Find the last `::` offset in string `s`, or -1 if absent.
+pub fn xar_cpp_last_colons(s: Val, i: Val, n: Val, last: Val) -> Val {
+    if (al_wrap((i + 1)) >= n) {
+        last
+    } else if ((al_at(s, i) == 58) && (al_at(s, al_wrap((i + 1))) == 58)) {
+        xar_cpp_last_colons(s, al_wrap((i + 2)), n, i)
+    } else {
+        xar_cpp_last_colons(s, al_wrap((i + 1)), n, last)
+    }
+}
+
+/// Test whether C++20 type string `lt` matches `tname` (qualified or unqualified, optionally instantiated with `<...>`).
+pub fn xar_cpp_type_matches_p(lt: Val, tname: Val) -> Val {
+    if (!(stringp(lt) && stringp(tname))) {
+        None
+    } else {
+        let short = xar_cpp_short_type_name(tname);
+        if (lt == tname) {
+            true
+        } else {
+            al_or(
+                (if (lt.len() > tname.len()) { string_eq_at(lt, 0, concat(tname, "<")) } else { None }),
+                || if (lt == short) {
+                    true
+                } else {
+                    (if (lt.len() > short.len()) { string_eq_at(lt, 0, concat(short, "<")) } else { None })
+                }
+            )
+        }
+    }
+}
+
+/// Extract `<T1, ...>` from `lt` against either qualified `tname` or its unqualified short name.
+pub fn xar_cpp_extract_targs_any(lt: Val, tname: Val) -> Val {
+    let t1 = xar_cpp_extract_targs(lt, tname);
+    if (t1.len() > 0) {
+        t1
+    } else {
+        xar_cpp_extract_targs(lt, xar_cpp_short_type_name(tname))
+    }
+}
+
+/// Build a default `<AlVal, ...>` template argument list of arity `n` for uninstantiated zero-field generic variants.
+pub fn xar_cpp_default_targs_loop(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        concat("<", string_join(acc, ", "), ">")
+    } else {
+        xar_cpp_default_targs_loop(al_wrap((n - 1)), cons("AlVal", acc))
+    }
+}
+
+/// Render an ADT variant constructor call as a C++20 aggregate brace initialization `Variant<T>{args...}`.
+pub fn xar_cpp_render_adt_lit_ty(hn: Val, args: Val, env: Val, stbl: Val, exp_ty: Val) -> Val {
+    let (ak, _bk, _m, _tm) = xar_resolve_adt_var(hn, env, stbl);
+    let kw = xar_env_kw(env);
+    let vname0 = xar_cpp_adt_vname(hn, env, stbl, kw);
+    let adt_tname = if ((!ak.is_none()) && (!stbl.is_none())) {
+        stbl.get(concat("__cpp_vgeneric_", ak))
+    } else {
+        None
+    };
+    let tarity = if ((!ak.is_none()) && (!stbl.is_none())) {
+        stbl.get(concat("__cpp_vtarity_", ak))
+    } else {
+        None
+    };
+    let targs0 = if (!adt_tname.is_none()) {
+        xar_cpp_extract_targs_any(exp_ty, adt_tname)
+    } else {
+        xar_cpp_extract_targs_any(exp_ty, vname0)
+    };
+    let vals = xar_cpp_render_expr_list(args, env, stbl, None);
+    let targs = if ((targs0.len() == 0) && vals.is_none() && numberp(tarity) && (tarity > 0)) {
+        xar_cpp_default_targs_loop(tarity, None)
+    } else {
+        targs0
+    };
+    let vname = concat(vname0, targs);
+    if vals.is_none() {
+        concat(vname, "{}")
+    } else {
+        concat(vname, "{", string_join(vals, ", "), "}")
+    }
+}
+
+/// Render an ADT variant constructor call as a C++20 aggregate literal without an expected type.
+pub fn xar_cpp_render_adt_lit(hn: Val, args: Val, env: Val, stbl: Val) -> Val {
+    xar_cpp_render_adt_lit_ty(hn, args, env, stbl, None)
+}
+
+/// Render function call arguments in C++20 while propagating expected parameter types into generic ADT constructors.
+pub fn xar_cpp_render_call_args(xs: Val, ptys: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if pairp(xs) {
+        let a = head(xs);
+        let et = (if pairp(ptys) { head(ptys) } else { None });
+        let rem_pt = (if pairp(ptys) { tail(ptys) } else { None });
+        let s = (if ((!et.is_none()) &&
+            pairp(a) &&
+            symbolp(head(a)) &&
+            al_truthy(xar_adt_ctor_head_p(head(a).to_string(), env, stbl))) { xar_cpp_render_adt_lit_ty(head(a).to_string(), tail(a), env, stbl, xar_cpp_render_type(et, xar_env_kw(env), env, stbl)) } else { (if ((!et.is_none()) &&
+            symbolp(a) &&
+            xar_env_rmap(env).get(a.to_string()).is_none() &&
+            al_truthy(xar_adt_zero_field_in_p(a, env, stbl))) { xar_cpp_render_adt_lit_ty(a.to_string(), None, env, stbl, xar_cpp_render_type(et, xar_env_kw(env), env, stbl)) } else { xar_cpp_render_expr(a, env, stbl) }) });
+        xar_cpp_render_call_args(tail(xs), rem_pt, env, stbl, cons(s, acc))
+    } else {
+        reverse(cons(xar_cpp_render_expr(xs, env, stbl), acc))
+    }
+}
+
+/// Try to resolve a 1-arg `(struct-field x)` call into idiomatic C++20 member access `x.field`.
+pub fn xar_cpp_try_struct_acc(hn: Val, arg: Val, env: Val, stbl: Val) -> Val {
+    if (stbl.is_none() || (!xar_env_rmap(env).get(hn).is_none())) {
+        None
+    } else {
+        let (tmod, mem) = xar_resolve_mod_sym(hn, None, env, stbl);
+        let low = if (!tmod.is_none()) {
+            concat(tmod, "/", string_downcase(mem))
+        } else {
+            {
+                let cm = xar_env_curmod(env);
+                let l0 = string_downcase(hn);
+                if ((!cm.is_none()) && stbl.contains_key(concat("__cpp_acc_", cm, "/", l0))) {
+                    concat(cm, "/", l0)
+                } else {
+                    l0
+                }
+            }
+        };
+        let fld = stbl.get(concat("__cpp_acc_", low));
+        if stringp(fld) {
+            concat(xar_cpp_wrap_recv(xar_cpp_render_expr(arg, env, stbl)), ".", fld)
+        } else {
+            None
+        }
+    }
+}
+
+/// Try to resolve a 1-arg `(struct-p x)` or `(variant-p x)` predicate call into `al_is<Type>(x)`.
+pub fn xar_cpp_try_type_pred(hn: Val, arg: Val, env: Val, stbl: Val) -> Val {
+    if (stbl.is_none() || (!xar_env_rmap(env).get(hn).is_none())) {
+        None
+    } else {
+        let (tmod, mem) = xar_resolve_mod_sym(hn, None, env, stbl);
+        let low = if (!tmod.is_none()) {
+            concat(tmod, "/", string_downcase(mem))
+        } else {
+            {
+                let cm = xar_env_curmod(env);
+                let l0 = string_downcase(hn);
+                if ((!cm.is_none()) && stbl.contains_key(concat("__cpp_pred_", cm, "/", l0))) {
+                    concat(cm, "/", l0)
+                } else {
+                    l0
+                }
+            }
+        };
+        let tname = stbl.get(concat("__cpp_pred_", low));
+        if stringp(tname) {
+            concat("al_is<", tname, ">(", xar_cpp_render_expr(arg, env, stbl), ")")
+        } else {
+            None
+        }
+    }
+}
+
+/// Identify special form heads that local variables must not shadow as ordinary C++20 function calls.
+pub fn xar_cpp_special_head_p(hn: Val) -> Val {
+    al_or(
+        xar_special_head_p(hn),
+        || (
+            (hn == "quasiquote") ||
+            (
+                (hn == "unquote") ||
+                (
+                    (hn == "unquote-splicing") ||
+                    ((hn == "catch-return") || ((hn == "return-val") || (hn == "values")))
+                )
+            )
+        )
+    )
+}
+
+/// Detect statement-like compound forms so expression contexts wrap them in an immediately invoked C++20 lambda.
+pub fn xar_cpp_compound_form_p(e: Val) -> Val {
+    if pairp(e) {
+        if symbolp(head(e)) {
+            {
+                let hn = head(e).to_string();
+                (
+                    (hn == "let") ||
+                    (
+                        (hn == "par-let") ||
+                        (
+                            (hn == "let*") ||
+                            (
+                                (hn == "mv-let") ||
+                                (
+                                    (hn == "bind") ||
+                                    (
+                                        (hn == "progn") ||
+                                        (
+                                            (hn == "with-arena") ||
+                                            (
+                                                (hn == "if") ||
+                                                (
+                                                    (hn == "cond") ||
+                                                    (
+                                                        (hn == "case") ||
+                                                        (
+                                                            (hn == "match") ||
+                                                            (
+                                                                (hn == "recv-match") ||
+                                                                (
+                                                                    (hn == "error") ||
+                                                                    (
+                                                                        (hn == "catch-return") ||
+                                                                        ((hn == "return-val") || ((hn == "setq") || ((hn == "while") || (hn == "->>"))))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Wrap a statement-oriented Alien form in an immediately invoked C++20 `[&]() -> AlVal { ... }()` lambda.
+pub fn xar_cpp_render_iife(expr: Val, env: Val, stbl: Val) -> Val {
+    let stbl_any = (if stbl.is_none() { None } else { map_put(stbl, "__cpp_cur_ret_ty", None) });
+    let bstr = xar_cpp_render_stmts(vec![expr], "ret", 1, env, stbl_any, None, None);
+    concat("[&]() -> AlVal {\n", bstr, "}()")
+}
+
+/// Render a `(lambda ((x T) y) [-> RetType] body...)` form as an idiomatic C++20 `[&](...) -> Ret { ... }` lambda.
+pub fn xar_cpp_render_lambda_expr(params: Val, rest: Val, env: Val, stbl: Val) -> Val {
+    let (has_ret, raw_ret, body) = xar_split_defun_body(rest);
+    let (pnames, ptypes, has_rest, _preqs, _uniqs, env2) = xar_cpp_bind_params(params, None, env, stbl);
+    let (ret_ty_expr, _hrp, _rpred) = if al_truthy(has_ret) {
+    xar_split_ret_refinement_tp(raw_ret, stbl, xar_eff_tpset(None, stbl), xar_env_to_mod_ctx(env))
+} else {
+    (None, None, None)
+};
+    let kw = xar_env_kw(env);
+    let pstr = xar_cpp_fmt_params(pnames, ptypes, has_rest, None);
+    let multi_ret = (if al_truthy(has_ret) { xar_cpp_multi_ret_ty_p(ret_ty_expr) } else { None });
+    let ret_ann = if al_truthy(has_ret) {
+        xar_cpp_render_ret_type_tp(ret_ty_expr, kw, env2, stbl, None)
+    } else {
+        "AlVal"
+    };
+    let ret_mode = (if ((ret_ann == "AlVal") || (ret_ann.len() == 0)) { "ret" } else { "ret-typed" });
+    let stbl_body = (if stbl.is_none() { None } else { (if ((ret_mode == "ret-typed") && (!al_truthy(multi_ret))) { map_put(stbl, "__cpp_cur_ret_ty", ret_ann) } else { map_put(stbl, "__cpp_cur_ret_ty", None) }) });
+    let b1 = (if body.is_none() { vec![None] } else { body });
+    let bstr = xar_cpp_render_stmts(b1, ret_mode, 1, env2, stbl_body, multi_ret, None);
+    concat("[&](", pstr, ") -> ", ret_ann, " {\n", bstr, "}")
+}
+
+/// Check whether two simple inline `if` branches have matching scalar/literal kinds safe for bare C++ `?:`.
+pub fn xar_cpp_ternary_same_kind_p(a: Val, b: Val) -> Val {
+    (
+        (numberp(a) && numberp(b)) ||
+        (
+            (f64p(a) && f64p(b)) ||
+            (
+                (stringp(a) && stringp(b)) ||
+                (
+                    (
+                        (numberp(a) || symbolp(a)) &&
+                        (
+                            (!a.is_none()) &&
+                            ((!(al_eq(a, true))) && ((numberp(b) || symbolp(b)) && ((!b.is_none()) && (!(al_eq(b, true))))))
+                        )
+                    ) ||
+                    (
+                        pairp(a) &&
+                        (
+                            al_eq(head(a), sym("quote")) &&
+                            (
+                                symbolp(head(tail(a))) &&
+                                (pairp(b) && (al_eq(head(b), sym("quote")) && symbolp(head(tail(b)))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Render a C++20 expression in typed value/return position, adapting `nil`, `(list ...)`, and generic ADT constructors.
+pub fn xar_cpp_render_typed_expr(expr: Val, rty: Val, env: Val, stbl: Val) -> Val {
+    if (expr.is_none() && stringp(rty) && al_truthy(string_eq_at(rty, 0, "std::optional<"))) {
+        "std::nullopt"
+    } else if (expr.is_none() && stringp(rty) && (rty == "bool")) {
+        "false"
+    } else if (expr.is_none() && stringp(rty) && al_truthy(string_eq_at(rty, 0, "std::vector<"))) {
+        "{}"
+    } else if (stringp(rty) &&
+        al_truthy(string_eq_at(rty, 0, "std::vector<")) &&
+        pairp(expr) &&
+        symbolp(head(expr)) &&
+        al_truthy(xar_str_eq2(head(expr).to_string(), "list", "vec"))) {
+        let vals = xar_cpp_render_expr_list(tail(expr), env, stbl, None);
+        if vals.is_none() {
+            concat(rty, "{}")
+        } else {
+            xar_fmt_delim(concat(rty, "{"), "}", vals, "  ", true, 88)
+        }
+    } else if (stringp(rty) &&
+        (rty.len() > 0) &&
+        pairp(expr) &&
+        symbolp(head(expr)) &&
+        al_truthy(xar_adt_ctor_head_p(head(expr).to_string(), env, stbl))) {
+        xar_cpp_render_adt_lit_ty(head(expr).to_string(), tail(expr), env, stbl, rty)
+    } else if (stringp(rty) &&
+        (rty.len() > 0) &&
+        symbolp(expr) &&
+        xar_env_rmap(env).get(expr.to_string()).is_none() &&
+        al_truthy(xar_adt_zero_field_in_p(expr, env, stbl))) {
+        xar_cpp_render_adt_lit_ty(expr.to_string(), None, env, stbl, rty)
+    } else {
+        xar_cpp_render_expr(expr, env, stbl)
+    }
+}
+
+/// Render a C++20 expression in tail return position, propagating the enclosing function's concrete return type.
+pub fn xar_cpp_render_ret_expr(expr: Val, env: Val, stbl: Val) -> Val {
+    let rty = (if stbl.is_none() { None } else { stbl.get("__cpp_cur_ret_ty") });
+    xar_cpp_render_typed_expr(expr, rty, env, stbl)
+}
+
+/// Render a user function call in C++20, passing prescanned parameter types for generic ADT constructor arguments.
+pub fn xar_cpp_render_user_call(hn: Val, args: Val, env: Val, stbl: Val) -> Val {
+    let fn_ = xar_cpp_env_lookup(hn, env, stbl);
+    let cm = xar_env_curmod(env);
+    let low = string_downcase(hn);
+    let ptys = if stbl.is_none() {
+        None
+    } else {
+        {
+            let (tmod, mem) = xar_resolve_mod_sym(hn, None, env, stbl);
+            if (!tmod.is_none()) {
+                stbl.get(concat("__cpp_fn_ptys_", tmod, "/", string_downcase(mem)))
+            } else {
+                let h1 = (if cm.is_none() { None } else { stbl.get(concat("__cpp_fn_ptys_", cm, "/", low)) });
+                if (!h1.is_none()) {
+                    h1
+                } else {
+                    stbl.get(concat("__cpp_fn_ptys_", low))
+                }
+            }
+        }
+    };
+    let vals = if ptys.is_none() {
+        xar_cpp_render_expr_list(args, env, stbl, None)
+    } else {
+        xar_cpp_render_call_args(args, ptys, env, stbl, None)
+    };
+    xar_fmt_delim(concat(fn_, "("), ")", vals, "  ", None, 88)
+}
+
+/// Dispatch symbol-headed call expressions to C++20 special forms, infix operators, runtime helpers, ADT constructors, or function calls.
+pub fn xar_cpp_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
+    let hd = head(expr);
+    let args = tail(expr);
+    let hn = hd.to_string();
+    let n = xar_proper_list_len(args);
+    if ((!al_truthy(xar_cpp_special_head_p(hn))) && (!xar_env_rmap(env).get(hn).is_none())) {
+        xar_cpp_render_user_call(hn, args, env, stbl)
+    } else if (hn == "quote") {
+        if pairp(args) {
+            xar_cpp_render_quote(head(args))
+        } else {
+            "nullptr"
+        }
+    } else if (hn == "quasiquote") {
+        if pairp(args) {
+            concat("al_quasiquote(", xar_cpp_render_qq(head(args), env, stbl, 1), ")")
+        } else {
+            "nullptr"
+        }
+    } else if ((hn == "unquote") && (n == 1)) {
+        concat("al_unquote(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "unquote-splicing") && (n == 1)) {
+        concat("al_unquote_splice(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if (hn == "->>") {
+        xar_cpp_render_expr(xar_desugar_thread(args, env), env, stbl)
+    } else if (hn == "__xa_vec_lit") {
+        xar_fmt_delim("std::vector<AlVal>{", "}", xar_cpp_render_expr_list(args, env, stbl, None), "  ", true, 88)
+    } else if al_truthy(xar_str_eq2(hn, "and", "or")) {
+        xar_cpp_render_andor(hn, args, env, stbl)
+    } else if ((hn == "eq") && (n == 2)) {
+        concat("al_eq(", string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", "), ")")
+    } else if ((hn == "equal") && (n == 2)) {
+        concat("al_equal(", string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", "), ")")
+    } else if (al_truthy(xar_str_eq2(hn, "fxnot", "bit-not")) && (n == 1)) {
+        concat("(~", xar_cpp_wrap_recv(xar_cpp_render_expr(head(args), env, stbl)), ")")
+    } else if al_truthy(xar_cpp_infix_op(hn)) {
+        xar_cpp_render_infix(hn, args, env, stbl)
+    } else if ((hn == "not") && (n == 1)) {
+        xar_cpp_render_cond(expr, env, stbl)
+    } else if ((hn == "null") && (n == 1)) {
+        concat("al_is_null(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "if") && (n >= 2)) {
+        let a_th = head(tail(args));
+        let a_el = (if (n >= 3) { head(tail(tail(args))) } else { None });
+        let c = xar_cpp_render_cond(head(args), env, stbl);
+        let th = xar_cpp_render_expr(a_th, env, stbl);
+        let el = (if (n >= 3) { xar_cpp_render_expr(a_el, env, stbl) } else { "nullptr" });
+        if (al_truthy(xar_str_contains_p(c, "\n")) ||
+            al_truthy(xar_str_contains_p(th, "\n")) ||
+            al_truthy(xar_str_contains_p(el, "\n")) ||
+            al_truthy(xar_cpp_compound_form_p(a_th)) ||
+            al_truthy(xar_cpp_compound_form_p(a_el))) {
+            xar_cpp_render_iife(expr, env, stbl)
+        } else if ((n >= 3) && al_truthy(xar_cpp_ternary_same_kind_p(a_th, a_el))) {
+            concat("(", c, " ? ", th, " : ", el, ")")
+        } else {
+            concat("(", c, " ? AlVal(", th, ") : AlVal(", el, "))")
+        }
+    } else if (((hn == "at") || (hn == "char-code-at") || (hn == "byte")) && (n == 2)) {
+        concat("al_at(", xar_cpp_render_expr(head(args), env, stbl), ", ", xar_cpp_render_expr(head(tail(args)), env, stbl), ")")
+    } else if ((hn == "nth") && (n == 2)) {
+        concat("al_nth(", xar_cpp_render_expr(head(args), env, stbl), ", ", xar_cpp_render_expr(head(tail(args)), env, stbl), ")")
+    } else if (((hn == "vec-ref") ||
+            (hn == "i64-vec-ref") ||
+            (hn == "f64-vec-ref") ||
+            (hn == "f32-vec-ref") ||
+            (hn == "i32-vec-ref") ||
+            (hn == "u8-vec-ref")) &&
+        (n == 2)) {
+        concat("al_vec_ref(", xar_cpp_render_expr(head(args), env, stbl), ", ", xar_cpp_render_expr(head(tail(args)), env, stbl), ")")
+    } else if (((hn == "i64-vec-from-list") ||
+            (hn == "f64-vec-from-list") ||
+            (hn == "f32-vec-from-list") ||
+            (hn == "i32-vec-from-list") ||
+            (hn == "u8-vec-from-list")) &&
+        (n == 1)) {
+        concat("al_vec_from_list(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if (((hn == "i64-vec-sum") ||
+            (hn == "f64-vec-sum") ||
+            (hn == "f32-vec-sum") ||
+            (hn == "i32-vec-sum") ||
+            (hn == "u8-vec-sum")) &&
+        (n == 1)) {
+        concat("al_vec_sum(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if (al_truthy(xar_str_eq2(hn, "map-get", "get")) && (n == 2)) {
+        concat("al_get(", xar_cpp_render_expr(head(args), env, stbl), ", ", xar_cpp_render_expr(head(tail(args)), env, stbl), ")")
+    } else if (al_truthy(xar_str_eq2(hn, "map-get-or", "get-or")) && (n == 3)) {
+        concat("al_map_get_or(", string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", "), ")")
+    } else if (al_truthy(xar_str_eq2(hn, "vec-get-or", "pvec-get-or")) && (n == 3)) {
+        concat("al_vec_get_or(", string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", "), ")")
+    } else if ((hn == "list-head-or") && (n == 2)) {
+        concat("al_list_head_or(", xar_cpp_render_expr(head(args), env, stbl), ", ", xar_cpp_render_expr(head(tail(args)), env, stbl), ")")
+    } else if (al_truthy(xar_str_eq2(hn, "map-has", "has")) && (n == 2)) {
+        concat("al_has(", xar_cpp_render_expr(head(args), env, stbl), ", ", xar_cpp_render_expr(head(tail(args)), env, stbl), ")")
+    } else if (al_truthy(xar_str_eq2(hn, "map-put", "put")) && (n == 3)) {
+        concat("al_put(", string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", "), ")")
+    } else if (al_truthy(xar_str_eq2(hn, "map-del", "del")) && (n == 2)) {
+        concat("al_del(", string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", "), ")")
+    } else if (((hn == "slice") || (hn == "substring") || (hn == "sub")) && (n == 3)) {
+        concat("al_sub(", string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", "), ")")
+    } else if (((hn == "string-length") ||
+            (hn == "vec-len") ||
+            (hn == "map-len") ||
+            (hn == "length") ||
+            (hn == "slice-len") ||
+            (hn == "i64-vec-len") ||
+            (hn == "f64-vec-len") ||
+            (hn == "f32-vec-len") ||
+            (hn == "i32-vec-len") ||
+            (hn == "u8-vec-len") ||
+            (hn == "len")) &&
+        (n == 1)) {
+        concat("al_len(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if al_truthy(xar_str_eq2(hn, "string-append", "cat")) {
+        let vals = xar_cpp_render_expr_list(args, env, stbl, None);
+        if vals.is_none() {
+            "std::string{}"
+        } else if tail(vals).is_none() {
+            head(vals)
+        } else {
+            concat("al_cat(", string_join(vals, ", "), ")")
+        }
+    } else if ((hn == "str") && (n == 1)) {
+        concat("al_str(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if (al_truthy(xar_str_eq2(hn, "string-to-symbol", "sym")) && (n == 1)) {
+        concat("al_sym(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "int") && (n == 1)) {
+        concat("al_int(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "f64") && (n == 1)) {
+        concat("al_f64(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "pairp") && (n == 1)) {
+        concat("al_is_pair(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "vecp") && (n == 1)) {
+        concat("al_is_vec(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "symbolp") && (n == 1)) {
+        concat("al_is_sym(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "stringp") && (n == 1)) {
+        concat("al_is_str(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "numberp") && (n == 1)) {
+        concat("al_is_int(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "f64p") && (n == 1)) {
+        concat("al_is_f64(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "reverse") && (n == 1)) {
+        concat("al_reverse(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "format-sexp") && (n == 1)) {
+        concat("al_format_sexp(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "string-join") && (n == 2)) {
+        concat("al_string_join(", xar_cpp_render_expr(head(args), env, stbl), ", ", xar_cpp_render_expr(head(tail(args)), env, stbl), ")")
+    } else if ((hn == "string-downcase") && (n == 1)) {
+        concat("al_string_downcase(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "string-find") && (n == 3)) {
+        concat("al_string_find(", string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", "), ")")
+    } else if ((hn == "string-eq-at") && (n == 3)) {
+        concat("al_string_eq_at(", string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", "), ")")
+    } else if ((hn == "print") && (n == 1)) {
+        concat("al_print(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "cons") && (n == 2)) {
+        concat("al_cons(", xar_cpp_render_expr(head(args), env, stbl), ", ", xar_cpp_render_expr(head(tail(args)), env, stbl), ")")
+    } else if ((hn == "car") && (n == 1)) {
+        concat("al_head(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "cdr") && (n == 1)) {
+        concat("al_tail(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "cadr") && (n == 1)) {
+        concat("al_head(al_tail(", xar_cpp_render_expr(head(args), env, stbl), "))")
+    } else if ((hn == "cddr") && (n == 1)) {
+        concat("al_tail(al_tail(", xar_cpp_render_expr(head(args), env, stbl), "))")
+    } else if ((hn == "list") && (n == 0)) {
+        "nullptr"
+    } else if (hn == "list") {
+        xar_fmt_delim("al_list(", ")", xar_cpp_render_expr_list(args, env, stbl, None), "  ", None, 88)
+    } else if (hn == "vec") {
+        xar_fmt_delim("std::vector<AlVal>{", "}", xar_cpp_render_expr_list(args, env, stbl, None), "  ", true, 88)
+    } else if ((hn == "make-map") && (n == 0)) {
+        "AlMap{}"
+    } else if (hn == "map") {
+        xar_cpp_render_map_expr(args, env, stbl)
+    } else if ((hn == "funcall") && (n >= 1)) {
+        let f = xar_cpp_wrap_recv(xar_cpp_render_expr(head(args), env, stbl));
+        let rest_vals = xar_cpp_render_expr_list(tail(args), env, stbl, None);
+        concat(f, "(", string_join(rest_vals, ", "), ")")
+    } else if ((hn == "apply") && (n == 2)) {
+        concat("al_apply(", xar_cpp_render_expr(head(args), env, stbl), ", ", xar_cpp_render_expr(head(tail(args)), env, stbl), ")")
+    } else if ((hn == "future") && (n >= 1)) {
+        let bstr = xar_cpp_render_stmts(args, "ret", 1, env, stbl, None, None);
+        concat("al_future([&]() -> AlVal {\n", bstr, "})")
+    } else if ((hn == "force") && (n == 1)) {
+        concat("al_force(", xar_cpp_render_expr(head(args), env, stbl), ")")
+    } else if (hn == "values") {
+        let vals = xar_cpp_render_expr_list(args, env, stbl, None);
+        if vals.is_none() {
+            "nullptr"
+        } else if tail(vals).is_none() {
+            head(vals)
+        } else {
+            concat("std::make_tuple(", string_join(vals, ", "), ")")
+        }
+    } else if (hn == "lambda") {
+        if pairp(args) {
+            xar_cpp_render_lambda_expr(head(args), tail(args), env, stbl)
+        } else {
+            xar_cpp_render_lambda_expr(None, None, env, stbl)
+        }
+    } else if (hn == "catch-return") {
+        let bstr = xar_cpp_render_stmts((if args.is_none() { vec![None] } else { args }), "ret", 1, env, stbl, None, None);
+        concat("al_catch_return([&]() -> AlVal {\n", bstr, "})")
+    } else if (hn == "return-val") {
+        concat("al_return_val(", (if args.is_none() { "nullptr" } else { xar_cpp_render_expr(head(args), env, stbl) }), ")")
+    } else if (hn == "error") {
+        let vals = xar_cpp_render_expr_list(args, env, stbl, None);
+        concat("al_error(", al_list_head_or(vals, "\"error\""), ")")
+    } else if ((hn == "let") ||
+        (hn == "par-let") ||
+        (hn == "let*") ||
+        (hn == "mv-let") ||
+        (hn == "bind") ||
+        (hn == "progn") ||
+        (hn == "with-arena") ||
+        (hn == "cond") ||
+        (hn == "case") ||
+        (hn == "match") ||
+        (hn == "recv-match") ||
+        (hn == "setq") ||
+        (hn == "while")) {
+        xar_cpp_render_iife(expr, env, stbl)
+    } else if al_truthy(xar_adt_ctor_head_p(hn, env, stbl)) {
+        xar_cpp_render_adt_lit(hn, args, env, stbl)
+    } else if ((n == 1) && (!(xar_cpp_try_struct_acc(hn, head(args), env, stbl)).is_none())) {
+        xar_cpp_try_struct_acc(hn, head(args), env, stbl)
+    } else if ((n == 1) && (!(xar_cpp_try_type_pred(hn, head(args), env, stbl)).is_none())) {
+        xar_cpp_try_type_pred(hn, head(args), env, stbl)
+    } else {
+        xar_cpp_render_user_call(hn, args, env, stbl)
+    }
+}
+
+/// Render any Alien expression in value position to a C++20 expression string.
+pub fn xar_cpp_render_expr(expr: Val, env: Val, stbl: Val) -> Val {
+    if expr.is_none() {
+        "nullptr"
+    } else if (al_eq(expr, true) && xar_env_rmap(env).get("t").is_none()) {
+        "true"
+    } else if numberp(expr) {
+        xar_cpp_int_lit(expr)
+    } else if f64p(expr) {
+        xar_cpp_f64_lit(expr)
+    } else if stringp(expr) {
+        xar_cpp_escape_str(expr)
+    } else if symbolp(expr) {
+        if (xar_env_rmap(env).get(expr.to_string()).is_none() &&
+            al_truthy(xar_adt_zero_field_in_p(expr, env, stbl))) {
+            xar_cpp_render_adt_lit(expr.to_string(), None, env, stbl)
+        } else {
+            xar_cpp_env_lookup(expr.to_string(), env, stbl)
+        }
+    } else if vecp(expr) {
+        xar_fmt_delim("std::vector<AlVal>{", "}", xar_cpp_render_expr_list(xar_vec_to_list(expr), env, stbl, None), "  ", true, 88)
+    } else if pairp(expr) {
+        let hd = head(expr);
+        if symbolp(hd) {
+            xar_cpp_render_builtin_expr(expr, env, stbl)
+        } else {
+            let f = xar_cpp_wrap_recv(xar_cpp_render_expr(hd, env, stbl));
+            let vals = xar_cpp_render_expr_list(tail(expr), env, stbl, None);
+            concat(f, "(", string_join(vals, ", "), ")")
+        }
+    } else {
+        xar_cpp_escape_str(format_sexp(expr))
+    }
+}
+
+/// Compile an `(or p1 p2 ...)` match pattern into a parenthesized C++20 `||` disjunction of sub-pattern predicates.
+pub fn xar_cpp_pat_or(pats: Val, scrut: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if pats.is_none() {
+        if acc.is_none() {
+            "false"
+        } else {
+            concat("(", string_join(reverse(acc), " || "), ")")
+        }
+    } else {
+        xar_cpp_pat_or(tail(pats), scrut, env, stbl, cons(xar_cpp_pat_cond(head(pats), scrut, env, stbl), acc))
+    }
+}
+
+/// Compile a fixed-length `(list ...)` match pattern into nested C++20 `al_is_pair`/`al_head`/`al_tail` checks.
+pub fn xar_cpp_pat_list(pats: Val, scrut: Val, env: Val, stbl: Val) -> Val {
+    if pats.is_none() {
+        concat("al_is_null(", scrut, ")")
+    } else {
+        let c0 = xar_cpp_pat_cond(head(pats), concat("al_head(", scrut, ")"), env, stbl);
+        let c1 = xar_cpp_pat_list(tail(pats), concat("al_tail(", scrut, ")"), env, stbl);
+        let parts = if (c0 == "true") {
+            vec![concat("al_is_pair(", scrut, ")"), c1]
+        } else {
+            vec![concat("al_is_pair(", scrut, ")"), c0, c1]
+        };
+        xar_fmt_bin_chain(parts, "&&", "  ", 92)
+    }
+}
+
+/// Compile a `(vec ...)` match pattern into a C++20 `al_is_vec` + length check conjoined with element predicates.
+pub fn xar_cpp_pat_vec(pats: Val, idx: Val, n: Val, scrut: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if pats.is_none() {
+        let hdr = concat("al_is_vec(", scrut, ") && (al_len(", scrut, ") == ", n.to_string(), ")");
+        concat("(", string_join(cons(hdr, reverse(acc)), " && "), ")")
+    } else {
+        xar_cpp_pat_vec(tail(pats), al_wrap((idx + 1)), n, scrut, env, stbl, cons(
+            xar_cpp_pat_cond(head(pats), concat("al_at(", scrut, ", ", idx.to_string(), ")"), env, stbl),
+            acc
+        ))
+    }
+}
+
+/// Check whether a C++20 scrutinee variable has a known static struct type matching `sname`.
+pub fn xar_cpp_scrut_is_struct_p(scrut: Val, sname: Val, stbl: Val) -> Val {
+    if stbl.is_none() {
+        None
+    } else {
+        let lt = stbl.get(concat("__cpp_ltype_", scrut));
+        if stringp(lt) {
+            if (lt == sname) {
+                true
+            } else {
+                (if (lt.len() > sname.len()) { string_eq_at(lt, 0, concat(sname, "<")) } else { None })
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Check whether a C++20 scrutinee variable has a known static `std::variant` ADT type owning variant `hn`.
+pub fn xar_cpp_scrut_is_variant_p(scrut: Val, hn: Val, env: Val, stbl: Val) -> Val {
+    if stbl.is_none() {
+        None
+    } else {
+        let (ak, _bk, _m, _tm) = xar_resolve_adt_var(hn, env, stbl);
+        let adt_tname = (if ak.is_none() { None } else { stbl.get(concat("__cpp_vowner_", ak)) });
+        let lt = stbl.get(concat("__cpp_ltype_", scrut));
+        if stringp(adt_tname) {
+            if stringp(lt) {
+                if (!(stbl.contains_key(concat("__cpp_single_", ak)))) {
+                    xar_cpp_type_matches_p(lt, adt_tname)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Check whether an ADT variant belongs to a single-variant same-name ADT emitted as a concrete C++20 struct.
+pub fn xar_cpp_single_adt_p(hn: Val, env: Val, stbl: Val) -> Val {
+    let (ak, _bk, _m, _tm) = xar_resolve_adt_var(hn, env, stbl);
+    ((!ak.is_none()) && ((!stbl.is_none()) && stbl.contains_key(concat("__cpp_single_", ak))))
+}
+
+/// Resolve the C++20 struct/variant type name for a `match` pattern, propagating generic `<T>` arguments from scrutinee.
+pub fn xar_cpp_pat_struct_name(hn: Val, scrut: Val, env: Val, stbl: Val, kw: Val) -> Val {
+    let vname0 = xar_cpp_adt_vname(hn, env, stbl, kw);
+    let (ak, _bk, _m, _tm) = xar_resolve_adt_var(hn, env, stbl);
+    let adt_tname = if ((!ak.is_none()) && (!stbl.is_none())) {
+        stbl.get(concat("__cpp_vgeneric_", ak))
+    } else {
+        None
+    };
+    let lt = (if stbl.is_none() { None } else { stbl.get(concat("__cpp_ltype_", scrut)) });
+    let targs = if ((!adt_tname.is_none()) && stringp(lt)) {
+        xar_cpp_extract_targs_any(lt, adt_tname)
+    } else {
+        ""
+    };
+    concat(vname0, targs)
+}
+
+/// Format a C++20 field access over a pointer `v->field` or value `v.field`.
+pub fn xar_cpp_field_access(base: Val, is_ptr: Val, raw_field: Val, kw: Val) -> Val {
+    concat(base, (if al_truthy(is_ptr) { "->" } else { "." }), xar_cpp_sanitize_ident(raw_field, kw))
+}
+
+/// Compile struct/ADT pattern sub-patterns into C++20 field predicates over a bound pointer or direct struct.
+pub fn xar_cpp_pat_struct_fields_direct(fields: Val, args: Val, base: Val, is_ptr: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if (fields.is_none() || args.is_none()) {
+        reverse(acc)
+    } else {
+        let facc = xar_cpp_field_access(base, is_ptr, head(fields).to_string(), xar_cpp_stbl_kw(stbl));
+        let sub = xar_cpp_pat_cond(head(args), facc, env, stbl);
+        xar_cpp_pat_struct_fields_direct(tail(fields), tail(args), base, is_ptr, env, stbl, (if (sub == "true") { acc } else { cons(sub, acc) }))
+    }
+}
+
+/// Compile a nested struct/ADT variant pattern into a C++20 `al_get_if<T>` predicate conjoined with field predicates.
+pub fn xar_cpp_pat_struct(hn: Val, fields: Val, args: Val, scrut: Val, env: Val, stbl: Val) -> Val {
+    let kw = xar_cpp_stbl_kw(stbl);
+    let sname = xar_cpp_pat_struct_name(hn, scrut, env, stbl, kw);
+    let is_single = xar_cpp_single_adt_p(hn, env, stbl);
+    let direct = (if al_truthy(is_single) { xar_cpp_scrut_is_struct_p(scrut, sname, stbl) } else { None });
+    let use_std = xar_cpp_scrut_is_variant_p(scrut, hn, env, stbl);
+    let get_expr = if al_truthy(use_std) {
+        concat("std::get_if<", sname, ">(&", scrut, ")")
+    } else {
+        concat("al_get_if<", sname, ">(", scrut, ")")
+    };
+    let hdr = (if al_truthy(direct) { "true" } else { concat("(", get_expr, " != nullptr)") });
+    let base = (if al_truthy(direct) { scrut } else { concat("(*", get_expr, ")") });
+    let subs = xar_cpp_pat_struct_fields_direct(fields, args, base, None, env, stbl, None);
+    if subs.is_none() {
+        hdr
+    } else if al_truthy(direct) {
+        if tail(subs).is_none() {
+            head(subs)
+        } else {
+            concat("(", string_join(subs, " && "), ")")
+        }
+    } else {
+        concat("(", string_join(cons(hdr, subs), " && "), ")")
+    }
+}
+
+/// Compile a quoted literal pattern into a C++20 equality test.
+pub fn xar_cpp_pat_quote_eq(q: Val, scrut: Val) -> Val {
+    if q.is_none() {
+        concat("al_is_null(", scrut, ")")
+    } else if al_eq(q, true) {
+        concat("al_eq(", scrut, ", true)")
+    } else if (numberp(q) || al_truthy(xar_finite_f64_p(q)) || stringp(q) || symbolp(q)) {
+        concat("al_eq(", scrut, ", ", xar_cpp_render_quote(q), ")")
+    } else {
+        concat("al_equal(", scrut, ", ", xar_cpp_render_quote(q), ")")
+    }
+}
+
+/// Compile a single Alien `match` pattern into a C++20 boolean predicate expression over `scrut`.
+pub fn xar_cpp_pat_cond(pat: Val, scrut: Val, env: Val, stbl: Val) -> Val {
+    if pat.is_none() {
+        concat("al_is_null(", scrut, ")")
+    } else if al_eq(pat, true) {
+        concat("al_eq(", scrut, ", true)")
+    } else if numberp(pat) {
+        concat("(", scrut, " == ", xar_cpp_int_lit(pat), ")")
+    } else if f64p(pat) {
+        if al_truthy(xar_finite_f64_p(pat)) {
+            concat("(", scrut, " == ", xar_cpp_f64_lit(pat), ")")
+        } else {
+            concat("al_equal(", scrut, ", ", xar_cpp_f64_lit(pat), ")")
+        }
+    } else if stringp(pat) {
+        concat("al_equal(", scrut, ", ", xar_cpp_escape_str(pat), ")")
+    } else if symbolp(pat) {
+        let nm = pat.to_string();
+        if (nm == "nil") {
+            concat("al_is_null(", scrut, ")")
+        } else if (nm == "t") {
+            concat("al_eq(", scrut, ", true)")
+        } else if al_truthy(xar_adt_zero_field_in_p(pat, env, stbl)) {
+            xar_cpp_pat_struct(nm, None, None, scrut, env, stbl)
+        } else {
+            "true"
+        }
+    } else if (!pairp(pat)) {
+        "true"
+    } else if (symbolp(head(pat)) && al_eq(head(pat), sym("quote"))) {
+        xar_cpp_pat_quote_eq(head(tail(pat)), scrut)
+    } else if (symbolp(head(pat)) && al_eq(head(pat), sym("__xa_vec_lit"))) {
+        concat("al_equal(", scrut, ", ", xar_cpp_render_quote(pat), ")")
+    } else if symbolp(head(pat)) {
+        let hn = head(pat).to_string();
+        let args = tail(pat);
+        if (hn == "or") {
+            xar_cpp_pat_or(args, scrut, env, stbl, None)
+        } else if (hn == "cons") {
+            if (xar_proper_list_len(args) == 2) {
+                concat("(al_is_pair(", scrut, ") && ", xar_cpp_pat_cond(head(args), concat("al_head(", scrut, ")"), env, stbl), " && ", xar_cpp_pat_cond(head(tail(args)), concat("al_tail(", scrut, ")"), env, stbl), ")")
+            } else {
+                "false"
+            }
+        } else if (hn == "list") {
+            xar_cpp_pat_list(args, scrut, env, stbl)
+        } else if (hn == "vec") {
+            xar_cpp_pat_vec(args, 0, xar_proper_list_len(args), scrut, env, stbl, None)
+        } else if al_truthy(xar_stbl_has_in_p(hn, env, stbl)) {
+            xar_cpp_pat_struct(hn, xar_stbl_get_fields_in(hn, env, stbl), args, scrut, env, stbl)
+        } else {
+            "false"
+        }
+    } else {
+        "false"
+    }
+}
+
+/// Collect pattern variable bindings from a `(list ...)` pattern by walking nested `al_head`/`al_tail` accessors.
+pub fn xar_cpp_pat_collect_list_binds(pats: Val, access: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if pats.is_none() {
+        acc
+    } else {
+        xar_cpp_pat_collect_list_binds(tail(pats), concat("al_tail(", access, ")"), env, stbl, xar_cpp_pat_collect_binds(head(pats), concat("al_head(", access, ")"), env, stbl, acc))
+    }
+}
+
+/// Collect pattern variable bindings from a `(vec ...)` pattern using indexed `al_at(scrut, i)` accessors.
+pub fn xar_cpp_pat_collect_vec_binds(pats: Val, idx: Val, access: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if pats.is_none() {
+        acc
+    } else {
+        xar_cpp_pat_collect_vec_binds(tail(pats), al_wrap((idx + 1)), access, env, stbl, xar_cpp_pat_collect_binds(head(pats), concat("al_at(", access, ", ", idx.to_string(), ")"), env, stbl, acc))
+    }
+}
+
+/// Collect pattern variable bindings from struct/ADT fields over a bound pointer (`v->f`) or value (`v.f`).
+pub fn xar_cpp_pat_collect_struct_binds_direct(fields: Val, args: Val, base: Val, is_ptr: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if (fields.is_none() || args.is_none()) {
+        acc
+    } else {
+        let facc = xar_cpp_field_access(base, is_ptr, head(fields).to_string(), xar_cpp_stbl_kw(stbl));
+        xar_cpp_pat_collect_struct_binds_direct(tail(fields), tail(args), base, is_ptr, env, stbl, xar_cpp_pat_collect_binds(head(args), facc, env, stbl, acc))
+    }
+}
+
+/// Walk a `match` pattern and accumulate `(var . access-expr)` pairs for every non-wildcard pattern variable.
+pub fn xar_cpp_pat_collect_binds(pat: Val, access: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if (pat.is_none() || al_eq(pat, true) || numberp(pat) || f64p(pat) || stringp(pat)) {
+        acc
+    } else if symbolp(pat) {
+        let nm = pat.to_string();
+        if ((nm == "_") ||
+            (nm == "nil") ||
+            (nm == "t") ||
+            al_truthy(xar_adt_zero_field_in_p(pat, env, stbl))) {
+            acc
+        } else {
+            cons(cons(pat, access), acc)
+        }
+    } else if (!pairp(pat)) {
+        acc
+    } else if (symbolp(head(pat)) &&
+        (al_eq(head(pat), sym("quote")) ||
+            al_eq(head(pat), sym("__xa_vec_lit")) ||
+            al_eq(head(pat), sym("or")))) {
+        acc
+    } else if symbolp(head(pat)) {
+        let hn = head(pat).to_string();
+        let args = tail(pat);
+        if ((hn == "cons") && (xar_proper_list_len(args) == 2)) {
+            xar_cpp_pat_collect_binds(head(tail(args)), concat("al_tail(", access, ")"), env, stbl, xar_cpp_pat_collect_binds(head(args), concat("al_head(", access, ")"), env, stbl, acc))
+        } else if (hn == "list") {
+            xar_cpp_pat_collect_list_binds(args, access, env, stbl, acc)
+        } else if (hn == "vec") {
+            xar_cpp_pat_collect_vec_binds(args, 0, access, env, stbl, acc)
+        } else if al_truthy(xar_stbl_has_in_p(hn, env, stbl)) {
+            let sname = xar_cpp_pat_struct_name(hn, access, env, stbl, xar_cpp_stbl_kw(stbl));
+            let is_single = xar_cpp_single_adt_p(hn, env, stbl);
+            let direct = (if al_truthy(is_single) { xar_cpp_scrut_is_struct_p(access, sname, stbl) } else { None });
+            let use_std = xar_cpp_scrut_is_variant_p(access, hn, env, stbl);
+            let base = (if al_truthy(direct) { access } else { (if al_truthy(use_std) { concat("(*std::get_if<", sname, ">(&", access, "))") } else { concat("(*al_get_if<", sname, ">(", access, "))") }) });
+            xar_cpp_pat_collect_struct_binds_direct(xar_stbl_get_fields_in(hn, env, stbl), args, base, None, env, stbl, acc)
+        } else {
+            acc
+        }
+    } else {
+        acc
+    }
+}
+
+/// Emit `const auto v = access;` bindings for all matched pattern variables in a C++20 `match` arm.
+pub fn xar_cpp_emit_pat_binds(bnds: Val, lvl: Val, env: Val, acc: Val) -> Val {
+    if bnds.is_none() {
+        (env, bytes_concat(reverse(acc)))
+    } else {
+        let b = head(bnds);
+        let sym_2 = head(b);
+        let rhs = tail(b);
+        let pad = xar_cpp_indent(lvl);
+        let (nm, env2) = xar_cpp_env_alloc(sym_2, env);
+        xar_cpp_emit_pat_binds(tail(bnds), lvl, env2, cons(concat(pad, "const auto ", nm, " = ", rhs, ";\n"), acc))
+    }
+}
+
+/// Inspect whether a top-level `match` pattern is a direct struct or ADT variant pattern for `std::get_if`/`al_get_if`.
+pub fn xar_cpp_match_struct_pat_info(pat: Val, scrut: Val, env: Val, stbl: Val) -> Val {
+    let kw = xar_cpp_stbl_kw(stbl);
+    if (symbolp(pat) && al_truthy(xar_adt_zero_field_in_p(pat, env, stbl))) {
+        let hn = pat.to_string();
+        let sname = xar_cpp_pat_struct_name(hn, scrut, env, stbl, kw);
+        let is_single = xar_cpp_single_adt_p(hn, env, stbl);
+        let direct = (if al_truthy(is_single) { xar_cpp_scrut_is_struct_p(scrut, sname, stbl) } else { None });
+        let use_std = xar_cpp_scrut_is_variant_p(scrut, hn, env, stbl);
+        (true, sname, None, None, direct, use_std)
+    } else if (pairp(pat) &&
+        symbolp(head(pat)) &&
+        al_truthy(xar_stbl_has_in_p(head(pat).to_string(), env, stbl))) {
+        let hn = head(pat).to_string();
+        let sname = xar_cpp_pat_struct_name(hn, scrut, env, stbl, kw);
+        let fields = xar_stbl_get_fields_in(hn, env, stbl);
+        let is_single = xar_cpp_single_adt_p(hn, env, stbl);
+        let direct = (if al_truthy(is_single) { xar_cpp_scrut_is_struct_p(scrut, sname, stbl) } else { None });
+        let use_std = xar_cpp_scrut_is_variant_p(scrut, hn, env, stbl);
+        (true, sname, fields, tail(pat), direct, use_std)
+    } else {
+        (None, None, None, None, None, None)
+    }
+}
+
+/// Render a `:when` guard expression with pattern bindings available inside a C++20 IIFE predicate.
+pub fn xar_cpp_render_guard_with_binds(guard: Val, bnds: Val, env: Val, stbl: Val) -> Val {
+    if bnds.is_none() {
+        xar_cpp_render_cond(guard, env, stbl)
+    } else {
+        let (env2, bnd_s) = xar_cpp_emit_pat_binds(bnds, 0, env, None);
+        let gstr = xar_cpp_render_cond(guard, env2, stbl);
+        concat("[&]() -> bool { ", xar_compact_str_loop(bnd_s, 0, bnd_s.len(), 0, None, None), " return ", gstr, "; }()")
+    }
+}
+
+/// Emit a C++20 fallback statement when a `match`, `cond`, or `if` block ends without matching in return mode.
+pub fn xar_cpp_emit_nil_fallback(mode: Val, lvl: Val, stbl: Val, _multi_ret: Val) -> Val {
+    let pad = xar_cpp_indent(lvl);
+    let rty = (if stbl.is_none() { None } else { stbl.get("__cpp_cur_ret_ty") });
+    if (mode == "void") {
+        ""
+    } else if (stringp(rty) && al_truthy(string_eq_at(rty, 0, "std::optional<"))) {
+        concat(pad, "return std::nullopt;\n")
+    } else if (stringp(rty) && (rty == "bool")) {
+        concat(pad, "return false;\n")
+    } else if (mode == "ret-typed") {
+        concat(pad, "return {};\n")
+    } else {
+        concat(pad, "return nullptr;\n")
+    }
+}
+
+/// Emit C++20 `if` arms for expanded alternatives of a guarded `(or ...)` pattern.
+pub fn xar_cpp_render_match_or_guarded(scrut: Val, alts: Val, guard: Val, body: Val, rem: Val, mode: Val, lvl: Val, env: Val, stbl: Val, first: Val, is_adt: Val, multi_ret: Val, done_var: Val, prev_conds: Val, acc: Val) -> Val {
+    if alts.is_none() {
+        let acc2 = (if al_truthy(first) { acc } else { cons(concat(xar_cpp_indent(lvl), "}\n"), acc) });
+        xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, acc2)
+    } else {
+        let pat = head(alts);
+        let is_wild = if al_eq(pat, sym("_")) {
+            true
+        } else {
+            (if al_truthy(is_adt) { al_eq(pat, true) } else { None })
+        };
+        let cond_base = (if al_truthy(is_wild) { "true" } else { xar_cpp_pat_cond(pat, scrut, env, stbl) });
+        let base_true = (cond_base == "true");
+        let pad = xar_cpp_indent(lvl);
+        let bnds = if al_truthy(is_wild) {
+            None
+        } else {
+            reverse(xar_cpp_pat_collect_binds(pat, scrut, env, stbl, None))
+        };
+        let (env2, bnd_s) = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None);
+        let gstr = xar_cpp_render_guard_with_binds(guard, bnds, env2, stbl);
+        let c1 = (if al_truthy(base_true) { gstr } else { concat(cond_base, " && ", gstr) });
+        let c2 = xar_prepend_prev_negs(prev_conds, c1, "go");
+        let c3 = (if done_var.is_none() { c2 } else { concat("!", done_var, " && (", c2, ")") });
+        let cond_s = xar_indent_cont(c3, pad);
+        let mark = if done_var.is_none() {
+            ""
+        } else {
+            concat(xar_cpp_indent(al_wrap((lvl + 1))), done_var, " = true;\n")
+        };
+        let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, multi_ret, None);
+        let hdr = concat(pad, (if al_truthy(first) { "if (" } else { "} else if (" }), cond_s, ") {\n");
+        xar_cpp_render_match_or_guarded(scrut, tail(alts), guard, body, rem, mode, lvl, env, stbl, None, is_adt, multi_ret, done_var, cons(cond_base, prev_conds), cons(bstr, cons(mark, cons(bnd_s, cons(hdr, acc)))))
+    }
+}
+
+/// Check whether any clause in a `match` clause list carries a `:when` guard (used to add `done` flag in void mode).
+pub fn xar_cpp_match_has_guard_p(clauses: Val) -> Val {
+    if clauses.is_none() {
+        None
+    } else if (!pairp(head(clauses))) {
+        xar_cpp_match_has_guard_p(tail(clauses))
+    } else {
+        let (_p, has_g, _g, _b) = xar_split_match_clause(head(clauses));
+        if al_truthy(has_g) {
+            true
+        } else {
+            xar_cpp_match_has_guard_p(tail(clauses))
+        }
+    }
+}
+
+/// Emit sequential C++20 `if` blocks for `match` clauses using `std::get_if<...>(&scrut)` / `al_get_if<...>(scrut)`.
+pub fn xar_cpp_render_match_clauses_loop(scrut: Val, clauses: Val, mode: Val, lvl: Val, env: Val, stbl: Val, is_adt: Val, multi_ret: Val, done_var: Val, acc: Val) -> Val {
+    if clauses.is_none() {
+        bytes_concat(reverse(cons(xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret), acc)))
+    } else {
+        let cl = head(clauses);
+        let rem = tail(clauses);
+        if (!pairp(cl)) {
+            xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, acc)
+        } else {
+            let (pat, has_g, guard, raw_body) = xar_split_match_clause(cl);
+            let body = (if raw_body.is_none() { vec![None] } else { raw_body });
+            if al_truthy(xar_pat_has_or_binds_in_p(pat, env, stbl)) {
+                let alts = xar_pat_expand_ors_in(pat, env, stbl);
+                if al_truthy(has_g) {
+                    xar_cpp_render_match_or_guarded(scrut, alts, guard, body, rem, mode, lvl, env, stbl, true, is_adt, multi_ret, done_var, None, acc)
+                } else {
+                    xar_cpp_render_match_clauses_loop(scrut, xar_or_plain_clauses(alts, body, rem), mode, lvl, env, stbl, is_adt, multi_ret, done_var, acc)
+                }
+            } else {
+                let is_wild = if al_eq(pat, sym("_")) {
+                    true
+                } else {
+                    (if al_truthy(is_adt) { al_eq(pat, true) } else { None })
+                };
+                let pad = xar_cpp_indent(lvl);
+                let pad1 = xar_cpp_indent(al_wrap((lvl + 1)));
+                let pad2 = xar_cpp_indent(al_wrap((lvl + 2)));
+                let mark1 = (if done_var.is_none() { "" } else { concat(pad1, done_var, " = true;\n") });
+                let mark2 = (if done_var.is_none() { "" } else { concat(pad2, done_var, " = true;\n") });
+                let done_pfx = (if done_var.is_none() { "" } else { concat("!", done_var, " && ") });
+                let (is_sp, sname, fields, pargs, direct, use_std) = if al_truthy(is_wild) {
+    (None, None, None, None, None, None)
+} else {
+    xar_cpp_match_struct_pat_info(pat, scrut, env, stbl)
+};
+                if al_truthy(is_sp) {
+                    if al_truthy(direct) {
+                        let sub_conds = xar_cpp_pat_struct_fields_direct(fields, pargs, scrut, None, env, stbl, None);
+                        let bnds = reverse(xar_cpp_pat_collect_struct_binds_direct(fields, pargs, scrut, None, env, stbl, None));
+                        if (sub_conds.is_none() && (!al_truthy(has_g)) && done_var.is_none()) {
+                            let (env2, bs0) = xar_cpp_emit_pat_binds(bnds, lvl, env, None);
+                            let b0 = xar_cpp_render_stmts(body, mode, lvl, env2, stbl, multi_ret, None);
+                            bytes_concat(reverse(cons(b0, cons(bs0, acc))))
+                        } else {
+                            let sub_c = (if sub_conds.is_none() { "true" } else { string_join(sub_conds, " && ") });
+                            let full_c = (if done_var.is_none() { sub_c } else { (if (sub_c == "true") { concat("!", done_var) } else { concat("!", done_var, " && (", sub_c, ")") }) });
+                            let (env2, bnd_s) = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None);
+                            let inner = if al_truthy(has_g) {
+                                {
+                                    let gstr = xar_indent_cont(xar_cpp_render_cond(guard, env2, stbl), pad1);
+                                    let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 2)), env2, stbl, multi_ret, None);
+                                    concat(bnd_s, pad1, "if (", gstr, ") {\n", mark2, bstr, pad1, "}\n")
+                                }
+                            } else {
+                                concat(bnd_s, mark1, xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, multi_ret, None))
+                            };
+                            let blk = concat(pad, "if (", xar_indent_cont(full_c, pad), ") {\n", inner, pad, "}\n");
+                            xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, cons(blk, acc))
+                        }
+                    } else {
+                        let (sv, env_s) = xar_cpp_env_alloc(sym("__v"), env);
+                        let get_call = if al_truthy(use_std) {
+                            concat("std::get_if<", sname, ">(&", scrut, ")")
+                        } else {
+                            concat("al_get_if<", sname, ">(", scrut, ")")
+                        };
+                        let sub_conds = xar_cpp_pat_struct_fields_direct(fields, pargs, sv, true, env, stbl, None);
+                        let bnds = reverse(xar_cpp_pat_collect_struct_binds_direct(fields, pargs, sv, true, env, stbl, None));
+                        let need_void = (sub_conds.is_none() && bnds.is_none());
+                        let cond_tail = (if (done_var.is_none() && sub_conds.is_none()) { "" } else { (if sub_conds.is_none() { concat("; !", done_var, " && ", sv, " != nullptr") } else { concat("; ", done_pfx, sv, " != nullptr && ", if tail(sub_conds).is_none() {
+                            head(sub_conds)
+                        } else {
+                            concat("(", string_join(sub_conds, " && "), ")")
+                        }) }) });
+                        let hdr = concat(pad, "if (const auto* ", sv, " = ", get_call, cond_tail, ") {\n");
+                        let (env2, bnd_s) = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env_s, None);
+                        let vvoid = (if al_truthy(need_void) { concat(pad1, "(void)", sv, ";\n") } else { "" });
+                        let inner = if al_truthy(has_g) {
+                            {
+                                let gstr = xar_indent_cont(xar_cpp_render_cond(guard, env2, stbl), pad1);
+                                let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 2)), env2, stbl, multi_ret, None);
+                                concat(vvoid, bnd_s, pad1, "if (", gstr, ") {\n", mark2, bstr, pad1, "}\n")
+                            }
+                        } else {
+                            concat(vvoid, bnd_s, mark1, xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, multi_ret, None))
+                        };
+                        let blk = concat(hdr, inner, pad, "}\n");
+                        xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, cons(blk, acc))
+                    }
+                } else {
+                    let cond_base = (if al_truthy(is_wild) { "true" } else { xar_cpp_pat_cond(pat, scrut, env, stbl) });
+                    let base_true = (cond_base == "true");
+                    let bnds = if al_truthy(is_wild) {
+                        None
+                    } else {
+                        reverse(xar_cpp_pat_collect_binds(pat, scrut, env, stbl, None))
+                    };
+                    if (al_truthy(base_true) && (!al_truthy(has_g)) && done_var.is_none()) {
+                        let (env2, bs0) = xar_cpp_emit_pat_binds(bnds, lvl, env, None);
+                        let b0 = xar_cpp_render_stmts(body, mode, lvl, env2, stbl, multi_ret, None);
+                        bytes_concat(reverse(cons(b0, cons(bs0, acc))))
+                    } else if (al_truthy(base_true) && (!al_truthy(has_g))) {
+                        let (env2, bnd_s) = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None);
+                        let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, multi_ret, None);
+                        let blk = concat(pad, "if (!", done_var, ") {\n", bnd_s, mark1, bstr, pad, "}\n");
+                        bytes_concat(reverse(cons(blk, acc)))
+                    } else if al_truthy(base_true) {
+                        let (env2, bnd_s) = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None);
+                        let gstr = xar_indent_cont(xar_cpp_render_cond(guard, env2, stbl), pad1);
+                        let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 2)), env2, stbl, multi_ret, None);
+                        let blk = if done_var.is_none() {
+                            concat(pad, "{\n", bnd_s, pad1, "if (", gstr, ") {\n", bstr, pad1, "}\n", pad, "}\n")
+                        } else {
+                            concat(pad, "if (!", done_var, ") {\n", bnd_s, pad1, "if (", gstr, ") {\n", mark2, bstr, pad1, "}\n", pad, "}\n")
+                        };
+                        xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, cons(blk, acc))
+                    } else {
+                        let full_c = (if done_var.is_none() { cond_base } else { concat("!", done_var, " && (", cond_base, ")") });
+                        let (env2, bnd_s) = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None);
+                        let inner = if al_truthy(has_g) {
+                            {
+                                let gstr = xar_indent_cont(xar_cpp_render_cond(guard, env2, stbl), pad1);
+                                let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 2)), env2, stbl, multi_ret, None);
+                                concat(bnd_s, pad1, "if (", gstr, ") {\n", mark2, bstr, pad1, "}\n")
+                            }
+                        } else {
+                            concat(bnd_s, mark1, xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, multi_ret, None))
+                        };
+                        let blk = concat(pad, "if (", xar_indent_cont(full_c, pad), ") {\n", inner, pad, "}\n");
+                        xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, cons(blk, acc))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Emit all clauses for a C++20 `match` statement, introducing a `done` flag when in void mode.
+pub fn xar_cpp_render_match_clauses(scrut: Val, clauses: Val, mode: Val, lvl: Val, env: Val, stbl: Val, is_adt: Val, multi_ret: Val) -> Val {
+    if ((mode == "void") && (pairp(tail(clauses)) || al_truthy(xar_cpp_match_has_guard_p(clauses)))) {
+        let (dv, env2) = xar_cpp_env_alloc(sym("__xar_mdone"), env);
+        concat(xar_cpp_indent(lvl), "bool ", dv, " = false;\n", xar_cpp_render_match_clauses_loop(scrut, clauses, mode, lvl, env2, stbl, is_adt, multi_ret, dv, None))
+    } else {
+        xar_cpp_render_match_clauses_loop(scrut, clauses, mode, lvl, env, stbl, is_adt, multi_ret, None, None)
+    }
+}
+
+/// Pure tree scan checking whether `sym` is mutated by `(setq sym ...)` anywhere in `forms`.
+pub fn xar_cpp_sym_mutated_p(sym_2: Val, forms: Val) -> Val {
+    if (!pairp(forms)) {
+        None
+    } else if (symbolp(head(forms)) &&
+        al_eq(head(forms), sym("setq")) &&
+        pairp(tail(forms)) &&
+        symbolp(head(tail(forms))) &&
+        al_eq(head(tail(forms)), sym_2)) {
+        true
+    } else if (symbolp(head(forms)) &&
+        (al_eq(head(forms), sym("quote")) || al_eq(head(forms), sym("quasiquote")))) {
+        None
+    } else {
+        al_or(xar_cpp_sym_mutated_p(sym_2, head(forms)), || xar_cpp_sym_mutated_p(sym_2, tail(forms)))
+    }
+}
+
+/// Emit a rendered C++20 expression as a `return expr;` statement or a void statement.
+pub fn xar_cpp_emit_ret_str(s: Val, mode: Val, lvl: Val, _multi_ret: Val) -> Val {
+    let pad = xar_cpp_indent(lvl);
+    let s2 = xar_indent_cont(s, pad);
+    if (mode == "void") {
+        concat(pad, "(void)(", s2, ");\n")
+    } else {
+        concat(pad, "return ", s2, ";\n")
+    }
+}
+
+/// Format a single C++20 local binding as `(void)(rhs);`, `const T nm = rhs;`, or `const auto nm = rhs;`.
+pub fn xar_cpp_emit_let_line(nm: Val, rstr: Val, ty_s: Val, is_mut: Val, is_u: Val, pad: Val) -> Val {
+    let r2 = xar_indent_cont(rstr, pad);
+    let c_pfx = (if al_truthy(is_mut) { "" } else { "const " });
+    let ucmt = (if al_truthy(is_u) { " // !unique" } else { "" });
+    if (nm == "_") {
+        concat(pad, "(void)(", r2, ");", ucmt, "\n")
+    } else if (!ty_s.is_none()) {
+        concat(pad, c_pfx, ty_s, " ", nm, " = ", r2, ";", ucmt, "\n")
+    } else {
+        concat(pad, c_pfx, "auto ", nm, " = ", r2, ";", ucmt, "\n")
+    }
+}
+
+/// Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh C++20 names.
+pub fn xar_cpp_let_prep_loop(bnds: Val, body: Val, outer_env: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if bnds.is_none() {
+        (reverse(acc), env, stbl)
+    } else {
+        let b = head(bnds);
+        let lhs = (if pairp(b) { head(b) } else { b });
+        let rhs = (if (pairp(b) && pairp(tail(b))) { head(tail(b)) } else { None });
+        let (sym_2, has_ty, ty) = xar_split_let_lhs(lhs);
+        let ty_s = if al_truthy(has_ty) {
+            xar_cpp_render_type(ty, xar_env_kw(env), outer_env, stbl)
+        } else {
+            None
+        };
+        let rstr = if (!ty_s.is_none()) {
+            xar_cpp_render_typed_expr(rhs, ty_s, outer_env, stbl)
+        } else {
+            xar_cpp_render_expr(rhs, outer_env, stbl)
+        };
+        let is_mut = (if symbolp(sym_2) { xar_cpp_sym_mutated_p(sym_2, body) } else { None });
+        let is_u = (if al_truthy(has_ty) { xar_ty_is_unique_p(ty) } else { None });
+        let (nm, env2) = xar_cpp_env_alloc_wild(sym_2, env);
+        let stbl2 = if ((!(nm == "_")) && stringp(ty_s) && (!stbl.is_none())) {
+            map_put(stbl, concat("__cpp_ltype_", nm), ty_s)
+        } else {
+            stbl
+        };
+        xar_cpp_let_prep_loop(tail(bnds), body, outer_env, env2, stbl2, cons(vec![nm, rstr, ty_s, is_mut, is_u], acc))
+    }
+}
+
+/// Emit prepared `let`/`par-let` variable declarations at the requested C++20 indentation level.
+pub fn xar_cpp_emit_let_bnds(pbnds: Val, lvl: Val, acc: Val) -> Val {
+    if pbnds.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let b = head(pbnds);
+        let line = xar_cpp_emit_let_line(al_at(b, 0), al_at(b, 1), al_at(b, 2), al_at(b, 3), al_at(b, 4), xar_cpp_indent(lvl));
+        xar_cpp_emit_let_bnds(tail(pbnds), lvl, cons(line, acc))
+    }
+}
+
+/// Emit sequential `let*` bindings in C++20, extending the lexical scope and local type table after each binding.
+pub fn xar_cpp_letstar_emit_loop(bnds: Val, body: Val, lvl: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if bnds.is_none() {
+        (env, stbl, bytes_concat(reverse(acc)))
+    } else {
+        let b = head(bnds);
+        let lhs = (if pairp(b) { head(b) } else { b });
+        let rhs = (if (pairp(b) && pairp(tail(b))) { head(tail(b)) } else { None });
+        let (sym_2, has_ty, ty) = xar_split_let_lhs(lhs);
+        let ty_s = (if al_truthy(has_ty) { xar_cpp_render_type(ty, xar_env_kw(env), env, stbl) } else { None });
+        let rstr = if (!ty_s.is_none()) {
+            xar_cpp_render_typed_expr(rhs, ty_s, env, stbl)
+        } else {
+            xar_cpp_render_expr(rhs, env, stbl)
+        };
+        let is_mut = if symbolp(sym_2) {
+            al_or(xar_cpp_sym_mutated_p(sym_2, tail(bnds)), || xar_cpp_sym_mutated_p(sym_2, body))
+        } else {
+            None
+        };
+        let is_u = (if al_truthy(has_ty) { xar_ty_is_unique_p(ty) } else { None });
+        let (nm, env2) = xar_cpp_env_alloc_wild(sym_2, env);
+        let stbl2 = if ((!(nm == "_")) && stringp(ty_s) && (!stbl.is_none())) {
+            map_put(stbl, concat("__cpp_ltype_", nm), ty_s)
+        } else {
+            stbl
+        };
+        let line = xar_cpp_emit_let_line(nm, rstr, ty_s, is_mut, is_u, xar_cpp_indent(lvl));
+        xar_cpp_letstar_emit_loop(tail(bnds), body, lvl, env2, stbl2, cons(line, acc))
+    }
+}
+
+/// Allocate unique C++20 target variable names for `mv-let`/`bind` structured bindings (fresh `_unused_N` for `_`).
+pub fn xar_cpp_mvlet_bind_loop(vars: Val, env: Val, acc: Val) -> Val {
+    if vars.is_none() {
+        (reverse(acc), env)
+    } else {
+        let (sym_2, _ht, _ty) = xar_split_let_lhs(head(vars));
+        let alloc_sym = (if (symbolp(sym_2) && (sym_2.to_string() == "_")) { sym("__xar_unused") } else { sym_2 });
+        let (nm, env2) = xar_cpp_env_alloc(alloc_sym, env);
+        xar_cpp_mvlet_bind_loop(tail(vars), env2, cons(nm, acc))
+    }
+}
+
+/// Emit individual `const auto v = e;` bindings when `mv-let`/`bind` unpacks a direct `(values ...)` producer.
+pub fn xar_cpp_emit_mvlet_direct(nms: Val, exprs: Val, pad: Val, acc: Val) -> Val {
+    if (nms.is_none() || exprs.is_none()) {
+        bytes_concat(reverse(acc))
+    } else {
+        xar_cpp_emit_mvlet_direct(tail(nms), tail(exprs), pad, cons(concat(pad, "const auto ", head(nms), " = ", xar_indent_cont(head(exprs), pad), ";\n"), acc))
+    }
+}
+
+/// Emit a C++20 `const auto [a, b] = prod;` structured binding (or direct bindings for `(values ...)`).
+pub fn xar_cpp_emit_mvlet(vars: Val, prod: Val, lvl: Val, env: Val, stbl: Val) -> Val {
+    let pad = xar_cpp_indent(lvl);
+    if (vars.is_none() || (!al_truthy(xar_proper_list_p(vars)))) {
+        (env, xar_cpp_emit_ret_str(xar_cpp_render_expr(prod, env, stbl), "void", lvl, None))
+    } else {
+        let (nms, env2) = xar_cpp_mvlet_bind_loop(vars, env, None);
+        if (pairp(prod) &&
+            symbolp(head(prod)) &&
+            al_eq(head(prod), sym("values")) &&
+            (xar_proper_list_len(tail(prod)) == xar_proper_list_len(nms))) {
+            (env2, xar_cpp_emit_mvlet_direct(nms, xar_cpp_render_expr_list(tail(prod), env, stbl, None), pad, None))
+        } else {
+            let rhs = xar_indent_cont(xar_cpp_render_expr(prod, env, stbl), pad);
+            (env2, concat(pad, "const auto [", string_join(nms, ", "), "] = ", rhs, ";\n"))
+        }
+    }
+}
+
+/// Render nested `(if ...)` trees as flat C++20 `if (...) { ... } else if (...) { ... } else { ... }` chains.
+pub fn xar_cpp_render_if_chain(tst: Val, thn: Val, els: Val, mode: Val, lvl: Val, env: Val, stbl: Val, is_first: Val, multi_ret: Val, acc: Val) -> Val {
+    let pad = xar_cpp_indent(lvl);
+    let cstr = xar_indent_cont(xar_cpp_render_cond(tst, env, stbl), pad);
+    let hdr = concat(pad, (if al_truthy(is_first) { "if (" } else { "} else if (" }), cstr, ") {\n");
+    let thn_s = xar_cpp_render_stmts(vec![thn], mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None);
+    let acc1 = cons(thn_s, cons(hdr, acc));
+    if (pairp(els) &&
+        symbolp(head(els)) &&
+        al_eq(head(els), sym("if")) &&
+        (xar_proper_list_len(tail(els)) >= 2)) {
+        let ea = tail(els);
+        let et = head(ea);
+        let eth = head(tail(ea));
+        let eel = (if pairp(tail(tail(ea))) { head(tail(tail(ea))) } else { None });
+        xar_cpp_render_if_chain(et, eth, eel, mode, lvl, env, stbl, None, multi_ret, acc1)
+    } else if (els.is_none() && (mode == "void")) {
+        bytes_concat(reverse(cons(concat(pad, "}\n"), acc1)))
+    } else if (els.is_none() && (mode == "ret-typed")) {
+        let ehdr = concat(pad, "} else {\n");
+        bytes_concat(
+            reverse(
+                cons(
+                    concat(pad, "}\n"),
+                    cons(xar_cpp_emit_nil_fallback(mode, al_wrap((lvl + 1)), stbl, multi_ret), cons(ehdr, acc1))
+                )
+            )
+        )
+    } else {
+        let ehdr = concat(pad, "} else {\n");
+        let els_s = xar_cpp_render_stmts(vec![els], mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None);
+        bytes_concat(reverse(cons(concat(pad, "}\n"), cons(els_s, cons(ehdr, acc1)))))
+    }
+}
+
+/// Render `(cond ...)` clauses as C++20 `if / else if / else` statements, preserving single-eval test-only clauses.
+pub fn xar_cpp_render_cond_chain(clauses: Val, mode: Val, lvl: Val, env: Val, stbl: Val, is_first: Val, multi_ret: Val, acc: Val) -> Val {
+    if clauses.is_none() {
+        if (!(mode == "void")) {
+            let pad = xar_cpp_indent(lvl);
+            let tail_2 = if al_truthy(is_first) {
+                xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret)
+            } else {
+                concat(pad, "} else {\n", xar_cpp_emit_nil_fallback(mode, al_wrap((lvl + 1)), stbl, multi_ret), pad, "}\n")
+            };
+            bytes_concat(reverse(cons(tail_2, acc)))
+        } else if al_truthy(is_first) {
+            bytes_concat(reverse(acc))
+        } else {
+            bytes_concat(reverse(cons(concat(xar_cpp_indent(lvl), "}\n"), acc)))
+        }
+    } else {
+        let cl = head(clauses);
+        let rem = tail(clauses);
+        if (!pairp(cl)) {
+            xar_cpp_render_cond_chain(rem, mode, lvl, env, stbl, is_first, multi_ret, acc)
+        } else {
+            let tst = head(cl);
+            let no_body = tail(cl).is_none();
+            let body = (if al_truthy(no_body) { vec![tst] } else { tail(cl) });
+            let is_else = (
+                (al_eq(tst, true) && xar_env_rmap(env).get("t").is_none()) ||
+                (pairp(tst) && (al_eq(head(tst), sym("quote")) && al_eq(head(tail(tst)), true)))
+            );
+            let pad = xar_cpp_indent(lvl);
+            if al_truthy(is_else) {
+                if al_truthy(is_first) {
+                    bytes_concat(reverse(cons(xar_cpp_render_stmts(body, mode, lvl, env, stbl, multi_ret, None), acc)))
+                } else {
+                    let hdr = concat(pad, "} else {\n");
+                    let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None);
+                    bytes_concat(reverse(cons(concat(pad, "}\n"), cons(bstr, cons(hdr, acc)))))
+                }
+            } else if al_truthy(no_body) {
+                let (cv, env2) = xar_cpp_env_alloc(sym("__xar_cond"), env);
+                let tstr = xar_indent_cont(xar_cpp_render_expr(tst, env, stbl), pad);
+                let hdr = concat(pad, (if al_truthy(is_first) { "if (" } else { "} else if (" }), "const auto ", cv, " = ", tstr, "; al_truthy(", cv, ")) {\n");
+                let bstr = xar_cpp_emit_ret_str(cv, mode, al_wrap((lvl + 1)), multi_ret);
+                xar_cpp_render_cond_chain(rem, mode, lvl, env2, stbl, None, multi_ret, cons(bstr, cons(hdr, acc)))
+            } else {
+                let cstr = xar_indent_cont(xar_cpp_render_cond(tst, env, stbl), pad);
+                let hdr = concat(pad, (if al_truthy(is_first) { "if (" } else { "} else if (" }), cstr, ") {\n");
+                let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None);
+                xar_cpp_render_cond_chain(rem, mode, lvl, env, stbl, None, multi_ret, cons(bstr, cons(hdr, acc)))
+            }
+        }
+    }
+}
+
+/// Check whether every non-default key in a `(case ...)` clause list is a unique 64-bit integer safe for C++ `switch`.
+pub fn xar_cpp_case_keys_int_p(ks: Val, seen: Val) -> Val {
+    if ks.is_none() {
+        (true, seen)
+    } else if (!pairp(ks)) {
+        (None, seen)
+    } else if (numberp(head(ks)) &&
+        (head(ks) <= 9223372036854775807) &&
+        (head(ks) >= -9223372036854775808) &&
+        (!seen.contains_key(head(ks).to_string()))) {
+        xar_cpp_case_keys_int_p(tail(ks), map_put(seen, head(ks).to_string(), true))
+    } else {
+        (None, seen)
+    }
+}
+
+/// Check whether all clauses in a `(case ...)` expression can be lowered to a native C++ `switch`.
+pub fn xar_cpp_case_all_int_p(clauses: Val, seen: Val, has_key: Val) -> Val {
+    if clauses.is_none() {
+        has_key
+    } else {
+        let cl = head(clauses);
+        if (!pairp(cl)) {
+            xar_cpp_case_all_int_p(tail(clauses), seen, has_key)
+        } else {
+            let kpat = head(cl);
+            if al_truthy(xar_case_default_p(kpat)) {
+                has_key
+            } else {
+                let keys = xar_case_keys(kpat);
+                let (ok, seen2) = xar_cpp_case_keys_int_p(keys, seen);
+                if al_truthy(ok) {
+                    xar_cpp_case_all_int_p(tail(clauses), seen2, (if al_truthy(has_key) { has_key } else { (!keys.is_none()) }))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Emit `case K:` labels for a list of integer keys inside a C++20 `switch` statement.
+pub fn xar_cpp_switch_case_labels(ks: Val, pad: Val, acc: Val) -> Val {
+    if (!pairp(ks)) {
+        bytes_concat(reverse(acc))
+    } else {
+        xar_cpp_switch_case_labels(tail(ks), pad, cons(concat(pad, "case ", xar_cpp_int_lit(head(ks)), ":\n"), acc))
+    }
+}
+
+/// Emit C++20 `switch` `case`/`default` arms with `{ ... break; }` scoping.
+pub fn xar_cpp_render_switch_clauses(clauses: Val, mode: Val, lvl: Val, env: Val, stbl: Val, has_def: Val, multi_ret: Val, acc: Val) -> Val {
+    if clauses.is_none() {
+        let acc2 = if ((!al_truthy(has_def)) && (!(mode == "void"))) {
+            cons(
+                concat(xar_cpp_indent(lvl), "default: {\n", xar_cpp_emit_nil_fallback(mode, al_wrap((lvl + 1)), stbl, multi_ret), xar_cpp_indent(lvl), "}\n"),
+                acc
+            )
+        } else {
+            acc
+        };
+        bytes_concat(reverse(acc2))
+    } else {
+        let cl = head(clauses);
+        let rem = tail(clauses);
+        if (!pairp(cl)) {
+            xar_cpp_render_switch_clauses(rem, mode, lvl, env, stbl, has_def, multi_ret, acc)
+        } else {
+            let kpat = head(cl);
+            let body = (if tail(cl).is_none() { vec![None] } else { tail(cl) });
+            let is_else = xar_case_default_p(kpat);
+            let pad = xar_cpp_indent(lvl);
+            let pad1 = xar_cpp_indent(al_wrap((lvl + 1)));
+            let keys = (if al_truthy(is_else) { None } else { xar_case_keys(kpat) });
+            if ((!al_truthy(is_else)) && keys.is_none()) {
+                xar_cpp_render_switch_clauses(rem, mode, lvl, env, stbl, has_def, multi_ret, acc)
+            } else if (al_truthy(is_else) && al_truthy(has_def)) {
+                xar_cpp_render_switch_clauses(None, mode, lvl, env, stbl, has_def, multi_ret, acc)
+            } else {
+                let lbl = if al_truthy(is_else) {
+                    concat(pad, "default: {\n")
+                } else {
+                    concat(xar_cpp_switch_case_labels(keys, pad, None), pad, "{\n")
+                };
+                let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None);
+                let brk = (if (mode == "void") { concat(pad1, "break;\n") } else { "" });
+                let arm = concat(lbl, bstr, brk, pad, "}\n");
+                xar_cpp_render_switch_clauses((if al_truthy(is_else) { None } else { rem }), mode, lvl, env, stbl, (if al_truthy(has_def) { has_def } else { is_else }), multi_ret, cons(arm, acc))
+            }
+        }
+    }
+}
+
+/// Build an `||`-joined C++20 equality test comparing `kv` against each non-integer `case` key.
+pub fn xar_cpp_case_if_cond(kv: Val, keys: Val, acc: Val) -> Val {
+    if (!pairp(keys)) {
+        string_join(reverse(acc), " || ")
+    } else {
+        xar_cpp_case_if_cond(kv, tail(keys), cons(concat("al_equal(", kv, ", ", xar_cpp_render_quote(head(keys)), ")"), acc))
+    }
+}
+
+/// Emit C++20 `if / else if / else` arms for `(case ...)` forms with symbol, string, or mixed keys.
+pub fn xar_cpp_render_case_if_clauses(kv: Val, clauses: Val, mode: Val, lvl: Val, env: Val, stbl: Val, is_first: Val, multi_ret: Val, acc: Val) -> Val {
+    if clauses.is_none() {
+        if (!(mode == "void")) {
+            let pad = xar_cpp_indent(lvl);
+            let tail_2 = if al_truthy(is_first) {
+                xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret)
+            } else {
+                concat(pad, "} else {\n", xar_cpp_emit_nil_fallback(mode, al_wrap((lvl + 1)), stbl, multi_ret), pad, "}\n")
+            };
+            bytes_concat(reverse(cons(tail_2, acc)))
+        } else if al_truthy(is_first) {
+            bytes_concat(reverse(acc))
+        } else {
+            bytes_concat(reverse(cons(concat(xar_cpp_indent(lvl), "}\n"), acc)))
+        }
+    } else {
+        let cl = head(clauses);
+        let rem = tail(clauses);
+        if (!pairp(cl)) {
+            xar_cpp_render_case_if_clauses(kv, rem, mode, lvl, env, stbl, is_first, multi_ret, acc)
+        } else {
+            let kpat = head(cl);
+            let body = (if tail(cl).is_none() { vec![None] } else { tail(cl) });
+            let is_else = xar_case_default_p(kpat);
+            let pad = xar_cpp_indent(lvl);
+            let keys = (if al_truthy(is_else) { None } else { xar_case_keys(kpat) });
+            if ((!al_truthy(is_else)) && keys.is_none()) {
+                xar_cpp_render_case_if_clauses(kv, rem, mode, lvl, env, stbl, is_first, multi_ret, acc)
+            } else if al_truthy(is_else) {
+                if al_truthy(is_first) {
+                    bytes_concat(reverse(cons(xar_cpp_render_stmts(body, mode, lvl, env, stbl, multi_ret, None), acc)))
+                } else {
+                    let hdr = concat(pad, "} else {\n");
+                    let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None);
+                    bytes_concat(reverse(cons(concat(pad, "}\n"), cons(bstr, cons(hdr, acc)))))
+                }
+            } else {
+                let cstr = xar_cpp_case_if_cond(kv, keys, None);
+                let hdr = concat(pad, (if al_truthy(is_first) { "if (" } else { "} else if (" }), cstr, ") {\n");
+                let bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None);
+                xar_cpp_render_case_if_clauses(kv, rem, mode, lvl, env, stbl, None, multi_ret, cons(bstr, cons(hdr, acc)))
+            }
+        }
+    }
+}
+
+/// Render `(case ...)` as a native C++20 `switch` for integer keys or `if / else if / else` for symbolic/mixed keys.
+pub fn xar_cpp_render_case_stmt(key: Val, clauses: Val, mode: Val, lvl: Val, env: Val, stbl: Val, multi_ret: Val) -> Val {
+    let pad = xar_cpp_indent(lvl);
+    let kstr = xar_indent_cont(xar_cpp_render_expr(key, env, stbl), pad);
+    let (kv, env2) = xar_cpp_env_alloc(sym("__xar_case_k"), env);
+    if al_truthy(xar_cpp_case_all_int_p(clauses, HashMap::new(), None)) {
+        concat(pad, "const auto ", kv, " = ", kstr, ";\n", pad, "switch (al_int(", kv, ")) {\n", xar_cpp_render_switch_clauses(clauses, mode, al_wrap((lvl + 1)), env2, stbl, None, multi_ret, None), pad, "}\n")
+    } else {
+        concat(pad, "const auto ", kv, " = ", kstr, ";\n", xar_cpp_render_case_if_clauses(kv, clauses, mode, lvl, env2, stbl, true, multi_ret, None))
+    }
+}
+
+/// Render `(match ...)` in C++20 by binding the scrutinee once and emitting `std::get_if`/`al_get_if` chains.
+pub fn xar_cpp_render_match_stmt(scrut: Val, clauses: Val, mode: Val, lvl: Val, env: Val, stbl: Val, multi_ret: Val) -> Val {
+    let pad = xar_cpp_indent(lvl);
+    let sstr = xar_indent_cont(xar_cpp_render_expr(scrut, env, stbl), pad);
+    let is_adt = xar_match_adt_in_p(clauses, env, stbl);
+    let (mv, env2) = xar_cpp_env_alloc(sym("__xar_m"), env);
+    let slt = if (symbolp(scrut) && (!stbl.is_none())) {
+        stbl.get(concat("__cpp_ltype_", sstr))
+    } else {
+        None
+    };
+    let stbl2 = (if stringp(slt) { map_put(stbl, concat("__cpp_ltype_", mv), slt) } else { stbl });
+    let mstr = xar_cpp_render_match_clauses(mv, clauses, mode, lvl, env2, stbl2, is_adt, multi_ret);
+    let bind_s = if (!(al_truthy(xar_str_contains_p(mstr, mv)))) {
+        concat(pad, "(void)(", sstr, ");\n")
+    } else {
+        concat(pad, "const auto& ", mv, " = ", sstr, ";\n")
+    };
+    concat(bind_s, mstr)
+}
+
+/// Render `(recv-match ...)` in C++20 using `al_recv()` or `al_recv_timeout(...)`.
+pub fn xar_cpp_render_recv_match_stmt(clauses: Val, mode: Val, lvl: Val, env: Val, stbl: Val, multi_ret: Val) -> Val {
+    let (pcls, has_after, to_e, abody) = xar_split_recv_clauses(clauses, None);
+    let pad = xar_cpp_indent(lvl);
+    let is_adt = xar_match_adt_in_p(pcls, env, stbl);
+    if (!al_truthy(has_after)) {
+        let (mv, env2) = xar_cpp_env_alloc(sym("__xar_msg"), env);
+        concat(pad, "const auto ", mv, " = al_recv(); // recv-match\n", if pcls.is_none() {
+            xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret)
+        } else {
+            xar_cpp_render_match_clauses(mv, pcls, mode, lvl, env2, stbl, is_adt, multi_ret)
+        })
+    } else {
+        let (msgv, env1) = xar_cpp_env_alloc(sym("__xar_msg"), env);
+        let (mv, env2) = xar_cpp_env_alloc(sym("__xar_m"), env1);
+        let tstr = xar_cpp_render_expr(to_e, env, stbl);
+        let pad1 = xar_cpp_indent(al_wrap((lvl + 1)));
+        let astr = xar_cpp_render_stmts(abody, mode, al_wrap((lvl + 1)), env1, stbl, multi_ret, None);
+        let mstr = if pcls.is_none() {
+            xar_cpp_emit_nil_fallback(mode, al_wrap((lvl + 1)), stbl, multi_ret)
+        } else {
+            xar_cpp_render_match_clauses(mv, pcls, mode, al_wrap((lvl + 1)), env2, stbl, is_adt, multi_ret)
+        };
+        concat(pad, "const auto ", msgv, " = al_recv_timeout(", tstr, "); // recv-match\n", pad, "if (al_is_null(", msgv, ")) {\n", astr, pad, "} else {\n", if pcls.is_none() {
+            ""
+        } else {
+            concat(pad1, "const auto ", mv, " = al_at(", msgv, ", 1);\n")
+        }, mstr, pad, "}\n")
+    }
+}
+
+/// Render a sequence of Alien body forms into C++20 statements in `ret`, `ret-typed`, or `void` mode.
+pub fn xar_cpp_render_stmts(stmts: Val, mode: Val, lvl: Val, env: Val, stbl: Val, multi_ret: Val, acc: Val) -> Val {
+    if stmts.is_none() {
+        bytes_concat(reverse(cons(xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret), acc)))
+    } else {
+        let cur = head(stmts);
+        let rem = tail(stmts);
+        if pairp(rem) {
+            let s1 = if al_truthy(xar_stmt_needs_block_p(cur, true)) {
+                {
+                    let pad = xar_cpp_indent(lvl);
+                    concat(pad, "{\n", xar_cpp_render_stmts(vec![cur], "void", al_wrap((lvl + 1)), env, stbl, None, None), pad, "}\n")
+                }
+            } else {
+                xar_cpp_render_stmts(vec![cur], "void", lvl, env, stbl, None, None)
+            };
+            xar_cpp_render_stmts(rem, mode, lvl, env, stbl, multi_ret, cons(s1, acc))
+        } else if (pairp(cur) && symbolp(head(cur))) {
+            let hn = head(cur).to_string();
+            let args = tail(cur);
+            if (hn == "progn") {
+                if args.is_none() {
+                    bytes_concat(reverse(cons(xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret), acc)))
+                } else {
+                    xar_cpp_render_stmts(args, mode, lvl, env, stbl, multi_ret, acc)
+                }
+            } else if (hn == "with-arena") {
+                let pad = xar_cpp_indent(lvl);
+                let cbody = (if args.is_none() { vec![None] } else { args });
+                bytes_concat(
+                    reverse(
+                        cons(
+                            concat(pad, "// with-arena\n", xar_cpp_render_stmts(cbody, mode, lvl, env, stbl, multi_ret, None)),
+                            acc
+                        )
+                    )
+                )
+            } else if (al_truthy(xar_str_eq2(hn, "let", "par-let")) && pairp(args)) {
+                let bnds = head(args);
+                let body = (if tail(args).is_none() { vec![None] } else { tail(args) });
+                let is_par = (hn == "par-let");
+                let pad = xar_cpp_indent(lvl);
+                if (!al_truthy(xar_proper_list_p(bnds))) {
+                    xar_cpp_render_stmts(body, mode, lvl, env, stbl, multi_ret, acc)
+                } else {
+                    let (pbnds, env2, stbl2) = xar_cpp_let_prep_loop(bnds, body, env, env, stbl, None);
+                    let cmt = (if al_truthy(is_par) { concat(pad, "// par-let\n") } else { "" });
+                    let bstr = concat(cmt, xar_cpp_emit_let_bnds(pbnds, lvl, None));
+                    xar_cpp_render_stmts(body, mode, lvl, env2, stbl2, multi_ret, cons(bstr, acc))
+                }
+            } else if ((hn == "let*") && pairp(args)) {
+                let bnds = head(args);
+                let body = (if tail(args).is_none() { vec![None] } else { tail(args) });
+                if (!al_truthy(xar_proper_list_p(bnds))) {
+                    xar_cpp_render_stmts(body, mode, lvl, env, stbl, multi_ret, acc)
+                } else {
+                    let (env2, stbl2, bstr) = xar_cpp_letstar_emit_loop(bnds, body, lvl, env, stbl, None);
+                    xar_cpp_render_stmts(body, mode, lvl, env2, stbl2, multi_ret, cons(bstr, acc))
+                }
+            } else if (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) && pairp(args) && pairp(tail(args))) {
+                let vars = head(args);
+                let prod = head(tail(args));
+                let body = (if tail(tail(args)).is_none() { vec![None] } else { tail(tail(args)) });
+                let (env2, bstr) = xar_cpp_emit_mvlet(vars, prod, lvl, env, stbl);
+                xar_cpp_render_stmts(body, mode, lvl, env2, stbl, multi_ret, cons(bstr, acc))
+            } else if (hn == "if") {
+                let n = xar_proper_list_len(args);
+                if (n < 2) {
+                    bytes_concat(reverse(cons(xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret), acc)))
+                } else {
+                    let tst = head(args);
+                    let thn = head(tail(args));
+                    let els = (if (n >= 3) { head(tail(tail(args))) } else { None });
+                    let s = xar_cpp_render_if_chain(tst, thn, els, mode, lvl, env, stbl, true, multi_ret, None);
+                    bytes_concat(reverse(cons(s, acc)))
+                }
+            } else if (hn == "cond") {
+                bytes_concat(reverse(cons(xar_cpp_render_cond_chain(args, mode, lvl, env, stbl, true, multi_ret, None), acc)))
+            } else if (hn == "->>") {
+                xar_cpp_render_stmts(vec![xar_desugar_thread(args, env)], mode, lvl, env, stbl, multi_ret, acc)
+            } else if ((hn == "case") && pairp(args)) {
+                bytes_concat(reverse(cons(xar_cpp_render_case_stmt(head(args), tail(args), mode, lvl, env, stbl, multi_ret), acc)))
+            } else if ((hn == "match") && pairp(args)) {
+                bytes_concat(reverse(cons(xar_cpp_render_match_stmt(head(args), tail(args), mode, lvl, env, stbl, multi_ret), acc)))
+            } else if ((hn == "recv-match") && pairp(args)) {
+                bytes_concat(reverse(cons(xar_cpp_render_recv_match_stmt(args, mode, lvl, env, stbl, multi_ret), acc)))
+            } else if (hn == "error") {
+                let pad = xar_cpp_indent(lvl);
+                let vals = xar_cpp_render_expr_list(args, env, stbl, None);
+                let arg_s = al_list_head_or(vals, "\"error\"");
+                bytes_concat(reverse(cons(concat(pad, "throw std::runtime_error(al_str(", arg_s, "));\n"), acc)))
+            } else if ((hn == "setq") && (xar_proper_list_len(args) == 2) && symbolp(head(args))) {
+                let pad = xar_cpp_indent(lvl);
+                let vnm = xar_cpp_env_lookup(head(args).to_string(), env, stbl);
+                let val = xar_indent_cont(xar_cpp_render_expr(head(tail(args)), env, stbl), pad);
+                let asgn = concat(pad, vnm, " = ", val, ";\n");
+                let tail_2 = (if (mode == "void") { "" } else { concat(pad, "return ", vnm, ";\n") });
+                bytes_concat(reverse(cons(concat(asgn, tail_2), acc)))
+            } else if ((hn == "while") && pairp(args)) {
+                let pad = xar_cpp_indent(lvl);
+                let cstr = xar_indent_cont(xar_cpp_render_cond(head(args), env, stbl), pad);
+                let bstr = xar_cpp_render_stmts(tail(args), "void", al_wrap((lvl + 1)), env, stbl, None, None);
+                let loop_s = concat(pad, "while (", cstr, ") {\n", bstr, pad, "}\n");
+                let tail_2 = (if (mode == "void") { "" } else { xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret) });
+                bytes_concat(reverse(cons(concat(loop_s, tail_2), acc)))
+            } else if (hn == "catch-return") {
+                let pad = xar_cpp_indent(lvl);
+                let cbody = (if args.is_none() { vec![None] } else { args });
+                let stbl_any = (if stbl.is_none() { None } else { map_put(stbl, "__cpp_cur_ret_ty", None) });
+                let bstr = xar_cpp_render_stmts(cbody, "ret", al_wrap((lvl + 1)), env, stbl_any, None, None);
+                let call = concat("al_catch_return([&]() -> AlVal {\n", bstr, pad, "})");
+                bytes_concat(reverse(cons(xar_cpp_emit_ret_str(call, mode, lvl, multi_ret), acc)))
+            } else if (hn == "return-val") {
+                let pad = xar_cpp_indent(lvl);
+                let vstr = if args.is_none() {
+                    "nullptr"
+                } else {
+                    xar_indent_cont(xar_cpp_render_expr(head(args), env, stbl), pad)
+                };
+                bytes_concat(reverse(cons(concat(pad, "al_return_val(", vstr, ");\n"), acc)))
+            } else if (hn == "values") {
+                let vals = xar_cpp_render_expr_list(args, env, stbl, None);
+                let n = xar_proper_list_len(vals);
+                let pad = xar_cpp_indent(lvl);
+                if (mode == "void") {
+                    bytes_concat(reverse(cons(concat(pad, "(void)al_values(", xar_indent_cont(string_join(vals, ", "), pad), ");\n"), acc)))
+                } else if (n == 0) {
+                    bytes_concat(reverse(cons(concat(pad, "return nullptr;\n"), acc)))
+                } else if (n == 1) {
+                    bytes_concat(reverse(cons(concat(pad, "return ", xar_indent_cont(head(vals), pad), ";\n"), acc)))
+                } else if al_truthy(multi_ret) {
+                    bytes_concat(
+                        reverse(
+                            cons(
+                                concat(pad, "return std::make_tuple(", xar_indent_cont(string_join(vals, ", "), pad), ");\n"),
+                                acc
+                            )
+                        )
+                    )
+                } else {
+                    bytes_concat(reverse(cons(concat(pad, "return al_values(", xar_indent_cont(string_join(vals, ", "), pad), ");\n"), acc)))
+                }
+            } else {
+                let estr = if (mode == "void") {
+                    xar_cpp_render_expr(cur, env, stbl)
+                } else {
+                    xar_cpp_render_ret_expr(cur, env, stbl)
+                };
+                bytes_concat(reverse(cons(xar_cpp_emit_ret_str(estr, mode, lvl, multi_ret), acc)))
+            }
+        } else {
+            let estr = if (mode == "void") {
+                xar_cpp_render_expr(cur, env, stbl)
+            } else {
+                xar_cpp_render_ret_expr(cur, env, stbl)
+            };
+            bytes_concat(reverse(cons(xar_cpp_emit_ret_str(estr, mode, lvl, multi_ret), acc)))
+        }
+    }
+}
+
+/// Bind function or lambda parameters into C++20 scope, emitting `auto` for untyped params and typed C++20 names when annotated.
+pub fn xar_cpp_bind_params_loop(ps: Val, is_macro: Val, env: Val, stbl: Val, acc_n: Val, acc_t: Val, acc_p: Val, acc_u: Val) -> Val {
+    let kw = xar_env_kw(env);
+    if ps.is_none() {
+        (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
+    } else if (al_truthy(is_macro) &&
+        pairp(ps) &&
+        symbolp(head(ps)) &&
+        (string_downcase(head(ps).to_string()) == "&rest")) {
+        if pairp(tail(ps)) {
+            let (sym_2, has_ty, ty, has_pred, pred) = xar_split_typed_param(head(tail(ps)));
+            let (nm, env2) = xar_cpp_env_alloc_wild(sym_2, env);
+            let tys = (if al_truthy(has_ty) { xar_cpp_render_type(ty, kw, env, stbl) } else { "auto" });
+            let nacc_p = (if al_truthy(has_pred) { cons(pred, acc_p) } else { acc_p });
+            (reverse(cons(nm, acc_n)), reverse(cons(tys, acc_t)), true, reverse(nacc_p), reverse(acc_u), env2)
+        } else {
+            (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
+        }
+    } else if pairp(ps) {
+        let (sym_2, has_ty, ty, has_pred, pred) = xar_split_typed_param(head(ps));
+        let (nm, env2) = xar_cpp_env_alloc_wild(sym_2, env);
+        let tys = (if al_truthy(has_ty) { xar_cpp_render_type(ty, kw, env, stbl) } else { "auto" });
+        let nacc_p = (if al_truthy(has_pred) { cons(pred, acc_p) } else { acc_p });
+        let nacc_u = if (al_truthy(has_ty) && al_truthy(xar_ty_is_unique_p(ty))) {
+            cons(concat(nm, ": ", ty.to_string()), acc_u)
+        } else {
+            acc_u
+        };
+        xar_cpp_bind_params_loop(tail(ps), is_macro, env2, stbl, cons(nm, acc_n), cons(tys, acc_t), nacc_p, nacc_u)
+    } else if symbolp(ps) {
+        let (nm, env2) = xar_cpp_env_alloc_wild(ps, env);
+        (reverse(cons(nm, acc_n)), reverse(cons("auto", acc_t)), is_macro, reverse(acc_p), reverse(acc_u), env2)
+    } else {
+        (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
+    }
+}
+
+/// Bind a parameter list in a fresh local used-set before merging top-level reservations so params shadow globals cleanly.
+pub fn xar_cpp_bind_params(params: Val, is_macro: Val, env0: Val, stbl: Val) -> Val {
+    let top_used = xar_env_used(env0);
+    let param_env0 = xar_env_with_used(env0, HashMap::new());
+    let (pnames, ptypes, has_rest, preqs, uniq_ps, env1_raw) = xar_cpp_bind_params_loop(params, is_macro, param_env0, stbl, None, None, None, None);
+    let env1 = xar_env_with_used(env1_raw, xar_merge_used_loop(map_keys(top_used), xar_env_used(env1_raw)));
+    (pnames, ptypes, has_rest, preqs, uniq_ps, env1)
+}
+
+/// Record rendered C++20 parameter types in `stbl` so `match` knows static `std::variant` and struct scrutinees.
+pub fn xar_cpp_record_param_types(pnames: Val, ptypes: Val, stbl: Val) -> Val {
+    if (pnames.is_none() || ptypes.is_none()) {
+        stbl
+    } else {
+        let nm = head(pnames);
+        let ty = head(ptypes);
+        xar_cpp_record_param_types(tail(pnames), tail(ptypes), if (stringp(ty) && (!(ty == "auto")) && (!(ty == "AlVal")) && (!(nm == "_"))) {
+            map_put(stbl, concat("__cpp_ltype_", nm), ty)
+        } else {
+            stbl
+        })
+    }
+}
+
+/// Format bound parameter names and C++20 types, emitting `const std::vector<AlVal>& nm` for variadic macro `&rest` params and unnamed types for `_`.
+pub fn xar_cpp_fmt_params(pnames: Val, ptypes: Val, has_rest: Val, acc: Val) -> Val {
+    if pnames.is_none() {
+        string_join(reverse(acc), ", ")
+    } else {
+        let nm = head(pnames);
+        let ty = head(ptypes);
+        let is_last = tail(pnames).is_none();
+        let entry = (if (al_truthy(has_rest) && al_truthy(is_last)) { concat("const std::vector<AlVal>&", (if (nm == "_") { "" } else { concat(" ", nm) })) } else { (if (nm == "_") { ty } else { concat(ty, " ", nm) }) });
+        xar_cpp_fmt_params(tail(pnames), tail(ptypes), has_rest, cons(entry, acc))
+    }
+}
+
+/// Emit `al_assert(..., kind);` statements for function `requires` preconditions or `ensures` postconditions.
+pub fn xar_cpp_render_contract_asserts(exprs: Val, kind: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if exprs.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let es = xar_cpp_render_cond(head(exprs), env, stbl);
+        let line = concat("  al_assert(", es, ", \"", kind, "\");\n");
+        xar_cpp_render_contract_asserts(tail(exprs), kind, env, stbl, cons(line, acc))
+    }
+}
+
+/// Emit C++20 `// kind: expr` comments for `decreases` measures or multi-return `ensures` contracts.
+pub fn xar_cpp_render_contract_comments(exprs: Val, kind: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if exprs.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let es = xar_sanitize_comment(xar_cpp_render_expr(head(exprs), env, stbl), None);
+        let line = concat("  // ", kind, ": ", es, "\n");
+        xar_cpp_render_contract_comments(tail(exprs), kind, env, stbl, cons(line, acc))
+    }
+}
+
+/// Render the prototype line for a C++20 function (used for automatic forward declarations of mutually recursive fns).
+pub fn xar_cpp_render_defun_proto(form: Val, kind_tag: Val, env0: Val, stbl: Val) -> Val {
+    let (_fn_sym, fn_raw, tparams0) = xar_split_fn_hdr(head(tail(form)));
+    let (tparams, evars) = xar_partition_tparams(tparams0);
+    let params = head(tail(tail(form)));
+    let rest = tail(tail(tail(form)));
+    let kw = xar_env_kw(env0);
+    let cm = xar_env_curmod(env0);
+    let fn_name = xar_cpp_fn_name_for(fn_raw, cm, kw);
+    let mod_ctx = xar_env_to_mod_ctx(env0);
+    if (!(params.is_none() || pairp(params) || symbolp(params))) {
+        ""
+    } else {
+        let (tvars, tpset) = xar_disambig_tparams(tparams, kw, true);
+        let tdecl = xar_cpp_fmt_tparams_decl(tvars, None);
+        let evset = (if evars.is_none() { None } else { xar_tparam_strs_to_set(evars, HashMap::new()) });
+        let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+        let (has_ret, raw_ret, _hc, _cs, _rq, _en, _dc, body) = xar_split_defun_parts_ev(rest, evset);
+        let (ret_ty_expr, _hrp, _rpred) = if al_truthy(has_ret) {
+    xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
+} else {
+    (None, None, None)
+};
+        let (pnames, ptypes, has_rest, _pr, _up, env1) = xar_cpp_bind_params(params, (kind_tag == "macro"), env0, stbl_tp);
+        let inferred_mv = (if al_truthy(has_ret) { 0 } else { xar_go_body_values_arity(body) });
+        let ret_ann = (if al_truthy(has_ret) { xar_cpp_render_ret_type_tp(ret_ty_expr, kw, env1, stbl_tp, tpset) } else { (if (inferred_mv >= 2) { "auto" } else { "AlVal" }) });
+        let pstr = xar_cpp_fmt_params(pnames, ptypes, has_rest, None);
+        concat(tdecl, "[[nodiscard]] ", ret_ann, " ", fn_name, "(", pstr, ");\n")
+    }
+}
+
+/// Pure scan testing whether symbol `target-raw` appears anywhere inside `expr` (ignoring quoted data).
+pub fn xar_cpp_form_refs_sym_p(target_raw: Val, expr: Val) -> Val {
+    if symbolp(expr) {
+        (expr.to_string() == target_raw)
+    } else if (!pairp(expr)) {
+        None
+    } else if (symbolp(head(expr)) &&
+        (al_eq(head(expr), sym("quote")) || al_eq(head(expr), sym("quasiquote")))) {
+        None
+    } else {
+        al_or(
+            xar_cpp_form_refs_sym_p(target_raw, head(expr)),
+            || xar_cpp_form_refs_sym_p(target_raw, tail(expr))
+        )
+    }
+}
+
+/// Collect forward declarations only for functions in `forms` that are referenced by an earlier code form in the same scope.
+pub fn xar_cpp_collect_fwd_decls_loop(forms: Val, seen_earlier: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        if acc.is_none() {
+            ""
+        } else {
+            concat(bytes_concat(reverse(acc)), "\n")
+        }
+    } else {
+        let f = head(forms);
+        let rem = tail(forms);
+        let skip_seen = (
+            pairp(f) &&
+            (symbolp(head(f)) && (al_eq(head(f), sym("export")) || al_eq(head(f), sym("import"))))
+        );
+        let next_seen = (if al_truthy(skip_seen) { seen_earlier } else { cons(f, seen_earlier) });
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (xar_proper_list_len(f) >= 3) &&
+            (al_eq(head(f), sym("def")) ||
+                al_eq(head(f), sym("defun")) ||
+                al_eq(head(f), sym("def-")) ||
+                al_eq(head(f), sym("defun-local"))) &&
+            al_truthy(xar_fn_hdr_p(head(tail(f))))) {
+            let (_fsym, fraw, _tps) = xar_split_fn_hdr(head(tail(f)));
+            let needs_fwd = xar_cpp_form_refs_sym_p(fraw, seen_earlier);
+            let ktag = if (al_eq(head(f), sym("def-")) || al_eq(head(f), sym("defun-local"))) {
+                "local"
+            } else {
+                "pub"
+            };
+            let proto = (if al_truthy(needs_fwd) { xar_cpp_render_defun_proto(f, ktag, env, stbl) } else { "" });
+            let acc2 = (if (proto.len() > 0) { cons(proto, acc) } else { acc });
+            xar_cpp_collect_fwd_decls_loop(rem, next_seen, env, stbl, acc2)
+        } else {
+            xar_cpp_collect_fwd_decls_loop(rem, next_seen, env, stbl, acc)
+        }
+    }
+}
+
+/// Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`.
+pub fn xar_cpp_render_defun_env(form: Val, kind_tag: Val, env0: Val, stbl: Val) -> Val {
+    let (_fn_sym, fn_raw, tparams0) = xar_split_fn_hdr(head(tail(form)));
+    let (tparams, evars) = xar_partition_tparams(tparams0);
+    let params = head(tail(tail(form)));
+    let rest = tail(tail(tail(form)));
+    let kw = xar_env_kw(env0);
+    let cm = xar_env_curmod(env0);
+    let fn_name = xar_cpp_fn_name_for(fn_raw, cm, kw);
+    let mod_ctx = xar_env_to_mod_ctx(env0);
+    let (tvars, tpset) = xar_disambig_tparams(tparams, kw, true);
+    let tdecl = xar_cpp_fmt_tparams_decl(tvars, None);
+    let evset = (if evars.is_none() { None } else { xar_tparam_strs_to_set(evars, HashMap::new()) });
+    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    if (!(params.is_none() || pairp(params) || symbolp(params))) {
+        concat("inline const auto ", fn_name, " = ", xar_cpp_render_expr(params, env0, stbl), ";\n\n")
+    } else {
+        let (has_ret, raw_ret, has_cap, cap_spec, reqs0, ens0, decs, body) = xar_split_defun_parts_ev(rest, evset);
+        let (ret_ty_expr, has_rpred, rpred) = if al_truthy(has_ret) {
+    xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
+} else {
+    (None, None, None)
+};
+        let (pnames, ptypes, has_rest, param_reqs, uniq_ps, env1) = xar_cpp_bind_params(params, (kind_tag == "macro"), env0, stbl_tp);
+        let stbl_fn = xar_cpp_record_param_types(pnames, ptypes, stbl_tp);
+        let reqs = xar_append_fast(param_reqs, reqs0);
+        let ens = (if al_truthy(has_rpred) { cons(rpred, ens0) } else { ens0 });
+        let inferred_mv = (if al_truthy(has_ret) { 0 } else { xar_go_body_values_arity(body) });
+        let multi_ret = al_or(
+            (if al_truthy(has_ret) { xar_cpp_multi_ret_ty_p(ret_ty_expr) } else { None }),
+            || (inferred_mv >= 2)
+        );
+        let ret_ann = (if al_truthy(has_ret) { xar_cpp_render_ret_type_tp(ret_ty_expr, kw, env1, stbl_fn, tpset) } else { (if (inferred_mv >= 2) { "auto" } else { "AlVal" }) });
+        let ret_mode = if ((ret_ann == "AlVal") || (ret_ann == "auto") || (ret_ann.len() == 0)) {
+            "ret"
+        } else {
+            "ret-typed"
+        };
+        let stbl_body = if ((ret_mode == "ret-typed") && (!al_truthy(multi_ret))) {
+            map_put(stbl_fn, "__cpp_cur_ret_ty", ret_ann)
+        } else {
+            map_put(stbl_fn, "__cpp_cur_ret_ty", None)
+        };
+        let uniq_all = if (al_truthy(has_ret) && al_truthy(xar_ty_is_unique_p(ret_ty_expr))) {
+            xar_append_fast(uniq_ps, vec![concat("-> ", ret_ty_expr.to_string())])
+        } else {
+            uniq_ps
+        };
+        let cap_s = (if al_truthy(has_cap) { xar_fmt_cap_spec(cap_spec) } else { (if (!evars.is_none()) { string_join(evars, " ") } else { None }) });
+        let kind_cmt = (if (kind_tag == "local") { "// local\n" } else { (if (kind_tag == "macro") { "// macro\n" } else { "" }) });
+        let cap_cmt = if cap_s.is_none() {
+            ""
+        } else {
+            concat("/* effects: ", xar_sanitize_comment(cap_s, true), " */\n")
+        };
+        let uniq_cmt = if uniq_all.is_none() {
+            ""
+        } else {
+            concat("// !unique: ", xar_sanitize_comment(string_join(uniq_all, ", "), None), "\n")
+        };
+        let dec_s = xar_cpp_render_contract_comments(decs, "decreases", env1, stbl_fn, None);
+        let req_s = xar_cpp_render_contract_asserts(reqs, "requires", env1, stbl_fn, None);
+        let pstr = xar_cpp_fmt_params(pnames, ptypes, has_rest, None);
+        let bstr = (if ens.is_none() { xar_cpp_render_stmts(body, ret_mode, 1, env1, stbl_body, multi_ret, None) } else { (if al_truthy(multi_ret) { concat(xar_cpp_render_contract_comments(ens, "ensures", env1, stbl_fn, None), xar_cpp_render_stmts(body, ret_mode, 1, env1, stbl_body, multi_ret, None)) } else { {
+            let (res_nm, env_ens) = xar_cpp_env_alloc(sym("result"), env1);
+            let res_bind = if (tail(body).is_none() && (!al_truthy(xar_cpp_compound_form_p(head(body))))) {
+                concat("  const auto ", res_nm, " = ", xar_cpp_render_ret_expr(head(body), env1, stbl_body), ";\n")
+            } else {
+                concat("  const auto ", res_nm, " = [&]() -> ", ret_ann, " {\n", xar_cpp_render_stmts(body, ret_mode, 2, env1, stbl_body, None, None), "  }();\n")
+            };
+            concat(res_bind, xar_cpp_render_contract_asserts(ens, "ensures", env_ens, stbl_fn, None), "  return ", res_nm, ";\n")
+        } }) });
+        concat(kind_cmt, cap_cmt, uniq_cmt, tdecl, "[[nodiscard]] ", ret_ann, " ", fn_name, "(", pstr, ") {\n", dec_s, req_s, bstr, "}\n\n")
+    }
+}
+
+/// Prepare deduplicated C++20 struct field names, constructor param names, and field types, wrapping self-recursive fields in `std::shared_ptr`.
+pub fn xar_cpp_prep_struct_fields(fields: Val, env: Val, stbl: Val, kw: Val, slow: Val, tpset: Val, acc_fn: Val, acc_pn: Val, acc_t: Val, seen_f: Val) -> Val {
+    if fields.is_none() {
+        (reverse(acc_fn), reverse(acc_pn), reverse(acc_t))
+    } else {
+        let (fsym, has_ty, ty) = xar_split_typed_item(head(fields));
+        let fbase = xar_cpp_sanitize_ident(fsym.to_string(), kw);
+        let fnm = (if seen_f.contains_key(fbase) { xar_mangle_fresh(fbase, 2, seen_f, seen_f) } else { fbase });
+        let pnm = fnm;
+        let fty0 = (if al_truthy(has_ty) { xar_cpp_render_type_tp(ty, kw, env, stbl, tpset) } else { "AlVal" });
+        let is_self = if al_truthy(has_ty) {
+            (
+                (!slow.is_none()) &&
+                (
+                    (symbolp(ty) && (string_downcase(ty.to_string()) == slow)) ||
+                    (pairp(ty) && (symbolp(head(ty)) && (string_downcase(head(ty).to_string()) == slow)))
+                )
+            )
+        } else {
+            None
+        };
+        let fty = (if al_truthy(is_self) { concat("std::shared_ptr<", fty0, ">") } else { fty0 });
+        xar_cpp_prep_struct_fields(tail(fields), env, stbl, kw, slow, tpset, cons(fnm, acc_fn), cons(pnm, acc_pn), cons(fty, acc_t), map_put(seen_f, fnm, true))
+    }
+}
+
+/// Format C++20 struct member declarations as 2-space indented `Type field;` lines.
+pub fn xar_cpp_struct_field_lines(fnames: Val, ftypes: Val, acc: Val) -> Val {
+    if fnames.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        xar_cpp_struct_field_lines(tail(fnames), tail(ftypes), cons(concat("  ", head(ftypes), " ", head(fnames), ";\n"), acc))
+    }
+}
+
+/// Format constructor parameter declarations as comma-separated `Type name` pairs for C++20 `make_*` helpers.
+pub fn xar_cpp_ctor_params(pnames: Val, ftypes: Val, acc: Val) -> Val {
+    if pnames.is_none() {
+        string_join(reverse(acc), ", ")
+    } else {
+        xar_cpp_ctor_params(tail(pnames), tail(ftypes), cons(concat(head(ftypes), " ", head(pnames)), acc))
+    }
+}
+
+/// Format brace-initializer arguments as comma-separated `std::move(param)` items for C++20 constructors.
+pub fn xar_cpp_ctor_inits(pnames: Val, acc: Val) -> Val {
+    if pnames.is_none() {
+        string_join(reverse(acc), ", ")
+    } else {
+        xar_cpp_ctor_inits(tail(pnames), cons(concat("std::move(", head(pnames), ")"), acc))
+    }
+}
+
+/// Render `(struct ...)` / `(defstruct ...)` as a C++20 `struct Name { ... };` plus an inline `make_name` constructor unless user-defined.
+pub fn xar_cpp_render_defstruct_env(form: Val, env: Val, stbl: Val) -> Val {
+    let (_ssym, sname_raw, tparams) = xar_split_type_hdr(head(tail(form)));
+    let kw = xar_env_kw(env);
+    let cm = xar_env_curmod(env);
+    let slow = string_downcase(sname_raw);
+    let cname = xar_cpp_decl_pascal(sname_raw, cm, stbl, kw);
+    let (tvars, tpset) = xar_disambig_tparams(tparams, kw, true);
+    let tdecl = xar_cpp_fmt_tparams_decl(tvars, None);
+    let tuse = xar_cpp_fmt_tparams_use(tvars);
+    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    let fields = xar_struct_fields_ctx(form, stbl_tp, (if tpset.is_none() { HashMap::new() } else { tpset }), xar_env_to_mod_ctx(env));
+    let (fnames, pnames, ftypes) = xar_cpp_prep_struct_fields(fields, env, stbl_tp, kw, slow, tpset, None, None, None, HashMap::new());
+    let sdef = if fnames.is_none() {
+        concat(tdecl, "struct ", cname, " {};\n\n")
+    } else {
+        concat(tdecl, "struct ", cname, " {\n", xar_cpp_struct_field_lines(fnames, ftypes, None), "};\n\n")
+    };
+    let make_raw = concat("make-", sname_raw);
+    let user_has_make = (!xar_env_rmap(env).get(make_raw).is_none());
+    let make_fn = xar_cpp_sanitize_ident(make_raw, kw);
+    let ctor = if al_truthy(user_has_make) {
+        ""
+    } else {
+        concat(tdecl, "[[nodiscard]] inline ", cname, tuse, " ", make_fn, "(", xar_cpp_ctor_params(pnames, ftypes, None), ") {\n", "  return ", cname, tuse, "{", xar_cpp_ctor_inits(pnames, None), "};\n", "}\n\n")
+    };
+    concat(sdef, ctor)
+}
+
+/// Test whether any variant field in a `(data ...)` / `(deftype ...)` form directly references `tlow` (self-recursive ADT).
+pub fn xar_cpp_fields_ref_self_p(fields: Val, tlow: Val) -> Val {
+    if (!pairp(fields)) {
+        None
+    } else {
+        let (_fs, has_ty, ty) = xar_split_typed_item(head(fields));
+        if (al_truthy(has_ty) &&
+            ((symbolp(ty) && (string_downcase(ty.to_string()) == tlow)) ||
+                (pairp(ty) && symbolp(head(ty)) && (string_downcase(head(ty).to_string()) == tlow)))) {
+            true
+        } else {
+            xar_cpp_fields_ref_self_p(tail(fields), tlow)
+        }
+    }
+}
+
+/// Test whether any variant of an ADT is self-recursive.
+pub fn xar_cpp_data_is_self_rec_p(variants: Val, tlow: Val) -> Val {
+    if (!pairp(variants)) {
+        None
+    } else {
+        let v = head(variants);
+        if (pairp(v) && al_truthy(xar_cpp_fields_ref_self_p(tail(v), tlow))) {
+            true
+        } else {
+            xar_cpp_data_is_self_rec_p(tail(variants), tlow)
+        }
+    }
+}
+
+/// Collect variant type expressions (`Variant` or `Variant<A>`) for `using Name = std::variant<...>;`.
+pub fn xar_cpp_data_variant_types(variants: Val, tname: Val, tvars: Val, cm: Val, stbl: Val, kw: Val, single_same: Val, acc: Val) -> Val {
+    if variants.is_none() {
+        reverse(acc)
+    } else {
+        let v = head(variants);
+        let vraw = (if pairp(v) { head(v).to_string() } else { v.to_string() });
+        let vname0 = xar_cpp_decl_pascal(vraw, cm, stbl, kw);
+        let vname = if ((!al_truthy(single_same)) && (vname0 == tname)) {
+            concat(vname0, "Variant")
+        } else {
+            vname0
+        };
+        let tuse = xar_cpp_fmt_tparams_use(tvars);
+        xar_cpp_data_variant_types(tail(variants), tname, tvars, cm, stbl, kw, single_same, cons(concat(vname, tuse), acc))
+    }
+}
+
+/// Emit forward `struct Variant;` declarations for self-recursive C++20 `std::variant` ADTs.
+pub fn xar_cpp_render_data_fwd_decls(variants: Val, tname: Val, tvars: Val, cm: Val, stbl: Val, kw: Val, acc: Val) -> Val {
+    if variants.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let v = head(variants);
+        let vraw = (if pairp(v) { head(v).to_string() } else { v.to_string() });
+        let vname0 = xar_cpp_decl_pascal(vraw, cm, stbl, kw);
+        let vname = (if (vname0 == tname) { concat(vname0, "Variant") } else { vname0 });
+        let tdecl = xar_cpp_fmt_tparams_decl(tvars, None);
+        xar_cpp_render_data_fwd_decls(tail(variants), tname, tvars, cm, stbl, kw, cons(concat(tdecl, "struct ", vname, ";\n"), acc))
+    }
+}
+
+/// Render each `(data ...)` / `(deftype ...)` ADT variant as a C++20 `struct` definition.
+pub fn xar_cpp_render_data_variants(variants: Val, env: Val, tname: Val, tlow: Val, tvars: Val, tpset: Val, stbl: Val, kw: Val, single_same: Val, acc: Val) -> Val {
+    if variants.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let v = head(variants);
+        let vraw = (if pairp(v) { head(v).to_string() } else { v.to_string() });
+        let vname0 = xar_cpp_decl_pascal(vraw, xar_env_curmod(env), stbl, kw);
+        let vname = if ((!al_truthy(single_same)) && (vname0 == tname)) {
+            concat(vname0, "Variant")
+        } else {
+            vname0
+        };
+        let fields = (if pairp(v) { tail(v) } else { None });
+        let tdecl = xar_cpp_fmt_tparams_decl(tvars, None);
+        let (fnames, _pnames, ftypes) = xar_cpp_prep_struct_fields(fields, env, stbl, kw, tlow, tpset, None, None, None, HashMap::new());
+        let vdef = if fnames.is_none() {
+            concat(tdecl, "struct ", vname, " {};\n\n")
+        } else {
+            concat(tdecl, "struct ", vname, " {\n", xar_cpp_struct_field_lines(fnames, ftypes, None), "};\n\n")
+        };
+        xar_cpp_render_data_variants(tail(variants), env, tname, tlow, tvars, tpset, stbl, kw, single_same, cons(vdef, acc))
+    }
+}
+
+/// Render an algebraic `(data ...)` / `(deftype ...)` type as variant structs + `using Name = std::variant<...>;`.
+pub fn xar_cpp_render_data_env(form: Val, env: Val, stbl: Val) -> Val {
+    let (_tsym, tname_raw, tparams) = xar_split_type_hdr(head(tail(form)));
+    let kw = xar_env_kw(env);
+    let cm = xar_env_curmod(env);
+    let tlow = string_downcase(tname_raw);
+    let tname = xar_cpp_decl_pascal(tname_raw, cm, stbl, kw);
+    let (tvars, tpset) = xar_disambig_tparams(tparams, kw, true);
+    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    let tdecl = xar_cpp_fmt_tparams_decl(tvars, None);
+    let vs = tail(tail(form));
+    let single_same = if pairp(vs) {
+        if tail(vs).is_none() {
+            {
+                let v0 = head(vs);
+                let vraw = (if pairp(v0) { head(v0).to_string() } else { v0.to_string() });
+                (xar_cpp_decl_pascal(vraw, cm, stbl, kw) == tname)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let is_rec = (if (!al_truthy(single_same)) { xar_cpp_data_is_self_rec_p(vs, tlow) } else { None });
+    let vtypes = xar_cpp_data_variant_types(vs, tname, tvars, cm, stbl, kw, single_same, None);
+    let alias_def = if al_truthy(single_same) {
+        ""
+    } else {
+        concat(tdecl, "using ", tname, " = std::variant<", string_join(vtypes, ", "), ">;\n\n")
+    };
+    let vdefs = xar_cpp_render_data_variants(vs, env, tname, tlow, tvars, tpset, stbl_tp, kw, single_same, None);
+    if al_truthy(is_rec) {
+        concat(xar_cpp_render_data_fwd_decls(vs, tname, tvars, cm, stbl, kw, None), alias_def, vdefs)
+    } else {
+        concat(vdefs, alias_def)
+    }
+}
+
+/// Render a `(type Alias Target)` or generic `(type (Alias tp1 ...) Target)` declaration as a C++20 `using` alias.
+pub fn xar_cpp_render_type_alias_env(form: Val, env: Val, stbl: Val) -> Val {
+    let (_tsym, tname_raw, tparams) = xar_split_type_hdr(head(tail(form)));
+    let kw = xar_env_kw(env);
+    let cname = xar_cpp_decl_pascal(tname_raw, xar_env_curmod(env), stbl, kw);
+    let (tvars, tpset) = xar_disambig_tparams(tparams, kw, true);
+    let tdecl = xar_cpp_fmt_tparams_decl(tvars, None);
+    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    let rhs = xar_cpp_render_type_tp(head(tail(tail(form))), kw, env, stbl_tp, tpset);
+    concat(tdecl, "using ", cname, " = ", rhs, ";\n\n")
+}
+
+/// Render `(import ...)` forms as clean C++20 `// import ...` / `// using ...` comments.
+pub fn xar_cpp_render_import(args: Val, kw: Val) -> Val {
+    if (args.is_none() || (!symbolp(head(args)))) {
+        ""
+    } else {
+        let mraw = head(args).to_string();
+        let ns = xar_cpp_fmt_mod_path(mraw, kw);
+        let (has_al, alias, has_on, onlys) = xar_parse_import_opts(tail(args), None, None, None, None);
+        if (al_truthy(has_on) && al_truthy(xar_proper_list_p(onlys))) {
+            concat("// using ", xar_sanitize_comment(concat(ns, "::{", string_join(xar_export_names(onlys, None), ", "), "}"), None), "\n")
+        } else if al_truthy(has_al) {
+            concat("// namespace ", xar_sanitize_comment(concat(xar_cpp_sanitize_ident(alias.to_string(), kw), " = ", ns), None), "  (import ", xar_sanitize_comment(mraw, None), ")\n")
+        } else {
+            concat("// using namespace ", xar_sanitize_comment(ns, None), "  (import ", xar_sanitize_comment(mraw, None), ")\n")
+        }
+    }
+}
+
+/// Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.
+pub fn xar_cpp_render_module_env(form: Val, env: Val, stbl: Val, annotate: Val, docmap: Val, doc_pfx: Val) -> Val {
+    let mname = head(tail(form)).to_string();
+    let mlow = string_downcase(mname);
+    let kw = xar_env_kw(env);
+    let ns = xar_cpp_fmt_mod_path(mname, kw);
+    let body = tail(tail(form));
+    let menv0 = xar_env_with_mod(xar_env_with_used(xar_cpp_env_empty(stbl), xar_env_used(env)), mlow, HashMap::new(), HashMap::new());
+    let menv = xar_cpp_env_seed_top_defs(body, menv0);
+    let fwds = xar_cpp_collect_fwd_decls_loop(body, None, menv, stbl, None);
+    let bstr = xar_cpp_render_top_loop(body, stbl, annotate, menv, docmap, doc_pfx, 0, None);
+    concat("namespace ", ns, " {\n\n", fwds, bstr, "}  // namespace ", ns, "\n\n")
+}
+
+/// Dispatch a top-level or namespace form to its C++20 renderer, wrapping bare expressions in static init lambdas.
+pub fn xar_cpp_render_top_form(f: Val, env: Val, stbl: Val, annotate: Val, docmap: Val, doc_pfx: Val, idx: Val) -> Val {
+    if (pairp(f) && symbolp(head(f))) {
+        let hn = head(f).to_string();
+        let flen = xar_proper_list_len(f);
+        let kw = xar_env_kw(env);
+        if ((flen >= 3) &&
+            ((((hn == "defun") || (hn == "defun-local") || (hn == "def") || (hn == "def-")) &&
+                    al_truthy(xar_fn_hdr_p(head(tail(f))))) ||
+                ((hn == "defmacro") && symbolp(head(tail(f)))))) {
+            let ktag = (if al_truthy(xar_str_eq2(hn, "defun-local", "def-")) { "local" } else { (if (hn == "defmacro") { "macro" } else { "pub" }) });
+            xar_cpp_render_defun_env(f, ktag, env, stbl)
+        } else if (al_truthy(xar_str_eq2(hn, "defstruct", "struct")) &&
+            (flen >= 2) &&
+            (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+            xar_cpp_render_defstruct_env(f, env, stbl)
+        } else if (al_truthy(xar_str_eq2(hn, "data", "deftype")) &&
+            (flen >= 2) &&
+            (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+            xar_cpp_render_data_env(f, env, stbl)
+        } else if ((hn == "type") &&
+            (flen >= 3) &&
+            (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+            xar_cpp_render_type_alias_env(f, env, stbl)
+        } else if ((hn == "defvar") && (flen >= 2) && symbolp(head(tail(f)))) {
+            let vnm = xar_cpp_sanitize_ident(head(tail(f)).to_string(), kw);
+            let vval = (if (flen >= 3) { xar_cpp_render_expr(head(tail(tail(f))), env, stbl) } else { "nullptr" });
+            concat("inline auto ", vnm, " = ", vval, ";\n\n")
+        } else if (hn == "export") {
+            concat("// export: ", xar_sanitize_comment(string_join(xar_export_names(tail(f), None), ", "), None), "\n\n")
+        } else if (hn == "import") {
+            xar_cpp_render_import(tail(f), kw)
+        } else if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
+            let cpfx = (if (doc_pfx == "t:") { concat("m:", idx.to_string(), ":") } else { "" });
+            xar_cpp_render_module_env(f, env, stbl, annotate, docmap, cpfx)
+        } else {
+            concat("static const auto __xar_init_", idx.to_string(), " = [&]() -> int {\n", xar_cpp_render_stmts(vec![f], "void", 1, env, stbl, None, None), "  return 0;\n}();\n\n")
+        }
+    } else {
+        concat("static const auto __xar_init_", idx.to_string(), " = [&]() -> int {\n", xar_cpp_render_stmts(vec![f], "void", 1, env, stbl, None, None), "  return 0;\n}();\n\n")
+    }
+}
+
+/// Walk top-level or namespace forms in order, applying imports and prepending `///` docblocks and optional `--annotate` lines.
+pub fn xar_cpp_render_top_loop(forms: Val, stbl: Val, annotate: Val, env: Val, docmap: Val, doc_pfx: Val, idx: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let f = head(forms);
+        let is_imp = (pairp(f) && (symbolp(head(f)) && (head(f).to_string() == "import")));
+        let env2 = (if al_truthy(is_imp) { xar_cpp_env_apply_import(env, f, stbl) } else { env });
+        let code = xar_cpp_render_top_form(f, env, stbl, annotate, docmap, doc_pfx, idx);
+        let next_is_imp = (
+            pairp(tail(forms)) &&
+            (
+                pairp(head(tail(forms))) &&
+                (symbolp(head(head(tail(forms)))) && (head(head(tail(forms))).to_string() == "import"))
+            )
+        );
+        let code2 = if (al_truthy(is_imp) && (!al_truthy(next_is_imp)) && (code.len() > 0)) {
+            concat(code, "\n")
+        } else {
+            code
+        };
+        let ann = (if al_truthy(annotate) { xar_annotate_line(f, "cpp") } else { "" });
+        let doc = xar_render_docblock_for(f, docmap, doc_pfx, idx, "cpp");
+        xar_cpp_render_top_loop(tail(forms), stbl, annotate, env2, docmap, doc_pfx, al_wrap((idx + 1)), cons(code2, cons(doc, cons(ann, acc))))
+    }
+}
+
+/// Emit lightweight C++20 definitions only for the `Al*` types and `sexp`/`al_*` helpers referenced in the rendered body.
+pub fn xar_cpp_prelude_code(used: Val) -> Val {
+    concat(if (used.contains_key("AlSym") || used.contains_key("al_sym")) {
+        concat("struct AlSym {\n", "  std::string name;\n", "  bool operator==(const AlSym&) const = default;\n", "};\n", "template <> struct std::hash<AlSym> {\n", "  size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n", "};\n\n")
+    } else {
+        ""
+    }, (if used.contains_key("AlPid") { "using AlPid = int64_t;\n\n" } else { "" }), if used.contains_key("AlVal") {
+        concat("struct AlVal {\n", "  AlVal() = default;\n", "  AlVal(const AlVal&) = default;\n", "  AlVal(AlVal&&) = default;\n", "  AlVal& operator=(const AlVal&) = default;\n", "  AlVal& operator=(AlVal&&) = default;\n", "  template <typename T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, AlVal>, int> = 0>\n", "  AlVal(T&&) {}\n", "  bool is_null() const { return false; }\n", "  explicit operator bool() const { return !is_null(); }\n", "  explicit operator int64_t() const { return 0; }\n", "  explicit operator double() const { return 0.0; }\n", "  explicit operator std::string() const { return {}; }\n", "  template <typename T> const T* try_as() const { return nullptr; }\n", "  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n", "  AlVal operator-() const { return {}; }\n", "  AlVal operator~() const { return {}; }\n", "  bool operator!() const { return is_null(); }\n", "};\n", "inline AlVal operator+(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator-(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator*(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator/(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator%(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator<<(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator>>(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator&(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator|(const AlVal&, const AlVal&) { return {}; }\n", "inline AlVal operator^(const AlVal&, const AlVal&) { return {}; }\n", "inline bool operator==(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator!=(const AlVal&, const AlVal&) { return true; }\n", "inline bool operator<(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator<=(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator>(const AlVal&, const AlVal&) { return false; }\n", "inline bool operator>=(const AlVal&, const AlVal&) { return false; }\n", "template <> struct std::hash<AlVal> {\n", "  size_t operator()(const AlVal&) const noexcept { return 0; }\n", "};\n\n")
+    } else {
+        ""
+    }, if used.contains_key("AlPair") {
+        "struct AlPair {\n  AlVal head;\n  AlVal tail;\n};\n\n"
+    } else {
+        ""
+    }, if used.contains_key("AlMap") {
+        "using AlMap = std::unordered_map<AlVal, AlVal>;\n\n"
+    } else {
+        ""
+    }, if used.contains_key("al_sym") {
+        "inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("sexp") {
+        "template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_list") {
+        "template <typename... Args> inline AlVal al_list(Args&&...) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_is_null") {
+        concat("template <typename T> inline bool al_is_null(const T& x) {\n", "  if constexpr (std::is_same_v<std::decay_t<T>, std::nullptr_t>) return true;\n", "  else if constexpr (std::is_same_v<std::decay_t<T>, bool>) return !x;\n", "  else if constexpr (std::is_same_v<std::decay_t<T>, AlVal>) return x.is_null();\n", "  else if constexpr (requires { x.has_value(); }) return !x.has_value();\n", "  else if constexpr (requires { x.empty(); }) return x.empty();\n", "  else if constexpr (std::is_pointer_v<std::decay_t<T>>) return x == nullptr;\n", "  else return false;\n", "}\n")
+    } else {
+        ""
+    }, if used.contains_key("al_truthy") {
+        "template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_and") {
+        "template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_or") {
+        "template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_eq") {
+        "template <typename A, typename B> inline bool al_eq(const A&, const B&) { return false; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_equal") {
+        "template <typename A, typename B> inline bool al_equal(const A&, const B&) { return false; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_cons") {
+        "inline AlPair al_cons(AlVal h, AlVal t) { return AlPair{std::move(h), std::move(t)}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_head") {
+        "inline AlVal al_head(const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_tail") {
+        "inline AlVal al_tail(const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_list_head_or") {
+        "inline AlVal al_list_head_or(const AlVal&, AlVal d) { return d; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_is_pair") {
+        "inline bool al_is_pair(const AlVal&) { return false; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_is_vec") {
+        "inline bool al_is_vec(const AlVal&) { return false; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_is_sym") {
+        "inline bool al_is_sym(const AlVal&) { return false; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_is_str") {
+        "inline bool al_is_str(const AlVal&) { return false; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_is_int") {
+        "inline bool al_is_int(const AlVal&) { return false; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_is_f64") {
+        "inline bool al_is_f64(const AlVal&) { return false; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_at") {
+        "inline AlVal al_at(const AlVal&, const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_nth") {
+        "inline AlVal al_nth(const AlVal&, const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_vec_ref") {
+        "inline AlVal al_vec_ref(const AlVal&, const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_vec_get_or") {
+        "inline AlVal al_vec_get_or(const AlVal&, const AlVal&, AlVal d) { return d; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_vec_from_list") {
+        "inline std::vector<AlVal> al_vec_from_list(const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_vec_sum") {
+        "inline AlVal al_vec_sum(const AlVal&) { return int64_t{0}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_len") {
+        "inline int64_t al_len(const AlVal&) { return 0; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_sub") {
+        "inline AlVal al_sub(const AlVal&, const AlVal&, const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_int") {
+        "inline int64_t al_int(const AlVal& x) { return static_cast<int64_t>(x); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_f64") {
+        "inline double al_f64(const AlVal& x) { return static_cast<double>(x); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_str") {
+        "inline std::string al_str(const AlVal& x) { return static_cast<std::string>(x); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_cat") {
+        "template <typename... Args> inline std::string al_cat(Args&&...) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_get") {
+        "inline AlVal al_get(const AlVal&, const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_map_get_or") {
+        "inline AlVal al_map_get_or(const AlVal&, const AlVal&, AlVal d) { return d; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_put") {
+        "inline AlMap al_put(const AlVal&, const AlVal&, const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_has") {
+        "inline bool al_has(const AlVal&, const AlVal&) { return false; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_del") {
+        "inline AlMap al_del(const AlVal&, const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_apply") {
+        "inline AlVal al_apply(const AlVal&, const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_assert") {
+        "inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_error") {
+        "inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_big_int") {
+        "inline AlVal al_big_int(const char* s) { return std::string(s); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_nan") {
+        "inline double al_nan() { return std::numeric_limits<double>::quiet_NaN(); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_inf") {
+        "inline double al_inf(double sign) { return sign * std::numeric_limits<double>::infinity(); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_catch_return") {
+        "template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_return_val") {
+        "inline AlVal al_return_val(AlVal v) { throw v; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_future") {
+        "template <typename F> inline AlVal al_future(F&& fn) { return fn(); }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_force") {
+        "inline AlVal al_force(AlVal f) { return f; }\n"
+    } else {
+        ""
+    }, (if used.contains_key("al_recv") { "inline AlVal al_recv() { return nullptr; }\n" } else { "" }), if used.contains_key("al_recv_timeout") {
+        "inline AlVal al_recv_timeout(const AlVal&) { return nullptr; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_quasiquote") {
+        "inline AlVal al_quasiquote(AlVal x) { return x; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_unquote") {
+        "inline AlVal al_unquote(AlVal x) { return x; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_unquote_splice") {
+        "inline AlVal al_unquote_splice(AlVal x) { return x; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_values") {
+        "template <typename... Args> inline AlVal al_values(Args&&...) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_reverse") {
+        "inline AlVal al_reverse(const AlVal& xs) { return xs; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_format_sexp") {
+        "inline std::string al_format_sexp(const AlVal&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_string_join") {
+        "inline std::string al_string_join(const AlVal&, const std::string&) { return {}; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_string_downcase") {
+        "inline std::string al_string_downcase(const std::string& s) { return s; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_string_find") {
+        "inline int64_t al_string_find(const std::string&, const std::string&, const AlVal&) { return -1; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_string_eq_at") {
+        "inline bool al_string_eq_at(const std::string&, const AlVal&, const std::string&) { return false; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_print") {
+        "inline AlVal al_print(const AlVal&) { return nullptr; }\n"
+    } else {
+        ""
+    }, if used.contains_key("al_get_if") {
+        concat("template <typename T, typename U> inline const T* al_get_if(const U& x) {\n", "  if constexpr (std::is_same_v<std::decay_t<U>, T>) return &x;\n", "  else if constexpr (requires { std::get_if<T>(&x); }) return std::get_if<T>(&x);\n", "  else if constexpr (requires { x.template try_as<T>(); }) return x.template try_as<T>();\n", "  else return nullptr;\n", "}\n")
+    } else {
+        ""
+    }, if used.contains_key("al_is") {
+        "template <typename T, typename U> inline bool al_is(const U& x) { return al_get_if<T>(x) != nullptr; }\n"
+    } else {
+        ""
+    })
+}
+
+/// Scan rendered C++20 body text for `al_get_if<` / `al_is<` template invocations in addition to `fn(` calls.
+pub fn xar_cpp_scan_helpers(hs: Val, body: Val, acc: Val) -> Val {
+    if hs.is_none() {
+        reverse(acc)
+    } else {
+        let h = head(hs);
+        xar_cpp_scan_helpers(tail(hs), body, if (al_truthy(xar_str_contains_p(body, concat(h, "("))) ||
+                al_truthy(xar_str_contains_p(body, concat(h, "<")))) {
+            cons(h, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Compute transitive helper/type dependencies and emit the selective C++20 runtime prelude.
+pub fn xar_cpp_render_prelude(body: Val) -> Val {
+    let names = xar_cpp_scan_helpers(xar_cpp_helper_names(), body, None);
+    let u0 = xar_list_to_set(names);
+    let u1 = (if u0.contains_key("al_is") { map_put(u0, "al_get_if", true) } else { u0 });
+    let u2 = if (u1.contains_key("al_and") || u1.contains_key("al_or")) {
+        map_put(u1, "al_truthy", true)
+    } else {
+        u1
+    };
+    let u3 = (if u2.contains_key("al_truthy") { map_put(u2, "al_is_null", true) } else { u2 });
+    let u4 = (if u3.contains_key("al_error") { map_put(u3, "al_str", true) } else { u3 });
+    let u5 = (if al_truthy(xar_str_contains_p(body, "AlSym")) { map_put(u4, "AlSym", true) } else { u4 });
+    let u6 = (if al_truthy(xar_str_contains_p(body, "AlPid")) { map_put(u5, "AlPid", true) } else { u5 });
+    let u7 = if (al_truthy(xar_str_contains_p(body, "AlPair")) || u6.contains_key("al_cons")) {
+        map_put(u6, "AlPair", true)
+    } else {
+        u6
+    };
+    let u8 = if (al_truthy(xar_str_contains_p(body, "AlMap")) ||
+            u7.contains_key("al_put") ||
+            u7.contains_key("al_del")) {
+        map_put(u7, "AlMap", true)
+    } else {
+        u7
+    };
+    let needs_val = al_or(
+        xar_str_contains_p(body, "AlVal"),
+        || (
+            u8.contains_key("AlPair") ||
+            (
+                u8.contains_key("AlMap") ||
+                (
+                    u8.contains_key("sexp") ||
+                    (
+                        u8.contains_key("al_list") ||
+                        (
+                            u8.contains_key("al_is_null") ||
+                            (
+                                u8.contains_key("al_and") ||
+                                (
+                                    u8.contains_key("al_or") ||
+                                    (
+                                        u8.contains_key("al_cons") ||
+                                        (
+                                            u8.contains_key("al_head") ||
+                                            (
+                                                u8.contains_key("al_tail") ||
+                                                (
+                                                    u8.contains_key("al_list_head_or") ||
+                                                    (
+                                                        u8.contains_key("al_is_pair") ||
+                                                        (
+                                                            u8.contains_key("al_is_vec") ||
+                                                            (
+                                                                u8.contains_key("al_is_sym") ||
+                                                                (
+                                                                    u8.contains_key("al_is_str") ||
+                                                                    (
+                                                                        u8.contains_key("al_is_int") ||
+                                                                        (
+                                                                            u8.contains_key("al_is_f64") ||
+                                                                            (
+                                                                                u8.contains_key("al_at") ||
+                                                                                (
+                                                                                    u8.contains_key("al_nth") ||
+                                                                                    (
+                                                                                        u8.contains_key("al_vec_ref") ||
+                                                                                        (
+                                                                                            u8.contains_key("al_vec_get_or") ||
+                                                                                            (
+                                                                                                u8.contains_key("al_vec_from_list") ||
+                                                                                                (
+                                                                                                    u8.contains_key("al_vec_sum") ||
+                                                                                                    (
+                                                                                                        u8.contains_key("al_len") ||
+                                                                                                        (
+                                                                                                            u8.contains_key("al_sub") ||
+                                                                                                            (
+                                                                                                                u8.contains_key("al_int") ||
+                                                                                                                (
+                                                                                                                    u8.contains_key("al_f64") ||
+                                                                                                                    (
+                                                                                                                        u8.contains_key("al_str") ||
+                                                                                                                        (
+                                                                                                                            u8.contains_key("al_get") ||
+                                                                                                                            (
+                                                                                                                                u8.contains_key("al_map_get_or") ||
+                                                                                                                                (
+                                                                                                                                    u8.contains_key("al_put") ||
+                                                                                                                                    (
+                                                                                                                                        u8.contains_key("al_has") ||
+                                                                                                                                        (
+                                                                                                                                            u8.contains_key("al_del") ||
+                                                                                                                                            (
+                                                                                                                                                u8.contains_key("al_apply") ||
+                                                                                                                                                (
+                                                                                                                                                    u8.contains_key("al_error") ||
+                                                                                                                                                    (
+                                                                                                                                                        u8.contains_key("al_big_int") ||
+                                                                                                                                                        (
+                                                                                                                                                            u8.contains_key("al_catch_return") ||
+                                                                                                                                                            (
+                                                                                                                                                                u8.contains_key("al_return_val") ||
+                                                                                                                                                                (
+                                                                                                                                                                    u8.contains_key("al_future") ||
+                                                                                                                                                                    (
+                                                                                                                                                                        u8.contains_key("al_force") ||
+                                                                                                                                                                        (
+                                                                                                                                                                            u8.contains_key("al_recv") ||
+                                                                                                                                                                            (
+                                                                                                                                                                                u8.contains_key("al_recv_timeout") ||
+                                                                                                                                                                                (
+                                                                                                                                                                                    u8.contains_key("al_quasiquote") ||
+                                                                                                                                                                                    (
+                                                                                                                                                                                        u8.contains_key("al_unquote") ||
+                                                                                                                                                                                        (
+                                                                                                                                                                                            u8.contains_key("al_unquote_splice") ||
+                                                                                                                                                                                            (
+                                                                                                                                                                                                u8.contains_key("al_values") ||
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    u8.contains_key("al_reverse") ||
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        u8.contains_key("al_format_sexp") ||
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            u8.contains_key("al_string_join") ||
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                u8.contains_key("al_string_find") ||
+                                                                                                                                                                                                                (u8.contains_key("al_string_eq_at") || u8.contains_key("al_print"))
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
+    let u9 = (if al_truthy(needs_val) { map_put(u8, "AlVal", true) } else { u8 });
+    if (map_keys(u9).len() == 0) {
+        ""
+    } else {
+        concat("// Alien C++20 lightweight runtime declarations\n", xar_cpp_prelude_code(u9), "\n")
+    }
+}
+
+/// Emit minimal standard C++20 `#include` headers (plus `<stdexcept>`/`<limits>`/`<tuple>`/`<type_traits>` when referenced).
+pub fn xar_cpp_render_includes(full_body: Val) -> Val {
+    concat("#include <cstdint>\n", "#include <functional>\n", if al_truthy(xar_str_contains_p(full_body, "std::numeric_limits")) {
+        "#include <limits>\n"
+    } else {
+        ""
+    }, "#include <memory>\n", "#include <optional>\n", if al_truthy(xar_str_contains_p(full_body, "std::runtime_error")) {
+        "#include <stdexcept>\n"
+    } else {
+        ""
+    }, "#include <string>\n", if (al_truthy(xar_str_contains_p(full_body, "std::tuple")) ||
+            al_truthy(xar_str_contains_p(full_body, "std::make_tuple"))) {
+        "#include <tuple>\n"
+    } else {
+        ""
+    }, if (al_truthy(xar_str_contains_p(full_body, "std::is_same_v")) ||
+            al_truthy(xar_str_contains_p(full_body, "std::decay_t"))) {
+        "#include <type_traits>\n"
+    } else {
+        ""
+    }, "#include <unordered_map>\n", "#include <utility>\n", "#include <variant>\n", "#include <vector>\n\n")
+}
+
+/// Emit the C++20 view summary header comment and optional file-level effect summary.
+pub fn xar_cpp_render_banner(stats: Val) -> Val {
+    let df = al_at(stats, 0);
+    let st = al_at(stats, 1);
+    let ef = al_at(stats, 2);
+    let head_2 = concat("// [Alien pure view (cpp) | ", df.to_string(), " fns, ", st.to_string(), " structs | ", ef.to_string(), " effectful]\n");
+    let eff = xar_format_effects(stats);
+    let eff_line = (if eff.is_none() { "" } else { concat("// effects: ", eff, "\n") });
+    concat(head_2, eff_line, "\n")
+}
+
+/// Register `<struct>-<field>` accessor mappings in `stbl` so C++20 renders `(s-f x)` as `x.f`.
+pub fn xar_cpp_prescan_struct_accs(mod_pfx: Val, slow: Val, fields: Val, kw: Val, stbl: Val) -> Val {
+    if (!pairp(fields)) {
+        stbl
+    } else {
+        let (fsym, _ht, _ty) = xar_split_typed_item(head(fields));
+        let fraw = fsym.to_string();
+        let flow = string_downcase(fraw);
+        let akey = if mod_pfx.is_none() {
+            concat(slow, "-", flow)
+        } else {
+            concat(mod_pfx, "/", slow, "-", flow)
+        };
+        let cfld = xar_cpp_sanitize_ident(fraw, kw);
+        xar_cpp_prescan_struct_accs(mod_pfx, slow, tail(fields), kw, map_put(stbl, concat("__cpp_acc_", akey), cfld))
+    }
+}
+
+/// Record C++20 generic/single/renamed ADT variant metadata, owner types, and variant field accessors in `stbl`.
+pub fn xar_cpp_prescan_data_variants(vs: Val, mod_pfx: Val, tlow: Val, tname: Val, is_multi: Val, tarity: Val, menv: Val, kw: Val, stbl: Val) -> Val {
+    if (!pairp(vs)) {
+        stbl
+    } else {
+        let v = head(vs);
+        let vraw = (if pairp(v) { head(v).to_string() } else { v.to_string() });
+        let vlow = string_downcase(vraw);
+        let vkey = (if mod_pfx.is_none() { vlow } else { concat(mod_pfx, "/", vlow) });
+        let vname = xar_cpp_lookup_pascal(vraw, menv, stbl, kw);
+        let vshort = xar_cpp_pascal_ident(vraw, kw);
+        let same = ((tlow == vlow) || (tname == vname));
+        let s0 = map_put(stbl, concat("__cpp_vowner___adt_", vkey), tname);
+        let s1 = (if (al_truthy(same) && (!al_truthy(is_multi))) { map_put(s0, concat("__cpp_single___adt_", vkey), true) } else { (if (al_truthy(same) && al_truthy(is_multi)) { {
+            let ren = if mod_pfx.is_none() {
+                concat(vshort, "Variant")
+            } else {
+                concat(xar_cpp_fmt_mod_path(mod_pfx, kw), "::", vshort, "Variant")
+            };
+            map_put(s0, concat("__cpp_vrename___adt_", vkey), ren)
+        } } else { s0 }) });
+        let s2 = if (tarity > 0) {
+            map_put(map_put(s1, concat("__cpp_vgeneric___adt_", vkey), tname), concat("__cpp_vtarity___adt_", vkey), tarity)
+        } else {
+            s1
+        };
+        let s3 = (if pairp(v) { xar_cpp_prescan_struct_accs(mod_pfx, vlow, tail(v), kw, s2) } else { s2 });
+        let pkey = (if mod_pfx.is_none() { concat(vlow, "-p") } else { concat(mod_pfx, "/", vlow, "-p") });
+        let s4 = (if (tarity == 0) { map_put(s3, concat("__cpp_pred_", pkey), vname) } else { s3 });
+        xar_cpp_prescan_data_variants(tail(vs), mod_pfx, tlow, tname, is_multi, tarity, menv, kw, s4)
+    }
+}
+
+/// Prescan C++20 structs, ADTs (including `deftype`), field accessors, predicates, and function param types into `stbl`.
+pub fn xar_cpp_prescan_extras(forms: Val, mod_pfx: Val, kw: Val, stbl: Val, cases: Val) -> Val {
+    if forms.is_none() {
+        stbl
+    } else {
+        let f = head(forms);
+        let rem = tail(forms);
+        if (!(pairp(f) && symbolp(head(f)))) {
+            xar_cpp_prescan_extras(rem, mod_pfx, kw, stbl, cases)
+        } else {
+            let hn = head(f).to_string();
+            let flen = xar_proper_list_len(f);
+            if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
+                let mpfx = string_downcase(head(tail(f)).to_string());
+                let s1 = xar_cpp_prescan_extras(tail(tail(f)), mpfx, kw, stbl, cases);
+                xar_cpp_prescan_extras(rem, mod_pfx, kw, s1, cases)
+            } else if (al_truthy(xar_str_eq2(hn, "struct", "defstruct")) &&
+                (flen >= 2) &&
+                (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+                let (_ssym, sraw, tps) = xar_split_type_hdr(head(tail(f)));
+                let slow = string_downcase(sraw);
+                let menv = xar_env_with_mod(xar_cpp_env_empty(stbl), None, HashMap::new(), HashMap::new());
+                let sname = if mod_pfx.is_none() {
+                    xar_cpp_decl_pascal(sraw, None, stbl, kw)
+                } else {
+                    concat(xar_cpp_fmt_mod_path(mod_pfx, kw), "::", xar_cpp_decl_pascal(sraw, mod_pfx, stbl, kw))
+                };
+                let fields = xar_struct_fields_ctx(f, stbl, HashMap::new(), xar_env_to_mod_ctx(menv));
+                let s1 = xar_cpp_prescan_struct_accs(mod_pfx, slow, fields, kw, stbl);
+                let pkey = (if mod_pfx.is_none() { concat(slow, "-p") } else { concat(mod_pfx, "/", slow, "-p") });
+                let s2 = (if tps.is_none() { map_put(s1, concat("__cpp_pred_", pkey), sname) } else { s1 });
+                xar_cpp_prescan_extras(rem, mod_pfx, kw, s2, cases)
+            } else if (al_truthy(xar_str_eq2(hn, "data", "deftype")) &&
+                (flen >= 3) &&
+                (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+                let (_tsym, traw, tps) = xar_split_type_hdr(head(tail(f)));
+                let vs = tail(tail(f));
+                let tlow = string_downcase(traw);
+                let stbl0 = if (hn == "deftype") {
+                    xar_prescan_data_variants(tlow, vs, stbl, cases, mod_pfx)
+                } else {
+                    stbl
+                };
+                let menv = xar_env_with_mod(xar_cpp_env_empty(stbl0), None, HashMap::new(), HashMap::new());
+                let tname = if mod_pfx.is_none() {
+                    xar_cpp_decl_pascal(traw, None, stbl0, kw)
+                } else {
+                    concat(xar_cpp_fmt_mod_path(mod_pfx, kw), "::", xar_cpp_decl_pascal(traw, mod_pfx, stbl0, kw))
+                };
+                let is_multi = (pairp(vs) && pairp(tail(vs)));
+                let tarity = xar_proper_list_len(tps);
+                let s1 = xar_cpp_prescan_data_variants(vs, mod_pfx, tlow, tname, is_multi, tarity, menv, kw, stbl0);
+                xar_cpp_prescan_extras(rem, mod_pfx, kw, s1, cases)
+            } else if ((flen >= 3) &&
+                ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
+                al_truthy(xar_fn_hdr_p(head(tail(f))))) {
+                let (_fsym, fraw, _tps) = xar_split_fn_hdr(head(tail(f)));
+                let params = head(tail(tail(f)));
+                let ptys = (if pairp(params) { xar_go_extract_param_tys(params, None) } else { None });
+                let flow = string_downcase(fraw);
+                let fkey = (if mod_pfx.is_none() { flow } else { concat(mod_pfx, "/", flow) });
+                let s1 = (if ptys.is_none() { stbl } else { map_put(stbl, concat("__cpp_fn_ptys_", fkey), ptys) });
+                xar_cpp_prescan_extras(rem, mod_pfx, kw, s1, cases)
+            } else {
+                xar_cpp_prescan_extras(rem, mod_pfx, kw, stbl, cases)
+            }
+        }
+    }
+}
+
+/// Full C++20 rendering pipeline combining prescan, injective mangling, forward decls, selective prelude, includes, and UTF-8 hygiene.
+pub fn xar_render_cpp_program_full(forms: Val, annotate: Val, cases: Val, docs: Val) -> Val {
+    let r = {
+        let stats = xar_prescan_with_cases(forms, cases);
+        let kw = xar_cpp_build_mangle(forms);
+        let stbl0 = xar_fix_pascal_collisions(map_put(al_at(stats, 7), "__kw_cpp", kw));
+        let stbl = xar_cpp_prescan_extras(forms, None, kw, stbl0, cases);
+        let banner = xar_cpp_render_banner(stats);
+        let env0 = xar_cpp_env_seed_top_defs(forms, xar_cpp_env_empty(stbl));
+        let fwds = xar_cpp_collect_fwd_decls_loop(forms, None, env0, stbl, None);
+        let body0 = xar_cpp_render_top_loop(forms, stbl, annotate, env0, docs, "t:", 0, None);
+        let body = concat(fwds, body0);
+        let prelude = xar_cpp_render_prelude(body);
+        let full = concat(prelude, body);
+        let incs = xar_cpp_render_includes(full);
+        let out = xar_cpp_fix_utf8((if (body.len() == 0) { concat(banner, incs) } else { concat(banner, incs, full) }));
+        vec![out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
+    };
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
+}
+
+/// Render parsed Alien forms to C++20 without raw-source docblocks.
+pub fn xar_render_cpp_program(forms: Val, annotate: Val, cases: Val) -> Val {
+    xar_render_cpp_program_full(forms, annotate, cases, HashMap::new())
+}
+
+/// Render an Alien file to C++20 using raw source text to preserve declaration casing and `///` docblocks.
+pub fn xar_render_cpp_program_src(src: Val, forms: Val, annotate: Val) -> Val {
+    xar_render_cpp_program_full(forms, annotate, xar_scan_decl_cases(src), xar_scan_docblocks(src))
+}
+
 /// Print a `[PASS]` or `[FAIL]` self-test status line with optional detail text and return the boolean
 /// outcome.
 // !caps: !io
@@ -21761,44 +26078,49 @@ pub fn xar_okstr(ok: Val, err: Val) -> Val {
     }
 }
 
-/// Run dependency preflight for optional `python3`/`node` tools, print availability, and cache resolved paths in `td` for parallel workers.
+/// Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++` tools, print availability, and cache resolved paths in `td` for parallel workers.
 // !caps: (!io !fs !exec)
 pub fn xar_preflight_td(td: Val) -> Val {
-    print("--- dependency preflight (python3/node/gofmt/erlc are optional; checks needing them [SKIP] when missing) ---");
+    print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++ are optional; checks needing them [SKIP] when missing) ---");
     {
         let py = xar_which("python3");
         let nd = xar_which("node");
         let gf = xar_which("gofmt");
         let el = xar_which("erlc");
         let rs = xar_which("rustc");
+        let gp = xar_which("g++");
         xar_write_tool_cache(td, "python3", py);
         xar_write_tool_cache(td, "node", nd);
         xar_write_tool_cache(td, "gofmt", gf);
         xar_write_tool_cache(td, "erlc", el);
         xar_write_tool_cache(td, "rustc", rs);
+        xar_write_tool_cache(td, "g++", gp);
         print(concat("  python3: ", (if (py == "") { "MISSING" } else { py })));
         print(concat("  node: ", (if (nd == "") { "MISSING" } else { nd })));
         print(concat("  gofmt: ", (if (gf == "") { "MISSING" } else { gf })));
         print(concat("  erlc: ", (if (el == "") { "MISSING" } else { el })));
         print(concat("  rustc: ", (if (rs == "") { "MISSING" } else { rs })));
+        print(concat("  g++: ", (if (gp == "") { "MISSING" } else { gp })));
     }
     print("--- end preflight ---")
 }
 
-/// Print the startup dependency preflight banner reporting whether optional `python3` and `node` tools
+/// Print the startup dependency preflight banner reporting whether optional host validator tools
 /// were found.
 // !caps: (!io !fs-ro !exec)
 pub fn xar_preflight() -> Val {
-    print("--- dependency preflight (python3/node/gofmt/erlc are optional; checks needing them [SKIP] when missing) ---");
+    print("--- dependency preflight (python3/node/gofmt/erlc/g++ are optional; checks needing them [SKIP] when missing) ---");
     {
         let py = xar_which("python3");
         let nd = xar_which("node");
         let gf = xar_which("gofmt");
         let el = xar_which("erlc");
+        let gp = xar_which("g++");
         print(concat("  python3: ", (if (py == "") { "MISSING" } else { py })));
         print(concat("  node: ", (if (nd == "") { "MISSING" } else { nd })));
         print(concat("  gofmt: ", (if (gf == "") { "MISSING" } else { gf })));
         print(concat("  erlc: ", (if (el == "") { "MISSING" } else { el })));
+        print(concat("  g++: ", (if (gp == "") { "MISSING" } else { gp })));
     }
     print("--- end preflight ---")
 }
@@ -21890,6 +26212,19 @@ pub fn xar_validate_erl(path: Val, td: Val) -> Val {
     } else {
         let res = sys_exec(vec![erlc, "-o", td, path], "");
         ((head(res) == 0), concat(nth(1, res), nth(2, res)))
+    }
+}
+
+/// Validate rendered C++20 output via `g++ -std=c++20 -fsyntax-only`, reporting an explicit `[SKIP]` when `g++` is absent.
+// !caps: (!io !fs !exec)
+pub fn xar_validate_cpp(path: Val) -> Val {
+    let gpp = xar_which_cached("g++", path);
+    if (gpp == "") {
+        xar_skip("g++", "c++20 syntax check", path);
+        (true, "SKIPPED")
+    } else {
+        let res = sys_exec(vec![gpp, "-std=c++20", "-fsyntax-only", path], "");
+        ((head(res) == 0), nth(2, res))
     }
 }
 
@@ -26211,7 +30546,80 @@ pub fn xar_st_w8_bug_render(td: Val) -> Val {
     }
 }
 
-/// Dispatch one numbered self-test case (1..37) in an isolated temp directory for `--st-case` worker subprocesses.
+/// Write one rendered C++20 test program to a temporary `.cpp` file, syntax-check via `g++ -std=c++20 -fsyntax-only`, and unlink it.
+// !caps: (!io !fs !exec)
+pub fn xar_st_cpp_check_one(td: Val, stem: Val, src_cpp: Val) -> Val {
+    let cp = xar_path_join(td, concat(stem, ".cpp"));
+    write_file(cp, src_cpp);
+    let (ok, err) = xar_validate_cpp(cp);
+    xar_safe_unlink(cp);
+    (ok, err)
+}
+
+/// Self-test verifying the C++20 renderer across `cpp`/`c++`/`cxx` aliases, namespaces, structs, `std::variant` ADTs,
+/// `std::optional`, `std::get_if` matching, infix/bitwise ops, `sexp(...)` GPU AST literals, docblocks, and `g++ -std=c++20`.
+// !caps: (!io !fs !exec)
+pub fn xar_st_cpp(td: Val) -> Val {
+    let norm_ok = (
+        (xar_norm_lang("cpp") == "cpp") &&
+        (
+            (xar_norm_lang("c++") == "cpp") &&
+            ((xar_norm_lang("cxx") == "cpp") && (xar_norm_lang("C++") == "cpp"))
+        )
+    );
+    let rich_src = concat(";;; ============================================================================\n", ";;; Section 1: Banner comment should NOT attach as docblock\n", ";;; ============================================================================\n", "(def no-banner-doc ((x i64)) -> i64 x)\n\n", ";; Detached comment before blank line.\n\n", "(def detached-doc ((x i64)) -> i64 x)\n\n", ";; Core GPU and ADT module.\n", "(module adt.core\n", "  ;; Generic option sum type.\n", "  (data (Option a) (None) (Some (val a)))\n", "  ;; Recursive integer list.\n", "  (data IntList (Nil) (Cons (head i64) (tail IntList)))\n", "  ;; Shape ADT via deftype.\n", "  (deftype Shape (Circle (r f64)) (Rect (w f64) (h f64)))\n", "  ;; Boxed value struct.\n", "  (struct (Box a) (val a))\n", "  ;; Self-recursive node struct.\n", "  (defstruct Node (id i64) (next Node))\n", "  ;; Unwraps positive option values.\n", "  ;; Falls back when None or non-positive.\n", "  (def unwrap-pos ((opt (Option i64)) (fb i64 (>= fb 0))) -> (i64 (>= result 0))\n", "    (decreases fb)\n", "    (match opt\n", "      (None fb)\n", "      ((Some v) :when (> v 0) v)\n", "      ((Some _) fb)))\n", "  ;; Optional lookup returning (? i64).\n", "  (def safe-div ((a i64) (b i64)) -> (? i64)\n", "    (if (= b 0) nil (/ a b)))\n", "  ;; Bitwise and arithmetic helper.\n", "  (def bit-mix ((a i64) (b i64)) -> i64\n", "    (let* ((lo (fxand a 255))\n", "           (hi (fxshl (fxor b 1) 4))\n", "           (sh (fxshr hi 2))\n", "           (xr (fxxor lo sh)))\n", "      (+ (mod xr 97) (- a b))))\n", "  ;; Computes grid dimensions as typed vector.\n", "  (def launch-grid ((n i64) (bs i64)) -> (list i64)\n", "    (list (/ (+ n (- bs 1)) bs) 1 1))\n", "  ;; Pure macro inside module.\n", "  (defmacro when-ok (c &rest body)\n", "    `(if ,c (progn ,@body) nil)))\n\n", "(import adt.core :as adt)\n\n", ";; Mutual recursion forward-declaration test.\n", "(def is-even ((n i64)) -> bool (if (= n 0) t (is-odd (- n 1))))\n", "(def is-odd ((n i64)) -> bool (if (= n 0) nil (is-even (- n 1))))\n\n", ";; Keyword mangling + effects + lambda + quoted GPU kernel AST.\n", "(def foo-bar ((class i64) (template i64) (operator i64) (and i64)) -> i64 !io\n", "  (let ((f (lambda (x) (+ x 1))))\n", "    (progn\n", "      (print (str (funcall f class)))\n", "      (+ class template operator and))))\n", "(def foo_bar (x) x)\n", "(def gpu-kernel-ast () -> any\n", "  '(def-kernel axpy\n", "     ((alpha f32) (x (slice f32 global)) (out (slice f32 global mut)) (n i32))\n", "     (:block (32 1 1))\n", "     (let ((idx i64 (tid-x)))\n", "       (if (< idx (cast i64 n))\n", "         (put! out idx (* alpha (at x idx)))))))\n", ";; Global entrypoint renamed safely away from C++ int ::main.\n", "(def main () -> i64\n", "  (let* (((opt (adt/Option i64)) (adt/Some (adt/box-val (adt/make-box 42))))\n", "         ((v i64) (adt/unwrap-pos opt 0))\n", "         (d (adt/safe-div v 2))\n", "         (raw \"a\\nb\\t\\\"", bytes_byte(255), bytes_byte(128), "ok\")\n", "         (ast (gpu-kernel-ast)))\n", "    (if (and (is-even 4) (!= v 0) (not (null d)) (not (null raw)) (not (null ast)))\n", "      (+ v (adt/bit-mix 10 3))\n", "      0)))\n");
+    let pres1 = xar_parse_lisp(xar_st_synthetic_src());
+    let pres2 = xar_parse_lisp(rich_src);
+    if (head(pres1).is_none() || head(pres2).is_none()) {
+        xar_st_report("cpp-renderer", None, "failed to parse cpp self-test sources")
+    } else {
+        let (cpp_syn, _d1, _s1, _e1, _l1) = xar_render_program(tail(pres1), "cpp", true);
+        let (cpp_rich, _d2, _s2, _e2, _l2) = xar_render_program_src(rich_src, tail(pres2), "cpp", None);
+        let (cpp_rich_ann, _d3, _s3, _e3, _l3) = xar_render_program_src(rich_src, tail(pres2), "cpp", true);
+        let (ok1, err1) = xar_st_cpp_check_one(td, "cpp_syn", cpp_syn);
+        let (ok2, err2) = xar_st_cpp_check_one(td, "cpp_rich", cpp_rich);
+        let (ok3, err3) = xar_st_cpp_check_one(td, "cpp_rich_ann", cpp_rich_ann);
+        let syn_chk = xar_has_all(cpp_syn, "// [Alien pure view (cpp)", "#include <cstdint>", "#include <variant>", "#include <optional>", "// Alien: ", "struct Pt {", "make_pt(", "switch (al_int(", "al_sym(");
+        let rich_chk = if al_truthy(xar_has_all(cpp_rich, "namespace adt::core {", "}  // namespace adt::core", "template <typename A>\nstruct None {};", "template <typename A>\nstruct Some {", "using Option = std::variant<None<A>, Some<A>>;", "using IntList = std::variant<Nil, Cons>;", "std::shared_ptr<IntList> tail;", "using Shape = std::variant<Circle, Rect>;", "std::shared_ptr<Node> next;", "std::optional<int64_t> safe_div(", "return std::nullopt;", "std::vector<int64_t> launch_grid(", "std::get_if<None<int64_t>>(&", "std::get_if<Some<int64_t>>(&", "/* effects: !io */", "[[nodiscard]] bool is_odd(int64_t n);", "class_", "template_", "operator_", "and_", "foo_bar(", "foo_bar_2(", "sexp(", "al_sym(\"def-kernel\")", "[&](auto x)", "int64_t main_()", "\\377\\200", "const auto ", "const int64_t ")) {
+            (
+                (!(al_truthy(xar_str_contains_p(cpp_rich, "/// Section 1:")))) &&
+                (!(al_truthy(xar_str_contains_p(cpp_rich, "/// Detached comment"))))
+            )
+        } else {
+            None
+        };
+        let doc_chk = xar_has_all(cpp_rich, "/// Core GPU and ADT module.\nnamespace adt::core {", "/// Generic option sum type.\ntemplate <typename A>\nstruct None", "/// Boxed value struct.\ntemplate <typename A>\nstruct Box", "/// Unwraps positive option values.\n/// Falls back when None or non-positive.\n[[nodiscard]] int64_t unwrap_pos(");
+        let ann_chk = xar_str_contains_p(cpp_rich_ann, "// Alien: ");
+        let all_ok = if al_truthy(norm_ok) {
+            if al_truthy(ok1) {
+                if al_truthy(ok2) {
+                    if al_truthy(ok3) {
+                        if al_truthy(syn_chk) {
+                            (if al_truthy(rich_chk) { (if al_truthy(doc_chk) { ann_chk } else { None }) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xar_st_report("cpp-renderer", all_ok, if al_truthy(all_ok) {
+            concat("g++ -std=c++20=", (if al_truthy(ok1) { "t" } else { "nil" }), "/", (if al_truthy(ok2) { "t" } else { "nil" }), "/", (if al_truthy(ok3) { "t" } else { "nil" }), ", cpp/c++/cxx norm, namespace/variant/optional/get_if/sexp/docblocks ok")
+        } else {
+            concat("norm=", (if al_truthy(norm_ok) { "t" } else { "nil" }), " ok1=", (if al_truthy(ok1) { "t" } else { "nil" }), " ok2=", (if al_truthy(ok2) { "t" } else { "nil" }), " ok3=", (if al_truthy(ok3) { "t" } else { "nil" }), " syn=", (if al_truthy(syn_chk) { "t" } else { "nil" }), " rich=", (if al_truthy(rich_chk) { "t" } else { "nil" }), " doc=", (if al_truthy(doc_chk) { "t" } else { "nil" }), " ann=", (if al_truthy(ann_chk) { "t" } else { "nil" }), " e1=", err1, " e2=", err2, " e3=", err3)
+        })
+    }
+}
+
+/// Dispatch one numbered self-test case (1..38) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
     match idx {
@@ -26325,6 +30733,9 @@ pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
         }
         37 => {
             xar_st_w8_bug_render(td)
+        }
+        38 => {
+            xar_st_cpp(td)
         }
         _ => {
             None
@@ -26472,9 +30883,10 @@ pub fn xar_run_self_test() -> Val {
         let self_exe = (if (stringp(argv0) && (string_find(argv0, "/", 0) >= 0)) { argv0 } else { "/proc/self/exe" });
         let order = vec![
             15,
+            38,
+            37,
             35,
             36,
-            37,
             32,
             33,
             34,
@@ -26512,7 +30924,7 @@ pub fn xar_run_self_test() -> Val {
         let pids = xar_st_spawn_workers(self_(), self_exe, td, 6, None);
         let (rem, pend, active) = xar_st_dispatch_init(pids, order, 0, HashMap::new());
         let rmap = xar_st_pool_loop(rem, pend, 6, HashMap::new(), active);
-        let (all_ok, nskip) = xar_st_collect(1, 37, td, rmap, true, 0);
+        let (all_ok, nskip) = xar_st_collect(1, 38, td, rmap, true, 0);
         let ms = xar_format_ms((sys_time_ns() - t0));
         print(concat("SUMMARY: ", (if al_truthy(all_ok) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
         xar_rm_temp_dir(td);
@@ -26528,21 +30940,21 @@ pub fn xar_run_self_test() -> Val {
 /// Print CLI usage and flag documentation for `alien-render --help` and return exit code 0.
 // !caps: !io
 pub fn xar_print_help() -> Val {
-    print("Alien -> Python / JS / TS / Rust / Go / Erlang / Compact Alien Pure Code-Review Renderer");
+    print("Alien -> Python / JS / TS / Rust / Go / Erlang / C++20 / Compact Alien Pure Code-Review Renderer");
     print("");
     print("Usage: alien-render [options] [<in.aln>]");
     print("  --file <in.aln>     Input Alien source file (or pass positional <in.aln>)");
-    print("  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|compact|alien (default: py)");
+    print("  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|compact|alien (default: py)");
     print("  --out <out-file>     Output file path (default: stdout)");
     print("  --annotate           Emit # Alien: / // Alien: / % Alien: / ; Alien: comments above top-level defs");
     print("  --stats              Emit RENDER stats line (stderr if stdout, stdout if --out)");
-    print("  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang & compact self-test suite");
+    print("  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++ & compact self-test suite");
     print("  --help, -h           Show this help message");
     0
 }
 
 /// Normalize CLI `--lang` target aliases (`python`->`py`, `javascript`->`js`, `typescript`->`ts`,
-/// `rs`->`rust`, `alien`->`compact`).
+/// `rs`->`rust`, `c++`/`cxx`->`cpp`, `alien`->`compact`).
 pub fn xar_norm_lang(raw: Val) -> Val {
     let low = string_downcase(raw);
     if al_truthy(xar_str_eq2(low, "py", "python")) {
@@ -26557,6 +30969,8 @@ pub fn xar_norm_lang(raw: Val) -> Val {
         "go"
     } else if al_truthy(xar_str_eq2(low, "erl", "erlang")) {
         "erl"
+    } else if ((low == "cpp") || (low == "c++") || (low == "cxx")) {
+        "cpp"
     } else if al_truthy(xar_str_eq2(low, "compact", "alien")) {
         "compact"
     } else {
@@ -26720,8 +31134,8 @@ pub fn xa_cli_main() -> Val {
             xar_err(concat("invalid --st-case index: ", sidx))
         } else {
             let idx = (sidx as i64);
-            if ((idx < 1) || (idx > 37)) {
-                xar_err(concat("invalid --st-case index (expected 1..37): ", sidx))
+            if ((idx < 1) || (idx > 38)) {
+                xar_err(concat("invalid --st-case index (expected 1..38): ", sidx))
             } else if al_truthy(xar_st_run_one(idx, nth(2, args))) {
                 0
             } else {

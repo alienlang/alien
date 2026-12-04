@@ -261,11 +261,15 @@
   (def max-i64 ((xs (list any)))
     (if (null xs) nil (max-i64-loop (cdr xs) (car xs))))
 
+  ;; Avoids coercing and rebuilding a sample list whose values are already floats.
+  (def- all-f64-p ((xs (list any))) -> bool
+    (or (null xs) (and (f64p (car xs)) (all-f64-p (cdr xs)))))
+
   ;; Compute the f64 median of a list of numbers (accepts f64 or integers, propagating NaN), or nil when empty.
   (def median-f64 ((xs (list any)))
     (if (null xs)
       nil
-      (let ((s (sort-f64 (to-f64-list xs nil))))
+      (let ((s (sort-f64 (if (all-f64-p xs) xs (to-f64-list xs nil)))))
         (median-f64-sorted s s))))
 
   ;; Tail-recursive accumulator computing the minimum f64 in xs, propagating NaN if encountered.
