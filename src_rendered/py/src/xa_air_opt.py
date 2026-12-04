@@ -1969,14 +1969,23 @@ def xa_air_opt_h_facts_insts(insts, i, n, fm, chk_m, cond_m, carcdr_m, cint_m, s
             nfacts = (facts0 if (pf is None) else xa_air_opt_facts_add(facts0, pf))
             er = xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm)
             nattrs = head(er)
-            ref_pair_v = tail(er)
+            post_fact = tail(er)
             fchg = (al_bool((not al_equal(nfacts, facts0))) or al_bool((not al_equal(nattrs, attrs))))
             nins = (xa_air_mk_inst(dsts, op, args, nfacts, src, nattrs) if al_truthy(fchg) else ins0)
             fm1 = (xa_air_opt_fmap_add_list(fm, d0, nfacts) if stringp(d0) else fm)
             fm1p = (
-                xa_air_opt_h_add_carcdr_parents(ref_pair_v, carcdr_m, xa_air_opt_fmap_add(fm1, ref_pair_v, ["kind", "pair"]), 0)
-                if stringp(ref_pair_v)
-                else fm1
+                fm1
+                if (post_fact is None)
+                else (
+                    lambda v:
+                        (
+                            lambda k:
+                                (
+                                    lambda f:
+                                        (xa_air_opt_h_add_carcdr_parents(v, carcdr_m, f, 0) if al_equal(k, "pair") else f)
+                                )(xa_air_opt_fmap_add(fm1, v, ["kind", k]))
+                        )(tail(post_fact))
+                )(head(post_fact))
             )
             nfm = (
                 xa_air_opt_fmap_add_list(fm1p, d0, xa_air_opt_fmap_get(fm1p, xa_air_v_op_arg1(head(args))))
@@ -2081,7 +2090,8 @@ def xa_air_opt_h_fix2_op_p(opstr):
             return None
 
 # Attaches flow-sensitive operand-kind attributes (`k0`/`k1`/`k2`/`non-nil`) from `fm` onto H-level
-# consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . refined-pair-var)`.
+# consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . (var . kind))`,
+# with the optional kind fact valid only after the instruction completes normally.
 def xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm):
     if ((args is None) or (al_len(opstr) < 3)):
         return cons(attrs, None)
@@ -2117,17 +2127,17 @@ def xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm):
             return cons(attrs, None)
         elif al_num_eq(c2, 99):
             if (al_equal(opstr, "h.car") or al_equal(opstr, "h.cdr")):
-                a0 = nth(0, args)
+                a0 = head(args)
                 f0 = xa_air_opt_h_op_facts(a0, fm)
+                v = (xa_air_v_op_arg1(a0) if al_eq(xa_air_v_op_tag(a0), sym("var")) else None)
                 if al_truthy(xa_air_opt_h_facts_satisfy_p(f0, "pair")):
                     return cons(xa_air_opt_attrs_set(attrs, "k0", "pair"), None)
                 elif al_truthy(xa_air_opt_h_facts_non_nil_p(f0)):
-                    return cons(
-                        xa_air_opt_attrs_set(attrs, "non-nil", True),
-                        (xa_air_v_op_arg1(a0) if al_eq(xa_air_v_op_tag(a0), sym("var")) else None)
-                    )
+                    return cons(xa_air_opt_attrs_set(attrs, "non-nil", True), (None if (v is None) else cons(v, "pair")))
+                elif al_truthy(xa_air_opt_h_facts_satisfy_p(f0, "list")):
+                    return cons(xa_air_opt_attrs_set(attrs, "k0", "list"), None)
                 else:
-                    return cons(attrs, None)
+                    return cons(attrs, (None if (v is None) else cons(v, "list")))
             else:
                 return cons(attrs, None)
         elif al_num_eq(c2, 118):

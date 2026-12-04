@@ -1564,16 +1564,18 @@
                 (nfacts (if (null pf) facts0 (xa-air-opt-facts-add facts0 pf)))
                 (er (xa-air-opt-h-enrich-consumer opstr args attrs fm))
                 (nattrs (car er))
-                (ref-pair-v (cdr er))
+                (post-fact (cdr er))
                 (fchg (or (not (equal nfacts facts0)) (not (equal nattrs attrs))))
                 (nins (if fchg
                         (xa-air-mk-inst dsts op args nfacts src nattrs)
                         ins0))
                 (fm1 (if (stringp d0) (xa-air-opt-fmap-add-list fm d0 nfacts) fm))
-                (fm1p (if (stringp ref-pair-v)
-                        (xa-air-opt-h-add-carcdr-parents ref-pair-v carcdr-m
-                          (xa-air-opt-fmap-add fm1 ref-pair-v (list "kind" "pair")) 0)
-                        fm1))
+                (fm1p (if (null post-fact)
+                        fm1
+                        (let* ((v (car post-fact))
+                               (k (cdr post-fact))
+                               (f (xa-air-opt-fmap-add fm1 v (list "kind" k))))
+                          (if (equal k "pair") (xa-air-opt-h-add-carcdr-parents v carcdr-m f 0) f))))
                 (nfm (if (and (equal opstr "h.refine") (stringp d0)
                               (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
                        (xa-air-opt-fmap-add-list fm1p d0
@@ -1628,7 +1630,8 @@
         (t nil)))))
 
 ;; Attaches flow-sensitive operand-kind attributes (`k0`/`k1`/`k2`/`non-nil`) from `fm` onto H-level
-;; consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . refined-pair-var)`.
+;; consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . (var . kind))`,
+;; with the optional kind fact valid only after the instruction completes normally.
 (def xa-air-opt-h-enrich-consumer (opstr args attrs fm)
   (if (or (null args) (fx< (len opstr) 3))
     (cons attrs nil)
@@ -1659,15 +1662,18 @@
         ((not (fx= c0 104)) (cons attrs nil))
         ((fx= c2 99)
          (if (or (equal opstr "h.car") (equal opstr "h.cdr"))
-           (let* ((a0 (nth 0 args))
-                  (f0 (xa-air-opt-h-op-facts a0 fm)))
+           (let* ((a0 (car args))
+                  (f0 (xa-air-opt-h-op-facts a0 fm))
+                  (v (if (eq (xa-air-v-op-tag a0) 'var) (xa-air-v-op-arg1 a0) nil)))
              (cond
                ((xa-air-opt-h-facts-satisfy-p f0 "pair")
                 (cons (xa-air-opt-attrs-set attrs "k0" "pair") nil))
                ((xa-air-opt-h-facts-non-nil-p f0)
-                (cons (xa-air-opt-attrs-set attrs "non-nil" t)
-                      (if (eq (xa-air-v-op-tag a0) 'var) (xa-air-v-op-arg1 a0) nil)))
-               (t (cons attrs nil))))
+                (cons (xa-air-opt-attrs-set attrs "non-nil" t) (if (null v) nil (cons v "pair"))))
+               ((xa-air-opt-h-facts-satisfy-p f0 "list")
+                (cons (xa-air-opt-attrs-set attrs "k0" "list") nil))
+               ;; An accessor cannot complete on an input other than a pair or nil.
+               (t (cons attrs (if (null v) nil (cons v "list"))))))
            (cons attrs nil)))
         ((fx= c2 118)
          (cond
