@@ -69,8 +69,73 @@ static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, siz
     return true;
 }
 
-static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h,
-                         char *errbuf, size_t errsz) {
+static void *rt_host_alloc(RtState *st, size_t nbytes, bool zero_init, size_t *out_alloc) {
+    size_t req = nbytes > 0 ? nbytes : 1;
+#if !defined(__SANITIZE_ADDRESS__)
+    size_t rounded = (req + 63u) & ~(size_t)63u;
+    if (rounded < 64u) rounded = 64u;
+    int best = -1;
+    size_t best_sz = SIZE_MAX;
+    for (int i = 0; i < st->host_pool_len; ++i) {
+        size_t sz = st->host_pool[i].alloc_bytes;
+        if (sz >= rounded && sz <= rounded * 2u && sz < best_sz) {
+            best = i;
+            best_sz = sz;
+            if (sz == rounded) break;
+        }
+    }
+    if (best >= 0) {
+        void *ptr = st->host_pool[best].ptr;
+        size_t sz = st->host_pool[best].alloc_bytes;
+        st->host_pool[best] = st->host_pool[--st->host_pool_len];
+        if (st->host_pool_bytes >= sz) st->host_pool_bytes -= sz;
+        else st->host_pool_bytes = 0;
+        if (zero_init && nbytes > 0) memset(ptr, 0, nbytes);
+        *out_alloc = sz;
+        return ptr;
+    }
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, 64, rounded) != 0) return NULL;
+    if (zero_init && nbytes > 0) memset(ptr, 0, nbytes);
+    *out_alloc = rounded;
+    return ptr;
+#else
+    (void)st;
+    void *ptr = zero_init ? calloc(req, 1) : malloc(req);
+    *out_alloc = req;
+    return ptr;
+#endif
+}
+
+static void rt_host_free(RtState *st, void *ptr, size_t alloc_bytes) {
+    if (!ptr) return;
+#if !defined(__SANITIZE_ADDRESS__)
+    if (alloc_bytes <= (4ULL * 1024ULL * 1024ULL) &&
+        st->host_pool_len < RT_HOST_POOL_MAX &&
+        st->host_pool_bytes + alloc_bytes <= RT_HOST_POOL_MAX_BYTES) {
+        st->host_pool[st->host_pool_len].alloc_bytes = alloc_bytes;
+        st->host_pool[st->host_pool_len].ptr = ptr;
+        st->host_pool_len++;
+        st->host_pool_bytes += alloc_bytes;
+        return;
+    }
+#else
+    (void)st;
+    (void)alloc_bytes;
+#endif
+    free(ptr);
+}
+
+static void rt_host_pool_drain(RtState *st) {
+    for (int i = 0; i < st->host_pool_len; ++i) {
+        free(st->host_pool[i].ptr);
+    }
+    st->host_pool_len = 0;
+    st->host_pool_bytes = 0;
+}
+
+static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_init,
+                            uint64_t *out_h, char *errbuf, size_t errsz) {
     size_t es = rt_dtype_size(dt);
     if (es == 0 || numel < 0) {
         snprintf(errbuf, errsz, "invalid dtype or negative numel");
@@ -102,7 +167,7 @@ static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h
             return -1;
         }
     } else {
-        host_ptr = calloc(alloc_bytes, 1);
+        host_ptr = rt_host_alloc(st, nbytes, zero_init, &alloc_bytes);
         if (!host_ptr) {
             snprintf(errbuf, errsz, "host allocation failed");
             return -1;
@@ -129,6 +194,11 @@ static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h
     return slot;
 }
 
+static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h,
+                         char *errbuf, size_t errsz) {
+    return rt_alloc_slot_ex(st, dt, numel, true, out_h, errbuf, errsz);
+}
+
 static void rt_free_slot_idx(RtState *st, int slot) {
     if (slot <= 0 || slot >= RT_MAX_SLOTS) return;
     RtSlot *s = &st->slots[slot];
@@ -136,7 +206,7 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes;
     else st->active_bytes = 0;
     if (s->host_ptr) {
-        free(s->host_ptr);
+        rt_host_free(st, s->host_ptr, s->alloc_bytes);
         s->host_ptr = NULL;
     }
     if (s->is_cuda && s->dev_ptr != 0) {
@@ -354,6 +424,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_pool_destroy(&st->pool);
     rt_kernels_cleanup(st);
     rt_cuda_shutdown(st);
+    rt_host_pool_drain(st);
     if (st->dir_fd >= 0) {
         unlinkat(st->dir_fd, "rt.sock", 0);
         unlinkat(st->dir_fd, ".lock", 0);
@@ -1033,30 +1104,17 @@ static bool is_compute_verb(const char *v) {
 #define MAX_BATCH_OPS 8192
 #define MAX_BATCH_HANDLES 1024
 
-static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob_id) {
-    RtBlob *b = rt_blob_find(st, blob_id);
-    if (!b) {
-        send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown batch blob_id");
-        return;
-    }
-    uint8_t *raw = NULL;
-    size_t raw_len = 0;
-    bool ok = rt_read_file_all(st->dir_fd, b->name, &raw, &raw_len);
-    rt_blob_unlink(st, b);
-    if (!ok) {
-        send_err(fd, req_id, 0, "ERR_IO", "failed to read batch blob");
-        return;
-    }
-
+static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
+                                 char *raw, size_t raw_len, bool free_raw) {
     if (memchr(raw, '\0', raw_len) || memchr(raw, '\r', raw_len)) {
-        free(raw);
+        if (free_raw) free(raw);
         send_err(fd, req_id, 0, "ERR_PARSE", "NUL and CR are not allowed in batch blobs");
         return;
     }
 
     static char *lines[MAX_BATCH_OPS + 8];
     int nlines = 0;
-    char *p = (char *)raw;
+    char *p = raw;
     while (*p && nlines < MAX_BATCH_OPS + 8) {
         char *nl = strchr(p, '\n');
         if (nl) *nl = '\0';
@@ -1065,7 +1123,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
         p = nl + 1;
     }
     if (nlines < 3) {
-        free(raw);
+        if (free_raw) free(raw);
         send_err(fd, req_id, 0, "ERR_PARSE", "batch blob too short");
         return;
     }
@@ -1076,20 +1134,20 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     uint64_t nd = 0;
     if (nt < 2 || strcmp(toks[0], "DONATE") != 0 || !rt_parse_u64(toks[1], &nd) ||
         nd > MAX_BATCH_HANDLES || nt != (int)nd + 2) {
-        free(raw);
+        if (free_raw) free(raw);
         send_err(fd, req_id, 0, "ERR_PARSE", "malformed DONATE line");
         return;
     }
     static uint64_t donate_h[MAX_BATCH_HANDLES];
     for (uint64_t i = 0; i < nd; ++i) {
         if (!rt_parse_u64(toks[2 + i], &donate_h[i]) || !rt_lookup_handle(st, donate_h[i])) {
-            free(raw);
+            if (free_raw) free(raw);
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid donate handle");
             return;
         }
         for (uint64_t j = 0; j < i; ++j) {
             if (donate_h[j] == donate_h[i]) {
-                free(raw);
+                if (free_raw) free(raw);
                 send_err(fd, req_id, 0, "ERR_INVALID_ARG", "duplicate donate handle");
                 return;
             }
@@ -1101,20 +1159,20 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     uint64_t no = 0;
     if (nt < 2 || strcmp(toks[0], "OUTPUTS") != 0 || !rt_parse_u64(toks[1], &no) ||
         no > MAX_BATCH_HANDLES || nt != (int)no + 2) {
-        free(raw);
+        if (free_raw) free(raw);
         send_err(fd, req_id, 0, "ERR_PARSE", "malformed OUTPUTS line");
         return;
     }
     static uint64_t out_regs[MAX_BATCH_HANDLES];
     for (uint64_t i = 0; i < no; ++i) {
         if (!rt_parse_u64(toks[2 + i], &out_regs[i])) {
-            free(raw);
+            if (free_raw) free(raw);
             send_err(fd, req_id, 0, "ERR_PARSE", "bad output reg index");
             return;
         }
         for (uint64_t j = 0; j < i; ++j) {
             if (out_regs[j] == out_regs[i]) {
-                free(raw);
+                if (free_raw) free(raw);
                 send_err(fd, req_id, 0, "ERR_INVALID_ARG", "duplicate output reg index");
                 return;
             }
@@ -1126,7 +1184,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     uint64_t k = 0;
     if (nt != 2 || strcmp(toks[0], "NOPS") != 0 || !rt_parse_u64(toks[1], &k) ||
         k > MAX_BATCH_OPS || (uint64_t)(nlines - 3) != k) {
-        free(raw);
+        if (free_raw) free(raw);
         send_err(fd, req_id, 0, "ERR_PARSE", "malformed NOPS line or op count mismatch");
         return;
     }
@@ -1137,7 +1195,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     for (uint64_t i = 0; i < k; ++i) last_use[i] = (int)i;
     for (uint64_t i = 0; i < no; ++i) {
         if (out_regs[i] >= k) {
-            free(raw);
+            if (free_raw) free(raw);
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "output reg out of range");
             return;
         }
@@ -1150,13 +1208,13 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     for (uint64_t i = 0; i < k; ++i) {
         op_ntoks[i] = split_ws(lines[3 + i], op_toks[i], 64);
         if (op_ntoks[i] < 1) {
-            free(raw);
+            if (free_raw) free(raw);
             send_err(fd, req_id, (int)i, "ERR_PARSE", "empty op line");
             return;
         }
         const char *v = op_toks[i][0];
         if (!is_compute_verb(v) && strcmp(v, "KERNEL_LAUNCH") != 0 && strcmp(v, "FAIL_TEST") != 0) {
-            free(raw);
+            if (free_raw) free(raw);
             send_err(fd, req_id, (int)i, "ERR_PARSE", "unknown batch op verb");
             return;
         }
@@ -1176,14 +1234,14 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
             if (strncmp(ref, "h:", 2) == 0) {
                 uint64_t h = 0;
                 if (!rt_parse_u64(ref + 2, &h) || !rt_lookup_handle(st, h)) {
-                    free(raw);
+                    if (free_raw) free(raw);
                     send_err(fd, req_id, (int)i, "ERR_STALE_HANDLE", "invalid handle in batch op");
                     return;
                 }
             } else if (strncmp(ref, "r:", 2) == 0) {
                 uint64_t r = 0;
                 if (!rt_parse_u64(ref + 2, &r) || r >= i) {
-                    free(raw);
+                    if (free_raw) free(raw);
                     send_err(fd, req_id, (int)i, "ERR_INVALID_ARG", "invalid reg ref in batch op");
                     return;
                 }
@@ -1386,7 +1444,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
         if (w > 0 && pos + (size_t)w < sizeof(out_buf)) pos += (size_t)w;
     }
 
-    free(raw);
+    if (free_raw) free(raw);
     send_ok(fd, req_id, out_buf);
     return;
 
@@ -1397,7 +1455,7 @@ batch_failed:
     for (uint64_t j = 0; j < k; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }
-    free(raw);
+    if (free_raw) free(raw);
     if (mutated_external || st->poisoned) {
         st->poisoned = true;
         send_err(fd, req_id, failed_at, "ERR_SESSION_POISONED",
@@ -1407,28 +1465,92 @@ batch_failed:
     }
 }
 
+static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob_id) {
+    RtBlob *b = rt_blob_find(st, blob_id);
+    if (!b) {
+        send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown batch blob_id");
+        return;
+    }
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    bool ok = rt_read_file_all(st->dir_fd, b->name, &raw, &raw_len);
+    rt_blob_unlink(st, b);
+    if (!ok) {
+        send_err(fd, req_id, 0, "ERR_IO", "failed to read batch blob");
+        return;
+    }
+    handle_batch_run_buf(st, fd, req_id, (char *)raw, raw_len, true);
+}
+
+static inline int rt_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool rt_parse_header3(char *line, char **t0, char **t1, char **t2, char **rest) {
+    char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return false;
+    *t0 = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (!*p) return false;
+    *p++ = '\0';
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return false;
+    *t1 = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (!*p) return false;
+    *p++ = '\0';
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return false;
+    *t2 = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (*p) {
+        *p++ = '\0';
+        while (*p == ' ' || *p == '\t') p++;
+    }
+    *rest = p;
+    return true;
+}
+
 /* -------------------------------------------------------------------------
  * V1 ASCII-Line Protocol Dispatcher
  * ------------------------------------------------------------------------- */
 
 static bool handle_line(RtState *st, int fd, char *line) {
-    char *toks[256];
-    int ntoks = split_ws(line, toks, 256);
-    if (ntoks < 3 || strcmp(toks[0], "V1") != 0) {
+    char *t0 = NULL, *t1 = NULL, *t2 = NULL, *rest = NULL;
+    if (!rt_parse_header3(line, &t0, &t1, &t2, &rest) || strcmp(t0, "V1") != 0) {
         send_err(fd, 0, 0, "ERR_PARSE", "expected V1 <req_id> <VERB>");
         return true;
     }
     uint64_t req_id = 0;
-    if (!rt_parse_u64(toks[1], &req_id)) {
+    if (!rt_parse_u64(t1, &req_id)) {
         send_err(fd, 0, 0, "ERR_PARSE", "invalid req_id");
         return true;
     }
-    const char *verb = toks[2];
+    const char *verb = t2;
 
     if (st->poisoned && strcmp(verb, "SHUTDOWN") != 0) {
         send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session is poisoned");
         return true;
     }
+
+    if (strcmp(verb, "BATCH_INLINE") == 0) {
+        size_t rlen = strlen(rest);
+        for (size_t i = 0; i < rlen; ++i) {
+            if (rest[i] == ';') rest[i] = '\n';
+        }
+        handle_batch_run_buf(st, fd, req_id, rest, rlen, false);
+        return true;
+    }
+
+    char *toks[256];
+    toks[0] = t0;
+    toks[1] = t1;
+    toks[2] = t2;
+    int ntoks = 3 + split_ws(rest, toks + 3, 253);
 
     if (strcmp(verb, "PING") == 0) {
         send_ok(fd, req_id, "PONG");
@@ -1558,6 +1680,140 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         char payload[PATH_MAX + 64];
         snprintf(payload, sizeof(payload), "%" PRIu64 " %s", b->id, b->path);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "UPLOAD_INLINE") == 0) {
+        RtDtype dt;
+        int64_t numel = 0;
+        if ((ntoks != 5 && ntoks != 6) ||
+            !rt_parse_dtype(toks[3], &dt) || !rt_parse_i64(toks[4], &numel) || numel < 0) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "UPLOAD_INLINE expects dtype numel [hex]");
+            return true;
+        }
+        size_t expected = 0;
+        if (__builtin_mul_overflow((size_t)numel, rt_dtype_size(dt), &expected) || expected > 4096u) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "UPLOAD_INLINE size invalid or > 4096");
+            return true;
+        }
+        const char *hex = (ntoks == 6) ? toks[5] : "";
+        if (strlen(hex) != expected * 2u) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "UPLOAD_INLINE hex length mismatch");
+            return true;
+        }
+        uint8_t tmp[4096];
+        for (size_t i = 0; i < expected; ++i) {
+            int hi = rt_hex_nibble(hex[i * 2u]);
+            int lo = rt_hex_nibble(hex[i * 2u + 1u]);
+            if (hi < 0 || lo < 0) {
+                send_err(fd, req_id, 0, "ERR_PARSE", "UPLOAD_INLINE invalid hex byte");
+                return true;
+            }
+            tmp[i] = (uint8_t)((hi << 4) | lo);
+        }
+        uint64_t h = 0;
+        char errbuf[256];
+        int slot = rt_alloc_slot_ex(st, dt, numel, false, &h, errbuf, sizeof(errbuf));
+        if (slot < 0) {
+            send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", errbuf);
+            return true;
+        }
+        RtSlot *s = &st->slots[slot];
+        if (expected > 0) {
+            if (s->is_cuda) {
+                CUresult r = st->cu.cuMemcpyHtoD_v2(s->dev_ptr, tmp, expected);
+                if (r != CUDA_SUCCESS) {
+                    rt_free_slot_idx(st, slot);
+                    send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA",
+                             "cuMemcpyHtoD_v2 failed");
+                    return true;
+                }
+            } else {
+                memcpy(s->host_ptr, tmp, expected);
+            }
+        }
+        char payload[64];
+        snprintf(payload, sizeof(payload), "%" PRIu64, h);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "DOWNLOAD_INLINE") == 0) {
+        uint64_t h = 0;
+        if (ntoks != 4 || !rt_parse_u64(toks[3], &h)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DOWNLOAD_INLINE expects handle");
+            return true;
+        }
+        RtSlot *s = rt_lookup_handle(st, h);
+        if (!s) {
+            send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale handle");
+            return true;
+        }
+        if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
+            send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize before download failed");
+            return true;
+        }
+        if (s->nbytes <= 512u) {
+            static const char HEX[] = "0123456789abcdef";
+            uint8_t tmp[512];
+            const uint8_t *src = (const uint8_t *)s->host_ptr;
+            if (s->nbytes > 0 && s->is_cuda) {
+                if (st->cu.cuMemcpyDtoH_v2(tmp, s->dev_ptr, s->nbytes) != CUDA_SUCCESS) {
+                    send_err(fd, req_id, 0, "ERR_CUDA", "cuMemcpyDtoH_v2 failed");
+                    return true;
+                }
+                src = tmp;
+            }
+            char payload[512 * 2 + 48];
+            int pfx = snprintf(payload, sizeof(payload), "INLINE %zu", s->nbytes);
+            if (s->nbytes > 0 && pfx > 0) {
+                payload[pfx++] = ' ';
+                for (size_t i = 0; i < s->nbytes; ++i) {
+                    payload[pfx++] = HEX[src[i] >> 4];
+                    payload[pfx++] = HEX[src[i] & 0xFu];
+                }
+                payload[pfx] = '\0';
+            }
+            send_ok(fd, req_id, payload);
+            return true;
+        }
+        char errbuf[256];
+        RtBlob *b = rt_blob_alloc(st, s->nbytes, errbuf, sizeof(errbuf));
+        if (!b) {
+            send_err(fd, req_id, 0, "ERR_IO", errbuf);
+            return true;
+        }
+        int bfd = openat(st->dir_fd, b->name, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+        if (bfd < 0) {
+            rt_blob_unlink(st, b);
+            send_err(fd, req_id, 0, "ERR_IO", "failed to open download blob");
+            return true;
+        }
+        bool wok = true;
+        if (s->nbytes > 0) {
+            if (s->is_cuda) {
+                uint8_t *tmp = (uint8_t *)malloc(s->nbytes);
+                if (!tmp) {
+                    wok = false;
+                } else {
+                    if (st->cu.cuMemcpyDtoH_v2(tmp, s->dev_ptr, s->nbytes) != CUDA_SUCCESS) {
+                        wok = false;
+                    } else {
+                        wok = rt_write_file_all(bfd, tmp, s->nbytes);
+                    }
+                    free(tmp);
+                }
+            } else {
+                wok = rt_write_file_all(bfd, s->host_ptr, s->nbytes);
+            }
+        }
+        close(bfd);
+        if (!wok) {
+            rt_blob_unlink(st, b);
+            send_err(fd, req_id, 0, s->is_cuda ? "ERR_CUDA" : "ERR_IO", "download write failed");
+            return true;
+        }
+        char payload[PATH_MAX + 96];
+        snprintf(payload, sizeof(payload), "BLOB %" PRIu64 " %s %zu", b->id, b->path, s->nbytes);
         send_ok(fd, req_id, payload);
         return true;
     }
