@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 272 fns, 6 structs | 46 effectful]
+// [Alien pure view (go) | 285 fns, 6 structs | 46 effectful]
 // effects: spawn=2
 package acr_tls
 
@@ -254,21 +254,212 @@ func dnsEqual(a string, b string) bool {
 	)
 }
 
-// Check whether a byte string contains a colon, identifying an IPv6 literal conservatively.
+// Parse one canonical IPv4 decimal octet (0..255, no leading zeros) at s[off..end).
 // local
-func hostnameIpLiteral(s string) bool {
-	return alOr(
-		(bytesFindByte(s, 0, 58) >= 0),
-		func() any {
-			return func() any {
-				dot := bytesFindByte(s, 0, 46)
-				return ((dot >= 0) && (alAt(s, 0) >= 48) && (alAt(s, 0) <= 57))
-			}()
-		},
-	)
+func parseIpv4Octet(s string, off int64, end int64, val int64, digits int64) *struct{ Head int64; Tail int64 } {
+	if (off >= end) {
+		if (digits > 0) {
+			return alCons(val, off)
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		c := alAt(s, off)
+		if (c == 46) {
+			if (digits > 0) {
+				return alCons(val, off)
+			} else {
+				panic("non-exhaustive")
+			}
+		} else if ((c >= 48) && (c <= 57)) {
+			if ((digits >= 3) || ((digits > 0) && (val == 0))) {
+				return nil
+			} else {
+				next := alWrap((alWrap((val * 10)) + alWrap((c - 48))))
+				if (next > 255) {
+					return nil
+				} else {
+					return parseIpv4Octet(s, alWrap((off + 1)), end, next, alWrap((digits + 1)))
+				}
+			}
+		} else {
+			return nil
+		}
+	}
 }
 
-// Match one RFC 6125 DNS identity, allowing only a complete leftmost-label wildcard.
+// Parse dotted-quad IPv4 literal into its 4-byte binary representation, or nil if not IPv4.
+// local
+func parseIpv4Bytes(s string) *string {
+	n := alLen(s)
+	o1 := parseIpv4Octet(s, 0, n, 0, 0)
+	if ((o1 == nil) || (alTail(o1) >= n) || (!(alAt(s, alTail(o1)) == 46))) {
+		return nil
+	} else {
+		o2 := parseIpv4Octet(s, alWrap((alTail(o1) + 1)), n, 0, 0)
+		if ((o2 == nil) || (alTail(o2) >= n) || (!(alAt(s, alTail(o2)) == 46))) {
+			return nil
+		} else {
+			o3 := parseIpv4Octet(s, alWrap((alTail(o2) + 1)), n, 0, 0)
+			if ((o3 == nil) || (alTail(o3) >= n) || (!(alAt(s, alTail(o3)) == 46))) {
+				return nil
+			} else {
+				o4 := parseIpv4Octet(s, alWrap((alTail(o3) + 1)), n, 0, 0)
+				if ((o4 == nil) || (!(alTail(o4) == n))) {
+					return nil
+				} else {
+					return alCat(bytesByte(alHead(o1)), bytesByte(alHead(o2)), bytesByte(alHead(o3)), bytesByte(alHead(o4)))
+				}
+			}
+		}
+	}
+}
+
+// Decode one ASCII hexadecimal digit to 0..15, or -1 on invalid input.
+// local
+func ipv6HexNibble(c int64) int64 {
+	if ((c >= 48) && (c <= 57)) {
+		return alWrap((c - 48))
+	} else if ((c >= 65) && (c <= 70)) {
+		return alWrap((c - 55))
+	} else if ((c >= 97) && (c <= 102)) {
+		return alWrap((c - 87))
+	} else {
+		return -1
+	}
+}
+
+// Format one nibble 0..15 as a lowercase ASCII hex byte.
+// local
+func ipv6NibbleChar(n int64) string {
+	return bytesByte(func() any { if (n < 10) { return alWrap((48 + n)) }; return alWrap((87 + n)) }())
+}
+
+// Format a 16-byte binary IPv6 address as eight colon-separated 4-hex-digit groups.
+// local
+func formatIpv6Hex(raw string, i int64, acc []string) string {
+	if (i >= 16) {
+		return bytesConcat(reverse(acc))
+	} else {
+		hi := alAt(raw, i)
+		lo := alAt(raw, alWrap((i + 1)))
+		grp := alCat(ipv6NibbleChar(alShr(hi, 4)), ipv6NibbleChar((hi & 15)), ipv6NibbleChar(alShr(lo, 4)), ipv6NibbleChar((lo & 15)))
+		acc2 := func() any { if (i == 0) { return alCons(grp, acc) }; return alCons(grp, alCons(":", acc)) }()
+		return formatIpv6Hex(raw, alWrap((i + 2)), acc2)
+	}
+}
+
+// Parse one 1..4 hex-digit IPv6 group at s[off..end), returning (cons val next-off) or nil.
+// local
+func parseIpv6Group(s string, off int64, end int64, val int64, digits int64) *struct{ Head int64; Tail int64 } {
+	if (off >= end) {
+		if (digits > 0) {
+			return alCons(val, off)
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		c := alAt(s, off)
+		if (c == 58) {
+			if (digits > 0) {
+				return alCons(val, off)
+			} else {
+				panic("non-exhaustive")
+			}
+		} else {
+			d := ipv6HexNibble(c)
+			if ((d < 0) || (digits >= 4)) {
+				return nil
+			} else {
+				return parseIpv6Group(s, alWrap((off + 1)), end, (alWrap(alShl(val, 4)) | d), alWrap((digits + 1)))
+			}
+		}
+	}
+}
+
+// Parse colon-separated 16-bit IPv6 groups in non-empty slice s[off..end), returning nil on syntax error.
+// local
+func parseIpv6Groups(s string, off int64, end int64, acc []int64) *[]int64 {
+	g := parseIpv6Group(s, off, end, 0, 0)
+	if (g == nil) {
+		return nil
+	} else {
+		next := alTail(g)
+		acc2 := alCons(alHead(g), acc)
+		if (next == end) {
+			return reverse(acc2)
+		} else if ((alAt(s, next) == 58) && (alWrap((next + 1)) < end)) {
+			return parseIpv6Groups(s, alWrap((next + 1)), end, acc2)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Prepend count zero 16-bit groups onto acc.
+// local
+func prependZeros(count int64, acc []int64) []int64 {
+	if (count <= 0) {
+		return acc
+	} else {
+		return prependZeros(alWrap((count - 1)), alCons(0, acc))
+	}
+}
+
+// Serialize a list of 16-bit big-endian IPv6 groups into a binary string.
+// local
+func encodeIpv6Groups(gs []int64, acc []string) string {
+	if (gs == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		return encodeIpv6Groups(alTail(gs), alCons(bytesU16Be(alHead(gs)), acc))
+	}
+}
+
+// Parse an RFC 4291 IPv6 literal (supporting :: compression and optional brackets) to 16 bytes, or nil.
+// local
+func parseIpv6Bytes(s0 string) *string {
+	n0 := alLen(s0)
+	s := func() any { if ((n0 >= 2) && (alAt(s0, 0) == 91) && (alAt(s0, alWrap((n0 - 1))) == 93)) { return alSub(s0, 1, alWrap((n0 - 1))) }; return s0 }()
+	n := alLen(s)
+	dpos := stringFind(s, "::", 0)
+	if (dpos < 0) {
+		gs := func() any { if (n == 0) { return nil }; return parseIpv6Groups(s, 0, n, nil) }()
+		if ((gs == nil) || (!(alLen(gs) == 8))) {
+			return nil
+		} else {
+			return encodeIpv6Groups(gs, nil)
+		}
+	} else if (stringFind(s, "::", alWrap((dpos + 2))) >= 0) {
+		return nil
+	} else {
+		rstart := alWrap((dpos + 2))
+		leftOk := (dpos == 0)
+		rightOk := (rstart == n)
+		left := func() any { if alTruthy(leftOk) { return nil }; return parseIpv6Groups(s, 0, dpos, nil) }()
+		right := func() any { if alTruthy(rightOk) { return nil }; return parseIpv6Groups(s, rstart, n, nil) }()
+		if (((!alTruthy(leftOk)) && (left == nil)) || ((!alTruthy(rightOk)) && (right == nil))) {
+			return nil
+		} else {
+			missing := alWrap((8 - alWrap((alLen(left) + alLen(right)))))
+			if (missing <= 0) {
+				return nil
+			} else {
+				return encodeIpv6Groups(append(left, prependZeros(missing, right)), nil)
+			}
+		}
+	}
+}
+
+// Return t if s is a valid IPv4 or IPv6 literal (or contains a colon), never misclassifying digit-leading DNS names.
+// local
+func hostnameIpLiteral(s string) bool {
+	return ((bytesFindByte(s, 0, 58) >= 0) ||
+		(!(parseIpv4Bytes(s) == nil)) ||
+		(!(parseIpv6Bytes(s) == nil)))
+}
+
+// Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
 // local
 func hostnamePatternMatch(host string, pattern string) bool {
 	if ((alLen(host) == 0) ||
@@ -276,6 +467,14 @@ func hostnamePatternMatch(host string, pattern string) bool {
 		(bytesFindByte(host, 0, 0) >= 0) ||
 		(bytesFindByte(pattern, 0, 0) >= 0)) {
 		return nil
+	} else if (!(parseIpv6Bytes(host) == nil)) {
+		hb := parseIpv6Bytes(host)
+		pb := parseIpv6Bytes(pattern)
+		return ((!(hb == nil)) && (!(pb == nil)) && alEqual(hb, pb))
+	} else if (!(parseIpv4Bytes(host) == nil)) {
+		hb := parseIpv4Bytes(host)
+		pb := parseIpv4Bytes(pattern)
+		return ((!(hb == nil)) && (!(pb == nil)) && alEqual(hb, pb))
 	} else if (!((alLen(pattern) > 2) && (alAt(pattern, 0) == 42) && (alAt(pattern, 1) == 46))) {
 		return dnsEqual(host, pattern)
 	} else if alTruthy(hostnameIpLiteral(host)) {
@@ -2870,7 +3069,7 @@ func tlsAbort[R any](fd int64) *R {
 	return nil
 }
 
-// Build ClientHello handshake message.
+// Build ClientHello handshake message, omitting RFC 6066 SNI for empty or IP-literal hosts.
 // local
 func tlsBuildClientHello(random string, pubKey string, sniHost string) string {
 	ciphers := alCat(bytesU16Be(2), bytesByte(19), bytesByte(3))
@@ -2880,8 +3079,14 @@ func tlsBuildClientHello(random string, pubKey string, sniHost string) string {
 	extSig := alCat(bytesU16Be(13), bytesU16Be(8), bytesU16Be(6), bytesByte(8), bytesByte(7), bytesByte(4), bytesByte(3), bytesByte(8), bytesByte(4))
 	ke := alCat(bytesU16Be(29), bytesU16Be(32), pubKey)
 	extKs := alCat(bytesU16Be(51), bytesU16Be(alWrap((2 + alLen(ke)))), bytesU16Be(alLen(ke)), ke)
-	sniE := alCat(bytesByte(0), bytesU16Be(alLen(sniHost)), sniHost)
-	extSni := alCat(bytesU16Be(0), bytesU16Be(alWrap((2 + alLen(sniE)))), bytesU16Be(alLen(sniE)), sniE)
+	extSni := func() any {
+		if ((alLen(sniHost) == 0) || alTruthy(hostnameIpLiteral(sniHost))) {
+			return ""
+		} else {
+			sniE := alCat(bytesByte(0), bytesU16Be(alLen(sniHost)), sniHost)
+			return alCat(bytesU16Be(0), bytesU16Be(alWrap((2 + alLen(sniE)))), bytesU16Be(alLen(sniE)), sniE)
+		}
+	}()
 	exts := alCat(extSni, extVer, extGrp, extSig, extKs)
 	chBody := alCat(bytesByte(3), bytesByte(3), random, bytesByte(0), ciphers, comp, bytesU16Be(alLen(exts)), exts)
 	return alCat(bytesByte(1), bytesU24Be(alLen(chBody)), chBody)
@@ -3204,30 +3409,38 @@ func tlsBuildFinished(baseKey string, th string) string {
 }
 
 // Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
+// Fails closed before connecting when require-ca is true and sni or the CA trust store is invalid/empty.
 // local
 // !caps: (!io !fs-ro)
-func tlsConnectImpl(host string, port int64, sni string, pinPub string, caPem string, timeoutMs int64) *TLSConnection {
-	fd := acrTcpConnect(host, port, timeoutMs)
-	if (fd == nil) {
+func tlsConnectImpl(host string, port int64, sni string, pinPub string, caPem string, requireCa bool, timeoutMs int64) *TLSConnection {
+	if (alTruthy(requireCa) &&
+		((!alTruthy(httpsWireAtomP(sni))) ||
+			alEqual(caPem, "") ||
+			(x509ParseRoots(acrTlsParsePem(caPem), nil) == nil))) {
 		return nil
 	} else {
-		priv := random32()
-		pub := x25519Base(priv)
-		ch := tlsBuildClientHello(random32(), pub, sni)
-		wr := tlsWriteRecord(fd, 22, ch)
-		rec := func() any { if (wr == nil) { return nil }; return tlsReadHs(fd, timeoutMs, "", "", tlsSeqZero(), "", 2, nil) }()
-		if ((rec == nil) || (!(alEqual(alAt(rec, 1), "")))) {
-			return tlsAbort(fd)
+		fd := acrTcpConnect(host, port, timeoutMs)
+		if (fd == nil) {
+			return nil
 		} else {
-			sh := alAt(rec, 0)
-			spub := tlsParseServerHello(sh)
-			shared := func() any { if (spub == nil) { return nil }; return tlsSharedSecret(priv, spub) }()
-			if (shared == nil) {
+			priv := random32()
+			pub := x25519Base(priv)
+			ch := tlsBuildClientHello(random32(), pub, sni)
+			wr := tlsWriteRecord(fd, 22, ch)
+			rec := func() any { if (wr == nil) { return nil }; return tlsReadHs(fd, timeoutMs, "", "", tlsSeqZero(), "", 2, nil) }()
+			if ((rec == nil) || (!(alEqual(alAt(rec, 1), "")))) {
 				return tlsAbort(fd)
 			} else {
-				tr := alCat(ch, sh)
-				hk := tls13DeriveHsSecrets(shared, sha256(tr))
-				return tlsClientProcessHs(fd, hk, tr, pinPub, caPem, sni, timeoutMs)
+				sh := alAt(rec, 0)
+				spub := tlsParseServerHello(sh)
+				shared := func() any { if (spub == nil) { return nil }; return tlsSharedSecret(priv, spub) }()
+				if (shared == nil) {
+					return tlsAbort(fd)
+				} else {
+					tr := alCat(ch, sh)
+					hk := tls13DeriveHsSecrets(shared, sha256(tr))
+					return tlsClientProcessHs(fd, hk, tr, pinPub, caPem, requireCa, sni, timeoutMs)
+				}
 			}
 		}
 	}
@@ -3240,7 +3453,7 @@ func acrTlsConnectPinned(host string, port int64, expectedPub string, timeoutMs 
 	if (!(alLen(expectedPub) == 32)) {
 		return nil
 	} else {
-		return tlsConnectImpl(host, port, host, expectedPub, "", timeoutMs)
+		return tlsConnectImpl(host, port, host, expectedPub, "", nil, timeoutMs)
 	}
 }
 
@@ -3248,14 +3461,19 @@ func acrTlsConnectPinned(host string, port int64, expectedPub string, timeoutMs 
 // Use acr-tls-connect-pinned when authenticating a specific server identity.
 // !caps: (!io !fs-ro)
 func acrTlsConnect(host string, port int64, timeoutMs int64) *TLSConnection {
-	return tlsConnectImpl(host, port, host, "", "", timeoutMs)
+	return tlsConnectImpl(host, port, host, "", "", nil, timeoutMs)
 }
 
 // Establish TLS 1.3 with a PEM trust bundle and RFC 6125 SNI hostname validation.
+// Always fails closed when the CA bundle is empty or contains no usable trust anchors.
 // !caps: (!io !fs-ro)
 func acrTlsConnectCa(host string, port int64, sni string, caPemOrPath string) *TLSConnection {
-	pem := x509LoadCaArgument(caPemOrPath)
-	return tlsConnectImpl(host, port, sni, "", pem, 15000)
+	if (!alTruthy(httpsWireAtomP(sni))) {
+		return nil
+	} else {
+		pem := x509LoadCaArgument(caPemOrPath)
+		return tlsConnectImpl(host, port, sni, "", pem, true, 15000)
+	}
 }
 
 // Parse one ASN.1 DER TLV at buf[off..end), returning (list tag val-start val-end next-off) or nil.
@@ -3595,7 +3813,7 @@ func calendarToEpoch(year int64, month int64, day int64, hour int64, minute int6
 	}
 }
 
-// Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds.
+// Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds, rejecting non-digit years.
 // local
 func x509Time(buf string, tlv []int64) int64 {
 	s := alSub(buf, nth(1, tlv), nth(2, tlv))
@@ -3608,24 +3826,29 @@ func x509Time(buf string, tlv []int64) int64 {
 		return -1
 	} else {
 		yy := decimal2(s, 0)
-		year := func() any {
-			if alTruthy(general) {
-				return alWrap((alWrap((yy * 100)) + decimal2(s, 2)))
-			} else if (yy >= 50) {
-				return alWrap((1900 + yy))
-			} else {
-				return alWrap((2000 + yy))
-			}
-		}()
-		off := func() any { if alTruthy(general) { return 4 }; return 2 }()
-		return calendarToEpoch(
-			year,
-			decimal2(s, off),
-			decimal2(s, alWrap((off + 2))),
-			decimal2(s, alWrap((off + 4))),
-			decimal2(s, alWrap((off + 6))),
-			decimal2(s, alWrap((off + 8))),
-		)
+		ylo := func() any { if alTruthy(general) { return decimal2(s, 2) }; return 0 }()
+		if ((yy < 0) || (ylo < 0)) {
+			return -1
+		} else {
+			year := func() any {
+				if alTruthy(general) {
+					return alWrap((alWrap((yy * 100)) + ylo))
+				} else if (yy >= 50) {
+					return alWrap((1900 + yy))
+				} else {
+					return alWrap((2000 + yy))
+				}
+			}()
+			off := func() any { if alTruthy(general) { return 4 }; return 2 }()
+			return calendarToEpoch(
+				year,
+				decimal2(s, off),
+				decimal2(s, alWrap((off + 2))),
+				decimal2(s, alWrap((off + 4))),
+				decimal2(s, alWrap((off + 6))),
+				decimal2(s, alWrap((off + 8))),
+			)
+		}
 	}
 }
 
@@ -3663,11 +3886,11 @@ func x509ExtensionDefaults() X509Extensions {
 	return makeX509extensions(nil, nil, nil, -1, nil, nil)
 }
 
-// Decode dNSName and iPAddress GeneralNames into comparable strings.
+// Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER.
 // local
-func x509SanLoop(buf string, off int64, end int64, acc []string) *[]string {
+func x509SanLoop(buf string, off int64, end int64, acc []string) *struct{ Head bool; Tail []string } {
 	if (off == end) {
-		return reverse(acc)
+		return alCons(true, reverse(acc))
 	} else {
 		name := derReadTlv(buf, off, end)
 		if (name == nil) {
@@ -3683,8 +3906,15 @@ func x509SanLoop(buf string, off int64, end int64, acc []string) *[]string {
 					end,
 					alCons(alCat(alStr(alAt(buf, nth(1, name))), ".", alStr(alAt(buf, alWrap((nth(1, name) + 1)))), ".", alStr(alAt(buf, alWrap((nth(1, name) + 2)))), ".", alStr(alAt(buf, alWrap((nth(1, name) + 3))))), acc),
 				)
+			} else if (n == 16) {
+				return x509SanLoop(
+					buf,
+					nth(3, name),
+					end,
+					alCons(formatIpv6Hex(alSub(buf, nth(1, name), nth(2, name)), 0, nil), acc),
+				)
 			} else {
-				return x509SanLoop(buf, nth(3, name), end, acc)
+				return nil
 			}
 		} else {
 			return x509SanLoop(buf, nth(3, name), end, acc)
@@ -3710,19 +3940,12 @@ func x509ApplyExtension(buf string, ext []int64, state X509Extensions) *X509Exte
 			if ((seq == nil) || (!(nth(0, seq) == 48)) || (!(nth(3, seq) == innerEnd))) {
 				return nil
 			} else {
-				names := x509SanLoop(buf, nth(1, seq), nth(2, seq), nil)
-				if (names == nil) {
-					return makeX509extensions(
-						nil,
-						true,
-						x509extensionsIsCa(state),
-						x509extensionsPathLen(state),
-						x509extensionsKeyUsagePresent(state),
-						x509extensionsKeyCertSign(state),
-					)
+				parsed := x509SanLoop(buf, nth(1, seq), nth(2, seq), nil)
+				if (parsed == nil) {
+					return nil
 				} else {
 					return makeX509extensions(
-						names,
+						alTail(parsed),
 						true,
 						x509extensionsIsCa(state),
 						x509extensionsPathLen(state),
@@ -3881,11 +4104,16 @@ func x509ParseCertificate(der string) *X509Certificate {
 				key := x509ParseSpki(der, spki)
 				ext := x509ParseExtensions(der, nth(3, spki), nth(2, tbs))
 				kind := x509SignatureKind(der, outerAlg)
+				nbSec := func() any { if (nb == nil) { return -1 }; return x509Time(der, nb) }()
+				naSec := func() any { if (na == nil) { return -1 }; return x509Time(der, na) }()
 				if ((nb == nil) ||
 					(na == nil) ||
 					(key == nil) ||
 					(ext == nil) ||
 					(kind == nil) ||
+					(nbSec < 0) ||
+					(naSec < 0) ||
+					(nbSec > naSec) ||
 					(!(nth(3, na) == nth(2, validity)))) {
 					return nil
 				} else {
@@ -3896,8 +4124,8 @@ func x509ParseCertificate(der string) *X509Certificate {
 						alSub(der, alWrap((nth(1, sigbits) + 1)), nth(2, sigbits)),
 						alSub(der, nth(3, innerAlg), nth(3, issuer)),
 						alSub(der, nth(3, validity), nth(3, subject)),
-						x509Time(der, nb),
-						x509Time(der, na),
+						nbSec,
+						naSec,
 						x509NameCn(der, subject, nth(1, subject)),
 						x509extensionsSanNames(ext),
 						x509extensionsSanPresent(ext),
@@ -3987,17 +4215,30 @@ func decimalAt(s string, off int64, v int64) int64 {
 	}
 }
 
-// Obtain Unix time from Linux boot time plus /proc uptime, including suspended time.
+// Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
+// /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
+// 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
 // local
 // !caps: !fs-ro
 func x509NowSeconds() int64 {
 	stat := readFile("/proc/stat")
 	at := stringFind(stat, "btime ", 0)
 	uptime := readFile("/proc/uptime")
-	if (at < 0) {
-		return -1
+	procNow := func() any { if (at < 0) { return -1 }; return alWrap((decimalAt(stat, alWrap((at + 6)), 0) + decimalAt(uptime, 0, 0))) }()
+	if ((procNow < 0) || (sysStat("/sys/class/rtc/rtc0/since_epoch") == nil)) {
+		return procNow
 	} else {
-		return alWrap((decimalAt(stat, alWrap((at + 6)), 0) + decimalAt(uptime, 0, 0)))
+		rtcS := readFile("/sys/class/rtc/rtc0/since_epoch")
+		if ((alLen(rtcS) > 0) && (alAt(rtcS, 0) >= 48) && (alAt(rtcS, 0) <= 57)) {
+			rtc := decimalAt(rtcS, 0, 0)
+			if ((rtc >= procNow) && (alWrap((rtc - procNow)) <= 2)) {
+				return rtc
+			} else {
+				return procNow
+			}
+		} else {
+			return procNow
+		}
 	}
 }
 
@@ -4047,45 +4288,71 @@ func x509IssuerValid(cert X509Certificate, now int64) bool {
 	)
 }
 
-// Find a certificate by exact DER Name subject.
+// Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature.
 // local
-func x509FindSubject(name string, certs []X509Certificate) *X509Certificate {
-	if (certs == nil) {
+func x509IssuerSignsCert(cert X509Certificate, issuer X509Certificate, now int64, caBelow int64) bool {
+	return alAnd(
+		alEqual(x509certificateIssuer(cert), x509certificateSubject(issuer)),
+		func() any {
+			return alAnd(
+				x509IssuerValid(issuer, now),
+				func() any {
+					return alAnd(
+						((x509certificatePathLen(issuer) < 0) || (caBelow <= x509certificatePathLen(issuer))),
+						func() any {
+							return x509VerifySignature(cert, issuer)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed.
+// local
+func x509TryRoots(cert X509Certificate, roots []X509Certificate, now int64, caBelow int64) bool {
+	if (roots == nil) {
 		return nil
-	} else if alEqual(name, x509certificateSubject(alHead(certs))) {
-		return alHead(certs)
+	} else if alTruthy(x509IssuerSignsCert(cert, alHead(roots), now, caBelow)) {
+		return true
 	} else {
-		return x509FindSubject(name, alTail(certs))
+		return x509TryRoots(cert, alTail(roots), now, caBelow)
 	}
 }
 
-// Validate a linear leaf-to-anchor path with CA and pathLen constraints.
+// Try every matching intermediate candidate in cands and continue path building toward roots.
+// local
+func x509TryIntermediates(cert X509Certificate, cands []X509Certificate, allInter []X509Certificate, roots []X509Certificate, now int64, caBelow int64, depth int64) bool {
+	if (cands == nil) {
+		return nil
+	} else if (alTruthy(x509IssuerSignsCert(cert, alHead(cands), now, caBelow)) &&
+		alTruthy(x509ValidatePathLoop(
+			alHead(cands),
+			allInter,
+			roots,
+			now,
+			alWrap((caBelow + 1)),
+			alWrap((depth + 1)),
+		))) {
+		return true
+	} else {
+		return x509TryIntermediates(cert, alTail(cands), allInter, roots, now, caBelow, depth)
+	}
+}
+
+// Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints.
 // local
 func x509ValidatePathLoop(cert X509Certificate, intermediates []X509Certificate, roots []X509Certificate, now int64, caBelow int64, depth int64) bool {
 	if (depth > 16) {
 		return nil
 	} else {
-		issuerName := x509certificateIssuer(cert)
-		intermediate := x509FindSubject(issuerName, intermediates)
-		root := x509FindSubject(issuerName, roots)
-		issuer := func() any { if (root == nil) { return intermediate }; return root }()
-		if ((issuer == nil) ||
-			(!(alTruthy(x509IssuerValid(issuer, now)))) ||
-			((x509certificatePathLen(issuer) >= 0) && (caBelow > x509certificatePathLen(issuer))) ||
-			(!(alTruthy(x509VerifySignature(cert, issuer))))) {
-			return nil
-		} else if (!(root == nil)) {
-			return true
-		} else {
-			return x509ValidatePathLoop(
-				issuer,
-				intermediates,
-				roots,
-				now,
-				alWrap((caBelow + 1)),
-				alWrap((depth + 1)),
-			)
-		}
+		return alOr(
+			x509TryRoots(cert, roots, now, caBelow),
+			func() any {
+				return x509TryIntermediates(cert, intermediates, intermediates, roots, now, caBelow, depth)
+			},
+		)
 	}
 }
 
@@ -4162,11 +4429,13 @@ func x509ParseRoots(ders []string, acc []X509Certificate) []X509Certificate {
 	}
 }
 
-// Read a CA argument as inline PEM when marked, otherwise as a filesystem path.
+// Read a CA argument as inline PEM when marked, empty string as empty, otherwise as a filesystem path.
 // local
 // !caps: !fs-ro
 func x509LoadCaArgument(pemOrPath string) string {
-	if (stringFind(pemOrPath, "-----BEGIN CERTIFICATE-----", 0) >= 0) {
+	if (alLen(pemOrPath) == 0) {
+		return ""
+	} else if (stringFind(pemOrPath, "-----BEGIN CERTIFICATE-----", 0) >= 0) {
 		return pemOrPath
 	} else {
 		return readFile(pemOrPath)
@@ -4294,7 +4563,7 @@ func tlsVerifyCv(msg string, certPub X509PublicKey, transcript string) bool {
 // Allows at most one RFC 8446 middlebox compatibility CCS strictly before EncryptedExtensions.
 // local
 // !caps: (!io !fs-ro)
-func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, pin string, caPem string, sni string, timeoutMs int64, expected int64, seq Word64, buf string, pub X509PublicKey) *TLSConnection {
+func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, pin string, caPem string, requireCa bool, sni string, timeoutMs int64, expected int64, seq Word64, buf string, pub X509PublicKey) *TLSConnection {
 	allowCcs := ((expected == 8) && (word64Hi(seq) == 0) && (word64Lo(seq) == 0) && alEqual(buf, ""))
 	part := tlsReadHs(
 		fd,
@@ -4317,18 +4586,31 @@ func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, pin string, caPem
 			if ((ext == nil) || (!alTruthy(tlsEeValid(ext)))) {
 				return tlsAbort(fd)
 			} else {
-				return tlsClientFlight(fd, hk, alCat(tr, msg), pin, caPem, sni, timeoutMs, 11, next, rest, pub)
+				return tlsClientFlight(
+					fd,
+					hk,
+					alCat(tr, msg),
+					pin,
+					caPem,
+					requireCa,
+					sni,
+					timeoutMs,
+					11,
+					next,
+					rest,
+					pub,
+				)
 			}
 		} else if (expected == 11) {
 			ders := tlsExtractCertChain(msg)
 			edKey := func() any { if (ders == nil) { return nil }; return tlsExtractCertEd25519Pub(alHead(ders)) }()
 			fastKey := func() any { if (edKey == nil) { return nil }; return makeX509publickey(alSym("ed25519"), edKey, 0) }()
-			chain := func() any { if ((!(alEqual(caPem, ""))) || (fastKey == nil)) { return func() any { if (ders == nil) { return nil }; return x509ParseList(ders, nil) }() }; return nil }()
+			chain := func() any { if (alTruthy(requireCa) || (fastKey == nil)) { return func() any { if (ders == nil) { return nil }; return x509ParseList(ders, nil) }() }; return nil }()
 			leaf := func() any { if (chain == nil) { return nil }; return alHead(chain) }()
 			key := func() any { if (fastKey == nil) { return func() any { if (leaf == nil) { return nil }; return x509certificatePublicKey(leaf) }() }; return fastKey }()
-			roots := func() any { if alEqual(caPem, "") { return nil }; return x509ParseRoots(acrTlsParsePem(caPem), nil) }()
+			roots := func() any { if (!alTruthy(requireCa)) { return nil }; return x509ParseRoots(acrTlsParsePem(caPem), nil) }()
 			trusted := func() any {
-				if alEqual(caPem, "") {
+				if (!alTruthy(requireCa)) {
 					return true
 				} else {
 					return alAnd(
@@ -4358,11 +4640,37 @@ func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, pin string, caPem
 			if ((key == nil) || (!alTruthy(trusted)) || (!alTruthy(pinned))) {
 				return tlsAbort(fd)
 			} else {
-				return tlsClientFlight(fd, hk, alCat(tr, msg), pin, caPem, sni, timeoutMs, 15, next, rest, key)
+				return tlsClientFlight(
+					fd,
+					hk,
+					alCat(tr, msg),
+					pin,
+					caPem,
+					requireCa,
+					sni,
+					timeoutMs,
+					15,
+					next,
+					rest,
+					key,
+				)
 			}
 		} else if (expected == 15) {
 			if alTruthy(tlsVerifyCv(msg, pub, tr)) {
-				return tlsClientFlight(fd, hk, alCat(tr, msg), pin, caPem, sni, timeoutMs, 20, next, rest, pub)
+				return tlsClientFlight(
+					fd,
+					hk,
+					alCat(tr, msg),
+					pin,
+					caPem,
+					requireCa,
+					sni,
+					timeoutMs,
+					20,
+					next,
+					rest,
+					pub,
+				)
 			} else {
 				return tlsAbort(fd)
 			}
@@ -4419,13 +4727,14 @@ func tlsFinishedOk(msg string, key string, th string) bool {
 // Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
 // local
 // !caps: (!io !fs-ro)
-func tlsClientProcessHs(fd int64, hk map[AlSym]string, tr string, pin string, caPem string, sni string, timeoutMs int64) *TLSConnection {
+func tlsClientProcessHs(fd int64, hk map[AlSym]string, tr string, pin string, caPem string, requireCa bool, sni string, timeoutMs int64) *TLSConnection {
 	return tlsClientFlight(
 		fd,
 		hk,
 		tr,
 		pin,
 		caPem,
+		requireCa,
 		sni,
 		timeoutMs,
 		8,
@@ -5161,19 +5470,32 @@ func acrHttpsRequestPinned(host string, port int64, method string, path string, 
 	}
 }
 
+// Format an HTTP Host header value from sni, wrapping bare IPv6 literals in brackets per RFC 9110.
+// local
+func httpsHostHeader(sni string) string {
+	if ((bytesFindByte(sni, 0, 58) >= 0) &&
+		(!((alLen(sni) >= 2) && (alAt(sni, 0) == 91) && (alAt(sni, alWrap((alLen(sni) - 1))) == 93)))) {
+		return alCat("[", sni, "]")
+	} else {
+		return sni
+	}
+}
+
 // Make a CA-verified HTTPS request with an explicit SNI/hostname identity.
+// Rejects control/whitespace/empty sni, host, method, or path and empty CA bundles before connecting.
 // !caps: (!io !fs-ro)
 func acrHttpsRequestCa(host string, port int64, sni string, method string, path string, body string, caPemOrPath string, timeoutMs int64) *string {
 	reqPath := func() any { if (alLen(path) > 0) { return path }; return "/" }()
 	if (!(alTruthy(httpsWireAtomP(host)) &&
+		alTruthy(httpsWireAtomP(sni)) &&
 		alTruthy(httpsWireAtomP(method)) &&
 		alTruthy(httpsWireAtomP(reqPath)))) {
 		return nil
 	} else {
 		pem := x509LoadCaArgument(caPemOrPath)
 		return acrHttpsRequestConnection(
-			tlsConnectImpl(host, port, sni, "", pem, timeoutMs),
-			host,
+			tlsConnectImpl(host, port, sni, "", pem, true, timeoutMs),
+			httpsHostHeader(sni),
 			method,
 			reqPath,
 			body,

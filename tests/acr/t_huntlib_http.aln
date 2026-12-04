@@ -39,13 +39,13 @@
         resp))))
 
 ;; Simple streaming handler for test #3.
-(def- sse-handler ((req map)) -> map !io
+(def- sse-handler ((req map)) -> map (!io !actors)
   (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/event-stream"))))
     (http/acr-http-stream-chunk st "data: hi\n\n")
     (http/acr-http-stream-end st)))
 
 ;; Streaming handler setting Connection: close for test #9.
-(def- sse-close-handler ((req map)) -> map !io
+(def- sse-close-handler ((req map)) -> map (!io !actors)
   (let ((st (http/acr-http-stream-start req 200
               (map "content-type" "text/event-stream" "Connection" "close"))))
     (http/acr-http-stream-chunk st "data: bye\n\n")

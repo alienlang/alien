@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 272 fns, 6 structs | 46 effectful]
+// [Alien pure view (js) | 285 fns, 6 structs | 46 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -157,21 +157,231 @@ function acr_tls__dnsEqual(a, b) {
   );
 }
 
-/** Check whether a byte string contains a colon, identifying an IPv6 literal conservatively. */
+/** Parse one canonical IPv4 decimal octet (0..255, no leading zeros) at s[off..end). */
+// local
+/** @param {string} s @param {bigint} off @param {bigint} end @param {bigint} val @param {bigint} digits @returns {([bigint, bigint] | null)} */
+function acr_tls__parseIpv4Octet(s, off, end, val, digits) {
+  if ((off >= end)) {
+    if ((digits > 0n)) {
+      return cons(val, off);
+    } else {
+      return null;
+    }
+  } else {
+    const c = al_at(s, off);
+    if ((c === 46n)) {
+      if ((digits > 0n)) {
+        return cons(val, off);
+      } else {
+        return null;
+      }
+    } else if (((c >= 48n) && (c <= 57n))) {
+      if (((digits >= 3n) || ((digits > 0n) && (val === 0n)))) {
+        return null;
+      } else {
+        const next = al_wrap((al_wrap((val * 10n)) + al_wrap((c - 48n))));
+        if ((next > 255n)) {
+          return null;
+        } else {
+          return acr_tls__parseIpv4Octet(s, al_wrap((off + 1n)), end, next, al_wrap((digits + 1n)));
+        }
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Parse dotted-quad IPv4 literal into its 4-byte binary representation, or nil if not IPv4. */
+// local
+/** @param {string} s @returns {(string | null)} */
+function acr_tls__parseIpv4Bytes(s) {
+  const n = al_len(s);
+  const o1 = acr_tls__parseIpv4Octet(s, 0n, n, 0n, 0n);
+  if (((o1 === null) || (tail(o1) >= n) || (!(al_at(s, tail(o1)) === 46n)))) {
+    return null;
+  } else {
+    const o2 = acr_tls__parseIpv4Octet(s, al_wrap((tail(o1) + 1n)), n, 0n, 0n);
+    if (((o2 === null) || (tail(o2) >= n) || (!(al_at(s, tail(o2)) === 46n)))) {
+      return null;
+    } else {
+      const o3 = acr_tls__parseIpv4Octet(s, al_wrap((tail(o2) + 1n)), n, 0n, 0n);
+      if (((o3 === null) || (tail(o3) >= n) || (!(al_at(s, tail(o3)) === 46n)))) {
+        return null;
+      } else {
+        const o4 = acr_tls__parseIpv4Octet(s, al_wrap((tail(o3) + 1n)), n, 0n, 0n);
+        if (((o4 === null) || (!(tail(o4) === n)))) {
+          return null;
+        } else {
+          return (bytesByte(head(o1)) + bytesByte(head(o2)) + bytesByte(head(o3)) + bytesByte(head(o4)));
+        }
+      }
+    }
+  }
+}
+
+/** Decode one ASCII hexadecimal digit to 0..15, or -1 on invalid input. */
+// local
+/** @param {bigint} c @returns {bigint} */
+function acr_tls__ipv6HexNibble(c) {
+  if (((c >= 48n) && (c <= 57n))) {
+    return al_wrap((c - 48n));
+  } else if (((c >= 65n) && (c <= 70n))) {
+    return al_wrap((c - 55n));
+  } else if (((c >= 97n) && (c <= 102n))) {
+    return al_wrap((c - 87n));
+  } else {
+    return -1n;
+  }
+}
+
+/** Format one nibble 0..15 as a lowercase ASCII hex byte. */
+// local
+/** @param {bigint} n @returns {string} */
+function acr_tls__ipv6NibbleChar(n) {
+  return bytesByte(((n < 10n) ? al_wrap((48n + n)) : al_wrap((87n + n))));
+}
+
+/** Format a 16-byte binary IPv6 address as eight colon-separated 4-hex-digit groups. */
+// local
+/** @param {string} raw @param {bigint} i @param {readonly string[]} acc @returns {string} */
+function acr_tls__formatIpv6Hex(raw, i, acc) {
+  if ((i >= 16n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const hi = al_at(raw, i);
+    const lo = al_at(raw, al_wrap((i + 1n)));
+    const grp = (acr_tls__ipv6NibbleChar((hi >> 4n)) + acr_tls__ipv6NibbleChar((hi & 15n)) + acr_tls__ipv6NibbleChar((lo >> 4n)) + acr_tls__ipv6NibbleChar((lo & 15n)));
+    const acc2 = ((i === 0n) ? cons(grp, acc) : cons(grp, cons(":", acc)));
+    return acr_tls__formatIpv6Hex(raw, al_wrap((i + 2n)), acc2);
+  }
+}
+
+/** Parse one 1..4 hex-digit IPv6 group at s[off..end), returning (cons val next-off) or nil. */
+// local
+/** @param {string} s @param {bigint} off @param {bigint} end @param {bigint} val @param {bigint} digits @returns {([bigint, bigint] | null)} */
+function acr_tls__parseIpv6Group(s, off, end, val, digits) {
+  if ((off >= end)) {
+    if ((digits > 0n)) {
+      return cons(val, off);
+    } else {
+      return null;
+    }
+  } else {
+    const c = al_at(s, off);
+    if ((c === 58n)) {
+      if ((digits > 0n)) {
+        return cons(val, off);
+      } else {
+        return null;
+      }
+    } else {
+      const d = acr_tls__ipv6HexNibble(c);
+      if (((d < 0n) || (digits >= 4n))) {
+        return null;
+      } else {
+        return acr_tls__parseIpv6Group(s, al_wrap((off + 1n)), end, (al_wrap((val << 4n)) | d), al_wrap((digits + 1n)));
+      }
+    }
+  }
+}
+
+/** Parse colon-separated 16-bit IPv6 groups in non-empty slice s[off..end), returning nil on syntax error. */
+// local
+/** @param {string} s @param {bigint} off @param {bigint} end @param {readonly bigint[]} acc @returns {(readonly bigint[] | null)} */
+function acr_tls__parseIpv6Groups(s, off, end, acc) {
+  const g = acr_tls__parseIpv6Group(s, off, end, 0n, 0n);
+  if ((g === null)) {
+    return null;
+  } else {
+    const next = tail(g);
+    const acc2 = cons(head(g), acc);
+    if ((next === end)) {
+      return reverse(acc2);
+    } else if (((al_at(s, next) === 58n) && (al_wrap((next + 1n)) < end))) {
+      return acr_tls__parseIpv6Groups(s, al_wrap((next + 1n)), end, acc2);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Prepend count zero 16-bit groups onto acc. */
+// local
+/** @param {bigint} count @param {readonly bigint[]} acc @returns {readonly bigint[]} */
+function acr_tls__prependZeros(count, acc) {
+  if ((count <= 0n)) {
+    return acc;
+  } else {
+    return acr_tls__prependZeros(al_wrap((count - 1n)), cons(0n, acc));
+  }
+}
+
+/** Serialize a list of 16-bit big-endian IPv6 groups into a binary string. */
+// local
+/** @param {readonly bigint[]} gs @param {readonly string[]} acc @returns {string} */
+function acr_tls__encodeIpv6Groups(gs, acc) {
+  if ((gs === null)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    return acr_tls__encodeIpv6Groups(tail(gs), cons(acr_tls__bytesU16Be(head(gs)), acc));
+  }
+}
+
+/** Parse an RFC 4291 IPv6 literal (supporting :: compression and optional brackets) to 16 bytes, or nil. */
+// local
+/** @param {string} s0 @returns {(string | null)} */
+function acr_tls__parseIpv6Bytes(s0) {
+  const n0 = al_len(s0);
+  const s = (
+    ((n0 >= 2n) && (al_at(s0, 0n) === 91n) && (al_at(s0, al_wrap((n0 - 1n))) === 93n))
+      ? al_sub(s0, 1n, al_wrap((n0 - 1n)))
+      : s0
+  );
+  const n = al_len(s);
+  const dpos = stringFind(s, "::", 0n);
+  if ((dpos < 0n)) {
+    const gs = ((n === 0n) ? null : acr_tls__parseIpv6Groups(s, 0n, n, null));
+    if (((gs === null) || (!(al_len(gs) === 8n)))) {
+      return null;
+    } else {
+      return acr_tls__encodeIpv6Groups(gs, null);
+    }
+  } else if ((stringFind(s, "::", al_wrap((dpos + 2n))) >= 0n)) {
+    return null;
+  } else {
+    const rstart = al_wrap((dpos + 2n));
+    const leftOk = al_bool((dpos === 0n));
+    const rightOk = al_bool((rstart === n));
+    const left = (al_truthy(leftOk) ? null : acr_tls__parseIpv6Groups(s, 0n, dpos, null));
+    const right = (al_truthy(rightOk) ? null : acr_tls__parseIpv6Groups(s, rstart, n, null));
+    if ((((!al_truthy(leftOk)) && (left === null)) || ((!al_truthy(rightOk)) && (right === null)))) {
+      return null;
+    } else {
+      const missing = al_wrap((8n - al_wrap((al_len(left) + al_len(right)))));
+      if ((missing <= 0n)) {
+        return null;
+      } else {
+        return acr_tls__encodeIpv6Groups(append(left, acr_tls__prependZeros(missing, right)), null);
+      }
+    }
+  }
+}
+
+/** Return t if s is a valid IPv4 or IPv6 literal (or contains a colon), never misclassifying digit-leading DNS names. */
 // local
 /** @param {string} s @returns {boolean} */
 function acr_tls__hostnameIpLiteral(s) {
   return (
-    (bytesFindByte(s, 0n, 58n) >= 0n)
-      ? true
-      : (() => {
-        const dot = bytesFindByte(s, 0n, 46n);
-        return (al_bool((dot >= 0n)) && (al_bool((al_at(s, 0n) >= 48n)) && al_bool((al_at(s, 0n) <= 57n))));
-      })()
+    al_bool((bytesFindByte(s, 0n, 58n) >= 0n)) ||
+    (
+      al_bool((!(acr_tls__parseIpv4Bytes(s) === null))) ||
+      al_bool((!(acr_tls__parseIpv6Bytes(s) === null)))
+    )
   );
 }
 
-/** Match one RFC 6125 DNS identity, allowing only a complete leftmost-label wildcard. */
+/** Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names. */
 // local
 /** @param {string} host @param {string} pattern @returns {boolean} */
 function acr_tls__hostnamePatternMatch(host, pattern) {
@@ -180,6 +390,14 @@ function acr_tls__hostnamePatternMatch(host, pattern) {
     (bytesFindByte(host, 0n, 0n) >= 0n) ||
     (bytesFindByte(pattern, 0n, 0n) >= 0n))) {
     return null;
+  } else if ((!(acr_tls__parseIpv6Bytes(host) === null))) {
+    const hb = acr_tls__parseIpv6Bytes(host);
+    const pb = acr_tls__parseIpv6Bytes(pattern);
+    return (al_bool((!(hb === null))) && (al_bool((!(pb === null))) && al_equal(hb, pb)));
+  } else if ((!(acr_tls__parseIpv4Bytes(host) === null))) {
+    const hb = acr_tls__parseIpv4Bytes(host);
+    const pb = acr_tls__parseIpv4Bytes(pattern);
+    return (al_bool((!(hb === null))) && (al_bool((!(pb === null))) && al_equal(hb, pb)));
   } else if ((!((al_len(pattern) > 2n) && (al_at(pattern, 0n) === 42n) && (al_at(pattern, 1n) === 46n)))) {
     return acr_tls__dnsEqual(host, pattern);
   } else if (al_truthy(acr_tls__hostnameIpLiteral(host))) {
@@ -2781,7 +2999,7 @@ function acr_tls__tlsAbort(fd) {
   return null;
 }
 
-/** Build ClientHello handshake message. */
+/** Build ClientHello handshake message, omitting RFC 6066 SNI for empty or IP-literal hosts. */
 // local
 /** @param {string} random @param {string} pubKey @param {string} sniHost @returns {string} */
 function acr_tls__tlsBuildClientHello(random, pubKey, sniHost) {
@@ -2792,8 +3010,14 @@ function acr_tls__tlsBuildClientHello(random, pubKey, sniHost) {
   const extSig = (acr_tls__bytesU16Be(13n) + acr_tls__bytesU16Be(8n) + acr_tls__bytesU16Be(6n) + bytesByte(8n) + bytesByte(7n) + bytesByte(4n) + bytesByte(3n) + bytesByte(8n) + bytesByte(4n));
   const ke = (acr_tls__bytesU16Be(29n) + acr_tls__bytesU16Be(32n) + pubKey);
   const extKs = (acr_tls__bytesU16Be(51n) + acr_tls__bytesU16Be(al_wrap((2n + al_len(ke)))) + acr_tls__bytesU16Be(al_len(ke)) + ke);
-  const sniE = (bytesByte(0n) + acr_tls__bytesU16Be(al_len(sniHost)) + sniHost);
-  const extSni = (acr_tls__bytesU16Be(0n) + acr_tls__bytesU16Be(al_wrap((2n + al_len(sniE)))) + acr_tls__bytesU16Be(al_len(sniE)) + sniE);
+  const extSni = (
+    ((al_len(sniHost) === 0n) || al_truthy(acr_tls__hostnameIpLiteral(sniHost)))
+      ? ""
+      : (() => {
+        const sniE = (bytesByte(0n) + acr_tls__bytesU16Be(al_len(sniHost)) + sniHost);
+        return (acr_tls__bytesU16Be(0n) + acr_tls__bytesU16Be(al_wrap((2n + al_len(sniE)))) + acr_tls__bytesU16Be(al_len(sniE)) + sniE);
+      })()
+  );
   const exts = (extSni + extVer + extGrp + extSig + extKs);
   const chBody = (bytesByte(3n) + bytesByte(3n) + random + bytesByte(0n) + ciphers + comp + acr_tls__bytesU16Be(al_len(exts)) + exts);
   return (bytesByte(1n) + acr_tls__bytesU24Be(al_len(chBody)) + chBody);
@@ -3143,35 +3367,45 @@ function acr_tls__tlsBuildFinished(baseKey, th) {
   return (bytesByte(20n) + acr_tls__bytesU24Be(al_len(verify)) + verify);
 }
 
-/** Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys. */
+/**
+ * Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
+ * Fails closed before connecting when require-ca is true and sni or the CA trust store is invalid/empty.
+ */
 // local
-/** @param {string} host @param {bigint} port @param {string} sni @param {string} pinPub @param {string} caPem @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
-function acr_tls__tlsConnectImpl(host, port, sni, pinPub, caPem, timeoutMs) {
-  const fd = acrTcpConnect(host, port, timeoutMs);
-  if ((fd === null)) {
+/** @param {string} host @param {bigint} port @param {string} sni @param {string} pinPub @param {string} caPem @param {boolean} requireCa @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsConnectImpl(host, port, sni, pinPub, caPem, requireCa, timeoutMs) {
+  if ((al_truthy(requireCa) &&
+    ((!al_truthy(acr_tls__httpsWireAtomP(sni))) ||
+      al_equal(caPem, "") ||
+      (acr_tls__x509ParseRoots(acr_tls__acrTlsParsePem(caPem), null) === null)))) {
     return null;
   } else {
-    const priv = acr_tls__random32();
-    const pub = acr_tls__x25519Base(priv);
-    const ch = acr_tls__tlsBuildClientHello(acr_tls__random32(), pub, sni);
-    const wr = acr_tls__tlsWriteRecord(fd, 22n, ch);
-    const rec = (
-      (wr === null)
-        ? null
-        : acr_tls__tlsReadHs(fd, timeoutMs, "", "", acr_tls__tlsSeqZero(), "", 2n, null)
-    );
-    if (((rec === null) || (!(al_equal(al_at(rec, 1n), ""))))) {
-      return acr_tls__tlsAbort(fd);
+    const fd = acrTcpConnect(host, port, timeoutMs);
+    if ((fd === null)) {
+      return null;
     } else {
-      const sh = al_at(rec, 0n);
-      const spub = acr_tls__tlsParseServerHello(sh);
-      const shared = ((spub === null) ? null : acr_tls__tlsSharedSecret(priv, spub));
-      if ((shared === null)) {
+      const priv = acr_tls__random32();
+      const pub = acr_tls__x25519Base(priv);
+      const ch = acr_tls__tlsBuildClientHello(acr_tls__random32(), pub, sni);
+      const wr = acr_tls__tlsWriteRecord(fd, 22n, ch);
+      const rec = (
+        (wr === null)
+          ? null
+          : acr_tls__tlsReadHs(fd, timeoutMs, "", "", acr_tls__tlsSeqZero(), "", 2n, null)
+      );
+      if (((rec === null) || (!(al_equal(al_at(rec, 1n), ""))))) {
         return acr_tls__tlsAbort(fd);
       } else {
-        const tr = (ch + sh);
-        const hk = acr_tls__tls13DeriveHsSecrets(shared, sha256(tr));
-        return acr_tls__tlsClientProcessHs(fd, hk, tr, pinPub, caPem, sni, timeoutMs);
+        const sh = al_at(rec, 0n);
+        const spub = acr_tls__tlsParseServerHello(sh);
+        const shared = ((spub === null) ? null : acr_tls__tlsSharedSecret(priv, spub));
+        if ((shared === null)) {
+          return acr_tls__tlsAbort(fd);
+        } else {
+          const tr = (ch + sh);
+          const hk = acr_tls__tls13DeriveHsSecrets(shared, sha256(tr));
+          return acr_tls__tlsClientProcessHs(fd, hk, tr, pinPub, caPem, requireCa, sni, timeoutMs);
+        }
       }
     }
   }
@@ -3186,7 +3420,7 @@ function acr_tls__acrTlsConnectPinned(host, port, expectedPub, timeoutMs) {
   if ((!(al_len(expectedPub) === 32n))) {
     return null;
   } else {
-    return acr_tls__tlsConnectImpl(host, port, host, expectedPub, "", timeoutMs);
+    return acr_tls__tlsConnectImpl(host, port, host, expectedPub, "", null, timeoutMs);
   }
 }
 
@@ -3196,14 +3430,21 @@ function acr_tls__acrTlsConnectPinned(host, port, expectedPub, timeoutMs) {
  */
 /** @param {string} host @param {bigint} port @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
 function acr_tls__acrTlsConnect(host, port, timeoutMs) {
-  return acr_tls__tlsConnectImpl(host, port, host, "", "", timeoutMs);
+  return acr_tls__tlsConnectImpl(host, port, host, "", "", null, timeoutMs);
 }
 
-/** Establish TLS 1.3 with a PEM trust bundle and RFC 6125 SNI hostname validation. */
+/**
+ * Establish TLS 1.3 with a PEM trust bundle and RFC 6125 SNI hostname validation.
+ * Always fails closed when the CA bundle is empty or contains no usable trust anchors.
+ */
 /** @param {string} host @param {bigint} port @param {string} sni @param {string} caPemOrPath @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
 function acr_tls__acrTlsConnectCa(host, port, sni, caPemOrPath) {
-  const pem = acr_tls__x509LoadCaArgument(caPemOrPath);
-  return acr_tls__tlsConnectImpl(host, port, sni, "", pem, 15000n);
+  if ((!al_truthy(acr_tls__httpsWireAtomP(sni)))) {
+    return null;
+  } else {
+    const pem = acr_tls__x509LoadCaArgument(caPemOrPath);
+    return acr_tls__tlsConnectImpl(host, port, sni, "", pem, true, 15000n);
+  }
 }
 
 /** Parse one ASN.1 DER TLV at buf[off..end), returning (list tag val-start val-end next-off) or nil. */
@@ -3549,7 +3790,7 @@ function acr_tls__calendarToEpoch(year, month, day, hour, minute, second) {
   }
 }
 
-/** Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds. */
+/** Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds, rejecting non-digit years. */
 // local
 /** @param {string} buf @param {readonly bigint[]} tlv @returns {bigint} */
 function acr_tls__x509Time(buf, tlv) {
@@ -3563,9 +3804,14 @@ function acr_tls__x509Time(buf, tlv) {
     return -1n;
   } else {
     const yy = acr_tls__decimal2(s, 0n);
-    const year = (al_truthy(general) ? al_wrap((al_wrap((yy * 100n)) + acr_tls__decimal2(s, 2n))) : ((yy >= 50n) ? al_wrap((1900n + yy)) : al_wrap((2000n + yy))));
-    const off = (al_truthy(general) ? 4n : 2n);
-    return acr_tls__calendarToEpoch(year, acr_tls__decimal2(s, off), acr_tls__decimal2(s, al_wrap((off + 2n))), acr_tls__decimal2(s, al_wrap((off + 4n))), acr_tls__decimal2(s, al_wrap((off + 6n))), acr_tls__decimal2(s, al_wrap((off + 8n))));
+    const ylo = (al_truthy(general) ? acr_tls__decimal2(s, 2n) : 0n);
+    if (((yy < 0n) || (ylo < 0n))) {
+      return -1n;
+    } else {
+      const year = (al_truthy(general) ? al_wrap((al_wrap((yy * 100n)) + ylo)) : ((yy >= 50n) ? al_wrap((1900n + yy)) : al_wrap((2000n + yy))));
+      const off = (al_truthy(general) ? 4n : 2n);
+      return acr_tls__calendarToEpoch(year, acr_tls__decimal2(s, off), acr_tls__decimal2(s, al_wrap((off + 2n))), acr_tls__decimal2(s, al_wrap((off + 4n))), acr_tls__decimal2(s, al_wrap((off + 6n))), acr_tls__decimal2(s, al_wrap((off + 8n))));
+    }
   }
 }
 
@@ -3605,12 +3851,12 @@ function acr_tls__x509ExtensionDefaults() {
   return acr_tls__makeX509extensions(null, null, null, -1n, null, null);
 }
 
-/** Decode dNSName and iPAddress GeneralNames into comparable strings. */
+/** Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER. */
 // local
-/** @param {string} buf @param {bigint} off @param {bigint} end @param {readonly string[]} acc @returns {(readonly string[] | null)} */
+/** @param {string} buf @param {bigint} off @param {bigint} end @param {readonly string[]} acc @returns {([boolean, readonly string[]] | null)} */
 function acr_tls__x509SanLoop(buf, off, end, acc) {
   if ((off === end)) {
-    return reverse(acc);
+    return cons(true, reverse(acc));
   } else {
     const name = acr_tls__derReadTlv(buf, off, end);
     if ((name === null)) {
@@ -3624,8 +3870,10 @@ function acr_tls__x509SanLoop(buf, off, end, acc) {
           (String(al_at(buf, nth(1n, name))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 1n)))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 2n)))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 3n))))),
           acc
         ));
+      } else if ((n === 16n)) {
+        return acr_tls__x509SanLoop(buf, nth(3n, name), end, cons(acr_tls__formatIpv6Hex(al_sub(buf, nth(1n, name), nth(2n, name)), 0n, null), acc));
       } else {
-        return acr_tls__x509SanLoop(buf, nth(3n, name), end, acc);
+        return null;
       }
     } else {
       return acr_tls__x509SanLoop(buf, nth(3n, name), end, acc);
@@ -3655,19 +3903,12 @@ function acr_tls__x509ApplyExtension(buf, ext, state) {
       if (((seq === null) || (!(nth(0n, seq) === 48n)) || (!(nth(3n, seq) === innerEnd)))) {
         return null;
       } else {
-        const names = acr_tls__x509SanLoop(buf, nth(1n, seq), nth(2n, seq), null);
-        if ((names === null)) {
-          return acr_tls__makeX509extensions(
-            null,
-            true,
-            acr_tls__x509extensionsIsCa(state),
-            acr_tls__x509extensionsPathLen(state),
-            acr_tls__x509extensionsKeyUsagePresent(state),
-            acr_tls__x509extensionsKeyCertSign(state)
-          );
+        const parsed = acr_tls__x509SanLoop(buf, nth(1n, seq), nth(2n, seq), null);
+        if ((parsed === null)) {
+          return null;
         } else {
           return acr_tls__makeX509extensions(
-            names,
+            tail(parsed),
             true,
             acr_tls__x509extensionsIsCa(state),
             acr_tls__x509extensionsPathLen(state),
@@ -3838,11 +4079,16 @@ function acr_tls__x509ParseCertificate(der) {
         const key = acr_tls__x509ParseSpki(der, spki);
         const ext = acr_tls__x509ParseExtensions(der, nth(3n, spki), nth(2n, tbs));
         const kind = acr_tls__x509SignatureKind(der, outerAlg);
+        const nbSec = ((nb === null) ? -1n : acr_tls__x509Time(der, nb));
+        const naSec = ((na === null) ? -1n : acr_tls__x509Time(der, na));
         if (((nb === null) ||
           (na === null) ||
           (key === null) ||
           (ext === null) ||
           (kind === null) ||
+          (nbSec < 0n) ||
+          (naSec < 0n) ||
+          (nbSec > naSec) ||
           (!(nth(3n, na) === nth(2n, validity))))) {
           return null;
         } else {
@@ -3853,8 +4099,8 @@ function acr_tls__x509ParseCertificate(der) {
             al_sub(der, al_wrap((nth(1n, sigbits) + 1n)), nth(2n, sigbits)),
             al_sub(der, nth(3n, innerAlg), nth(3n, issuer)),
             al_sub(der, nth(3n, validity), nth(3n, subject)),
-            acr_tls__x509Time(der, nb),
-            acr_tls__x509Time(der, na),
+            nbSec,
+            naSec,
             acr_tls__x509NameCn(der, subject, nth(1n, subject)),
             acr_tls__x509extensionsSanNames(ext),
             acr_tls__x509extensionsSanPresent(ext),
@@ -3947,17 +4193,36 @@ function acr_tls__decimalAt(s, off, v) {
   }
 }
 
-/** Obtain Unix time from Linux boot time plus /proc uptime, including suspended time. */
+/**
+ * Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
+ * /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
+ * 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
+ */
 // local
 /** @caps !fs-ro @returns {bigint} */
 function acr_tls__x509NowSeconds() {
   const stat = readFile("/proc/stat");
   const at = stringFind(stat, "btime ", 0n);
   const uptime = readFile("/proc/uptime");
-  if ((at < 0n)) {
-    return -1n;
+  const procNow = (
+    (at < 0n)
+      ? -1n
+      : al_wrap((acr_tls__decimalAt(stat, al_wrap((at + 6n)), 0n) + acr_tls__decimalAt(uptime, 0n, 0n)))
+  );
+  if (((procNow < 0n) || (sysStat("/sys/class/rtc/rtc0/since_epoch") === null))) {
+    return procNow;
   } else {
-    return al_wrap((acr_tls__decimalAt(stat, al_wrap((at + 6n)), 0n) + acr_tls__decimalAt(uptime, 0n, 0n)));
+    const rtcS = readFile("/sys/class/rtc/rtc0/since_epoch");
+    if (((al_len(rtcS) > 0n) && (al_at(rtcS, 0n) >= 48n) && (al_at(rtcS, 0n) <= 57n))) {
+      const rtc = acr_tls__decimalAt(rtcS, 0n, 0n);
+      if (((rtc >= procNow) && (al_wrap((rtc - procNow)) <= 2n))) {
+        return rtc;
+      } else {
+        return procNow;
+      }
+    } else {
+      return procNow;
+    }
   }
 }
 
@@ -4005,41 +4270,64 @@ function acr_tls__x509IssuerValid(cert, now) {
   );
 }
 
-/** Find a certificate by exact DER Name subject. */
+/** Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature. */
 // local
-/** @param {string} name @param {readonly AcrTls__X509Certificate[]} certs @returns {(AcrTls__X509Certificate | null)} */
-function acr_tls__x509FindSubject(name, certs) {
-  if ((certs === null)) {
+/** @param {AcrTls__X509Certificate} cert @param {AcrTls__X509Certificate} issuer @param {bigint} now @param {bigint} caBelow @returns {boolean} */
+function acr_tls__x509IssuerSignsCert(cert, issuer, now, caBelow) {
+  return (
+    al_equal(acr_tls__x509certificateIssuer(cert), acr_tls__x509certificateSubject(issuer))
+      ? (
+        al_truthy(acr_tls__x509IssuerValid(issuer, now))
+          ? (
+            ((acr_tls__x509certificatePathLen(issuer) < 0n) ||
+              (caBelow <= acr_tls__x509certificatePathLen(issuer)))
+              ? acr_tls__x509VerifySignature(cert, issuer)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed. */
+// local
+/** @param {AcrTls__X509Certificate} cert @param {readonly AcrTls__X509Certificate[]} roots @param {bigint} now @param {bigint} caBelow @returns {boolean} */
+function acr_tls__x509TryRoots(cert, roots, now, caBelow) {
+  if ((roots === null)) {
     return null;
-  } else if (al_equal(name, acr_tls__x509certificateSubject(head(certs)))) {
-    return head(certs);
+  } else if (al_truthy(acr_tls__x509IssuerSignsCert(cert, head(roots), now, caBelow))) {
+    return true;
   } else {
-    return acr_tls__x509FindSubject(name, tail(certs));
+    return acr_tls__x509TryRoots(cert, tail(roots), now, caBelow);
   }
 }
 
-/** Validate a linear leaf-to-anchor path with CA and pathLen constraints. */
+/** Try every matching intermediate candidate in cands and continue path building toward roots. */
+// local
+/** @param {AcrTls__X509Certificate} cert @param {readonly AcrTls__X509Certificate[]} cands @param {readonly AcrTls__X509Certificate[]} allInter @param {readonly AcrTls__X509Certificate[]} roots @param {bigint} now @param {bigint} caBelow @param {bigint} depth @returns {boolean} */
+function acr_tls__x509TryIntermediates(cert, cands, allInter, roots, now, caBelow, depth) {
+  if ((cands === null)) {
+    return null;
+  } else if ((al_truthy(acr_tls__x509IssuerSignsCert(cert, head(cands), now, caBelow)) &&
+    al_truthy(acr_tls__x509ValidatePathLoop(head(cands), allInter, roots, now, al_wrap((caBelow + 1n)), al_wrap((depth + 1n)))))) {
+    return true;
+  } else {
+    return acr_tls__x509TryIntermediates(cert, tail(cands), allInter, roots, now, caBelow, depth);
+  }
+}
+
+/** Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints. */
 // local
 /** @param {AcrTls__X509Certificate} cert @param {readonly AcrTls__X509Certificate[]} intermediates @param {readonly AcrTls__X509Certificate[]} roots @param {bigint} now @param {bigint} caBelow @param {bigint} depth @returns {boolean} */
 function acr_tls__x509ValidatePathLoop(cert, intermediates, roots, now, caBelow, depth) {
   if ((depth > 16n)) {
     return null;
   } else {
-    const issuerName = acr_tls__x509certificateIssuer(cert);
-    const intermediate = acr_tls__x509FindSubject(issuerName, intermediates);
-    const root = acr_tls__x509FindSubject(issuerName, roots);
-    const issuer = ((root === null) ? intermediate : root);
-    if (((issuer === null) ||
-      (!(al_truthy(acr_tls__x509IssuerValid(issuer, now)))) ||
-      ((acr_tls__x509certificatePathLen(issuer) >= 0n) &&
-        (caBelow > acr_tls__x509certificatePathLen(issuer))) ||
-      (!(al_truthy(acr_tls__x509VerifySignature(cert, issuer)))))) {
-      return null;
-    } else if ((!(root === null))) {
-      return true;
-    } else {
-      return acr_tls__x509ValidatePathLoop(issuer, intermediates, roots, now, al_wrap((caBelow + 1n)), al_wrap((depth + 1n)));
-    }
+    return al_or(
+      acr_tls__x509TryRoots(cert, roots, now, caBelow),
+      () => acr_tls__x509TryIntermediates(cert, intermediates, intermediates, roots, now, caBelow, depth)
+    );
   }
 }
 
@@ -4105,11 +4393,13 @@ function acr_tls__x509ParseRoots(ders, acc) {
   }
 }
 
-/** Read a CA argument as inline PEM when marked, otherwise as a filesystem path. */
+/** Read a CA argument as inline PEM when marked, empty string as empty, otherwise as a filesystem path. */
 // local
 /** @param {string} pemOrPath @caps !fs-ro @returns {string} */
 function acr_tls__x509LoadCaArgument(pemOrPath) {
-  if ((stringFind(pemOrPath, "-----BEGIN CERTIFICATE-----", 0n) >= 0n)) {
+  if ((al_len(pemOrPath) === 0n)) {
+    return "";
+  } else if ((stringFind(pemOrPath, "-----BEGIN CERTIFICATE-----", 0n) >= 0n)) {
     return pemOrPath;
   } else {
     return readFile(pemOrPath);
@@ -4242,8 +4532,8 @@ function acr_tls__tlsVerifyCv(msg, certPub, transcript) {
  * Allows at most one RFC 8446 middlebox compatibility CCS strictly before EncryptedExtensions.
  */
 // local
-/** @param {bigint} fd @param {ReadonlyMap<string, string>} hk @param {string} tr @param {string} pin @param {string} caPem @param {string} sni @param {bigint} timeoutMs @param {bigint} expected @param {AcrTls__Word64} seq @param {string} buf @param {AcrTls__X509PublicKey} pub @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
-function acr_tls__tlsClientFlight(fd, hk, tr, pin, caPem, sni, timeoutMs, expected, seq, buf, pub) {
+/** @param {bigint} fd @param {ReadonlyMap<string, string>} hk @param {string} tr @param {string} pin @param {string} caPem @param {boolean} requireCa @param {string} sni @param {bigint} timeoutMs @param {bigint} expected @param {AcrTls__Word64} seq @param {string} buf @param {AcrTls__X509PublicKey} pub @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsClientFlight(fd, hk, tr, pin, caPem, requireCa, sni, timeoutMs, expected, seq, buf, pub) {
   const allowCcs = (
     al_bool((expected === 8n)) &&
     (
@@ -4263,14 +4553,14 @@ function acr_tls__tlsClientFlight(fd, hk, tr, pin, caPem, sni, timeoutMs, expect
       if (((ext === null) || (!al_truthy(acr_tls__tlsEeValid(ext))))) {
         return acr_tls__tlsAbort(fd);
       } else {
-        return acr_tls__tlsClientFlight(fd, hk, (tr + msg), pin, caPem, sni, timeoutMs, 11n, next, rest, pub);
+        return acr_tls__tlsClientFlight(fd, hk, (tr + msg), pin, caPem, requireCa, sni, timeoutMs, 11n, next, rest, pub);
       }
     } else if ((expected === 11n)) {
       const ders = acr_tls__tlsExtractCertChain(msg);
       const edKey = ((ders === null) ? null : acr_tls__tlsExtractCertEd25519Pub(head(ders)));
       const fastKey = ((edKey === null) ? null : acr_tls__makeX509publickey(sym("ed25519"), edKey, 0n));
       const chain = (
-        ((!(al_equal(caPem, ""))) || (fastKey === null))
+        (al_truthy(requireCa) || (fastKey === null))
           ? ((ders === null) ? null : acr_tls__x509ParseList(ders, null))
           : null
       );
@@ -4280,9 +4570,9 @@ function acr_tls__tlsClientFlight(fd, hk, tr, pin, caPem, sni, timeoutMs, expect
           ? ((leaf === null) ? null : acr_tls__x509certificatePublicKey(leaf))
           : fastKey
       );
-      const roots = (al_equal(caPem, "") ? null : acr_tls__x509ParseRoots(acr_tls__acrTlsParsePem(caPem), null));
+      const roots = ((!al_truthy(requireCa)) ? null : acr_tls__x509ParseRoots(acr_tls__acrTlsParsePem(caPem), null));
       const trusted = (
-        al_equal(caPem, "")
+        (!al_truthy(requireCa))
           ? true
           : (
             (!(roots === null))
@@ -4306,11 +4596,11 @@ function acr_tls__tlsClientFlight(fd, hk, tr, pin, caPem, sni, timeoutMs, expect
       if (((key === null) || (!al_truthy(trusted)) || (!al_truthy(pinned)))) {
         return acr_tls__tlsAbort(fd);
       } else {
-        return acr_tls__tlsClientFlight(fd, hk, (tr + msg), pin, caPem, sni, timeoutMs, 15n, next, rest, key);
+        return acr_tls__tlsClientFlight(fd, hk, (tr + msg), pin, caPem, requireCa, sni, timeoutMs, 15n, next, rest, key);
       }
     } else if ((expected === 15n)) {
       if (al_truthy(acr_tls__tlsVerifyCv(msg, pub, tr))) {
-        return acr_tls__tlsClientFlight(fd, hk, (tr + msg), pin, caPem, sni, timeoutMs, 20n, next, rest, pub);
+        return acr_tls__tlsClientFlight(fd, hk, (tr + msg), pin, caPem, requireCa, sni, timeoutMs, 20n, next, rest, pub);
       } else {
         return acr_tls__tlsAbort(fd);
       }
@@ -4367,9 +4657,9 @@ function acr_tls__tlsFinishedOk(msg, key, th) {
 
 /** Start the authenticated server flight with EncryptedExtensions, before accepting any certificate. */
 // local
-/** @param {bigint} fd @param {ReadonlyMap<string, string>} hk @param {string} tr @param {string} pin @param {string} caPem @param {string} sni @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
-function acr_tls__tlsClientProcessHs(fd, hk, tr, pin, caPem, sni, timeoutMs) {
-  return acr_tls__tlsClientFlight(fd, hk, tr, pin, caPem, sni, timeoutMs, 8n, acr_tls__tlsSeqZero(), "", acr_tls__makeX509publickey(sym("none"), "", 0n));
+/** @param {bigint} fd @param {ReadonlyMap<string, string>} hk @param {string} tr @param {string} pin @param {string} caPem @param {boolean} requireCa @param {string} sni @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsClientProcessHs(fd, hk, tr, pin, caPem, requireCa, sni, timeoutMs) {
+  return acr_tls__tlsClientFlight(fd, hk, tr, pin, caPem, requireCa, sni, timeoutMs, 8n, acr_tls__tlsSeqZero(), "", acr_tls__makeX509publickey(sym("none"), "", 0n));
 }
 
 /** Install application traffic keys only after the expected Finished is verified. */
@@ -5102,17 +5392,35 @@ function acr_tls__acrHttpsRequestPinned(host, port, method, path, body, expected
   }
 }
 
-/** Make a CA-verified HTTPS request with an explicit SNI/hostname identity. */
+/** Format an HTTP Host header value from sni, wrapping bare IPv6 literals in brackets per RFC 9110. */
+// local
+/** @param {string} sni @returns {string} */
+function acr_tls__httpsHostHeader(sni) {
+  if (((bytesFindByte(sni, 0n, 58n) >= 0n) &&
+    (!((al_len(sni) >= 2n) &&
+      (al_at(sni, 0n) === 91n) &&
+      (al_at(sni, al_wrap((al_len(sni) - 1n))) === 93n))))) {
+    return ("[" + sni + "]");
+  } else {
+    return sni;
+  }
+}
+
+/**
+ * Make a CA-verified HTTPS request with an explicit SNI/hostname identity.
+ * Rejects control/whitespace/empty sni, host, method, or path and empty CA bundles before connecting.
+ */
 /** @param {string} host @param {bigint} port @param {string} sni @param {string} method @param {string} path @param {string} body @param {string} caPemOrPath @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(string | null)} */
 function acr_tls__acrHttpsRequestCa(host, port, sni, method, path, body, caPemOrPath, timeoutMs) {
   const reqPath = ((al_len(path) > 0n) ? path : "/");
   if ((!(al_truthy(acr_tls__httpsWireAtomP(host)) &&
+    al_truthy(acr_tls__httpsWireAtomP(sni)) &&
     al_truthy(acr_tls__httpsWireAtomP(method)) &&
     al_truthy(acr_tls__httpsWireAtomP(reqPath))))) {
     return null;
   } else {
     const pem = acr_tls__x509LoadCaArgument(caPemOrPath);
-    return acr_tls__acrHttpsRequestConnection(acr_tls__tlsConnectImpl(host, port, sni, "", pem, timeoutMs), host, method, reqPath, body, timeoutMs);
+    return acr_tls__acrHttpsRequestConnection(acr_tls__tlsConnectImpl(host, port, sni, "", pem, true, timeoutMs), acr_tls__httpsHostHeader(sni), method, reqPath, body, timeoutMs);
   }
 }
 

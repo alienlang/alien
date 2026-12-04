@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 91 fns, 0 structs | 30 effectful]
-// effects: spawn=3
+// [Alien pure view (go) | 125 fns, 5 structs | 61 effectful]
+// effects: spawn=6
 package acr_http
 
 // Alien semantics helpers used below
@@ -141,15 +141,19 @@ func alDel(m map[any]any, k any) map[any]any {
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
+func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
+func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_http
 
-// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post
+// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
 // import acr_net as net
 
 // import acr_supervisor as sup
+
+// import acr_tls as tls
 
 // Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
 // detail), and rest the bytes already buffered past them.
@@ -163,6 +167,123 @@ type StatusLine = []any
 
 // Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host).
 type HdrState = []any
+
+// Result of reading an HTTP header block over TLS 1.3 (threading latest TLSConnection).
+type TlsHdrRes interface {
+	isTlsHdrRes()
+}
+
+type TlsHdrOk struct {
+	Conn tls.Tlsconnection
+	Block string
+	Rest string
+}
+
+func (TlsHdrOk) isTlsHdrRes() {}
+
+type TlsHdrErr struct {
+	Conn tls.Tlsconnection
+	Tag AlSym
+	Detail string
+}
+
+func (TlsHdrErr) isTlsHdrRes() {}
+
+// Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection).
+type TlsBufRes interface {
+	isTlsBufRes()
+}
+
+type TlsBufOk struct {
+	Conn tls.Tlsconnection
+	Data string
+	Rest string
+}
+
+func (TlsBufOk) isTlsBufRes() {}
+
+type TlsBufTooLarge struct {
+	Conn tls.Tlsconnection
+	Detail string
+}
+
+func (TlsBufTooLarge) isTlsBufRes() {}
+
+type TlsBufErr struct {
+	Conn tls.Tlsconnection
+	Detail string
+}
+
+func (TlsBufErr) isTlsBufRes() {}
+
+// Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
+type TlsStreamCmd interface {
+	isTlsStreamCmd()
+}
+
+type TlsStreamWrite struct {
+	ReplyTo AlPid
+	Wire string
+}
+
+func (TlsStreamWrite) isTlsStreamCmd() {}
+
+type TlsStreamFinish struct {
+	ReplyTo AlPid
+	Wire string
+}
+
+func (TlsStreamFinish) isTlsStreamCmd() {}
+
+type TlsStreamFinishAck struct{}
+
+func (TlsStreamFinishAck) isTlsStreamCmd() {}
+
+type TlsStreamCancel struct{}
+
+func (TlsStreamCancel) isTlsStreamCmd() {}
+
+// Replies from the per-stream TLS writer actor.
+type TlsStreamAns interface {
+	isTlsStreamAns()
+}
+
+type TlsStreamWriteRes struct {
+	From AlPid
+	Ok bool
+}
+
+func (TlsStreamWriteRes) isTlsStreamAns() {}
+
+type TlsStreamFinishRes struct {
+	From AlPid
+	Ok bool
+	Conn *tls.Tlsconnection
+}
+
+func (TlsStreamFinishRes) isTlsStreamAns() {}
+
+// Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
+type HttpsSession struct {
+	Conn tls.Tlsconnection
+	Host string
+	Port int64
+	Buf string
+}
+
+func makeHttpssession(conn tls.Tlsconnection, host string, port int64, buf string) HttpsSession {
+	return HttpsSession{Conn: conn, Host: host, Port: port, Buf: buf}
+}
+
+// Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls.
+// local
+func tlsConnFd(conn tls.Tlsconnection) int64 {
+	_ = conn
+	if false {
+		return fd
+	}
+	panic("non-exhaustive")
+}
 
 // Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
 // --strict-types their value type is a type parameter: a record is built as a mixed literal, then
@@ -413,12 +534,6 @@ func intToHex(n int64) string {
 	} else {
 		return intToHexLoop(n, nil)
 	}
-}
-
-// Returns t if lowercase needle appears inside haystack (case-insensitive).
-// local
-func strContainsCi(haystack string, needleLower string) bool {
-	return (stringFind(asciiLower(haystack), needleLower, 0) >= 0)
 }
 
 // Returns t if string s begins with prefix.
@@ -816,6 +931,26 @@ func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string, dup
 	}
 }
 
+// Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
+// field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+// local
+func parseCommonRequestHeaders(raw string, pos int64, n int64) *map[string]string {
+	hostEol := stringFind(raw, "\r\n", pos)
+	if ((hostEol < alWrap((pos + 6))) || (!(alTruthy(stringEqAt(raw, pos, "Host: "))))) {
+		return nil
+	} else {
+		connPos := alWrap((hostEol + 2))
+		connLen := 22
+		if ((n == alWrap((connPos + connLen))) &&
+			alTruthy(stringEqAt(raw, connPos, "Connection: keep-alive")) &&
+			alTruthy(noCtlLoop(raw, alWrap((pos + 6)), hostEol))) {
+			return map[any]any{"host": alSub(raw, alWrap((pos + 6)), hostEol), "connection": "keep-alive"}
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
 // Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
 // local
 func internMethod(raw string, lo int64, hi int64) string {
@@ -1174,6 +1309,320 @@ func readUntilEofLoop(fd int64, maxBody int64, timeoutMs int64, total int64, chu
 	}
 }
 
+// Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where "" means EOF.
+// local
+// !caps: !io
+func tlsReadChunk(conn tls.Tlsconnection, timeoutMs int64) P {
+	result := func() P {
+		rd := tls.acrTlsRead(conn, timeoutMs)
+		if (rd == nil) {
+			return nil
+		} else if alEq(alTail(rd), alSym("eof")) {
+			return alCons(alHead(rd), "")
+		} else if stringp(alTail(rd)) {
+			return alCons(alHead(rd), alTail(rd))
+		} else {
+			return nil
+		}
+	}()
+	alAssert(alTruthy(pair(tls.tlsconnection, str)), "ensures")
+	return result
+}
+
+// Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
+// local
+// !caps: !io
+func tlsReadHeaderBlock(conn tls.Tlsconnection, buf string, maxBytes int64, timeoutMs int64, scanFrom int64) TlsHdrRes {
+	blen := alLen(buf)
+	if (blen == 0) {
+		rd := tlsReadChunk(conn, timeoutMs)
+		if (rd == nil) {
+			return TlsHdrErr{Conn: conn, Tag: alSym("timeout"), Detail: "header read timeout"}
+		} else if (alLen(alTail(rd)) == 0) {
+			return TlsHdrErr{Conn: alHead(rd), Tag: alSym("eof"), Detail: "clean eof"}
+		} else {
+			return tlsReadHeaderBlock(alHead(rd), alTail(rd), maxBytes, timeoutMs, 0)
+		}
+	} else {
+		idx := stringFind(buf, "\r\n\r\n", scanFrom)
+		if (idx >= 0) {
+			if (idx > maxBytes) {
+				return TlsHdrErr{Conn: conn, Tag: alSym("too-large"), Detail: "header too large"}
+			} else {
+				after := alWrap((idx + 4))
+				return TlsHdrOk{Conn: conn, Block: alSub(buf, 0, idx), Rest: func() any { if (after == blen) { return "" }; return alSub(buf, after, blen) }()}
+			}
+		} else if (blen >= alWrap((maxBytes + 4))) {
+			return TlsHdrErr{Conn: conn, Tag: alSym("too-large"), Detail: "header too large"}
+		} else {
+			rd := tlsReadChunk(conn, timeoutMs)
+			if (rd == nil) {
+				return TlsHdrErr{Conn: conn, Tag: alSym("timeout"), Detail: "header read timeout"}
+			} else if (alLen(alTail(rd)) == 0) {
+				return TlsHdrErr{Conn: alHead(rd), Tag: alSym("eof-partial"), Detail: "unexpected eof in headers"}
+			} else {
+				nextBuf := alCat(buf, alTail(rd))
+				nextScan := func() any { if (blen > 3) { return alWrap((blen - 3)) }; return 0 }()
+				return tlsReadHeaderBlock(alHead(rd), nextBuf, maxBytes, timeoutMs, nextScan)
+			}
+		}
+	}
+}
+
+// Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected.
+// local
+// !caps: !io
+func tlsReadExactLoop(conn tls.Tlsconnection, want int64, got int64, timeoutMs int64, chunks []string) TlsBufRes {
+	if (got >= want) {
+		joined := bytesConcat(reverse(chunks))
+		jlen := alLen(joined)
+		return TlsBufOk{Conn: conn, Data: alSub(joined, 0, want), Rest: func() any { if (jlen == want) { return "" }; return alSub(joined, want, jlen) }()}
+	} else {
+		rd := tlsReadChunk(conn, timeoutMs)
+		if (rd == nil) {
+			return TlsBufErr{Conn: conn, Detail: "unexpected eof or timeout reading body"}
+		} else if (alLen(alTail(rd)) == 0) {
+			return TlsBufErr{Conn: alHead(rd), Detail: "unexpected eof reading body"}
+		} else {
+			return tlsReadExactLoop(
+				alHead(rd),
+				want,
+				alWrap((got + alLen(alTail(rd)))),
+				timeoutMs,
+				alCons(alTail(rd), chunks),
+			)
+		}
+	}
+}
+
+// Reads exactly want bytes starting from buf then TLS connection conn, preserving excess bytes.
+// local
+// !caps: !io
+func tlsReadExactBody(conn tls.Tlsconnection, buf string, want int64, timeoutMs int64) TlsBufRes {
+	blen := alLen(buf)
+	if (want <= 0) {
+		return TlsBufOk{Conn: conn, Data: "", Rest: buf}
+	} else if (blen >= want) {
+		return TlsBufOk{Conn: conn, Data: alSub(buf, 0, want), Rest: alSub(buf, want, blen)}
+	} else if (blen == 0) {
+		return tlsReadExactLoop(conn, want, 0, timeoutMs, nil)
+	} else {
+		return tlsReadExactLoop(conn, want, blen, timeoutMs, []any{buf})
+	}
+}
+
+// Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
+// local
+// !caps: !io
+func tlsReadLineCrlf(conn tls.Tlsconnection, buf string, maxLine int64, timeoutMs int64, scanFrom int64) TlsBufRes {
+	idx := stringFind(buf, "\r\n", scanFrom)
+	if (idx >= 0) {
+		if (idx > maxLine) {
+			return TlsBufErr{Conn: conn, Detail: "line too long"}
+		} else {
+			return TlsBufOk{Conn: conn, Data: alSub(buf, 0, idx), Rest: alSub(buf, alWrap((idx + 2)), alLen(buf))}
+		}
+	} else {
+		blen := alLen(buf)
+		if (blen >= alWrap((maxLine + 2))) {
+			return TlsBufErr{Conn: conn, Detail: "line too long"}
+		} else {
+			rd := tlsReadChunk(conn, timeoutMs)
+			if (rd == nil) {
+				return TlsBufErr{Conn: conn, Detail: "unexpected eof or timeout reading line"}
+			} else if (alLen(alTail(rd)) == 0) {
+				return TlsBufErr{Conn: alHead(rd), Detail: "unexpected eof reading line"}
+			} else {
+				nextBuf := func() any { if (blen == 0) { return alTail(rd) }; return alCat(buf, alTail(rd)) }()
+				nextScan := func() any { if (blen > 1) { return alWrap((blen - 1)) }; return 0 }()
+				return tlsReadLineCrlf(alHead(rd), nextBuf, maxLine, timeoutMs, nextScan)
+			}
+		}
+	}
+}
+
+// Consumes trailing chunked headers over TLS until an empty CRLF line.
+// local
+// !caps: !io
+func tlsConsumeTrailers(conn tls.Tlsconnection, buf string, timeoutMs int64, maxLines int64) TlsBufRes {
+	if (maxLines <= 0) {
+		return TlsBufErr{Conn: conn, Detail: "too many trailer lines"}
+	} else {
+		__xar_m := tlsReadLineCrlf(conn, buf, 8192, timeoutMs, 0)
+		if __xar_v, ok := __xar_m.(TlsBufErr); ok {
+			c1 := __xar_v.Conn
+			_ = c1
+			msg := __xar_v.Detail
+			_ = msg
+			return TlsBufErr{Conn: c1, Detail: msg}
+		}
+		if __xar_v, ok := __xar_m.(TlsBufTooLarge); ok {
+			c1 := __xar_v.Conn
+			_ = c1
+			msg := __xar_v.Detail
+			_ = msg
+			return TlsBufTooLarge{Conn: c1, Detail: msg}
+		}
+		if __xar_v, ok := __xar_m.(TlsBufOk); ok {
+			c1 := __xar_v.Conn
+			_ = c1
+			line := __xar_v.Data
+			_ = line
+			rest := __xar_v.Rest
+			_ = rest
+			if (alLen(line) == 0) {
+				return TlsBufOk{Conn: c1, Data: "", Rest: rest}
+			} else if (!(alTruthy(noCtlLoop(line, 0, alLen(line))))) {
+				return TlsBufErr{Conn: c1, Detail: "invalid trailer line"}
+			} else {
+				return tlsConsumeTrailers(c1, rest, timeoutMs, alWrap((maxLines - 1)))
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+// Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+// local
+// !caps: !io
+func tlsReadChunkedLoop(conn tls.Tlsconnection, buf string, maxBody int64, timeoutMs int64, total int64, parts []string) TlsBufRes {
+	__xar_m := tlsReadLineCrlf(conn, buf, 1024, timeoutMs, 0)
+	if __xar_v, ok := __xar_m.(TlsBufErr); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		msg := __xar_v.Detail
+		_ = msg
+		return TlsBufErr{Conn: c1, Detail: msg}
+	}
+	if __xar_v, ok := __xar_m.(TlsBufTooLarge); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		msg := __xar_v.Detail
+		_ = msg
+		return TlsBufTooLarge{Conn: c1, Detail: msg}
+	}
+	if __xar_v, ok := __xar_m.(TlsBufOk); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		szLine := __xar_v.Data
+		_ = szLine
+		buf1 := __xar_v.Rest
+		_ = buf1
+		sz := parseHexInt(szLine)
+		if (sz < 0) {
+			return TlsBufErr{Conn: c1, Detail: "invalid chunk size"}
+		} else if (sz == 0) {
+			__xar_m_2 := tlsConsumeTrailers(c1, buf1, timeoutMs, 64)
+			if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				msg := __xar_v_2.Detail
+				_ = msg
+				return TlsBufErr{Conn: c2, Detail: msg}
+			}
+			if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				msg := __xar_v_2.Detail
+				_ = msg
+				return TlsBufTooLarge{Conn: c2, Detail: msg}
+			}
+			if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				rest := __xar_v_2.Rest
+				_ = rest
+				return TlsBufOk{Conn: c2, Data: bytesConcat(reverse(parts)), Rest: rest}
+			}
+			panic("non-exhaustive")
+		} else if (sz > alWrap((1152921504606846975 - total))) {
+			return TlsBufErr{Conn: c1, Detail: "chunk size overflow"}
+		} else if (sz > alWrap((maxBody - total))) {
+			return TlsBufTooLarge{Conn: c1, Detail: "chunked body too large"}
+		} else {
+			__xar_m_2 := tlsReadExactBody(c1, buf1, sz, timeoutMs)
+			if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				msg := __xar_v_2.Detail
+				_ = msg
+				return TlsBufErr{Conn: c2, Detail: msg}
+			}
+			if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				msg := __xar_v_2.Detail
+				_ = msg
+				return TlsBufTooLarge{Conn: c2, Detail: msg}
+			}
+			if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				chunkData := __xar_v_2.Data
+				_ = chunkData
+				buf2 := __xar_v_2.Rest
+				_ = buf2
+				__xar_m_3 := tlsReadExactBody(c2, buf2, 2, timeoutMs)
+				if __xar_v_3, ok := __xar_m_3.(TlsBufErr); ok {
+					c3 := __xar_v_3.Conn
+					_ = c3
+					msg := __xar_v_3.Detail
+					_ = msg
+					return TlsBufErr{Conn: c3, Detail: msg}
+				}
+				if __xar_v_3, ok := __xar_m_3.(TlsBufTooLarge); ok {
+					c3 := __xar_v_3.Conn
+					_ = c3
+					msg := __xar_v_3.Detail
+					_ = msg
+					return TlsBufTooLarge{Conn: c3, Detail: msg}
+				}
+				if __xar_v_3, ok := __xar_m_3.(TlsBufOk); ok {
+					c3 := __xar_v_3.Conn
+					_ = c3
+					crlf := __xar_v_3.Data
+					_ = crlf
+					buf3 := __xar_v_3.Rest
+					_ = buf3
+					if (!(alEqual(crlf, "\r\n"))) {
+						return TlsBufErr{Conn: c3, Detail: "missing chunk CRLF"}
+					} else {
+						return tlsReadChunkedLoop(c3, buf3, maxBody, timeoutMs, alWrap((total + sz)), alCons(chunkData, parts))
+					}
+				}
+				panic("non-exhaustive")
+			}
+			panic("non-exhaustive")
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body.
+// local
+// !caps: !io
+func tlsReadUntilEofLoop(conn tls.Tlsconnection, maxBody int64, timeoutMs int64, total int64, chunks []string) TlsBufRes {
+	if (total >= maxBody) {
+		return TlsBufTooLarge{Conn: conn, Detail: "body too large"}
+	} else {
+		rd := tlsReadChunk(conn, timeoutMs)
+		if (rd == nil) {
+			return TlsBufErr{Conn: conn, Detail: "timeout reading body"}
+		} else if (alLen(alTail(rd)) == 0) {
+			return TlsBufOk{Conn: alHead(rd), Data: bytesConcat(reverse(chunks)), Rest: ""}
+		} else {
+			c1 := alHead(rd)
+			d1 := alTail(rd)
+			if (alWrap((total + alLen(d1))) > maxBody) {
+				return TlsBufTooLarge{Conn: c1, Detail: "body too large"}
+			} else {
+				return tlsReadUntilEofLoop(c1, maxBody, timeoutMs, alWrap((total + alLen(d1))), alCons(d1, chunks))
+			}
+		}
+	}
+}
+
 // Builds an HTTP response map with :status, :headers, and :body fields.
 func acrHttpResponse[K any, U any, V any](status int64, headers *map[K]U, body string) map[AlSym]V {
 	return hrec(
@@ -1334,19 +1783,23 @@ func headersClosesConnP[K any, U any](hdrs map[K]U) bool {
 func respClosesConnP[V any](resp0 map[AlSym]V) bool {
 	resp := func() any { if (0 == 1) { return alSym("resp") }; return resp0 }()
 	if (alHas(resp, alSym(":headers")) && mapp(alGet(resp, alSym(":headers")))) {
-		return headersClosesConnP(alGet(resp, alSym(":headers")))
+		hdrs := alGet(resp, alSym(":headers"))
+		if ((alLen(hdrs) == 0) || ((alLen(hdrs) == 1) && alHas(hdrs, "content-type"))) {
+			return nil
+		} else {
+			return headersClosesConnP(hdrs)
+		}
 	} else {
 		panic("non-exhaustive")
 	}
 }
 
-// Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
+// Serializes a complete non-chunked HTTP/1.1 response map into a single wire string. For HEAD
 // requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
 // carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
 // response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
 // local
-// !caps: !io
-func writeHttpResponse[V any](fd int64, resp0 map[AlSym]V, keepAlive bool, timeoutMs int64, headP bool) bool {
+func formatHttpResponseWire[V any](resp0 map[AlSym]V, keepAlive bool, headP bool) string {
 	resp := func() any { if (0 == 1) { return alSym("resp") }; return resp0 }()
 	status := func() any { if alHas(resp, alSym(":status")) { return alGet(resp, alSym(":status")) }; return 200 }()
 	hdrs := func() any { if (alHas(resp, alSym(":headers")) && mapp(alGet(resp, alSym(":headers")))) { return alGet(resp, alSym(":headers")) }; return map[any]any{} }()
@@ -1357,42 +1810,159 @@ func writeHttpResponse[V any](fd int64, resp0 map[AlSym]V, keepAlive bool, timeo
 	statusLine := formatStatusLine(status)
 	hlen := alLen(hdrs)
 	connHdr := func() any { if alTruthy(keepAlive) { return "connection: keep-alive\r\n\r\n" }; return "connection: close\r\n\r\n" }()
-	wire := func() any {
-		if (hlen == 0) {
-			return alCat(statusLine, clLine, connHdr, body)
-		} else if ((hlen == 1) && alHas(hdrs, "content-type")) {
-			return alCat(statusLine, "content-type: ", sanitizeHdrStr(alStr(alGet(hdrs, "content-type"))), "\r\n", clLine, connHdr, body)
+	if (hlen == 0) {
+		return alCat(statusLine, clLine, connHdr, body)
+	} else if ((hlen == 1) && alHas(hdrs, "content-type")) {
+		ct := alStr(alGet(hdrs, "content-type"))
+		if alEqual(ct, "application/json; charset=utf-8") {
+			return alCat(statusLine, "content-type: application/json; charset=utf-8\r\n", clLine, connHdr, body)
 		} else {
-			keepCl := alOr(headP, func() any { return (numberp(status) && (!f64p(status)) && (status == 304)) })
-			ft := formatHeadersTracked(
-				hdrs,
-				mapKeys(hdrs),
-				[]any{statusLine},
-				nil,
-				nil,
-				nil,
-				nil,
-				(!alTruthy(keepCl)),
-				true,
-			)
-			h1 := alAt(ft, 0)
-			hasCl := alAt(ft, 1)
-			hasConn := alAt(ft, 2)
-			hasTe := alAt(ft, 3)
-			h2 := func() any { if (alTruthy(noBody) || alTruthy(hasCl) || alTruthy(hasTe)) { return h1 }; return alCons(clLine, h1) }()
-			h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(keepAlive) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
-			parts := func() any { if (alLen(body) > 0) { return alCons(body, alCons("\r\n", h3)) }; return alCons("\r\n", h3) }()
-			return bytesConcat(reverse(parts))
+			return alCat(statusLine, "content-type: ", sanitizeHdrStr(ct), "\r\n", clLine, connHdr, body)
 		}
-	}()
+	} else {
+		keepCl := alOr(headP, func() any { return (numberp(status) && (!f64p(status)) && (status == 304)) })
+		ft := formatHeadersTracked(
+			hdrs,
+			mapKeys(hdrs),
+			[]any{statusLine},
+			nil,
+			nil,
+			nil,
+			nil,
+			(!alTruthy(keepCl)),
+			true,
+		)
+		h1 := alAt(ft, 0)
+		hasCl := alAt(ft, 1)
+		hasConn := alAt(ft, 2)
+		hasTe := alAt(ft, 3)
+		h2 := func() any { if (alTruthy(noBody) || alTruthy(hasCl) || alTruthy(hasTe)) { return h1 }; return alCons(clLine, h1) }()
+		h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(keepAlive) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
+		parts := func() any { if (alLen(body) > 0) { return alCons(body, alCons("\r\n", h3)) }; return alCons("\r\n", h3) }()
+		return bytesConcat(reverse(parts))
+	}
+}
+
+// Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
+// local
+// !caps: !io
+func writeHttpResponse[V any](fd int64, resp0 map[AlSym]V, keepAlive bool, timeoutMs int64, headP bool) bool {
+	wire := formatHttpResponseWire(resp0, keepAlive, headP)
 	nw := net.acrTcpWriteOpt(fd, wire, timeoutMs)
 	return ((!(nw == nil)) && (nw == alLen(wire)))
 }
 
-// Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately
-// (handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps the
-// connection alive). Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+// Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3, returning updated TLSConnection or nil.
+// local
 // !caps: !io
+func tlsWriteHttpResponse[V any](conn tls.Tlsconnection, resp0 map[AlSym]V, keepAlive bool, headP bool) *tls.Tlsconnection {
+	wire := formatHttpResponseWire(resp0, keepAlive, headP)
+	return tls.acrTlsWrite(conn, wire)
+}
+
+// Close a TLSConnection's underlying TCP fd directly without emitting a TLS record.
+// local
+// !caps: !io
+func tlsCloseRawFd(conn *tls.Tlsconnection) bool {
+	if (!(conn == nil)) {
+		return net.acrTcpClose(tlsConnFd(conn))
+	} else {
+		return true
+	}
+}
+
+// Per-stream TLS writer actor advancing TLSConnection sequence numbers across chunked/SSE writes.
+// Monitors owner and honors TlsStreamCancel so timeouts or orphaned streams never leak an open TLS socket.
+// When reaper-owned is nil, closes the raw fd on any owner exit (normal or crash); when reaper-owned is t,
+// closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
+// local
+// !caps: (!io !actors)
+func tlsStreamWriterLoop(conn *tls.Tlsconnection, owner AlPid, reaperOwned bool) AlSym {
+	wself := self()
+	__xar_msg := alRecv() // recv-match
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
+		if alEqual(p, owner) {
+			if ((!alTruthy(reaperOwned)) || alEq(reason, alSym("normal"))) {
+				tlsCloseRawFd(conn)
+			}
+			return alSym("owner-down")
+		}
+	}
+	if _, ok := __xar_msg.(TlsStreamCancel); ok {
+		tlsCloseRawFd(conn)
+		return alSym("cancelled")
+	}
+	if __xar_v, ok := __xar_msg.(TlsStreamWrite); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		wire := __xar_v.Wire
+		_ = wire
+		if (conn == nil) {
+			send(replyTo, TlsStreamWriteRes{From: wself, Ok: nil})
+			return tlsStreamWriterLoop(nil, owner, reaperOwned)
+		} else {
+			c2 := tls.acrTlsWrite(conn, wire)
+			send(replyTo, TlsStreamWriteRes{From: wself, Ok: (!(c2 == nil))})
+			return tlsStreamWriterLoop(c2, owner, reaperOwned)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(TlsStreamFinish); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		wire := __xar_v.Wire
+		_ = wire
+		if ((conn == nil) || (alLen(wire) == 0)) {
+			tlsCloseRawFd(conn)
+			send(replyTo, TlsStreamFinishRes{From: wself, Ok: nil, Conn: nil})
+			return alSym("done")
+		} else {
+			c2 := tls.acrTlsWrite(conn, wire)
+			if (c2 == nil) {
+				send(replyTo, TlsStreamFinishRes{From: wself, Ok: nil, Conn: nil})
+				return alSym("done")
+			} else {
+				send(replyTo, TlsStreamFinishRes{From: wself, Ok: true, Conn: c2})
+				__xar_msg_2 := alRecv() // recv-match
+				if _, ok := __xar_msg_2.(TlsStreamFinishAck); ok {
+					return alSym("done")
+				}
+				if _, ok := __xar_msg_2.(TlsStreamCancel); ok {
+					tlsCloseRawFd(c2)
+					return alSym("cancelled")
+				}
+				if (alIsPair(__xar_msg_2) &&
+					(alHead(__xar_msg_2) == alSym("down")) &&
+					(alIsPair(alTail(__xar_msg_2)) &&
+						(alIsPair(alTail(alTail(__xar_msg_2))) && (alTail(alTail(alTail(__xar_msg_2))) == nil)))) {
+					p := alHead(alTail(__xar_msg_2))
+					_ = p
+					reason := alHead(alTail(alTail(__xar_msg_2)))
+					_ = reason
+					if alEqual(p, owner) {
+						if ((!alTruthy(reaperOwned)) || alEq(reason, alSym("normal"))) {
+							tlsCloseRawFd(c2)
+						}
+						return alSym("owner-down")
+					}
+				}
+				panic("non-exhaustive")
+			}
+		}
+	}
+	return tlsStreamWriterLoop(conn, owner, reaperOwned)
+}
+
+// Starts a chunked HTTP/1.1 or SSE response stream on req (plain HTTP or HTTPS) or raw socket fd.
+// Handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps
+// the connection alive. Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+// !caps: (!io !actors)
 func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, headers *map[K]U) map[AlSym]V {
 	rq := func() any { if (0 == 1) { return alSym("req") }; return reqOrFd }()
 	isReq := mapp(rq)
@@ -1408,20 +1978,81 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 	h2 := alCons("transfer-encoding: chunked\r\n", h1)
 	h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(kaEff) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
 	wire := bytesConcat(reverse(alCons("\r\n", h3)))
-	nw := net.acrTcpWriteOpt(fd, wire, tmo)
-	ok := ((!(nw == nil)) && (nw == alLen(wire)))
-	return hrec(
-		map[any]any{
-			alSym(":fd"): fd,
-			alSym(":keep-alive"): kaEff,
-			alSym(":timeout-ms"): tmo,
-			alSym(":ok"): ok,
-		},
-	)
+	if (alTruthy(isReq) && alHas(rq, alSym(":tls-conn"))) {
+		me := self()
+		tlsConn := alGet(rq, alSym(":tls-conn"))
+		reaperOpt := func() any { if (alHas(rq, alSym(":tls-reaper")) && alTruthy(pidp(alGet(rq, alSym(":tls-reaper"))))) { return alGet(rq, alSym(":tls-reaper")) }; return nil }()
+		reaperOwned := (!(reaperOpt == nil))
+		waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
+		wpid := spawn(
+			func() any {
+				monitor(me)
+				return tlsStreamWriterLoop(tlsConn, me, reaperOwned)
+			},
+			nil,
+		)
+		_reg := func() any { if alTruthy(reaperOwned) { return send(reaperOpt, []any{alSym("track-writer"), wpid}) }; return nil }()
+		_m := monitor(wpid)
+		_s := send(wpid, TlsStreamWrite{ReplyTo: me, Wire: wire})
+		ok := func() any {
+			__xar_msg := alRecvTimeout(waitMs) // recv-match
+			if __xar_msg == nil {
+				send(wpid, TlsStreamCancel{})
+				return nil
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(TlsStreamWriteRes); ok {
+					from := __xar_v.From
+					_ = from
+					wok := __xar_v.Ok
+					_ = wok
+					if alEqual(from, wpid) {
+						if alTruthy(wok) {
+							return true
+						} else {
+							send(wpid, TlsStreamCancel{})
+							return nil
+						}
+					}
+				}
+				if (alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("down")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+					p := alHead(alTail(__xar_m))
+					_ = p
+					if alEqual(p, wpid) {
+						return nil
+					}
+				}
+				return nil
+			}
+		}()
+		return hrec(
+			map[any]any{
+				alSym(":fd"): fd,
+				alSym(":keep-alive"): kaEff,
+				alSym(":timeout-ms"): tmo,
+				alSym(":ok"): ok,
+				alSym(":tls-writer"): wpid,
+			},
+		)
+	} else {
+		nw := net.acrTcpWriteOpt(fd, wire, tmo)
+		ok := ((!(nw == nil)) && (nw == alLen(wire)))
+		return hrec(
+			map[any]any{
+				alSym(":fd"): fd,
+				alSym(":keep-alive"): kaEff,
+				alSym(":timeout-ms"): tmo,
+				alSym(":ok"): ok,
+			},
+		)
+	}
 }
 
-// Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st, returning t on success or nil on error.
-// !caps: !io
+// Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
+// !caps: (!io !actors)
 func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 	st := func() any { if (0 == 1) { return alSym("stream") }; return st0 }()
 	if (!(alTruthy(alGet(st, alSym(":ok"))))) {
@@ -1431,21 +2062,150 @@ func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 		if (n == 0) {
 			return true
 		} else {
-			fd := alGet(st, alSym(":fd"))
 			tmo := alGet(st, alSym(":timeout-ms"))
 			frame := alCat(intToHex(n), "\r\n", data, "\r\n")
-			nw := net.acrTcpWriteOpt(fd, frame, tmo)
-			return ((!(nw == nil)) && (nw == alLen(frame)))
+			if alHas(st, alSym(":tls-writer")) {
+				me := self()
+				wpid := alGet(st, alSym(":tls-writer"))
+				waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
+				monitor(wpid)
+				send(wpid, TlsStreamWrite{ReplyTo: me, Wire: frame})
+				__xar_msg := alRecvTimeout(waitMs) // recv-match
+				if __xar_msg == nil {
+					send(wpid, TlsStreamCancel{})
+					return nil
+				} else {
+					__xar_m := alAt(__xar_msg, 1)
+					if __xar_v, ok := __xar_m.(TlsStreamWriteRes); ok {
+						from := __xar_v.From
+						_ = from
+						wok := __xar_v.Ok
+						_ = wok
+						if alEqual(from, wpid) {
+							if alTruthy(wok) {
+								return true
+							} else {
+								send(wpid, TlsStreamCancel{})
+								return nil
+							}
+						}
+					}
+					if (alIsPair(__xar_m) &&
+						(alHead(__xar_m) == alSym("down")) &&
+						(alIsPair(alTail(__xar_m)) &&
+							(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+						p := alHead(alTail(__xar_m))
+						_ = p
+						if alEqual(p, wpid) {
+							return nil
+						}
+					}
+					panic("non-exhaustive")
+				}
+			} else {
+				fd := alGet(st, alSym(":fd"))
+				nw := net.acrTcpWriteOpt(fd, frame, tmo)
+				return ((!(nw == nil)) && (nw == alLen(frame)))
+			}
 		}
 	}
 }
 
-// Finalizes a chunked HTTP/1.1 stream by writing the terminating "0\r\n\r\n" chunk.
+// Finalizes a chunked HTTP/1.1 or HTTPS stream by writing the terminating "0\r\n\r\n" chunk.
 // Returns a streamed completion marker map so handlers can return it directly.
-// !caps: !io
+// !caps: (!io !actors)
 func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 	st := func() any { if (0 == 1) { return alSym("stream") }; return st0 }()
-	if (!(alTruthy(alGet(st, alSym(":ok"))))) {
+	if alHas(st, alSym(":tls-writer")) {
+		me := self()
+		wpid := alGet(st, alSym(":tls-writer"))
+		tmo := alGet(st, alSym(":timeout-ms"))
+		if (!(alTruthy(alGet(st, alSym(":ok"))))) {
+			send(wpid, TlsStreamCancel{})
+			return hrec(
+				map[any]any{
+					alSym(":streamed"): true,
+					alSym(":keep-alive"): nil,
+					alSym(":ok"): nil,
+					alSym(":tls-conn"): nil,
+				},
+			)
+		} else {
+			waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
+			monitor(wpid)
+			send(wpid, TlsStreamFinish{ReplyTo: me, Wire: "0\r\n\r\n"})
+			__xar_msg := alRecvTimeout(waitMs) // recv-match
+			if __xar_msg == nil {
+				send(wpid, TlsStreamCancel{})
+				return hrec(
+					map[any]any{
+						alSym(":streamed"): true,
+						alSym(":keep-alive"): nil,
+						alSym(":ok"): nil,
+						alSym(":tls-conn"): nil,
+					},
+				)
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(TlsStreamFinishRes); ok {
+					from := __xar_v.From
+					_ = from
+					ok := __xar_v.Ok
+					_ = ok
+					finalConn := __xar_v.Conn
+					_ = finalConn
+					if alEqual(from, wpid) {
+						if (!(finalConn == nil)) {
+							send(wpid, TlsStreamFinishAck{})
+						}
+						{
+							__xar_msg_2 := alRecvTimeout(200) // recv-match
+							if __xar_msg_2 == nil {
+								_ = nil
+							} else {
+								__xar_m_2 := alAt(__xar_msg_2, 1)
+								if ((alIsPair(__xar_m_2) &&
+										(alHead(__xar_m_2) == alSym("down")) &&
+										(alIsPair(alTail(__xar_m_2)) &&
+											(alIsPair(alTail(alTail(__xar_m_2))) && (alTail(alTail(alTail(__xar_m_2))) == nil)))) &&
+									func() bool { p := alHead(alTail(__xar_m_2)); _ = p; return alEqual(p, wpid) }()) {
+									p := alHead(alTail(__xar_m_2))
+									_ = p
+									_ = true
+								}
+							}
+						}
+						return hrec(
+							map[any]any{
+								alSym(":streamed"): true,
+								alSym(":keep-alive"): alAnd(ok, func() any { return alGet(st, alSym(":keep-alive")) }),
+								alSym(":ok"): ok,
+								alSym(":tls-conn"): finalConn,
+							},
+						)
+					}
+				}
+				if (alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("down")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+					p := alHead(alTail(__xar_m))
+					_ = p
+					if alEqual(p, wpid) {
+						return hrec(
+							map[any]any{
+								alSym(":streamed"): true,
+								alSym(":keep-alive"): nil,
+								alSym(":ok"): nil,
+								alSym(":tls-conn"): nil,
+							},
+						)
+					}
+				}
+				panic("non-exhaustive")
+			}
+		}
+	} else if (!(alTruthy(alGet(st, alSym(":ok"))))) {
 		return hrec(map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): nil, alSym(":ok"): nil})
 	} else {
 		fd := alGet(st, alSym(":fd"))
@@ -1540,8 +2300,9 @@ func readHttpRequest[V any](fd int64, buf string, cfg map[AlSym]int64) []any {
 		firstCrlf := stringFind(hdrBlock, "\r\n", 0)
 		rlineEnd := func() any { if (firstCrlf >= 0) { return firstCrlf }; return hblen }()
 		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return hblen }()
-		rl := func() any { if alTruthy(headFramingOkP(hdrBlock)) { return parseRequestLineRange(hdrBlock, rlineEnd) }; return []any{alSym("err"), "invalid header framing", "", "", ""} }()
-		headers := func() any { if alEq(alAt(rl, 0), alSym("ok")) { return parseHeadersLoop(hdrBlock, hdrStart, hblen, map[any]any{}, map[any]any{}, 0, true) }; return nil }()
+		commonHeaders := parseCommonRequestHeaders(hdrBlock, hdrStart, hblen)
+		rl := func() any { if ((!(commonHeaders == nil)) || alTruthy(headFramingOkP(hdrBlock))) { return parseRequestLineRange(hdrBlock, rlineEnd) }; return []any{alSym("err"), "invalid header framing", "", "", ""} }()
+		headers := func() any { if alEq(alAt(rl, 0), alSym("ok")) { return func() any { if (commonHeaders == nil) { return parseHeadersLoop(hdrBlock, hdrStart, hblen, map[any]any{}, map[any]any{}, 0, true) }; return commonHeaders }() }; return nil }()
 		if (!(alEq(alAt(rl, 0), alSym("ok")))) {
 			return []any{alSym("bad-request"), alAt(rl, 1), nil, ""}
 		} else if (headers == nil) {
@@ -1711,6 +2472,59 @@ func connActor[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cf
 	return alSym("ok")
 }
 
+// Close every active connection socket (when fd >= 0) and forcefully kill its actor during server shutdown.
+// local
+// !caps: (!io !actors)
+func reaperKillAll(active map[AlPid]int64, pids []AlPid) bool {
+	if (pids == nil) {
+		return true
+	} else {
+		cpid := alHead(pids)
+		cfd := alGet(active, cpid)
+		if (cfd >= 0) {
+			net.acrTcpClose(cfd)
+		}
+		sup.exitActor(cpid, alSym("kill"))
+		return reaperKillAll(active, alTail(pids))
+	}
+}
+
+// Wait for 'down from every killed plain-HTTP connection actor (or deadline), closing any late accepted sockets.
+// local
+// !caps: (!io !actors)
+func reaperAwaitDowns(active map[AlPid]int64, deadlineNs int64) bool {
+	if (alLen(active) == 0) {
+		return true
+	} else {
+		remMs := alDiv((deadlineNs - sysTimeNs()), 1000000)
+		if (remMs <= 0) {
+			return nil
+		} else {
+			got := recvTimeout(remMs)
+			if (got == nil) {
+				return nil
+			} else {
+				msg := alTail(got)
+				if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
+					cpid := nth(1, msg)
+					return reaperAwaitDowns(
+						func() any { if (alTruthy(pidp(cpid)) && alHas(active, cpid)) { return alDel(active, cpid) }; return active }(),
+						deadlineNs,
+					)
+				} else if (numberp(msg) && (!f64p(msg))) {
+					net.acrTcpClose(msg)
+					return reaperAwaitDowns(active, deadlineNs)
+				} else if (pairp(msg) && alEq(alHead(msg), alSym("accept"))) {
+					net.acrTcpClose(nth(1, msg))
+					return reaperAwaitDowns(active, deadlineNs)
+				} else {
+					return reaperAwaitDowns(active, deadlineNs)
+				}
+			}
+		}
+	}
+}
+
 // Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
 // and immediately closes any client fd whose connection actor crashed before normal cleanup.
 // local
@@ -1753,6 +2567,8 @@ func connReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map
 			return connReaperLoop(handler, cfg, reaperSelf, active)
 		}
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop"))) {
+		reaperKillAll(active, mapKeys(active))
+		reaperAwaitDowns(active, (sysTimeNs() + 2000000000))
 		send(nth(1, msg), []any{alSym("reaper-stopped"), reaperSelf})
 		return alSym("stopped")
 	} else {
@@ -1899,35 +2715,467 @@ func acrHttpStop[V any](handle0 map[AlSym]V) bool {
 	return true
 }
 
-// Reads a final response body from buf then fd: none for HEAD/101/204/304, else chunked, Content-Length,
-// or until EOF. Returns #(ok body rest) or #(err msg "").
+// Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
+// or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
 // local
 // !caps: !io
-func readResponseBody(fd int64, method string, status int64, headers map[string]string, buf string, timeoutMs int64) []any {
-	te := func() any { if alHas(headers, "transfer-encoding") { return alGet(headers, "transfer-encoding") }; return "" }()
-	if (alEqual(method, "HEAD") || (status == 101) || (status == 204) || (status == 304)) {
-		return []any{alSym("ok"), "", buf}
-	} else if ((alLen(te) > 0) && alTruthy(strContainsCi(te, "chunked"))) {
-		return readChunkedLoop(fd, buf, 16777216, timeoutMs, 0, nil)
-	} else if alHas(headers, "content-length") {
-		cl := parseNonnegInt(alGet(headers, "content-length"))
-		if ((cl < 0) || (cl > 16777216)) {
-			return []any{alSym("err"), "invalid content-length", ""}
+func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym]int64) []any {
+	maxHdr := alGet(cfg, alSym(":max-header-bytes"))
+	maxBody := alGet(cfg, alSym(":max-body-bytes"))
+	rdTmo := alGet(cfg, alSym(":read-timeout-ms"))
+	wrTmo := alGet(cfg, alSym(":write-timeout-ms"))
+	__xar_m := tlsReadHeaderBlock(conn, buf, maxHdr, rdTmo, 0)
+	if __xar_v, ok := __xar_m.(TlsHdrErr); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		tag := __xar_v.Tag
+		_ = tag
+		detail := __xar_v.Detail
+		_ = detail
+		return []any{tag, detail, nil, "", c1}
+	}
+	if __xar_v, ok := __xar_m.(TlsHdrOk); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		hdrBlock := __xar_v.Block
+		_ = hdrBlock
+		rest0 := __xar_v.Rest
+		_ = rest0
+		hblen := alLen(hdrBlock)
+		firstCrlf := stringFind(hdrBlock, "\r\n", 0)
+		rlineEnd := func() any { if (firstCrlf >= 0) { return firstCrlf }; return hblen }()
+		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return hblen }()
+		rl := func() any { if alTruthy(headFramingOkP(hdrBlock)) { return parseRequestLineRange(hdrBlock, rlineEnd) }; return []any{alSym("err"), "invalid header framing", "", "", ""} }()
+		headers := func() any { if alEq(alAt(rl, 0), alSym("ok")) { return parseHeadersLoop(hdrBlock, hdrStart, hblen, map[any]any{}, map[any]any{}, 0, true) }; return nil }()
+		if (!(alEq(alAt(rl, 0), alSym("ok")))) {
+			return []any{alSym("bad-request"), alAt(rl, 1), nil, "", c1}
+		} else if (headers == nil) {
+			return []any{alSym("bad-request"), "invalid header field", nil, "", c1}
 		} else {
-			return readExactBody(fd, buf, cl, timeoutMs)
+			method := alAt(rl, 1)
+			path := alAt(rl, 2)
+			query := alAt(rl, 3)
+			version := alAt(rl, 4)
+			ka := shouldKeepAliveP(version, headers)
+			hasTe := alHas(headers, "transfer-encoding")
+			te := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
+			hasCl := alHas(headers, "content-length")
+			if (alTruthy(hasTe) && alTruthy(hasCl)) {
+				return []any{alSym("bad-request"), "conflicting transfer-encoding and content-length", nil, "", c1}
+			} else if alTruthy(hasTe) {
+				if (!(alEqual(asciiLower(trimOws(te)), "chunked"))) {
+					return []any{alSym("bad-request"), "unsupported transfer-encoding", nil, "", c1}
+				} else {
+					__xar_m_2 := tlsReadChunkedLoop(c1, rest0, maxBody, rdTmo, 0, nil)
+					if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						msg := __xar_v_2.Detail
+						_ = msg
+						return []any{alSym("body-too-large"), msg, nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						msg := __xar_v_2.Detail
+						_ = msg
+						return []any{alSym("bad-request"), msg, nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						body := __xar_v_2.Data
+						_ = body
+						rest1 := __xar_v_2.Rest
+						_ = rest1
+						return []any{
+							alSym("ok"),
+							"",
+							hrec(
+								map[any]any{
+									alSym(":method"): method,
+									alSym(":path"): path,
+									alSym(":query"): query,
+									alSym(":version"): version,
+									alSym(":headers"): headers,
+									alSym(":body"): body,
+									alSym(":fd"): -1,
+									alSym(":tls-conn"): c2,
+									alSym(":keep-alive"): ka,
+									alSym(":write-timeout-ms"): wrTmo,
+								},
+							),
+							rest1,
+							c2,
+						}
+					}
+					panic("non-exhaustive")
+				}
+			} else if alTruthy(hasCl) {
+				cl := parseNonnegInt(alGet(headers, "content-length"))
+				if (cl < 0) {
+					return []any{alSym("bad-request"), "invalid content-length", nil, "", c1}
+				} else if (cl > maxBody) {
+					return []any{alSym("body-too-large"), "body too large", nil, "", c1}
+				} else {
+					__xar_m_2 := tlsReadExactBody(c1, rest0, cl, rdTmo)
+					if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						msg := __xar_v_2.Detail
+						_ = msg
+						return []any{alSym("body-too-large"), msg, nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						msg := __xar_v_2.Detail
+						_ = msg
+						return []any{alSym("bad-request"), msg, nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						body := __xar_v_2.Data
+						_ = body
+						rest1 := __xar_v_2.Rest
+						_ = rest1
+						return []any{
+							alSym("ok"),
+							"",
+							hrec(
+								map[any]any{
+									alSym(":method"): method,
+									alSym(":path"): path,
+									alSym(":query"): query,
+									alSym(":version"): version,
+									alSym(":headers"): headers,
+									alSym(":body"): body,
+									alSym(":fd"): -1,
+									alSym(":tls-conn"): c2,
+									alSym(":keep-alive"): ka,
+									alSym(":write-timeout-ms"): wrTmo,
+								},
+							),
+							rest1,
+							c2,
+						}
+					}
+					panic("non-exhaustive")
+				}
+			} else {
+				return []any{
+					alSym("ok"),
+					"",
+					hrec(
+						map[any]any{
+							alSym(":method"): method,
+							alSym(":path"): path,
+							alSym(":query"): query,
+							alSym(":version"): version,
+							alSym(":headers"): headers,
+							alSym(":body"): "",
+							alSym(":fd"): -1,
+							alSym(":tls-conn"): c1,
+							alSym(":keep-alive"): ka,
+							alSym(":write-timeout-ms"): wrTmo,
+						},
+					),
+					rest0,
+					c1,
+				}
+			}
 		}
-	} else if (alLen(buf) > 0) {
-		return readUntilEofLoop(fd, 16777216, timeoutMs, alLen(buf), []any{buf})
+	}
+	panic("non-exhaustive")
+}
+
+// Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
+// Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
+// local
+// !caps: (!io !actors !dyn)
+func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64, reaper AlPid) *tls.Tlsconnection {
+	if (remReqs <= 0) {
+		return conn
 	} else {
-		return readUntilEofLoop(fd, 16777216, timeoutMs, 0, nil)
+		rr := tlsReadHttpRequest(conn, buf, cfg)
+		req0 := alAt(rr, 2)
+		c1 := alAt(rr, 4)
+		if ((!(alEq(alAt(rr, 0), alSym("ok")))) || (req0 == nil)) {
+			tag := alAt(rr, 0)
+			if alEq(tag, alSym("too-large")) {
+				return tlsWriteHttpResponse(c1, acrHttpText(431, "Request Header Fields Too Large"), nil, nil)
+			} else if alEq(tag, alSym("body-too-large")) {
+				return tlsWriteHttpResponse(c1, acrHttpText(413, "Content Too Large"), nil, nil)
+			} else if alEq(tag, alSym("bad-request")) {
+				return tlsWriteHttpResponse(c1, acrHttpText(400, "Bad Request"), nil, nil)
+			} else {
+				return c1
+			}
+		} else {
+			req1 := func() any { if (0 == 1) { return alSym("req") }; return req0 }()
+			nextBuf := alAt(rr, 3)
+			ka := alAnd(alGet(req1, alSym(":keep-alive")), func() any { return (remReqs > 1) })
+			req2 := func() any { if alEq(alGet(req1, alSym(":keep-alive")), ka) { return req1 }; return alPut(req1, alSym(":keep-alive"), ka) }()
+			req := alPut(req2, alSym(":tls-reaper"), reaper)
+			headP := alEqual(alGet(req, alSym(":method")), "HEAD")
+			resp := func() any { if (0 == 1) { return alSym("resp") }; return handler(req) }()
+			if (mapp(resp) && alTruthy(alGet(resp, alSym(":streamed")))) {
+				c2 := func() any { if alHas(resp, alSym(":tls-conn")) { return alGet(resp, alSym(":tls-conn")) }; return nil }()
+				if (alTruthy(ka) && alTruthy(alGet(resp, alSym(":keep-alive"))) && (!(c2 == nil))) {
+					return httpsConnServeLoop(c2, nextBuf, handler, cfg, alWrap((remReqs - 1)), reaper)
+				} else {
+					return c2
+				}
+			} else if mapp(resp) {
+				ka2 := alAnd(ka, func() any { return (!alTruthy(respClosesConnP(resp))) })
+				c2 := tlsWriteHttpResponse(c1, resp, ka2, headP)
+				if (c2 == nil) {
+					return nil
+				} else if alTruthy(ka2) {
+					return httpsConnServeLoop(c2, nextBuf, handler, cfg, alWrap((remReqs - 1)), reaper)
+				} else {
+					return c2
+				}
+			} else {
+				return tlsWriteHttpResponse(c1, acrHttpText(500, "Invalid Handler Response"), nil, nil)
+			}
+		}
 	}
 }
 
-// Reads the final HTTP/1.1 response from buf then fd, skipping up to remaining 1xx interim responses (100,
-// 103, ...) and keeping the bytes after each; 101 is final with no body. Returns the response map or nil.
+// Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
+// local
+// !caps: (!io !actors !dyn)
+func httpsConnActor[V any, W any](conn tls.Tlsconnection, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid) AlSym {
+	finalConn := httpsConnServeLoop(
+		conn,
+		"",
+		handler,
+		cfg,
+		alGet(cfg, alSym(":max-keep-alive-requests")),
+		reaper,
+	)
+	if (!(finalConn == nil)) {
+		tls.acrTlsClose(finalConn)
+	}
+	send(reaper, []any{alSym("closed"), self()})
+	return alSym("ok")
+}
+
+// Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw.
+// local
+// !caps: (!io !actors)
+func httpsReaperAwaitDowns(active map[AlPid]int64, deadlineNs int64) bool {
+	if (alLen(active) == 0) {
+		return true
+	} else {
+		remMs := alDiv((deadlineNs - sysTimeNs()), 1000000)
+		if (remMs <= 0) {
+			return nil
+		} else {
+			got := recvTimeout(remMs)
+			if (got == nil) {
+				return nil
+			} else {
+				msg := alTail(got)
+				if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
+					cpid := nth(1, msg)
+					return httpsReaperAwaitDowns(
+						func() any { if (alTruthy(pidp(cpid)) && alHas(active, cpid)) { return alDel(active, cpid) }; return active }(),
+						deadlineNs,
+					)
+				} else if (pairp(msg) && alEq(alHead(msg), alSym("accept-tls"))) {
+					net.acrTcpClose(tlsConnFd(nth(1, msg)))
+					return httpsReaperAwaitDowns(active, deadlineNs)
+				} else {
+					return httpsReaperAwaitDowns(active, deadlineNs)
+				}
+			}
+		}
+	}
+}
+
+// Connection spawner & crash-cleanup reaper for HTTPS connections.
+// Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
+// local
+// !caps: (!io !actors !dyn)
+func httpsReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid, active map[AlPid]int64) AlSym {
+	msg := recv()
+	if (pairp(msg) && alEq(alHead(msg), alSym("accept-tls"))) {
+		conn := nth(1, msg)
+		cfd := tlsConnFd(conn)
+		cpid := spawn(
+			func() any {
+				return httpsConnActor(conn, handler, cfg, reaperSelf)
+			},
+			nil,
+		)
+		monitor(cpid)
+		return httpsReaperLoop(handler, cfg, reaperSelf, alPut(active, cpid, cfd))
+	} else if (pairp(msg) && alEq(alHead(msg), alSym("track-writer"))) {
+		wpid := nth(1, msg)
+		monitor(wpid)
+		return httpsReaperLoop(handler, cfg, reaperSelf, alPut(active, wpid, -1))
+	} else if (pairp(msg) && alEq(alHead(msg), alSym("closed"))) {
+		cpid := nth(1, msg)
+		nextActive := func() any { if alHas(active, cpid) { return alDel(active, cpid) }; return active }()
+		return httpsReaperLoop(handler, cfg, reaperSelf, nextActive)
+	} else if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
+		cpid := nth(1, msg)
+		reason := nth(2, msg)
+		if alHas(active, cpid) {
+			cfd := alGet(active, cpid)
+			if ((!(alEq(reason, alSym("normal")))) && (cfd >= 0)) {
+				net.acrTcpClose(cfd)
+			}
+			return httpsReaperLoop(handler, cfg, reaperSelf, alDel(active, cpid))
+		} else {
+			return httpsReaperLoop(handler, cfg, reaperSelf, active)
+		}
+	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop"))) {
+		reaperKillAll(active, mapKeys(active))
+		httpsReaperAwaitDowns(active, (sysTimeNs() + 2000000000))
+		send(nth(1, msg), []any{alSym("reaper-stopped"), reaperSelf})
+		return alSym("stopped")
+	} else {
+		return httpsReaperLoop(handler, cfg, reaperSelf, active)
+	}
+}
+
+// Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper.
+// local
+// !caps: (!io !fs-ro !actors)
+func httpsAcceptLoopActor(lfd int64, certDer string, privSeed string, reaper AlPid, hsTmo int64) AlSym {
+	conn := tls.acrTlsAccept(lfd, certDer, privSeed, hsTmo)
+	if (!(conn == nil)) {
+		send(reaper, []any{alSym("accept-tls"), conn})
+	}
+	return httpsAcceptLoopActor(lfd, certDer, privSeed, reaper, hsTmo)
+}
+
+// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
+// local
+// !caps: (!io !fs-ro !actors !dyn)
+func httpsStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string, opts *map[AlSym]U) *map[AlSym]X {
+	lp := net.acrTcpListenOpt(port)
+	if (lp == nil) {
+		return nil
+	} else {
+		lfd := alHead(lp)
+		boundPort := alTail(lp)
+		rdTmo := optI64(opts, alSym(":read-timeout-ms"), 15000)
+		cfg := map[any]any{
+			alSym(":read-timeout-ms"): rdTmo,
+			alSym(":write-timeout-ms"): optI64(opts, alSym(":write-timeout-ms"), 15000),
+			alSym(":max-header-bytes"): optI64(opts, alSym(":max-header-bytes"), 65536),
+			alSym(":max-body-bytes"): optI64(opts, alSym(":max-body-bytes"), 16777216),
+			alSym(":max-keep-alive-requests"): optI64(opts, alSym(":max-keep-alive-requests"), 1000),
+		}
+		hsTmo := optI64(opts, alSym(":handshake-timeout-ms"), rdTmo)
+		reaper := spawn(
+			func() any {
+				return httpsReaperLoop(handler, cfg, self(), map[any]any{})
+			},
+			nil,
+		)
+		specs := []any{
+			[]any{
+				alSym("https-listener"),
+				httpsAcceptLoopActor,
+				[]any{lfd, certDer, privSeed, reaper, hsTmo},
+			},
+		}
+		supPid := sup.startSupervisorOpts(alSym("one-for-one"), specs, 100, 60)
+		_ready := func() any {
+			__xar_msg := alRecvTimeout(5000) // recv-match
+			if __xar_msg == nil {
+				return alSym("timeout")
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if (alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("sup-ready")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+					p := alHead(alTail(__xar_m))
+					_ = p
+					if alEqual(p, supPid) {
+						return alSym("ok")
+					}
+				}
+				return nil
+			}
+		}()
+		return hrec(
+			map[any]any{
+				alSym(":lfd"): lfd,
+				alSym(":port"): boundPort,
+				alSym(":sup"): supPid,
+				alSym(":reaper"): reaper,
+			},
+		)
+	}
+}
+
+// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
+// Returned server handle works with acr-http-port and acr-http-stop.
+// !caps: (!io !fs-ro !actors !dyn)
+func acrHttpsServeOpts[U any, V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string, opts *map[AlSym]U) R {
+	srv := func() any { if (0 == 1) { return alSym("server") }; return httpsStartImpl(port, handler, certDer, privSeed, opts) }()
+	return srv
+}
+
+// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
+// !caps: (!io !fs-ro !actors !dyn)
+func acrHttpsServe[V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string) R {
+	return acrHttpsServeOpts(port, handler, certDer, privSeed, map[any]any{})
+}
+
+// Starts a supervised HTTPS server dispatching routes via acr-http-router with custom options.
+// !caps: (!io !fs-ro !actors !dyn)
+func acrHttpsServeRoutesOpts[E any, U any, R any](port int64, routes []E, certDer string, privSeed string, opts *map[AlSym]U) R {
+	return acrHttpsServeOpts(port, acrHttpRouter(routes), certDer, privSeed, opts)
+}
+
+// Starts a supervised HTTPS server dispatching routes via acr-http-router with default options.
+// !caps: (!io !fs-ro !actors !dyn)
+func acrHttpsServeRoutes[E any, R any](port int64, routes []E, certDer string, privSeed string) R {
+	return acrHttpsServeOpts(port, acrHttpRouter(routes), certDer, privSeed, map[any]any{})
+}
+
+// Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
+// Suppresses Content-Length when Transfer-Encoding is already supplied.
+// local
+func formatHttpRequestWire[K any, U any](host string, port int64, method string, reqPath string, headers *map[K]U, body string, keepAlive bool) string {
+	hdrs := func() any { if mapp(headers) { return headers }; return map[any]any{} }()
+	reqBody := func() any { if stringp(body) { return body }; return "" }()
+	reqLine := alCat(method, " ", reqPath, " HTTP/1.1\r\n")
+	ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{reqLine}, nil, nil, nil, nil, true, nil)
+	h1 := alAt(ft, 0)
+	hasCl := alAt(ft, 1)
+	hasConn := alAt(ft, 2)
+	hasTe := alAt(ft, 3)
+	hasHost := alAt(ft, 4)
+	h2 := func() any { if alTruthy(hasHost) { return h1 }; return alCons(alCat("Host: ", host, ":", alStr(port), "\r\n"), h1) }()
+	h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(keepAlive) { return "Connection: keep-alive\r\n" }; return "Connection: close\r\n" }(), h2) }()
+	h4 := func() any {
+		if (alTruthy(hasCl) ||
+			alTruthy(hasTe) ||
+			((alLen(reqBody) == 0) && (alEqual(method, "GET") || alEqual(method, "HEAD")))) {
+			return h3
+		} else {
+			return alCons(alCat("Content-Length: ", alStr(alLen(reqBody)), "\r\n"), h3)
+		}
+	}()
+	parts := func() any { if (alLen(reqBody) > 0) { return alCons(reqBody, alCons("\r\n", h4)) }; return alCons("\r\n", h4) }()
+	return bytesConcat(reverse(parts))
+}
+
+// Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+// responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
 // local
 // !caps: !io
-func readHttpResponse[V any](fd int64, method string, timeoutMs int64, buf string, remaining int64) *map[AlSym]V {
+func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs int64, rem1xx int64) *map[AlSym]V {
 	hr := readHeaderBlock(fd, buf, 65536, timeoutMs, 0)
 	if (!(alEq(alAt(hr, 0), alSym("ok")))) {
 		return nil
@@ -1941,32 +3189,99 @@ func readHttpResponse[V any](fd int64, method string, timeoutMs int64, buf strin
 		sl := parseStatusLine(sline)
 		if (!(alEq(alAt(sl, 0), alSym("ok")))) {
 			return nil
-		} else if ((alAt(sl, 2) < 200) && (!(alAt(sl, 2) == 101))) {
-			if (remaining > 0) {
-				return readHttpResponse(fd, method, timeoutMs, rest0, alWrap((remaining - 1)))
-			} else {
-				panic("non-exhaustive")
-			}
 		} else {
+			version := alAt(sl, 1)
 			status := alAt(sl, 2)
+			reason := alAt(sl, 3)
 			headers0 := parseHeadersLoop(hdrBlock, hdrStart, hblen, map[any]any{}, map[any]any{}, 0, nil)
 			headers := func() any { if (headers0 == nil) { return map[any]any{} }; return headers0 }()
-			br := readResponseBody(fd, method, status, headers, rest0, timeoutMs)
-			if alEq(alAt(br, 0), alSym("ok")) {
+			hasTe := alHas(headers, "transfer-encoding")
+			te := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
+			hasCl := alHas(headers, "content-length")
+			isInterim := ((status >= 100) && (status < 200) && (!(status == 101)))
+			noBody := (alEqual(method, "HEAD") || (status == 101) || (status == 204) || (status == 304))
+			if alTruthy(isInterim) {
+				if (rem1xx <= 0) {
+					return nil
+				} else {
+					return readHttpResponseLoop(fd, rest0, method, timeoutMs, alWrap((rem1xx - 1)))
+				}
+			} else if alTruthy(noBody) {
 				return hrec(
 					map[any]any{
 						alSym(":status"): status,
-						alSym(":reason"): alAt(sl, 3),
-						alSym(":version"): alAt(sl, 1),
+						alSym(":reason"): reason,
+						alSym(":version"): version,
 						alSym(":headers"): headers,
-						alSym(":body"): alAt(br, 1),
+						alSym(":body"): "",
 					},
 				)
+			} else if (alTruthy(hasTe) && alTruthy(hasCl)) {
+				return nil
+			} else if alTruthy(hasTe) {
+				if (!(alEqual(asciiLower(trimOws(te)), "chunked"))) {
+					return nil
+				} else {
+					br := readChunkedLoop(fd, rest0, 16777216, timeoutMs, 0, nil)
+					if (!(alEq(alAt(br, 0), alSym("ok")))) {
+						return nil
+					} else {
+						return hrec(
+							map[any]any{
+								alSym(":status"): status,
+								alSym(":reason"): reason,
+								alSym(":version"): version,
+								alSym(":headers"): headers,
+								alSym(":body"): alAt(br, 1),
+							},
+						)
+					}
+				}
+			} else if alTruthy(hasCl) {
+				cl := parseNonnegInt(alGet(headers, "content-length"))
+				if ((cl < 0) || (cl > 16777216)) {
+					return nil
+				} else {
+					br := readExactBody(fd, rest0, cl, timeoutMs)
+					if (!(alEq(alAt(br, 0), alSym("ok")))) {
+						return nil
+					} else {
+						return hrec(
+							map[any]any{
+								alSym(":status"): status,
+								alSym(":reason"): reason,
+								alSym(":version"): version,
+								alSym(":headers"): headers,
+								alSym(":body"): alAt(br, 1),
+							},
+						)
+					}
+				}
 			} else {
-				panic("non-exhaustive")
+				br := func() any { if (alLen(rest0) > 0) { return readUntilEofLoop(fd, 16777216, timeoutMs, alLen(rest0), []any{rest0}) }; return readUntilEofLoop(fd, 16777216, timeoutMs, 0, nil) }()
+				if (!(alEq(alAt(br, 0), alSym("ok")))) {
+					return nil
+				} else {
+					return hrec(
+						map[any]any{
+							alSym(":status"): status,
+							alSym(":reason"): reason,
+							alSym(":version"): version,
+							alSym(":headers"): headers,
+							alSym(":body"): alAt(br, 1),
+						},
+					)
+				}
 			}
 		}
 	}
+}
+
+// Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+// local
+// !caps: !io
+func readHttpResponse[V any](fd int64, method string, timeoutMs int64) *map[AlSym]V {
+	return readHttpResponseLoop(fd, "", method, timeoutMs, 16)
 }
 
 // Validates the request target and performs the request for acr-http-request, returning the response or nil.
@@ -2003,34 +3318,13 @@ func acrHttpSendRequest[K any, U any, V any](host string, port int64, method str
 	if (fd == nil) {
 		return nil
 	} else {
-		hdrs := func() any { if mapp(headers) { return headers }; return map[any]any{} }()
-		reqBody := func() any { if stringp(body) { return body }; return "" }()
-		reqLine := alCat(method, " ", reqPath, " HTTP/1.1\r\n")
-		ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{reqLine}, nil, nil, nil, nil, true, nil)
-		h1 := alAt(ft, 0)
-		hasCl := alAt(ft, 1)
-		hasConn := alAt(ft, 2)
-		hasTe := alAt(ft, 3)
-		hasHost := alAt(ft, 4)
-		h2 := func() any { if alTruthy(hasHost) { return h1 }; return alCons(alCat("Host: ", host, ":", alStr(port), "\r\n"), h1) }()
-		h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons("Connection: close\r\n", h2) }()
-		h4 := func() any {
-			if (alTruthy(hasCl) ||
-				alTruthy(hasTe) ||
-				((alLen(reqBody) == 0) && (alEqual(method, "GET") || alEqual(method, "HEAD")))) {
-				return h3
-			} else {
-				return alCons(alCat("Content-Length: ", alStr(alLen(reqBody)), "\r\n"), h3)
-			}
-		}()
-		parts := func() any { if (alLen(reqBody) > 0) { return alCons(reqBody, alCons("\r\n", h4)) }; return alCons("\r\n", h4) }()
-		wire := bytesConcat(reverse(parts))
+		wire := formatHttpRequestWire(host, port, method, reqPath, headers, body, nil)
 		nw := net.acrTcpWriteOpt(fd, wire, timeoutMs)
 		if ((nw == nil) || (!(nw == alLen(wire)))) {
 			net.acrTcpClose(fd)
 			return nil
 		} else {
-			resp := readHttpResponse(fd, method, timeoutMs, "", 16)
+			resp := readHttpResponse(fd, method, timeoutMs)
 			net.acrTcpClose(fd)
 			return resp
 		}
@@ -2047,5 +3341,289 @@ func acrHttpGet[R any](host string, port int64, path string) R {
 // !caps: !io
 func acrHttpPost[K any, U any, R any](host string, port int64, path string, headers *map[K]U, body string) R {
 	return acrHttpRequest(host, port, "POST", path, headers, body, 10000)
+}
+
+// Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
+// (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+// or #('err nil "" conn1).
+// local
+// !caps: !io
+func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method string, timeoutMs int64, rem1xx int64) []any {
+	__xar_m := tlsReadHeaderBlock(conn, buf, 65536, timeoutMs, 0)
+	if __xar_v, ok := __xar_m.(TlsHdrErr); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		return []any{alSym("err"), nil, "", c1}
+	}
+	if __xar_v, ok := __xar_m.(TlsHdrOk); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		hdrBlock := __xar_v.Block
+		_ = hdrBlock
+		rest0 := __xar_v.Rest
+		_ = rest0
+		hblen := alLen(hdrBlock)
+		firstCrlf := stringFind(hdrBlock, "\r\n", 0)
+		sline := func() any { if (firstCrlf >= 0) { return alSub(hdrBlock, 0, firstCrlf) }; return hdrBlock }()
+		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return hblen }()
+		sl := parseStatusLine(sline)
+		if (!(alEq(alAt(sl, 0), alSym("ok")))) {
+			return []any{alSym("err"), nil, "", c1}
+		} else {
+			version := alAt(sl, 1)
+			status := alAt(sl, 2)
+			reason := alAt(sl, 3)
+			headers0 := parseHeadersLoop(hdrBlock, hdrStart, hblen, map[any]any{}, map[any]any{}, 0, nil)
+			headers := func() any { if (headers0 == nil) { return map[any]any{} }; return headers0 }()
+			hasTe := alHas(headers, "transfer-encoding")
+			te := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
+			hasCl := alHas(headers, "content-length")
+			isInterim := ((status >= 100) && (status < 200) && (!(status == 101)))
+			noBody := (alEqual(method, "HEAD") || (status == 101) || (status == 204) || (status == 304))
+			if alTruthy(isInterim) {
+				if (rem1xx <= 0) {
+					return []any{alSym("err"), nil, "", c1}
+				} else {
+					return tlsReadHttpResponseLoop(c1, rest0, method, timeoutMs, alWrap((rem1xx - 1)))
+				}
+			} else if alTruthy(noBody) {
+				return []any{
+					alSym("ok"),
+					hrec(
+						map[any]any{
+							alSym(":status"): status,
+							alSym(":reason"): reason,
+							alSym(":version"): version,
+							alSym(":headers"): headers,
+							alSym(":body"): "",
+						},
+					),
+					rest0,
+					c1,
+				}
+			} else if (alTruthy(hasTe) && alTruthy(hasCl)) {
+				return []any{alSym("err"), nil, "", c1}
+			} else if alTruthy(hasTe) {
+				if (!(alEqual(asciiLower(trimOws(te)), "chunked"))) {
+					return []any{alSym("err"), nil, "", c1}
+				} else {
+					__xar_m_2 := tlsReadChunkedLoop(c1, rest0, 16777216, timeoutMs, 0, nil)
+					if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						return []any{alSym("err"), nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						return []any{alSym("err"), nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						body := __xar_v_2.Data
+						_ = body
+						rest1 := __xar_v_2.Rest
+						_ = rest1
+						return []any{
+							alSym("ok"),
+							hrec(
+								map[any]any{
+									alSym(":status"): status,
+									alSym(":reason"): reason,
+									alSym(":version"): version,
+									alSym(":headers"): headers,
+									alSym(":body"): body,
+								},
+							),
+							rest1,
+							c2,
+						}
+					}
+					panic("non-exhaustive")
+				}
+			} else if alTruthy(hasCl) {
+				cl := parseNonnegInt(alGet(headers, "content-length"))
+				if ((cl < 0) || (cl > 16777216)) {
+					return []any{alSym("err"), nil, "", c1}
+				} else {
+					__xar_m_2 := tlsReadExactBody(c1, rest0, cl, timeoutMs)
+					if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						return []any{alSym("err"), nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						return []any{alSym("err"), nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						body := __xar_v_2.Data
+						_ = body
+						rest1 := __xar_v_2.Rest
+						_ = rest1
+						return []any{
+							alSym("ok"),
+							hrec(
+								map[any]any{
+									alSym(":status"): status,
+									alSym(":reason"): reason,
+									alSym(":version"): version,
+									alSym(":headers"): headers,
+									alSym(":body"): body,
+								},
+							),
+							rest1,
+							c2,
+						}
+					}
+					panic("non-exhaustive")
+				}
+			} else {
+				br := func() any { if (alLen(rest0) > 0) { return tlsReadUntilEofLoop(c1, 16777216, timeoutMs, alLen(rest0), []any{rest0}) }; return tlsReadUntilEofLoop(c1, 16777216, timeoutMs, 0, nil) }()
+				__xar_m_2 := br
+				if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+					c2 := __xar_v_2.Conn
+					_ = c2
+					return []any{alSym("err"), nil, "", c2}
+				}
+				if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+					c2 := __xar_v_2.Conn
+					_ = c2
+					return []any{alSym("err"), nil, "", c2}
+				}
+				if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+					c2 := __xar_v_2.Conn
+					_ = c2
+					body := __xar_v_2.Data
+					_ = body
+					rest1 := __xar_v_2.Rest
+					_ = rest1
+					return []any{
+						alSym("ok"),
+						hrec(
+							map[any]any{
+								alSym(":status"): status,
+								alSym(":reason"): reason,
+								alSym(":version"): version,
+								alSym(":headers"): headers,
+								alSym(":body"): body,
+							},
+						),
+						rest1,
+						c2,
+					}
+				}
+				panic("non-exhaustive")
+			}
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Internal implementation of acr-https-fetch-pinned returning (? (map sym v)).
+// local
+// !caps: (!io !fs-ro)
+func httpsFetchPinnedImpl[K any, U any, V any](host string, port int64, method string, path string, headers *map[K]U, body string, expectedPub string, timeoutMs int64) *map[AlSym]V {
+	reqPath := func() any { if (stringp(path) && (alLen(path) > 0)) { return path }; return "/" }()
+	if (!(stringp(method) &&
+		alTruthy(tokenRangeP(method, 0, alLen(method))) &&
+		alTruthy(wireAtomP(reqPath)) &&
+		alTruthy(wireAtomP(host)) &&
+		(alLen(expectedPub) == 32))) {
+		return nil
+	} else {
+		conn := tls.acrTlsConnectPinned(host, port, expectedPub, timeoutMs)
+		if (conn == nil) {
+			return nil
+		} else {
+			wire := formatHttpRequestWire(host, port, method, reqPath, headers, body, nil)
+			c2 := tls.acrTlsWrite(conn, wire)
+			if (c2 == nil) {
+				return nil
+			} else {
+				rr := tlsReadHttpResponseLoop(c2, "", method, timeoutMs, 16)
+				tls.acrTlsClose(alAt(rr, 3))
+				if alEq(alAt(rr, 0), alSym("ok")) {
+					return alAt(rr, 1)
+				} else {
+					panic("non-exhaustive")
+				}
+			}
+		}
+	}
+}
+
+// Performs a one-shot pinned HTTPS/1.1 request returning the full HTTP response map or nil.
+// Pins server identity to the 32-byte Ed25519 public key expected-pub and validates request inputs.
+// !caps: (!io !fs-ro)
+func acrHttpsFetchPinned[K any, U any, R any](host string, port int64, method string, path string, headers *map[K]U, body string, expectedPub string, timeoutMs int64) R {
+	resp := func() any { if (0 == 1) { return alSym("resp") }; return httpsFetchPinnedImpl(host, port, method, path, headers, body, expectedPub, timeoutMs) }()
+	return resp
+}
+
+// Opens a persistent pinned TLS 1.3 HTTPS keep-alive session to host:port.
+// !caps: (!io !fs-ro)
+func acrHttpsConnectPinned(host string, port int64, expectedPub string, timeoutMs int64) *HttpsSession {
+	if (!(alTruthy(wireAtomP(host)) && (alLen(expectedPub) == 32))) {
+		return nil
+	} else {
+		conn := tls.acrTlsConnectPinned(host, port, expectedPub, timeoutMs)
+		if (conn == nil) {
+			return nil
+		} else {
+			return makeHttpssession(conn, host, port, "")
+		}
+	}
+}
+
+// Internal implementation of acr-https-session-request returning (? (pair HttpsSession (map sym v))).
+// Always closes the session TLS connection on invalid inputs or framing/read error before returning nil.
+// local
+// !caps: !io
+func httpsSessionRequestImpl[K any, U any, V any](sess HttpsSession, method string, path string, headers *map[K]U, body string, timeoutMs int64) *struct{ Head HttpsSession; Tail map[AlSym]V } {
+	reqPath := func() any { if (stringp(path) && (alLen(path) > 0)) { return path }; return "/" }()
+	if (!(stringp(method) &&
+		alTruthy(tokenRangeP(method, 0, alLen(method))) &&
+		alTruthy(wireAtomP(reqPath)))) {
+		tls.acrTlsClose(httpssessionConn(sess))
+		return nil
+	} else {
+		conn := httpssessionConn(sess)
+		host := httpssessionHost(sess)
+		port := httpssessionPort(sess)
+		buf := httpssessionBuf(sess)
+		wire := formatHttpRequestWire(host, port, method, reqPath, headers, body, true)
+		c2 := tls.acrTlsWrite(conn, wire)
+		if (c2 == nil) {
+			return nil
+		} else {
+			rr := tlsReadHttpResponseLoop(c2, buf, method, timeoutMs, 16)
+			resp := alAt(rr, 1)
+			if (alEq(alAt(rr, 0), alSym("ok")) && (!(resp == nil))) {
+				return alCons(makeHttpssession(alAt(rr, 3), host, port, alAt(rr, 2)), resp)
+			} else {
+				tls.acrTlsClose(alAt(rr, 3))
+				return nil
+			}
+		}
+	}
+}
+
+// Sends one HTTP/1.1 keep-alive request on an open pinned HttpsSession.
+// Returns (cons updated-session response-map) on success, or nil on error (closing the session socket).
+// !caps: !io
+func acrHttpsSessionRequest[K any, U any, R any](sess HttpsSession, method string, path string, headers *map[K]U, body string, timeoutMs int64) R {
+	res := func() any { if (0 == 1) { return alSym("res") }; return httpsSessionRequestImpl(sess, method, path, headers, body, timeoutMs) }()
+	return res
+}
+
+// Cleanly closes a persistent pinned HttpsSession with authenticated TLS 1.3 close_notify.
+// !caps: !io
+func acrHttpsSessionClose(sess HttpsSession) bool {
+	return tls.acrTlsClose(httpssessionConn(sess))
 }
 

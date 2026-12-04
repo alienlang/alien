@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 91 fns, 0 structs | 30 effectful]
-// effects: spawn=3
+// [Alien pure view (rust) | 125 fns, 5 structs | 61 effectful]
+// effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -10,11 +10,13 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http {
-    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post
+    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
     use acr_net as net;
 
     use acr_supervisor as sup;
+
+    use acr_tls as tls;
 
     /// Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
     /// detail), and rest the bytes already buffered past them.
@@ -28,6 +30,60 @@ pub mod acr_http {
 
     /// Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host).
     pub type HdrState = (Vec<String>, bool, bool, bool, bool);
+
+    /// Result of reading an HTTP header block over TLS 1.3 (threading latest TLSConnection).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TlsHdrRes {
+        TlsHdrOk(tls::Tlsconnection, String, String),
+        TlsHdrErr(tls::Tlsconnection, Symbol, String),
+    }
+
+    /// Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TlsBufRes {
+        TlsBufOk(tls::Tlsconnection, String, String),
+        TlsBufTooLarge(tls::Tlsconnection, String),
+        TlsBufErr(tls::Tlsconnection, String),
+    }
+
+    /// Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TlsStreamCmd {
+        TlsStreamWrite(Pid, String),
+        TlsStreamFinish(Pid, String),
+        TlsStreamFinishAck,
+        TlsStreamCancel,
+    }
+
+    /// Replies from the per-stream TLS writer actor.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TlsStreamAns {
+        TlsStreamWriteRes(Pid, bool),
+        TlsStreamFinishRes(Pid, bool, Option<tls::Tlsconnection>),
+    }
+
+    /// Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
+    pub struct HttpsSession {
+        pub conn: tls::Tlsconnection,
+        pub host: String,
+        pub port: i64,
+        pub buf: String,
+    }
+
+    pub fn make_httpssession(conn: tls::Tlsconnection, host: String, port: i64, buf: String) -> HttpsSession {
+        HttpsSession { conn, host, port, buf }
+    }
+
+    /// Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls.
+    // local
+    fn tls_conn_fd(conn: tls::Tlsconnection) -> i64 {
+        let __xar_m = conn;
+        if false {
+            fd
+        } else {
+            None
+        }
+    }
 
     /// Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
     /// --strict-types their value type is a type parameter: a record is built as a mixed literal, then
@@ -294,12 +350,6 @@ pub mod acr_http {
         } else {
             int_to_hex_loop(n, None)
         }
-    }
-
-    /// Returns t if lowercase needle appears inside haystack (case-insensitive).
-    // local
-    fn str_contains_ci(haystack: String, needle_lower: String) -> bool {
-        (string_find(ascii_lower(haystack), needle_lower, 0) >= 0)
     }
 
     /// Returns t if string s begins with prefix.
@@ -750,6 +800,29 @@ pub mod acr_http {
         }
     }
 
+    /// Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
+    /// field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+    // local
+    fn parse_common_request_headers(raw: String, pos: i64, n: i64) -> Option<HashMap<String, String>> {
+        let host_eol = string_find(raw, "\r\n", pos);
+        if ((host_eol < al_wrap((pos + 6))) || (!(al_truthy(string_eq_at(raw, pos, "Host: "))))) {
+            None
+        } else {
+            let conn_pos = al_wrap((host_eol + 2));
+            let conn_len = 22;
+            if ((n == al_wrap((conn_pos + conn_len))) &&
+                al_truthy(string_eq_at(raw, conn_pos, "Connection: keep-alive")) &&
+                al_truthy(no_ctl_loop(raw, al_wrap((pos + 6)), host_eol))) {
+                HashMap::from([
+                    ("host", (&raw[al_wrap((pos + 6))..host_eol] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                    ("connection", "keep-alive")
+                ])
+            } else {
+                None
+            }
+        }
+    }
+
     /// Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
     // local
     fn intern_method(raw: String, lo: i64, hi: i64) -> String {
@@ -1127,6 +1200,270 @@ pub mod acr_http {
         }
     }
 
+    /// Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where "" means EOF.
+    // local
+    // !caps: !io
+    fn tls_read_chunk(conn: tls::Tlsconnection, timeout_ms: i64) -> P {
+        let result = {
+            let rd = tls::acr_tls_read(conn, timeout_ms);
+            if rd.is_none() {
+                None
+            } else if al_eq(tail(rd), sym("eof")) {
+                cons(head(rd), "")
+            } else if stringp(tail(rd)) {
+                cons(head(rd), tail(rd))
+            } else {
+                None
+            }
+        };
+        debug_assert!(al_truthy(pair(tls::tlsconnection, str)));
+        result
+    }
+
+    /// Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
+    // local
+    // !caps: !io
+    fn tls_read_header_block(conn: tls::Tlsconnection, buf: String, max_bytes: i64, timeout_ms: i64, scan_from: i64) -> TlsHdrRes {
+        let blen = buf.len();
+        if (blen == 0) {
+            let rd = tls_read_chunk(conn, timeout_ms);
+            if rd.is_none() {
+                acr_http::TlsHdrRes::TlsHdrErr(conn, sym("timeout"), "header read timeout")
+            } else if (tail(rd).len() == 0) {
+                acr_http::TlsHdrRes::TlsHdrErr(head(rd), sym("eof"), "clean eof")
+            } else {
+                tls_read_header_block(head(rd), tail(rd), max_bytes, timeout_ms, 0)
+            }
+        } else {
+            let idx = string_find(buf, "\r\n\r\n", scan_from);
+            if (idx >= 0) {
+                if (idx > max_bytes) {
+                    acr_http::TlsHdrRes::TlsHdrErr(conn, sym("too-large"), "header too large")
+                } else {
+                    let after = al_wrap((idx + 4));
+                    acr_http::TlsHdrRes::TlsHdrOk(
+                        conn,
+                        (&buf[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        if (after == blen) {
+                            ""
+                        } else {
+                            (&buf[after..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                        }
+                    )
+                }
+            } else if (blen >= al_wrap((max_bytes + 4))) {
+                acr_http::TlsHdrRes::TlsHdrErr(conn, sym("too-large"), "header too large")
+            } else {
+                let rd = tls_read_chunk(conn, timeout_ms);
+                if rd.is_none() {
+                    acr_http::TlsHdrRes::TlsHdrErr(conn, sym("timeout"), "header read timeout")
+                } else if (tail(rd).len() == 0) {
+                    acr_http::TlsHdrRes::TlsHdrErr(head(rd), sym("eof-partial"), "unexpected eof in headers")
+                } else {
+                    let next_buf = concat(buf, tail(rd));
+                    let next_scan = (if (blen > 3) { al_wrap((blen - 3)) } else { 0 });
+                    tls_read_header_block(head(rd), next_buf, max_bytes, timeout_ms, next_scan)
+                }
+            }
+        }
+    }
+
+    /// Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected.
+    // local
+    // !caps: !io
+    fn tls_read_exact_loop(conn: tls::Tlsconnection, want: i64, got: i64, timeout_ms: i64, chunks: Vec<String>) -> TlsBufRes {
+        if (got >= want) {
+            let joined = bytes_concat(reverse(chunks));
+            let jlen = joined.len();
+            acr_http::TlsBufRes::TlsBufOk(
+                conn,
+                (&joined[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                if (jlen == want) {
+                    ""
+                } else {
+                    (&joined[want..jlen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                }
+            )
+        } else {
+            let rd = tls_read_chunk(conn, timeout_ms);
+            if rd.is_none() {
+                acr_http::TlsBufRes::TlsBufErr(conn, "unexpected eof or timeout reading body")
+            } else if (tail(rd).len() == 0) {
+                acr_http::TlsBufRes::TlsBufErr(head(rd), "unexpected eof reading body")
+            } else {
+                tls_read_exact_loop(head(rd), want, al_wrap((got + tail(rd).len())), timeout_ms, cons(tail(rd), chunks))
+            }
+        }
+    }
+
+    /// Reads exactly want bytes starting from buf then TLS connection conn, preserving excess bytes.
+    // local
+    // !caps: !io
+    fn tls_read_exact_body(conn: tls::Tlsconnection, buf: String, want: i64, timeout_ms: i64) -> TlsBufRes {
+        let blen = buf.len();
+        if (want <= 0) {
+            acr_http::TlsBufRes::TlsBufOk(conn, "", buf)
+        } else if (blen >= want) {
+            acr_http::TlsBufRes::TlsBufOk(
+                conn,
+                (&buf[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                (&buf[want..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            )
+        } else if (blen == 0) {
+            tls_read_exact_loop(conn, want, 0, timeout_ms, None)
+        } else {
+            tls_read_exact_loop(conn, want, blen, timeout_ms, vec![buf])
+        }
+    }
+
+    /// Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
+    // local
+    // !caps: !io
+    fn tls_read_line_crlf(conn: tls::Tlsconnection, buf: String, max_line: i64, timeout_ms: i64, scan_from: i64) -> TlsBufRes {
+        let idx = string_find(buf, "\r\n", scan_from);
+        if (idx >= 0) {
+            if (idx > max_line) {
+                acr_http::TlsBufRes::TlsBufErr(conn, "line too long")
+            } else {
+                acr_http::TlsBufRes::TlsBufOk(
+                    conn,
+                    (&buf[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    (&buf[al_wrap((idx + 2))..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                )
+            }
+        } else {
+            let blen = buf.len();
+            if (blen >= al_wrap((max_line + 2))) {
+                acr_http::TlsBufRes::TlsBufErr(conn, "line too long")
+            } else {
+                let rd = tls_read_chunk(conn, timeout_ms);
+                if rd.is_none() {
+                    acr_http::TlsBufRes::TlsBufErr(conn, "unexpected eof or timeout reading line")
+                } else if (tail(rd).len() == 0) {
+                    acr_http::TlsBufRes::TlsBufErr(head(rd), "unexpected eof reading line")
+                } else {
+                    let next_buf = (if (blen == 0) { tail(rd) } else { concat(buf, tail(rd)) });
+                    let next_scan = (if (blen > 1) { al_wrap((blen - 1)) } else { 0 });
+                    tls_read_line_crlf(head(rd), next_buf, max_line, timeout_ms, next_scan)
+                }
+            }
+        }
+    }
+
+    /// Consumes trailing chunked headers over TLS until an empty CRLF line.
+    // local
+    // !caps: !io
+    fn tls_consume_trailers(conn: tls::Tlsconnection, buf: String, timeout_ms: i64, max_lines: i64) -> TlsBufRes {
+        if (max_lines <= 0) {
+            acr_http::TlsBufRes::TlsBufErr(conn, "too many trailer lines")
+        } else {
+            match tls_read_line_crlf(conn, buf, 8192, timeout_ms, 0) {
+                acr_http::TlsBufRes::TlsBufErr(c1, msg) => {
+                    acr_http::TlsBufRes::TlsBufErr(c1, msg)
+                }
+                acr_http::TlsBufRes::TlsBufTooLarge(c1, msg) => {
+                    acr_http::TlsBufRes::TlsBufTooLarge(c1, msg)
+                }
+                acr_http::TlsBufRes::TlsBufOk(c1, line, rest) => {
+                    if (line.len() == 0) {
+                        acr_http::TlsBufRes::TlsBufOk(c1, "", rest)
+                    } else if (!(al_truthy(no_ctl_loop(line, 0, line.len())))) {
+                        acr_http::TlsBufRes::TlsBufErr(c1, "invalid trailer line")
+                    } else {
+                        tls_consume_trailers(c1, rest, timeout_ms, al_wrap((max_lines - 1)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+    /// Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+    // local
+    // !caps: !io
+    fn tls_read_chunked_loop(conn: tls::Tlsconnection, buf: String, max_body: i64, timeout_ms: i64, total: i64, parts: Vec<String>) -> TlsBufRes {
+        match tls_read_line_crlf(conn, buf, 1024, timeout_ms, 0) {
+            acr_http::TlsBufRes::TlsBufErr(c1, msg) => {
+                acr_http::TlsBufRes::TlsBufErr(c1, msg)
+            }
+            acr_http::TlsBufRes::TlsBufTooLarge(c1, msg) => {
+                acr_http::TlsBufRes::TlsBufTooLarge(c1, msg)
+            }
+            acr_http::TlsBufRes::TlsBufOk(c1, sz_line, buf1) => {
+                let sz = parse_hex_int(sz_line);
+                if (sz < 0) {
+                    acr_http::TlsBufRes::TlsBufErr(c1, "invalid chunk size")
+                } else if (sz == 0) {
+                    match tls_consume_trailers(c1, buf1, timeout_ms, 64) {
+                        acr_http::TlsBufRes::TlsBufErr(c2, msg) => {
+                            acr_http::TlsBufRes::TlsBufErr(c2, msg)
+                        }
+                        acr_http::TlsBufRes::TlsBufTooLarge(c2, msg) => {
+                            acr_http::TlsBufRes::TlsBufTooLarge(c2, msg)
+                        }
+                        acr_http::TlsBufRes::TlsBufOk(c2, _, rest) => {
+                            acr_http::TlsBufRes::TlsBufOk(c2, bytes_concat(reverse(parts)), rest)
+                        }
+                    }
+                } else if (sz > al_wrap((1152921504606846975 - total))) {
+                    acr_http::TlsBufRes::TlsBufErr(c1, "chunk size overflow")
+                } else if (sz > al_wrap((max_body - total))) {
+                    acr_http::TlsBufRes::TlsBufTooLarge(c1, "chunked body too large")
+                } else {
+                    match tls_read_exact_body(c1, buf1, sz, timeout_ms) {
+                        acr_http::TlsBufRes::TlsBufErr(c2, msg) => {
+                            acr_http::TlsBufRes::TlsBufErr(c2, msg)
+                        }
+                        acr_http::TlsBufRes::TlsBufTooLarge(c2, msg) => {
+                            acr_http::TlsBufRes::TlsBufTooLarge(c2, msg)
+                        }
+                        acr_http::TlsBufRes::TlsBufOk(c2, chunk_data, buf2) => {
+                            match tls_read_exact_body(c2, buf2, 2, timeout_ms) {
+                                acr_http::TlsBufRes::TlsBufErr(c3, msg) => {
+                                    acr_http::TlsBufRes::TlsBufErr(c3, msg)
+                                }
+                                acr_http::TlsBufRes::TlsBufTooLarge(c3, msg) => {
+                                    acr_http::TlsBufRes::TlsBufTooLarge(c3, msg)
+                                }
+                                acr_http::TlsBufRes::TlsBufOk(c3, crlf, buf3) => {
+                                    if (!(crlf == "\r\n")) {
+                                        acr_http::TlsBufRes::TlsBufErr(c3, "missing chunk CRLF")
+                                    } else {
+                                        tls_read_chunked_loop(c3, buf3, max_body, timeout_ms, al_wrap((total + sz)), cons(chunk_data, parts))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body.
+    // local
+    // !caps: !io
+    fn tls_read_until_eof_loop(conn: tls::Tlsconnection, max_body: i64, timeout_ms: i64, total: i64, chunks: Vec<String>) -> TlsBufRes {
+        if (total >= max_body) {
+            acr_http::TlsBufRes::TlsBufTooLarge(conn, "body too large")
+        } else {
+            let rd = tls_read_chunk(conn, timeout_ms);
+            if rd.is_none() {
+                acr_http::TlsBufRes::TlsBufErr(conn, "timeout reading body")
+            } else if (tail(rd).len() == 0) {
+                acr_http::TlsBufRes::TlsBufOk(head(rd), bytes_concat(reverse(chunks)), "")
+            } else {
+                let c1 = head(rd);
+                let d1 = tail(rd);
+                if (al_wrap((total + d1.len())) > max_body) {
+                    acr_http::TlsBufRes::TlsBufTooLarge(c1, "body too large")
+                } else {
+                    tls_read_until_eof_loop(c1, max_body, timeout_ms, al_wrap((total + d1.len())), cons(d1, chunks))
+                }
+            }
+        }
+    }
+
     /// Builds an HTTP response map with :status, :headers, and :body fields.
     pub fn acr_http_response<K, U, V>(status: i64, headers: Option<HashMap<K, U>>, body: String) -> HashMap<Symbol, V> {
         hrec(HashMap::from([
@@ -1275,19 +1612,23 @@ pub mod acr_http {
     fn resp_closes_conn_p<V>(resp0: HashMap<Symbol, V>) -> bool {
         let resp = (if (0 == 1) { sym("resp") } else { resp0 });
         if (resp.contains_key(sym(":headers")) && mapp(resp.get(sym(":headers")))) {
-            headers_closes_conn_p(resp.get(sym(":headers")))
+            let hdrs = resp.get(sym(":headers"));
+            if ((hdrs.len() == 0) || ((hdrs.len() == 1) && hdrs.contains_key("content-type"))) {
+                None
+            } else {
+                headers_closes_conn_p(hdrs)
+            }
         } else {
             None
         }
     }
 
-    /// Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
+    /// Serializes a complete non-chunked HTTP/1.1 response map into a single wire string. For HEAD
     /// requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
     /// carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
     /// response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
     // local
-    // !caps: !io
-    fn write_http_response<V>(fd: i64, resp0: HashMap<Symbol, V>, keep_alive: bool, timeout_ms: i64, head_p: bool) -> bool {
+    fn format_http_response_wire<V>(resp0: HashMap<Symbol, V>, keep_alive: bool, head_p: bool) -> String {
         let resp = (if (0 == 1) { sym("resp") } else { resp0 });
         let status = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
         let hdrs = if (resp.contains_key(sym(":headers")) && mapp(resp.get(sym(":headers")))) {
@@ -1314,7 +1655,16 @@ pub mod acr_http {
         } else {
             "connection: close\r\n\r\n"
         };
-        let wire = (if (hlen == 0) { concat(status_line, cl_line, conn_hdr, body) } else { (if ((hlen == 1) && hdrs.contains_key("content-type")) { concat(status_line, "content-type: ", sanitize_hdr_str(hdrs.get("content-type").to_string()), "\r\n", cl_line, conn_hdr, body) } else { {
+        if (hlen == 0) {
+            concat(status_line, cl_line, conn_hdr, body)
+        } else if ((hlen == 1) && hdrs.contains_key("content-type")) {
+            let ct = hdrs.get("content-type").to_string();
+            if (ct == "application/json; charset=utf-8") {
+                concat(status_line, "content-type: application/json; charset=utf-8\r\n", cl_line, conn_hdr, body)
+            } else {
+                concat(status_line, "content-type: ", sanitize_hdr_str(ct), "\r\n", cl_line, conn_hdr, body)
+            }
+        } else {
             let keep_cl = if al_truthy(head_p) {
                 head_p
             } else {
@@ -1340,15 +1690,110 @@ pub mod acr_http {
             };
             let parts = (if (body.len() > 0) { cons(body, cons("\r\n", h3)) } else { cons("\r\n", h3) });
             bytes_concat(reverse(parts))
-        } }) });
+        }
+    }
+
+    /// Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
+    // local
+    // !caps: !io
+    fn write_http_response<V>(fd: i64, resp0: HashMap<Symbol, V>, keep_alive: bool, timeout_ms: i64, head_p: bool) -> bool {
+        let wire = format_http_response_wire(resp0, keep_alive, head_p);
         let nw = net::acr_tcp_write_opt(fd, wire, timeout_ms);
         ((!nw.is_none()) && (nw == wire.len()))
     }
 
-    /// Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately
-    /// (handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps the
-    /// connection alive). Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+    /// Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3, returning updated TLSConnection or nil.
+    // local
     // !caps: !io
+    fn tls_write_http_response<V>(conn: tls::Tlsconnection, resp0: HashMap<Symbol, V>, keep_alive: bool, head_p: bool) -> Option<tls::Tlsconnection> {
+        let wire = format_http_response_wire(resp0, keep_alive, head_p);
+        tls::acr_tls_write(conn, wire)
+    }
+
+    /// Close a TLSConnection's underlying TCP fd directly without emitting a TLS record.
+    // local
+    // !caps: !io
+    fn tls_close_raw_fd(conn: Option<tls::Tlsconnection>) -> bool {
+        if (!conn.is_none()) {
+            net::acr_tcp_close(tls_conn_fd(conn))
+        } else {
+            true
+        }
+    }
+
+    /// Per-stream TLS writer actor advancing TLSConnection sequence numbers across chunked/SSE writes.
+    /// Monitors owner and honors TlsStreamCancel so timeouts or orphaned streams never leak an open TLS socket.
+    /// When reaper-owned is nil, closes the raw fd on any owner exit (normal or crash); when reaper-owned is t,
+    /// closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
+    // local
+    // !caps: (!io !actors)
+    fn tls_stream_writer_loop(conn: Option<tls::Tlsconnection>, owner: Pid, reaper_owned: bool) -> Symbol {
+        let wself = self_();
+        let __xar_msg = recv(); // recv-match
+        if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|p, reason| (p == owner))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+            let p = head(tail(__xar_msg));
+            let reason = head(tail(tail(__xar_msg)));
+            if ((!al_truthy(reaper_owned)) || al_eq(reason, sym("normal"))) {
+                tls_close_raw_fd(conn);
+            }
+            sym("owner-down")
+        } else if matches!(__xar_msg, acr_http::TlsStreamCmd::TlsStreamCancel) {
+            tls_close_raw_fd(conn);
+            sym("cancelled")
+        } else if matches!(__xar_msg, acr_http::TlsStreamCmd::TlsStreamWrite(..)) {
+            let reply_to = __xar_msg.reply_to;
+            let wire = __xar_msg.wire;
+            if conn.is_none() {
+                send(reply_to, acr_http::TlsStreamAns::TlsStreamWriteRes(wself, None));
+                tls_stream_writer_loop(None, owner, reaper_owned)
+            } else {
+                let c2 = tls::acr_tls_write(conn, wire);
+                send(reply_to, acr_http::TlsStreamAns::TlsStreamWriteRes(wself, (!c2.is_none())));
+                tls_stream_writer_loop(c2, owner, reaper_owned)
+            }
+        } else if matches!(__xar_msg, acr_http::TlsStreamCmd::TlsStreamFinish(..)) {
+            let reply_to = __xar_msg.reply_to;
+            let wire = __xar_msg.wire;
+            if (conn.is_none() || (wire.len() == 0)) {
+                tls_close_raw_fd(conn);
+                send(reply_to, acr_http::TlsStreamAns::TlsStreamFinishRes(wself, None, None));
+                sym("done")
+            } else {
+                let c2 = tls::acr_tls_write(conn, wire);
+                if c2.is_none() {
+                    send(reply_to, acr_http::TlsStreamAns::TlsStreamFinishRes(wself, None, None));
+                    sym("done")
+                } else {
+                    send(reply_to, acr_http::TlsStreamAns::TlsStreamFinishRes(wself, true, c2));
+                    let __xar_msg_2 = recv(); // recv-match
+                    if matches!(__xar_msg_2, acr_http::TlsStreamCmd::TlsStreamFinishAck) {
+                        sym("done")
+                    } else if matches!(__xar_msg_2, acr_http::TlsStreamCmd::TlsStreamCancel) {
+                        tls_close_raw_fd(c2);
+                        sym("cancelled")
+                    } else if ((is_pair(__xar_msg_2) && (head(__xar_msg_2) == sym("down")) && (is_pair(tail(__xar_msg_2)) && (is_pair(tail(tail(__xar_msg_2))) && tail(tail(tail(__xar_msg_2))).is_none()))) &&
+                        (|p, reason| (p == owner))(head(tail(__xar_msg_2)), head(tail(tail(__xar_msg_2))))) {
+                        let p = head(tail(__xar_msg_2));
+                        let reason = head(tail(tail(__xar_msg_2)));
+                        if ((!al_truthy(reaper_owned)) || al_eq(reason, sym("normal"))) {
+                            tls_close_raw_fd(c2);
+                        }
+                        sym("owner-down")
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            tls_stream_writer_loop(conn, owner, reaper_owned)
+        }
+    }
+
+    /// Starts a chunked HTTP/1.1 or SSE response stream on req (plain HTTP or HTTPS) or raw socket fd.
+    /// Handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps
+    /// the connection alive. Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+    // !caps: (!io !actors)
     pub fn acr_http_stream_start<A, K, U, V>(req_or_fd: A, status: i64, headers: Option<HashMap<K, U>>) -> HashMap<Symbol, V> {
         let rq = (if (0 == 1) { sym("req") } else { req_or_fd });
         let is_req = mapp(rq);
@@ -1378,18 +1823,75 @@ pub mod acr_http {
             cons((if al_truthy(ka_eff) { "connection: keep-alive\r\n" } else { "connection: close\r\n" }), h2)
         };
         let wire = bytes_concat(reverse(cons("\r\n", h3)));
-        let nw = net::acr_tcp_write_opt(fd, wire, tmo);
-        let ok = ((!nw.is_none()) && (nw == wire.len()));
-        hrec(HashMap::from([
-            (sym(":fd"), fd),
-            (sym(":keep-alive"), ka_eff),
-            (sym(":timeout-ms"), tmo),
-            (sym(":ok"), ok)
-        ]))
+        if (al_truthy(is_req) && rq.contains_key(sym(":tls-conn"))) {
+            let me = self_();
+            let tls_conn = rq.get(sym(":tls-conn"));
+            let reaper_opt = if (rq.contains_key(sym(":tls-reaper")) && al_truthy(pidp(rq.get(sym(":tls-reaper"))))) {
+                rq.get(sym(":tls-reaper"))
+            } else {
+                None
+            };
+            let reaper_owned = (!reaper_opt.is_none());
+            let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
+            let wpid = spawn(
+                (|| {
+                    monitor(me);
+                    tls_stream_writer_loop(tls_conn, me, reaper_owned)
+                }),
+                None
+            );
+            let _reg = (if al_truthy(reaper_owned) { send(reaper_opt, vec![sym("track-writer"), wpid]) } else { None });
+            let _m = monitor(wpid);
+            let _s = send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(me, wire));
+            let ok = {
+                let __xar_msg = recv_timeout(wait_ms); // recv-match
+                match __xar_msg {
+                    None => {
+                        send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                        None
+                    }
+                    Some(__xar_m) => {
+                        if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamWriteRes(..)) &&
+                            (|from, wok| (from == wpid))(__xar_m.from, __xar_m.ok)) {
+                            let from = __xar_m.from;
+                            let wok = __xar_m.ok;
+                            if al_truthy(wok) {
+                                true
+                            } else {
+                                send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                                None
+                            }
+                        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|p| (p == wpid))(head(tail(__xar_m)))) {
+                            let p = head(tail(__xar_m));
+                            None
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            hrec(HashMap::from([
+                (sym(":fd"), fd),
+                (sym(":keep-alive"), ka_eff),
+                (sym(":timeout-ms"), tmo),
+                (sym(":ok"), ok),
+                (sym(":tls-writer"), wpid)
+            ]))
+        } else {
+            let nw = net::acr_tcp_write_opt(fd, wire, tmo);
+            let ok = ((!nw.is_none()) && (nw == wire.len()));
+            hrec(HashMap::from([
+                (sym(":fd"), fd),
+                (sym(":keep-alive"), ka_eff),
+                (sym(":timeout-ms"), tmo),
+                (sym(":ok"), ok)
+            ]))
+        }
     }
 
-    /// Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st, returning t on success or nil on error.
-    // !caps: !io
+    /// Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
+    // !caps: (!io !actors)
     pub fn acr_http_stream_chunk<V>(st0: HashMap<Symbol, V>, data: String) -> bool {
         let st = (if (0 == 1) { sym("stream") } else { st0 });
         if (!al_truthy(st.get(sym(":ok")))) {
@@ -1399,21 +1901,127 @@ pub mod acr_http {
             if (n == 0) {
                 true
             } else {
-                let fd = st.get(sym(":fd"));
                 let tmo = st.get(sym(":timeout-ms"));
                 let frame = concat(int_to_hex(n), "\r\n", data, "\r\n");
-                let nw = net::acr_tcp_write_opt(fd, frame, tmo);
-                ((!nw.is_none()) && (nw == frame.len()))
+                if st.contains_key(sym(":tls-writer")) {
+                    let me = self_();
+                    let wpid = st.get(sym(":tls-writer"));
+                    let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
+                    monitor(wpid);
+                    send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(me, frame));
+                    let __xar_msg = recv_timeout(wait_ms); // recv-match
+                    match __xar_msg {
+                        None => {
+                            send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                            None
+                        }
+                        Some(__xar_m) => {
+                            if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamWriteRes(..)) &&
+                                (|from, wok| (from == wpid))(__xar_m.from, __xar_m.ok)) {
+                                let from = __xar_m.from;
+                                let wok = __xar_m.ok;
+                                if al_truthy(wok) {
+                                    true
+                                } else {
+                                    send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                                    None
+                                }
+                            } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                                (|p| (p == wpid))(head(tail(__xar_m)))) {
+                                let p = head(tail(__xar_m));
+                                None
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    let fd = st.get(sym(":fd"));
+                    let nw = net::acr_tcp_write_opt(fd, frame, tmo);
+                    ((!nw.is_none()) && (nw == frame.len()))
+                }
             }
         }
     }
 
-    /// Finalizes a chunked HTTP/1.1 stream by writing the terminating "0\r\n\r\n" chunk.
+    /// Finalizes a chunked HTTP/1.1 or HTTPS stream by writing the terminating "0\r\n\r\n" chunk.
     /// Returns a streamed completion marker map so handlers can return it directly.
-    // !caps: !io
+    // !caps: (!io !actors)
     pub fn acr_http_stream_end<U, V>(st0: HashMap<Symbol, U>) -> HashMap<Symbol, V> {
         let st = (if (0 == 1) { sym("stream") } else { st0 });
-        if (!al_truthy(st.get(sym(":ok")))) {
+        if st.contains_key(sym(":tls-writer")) {
+            let me = self_();
+            let wpid = st.get(sym(":tls-writer"));
+            let tmo = st.get(sym(":timeout-ms"));
+            if (!al_truthy(st.get(sym(":ok")))) {
+                send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                hrec(HashMap::from([
+                    (sym(":streamed"), true),
+                    (sym(":keep-alive"), None),
+                    (sym(":ok"), None),
+                    (sym(":tls-conn"), None)
+                ]))
+            } else {
+                let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
+                monitor(wpid);
+                send(wpid, acr_http::TlsStreamCmd::TlsStreamFinish(me, "0\r\n\r\n"));
+                let __xar_msg = recv_timeout(wait_ms); // recv-match
+                match __xar_msg {
+                    None => {
+                        send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                        hrec(HashMap::from([
+                            (sym(":streamed"), true),
+                            (sym(":keep-alive"), None),
+                            (sym(":ok"), None),
+                            (sym(":tls-conn"), None)
+                        ]))
+                    }
+                    Some(__xar_m) => {
+                        if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamFinishRes(..)) &&
+                            (|from, ok, final_conn| (from == wpid))(__xar_m.from, __xar_m.ok, __xar_m.conn)) {
+                            let from = __xar_m.from;
+                            let ok = __xar_m.ok;
+                            let final_conn = __xar_m.conn;
+                            if (!final_conn.is_none()) {
+                                send(wpid, acr_http::TlsStreamCmd::TlsStreamFinishAck);
+                            }
+                            {
+                                let __xar_msg_2 = recv_timeout(200); // recv-match
+                                match __xar_msg_2 {
+                                    None => {
+                                        None;
+                                    }
+                                    Some(__xar_m_2) => {
+                                        if ((is_pair(__xar_m_2) && (head(__xar_m_2) == sym("down")) && (is_pair(tail(__xar_m_2)) && (is_pair(tail(tail(__xar_m_2))) && tail(tail(tail(__xar_m_2))).is_none()))) &&
+                                            (|p| (p == wpid))(head(tail(__xar_m_2)))) {
+                                            let p = head(tail(__xar_m_2));
+                                            true;
+                                        }
+                                    }
+                                }
+                            }
+                            hrec(HashMap::from([
+                                (sym(":streamed"), true),
+                                (sym(":keep-alive"), (if al_truthy(ok) { st.get(sym(":keep-alive")) } else { None })),
+                                (sym(":ok"), ok),
+                                (sym(":tls-conn"), final_conn)
+                            ]))
+                        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|p| (p == wpid))(head(tail(__xar_m)))) {
+                            let p = head(tail(__xar_m));
+                            hrec(HashMap::from([
+                                (sym(":streamed"), true),
+                                (sym(":keep-alive"), None),
+                                (sym(":ok"), None),
+                                (sym(":tls-conn"), None)
+                            ]))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        } else if (!al_truthy(st.get(sym(":ok")))) {
             hrec(HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)]))
         } else {
             let fd = st.get(sym(":fd"));
@@ -1498,13 +2106,18 @@ pub mod acr_http {
             let first_crlf = string_find(hdr_block, "\r\n", 0);
             let rline_end = (if (first_crlf >= 0) { first_crlf } else { hblen });
             let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { hblen });
-            let rl = if al_truthy(head_framing_ok_p(hdr_block)) {
+            let common_headers = parse_common_request_headers(hdr_block, hdr_start, hblen);
+            let rl = if ((!common_headers.is_none()) || al_truthy(head_framing_ok_p(hdr_block))) {
                 parse_request_line_range(hdr_block, rline_end)
             } else {
                 vec![sym("err"), "invalid header framing", "", "", ""]
             };
             let headers = if al_eq(al_at(rl, 0), sym("ok")) {
-                parse_headers_loop(hdr_block, hdr_start, hblen, HashMap::new(), HashMap::new(), 0, true)
+                if common_headers.is_none() {
+                    parse_headers_loop(hdr_block, hdr_start, hblen, HashMap::new(), HashMap::new(), 0, true)
+                } else {
+                    common_headers
+                }
             } else {
                 None
             };
@@ -1676,6 +2289,60 @@ pub mod acr_http {
         sym("ok")
     }
 
+    /// Close every active connection socket (when fd >= 0) and forcefully kill its actor during server shutdown.
+    // local
+    // !caps: (!io !actors)
+    fn reaper_kill_all(active: HashMap<Pid, i64>, pids: Vec<Pid>) -> bool {
+        if pids.is_none() {
+            true
+        } else {
+            let cpid = head(pids);
+            let cfd = active.get(cpid);
+            if (cfd >= 0) {
+                net::acr_tcp_close(cfd);
+            }
+            sup::exit_actor(cpid, sym("kill"));
+            reaper_kill_all(active, tail(pids))
+        }
+    }
+
+    /// Wait for 'down from every killed plain-HTTP connection actor (or deadline), closing any late accepted sockets.
+    // local
+    // !caps: (!io !actors)
+    fn reaper_await_downs(active: HashMap<Pid, i64>, deadline_ns: i64) -> bool {
+        if (active.len() == 0) {
+            true
+        } else {
+            let rem_ms = al_div((deadline_ns - sys_time_ns()), 1000000);
+            if (rem_ms <= 0) {
+                None
+            } else {
+                let got = recv_timeout(rem_ms);
+                if got.is_none() {
+                    None
+                } else {
+                    let msg = tail(got);
+                    if (pairp(msg) && al_eq(head(msg), sym("down"))) {
+                        let cpid = nth(1, msg);
+                        reaper_await_downs(if (al_truthy(pidp(cpid)) && active.contains_key(cpid)) {
+                            map_del(active, cpid)
+                        } else {
+                            active
+                        }, deadline_ns)
+                    } else if (numberp(msg) && (!f64p(msg))) {
+                        net::acr_tcp_close(msg);
+                        reaper_await_downs(active, deadline_ns)
+                    } else if (pairp(msg) && al_eq(head(msg), sym("accept"))) {
+                        net::acr_tcp_close(nth(1, msg));
+                        reaper_await_downs(active, deadline_ns)
+                    } else {
+                        reaper_await_downs(active, deadline_ns)
+                    }
+                }
+            }
+        }
+    }
+
     /// Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
     /// and immediately closes any client fd whose connection actor crashed before normal cleanup.
     // local
@@ -1718,6 +2385,8 @@ pub mod acr_http {
                 conn_reaper_loop(handler, cfg, reaper_self, active)
             }
         } else if (pairp(msg) && al_eq(head(msg), sym("stop"))) {
+            reaper_kill_all(active, map_keys(active));
+            reaper_await_downs(active, (sys_time_ns() + 2000000000));
             send(nth(1, msg), vec![sym("reaper-stopped"), reaper_self]);
             sym("stopped")
         } else {
@@ -1858,35 +2527,430 @@ pub mod acr_http {
         true
     }
 
-    /// Reads a final response body from buf then fd: none for HEAD/101/204/304, else chunked, Content-Length,
-    /// or until EOF. Returns #(ok body rest) or #(err msg "").
+    /// Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
+    /// or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
     // local
     // !caps: !io
-    fn read_response_body(fd: i64, method: String, status: i64, headers: HashMap<String, String>, buf: String, timeout_ms: i64) -> (Symbol, String, String) {
-        let te = (if headers.contains_key("transfer-encoding") { headers.get("transfer-encoding") } else { "" });
-        if ((method == "HEAD") || (status == 101) || (status == 204) || (status == 304)) {
-            vec![sym("ok"), "", buf]
-        } else if ((te.len() > 0) && al_truthy(str_contains_ci(te, "chunked"))) {
-            read_chunked_loop(fd, buf, 16777216, timeout_ms, 0, None)
-        } else if headers.contains_key("content-length") {
-            let cl = parse_nonneg_int(headers.get("content-length"));
-            if ((cl < 0) || (cl > 16777216)) {
-                vec![sym("err"), "invalid content-length", ""]
-            } else {
-                read_exact_body(fd, buf, cl, timeout_ms)
+    fn tls_read_http_request<V>(conn: tls::Tlsconnection, buf: String, cfg: HashMap<Symbol, i64>) -> (Symbol, String, Option<HashMap<Symbol, V>>, String, tls::Tlsconnection) {
+        let max_hdr = cfg.get(sym(":max-header-bytes"));
+        let max_body = cfg.get(sym(":max-body-bytes"));
+        let rd_tmo = cfg.get(sym(":read-timeout-ms"));
+        let wr_tmo = cfg.get(sym(":write-timeout-ms"));
+        match tls_read_header_block(conn, buf, max_hdr, rd_tmo, 0) {
+            acr_http::TlsHdrRes::TlsHdrErr(c1, tag, detail) => {
+                vec![tag, detail, None, "", c1]
             }
-        } else if (buf.len() > 0) {
-            read_until_eof_loop(fd, 16777216, timeout_ms, buf.len(), vec![buf])
-        } else {
-            read_until_eof_loop(fd, 16777216, timeout_ms, 0, None)
+            acr_http::TlsHdrRes::TlsHdrOk(c1, hdr_block, rest0) => {
+                let hblen = hdr_block.len();
+                let first_crlf = string_find(hdr_block, "\r\n", 0);
+                let rline_end = (if (first_crlf >= 0) { first_crlf } else { hblen });
+                let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { hblen });
+                let rl = if al_truthy(head_framing_ok_p(hdr_block)) {
+                    parse_request_line_range(hdr_block, rline_end)
+                } else {
+                    vec![sym("err"), "invalid header framing", "", "", ""]
+                };
+                let headers = if al_eq(al_at(rl, 0), sym("ok")) {
+                    parse_headers_loop(hdr_block, hdr_start, hblen, HashMap::new(), HashMap::new(), 0, true)
+                } else {
+                    None
+                };
+                if (!(al_eq(al_at(rl, 0), sym("ok")))) {
+                    vec![sym("bad-request"), al_at(rl, 1), None, "", c1]
+                } else if headers.is_none() {
+                    vec![sym("bad-request"), "invalid header field", None, "", c1]
+                } else {
+                    let method = al_at(rl, 1);
+                    let path = al_at(rl, 2);
+                    let query = al_at(rl, 3);
+                    let version = al_at(rl, 4);
+                    let ka = should_keep_alive_p(version, headers);
+                    let has_te = headers.contains_key("transfer-encoding");
+                    let te = (if al_truthy(has_te) { headers.get("transfer-encoding") } else { "" });
+                    let has_cl = headers.contains_key("content-length");
+                    if (al_truthy(has_te) && al_truthy(has_cl)) {
+                        vec![sym("bad-request"), "conflicting transfer-encoding and content-length", None, "", c1]
+                    } else if al_truthy(has_te) {
+                        if (!(ascii_lower(trim_ows(te)) == "chunked")) {
+                            vec![sym("bad-request"), "unsupported transfer-encoding", None, "", c1]
+                        } else {
+                            match tls_read_chunked_loop(c1, rest0, max_body, rd_tmo, 0, None) {
+                                acr_http::TlsBufRes::TlsBufTooLarge(c2, msg) => {
+                                    vec![sym("body-too-large"), msg, None, "", c2]
+                                }
+                                acr_http::TlsBufRes::TlsBufErr(c2, msg) => {
+                                    vec![sym("bad-request"), msg, None, "", c2]
+                                }
+                                acr_http::TlsBufRes::TlsBufOk(c2, body, rest1) => {
+                                    vec![
+                                        sym("ok"),
+                                        "",
+                                        hrec(HashMap::from([
+                                            (sym(":method"), method),
+                                            (sym(":path"), path),
+                                            (sym(":query"), query),
+                                            (sym(":version"), version),
+                                            (sym(":headers"), headers),
+                                            (sym(":body"), body),
+                                            (sym(":fd"), -1),
+                                            (sym(":tls-conn"), c2),
+                                            (sym(":keep-alive"), ka),
+                                            (sym(":write-timeout-ms"), wr_tmo)
+                                        ])),
+                                        rest1,
+                                        c2
+                                    ]
+                                }
+                            }
+                        }
+                    } else if al_truthy(has_cl) {
+                        let cl = parse_nonneg_int(headers.get("content-length"));
+                        if (cl < 0) {
+                            vec![sym("bad-request"), "invalid content-length", None, "", c1]
+                        } else if (cl > max_body) {
+                            vec![sym("body-too-large"), "body too large", None, "", c1]
+                        } else {
+                            match tls_read_exact_body(c1, rest0, cl, rd_tmo) {
+                                acr_http::TlsBufRes::TlsBufTooLarge(c2, msg) => {
+                                    vec![sym("body-too-large"), msg, None, "", c2]
+                                }
+                                acr_http::TlsBufRes::TlsBufErr(c2, msg) => {
+                                    vec![sym("bad-request"), msg, None, "", c2]
+                                }
+                                acr_http::TlsBufRes::TlsBufOk(c2, body, rest1) => {
+                                    vec![
+                                        sym("ok"),
+                                        "",
+                                        hrec(HashMap::from([
+                                            (sym(":method"), method),
+                                            (sym(":path"), path),
+                                            (sym(":query"), query),
+                                            (sym(":version"), version),
+                                            (sym(":headers"), headers),
+                                            (sym(":body"), body),
+                                            (sym(":fd"), -1),
+                                            (sym(":tls-conn"), c2),
+                                            (sym(":keep-alive"), ka),
+                                            (sym(":write-timeout-ms"), wr_tmo)
+                                        ])),
+                                        rest1,
+                                        c2
+                                    ]
+                                }
+                            }
+                        }
+                    } else {
+                        vec![
+                            sym("ok"),
+                            "",
+                            hrec(HashMap::from([
+                                (sym(":method"), method),
+                                (sym(":path"), path),
+                                (sym(":query"), query),
+                                (sym(":version"), version),
+                                (sym(":headers"), headers),
+                                (sym(":body"), ""),
+                                (sym(":fd"), -1),
+                                (sym(":tls-conn"), c1),
+                                (sym(":keep-alive"), ka),
+                                (sym(":write-timeout-ms"), wr_tmo)
+                            ])),
+                            rest0,
+                            c1
+                        ]
+                    }
+                }
+            }
         }
     }
 
-    /// Reads the final HTTP/1.1 response from buf then fd, skipping up to remaining 1xx interim responses (100,
-    /// 103, ...) and keeping the bytes after each; 101 is final with no body. Returns the response map or nil.
+    /// Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
+    /// Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
+    // local
+    // !caps: (!io !actors !dyn)
+    fn https_conn_serve_loop<V, W>(conn: tls::Tlsconnection, buf: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64, reaper: Pid) -> Option<tls::Tlsconnection> {
+        if (rem_reqs <= 0) {
+            conn
+        } else {
+            let rr = tls_read_http_request(conn, buf, cfg);
+            let req0 = al_at(rr, 2);
+            let c1 = al_at(rr, 4);
+            if ((!(al_eq(al_at(rr, 0), sym("ok")))) || req0.is_none()) {
+                let tag = al_at(rr, 0);
+                if al_eq(tag, sym("too-large")) {
+                    tls_write_http_response(c1, acr_http_text(431, "Request Header Fields Too Large"), None, None)
+                } else if al_eq(tag, sym("body-too-large")) {
+                    tls_write_http_response(c1, acr_http_text(413, "Content Too Large"), None, None)
+                } else if al_eq(tag, sym("bad-request")) {
+                    tls_write_http_response(c1, acr_http_text(400, "Bad Request"), None, None)
+                } else {
+                    c1
+                }
+            } else {
+                let req1 = (if (0 == 1) { sym("req") } else { req0 });
+                let next_buf = al_at(rr, 3);
+                let ka = (if al_truthy(req1.get(sym(":keep-alive"))) { (rem_reqs > 1) } else { None });
+                let req2 = if al_eq(req1.get(sym(":keep-alive")), ka) {
+                    req1
+                } else {
+                    map_put(req1, sym(":keep-alive"), ka)
+                };
+                let req = map_put(req2, sym(":tls-reaper"), reaper);
+                let head_p = (req.get(sym(":method")) == "HEAD");
+                let resp = (if (0 == 1) { sym("resp") } else { handler(req) });
+                if (mapp(resp) && al_truthy(resp.get(sym(":streamed")))) {
+                    let c2 = (if resp.contains_key(sym(":tls-conn")) { resp.get(sym(":tls-conn")) } else { None });
+                    if (al_truthy(ka) && al_truthy(resp.get(sym(":keep-alive"))) && (!c2.is_none())) {
+                        https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), reaper)
+                    } else {
+                        c2
+                    }
+                } else if mapp(resp) {
+                    let ka2 = (if al_truthy(ka) { (!al_truthy(resp_closes_conn_p(resp))) } else { None });
+                    let c2 = tls_write_http_response(c1, resp, ka2, head_p);
+                    if c2.is_none() {
+                        None
+                    } else if al_truthy(ka2) {
+                        https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), reaper)
+                    } else {
+                        c2
+                    }
+                } else {
+                    tls_write_http_response(c1, acr_http_text(500, "Invalid Handler Response"), None, None)
+                }
+            }
+        }
+    }
+
+    /// Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
+    // local
+    // !caps: (!io !actors !dyn)
+    fn https_conn_actor<V, W>(conn: tls::Tlsconnection, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid) -> Symbol {
+        let final_conn = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
+        if (!final_conn.is_none()) {
+            tls::acr_tls_close(final_conn);
+        }
+        send(reaper, vec![sym("closed"), self_()]);
+        sym("ok")
+    }
+
+    /// Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw.
+    // local
+    // !caps: (!io !actors)
+    fn https_reaper_await_downs(active: HashMap<Pid, i64>, deadline_ns: i64) -> bool {
+        if (active.len() == 0) {
+            true
+        } else {
+            let rem_ms = al_div((deadline_ns - sys_time_ns()), 1000000);
+            if (rem_ms <= 0) {
+                None
+            } else {
+                let got = recv_timeout(rem_ms);
+                if got.is_none() {
+                    None
+                } else {
+                    let msg = tail(got);
+                    if (pairp(msg) && al_eq(head(msg), sym("down"))) {
+                        let cpid = nth(1, msg);
+                        https_reaper_await_downs(if (al_truthy(pidp(cpid)) && active.contains_key(cpid)) {
+                            map_del(active, cpid)
+                        } else {
+                            active
+                        }, deadline_ns)
+                    } else if (pairp(msg) && al_eq(head(msg), sym("accept-tls"))) {
+                        net::acr_tcp_close(tls_conn_fd(nth(1, msg)));
+                        https_reaper_await_downs(active, deadline_ns)
+                    } else {
+                        https_reaper_await_downs(active, deadline_ns)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Connection spawner & crash-cleanup reaper for HTTPS connections.
+    /// Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
+    // local
+    // !caps: (!io !actors !dyn)
+    fn https_reaper_loop<V, W>(handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid, active: HashMap<Pid, i64>) -> Symbol {
+        let msg = recv();
+        if (pairp(msg) && al_eq(head(msg), sym("accept-tls"))) {
+            let conn = nth(1, msg);
+            let cfd = tls_conn_fd(conn);
+            let cpid = spawn(
+                (|| {
+                    https_conn_actor(conn, handler, cfg, reaper_self)
+                }),
+                None
+            );
+            monitor(cpid);
+            https_reaper_loop(handler, cfg, reaper_self, map_put(active, cpid, cfd))
+        } else if (pairp(msg) && al_eq(head(msg), sym("track-writer"))) {
+            let wpid = nth(1, msg);
+            monitor(wpid);
+            https_reaper_loop(handler, cfg, reaper_self, map_put(active, wpid, -1))
+        } else if (pairp(msg) && al_eq(head(msg), sym("closed"))) {
+            let cpid = nth(1, msg);
+            let next_active = (if active.contains_key(cpid) { map_del(active, cpid) } else { active });
+            https_reaper_loop(handler, cfg, reaper_self, next_active)
+        } else if (pairp(msg) && al_eq(head(msg), sym("down"))) {
+            let cpid = nth(1, msg);
+            let reason = nth(2, msg);
+            if active.contains_key(cpid) {
+                let cfd = active.get(cpid);
+                if ((!(al_eq(reason, sym("normal")))) && (cfd >= 0)) {
+                    net::acr_tcp_close(cfd);
+                }
+                https_reaper_loop(handler, cfg, reaper_self, map_del(active, cpid))
+            } else {
+                https_reaper_loop(handler, cfg, reaper_self, active)
+            }
+        } else if (pairp(msg) && al_eq(head(msg), sym("stop"))) {
+            reaper_kill_all(active, map_keys(active));
+            https_reaper_await_downs(active, (sys_time_ns() + 2000000000));
+            send(nth(1, msg), vec![sym("reaper-stopped"), reaper_self]);
+            sym("stopped")
+        } else {
+            https_reaper_loop(handler, cfg, reaper_self, active)
+        }
+    }
+
+    /// Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper.
+    // local
+    // !caps: (!io !fs-ro !actors)
+    fn https_accept_loop_actor(lfd: i64, cert_der: String, priv_seed: String, reaper: Pid, hs_tmo: i64) -> Symbol {
+        let conn = tls::acr_tls_accept(lfd, cert_der, priv_seed, hs_tmo);
+        if (!conn.is_none()) {
+            send(reaper, vec![sym("accept-tls"), conn]);
+        }
+        https_accept_loop_actor(lfd, cert_der, priv_seed, reaper, hs_tmo)
+    }
+
+    /// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
+    // local
+    // !caps: (!io !fs-ro !actors !dyn)
+    fn https_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> Option<HashMap<Symbol, X>> {
+        let lp = net::acr_tcp_listen_opt(port);
+        if lp.is_none() {
+            None
+        } else {
+            let lfd = head(lp);
+            let bound_port = tail(lp);
+            let rd_tmo = opt_i64(opts, sym(":read-timeout-ms"), 15000);
+            let cfg = HashMap::from([
+                (sym(":read-timeout-ms"), rd_tmo),
+                (sym(":write-timeout-ms"), opt_i64(opts, sym(":write-timeout-ms"), 15000)),
+                (sym(":max-header-bytes"), opt_i64(opts, sym(":max-header-bytes"), 65536)),
+                (sym(":max-body-bytes"), opt_i64(opts, sym(":max-body-bytes"), 16777216)),
+                (sym(":max-keep-alive-requests"), opt_i64(opts, sym(":max-keep-alive-requests"), 1000))
+            ]);
+            let hs_tmo = opt_i64(opts, sym(":handshake-timeout-ms"), rd_tmo);
+            let reaper = spawn(
+                (|| {
+                    https_reaper_loop(handler, cfg, self_(), HashMap::new())
+                }),
+                None
+            );
+            let specs = vec![vec![sym("https-listener"), https_accept_loop_actor, vec![lfd, cert_der, priv_seed, reaper, hs_tmo]]];
+            let sup_pid = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
+            let _ready = {
+                let __xar_msg = recv_timeout(5000); // recv-match
+                match __xar_msg {
+                    None => {
+                        sym("timeout")
+                    }
+                    Some(__xar_m) => {
+                        if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-ready")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|p| (p == sup_pid))(head(tail(__xar_m)))) {
+                            let p = head(tail(__xar_m));
+                            sym("ok")
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            hrec(HashMap::from([
+                (sym(":lfd"), lfd),
+                (sym(":port"), bound_port),
+                (sym(":sup"), sup_pid),
+                (sym(":reaper"), reaper)
+            ]))
+        }
+    }
+
+    /// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
+    /// Returned server handle works with acr-http-port and acr-http-stop.
+    // !caps: (!io !fs-ro !actors !dyn)
+    pub fn acr_https_serve_opts<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> R {
+        let srv = if (0 == 1) {
+            sym("server")
+        } else {
+            https_start_impl(port, handler, cert_der, priv_seed, opts)
+        };
+        srv
+    }
+
+    /// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
+    // !caps: (!io !fs-ro !actors !dyn)
+    pub fn acr_https_serve<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String) -> R {
+        acr_https_serve_opts(port, handler, cert_der, priv_seed, HashMap::new())
+    }
+
+    /// Starts a supervised HTTPS server dispatching routes via acr-http-router with custom options.
+    // !caps: (!io !fs-ro !actors !dyn)
+    pub fn acr_https_serve_routes_opts<E, U, R>(port: i64, routes: Vec<E>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> R {
+        acr_https_serve_opts(port, acr_http_router(routes), cert_der, priv_seed, opts)
+    }
+
+    /// Starts a supervised HTTPS server dispatching routes via acr-http-router with default options.
+    // !caps: (!io !fs-ro !actors !dyn)
+    pub fn acr_https_serve_routes<E, R>(port: i64, routes: Vec<E>, cert_der: String, priv_seed: String) -> R {
+        acr_https_serve_opts(port, acr_http_router(routes), cert_der, priv_seed, HashMap::new())
+    }
+
+    /// Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
+    /// Suppresses Content-Length when Transfer-Encoding is already supplied.
+    // local
+    fn format_http_request_wire<K, U>(host: String, port: i64, method: String, req_path: String, headers: Option<HashMap<K, U>>, body: String, keep_alive: bool) -> String {
+        let hdrs = (if mapp(headers) { headers } else { HashMap::new() });
+        let req_body = (if stringp(body) { body } else { "" });
+        let req_line = concat(method, " ", req_path, " HTTP/1.1\r\n");
+        let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![req_line], None, None, None, None, true, None);
+        let h1 = al_at(ft, 0);
+        let has_cl = al_at(ft, 1);
+        let has_conn = al_at(ft, 2);
+        let has_te = al_at(ft, 3);
+        let has_host = al_at(ft, 4);
+        let h2 = if al_truthy(has_host) {
+            h1
+        } else {
+            cons(concat("Host: ", host, ":", port.to_string(), "\r\n"), h1)
+        };
+        let h3 = if al_truthy(has_conn) {
+            h2
+        } else {
+            cons(
+                (if al_truthy(keep_alive) { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" }),
+                h2
+            )
+        };
+        let h4 = if (al_truthy(has_cl) ||
+                al_truthy(has_te) ||
+                ((req_body.len() == 0) && ((method == "GET") || (method == "HEAD")))) {
+            h3
+        } else {
+            cons(concat("Content-Length: ", req_body.len().to_string(), "\r\n"), h3)
+        };
+        let parts = (if (req_body.len() > 0) { cons(req_body, cons("\r\n", h4)) } else { cons("\r\n", h4) });
+        bytes_concat(reverse(parts))
+    }
+
+    /// Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+    /// responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
     // local
     // !caps: !io
-    fn read_http_response<V>(fd: i64, method: String, timeout_ms: i64, buf: String, remaining: i64) -> Option<HashMap<Symbol, V>> {
+    fn read_http_response_loop<V>(fd: i64, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> Option<HashMap<Symbol, V>> {
         let hr = read_header_block(fd, buf, 65536, timeout_ms, 0);
         if (!(al_eq(al_at(hr, 0), sym("ok")))) {
             None
@@ -1904,30 +2968,95 @@ pub mod acr_http {
             let sl = parse_status_line(sline);
             if (!(al_eq(al_at(sl, 0), sym("ok")))) {
                 None
-            } else if ((al_at(sl, 2) < 200) && (!(al_at(sl, 2) == 101))) {
-                if (remaining > 0) {
-                    read_http_response(fd, method, timeout_ms, rest0, al_wrap((remaining - 1)))
-                } else {
-                    None
-                }
             } else {
+                let version = al_at(sl, 1);
                 let status = al_at(sl, 2);
+                let reason = al_at(sl, 3);
                 let headers0 = parse_headers_loop(hdr_block, hdr_start, hblen, HashMap::new(), HashMap::new(), 0, None);
                 let headers = (if headers0.is_none() { HashMap::new() } else { headers0 });
-                let br = read_response_body(fd, method, status, headers, rest0, timeout_ms);
-                if al_eq(al_at(br, 0), sym("ok")) {
+                let has_te = headers.contains_key("transfer-encoding");
+                let te = (if al_truthy(has_te) { headers.get("transfer-encoding") } else { "" });
+                let has_cl = headers.contains_key("content-length");
+                let is_interim = ((status >= 100) && ((status < 200) && (!(status == 101))));
+                let no_body = ((method == "HEAD") || ((status == 101) || ((status == 204) || (status == 304))));
+                if al_truthy(is_interim) {
+                    if (rem_1xx <= 0) {
+                        None
+                    } else {
+                        read_http_response_loop(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
+                    }
+                } else if al_truthy(no_body) {
                     hrec(HashMap::from([
                         (sym(":status"), status),
-                        (sym(":reason"), al_at(sl, 3)),
-                        (sym(":version"), al_at(sl, 1)),
+                        (sym(":reason"), reason),
+                        (sym(":version"), version),
                         (sym(":headers"), headers),
-                        (sym(":body"), al_at(br, 1))
+                        (sym(":body"), "")
                     ]))
-                } else {
+                } else if (al_truthy(has_te) && al_truthy(has_cl)) {
                     None
+                } else if al_truthy(has_te) {
+                    if (!(ascii_lower(trim_ows(te)) == "chunked")) {
+                        None
+                    } else {
+                        let br = read_chunked_loop(fd, rest0, 16777216, timeout_ms, 0, None);
+                        if (!(al_eq(al_at(br, 0), sym("ok")))) {
+                            None
+                        } else {
+                            hrec(HashMap::from([
+                                (sym(":status"), status),
+                                (sym(":reason"), reason),
+                                (sym(":version"), version),
+                                (sym(":headers"), headers),
+                                (sym(":body"), al_at(br, 1))
+                            ]))
+                        }
+                    }
+                } else if al_truthy(has_cl) {
+                    let cl = parse_nonneg_int(headers.get("content-length"));
+                    if ((cl < 0) || (cl > 16777216)) {
+                        None
+                    } else {
+                        let br = read_exact_body(fd, rest0, cl, timeout_ms);
+                        if (!(al_eq(al_at(br, 0), sym("ok")))) {
+                            None
+                        } else {
+                            hrec(HashMap::from([
+                                (sym(":status"), status),
+                                (sym(":reason"), reason),
+                                (sym(":version"), version),
+                                (sym(":headers"), headers),
+                                (sym(":body"), al_at(br, 1))
+                            ]))
+                        }
+                    }
+                } else {
+                    let br = if (rest0.len() > 0) {
+                        read_until_eof_loop(fd, 16777216, timeout_ms, rest0.len(), vec![rest0])
+                    } else {
+                        read_until_eof_loop(fd, 16777216, timeout_ms, 0, None)
+                    };
+                    if (!(al_eq(al_at(br, 0), sym("ok")))) {
+                        None
+                    } else {
+                        hrec(HashMap::from([
+                            (sym(":status"), status),
+                            (sym(":reason"), reason),
+                            (sym(":version"), version),
+                            (sym(":headers"), headers),
+                            (sym(":body"), al_at(br, 1))
+                        ]))
+                    }
                 }
             }
         }
+    }
+
+    /// Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+    // local
+    // !caps: !io
+    fn read_http_response<V>(fd: i64, method: String, timeout_ms: i64) -> Option<HashMap<Symbol, V>> {
+        read_http_response_loop(fd, "", method, timeout_ms, 16)
     }
 
     /// Validates the request target and performs the request for acr-http-request, returning the response or nil.
@@ -1968,36 +3097,13 @@ pub mod acr_http {
         if fd.is_none() {
             None
         } else {
-            let hdrs = (if mapp(headers) { headers } else { HashMap::new() });
-            let req_body = (if stringp(body) { body } else { "" });
-            let req_line = concat(method, " ", req_path, " HTTP/1.1\r\n");
-            let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![req_line], None, None, None, None, true, None);
-            let h1 = al_at(ft, 0);
-            let has_cl = al_at(ft, 1);
-            let has_conn = al_at(ft, 2);
-            let has_te = al_at(ft, 3);
-            let has_host = al_at(ft, 4);
-            let h2 = if al_truthy(has_host) {
-                h1
-            } else {
-                cons(concat("Host: ", host, ":", port.to_string(), "\r\n"), h1)
-            };
-            let h3 = (if al_truthy(has_conn) { h2 } else { cons("Connection: close\r\n", h2) });
-            let h4 = if (al_truthy(has_cl) ||
-                    al_truthy(has_te) ||
-                    ((req_body.len() == 0) && ((method == "GET") || (method == "HEAD")))) {
-                h3
-            } else {
-                cons(concat("Content-Length: ", req_body.len().to_string(), "\r\n"), h3)
-            };
-            let parts = (if (req_body.len() > 0) { cons(req_body, cons("\r\n", h4)) } else { cons("\r\n", h4) });
-            let wire = bytes_concat(reverse(parts));
+            let wire = format_http_request_wire(host, port, method, req_path, headers, body, None);
             let nw = net::acr_tcp_write_opt(fd, wire, timeout_ms);
             if (nw.is_none() || (!(nw == wire.len()))) {
                 net::acr_tcp_close(fd);
                 None
             } else {
-                let resp = read_http_response(fd, method, timeout_ms, "", 16);
+                let resp = read_http_response(fd, method, timeout_ms);
                 net::acr_tcp_close(fd);
                 resp
             }
@@ -2014,6 +3120,260 @@ pub mod acr_http {
     // !caps: !io
     pub fn acr_http_post<K, U, R>(host: String, port: i64, path: String, headers: Option<HashMap<K, U>>, body: String) -> R {
         acr_http_request(host, port, "POST", path, headers, body, 10000)
+    }
+
+    /// Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
+    /// (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+    /// or #('err nil "" conn1).
+    // local
+    // !caps: !io
+    fn tls_read_http_response_loop<V>(conn: tls::Tlsconnection, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> (Symbol, Option<HashMap<Symbol, V>>, String, tls::Tlsconnection) {
+        match tls_read_header_block(conn, buf, 65536, timeout_ms, 0) {
+            acr_http::TlsHdrRes::TlsHdrErr(c1, _, _) => {
+                vec![sym("err"), None, "", c1]
+            }
+            acr_http::TlsHdrRes::TlsHdrOk(c1, hdr_block, rest0) => {
+                let hblen = hdr_block.len();
+                let first_crlf = string_find(hdr_block, "\r\n", 0);
+                let sline = if (first_crlf >= 0) {
+                    (&hdr_block[0..first_crlf] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                } else {
+                    hdr_block
+                };
+                let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { hblen });
+                let sl = parse_status_line(sline);
+                if (!(al_eq(al_at(sl, 0), sym("ok")))) {
+                    vec![sym("err"), None, "", c1]
+                } else {
+                    let version = al_at(sl, 1);
+                    let status = al_at(sl, 2);
+                    let reason = al_at(sl, 3);
+                    let headers0 = parse_headers_loop(hdr_block, hdr_start, hblen, HashMap::new(), HashMap::new(), 0, None);
+                    let headers = (if headers0.is_none() { HashMap::new() } else { headers0 });
+                    let has_te = headers.contains_key("transfer-encoding");
+                    let te = (if al_truthy(has_te) { headers.get("transfer-encoding") } else { "" });
+                    let has_cl = headers.contains_key("content-length");
+                    let is_interim = ((status >= 100) && ((status < 200) && (!(status == 101))));
+                    let no_body = ((method == "HEAD") || ((status == 101) || ((status == 204) || (status == 304))));
+                    if al_truthy(is_interim) {
+                        if (rem_1xx <= 0) {
+                            vec![sym("err"), None, "", c1]
+                        } else {
+                            tls_read_http_response_loop(c1, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
+                        }
+                    } else if al_truthy(no_body) {
+                        vec![
+                            sym("ok"),
+                            hrec(HashMap::from([
+                                (sym(":status"), status),
+                                (sym(":reason"), reason),
+                                (sym(":version"), version),
+                                (sym(":headers"), headers),
+                                (sym(":body"), "")
+                            ])),
+                            rest0,
+                            c1
+                        ]
+                    } else if (al_truthy(has_te) && al_truthy(has_cl)) {
+                        vec![sym("err"), None, "", c1]
+                    } else if al_truthy(has_te) {
+                        if (!(ascii_lower(trim_ows(te)) == "chunked")) {
+                            vec![sym("err"), None, "", c1]
+                        } else {
+                            match tls_read_chunked_loop(c1, rest0, 16777216, timeout_ms, 0, None) {
+                                acr_http::TlsBufRes::TlsBufErr(c2, _) => {
+                                    vec![sym("err"), None, "", c2]
+                                }
+                                acr_http::TlsBufRes::TlsBufTooLarge(c2, _) => {
+                                    vec![sym("err"), None, "", c2]
+                                }
+                                acr_http::TlsBufRes::TlsBufOk(c2, body, rest1) => {
+                                    vec![
+                                        sym("ok"),
+                                        hrec(HashMap::from([
+                                            (sym(":status"), status),
+                                            (sym(":reason"), reason),
+                                            (sym(":version"), version),
+                                            (sym(":headers"), headers),
+                                            (sym(":body"), body)
+                                        ])),
+                                        rest1,
+                                        c2
+                                    ]
+                                }
+                            }
+                        }
+                    } else if al_truthy(has_cl) {
+                        let cl = parse_nonneg_int(headers.get("content-length"));
+                        if ((cl < 0) || (cl > 16777216)) {
+                            vec![sym("err"), None, "", c1]
+                        } else {
+                            match tls_read_exact_body(c1, rest0, cl, timeout_ms) {
+                                acr_http::TlsBufRes::TlsBufErr(c2, _) => {
+                                    vec![sym("err"), None, "", c2]
+                                }
+                                acr_http::TlsBufRes::TlsBufTooLarge(c2, _) => {
+                                    vec![sym("err"), None, "", c2]
+                                }
+                                acr_http::TlsBufRes::TlsBufOk(c2, body, rest1) => {
+                                    vec![
+                                        sym("ok"),
+                                        hrec(HashMap::from([
+                                            (sym(":status"), status),
+                                            (sym(":reason"), reason),
+                                            (sym(":version"), version),
+                                            (sym(":headers"), headers),
+                                            (sym(":body"), body)
+                                        ])),
+                                        rest1,
+                                        c2
+                                    ]
+                                }
+                            }
+                        }
+                    } else {
+                        let br = if (rest0.len() > 0) {
+                            tls_read_until_eof_loop(c1, 16777216, timeout_ms, rest0.len(), vec![rest0])
+                        } else {
+                            tls_read_until_eof_loop(c1, 16777216, timeout_ms, 0, None)
+                        };
+                        match br {
+                            acr_http::TlsBufRes::TlsBufErr(c2, _) => {
+                                vec![sym("err"), None, "", c2]
+                            }
+                            acr_http::TlsBufRes::TlsBufTooLarge(c2, _) => {
+                                vec![sym("err"), None, "", c2]
+                            }
+                            acr_http::TlsBufRes::TlsBufOk(c2, body, rest1) => {
+                                vec![
+                                    sym("ok"),
+                                    hrec(HashMap::from([
+                                        (sym(":status"), status),
+                                        (sym(":reason"), reason),
+                                        (sym(":version"), version),
+                                        (sym(":headers"), headers),
+                                        (sym(":body"), body)
+                                    ])),
+                                    rest1,
+                                    c2
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Internal implementation of acr-https-fetch-pinned returning (? (map sym v)).
+    // local
+    // !caps: (!io !fs-ro)
+    fn https_fetch_pinned_impl<K, U, V>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, expected_pub: String, timeout_ms: i64) -> Option<HashMap<Symbol, V>> {
+        let req_path = (if (stringp(path) && (path.len() > 0)) { path } else { "/" });
+        if (!(stringp(method) &&
+            al_truthy(token_range_p(method, 0, method.len())) &&
+            al_truthy(wire_atom_p(req_path)) &&
+            al_truthy(wire_atom_p(host)) &&
+            (expected_pub.len() == 32))) {
+            None
+        } else {
+            let conn = tls::acr_tls_connect_pinned(host, port, expected_pub, timeout_ms);
+            if conn.is_none() {
+                None
+            } else {
+                let wire = format_http_request_wire(host, port, method, req_path, headers, body, None);
+                let c2 = tls::acr_tls_write(conn, wire);
+                if c2.is_none() {
+                    None
+                } else {
+                    let rr = tls_read_http_response_loop(c2, "", method, timeout_ms, 16);
+                    tls::acr_tls_close(al_at(rr, 3));
+                    if al_eq(al_at(rr, 0), sym("ok")) {
+                        al_at(rr, 1)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Performs a one-shot pinned HTTPS/1.1 request returning the full HTTP response map or nil.
+    /// Pins server identity to the 32-byte Ed25519 public key expected-pub and validates request inputs.
+    // !caps: (!io !fs-ro)
+    pub fn acr_https_fetch_pinned<K, U, R>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, expected_pub: String, timeout_ms: i64) -> R {
+        let resp = if (0 == 1) {
+            sym("resp")
+        } else {
+            https_fetch_pinned_impl(host, port, method, path, headers, body, expected_pub, timeout_ms)
+        };
+        resp
+    }
+
+    /// Opens a persistent pinned TLS 1.3 HTTPS keep-alive session to host:port.
+    // !caps: (!io !fs-ro)
+    pub fn acr_https_connect_pinned(host: String, port: i64, expected_pub: String, timeout_ms: i64) -> Option<HttpsSession> {
+        if (!(al_truthy(wire_atom_p(host)) && (expected_pub.len() == 32))) {
+            None
+        } else {
+            let conn = tls::acr_tls_connect_pinned(host, port, expected_pub, timeout_ms);
+            if conn.is_none() {
+                None
+            } else {
+                make_httpssession(conn, host, port, "")
+            }
+        }
+    }
+
+    /// Internal implementation of acr-https-session-request returning (? (pair HttpsSession (map sym v))).
+    /// Always closes the session TLS connection on invalid inputs or framing/read error before returning nil.
+    // local
+    // !caps: !io
+    fn https_session_request_impl<K, U, V>(sess: HttpsSession, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<(HttpsSession, HashMap<Symbol, V>)> {
+        let req_path = (if (stringp(path) && (path.len() > 0)) { path } else { "/" });
+        if (!(stringp(method) &&
+            al_truthy(token_range_p(method, 0, method.len())) &&
+            al_truthy(wire_atom_p(req_path)))) {
+            tls::acr_tls_close(httpssession_conn(sess));
+            None
+        } else {
+            let conn = httpssession_conn(sess);
+            let host = httpssession_host(sess);
+            let port = httpssession_port(sess);
+            let buf = httpssession_buf(sess);
+            let wire = format_http_request_wire(host, port, method, req_path, headers, body, true);
+            let c2 = tls::acr_tls_write(conn, wire);
+            if c2.is_none() {
+                None
+            } else {
+                let rr = tls_read_http_response_loop(c2, buf, method, timeout_ms, 16);
+                let resp = al_at(rr, 1);
+                if (al_eq(al_at(rr, 0), sym("ok")) && (!resp.is_none())) {
+                    cons(make_httpssession(al_at(rr, 3), host, port, al_at(rr, 2)), resp)
+                } else {
+                    tls::acr_tls_close(al_at(rr, 3));
+                    None
+                }
+            }
+        }
+    }
+
+    /// Sends one HTTP/1.1 keep-alive request on an open pinned HttpsSession.
+    /// Returns (cons updated-session response-map) on success, or nil on error (closing the session socket).
+    // !caps: !io
+    pub fn acr_https_session_request<K, U, R>(sess: HttpsSession, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> R {
+        let res = if (0 == 1) {
+            sym("res")
+        } else {
+            https_session_request_impl(sess, method, path, headers, body, timeout_ms)
+        };
+        res
+    }
+
+    /// Cleanly closes a persistent pinned HttpsSession with authenticated TLS 1.3 close_notify.
+    // !caps: !io
+    pub fn acr_https_session_close(sess: HttpsSession) -> bool {
+        tls::acr_tls_close(httpssession_conn(sess))
     }
 
 }
