@@ -1,0 +1,121 @@
+;;; lib/exp/ml/quant.aln -- Immutable quantized linear weights (q8_0, q8_vnni, q4_g32/g64/g128)
+;;; and quantized linear layer dispatch over the native alien-ml-rt daemon.
+
+(module exp.ml.quant
+  (import exp.ml.runtime :as rt)
+  (export QuantWeight make-quantweight quantweight-p
+          quantweight-scheme quantweight-n quantweight-k quantweight-group-size
+          quantweight-w-handle quantweight-s-handle quantweight-weight-bytes
+          quantize-weight! quant-linear! quant-free-weight!)
+
+  ;; Immutable quantized weight descriptor binding packed u8 weights and f32 scales together.
+  (struct QuantWeight
+    (scheme sym)
+    (n i64)
+    (k i64)
+    (group-size i64)
+    (w-handle i64)
+    (s-handle i64)
+    (weight-bytes i64))
+
+  ;; Resolves scheme symbol to canonical (pack-scheme . group-size) or err.
+  (def- resolve-pack-scheme ((scheme sym)) -> (pair sym any)
+    (cond
+      ((or (eq scheme 'q8_0) (eq scheme 'q8_vnni)) (cons 'ok (cons 'q8_0 0)))
+      ((eq scheme 'q4_g32) (cons 'ok (cons 'q4_g32 32)))
+      ((eq scheme 'q4_g64) (cons 'ok (cons 'q4_g64 64)))
+      ((eq scheme 'q4_g128) (cons 'ok (cons 'q4_g128 128)))
+      (t (cons 'err (cat "quantize-weight!: unsupported scheme " (symbol-to-string scheme))))))
+
+  ;; Returns t iff QGEMM execution mode is compatible with packed weight scheme.
+  (def- mode-compatible-p ((mode sym) (packed-scheme sym)) -> bool
+    (cond
+      ((or (eq mode 'q8_0) (eq mode 'q8_vnni)) (eq packed-scheme 'q8_0))
+      ((eq mode 'q4_g32) (eq packed-scheme 'q4_g32))
+      ((eq mode 'q4_g64) (eq packed-scheme 'q4_g64))
+      ((eq mode 'q4_g128) (eq packed-scheme 'q4_g128))
+      (t nil)))
+
+  ;; Quantizes an f32 weight matrix [n, k] into packed u8 weights and deterministic f32 scales.
+  ;; Accepts schemes q8_0 (or q8_vnni alias), q4_g32, q4_g64, and q4_g128.
+  (def quantize-weight! ((sess rt/RtSession)
+                         (scheme sym)
+                         (w-handle i64)
+                         (n i64)
+                         (k i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rs (resolve-pack-scheme scheme)))
+      (cond
+        ((eq (car rs) 'err) rs)
+        ((or (fx<= n 0) (fx<= k 0))
+         (cons 'err "quantize-weight!: n and k must be >= 1"))
+        (t
+         (let* ((pack-scheme (car (cdr rs)))
+                (gsz (cdr (cdr rs))))
+           (if (and (fx> gsz 0) (not (fx= (fxmod k gsz) 0)))
+             (cons 'err (cat "quantize-weight!: k=" (str k) " not divisible by group-size=" (str gsz)))
+             (let ((rw (rt/rt-quant-pack-w! sess pack-scheme w-handle n k gsz)))
+               (if (eq (car rw) 'err)
+                 rw
+                 (let* ((wh (cdr rw))
+                        (rsc (rt/rt-quant-pack-s! sess pack-scheme w-handle n k gsz)))
+                   (if (eq (car rsc) 'err)
+                     (let ((_fw (rt/rt-free sess wh)))
+                       rsc)
+                     (let* ((sh (cdr rsc))
+                            (w-bytes (if (fx= gsz 0)
+                                       (fx+ (fx* n k) (fx* n 4))
+                                       (fx+ (fx* n (fx/ k 2))
+                                            (fx* (fx* n (fx/ k gsz)) 4)))))
+                       (cons 'ok (make-quantweight pack-scheme n k gsz wh sh w-bytes)))))))))))))
+
+  ;; Executes quantized linear projection y = x @ dequant(qw)^T (+ bias if bias-h > 0).
+  (def quant-linear! ((sess rt/RtSession)
+                      (mode sym)
+                      (x-h i64)
+                      (m i64)
+                      (qw QuantWeight)
+                      (bias-h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((packed-scheme (quantweight-scheme qw))
+          (n (quantweight-n qw))
+          (k (quantweight-k qw)))
+      (cond
+        ((not (mode-compatible-p mode packed-scheme))
+         (cons 'err (cat "quant-linear!: mode " (symbol-to-string mode)
+                         " incompatible with packed scheme " (symbol-to-string packed-scheme))))
+        ((fx<= m 0)
+         (cons 'err "quant-linear!: m must be >= 1"))
+        (t
+         (let ((ry (rt/rt-qgemm! sess mode x-h
+                                 (quantweight-w-handle qw)
+                                 (quantweight-s-handle qw)
+                                 m n k)))
+           (cond
+             ((eq (car ry) 'err) ry)
+             ((fx<= bias-h 0) ry)
+             ((fx= m 1)
+              (let* ((yh (cdr ry))
+                     (ra (rt/rt-ew-binary sess 'add yh bias-h))
+                     (_fy (rt/rt-free sess yh)))
+                ra))
+             (t
+              (let* ((yh (cdr ry))
+                     (rb (rt/rt-copy-strided sess bias-h 0
+                                             (list m n) (list 0 1)
+                                             (fx* m n) 0 (list n 1))))
+                (if (eq (car rb) 'err)
+                  (let ((_fy (rt/rt-free sess yh)))
+                    rb)
+                  (let* ((bh (cdr rb))
+                         (ra (rt/rt-ew-binary sess 'add yh bh))
+                         (_fy (rt/rt-free sess yh))
+                         (_fb (rt/rt-free sess bh)))
+                    ra))))))))))
+
+  ;; Frees both packed weight and scale handles belonging to qw.
+  (def quant-free-weight! ((sess rt/RtSession) (qw QuantWeight)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rw (rt/rt-free sess (quantweight-w-handle qw)))
+          (rs (rt/rt-free sess (quantweight-s-handle qw))))
+      (cond
+        ((eq (car rw) 'err) rw)
+        ((eq (car rs) 'err) rs)
+        (t (cons 'ok t))))))

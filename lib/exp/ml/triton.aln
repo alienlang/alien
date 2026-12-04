@@ -54,7 +54,8 @@
           deftile
           tile-fused-matmul-epilogue tile-fused-rmsnorm-silu
           tile-softmax-online tile-flash-attn-fwd
-          tile-matmul-grid tile-row-grid tile-flash-grid tile-1d-grid
+          tile-q8-gemv tile-q4-gemv tile-paged-attn-decode
+          tile-matmul-grid tile-row-grid tile-flash-grid tile-1d-grid tile-paged-decode-grid
           verify-tile-opt-equiv)
 
   ;; ---------------------------------------------------------------------------
@@ -189,6 +190,10 @@
   (def tile-1d-grid ((n i64) (cfg TileOptConfig)) -> (list i64)
     (list (ceil-div n (tileoptconfig-block-n cfg)) 1 1))
 
+  ;; Computes 3D grid dimensions for single-token paged attention decode (n-heads x batch).
+  (def tile-paged-decode-grid ((batch i64) (n-heads i64)) -> (list i64)
+    (list (max-i64 1 n-heads) (max-i64 1 batch) 1))
+
   ;; ---------------------------------------------------------------------------
   ;; Pass 2 analytical shared-memory bank-conflict model (32-bank SMEM)
   ;; ---------------------------------------------------------------------------
@@ -306,8 +311,14 @@
           (sums (count-tag-in-ast body 'tl-sum))
           (maxs (count-tag-in-ast body 'tl-max))
           (rsqrts (count-tag-in-ast body 'tl-rsqrt))
-          (exps (count-tag-in-ast body 'tl-exp)))
+          (exps (count-tag-in-ast body 'tl-exp))
+          (q8s (count-tag-in-ast body 'tl-dequant-q8-word))
+          (q4s (count-tag-in-ast body 'tl-dequant-q4-word))
+          (pageds (count-tag-in-ast body 'tl-paged-kv-load)))
       (cond
+        ((fx>= q8s 1) 'q8-gemv)
+        ((fx>= q4s 1) 'q4-gemv)
+        ((fx>= pageds 1) 'paged-attn-decode)
         ((and (fx>= dots 2) (fx>= maxs 1) (fx>= exps 1)) 'flash-attn-fwd)
         ((fx>= dots 1) 'matmul-epilogue)
         ((and (fx>= sums 1) (fx>= rsqrts 1)) 'rmsnorm-silu)
@@ -1445,6 +1456,433 @@
            (ok (list ast report)))))))
 
   ;; ---------------------------------------------------------------------------
+  ;; Lowerings 5-7: Word-Packed Q8 GEMV, Word-Packed Q4 GEMV, PagedAttn Decode
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds cooperative 1D chunk load of global slice gsym[base .. base+chunk) into smem ssym[0..chunk).
+  (def- build-1d-chunk-load ((ssym sym) (gsym sym) (base-e any) (chunk-e any)
+                             (block-threads i64) (use-cp-async bool)) -> (list any)
+    (if (not use-cp-async)
+      (list
+        (list 'let '((_li i32 tid))
+          (list 'while (list '< '_li chunk-e)
+            (list 'shared-put! ssym '_li
+                  (list 'at gsym (list 'cast 'i64 (list '+ base-e '_li))))
+            (list 'set! '_li (list '+ '_li block-threads)))))
+      (list
+        (list 'let '((_li i32 tid))
+          (list 'while (list '< '_li chunk-e)
+            (list 'cp-async ssym '_li gsym (list 'cast 'i64 (list '+ base-e '_li)))
+            (list 'set! '_li (list '+ '_li block-threads))))
+        '(cp-async-commit)
+        '(cp-async-wait 0))))
+
+  ;; Lowers a 32-bit word-packed W8A32 GEMV TileSpec (4 int8 weights per u32 load + warp shfl.sync).
+  (def- lower-q8-gemv ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((bk (tileoptconfig-block-k cfg))
+           (raw-warps (tileoptconfig-num-warps cfg))
+           (raw-stages (tileoptconfig-num-stages cfg))
+           (req-pad (tileoptconfig-swizzle-pad cfg)))
+      (cond
+        ((or (fx<= bk 0) (not (fx= (fxmod bk 4) 0)))
+         (err "tile-q8-gemv requires positive block-k divisible by 4"))
+        ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+         (err "tile-q8-gemv requires num-warps in [1, 32]"))
+        ((fx<= raw-stages 0)
+         (err "tile-q8-gemv requires positive num-stages"))
+        ((fx< req-pad 0)
+         (err "tile-q8-gemv requires non-negative swizzle-pad"))
+        (t
+         (let* ((num-warps raw-warps)
+                (block-threads (fx* num-warps 32))
+                (use-cp-async (fx>= raw-stages 2))
+                (use-smem (or use-cp-async (fx> req-pad 0)))
+                (bc-before (if use-smem (smem-bank-conflict-degree bk 'f32) 1))
+                (pad-k (if use-smem (smem-optimal-pad bk 'f32 req-pad) 0))
+                (ld-k (fx+ bk pad-k))
+                (bc-after (if use-smem (smem-bank-conflict-degree ld-k 'f32) 1))
+                (smem-x (if use-smem (list (list 'sx 'f32 ld-k)) nil))
+                (smem-red (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
+                (smem-decl (append smem-x smem-red))
+                (total-smem-bytes (fx* (fx+ (if use-smem ld-k 0) (if (fx> num-warps 1) num-warps 0)) 4))
+                (red-stmts (build-block-reduce 'p-acc 'row-sum 'add num-warps 'sred))
+                (x-load-expr (if use-smem
+                               '(shared-at sx (+ (* (- widx w-start) 4) r))
+                               '(at x (cast i64 (+ (* widx 4) r)))))
+                (compute-chunk
+                 (list 'if '(< row n)
+                   (list 'let '((widx i32 (+ w-start tid)))
+                     (list 'while '(< widx w-end)
+                       (list 'let '((word u32 (at qw-u32 (+ row-w-off (cast i64 widx))))
+                                    (r i32 0))
+                         (list 'while '(< r 4)
+                           (list 'let*
+                             (list '(sh u32 (cast u32 (* r 8)))
+                                   '(bu u32 (bit-and (shr word sh) (cast u32 255)))
+                                   '(bi i32 (cast i32 bu))
+                                   '(sq i32 (if (>= bi 128) (- bi 256) bi))
+                                   (list 'xv 'f32 x-load-expr))
+                             '(set! p-acc (fma xv (cast f32 sq) p-acc)))
+                           '(set! r (+ r 1))))
+                       (list 'set! 'widx (list '+ 'widx block-threads))))))
+                (chunk-body
+                 (if use-smem
+                   (append
+                     (build-1d-chunk-load 'sx 'x 'kt 'chunk-k block-threads use-cp-async)
+                     (list '(sync-threads)
+                           compute-chunk
+                           '(sync-threads)))
+                   (list compute-chunk)))
+                (kname-sym (sym (tilespec-name spec)))
+                (hdr (if (null smem-decl)
+                       (list ':block (list block-threads 1 1))
+                       (list ':block (list block-threads 1 1) ':smem smem-decl)))
+                (ast
+                 (list 'def-kernel kname-sym (tilespec-params spec) hdr
+                   (cons 'let*
+                         (cons
+                           (list '(row i32 (bid-x))
+                                 '(tid i32 (tid-x))
+                                 '(lane i32 (lane-id))
+                                 '(warp-id i32 (warp-id))
+                                 '(k4 i32 (/ k 4))
+                                 '(row-w-off i64 (* (cast i64 row) (cast i64 k4)))
+                                 '(p-acc f32 0.0)
+                                 '(row-sum f32 0.0)
+                                 '(kt i32 0))
+                           (append
+                             (list
+                               (list 'while '(< kt k)
+                                 (cons 'let*
+                                       (cons
+                                         (list (list 'end-k 'i32 (list 'min 'k (list '+ 'kt bk)))
+                                               '(chunk-k i32 (- end-k kt))
+                                               '(w-start i32 (/ kt 4))
+                                               '(w-end i32 (/ end-k 4)))
+                                         chunk-body))
+                                 (list 'set! 'kt (list '+ 'kt bk))))
+                             (append
+                               red-stmts
+                               (list
+                                 '(if (and (< row n) (= tid 0))
+                                    (put! out (cast i64 row)
+                                          (* row-sum (at scales (cast i64 row))))))))))))
+                (passes
+                 (append
+                   (list "pass1:coalesced-u32-word-loads")
+                   (append
+                     (if use-smem (list "pass2:smem-bank-conflict-pad") nil)
+                     (append
+                       (if use-cp-async (list "pass3:cp-async-staging") nil)
+                       (list "pass4:warp-shfl-tree-reduction"
+                             "pass5:register-scale-epilogue")))))
+                (report
+                 (make-tileoptreport
+                   (tilespec-name spec)
+                   (count-loads (tilespec-body spec))
+                   (count-masked-ops (tilespec-body spec))
+                   (fx+ (if use-smem 1 0) (if (fx> num-warps 1) 1 0))
+                   bc-before
+                   bc-after
+                   pad-k
+                   (if use-cp-async 2 1)
+                   use-cp-async
+                   (if use-cp-async total-smem-bytes 0)
+                   nil
+                   1
+                   t
+                   (list 'tl-scale-epilogue)
+                   1
+                   passes)))
+           (ok (list ast report)))))))
+
+  ;; Lowers a 32-bit word-packed groupwise W4A32 GEMV TileSpec (8 int4 nibbles per u32 load).
+  (def- lower-q4-gemv ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((bk (tileoptconfig-block-k cfg))
+           (raw-warps (tileoptconfig-num-warps cfg))
+           (raw-stages (tileoptconfig-num-stages cfg))
+           (req-pad (tileoptconfig-swizzle-pad cfg)))
+      (cond
+        ((or (fx<= bk 0) (not (fx= (fxmod bk 8) 0)))
+         (err "tile-q4-gemv requires positive block-k divisible by 8"))
+        ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+         (err "tile-q4-gemv requires num-warps in [1, 32]"))
+        ((fx<= raw-stages 0)
+         (err "tile-q4-gemv requires positive num-stages"))
+        ((fx< req-pad 0)
+         (err "tile-q4-gemv requires non-negative swizzle-pad"))
+        (t
+         (let* ((num-warps raw-warps)
+                (block-threads (fx* num-warps 32))
+                (use-cp-async (fx>= raw-stages 2))
+                (use-smem (or use-cp-async (fx> req-pad 0)))
+                (bc-before (if use-smem (smem-bank-conflict-degree bk 'f32) 1))
+                (pad-k (if use-smem (smem-optimal-pad bk 'f32 req-pad) 0))
+                (ld-k (fx+ bk pad-k))
+                (bc-after (if use-smem (smem-bank-conflict-degree ld-k 'f32) 1))
+                (smem-x (if use-smem (list (list 'sx 'f32 ld-k)) nil))
+                (smem-red (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
+                (smem-decl (append smem-x smem-red))
+                (total-smem-bytes (fx* (fx+ (if use-smem ld-k 0) (if (fx> num-warps 1) num-warps 0)) 4))
+                (red-stmts (build-block-reduce 'p-acc 'row-sum 'add num-warps 'sred))
+                (x-load-expr (if use-smem
+                               '(shared-at sx (+ (* (- widx w-start) 8) r))
+                               '(at x (cast i64 (+ (* widx 8) r)))))
+                (compute-chunk
+                 (list 'if '(< row n)
+                   (list 'let '((widx i32 (+ w-start tid)))
+                     (list 'while '(< widx w-end)
+                       (list 'let*
+                         (list '(word u32 (at qw-u32 (+ row-w-off (cast i64 widx))))
+                               '(grp i32 (/ (* widx 8) group-size))
+                               '(sc f32 (at scales (+ row-s-off (cast i64 grp))))
+                               '(wdot f32 0.0)
+                               '(r i32 0))
+                         (list 'while '(< r 8)
+                           (list 'let*
+                             (list '(sh u32 (cast u32 (* r 4)))
+                                   '(nib i32 (cast i32 (bit-and (shr word sh) (cast u32 15))))
+                                   '(qf f32 (cast f32 (- nib 8)))
+                                   (list 'xv 'f32 x-load-expr))
+                             '(set! wdot (fma xv qf wdot)))
+                           '(set! r (+ r 1)))
+                         '(set! p-acc (fma wdot sc p-acc)))
+                       (list 'set! 'widx (list '+ 'widx block-threads))))))
+                (chunk-body
+                 (if use-smem
+                   (append
+                     (build-1d-chunk-load 'sx 'x 'kt 'chunk-k block-threads use-cp-async)
+                     (list '(sync-threads)
+                           compute-chunk
+                           '(sync-threads)))
+                   (list compute-chunk)))
+                (kname-sym (sym (tilespec-name spec)))
+                (hdr (if (null smem-decl)
+                       (list ':block (list block-threads 1 1))
+                       (list ':block (list block-threads 1 1) ':smem smem-decl)))
+                (ast
+                 (list 'def-kernel kname-sym (tilespec-params spec) hdr
+                   (cons 'let*
+                         (cons
+                           (list '(row i32 (bid-x))
+                                 '(tid i32 (tid-x))
+                                 '(lane i32 (lane-id))
+                                 '(warp-id i32 (warp-id))
+                                 '(k8 i32 (/ k 8))
+                                 '(ng i32 (/ k group-size))
+                                 '(row-w-off i64 (* (cast i64 row) (cast i64 k8)))
+                                 '(row-s-off i64 (* (cast i64 row) (cast i64 ng)))
+                                 '(p-acc f32 0.0)
+                                 '(row-sum f32 0.0)
+                                 '(kt i32 0))
+                           (append
+                             (list
+                               (list 'while '(< kt k)
+                                 (cons 'let*
+                                       (cons
+                                         (list (list 'end-k 'i32 (list 'min 'k (list '+ 'kt bk)))
+                                               '(chunk-k i32 (- end-k kt))
+                                               '(w-start i32 (/ kt 8))
+                                               '(w-end i32 (/ end-k 8)))
+                                         chunk-body))
+                                 (list 'set! 'kt (list '+ 'kt bk))))
+                             (append
+                               red-stmts
+                               (list
+                                 '(if (and (< row n) (= tid 0))
+                                    (put! out (cast i64 row) row-sum)))))))))
+                (passes
+                 (append
+                   (list "pass1:coalesced-u32-nibble-loads")
+                   (append
+                     (if use-smem (list "pass2:smem-bank-conflict-pad") nil)
+                     (append
+                       (if use-cp-async (list "pass3:cp-async-staging") nil)
+                       (list "pass4:warp-shfl-tree-reduction"
+                             "pass5:register-group-dequant")))))
+                (report
+                 (make-tileoptreport
+                   (tilespec-name spec)
+                   (count-loads (tilespec-body spec))
+                   (count-masked-ops (tilespec-body spec))
+                   (fx+ (if use-smem 1 0) (if (fx> num-warps 1) 1 0))
+                   bc-before
+                   bc-after
+                   pad-k
+                   (if use-cp-async 2 1)
+                   use-cp-async
+                   (if use-cp-async total-smem-bytes 0)
+                   nil
+                   1
+                   t
+                   (list 'tl-group-dequant)
+                   1
+                   passes)))
+           (ok (list ast report)))))))
+
+  ;; Lowers single-token GQA PagedAttention decode with bank-conflict-free SMEM & online softmax.
+  (def- lower-paged-attn-decode ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((d-cap (tileoptconfig-block-k cfg))
+           (raw-warps (tileoptconfig-num-warps cfg))
+           (raw-stages (tileoptconfig-num-stages cfg))
+           (req-pad (tileoptconfig-swizzle-pad cfg)))
+      (cond
+        ((fx<= d-cap 0)
+         (err "tile-paged-attn-decode requires positive block-k (head-dim capacity)"))
+        ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+         (err "tile-paged-attn-decode requires num-warps in [1, 32]"))
+        ((fx<= raw-stages 0)
+         (err "tile-paged-attn-decode requires positive num-stages"))
+        ((fx< req-pad 0)
+         (err "tile-paged-attn-decode requires non-negative swizzle-pad"))
+        (t
+         (let* ((num-warps raw-warps)
+                (block-threads (fx* num-warps 32))
+                (use-cp-async (fx>= raw-stages 2))
+                (use-smem-kv (or use-cp-async (fx> req-pad 0)))
+                (bc-before (smem-bank-conflict-degree d-cap 'f32))
+                (pad-d (smem-optimal-pad d-cap 'f32 req-pad))
+                (ld-d (fx+ d-cap pad-d))
+                (bc-after (smem-bank-conflict-degree ld-d 'f32))
+                (smem-base (list (list 'sq 'f32 ld-d) (list 'so 'f32 ld-d)))
+                (smem-kv (if use-smem-kv (list (list 'sk 'f32 ld-d) (list 'sv 'f32 ld-d)) nil))
+                (smem-red (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
+                (smem-decl (append smem-base (append smem-kv smem-red)))
+                (total-smem-bytes
+                 (fx* (fx+ (fx* (if use-smem-kv 4 2) ld-d)
+                           (if (fx> num-warps 1) num-warps 0))
+                      4))
+                (red-stmts (build-block-reduce 'p-dot 'dot 'add num-warps 'sred))
+                (kv-stage-stmts
+                  (cond
+                    ((not use-smem-kv) nil)
+                    ((not use-cp-async)
+                     (list
+                       (list 'let '((_ld i32 tid))
+                         (list 'while '(< _ld head-dim)
+                           '(let ((gidx i64 (+ kv-base (cast i64 _ld))))
+                              (shared-put! sk _ld (at k-pool gidx))
+                              (shared-put! sv _ld (at v-pool gidx)))
+                           (list 'set! '_ld (list '+ '_ld block-threads))))
+                       '(sync-threads)))
+                    (t
+                     (list
+                       (list 'let '((_ld i32 tid))
+                         (list 'while '(< _ld head-dim)
+                           '(let ((gidx i64 (+ kv-base (cast i64 _ld))))
+                              (cp-async sk _ld k-pool gidx)
+                              (cp-async sv _ld v-pool gidx))
+                           (list 'set! '_ld (list '+ '_ld block-threads))))
+                       '(cp-async-commit)
+                       '(cp-async-wait 0)
+                       '(sync-threads)))))
+                (k-read-e (if use-smem-kv '(shared-at sk d-i) '(at k-pool (+ kv-base (cast i64 d-i)))))
+                (v-read-e (if use-smem-kv '(shared-at sv d-o) '(at v-pool (+ kv-base (cast i64 d-o)))))
+                (kp-step-stmts
+                 (append
+                   kv-stage-stmts
+                   (append
+                     (list
+                       '(set! p-dot 0.0)
+                       (list 'let '((d-i i32 tid))
+                         (list 'while '(< d-i head-dim)
+                           (list 'set! 'p-dot (list 'fma '(shared-at sq d-i) k-read-e 'p-dot))
+                           (list 'set! 'd-i (list '+ 'd-i block-threads)))))
+                     (append
+                       red-stmts
+                       (append
+                         (list
+                           (list 'let*
+                             (list '(s f32 (* dot scale))
+                                   '(empty-p bool (= kp 0))
+                                   '(m-new f32 (if empty-p s (max m-i s)))
+                                   '(alpha f32 (if empty-p 0.0 (exp2-approx (* (- m-i m-new) log2e))))
+                                   '(p f32 (if empty-p 1.0 (exp2-approx (* (- s m-new) log2e))))
+                                   '(l-new f32 (if empty-p 1.0 (fma l-i alpha p)))
+                                   '(d-o i32 tid))
+                             (list 'while '(< d-o head-dim)
+                               (list 'let (list (list 'vv 'f32 v-read-e))
+                                 '(shared-put! so d-o
+                                               (if empty-p vv (fma (shared-at so d-o) alpha (* p vv)))))
+                               (list 'set! 'd-o (list '+ 'd-o block-threads)))
+                             '(set! m-i m-new)
+                             '(set! l-i l-new)))
+                         (if use-smem-kv (list '(sync-threads)) nil))))))
+                (kname-sym (sym (tilespec-name spec)))
+                (ast
+                 (list 'def-kernel kname-sym (tilespec-params spec)
+                   (list ':block (list block-threads 1 1) ':smem smem-decl)
+                   (cons 'let*
+                         (cons
+                           (list '(tid i32 (tid-x))
+                                 '(lane i32 (lane-id))
+                                 '(warp-id i32 (warp-id))
+                                 '(qh i32 (bid-x))
+                                 '(b i32 (bid-y))
+                                 '(gqa-ratio i32 (/ n-heads n-kv-heads))
+                                 '(kv-h i32 (/ qh gqa-ratio))
+                                 '(sl i32 (at seq-lens (cast i64 b)))
+                                 '(q-base i64 (* (cast i64 (+ (* b n-heads) qh)) (cast i64 head-dim)))
+                                 '(bt-base i32 (* b max-blocks))
+                                 '(log2e f32 1.4426950408889634)
+                                 '(p-dot f32 0.0)
+                                 '(dot f32 0.0)
+                                 '(m-i f32 0.0)
+                                 '(l-i f32 0.0)
+                                 '(d-init i32 tid)
+                                 '(kp i32 0))
+                           (list
+                             (list 'while '(< d-init head-dim)
+                               '(shared-put! sq d-init (at q (+ q-base (cast i64 d-init))))
+                               '(shared-put! so d-init 0.0)
+                               (list 'set! 'd-init (list '+ 'd-init block-threads)))
+                             '(sync-threads)
+                             (list 'while '(< kp sl)
+                               (cons 'let*
+                                     (cons
+                                       (list '(blk-idx i32 (/ kp block-size))
+                                             '(blk-off i32 (% kp block-size))
+                                             '(phys i32 (at block-table (cast i64 (+ bt-base blk-idx))))
+                                             '(kv-tok i64 (cast i64 (+ (* (+ (* phys n-kv-heads) kv-h) block-size) blk-off)))
+                                             '(kv-base i64 (* kv-tok (cast i64 head-dim))))
+                                       kp-step-stmts))
+                               '(set! kp (+ kp 1)))
+                             '(sync-threads)
+                             (list 'if '(> l-i 0.0)
+                               (list 'let '((inv-l f32 (/ 1.0 l-i))
+                                            (d-out i32 tid))
+                                 (list 'while '(< d-out head-dim)
+                                   '(put! out (+ q-base (cast i64 d-out)) (* (shared-at so d-out) inv-l))
+                                   (list 'set! 'd-out (list '+ 'd-out block-threads))))))))))
+                (passes
+                 (append
+                   (list "pass1:coalesced-paged-kv-load"
+                         "pass2:smem-bank-conflict-pad")
+                   (append
+                     (if use-cp-async (list "pass3:cp-async-kv-staging") nil)
+                     (list "pass4:warp-shfl-dot-reduction"
+                           "pass5:online-softmax-register-fusion"))))
+                (report
+                 (make-tileoptreport
+                   (tilespec-name spec)
+                   (count-loads (tilespec-body spec))
+                   (count-masked-ops (tilespec-body spec))
+                   (fx+ (if use-smem-kv 4 2) (if (fx> num-warps 1) 1 0))
+                   bc-before
+                   bc-after
+                   pad-d
+                   (if use-cp-async 2 1)
+                   use-cp-async
+                   (if use-cp-async total-smem-bytes 0)
+                   nil
+                   1
+                   t
+                   (list 'tl-online-softmax)
+                   2
+                   passes)))
+           (ok (list ast report)))))))
+
+  ;; ---------------------------------------------------------------------------
   ;; Top-level Pure Auto-Optimizing Tile Compiler Entrypoint
   ;; ---------------------------------------------------------------------------
 
@@ -1457,6 +1895,9 @@
              ((eq (tilespec-kind spec) 'rmsnorm-silu) (lower-rmsnorm-silu spec cfg))
              ((eq (tilespec-kind spec) 'softmax-online) (lower-softmax-online spec cfg))
              ((eq (tilespec-kind spec) 'flash-attn-fwd) (lower-flash-attn-fwd spec cfg))
+             ((eq (tilespec-kind spec) 'q8-gemv) (lower-q8-gemv spec cfg))
+             ((eq (tilespec-kind spec) 'q4-gemv) (lower-q4-gemv spec cfg))
+             ((eq (tilespec-kind spec) 'paged-attn-decode) (lower-paged-attn-decode spec cfg))
              (t (lower-generic-tile spec cfg)))))
       (if (not (ok-p lowered))
         lowered
@@ -1643,6 +2084,85 @@
           '(tl-store out (pid-bh offs-m offs-d) (tl-div acc l-i) :mask (< offs-m seq-len))
           '(tl-store lse (pid-bh offs-m) (tl-add m-i (tl-log l-i)) :mask (< offs-m seq-len))))))
 
+  ;; Built-in TileSpec for 32-bit word-packed W8A32 GEMV (4 int8 weights per u32 word).
+  (def tile-q8-gemv () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-q8-gemv
+      '((x (slice f32 global))
+        (qw-u32 (slice u32 global))
+        (scales (slice f32 global))
+        (out (slice f32 global mut))
+        (n i32)
+        (k i32))
+      '(BLOCK_K)
+      '((tl-let ((row (tl-program-id 0))
+                 (acc (tl-zeros 1 f32)))
+          (tl-for (kt 0 k BLOCK_K)
+            (tl-let ((x-tile (tl-load x (kt) :mask (< kt k) :other 0.0))
+                     (w-word (tl-load qw-u32 (row kt) :mask (< row n) :other 0))
+                     (w-f32 (tl-dequant-q8-word w-word)))
+              (tl-set! acc (tl-add acc (tl-sum (tl-mul x-tile w-f32) :axis 0)))))
+          (tl-let ((sc (tl-load scales (row) :mask (< row n) :other 1.0)))
+            (tl-store out (row) (tl-mul acc sc) :mask (< row n)))))))
+
+  ;; Built-in TileSpec for 32-bit word-packed groupwise W4A32 GEMV (8 int4 nibbles per u32 word).
+  (def tile-q4-gemv () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-q4-gemv
+      '((x (slice f32 global))
+        (qw-u32 (slice u32 global))
+        (scales (slice f32 global))
+        (out (slice f32 global mut))
+        (n i32)
+        (k i32)
+        (group-size i32))
+      '(BLOCK_K)
+      '((tl-let ((row (tl-program-id 0))
+                 (acc (tl-zeros 1 f32)))
+          (tl-for (kt 0 k BLOCK_K)
+            (tl-let ((x-tile (tl-load x (kt) :mask (< kt k) :other 0.0))
+                     (w-word (tl-load qw-u32 (row kt) :mask (< row n) :other 0))
+                     (sc (tl-load scales (row kt) :mask (< row n) :other 1.0))
+                     (w-f32 (tl-dequant-q4-word w-word)))
+              (tl-set! acc (tl-add acc (tl-mul (tl-sum (tl-mul x-tile w-f32) :axis 0) sc)))))
+          (tl-store out (row) acc :mask (< row n))))))
+
+  ;; Built-in TileSpec for single-token GQA PagedAttention decode with online softmax.
+  (def tile-paged-attn-decode () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-paged-attn-decode
+      '((q (slice f32 global))
+        (k-pool (slice f32 global))
+        (v-pool (slice f32 global))
+        (block-table (slice i32 global))
+        (seq-lens (slice i32 global))
+        (out (slice f32 global mut))
+        (n-heads i32)
+        (n-kv-heads i32)
+        (block-size i32)
+        (head-dim i32)
+        (max-blocks i32)
+        (scale f32))
+      '(HEAD_DIM)
+      '((tl-let ((qh (tl-program-id 0))
+                 (b (tl-program-id 1))
+                 (q-vec (tl-load q (b qh) :mask (< qh n-heads) :other 0.0))
+                 (sl (tl-load seq-lens (b) :mask (>= b 0) :other 0))
+                 (acc (tl-zeros HEAD_DIM f32))
+                 (m-i -3.4028234663852886e38)
+                 (l-i 0.0))
+          (tl-for (kp 0 sl 1)
+            (tl-let ((kv-k (tl-paged-kv-load k-pool block-table b qh kp block-size))
+                     (kv-v (tl-paged-kv-load v-pool block-table b qh kp block-size))
+                     (s (tl-mul (tl-sum (tl-mul q-vec kv-k) :axis 0) scale))
+                     (m-new (tl-max m-i s))
+                     (alpha (tl-exp (tl-sub m-i m-new)))
+                     (p (tl-exp (tl-sub s m-new))))
+              (tl-set! acc (tl-add (tl-mul acc alpha) (tl-mul kv-v p)))
+              (tl-set! m-i m-new)
+              (tl-set! l-i (tl-add (tl-mul l-i alpha) p))))
+          (tl-store out (b qh) (tl-div acc l-i) :mask (< qh n-heads))))))
+
   ;; ---------------------------------------------------------------------------
   ;; Built-in Pure Translation Validation (verify-tile-opt-equiv)
   ;; ---------------------------------------------------------------------------
@@ -1748,5 +2268,4 @@
                                       (nth 0 (cdr cmp-ro))
                                       (nth 0 (cdr cmp-sp))
                                       (nth 1 (cdr cmp-ro))
-                                      (nth 1 (cdr cmp-sp)))))))))))))))))))))
-)
+                                      (nth 1 (cdr cmp-sp))))))))))))))))))))))
