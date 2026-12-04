@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 670 fns, 0 structs | 187 effectful]
+// [Alien pure view (ts) | 679 fns, 0 structs | 188 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2038,6 +2038,57 @@ export function xalValidateBtblBin(bin: string, pos: bigint, n: bigint, clen: bi
   }
 }
 
+/**
+ * Accept only CAP_CHECKED masks built from defined capability bits (0..8 = 511) plus optional verified
+ * effect-poly closure bit 16, which is meaningless without a non-zero capability mask. BigInt-safe range
+ * guards run first so a forged 64-bit word can never reach `fxand`.
+ */
+export function xalCchkMaskValidP(v: unknown): boolean {
+  return (
+    al_bool((v >= 0n)) &&
+    (
+      al_bool((v <= 131071n)) &&
+      (
+        al_bool(((v & 66047n) === v)) &&
+        (al_bool(((v & 65536n) === 0n)) || al_bool(((v & 511n) > 0n)))
+      )
+    )
+  );
+}
+
+/**
+ * Walk a packed CAP_CHECKED section ([u32 slen, name, u64 cmask]*) rejecting bad framing, a non-zero mask
+ * high word, and any mask bit the linker never validated, so a stale or forged .xao2 cannot smuggle one in.
+ */
+export function xalValidateCchkBin(bin: string, pos: bigint, end: bigint): boolean {
+  if ((pos >= end)) {
+    return al_bool((pos === end));
+  } else if ((al_wrap((pos + 4n)) > end)) {
+    return null;
+  } else {
+    const slen = bytesU32At(bin, pos);
+    if (((slen > 268435456n) || (slen > al_wrap((end - al_wrap((pos + 4n))))))) {
+      return null;
+    } else {
+      const vpos = al_wrap((al_wrap((pos + 4n)) + slen));
+      const npos = al_wrap((vpos + 8n));
+      if ((npos > end)) {
+        return null;
+      } else {
+        return (
+          (bytesU32At(bin, al_wrap((vpos + 4n))) === 0n)
+            ? (
+              al_truthy(xalCchkMaskValidP(bytesU32At(bin, vpos)))
+                ? xalValidateCchkBin(bin, npos, end)
+                : null
+            )
+            : null
+        );
+      }
+    }
+  }
+}
+
 /** Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject. */
 export function xalDecodeXao2(raw: string): unknown {
   const n = al_len(raw);
@@ -2096,6 +2147,8 @@ export function xalDecodeXao2(raw: string): unknown {
     } else if (((!(ute === null)) &&
       ((ute < 0n) || (ute > lTb) || (al_truthy(isA64) && (!((ute & 3n) === 0n)))))) {
       throw new Error("Malformed XAO7 user_text_end");
+    } else if ((!(al_truthy(xalValidateCchkBin(raw, p18, p19))))) {
+      throw new Error("Malformed XAO7 cchk section");
     } else if ((!(al_truthy(xalValidateBtblBin(raw, p19, p20, lCb))))) {
       throw new Error("Malformed XAO7 btbl section");
     } else {
@@ -2951,7 +3004,7 @@ export function xalXao1Line(text: string, l0: bigint, l1: bigint, lineno: bigint
     }
   } else if (al_equal(tag, "CAP_CHECKED")) {
     const [nm, cm, ok] = xalParseUniqArgs(text, r0, l1);
-    if (al_truthy(ok)) {
+    if ((al_truthy(ok) && al_truthy(xalCchkMaskValidP(cm)))) {
       return [mapPut(st, 20n, mapPut(al_at(st, 20n), stringDowncase(nm), cm)), null, null];
     } else {
       return [null, null, ("Line " + String(lineno) + ": malformed CAP_CHECKED")];
@@ -3383,7 +3436,10 @@ export function xalScanInHdrP(hst: bigint): boolean {
     al_bool((hst === 9n)) ||
     (
       al_bool((hst === 10n)) ||
-      (al_bool((hst === 12n)) || (al_bool((hst === 13n)) || al_bool((hst === 14n))))
+      (
+        al_bool((hst === 12n)) ||
+        (al_bool((hst === 13n)) || (al_bool((hst === 14n)) || al_bool((hst === 17n))))
+      )
     )
   );
 }
@@ -3429,8 +3485,10 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
       const ni = xalSkipLispStr(s, al_wrap((i + 1n)), n);
       if ((depth === bdepth)) {
         return xalScanLoop(s, ni, n, depth, null, 0n, 0n, "", 0n, defuns, ldefuns, topOrd, refs, mst);
+      } else if ((hst === 10n)) {
+        return xalScanLoop(s, ni, n, depth, null, 12n, hkind, hname, pc, defuns, ldefuns, topOrd, refs, mst);
       } else if (al_truthy(xalScanInHdrP(hst))) {
-        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), ((hst === 14n) ? al_at(mst, 10n) : 0n), mst, defuns, ldefuns, topOrd);
+        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), (((hst === 14n) || (hst === 17n)) ? al_at(mst, 10n) : 0n), mst, defuns, ldefuns, topOrd);
         return xalScanLoop(s, ni, n, depth, null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
       } else {
         const nmst0 = (((hst === 8n) || (hst === 7n)) ? xalPushDeclTok(mst, al_sub(s, i, ni)) : mst);
@@ -3478,7 +3536,7 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
       if ((depth === bdepth)) {
         return xalScanLoop(s, ni, n, depth, (al_bool((c === 39n)) || al_bool((c === 96n))), 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstS);
       } else if (al_truthy(xalScanInHdrP(hst))) {
-        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mstS, 7n), ((hst === 14n) ? al_at(mstS, 10n) : 0n), mstS, defuns, ldefuns, topOrd);
+        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mstS, 7n), (((hst === 14n) || (hst === 17n)) ? al_at(mstS, 10n) : 0n), mstS, defuns, ldefuns, topOrd);
         return xalScanLoop(s, ni, n, depth, null, 0n, 0n, "", 0n, d2, ld2, to2, nrefs, nmst);
       } else {
         const nmst0 = (((hst === 8n) || (hst === 7n)) ? xalPushDeclTok(mstS, al_sub(s, i, ni)) : mstS);
@@ -3494,7 +3552,7 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
       if ((depth === bdepth)) {
         return xalScanLoop(s, al_wrap((i + 2n)), n, al_wrap((depth + 1n)), null, 0n, 0n, "", 0n, defuns, ldefuns, topOrd, refs, mst);
       } else if (al_truthy(xalScanInHdrP(hst))) {
-        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), 0n, mst, defuns, ldefuns, topOrd);
+        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), ((hst === 17n) ? al_at(mst, 10n) : 0n), mst, defuns, ldefuns, topOrd);
         return xalScanLoop(s, al_wrap((i + 2n)), n, al_wrap((depth + 1n)), null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
       } else {
         const nmst0 = (((hst === 7n) || (hst === 8n)) ? xalPushDeclTok(mst, "#(") : mst);
@@ -3523,8 +3581,8 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
         return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), null, 13n, hkind, hname, pc, defuns, ldefuns, topOrd, refs, mapPut(mst, 10n, 0n));
       } else if (((depth === al_wrap((bdepth + 1n))) && (hst === 10n))) {
         return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), null, 11n, hkind, hname, pc, defuns, ldefuns, topOrd, refs, mst);
-      } else if (((hst === 13n) || (hst === 14n))) {
-        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), 0n, mst, defuns, ldefuns, topOrd);
+      } else if (((hst === 13n) || (hst === 14n) || (hst === 17n))) {
+        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), ((hst === 17n) ? al_at(mst, 10n) : 0n), mst, defuns, ldefuns, topOrd);
         return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
       } else {
         const nmst0 = (((hst === 7n) || (hst === 8n)) ? xalPushDeclTok(mst, "(") : mst);
@@ -3548,13 +3606,18 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
         return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 3n, hkind, hname, 0n, defuns, ldefuns, topOrd, refs, mapPut(mapPut(mapPut(mst, 7n, 0n), 8n, 0n), 10n, 0n));
       } else if (((depth === al_wrap((bdepth + 2n))) && (hst === 4n))) {
         return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 9n, hkind, hname, pc, defuns, ldefuns, topOrd, refs, mapPut(mst, 10n, 0n));
-      } else if (((depth === al_wrap((bdepth + 1n))) && ((hst === 9n) || (hst === 10n) || (hst === 12n)))) {
+      } else if (((depth === al_wrap((bdepth + 1n))) &&
+        ((hst === 9n) || (hst === 10n) || (hst === 12n) || (hst === 17n)))) {
         const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), 0n, mst, defuns, ldefuns, topOrd);
         return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
       } else if (((depth === al_wrap((bdepth + 2n))) && ((hst === 13n) || (hst === 14n)))) {
         const cm = ((hst === 14n) ? al_at(mst, 10n) : 0n);
-        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), cm, mst, defuns, ldefuns, topOrd);
-        return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
+        if ((cm > 0n)) {
+          return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 17n, hkind, hname, pc, defuns, ldefuns, topOrd, refs, mapPut(mst, 10n, cm));
+        } else {
+          const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), 0n, mst, defuns, ldefuns, topOrd);
+          return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
+        }
       } else {
         const nd = al_wrap((depth - 1n));
         const inDecl = (al_bool((hst === 6n)) || (al_bool((hst === 7n)) || al_bool((hst === 8n))));
@@ -3711,8 +3774,12 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
           return xalScanLoop(s, e, n, depth, null, 10n, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, mstTr);
         } else {
           const cm = (al_truthy(isSym) ? xalCapTokMask(tok) : 0n);
-          const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mstTr, 7n), cm, mstTr, defuns, ldefuns, topOrd);
-          return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, d2, ld2, to2, nrefs, nmst);
+          if ((cm > 0n)) {
+            return xalScanLoop(s, e, n, depth, null, 17n, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, mapPut(mstTr, 10n, cm));
+          } else {
+            const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mstTr, 7n), 0n, mstTr, defuns, ldefuns, topOrd);
+            return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, d2, ld2, to2, nrefs, nmst);
+          }
         }
       } else if ((hst === 10n)) {
         return xalScanLoop(s, e, n, depth, null, 12n, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, mstTr);
@@ -3720,8 +3787,12 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
         return xalScanLoop(s, e, n, depth, null, 11n, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, mstTr);
       } else if ((hst === 12n)) {
         const cm = (al_truthy(isSym) ? xalCapTokMask(tok) : 0n);
-        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mstTr, 7n), cm, mstTr, defuns, ldefuns, topOrd);
-        return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, d2, ld2, to2, nrefs, nmst);
+        if ((cm > 0n)) {
+          return xalScanLoop(s, e, n, depth, null, 17n, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, mapPut(mstTr, 10n, cm));
+        } else {
+          const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mstTr, 7n), 0n, mstTr, defuns, ldefuns, topOrd);
+          return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, d2, ld2, to2, nrefs, nmst);
+        }
       } else if ((hst === 13n)) {
         const cm = (
           (al_truthy(isSym) && (al_len(tok) >= 2n) && (al_at(tok, 0n) === 33n))
@@ -3749,6 +3820,9 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
         } else {
           return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstTr);
         }
+      } else if ((hst === 17n)) {
+        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mstTr, 7n), al_at(mstTr, 10n), mstTr, defuns, ldefuns, topOrd);
+        return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, d2, ld2, to2, nrefs, nmst);
       } else {
         return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstTr);
       }
@@ -3867,7 +3941,7 @@ export function xalPackImportsLoop(keys: XalStrList, selfMods: XalStrSet, acc: X
  * Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
  */
 export function xalSigScannerVer(): string {
-  return "xsg8-scan-v2";
+  return "xsg8-scan-v3";
 }
 
 /** Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries. */
@@ -6363,20 +6437,24 @@ export function xalCollectCapInfo(iobjs: readonly XalIdxObjPair[], allCexp: XalU
 
 /**
  * Verify one external call or closure reference against the global CAP_EXPORT masks. A cross-unit reference must
- * carry the target's exact mask in CAP_CHECKED (the unit was compiled against it, so the effect was charged).
- * Whether a closure escapes is the compiler's per-unit decision, exported as EFF_ESCAPE for the global
- * EFF_ESCAPE/PURE_IND_CALL rule: a closure passed to a typed-effect `(fn ... eff)` parameter or used as a
- * `spawn` target is charged to its caller like a direct call (the callee flags any escape of it), so it needs
- * neither EFF_ESCAPE nor !dyn, exactly as in a whole-program build. An effectful closure taken without a
- * CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted escape and fails closed.
+ * carry the target's exact mask in CAP_CHECKED (the unit was compiled against it, so the effect was charged), and a
+ * CAP_CHECKED word built from undefined bits fails closed before any ownership test. Whether a closure escapes is
+ * the compiler's per-unit decision, exported as EFF_ESCAPE for the global EFF_ESCAPE/PURE_IND_CALL rule: a closure
+ * passed to a typed-effect `(fn ... eff)` parameter or used as a `spawn` target is charged to its caller like a
+ * direct call (the callee flags any escape of it), so it needs neither EFF_ESCAPE nor !dyn, exactly as in a
+ * whole-program build. An effectful closure taken without a CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted
+ * escape and fails closed.
  */
 export function xalCheckOneCap(kind: string, fn: string, oi: bigint, objEe: boolean, objCchk: XalIntMap, allCexp: XalOwnerMaskMap): unknown {
   const exp = allCexp.get(fn);
-  if (((exp === null) || (head(exp) === oi))) {
+  const raw = objCchk.get(fn);
+  if (((!(raw === null)) && (!al_truthy(xalCchkMaskValidP(raw))))) {
+    return ("Link error: invalid CAP_CHECKED mask for " + fn);
+  } else if (((exp === null) || (head(exp) === oi))) {
     return null;
   } else {
     const cmask = tail(exp);
-    const got = objCchk.get(fn);
+    const got = ((raw === null) ? null : (raw & 65535n));
     if (al_equal(got, cmask)) {
       return null;
     } else if ((al_eq(kind, sym("clo")) && (got === null) && (!al_truthy(objEe)) && (cmask > 0n))) {
@@ -7134,20 +7212,87 @@ export function xalXao6EntryName(fn: string): unknown {
   }
 }
 
+/** Return whether a compiler argv token consumes the following argument as its value. */
+// local
+function xalXao6ValFlagP(a: string): boolean {
+  return (
+    al_equal(a, "--arg") ||
+    (
+      al_equal(a, "--args") ||
+      (
+        al_equal(a, "--int-arg") ||
+        (
+          al_equal(a, "--file-arg") ||
+          (
+            al_equal(a, "--file-arg2") ||
+            (
+              al_equal(a, "--aln-file-arg") ||
+              (
+                al_equal(a, "--aln-manifest") ||
+                (
+                  al_equal(a, "--out") ||
+                  (
+                    al_equal(a, "--out-elf") ||
+                    (
+                      al_equal(a, "--out-elf-hex") ||
+                      (
+                        al_equal(a, "--out-elf-raw") ||
+                        (
+                          al_equal(a, "--jit-aln") ||
+                          (
+                            al_equal(a, "--gc-size") ||
+                            (al_equal(a, "--gc-thresh") || (al_equal(a, "-s") || al_equal(a, "--bench")))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Scan compiler argv tokens after argv[0] for `--call <fn>` and rewrite `<fn>` to its direct XAO7 entrypoint. */
+// local
+function xalXao6CmdLoop(args: XalStrList, revPfx: XalStrList): XalStrList {
+  if ((args === null)) {
+    return null;
+  } else {
+    const a = head(args);
+    const rest = tail(args);
+    if (al_equal(a, "--")) {
+      return null;
+    } else if ((al_equal(a, "--call") && pairp(rest))) {
+      const x6 = xalXao6EntryName(head(rest));
+      if (al_truthy(x6)) {
+        return append(reverse(revPfx), cons("--call", cons(x6, tail(rest))));
+      } else {
+        return null;
+      }
+    } else if ((al_truthy(xalXao6ValFlagP(a)) && pairp(rest))) {
+      return xalXao6CmdLoop(tail(rest), cons(head(rest), cons(a, revPfx)));
+    } else {
+      return xalXao6CmdLoop(rest, cons(a, revPfx));
+    }
+  }
+}
+
 /** Rewrite a compiler argv list to try the direct binary XAO7 entrypoint when available. */
 export function xalXao6Cmd(cmd: XalStrList): XalStrList {
-  if ((pairp(cmd) &&
-    pairp(tail(cmd)) &&
-    pairp(tail(tail(cmd))) &&
-    al_equal(head(tail(cmd)), "--call"))) {
-    const x6 = xalXao6EntryName(nth(2n, cmd));
-    if (al_truthy(x6)) {
-      return cons(head(cmd), cons("--call", cons(x6, tail(tail(tail(cmd))))));
+  if ((pairp(cmd) === null)) {
+    return null;
+  } else {
+    const tail_2 = xalXao6CmdLoop(tail(cmd), null);
+    if (al_truthy(tail_2)) {
+      return cons(head(cmd), tail_2);
     } else {
       return null;
     }
-  } else {
-    return null;
   }
 }
 
@@ -7428,18 +7573,42 @@ export function xalExecCompileJobXaoNt(job: readonly unknown[], ts: string): unk
     const idx = al_at(meta, 3n);
     const origPath = al_vec_get_or(meta, 5n, srcPath);
     const modeTag = al_vec_get_or(meta, 6n, null);
+    const tcMode = al_vec_get_or(meta, 7n, "");
     const callFn = ((al_eq(modeTag, true) || al_equal(modeTag, "aarch64-linux")) ? "xa-compile-xao-a64" : "xa-compile-xao-air-x64");
     const source = xalReadMatchingSourceNotry(srcPath, al_at(meta, 4n));
     const tag = ("u" + String(idx));
     const suffix = (tag + "_" + ts + "_" + objId + stem + ".aln");
     const extTmp = xalPathJoin(cdir, (".tmp_ext_" + suffix));
     const srcTmp = xalPathJoin(cdir, (".tmp_source_" + suffix));
+    const tcArgv = (al_equal(tcMode, "strict") ? [
+      comp,
+      "--call",
+      callFn,
+      "--strict-types",
+      "--aln-file-arg",
+      srcTmp,
+      "--arg",
+      objId,
+      "--aln-file-arg",
+      extTmp
+    ] : (al_equal(tcMode, "notc") ? [
+      comp,
+      "--call",
+      callFn,
+      "--no-typecheck",
+      "--aln-file-arg",
+      srcTmp,
+      "--arg",
+      objId,
+      "--aln-file-arg",
+      extTmp
+    ] : [comp, "--call", callFn, "--aln-file-arg", srcTmp, "--arg", objId, "--aln-file-arg", extTmp]));
     if ((source === null)) {
       return ("Source changed during XAO build: " + origPath);
     } else {
       bytesWriteFile(extB, extTmp, 420n);
       bytesWriteFile(source, srcTmp, 420n);
-      const err = xalCompileOneXaoNt([comp, "--call", callFn, "--aln-file-arg", srcTmp, "--arg", objId, "--aln-file-arg", extTmp], outXao2, (stem + " (" + origPath + ")"), cdir, tag, al_at(job, 7n), ts);
+      const err = xalCompileOneXaoNt(tcArgv, outXao2, (stem + " (" + origPath + ")"), cdir, tag, al_at(job, 7n), ts);
       sysUnlink(extTmp);
       sysUnlink(srcTmp);
       return err;
@@ -7699,9 +7868,26 @@ export function xalSigFileNameFor(target: unknown): string {
   }
 }
 
+/**
+ * Single source of truth for the .xao2 cache format version; bump whenever cached object metadata changes
+ * meaning (CAP_CHECKED bit 16 did), so every pre-existing cached object and plan misses instead of being reused.
+ */
+export function xalCacheFormatVer(): string {
+  return "private-xao-v8";
+}
+
 /** Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy). */
 export function xalCompilerCacheKey(target: string, compBytes: string): string {
-  return xalHash16Multi(["private-xao-v7", target, sha256(compBytes)]);
+  return xalHash16Multi([xalCacheFormatVer(), target, sha256(compBytes)]);
+}
+
+/** Derive the compiler coherence key with optional typecheck mode isolation (`""`, `"strict"`, `"notc"`). */
+export function xalCompilerCacheKeyTc(target: string, tcMode: string, compBytes: string): string {
+  if (((tcMode === null) || al_equal(tcMode, ""))) {
+    return xalCompilerCacheKey(target, compBytes);
+  } else {
+    return xalHash16Multi([xalCacheFormatVer(), target, ("tc:" + tcMode), sha256(compBytes)]);
+  }
 }
 
 /** Accumulate (path, src-hash16) pairs from fstats into a multi-part manifest content hash. */
@@ -8609,6 +8795,10 @@ export function xalUnitMayHaveIfaceLoop(s: string, i: bigint, n: bigint, depth: 
       const e = bytesScanAtom(s, al_wrap((i + 1n)));
       if ((((c === 100n) || (c === 68n)) && al_truthy(xalMacMatchAtP(s, i, n)))) {
         return true;
+      } else if (((al_wrap((e - i)) === 6n) &&
+        ((c === 118n) || (c === 86n)) &&
+        al_equal(stringDowncase(al_sub(s, i, e)), "values"))) {
+        return true;
       } else if ((hst === 1n)) {
         const tok = stringDowncase(al_sub(s, i, e));
         if (al_truthy(xalIfaceHeadKwP(tok))) {
@@ -8817,6 +9007,10 @@ export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unkno
             (!((al_at(s, e) === 9n) || (al_at(s, e) === 10n) || (al_at(s, e) === 13n))))))) {
         return [null, true];
       } else if ((((c === 100n) || (c === 68n)) && al_truthy(xalMacMatchAtP(s, i, n)))) {
+        return [null, true];
+      } else if (((al_wrap((e - i)) === 6n) &&
+        ((c === 118n) || (c === 86n)) &&
+        al_equal(stringDowncase(al_sub(s, i, e)), "values"))) {
         return [null, true];
       } else if ((depth === bdepth)) {
         return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0n, mayIf, acc);
@@ -10489,12 +10683,14 @@ export function xalPlanUserObjs(origPaths: unknown, paths: unknown, hashes: unkn
     if (al_truthy(rawHit)) {
       return xalPlanUserObjs(tail(origPaths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1n)), compilerBin, compilerKey, cacheDir, secret, gmap, umap, cmap, modSigMap, globalDeclsH16, ictx, tgtTag, nused, cons(x2path, x2pathsRev), jobsRev, al_wrap((uhits + 1n)), umisses, mapPut(rawsMap, x2path, rawHit));
     } else {
+      const tcMode = (pairp(tgtTag) ? tail(tgtTag) : "");
+      const realTgt = (pairp(tgtTag) ? head(tgtTag) : tgtTag);
       const job = [
         sym("user"),
         compilerBin,
         srcPath,
         objId,
-        [stem, extBytes, cacheDir, idx, srcH16, origPath, tgtTag],
+        [stem, extBytes, cacheDir, idx, srcH16, origPath, realTgt, tcMode],
         x2path,
         srcSz,
         secret
@@ -11629,10 +11825,11 @@ export function xalCacheDirAccessErr(cacheDir: string): unknown {
   }
 }
 
-/** Top-level incremental manifest builder: check aliases natively, run single-stat preflight (with fallback), retain compiler bytes in RAM, and run the build pipeline. */
+/** Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`). */
 /** @caps (!io !fs !exec !actors !try) */
-export function xalBuildManifestTarget(manifestPath: unknown, outElf: unknown, compilerBin: unknown, cacheDir: unknown, wbPair: unknown, target: unknown): unknown {
+export function xalBuildManifestTargetTc(manifestPath: unknown, outElf: unknown, compilerBin: unknown, cacheDir: unknown, wbPair: unknown, target: unknown, tcMode: unknown): unknown {
   const ntgt = xalNormTarget((((target === null) || al_equal(target, "")) ? "x86_64-linux" : target));
+  const tcm = (((tcMode === null) || al_equal(tcMode, "")) ? "" : tcMode);
   const cacc = (((cacheDir === null) || al_equal(cacheDir, "")) ? null : xalCacheDirAccessErr(cacheDir));
   if ((ntgt === null)) {
     return [null, ("Invalid target (expected x86_64-linux or aarch64-linux): " + target)];
@@ -11671,9 +11868,9 @@ export function xalBuildManifestTarget(manifestPath: unknown, outElf: unknown, c
           } else if (al_eq(pstat, sym("bad-out"))) {
             return [null, "Cannot stage XAO output under an untrusted or inaccessible directory"];
           } else if (al_eq(pstat, sym("ok"))) {
-            const key = xalCompilerCacheKey(ntgt, bytes);
+            const key = xalCompilerCacheKeyTc(ntgt, tcm, bytes);
             const sdir = ((al_truthy(sinfo) && al_eq(al_at(sinfo, 0n), sym("stage"))) ? al_at(sinfo, 1n) : null);
-            return xalBuildManifestPrivate(manifestPath, outElf, [null, key, compilerBin, sec, ntgt, kp, sdir, bytes, sinfo, upaths], pdir, wbPair);
+            return xalBuildManifestPrivate(manifestPath, outElf, [null, key, compilerBin, sec, ntgt, kp, sdir, bytes, sinfo, upaths, tcm], pdir, wbPair);
           } else {
             const privateDir = xalPrepareCacheDir(cacheDir);
             if ((privateDir === null)) {
@@ -11683,8 +11880,8 @@ export function xalBuildManifestTarget(manifestPath: unknown, outElf: unknown, c
               if (al_truthy(serr)) {
                 return [null, serr];
               } else {
-                const key = xalCompilerCacheKey(ntgt, bytes);
-                return xalBuildManifestPrivate(manifestPath, outElf, [null, key, compilerBin, secret, ntgt, keyPath, null, bytes, null, upaths], privateDir, wbPair);
+                const key = xalCompilerCacheKeyTc(ntgt, tcm, bytes);
+                return xalBuildManifestPrivate(manifestPath, outElf, [null, key, compilerBin, secret, ntgt, keyPath, null, bytes, null, upaths, tcm], privateDir, wbPair);
               }
             }
           }
@@ -11692,6 +11889,12 @@ export function xalBuildManifestTarget(manifestPath: unknown, outElf: unknown, c
       }
     }
   }
+}
+
+/** Top-level incremental manifest builder defaulting to normal typechecking. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xalBuildManifestTarget(manifestPath: unknown, outElf: unknown, compilerBin: unknown, cacheDir: unknown, wbPair: unknown, target: unknown): unknown {
+  return xalBuildManifestTargetTc(manifestPath, outElf, compilerBin, cacheDir, wbPair, target, "");
 }
 
 /** Incremental manifest builder entrypoint defaulting to x86_64-linux. */
@@ -11727,7 +11930,7 @@ export function xalJoinRtActor(rtPid: unknown): unknown {
 
 /** Execute the full incremental cache-miss pipeline: macro expansion, XSG8 sig scan, overlapped _stdlib + XIF1 interfaces, and parallel user .xao2 builds. */
 /** @caps (!io !fs !exec !actors !try) */
-export function xalIncrPipeline(userPaths: unknown, fstats: unknown, srcMap: unknown, rtX2: unknown, rtHit: unknown, rtRaw: unknown, rtSeqJob: unknown, manifestPath: unknown, outElf: unknown, compilerBin: unknown, compKey: unknown, compilerLabel: unknown, secret: unknown, target: unknown, isA64: unknown, cacheDir: unknown, nw: unknown, bssSize: unknown, tScan0: unknown): unknown {
+export function xalIncrPipeline(userPaths: unknown, fstats: unknown, srcMap: unknown, rtX2: unknown, rtHit: unknown, rtRaw: unknown, rtSeqJob: unknown, manifestPath: unknown, outElf: unknown, compilerBin: unknown, compKey: unknown, compilerLabel: unknown, secret: unknown, target: unknown, isA64: unknown, cacheDir: unknown, nw: unknown, bssSize: unknown, tScan0: unknown, tcMode: unknown): unknown {
   const nUser = xalListLen(userPaths);
   const [effPaths, effFstats, effSrcMap, macErr] = xalPrepareMacroFstatsWith(userPaths, fstats, srcMap, compKey, cacheDir, compilerBin, secret, nw);
   if (al_truthy(macErr)) {
@@ -11807,7 +12010,7 @@ export function xalIncrPipeline(userPaths: unknown, fstats: unknown, srcMap: unk
                     return m0;
                   }
                 })();
-                const [userX2s, compJobs, uhits, umisses, rawsMap] = xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, [compilerBin, compKey, cacheDir, gmap, umap, cmap, secret, ictx, target], raws0);
+                const [userX2s, compJobs, uhits, umisses, rawsMap] = xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, [compilerBin, compKey, cacheDir, gmap, umap, cmap, secret, ictx, cons(target, tcMode)], raws0);
                 const uerr = xalRunCompileJobs(compJobs, nw);
                 if (al_truthy(uerr)) {
                   return [null, null, 0n, 0n, uerr, null];
@@ -11847,7 +12050,7 @@ export function xalIncrPipeline(userPaths: unknown, fstats: unknown, srcMap: unk
 
 /** Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan. */
 /** @caps (!io !fs !exec !actors !try) */
-export function xalRunMissBuild(userPaths: unknown, fstats: unknown, srcMap: unknown, mkey: unknown, planPath: unknown, manifestPath: unknown, outElf: unknown, compilerBin: unknown, compKey: unknown, compilerLabel: unknown, secret: unknown, target: unknown, isA64: unknown, cacheDir: unknown, nw: unknown, bssSize: unknown, tTot0: unknown, tScan0: unknown, stageInfo: unknown): unknown {
+export function xalRunMissBuild(userPaths: unknown, fstats: unknown, srcMap: unknown, mkey: unknown, planPath: unknown, manifestPath: unknown, outElf: unknown, compilerBin: unknown, compKey: unknown, compilerLabel: unknown, secret: unknown, target: unknown, isA64: unknown, cacheDir: unknown, nw: unknown, bssSize: unknown, tTot0: unknown, tScan0: unknown, stageInfo: unknown, tcMode: unknown): unknown {
   const rtX2 = xalPathJoin(cacheDir, ("_runtime_" + compKey + ".xao2"));
   const rtRaw = xalReadAuthentic(secret, rtX2);
   const rtHit = al_bool((!(rtRaw === null)));
@@ -11859,7 +12062,7 @@ export function xalRunMissBuild(userPaths: unknown, fstats: unknown, srcMap: unk
   );
   const rtPid = ((al_truthy(rtJob) && (nw > 1n)) ? spawn(xalRtCompileWorker, [self(), rtJob]) : null);
   const rtSeqJob = ((al_truthy(rtJob) && (nw <= 1n)) ? rtJob : null);
-  const pres = xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tScan0);
+  const pres = xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tScan0, tcMode);
   const rtErr = xalJoinRtActor(rtPid);
   const pipeErr = al_at(pres, 4n);
   if (al_truthy(pipeErr)) {
@@ -11909,16 +12112,16 @@ export function xalEnsureCachedCompilerSnap(cacheDir: unknown, compKey: unknown,
 
 /** Materialize the in-memory compiler bytes into a persistent content-addressed cache snapshot (or staging fallback) on plan miss, then run the build. */
 /** @caps (!io !fs !exec !actors !try) */
-export function xalRunMissWithCompiler(userPaths: unknown, fstats: unknown, srcMap: unknown, mkey: unknown, planPath: unknown, manifestPath: unknown, outElf: unknown, compilerBin: unknown, compBytes: unknown, compKey: unknown, compilerLabel: unknown, secret: unknown, target: unknown, isA64: unknown, cacheDir: unknown, nw: unknown, bssSize: unknown, tTot0: unknown, tScan0: unknown, stageInfo: unknown): unknown {
+export function xalRunMissWithCompiler(userPaths: unknown, fstats: unknown, srcMap: unknown, mkey: unknown, planPath: unknown, manifestPath: unknown, outElf: unknown, compilerBin: unknown, compBytes: unknown, compKey: unknown, compilerLabel: unknown, secret: unknown, target: unknown, isA64: unknown, cacheDir: unknown, nw: unknown, bssSize: unknown, tTot0: unknown, tScan0: unknown, stageInfo: unknown, tcMode: unknown): unknown {
   if ((!(compilerBin === null))) {
-    return xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo);
+    return xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
   } else if ((compBytes === null)) {
     xalCleanupStageInfo(stageInfo);
     return [null, "Cannot write the native compiler snapshot"];
   } else {
     const cachedSnap = xalEnsureCachedCompilerSnap(cacheDir, compKey, compBytes);
     if (al_truthy(cachedSnap)) {
-      return xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, cachedSnap, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo);
+      return xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, cachedSnap, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
     } else {
       const [dir, err] = xalOutputStaging(outElf);
       if (al_truthy(err)) {
@@ -11932,7 +12135,7 @@ export function xalRunMissWithCompiler(userPaths: unknown, fstats: unknown, srcM
           })
         );
         if (al_eq(al_at(written, 0n), sym("ok"))) {
-          const [stats, buildErr] = xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, snapshot, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo);
+          const [stats, buildErr] = xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, snapshot, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
           xalRmTempDir(dir);
           return [stats, buildErr];
         } else {
@@ -11961,6 +12164,7 @@ export function xalBuildManifestPrivate(manifestPath: string, outElf: string, co
   const compBytes = al_vec_get_or(compiler, 7n, null);
   const stageInfo = al_vec_get_or(compiler, 8n, null);
   const preUpaths = al_vec_get_or(compiler, 9n, null);
+  const tcMode = al_vec_get_or(compiler, 10n, "");
   const target = xalNormTarget((((rawTarget === null) || al_equal(rawTarget, "")) ? "x86_64-linux" : rawTarget));
   const isA64 = al_equal(target, "aarch64-linux");
   if ((target === null)) {
@@ -12035,7 +12239,7 @@ export function xalBuildManifestPrivate(manifestPath: string, outElf: string, co
               xalCleanupStageInfo(stageInfo);
               return [null, dupErr];
             } else {
-              return xalRunMissWithCompiler(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo);
+              return xalRunMissWithCompiler(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
             }
           }
         }
@@ -12236,11 +12440,11 @@ export function xalRunSelfTestSigs(): unknown {
       if (al_truthy(okOv)) {
         return "Self-test failed: integer overflow was not rejected";
       } else {
-        const [_o1, eW] = xalParseCli(["--workers", "65"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
+        const [_o1, eW] = xalParseCli(["--workers", "65"], xalDefaultCliOpts());
         if ((eW === null)) {
           return "Self-test failed: --workers 65 was not rejected";
         } else {
-          const [_o2, eB] = xalParseCli(["--bss-size", "268435457"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
+          const [_o2, eB] = xalParseCli(["--bss-size", "268435457"], xalDefaultCliOpts());
           if ((eB === null)) {
             return "Self-test failed: --bss-size > 256MiB was not rejected";
           } else {
@@ -12529,8 +12733,92 @@ export function xalRunSelfTestT7MultiUnitEff(): unknown {
     } else if (((!al_truthy(mn1)) || (!al_truthy(mn2)) || al_equal(kn1, kn2))) {
       return "Self-test failed: xal-iface-header-key missed no-ret apply-e !e -> (!io !e) invalidation";
     } else {
-      return null;
+      return xalRunSelfTestW8Fixes();
     }
+  }
+}
+
+/**
+ * Verify W8 linker fixes: string return type + !io cap scanning, sole-body !io/(!io) not misparsed as caps,
+ * untyped (values ...) XIF1 trigger, bit-16 clo-ok verification, CAP_CHECKED high-bit rejection at the
+ * XAO1, binary cchk, and link-check boundaries, the private-xao-v8 cache key bump, and the tc CLI flags.
+ */
+export function xalRunSelfTestW8Fixes(): unknown {
+  const sStr = xalScanSigs("(def f () -> \"i64\" !io (print 1))\n");
+  const sSb1 = xalScanSigs("(def f (!io) !io)\n");
+  const sSb2 = xalScanSigs("(def f () (!io))\n");
+  const cmStr = al_at(sStr, 9n);
+  const cmSb1 = al_at(sSb1, 9n);
+  const cmSb2 = al_at(sSb2, 9n);
+  const mvSrc = "(def get-p () (values 1 2))\n";
+  const baseOpts = xalDefaultCliOpts();
+  const x6After = xalXao6Cmd(["comp", "--call", "xa-compile-xao-air-x64", "--strict-types", "--arg", "u0"]);
+  const x6Notc = xalXao6Cmd(["comp", "--call", "xa-compile-xao-a64", "--no-typecheck", "--arg", "u0"]);
+  const x6Before = xalXao6Cmd(["comp", "--strict-types", "--call", "xa-compile-xao-air-x64", "--arg", "u0"]);
+  const x6ValSkip = xalXao6Cmd(["comp", "--arg", "--call", "xa-compile-xao-air-x64"]);
+  const cchkOk = mapPut(new Map(), "noisy", 65537n);
+  const cchkHi = mapPut(new Map(), "noisy", 131073n);
+  const cchkHiClo = mapPut(new Map(), "noisy", 196609n);
+  const cchkMid = mapPut(new Map(), "noisy", 513n);
+  const cchkBare = mapPut(new Map(), "noisy", 65536n);
+  const cchkNeg = mapPut(new Map(), "noisy", -1n);
+  const cexpIo = mapPut(new Map(), "noisy", cons(1n, 1n));
+  const wantBad = "Link error: invalid CAP_CHECKED mask for noisy";
+  const binOk = bytesConcat([bytesU32(5n), "noisy", bytesU32(65537n), bytesU32(0n)]);
+  const binHi17 = bytesConcat([bytesU32(5n), "noisy", bytesU32(131073n), bytesU32(0n)]);
+  const binHi63 = bytesConcat([bytesU32(5n), "noisy", bytesU32(1n), bytesU32(2147483648n)]);
+  const binShort = bytesConcat([bytesU32(5n), "noisy", bytesU32(65537n)]);
+  const xao1Hi = "XAO1 o_hi_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED noisy 131073\nEND\n";
+  const keyV7 = xalHash16Multi(["private-xao-v7", "x86_64-linux", sha256("same")]);
+  const keyV8 = xalCompilerCacheKey("x86_64-linux", "same");
+  const keyStrict = xalCompilerCacheKeyTc("x86_64-linux", "strict", "same");
+  const keyNotc = xalCompilerCacheKeyTc("x86_64-linux", "notc", "same");
+  const [kmv, mmv] = xalIfaceHeaderKey(mvSrc, "mv1");
+  const [op1, e1] = xalParseCli(["--strict-types"], baseOpts);
+  const [op2, e2] = xalParseCli(["--strict-types", "--no-typecheck"], baseOpts);
+  const [op3, e3] = xalParseCli(["--no-typecheck"], baseOpts);
+  const [_op4, e4] = xalParseCli(["--no-typecheck", "--strict-types"], baseOpts);
+  const [_xo, eXao1Hi] = xalParseXao1(xao1Hi);
+  if ((!(cmStr.get("f") === 1n))) {
+    return "Self-test failed: XSG8 missed !io after string literal return type";
+  } else if ((cmSb1.has("f") || cmSb2.has("f"))) {
+    return "Self-test failed: XSG8 misparsed sole-body !io or (!io) as capability clause";
+  } else if (((!al_truthy(xalUnitMayHaveIfaceP(mvSrc))) || (!al_truthy(mmv)) || (!(al_equal(kmv, "mv1"))))) {
+    return "Self-test failed: untyped (values ...) must trigger XIF1 extraction";
+  } else if ((!(xalCheckOneCap(sym("clo"), "noisy", 0n, null, cchkOk, cexpIo) === null))) {
+    return "Self-test failed: bit-16 clo-ok flag in obj-cchk must allow verified effect-poly closure pass";
+  } else if (((!(al_equal(xalCheckOneCap(sym("clo"), "noisy", 0n, null, cchkHi, cexpIo), wantBad))) ||
+    (!(al_equal(xalCheckOneCap(sym("clo"), "noisy", 0n, null, cchkHiClo, cexpIo), wantBad))) ||
+    (!(al_equal(xalCheckOneCap(sym("fn"), "noisy", 0n, null, cchkMid, cexpIo), wantBad))) ||
+    (!(al_equal(xalCheckOneCap(sym("clo"), "noisy", 0n, null, cchkBare, cexpIo), wantBad))) ||
+    (!(al_equal(xalCheckOneCap(sym("fn"), "noisy", 1n, null, cchkNeg, cexpIo), wantBad))))) {
+    return "Self-test failed: xal-check-one-cap did not reject unvalidated CAP_CHECKED bits";
+  } else if ((eXao1Hi === null)) {
+    return "Self-test failed: xal-parse-xao1 did not reject high-bit CAP_CHECKED";
+  } else if (((!(al_truthy(xalValidateCchkBin(binOk, 0n, al_len(binOk))))) ||
+    al_truthy(xalValidateCchkBin(binHi17, 0n, al_len(binHi17))) ||
+    al_truthy(xalValidateCchkBin(binHi63, 0n, al_len(binHi63))) ||
+    al_truthy(xalValidateCchkBin(binShort, 0n, al_len(binShort))))) {
+    return "Self-test failed: xal-validate-cchk-bin did not reject high-bit, u64-hi, or truncated CAP_CHECKED";
+  } else if ((al_equal(keyV8, keyV7) ||
+    al_equal(keyV8, keyStrict) ||
+    al_equal(keyV8, keyNotc) ||
+    al_equal(keyStrict, keyNotc))) {
+    return "Self-test failed: private-xao-v8 cache key did not invalidate v7 or isolate tc-mode";
+  } else if (((!(al_equal(x6After, ["comp", "--call", "xa-compile-xao7-air-x64", "--strict-types", "--arg", "u0"]))) ||
+    (!(al_equal(x6Notc, ["comp", "--call", "xa-compile-xao7-a64", "--no-typecheck", "--arg", "u0"]))) ||
+    (!(al_equal(x6Before, ["comp", "--strict-types", "--call", "xa-compile-xao7-air-x64", "--arg", "u0"]))) ||
+    (!(x6ValSkip === null)))) {
+    return "Self-test failed: xal-xao6-cmd did not preserve XAO7 fast path with tc flags";
+  } else if ((al_truthy(e1) ||
+    (!(al_equal(al_at(op1, 9n), "strict"))) ||
+    al_truthy(e3) ||
+    (!(al_equal(al_at(op3, 9n), "notc"))))) {
+    return "Self-test failed: xal-parse-cli did not accept --strict-types / --no-typecheck";
+  } else if (((e2 === null) || (e4 === null))) {
+    return "Self-test failed: xal-parse-cli did not reject --strict-types with --no-typecheck";
+  } else {
+    return null;
   }
 }
 
@@ -13117,12 +13405,20 @@ export function xalRunSelfTest(): unknown {
 }
 
 /**
- * Options vec (9 slots):
- * 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target
- * Parse alien-link CLI flags into the 9-slot options vector, validating target, worker count (0..64), and BSS size.
+ * Options vec (10 slots):
+ * 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode
+ * Construct the default 10-slot CLI options vector expected by xal-parse-cli.
  */
+// local
+function xalDefaultCliOpts(): readonly unknown[] {
+  return ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""];
+}
+
+/** Parse alien-link CLI flags into the 10-slot options vector, validating target, worker count (0..64), BSS size, and typecheck mode. */
 export function xalParseCli(args: XalStrList, opts: readonly unknown[]): unknown {
-  if ((args === null)) {
+  if ((al_len(opts) < 10n)) {
+    return [null, "Internal error: xal-parse-cli requires a 10-slot options vector"];
+  } else if ((args === null)) {
     return [opts, null];
   } else {
     const flag = head(args);
@@ -13133,6 +13429,18 @@ export function xalParseCli(args: XalStrList, opts: readonly unknown[]): unknown
       return xalParseCli(rem, mapPut(opts, 7n, true));
     } else if (al_equal(flag, "--json")) {
       return xalParseCli(rem, mapPut(opts, 6n, true));
+    } else if (al_equal(flag, "--strict-types")) {
+      if (al_equal(al_at(opts, 9n), "notc")) {
+        return [null, "CLI error: --strict-types cannot be combined with --no-typecheck"];
+      } else {
+        return xalParseCli(rem, mapPut(opts, 9n, "strict"));
+      }
+    } else if (al_equal(flag, "--no-typecheck")) {
+      if (al_equal(al_at(opts, 9n), "strict")) {
+        return [null, "CLI error: --strict-types cannot be combined with --no-typecheck"];
+      } else {
+        return xalParseCli(rem, mapPut(opts, 9n, "notc"));
+      }
     } else if (al_equal(flag, "--manifest")) {
       if ((rem === null)) {
         return [null, "Missing value for --manifest"];
@@ -14449,10 +14757,10 @@ export function xalStA64VeneerAndGuards(): unknown {
         const kX64 = xalCompilerCacheKey("x86_64-linux", "same");
         const kA64 = xalCompilerCacheKey("aarch64-linux", "same");
         const fakeFs = [[0n, "a.aln", 1n, 0n, xalHash16("x")]];
-        const [cliA64, cliErr1] = xalParseCli(["--target", "arm64-linux"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
-        const [_cliBad, cliErr2] = xalParseCli(["--target", "riscv64-linux"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
-        const [_cliBe, cliErr3] = xalParseCli(["--backend", "elf"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
-        const [_cliXa, cliErr4] = xalParseCli(["--target", "x86_64-linux-air"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
+        const [cliA64, cliErr1] = xalParseCli(["--target", "arm64-linux"], xalDefaultCliOpts());
+        const [_cliBad, cliErr2] = xalParseCli(["--target", "riscv64-linux"], xalDefaultCliOpts());
+        const [_cliBe, cliErr3] = xalParseCli(["--backend", "elf"], xalDefaultCliOpts());
+        const [_cliXa, cliErr4] = xalParseCli(["--target", "x86_64-linux-air"], xalDefaultCliOpts());
         if ((!(wFarBl === 2483027972n))) {
           return ("a64 veneer bl mismatch: " + String(wFarBl));
         } else if ((!(wFarB === 335544323n))) {
@@ -15236,7 +15544,7 @@ export function xalRunSelfTestAll(comp: string): unknown {
 
 /** Return the single-line CLI usage string for alien-link. */
 export function xalUsageLine(): string {
-  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--json] | --self-test | --help";
 }
 
 /** Check whether the leading CLI argument requests help (--help or -h). */
@@ -15254,7 +15562,7 @@ export function xaCliMain(): bigint {
     print(xalUsageLine());
     return 0n;
   } else {
-    const [opts, perr] = xalParseCli(cliArgs, ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
+    const [opts, perr] = xalParseCli(cliArgs, xalDefaultCliOpts());
     if (al_truthy(perr)) {
       print(("ERROR: " + perr));
       return 1n;
@@ -15296,13 +15604,14 @@ export function xaCliMain(): bigint {
       const workers = al_at(opts, 4n);
       const bssSz = al_at(opts, 5n);
       const asJson = al_at(opts, 6n);
+      const tcMode = al_at(opts, 9n);
       const target = al_at(opts, 8n);
       if ((al_equal(man, "") || al_equal(outElf, "") || al_equal(comp, ""))) {
         print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
         return 1n;
       } else {
         const cdir = (al_equal(cdir0, "") ? xalPathJoin(xalPathDirname(outElf), ".xao_cache") : cdir0);
-        const [st, berr] = xalBuildManifestTarget(man, outElf, comp, cdir, cons(workers, bssSz), target);
+        const [st, berr] = xalBuildManifestTargetTc(man, outElf, comp, cdir, cons(workers, bssSz), target, tcMode);
         if (al_truthy(berr)) {
           print(("ERROR: " + berr));
           return 1n;

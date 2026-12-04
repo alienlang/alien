@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in pure-bad: calling <expr> requires effect !io not declared on pure-bad
