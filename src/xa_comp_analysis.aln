@@ -241,17 +241,28 @@
 (def xa-cmod-utbl (mod)
   (let ((ex (xa-cmod-extra mod))) (if (pairp ex) (car ex) nil)))
 
-;; Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps`.
+;; Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps` and `ffi`.
 (def xa-cmod-set-utbl (mod utbl)
-  (xa-cmod-set-extra mod (list utbl (xa-cmod-fncaps mod))))
+  (xa-cmod-set-extra mod (list utbl (xa-cmod-fncaps mod) (xa-cmod-ffi mod))))
 
 ;; Extracts the per-function capability table from slot 1 of the module's extra payload.
 (def xa-cmod-fncaps (mod)
   (let ((ex (xa-cmod-extra mod))) (if (and (pairp ex) (pairp (cdr ex))) (car (cdr ex)) nil)))
 
-;; Updates the per-function capability table in the module's extra payload while keeping `utbl`.
+;; Updates the per-function capability table in the module's extra payload while keeping `utbl` and `ffi`.
 (def xa-cmod-set-fncaps (mod fncaps)
-  (xa-cmod-set-extra mod (list (xa-cmod-utbl mod) fncaps)))
+  (xa-cmod-set-extra mod (list (xa-cmod-utbl mod) fncaps (xa-cmod-ffi mod))))
+
+;; Extracts the FFI declarations pair `(externs . exports)` from slot 2 of the module's extra payload.
+(def xa-cmod-ffi (mod)
+  (let ((ex (xa-cmod-extra mod)))
+    (if (and (pairp ex) (pairp (cdr ex)) (pairp (cdr (cdr ex))))
+      (car (cdr (cdr ex)))
+      nil)))
+
+;; Updates the FFI declarations pair `(externs . exports)` in the module's extra payload while keeping `utbl` and `fncaps`.
+(def xa-cmod-set-ffi (mod ffi)
+  (xa-cmod-set-extra mod (list (xa-cmod-utbl mod) (xa-cmod-fncaps mod) ffi)))
 
 ;; Constructs the 14-slot per-function codegen context tracking stack layout, lexical env, TCO/leaf state, and regs.
 (def make-xa-fnctx (xfcfn xfcbodylbl xfcenv xfcparlocs xfcslot xfcmaxslot xfcboxed xfccapt xfcparams xfcmut xfcleaf xfcfreeregs xfcinlinedepth xfcfix)
@@ -677,11 +688,28 @@
      (list 1 "rt_b_f32_vec_sum" "rt_clo_f32_vec_sum"))
     (t nil)))
 
-;; Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, function/future/format/force).
+;; Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
+(def xa-builtin-info-ffi (name)
+  (cond
+    ((equal name "ffi-null-ptr")    (list 0 "rt_ffi_null_ptr" "rt_clo_ffi_null_ptr"))
+    ((equal name "ffi-ptr-null?")   (list 1 "rt_ffi_ptr_null_p" "rt_clo_ffi_ptr_null_p"))
+    ((equal name "ffi-ptr-add")     (list 2 "rt_ffi_ptr_add" "rt_clo_ffi_ptr_add"))
+    ((equal name "ffi-read-bytes")  (list 2 "rt_ffi_read_bytes" "rt_clo_ffi_read_bytes"))
+    ((equal name "ffi-write-bytes") (list 3 "rt_ffi_write_bytes" "rt_clo_ffi_write_bytes"))
+    ((equal name "ffi-read-str")    (list 2 "rt_ffi_read_str" "rt_clo_ffi_read_str"))
+    ((equal name "ffi-read-cstr")   (list 2 "rt_ffi_read_cstr" "rt_clo_ffi_read_cstr"))
+    ((equal name "ffi-read-i64")    (list 2 "rt_ffi_read_i64" "rt_clo_ffi_read_i64"))
+    ((equal name "ffi-write-i64")   (list 3 "rt_ffi_write_i64" "rt_clo_ffi_write_i64"))
+    ((equal name "ffi-read-f64")    (list 2 "rt_ffi_read_f64" "rt_clo_ffi_read_f64"))
+    ((equal name "ffi-write-f64")   (list 3 "rt_ffi_write_f64" "rt_clo_ffi_write_f64"))
+    (t nil)))
+
+;; Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
 (def xa-builtin-info-f (name)
   (if (fx< (len name) 2)
     nil
     (case (at name 1)
+      (102 (xa-builtin-info-ffi name))
       (120 (xa-builtin-info-fx name))
       (54 (xa-builtin-info-f64 name))
       (51 (xa-builtin-info-f32 name))
@@ -1925,6 +1953,8 @@
 ;; Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
 (def xa-typ-builtin-ret-fix (hname argc)
   (cond
+    ((equal argc 0)
+     (if (equal hname "ffi-null-ptr") 1 0))
     ((equal argc 1)
      (if (xa-str-in hname "fx-" "string-length" "char-code" "length" "vec-len" "len"
            "map-len" "pvec-len" "slice-len" "f64-vec-len" "i64-vec-len" "f32-vec-len"
@@ -1933,10 +1963,10 @@
     ((equal argc 2)
      (if (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
            "fxshl" "fxshr" "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom"
-           "slice-ref" "i32-vec-ref" "u8-vec-ref")
+           "slice-ref" "i32-vec-ref" "u8-vec-ref" "ffi-ptr-add" "ffi-read-i64")
        1 0))
     ((equal argc 3)
-     (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find") 1 0))
+     (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find" "ffi-write-bytes") 1 0))
     (t 0)))
 
 ;; Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
@@ -1945,7 +1975,7 @@
     ((equal argc 1)
      (if (xa-str-in hname "null" "not" "pairp" "numberp" "stringp" "symbolp"
            "vecp" "pvecp" "mapp" "pidp" "slicep" "f64p" "i64-vecp" "f64-vecp" "f32-vecp"
-           "i32-vecp" "u8-vecp" "functionp" "futurep" "unix-close")
+           "i32-vecp" "u8-vecp" "functionp" "futurep" "unix-close" "ffi-ptr-null?")
        "bool" 0))
     ((equal argc 2)
      (if (xa-str-in hname "eq" "equal" "map-has" "has" "slice-eq" "unix-write"
@@ -1962,7 +1992,7 @@
            "symbol-to-string" "slice-to-string" "f64->str" "bytes-concat"
            "str" "mmap-file")
        "str" 0))
-    ((equal argc 2) (if (xa-str-in hname "hmac-sha256" "string-ref") "str" 0))
+    ((equal argc 2) (if (xa-str-in hname "hmac-sha256" "string-ref" "ffi-read-str") "str" 0))
     ((equal argc 3) (if (xa-str-in hname "substring" "sub") "str" 0))
     (t 0)))
 
@@ -1980,7 +2010,7 @@
               ((or (and (equal argc 1) (xa-str-in hname "f64" "f64sqrt" "f64-vec-sum" "f32-vec-sum"))
                    (and (equal argc 2)
                         (xa-str-in hname "f64+" "f64-" "f64*" "f64/"
-                          "f64-vec-ref" "f64-vec-dot" "f32-vec-ref" "f32-vec-dot")))
+                          "f64-vec-ref" "f64-vec-dot" "f32-vec-ref" "f32-vec-dot" "ffi-read-f64")))
                "f64")
               ((or (and (equal argc 1) (equal hname "f64-vec-from-list"))
                    (and (equal argc 2) (xa-str-in hname "f64-vec-add" "f64-vec-mul" "f64-vec-scale"))
@@ -1999,9 +2029,10 @@
                    (and (equal argc 3) (equal hname "i32-vec-set")))
                "i32-vec")
               ((or (and (equal argc 1) (equal hname "u8-vec-from-list"))
-                   (and (equal argc 2) (equal hname "u8-vec-make"))
+                   (and (equal argc 2) (xa-str-in hname "u8-vec-make" "ffi-read-bytes"))
                    (and (equal argc 3) (equal hname "u8-vec-set")))
                "u8-vec")
+              ((and (equal argc 2) (equal hname "ffi-read-cstr")) "opt:str")
               ((and (equal argc 1) (xa-str-in hname "string-to-symbol" "slice-to-symbol" "sym"))
                "sym")
               ((and (equal argc 3) (equal hname "slice")) "slice")
@@ -2349,7 +2380,7 @@
   (xa-split-ret-refinement-tp rawret stbl isstypes nil))
 
 ;; Whitelist of valid capability annotation names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`,
-;; `jit`, `try`, `dyn`).
+;; `jit`, `try`, `dyn`, `ffi`).
 (def xa-cap-name-valid-p (low)
   (or (equal low "io")
     (equal low "fs-ro")
@@ -2360,7 +2391,8 @@
     (equal low "actors")
     (equal low "jit")
     (equal low "try")
-    (equal low "dyn")))
+    (equal low "dyn")
+    (equal low "ffi")))
 
 ;; Formats a list of capability symbols into `(!c1 !c2)` syntax for diagnostics and metadata.
 (def xa-fmt-cap-list-loop (xs acc)
@@ -2852,7 +2884,7 @@
                 (equal hn "__xa_mod_priv_meta")
                 (equal hn "__xa_mod_top"))
               t)
-             ((equal hn "export") (xa-mac-top-needs-p (cdr forms)))
+             ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c")) (xa-mac-top-needs-p (cdr forms)))
              ((or (equal hn "defun") (equal hn "defun-local"))
               (let ((sig (xa-split-defun-sig (cdr (cdr (cdr f))))))
                 (if (or (pairp (nth 1 f))
@@ -5919,7 +5951,7 @@
               (xa-mac-top-next rem stbl gid (xa-mac-expand-defstruct f stbl acc) acc lim cnt))
              ((equal hn "data")
               (xa-mac-top-next rem stbl gid (xa-mac-expand-data f stbl acc) acc lim cnt))
-             ((or (equal hn "export") (equal hn "__xa_mod_priv_meta") (equal hn "__xa_type_meta"))
+             ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c") (equal hn "__xa_mod_priv_meta") (equal hn "__xa_type_meta"))
               (xa-mac-top-next rem stbl gid (cons f acc) acc lim cnt))
              ((equal hn "__xa_mod_top")
               (let ((inner (nth 2 f)))
@@ -6762,6 +6794,9 @@
        (xa-check-internal-loop rem allow-stash)))
     ((and istop (equal hn "export"))
      (xa-check-internal-loop (xa-chk-syms-or-exprs args nil rem) allow-stash))
+    ((and istop (or (equal hn "extern-c") (equal hn "export-c")))
+     (let ((_dok (xa-chk-decl-loop (xa-chk-push-list args nil))))
+       (xa-check-internal-loop rem allow-stash)))
     ((and istop (equal hn "module") (pairp args) (xa-proper-list-p args))
      (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-push-exprs (cdr args) t rem)) allow-stash))
     (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
@@ -7427,6 +7462,8 @@
 (def xa-pure-top-skip-p (hn)
   (or (equal hn "import")
     (equal hn "export")
+    (equal hn "extern-c")
+    (equal hn "export-c")
     (equal hn "defstruct")
     (equal hn "struct")
     (equal hn "data")
@@ -11382,7 +11419,7 @@
           (cond
             ((or (equal hn "type") (equal hn "__xa_type_meta"))
              (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim acc))
-            ((or (equal hn "export") (equal hn "__xa_mod_priv_meta")
+            ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c") (equal hn "__xa_mod_priv_meta")
                  (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
              (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons f acc)))
             ((equal hn "__xa_mod_top")
@@ -12330,6 +12367,9 @@
     ((and istop (equal hn "export"))
      (let ((f1 (xa-fe-flag-set flags 1 (and (equal (fxand flags 1) 0) (xa-nvl-has-vec args)))))
        (xa-fe-scan-loop (xa-chk-syms-or-exprs args nil rem) f1)))
+    ((and istop (or (equal hn "extern-c") (equal hn "export-c")))
+     (let ((_dok (xa-chk-decl-loop (xa-chk-push-list args nil))))
+       (xa-fe-scan-loop rem flags)))
     ((and istop (or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-")))
      (xa-fe-scan-defun hn args rem flags))
     ((or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
@@ -12928,11 +12968,15 @@
 (def xa-scan-top-loop-pre (forms mod)
   (xa-scan-top-raw forms (xa-scan-pre-metas forms mod)))
 
-;; Walks already-expanded top-level forms to register functions, exports, and top-level expressions in `xa-cmod`.
+;; Walks already-expanded top-level forms to register functions, exports, FFI declarations, and top-level expressions in `xa-cmod`.
 (def xa-scan-top-raw (forms mod)
   (if (null forms)
     (let* ((v (cdr (cdr (cdr mod))))
-           (mod1 (xa-cmod-with-v mod (put (put (put v 1 (reverse (at v 1))) 4 (reverse (at v 4))) 16 (reverse (at v 16))))))
+           (ffi0 (xa-cmod-ffi mod))
+           (mod0 (xa-cmod-with-v mod (put (put (put v 1 (reverse (at v 1))) 4 (reverse (at v 4))) 16 (reverse (at v 16)))))
+           (mod1 (if (pairp ffi0)
+                   (xa-cmod-set-ffi mod0 (cons (reverse (car ffi0)) (reverse (cdr ffi0))))
+                   mod0)))
       (xa-scan-finish-pending-contracts mod1))
     (let* ((f (car forms))
            (rem (cdr forms)))
@@ -12948,11 +12992,52 @@
          (xa-scan-defun f t rem mod))
         ((and (pairp f) (equal (car f) 'export))
          (xa-scan-export (cdr f) rem mod))
+        ((and (pairp f) (equal (car f) 'extern-c))
+         (xa-scan-extern-c f rem mod))
+        ((and (pairp f) (equal (car f) 'export-c))
+         (xa-scan-export-c f rem mod))
         ((and (pairp f) (equal (car f) 'defvar)) (xa-scan-defvar f rem mod))
         (t
          (let* ((v (cdr (cdr (cdr mod))))
                 (mod2 (xa-cmod-with-v mod (put v 4 (cons f (at v 4))))))
            (xa-scan-top-raw rem mod2)))))))
+
+;; Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`.
+(def xa-scan-ffi-param-norms (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (xa-scan-ffi-param-norms (cdr ps) (cons (xa-ffi-type-to-alien-norm (cdr (car ps))) acc))))
+
+;; Parses and registers a top-level `(extern-c ...)` declaration in `xa-cmod`'s FFI list, `ftypes`, and `stypes`.
+(def xa-scan-extern-c (f rem mod)
+  (let* ((decl (xa-ffi-parse-extern f))
+         (anm (xa-ffi-ext-alien-name decl))
+         (ps (xa-ffi-ext-params decl))
+         (rty (xa-ffi-ext-ret decl))
+         (ffi0 (xa-cmod-ffi mod))
+         (exts0 (if (pairp ffi0) (car ffi0) nil))
+         (exps0 (if (pairp ffi0) (cdr ffi0) nil))
+         (mod1 (xa-cmod-set-ffi mod (cons (cons decl exts0) exps0)))
+         (pnorms (xa-scan-ffi-param-norms ps nil))
+         (rnorm (xa-ffi-type-to-alien-norm rty))
+         (mod2 (xa-scan-record-fntype anm pnorms rnorm t mod1))
+         (tt (xa-cmod-typtbl mod2))
+         (ft (if (null tt) nil (car tt)))
+         (st (if (null tt) nil (car (cdr tt))))
+         (mod3 (xa-cmod-set-typtbl mod2 (list ft (xa-sb-put (cat " ?extern_c:" anm) t st)))))
+    (xa-scan-top-raw rem mod3)))
+
+;; Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots.
+(def xa-scan-export-c (f rem mod)
+  (let* ((decl (xa-ffi-parse-export f))
+         (afn (xa-ffi-exp-alien-fn decl))
+         (ffi0 (xa-cmod-ffi mod))
+         (exts0 (if (pairp ffi0) (car ffi0) nil))
+         (exps0 (if (pairp ffi0) (cdr ffi0) nil))
+         (mod1 (xa-cmod-set-ffi mod (cons exts0 (cons decl exps0))))
+         (v (cdr (cdr (cdr mod1))))
+         (mod2 (xa-cmod-with-v mod1 (put v 16 (cons afn (at v 16))))))
+    (xa-scan-top-raw rem mod2)))
 
 ;; Maps each ADT variant's integer discriminant tag under `"datatag:<tag>"` in `stypes` for type inference.
 (def xa-scan-data-put-tags (vmeta tkey st)
@@ -13109,17 +13194,29 @@
            (st2 (if (null fneffdecl) st1 (xa-sb-put (cat " ?fneffdecl:" fname) fneffdecl st1))))
       (xa-cmod-set-typtbl mod (list ft st2)))))
 
-;; Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..8 (`no-tc`, `pend`, `strict-tc`).
+;; Records raw parameter and return type annotations under `" ?ffi_raw:<name>"` in `stypes` for exact `export-c` checking.
+(def xa-scan-record-ffi-raw-fntype (fname rawptypes rawrtype hasret mod)
+  (let* ((tt (xa-cmod-typtbl mod))
+         (ft (if (null tt) nil (car tt)))
+         (st (if (null tt) nil (car (cdr tt))))
+         (nst (xa-sb-put (cat " ?ffi_raw:" fname) (cons rawptypes (if hasret rawrtype nil)) st)))
+    (xa-cmod-set-typtbl mod (list ft nst))))
+
+;; Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
 (def xa-scan-record-declared-retcnt (fname hasret rawret mod)
   (let* ((cf (xa-cmod-cflags mod))
          (declared (xa-nth-safe 5 cf))
          (pend (xa-nth-safe 7 cf))
-         (strict (xa-nth-safe 8 cf)))
+         (strict (xa-nth-safe 8 cf))
+         (mt (xa-nth-safe 9 cf)))
     (if (and (null hasret) (not (xa-sb-has-p fname declared)))
       mod
       (let* ((arity (if hasret (xa-air-l-ret-count-from-type rawret) nil))
              (updated (xa-sb-put fname arity declared))
              (ncf (cond
+                    ((not (null mt))
+                     (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
+                           nil updated (xa-nth-safe 6 cf) pend strict mt))
                     ((not (null strict))
                      (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
                            nil updated (xa-nth-safe 6 cf) pend strict))
@@ -13131,20 +13228,26 @@
                            nil updated (xa-nth-safe 6 cf))))))
         (xa-cmod-set-cflags mod ncf)))))
 
-;; Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slot 8 (`strict-tc`).
+;; Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`).
 (def xa-scan-record-pending-contract (fname spec mod)
   (let* ((cf (xa-cmod-cflags mod))
          (pend (xa-nth-safe 7 cf))
-         (strict (xa-nth-safe 8 cf)))
+         (strict (xa-nth-safe 8 cf))
+         (mt (xa-nth-safe 9 cf)))
     (if (and (null spec) (or (null pend) (not (xa-sb-has-p fname pend))))
       mod
       (let ((updated (xa-sb-put fname spec pend)))
         (xa-cmod-set-cflags mod
-          (if (not (null strict))
-            (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-                  (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated strict)
-            (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-                  (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated)))))))
+          (cond
+            ((not (null mt))
+             (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
+                   (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated strict mt))
+            ((not (null strict))
+             (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
+                   (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated strict))
+            (t
+             (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
+                   (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated))))))))
 
 ;; Builds AIR return-arity definition records from scanned module functions for deferred multi-value contract wrapping.
 (def xa-contract-retcnt-defs (names funs declarations acc)
@@ -13298,7 +13401,10 @@
          (mod0r (xa-scan-record-raw-i64-fn fname real-body rtype mod0a))
          (mod0g (xa-scan-record-fneff fname fneffparams fneffdecl (xa-scan-record-fntparams fname fntparams mod0r)))
          (mod0b (xa-scan-record-raw-fntype fname rawptypes rawret (car sig) (xa-scan-record-rest fname (nth 2 f) mod0g)))
-         (mod0t (xa-scan-record-declared-retcnt fname (car sig) rawret mod0b))
+         (mod0f (if (or hastyp (car sig))
+                  (xa-scan-record-ffi-raw-fntype fname rawptypes rawret (car sig) mod0b)
+                  mod0b))
+         (mod0t (xa-scan-record-declared-retcnt fname (car sig) rawret mod0f))
          (mod0p (xa-scan-record-pending-contract fname (if defer-ens (list reqs enss decs puniq runiq) nil) mod0t))
          (mod0 (xa-scan-record-fnmeta fname (cons (cdr pu) (car pu)) runiq cspec mod0p))
          (hit (xa-sb-get fname (xa-cmod-xcmfuns mod0))))
@@ -13685,6 +13791,14 @@
         (97 (if (equal nm "append-file") "fs-rw" nil))
         (98 (if (equal nm "bytes-write-file") "fs-rw" nil))
         (99 (if (equal nm "cli-args") "io" nil))
+        (102
+         (if (or (equal nm "ffi-ptr-add") (equal nm "ffi-read-bytes")
+                 (equal nm "ffi-write-bytes") (equal nm "ffi-read-str")
+                 (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64")
+                 (equal nm "ffi-write-i64") (equal nm "ffi-read-f64")
+                 (equal nm "ffi-write-f64"))
+           "ffi"
+           nil))
         (109
          (cond
            ((equal nm "mmap-file") "fs-ro")
@@ -13736,12 +13850,11 @@
            (t nil)))
         (else nil)))))
 
-;; A sandbox can never be granted "jit": xa-jit-call / nested xa-jit-sandbox would compile code outside the
-;; sandbox's caps + pure + fuel/memory limits (they are also refused at runtime while sandboxed code runs).
+;; A sandbox can never be granted "jit" or "ffi": both escape sandbox containment.
 (def xa-caps-drop-jit ((xs xa-comp-ana-str-list) (acc xa-comp-ana-str-list)) -> xa-comp-ana-str-list
   (cond
     ((null xs) (reverse acc))
-    ((equal (car xs) "jit") (xa-caps-drop-jit (cdr xs) acc))
+    ((or (equal (car xs) "jit") (equal (car xs) "ffi")) (xa-caps-drop-jit (cdr xs) acc))
     (t (xa-caps-drop-jit (cdr xs) (cons (car xs) acc)))))
 
 ;; Checks whether a required capability is granted by an allowlist, including hierarchy rules (`fs` implies
@@ -13965,18 +14078,39 @@
                (ok (xa-cap-check-loop stk0 allowed fname)))
           (if ok (xa-cap-check-funs (cdr names) funs allowed) nil))))))
 
-;; Module-level static `--caps` gate checking `--trace` (`io`), all functions, and top-level forms.
+;; Compute an allowlist of all non-denied capabilities from a target `deny-mask` (10-bit mask 0..1023).
+(def xa-caps-from-deny-mask (deny-mask)
+  (xa-mask-to-caps (fxand 1023 (fxxor 1023 deny-mask))))
+
+;; Module-level static `--caps`, target-denied capability, and FFI validation gate.
 (def xa-check-caps-mod (mod)
-  (let ((cspec (xa-cmod-caps mod)))
+  (let* ((_fok (xa-ffi-validate-mod mod))
+         (td (xa-cmod-target-desc mod))
+         (deny-mask (xa-tgt-caps-deny td))
+         (out-obj-p (xa-cmod-out-obj-p mod))
+         (eff-deny (if out-obj-p deny-mask (fxor deny-mask 512)))
+         (_tok (if (fx= eff-deny 0)
+                 t
+                 (let* ((tallow (xa-caps-from-deny-mask eff-deny))
+                        (_t1 (xa-cap-check-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) tallow))
+                        (_t2 (xa-cap-check-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) tallow "<top-level>")))
+                   t)))
+         (cspec (xa-cmod-caps mod)))
     (if (null cspec)
       mod
       (let* ((allowed (cdr cspec))
-             (tfn (xa-cmod-trace-fn mod)))
-        (if (and (not (null tfn)) (null (xa-cap-allowed-p "io" allowed)))
-          (error "Capability error: --trace requires capability io")
-          (let* ((ok1 (xa-cap-check-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) allowed))
-                 (ok2 (xa-cap-check-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) allowed "<top-level>")))
-            (if (and ok1 ok2) mod mod)))))))
+             (tfn (xa-cmod-trace-fn mod))
+             (ffi (xa-cmod-ffi mod))
+             (has-exts (and (pairp ffi) (not (null (car ffi))))))
+        (cond
+          ((and (not (null tfn)) (null (xa-cap-allowed-p "io" allowed)))
+           (error "Capability error: --trace requires capability io"))
+          ((and has-exts (null (xa-cap-allowed-p "ffi" allowed)))
+           (error "Capability error: extern-c requires capability ffi"))
+          (t
+           (let* ((ok1 (xa-cap-check-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) allowed))
+                  (ok2 (xa-cap-check-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) allowed "<top-level>")))
+             (if (and ok1 ok2) mod mod))))))))
 
 ;; Pushes all test and body forms of `cond` clauses onto a flat analysis stack.
 (def xa-leaf-cond-push (cls stk)
@@ -31003,12 +31137,24 @@
                         (_ok (xa-o2-pre-loop (xa-push-exprs-with lex0 nil body) funs globs cspec nil)))
                    (xa-o2-pre-check-defuns-with (cdr names) funs globs cspec mres-tbl)))))))))))
 
+;; Seed -O2 pre-check function table with (extern-c ...) declarations so FFI calls validate arity cleanly.
+(def xa-o2-pre-seed-ffi-externs (exts funs)
+  (if (null exts)
+    funs
+    (let* ((d (car exts))
+           (anm (xa-ffi-ext-alien-name d))
+           (ar (xa-ffi-list-len (xa-ffi-ext-params d))))
+      (xa-o2-pre-seed-ffi-externs (cdr exts)
+        (xa-sb-put anm (list nil ar) funs)))))
+
 ;; Entry point running `-O1`-equivalent compile-time validation reusing precomputed `mres-tbl`.
 (def xa-o2-precheck-mod-with (mod mres-tbl)
   (let ((gord (xa-cmod-xcmglobord mod)))
     (if (not (null gord))
       (error (cat "Pure error: mutable globals are not supported: " (cdr (car gord))))
-      (let* ((funs (xa-cmod-xcmfuns mod))
+      (let* ((ffi (xa-cmod-ffi mod))
+             (exts (if (pairp ffi) (car ffi) nil))
+             (funs (xa-o2-pre-seed-ffi-externs exts (xa-cmod-xcmfuns mod)))
              (globs (xa-cmod-xcmglobs mod))
              (cspec (xa-cmod-caps mod))
              (_ok1 (xa-o2-pre-check-defuns-with (xa-cmod-xcmfunord mod) funs globs cspec mres-tbl))
@@ -31783,7 +31929,7 @@
 ;;; ============================================================================
 
 ;; Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
-;; `actors`=32, `jit`=64, `try`=128, `dyn`=256).
+;; `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
 (def xa-cap-one-mask (c)
   (xa-str-case c
     ("io" 1)
@@ -31796,6 +31942,7 @@
     ("jit" 64)
     ("try" 128)
     ("dyn" 256)
+    ("ffi" 512)
     (t 0)))
 
 ;; Folds a list of capability names into a combined capability bitmask.
@@ -31810,7 +31957,8 @@
 
 ;; Decodes a capability bitmask back into its ordered list of capability name strings.
 (def xa-mask-to-caps (mask)
-  (let* ((c8 (if (not (equal (fxand mask 256) 0)) (list "dyn") nil))
+  (let* ((c9 (if (not (equal (fxand mask 512) 0)) (list "ffi") nil))
+         (c8 (if (not (equal (fxand mask 256) 0)) (cons "dyn" c9) c9))
          (c7 (if (not (equal (fxand mask 128) 0)) (cons "try" c8) c8))
          (c6 (if (not (equal (fxand mask 64) 0)) (cons "jit" c7) c7))
          (c5 (if (not (equal (fxand mask 32) 0)) (cons "actors" c6) c6))
@@ -32429,8 +32577,13 @@
                                     (symbolp (car args))
                                     (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))
                              rem
-                             s1)))
-                  (xa-fncap-scan-loop s2 funs (xa-fncap-st-cap st (xa-op-required-cap hn)) effctx)))))))))))
+                             s1))
+                       (rc (or (xa-op-required-cap hn)
+                               (if (and (not (null (nth 0 effctx)))
+                                        (xa-sb-has-p (cat " ?extern_c:" hn) (nth 0 effctx)))
+                                 "ffi"
+                                 nil))))
+                  (xa-fncap-scan-loop s2 funs (xa-fncap-st-cap st rc) effctx)))))))))))
 
 ;; Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
 (def xa-fncap-sym-in-list-p (nm syms)

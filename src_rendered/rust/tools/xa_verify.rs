@@ -657,7 +657,10 @@ pub fn xan_cap_name_valid_p(low: Val) -> Val {
                         (low == "net") ||
                         (
                             (low == "exec") ||
-                            ((low == "actors") || ((low == "jit") || ((low == "try") || (low == "dyn"))))
+                            (
+                                (low == "actors") ||
+                                ((low == "jit") || ((low == "try") || ((low == "dyn") || (low == "ffi"))))
+                            )
                         )
                     )
                 )
@@ -979,6 +982,10 @@ pub fn xan_special_head_p(op: Val) -> Val {
         true
     } else if __xar_case_k == sym("export") {
         true
+    } else if __xar_case_k == sym("extern-c") {
+        true
+    } else if __xar_case_k == sym("export-c") {
+        true
     } else if __xar_case_k == sym("requires") {
         true
     } else if __xar_case_k == sym("ensures") {
@@ -1224,7 +1231,34 @@ pub fn xan_impure_op_p(sym_2: Val) -> Val {
                                                                                                                                                                                                                                                                                                                                                         (s == "f64-vec-axpy") ||
                                                                                                                                                                                                                                                                                                                                                         (
                                                                                                                                                                                                                                                                                                                                                             (s == "f64-vec-dot") ||
-                                                                                                                                                                                                                                                                                                                                                            ((s == "f64-vec-sum") || ((s == "f32-vec-dot") || (s == "f32-vec-sum")))
+                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                (s == "f64-vec-sum") ||
+                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                    (s == "f32-vec-dot") ||
+                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                        (s == "f32-vec-sum") ||
+                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                            (s == "ffi-ptr-add") ||
+                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                (s == "ffi-read-bytes") ||
+                                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                                    (s == "ffi-write-bytes") ||
+                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                        (s == "ffi-read-str") ||
+                                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                                            (s == "ffi-read-cstr") ||
+                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                (s == "ffi-read-i64") ||
+                                                                                                                                                                                                                                                                                                                                                                                                ((s == "ffi-write-i64") || ((s == "ffi-read-f64") || (s == "ffi-write-f64")))
+                                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                            )
                                                                                                                                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                                                                                                                                     )
                                                                                                                                                                                                                                                                                                                                                 )
@@ -3907,7 +3941,9 @@ pub fn xan_thread_expand_top_loop(forms: Val, n: Val, used: Val, acc: Val) -> Va
                 al_eq(hd, sym("defstruct")) ||
                 al_eq(hd, sym("data")) ||
                 al_eq(hd, sym("type")) ||
-                al_eq(hd, sym("export"))) {
+                al_eq(hd, sym("export")) ||
+                al_eq(hd, sym("extern-c")) ||
+                al_eq(hd, sym("export-c"))) {
                 xan_thread_expand_top_loop(tail(forms), n, used, cons(f, acc))
             } else if (al_truthy(xan_def_head_p(hd)) &&
                 pairp(tail(f)) &&
@@ -6325,8 +6361,15 @@ pub fn xan_collect_decls(forms: Val, tmap: Val, norm_amap: Val, smap: Val, sname
                         xan_collect_decls(tail(forms), tmap, norm_amap, smap, snames, dmap, vmap, defuns, fnmap, cons(nf, laws), effects, allowed, used)
                     })
                 }
-            } else if al_eq(hd, sym("export")) {
+            } else if (al_eq(hd, sym("export")) || al_eq(hd, sym("export-c"))) {
                 xan_collect_decls(tail(forms), tmap, norm_amap, smap, snames, dmap, vmap, defuns, fnmap, laws, effects, allowed, used)
+            } else if al_eq(hd, sym("extern-c")) {
+                let eff1 = if (pairp(tail(f)) && symbolp(head(tail(f)))) {
+                    map_put(effects, head(tail(f)), "!ffi")
+                } else {
+                    effects
+                };
+                xan_collect_decls(tail(forms), tmap, norm_amap, smap, snames, dmap, vmap, defuns, fnmap, laws, eff1, allowed, used)
             } else {
                 cons(None, concat("Unsupported top-level form (", hd.to_string(), ") in verified program"))
             }

@@ -3473,7 +3473,7 @@
 (def xae-cap-name-valid-p (low)
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw") (equal low "fs")
       (equal low "net") (equal low "exec") (equal low "actors") (equal low "jit")
-      (equal low "try") (equal low "dyn")))
+      (equal low "try") (equal low "dyn") (equal low "ffi")))
 
 ;; Validates a single !cap or declared !e annotation on a def header, rejecting the removed !pure annotation.
 (def xae-check-one-cap (sym effset)
@@ -5073,6 +5073,21 @@
     (export
      (xae-check-sym-list args "export")
      (values nil genv))
+    (extern-c
+     (if (not (and (pairp args) (symbolp (car args)) (pairp (cdr args)) (stringp (cadr args))))
+       (xae-raise "FFI error: malformed extern-c form; expected (extern-c alien-name \"c_sym\" ((p ty) ...) -> ret)")
+       (let* ((aname (car args))
+              (csym (cadr args))
+              (msg (cat "FFI error: cannot execute extern-c function '" (str aname)
+                        "' (\"" csym "\") in alien-eval interpreter (compile with --out-obj)"))
+              (clo (xae-make-clo-tr (list '_ffi_args) (list (list 'error msg))
+                     nil genv (str aname) nil nil nil nil nil 0))
+              (ng (xae-env-define-global aname clo genv)))
+         (values aname ng))))
+    (export-c
+     (if (not (and (pairp args) (stringp (car args)) (pairp (cdr args)) (symbolp (cadr args))))
+       (xae-raise "FFI error: malformed export-c form; expected (export-c \"c_sym\" alien-fn ((p ty) ...) -> ret)")
+       (values nil genv)))
     ((defstruct struct)
      (xae-eval-defstruct args genv))
     (data
@@ -10462,7 +10477,7 @@
                  (xae-mac-exp-top-loop (cons ef rem) mmap m1 t1 menv acc))))
             ((and (equal hn "progn") (xae-proper-list-p f))
              (xae-mac-exp-top-loop (append (cdr f) rem) mmap mid tot menv acc))
-            ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "export"))
+            ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "export") (equal hn "extern-c") (equal hn "export-c"))
              (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc)))
             ((not (xae-mac-uses-any (list f) mmap))
              (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc)))
@@ -12009,6 +12024,7 @@
   (let ((hn (if (and (pairp f) (symbolp (car f))) (str (car f)) "")))
     (cond
       ((or (equal hn "defstruct") (equal hn "struct") (equal hn "data") (equal hn "export") (equal hn "type")
+           (equal hn "extern-c") (equal hn "export-c")
            (equal hn "defmacro") (equal hn "__xa_mod_priv_meta") (equal hn "__xa_type_meta"))
        t)
       ((equal hn "__xa_mod_top")
@@ -13037,6 +13053,16 @@
     (try-parse-lisp (xae-b-try-parse-lisp arg-vals genv))
     (xa-std-parse-lisp-try (xae-b-xa-std-parse-lisp-try arg-vals genv))
     (futurep (xae-b-futurep arg-vals genv))
+    (ffi-null-ptr
+     (xae-arity0 arg-vals "ffi-null-ptr")
+     0)
+    (ffi-ptr-null?
+     (let ((p (xae-expect-int (xae-arity1 arg-vals "ffi-ptr-null?") "ffi-ptr-null?")))
+       (= p 0)))
+    ((ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
+      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64)
+     (xae-raise (cat "FFI error: cannot execute foreign memory builtin '" (str bname)
+                     "' in alien-eval interpreter (compile with --out-obj)")))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))
 
 ;; First-stage pure builtin case dispatcher covering pairs, arithmetic, strings, vecs, maps, bytes, and formatting.
@@ -13265,7 +13291,9 @@
                  pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push
                  xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try
                  map len at put str sym int cat sub byte xa-try get has del
-                 map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp))))
+                 map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp
+                 ffi-null-ptr ffi-ptr-null? ffi-ptr-add ffi-read-bytes ffi-write-bytes
+                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64))))
     (vec m2 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil)))
 
 ;; Removes a list of keys from a map (used to strip impure builtins from macro environments).
@@ -13283,7 +13311,9 @@
                  spawn self make-pid send recv recv-timeout monitor
                  node-listen node-connect xa-jit-call
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
-                 sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try))))
+                 sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try
+                 ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
+                 ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64))))
     (put (xae-genv-with-bindings env bm) 7 (cons 'pure-env nil))))
 
 ;; Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.

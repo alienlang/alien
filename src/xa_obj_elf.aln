@@ -1,0 +1,585 @@
+;;; src/xa_obj_elf.aln -- ELF64 Relocatable Object (ET_REL) Emitter & Shared ObjBundle Contract
+;;; Stage-0 compliant, pure Alien, zero external assembler/linker dependencies.
+
+;; Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
+(def xa-obj-mk-bundle (arch os obj-fmt lib-p lib-pfx minos sdk text-bytes data-bytes bss-size
+                       text-relocs data-relocs local-defs global-defs ext-syms)
+  (list arch os obj-fmt lib-p lib-pfx minos sdk text-bytes data-bytes bss-size
+        text-relocs data-relocs local-defs global-defs ext-syms))
+
+;; Accessors for ObjBundle fields (arch..ext-syms).
+(def xa-obj-b-arch (b) (nth 0 b))
+;; Return the OS name string ("linux", "darwin", "ios", "ios-sim") of an ObjBundle.
+(def xa-obj-b-os (b) (nth 1 b))
+;; Return the object format string ("elf64" or "macho64") of an ObjBundle.
+(def xa-obj-b-fmt (b) (nth 2 b))
+;; Return non-nil when the ObjBundle targets library mode (--lib).
+(def xa-obj-b-lib-p (b) (nth 3 b))
+;; Return the --lib-prefix string for lifecycle symbol exports.
+(def xa-obj-b-lib-pfx (b) (nth 4 b))
+;; Return the packed Apple minos version (major<<16 | minor<<8 | patch) or 0.
+(def xa-obj-b-minos (b) (nth 5 b))
+;; Return the packed Apple sdk version (major<<16 | minor<<8 | patch) or 0.
+(def xa-obj-b-sdk (b) (nth 6 b))
+;; Return the raw .text byte list/vector of an ObjBundle.
+(def xa-obj-b-text (b) (nth 7 b))
+;; Return the raw .data byte list/vector of an ObjBundle.
+(def xa-obj-b-data (b) (nth 8 b))
+;; Return the .bss byte size of an ObjBundle.
+(def xa-obj-b-bss (b) (nth 9 b))
+;; Return the list of text-section relocation descriptors.
+(def xa-obj-b-trelocs (b) (nth 10 b))
+;; Return the list of data-section 64-bit pointer relocation descriptors.
+(def xa-obj-b-drelocs (b) (nth 11 b))
+;; Return the list of local symbol definitions (required for every internal reloc target).
+(def xa-obj-b-locals (b) (nth 12 b))
+;; Return the list of global exported symbol definitions (unprefixed logical C names).
+(def xa-obj-b-globals (b) (nth 13 b))
+;; Return the deduplicated list of external undefined C symbol names (unprefixed).
+(def xa-obj-b-exts (b) (nth 14 b))
+
+;; Construct one .text relocation record: (off kind sym-kind sym-name addend next-off).
+(def xa-obj-mk-treloc (off kind sym-kind sym-name addend next-off)
+  (list off kind sym-kind sym-name addend next-off))
+
+;; Return the byte offset inside .text of a text relocation record.
+(def xa-obj-tr-off (r) (nth 0 r))
+;; Return the relocation kind symbol (x64-plt32, x64-pc32, a64-call26, a64-adrp, etc.).
+(def xa-obj-tr-kind (r) (nth 1 r))
+;; Return the target section/binding symbol (ext, text, data, bss).
+(def xa-obj-tr-skind (r) (nth 2 r))
+;; Return the logical target symbol name string.
+(def xa-obj-tr-sname (r) (nth 3 r))
+;; Return the signed byte addend of a text relocation record.
+(def xa-obj-tr-addend (r) (nth 4 r))
+;; Return the byte offset of the instruction immediately following this relocation.
+(def xa-obj-tr-nextoff (r) (nth 5 r))
+
+;; Construct one .data 64-bit pointer relocation record: (off sym-kind sym-name addend).
+(def xa-obj-mk-dreloc (off sym-kind sym-name addend)
+  (list off sym-kind sym-name addend))
+
+;; Return the byte offset inside .data of a data relocation record.
+(def xa-obj-dr-off (r) (nth 0 r))
+;; Return the target section/binding symbol (ext, text, data, bss).
+(def xa-obj-dr-skind (r) (nth 1 r))
+;; Return the logical target symbol name string.
+(def xa-obj-dr-sname (r) (nth 2 r))
+;; Return the signed byte addend of a data relocation record.
+(def xa-obj-dr-addend (r) (nth 3 r))
+
+;; Construct one symbol definition record: (name sec off size kind).
+(def xa-obj-mk-sym (name sec off size kind)
+  (list name sec off size kind))
+
+;; Return the symbol name string of a symbol definition record.
+(def xa-obj-sym-name (s) (nth 0 s))
+;; Return the section symbol (text, data, bss) of a symbol definition record.
+(def xa-obj-sym-sec (s) (nth 1 s))
+;; Return the section-relative byte offset of a symbol definition record.
+(def xa-obj-sym-off (s) (nth 2 s))
+;; Return the byte size of a symbol definition record.
+(def xa-obj-sym-size (s) (nth 3 s))
+;; Return the symbol kind (func or obj) of a symbol definition record.
+(def xa-obj-sym-kind (s) (nth 4 s))
+
+;; Emit little-endian unsigned 16-bit integer bytes onto reversed byte accumulator.
+(def xa-obj-elf-push-u16 (v acc)
+  (cons (fxand (fxshr v 8) 255) (cons (fxand v 255) acc)))
+
+;; Emit little-endian unsigned 32-bit integer bytes onto reversed byte accumulator.
+(def xa-obj-elf-push-u32 (v acc)
+  (let* ((a0 (cons (fxand v 255) acc))
+         (a1 (cons (fxand (fxshr v 8) 255) a0))
+         (a2 (cons (fxand (fxshr v 16) 255) a1)))
+    (cons (fxand (fxshr v 24) 255) a2)))
+
+;; Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator.
+(def xa-obj-elf-push-u64 (v acc)
+  (if (and (>= v 0) (<= v 1152921504606846975))
+    (let* ((lo (fxand v 4294967295))
+           (hi (fxshr v 32)))
+      (xa-obj-elf-push-u32 hi (xa-obj-elf-push-u32 lo acc)))
+    (let* ((u (if (< v 0) (+ v 18446744073709551616) v))
+           (lo (mod u 4294967296))
+           (hi (mod (/ (- u lo) 4294967296) 4294967296)))
+      (xa-obj-elf-push-u32 hi (xa-obj-elf-push-u32 lo acc)))))
+
+;; Emit n zero bytes onto reversed byte accumulator.
+(def xa-obj-elf-push-zeros (n acc)
+  (if (fx<= n 0)
+    acc
+    (xa-obj-elf-push-zeros (fx- n 1) (cons 0 acc))))
+
+;; Push ASCII/raw bytes of string s onto reversed byte accumulator, optionally followed by a NUL terminator.
+(def xa-obj-elf-push-str-loop (s i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-obj-elf-push-str-loop s (fx+ i 1) n (cons (char-code-at s i) acc))))
+
+;; Push string bytes with a trailing NUL byte onto reversed byte accumulator.
+(def xa-obj-elf-push-cstr (s acc)
+  (cons 0 (xa-obj-elf-push-str-loop s 0 (len s) acc)))
+
+;; Push a byte list in forward order onto reversed byte accumulator.
+(def xa-obj-elf-push-bytes-list (xs acc)
+  (if (null xs)
+    acc
+    (xa-obj-elf-push-bytes-list (cdr xs) (cons (fxand (car xs) 255) acc))))
+
+;; Normalize raw section payload (list of byte ints, binary string, or vec) into a reversed byte accumulator.
+(def xa-obj-elf-push-vec-loop (v i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-obj-elf-push-vec-loop v (fx+ i 1) n (cons (fxand (vec-ref v i) 255) acc))))
+
+;; Return the byte length of a section payload (list, string, or vec).
+(def xa-obj-elf-payload-len (p)
+  (cond
+    ((null p) 0)
+    ((pairp p) (xa-list-len p))
+    ((stringp p) (len p))
+    ((vecp p) (vec-len p))
+    (t (error "xa-obj-elf-emit: section payload must be byte list, string, or vec"))))
+
+;; Append a section payload (list, string, or vec) onto reversed byte accumulator.
+(def xa-obj-elf-push-payload (p acc)
+  (cond
+    ((null p) acc)
+    ((pairp p) (xa-obj-elf-push-bytes-list p acc))
+    ((stringp p) (xa-obj-elf-push-str-loop p 0 (len p) acc))
+    ((vecp p) (xa-obj-elf-push-vec-loop p 0 (vec-len p) acc))
+    (t (error "xa-obj-elf-emit: unsupported section payload"))))
+
+;; Round n up to a multiple of align (power of two).
+(def xa-obj-elf-align (n align)
+  (let ((mask (fx- align 1)))
+    (fxand (fx+ n mask) (fx- 0 align))))
+
+;; Map logical section symbol (text, data, bss) to its ELF64 section header index (1, 2, 3).
+(def xa-obj-elf-sec-shndx (sec)
+  (cond
+    ((or (eq sec 'text) (equal sec "text")) 1)
+    ((or (eq sec 'data) (equal sec "data")) 2)
+    ((or (eq sec 'bss) (equal sec "bss")) 3)
+    (t (error (cat "xa-obj-elf-emit: invalid section " (str sec))))))
+
+;; Return byte size of section sec from (text-sz data-sz bss-sz).
+(def xa-obj-elf-sec-size (sec text-sz data-sz bss-sz)
+  (cond
+    ((or (eq sec 'text) (equal sec "text")) text-sz)
+    ((or (eq sec 'data) (equal sec "data")) data-sz)
+    ((or (eq sec 'bss) (equal sec "bss")) bss-sz)
+    (t (error (cat "xa-obj-elf-emit: invalid section " (str sec))))))
+
+;; Map symbol kind (func, obj, notype) to ELF64 STT_* constant.
+(def xa-obj-elf-sym-type (kind)
+  (cond
+    ((or (eq kind 'func) (equal kind "func")) 2)
+    ((or (eq kind 'obj) (equal kind "obj")) 1)
+    (t 0)))
+
+;; Insert string into sorted unique list using xa-str-cmp.
+(def xa-obj-elf-insert-sorted (s xs acc)
+  (cond
+    ((null xs) (xa-rev-prepend acc (list s)))
+    ((equal s (car xs)) (xa-rev-prepend acc xs))
+    ((fx< (xa-str-cmp s (car xs)) 0) (xa-rev-prepend acc (cons s xs)))
+    (t (xa-obj-elf-insert-sorted s (cdr xs) (cons (car xs) acc)))))
+
+;; Deduplicate and sort external symbol name strings deterministically.
+(def xa-obj-elf-sort-unique-strs (xs acc)
+  (if (null xs)
+    acc
+    (xa-obj-elf-sort-unique-strs (cdr xs) (xa-obj-elf-insert-sorted (car xs) acc nil))))
+
+;; Build a lookup map of local-defs (name -> sym-rec) and validate section bounds.
+(def xa-obj-elf-index-locals (defs text-sz data-sz bss-sz m)
+  (if (null defs)
+    m
+    (let* ((d (car defs))
+           (nm (xa-obj-sym-name d))
+           (sec (xa-obj-sym-sec d))
+           (off (xa-obj-sym-off d))
+           (sz (xa-obj-sym-size d))
+           (lim (xa-obj-elf-sec-size sec text-sz data-sz bss-sz)))
+      (if (or (< off 0) (> off lim) (< sz 0) (> (+ off sz) lim))
+        (error (cat "xa-obj-elf-emit: local symbol out of section bounds: " nm))
+        (xa-obj-elf-index-locals (cdr defs) text-sz data-sz bss-sz (put m nm d))))))
+
+;; Validate global-defs for duplicates and section bounds, returning a set map of global names.
+(def xa-obj-elf-check-globals (defs text-sz data-sz bss-sz seen)
+  (if (null defs)
+    seen
+    (let* ((d (car defs))
+           (nm (xa-obj-sym-name d))
+           (sec (xa-obj-sym-sec d))
+           (off (xa-obj-sym-off d))
+           (sz (xa-obj-sym-size d))
+           (lim (xa-obj-elf-sec-size sec text-sz data-sz bss-sz)))
+      (cond
+        ((has seen nm) (error (cat "xa-obj-elf-emit: duplicate global symbol: " nm)))
+        ((or (< off 0) (> off lim) (< sz 0) (> (+ off sz) lim))
+         (error (cat "xa-obj-elf-emit: global symbol out of section bounds: " nm)))
+        (t (xa-obj-elf-check-globals (cdr defs) text-sz data-sz bss-sz (put seen nm t)))))))
+
+;; Verify no external symbol collides with a defined global symbol.
+(def xa-obj-elf-check-exts (exts gseen)
+  (if (null exts)
+    t
+    (if (has gseen (car exts))
+      (error (cat "xa-obj-elf-emit: external symbol collides with global definition: " (car exts)))
+      (xa-obj-elf-check-exts (cdr exts) gseen))))
+
+;; Intern a symbol name into the .strtab builder state (off-map . (next-off . rev-bytes)).
+(def xa-obj-elf-strtab-add (s st)
+  (let* ((om (car st))
+         (hit (get om s)))
+    (if (not (null hit))
+      (cons hit st)
+      (let* ((rest (cdr st))
+             (off (car rest))
+             (rbytes (cdr rest))
+             (nbytes (xa-obj-elf-push-cstr s rbytes))
+             (noff (fx+ off (fx+ (len s) 1))))
+        (cons off (cons (put om s off) (cons noff nbytes)))))))
+
+;; Encode one 24-byte Elf64_Sym entry onto reversed byte accumulator.
+(def xa-obj-elf-push-sym (st-name st-info st-other st-shndx st-value st-size acc)
+  (->> acc
+    (xa-obj-elf-push-u32 st-name)
+    (cons (fxand st-info 255))
+    (cons (fxand st-other 255))
+    (xa-obj-elf-push-u16 st-shndx)
+    (xa-obj-elf-push-u64 st-value)
+    (xa-obj-elf-push-u64 st-size)))
+
+;; Append local or global defined symbols to .symtab and .strtab, returning (rev-sym-bytes . strtab-st).
+(def xa-obj-elf-emit-def-syms (defs bind sym-acc str-st)
+  (if (null defs)
+    (cons sym-acc str-st)
+    (let* ((d (car defs))
+           (nm (xa-obj-sym-name d))
+           (shndx (xa-obj-elf-sec-shndx (xa-obj-sym-sec d)))
+           (off (xa-obj-sym-off d))
+           (sz (xa-obj-sym-size d))
+           (stt (xa-obj-elf-sym-type (xa-obj-sym-kind d)))
+           (info (fxor (fxshl bind 4) stt))
+           (sr (xa-obj-elf-strtab-add nm str-st))
+           (nsym (xa-obj-elf-push-sym (car sr) info 0 shndx off sz sym-acc)))
+      (xa-obj-elf-emit-def-syms (cdr defs) bind nsym (cdr sr)))))
+
+;; Append undefined external symbols to .symtab and .strtab, recording name -> symtab index.
+(def xa-obj-elf-emit-ext-syms (exts idx ext-idx-m sym-acc str-st)
+  (if (null exts)
+    (list ext-idx-m sym-acc str-st)
+    (let* ((nm (car exts))
+           (sr (xa-obj-elf-strtab-add nm str-st))
+           (nsym (xa-obj-elf-push-sym (car sr) 16 0 0 0 0 sym-acc)))
+      (xa-obj-elf-emit-ext-syms (cdr exts) (fx+ idx 1) (put ext-idx-m nm idx) nsym (cdr sr)))))
+
+;; Encode one 24-byte Elf64_Rela entry onto reversed byte accumulator.
+(def xa-obj-elf-push-rela (r-off sym-idx r-type r-addend acc)
+  (let ((r-info (+ (* sym-idx 4294967296) r-type)))
+    (->> acc
+      (xa-obj-elf-push-u64 r-off)
+      (xa-obj-elf-push-u64 r-info)
+      (xa-obj-elf-push-u64 r-addend))))
+
+;; Fail-closed check that addend fits within small PIC signed 32-bit range (±2 GiB).
+(def xa-obj-elf-chk-pic-addend (a ctx)
+  (if (or (< a -2147483648) (> a 2147483647))
+    (error (cat "xa-obj-elf-emit: small-PIC addend overflow in " (cat ctx (cat ": " (str a)))))
+    a))
+
+;; Resolve an internal relocation target symbol against local-defs, verifying existence and section match.
+(def xa-obj-elf-resolve-local (skind sname local-m)
+  (let ((ldef (get local-m sname)))
+    (if (null ldef)
+      (error (cat "xa-obj-elf-emit: unresolved internal reloc symbol: " sname))
+      (let ((lsec (xa-obj-sym-sec ldef)))
+        (if (not (fx= (xa-obj-elf-sec-shndx lsec) (xa-obj-elf-sec-shndx skind)))
+          (error (cat "xa-obj-elf-emit: section mismatch for symbol " (cat sname (cat ": expected " (cat (str skind) (cat ", got " (str lsec)))))))
+          (cons (xa-obj-elf-sec-shndx skind) (xa-obj-sym-off ldef)))))))
+
+;; Resolve an external relocation symbol against the undefined symbol index map.
+(def xa-obj-elf-resolve-ext (sname ext-idx-m)
+  (let ((idx (get ext-idx-m sname)))
+    (if (null idx)
+      (error (cat "xa-obj-elf-emit: unresolved external symbol: " sname))
+      idx)))
+
+;; Encode one x86-64 .text relocation record onto reversed .rela.text byte accumulator.
+(def xa-obj-elf-emit-x64-treloc (r text-sz local-m ext-idx-m acc)
+  (let* ((off (xa-obj-tr-off r))
+         (kind (xa-obj-tr-kind r))
+         (skind (xa-obj-tr-skind r))
+         (sname (xa-obj-tr-sname r))
+         (addend (xa-obj-tr-addend r))
+         (nextoff (xa-obj-tr-nextoff r))
+         (delta (if (fx> nextoff off) (fx- nextoff off) 4)))
+    (if (or (< off 0) (> (+ off 4) text-sz))
+      (error (cat "xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " (str off)))
+      (cond
+        ((or (eq kind 'x64-plt32) (equal kind "x64-plt32"))
+         (if (or (eq skind 'ext) (equal skind "ext"))
+           (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
+                  (ra (fx- addend delta)))
+             (xa-obj-elf-chk-pic-addend ra sname)
+             (xa-obj-elf-push-rela off sidx 4 ra acc))
+           (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
+                  (ra (fx- (+ (cdr lr) addend) delta)))
+             (xa-obj-elf-chk-pic-addend ra sname)
+             (xa-obj-elf-push-rela off (car lr) 4 ra acc))))
+        ((or (eq kind 'x64-pc32) (equal kind "x64-pc32"))
+         (if (or (eq skind 'ext) (equal skind "ext"))
+           (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
+                  (ra (fx- addend delta)))
+             (xa-obj-elf-chk-pic-addend ra sname)
+             (xa-obj-elf-push-rela off sidx 2 ra acc))
+           (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
+                  (ra (fx- (+ (cdr lr) addend) delta)))
+             (xa-obj-elf-chk-pic-addend ra sname)
+             (xa-obj-elf-push-rela off (car lr) 2 ra acc))))
+        (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind))))))))
+
+;; Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator.
+(def xa-obj-elf-emit-a64-treloc (r text-sz local-m ext-idx-m acc)
+  (let* ((off (xa-obj-tr-off r))
+         (kind (xa-obj-tr-kind r))
+         (skind (xa-obj-tr-skind r))
+         (sname (xa-obj-tr-sname r))
+         (addend (xa-obj-tr-addend r)))
+    (cond
+      ((or (< off 0) (> (+ off 4) text-sz) (not (fx= (fxand off 3) 0)))
+       (error (cat "xa-obj-elf-emit: AArch64 text reloc offset invalid/unaligned: " (str off))))
+      ((or (eq kind 'a64-call26) (equal kind "a64-call26")
+           (eq kind 'a64-jump26) (equal kind "a64-jump26"))
+       (let* ((rtype (if (or (eq kind 'a64-call26) (equal kind "a64-call26")) 283 282))
+              (sidx (if (or (eq skind 'ext) (equal skind "ext"))
+                      (xa-obj-elf-resolve-ext sname ext-idx-m)
+                      (car (xa-obj-elf-resolve-local skind sname local-m))))
+              (ra (if (or (eq skind 'ext) (equal skind "ext"))
+                    addend
+                    (+ (cdr (xa-obj-elf-resolve-local skind sname local-m)) addend))))
+         (xa-obj-elf-chk-pic-addend ra sname)
+         (xa-obj-elf-push-rela off sidx rtype ra acc)))
+      ((or (eq kind 'a64-adrp) (equal kind "a64-adrp")
+           (eq kind 'a64-add-lo12) (equal kind "a64-add-lo12")
+           (eq kind 'a64-ldst64-lo12) (equal kind "a64-ldst64-lo12")
+           (eq kind 'a64-ldst32-lo12) (equal kind "a64-ldst32-lo12")
+           (eq kind 'a64-ldst16-lo12) (equal kind "a64-ldst16-lo12")
+           (eq kind 'a64-ldst8-lo12) (equal kind "a64-ldst8-lo12"))
+       (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
+              (sidx (car lr))
+              (ra (+ (cdr lr) addend))
+              (rtype (cond
+                       ((or (eq kind 'a64-adrp) (equal kind "a64-adrp")) 275)
+                       ((or (eq kind 'a64-add-lo12) (equal kind "a64-add-lo12")) 277)
+                       ((or (eq kind 'a64-ldst64-lo12) (equal kind "a64-ldst64-lo12"))
+                        (if (not (fx= (fxand ra 7) 0))
+                          (error (cat "xa-obj-elf-emit: misaligned 8B target for a64-ldst64-lo12: " sname))
+                          286))
+                       ((or (eq kind 'a64-ldst32-lo12) (equal kind "a64-ldst32-lo12"))
+                        (if (not (fx= (fxand ra 3) 0))
+                          (error (cat "xa-obj-elf-emit: misaligned 4B target for a64-ldst32-lo12: " sname))
+                          285))
+                       ((or (eq kind 'a64-ldst16-lo12) (equal kind "a64-ldst16-lo12"))
+                        (if (not (fx= (fxand ra 1) 0))
+                          (error (cat "xa-obj-elf-emit: misaligned 2B target for a64-ldst16-lo12: " sname))
+                          284))
+                       (t 278))))
+         (xa-obj-elf-chk-pic-addend ra sname)
+         (xa-obj-elf-push-rela off sidx rtype ra acc)))
+      (t (error (cat "xa-obj-elf-emit: unsupported AArch64 text reloc kind: " (str kind)))))))
+
+;; Encode all .text relocations into reversed .rela.text byte list.
+(def xa-obj-elf-emit-trelocs (trelocs is-x64 text-sz local-m ext-idx-m acc)
+  (if (null trelocs)
+    acc
+    (let ((nacc (if is-x64
+                  (xa-obj-elf-emit-x64-treloc (car trelocs) text-sz local-m ext-idx-m acc)
+                  (xa-obj-elf-emit-a64-treloc (car trelocs) text-sz local-m ext-idx-m acc))))
+      (xa-obj-elf-emit-trelocs (cdr trelocs) is-x64 text-sz local-m ext-idx-m nacc))))
+
+;; Encode all .data 64-bit pointer relocations into reversed .rela.data byte list.
+(def xa-obj-elf-emit-drelocs (drelocs rtype data-sz local-m ext-idx-m acc)
+  (if (null drelocs)
+    acc
+    (let* ((r (car drelocs))
+           (off (xa-obj-dr-off r))
+           (skind (xa-obj-dr-skind r))
+           (sname (xa-obj-dr-sname r))
+           (addend (xa-obj-dr-addend r)))
+      (if (or (< off 0) (> (+ off 8) data-sz))
+        (error (cat "xa-obj-elf-emit: data reloc offset out of bounds: " (str off)))
+        (let ((nacc (if (or (eq skind 'ext) (equal skind "ext"))
+                      (xa-obj-elf-push-rela off (xa-obj-elf-resolve-ext sname ext-idx-m) rtype addend acc)
+                      (let ((lr (xa-obj-elf-resolve-local skind sname local-m)))
+                        (xa-obj-elf-push-rela off (car lr) rtype (+ (cdr lr) addend) acc)))))
+          (xa-obj-elf-emit-drelocs (cdr drelocs) rtype data-sz local-m ext-idx-m nacc))))))
+
+;; Encode the 64-byte Elf64_Ehdr for ET_REL onto reversed byte accumulator.
+(def xa-obj-elf-push-ehdr (e-machine shoff shnum shstrndx acc)
+  (->> acc
+    (cons 127) (cons 69) (cons 76) (cons 70) ;; \x7fELF
+    (cons 2) (cons 1) (cons 1) (cons 0)      ;; ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ELFOSABI_NONE
+    (xa-obj-elf-push-zeros 8)
+    (xa-obj-elf-push-u16 1)                  ;; e_type = ET_REL
+    (xa-obj-elf-push-u16 e-machine)
+    (xa-obj-elf-push-u32 1)                  ;; e_version = EV_CURRENT
+    (xa-obj-elf-push-u64 0)                  ;; e_entry = 0
+    (xa-obj-elf-push-u64 0)                  ;; e_phoff = 0
+    (xa-obj-elf-push-u64 shoff)              ;; e_shoff
+    (xa-obj-elf-push-u32 0)                  ;; e_flags = 0
+    (xa-obj-elf-push-u16 64)                 ;; e_ehsize
+    (xa-obj-elf-push-u16 0)                  ;; e_phentsize
+    (xa-obj-elf-push-u16 0)                  ;; e_phnum
+    (xa-obj-elf-push-u16 64)                 ;; e_shentsize
+    (xa-obj-elf-push-u16 shnum)              ;; e_shnum = 10
+    (xa-obj-elf-push-u16 shstrndx)))         ;; e_shstrndx = 8
+
+;; Encode one 64-byte Elf64_Shdr entry onto reversed byte accumulator.
+(def xa-obj-elf-push-shdr (sh-name sh-type sh-flags sh-addr sh-off sh-size sh-link sh-info sh-align sh-entsz acc)
+  (->> acc
+    (xa-obj-elf-push-u32 sh-name)
+    (xa-obj-elf-push-u32 sh-type)
+    (xa-obj-elf-push-u64 sh-flags)
+    (xa-obj-elf-push-u64 sh-addr)
+    (xa-obj-elf-push-u64 sh-off)
+    (xa-obj-elf-push-u64 sh-size)
+    (xa-obj-elf-push-u32 sh-link)
+    (xa-obj-elf-push-u32 sh-info)
+    (xa-obj-elf-push-u64 sh-align)
+    (xa-obj-elf-push-u64 sh-entsz)))
+
+;; Filter out local-defs whose names are already exported in global-defs so .symtab has no duplicate LOCAL+GLOBAL entries.
+(def xa-obj-elf-filter-locals (defs gseen acc)
+  (if (null defs)
+    (reverse acc)
+    (let ((d (car defs)))
+      (xa-obj-elf-filter-locals (cdr defs) gseen
+        (if (has gseen (xa-obj-sym-name d)) acc (cons d acc))))))
+
+;; Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64).
+(def xa-obj-elf-emit (bundle)
+  (let* ((arch (xa-obj-b-arch bundle))
+         (is-x64 (equal arch "x86-64"))
+         (is-a64 (equal arch "aarch64"))
+         (e-machine (cond (is-x64 62) (is-a64 183) (t (error (cat "xa-obj-elf-emit: unsupported arch " (str arch))))))
+         (text-p (xa-obj-b-text bundle))
+         (data-p (xa-obj-b-data bundle))
+         (text-sz (xa-obj-elf-payload-len text-p))
+         (data-sz (xa-obj-elf-payload-len data-p))
+         (bss-sz (xa-obj-b-bss bundle))
+         (_ (if (or (< bss-sz 0) (> text-sz 2147483647) (> data-sz 2147483647) (> bss-sz 2147483647))
+              (error "xa-obj-elf-emit: section size exceeds small-PIC 2 GiB limit")
+              t))
+         (local-defs (xa-obj-b-locals bundle))
+         (global-defs (xa-obj-b-globals bundle))
+         (ext-syms (xa-obj-elf-sort-unique-strs (xa-obj-b-exts bundle) nil))
+         (local-m (xa-obj-elf-index-locals local-defs text-sz data-sz bss-sz (map)))
+         (gseen (xa-obj-elf-check-globals global-defs text-sz data-sz bss-sz (map)))
+         (_ (xa-obj-elf-check-exts ext-syms gseen))
+         (emit-locals (xa-obj-elf-filter-locals local-defs gseen nil))
+         ;; Build .symtab and .strtab:
+         ;; [0] STN_UNDEF, [1] .text, [2] .data, [3] .bss, [4..] locals, [first-global..] globals & undefs
+         (str-st0 (cons (map) (cons 1 (list 0))))
+         (sym0 (->> nil
+                 (xa-obj-elf-push-sym 0 0 0 0 0 0)  ;; [0] STN_UNDEF
+                 (xa-obj-elf-push-sym 0 3 0 1 0 0)  ;; [1] .text STT_SECTION
+                 (xa-obj-elf-push-sym 0 3 0 2 0 0)  ;; [2] .data STT_SECTION
+                 (xa-obj-elf-push-sym 0 3 0 3 0 0))) ;; [3] .bss STT_SECTION
+         (loc-r (xa-obj-elf-emit-def-syms emit-locals 0 sym0 str-st0))
+         (first-global (fx+ 4 (xa-list-len emit-locals)))
+         (glob-r (xa-obj-elf-emit-def-syms global-defs 1 (car loc-r) (cdr loc-r)))
+         (ext-start (fx+ first-global (xa-list-len global-defs)))
+         (ext-r (xa-obj-elf-emit-ext-syms ext-syms ext-start (map) (car glob-r) (cdr glob-r)))
+         (ext-idx-m (nth 0 ext-r))
+         (sym-bytes (reverse (nth 1 ext-r)))
+         (str-st-final (nth 2 ext-r))
+         (str-sz (car (cdr str-st-final)))
+         (str-bytes (reverse (cdr (cdr str-st-final))))
+         (sym-sz (xa-list-len sym-bytes))
+         ;; Build .rela.text and .rela.data
+         (rt-bytes (reverse (xa-obj-elf-emit-trelocs (xa-obj-b-trelocs bundle) is-x64 text-sz local-m ext-idx-m nil)))
+         (rd-bytes (reverse (xa-obj-elf-emit-drelocs (xa-obj-b-drelocs bundle) (if is-x64 1 257) data-sz local-m ext-idx-m nil)))
+         (rt-sz (xa-list-len rt-bytes))
+         (rd-sz (xa-list-len rd-bytes))
+         ;; Build .shstrtab with fixed section names:
+         ;; 0:"", 1:".text", 7:".data", 13:".bss", 18:".rela.text", 29:".rela.data",
+         ;; 40:".symtab", 48:".strtab", 56:".shstrtab", 66:".note.GNU-stack" (len 82)
+         (shstr-rev (->> (list 0)
+                      (xa-obj-elf-push-cstr ".text")
+                      (xa-obj-elf-push-cstr ".data")
+                      (xa-obj-elf-push-cstr ".bss")
+                      (xa-obj-elf-push-cstr ".rela.text")
+                      (xa-obj-elf-push-cstr ".rela.data")
+                      (xa-obj-elf-push-cstr ".symtab")
+                      (xa-obj-elf-push-cstr ".strtab")
+                      (xa-obj-elf-push-cstr ".shstrtab")
+                      (xa-obj-elf-push-cstr ".note.GNU-stack")))
+         (shstr-bytes (reverse shstr-rev))
+         (shstr-sz (xa-list-len shstr-bytes))
+         ;; Compute exact file offsets
+         (text-off 64)
+         (data-off (xa-obj-elf-align (fx+ text-off text-sz) 16))
+         (pad-text (fx- data-off (fx+ text-off text-sz)))
+         (after-data (fx+ data-off data-sz))
+         (bss-off (xa-obj-elf-align after-data 16))
+         (rt-off (xa-obj-elf-align after-data 8))
+         (pad-rt (fx- rt-off after-data))
+         (rd-off (fx+ rt-off rt-sz))
+         (sym-off (fx+ rd-off rd-sz))
+         (str-off (fx+ sym-off sym-sz))
+         (shstr-off (fx+ str-off str-sz))
+         (gnustack-off (fx+ shstr-off shstr-sz))
+         (shdr-off (xa-obj-elf-align gnustack-off 8))
+         (pad-shdr (fx- shdr-off gnustack-off))
+         ;; Assemble final byte stream
+         (out-rev (->> nil
+                    (xa-obj-elf-push-ehdr e-machine shdr-off 10 8)
+                    (xa-obj-elf-push-payload text-p)
+                    (xa-obj-elf-push-zeros pad-text)
+                    (xa-obj-elf-push-payload data-p)
+                    (xa-obj-elf-push-zeros pad-rt)
+                    (xa-obj-elf-push-bytes-list rt-bytes)
+                    (xa-obj-elf-push-bytes-list rd-bytes)
+                    (xa-obj-elf-push-bytes-list sym-bytes)
+                    (xa-obj-elf-push-bytes-list str-bytes)
+                    (xa-obj-elf-push-bytes-list shstr-bytes)
+                    (xa-obj-elf-push-zeros pad-shdr)
+                    ;; [0] SHT_NULL
+                    (xa-obj-elf-push-shdr 0 0 0 0 0 0 0 0 0 0)
+                    ;; [1] .text
+                    (xa-obj-elf-push-shdr 1 1 6 0 text-off text-sz 0 0 16 0)
+                    ;; [2] .data
+                    (xa-obj-elf-push-shdr 7 1 3 0 data-off data-sz 0 0 16 0)
+                    ;; [3] .bss (SHT_NOBITS = 8)
+                    (xa-obj-elf-push-shdr 13 8 3 0 bss-off bss-sz 0 0 16 0)
+                    ;; [4] .rela.text (SHT_RELA = 4, SHF_INFO_LINK = 64, link = 6 (.symtab), info = 1 (.text))
+                    (xa-obj-elf-push-shdr 18 4 64 0 rt-off rt-sz 6 1 8 24)
+                    ;; [5] .rela.data (SHT_RELA = 4, SHF_INFO_LINK = 64, link = 6 (.symtab), info = 2 (.data))
+                    (xa-obj-elf-push-shdr 29 4 64 0 rd-off rd-sz 6 2 8 24)
+                    ;; [6] .symtab (SHT_SYMTAB = 2, link = 7 (.strtab), info = first_global)
+                    (xa-obj-elf-push-shdr 40 2 0 0 sym-off sym-sz 7 first-global 8 24)
+                    ;; [7] .strtab (SHT_STRTAB = 3)
+                    (xa-obj-elf-push-shdr 48 3 0 0 str-off str-sz 0 0 1 0)
+                    ;; [8] .shstrtab (SHT_STRTAB = 3)
+                    (xa-obj-elf-push-shdr 56 3 0 0 shstr-off shstr-sz 0 0 1 0)
+                    ;; [9] .note.GNU-stack (SHT_PROGBITS = 1, flags = 0, size = 0)
+                    (xa-obj-elf-push-shdr 66 1 0 0 gnustack-off 0 0 0 1 0))))
+    (reverse out-rev)))
+
+;; Convert a list of byte integers (0..255) into a list of 1-byte strings for bytes-concat.
+(def xa-obj-bytes-to-strs (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-obj-bytes-to-strs (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; Write a raw object byte list (or binary string) directly to disk at path.
+(def xa-obj-write-file (path byte-list) !fs-rw
+  (let ((bin (if (stringp byte-list)
+               byte-list
+               (bytes-concat (xa-obj-bytes-to-strs byte-list nil)))))
+    (write-file path bin)))

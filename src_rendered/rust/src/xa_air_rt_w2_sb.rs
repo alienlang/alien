@@ -4195,6 +4195,16 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                             sym("if"),
                             vec![
                                 sym("and"),
+                                vec![sym("=="), sym("c0"), 102],
+                                vec![sym("=="), sym("c1"), 102],
+                                vec![sym("=="), sym("c2"), 105]
+                            ],
+                            vec![sym("ret"), 0]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
                                 vec![sym("=="), sym("c0"), 116],
                                 vec![sym("=="), sym("c1"), 114],
                                 vec![sym("=="), sym("c2"), 121]

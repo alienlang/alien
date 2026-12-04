@@ -3002,7 +3002,31 @@ xaire_tc_slot_info(Name) ->
                                                                                                                                                                             true -> [65536, nil];
                                                                                                                                                                             false -> case (Name =:= "efw") of
                                                                                                                                                                                 true -> [66560, nil];
-                                                                                                                                                                                false -> nil
+                                                                                                                                                                                false -> case (Name =:= "ffi-saved-hp") of
+                                                                                                                                                                                    true -> [70016, nil];
+                                                                                                                                                                                    false -> case (Name =:= "ffi-saved-hl") of
+                                                                                                                                                                                        true -> [70024, nil];
+                                                                                                                                                                                        false -> case (Name =:= "ffi-host-gs") of
+                                                                                                                                                                                            true -> [70032, nil];
+                                                                                                                                                                                            false -> case (Name =:= "ffi-depth") of
+                                                                                                                                                                                                true -> [70040, nil];
+                                                                                                                                                                                                false -> case (Name =:= "ffi-last-err") of
+                                                                                                                                                                                                    true -> [70048, nil];
+                                                                                                                                                                                                    false -> case (Name =:= "ffi-saved-fp") of
+                                                                                                                                                                                                        true -> [70056, nil];
+                                                                                                                                                                                                        false -> case (Name =:= "ffi-cleanup-top") of
+                                                                                                                                                                                                            true -> [70064, nil];
+                                                                                                                                                                                                            false -> case (Name =:= "ffi-tramp-prev") of
+                                                                                                                                                                                                                true -> [70072, nil];
+                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                        end
+                                                                                                                                                                                                    end
+                                                                                                                                                                                                end
+                                                                                                                                                                                            end
+                                                                                                                                                                                        end
+                                                                                                                                                                                    end
+                                                                                                                                                                                end
                                                                                                                                                                             end
                                                                                                                                                                         end
                                                                                                                                                                     end
@@ -3506,7 +3530,7 @@ xaire_tc_init() ->
     Tc_5 = al_put(Tc_4, 200, 0),
     Tc_6 = al_put(Tc_5, 208, 0),
     Tc_7 = al_put(Tc_6, 216, 0),
-    Tc_8 = al_put(Tc_7, 496, 511),
+    Tc_8 = al_put(Tc_7, 496, 1023),
     Tc_9 = al_put(Tc_8, 65496, 0),
     Tc_10 = al_put(Tc_9, -1, 268500992),
     Tc_11 = al_put(Tc_10, -2, 536870912),
@@ -4372,6 +4396,8 @@ xaire_op_takes_sym0_p(Op) ->
     ((Op =:= "call") orelse
         (Op =:= "call.u") orelse
         (Op =:= "call.rt") orelse
+        (Op =:= "call.ext") orelse
+        (Op =:= "call.ext.raw") orelse
         (Op =:= "tailcall") orelse
         (Op =:= "tailcall.u") orelse
         (Op =:= "tailcall.rt") orelse
@@ -13741,6 +13767,15 @@ xaire_exec_inst(Inst, St) ->
                     false -> xaire_exec_clo_call(al_car(Vals_26), al_cdr(Vals_26), Dsts, nil, St)
                 end
         end;
+        AlCase_8 when AlCase_8 =:= 'call.ext'; AlCase_8 =:= 'call.ext.raw' -> case ((xaire_list_len(Args) < 2) orelse
+            (not (al_car(al_nth(0, Args)) =:= 'imm-sym')) orelse
+            (not (al_car(al_nth(1, Args)) =:= 'imm-i')) orelse
+            (al_nth(1, al_nth(1, Args)) < 0)) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects (sym C_NAME) (i nfixed) metadata operands")]};
+            false ->
+                Cname_2 = al_nth(1, al_nth(0, Args)),
+                {values, nil, [trap, "cap", (Op ++ " not supported in alien-air-eval interpreter: " ++ Cname_2)]}
+        end;
         'call.rt' -> case ((xaire_list_len(Args) < 1) orelse al_null(al_nth(1, al_nth(0, Args)))) of
             true -> {values, nil, [trap, "arity", "call.rt expects runtime fn"]};
             false ->
@@ -13799,10 +13834,10 @@ xaire_exec_inst(Inst, St) ->
                 A0 = al_nth(0, Args),
                 case ((al_car(A0) =:= 'imm-sym') orelse (al_car(A0) =:= 'imm-str')) of
                     true ->
-                        Cname_2 = al_nth(1, A0),
-                        Callee_1 = maps:get(Cname_2, Fmap, nil),
+                        Cname_3 = al_nth(1, A0),
+                        Callee_1 = maps:get(Cname_3, Fmap, nil),
                         case (Callee_1 =:= nil orelse Callee_1 =:= []) of
-                            true -> {values, nil, [trap, "user", ("h.mv.call unknown fn: " ++ Cname_2)]};
+                            true -> {values, nil, [trap, "user", ("h.mv.call unknown fn: " ++ Cname_3)]};
                             false ->
                                 {values, Ok_32, Vals_28} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
                                 case (Ok_32 =:= nil orelse Ok_32 =:= []) of
@@ -13818,7 +13853,7 @@ xaire_exec_inst(Inst, St) ->
                         end
                 end
         end;
-        AlCase_8 when AlCase_8 =:= 'l.add'; AlCase_8 =:= 'l.sub'; AlCase_8 =:= 'l.mul'; AlCase_8 =:= 'l.and'; AlCase_8 =:= 'l.or'; AlCase_8 =:= 'l.xor'; AlCase_8 =:= 'l.shl'; AlCase_8 =:= 'l.shr'; AlCase_8 =:= 'l.sar'; AlCase_8 =:= 'l.sdiv'; AlCase_8 =:= 'l.udiv'; AlCase_8 =:= 'l.srem'; AlCase_8 =:= 'l.urem'; AlCase_8 =:= 'l.mulh'; AlCase_8 =:= 'l.umulh'; AlCase_8 =:= 'l.rotr32' -> case (xaire_list_len(Args) < 2) of
+        AlCase_9 when AlCase_9 =:= 'l.add'; AlCase_9 =:= 'l.sub'; AlCase_9 =:= 'l.mul'; AlCase_9 =:= 'l.and'; AlCase_9 =:= 'l.or'; AlCase_9 =:= 'l.xor'; AlCase_9 =:= 'l.shl'; AlCase_9 =:= 'l.shr'; AlCase_9 =:= 'l.sar'; AlCase_9 =:= 'l.sdiv'; AlCase_9 =:= 'l.udiv'; AlCase_9 =:= 'l.srem'; AlCase_9 =:= 'l.urem'; AlCase_9 =:= 'l.mulh'; AlCase_9 =:= 'l.umulh'; AlCase_9 =:= 'l.rotr32' -> case (xaire_list_len(Args) < 2) of
             true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
             false ->
                 W = case (is_list(Dsts) andalso Dsts =/= []) of
@@ -13851,7 +13886,7 @@ xaire_exec_inst(Inst, St) ->
                         end
                 end
         end;
-        AlCase_9 when AlCase_9 =:= 'l.add.ovf'; AlCase_9 =:= 'l.sub.ovf'; AlCase_9 =:= 'l.mul.ovf'; AlCase_9 =:= 'l.add.c'; AlCase_9 =:= 'l.sub.c' -> case (xaire_list_len(Args) < 2) of
+        AlCase_10 when AlCase_10 =:= 'l.add.ovf'; AlCase_10 =:= 'l.sub.ovf'; AlCase_10 =:= 'l.mul.ovf'; AlCase_10 =:= 'l.add.c'; AlCase_10 =:= 'l.sub.c' -> case (xaire_list_len(Args) < 2) of
             true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
             false ->
                 {values, Ok_35, Vals_31} = xaire_eval_ops(Args, Env, Mdata, Vt),
@@ -13880,7 +13915,7 @@ xaire_exec_inst(Inst, St) ->
                         end
                 end
         end;
-        AlCase_10 when AlCase_10 =:= 'l.not'; AlCase_10 =:= 'l.neg'; AlCase_10 =:= 'l.popcnt'; AlCase_10 =:= 'l.clz'; AlCase_10 =:= 'l.ctz'; AlCase_10 =:= 'l.bswap' -> case (xaire_list_len(Args) < 1) of
+        AlCase_11 when AlCase_11 =:= 'l.not'; AlCase_11 =:= 'l.neg'; AlCase_11 =:= 'l.popcnt'; AlCase_11 =:= 'l.clz'; AlCase_11 =:= 'l.ctz'; AlCase_11 =:= 'l.bswap' -> case (xaire_list_len(Args) < 1) of
             true -> {values, nil, [trap, "arity", (Op ++ " expects 1 arg")]};
             false ->
                 W_1 = case (is_list(Dsts) andalso Dsts =/= []) of
@@ -13926,7 +13961,7 @@ xaire_exec_inst(Inst, St) ->
                         end
                 end
         end;
-        AlCase_11 when AlCase_11 =:= 'l.eq'; AlCase_11 =:= 'l.ne'; AlCase_11 =:= 'l.lt'; AlCase_11 =:= 'l.le'; AlCase_11 =:= 'l.gt'; AlCase_11 =:= 'l.ge'; AlCase_11 =:= 'l.ult'; AlCase_11 =:= 'l.ule'; AlCase_11 =:= 'l.ugt'; AlCase_11 =:= 'l.uge' -> case (xaire_list_len(Args) < 2) of
+        AlCase_12 when AlCase_12 =:= 'l.eq'; AlCase_12 =:= 'l.ne'; AlCase_12 =:= 'l.lt'; AlCase_12 =:= 'l.le'; AlCase_12 =:= 'l.gt'; AlCase_12 =:= 'l.ge'; AlCase_12 =:= 'l.ult'; AlCase_12 =:= 'l.ule'; AlCase_12 =:= 'l.ugt'; AlCase_12 =:= 'l.uge' -> case (xaire_list_len(Args) < 2) of
             true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
             false ->
                 {values, Ok_37, Vals_33} = xaire_eval_ops(Args, Env, Mdata, Vt),
@@ -13969,7 +14004,7 @@ xaire_exec_inst(Inst, St) ->
                         end
                 end
         end;
-        AlCase_12 when AlCase_12 =:= 'l.zext'; AlCase_12 =:= 'l.sext'; AlCase_12 =:= 'l.trunc' -> Dty = case (is_list(Dsts) andalso Dsts =/= []) of
+        AlCase_13 when AlCase_13 =:= 'l.zext'; AlCase_13 =:= 'l.sext'; AlCase_13 =:= 'l.trunc' -> Dty = case (is_list(Dsts) andalso Dsts =/= []) of
             true -> al_nth(1, al_car(Dsts));
             false -> "i64"
         end,
@@ -14175,7 +14210,7 @@ xaire_exec_inst(Inst, St) ->
                         end
                 end
         end;
-        AlCase_13 when AlCase_13 =:= 'l.fadd'; AlCase_13 =:= 'l.fsub'; AlCase_13 =:= 'l.fmul'; AlCase_13 =:= 'l.fdiv'; AlCase_13 =:= 'l.fsqrt'; AlCase_13 =:= 'l.fma'; AlCase_13 =:= 'l.cvt.i64.f64'; AlCase_13 =:= 'l.cvt.f64.i64'; AlCase_13 =:= 'l.cvt.f32.f64'; AlCase_13 =:= 'l.cvt.f64.f32' -> D0ty = case (is_list(Dsts) andalso Dsts =/= []) of
+        AlCase_14 when AlCase_14 =:= 'l.fadd'; AlCase_14 =:= 'l.fsub'; AlCase_14 =:= 'l.fmul'; AlCase_14 =:= 'l.fdiv'; AlCase_14 =:= 'l.fsqrt'; AlCase_14 =:= 'l.fma'; AlCase_14 =:= 'l.cvt.i64.f64'; AlCase_14 =:= 'l.cvt.f64.i64'; AlCase_14 =:= 'l.cvt.f32.f64'; AlCase_14 =:= 'l.cvt.f64.f32' -> D0ty = case (is_list(Dsts) andalso Dsts =/= []) of
             true -> al_nth(1, al_car(Dsts));
             false -> "f64"
         end,
@@ -14519,14 +14554,14 @@ xaire_exec_inst(Inst, St) ->
                         end
                 end
         end;
-        AlCase_14 when AlCase_14 =:= 'l.fence'; AlCase_14 =:= 'l.spin-hint' -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Env)};
+        AlCase_15 when AlCase_15 =:= 'l.fence'; AlCase_15 =:= 'l.spin-hint' -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Env)};
         'l.sys' -> Sname_1 = case ((is_list(Args) andalso Args =/= []) andalso is_list(al_nth(1, al_nth(0, Args)))) of
             true -> al_nth(1, al_nth(0, Args));
             false -> ""
         end,
         {values, nil, [trap, "cap", ("l.sys syscall not permitted in interpreter: " ++ Sname_1)]};
-        AlCase_15 when AlCase_15 =:= 'l.alloc'; AlCase_15 =:= 'l.alloc.fill'; AlCase_15 =:= 'l.tag'; AlCase_15 =:= 'l.addr'; AlCase_15 =:= 'l.load'; AlCase_15 =:= 'l.load.imm'; AlCase_15 =:= 'l.load.vol'; AlCase_15 =:= 'l.store'; AlCase_15 =:= 'l.loadx'; AlCase_15 =:= 'l.storex'; AlCase_15 =:= 'l.store.wb'; AlCase_15 =:= 'l.memcpy'; AlCase_15 =:= 'l.memset'; AlCase_15 =:= 'l.tc.load'; AlCase_15 =:= 'l.tc.store'; AlCase_15 =:= 'l.load.acq'; AlCase_15 =:= 'l.load.sc'; AlCase_15 =:= 'l.store.rel'; AlCase_15 =:= 'l.store.sc'; AlCase_15 =:= 'l.cas'; AlCase_15 =:= 'l.xchg'; AlCase_15 =:= 'l.xadd' -> xaire_eval_l_mem(Inst, St);
-        AlCase_16 when AlCase_16 =:= 'v.load'; AlCase_16 =:= 'v.store'; AlCase_16 =:= 'v.add'; AlCase_16 =:= 'v.mul'; AlCase_16 =:= 'v.fma'; AlCase_16 =:= 'v.broadcast'; AlCase_16 =:= 'v.cmpeq'; AlCase_16 =:= 'v.movemask'; AlCase_16 =:= 'v.reduce'; AlCase_16 =:= 'v.or'; AlCase_16 =:= 'v.widen'; AlCase_16 =:= 'v.extract'; AlCase_16 =:= 'v.zeroupper' -> xaire_eval_simd(Inst, St);
+        AlCase_16 when AlCase_16 =:= 'l.alloc'; AlCase_16 =:= 'l.alloc.fill'; AlCase_16 =:= 'l.tag'; AlCase_16 =:= 'l.addr'; AlCase_16 =:= 'l.load'; AlCase_16 =:= 'l.load.imm'; AlCase_16 =:= 'l.load.vol'; AlCase_16 =:= 'l.store'; AlCase_16 =:= 'l.loadx'; AlCase_16 =:= 'l.storex'; AlCase_16 =:= 'l.store.wb'; AlCase_16 =:= 'l.memcpy'; AlCase_16 =:= 'l.memset'; AlCase_16 =:= 'l.tc.load'; AlCase_16 =:= 'l.tc.store'; AlCase_16 =:= 'l.load.acq'; AlCase_16 =:= 'l.load.sc'; AlCase_16 =:= 'l.store.rel'; AlCase_16 =:= 'l.store.sc'; AlCase_16 =:= 'l.cas'; AlCase_16 =:= 'l.xchg'; AlCase_16 =:= 'l.xadd' -> xaire_eval_l_mem(Inst, St);
+        AlCase_17 when AlCase_17 =:= 'v.load'; AlCase_17 =:= 'v.store'; AlCase_17 =:= 'v.add'; AlCase_17 =:= 'v.mul'; AlCase_17 =:= 'v.fma'; AlCase_17 =:= 'v.broadcast'; AlCase_17 =:= 'v.cmpeq'; AlCase_17 =:= 'v.movemask'; AlCase_17 =:= 'v.reduce'; AlCase_17 =:= 'v.or'; AlCase_17 =:= 'v.widen'; AlCase_17 =:= 'v.extract'; AlCase_17 =:= 'v.zeroupper' -> xaire_eval_simd(Inst, St);
         _ -> {values, nil, [trap, "user", ("unsupported instruction: " ++ Op)]}
     end.
 

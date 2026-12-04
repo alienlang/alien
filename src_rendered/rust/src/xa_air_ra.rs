@@ -1890,19 +1890,25 @@ pub fn xa_air_ra_bridge_inst(ins: Val, vmap: Val, vrep_m: Val, target: Val) -> V
     let def_vids = xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(ins), vmap, None);
     let attrs = xa_air_inst_attrs(ins);
     let call_p = xa_air_v_any_call_op_p(opstr);
+    let ext_call_p = (opstr == "call.ext");
+    let ext_raw_p = (opstr == "call.ext.raw");
     let clo_call_p = ((opstr == "call.clo") || (opstr == "h.mv.call"));
     let ng_attr = xa_air_v_get_attr(attrs, "nogc");
     let aeres = xa_air_v_attr_eff_mask(attrs, 0, None);
-    let nogc_call_p = (
-        (opstr == "call.rt") &&
+    let nogc_call_p = if al_truthy(ext_raw_p) {
+        ext_raw_p
+    } else {
         (
-            (!ng_attr.is_none()) &&
+            (opstr == "call.rt") &&
             (
-                (!tail(ng_attr).is_none()) &&
-                (((tail(aeres) & 28) == 0) && (xa_air_v_has_attr_p(attrs, "safepoint")).is_none())
+                (!ng_attr.is_none()) &&
+                (
+                    (!tail(ng_attr).is_none()) &&
+                    (((tail(aeres) & 28) == 0) && (xa_air_v_has_attr_p(attrs, "safepoint")).is_none())
+                )
             )
         )
-    );
+    };
     let arena_enter_p = (opstr == "h.arena.enter");
     let arena_exit_p = (opstr == "h.arena.exit");
     let catch_enter_p = (opstr == "h.catch.enter");
@@ -1938,10 +1944,10 @@ pub fn xa_air_ra_bridge_inst(ins: Val, vmap: Val, vrep_m: Val, target: Val) -> V
         )
     );
     let sys_p = (opstr == "l.sys");
-    let clobbers = (if (al_truthy(call_p) ||
+    let clobbers = (if al_truthy(ext_call_p) { append(xa_air_ra_tgt_all_caller(target), xa_air_ra_tgt_root(target)) } else { (if (al_truthy(call_p) ||
         al_truthy(arena_exit_p) ||
         al_truthy(safepoint_p) ||
-        al_truthy(arena_enter_p)) { xa_air_ra_tgt_all_caller(target) } else { (if (al_truthy(x64_p) && al_truthy(sys_p)) { vec!["rax", "rcx", "r11"] } else { (if al_truthy(sys_p) { xa_air_ra_tgt_scratch(target) } else { (if (al_truthy(x64_p) && (al_truthy(sdiv_p) || al_truthy(mul_clob_p))) { vec!["rax", "rdx"] } else { None }) }) }) });
+        al_truthy(arena_enter_p)) { xa_air_ra_tgt_all_caller(target) } else { (if (al_truthy(x64_p) && al_truthy(sys_p)) { vec!["rax", "rcx", "r11"] } else { (if al_truthy(sys_p) { xa_air_ra_tgt_scratch(target) } else { (if (al_truthy(x64_p) && (al_truthy(sdiv_p) || al_truthy(mul_clob_p))) { vec!["rax", "rdx"] } else { None }) }) }) }) });
     let uses = xa_air_ra_bridge_build_uses_raw(raw_args, 0, vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, 0, 0, None);
     let tied0_ok = if al_truthy(x64_p) {
         if al_truthy(xa_air_ra_bridge_is_x64_2addr_p(opstr)) {

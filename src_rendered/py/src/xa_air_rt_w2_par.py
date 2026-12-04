@@ -307,9 +307,34 @@ def xa_air_rt_w2p_lock_codec_routines():
                                                 [sym("ret"), 0]
                                             ]
                                         ],
-                                        [sym("set!"), sym("p"), sym("m")],
-                                        [sym("set!"), sym("pend"), [sym("+"), sym("m"), 8388608]],
-                                        [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                        [
+                                            sym("impl"),
+                                            [
+                                                sym("static"),
+                                                [sym("set!"), sym("p"), sym("m")],
+                                                [sym("set!"), sym("pend"), [sym("+"), sym("m"), 8388608]],
+                                                [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                            ],
+                                            [
+                                                sym("portable"),
+                                                [
+                                                    sym("let"),
+                                                    [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                                                    [
+                                                        sym("store"),
+                                                        sym("i64"),
+                                                        [sym("i64->ptr"), sym("m")],
+                                                        0,
+                                                        [sym("load"), sym("i64"), sym("hp_addr"), 0]
+                                                    ],
+                                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("m")], 8, 8388608],
+                                                    [sym("store"), sym("i64"), sym("hp_addr"), 0, sym("m")]
+                                                ],
+                                                [sym("set!"), sym("p"), [sym("+"), sym("m"), 16]],
+                                                [sym("set!"), sym("pend"), [sym("+"), sym("m"), 8388608]],
+                                                [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                            ]
+                                        ]
                                     ]
                                 ],
                                 [sym("store"), sym("i64"), sym("pp_addr"), 0, [sym("+"), sym("p"), 32768]],
@@ -434,14 +459,15 @@ def xa_air_rt_w2p_lock_codec_routines():
                             [
                                 sym("let*"),
                                 [
+                                    [sym("need"), sym("i64"), [sym("+"), sym("sz"), 16]],
                                     [
                                         sym("chunk"),
                                         sym("i64"),
                                         [
                                             sym("if"),
-                                            [sym("u<"), sym("sz"), 8388608],
+                                            [sym("u<"), sym("need"), 8388608],
                                             8388608,
-                                            [sym("and"), [sym("+"), sym("sz"), 4095], -4096]
+                                            [sym("and"), [sym("+"), sym("need"), 4095], -4096]
                                         ]
                                     ],
                                     [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("chunk"), 3, 34, -1, 0]]
@@ -462,9 +488,34 @@ def xa_air_rt_w2p_lock_codec_routines():
                                         [sym("ret"), 0]
                                     ]
                                 ],
-                                [sym("set!"), sym("p"), sym("m")],
-                                [sym("set!"), sym("pend"), [sym("+"), sym("m"), sym("chunk")]],
-                                [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                [
+                                    sym("impl"),
+                                    [
+                                        sym("static"),
+                                        [sym("set!"), sym("p"), sym("m")],
+                                        [sym("set!"), sym("pend"), [sym("+"), sym("m"), sym("chunk")]],
+                                        [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                    ],
+                                    [
+                                        sym("portable"),
+                                        [
+                                            sym("let"),
+                                            [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                                            [
+                                                sym("store"),
+                                                sym("i64"),
+                                                [sym("i64->ptr"), sym("m")],
+                                                0,
+                                                [sym("load"), sym("i64"), sym("hp_addr"), 0]
+                                            ],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("m")], 8, sym("chunk")],
+                                            [sym("store"), sym("i64"), sym("hp_addr"), 0, sym("m")]
+                                        ],
+                                        [sym("set!"), sym("p"), [sym("+"), sym("m"), 16]],
+                                        [sym("set!"), sym("pend"), [sym("+"), sym("m"), sym("chunk")]],
+                                        [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                    ]
+                                ]
                             ]
                         ],
                         [sym("store"), sym("i64"), sym("pp_addr"), 0, [sym("+"), sym("p"), sym("sz")]],
@@ -2524,7 +2575,7 @@ def xa_air_rt_w2p_lock_codec_routines():
             [[sym("tc"), sym("i64")], [sym("unmap_tab"), sym("i64")]],
             sym("->"),
             None,
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704]], 0, 0],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712]], 0, 0],
             [
@@ -2561,10 +2612,25 @@ def xa_air_rt_w2p_lock_codec_routines():
                                 sym("if"),
                                 [sym("=="), [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("m")], 8, -1], 1],
                                 [
-                                    sym("sys-void"),
-                                    sym("munmap"),
-                                    sym("m"),
-                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0]
+                                    sym("impl"),
+                                    [
+                                        sym("apple"),
+                                        [
+                                            sym("call-void"),
+                                            "rt_pal_munmap_raw",
+                                            sym("m"),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0]
+                                        ]
+                                    ],
+                                    [
+                                        sym("portable"),
+                                        [
+                                            sym("sys-void"),
+                                            sym("munmap"),
+                                            sym("m"),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0]
+                                        ]
+                                    ]
                                 ]
                             ]
                         ],
@@ -2584,7 +2650,11 @@ def xa_air_rt_w2p_lock_codec_routines():
                                 ]
                             ],
                             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648]], 0, 0],
-                            [sym("sys-void"), sym("munmap"), sym("tab"), sym("bytes")]
+                            [
+                                sym("impl"),
+                                [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("tab"), sym("bytes")]],
+                                [sym("portable"), [sym("sys-void"), sym("munmap"), sym("tab"), sym("bytes")]]
+                            ]
                         ]
                     ]
                 ]

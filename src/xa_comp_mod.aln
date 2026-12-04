@@ -122,11 +122,23 @@
       (xa-cli-strict-types-loop (cdr (vec-ref r 1)))
       nil)))
 
-;; Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5 and slot 7 (`pend`).
+;; Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), and slot 9 (`mt-opts`).
 (def xa-cflags-with-tc (cflags no-tc strict-tc)
-  (let ((pend (xa-nth-safe 7 cflags)))
+  (let ((pend (xa-nth-safe 7 cflags))
+        (mt (xa-nth-safe 9 cflags)))
     (cond
       ((and (null no-tc) (null strict-tc)) cflags)
+      ((not (null mt))
+       (list (xa-nth-safe 0 cflags)
+             (xa-nth-safe 1 cflags)
+             (xa-nth-safe 2 cflags)
+             (xa-nth-safe 3 cflags)
+             (xa-nth-safe 4 cflags)
+             (xa-nth-safe 5 cflags)
+             (not (null no-tc))
+             pend
+             (not (null strict-tc))
+             mt))
       ((null strict-tc)
        (if (null pend)
          (list (xa-nth-safe 0 cflags)
@@ -163,6 +175,61 @@
 (def xa-cmod-strict-types-p (mod)
   (let ((cf (xa-cmod-cflags mod)))
     (and (null (xa-nth-safe 6 cf)) (not (null (xa-nth-safe 8 cf))))))
+
+;; Construct a frozen multi-target/object-mode options record stored in `cflags` slot 9.
+(def xa-mt-opts-mk (tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver)
+  (list tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver))
+
+;; Return the optional multi-target options record from `mod` (`cflags` slot 9), or nil for stock static ELF64.
+(def xa-cmod-mt-opts (mod)
+  (xa-nth-safe 9 (xa-cmod-cflags mod)))
+
+;; Return the active target descriptor for `mod` (defaulting to x86-64-linux when unset).
+(def xa-cmod-target-desc (mod)
+  (let ((mo (xa-cmod-mt-opts mod)))
+    (if (and (pairp mo) (not (null (nth 0 mo))))
+      (nth 0 mo)
+      (xa-tgt-lookup "x86-64-linux"))))
+
+;; Return non-nil when `mod` is compiling to a relocatable object file (--out-obj).
+(def xa-cmod-out-obj-p (mod)
+  (let ((mo (xa-cmod-mt-opts mod)))
+    (and (pairp mo) (not (null (nth 1 mo))))))
+
+;; Return non-nil when `mod` is compiling in C-callable library mode (--lib).
+(def xa-cmod-lib-mode-p (mod)
+  (let ((mo (xa-cmod-mt-opts mod)))
+    (and (pairp mo) (not (null (nth 2 mo))))))
+
+;; Return the --lib-prefix identifier string for `mod` (default "").
+(def xa-cmod-lib-prefix (mod)
+  (let ((mo (xa-cmod-mt-opts mod)))
+    (if (and (pairp mo) (stringp (nth 3 mo))) (nth 3 mo) "")))
+
+;; Return the packed Apple LC_BUILD_VERSION minos value for `mod` (0 if unset).
+(def xa-cmod-minos (mod)
+  (let ((mo (xa-cmod-mt-opts mod)))
+    (if (and (pairp mo) (numberp (nth 4 mo))) (nth 4 mo) 0)))
+
+;; Return the packed Apple LC_BUILD_VERSION sdk value for `mod` (0 = n/a if unset).
+(def xa-cmod-sdk-ver (mod)
+  (let ((mo (xa-cmod-mt-opts mod)))
+    (if (and (pairp mo) (numberp (nth 5 mo))) (nth 5 mo) 0)))
+
+;; Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8.
+(def xa-cflags-with-mt (cflags mt-opts)
+  (if (null mt-opts)
+    cflags
+    (list (xa-nth-safe 0 cflags)
+          (xa-nth-safe 1 cflags)
+          (xa-nth-safe 2 cflags)
+          (xa-nth-safe 3 cflags)
+          (xa-nth-safe 4 cflags)
+          (xa-nth-safe 5 cflags)
+          (xa-nth-safe 6 cflags)
+          (xa-nth-safe 7 cflags)
+          (xa-nth-safe 8 cflags)
+          mt-opts)))
 
 ;; Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
 (def xa-trace-cache-retcounts (mod)
@@ -5588,7 +5655,7 @@
       (cons "(def __xam_pred_head_p (p0) (and (pairp p0) (symbolp (car p0)) (let ((s (string-downcase (str (car p0))))) (or (equal s \"=\") (equal s \"<\") (equal s \">\") (equal s \"<=\") (equal s \">=\") (equal s \"fx=\") (equal s \"fx<\") (equal s \"fx>\") (equal s \"fx<=\") (equal s \"fx>=\") (equal s \"f64=\") (equal s \"f64<\") (equal s \"f64>\") (equal s \"f64<=\") (equal s \"f64>=\") (equal s \"and\") (equal s \"or\") (equal s \"not\") (equal s \"eq\") (equal s \"equal\") (equal s \"null\") (equal s \"pairp\") (equal s \"vecp\") (equal s \"pvecp\") (equal s \"mapp\") (equal s \"numberp\") (equal s \"stringp\") (equal s \"symbolp\") (equal s \"futurep\")))))\n")
       (cons "(def __xam_ret_ref_p (rt) (if (and (pairp rt) (fx= (__xam_len rt 0) 2) (pairp (nth 1 rt))) (let ((t0 (car rt)) (p0 (nth 1 rt))) (if (and (symbolp t0) (not (null t0))) (let ((ts (string-downcase (str t0)))) (cond ((or (equal ts \"values\") (equal ts \"fn\") (equal ts \"function\") (equal ts \"struct\") (equal ts \"?\") (equal ts \"tuple\")) nil) ((or (equal ts \"list\") (equal ts \"vec\") (equal ts \"pvec\") (equal ts \"!vec\") (equal ts \"map\") (equal ts \"!map\") (equal ts \"pair\") (equal ts \"future\")) (or (__xam_has_res_l (list p0)) (__xam_pred_head_p p0))) (t t))) t)) nil))\n")
       (cons "(def __xam_exp_rest (rest lex mid tot) (cond ((and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) \"->\") (pairp (cdr rest)) (pairp (cdr (cdr rest)))) (let* ((rt (nth 1 rest)) (aft (cdr (cdr rest))) (rt2 (if (__xam_ret_ref_p rt) (let ((r0 (__xam_ev (nth 1 rt) (map-put lex \"result\" t) 0 mid tot nil))) (list (list (car rt) (car r0)) (nth 1 r0) (nth 2 r0))) (list rt mid tot))) (rtv (car rt2)) (m1 (nth 1 rt2)) (t1 (nth 2 rt2))) (if (and (pairp aft) (__xam_cap_p (car aft)) (pairp (cdr aft))) (let ((r1 (__xam_ev_list (cdr aft) lex m1 t1 nil))) (list (cons (car rest) (cons rtv (cons (car aft) (car r1)))) (nth 1 r1) (nth 2 r1))) (let ((r1 (__xam_ev_list aft lex m1 t1 nil))) (list (cons (car rest) (cons rtv (car r1))) (nth 1 r1) (nth 2 r1)))))) ((and (pairp rest) (__xam_cap_p (car rest)) (pairp (cdr rest))) (let ((r1 (__xam_ev_list (cdr rest) lex mid tot nil))) (list (cons (car rest) (car r1)) (nth 1 r1) (nth 2 r1)))) (t (__xam_ev_list rest lex mid tot nil))))\n")
-      (cons "(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"import\") (error \"Macro expansion cannot emit (import ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"export\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n")
+      (cons "(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"import\") (error \"Macro expansion cannot emit (import ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"export\") (equal hn \"extern-c\") (equal hn \"export-c\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n")
       (cons "(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid (car tot)) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n")
       (cons "(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map)))) nil))\n")
       (cons "(def __xam_flat_l (stk out) (if (null stk) out (let ((x (car stk)) (rem (cdr stk))) (cond ((pairp x) (__xam_flat_l (cons (cdr x) (cons (car x) rem)) (cons 0 out))) ((vecp x) (__xam_flat_l (__xam_push_vec x 0 (len x) rem) (cons (fx+ (len x) 1) out))) (t (__xam_flat_l rem (cons (list x) out)))))))\n")
@@ -9047,6 +9114,14 @@
     (xa-rt-data-q "rt_perm_lock" 0)
     (xa-rt-data-q "rt_perm_ptr" 0)
     (xa-rt-data-q "rt_perm_end" 0)
+    (xa-rt-data-q "rt_perm_chunk_head" 0)
+    (xa-rt-data-q "rt_lib_lifecycle_lock" 0)
+    (xa-rt-data-q "rt_lib_init_state" 0)
+    (xa-rt-data-q "rt_lib_tc_count" 0)
+    (xa-rt-data-q "rt_lib_tc_key" 0)
+    (xa-rt-data-q "rt_has_fsgsbase" 0)
+    (xa-air-m4b-data-z "rt_lib_init_errbuf" 256)
+    (xa-air-m4b-data-z "rt_pal_futex_table" 8192)
     (xa-rt-data-q "rt_sym_lock" 0)
     (xa-rt-data-q "rt_hash_seed" 0)
     (xa-rt-data-q "rt_semi_size" 33554432)
@@ -12707,3 +12782,451 @@
 ;; prefix is unused).
 (def xa-daemon-compile (forms _pfx) (!jit !io !try)
   (xa-compile-air-m4b-elf-packed forms))
+
+;;; ============================================================================
+;;; Multi-Target Object (.o) Compiler Driver (x86-64/AArch64 ELF64 & Apple Mach-O)
+;;; ============================================================================
+
+;; Parse a dotted major.minor[.patch] Apple version string into packed Mach-O LC_BUILD_VERSION u32 (0 if nil/empty).
+(def xa-obj-parse-ver-parts (s i n cur parts)
+  (if (fx>= i n)
+    (reverse (cons cur parts))
+    (let ((c (char-code-at s i)))
+      (if (fx= c 46)
+        (xa-obj-parse-ver-parts s (fx+ i 1) n 0 (cons cur parts))
+        (xa-obj-parse-ver-parts s (fx+ i 1) n (fx+ (fx* cur 10) (fx- c 48)) parts)))))
+
+;; Convert an optional version string ("14.0" / "17.2.1") or integer into Mach-O packed u32 version.
+(def xa-obj-parse-ver (v)
+  (cond
+    ((null v) 0)
+    ((numberp v) v)
+    ((or (not (stringp v)) (fx= (len v) 0)) 0)
+    (t
+     (let* ((ps (xa-obj-parse-ver-parts v 0 (len v) 0 nil))
+            (maj (if (pairp ps) (car ps) 0))
+            (min (if (and (pairp ps) (pairp (cdr ps))) (car (cdr ps)) 0))
+            (pat (if (and (pairp ps) (pairp (cdr ps)) (pairp (cdr (cdr ps)))) (car (cdr (cdr ps))) 0)))
+       (xa-macho-pack-ver maj min pat)))))
+
+;; Extract lowercased alien-fn names from export-c declarations so tree-shaking retains all C-exported roots.
+(def xa-obj-export-fn-names (exps acc)
+  (if (null exps)
+    (reverse acc)
+    (let ((afn (string-downcase (str (xa-ffi-exp-alien-fn (car exps))))))
+      (xa-obj-export-fn-names (cdr exps) (cons afn acc)))))
+
+;; Extract C symbol names from export-c declarations for object-file global symbol table export.
+(def xa-obj-export-c-syms (exps acc)
+  (if (null exps)
+    (reverse acc)
+    (xa-obj-export-c-syms (cdr exps) (cons (xa-ffi-exp-c-sym (car exps)) acc))))
+
+;; Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c roots preserved.
+(def xa-air-prep-cmod-mt (forms caps-str shk o2 contracts tc-mode mt-opts) (!jit !try)
+  (let* ((cspec (xa-parse-caps-spec caps-str))
+         (cflags0 (if (or contracts (not (null cspec))) (list contracts cspec nil nil) nil))
+         (strict-tc (eq tc-mode 'strict))
+         (no-tc (and (not strict-tc) (not (null tc-mode))))
+         (cflags1 (xa-cflags-with-tc cflags0 no-tc strict-tc))
+         (cflags (xa-cflags-with-mt cflags1 mt-opts))
+         (uforms (xa-expand-user-macros-opts forms nil))
+         (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
+         (hmask (xa-air-needed-hook-mask uforms t has-user-std))
+         (need-embed (or has-user-std (not (fx= (fxand hmask 96) 0))))
+         (pforms (xa-prep-forms-opts uforms need-embed nil))
+         (std-roots0 (xa-air-std-roots t hmask nil))
+         (mod0a (xa-cmod-new))
+         (xcmo2 (list o2 nil nil cflags))
+         (mod0 (xa-cmod-upd mod0a :prof nil :pure t :o2 xcmo2))
+         (mod1 (xa-scan-top-loop-pre pforms mod0))
+         (ffi (xa-cmod-ffi mod1))
+         (exps (if (pairp ffi) (cdr ffi) nil))
+         (exp-roots (xa-obj-export-fn-names exps nil))
+         (std-roots (xa-append-fast exp-roots std-roots0))
+         (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
+         (mod1s (xa-air-shake-mod mod1u shk std-roots has-user-std))
+         (_dead (xa-air-check-dropped-user-fns mod1u mod1s))
+         (mod1c (xa-check-caps-mod
+                  (if (or (null shk) (null (xa-cmod-caps mod1s)))
+                    mod1s
+                    (xa-check-fn-caps-mod mod1s t))))
+         (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil))
+         (prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil))
+         (mod1pre (if o2 (xa-o2-precheck-mod-with mod1c mres0) mod1c))
+         (mod1t (if o2 (nth 0 (xa-o2-transform-mod-mres-opts mod1pre mres0 (not (null prety)))) mod1pre)))
+    (xa-trace-cache-retcounts (xa-infer-types-mod-opts mod1t (null prety) t))))
+
+;; Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
+(def xa-obj-rt-extra-roots (lib-p has-ffi-p bclo-flbls)
+  (let* ((base (list "rt_gc_run" "rt_alloc_slow" "rt_cons_slow"
+                     "rt_err_arity" "rt_err_notfn" "rt_sb_stack_err"
+                     "rt_err_catch_depth" "rt_bad_ret" "rt_arena_unwind_to_depth"
+                     "rt_freeze_const_globals" "rt_intern_buf" "rt_b_vec" "rt_b_f64"
+                     "rt_pal_init_fsgsbase" "rt_pal_mmap_anon_raw" "rt_pal_munmap_raw"
+                     "rt_pal_stack_limit_raw" "rt_pal_futex_table_init"
+                     "rt_pal_futex_table_destroy" "rt_pal_exit"))
+         (ffi-roots (if (or lib-p has-ffi-p)
+                      (list "rt_ffi_i64_to_val" "rt_ffi_u64_to_val"
+                            "rt_ffi_val_to_i64" "rt_ffi_val_to_u64"
+                            "rt_ffi_val_to_i32" "rt_ffi_val_to_u32"
+                            "rt_ffi_box_f64" "rt_ffi_val_to_f64" "rt_ffi_val_to_f32"
+                            "rt_ffi_val_to_bool" "rt_ffi_bool_to_val"
+                            "rt_ffi_cstr_to_val" "rt_ffi_val_to_cstr_buf"
+                            "rt_ffi_cleanup_unwind" "rt_ffi_cleanup_pop_one"
+                            "rt_ffi_set_last_err" "rt_ffi_set_last_err_val")
+                      nil))
+         (mode-roots (if lib-p
+                       (list "rt_lib_init" "rt_lib_attach_tc" "rt_lib_thread_detach"
+                             "rt_lib_shutdown" "rt_lib_last_error"
+                             "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy")
+                       (list "rt_init_main_tc"))))
+    (xa-append-fast bclo-flbls (xa-append-fast mode-roots (xa-append-fast ffi-roots base)))))
+
+;; Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
+(def xa-obj-resolve-fn-lbl (fname fn-lbl-map)
+  (let* ((k (string-downcase (str fname)))
+         (hit (xa-sb-get k fn-lbl-map)))
+    (if (null hit)
+      (error (cat "xa-compile-air-obj: export-c function label not found: " k))
+      (car (cdr hit)))))
+
+;; Pick standalone C main entry label ("xa-cli-main" or "main") from fn-lbl-map, or nil if none defined.
+(def xa-obj-pick-entry-lbl (fn-lbl-map)
+  (let ((h1 (xa-sb-get "xa-cli-main" fn-lbl-map)))
+    (if (not (null h1))
+      (car (cdr h1))
+      (let ((h2 (xa-sb-get "main" fn-lbl-map)))
+        (if (not (null h2)) (car (cdr h2)) nil)))))
+
+;; Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
+(def xa-obj-x64-compile-fns (funcs fn-lbl-map data-map cmod acc)
+  (if (null funcs)
+    (cons cmod (reverse acc))
+    (let ((res (xa-be-x64-compile-fn-opts (car funcs) fn-lbl-map data-map cmod nil nil)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((pl (cdr res))
+               (ir (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)))
+               (ncmod (xa-cmod-upd (nth 1 pl) :code nil)))
+          (xa-obj-x64-compile-fns (cdr funcs) fn-lbl-map data-map ncmod (cons ir acc)))))))
+
+;; Flatten a list of IR instruction lists into one forward IR list tail-recursively.
+(def xa-obj-flatten-irs-rev (irs acc)
+  (if (null irs)
+    (reverse acc)
+    (xa-obj-flatten-irs-rev (cdr irs) (xa-rev-prepend (car irs) acc))))
+
+;; Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+(def xa-obj-x64-emit-tramps (exps lib-pfx fn-lbl-map acc)
+  (if (null exps)
+    (xa-obj-flatten-irs-rev (reverse acc) nil)
+    (let* ((d (car exps))
+           (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
+           (tir (xa-be-x64-emit-export-c-tramp-lbl d lib-pfx flbl)))
+      (xa-obj-x64-emit-tramps (cdr exps) lib-pfx fn-lbl-map (cons tir acc)))))
+
+;; Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
+(def xa-obj-x64-init-program-ir (cmod top-fn)
+  (let* ((initregs (list 3 14 15))
+         (ctx0 (make-xa-fnctx "" "" nil nil 0 0 nil nil nil nil nil initregs 0 nil))
+         (qmod0 (xa-cmod-upd cmod :code nil :cold nil))
+         (rquos (reverse (xa-cmod-xcmquos qmod0)))
+         (rq (xa-init-quotes-loop rquos ctx0 qmod0))
+         (ctx2 (car rq))
+         (qmod1 (cdr rq))
+         (quocode (reverse (xa-cmod-xcmcode qmod1)))
+         (smod2 (xa-cmod-upd qmod1 :code nil))
+         (objpfx (xa-cmod-xcmobjpfx smod2))
+         (nslots0 (+ 3 (xa-fnctx-xfcmaxslot ctx2)))
+         (nslots (if (fx= (fxand nslots0 1) 0) (fx+ nslots0 1) nslots0))
+         (buf (xa-asm nil (label "xa_init_program")))
+         (buf (xa-rt-pro-with nslots 0 buf))
+         (buf (xa-init-syms-buf (reverse (xa-cmod-xcmsymord smod2)) objpfx buf))
+         (buf (xa-init-bigs-buf (reverse (xa-cmod-xcmbigord smod2)) objpfx buf))
+         (buf (xa-rev-prepend quocode buf))
+         (buf (xa-asm buf (call "rt_freeze_const_globals")))
+         (topcode (if (null (xa-cmod-xcmtops smod2)) nil (xa-asm nil (call (cat "xfn_" top-fn)))))
+         (tpr (xa-emit-init-topcode topcode t smod2 buf))
+         (smod2b (cdr tpr))
+         (buf (xa-rt-epi-onto (car tpr)))
+         (opt (xa-peephole-for-mod (reverse buf) smod2b)))
+    (cons (xa-cmod-upd smod2b :code nil) opt)))
+
+;; Index all defined labels in normalized x86-64 IR into a map.
+(def xa-obj-x64-collect-defs (insts m)
+  (if (null insts)
+    m
+    (let ((ins (car insts)))
+      (if (and (pairp ins) (fx= (car ins) 0))
+        (xa-obj-x64-collect-defs (cdr insts) (put m (nth 1 ins) t))
+        (xa-obj-x64-collect-defs (cdr insts) m)))))
+
+;; Scan normalized x86-64 code IR for external undefined symbol references not in def-m.
+(def xa-obj-x64-collect-exts (insts def-m seen acc)
+  (if (null insts)
+    (reverse acc)
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) -1))
+           (lbl (cond
+                  ((or (fx= op 7) (fx= op 9)) (nth 1 ins))
+                  ((or (fx= op 15) (fx= op 16)) (nth 2 ins))
+                  ((fx= op 17) (nth 1 ins))
+                  (t nil))))
+      (if (and (stringp lbl) (null (get def-m lbl)) (null (get seen lbl)))
+        (xa-obj-x64-collect-exts (cdr insts) def-m (put seen lbl t) (cons lbl acc))
+        (xa-obj-x64-collect-exts (cdr insts) def-m seen acc)))))
+
+;; Compile a list of AIR-L functions to AArch64 IR lists for tgt-desc, threading cmod.
+(def xa-obj-a64-compile-fns (funcs fn-lbl-map data-map cmod ra-tgt acc)
+  (if (null funcs)
+    (cons cmod (reverse acc))
+    (let ((res (xa-be-a64-compile-fn-with-tgt (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((pl (cdr res))
+               (ir (nth 0 pl))
+               (ncmod (xa-be-a64-cmod-reset-code (nth 1 pl))))
+          (xa-obj-a64-compile-fns (cdr funcs) fn-lbl-map data-map ncmod ra-tgt (cons ir acc)))))))
+
+;; Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+(def xa-obj-a64-emit-tramps (exps lib-pfx tgt-desc fn-lbl-map acc)
+  (if (null exps)
+    (xa-obj-flatten-irs-rev (reverse acc) nil)
+    (let* ((d (car exps))
+           (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
+           (tir (xa-be-a64-emit-export-c-tramp-lbl d lib-pfx tgt-desc flbl)))
+      (xa-obj-a64-emit-tramps (cdr exps) lib-pfx tgt-desc fn-lbl-map (cons tir acc)))))
+
+;; Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
+(def xa-obj-a64-strip-clone-loop (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((equal (car ir) (list 'lbl "rt_clone_thread"))
+     (reverse (cons (list 'ret) (cons (list 'movn 0 0 0) (cons (list 'lbl "rt_clone_thread") acc)))))
+    (t (xa-obj-a64-strip-clone-loop (cdr ir) (cons (car ir) acc)))))
+
+;; Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets).
+(def xa-obj-a64-rt-tramps (apple-p)
+  (let ((core (if apple-p
+                (xa-obj-a64-strip-clone-loop (xa-be-a64-tramp-core-ir) nil)
+                (xa-be-a64-tramp-core-ir))))
+    (xa-append-fast core
+      (xa-append-fast (xa-be-a64-tramp-try-ir) (xa-be-a64-tramp-sb-ir)))))
+
+;; Emit x86-64 relocatable ELF64 .o bytes from prepared cmod, user lmod, and target options.
+(def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc)
+  (let* ((bclo-tbl (xa-air-rt-bclo-table))
+         (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
+         (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
+         (has-ffi (or (not (null exps)) (not (null exts))))
+         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls))
+         (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
+         (rt-mod (car rt-pr))
+         (rt-lbl-map (cdr rt-pr))
+         (bclo-refs1 (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0)))
+         (rt-mod-data (xa-air-mod-data rt-mod))
+         (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
+         (cmod1 (xa-air-preintern-data-loop rt-mod-data cmod0))
+         (ur (xa-obj-x64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 nil))
+         (cmod2 (car ur))
+         (u-irs (cdr ur))
+         (rr (xa-obj-x64-compile-fns (xa-air-mod-funcs rt-mod) rt-lbl-map rt-dm cmod2 nil))
+         (cmod3 (car rr))
+         (rt-irs (cdr rr))
+         (ipr (xa-obj-x64-init-program-ir cmod3 top-fn))
+         (modf (car ipr))
+         (init-ir (cdr ipr))
+         (bclo-refs (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
+         (tramp-ir (reverse (->> nil xa-air-m4b-tramp-clo-ir xa-air-m4b-tramp-try-unwind-ir xa-air-m4b-tramp-par-sb-ir xa-air-m4b-tramp-shani-ir)))
+         (exp-ir (xa-obj-x64-emit-tramps exps lib-pfx fn-lbl-map nil))
+         (entry-ir (if lib-p
+                     (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx)
+                     (xa-be-x64-emit-x64-c-main (xa-obj-pick-entry-lbl fn-lbl-map))))
+         (code-all (xa-obj-flatten-irs-rev
+                     (list entry-ir exp-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
+                           (xa-obj-flatten-irs-rev u-irs nil) init-ir)
+                     nil))
+         (rtdata (xa-air-m4b-rt-data-opts bclo-refs nil))
+         (udata (xa-build-user-data modf))
+         (data-all (xa-append-fast rtdata udata))
+         (ncode (xa-norm-insts code-all))
+         (ndata (xa-norm-insts data-all))
+         (def-m (xa-obj-x64-collect-defs ndata (xa-obj-x64-collect-defs ncode (put (map) "xa_bss_base" t))))
+         (ext-syms (xa-obj-x64-collect-exts ncode def-m (map) nil))
+         (exp-csyms (xa-obj-export-c-syms exps nil))
+         (gdefs (if lib-p
+                  (xa-append-fast (xa-ffi-lifecycle-names lib-pfx) exp-csyms)
+                  (cons "main" exp-csyms)))
+         (opts (list (cons 'lib-p lib-p) (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))))
+         (bundle (xa-emit-x64-obj-bundle ncode ndata 0 gdefs ext-syms opts)))
+    (xa-obj-elf-emit bundle)))
+
+;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
+(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc)
+  (let* ((apple-p (xa-tgt-apple-p tgt-desc))
+         (bclo-tbl (xa-air-rt-bclo-table))
+         (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
+         (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
+         (has-ffi (or (not (null exps)) (not (null exts))))
+         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls))
+         (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
+         (rt-mod (car rt-pr))
+         (rt-lbl-map (cdr rt-pr))
+         (bclo-refs1 (xa-be-a64-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0)))
+         (rt-mod-data (xa-air-mod-data rt-mod))
+         (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
+         (cmod1 (xa-air-preintern-data-loop rt-mod-data cmod0))
+         (ra-tgt (xa-air-ra-target-a64))
+         (ur (xa-obj-a64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt nil))
+         (cmod2 (car ur))
+         (u-irs (cdr ur))
+         (rr (xa-obj-a64-compile-fns (xa-air-mod-funcs rt-mod) rt-lbl-map rt-dm cmod2 ra-tgt nil))
+         (cmod3 (car rr))
+         (rt-irs (cdr rr))
+         (ipr (xa-be-a64-init-program-ir cmod3 top-fn fn-lbl-map))
+         (modf (car ipr))
+         (init-ir (cdr ipr))
+         (bclo-refs (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
+         (tramp-ir (xa-obj-a64-rt-tramps apple-p))
+         (exp-ir (xa-obj-a64-emit-tramps exps lib-pfx tgt-desc fn-lbl-map nil))
+         (entry-ir (cond
+                     (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers lib-pfx))
+                     (apple-p (xa-be-a64-emit-darwin-main (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc))
+                     (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map)))))
+         (code-all (xa-obj-flatten-irs-rev
+                     (list entry-ir exp-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
+                           (xa-obj-flatten-irs-rev u-irs nil) init-ir)
+                     nil))
+         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
+         (data-all (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs nil) udata))
+         (exp-csyms (xa-obj-export-c-syms exps nil))
+         (gdefs (if lib-p
+                  (xa-append-fast (xa-ffi-lifecycle-names lib-pfx) exp-csyms)
+                  (cons "main" exp-csyms)))
+         (opts (list (cons 'lib-p lib-p)
+                     (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
+                     (cons 'minos (xa-obj-parse-ver minos))
+                     (cons 'sdk (xa-obj-parse-ver sdk))))
+         (bundle (xa-be-a64-emit-obj-bundle code-all data-all 0 gdefs nil tgt-desc opts)))
+    (if apple-p
+      (xa-obj-macho-emit bundle)
+      (xa-obj-elf-emit bundle))))
+
+;; End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o file.
+(def xa-compile-air-obj (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path minos sdk caps-str shk o2 contracts tc-mode) (!io !fs !try !jit)
+  (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
+         (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
+         (pfx (if (stringp lib-pfx) lib-pfx ""))
+         (mt-opts (xa-mt-opts-mk td t lib-p pfx minos sdk))
+         (cmod0 (xa-air-prep-cmod-mt forms caps-str shk o2 contracts tc-mode mt-opts))
+         (ffi (xa-cmod-ffi cmod0))
+         (exts (if (pairp ffi) (car ffi) nil))
+         (exps (if (pairp ffi) (cdr ffi) nil))
+         (_hdr (if (and (stringp hdr-path) (fx> (len hdr-path) 0))
+                 (write-file hdr-path (xa-ffi-emit-header exps pfx))
+                 nil))
+         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+         (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
+         (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
+         (hfuncs0 (xa-air-mod-funcs hmod))
+         (mod-data (xa-air-mod-data hmod))
+         (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs0 fn-lbl-map0 0))
+         (lam-dacc (xa-air-emit-lam-clos-loop hfuncs0 fn-lbl-map top-fn (xa-cmod-xcmfuns cmod0) (xa-cmod-xcmdata cmod0)))
+         (cmod0b (xa-cmod-upd cmod0 :data lam-dacc))
+         (cmod0p (xa-air-preintern-data-loop mod-data cmod0b))
+         (data-map (xa-air-build-data-map-loop mod-data (map)))
+         (lmod (xa-air-opt-compile-hmod-opts nil hmod nil))
+         (isa (xa-tgt-isa td))
+         (obj-bytes (cond
+                      ((equal isa "x86-64")
+                       (xa-obj-finish-x64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td))
+                      ((equal isa "aarch64")
+                       (xa-obj-finish-a64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx minos sdk exps exts td))
+                      (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
+    (xa-obj-write-file out-obj-path obj-bytes)
+    out-obj-path))
+
+;; Skip argv tokens up to and including the first "--" delimiter.
+(def xa-obj-cli-after-dd (av)
+  (cond
+    ((null av) nil)
+    ((equal (car av) "--") (cdr av))
+    (t (xa-obj-cli-after-dd (cdr av)))))
+
+;; Split a newline-delimited manifest string into trimmed non-empty file path lines.
+(def xa-obj-split-lines-loop (s i n cur acc)
+  (if (fx>= i n)
+    (reverse (if (fx> (len cur) 0) (cons cur acc) acc))
+    (let ((c (char-code-at s i)))
+      (cond
+        ((or (fx= c 10) (fx= c 13))
+         (xa-obj-split-lines-loop s (fx+ i 1) n "" (if (fx> (len cur) 0) (cons cur acc) acc)))
+        (t
+         (xa-obj-split-lines-loop s (fx+ i 1) n (cat cur (sub s i (fx+ i 1))) acc))))))
+
+;; Parse all .aln source files listed in paths and concatenate their S-expression forms in order.
+(def xa-obj-read-forms-loop (paths acc) !fs-ro
+  (if (null paths)
+    (reverse acc)
+    (let* ((src (read-file (car paths)))
+           (fs (xa-std-parse-lisp src)))
+      (xa-obj-read-forms-loop (cdr paths) (xa-rev-prepend fs acc)))))
+
+;; Parse --call xa-compile-air-obj-cli -- ... argv into an options map.
+(def xa-obj-cli-parse (av opts)
+  (if (null av)
+    opts
+    (let ((a (car av))
+          (rest (cdr av)))
+      (cond
+        ((equal a "--target") (xa-obj-cli-parse (cdr rest) (put opts "target" (car rest))))
+        ((equal a "--out-obj") (xa-obj-cli-parse (cdr rest) (put opts "out-obj" (car rest))))
+        ((equal a "--lib") (xa-obj-cli-parse rest (put opts "lib" t)))
+        ((equal a "--lib-prefix") (xa-obj-cli-parse (cdr rest) (put opts "lib-prefix" (car rest))))
+        ((equal a "--emit-header") (xa-obj-cli-parse (cdr rest) (put opts "emit-header" (car rest))))
+        ((equal a "--minos") (xa-obj-cli-parse (cdr rest) (put opts "minos" (car rest))))
+        ((equal a "--sdk-version") (xa-obj-cli-parse (cdr rest) (put opts "sdk-version" (car rest))))
+        ((equal a "-O1") (xa-obj-cli-parse rest (put opts "o2" nil)))
+        ((equal a "-O2") (xa-obj-cli-parse rest (put opts "o2" t)))
+        ((equal a "--caps") (xa-obj-cli-parse (cdr rest) (put opts "caps" (car rest))))
+        ((equal a "--no-typecheck") (xa-obj-cli-parse rest (put opts "tc" t)))
+        ((equal a "--strict-types") (xa-obj-cli-parse rest (put opts "tc" 'strict)))
+        ((equal a "--shake") (xa-obj-cli-parse rest (put opts "shake" t)))
+        ((equal a "--no-shake") (xa-obj-cli-parse rest (put opts "shake" nil)))
+        ((equal a "--check-contracts") (xa-obj-cli-parse rest (put opts "contracts" t)))
+        ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
+        ((equal a "--aln-manifest") (xa-obj-cli-parse (cdr rest) (put opts "manifest" (car rest))))
+        (t (error (cat "xa-compile-air-obj-cli: unknown option: " (str a))))))))
+
+;; 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
+(def xa-compile-air-obj-cli () (!io !fs !try !jit)
+  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+         (defaults (put (put (put (put (map) "target" "x86-64-linux") "caps" "all") "shake" t) "lib-prefix" ""))
+         (opts (xa-obj-cli-parse av defaults))
+         (out-obj (get opts "out-obj"))
+         (_ochk (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
+                  (error "xa-compile-air-obj-cli: missing --out-obj <path.o>")))
+         (man (get opts "manifest"))
+         (fpath (get opts "file"))
+         (paths (cond
+                  ((and (stringp man) (fx> (len man) 0))
+                   (xa-obj-split-lines-loop (read-file man) 0 (len (read-file man)) "" nil))
+                  ((and (stringp fpath) (fx> (len fpath) 0))
+                   (list fpath))
+                  (t (error "xa-compile-air-obj-cli: missing --file or --aln-manifest"))))
+         (forms (xa-obj-read-forms-loop paths nil))
+         (td (xa-tgt-lookup (get opts "target")))
+         (lib-p (not (null (get opts "lib"))))
+         (lib-pfx (get opts "lib-prefix"))
+         (hdr (get opts "emit-header"))
+         (minos (get opts "minos"))
+         (sdk (get opts "sdk-version"))
+         (caps (get opts "caps"))
+         (shk (not (null (get opts "shake"))))
+         (o2 (not (null (get opts "o2"))))
+         (contracts (not (null (get opts "contracts"))))
+         (tc-mode (get opts "tc")))
+    (xa-compile-air-obj forms td out-obj lib-p lib-pfx hdr minos sdk caps shk o2 contracts tc-mode)
+    0))

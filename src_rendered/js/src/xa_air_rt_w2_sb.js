@@ -3864,6 +3864,16 @@ function xaAirRtW2sSbRoutines() {
               sym("if"),
               [
                 sym("and"),
+                [sym("=="), sym("c0"), 102n],
+                [sym("=="), sym("c1"), 102n],
+                [sym("=="), sym("c2"), 105n]
+              ],
+              [sym("ret"), 0n]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
                 [sym("=="), sym("c0"), 116n],
                 [sym("=="), sym("c1"), 114n],
                 [sym("=="), sym("c2"), 121n]

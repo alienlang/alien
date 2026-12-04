@@ -1364,15 +1364,19 @@ func xrtStage0VmSelftest(repoRoot string, ccCmd any, augPath string) XrtCmdRes {
 	}
 }
 
-// Canonical ordered list of the 29 compiler modules matching Makefile COMPILER_MODULES.
+// Canonical ordered list of the 33 compiler modules matching Makefile COMPILER_MODULES.
 func xrtCompilerModules() any {
 	return []any{
 		"src/xa_ir_asm.aln",
+		"src/xa_obj_elf.aln",
+		"src/xa_obj_macho.aln",
 		"src/xa_stdlib.aln",
 		"src/xa_stdlib_embed.aln",
 		"src/xa_air.aln",
 		"src/xa_air_lower.aln",
+		"src/xa_ffi_abi.aln",
 		"src/xa_air_rt.aln",
+		"src/xa_air_rt_pal.aln",
 		"src/xa_air_rt_w1_num.aln",
 		"src/xa_air_rt_w1_data.aln",
 		"src/xa_air_rt_w1_sys.aln",

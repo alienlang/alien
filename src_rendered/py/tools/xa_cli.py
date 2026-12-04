@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 457 fns, 0 structs | 170 effectful]
-# effects: sys-exec=58, io=3
+# [Alien pure view (python) | 488 fns, 0 structs | 177 effectful]
+# effects: sys-exec=61, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1215,15 +1215,28 @@ def xac_print_help() -> int:
     print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
     print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
-    print("  --target <x86-64-linux|aarch64-linux>")
-    print("                            Target OS/arch of the AIR backend (default: x86-64-linux)")
-    print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
+    print("  --target <triple>         Target OS/arch (default: x86-64-linux)")
+    print("                            Supported: x86-64-linux (x86_64-linux), aarch64-linux (arm64-linux),")
+    print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
+    print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim)")
+    print("  --bin, --out-elf <path>   Output ELF64 path (Linux targets; default: temp file cleaned up after run)")
+    print("  --out-obj <path>          Emit standard relocatable .o file (ELF64 or Mach-O; zero external tools)")
+    print("  --lib                     Library mode (valid with --out-obj; implied on iOS targets)")
+    print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
+    print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
+    print("  --minos <ver>             Apple LC_BUILD_VERSION minos (major.minor[.patch], Apple targets only)")
+    print("  --sdk-version <ver>       Apple LC_BUILD_VERSION sdk (major.minor[.patch], Apple targets only)")
+    print("  --link-exe <path>         Emit temp .o and link native executable via host cc")
+    print("  --link-shared <path>      Emit temp .o (--lib) and link shared library (.so/.dylib) via host cc")
+    print("  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a) via host ar")
+    print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared")
+    print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared")
     print("  --check-contracts         Enable runtime requires/ensures contract checks")
     print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
     print("                            (preserves runtime type/memory safety guards and capability checks)")
     print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any")
-    print("  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try")
-    print("                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)")
+    print("  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi")
+    print("                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi (unknown names are an error)")
     print("  --                        End of options; arguments after -- are rejected (use --args for function arguments)")
     print("  --fast                    Use warm background compile daemon when eligible (x86-64; falls back to cold)")
     print("  --json                    Emit machine-readable single-line JSON output and diagnostics")
@@ -1347,22 +1360,200 @@ def xac_take_acr_workers(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
     else:
         return xac_set_acr_workers(head(rest), tail(rest), opts)
 
+# Return the canonical target triple selected in opts (defaulting to x86-64-linux).
+def xac_target_name(opts: XacOpts) -> str:
+    return al_map_get_or(opts, "target", "x86-64-linux")
+
 # Check whether the parsed CLI options target aarch64-linux.
 def xac_a64_target_p(opts: XacOpts) -> bool:
     return al_equal(opts.get("target"), "aarch64-linux")
 
-# Consume and normalize the --target flag (x86-64-linux or aarch64-linux).
+# Check whether the parsed CLI options target aarch64-apple-darwin.
+def xac_darwin_target_p(opts: XacOpts) -> bool:
+    return al_equal(opts.get("target"), "aarch64-apple-darwin")
+
+# Check whether the parsed CLI options target iOS or iOS Simulator.
+def xac_ios_target_p(opts: XacOpts) -> bool:
+    return (
+        al_equal(opts.get("target"), "aarch64-apple-ios") or
+        al_equal(opts.get("target"), "aarch64-apple-ios-sim")
+    )
+
+# Check whether the parsed CLI options target any Apple Silicon platform (Darwin, iOS, or iOS Simulator).
+def xac_apple_target_p(opts: XacOpts) -> bool:
+    return al_or(xac_darwin_target_p(opts), lambda: xac_ios_target_p(opts))
+
+# Check whether the parsed CLI options explicitly select a non-x86-64-linux target.
+def xac_non_x64_target_p(opts: XacOpts) -> bool:
+    tgt = opts.get("target")
+    return (al_bool((not (tgt is None))) and al_bool((not al_equal(tgt, "x86-64-linux"))))
+
+# Check whether any object-emission or host-linking output flag is active.
+def xac_obj_mode_p(opts: XacOpts) -> bool:
+    return (
+        al_bool((not (opts.get("out-obj") is None))) or
+        (
+            al_bool((not (opts.get("link-exe") is None))) or
+            (
+                al_bool((not (opts.get("link-shared") is None))) or
+                al_bool((not (opts.get("link-staticlib") is None)))
+            )
+        )
+    )
+
+# Check whether library mode is active (explicit --lib, iOS target, or --link-shared/--link-staticlib).
+def xac_effective_lib_p(opts: XacOpts) -> bool:
+    return (
+        True
+        if (not (opts.get("lib") is None))
+        else al_or(
+            xac_ios_target_p(opts),
+            lambda: (
+                al_bool((not (opts.get("link-shared") is None))) or
+                al_bool((not (opts.get("link-staticlib") is None)))
+            )
+        )
+    )
+
+# Normalize a --target triple or accepted alias to its canonical triple, or nil if unsupported.
+def xac_normalize_target(tgt: str) -> Any:
+    if (al_equal(tgt, "x86-64-linux") or al_equal(tgt, "x86_64-linux")):
+        return "x86-64-linux"
+    elif (al_equal(tgt, "aarch64-linux") or al_equal(tgt, "arm64-linux")):
+        return "aarch64-linux"
+    elif (al_equal(tgt, "aarch64-apple-darwin") or
+        al_equal(tgt, "arm64-apple-darwin") or
+        al_equal(tgt, "arm64-macos")):
+        return "aarch64-apple-darwin"
+    elif (al_equal(tgt, "aarch64-apple-ios") or al_equal(tgt, "arm64-ios")):
+        return "aarch64-apple-ios"
+    elif (al_equal(tgt, "aarch64-apple-ios-sim") or al_equal(tgt, "arm64-ios-sim")):
+        return "aarch64-apple-ios-sim"
+    else:
+        return None
+
+# Consume and normalize the --target flag against all supported canonical triples and aliases.
 def xac_take_target(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
     if (rest is None):
-        return cons(None, "missing value for --target (expected x86-64-linux or aarch64-linux)")
+        return cons(
+            None,
+            "missing value for --target (expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, or aarch64-apple-ios-sim)"
+        )
     else:
         tgt = head(rest)
-        if (al_equal(tgt, "x86-64-linux") or al_equal(tgt, "x86_64-linux")):
-            return xac_parse_args_loop(tail(rest), map_put(map_put(opts, "target", "x86-64-linux"), "target-set", True))
-        elif (al_equal(tgt, "aarch64-linux") or al_equal(tgt, "arm64-linux")):
-            return xac_parse_args_loop(tail(rest), map_put(map_put(opts, "target", "aarch64-linux"), "target-set", True))
+        canon = xac_normalize_target(tgt)
+        if (canon is None):
+            return cons(
+                None,
+                ("invalid --target value: " + tgt + " (expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, or aarch64-apple-ios-sim)")
+            )
         else:
-            return cons(None, ("invalid --target value: " + tgt + " (expected x86-64-linux or aarch64-linux)"))
+            return xac_parse_args_loop(tail(rest), map_put(map_put(opts, "target", canon), "target-set", True))
+
+# Return true if byte cc is an ASCII letter or underscore ([A-Za-z_]).
+def xac_c_ident_head_p(cc: int) -> bool:
+    return (
+        (al_bool((cc >= 65)) and al_bool((cc <= 90))) or
+        ((al_bool((cc >= 97)) and al_bool((cc <= 122))) or al_bool(al_num_eq(cc, 95)))
+    )
+
+# Return true if byte cc is an ASCII alphanumeric or underscore ([A-Za-z0-9_]).
+def xac_c_ident_body_p(cc: int) -> bool:
+    return al_or(xac_c_ident_head_p(cc), lambda: (al_bool((cc >= 48)) and al_bool((cc <= 57))))
+
+# Tail-recursively verify all remaining bytes in a C identifier satisfy [A-Za-z0-9_].
+def xac_c_ident_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    elif al_truthy(xac_c_ident_body_p(al_at(s, i))):
+        return xac_c_ident_loop(s, al_wrap((i + 1)), n)
+    else:
+        return None
+
+# Return true iff s matches the strict ASCII C identifier grammar ^[A-Za-z_][A-Za-z0-9_]*$.
+def xac_c_ident_p(s: str) -> bool:
+    n = al_len(s)
+    return (
+        (xac_c_ident_loop(s, 1, n) if al_truthy(xac_c_ident_head_p(al_at(s, 0))) else None)
+        if (n > 0)
+        else None
+    )
+
+# Consume and validate --lib-prefix <ident> against ^[A-Za-z_][A-Za-z0-9_]*$.
+def xac_take_lib_prefix(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, "missing value for --lib-prefix")
+    else:
+        pfx = head(rest)
+        if al_truthy(xac_c_ident_p(pfx)):
+            return xac_parse_args_loop(tail(rest), map_put(opts, "lib-prefix", pfx))
+        else:
+            return cons(None, ("invalid --lib-prefix value: " + pfx + " (must match ^[A-Za-z_][A-Za-z0-9_]*$)"))
+
+# Split a dot-separated Apple version string into raw component strings without empty-segment loss.
+def xac_split_dots_loop(s: str, i: int, n: int, start: int, acc: XacStrList) -> XacStrList:
+    if (i >= n):
+        return reverse(cons(al_sub(s, start, n), acc))
+    elif al_num_eq(al_at(s, i), 46):
+        return xac_split_dots_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(al_sub(s, start, i), acc))
+    else:
+        return xac_split_dots_loop(s, al_wrap((i + 1)), n, start, acc)
+
+# Parse a numeric Apple version component and check that it lies within [0, maxv].
+def xac_apple_ver_part_ok_p(part: str, maxv: int) -> bool:
+    v = xac_parse_uint(part)
+    return (al_bool((not (v is None))) and (al_bool((v >= 0)) and al_bool((v <= maxv))))
+
+# Validate an Apple version string major.minor[.patch] against Mach-O LC_BUILD_VERSION ranges.
+def xac_valid_apple_ver_p(s: str) -> bool:
+    if (al_num_eq(al_len(s), 0) or al_truthy(xac_has_bad_path_ctrl_p(s))):
+        return None
+    else:
+        parts = xac_split_dots_loop(s, 0, al_len(s), 0, None)
+        cnt = al_len(parts)
+        if al_num_eq(cnt, 2):
+            return (
+                xac_apple_ver_part_ok_p(nth(1, parts), 255)
+                if al_truthy(xac_apple_ver_part_ok_p(nth(0, parts), 65535))
+                else None
+            )
+        elif al_num_eq(cnt, 3):
+            return (
+                (
+                    xac_apple_ver_part_ok_p(nth(2, parts), 255)
+                    if al_truthy(xac_apple_ver_part_ok_p(nth(1, parts), 255))
+                    else None
+                )
+                if al_truthy(xac_apple_ver_part_ok_p(nth(0, parts), 65535))
+                else None
+            )
+        else:
+            return None
+
+# Consume and validate --minos or --sdk-version as major.minor[.patch].
+def xac_take_apple_ver(flag: str, rest: XacStrList, opts: XacOpts, key: str) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, ("missing value for " + flag + " (expected major.minor[.patch])"))
+    else:
+        ver = head(rest)
+        if al_truthy(xac_valid_apple_ver_p(ver)):
+            return xac_parse_args_loop(tail(rest), map_put(opts, key, ver))
+        else:
+            return cons(None, ("invalid " + flag + " value: " + ver + " (expected numeric major.minor[.patch])"))
+
+# Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values.
+def xac_take_link_arg(flag: str, rest: XacStrList, opts: XacOpts, key: str) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, ("missing value for " + flag))
+    else:
+        val = head(rest)
+        if (al_num_eq(al_len(val), 0) or al_truthy(xac_has_bad_path_ctrl_p(val))):
+            return cons(None, ("invalid " + flag + " value (empty or contains control characters)"))
+        elif al_num_eq(al_at(val, 0), 45):
+            return cons(None, ("invalid " + flag + " value: " + val + " (leading '-' is forbidden)"))
+        else:
+            prev = al_map_get_or(opts, key, None)
+            return xac_parse_args_loop(tail(rest), map_put(opts, key, cons(val, prev)))
 
 # Validate a --render target language alias (py, js, ts, rust, go, erl, cpp/c++/cxx, compact/alien).
 def xac_valid_render_lang_p(raw: str) -> bool:
@@ -1455,7 +1646,7 @@ def xac_take_git_diff(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
         else:
             return xac_parse_args_loop(tail(rest), map_put(opts, "setup-git-diff", norm))
 
-# Check whether a single capability token is one of the 9 supported static capability names.
+# Check whether a single capability token is one of the 10 supported static capability names.
 def xac_caps_flag_name_ok_p(s: str) -> bool:
     return (
         al_equal(s, "io") or
@@ -1467,7 +1658,10 @@ def xac_caps_flag_name_ok_p(s: str) -> bool:
                     al_equal(s, "fs") or
                     (
                         al_equal(s, "net") or
-                        (al_equal(s, "exec") or (al_equal(s, "actors") or (al_equal(s, "jit") or al_equal(s, "try"))))
+                        (
+                            al_equal(s, "exec") or
+                            (al_equal(s, "actors") or (al_equal(s, "jit") or (al_equal(s, "try") or al_equal(s, "ffi"))))
+                        )
                     )
                 )
             )
@@ -1514,7 +1708,7 @@ def xac_take_caps(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
         else:
             return cons(
                 None,
-                ("invalid --caps value: " + head(rest) + " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try)")
+                ("invalid --caps value: " + head(rest) + " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi)")
             )
 
 # Consume the --assemble flag and its optional directory argument (defaulting to '.').
@@ -1617,6 +1811,28 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_take_target(rest, opts)
         elif (al_equal(a, "--bin") or al_equal(a, "--out-elf")):
             return xac_take_str(a, rest, opts, "bin")
+        elif al_equal(a, "--out-obj"):
+            return xac_take_str(a, rest, opts, "out-obj")
+        elif al_equal(a, "--lib"):
+            return xac_parse_args_loop(rest, map_put(opts, "lib", True))
+        elif al_equal(a, "--lib-prefix"):
+            return xac_take_lib_prefix(rest, opts)
+        elif al_equal(a, "--emit-header"):
+            return xac_take_str(a, rest, opts, "emit-header")
+        elif al_equal(a, "--minos"):
+            return xac_take_apple_ver(a, rest, opts, "minos")
+        elif al_equal(a, "--sdk-version"):
+            return xac_take_apple_ver(a, rest, opts, "sdk-version")
+        elif al_equal(a, "--link-exe"):
+            return xac_take_str(a, rest, opts, "link-exe")
+        elif al_equal(a, "--link-shared"):
+            return xac_take_str(a, rest, opts, "link-shared")
+        elif al_equal(a, "--link-staticlib"):
+            return xac_take_str(a, rest, opts, "link-staticlib")
+        elif al_equal(a, "--link-lib"):
+            return xac_take_link_arg(a, rest, opts, "link-libs-rev")
+        elif al_equal(a, "--link-dir"):
+            return xac_take_link_arg(a, rest, opts, "link-dirs-rev")
         elif (al_equal(a, "--native-compiler") or al_equal(a, "--compiler")):
             return xac_take_str(a, rest, opts, "compiler")
         elif al_equal(a, "--xao-cache"):
@@ -1754,11 +1970,15 @@ def xac_append_run_flags(base_cmd: XacStrList, opts: XacOpts) -> XacStrList:
 def xac_compiler_modules() -> XacStrList:
     return [
         "xa_ir_asm.aln",
+        "xa_obj_elf.aln",
+        "xa_obj_macho.aln",
         "xa_stdlib.aln",
         "xa_stdlib_embed.aln",
         "xa_air.aln",
         "xa_air_lower.aln",
+        "xa_ffi_abi.aln",
         "xa_air_rt.aln",
+        "xa_air_rt_pal.aln",
         "xa_air_rt_w1_num.aln",
         "xa_air_rt_w1_data.aln",
         "xa_air_rt_w1_sys.aln",
@@ -2547,6 +2767,13 @@ def xac_jit_host_a64_p() -> bool:
     m = (xac_trim(nth(1, ex)) if al_num_eq(nth(0, ex), 0) else "")
     return (al_equal(m, "aarch64") or al_equal(m, "arm64"))
 
+# Report whether the host OS kernel is Darwin (`uname -s` is Darwin).
+# !caps: !exec
+def xac_host_darwin_p() -> bool:
+    ex = sys_exec(["uname", "-s"], "")
+    s = (xac_trim(nth(1, ex)) if al_num_eq(nth(0, ex), 0) else "")
+    return al_equal(s, "Darwin")
+
 # Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 # `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
 # passes `anc_ok`, and entries under $HOME are owned by the current user.
@@ -3129,7 +3356,7 @@ def xac_build_summary(opts: XacOpts, bin_path: str, backend: str, t0: int):
     ms = xac_format_ms((t1 - t0))
     desc = (
         ("target=" + opts.get("target"))
-        if al_truthy(xac_a64_target_p(opts))
+        if al_truthy(xac_non_x64_target_p(opts))
         else ("backend=" + backend)
     )
     return print(("Built " + bin_path + " (" + str(sz) + " B, " + desc + ") in " + ms + " ms"))
@@ -3143,7 +3370,7 @@ def xac_emit_build_ok(opts: XacOpts, bin_path: str, backend: str, err: str, t0: 
         ms = xac_format_ms((t1 - t0))
         tgt_json = (
             (",\"target\":" + xac_json_str(opts.get("target")))
-            if al_truthy(xac_a64_target_p(opts))
+            if al_truthy(xac_non_x64_target_p(opts))
             else ""
         )
         return print(
@@ -3392,19 +3619,22 @@ def xac_build_elf(opts: XacOpts, compiler: str, bin_path: str, t0: int, emit_ok:
     return xac_build_elf_as(opts, compiler, bin_path, "x86-64", t0, emit_ok)
 
 # Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
-# (x86-64, without XAO, `--gc-size` or profiling).
+# (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size` or profiling).
 def xac_fast_eligible_p(opts: XacOpts) -> bool:
     return (
         al_bool((not (opts.get("fast") is None))) and
         (
-            al_bool((not al_truthy(xac_a64_target_p(opts)))) and
+            al_bool((not al_truthy(xac_non_x64_target_p(opts)))) and
             (
-                al_bool((opts.get("emit-air") is None)) and
+                al_bool((not al_truthy(xac_obj_mode_p(opts)))) and
                 (
-                    al_bool((opts.get("emit-air-l") is None)) and
+                    al_bool((opts.get("emit-air") is None)) and
                     (
-                        al_bool((opts.get("xao-cache") is None)) and
-                        (al_bool((opts.get("gc-size") is None)) and al_bool((opts.get("profile") is None)))
+                        al_bool((opts.get("emit-air-l") is None)) and
+                        (
+                            al_bool((opts.get("xao-cache") is None)) and
+                            (al_bool((opts.get("gc-size") is None)) and al_bool((opts.get("profile") is None)))
+                        )
                     )
                 )
             )
@@ -3581,55 +3811,228 @@ def xac_run_built(opts: XacOpts, bin_path: str, tmp_bin: bool, used_backend: str
                 xac_safe_unlink(bin_path)
             return nrc
 
-# Stage and execute the selected build (ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
+# Build deterministic compiler argv for --out-obj compilation (and --link-* temp object emission).
+def xac_obj_compile_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacStrList:
+    r0 = reverse(
+        [
+            compiler,
+            "--call",
+            "xa-compile-air-obj-cli",
+            "--",
+            "--target",
+            xac_target_name(opts),
+            "--out-obj",
+            obj_path
+        ]
+    )
+    r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts))
+    r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"))
+    r3 = xac_push_opt_kv(r2, "--emit-header", opts.get("emit-header"))
+    r4 = xac_push_opt_kv(r3, "--minos", opts.get("minos"))
+    r5 = xac_push_opt_kv(r4, "--sdk-version", opts.get("sdk-version"))
+    r6 = cons(("-O2" if al_truthy(opts.get("o2")) else "-O1"), r5)
+    r7 = xac_push_opt_kv(r6, "--caps", opts.get("caps"))
+    r8 = (cons("--no-typecheck", r7) if al_truthy(opts.get("no-typecheck")) else (cons("--strict-types", r7) if al_truthy(opts.get("strict-types")) else r7))
+    r9 = cons(("--no-shake" if al_truthy(opts.get("no-shake")) else "--shake"), r8)
+    r10 = xac_push_opt_flag(r9, "--check-contracts", opts.get("check-contracts"))
+    man = opts.get("manifest")
+    r11 = (
+        xac_push_opt_kv(r10, "--aln-manifest", man)
+        if (not (man is None))
+        else xac_push_opt_kv(r10, "--file", opts.get("file"))
+    )
+    return reverse(r11)
+
+# Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l").
+def xac_prefix_link_args_loop(items: XacStrList, pfx: str, acc: XacStrList) -> XacStrList:
+    if (items is None):
+        return acc
+    else:
+        return xac_prefix_link_args_loop(tail(items), pfx, cons((pfx + head(items)), acc))
+
+# Locate a host linking tool (cc or ar) in vetted system/user directories, returning its path or nil.
+# !caps: (!fs-ro !exec !try)
+def xac_find_host_bin(name: str) -> Any:
+    return xac_jit_find_qemu_one(name)
+
+# Check that the host linker/archiver required by --link-exe/--link-shared/--link-staticlib exists.
+# !caps: (!fs-ro !exec !try)
+def xac_preflight_link_tool(opts: XacOpts) -> XacResult[Any]:
+    if (not (opts.get("link-staticlib") is None)):
+        ar = xac_find_host_bin("ar")
+        if (ar is None):
+            return cons(None, "--link-staticlib requires host archiver 'ar' (not found on PATH)")
+        else:
+            return cons(True, ar)
+    elif (not (opts.get("link-shared") is None)):
+        cc = xac_find_host_bin("cc")
+        if (cc is None):
+            return cons(None, "--link-shared requires host C compiler 'cc' (not found on PATH)")
+        else:
+            return cons(True, cc)
+    elif (not (opts.get("link-exe") is None)):
+        cc = xac_find_host_bin("cc")
+        if (cc is None):
+            return cons(None, "--link-exe requires host C compiler 'cc' (not found on PATH)")
+        else:
+            return cons(True, cc)
+    else:
+        return cons(True, None)
+
+# Build host linker argv for --link-exe, --link-shared, or --link-staticlib against a staged .o file.
+def xac_build_host_link_argv(opts: XacOpts, tool: str, obj_path: str, out_path: str) -> XacStrList:
+    dir_args = xac_prefix_link_args_loop(al_map_get_or(opts, "link-dirs-rev", None), "-L", None)
+    lib_args = xac_prefix_link_args_loop(al_map_get_or(opts, "link-libs-rev", None), "-l", None)
+    apple = xac_apple_target_p(opts)
+    if (not (opts.get("link-staticlib") is None)):
+        return [tool, "rcs", out_path, obj_path]
+    elif (not (opts.get("link-shared") is None)):
+        head_2 = (
+            [tool, "-dynamiclib", obj_path]
+            if al_truthy(apple)
+            else [tool, "-shared", obj_path, "-pthread"]
+        )
+        return append(head_2, dir_args, lib_args, ["-o", out_path])
+    else:
+        head_2 = ([tool, obj_path] if al_truthy(apple) else [tool, obj_path, "-pthread"])
+        return append(head_2, dir_args, lib_args, ["-o", out_path])
+
+# Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
+# !caps: (!io !fs !exec !try)
+def xac_do_compile_obj(opts: XacOpts, compiler: str, t0: int) -> int:
+    return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), link_tool(xac_preflight_link_tool(opts))(), (
+        lambda out_obj:
+            (
+                lambda link_exe:
+                    (
+                        lambda link_shared:
+                            (
+                                lambda link_static:
+                                    (
+                                        lambda dest:
+                                            (
+                                                lambda will_run:
+                                                    (
+                                                        lambda emit_ok:
+                                                            xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), tmp_dir(xac_build_staging_dir(dest))(), (
+                                                                lambda staged_obj:
+                                                                    (
+                                                                        lambda cmd:
+                                                                            (
+                                                                                lambda ex:
+                                                                                    (
+                                                                                        lambda rc:
+                                                                                            (
+                                                                                                lambda out:
+                                                                                                    (
+                                                                                                        lambda err:
+                                                                                                            ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, out, err, rc, "compiler failed", t0))[-1] if (not al_num_eq(rc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
+                                                                                                                xac_emit_json_err("compile", xac_pick_err_msg(out, err, "compiler produced no object output"), 1, t0)
+                                                                                                                if al_truthy(opts.get("json"))
+                                                                                                                else (xac_forward_io(out, err), xac_err("compiler produced no object output"))[-1]
+                                                                                                            ))[-1] if (not al_truthy(xac_regular_file_p(staged_obj))) else ((
+                                                                                                                lambda pub_ok:
+                                                                                                                    (xac_rm_temp_dir(tmp_dir), (
+                                                                                                                        xac_err_opts(opts, "compile", ("could not publish output: " + out_obj), 1, t0)
+                                                                                                                        if (not al_truthy(pub_ok))
+                                                                                                                        else ((xac_emit_build_ok(opts, out_obj, "obj", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
+                                                                                                                    ))[-1]
+                                                                                                            )(sys_rename(staged_obj, out_obj)) if (not (out_obj is None)) else (
+                                                                                                                lambda staged_link:
+                                                                                                                    (
+                                                                                                                        lambda lcmd:
+                                                                                                                            (
+                                                                                                                                lambda lex:
+                                                                                                                                    (
+                                                                                                                                        lambda lrc:
+                                                                                                                                            (
+                                                                                                                                                lambda lout:
+                                                                                                                                                    (
+                                                                                                                                                        lambda lerr:
+                                                                                                                                                            (
+                                                                                                                                                                lambda bname:
+                                                                                                                                                                    (xac_safe_unlink(staged_obj), ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, lout, lerr, lrc, (bname + " failed"), t0))[-1] if (not al_num_eq(lrc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
+                                                                                                                                                                        xac_emit_json_err("compile", xac_pick_err_msg(lout, lerr, (bname + " produced no output")), 1, t0)
+                                                                                                                                                                        if al_truthy(opts.get("json"))
+                                                                                                                                                                        else (xac_forward_io(lout, lerr), xac_err((bname + " produced no output")))[-1]
+                                                                                                                                                                    ))[-1] if (not al_truthy(xac_regular_file_p(staged_link))) else ((xac_rm_temp_dir(tmp_dir), xac_err_opts(opts, "compile", ("could not publish output: " + dest), 1, t0))[-1] if (not al_truthy(sys_rename(staged_link, dest))) else (xac_rm_temp_dir(tmp_dir), (xac_emit_build_ok(opts, dest, bname, lerr, t0) if al_truthy(emit_ok) else None), (xac_run_built(opts, dest, None, bname, t0) if al_truthy(will_run) else 0))[-1]))))[-1]
+                                                                                                                                                            )(("link-staticlib" if (not (link_static is None)) else ("link-shared" if (not (link_shared is None)) else "link-exe")))
+                                                                                                                                                    )(nth(2, lex))
+                                                                                                                                            )(nth(1, lex))
+                                                                                                                                    )(nth(0, lex))
+                                                                                                                            )(sys_exec(lcmd, ""))
+                                                                                                                    )(xac_build_host_link_argv(opts, link_tool, staged_obj, staged_link))
+                                                                                                            )(xac_path_join(tmp_dir, "out_linked")))))
+                                                                                                    )(nth(2, ex))
+                                                                                            )(nth(1, ex))
+                                                                                    )(nth(0, ex))
+                                                                            )(sys_exec(cmd, ""))
+                                                                    )(xac_obj_compile_argv(opts, compiler, staged_obj))
+                                                            )(xac_path_join(tmp_dir, "out.o")))
+                                                    )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else True))
+                                            )((al_bool((not (link_exe is None))) and al_bool((not (opts.get("run") is None)))))
+                                    )((
+                                            out_obj
+                                            if al_truthy(out_obj)
+                                            else (link_exe if al_truthy(link_exe) else (link_shared if al_truthy(link_shared) else link_static))
+                                        ))
+                            )(opts.get("link-staticlib"))
+                    )(opts.get("link-shared"))
+            )(opts.get("link-exe"))
+    )(opts.get("out-obj")))
+
+# Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 # !caps: (!io !fs !net !exec !try)
 def xac_do_compile_with(opts: XacOpts, compiler: str, self_dir: str, t0: int) -> int:
-    destination = opts.get("bin")
-    xao_destination = (destination if al_truthy(opts.get("xao-cache")) else None)
-    return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (tmp_dir((cons(True, None) if al_truthy(xao_destination) else xac_build_staging_dir(destination))))(), (
-        lambda staged:
-            (
-                lambda fast_staged:
-                    (
-                        lambda will_run:
-                            (
-                                lambda emit_ok:
-                                    (
-                                        lambda res:
-                                            (
-                                                lambda brc:
-                                                    (
-                                                        lambda used_backend:
-                                                            (
-                                                                lambda run_path:
-                                                                    (
-                                                                        lambda rc:
-                                                                            (xac_rm_temp_dir(tmp_dir), rc)[-1]
-                                                                    )((
-                                                                            xac_run_built(opts, run_path, al_bool((destination is None)), used_backend, t0)
-                                                                            if al_num_eq(brc, 0)
-                                                                            else brc
-                                                                        ))
-                                                            )((
-                                                                    destination
-                                                                    if al_truthy(destination)
-                                                                    else (fast_staged if al_equal(used_backend, "daemon") else staged)
-                                                                ))
-                                                    )(tail(res))
-                                            )(head(res))
-                                    )(((
-                                            lambda bname:
-                                                cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
-                                        )(("acr-a64" if al_truthy(xac_a64_target_p(opts)) else "acr")) if (al_truthy(opts.get("acr")) and (opts.get("acr-fastpath") is None)) else (cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") if al_truthy(opts.get("xao-cache")) else (cons(xac_build_elf_as(opts, compiler, staged, "aarch64", t0, emit_ok), "aarch64") if al_truthy(xac_a64_target_p(opts)) else (cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") if (al_truthy(xac_fast_eligible_p(opts)) and
-                                            al_truthy(xac_try_build_fast(opts, compiler, fast_staged))) else cons(xac_build_elf(opts, compiler, staged, t0, emit_ok), "x86-64"))))))
-                            )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else (None if (al_truthy(opts.get("acr")) and (destination is None)) else True)))
-                    )((
-                            True
-                            if (not (opts.get("run") is None))
-                            else (al_bool((destination is None)) if al_truthy(opts.get("acr")) else None)
-                        ))
-            )((xac_path_join(tmp_dir, "out_fast") if al_truthy(tmp_dir) else None))
-    )((xao_destination if al_truthy(xao_destination) else xac_path_join(tmp_dir, "out_bin"))))
+    if al_truthy(xac_obj_mode_p(opts)):
+        return xac_do_compile_obj(opts, compiler, t0)
+    else:
+        destination = opts.get("bin")
+        xao_destination = (destination if al_truthy(opts.get("xao-cache")) else None)
+        return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (tmp_dir((cons(True, None) if al_truthy(xao_destination) else xac_build_staging_dir(destination))))(), (
+            lambda staged:
+                (
+                    lambda fast_staged:
+                        (
+                            lambda will_run:
+                                (
+                                    lambda emit_ok:
+                                        (
+                                            lambda res:
+                                                (
+                                                    lambda brc:
+                                                        (
+                                                            lambda used_backend:
+                                                                (
+                                                                    lambda run_path:
+                                                                        (
+                                                                            lambda rc:
+                                                                                (xac_rm_temp_dir(tmp_dir), rc)[-1]
+                                                                        )((
+                                                                                xac_run_built(opts, run_path, al_bool((destination is None)), used_backend, t0)
+                                                                                if al_num_eq(brc, 0)
+                                                                                else brc
+                                                                            ))
+                                                                )((
+                                                                        destination
+                                                                        if al_truthy(destination)
+                                                                        else (fast_staged if al_equal(used_backend, "daemon") else staged)
+                                                                    ))
+                                                        )(tail(res))
+                                                )(head(res))
+                                        )(((
+                                                lambda bname:
+                                                    cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
+                                            )(("acr-a64" if al_truthy(xac_a64_target_p(opts)) else "acr")) if (al_truthy(opts.get("acr")) and (opts.get("acr-fastpath") is None)) else (cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") if al_truthy(opts.get("xao-cache")) else (cons(xac_build_elf_as(opts, compiler, staged, "aarch64", t0, emit_ok), "aarch64") if al_truthy(xac_a64_target_p(opts)) else (cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") if (al_truthy(xac_fast_eligible_p(opts)) and
+                                                al_truthy(xac_try_build_fast(opts, compiler, fast_staged))) else cons(xac_build_elf(opts, compiler, staged, t0, emit_ok), "x86-64"))))))
+                                )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else (None if (al_truthy(opts.get("acr")) and (destination is None)) else True)))
+                        )((
+                                True
+                                if (not (opts.get("run") is None))
+                                else (al_bool((destination is None)) if al_truthy(opts.get("acr")) else None)
+                            ))
+                )((xac_path_join(tmp_dir, "out_fast") if al_truthy(tmp_dir) else None))
+        )((xao_destination if al_truthy(xao_destination) else xac_path_join(tmp_dir, "out_bin"))))
 
 # Remove the temporary optimized source file and temp directory produced by alien-opt.
 # !caps: (!fs !exec !try)
@@ -3765,8 +4168,8 @@ def xac_do_lean(opts: XacOpts, self_dir: str, t0: int) -> int:
     file_p = opts.get("file")
     if al_truthy(opts.get("no-typecheck")):
         return xac_err_opts(opts, "lean", "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)", 1, t0)
-    elif al_truthy(xac_a64_target_p(opts)):
-        return xac_err_opts(opts, "lean", "--lean does not support --target aarch64-linux", 1, t0)
+    elif al_truthy(xac_non_x64_target_p(opts)):
+        return xac_err_opts(opts, "lean", ("--lean does not support --target " + opts.get("target")), 1, t0)
     elif (file_p is None):
         return xac_err_opts(opts, "lean", "--lean requires --file <path>", 1, t0)
     elif (not al_truthy(xac_regular_file_p(file_p))):
@@ -3859,8 +4262,8 @@ def xac_run_render_on(opts: XacOpts, self_dir: str, src_path: str, orig_path: st
 # !caps: (!io !fs !exec !try)
 def xac_do_render(opts: XacOpts, self_dir: str, t0: int) -> int:
     file_p = opts.get("file")
-    if al_truthy(xac_a64_target_p(opts)):
-        return xac_err_opts(opts, "render", "--render does not support --target aarch64-linux", 1, t0)
+    if al_truthy(xac_non_x64_target_p(opts)):
+        return xac_err_opts(opts, "render", ("--render does not support --target " + opts.get("target")), 1, t0)
     elif (file_p is None):
         return xac_err_opts(opts, "render", "--render requires --file <path>", 1, t0)
     elif (not al_truthy(xac_regular_file_p(file_p))):
@@ -4337,6 +4740,55 @@ def xac_run_shadowed_p(path: str, fn: Any) -> bool:
                     else None
                 )
 
+# Guard a writable output path against empty strings, control chars, symlinks, input aliasing, and directories.
+# !caps: (!fs-ro !exec !try)
+def xac_validate_out_path(opts: XacOpts, flag: str, out_p: Any, compiler: str) -> Any:
+    if (out_p is None):
+        return None
+    elif (al_num_eq(al_len(out_p), 0) or al_truthy(xac_has_bad_path_ctrl_p(out_p))):
+        return ("invalid " + flag + " path: " + out_p)
+    else:
+        shit = xac_path_symlink_hit(out_p)
+        if (not (shit is None)):
+            return ("Security error: refusing symlinked " + flag + " path: " + shit)
+        elif al_truthy(xac_build_output_alias_p(opts, out_p, compiler)):
+            return (flag + " aliases a compiler input")
+        elif al_truthy((lambda st: (nth(3, st) if al_truthy(st) else None))(xac_try_stat(out_p))):
+            return (flag + " path is a directory: " + out_p)
+        else:
+            return None
+
+# Validate all active object/link/header output paths and check for output-to-header aliasing.
+# !caps: (!fs-ro !exec !try)
+def xac_validate_obj_outputs(opts: XacOpts, compiler: str) -> Any:
+    out_obj = opts.get("out-obj")
+    link_exe = opts.get("link-exe")
+    link_shared = opts.get("link-shared")
+    link_static = opts.get("link-staticlib")
+    hdr = opts.get("emit-header")
+    primary = (
+        out_obj
+        if al_truthy(out_obj)
+        else (link_exe if al_truthy(link_exe) else (link_shared if al_truthy(link_shared) else link_static))
+    )
+    e1 = xac_validate_out_path(opts, "--out-obj", out_obj, compiler)
+    e2 = (e1 if al_truthy(e1) else xac_validate_out_path(opts, "--link-exe", link_exe, compiler))
+    e3 = (e2 if al_truthy(e2) else xac_validate_out_path(opts, "--link-shared", link_shared, compiler))
+    e4 = (
+        e3
+        if al_truthy(e3)
+        else xac_validate_out_path(opts, "--link-staticlib", link_static, compiler)
+    )
+    e5 = (e4 if al_truthy(e4) else xac_validate_out_path(opts, "--emit-header", hdr, compiler))
+    if (not (e5 is None)):
+        return e5
+    elif ((not (hdr is None)) and
+        (not (primary is None)) and
+        (al_equal(hdr, primary) or al_truthy(xac_output_alias_p(hdr, primary)))):
+        return "--emit-header path aliases the primary build output"
+    else:
+        return None
+
 # Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output
 # aliasing before building.
 # !caps: (!io !fs !net !exec !try)
@@ -4367,9 +4819,9 @@ def xac_do_compile(opts: XacOpts, self_dir: str, t0: int) -> int:
                 return xac_err_opts(opts, "cli", lib_err, 1, t0)
             else:
                 return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (compiler(xac_resolve_compiler(opts, self_dir)))(), (
-                    lambda binary:
-                        (xac_err_opts(opts, "compile", "output aliases a compiler input", 1, t0) if al_truthy(xac_build_output_alias_p(opts, binary, compiler)) else (xac_do_compile_file(opts, file_p, compiler, self_dir, t0) if al_truthy(file_p) else xac_do_compile_with(opts, compiler, self_dir, t0)))
-                )(opts.get("bin")))
+                    lambda binary, obj_err:
+                        (xac_err_opts(opts, "compile", obj_err, 1, t0) if (not (obj_err is None)) else (xac_err_opts(opts, "compile", "output aliases a compiler input", 1, t0) if al_truthy(xac_build_output_alias_p(opts, binary, compiler)) else (xac_do_compile_file(opts, file_p, compiler, self_dir, t0) if al_truthy(file_p) else xac_do_compile_with(opts, compiler, self_dir, t0))))
+                )(opts.get("bin"), xac_validate_obj_outputs(opts, compiler)))
 
 # The limits are spliced unquoted into the daemon request: digits only, positive, no bignums.
 def xac_eval_limit_ok_p(s: Any) -> bool:
@@ -8114,8 +8566,8 @@ def xac_do_verify(opts: XacOpts, self_dir: str, t0: int) -> int:
             return xac_err_opts(opts, "verify", "--verify requires --file <path>", 1, t0)
         elif (not al_truthy(xac_regular_file_p(file_p))):
             return xac_err_opts(opts, "verify", ("input file not found: " + file_p), 1, t0)
-        elif al_truthy(xac_a64_target_p(opts)):
-            return xac_err_opts(opts, "verify", "--verify does not support --target aarch64-linux", 1, t0)
+        elif al_truthy(xac_non_x64_target_p(opts)):
+            return xac_err_opts(opts, "verify", ("--verify does not support --target " + opts.get("target")), 1, t0)
         elif (not (opts.get("xao-cache") is None)):
             return xac_err_opts(opts, "verify", "--verify does not support --xao-cache", 1, t0)
         elif ((not (opts.get("caps") is None)) and (not al_equal(opts.get("caps"), "none"))):
@@ -8295,6 +8747,10 @@ def xac_flag_for_key(opts: XacOpts, k: str) -> str:
         return al_map_get_or(opts, "lean-out-flag", "--lean-out")
     elif al_equal(k, "aln-manifest"):
         return "--aln-manifest"
+    elif al_equal(k, "link-libs-rev"):
+        return "--link-lib"
+    elif al_equal(k, "link-dirs-rev"):
+        return "--link-dir"
     else:
         return ("--" + k)
 
@@ -8788,6 +9244,10 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
             return cons("cli", "--no-actor-fastpath requires --acr (or --runtime acr)")
         else:
             return None
+    elif al_truthy(xac_apple_target_p(opts)):
+        return cons("compile", ("--acr is not supported on " + opts.get("target") + " (deferred to Phase 2B)"))
+    elif (al_truthy(xac_obj_mode_p(opts)) or al_truthy(opts.get("lib"))):
+        return cons("compile", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
     elif (al_truthy(opts.get("acr-coop")) and al_truthy(opts.get("o2"))):
         return cons("compile", "--acr-coop cannot be combined with -O2")
     elif (not (opts.get("jit-aln") is None)):
@@ -8871,8 +9331,8 @@ def xac_daemon_dropped_flag(opts: XacOpts, mode: str) -> Any:
             return "--profile"
     elif al_truthy(opts.get("o2")):
         return "-O2"
-    elif al_truthy(xac_a64_target_p(opts)):
-        return "--target aarch64-linux"
+    elif al_truthy(xac_non_x64_target_p(opts)):
+        return ("--target " + opts.get("target"))
     elif al_truthy(opts.get("no-shake")):
         return "--no-shake"
     elif (al_truthy(opts.get("shake")) and (not al_equal(mode, "compile-daemon"))):
@@ -8928,6 +9388,160 @@ def xac_no_typecheck_conflict_err(opts: XacOpts) -> Any:
         return cons("cli", "--reader-self-test cannot be combined with --no-typecheck")
     elif ((not (opts.get("assemble") is None)) and (not al_truthy(xac_has_action_after_assemble(opts)))):
         return cons("assemble", "--assemble cannot be combined with --no-typecheck")
+    else:
+        return None
+
+# Count how many mutually exclusive primary build output flags are set in opts.
+def xac_output_mode_count(opts: XacOpts) -> int:
+    return al_wrap(((1 if (not (opts.get("bin") is None)) else 0) + al_wrap(((1 if (not (opts.get("out-obj") is None)) else 0) + al_wrap(((1 if (not (opts.get("link-exe") is None)) else 0) + al_wrap(((1 if (not (opts.get("link-shared") is None)) else 0) + (1 if (not (opts.get("link-staticlib") is None)) else 0)))))))))
+
+# Return the first active multi-target/object/link flag name in opts, or nil if none is set.
+def xac_first_mt_flag(opts: XacOpts) -> Any:
+    if (not (opts.get("out-obj") is None)):
+        return "--out-obj"
+    elif (not (opts.get("link-exe") is None)):
+        return "--link-exe"
+    elif (not (opts.get("link-shared") is None)):
+        return "--link-shared"
+    elif (not (opts.get("link-staticlib") is None)):
+        return "--link-staticlib"
+    elif al_truthy(opts.get("lib")):
+        return "--lib"
+    elif (not (opts.get("lib-prefix") is None)):
+        return "--lib-prefix"
+    elif (not (opts.get("emit-header") is None)):
+        return "--emit-header"
+    elif (not (opts.get("minos") is None)):
+        return "--minos"
+    elif (not (opts.get("sdk-version") is None)):
+        return "--sdk-version"
+    elif (not (opts.get("link-libs-rev") is None)):
+        return "--link-lib"
+    elif (not (opts.get("link-dirs-rev") is None)):
+        return "--link-dir"
+    else:
+        return None
+
+# Return the active non-compile mode flag name for conflict diagnostics, or nil.
+def xac_active_non_compile_flag(opts: XacOpts) -> Any:
+    if al_truthy(opts.get("emit-air")):
+        return "--emit-air"
+    elif al_truthy(opts.get("emit-air-l")):
+        return "--emit-air-l"
+    elif al_truthy(opts.get("lean")):
+        return "--lean"
+    elif (not (opts.get("render") is None)):
+        return "--render"
+    elif al_truthy(opts.get("fmt")):
+        return "--fmt"
+    elif al_truthy(opts.get("verify")):
+        return "--verify"
+    elif al_truthy(opts.get("verify-native")):
+        return "--verify-native"
+    elif al_truthy(opts.get("expand-macros")):
+        return "--expand-macros"
+    elif (not (opts.get("jit-aln") is None)):
+        return "--jit-aln"
+    elif al_truthy(opts.get("compile-daemon")):
+        return "--compile-daemon"
+    elif al_truthy(opts.get("daemon-start")):
+        return "--daemon-start"
+    elif al_truthy(opts.get("daemon-stop")):
+        return "--daemon-stop"
+    elif al_truthy(opts.get("daemon-status")):
+        return "--daemon-status"
+    elif (not (opts.get("eval-fast") is None)):
+        return "--eval-fast"
+    elif (not (opts.get("setup-git-diff") is None)):
+        return "--setup-git-diff"
+    elif al_truthy(opts.get("reader-self-test")):
+        return "--reader-self-test"
+    else:
+        return None
+
+# Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed.
+# !caps: !exec
+def xac_mt_conflict_err(opts: XacOpts) -> Any:
+    apple = xac_apple_target_p(opts)
+    ios = xac_ios_target_p(opts)
+    tgt = xac_target_name(opts)
+    nc_flag = xac_active_non_compile_flag(opts)
+    mt_flag = xac_first_mt_flag(opts)
+    if (al_truthy(apple) and al_truthy(opts.get("safe-jit"))):
+        return cons("jit", ("--safe-jit is not supported on " + tgt))
+    elif (al_truthy(apple) and al_truthy(opts.get("sandbox"))):
+        return cons("jit", ("--sandbox is not supported on " + tgt))
+    elif (al_truthy(apple) and (not (opts.get("jit-aln") is None))):
+        return cons("jit", ("--jit-aln is not supported on " + tgt))
+    elif ((not (nc_flag is None)) and (not (mt_flag is None))):
+        return cons("cli", (mt_flag + " cannot be combined with " + nc_flag))
+    elif (al_truthy(apple) and (not (opts.get("bin") is None))):
+        return cons("compile", ("--out-elf is not supported on " + tgt + " (use --out-obj <path.o>)"))
+    elif (al_truthy(ios) and (not (opts.get("link-exe") is None))):
+        return cons(
+            "compile",
+            ("--link-exe is not supported on " + tgt + " (iOS targets are library-only; use --out-obj or --link-staticlib)")
+        )
+    elif (al_truthy(ios) and (not (opts.get("run") is None))):
+        return cons("run", ("--run is not supported on " + tgt + " (iOS targets are library-only)"))
+    elif (al_truthy(xac_darwin_target_p(opts)) and
+        (not (opts.get("run") is None)) and
+        (not al_truthy(xac_host_darwin_p()))):
+        return cons("run", "--run on aarch64-apple-darwin is not supported on a non-Darwin host")
+    elif ((not (opts.get("minos") is None)) and (not al_truthy(apple))):
+        return cons(
+            "cli",
+            ("--minos is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " + tgt)
+        )
+    elif ((not (opts.get("sdk-version") is None)) and (not al_truthy(apple))):
+        return cons(
+            "cli",
+            ("--sdk-version is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " + tgt)
+        )
+    elif ((not (opts.get("out-obj") is None)) and (not (opts.get("bin") is None))):
+        return cons("cli", "--out-obj cannot be combined with --out-elf/--bin")
+    elif (xac_output_mode_count(opts) > 1):
+        return cons(
+            "cli",
+            "--out-elf/--bin, --out-obj, --link-exe, --link-shared, and --link-staticlib are mutually exclusive"
+        )
+    elif (al_truthy(opts.get("lib")) and (not (opts.get("bin") is None))):
+        return cons(
+            "cli",
+            "--lib cannot be combined with --out-elf (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)"
+        )
+    elif (al_truthy(opts.get("lib")) and (not (opts.get("link-exe") is None))):
+        return cons(
+            "cli",
+            "--lib cannot be combined with --link-exe (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)"
+        )
+    elif (al_truthy(opts.get("lib")) and (not al_truthy(xac_obj_mode_p(opts)))):
+        return cons("cli", "--lib requires --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>")
+    elif ((not (opts.get("lib-prefix") is None)) and (not al_truthy(xac_effective_lib_p(opts)))):
+        return cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)")
+    elif ((not (opts.get("emit-header") is None)) and (not al_truthy(xac_obj_mode_p(opts)))):
+        return cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
+    elif (((not (opts.get("link-libs-rev") is None)) or (not (opts.get("link-dirs-rev") is None))) and
+        (opts.get("link-exe") is None) and
+        (opts.get("link-shared") is None)):
+        return cons("cli", "--link-lib and --link-dir require --link-exe or --link-shared")
+    elif ((not (opts.get("run") is None)) and
+        ((not (opts.get("out-obj") is None)) or
+            (not (opts.get("link-shared") is None)) or
+            (not (opts.get("link-staticlib") is None)) or
+            al_truthy(opts.get("lib")))):
+        return cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib")
+    elif (((not (opts.get("xao-cache") is None)) or al_truthy(opts.get("auto-xao"))) and
+        (al_truthy(xac_obj_mode_p(opts)) or al_truthy(apple))):
+        return cons(
+            "compile",
+            "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple targets)"
+        )
+    elif (al_truthy(apple) and
+        (nc_flag is None) and
+        (not al_truthy(xac_obj_mode_p(opts))) and
+        ((not (opts.get("file") is None)) or (not (opts.get("manifest") is None)))):
+        return cons("compile", ("--out-elf is not supported on " + tgt + " (use --out-obj <path.o>)"))
     else:
         return None
 
@@ -8996,6 +9610,6 @@ def xa_cli_main() -> int:
                                 if (ce is None)
                                 else cons(("emit-air-l" if al_truthy(opts0.get("emit-air-l")) else "emit-air"), ce)
                             )
-                    )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else None))))))))))))))
+                    )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else (xac_mt_conflict_err(opts0) if (not (xac_mt_conflict_err(opts0) is None)) else None)))))))))))))))
         )(xac_source_output_conflict_err(opts0)))
 
