@@ -59,24 +59,40 @@
   (def cuda-op-block-2d () -> i64
     16)
 
-  ;; Computes positive ceiling division max(1, ceil(n / b)), rejecting non-positive b.
-  (def- div-ceil-pos ((n i64) (b i64)) -> i64
+  ;; Converts a nonnegative extent to CUDA block count without a rounding-add overflow.
+  (def- grid-axis ((n i64) (b i64) (max-grid i64)) -> i64
     (cond
-      ((fx<= b 0) (error "cuda_ops: block dimension must be positive"))
-      ((fx<= n 0) 1)
-      (t (fx/ (fx+ n (fx- b 1)) b))))
+      ((or (fx< n 0) (fx<= b 0)) (error "cuda_ops: negative extent or nonpositive block dimension"))
+      ((fx= n 0) 1)
+      (t
+       (let ((g (fx+ 1 (fx/ (fx- n 1) b))))
+         (if (fx<= g max-grid) g (error "cuda_ops: grid dimension exceeds CUDA limit"))))))
 
-  ;; Computes 1D grid dimensions (list gx 1 1) covering n work items with block size bx.
+  ;; Computes the grid for a CUDA block of at most 1024 threads.
   (def cuda-op-grid-1d ((n i64) (bx i64)) -> (list i64)
-    (list (div-ceil-pos n bx) 1 1))
+    (if (fx<= bx 1024)
+      (list (grid-axis n bx 2147483647) 1 1)
+      (error "cuda_ops: block has more than 1024 threads")))
 
-  ;; Computes 2D grid dimensions (list gx gy 1) covering rows x cols with block size bx x by.
+  ;; Builds a checked grid. The usual 16x16 tile uses shifts instead of two divisions.
+  (def- matrix-grid ((batch i64) (rows i64) (cols i64) (bx i64) (by i64)) -> (list i64)
+    (cond
+      ((or (fx< batch 0) (fx> batch 65535)) (error "cuda_ops: grid Z outside CUDA limit"))
+      ((and (fx= bx 16) (fx= by 16) (fx>= (fxor rows cols) 0) (fx<= rows 1048560) (fx<= cols 34359738352))
+       (list (if (fx= cols 0) 1 (fxshr (fx+ cols 15) 4))
+             (if (fx= rows 0) 1 (fxshr (fx+ rows 15) 4))
+             (if (fx= batch 0) 1 batch)))
+      ((and (fx> bx 0) (fx<= bx 1024) (fx> by 0) (fx<= by 1024) (fx<= (fx* bx by) 1024))
+       (list (grid-axis cols bx 2147483647) (grid-axis rows by 65535) (if (fx= batch 0) 1 batch)))
+      (t (error "cuda_ops: invalid 2D CUDA block dimensions"))))
+
+  ;; Computes a checked 2D grid, preserving one block for empty axes.
   (def cuda-op-grid-2d ((rows i64) (cols i64) (bx i64) (by i64)) -> (list i64)
-    (list (div-ceil-pos cols bx) (div-ceil-pos rows by) 1))
+    (matrix-grid 1 rows cols bx by))
 
-  ;; Computes 3D grid dimensions (list gx gy gz) covering batch x rows x cols with block size bx x by.
+  ;; Computes a checked batched grid, including CUDA's smaller Y and Z limits.
   (def cuda-op-grid-3d ((batch i64) (rows i64) (cols i64) (bx i64) (by i64)) -> (list i64)
-    (list (div-ceil-pos cols bx) (div-ceil-pos rows by) (if (fx<= batch 0) 1 batch)))
+    (matrix-grid batch rows cols bx by))
 
   ;; Returns t iff dt is a supported GPU IR scalar dtype.
   (def cuda-op-dtype-p ((dt any)) -> bool
@@ -152,9 +168,7 @@
   ;; Returns t iff copy-strided supports dtype dt and integer rank in [1, 6].
   (def cuda-op-copy-strided-supported-p ((dt any) (rank any)) -> bool
     (and (cuda-op-dtype-p dt)
-         (numberp rank)
-         (fx>= rank 1)
-         (fx<= rank 6)))
+         (or (eq rank 1) (eq rank 2) (eq rank 3) (eq rank 4) (eq rank 5) (eq rank 6))))
 
   ;; Returns t iff reduce-axis supports op on dtype dt.
   (def cuda-op-reduce-axis-supported-p ((op any) (dt any)) -> bool
@@ -172,12 +186,21 @@
   (def cuda-op-scatter-add-uses-atomic-p ((dt sym)) -> bool
     (eq dt 'f32))
 
-  ;; Computes the 1D grid dimensions for launching scatter-add on dtype dt.
+  ;; Uses a fixed-width fast path when the extents bound every intermediate product.
   (def cuda-op-scatter-add-grid ((dt sym) (outer i64) (dst-axis i64) (idx-axis i64) (inner i64)) -> (list i64)
-    (let ((n (if (cuda-op-scatter-add-uses-atomic-p dt)
-               (fx* (fx* outer idx-axis) inner)
-               (fx* (fx* outer dst-axis) inner))))
-      (cuda-op-grid-1d n (cuda-op-block-1d))))
+    (let* ((dims (fxor (fxor outer inner) (fxor dst-axis idx-axis)))
+           (axis (if (cuda-op-scatter-add-uses-atomic-p dt) idx-axis dst-axis)))
+      (cond
+        ((fx< dims 0) (error "cuda_ops: negative scatter-add extent"))
+        ;; 4095^3 fits within CUDA's X grid times the 64-thread block width.
+        ((fx<= dims 4095)
+         (let ((n (fx* (fx* outer axis) inner)))
+           (list (if (fx= n 0) 1 (fxshr (fx+ n 63) 6)) 1 1)))
+        (t
+         (let ((n (* outer axis inner)))
+           (if (<= n 137438953408)
+             (cuda-op-grid-1d n (cuda-op-block-1d))
+             (error "cuda_ops: scatter-add grid exceeds CUDA limit")))))))
 
   ;; Returns t iff GEMM supports dtype dt (f32 or f64).
   (def cuda-op-gemm-supported-p ((dt any)) -> bool
@@ -238,17 +261,19 @@
   (def- idx-to-i64-expr ((idx-dt sym) (e any)) -> any
     (if (eq idx-dt 'i64) e (list 'cast 'i64 e)))
 
-  ;; Computes exact binary power of two 2^e in f64 for non-negative integer e.
-  (def- f64-pow2-pos ((e i64) (acc f64)) -> f64
-    (if (fx<= e 0)
-      acc
-      (f64-pow2-pos (fx- e 1) (f64* acc 2.0))))
+  ;; Builds exact powers of two for f64 range reduction in logarithmic host work.
+  (def- f64-pow-nonneg ((e i64) (base f64) (acc f64)) -> f64
+    (cond
+      ((fx= e 0) acc)
+      ((fx= e 1) (f64* acc base))
+      (t (f64-pow-nonneg (fx/ e 2) (f64* base base)
+                         (if (fx= (fxand e 1) 0) acc (f64* acc base))))))
 
   ;; Computes exact binary power of two 2^e in f64 for any integer e in [-512, 512].
   (def- f64-pow2 ((e i64)) -> f64
     (if (fx>= e 0)
-      (f64-pow2-pos e 1.0)
-      (f64/ 1.0 (f64-pow2-pos (fx- 0 e) 1.0))))
+      (f64-pow-nonneg e 2.0 1.0)
+      (f64-pow-nonneg (fx- 0 e) 0.5 1.0)))
 
   ;; ---------------------------------------------------------------------------
   ;; High-accuracy f32/f64 math expression builders (pure GPU IR ops only)

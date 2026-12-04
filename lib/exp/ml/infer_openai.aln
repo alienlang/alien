@@ -102,14 +102,18 @@
                (cons 'err (cat "parameter '" key "' must be a finite number")))))
           (t (cons 'err (cat "parameter '" key "' must be a number")))))))
 
-  ;; Extracts an optional exact integer field from obj, rejecting floats or non-numbers.
+  ;; Filters arbitrary-precision JSON integers before they can reach fixnum operations.
+  (def- request-int-p ((v any)) -> bool
+    (and (exact-int-p v) (>= v -1152921504606846976) (<= v 1152921504606846975)))
+
+  ;; Extracts an optional integer representable by the engine's fixnum fields.
   (def- parse-opt-int ((obj (map str any)) (key str) (default-val i64)) -> (pair sym any)
     (if (json-absent-or-null-p obj key)
       (cons 'ok default-val)
       (let ((v (get obj key)))
-        (if (exact-int-p v)
+        (if (request-int-p v)
           (cons 'ok v)
-          (cons 'err (cat "parameter '" key "' must be an integer"))))))
+          (cons 'err (cat "parameter '" key "' must be a supported integer"))))))
 
   ;; Extracts an optional boolean field from obj, rejecting non-booleans.
   (def- parse-opt-bool ((obj (map str any)) (key str) (default-val bool)) -> (pair sym any)
@@ -135,7 +139,7 @@
     (cond
       ((and (not (json-absent-or-null-p obj "n"))
             (let ((nv (get obj "n")))
-              (or (not (exact-int-p nv)) (not (fx= nv 1)))))
+              (or (not (exact-int-p nv)) (not (= nv 1)))))
        (cons 'err "unsupported parameter: n must be 1"))
       ((and (not (json-absent-or-null-p obj "logprobs"))
             (not (j/sjfalse-p (get obj "logprobs"))))
@@ -150,7 +154,7 @@
        (cons 'err "unsupported parameter: tool_choice"))
       ((and (not (json-absent-or-null-p obj "best_of"))
             (let ((bv (get obj "best_of")))
-              (or (not (exact-int-p bv)) (not (fx= bv 1)))))
+              (or (not (exact-int-p bv)) (not (= bv 1)))))
        (cons 'err "unsupported parameter: best_of must be 1"))
       (t (cons 'ok t))))
 
@@ -227,10 +231,12 @@
               (rstop (parse-stop-field obj)))
           (cond
             ((eq (car rm) 'err) rm)
+            ((fx= (len (cdr rm)) 0) (cons 'err "parameter 'model' must be non-empty"))
             ((eq (car rmax) 'err) rmax)
             ((or (fx< (cdr rmax) 1) (fx> (cdr rmax) 65536))
              (cons 'err "parameter 'max_tokens' must be in [1, 65536]"))
             ((eq (car rtemp) 'err) rtemp)
+            ((f64> (cdr rtemp) 2.0) (cons 'err "parameter 'temperature' must be in [0, 2]"))
             ((eq (car rtopp) 'err) rtopp)
             ((eq (car rtopk) 'err) rtopk)
             ((eq (car rminp) 'err) rminp)
@@ -240,6 +246,8 @@
             ((eq (car rseed) 'err) rseed)
             ((eq (car rstream) 'err) rstream)
             ((eq (car rusage) 'err) rusage)
+            ((and (cdr rusage) (not (cdr rstream)))
+             (cons 'err "stream_options.include_usage requires stream=true"))
             ((eq (car rjson) 'err) rjson)
             ((eq (car radapt) 'err) radapt)
             ((eq (car rstop) 'err) rstop)
@@ -724,34 +732,27 @@
              "choices" (vec choice)
              "usage" usage))))
 
-  ;; Formats one /v1/chat/completions SSE chunk frame ("data: {...}\n\n") compatible with exp.sse.
+  ;; Quotes a possibly absent SSE field without allocating a JSON null sentinel.
+  (def- sse-json-field ((v (? str))) -> str
+    (if (null v) "null" (j/encode v)))
+
+  ;; Formats a chat delta directly in the generic JSON encoder's sorted-key order.
   (def format-chat-sse-chunk ((req-id str) (created i64) (model str)
                               (role (? str)) (content (? str)) (finish-reason (? str))) -> str
-    (let* ((d0 (map))
-           (d1 (if (null role) d0 (put d0 "role" role)))
-           (d2 (if (null content) d1 (put d1 "content" (utf8-sanitize content))))
-           (fr (if (null finish-reason) (j/json-null) finish-reason))
-           (choice (map "index" 0 "delta" d2 "finish_reason" fr))
-           (payload (j/encode
-                      (map "id" req-id
-                           "object" "chat.completion.chunk"
-                           "created" created
-                           "model" model
-                           "choices" (vec choice)))))
-      (cat "data: " payload "\n\n")))
+    (let ((role-field (if (null role) "" (cat "\"role\":" (j/encode role))))
+          (text-field (if (null content) "" (cat "\"content\":" (j/encode (utf8-sanitize content))))))
+      (bytes-concat (list "data: {\"choices\":[{\"delta\":{" text-field
+        (if (and (not (null role)) (not (null content))) "," "") role-field
+        "},\"finish_reason\":" (sse-json-field finish-reason) ",\"index\":0}],\"created\":"
+        (str created) ",\"id\":" (j/encode req-id) ",\"model\":" (j/encode model)
+        ",\"object\":\"chat.completion.chunk\"}\n\n"))))
 
-  ;; Formats one /v1/completions SSE chunk frame ("data: {...}\n\n").
+  ;; Formats a text-completion SSE chunk without building or sorting temporary JSON objects.
   (def format-completions-sse-chunk ((req-id str) (created i64) (model str)
                                      (text str) (finish-reason (? str))) -> str
-    (let* ((fr (if (null finish-reason) (j/json-null) finish-reason))
-           (choice (map "index" 0 "text" (utf8-sanitize text) "finish_reason" fr))
-           (payload (j/encode
-                      (map "id" req-id
-                           "object" "text_completion"
-                           "created" created
-                           "model" model
-                           "choices" (vec choice)))))
-      (cat "data: " payload "\n\n")))
+    (bytes-concat (list "data: {\"choices\":[{\"finish_reason\":" (sse-json-field finish-reason)
+      ",\"index\":0,\"text\":" (j/encode (utf8-sanitize text)) "}],\"created\":" (str created)
+      ",\"id\":" (j/encode req-id) ",\"model\":" (j/encode model) ",\"object\":\"text_completion\"}\n\n")))
 
   ;; Formats an optional final OpenAI SSE usage chunk when stream_options.include_usage is true.
   (def format-sse-usage-chunk ((req-id str) (created i64) (model str) (is-chat bool)
