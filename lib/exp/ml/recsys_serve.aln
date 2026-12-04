@@ -1,0 +1,1128 @@
+;;; lib/exp/ml/recsys_serve.aln -- Pure RecSys inference serving codec, dynamic micro-batch
+;;; coalescer/splitter, bundle schema validator, and rolling latency/QPS telemetry.
+;;;
+;;; 100% pure (--caps none) with zero dynamic closure effects. Designed for open-source dynamic micro-batching
+;;; inference servers (Triton Inference Server / TorchServe style).
+
+(module exp.ml.recsys_serve
+  (import exp.str :as strx)
+  (import exp.sjson :as sjson)
+  (import exp.ml.num :as num)
+  (import exp.ml.bin_codec :as bc)
+  (import exp.ml.math_pure :as mp)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.recsys :as rec)
+  (export PredictItem make-predictitem predictitem-p
+          predictitem-dense predictitem-sparse
+          PredictRequest make-predictrequest predictrequest-p
+          predictrequest-items predictrequest-request-id
+          CoalescedBatch make-coalescedbatch coalescedbatch-p
+          coalescedbatch-batch-size coalescedbatch-dense-f32
+          coalescedbatch-csr-bags coalescedbatch-split-lengths
+          ServeTelemetry make-servetelemetry servetelemetry-p
+          servetelemetry-total-requests servetelemetry-total-items
+          servetelemetry-total-batches servetelemetry-total-429
+          servetelemetry-total-errors servetelemetry-reload-count
+          servetelemetry-reload-failures servetelemetry-active-version
+          servetelemetry-lat-buf servetelemetry-lat-cap
+          servetelemetry-lat-head servetelemetry-lat-count
+          parse-predict-request parse-predict-request-opts
+          logits-to-probs format-predict-response format-error-response
+          parse-reload-request
+          dlrm-cfg-to-config-map parse-dlrm-config-map validate-dlrm-bundle-weights
+          decode-infer-bundle-bytes compile-dlrm-plan-spec
+          coalesce-predict-requests bucket-batch-size pad-dense-f32 pad-csr-offsets
+          split-predict-outputs
+          telemetry-init telemetry-record-batch telemetry-record-429
+          telemetry-record-error telemetry-record-reload-ok telemetry-record-reload-fail
+          telemetry-percentiles telemetry-avg-batch-size telemetry-qps
+          format-metrics-json format-metrics-prom)
+
+  ;; Single RecSys prediction item carrying dense float features and per-table sparse ID bags.
+  (struct PredictItem
+    (dense (list f64))
+    (sparse (list (list i64))))
+
+  ;; Validated inference request containing one or more items and an optional caller request ID.
+  (struct PredictRequest
+    (items (list PredictItem))
+    (request-id str))
+
+  ;; Coalesced micro-batch ready for batched dense + CSR EmbeddingBag execution.
+  (struct CoalescedBatch
+    (batch-size i64)
+    (dense-f32 f32-vec)
+    (csr-bags (list rec/CsrBag))
+    (split-lengths (list i64)))
+
+  ;; Rolling serving telemetry counters and bounded 512-sample latency ring buffer (microseconds).
+  (struct ServeTelemetry
+    (total-requests i64)
+    (total-items i64)
+    (total-batches i64)
+    (total-429 i64)
+    (total-errors i64)
+    (reload-count i64)
+    (reload-failures i64)
+    (active-version i64)
+    (lat-buf (pvec i64))
+    (lat-cap i64)
+    (lat-head i64)
+    (lat-count i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal list, numeric, and JSON validation helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff v is an exact integer (fixnum or BigInt, not f64).
+  (def- exact-int-p ((v any)) -> bool
+    (and (numberp v) (not (f64p v))))
+
+  ;; Returns t iff v is an exact fixnum integer within [lo, hi].
+  (def- int-in-range-p ((v any) (lo i64) (hi i64)) -> bool
+    (and (exact-int-p v) (>= v lo) (<= v hi)))
+
+  ;; Converts an exact integer or finite f64 JSON number into (ok . f64) or (err . msg).
+  (def- parse-finite-f64 ((v any) (ctx str)) -> (pair sym any)
+    (cond
+      ((f64p v)
+       (if (num/f64-finite-p v)
+         (cons 'ok v)
+         (cons 'err (cat ctx ": non-finite float value"))))
+      ((exact-int-p v)
+       (let ((fv (f64 v)))
+         (if (num/f64-finite-p fv)
+           (cons 'ok fv)
+           (cons 'err (cat ctx ": integer overflows finite f64 range")))))
+      (t (cons 'err (cat ctx ": expected finite number")))))
+
+  ;; Returns the last element of a non-empty list of i64.
+  (def- last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
+
+  ;; Returns the element at index idx in a list of any.
+  (def- nth-list ((xs (list any)) (idx i64)) -> any
+    (if (fx= idx 0) (car xs) (nth-list (cdr xs) (fx- idx 1))))
+
+  ;; Converts a list of any values into a flat vector for sjson encoding.
+  (def- list-to-vec ((xs (list any))) -> (vec any)
+    (if (null xs) (vec) (apply vec xs)))
+
+  ;; Formats a list of f64 values as a compact JSON array string.
+  (def- fmt-f64-array-loop ((xs (list f64)) (first bool) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse (cons "]" acc)))
+      (let* ((v (car xs))
+             (s (if (num/f64-finite-p v) (f64->str v) "null"))
+             (acc1 (if first acc (cons "," acc))))
+        (fmt-f64-array-loop (cdr xs) nil (cons s acc1)))))
+
+  ;; Formats a list of f64 values into a JSON array string "[...]".
+  (def- fmt-f64-array ((xs (list f64))) -> str
+    (fmt-f64-array-loop xs t (list "[")))
+
+  ;; Formats a finite f64 for JSON/Prometheus text, returning "0.0" if non-finite.
+  (def- fmt-f64-safe ((v f64)) -> str
+    (if (num/f64-finite-p v) (f64->str v) "0.0"))
+
+  ;; Checks that string s contains no ASCII control characters (bytes < 32 or 127).
+  (def- no-ctl-bytes-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) nil)
+      (t (no-ctl-bytes-loop s (fx+ i 1) n))))
+
+  ;; Checks whether any path segment in slash-separated path equals "..".
+  (def- has-dotdot-seg-loop ((segs (list str))) -> bool
+    (cond
+      ((null segs) nil)
+      ((equal (car segs) "..") t)
+      (t (has-dotdot-seg-loop (cdr segs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Request/Response Codec & Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses and validates dense feature vector of exact length num-dense into (list f64).
+  (def- parse-dense-loop ((v (vec any)) (i i64) (n i64) (acc (list f64))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((rf (parse-finite-f64 (at v i) (cat "dense[" (str i) "]"))))
+        (if (eq (car rf) 'err)
+          rf
+          (parse-dense-loop v (fx+ i 1) n (cons (cdr rf) acc))))))
+
+  ;; Parses and validates one sparse ID bag (non-negative integers, optionally bounded by vocab).
+  (def- parse-sparse-bag-loop ((v (vec any)) (i i64) (n i64) (vocab i64) (tidx i64)
+                               (acc (list i64))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((el (at v i)))
+        (cond
+          ((not (exact-int-p el))
+           (cons 'err (cat "sparse[" (str tidx) "][" (str i) "]: expected integer ID")))
+          ((< el 0)
+           (cons 'err (cat "sparse[" (str tidx) "][" (str i) "]: sparse ID must be non-negative")))
+          ((and (fx> vocab 0) (>= el vocab))
+           (cons 'err (cat "sparse[" (str tidx) "][" (str i) "]: sparse ID " (str el)
+                           " out of table range [0, " (str vocab) ")")))
+          ((> el 1152921504606846975)
+           (cons 'err (cat "sparse[" (str tidx) "][" (str i) "]: sparse ID overflows fixnum range")))
+          (t (parse-sparse-bag-loop v (fx+ i 1) n vocab tidx (cons el acc)))))))
+
+  ;; Parses and validates all num-sparse sparse feature bags for a single prediction item.
+  (def- parse-sparse-tables-loop ((v (vec any)) (i i64) (n i64) (tsizes (? (list i64)))
+                                  (acc (list (list i64)))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((bag-v (at v i))
+            (vocab (if (pairp tsizes) (car tsizes) 0))
+            (next-ts (if (pairp tsizes) (cdr tsizes) nil)))
+        (cond
+          ((not (vecp bag-v))
+           (cons 'err (cat "sparse[" (str i) "]: expected JSON array of integer IDs")))
+          ((fx> (len bag-v) 4096)
+           (cons 'err (cat "sparse[" (str i) "]: bag length exceeds maximum 4096")))
+          (t
+           (let ((rb (parse-sparse-bag-loop bag-v 0 (len bag-v) vocab i nil)))
+             (if (eq (car rb) 'err)
+               rb
+               (parse-sparse-tables-loop v (fx+ i 1) n next-ts (cons (cdr rb) acc)))))))))
+
+  ;; Parses and validates a single PredictItem JSON object against model feature counts and optional table sizes.
+  (def- parse-predict-item ((obj any) (num-dense i64) (num-sparse i64)
+                            (table-sizes (? (list i64)))) -> (pair sym any)
+    (if (not (mapp obj))
+      (cons 'err "predict item must be a JSON object")
+      (let ((dv (map-get-or obj "dense" nil))
+            (sv (map-get-or obj "sparse" nil)))
+        (cond
+          ((not (vecp dv))
+           (cons 'err "predict item missing 'dense' JSON array"))
+          ((not (fx= (len dv) num-dense))
+           (cons 'err (cat "predict item 'dense' length mismatch: expected "
+                           (str num-dense) ", got " (str (len dv)))))
+          ((not (vecp sv))
+           (cons 'err "predict item missing 'sparse' JSON array"))
+          ((not (fx= (len sv) num-sparse))
+           (cons 'err (cat "predict item 'sparse' table count mismatch: expected "
+                           (str num-sparse) ", got " (str (len sv)))))
+          (t
+           (let ((rd (parse-dense-loop dv 0 num-dense nil)))
+             (if (eq (car rd) 'err)
+               rd
+               (let ((rs (parse-sparse-tables-loop sv 0 num-sparse table-sizes nil)))
+                 (if (eq (car rs) 'err)
+                   rs
+                   (cons 'ok (make-predictitem (cdr rd) (cdr rs))))))))))))
+
+  ;; Parses and validates all PredictItem entries in a JSON array of items.
+  (def- parse-items-loop ((arr (vec any)) (i i64) (n i64) (num-dense i64) (num-sparse i64)
+                          (table-sizes (? (list i64))) (acc (list PredictItem))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((ri (parse-predict-item (at arr i) num-dense num-sparse table-sizes)))
+        (if (eq (car ri) 'err)
+          (cons 'err (cat "items[" (str i) "]: " (str (cdr ri))))
+          (parse-items-loop arr (fx+ i 1) n num-dense num-sparse table-sizes (cons (cdr ri) acc))))))
+
+  ;; Parses and validates a /v1/predict JSON body with configurable max batch size and optional sparse vocab bounds.
+  (def parse-predict-request-opts ((json-str str) (num-dense i64) (num-sparse i64)
+                                   (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
+    (cond
+      ((or (fx<= num-dense 0) (fx<= num-sparse 0) (fx<= max-items 0))
+       (cons 'err "invalid server feature or batch configuration"))
+      ((fx> (len json-str) 4194304)
+       (cons 'err "request body exceeds maximum 4 MiB limit"))
+      (t
+       (let ((jr (sjson/decode json-str)))
+         (if (eq (car jr) 'err)
+           (cons 'err (cat "invalid JSON: " (str (cdr jr))))
+           (let ((root (cdr jr)))
+             (if (not (mapp root))
+               (cons 'err "predict request must be a JSON object")
+               (let* ((has-rid (has root "request_id"))
+                      (rid-val (if has-rid (get root "request_id") "")))
+                 (cond
+                   ((and has-rid (not (stringp rid-val)))
+                    (cons 'err "'request_id' must be a string"))
+                   ((has root "items")
+                    (let ((items-v (get root "items")))
+                      (cond
+                        ((not (vecp items-v))
+                         (cons 'err "'items' must be a JSON array"))
+                        ((fx= (len items-v) 0)
+                         (cons 'err "'items' must be non-empty"))
+                        ((fx> (len items-v) max-items)
+                         (cons 'err (cat "'items' count " (str (len items-v))
+                                         " exceeds maximum " (str max-items))))
+                        (t
+                         (let ((rp (parse-items-loop items-v 0 (len items-v) num-dense num-sparse table-sizes nil)))
+                           (if (eq (car rp) 'err)
+                             rp
+                             (cons 'ok (make-predictrequest (cdr rp) rid-val))))))))
+                   (t
+                    (let ((ri (parse-predict-item root num-dense num-sparse table-sizes)))
+                      (if (eq (car ri) 'err)
+                        ri
+                        (cons 'ok (make-predictrequest (list (cdr ri)) rid-val))))))))))))))
+
+  ;; Parses and validates a /v1/predict JSON body with default max batch size 256.
+  (def parse-predict-request ((json-str str) (num-dense i64) (num-sparse i64)) -> (pair sym any)
+    (parse-predict-request-opts json-str num-dense num-sparse 256 nil))
+
+  ;; Applies numerically stable sigmoid to a list of logits, returning probabilities in [0, 1].
+  (def- logits-to-probs-loop ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs)
+      (reverse acc)
+      (logits-to-probs-loop (cdr xs) (cons (mp/sigmoid (car xs)) acc))))
+
+  ;; Converts a list of raw logits into sigmoid probabilities.
+  (def logits-to-probs ((logits (list f64))) -> (list f64)
+    (logits-to-probs-loop logits nil))
+
+  ;; Formats a /v1/predict JSON response payload with logits, probabilities, bundle version, batch size, and latency.
+  (def format-predict-response ((logits (list f64)) (probs (list f64))
+                                (bundle-version i64) (batch-size i64)
+                                (latency-us i64)) -> str
+    (cat "{\"logits\":" (fmt-f64-array logits)
+         ",\"probs\":" (fmt-f64-array probs)
+         ",\"bundle_version\":" (str bundle-version)
+         ",\"batch_size\":" (str batch-size)
+         ",\"latency_us\":" (str latency-us) "}"))
+
+  ;; Formats a clean JSON error response payload.
+  (def format-error-response ((msg str)) -> str
+    (cat "{\"error\":\"" (sjson/json-escape msg) "\"}"))
+
+  ;; Parses and validates a /v1/reload JSON payload returning (ok . bundle-dir) or (err . msg).
+  (def parse-reload-request ((json-str str)) -> (pair sym any)
+    (let ((jr (sjson/decode json-str)))
+      (if (eq (car jr) 'err)
+        (cons 'err (cat "invalid JSON: " (str (cdr jr))))
+        (let ((root (cdr jr)))
+          (if (not (mapp root))
+            (cons 'err "reload request must be a JSON object")
+            (let ((raw-dir (if (has root "bundle_dir")
+                             (get root "bundle_dir")
+                             (map-get-or root "bundle" nil))))
+              (cond
+                ((not (stringp raw-dir))
+                 (cons 'err "reload request requires string field 'bundle_dir'"))
+                ((fx= (len raw-dir) 0)
+                 (cons 'err "'bundle_dir' must be non-empty"))
+                ((fx> (len raw-dir) 4096)
+                 (cons 'err "'bundle_dir' exceeds maximum path length"))
+                ((not (no-ctl-bytes-loop raw-dir 0 (len raw-dir)))
+                 (cons 'err "'bundle_dir' contains invalid control characters"))
+                ((has-dotdot-seg-loop (strx/split-char raw-dir 47))
+                 (cons 'err "'bundle_dir' must not contain '..' path segments"))
+                (t (cons 'ok raw-dir)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DLRM Bundle Config & Weight Schema Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Serializes a DlrmCfg into a JSON-encodable manifest config map for save-infer-bundle.
+  (def dlrm-cfg-to-config-map ((cfg rec/DlrmCfg)) -> (map str any)
+    (put (put (put (put (put (put (put (make-map)
+                                       "num_dense_features" (rec/dlrmcfg-num-dense-features cfg))
+                                  "embedding_dim" (rec/dlrmcfg-embedding-dim cfg))
+                             "table_names" (list-to-vec (rec/dlrmcfg-table-names cfg)))
+                        "table_sizes" (list-to-vec (rec/dlrmcfg-table-sizes cfg)))
+                   "dense_arch_layers" (list-to-vec (rec/dlrmcfg-dense-arch-layers cfg)))
+              "over_arch_layers" (list-to-vec (rec/dlrmcfg-over-arch-layers cfg)))
+         "pooling_mode" (symbol-to-string (rec/dlrmcfg-pooling-mode cfg))))
+
+  ;; Converts a JSON array of non-empty strings into (ok . (list str)) or (err . msg).
+  (def- parse-str-vec-loop ((v (vec any)) (i i64) (n i64) (field str) (acc (list str))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((el (at v i)))
+        (if (and (stringp el) (fx> (len el) 0))
+          (parse-str-vec-loop v (fx+ i 1) n field (cons el acc))
+          (cons 'err (cat field "[" (str i) "]: expected non-empty string"))))))
+
+  ;; Converts a JSON array of positive fixnum integers into (ok . (list i64)) or (err . msg).
+  (def- parse-pos-i64-vec-loop ((v (vec any)) (i i64) (n i64) (field str) (acc (list i64))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((el (at v i)))
+        (if (int-in-range-p el 1 1152921504606846975)
+          (parse-pos-i64-vec-loop v (fx+ i 1) n field (cons el acc))
+          (cons 'err (cat field "[" (str i) "]: expected positive integer"))))))
+
+  ;; Validates uniqueness of table names in a list.
+  (def- unique-names-p ((xs (list str)) (seen (map str bool))) -> bool
+    (cond
+      ((null xs) t)
+      ((has seen (car xs)) nil)
+      (t (unique-names-p (cdr xs) (put seen (car xs) t)))))
+
+  ;; Parses and validates a manifest.json "config" map into (ok . DlrmCfg) or (err . msg).
+  (def parse-dlrm-config-map ((m any)) -> (pair sym any)
+    (if (not (mapp m))
+      (cons 'err "bundle manifest 'config' must be a JSON object")
+      (let ((nd (map-get-or m "num_dense_features" nil))
+            (d (map-get-or m "embedding_dim" nil))
+            (tn-v (map-get-or m "table_names" nil))
+            (ts-v (map-get-or m "table_sizes" nil))
+            (dl-v (map-get-or m "dense_arch_layers" nil))
+            (ol-v (map-get-or m "over_arch_layers" nil))
+            (pm-s (map-get-or m "pooling_mode" "sum")))
+        (cond
+          ((not (int-in-range-p nd 1 65536))
+           (cons 'err "config 'num_dense_features' must be a positive integer"))
+          ((not (int-in-range-p d 1 65536))
+           (cons 'err "config 'embedding_dim' must be a positive integer"))
+          ((or (not (vecp tn-v)) (fx= (len tn-v) 0))
+           (cons 'err "config 'table_names' must be a non-empty JSON array"))
+          ((or (not (vecp ts-v)) (not (fx= (len ts-v) (len tn-v))))
+           (cons 'err "config 'table_sizes' must match 'table_names' length"))
+          ((or (not (vecp dl-v)) (fx= (len dl-v) 0))
+           (cons 'err "config 'dense_arch_layers' must be a non-empty JSON array"))
+          ((or (not (vecp ol-v)) (fx= (len ol-v) 0))
+           (cons 'err "config 'over_arch_layers' must be a non-empty JSON array"))
+          ((not (or (equal pm-s "sum") (equal pm-s "mean")))
+           (cons 'err "config 'pooling_mode' must be 'sum' or 'mean'"))
+          (t
+           (let ((rtn (parse-str-vec-loop tn-v 0 (len tn-v) "table_names" nil)))
+             (if (eq (car rtn) 'err)
+               rtn
+               (let ((rts (parse-pos-i64-vec-loop ts-v 0 (len ts-v) "table_sizes" nil)))
+                 (if (eq (car rts) 'err)
+                   rts
+                   (let ((rdl (parse-pos-i64-vec-loop dl-v 0 (len dl-v) "dense_arch_layers" nil)))
+                     (if (eq (car rdl) 'err)
+                       rdl
+                       (let ((rol (parse-pos-i64-vec-loop ol-v 0 (len ol-v) "over_arch_layers" nil)))
+                         (if (eq (car rol) 'err)
+                           rol
+                           (let ((tn (cdr rtn))
+                                 (ts (cdr rts))
+                                 (dl (cdr rdl))
+                                 (ol (cdr rol)))
+                             (cond
+                               ((not (unique-names-p tn (map)))
+                                (cons 'err "config 'table_names' contains duplicate names"))
+                               ((not (fx= (last-i64 dl) d))
+                                (cons 'err "config final 'dense_arch_layers' width must equal embedding_dim"))
+                               ((not (fx= (last-i64 ol) 1))
+                                (cons 'err "config final 'over_arch_layers' width must equal 1 for scalar logits"))
+                               (t
+                                (cons 'ok
+                                      (rec/make-dlrmcfg nd d tn ts dl ol
+                                                        (if (equal pm-s "mean") 'mean 'sum)))))))))))))))))))
+
+  ;; Validates that every expected sparse embedding table tensor exists with f32 dtype and shape (V, D).
+  (def- check-sparse-weights-loop ((flat (map str ten/Tensor)) (names (list str)) (sizes (list i64))
+                                   (d i64)) -> (pair sym any)
+    (if (null names)
+      (cons 'ok t)
+      (let* ((k (cat "sparse." (car names)))
+             (t-val (map-get-or flat k nil))
+             (exp-sh (list (car sizes) d)))
+        (cond
+          ((null t-val) (cons 'err (cat "bundle missing sparse weight: " k)))
+          ((not (eq (ten/tensor-dtype t-val) 'f32))
+           (cons 'err (cat "bundle sparse weight must be f32: " k)))
+          ((not (equal (ten/tensor-shape t-val) exp-sh))
+           (cons 'err (cat "bundle sparse weight shape mismatch for " k)))
+          (t (check-sparse-weights-loop flat (cdr names) (cdr sizes) d))))))
+
+  ;; Validates that every expected MLP weight/bias tensor exists with f32 dtype and exact layer shapes.
+  (def- check-mlp-weights-loop ((flat (map str ten/Tensor)) (prefix str) (idx i64)
+                                (in-dim i64) (layers (list i64))) -> (pair sym any)
+    (if (null layers)
+      (cons 'ok t)
+      (let* ((out-dim (car layers))
+             (wk (cat "dense." prefix "." (str idx) ".w"))
+             (bk (cat "dense." prefix "." (str idx) ".b"))
+             (wt (map-get-or flat wk nil))
+             (bt (map-get-or flat bk nil)))
+        (cond
+          ((null wt) (cons 'err (cat "bundle missing dense weight: " wk)))
+          ((not (eq (ten/tensor-dtype wt) 'f32))
+           (cons 'err (cat "bundle dense weight must be f32: " wk)))
+          ((not (equal (ten/tensor-shape wt) (list out-dim in-dim)))
+           (cons 'err (cat "bundle dense weight shape mismatch for " wk)))
+          ((and (not (null bt)) (not (eq (ten/tensor-dtype bt) 'f32)))
+           (cons 'err (cat "bundle dense bias must be f32: " bk)))
+          ((and (not (null bt)) (not (equal (ten/tensor-shape bt) (list out-dim))))
+           (cons 'err (cat "bundle dense bias shape mismatch for " bk)))
+          (t (check-mlp-weights-loop flat prefix (fx+ idx 1) out-dim (cdr layers)))))))
+
+  ;; Validates that all flat safetensors keys use valid sparse./dense. prefixes.
+  (def- check-key-prefixes-loop ((ks (list str))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok t)
+      (let* ((k (car ks))
+             (n (len k)))
+        (if (or (and (fx> n 7) (equal (sub k 0 7) "sparse."))
+                (and (fx> n 6) (equal (sub k 0 6) "dense.")))
+          (check-key-prefixes-loop (cdr ks))
+          (cons 'err (cat "bundle contains unexpected weight key prefix: " k))))))
+
+  ;; Validates all flat bundle weights against DlrmCfg and returns (ok . unflattened-tree) or (err . msg).
+  (def validate-dlrm-bundle-weights ((cfg rec/DlrmCfg) (flat-weights (map str ten/Tensor))) -> (pair sym any)
+    (let ((rk (check-key-prefixes-loop (map-keys flat-weights))))
+      (if (eq (car rk) 'err)
+        rk
+        (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+               (d (rec/dlrmcfg-embedding-dim cfg))
+               (tn (rec/dlrmcfg-table-names cfg))
+               (ts (rec/dlrmcfg-table-sizes cfg))
+               (f-cnt (len tn))
+               (over-in (fx+ d (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2)))
+               (rs (check-sparse-weights-loop flat-weights tn ts d)))
+          (if (eq (car rs) 'err)
+            rs
+            (let ((rd (check-mlp-weights-loop flat-weights "dense_arch" 0 nd (rec/dlrmcfg-dense-arch-layers cfg))))
+              (if (eq (car rd) 'err)
+                rd
+                (let ((ro (check-mlp-weights-loop flat-weights "over_arch" 0 over-in (rec/dlrmcfg-over-arch-layers cfg))))
+                  (if (eq (car ro) 'err)
+                    ro
+                    (cons 'ok (rec/unflatten-param-tree flat-weights)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dynamic Micro-Batch Coalescer, Bucketing, Padding & Output Splitter
+  ;; ---------------------------------------------------------------------------
+
+  ;; Flattens requests into a single item list and per-request split lengths (reversed accumulators).
+  (def- collect-items-and-splits ((reqs (list PredictRequest)) (items-acc (list PredictItem))
+                                  (splits-acc (list i64))) -> (pair (list PredictItem) (list i64))
+    (if (null reqs)
+      (cons (reverse items-acc) (reverse splits-acc))
+      (let* ((its (predictrequest-items (car reqs)))
+             (n (len its)))
+        (collect-items-and-splits (cdr reqs) (rev-prepend-items its items-acc) (cons n splits-acc)))))
+
+  ;; Prepends elements of xs onto acc in reversed order.
+  (def- rev-prepend-items ((xs (list PredictItem)) (acc (list PredictItem))) -> (list PredictItem)
+    (if (null xs) acc (rev-prepend-items (cdr xs) (cons (car xs) acc))))
+
+  ;; Writes one item's dense features into affine !f32-vec starting at base offset.
+  (def- write-dense-row ((vals (list f64)) (out !f32-vec) (idx i64)) -> !f32-vec
+    (if (null vals)
+      out
+      (let (((out1 !f32-vec) (put out idx (car vals))))
+        (write-dense-row (cdr vals) out1 (fx+ idx 1)))))
+
+  ;; Packs all items' dense feature rows into an affine !f32-vec of length B * num-dense.
+  (def- pack-dense-items ((items (list PredictItem)) (out !f32-vec) (row i64) (num-dense i64)) -> !f32-vec
+    (if (null items)
+      out
+      (let (((out1 !f32-vec) (write-dense-row (predictitem-dense (car items)) out (fx* row num-dense))))
+        (pack-dense-items (cdr items) out1 (fx+ row 1) num-dense))))
+
+  ;; Prepends elements of xs onto reversed i64 accumulator acc.
+  (def- rev-prepend-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-prepend-i64 (cdr xs) (cons (car xs) acc))))
+
+  ;; Collects per-item bag lengths and flat values for sparse table index tidx across all items.
+  (def- collect-table-csr ((items (list PredictItem)) (tidx i64)
+                           (lens-acc (list i64)) (vals-acc (list i64))) -> rec/CsrBag
+    (if (null items)
+      (rec/csr-bag-from-lengths (reverse lens-acc) (reverse vals-acc) nil)
+      (let* ((bag (nth-list (predictitem-sparse (car items)) tidx))
+             (blen (len bag)))
+        (collect-table-csr (cdr items) tidx (cons blen lens-acc) (rev-prepend-i64 bag vals-acc)))))
+
+  ;; Builds per-table CsrBags for tables tidx .. num-sparse - 1.
+  (def- build-all-csr-bags ((items (list PredictItem)) (tidx i64) (num-sparse i64)
+                            (acc (list rec/CsrBag))) -> (list rec/CsrBag)
+    (if (fx>= tidx num-sparse)
+      (reverse acc)
+      (build-all-csr-bags items (fx+ tidx 1) num-sparse
+                          (cons (collect-table-csr items tidx nil nil) acc))))
+
+  ;; Coalesces K PredictRequests into one batched dense f32-vec [B, num-dense], per-table CsrBags, and split lengths.
+  (def coalesce-predict-requests ((reqs (list PredictRequest)) (num-dense i64)
+                                  (num-sparse i64)) -> CoalescedBatch
+    (let* ((pair (collect-items-and-splits reqs nil nil))
+           (all-items (car pair))
+           (splits (cdr pair))
+           (b (len all-items)))
+      (if (fx<= b 0)
+        (error "coalesce-predict-requests: cannot coalesce empty request list")
+        (let* (((dense0 !f32-vec) (f32-vec-make (fx* b num-dense) 0.0))
+               ((dense1 !f32-vec) (pack-dense-items all-items dense0 0 num-dense))
+               (bags (build-all-csr-bags all-items 0 num-sparse nil)))
+          (make-coalescedbatch b dense1 bags splits)))))
+
+  ;; Finds the smallest power-of-2 bucket >= b starting from cur.
+  (def- next-pow2-loop ((b i64) (cur i64)) -> i64
+    (if (fx>= cur b) cur (next-pow2-loop b (fx* cur 2))))
+
+  ;; Returns the power-of-2 batch-size bucket in [1, 2, 4, 8, 16, 32, ...] for PLAN_RUN cache reuse.
+  (def bucket-batch-size ((b i64) (max-batch i64)) -> i64
+    (let* ((b0 (if (fx<= b 1) 1 b))
+           (p2 (next-pow2-loop b0 1)))
+      (if (and (fx> max-batch 0) (fx> p2 max-batch) (fx<= b0 max-batch))
+        max-batch
+        p2)))
+
+  ;; Copies [i, n) from src f32-vec into affine !f32-vec dst.
+  (def- copy-f32-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n)
+      dst
+      (let (((dst1 !f32-vec) (put dst i (f32-vec-ref src i))))
+        (copy-f32-loop src dst1 (fx+ i 1) n))))
+
+  ;; Zero-pads dense f32-vec from [b, num-dense] to [bucket-b, num-dense] (zero-copy when b == bucket-b).
+  (def pad-dense-f32 ((fv f32-vec) (b i64) (bucket-b i64) (num-dense i64)) -> f32-vec
+    (if (fx<= bucket-b b)
+      fv
+      (let* (((out0 !f32-vec) (f32-vec-make (fx* bucket-b num-dense) 0.0))
+             ((out1 !f32-vec) (copy-f32-loop fv out0 0 (fx* b num-dense))))
+        out1)))
+
+  ;; Repeats value v count times onto reversed accumulator acc.
+  (def- repeat-i64 ((v i64) (count i64) (acc (list i64))) -> (list i64)
+    (if (fx<= count 0) acc (repeat-i64 v (fx- count 1) (cons v acc))))
+
+  ;; Pads CSR offsets from length b+1 to bucket-b+1 by repeating the final offset (empty trailing bags).
+  (def pad-csr-offsets ((offs (list i64)) (b i64) (bucket-b i64)) -> (list i64)
+    (if (fx<= bucket-b b)
+      offs
+      (let* ((last-off (last-i64 offs))
+             (pad-cnt (fx- bucket-b b))
+             (rev-offs (reverse offs)))
+        (reverse (repeat-i64 last-off pad-cnt rev-offs)))))
+
+  ;; Takes exactly n elements from xs returning (taken . rest).
+  (def- take-split-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (pair (list f64) (list f64))
+    (cond
+      ((fx<= n 0) (cons (reverse acc) xs))
+      ((null xs) (error "split-predict-outputs: flat logits shorter than sum of split lengths"))
+      (t (take-split-f64 (cdr xs) (fx- n 1) (cons (car xs) acc)))))
+
+  ;; Tail-recursively slices flat logits into per-request output lists matching split-lengths.
+  (def- split-outputs-loop ((rest (list f64)) (splits (list i64))
+                            (acc (list (list f64)))) -> (list (list f64))
+    (if (null splits)
+      (reverse acc)
+      (let ((sp (take-split-f64 rest (car splits) nil)))
+        (split-outputs-loop (cdr sp) (cdr splits) (cons (car sp) acc)))))
+
+  ;; Slices flat [B] (or padded [B_bucket]) logits back into K per-request output lists of lengths n_1..n_K.
+  (def split-predict-outputs ((flat-logits (list f64)) (split-lengths (list i64))) -> (list (list f64))
+    (split-outputs-loop flat-logits split-lengths nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Rolling Telemetry & Latency Histogram (512-sample Ring Buffer)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes an empty ServeTelemetry state with active bundle version and 512-slot latency ring buffer.
+  (def telemetry-init ((active-version i64)) -> ServeTelemetry
+    (make-servetelemetry 0 0 0 0 0 0 0 active-version (pvec-empty) 512 0 0))
+
+  ;; Appends one non-negative latency sample (microseconds) into the bounded ring buffer.
+  (def- ring-push ((buf (pvec i64)) (cap i64) (head i64) (cnt i64)
+                   (sample i64)) -> (tuple (pvec i64) i64 i64)
+    (let ((s (if (fx< sample 0) 0 sample)))
+      (if (fx< cnt cap)
+        (vec (pvec-push buf s) (fxmod (fx+ head 1) cap) (fx+ cnt 1))
+        (vec (pvec-set buf head s) (fxmod (fx+ head 1) cap) cnt))))
+
+  ;; Inserts a list of latency samples into the ring buffer.
+  (def- ring-push-all ((buf (pvec i64)) (cap i64) (head i64) (cnt i64)
+                       (xs (list i64))) -> (tuple (pvec i64) i64 i64)
+    (if (null xs)
+      (vec buf head cnt)
+      (let ((st (ring-push buf cap head cnt (car xs))))
+        (ring-push-all (at st 0) cap (at st 1) (at st 2) (cdr xs)))))
+
+  ;; Records a completed micro-batch covering num-reqs requests, num-items items, and per-request latencies (us).
+  (def telemetry-record-batch ((telem ServeTelemetry) (num-reqs i64) (num-items i64)
+                               (latencies-us (list i64))) -> ServeTelemetry
+    (let ((rst (ring-push-all (servetelemetry-lat-buf telem)
+                              (servetelemetry-lat-cap telem)
+                              (servetelemetry-lat-head telem)
+                              (servetelemetry-lat-count telem)
+                              latencies-us)))
+      (make-servetelemetry
+        (fx+ (servetelemetry-total-requests telem) num-reqs)
+        (fx+ (servetelemetry-total-items telem) num-items)
+        (fx+ (servetelemetry-total-batches telem) 1)
+        (servetelemetry-total-429 telem)
+        (servetelemetry-total-errors telem)
+        (servetelemetry-reload-count telem)
+        (servetelemetry-reload-failures telem)
+        (servetelemetry-active-version telem)
+        (at rst 0)
+        (servetelemetry-lat-cap telem)
+        (at rst 1)
+        (at rst 2))))
+
+  ;; Increments the HTTP 429 overload counter.
+  (def telemetry-record-429 ((telem ServeTelemetry)) -> ServeTelemetry
+    (make-servetelemetry
+      (servetelemetry-total-requests telem)
+      (servetelemetry-total-items telem)
+      (servetelemetry-total-batches telem)
+      (fx+ (servetelemetry-total-429 telem) 1)
+      (servetelemetry-total-errors telem)
+      (servetelemetry-reload-count telem)
+      (servetelemetry-reload-failures telem)
+      (servetelemetry-active-version telem)
+      (servetelemetry-lat-buf telem)
+      (servetelemetry-lat-cap telem)
+      (servetelemetry-lat-head telem)
+      (servetelemetry-lat-count telem)))
+
+  ;; Increments the request error counter.
+  (def telemetry-record-error ((telem ServeTelemetry)) -> ServeTelemetry
+    (make-servetelemetry
+      (servetelemetry-total-requests telem)
+      (servetelemetry-total-items telem)
+      (servetelemetry-total-batches telem)
+      (servetelemetry-total-429 telem)
+      (fx+ (servetelemetry-total-errors telem) 1)
+      (servetelemetry-reload-count telem)
+      (servetelemetry-reload-failures telem)
+      (servetelemetry-active-version telem)
+      (servetelemetry-lat-buf telem)
+      (servetelemetry-lat-cap telem)
+      (servetelemetry-lat-head telem)
+      (servetelemetry-lat-count telem)))
+
+  ;; Records a successful atomic bundle reload and updates active-version.
+  (def telemetry-record-reload-ok ((telem ServeTelemetry) (new-version i64)) -> ServeTelemetry
+    (make-servetelemetry
+      (servetelemetry-total-requests telem)
+      (servetelemetry-total-items telem)
+      (servetelemetry-total-batches telem)
+      (servetelemetry-total-429 telem)
+      (servetelemetry-total-errors telem)
+      (fx+ (servetelemetry-reload-count telem) 1)
+      (servetelemetry-reload-failures telem)
+      new-version
+      (servetelemetry-lat-buf telem)
+      (servetelemetry-lat-cap telem)
+      (servetelemetry-lat-head telem)
+      (servetelemetry-lat-count telem)))
+
+  ;; Records a rejected/failed bundle reload while keeping active-version unchanged.
+  (def telemetry-record-reload-fail ((telem ServeTelemetry)) -> ServeTelemetry
+    (make-servetelemetry
+      (servetelemetry-total-requests telem)
+      (servetelemetry-total-items telem)
+      (servetelemetry-total-batches telem)
+      (servetelemetry-total-429 telem)
+      (servetelemetry-total-errors telem)
+      (servetelemetry-reload-count telem)
+      (fx+ (servetelemetry-reload-failures telem) 1)
+      (servetelemetry-active-version telem)
+      (servetelemetry-lat-buf telem)
+      (servetelemetry-lat-cap telem)
+      (servetelemetry-lat-head telem)
+      (servetelemetry-lat-count telem)))
+
+  ;; Converts pvec[0..cnt) into a list of i64.
+  (def- pvec-to-list-loop ((pv (pvec i64)) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0)
+      acc
+      (pvec-to-list-loop pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+  ;; Merges two ascending i64 lists into one sorted list.
+  (def- merge-i64-asc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (rev-prepend-i64 acc b))
+      ((null b) (rev-prepend-i64 acc a))
+      ((fx<= (car a) (car b)) (merge-i64-asc (cdr a) b (cons (car a) acc)))
+      (t (merge-i64-asc a (cdr b) (cons (car b) acc)))))
+
+  ;; Splits xs into alternating halves for O(N log N) merge sort.
+  (def- split-i64-halves ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+    (if (null xs)
+      (cons a b)
+      (split-i64-halves (cdr xs) b (cons (car xs) a))))
+
+  ;; Sorts a list of i64 values in ascending order.
+  (def- sort-i64-list ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-i64-halves xs nil nil)))
+        (merge-i64-asc (sort-i64-list (car halves)) (sort-i64-list (cdr halves)) nil))))
+
+  ;; Returns the element at 0-based index idx in a sorted i64 list.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx<= idx 0) (car xs) (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Computes nearest-rank percentile index for pct in [1, 100] over n >= 1 sorted elements.
+  (def- percentile-idx ((n i64) (pct i64)) -> i64
+    (let ((raw (fx- (fx/ (fx+ (fx* n pct) 99) 100) 1)))
+      (cond
+        ((fx< raw 0) 0)
+        ((fx>= raw n) (fx- n 1))
+        (t raw))))
+
+  ;; Computes exact nearest-rank #(p50 p95 p99) latencies in microseconds from the rolling ring buffer.
+  (def telemetry-percentiles ((telem ServeTelemetry)) -> (tuple i64 i64 i64)
+    (let ((cnt (servetelemetry-lat-count telem)))
+      (if (fx<= cnt 0)
+        (vec 0 0 0)
+        (let* ((xs (pvec-to-list-loop (servetelemetry-lat-buf telem) (fx- cnt 1) nil))
+               (sorted (sort-i64-list xs))
+               (p50 (nth-i64 sorted (percentile-idx cnt 50)))
+               (p95 (nth-i64 sorted (percentile-idx cnt 95)))
+               (p99 (nth-i64 sorted (percentile-idx cnt 99))))
+          (vec p50 p95 p99)))))
+
+  ;; Computes average items per executed micro-batch (0.0 when no batches executed yet).
+  (def telemetry-avg-batch-size ((telem ServeTelemetry)) -> f64
+    (let ((nb (servetelemetry-total-batches telem)))
+      (if (fx<= nb 0)
+        0.0
+        (f64/ (f64 (servetelemetry-total-items telem)) (f64 nb)))))
+
+  ;; Computes observed request throughput in queries per second given server uptime in milliseconds.
+  (def telemetry-qps ((telem ServeTelemetry) (uptime-ms i64)) -> f64
+    (if (fx<= uptime-ms 0)
+      0.0
+      (f64/ (f64* (f64 (servetelemetry-total-requests telem)) 1000.0) (f64 uptime-ms))))
+
+  ;; Formats ServeTelemetry as a compact JSON metrics object for GET /metrics.
+  (def format-metrics-json ((telem ServeTelemetry) (uptime-ms i64)) -> str
+    (let* ((pcts (telemetry-percentiles telem))
+           (avg-b (telemetry-avg-batch-size telem))
+           (qps (telemetry-qps telem uptime-ms)))
+      (cat "{\"total_requests\":" (str (servetelemetry-total-requests telem))
+           ",\"total_items\":" (str (servetelemetry-total-items telem))
+           ",\"total_batches\":" (str (servetelemetry-total-batches telem))
+           ",\"total_429\":" (str (servetelemetry-total-429 telem))
+           ",\"total_errors\":" (str (servetelemetry-total-errors telem))
+           ",\"reload_count\":" (str (servetelemetry-reload-count telem))
+           ",\"reload_failures\":" (str (servetelemetry-reload-failures telem))
+           ",\"active_version\":" (str (servetelemetry-active-version telem))
+           ",\"avg_batch_size\":" (fmt-f64-safe avg-b)
+           ",\"qps\":" (fmt-f64-safe qps)
+           ",\"p50_us\":" (str (at pcts 0))
+           ",\"p95_us\":" (str (at pcts 1))
+           ",\"p99_us\":" (str (at pcts 2))
+           ",\"uptime_ms\":" (str (if (fx< uptime-ms 0) 0 uptime-ms)) "}")))
+
+  ;; Formats ServeTelemetry in Prometheus 0.0.4 text exposition format for GET /metrics?format=prom.
+  (def format-metrics-prom ((telem ServeTelemetry) (uptime-ms i64)) -> str
+    (let* ((pcts (telemetry-percentiles telem))
+           (avg-b (telemetry-avg-batch-size telem))
+           (qps (telemetry-qps telem uptime-ms)))
+      (bytes-concat
+        (list
+          "# HELP recsys_serve_requests_total Total successful prediction requests served.\n"
+          "# TYPE recsys_serve_requests_total counter\n"
+          "recsys_serve_requests_total " (str (servetelemetry-total-requests telem)) "\n"
+          "# HELP recsys_serve_items_total Total prediction items scored.\n"
+          "# TYPE recsys_serve_items_total counter\n"
+          "recsys_serve_items_total " (str (servetelemetry-total-items telem)) "\n"
+          "# HELP recsys_serve_batches_total Total dynamic micro-batches executed.\n"
+          "# TYPE recsys_serve_batches_total counter\n"
+          "recsys_serve_batches_total " (str (servetelemetry-total-batches telem)) "\n"
+          "# HELP recsys_serve_overloaded_total Total requests rejected with HTTP 429.\n"
+          "# TYPE recsys_serve_overloaded_total counter\n"
+          "recsys_serve_overloaded_total " (str (servetelemetry-total-429 telem)) "\n"
+          "# HELP recsys_serve_errors_total Total invalid or failed prediction requests.\n"
+          "# TYPE recsys_serve_errors_total counter\n"
+          "recsys_serve_errors_total " (str (servetelemetry-total-errors telem)) "\n"
+          "# HELP recsys_serve_reloads_total Total successful atomic bundle reloads.\n"
+          "# TYPE recsys_serve_reloads_total counter\n"
+          "recsys_serve_reloads_total " (str (servetelemetry-reload-count telem)) "\n"
+          "# HELP recsys_serve_reload_failures_total Total rejected or failed bundle reloads.\n"
+          "# TYPE recsys_serve_reload_failures_total counter\n"
+          "recsys_serve_reload_failures_total " (str (servetelemetry-reload-failures telem)) "\n"
+          "# HELP recsys_serve_active_version Currently active inference bundle version.\n"
+          "# TYPE recsys_serve_active_version gauge\n"
+          "recsys_serve_active_version " (str (servetelemetry-active-version telem)) "\n"
+          "# HELP recsys_serve_avg_batch_size Average items per executed micro-batch.\n"
+          "# TYPE recsys_serve_avg_batch_size gauge\n"
+          "recsys_serve_avg_batch_size " (fmt-f64-safe avg-b) "\n"
+          "# HELP recsys_serve_qps Observed request throughput in queries per second.\n"
+          "# TYPE recsys_serve_qps gauge\n"
+          "recsys_serve_qps " (fmt-f64-safe qps) "\n"
+          "# HELP recsys_serve_latency_us Rolling request latency quantiles in microseconds.\n"
+          "# TYPE recsys_serve_latency_us summary\n"
+          "recsys_serve_latency_us{quantile=\"0.5\"} " (str (at pcts 0)) "\n"
+          "recsys_serve_latency_us{quantile=\"0.95\"} " (str (at pcts 1)) "\n"
+          "recsys_serve_latency_us{quantile=\"0.99\"} " (str (at pcts 2)) "\n"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure Standalone Inference Bundle Decoder (SHA-256 + .safetensors)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads an unsigned 64-bit little-endian integer from bytes[0..8), rejecting values > 1 GiB.
+  (def- read-u64-le-bounded ((bs str)) -> (pair sym any)
+    (if (fx< (len bs) 8)
+      (cons 'err "safetensors: truncated 8-byte header length")
+      (let* ((b0 (byte bs 0))
+             (b1 (byte bs 1))
+             (b2 (byte bs 2))
+             (b3 (byte bs 3))
+             (b4 (byte bs 4))
+             (b5 (byte bs 5))
+             (b6 (byte bs 6))
+             (b7 (byte bs 7)))
+        (if (or (not (fx= b4 0)) (not (fx= b5 0)) (not (fx= b6 0)) (not (fx= b7 0)))
+          (cons 'err "safetensors: header length exceeds 4 GiB limit")
+          (cons 'ok (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24)))))))))
+
+  ;; Parses a JSON array of non-negative integers into (ok . (list i64)) or (err . msg).
+  (def- parse-shape-vec-loop ((v (vec any)) (i i64) (n i64) (acc (list i64))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((el (at v i)))
+        (if (int-in-range-p el 0 1152921504606846975)
+          (parse-shape-vec-loop v (fx+ i 1) n (cons el acc))
+          (cons 'err "safetensors: invalid shape dimension")))))
+
+  ;; Computes element count of a tensor shape list.
+  (def- shape-numel-loop ((dims (list i64)) (acc i64)) -> i64
+    (if (null dims) acc (shape-numel-loop (cdr dims) (fx* acc (car dims)))))
+
+  ;; Unpacks n little-endian IEEE-754 f32 values from byte string bs into a list of f64.
+  (def- unpack-f32-list-loop ((bs str) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (let* ((off (fx* i 4))
+             (b0 (byte bs off))
+             (b1 (byte bs (fx+ off 1)))
+             (b2 (byte bs (fx+ off 2)))
+             (b3 (byte bs (fx+ off 3)))
+             (u32 (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+        (unpack-f32-list-loop bs (fx- i 1) (cons (bc/bits-to-f32 u32) acc)))))
+
+  ;; Decodes all F32 tensor entries from a safetensors header map into (tensors . raw-bytes).
+  (def- decode-st-entries-loop ((hdr (map str any)) (ks (list str)) (w-bytes str)
+                                (data-base i64) (total-len i64)
+                                (t-acc (map str ten/Tensor))
+                                (r-acc (map str str))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok (cons t-acc r-acc))
+      (let ((k (car ks)))
+        (if (equal k "__metadata__")
+          (decode-st-entries-loop hdr (cdr ks) w-bytes data-base total-len t-acc r-acc)
+          (let ((entry (get hdr k)))
+            (if (not (mapp entry))
+              (cons 'err (cat "safetensors: entry must be an object: " k))
+              (let ((dt (map-get-or entry "dtype" ""))
+                    (sh-v (map-get-or entry "shape" nil))
+                    (offs (map-get-or entry "data_offsets" nil)))
+                (cond
+                  ((not (equal dt "F32"))
+                   (cons 'err (cat "safetensors: unsupported dtype (expected F32) for " k ": " (str dt))))
+                  ((not (vecp sh-v))
+                   (cons 'err (cat "safetensors: missing shape array for " k)))
+                  ((or (not (vecp offs)) (not (fx= (len offs) 2)))
+                   (cons 'err (cat "safetensors: invalid data_offsets for " k)))
+                  (t
+                   (let ((rsh (parse-shape-vec-loop sh-v 0 (len sh-v) nil))
+                         (s0 (at offs 0))
+                         (s1 (at offs 1)))
+                     (cond
+                       ((eq (car rsh) 'err) rsh)
+                       ((or (not (exact-int-p s0)) (not (exact-int-p s1)) (< s0 0) (< s1 s0))
+                        (cons 'err (cat "safetensors: invalid byte offsets for " k)))
+                       ((> (+ data-base s1) total-len)
+                        (cons 'err (cat "safetensors: byte offsets exceed file size for " k)))
+                       (t
+                        (let* ((sh (cdr rsh))
+                               (numel (shape-numel-loop sh 1))
+                               (nbytes (- s1 s0)))
+                          (if (not (fx= nbytes (fx* numel 4)))
+                            (cons 'err (cat "safetensors: byte size mismatch for " k))
+                            (let* ((slice (sub w-bytes (fx+ data-base s0) (fx+ data-base s1)))
+                                   (vals (unpack-f32-list-loop slice (fx- numel 1) nil))
+                                   (t-val (ten/tensor-from-f32-list sh vals)))
+                              (decode-st-entries-loop hdr (cdr ks) w-bytes data-base total-len
+                                                      (put t-acc k t-val)
+                                                      (put r-acc k slice)))))))))))))))))
+
+  ;; Purely verifies SHA-256 manifest.json + decodes weights.safetensors bytes into (ok . (ver cfg tree raw-bytes)).
+  (def decode-infer-bundle-bytes ((manifest-str str) (weights-bytes str)) -> (pair sym any)
+    (let ((jr (sjson/decode manifest-str)))
+      (if (eq (car jr) 'err)
+        (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
+        (let ((manifest (cdr jr)))
+          (if (not (mapp manifest))
+            (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
+            (let* ((fmt (map-get-or manifest "format" ""))
+                   (arch (map-get-or manifest "arch" ""))
+                   (ver (map-get-or manifest "version" nil))
+                   (exp-sha (map-get-or manifest "weights_sha256" ""))
+                   (cfg-raw (map-get-or manifest "config" nil)))
+              (cond
+                ((not (equal fmt "alien-infer-v1"))
+                 (cons 'err (cat "load-infer-bundle: unsupported bundle format: " (str fmt))))
+                ((not (equal arch "DLRM"))
+                 (cons 'err (cat "load-infer-bundle: unsupported arch (expected DLRM): " (str arch))))
+                ((or (not (exact-int-p ver)) (< ver 0))
+                 (cons 'err "load-infer-bundle: manifest missing non-negative integer 'version'"))
+                ((not (stringp exp-sha))
+                 (cons 'err "load-infer-bundle: manifest missing string 'weights_sha256'"))
+                ((not (equal (strx/bytes-to-hex (sha256 weights-bytes)) exp-sha))
+                 (cons 'err "load-infer-bundle: weights.safetensors SHA-256 mismatch"))
+                (t
+                 (let ((rhl (read-u64-le-bounded weights-bytes)))
+                   (if (eq (car rhl) 'err)
+                     rhl
+                     (let* ((hlen (cdr rhl))
+                            (total-len (len weights-bytes))
+                            (data-base (fx+ 8 hlen)))
+                       (if (or (fx<= hlen 0) (fx> data-base total-len))
+                         (cons 'err "safetensors: header length out of bounds")
+                         (let ((hjr (sjson/decode (sub weights-bytes 8 data-base))))
+                           (if (eq (car hjr) 'err)
+                             (cons 'err (cat "safetensors: invalid header JSON: " (str (cdr hjr))))
+                             (let ((hdr (cdr hjr)))
+                               (if (not (mapp hdr))
+                                 (cons 'err "safetensors: header must be a JSON object")
+                                 (let ((rd (decode-st-entries-loop hdr (map-keys hdr) weights-bytes
+                                                                   data-base total-len (map) (map))))
+                                   (if (eq (car rd) 'err)
+                                     rd
+                                     (let* ((flat-w (car (cdr rd)))
+                                            (raw-m (cdr (cdr rd)))
+                                            (rcfg (parse-dlrm-config-map cfg-raw)))
+                                       (if (eq (car rcfg) 'err)
+                                         rcfg
+                                         (let* ((cfg (cdr rcfg))
+                                                (rw (validate-dlrm-bundle-weights cfg flat-w)))
+                                           (if (eq (car rw) 'err)
+                                             rw
+                                             (cons 'ok (list ver cfg (cdr rw) raw-m))))))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure DLRM PLAN_CREATE_INLINE Op-Sequence Compiler
+  ;; ---------------------------------------------------------------------------
+
+  ;; Appends one op line to (next-reg . rev-ops), returning (reg-ref . (next-reg+1 . rev-ops')).
+  (def- plan-emit ((st (pair i64 (list str))) (line str)) -> (pair str (pair i64 (list str)))
+    (let ((r (car st)))
+      (cons (cat "r:" (str r)) (cons (fx+ r 1) (cons line (cdr st))))))
+
+  ;; Pairs adjacent (ref . cols) items with CONCAT2 for one balanced binary-tree pass.
+  (def- plan-concat2-pass ((items (list (pair str i64))) (rows i64)
+                           (st (pair i64 (list str)))
+                           (acc (list (pair str i64)))) -> (pair (list (pair str i64)) (pair i64 (list str)))
+    (cond
+      ((null items) (cons (reverse acc) st))
+      ((null (cdr items)) (cons (reverse (cons (car items) acc)) st))
+      (t
+       (let* ((a (car items))
+              (b (cadr items))
+              (em (plan-emit st (cat "CONCAT2 " (car a) " " (car b) " " (str rows) " "
+                                     (str (cdr a)) " " (str (cdr b))))))
+         (plan-concat2-pass (cddr items) rows (cdr em)
+                            (cons (cons (car em) (fx+ (cdr a) (cdr b))) acc))))))
+
+  ;; Reduces a non-empty list of (ref . cols) items into one ref via a balanced CONCAT2 tree.
+  (def- plan-concat2-reduce ((items (list (pair str i64))) (rows i64)
+                             (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (if (null (cdr items))
+      (cons (car (car items)) st)
+      (let ((p (plan-concat2-pass items rows st nil)))
+        (plan-concat2-reduce (car p) rows (cdr p)))))
+
+  ;; Maps parameter keys in ks to their plan input refs "p:<idx>" starting at idx.
+  (def- index-param-refs ((ks (list str)) (idx i64) (acc (map str str))) -> (map str str)
+    (if (null ks)
+      acc
+      (index-param-refs (cdr ks) (fx+ idx 1) (put acc (car ks) (cat "p:" (str idx))))))
+
+  ;; Emits MLP layers (GEMM + optional broadcast bias add + optional ReLU) into plan state st.
+  (def- plan-emit-mlp-loop ((pref-map (map str str)) (prefix str) (idx i64)
+                            (in-dim i64) (layers (list i64)) (b i64)
+                            (final-relu-p bool) (x-ref str)
+                            (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (if (null layers)
+      (cons x-ref st)
+      (let* ((out-dim (car layers))
+             (last-p (null (cdr layers)))
+             (wk (cat prefix "." (str idx) ".w"))
+             (bk (cat prefix "." (str idx) ".b"))
+             (w-ref (get pref-map wk))
+             (em-mm (plan-emit st (cat "GEMM " x-ref " " w-ref " " (str b) " "
+                                       (str out-dim) " " (str in-dim) " 0 1")))
+             (mm-ref (car em-mm))
+             (st1 (cdr em-mm))
+             (b-res (if (has pref-map bk)
+                      (let ((b-ref (get pref-map bk)))
+                        (if (fx= b 1)
+                          (plan-emit st1 (cat "EW_BINARY add " mm-ref " " b-ref))
+                          (let* ((em-bc (plan-emit st1
+                                          (cat "COPY_STRIDED " b-ref " 2 0 "
+                                               (str b) "," (str out-dim) " 0,1 "
+                                               (str (fx* b out-dim)) " 0 "
+                                               (str out-dim) ",1")))
+                                 (bc-ref (car em-bc)))
+                            (plan-emit (cdr em-bc) (cat "EW_BINARY add " mm-ref " " bc-ref)))))
+                      (cons mm-ref st1)))
+             (y-ref (car b-res))
+             (st2 (cdr b-res))
+             (a-res (if (or (not last-p) final-relu-p)
+                      (plan-emit st2 (cat "EW_UNARY relu " y-ref))
+                      (cons y-ref st2))))
+        (plan-emit-mlp-loop pref-map prefix (fx+ idx 1) out-dim (cdr layers) b
+                            final-relu-p (car a-res) (cdr a-res)))))
+
+  ;; Builds (ref . d) items for sparse embedding plan inputs p:1 .. p:f-cnt.
+  (def- plan-sparse-items ((i i64) (f-cnt i64) (d i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (fx> i f-cnt)
+      (reverse acc)
+      (plan-sparse-items (fx+ i 1) f-cnt d (cons (cons (cat "p:" (str i)) d) acc))))
+
+  ;; Compiles DLRM dense + interaction + over-arch into a daemon PLAN_CREATE_INLINE spec: (n-inputs out-reg op-lines).
+  (def compile-dlrm-plan-spec ((cfg rec/DlrmCfg) (dense-ks (list str)) (bucket-b i64)) -> (list any)
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (d (rec/dlrmcfg-embedding-dim cfg))
+           (f-cnt (len (rec/dlrmcfg-table-names cfg)))
+           (m (fx+ 1 f-cnt))
+           (m2 (fx* m m))
+           (t-cnt (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2))
+           (triu-ref (cat "p:" (str (fx+ 1 f-cnt))))
+           (pref-map (index-param-refs dense-ks (fx+ 2 f-cnt) (map)))
+           (n-inputs (fx+ (fx+ 2 f-cnt) (len dense-ks)))
+           (st0 (cons 0 nil))
+           ;; 1. Bottom dense MLP (all layers ReLU) -> dense_emb [B, D]
+           (r-dn (plan-emit-mlp-loop pref-map "dense_arch" 0 nd
+                                     (rec/dlrmcfg-dense-arch-layers cfg) bucket-b t "p:0" st0))
+           (dn-ref (car r-dn))
+           (st1 (cdr r-dn))
+           ;; 2. Stack [dense_emb, sp_0..sp_{F-1}] -> combined [B, M, D] via balanced CONCAT2 tree
+           (stack-items (cons (cons dn-ref d) (plan-sparse-items 1 f-cnt d nil)))
+           (r-comb (plan-concat2-reduce stack-items bucket-b st1))
+           (comb-ref (car r-comb))
+           (st2 (cdr r-comb))
+           ;; 3. Pairwise dot interactions: BMM(combined, combined^T) -> dots [B, M, M]
+           (em-bmm (plan-emit st2 (cat "BMM " comb-ref " " comb-ref " "
+                                       (str bucket-b) " " (str m) " " (str m) " " (str d) " 0 1")))
+           (dots-ref (car em-bmm))
+           (st3 (cdr em-bmm))
+           ;; 4. Upper-triangular gather via triu_idx [T] -> picked [B, T]
+           (r-pick (if (fx= bucket-b 1)
+                     (plan-emit st3 (cat "GATHER " dots-ref " " triu-ref " " (str m2) " 1"))
+                     (let* ((em-t1 (plan-emit st3
+                                     (cat "COPY_STRIDED " dots-ref " 2 0 "
+                                          (str m2) "," (str bucket-b) " 1," (str m2) " "
+                                          (str (fx* bucket-b m2)) " 0 " (str bucket-b) ",1")))
+                            (em-g (plan-emit (cdr em-t1)
+                                    (cat "GATHER " (car em-t1) " " triu-ref " " (str m2) " " (str bucket-b))))
+                            (em-t2 (plan-emit (cdr em-g)
+                                     (cat "COPY_STRIDED " (car em-g) " 2 0 "
+                                          (str bucket-b) "," (str t-cnt) " 1," (str bucket-b) " "
+                                          (str (fx* bucket-b t-cnt)) " 0 " (str t-cnt) ",1"))))
+                       em-t2)))
+           (pick-ref (car r-pick))
+           (st4 (cdr r-pick))
+           ;; 5. Concat dense_emb [B, D] and picked [B, T] -> inter [B, D + T]
+           (em-int (plan-emit st4 (cat "CONCAT2 " dn-ref " " pick-ref " "
+                                       (str bucket-b) " " (str d) " " (str t-cnt))))
+           (int-ref (car em-int))
+           (st5 (cdr em-int))
+           ;; 6. Over-arch MLP (final layer linear logits [B, 1])
+           (r-out (plan-emit-mlp-loop pref-map "over_arch" 0 (fx+ d t-cnt)
+                                      (rec/dlrmcfg-over-arch-layers cfg) bucket-b nil int-ref st5))
+           (final-reg (fx- (car (cdr r-out)) 1))
+           (ops (reverse (cdr (cdr r-out)))))
+      (list n-inputs final-reg ops))))
