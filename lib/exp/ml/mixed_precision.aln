@@ -274,32 +274,38 @@
       (error "grad-scaler-init: init-scale must be finite and positive")
       (make-gradscaler (clamp-scale init-scale 1.0 16777216.0) 2.0 0.5 2000 0 1.0 16777216.0)))
 
+  ;; Promotes an f16/bf16 tensor to f32 for loss-scaling arithmetic. f32, f64 and non-float tensors
+  ;; pass through unchanged, so the GradScaler never downcasts an f64 loss or gradient.
+  (def- scaler-widen-lp ((x ten/Tensor)) -> ten/Tensor
+    (let ((src-dt (ten/tensor-dtype x)))
+      (if (or (eq src-dt 'f16) (eq src-dt 'bf16))
+        (ops/t-cast x 'f32)
+        x)))
+
   ;; Multiplies scalar loss Tensor by the current GradScaler loss scale, promoting f16/bf16 loss to f32 first.
   (def grad-scaler-scale-loss ((scaler GradScaler) (loss ten/Tensor)) -> ten/Tensor
     (let ((sc (gradscaler-scale scaler)))
       (if (not (and (num/f64-finite-p sc) (f64> sc 0.0)))
         (error "grad-scaler: invalid non-positive/non-finite scale")
-        (let* ((src-dt (ten/tensor-dtype loss))
-               (loss-fp (if (or (eq src-dt 'f16) (eq src-dt 'bf16))
-                          (ops/t-cast loss 'f32)
-                          loss))
+        (let* ((loss-fp (scaler-widen-lp loss))
                (dt (ten/tensor-dtype loss-fp))
                (s-t (ten/tensor-full '() dt sc)))
           (ops/t-mul loss-fp s-t)))))
 
-  ;; Unscales every leaf Tensor in gradient PyTree grads by 1 / scale, widening f16/bf16 to f32 first
-  ;; so small 1 / scale factors do not suffer subnormal rounding or underflow.
+  ;; Unscales each gradient leaf by 1 / scale, promoting f16/bf16 leaves to f32 before multiplication.
   (def grad-scaler-unscale-grads ((scaler GradScaler) (grads any)) -> any
     (let ((sc (gradscaler-scale scaler)))
       (if (not (and (num/f64-finite-p sc) (f64> sc 0.0)))
         (error "grad-scaler: invalid non-positive/non-finite scale")
         (let ((inv-s (f64/ 1.0 sc)))
           (ag/tree-map
-            (lambda (g)
-              (let ((dt (ten/tensor-dtype g)))
-                (if (or (eq dt 'f16) (eq dt 'bf16))
-                  (ops/t-cast (ops/t-mul (ops/t-cast g 'f32) (ten/tensor-full '() 'f32 inv-s)) dt)
-                  (ops/t-mul g (ten/tensor-full '() dt inv-s)))))
+            (lambda ((g ten/Tensor)) -> ten/Tensor
+              (let* ((src-dt (ten/tensor-dtype g))
+                     (g-fp (if (or (eq src-dt 'f16) (eq src-dt 'bf16))
+                             (ops/t-cast g 'f32)
+                             g))
+                     (dt (ten/tensor-dtype g-fp)))
+                (ops/t-mul g-fp (ten/tensor-full '() dt inv-s))))
             grads)))))
 
   ;; Checks whether any value in map m across keys ks contains a non-finite float.
@@ -330,7 +336,8 @@
          t
          (host-list-nonfinite-p (cdr xs))))
       ((mapp xs) (map-nonfinite-loop xs (map-keys xs)))
-      ((vecp xs) (vec-nonfinite-loop xs 0 (len xs)))
+      ((or (vecp xs) (f32-vecp xs) (f64-vecp xs))
+       (vec-nonfinite-loop xs 0 (len xs)))
       (t nil)))
 
   ;; Returns t iff any value across grads-host-lists (nested lists, pairs, maps, vectors, or pure Tensors) is Inf or NaN.

@@ -620,6 +620,18 @@
     (assert-err "ml-exec-compiled! rejects wrong input shape" r-sh)
     (print "  [OK] Regression: ml-exec-compiled! input count/shape validation"))
 
+  ;; A shared broadcast producer is both a requested output and the root of a diamond.
+  (let* ((diamond (lambda (ins)
+                    (let* ((x (car ins))
+                           (b (cadr ins))
+                           (base (ops/t-add x b))
+                           (left (ops/t-mul base x))
+                           (right (ops/t-sub base b)))
+                      (list base (ops/t-add left right)))))
+         (specs '(("x" f32 (3 5)) ("b" f32 (5))))
+         (inputs (list (make-det-f32 '(3 5) 0.25 0.1) (make-det-f32 '(5) 0.5 -0.2))))
+    (check-fused-vs-unfused! sess ptxas-bin tmpdir "broadcast_diamond" diamond specs inputs 1e-5))
+
   ;; An alternate path through an already-contracted cluster must veto the later merge.
   (let* ((crossing (lambda (ins)
                      (let* ((a (ops/t-relu (car ins)))

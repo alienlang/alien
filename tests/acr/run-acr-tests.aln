@@ -420,6 +420,26 @@
                   " rss_kb=" (str rss-kb) " (limit<=" (str rss-limit-kb) ") "
                   (short-diag (at res 1) (at res 2))))))))))
 
+;; Invoke a deliberately failing stock compile and ensure only the diagnostic survives.
+(def- test-bench-cleanup ((tly Tally) (runner any) (compiler str) (alien any)) -> Tally (!io !fs-ro !exec)
+  (let ((label "ACR benchmark removes scratch after compiler failure"))
+    (cond
+      ((or (null runner) (null alien) (not (sh/exec-p "/bin/false")))
+       (record-skip tly (cat label ": alien-run, alien, or /bin/false not found")))
+      (t
+       (let ((scratch (sh/mktemp-dir "acr-bench-cleanup-test")))
+         (if (null scratch)
+           (record-fail tly label "cannot create isolated TMPDIR")
+           (let* ((argv (list runner "--no-cache" "--compiler" compiler "--cli" alien "--lib-dir" "lib"
+                             "bench/acr/run_acr_bench.aln" "--stock-compiler" "/bin/false"))
+                  (result (sh/exec-timeout 60 (list (cons "TMPDIR" scratch)) argv ""))
+                  (retained (sys-readdir scratch))
+                  (cleaned (sh/rm-rf scratch)))
+             (if (and (fx= (at result 0) 1) (s/contains (at result 2) "stock -O2 compile failed")
+                      (null retained) cleaned)
+               (record-pass tly label)
+               (record-fail tly label (cat (format-sexp retained) " " (at result 2)))))))))))
+
 ;; Execute all ACR test stages inside work-dir and return 0 iff zero failures occurred.
 (def- run-suite ((opts (map str any)) (work-dir str)) -> i64 (!io !fs !exec !try)
   (let* ((stock-comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
@@ -504,7 +524,8 @@
                     (record-skip t4 "stock air-m4b parity: build/alien-compiler not found"))
                    (t (run-stage-parity-loop t4 stock-comp work-dir parity-fixtures outputs))))
              (t6a (run-stage-negatives t5 acr-comp work-dir neg-fixtures))
-             (t6 (run-stage-cli-fail-closed t6a acr-comp stock-cli work-dir))
+             (t6b (run-stage-cli-fail-closed t6a acr-comp stock-cli work-dir))
+             (t6 (test-bench-cleanup t6b alien-run stock-comp stock-cli))
              (t7 (run-stage-scale t6 work-dir scale-n (get opts "skip-scale"))))
         (print (cat "=== ACR Test Suite Summary: PASS=" (str (at t7 0))
                     " FAIL=" (str (at t7 1))

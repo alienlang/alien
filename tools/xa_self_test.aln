@@ -10654,6 +10654,14 @@
       "    (if (< (let ((b w)) b) y) (f64+ w (f64 1)) (f64+ w (f64 2)))))"
       "(def p15b-f64-only ()"
       "  (f64->int (p15-f64-loop 0 3000 (f64 0))))"
+      "(def p15-g64-k (x y z n)"
+      "  (if (fx<= n 0) (f64+ x (f64* y z))"
+      "    (p15-g64-k (f64+ x (f64/ (f64 1) (f64 8))) (f64+ y (f64/ (f64 1) (f64 4))) z (fx- n 1))))"
+      "(def p15-g64-loop (i n acc)"
+      "  (if (fx>= i n) acc"
+      "    (p15-g64-loop (fx+ i 1) n (p15-g64-k acc (f64/ (f64 1) (f64 2)) (f64/ (f64 1) (f64 2)) 3))))"
+      "(def p15b-f64-boxed ()"
+      "  (f64->int (p15-g64-loop 0 3000 (f64 0))))"
       "(def p15b-run () (!actors !try)"
       "  (let ((tle (xa-try (lambda () (p15-f64-le-trap (f64 -3) (vec 1 2 3))))))"
       "    (list (f64->int (p15-f64-loop 0 3000 (f64 0)))"
@@ -10883,8 +10891,8 @@
                   (t
                    (xat-p14-check-parity comp td "p15a_opts" (xat-p15a-src) "p15a-run" (xat-p15a-exp) t "Phase15A")))))))))))
 
-;; Phase 16B: verify `$f64` ABI + SRA parity and assert -O2 keeps `p15b-f64-only` `ALLOC_BYTES` under a tenth of the
-;; boxed baseline (the larger of -O1 and 50000 B, ~16 B per boxed f64 over 3000 iterations; AIR -O1 may already unbox).
+;; Phase 16B: verify `$f64` ABI + SRA parity and assert the typed `p15b-f64-only` loop allocates >10x less than its
+;; untyped boxed twin `p15b-f64-boxed` at both -O1 and -O2 (AIR applies the unboxed `f64` internal ABI at -O1 too).
 (def xat-check-p15b (comp td) (!io !fs !exec)
   (let ((exp "(3000 2050 (12 30 123 600 12 15 12 20 t) 32400 (t -2 4 4 9 4 9))"))
     (bind (ep gc)
@@ -10896,18 +10904,25 @@
         (t
          (let ((bp1 (xat-path-join td "p15b_f64_sra_o1_elf"))
                (bp2 (xat-path-join td "p15b_f64_sra_o2_elf")))
-           (bind (e1 _g1 ab1 _o1 _er1)
+           (bind (e1 _g1 ab1 o1 _er1)
              (xat-run-env-stats bp1 (list "--call" "p15b-f64-only") "Phase15B -O1 f64abi alloc")
              (if (not (null e1))
                (values e1 0)
-               (bind (e2 _g2 ab2 _o2 _er2)
+               (bind (e2 _g2 ab2 o2 _er2)
                  (xat-run-env-stats bp2 (list "--call" "p15b-f64-only") "Phase15B -O2 f64abi alloc")
-                 (cond
-                   ((not (null e2)) (values e2 0))
-                   ((fx>= (fx* ab2 10) (if (fx> ab1 50000) ab1 50000))
-                    (values (cat "Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" (str ab1)
-                                 " vs O2 ALLOC_BYTES=" (str ab2)) 0))
-                   (t (values nil gc))))))))))))
+                 (if (not (null e2))
+                   (values e2 0)
+                   (bind (e3 _g3 abb ob _er3)
+                     (xat-run-env-stats bp2 (list "--call" "p15b-f64-boxed") "Phase15B -O2 boxed f64 alloc")
+                     (cond
+                       ((not (null e3)) (values e3 0))
+                       ((not (and (equal (xat-trim o1) "3000") (equal (xat-trim o2) "3000") (equal (xat-trim ob) "3000")))
+                        (values (cat "Phase15B $f64 ABI result mismatch: O1=" (xat-trim o1) " O2=" (xat-trim o2)
+                                     " boxed=" (xat-trim ob) " (expected 3000)") 0))
+                       ((or (fx< abb 50000) (fx>= (fx* ab1 10) abb) (fx>= (fx* ab2 10) abb))
+                        (values (cat "Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" (str ab1)
+                                     " O2 ALLOC_BYTES=" (str ab2) " vs boxed ALLOC_BYTES=" (str abb)) 0))
+                       (t (values nil gc))))))))))))))
 
 ;; Phase 16D TCP check: verify `f32-vec`, `i32-vec`, and `u8-vec` values survive 2-process TCP actor serialization round-trips.
 (def xat-check-p15d-tcp (comp td) (!io !fs !exec !actors)

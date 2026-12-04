@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 510 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 511 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8637,6 +8637,17 @@ function xaAirVStackCatchFrame(rstk) {
   }
 }
 
+/** Returns the arena nesting depth strictly below the innermost active catch frame on `rstk`. */
+function xaAirVStackCatchArenaDepth(rstk) {
+  if ((rstk === null)) {
+    return 0n;
+  } else if ((pairp(head(rstk)) && al_eq(head(head(rstk)), sym("catch")))) {
+    return xaAirVStackArenaDepth(tail(rstk), 0n);
+  } else {
+    return xaAirVStackCatchArenaDepth(tail(rstk));
+  }
+}
+
 /** Rejects handler uses of SSA values defined in the same block at or after the h.catch.enter site. */
 function xaAirVCheckLateCatchVars(vars, ceBlk, ceIdx, valtbl, fnName, blkName, src, errs) {
   if ((vars === null)) {
@@ -8898,7 +8909,7 @@ function xaAirVStepArenaInsts(insts, i, n, rstk, avals, killed, orderedVars, blk
       ((!(cf === null)) && (!(nth(1n, cf) === null)) && al_truthy(xaAirVAnyCallOpP(opstr)))
         ? (() => {
           const hid = nth(1n, cf);
-          const hAd = xaAirVStackArenaDepth(rstk, 0n);
+          const hAd = xaAirVStackCatchArenaDepth(rstk);
           const akeys = (((avals === null) || (al_len(avals) === 0n)) ? null : mapKeys(avals));
           const kres = xaAirVKillArenaAbove(akeys, avals, killed, hAd);
           return cons([[[hid, null, true]], head(kres), tail(kres)], handlerOuts);
@@ -9107,7 +9118,7 @@ function xaAirVArenaDfLoop(wl, inWl, blocks, blkidx, rstackM, ainM, kinM, ordere
           al_equal(String(xaAirTermOp(term)), "h.catch-ret"))
           ? (() => {
             const hid = nth(1n, cf);
-            const hAd = xaAirVStackArenaDepth(orstk, 0n);
+            const hAd = xaAirVStackCatchArenaDepth(orstk);
             const akeys = (((aout === null) || (al_len(aout) === 0n)) ? null : mapKeys(aout));
             const kres = xaAirVKillArenaAbove(akeys, aout, kout, hAd);
             return cons([[[hid, null, true]], head(kres), tail(kres)], houts0);

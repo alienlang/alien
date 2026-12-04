@@ -449,6 +449,7 @@
            (b (nth-i64 ish 0))
            (tlen (nth-i64 ish 1)))
       (cond
+        ((fx<= b 0) (error "gpt2-prefill: batch size must be positive"))
         ((fx<= tlen 0) (error "gpt2-prefill: sequence length must be positive"))
         ((fx> tlen (gpt2config-n-positions cfg))
          (error "gpt2-prefill: sequence length exceeds n-positions"))

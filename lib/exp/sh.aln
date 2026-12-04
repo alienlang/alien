@@ -556,8 +556,8 @@
               (dir-p path))
         nil
         (let* ((parent (dirname path))
-               (base (basename path))
-               (tmp (path-join parent (cat ".tmp." base "." (rand-hex 8)))))
+               ;; Keep the sibling name short even when the destination already uses NAME_MAX bytes.
+               (tmp (path-join parent (cat ".tmp." (rand-hex 8)))))
           (if (or (not (dir-p parent)) (exists-p tmp) (symlink-p tmp))
             nil
             (let ((wr (xa-try (lambda () -> bool (bytes-write-file content tmp m)))))

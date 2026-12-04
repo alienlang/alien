@@ -133,7 +133,7 @@ theorem unwrap_positive_spec (__xal_var_opt : OptionVal Int) (__xal_var_fallback
   (if (> spend balance) 0 (- balance spend)))  ; dropping the `if` fails --verify / --verify-native
 ```
 
-Normal unit tests with `spend <= balance` still pass, yet `alien --verify-native` (`~150 ms`) and Lean 4 (`--verify`) reject it immediately (`could not prove ensures in debit-safe`). See the 13 auto-extracted freebie theorems in [`bench/verify/contracts_demo.lean`](bench/verify/contracts_demo.lean), 8 compiler/evaluator theorems in [`bench/verify/alien_proofs.lean`](bench/verify/alien_proofs.lean), and [Why Formal Verification & Workflows](docs/verification-and-security.md#why-formal-verification-and-why-lean-4).
+If a refactor drops the guard, unit tests with `spend <= balance` still pass, but both `alien --verify-native` and `alien --verify` reject the changed implementation. See the 13 auto-extracted freebie theorems in [`bench/verify/contracts_demo.lean`](bench/verify/contracts_demo.lean), 8 compiler/evaluator theorems in [`bench/verify/alien_proofs.lean`](bench/verify/alien_proofs.lean), and [Why Formal Verification & Workflows](docs/verification-and-security.md#why-formal-verification-and-why-lean-4).
 
 ### 2. Parameterized Containers, Polymorphic Functions & Typed `Result`
 

@@ -5,8 +5,8 @@
 ;;;   fs    exp.fs_safe live suite
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none) and their raising-path regressions
 ;;;   os    exp.sh/exp.bench/exp.testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
-;;;   fastpaths  cross-library fast-path regressions (tests/exp_lib_fastpaths_test.aln) plus its deleted-cwd
-;;;         exp.fs_safe contract, run from a removed directory (-O1 and -O1 GC64K binaries)
+;;;   fastpaths  cross-library regressions (tests/exp_lib_fastpaths_test.aln), plus atomic writes with a 255-byte
+;;;         basename and the exp.fs_safe contract when CWD has been removed (-O1 and -O1 GC64K binaries).
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -187,12 +187,22 @@
               (append rt-flags (list "--call" "deleted-cwd")))
       nil "t" tally)))
 
-;; Section fastpaths: the cross-library fast-path regressions in every mode, plus their deleted-cwd contract.
+;; Checks atomic replacement of a NAME_MAX-length file inside an already-private scratch directory.
+(def run-atomic-long-basename (repo-dir tmp-dir label bin rt-flags tally) (!io !fs-ro !exec)
+  (if (not (sh/file-p bin))
+    tally
+    (run-marker-check repo-dir (cat "exp_lib_fastpaths atomic-long-basename " label)
+      (cons bin (append rt-flags (list "--call" "atomic-long-basename" "--args" (format-sexp (list tmp-dir)))))
+      nil "ATOMIC_LONG_BASENAME_OK" tally)))
+
+;; Section fastpaths: cross-library fast-path checks, atomic replacement at NAME_MAX, and the deleted-cwd contract.
 (def run-fastpaths (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (let ((b1 (sh/path-join tmp-dir "fastpaths_o1")))
     (->> tally
       (run-modes repo-dir alien "exp_lib_fastpaths" "tests/exp_lib_fastpaths_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
       (build-fastpaths repo-dir alien "-O1" (list "-O1") b1)
+      (run-atomic-long-basename repo-dir tmp-dir "-O1" b1 nil)
+      (run-atomic-long-basename repo-dir tmp-dir "-O1 GC64K" b1 (list "--gc-size" "65536"))
       (run-deleted-cwd repo-dir tmp-dir "o1" "-O1" b1 nil)
       (run-deleted-cwd repo-dir tmp-dir "o1gc" "-O1 GC64K" b1 (list "--gc-size" "65536")))))
 

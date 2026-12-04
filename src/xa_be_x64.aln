@@ -2242,9 +2242,12 @@
            (abn-succs (get abn-edges-m i))
            (succs (xa-air-ra-iset-from-list (xa-append-fast abn-succs (xa-append-fast (car hcase-refs) (car trefs)))))
            (ecs (xa-append-fast (cdr hcase-refs) (cdr trefs)))
+           (ce-targets (if (not (fx= (fxand body-fmask 64) 0))
+                         (xa-air-ra-bridge-catch-enters-insts insts 0 ni bmap nil)
+                         nil))
            (blk-catch (or handler-p (not (fx= (fxand all-fmask 192) 0)) cret-p))
            (blk-sp (or blk-catch (not (fx= (fxand all-fmask 1) 0))))
-           (mblk (xa-air-ra-mk-mblk-h i bname cold-p handler-p params minsts succs ecs)))
+           (mblk (xa-air-ra-mk-mblk-hc i bname cold-p handler-p params minsts succs ecs ce-targets)))
       (xa-be-x64-mir-blocks-loop
         blocks (fx+ i 1) n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs clo-self-vids
         (cons mblk blk-acc)
@@ -2506,13 +2509,13 @@
   (let ((nq (if (eq rk 'simd) 2 1)))
     (fx<= (fx+ eidx nq) 1024)))
 
-;; Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM) and gs:[512..]
-;; overflow loads, skipping dead parameters.
+;; Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM), gs:[512..]
+;; overflow loads (skipping dead parameters), and `has-extra-p` so stale gs:[200] is always cleared.
 (def xa-be-x64-entry-param-split (params gidx fidx eidx loc-map vmap live-m target reg-pairs extras)
   (if (null params)
     (if (fx> eidx 1024)
       (error (cat "x64 entry extra-args overflow: max 1024 qwords, got " (str eidx)))
-      (list (reverse reg-pairs) (reverse extras)))
+      (list (reverse reg-pairs) (reverse extras) (fx> eidx 0)))
     (let* ((p (car params))
            (pname (xa-air-v-param-name p))
            (pty (xa-air-v-param-type p))
@@ -2553,9 +2556,10 @@
              reg-pairs
              (if (null loc) extras (cons (list eidx rk loc) extras)))))))))
 
-;; Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc.
-(def xa-be-x64-load-extra-params (extras fr st)
-  (if (null extras)
+;; Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc whenever
+;; any overflow slot exists, even if all overflow parameters are dead.
+(def xa-be-x64-load-extra-params (has-extra-p extras fr st)
+  (if (not has-extra-p)
     st
     (->> st
       (xa-be-x64-load-extra-params-loop extras fr)
@@ -2616,11 +2620,12 @@
          (clo-pairs (xa-be-x64-clo-self-pairs clo-self-vids loc-map live-m nil))
          (reg-pairs (xa-append-fast (nth 0 sp) clo-pairs))
          (extras (nth 1 sp))
+         (has-extra-p (nth 2 sp))
          (movs (if (null reg-pairs) nil (xa-air-ra-resolve-parcopy reg-pairs "r11"))))
     (if (and (pairp movs) (eq (car movs) 'err))
       (error (cat "Entry parcopy error: " (nth 1 movs)))
       (let ((st1 (xa-be-x64-emit-parcopy-movs movs fr st)))
-        (xa-be-x64-load-extra-params extras fr st1)))))
+        (xa-be-x64-load-extra-params has-extra-p extras fr st1)))))
 
 ;; Map immediate multipliers 3, 5, and 9 to LEA SIB scale shifts (1, 2, 3) for single-cycle multiply.
 (def xa-be-x64-mul-lea-sc (imm)
@@ -15624,7 +15629,9 @@
          (cg3-ok (eq cg3-st t))
          ;; Raw string .data records (rt_d_w2p_proc_task "/proc/self/task/" is 16 bytes) must end 8-aligned, and static
          ;; closure records self-align: an odd end misaligned the closures the M4b fused path appends ("Not callable").
-         (raw-ok (and (xa-be-x64-raw-str-align-ok-p 24) (xa-be-x64-bclo-align-ok-p)))
+         (lep-st (xa-be-x64-load-extra-params t nil sx-sp-fr (list nil nil cmod0)))
+         (lep-ok (xa-be-x64-ir-has-exact-op-p (nth 0 lep-st) (list 150 200 0)))
+         (raw-ok (and lep-ok (xa-be-x64-raw-str-align-ok-p 24) (xa-be-x64-bclo-align-ok-p)))
          ;; M6 x86-64 AIR JIT: sandbox fuel ticks (prologue + loop header, frameless/framed) and near/far link rewrites
          (jit-res (xa-be-x64-jit-selftest cmod0))
          (jit-ok (eq jit-res t))

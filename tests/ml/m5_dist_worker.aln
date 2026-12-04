@@ -393,6 +393,20 @@
            (_f (assert-ok "free gathered" (rt/rt-free sess (ten/tensor-rt-handle full-t)))))
       (gather-fsdp-vals! sess pg (cdr ag-res) sp (cdr ks) (cons vals acc)))))
 
+;; Records local shards and rank-ordered gathers for prime, singleton and empty weights.
+(def- fsdp-shard-edges! ((sess rt/RtSession) (pg dist/DistGroup) (seq i64)) -> any (!io !fs !net !try)
+  (let* ((ks '("prime" "one" "zero"))
+         (params (map-from-keys-vals ks
+                   (list (ten/tensor-from-f32-list '(5) '(2.0 3.0 5.0 7.0 11.0))
+                         (ten/tensor-from-f32-list '(1) '(13.0))
+                         (ten/tensor-from-f32-list '(0) nil))))
+         (sp (assert-ok "FSDP edge sharding" (dist/fsdp-shard-layer! pg params ks)))
+         (shards (map-vals-by-keys sp ks))
+         (local (download-vals-list! sess shards))
+         (full (gather-fsdp-vals! sess pg seq sp ks nil)))
+    (free-tensor-list! sess shards)
+    (list local (car full))))
+
 ;; Mode: fsdp -- 2-rank FSDP (ZeRO-3) 4-layer MLP training with peak_bytes measurement.
 (def mode-fsdp! (sess rank world port token timeout steps out-path) (!io !fs !fs-ro !net !try !dyn)
   (let* ((pg (assert-ok "fsdp dist-init!"
@@ -417,8 +431,9 @@
                    (free-tensor-list! sess (map-vals-by-keys (nth 0 fsopt) ks))
                    (free-tensor-list! sess (map-vals-by-keys (nth 1 fsopt) ks)))))
          (_fx (free-tensor-list! sess (list x y)))
+         (edge-data (fsdp-shard-edges! sess pg (cdr g)))
          (_dd (assert-ok "fsdp dist-destroy!" (dist/dist-destroy! pg))))
-    (write-file out-path (format-sexp (list 'ok peak-bytes (car g))))
+    (write-file out-path (format-sexp (list 'ok peak-bytes (car g) edge-data)))
     t))
 
 ;; 4-layer MLP MSE loss for replicated DDP peak_bytes baseline.

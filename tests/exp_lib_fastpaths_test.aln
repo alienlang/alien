@@ -152,6 +152,25 @@
           '("[SKIP] test: a not found" "[SKIP] test: b not found")
           (tk/skip-scan "[SKIP] test: a not found\nrun completed\n[SKIP] test: a not found\n[SKIP] test: b not found\n")))
 
+;; Keeps a partial legacy summary from swallowing the valid skip on the next line.
+(def check-truncated-skip () -> bool
+  (expect "legacy skip recovery" '("[SKIP] elf_vs_gas cross-check: as not found")
+          (tk/skip-scan (cat "elf_vs_gas=SKIPPED(incomplete output\r\n"
+                            "IR-VERIFY PASS: elf_vs_gas=SKIPPED(as not found)\n"
+                            "elf_vs_gas=SKIPPED(incomplete final line"))))
+
+;; Confirms an atomic write can create and replace a file with a 255-byte basename.
+(def atomic-long-basename ((dir str)) -> str (!fs !try)
+  (let* ((path (sh/path-join dir (s/repeat "x" 255)))
+         (created (sh/write-atomic path "initial" 384))
+         (replaced (and created (sh/write-atomic path "new value" 384)))
+         (actual (sh/read-file-or path nil)))
+    (if created (sys-unlink path) nil)
+    (expect "atomic create at NAME_MAX" t created)
+    (expect "atomic replace at NAME_MAX" t replaced)
+    (expect "atomic file contents at NAME_MAX" "new value" actual)
+    "ATOMIC_LONG_BASENAME_OK"))
+
 ;; Checks the CWD error contract when the harness has removed the empty current directory.
 (def deleted-cwd () (!fs-ro !try)
   (expect "unreachable cwd is a tagged failure" (cons nil "current directory is not reachable")
@@ -172,5 +191,6 @@
   (check-sse)
   (check-stdlib)
   (check-tools)
+  (check-truncated-skip)
   (check-raises)
   "ALL_TESTS_PASSED")

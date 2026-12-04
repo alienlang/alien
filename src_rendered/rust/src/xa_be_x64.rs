@@ -3789,13 +3789,18 @@ pub fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids:
         let abn_succs = abn_edges_m.get(i);
         let succs = xa_air_ra_iset_from_list(xa_append_fast(abn_succs, xa_append_fast(head(hcase_refs), head(trefs))));
         let ecs = xa_append_fast(tail(hcase_refs), tail(trefs));
+        let ce_targets = if (!((body_fmask & 64) == 0)) {
+            xa_air_ra_bridge_catch_enters_insts(insts, 0, ni, bmap, None)
+        } else {
+            None
+        };
         let blk_catch = if al_truthy(handler_p) {
             handler_p
         } else {
             (if (!((all_fmask & 192) == 0)) { true } else { cret_p })
         };
         let blk_sp = (if al_truthy(blk_catch) { blk_catch } else { (!((all_fmask & 1) == 0)) });
-        let mblk = xa_air_ra_mk_mblk_h(i, bname, cold_p, handler_p, params, minsts, succs, ecs);
+        let mblk = xa_air_ra_mk_mblk_hc(i, bname, cold_p, handler_p, params, minsts, succs, ecs, ce_targets);
         xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, clo_self_vids, cons(mblk, blk_acc), (if al_truthy(sp_p) { sp_p } else { blk_sp }), (if al_truthy(catch_p) { catch_p } else { blk_catch }))
     }
 }
@@ -4112,14 +4117,14 @@ pub fn xa_be_x64_extra_arg_slot_ok_p(eidx: Val, rk: Val) -> Val {
     (al_wrap((eidx + nq)) <= 1024)
 }
 
-/// Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM) and gs:[512..]
-/// overflow loads, skipping dead parameters.
+/// Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM), gs:[512..]
+/// overflow loads (skipping dead parameters), and `has-extra-p` so stale gs:[200] is always cleared.
 pub fn xa_be_x64_entry_param_split(params: Val, gidx: Val, fidx: Val, eidx: Val, loc_map: Val, vmap: Val, live_m: Val, target: Val, reg_pairs: Val, extras: Val) -> Val {
     if params.is_none() {
         if (eidx > 1024) {
             panic!("{}", concat("x64 entry extra-args overflow: max 1024 qwords, got ", eidx.to_string()));
         } else {
-            vec![reverse(reg_pairs), reverse(extras)]
+            vec![reverse(reg_pairs), reverse(extras), (eidx > 0)]
         }
     } else {
         let p = head(params);
@@ -4162,9 +4167,10 @@ pub fn xa_be_x64_entry_param_split(params: Val, gidx: Val, fidx: Val, eidx: Val,
     }
 }
 
-/// Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc.
-pub fn xa_be_x64_load_extra_params(extras: Val, fr: Val, st: Val) -> Val {
-    if extras.is_none() {
+/// Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc whenever
+/// any overflow slot exists, even if all overflow parameters are dead.
+pub fn xa_be_x64_load_extra_params(has_extra_p: Val, extras: Val, fr: Val, st: Val) -> Val {
+    if (!al_truthy(has_extra_p)) {
         st
     } else {
         let __th_1 = st;
@@ -4246,12 +4252,13 @@ pub fn xa_be_x64_emit_entry_params(air_fn: Val, ra_res: Val, loc_map: Val, vmap:
     let clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None);
     let reg_pairs = xa_append_fast(nth(0, sp), clo_pairs);
     let extras = nth(1, sp);
+    let has_extra_p = nth(2, sp);
     let movs = (if reg_pairs.is_none() { None } else { xa_air_ra_resolve_parcopy(reg_pairs, "r11") });
     if (pairp(movs) && al_eq(head(movs), sym("err"))) {
         panic!("{}", concat("Entry parcopy error: ", nth(1, movs)));
     } else {
         let st1 = xa_be_x64_emit_parcopy_movs(movs, fr, st);
-        xa_be_x64_load_extra_params(extras, fr, st1)
+        xa_be_x64_load_extra_params(has_extra_p, extras, fr, st1)
     }
 }
 
@@ -23288,7 +23295,13 @@ pub fn xa_be_x64_selftest() -> Val {
     let r2_ok = al_eq(r2_st, true);
     let cg3_st = xa_be_x64_cg3_selftest();
     let cg3_ok = al_eq(cg3_st, true);
-    let raw_ok = (if al_truthy(xa_be_x64_raw_str_align_ok_p(24)) { xa_be_x64_bclo_align_ok_p() } else { None });
+    let lep_st = xa_be_x64_load_extra_params(true, None, sx_sp_fr, vec![None, None, cmod0]);
+    let lep_ok = xa_be_x64_ir_has_exact_op_p(nth(0, lep_st), vec![150, 200, 0]);
+    let raw_ok = if al_truthy(lep_ok) {
+        (if al_truthy(xa_be_x64_raw_str_align_ok_p(24)) { xa_be_x64_bclo_align_ok_p() } else { None })
+    } else {
+        None
+    };
     let jit_res = xa_be_x64_jit_selftest(cmod0);
     let jit_ok = al_eq(jit_res, true);
     let simd_st = xa_be_x64_simd_selftest();

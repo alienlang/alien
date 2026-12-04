@@ -11674,6 +11674,14 @@
     ((and (pairp (car rstk)) (eq (car (car rstk)) 'catch)) (car rstk))
     (t (xa-air-v-stack-catch-frame (cdr rstk)))))
 
+;; Returns the arena nesting depth strictly below the innermost active catch frame on `rstk`.
+(def xa-air-v-stack-catch-arena-depth (rstk)
+  (cond
+    ((null rstk) 0)
+    ((and (pairp (car rstk)) (eq (car (car rstk)) 'catch))
+     (xa-air-v-stack-arena-depth (cdr rstk) 0))
+    (t (xa-air-v-stack-catch-arena-depth (cdr rstk)))))
+
 ;; Rejects handler uses of SSA values defined in the same block at or after the h.catch.enter site.
 (def xa-air-v-check-late-catch-vars (vars ce-blk ce-idx valtbl fn-name blk-name src errs)
   (if (null vars)
@@ -11893,7 +11901,7 @@
            (cf (xa-air-v-stack-catch-frame rstk))
            (nh1 (if (and (not (null cf)) (not (null (nth 1 cf))) (xa-air-v-any-call-op-p opstr))
                   (let* ((hid (nth 1 cf))
-                         (h-ad (xa-air-v-stack-arena-depth rstk 0))
+                         (h-ad (xa-air-v-stack-catch-arena-depth rstk))
                          (akeys (if (or (null avals) (fx= (map-len avals) 0)) nil (map-keys avals)))
                          (kres (xa-air-v-kill-arena-above akeys avals killed h-ad)))
                     (cons (list (list (list hid nil t)) (car kres) (cdr kres)) handler-outs))
@@ -12055,7 +12063,7 @@
                (cf (xa-air-v-stack-catch-frame orstk))
                (houts (if (and (not (null term)) (not (null cf)) (not (null (nth 1 cf))) (equal (str (xa-air-term-op term)) "h.catch-ret"))
                         (let* ((hid (nth 1 cf))
-                               (h-ad (xa-air-v-stack-arena-depth orstk 0))
+                               (h-ad (xa-air-v-stack-catch-arena-depth orstk))
                                (akeys (if (or (null aout) (fx= (map-len aout) 0)) nil (map-keys aout)))
                                (kres (xa-air-v-kill-arena-above akeys aout kout h-ad)))
                           (cons (list (list (list hid nil t)) (car kres) (cdr kres)) houts0))
@@ -50984,14 +50992,23 @@
       (let ((depth i64 (tc-load arena-depth)))
         (if (u<= depth target_depth)
           (ret))
-        (tc-store arena-depth target_depth)
-        (if (== target_depth 0)
-          (progn (tc-store arena-base 0) (ret)))
         (let* ((tc i64 (tc-load base))
-               (ent i64 (+ (+ tc 63424) (shl (- target_depth 1) 5))))
-          (tc-store arena-base (load i64 (i64->ptr ent) 0))
-          (if (!= mark_dirty 0)
-            (store i64 (i64->ptr ent) 16 (or (load i64 (i64->ptr ent) 16) 1))))))
+               (arr i64 (+ tc 63424))
+               (dirty i64 mark_dirty)
+               (k i64 target_depth))
+          ;; Preserve dirty (bit 0) and large-old-alloc remset (bit 1) flags from every popped frame.
+          (while (< k depth)
+            (let ((fl i64 (load i64 (i64->ptr (+ arr (shl k 5))) 16)))
+              (if (!= (and fl 3) 0)
+                (set! dirty 1)))
+            (set! k (+ k 1)))
+          (tc-store arena-depth target_depth)
+          (if (== target_depth 0)
+            (progn (tc-store arena-base 0) (ret)))
+          (let ((ent i64 (+ arr (shl (- target_depth 1) 5))))
+            (tc-store arena-base (load i64 (i64->ptr ent) 0))
+            (if (!= dirty 0)
+              (store i64 (i64->ptr ent) 16 (or (load i64 (i64->ptr ent) 16) 1)))))))
 
     (routine "rt_w1s_sync_arenas" ((tc i64) (base_hp i64)) -> ()
       (attrs noguard)
@@ -67364,7 +67381,7 @@ AN U3 $2:3lGdo1SYyVmbhBiblNHdp52ZgQWZwRHagUGejVWZkVGZ !AN0 I1YP @oA #NA @NA
 BN U3 $2:TFmbkJ2b4BSbl12bylHIslWbpRHIlh3YlVGZlRG !BN0 #1B @oA #NA @NA
 GB U21 !GB0 VhUilrGAINI74gUi9BfZMtIHlAIAAAATJ2F6lx0iUUCiAAAAMlYVgXGTLyRJ4BAAAwUidhdTJOdTFutfNwUiYjUwgHASJWE0rjASHXE0AIAAAg0i1BNSBb+A4mAAAAwvAAAAAo7AAAAABprIAAAAJdMw/////HUuAAAAA8QBIlYRIjUhA/gjLEAAAgUg4DA8///DH6PAAAATL2F2NV42PQ4cAAAAMtYXo3Uhb/XBpXGAAAASJeMSLWH2Mlo2IFs4DgUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ky0idhdTFuNddw0idBeTFu9fCsuEMlo3IFs5Dg0i9hNuLAAAA8QBMtYXIXGTJyRJ4BAAAw0idBdZMlIHlgIAAAASLWEyItYTojUwhPASBgMTL2F8MlIGItYRoj0gAHQZIlIBlAIAAAAuHAAAAUGSHTQJgDAAAAAAAAASJyeXDjO @0A #AA
 CN U4 !CN0 VhUilrGAINI7IUGSLSQJY/PAAg0g4D0DDWJAAAQZItIDlAAAAAASBGMw3DAAIlowIFs4FgUARj0i1BATJGSZItIPlAJAAAQZMtIBlgJAAAATBccQ7+////PTh8dZMtIBlAIAAAQSBDOIMlwxIlYeIUGSLyTJQDAAAgUwnHASJmHEIlYcYUGTJSSJQ/PAAg0gAHQZIlIBlg9/AAAuHAAAAUGSHTQJgDAAAAAAAAASJyeXDjO @AN #AA
-DN U9 !DN0 lh0iEUC2/DAAIlD+PYYeAAAAlhUi8UC2/DAAIV4/0tUZItIBlAAAAAASBCMw3DAAIN47BgUwnXASBgPSLiQZIlIDlA9/AAASFaPdMg0iIBBSDmcAIlISQg7BAAAAlh0xEUC4AAAAAAAAAMcZIdMBlA9/AAAAAAAA4eAAAAQZIdMBlAOAAAAAAAAADD #BA
+DN A15 !DN0 lh0iEUC2/DAAIlD+PYoqAAAAlh0iMUCAAAAAIFYwAfPAAgUi6v+JP8BgAAAAAAJkJlI0JFM4F4UjEEQTLCEEBZPwDQXB+GAAAAASDKcAIljw81dZIlIPlg9/AAASF+Pd7g0gvHASBfeBIFQ+ItYAlhUiEUC0/DAAIVo90xASLGEEINIyBgUiBBBuHAAAAUGSHTQJgDAAAAAAAAwwlh0xEUC0/DAAAAAAAg7BAAAAlh0xEUC4AAAAAAAAAMM #BA
 yB A7 !yB0 lh0iEUC2/DAAIVIw0VUZIlINlA9/AAASBeMw3DAAxk86Z8wHACAAAAwDfAIAAAAAIl4NIN4xgg0gBHAS5EMfwj7BAAAAlh0xEUC4AAAAAAAAAMM #BA
 EN U4 !EN0 VhUilrGAINI7YhUidBPSJ6PSN2FoJlo246SAAAwvAAAAAoLAAAAAPUASFCcdjg0iDg0g4//DUC8D2CcZIdMBlAOAAAAAAAAAItYXwjUis31w #XE
 FN U13 !FN0 VhUilrGAINI7YgUi9BfSJuPSF+/DOOHAAAASB+PAAAAQPcoZAAAAItYB @GN IVIw0Jw6Y9bCAAAAoD @EN IVIw0l0vCAAAAgO @EN IVIw1Jw64w0idBfSBPuAMlYXozUiejbCAAAA/CAAAAguDAAAAEkuiAEAAk0xA/////fQ5CAAAAwDFgUhA/nOItYdwjbCAAAA/CAAAAguDAAAAEkuiAAAAk0xA/////fQ5CAAAAwDFUGSHTQJgDAAAAAAAAASJyeXDjUiFA @HN I1YD @IN IlowMtYXozUAajUiRUGSHTQJgDAAAAAAAAASJyeXDD
@@ -77970,6 +77987,13 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 (def xa-air-ra-mk-mblk-h (bid name cold-p handler-p params minsts succs edge-copies)
   (vec bid name cold-p params (xa-air-ra-to-vec minsts) succs edge-copies (not (null handler-p))))
 
+;; Constructs a MIR basic block with an explicit catch-handler flag and optional `h.catch.enter` target list
+;; `((inst-idx . handler-bid) ...)` so arena-CFG analysis snapshots each handler's entry stack at `h.catch.enter`.
+(def xa-air-ra-mk-mblk-hc (bid name cold-p handler-p params minsts succs edge-copies catch-enters)
+  (if (pairp catch-enters)
+    (vec bid name cold-p params (xa-air-ra-to-vec minsts) succs edge-copies (not (null handler-p)) catch-enters)
+    (vec bid name cold-p params (xa-air-ra-to-vec minsts) succs edge-copies (not (null handler-p)))))
+
 ;; Accessor for the dense integer block ID.
 (def xa-air-ra-mblk-id (b) (vec-ref b 0))
 ;; Accessor for the symbolic/string block label name.
@@ -77987,6 +78011,10 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 
 ;; Returns true if the block carries the catch-handler flag at index 7.
 (def xa-air-ra-mblk-handler-p (b) (vec-ref b 7))
+
+;; Returns the ascending `((inst-idx . handler-bid) ...)` list of `h.catch.enter` targets in `b`, or nil.
+(def xa-air-ra-mblk-catch-enters (b)
+  (if (fx> (vec-len b) 8) (vec-ref b 8) nil))
 
 ;; mfn: (vec 'ra-mfn name vregs blks has-safepoint has-catch attrs)
 ;; Constructs a MIR function record with vreg and block vectors plus safepoint/catch summary flags.
@@ -78410,6 +78438,19 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (pr2 (xa-air-ra-bridge-catch-prop-handlers htargets (nth 0 pr1) (nth 1 pr1) (nth 2 pr1))))
       (xa-air-ra-bridge-catch-wl (nth 1 pr2) (nth 2 pr2) blocks bmap (nth 0 pr2) abn-m1))))
 
+;; Scans AIR block body instructions for `h.catch.enter` sites and returns `(inst-idx . handler-bid)` pairs in order.
+(def xa-air-ra-bridge-catch-enters-insts (insts i n bmap acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-air-inst-op ins)))
+      (if (or (eq op 'h.catch.enter) (equal op "h.catch.enter"))
+        (let* ((refs (xa-air-ra-bridge-blk-refs-loop (xa-air-inst-args ins) bmap (vec) (map) nil nil))
+               (hid (if (pairp (car refs)) (car (car refs)) nil)))
+          (xa-air-ra-bridge-catch-enters-insts insts (fx+ i 1) n bmap
+            (if (null hid) acc (cons (cons i hid) acc))))
+        (xa-air-ra-bridge-catch-enters-insts insts (fx+ i 1) n bmap acc)))))
+
 ;; Returns true if any MIR instruction in a list has at least one bit set from the given flags mask.
 (def xa-air-ra-bridge-any-flag-p (minsts mask)
   (cond
@@ -78451,12 +78492,16 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (abn-succs (get abn-edges-m i))
            (succs (xa-air-ra-iset-from-list (xa-append-fast abn-succs (xa-append-fast (car hcase-refs) (car trefs)))))
            (ecs (xa-append-fast (cdr hcase-refs) (cdr trefs)))
+           (has-ce (xa-air-ra-bridge-any-flag-p minsts-body 64))
+           (ce-targets (if has-ce
+                         (xa-air-ra-bridge-catch-enters-insts insts 0 (xa-air-v-ninsts insts) bmap nil)
+                         nil))
            (blk-catch (or handler-p
-                          (xa-air-ra-bridge-any-flag-p minsts 64)
+                          has-ce
                           (xa-air-ra-bridge-any-flag-p minsts 128)
                           cret-p))
            (blk-sp (or blk-catch (xa-air-ra-bridge-any-flag-p minsts 1)))
-           (mblk (xa-air-ra-mk-mblk-h i bname cold-p handler-p params minsts succs ecs)))
+           (mblk (xa-air-ra-mk-mblk-hc i bname cold-p handler-p params minsts succs ecs ce-targets)))
       (xa-air-ra-bridge-blocks-loop
         blocks (fx+ i 1) n bmap bpvids vmap vrep-m abn-edges-m target
         (cons mblk blk-acc)
@@ -79674,34 +79719,56 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (r (xa-air-ra-assign-arena-ids-insts minsts 0 (vec-len minsts) i next-rid id-map)))
       (xa-air-ra-assign-arena-ids-blks blks (fx+ i 1) n (car r) (cdr r)))))
 
-;; Forward CFG propagation of explicit arena region stack (list of enclosing rid ints, innermost at car)
-;; Steps the enclosing arena region stack through a block's `h.arena.enter` pushes and `h.arena.exit` pops.
-(def xa-air-ra-arena-blk-delta-stk (minsts i n bid id-map stk)
+;; Forward CFG propagation of explicit arena region stack (list of enclosing rid ints, innermost at car).
+;; Steps the enclosing arena region stack through a block's `h.arena.enter` pushes and `h.arena.exit` pops while
+;; snapshotting the exact stack active at each `h.catch.enter` site (`ce-rem`: ascending `(inst-idx . handler-bid)`).
+(def xa-air-ra-arena-blk-step (minsts i n bid id-map stk ce-rem h-acc)
   (if (fx>= i n)
-    stk
-    (let ((fl (xa-air-ra-minst-flags (vec-ref minsts i))))
+    (cons stk (reverse h-acc))
+    (let* ((fl (xa-air-ra-minst-flags (vec-ref minsts i)))
+           (ce-hit (and (pairp ce-rem) (fx= (car (car ce-rem)) i)))
+           (ce-next (if ce-hit (cdr ce-rem) ce-rem))
+           (h-acc1 (if ce-hit (cons (cons (cdr (car ce-rem)) stk) h-acc) h-acc)))
       (cond
         ((not (fx= (fxand fl 16) 0))
          (let* ((rid0 (get id-map (xa-air-ra-arena-id-key bid i)))
                 (rid (if (null rid0) 1 rid0)))
-           (xa-air-ra-arena-blk-delta-stk minsts (fx+ i 1) n bid id-map (cons rid stk))))
+           (xa-air-ra-arena-blk-step minsts (fx+ i 1) n bid id-map (cons rid stk) ce-next h-acc1)))
         ((not (fx= (fxand fl 32) 0))
-         (xa-air-ra-arena-blk-delta-stk minsts (fx+ i 1) n bid id-map
-           (if (pairp stk) (cdr stk) nil)))
-        (t (xa-air-ra-arena-blk-delta-stk minsts (fx+ i 1) n bid id-map stk))))))
+         (xa-air-ra-arena-blk-step minsts (fx+ i 1) n bid id-map
+           (if (pairp stk) (cdr stk) nil) ce-next h-acc1))
+        (t (xa-air-ra-arena-blk-step minsts (fx+ i 1) n bid id-map stk ce-next h-acc1))))))
 
-;; Propagates a block's exit arena stack to unvisited CFG successors on the BFS queue.
-(def xa-air-ra-arena-prop-succs (succs out-stk nblks arena-in q vis)
+;; Propagates handler entry arena stacks captured at `h.catch.enter` sites to unvisited handler blocks on the BFS queue.
+(def xa-air-ra-arena-prop-handlers (h-edges nblks arena-in q vis)
+  (if (null h-edges)
+    (list arena-in q vis)
+    (let* ((he (car h-edges))
+           (s (car he))
+           (h-stk (cdr he)))
+      (if (and (fx>= s 0) (fx< s nblks) (not (has vis s)))
+        (xa-air-ra-arena-prop-handlers
+          (cdr h-edges) nblks
+          (put arena-in s h-stk)
+          (xa-air-ra-q-push s q)
+          (put vis s t))
+        (xa-air-ra-arena-prop-handlers (cdr h-edges) nblks arena-in q vis)))))
+
+;; Propagates a block's exit arena stack to unvisited normal (non-handler) CFG successors on the BFS queue.
+;; Catch handlers receive their entry stack strictly from `h.catch.enter` snapshots, never from abnormal block exits.
+(def xa-air-ra-arena-prop-succs (succs out-stk blks nblks arena-in q vis)
   (if (null succs)
     (list arena-in q vis)
     (let ((s (car succs)))
-      (if (and (fx>= s 0) (fx< s nblks) (not (has vis s)))
+      (if (and (fx>= s 0) (fx< s nblks)
+               (not (xa-air-ra-mblk-handler-p (vec-ref blks s)))
+               (not (has vis s)))
         (xa-air-ra-arena-prop-succs
-          (cdr succs) out-stk nblks
+          (cdr succs) out-stk blks nblks
           (put arena-in s out-stk)
           (xa-air-ra-q-push s q)
           (put vis s t))
-        (xa-air-ra-arena-prop-succs (cdr succs) out-stk nblks arena-in q vis)))))
+        (xa-air-ra-arena-prop-succs (cdr succs) out-stk blks nblks arena-in q vis)))))
 
 ;; Forward CFG BFS computing each reachable block's entry arena region stack.
 (def xa-air-ra-arena-wl-loop (q vis blks nblks id-map arena-in)
@@ -79713,8 +79780,13 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (blk (vec-ref blks bid))
            (in-stk (get arena-in bid))
            (minsts (xa-air-ra-mblk-minsts blk))
-           (out-stk (xa-air-ra-arena-blk-delta-stk minsts 0 (vec-len minsts) bid id-map in-stk))
-           (res (xa-air-ra-arena-prop-succs (xa-air-ra-mblk-succs blk) out-stk nblks arena-in q1 vis)))
+           (step (xa-air-ra-arena-blk-step minsts 0 (vec-len minsts) bid id-map in-stk
+                   (xa-air-ra-mblk-catch-enters blk) nil))
+           (out-stk (car step))
+           (h-edges (cdr step))
+           (r1 (xa-air-ra-arena-prop-handlers h-edges nblks arena-in q1 vis))
+           (res (xa-air-ra-arena-prop-succs (xa-air-ra-mblk-succs blk) out-stk blks nblks
+                  (nth 0 r1) (nth 1 r1) (nth 2 r1))))
       (xa-air-ra-arena-wl-loop (nth 1 res) (nth 2 res) blks nblks id-map (nth 0 res)))))
 
 ;; Builds the `(id-map . arena-in)` arena region context needed to tag arena-born vregs and exit sites.
@@ -83632,6 +83704,52 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
           (cons (cat "arena-exit scrub overwrites live loc " (cat (format-sexp loc) (cat " at pos " (str ae-pos)))) errs))
         (xa-air-ra-chk-ae-live (cdr scrub-locs) live-locs ae-pos errs)))))
 
+;; Verifies each `h.catch.enter` handler edge from `bid` agrees with the handler block's entry arena stack.
+(def xa-air-ra-chk-arena-h-edges (h-edges bid arena-in errs)
+  (if (null h-edges)
+    errs
+    (let* ((he (car h-edges))
+           (hid (car he))
+           (h-stk (cdr he)))
+      (if (and (has arena-in hid) (not (equal (get arena-in hid) h-stk)))
+        (xa-air-ra-chk-arena-h-edges (cdr h-edges) bid arena-in
+          (cons (cat "arena-cfg handler stack mismatch from block " (cat (str bid) (cat " to " (str hid)))) errs))
+        (xa-air-ra-chk-arena-h-edges (cdr h-edges) bid arena-in errs)))))
+
+;; Verifies every normal (non-handler) successor edge from `bid` agrees with `out-stk` on its entry arena stack.
+(def xa-air-ra-chk-arena-succ-edges (succs bid out-stk blks nblks arena-in errs)
+  (if (null succs)
+    errs
+    (let ((s (car succs)))
+      (if (and (fx>= s 0) (fx< s nblks)
+               (not (xa-air-ra-mblk-handler-p (vec-ref blks s)))
+               (has arena-in s)
+               (not (equal (get arena-in s) out-stk)))
+        (xa-air-ra-chk-arena-succ-edges (cdr succs) bid out-stk blks nblks arena-in
+          (cons (cat "arena-cfg edge stack mismatch from block " (cat (str bid) (cat " to " (str s)))) errs))
+        (xa-air-ra-chk-arena-succ-edges (cdr succs) bid out-stk blks nblks arena-in errs)))))
+
+;; Walks reachable blocks in `ord` to confirm every normal and `h.catch.enter` edge agrees on arena-region stacks.
+(def xa-air-ra-chk-arena-cfg-blks (ord blks nblks id-map arena-in errs)
+  (if (null ord)
+    errs
+    (let ((bid (car ord)))
+      (if (not (has arena-in bid))
+        (xa-air-ra-chk-arena-cfg-blks (cdr ord) blks nblks id-map arena-in errs)
+        (let* ((blk (vec-ref blks bid))
+               (minsts (xa-air-ra-mblk-minsts blk))
+               (step (xa-air-ra-arena-blk-step minsts 0 (vec-len minsts) bid id-map (get arena-in bid)
+                       (xa-air-ra-mblk-catch-enters blk) nil)))
+          (->> errs
+            (xa-air-ra-chk-arena-h-edges (cdr step) bid arena-in)
+            (xa-air-ra-chk-arena-succ-edges (xa-air-ra-mblk-succs blk)
+              bid
+              (car step)
+              blks
+              nblks
+              arena-in)
+            (xa-air-ra-chk-arena-cfg-blks (cdr ord) blks nblks id-map arena-in)))))))
+
 ;; Independent region-based scrub verification
 ;; Recomputes expected arena-exit scrub sets from the checker's precise live locations (`ae-m`: ae-pos -> locations of
 ;; val vregs live across it) and checks every exit for missing scrubs and live-value clobbers.
@@ -84225,10 +84343,15 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (prec (xa-air-ra-chk-precise-blks order (xa-air-ra-mfn-blks mfn) (xa-air-ra-ivinfo-blk-spans ivinfo)
                  (nth 1 liv) loc-map (xa-air-ra-build-vrep-map vregs 0 nv (map)) target counted-p
                  (xa-air-ra-chk-plan-map plan (map)) (xa-air-ra-chk-cc-roots mfn order) (map) errs15))
-         (errs16 (xa-air-ra-chk-arena-exits
-                   (xa-air-ra-ivinfo-arena-exits ivinfo)
-                   (xa-air-ra-res-scrub-plan res)
-                   ivs loc-map target (cdr prec) (car prec)))
+         (errs16a (xa-air-ra-chk-arena-exits
+                    (xa-air-ra-ivinfo-arena-exits ivinfo)
+                    (xa-air-ra-res-scrub-plan res)
+                    ivs loc-map target (cdr prec) (car prec)))
+         (acfg-chk (xa-air-ra-compute-arena-cfg (xa-air-ra-mfn-blks mfn) order))
+         (errs16 (if (fx= (map-len (car acfg-chk)) 0)
+                   errs16a
+                   (xa-air-ra-chk-arena-cfg-blks order (xa-air-ra-mfn-blks mfn) (vec-len (xa-air-ra-mfn-blks mfn))
+                     (car acfg-chk) (cdr acfg-chk) errs16a)))
          (errs18 (xa-air-ra-chk-save-plan plan -1
                    (xa-air-ra-wl-set-loop (xa-air-ra-csp-positions order (xa-air-ra-mfn-blks mfn)
                                             (xa-air-ra-ivinfo-blk-spans ivinfo) nil)
@@ -84276,7 +84399,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                    (list (xa-air-ra-mk-def vid 'any))
                    nil 33)
                  acc)))
-        ((and (not in-arena) (null acc) (fx= (fxmod bid 10) 6))
+        ((and (not in-arena) (null acc) (fx= (fxmod bid 10) 4))
          (xa-air-ra-gen-blk-insts rest vid live-i64 live-f64 live-simd bid t
            (cons (xa-air-ra-mk-minst
                    "h.cons"
@@ -85005,13 +85128,61 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                           (nth 0 fast-ae-chk-x64)
                           (nth 0 fast-ae-chk-a64)
                           (equal fast-ae-b0-plan fast-ae-lin-plan)
-                          (not (equal (xa-air-ra-res-scrub-plan fast-ae-x64) fast-ae-lin-plan)))))
+                          (not (equal (xa-air-ra-res-scrub-plan fast-ae-x64) fast-ae-lin-plan))))
+         ;; Arena-CFG catch-handler snapshot (neon-3 R18 fixture): outer arena (rid 1) -> h.catch.enter (blk 4) ->
+         ;; inner arena (rid 2) in entry block 0. Handler 4 jumps straight to join 3 (distance 2) while normal path
+         ;; reaches 3 at distance 3; handler 4 must receive `(1)`, not `(2 1)`, so outer h.arena.exit in 3 gets
+         ;; closing-rid 1 and scrubs dead outer-arena v0 on both normal & fast RA across x64 & A64.
+         (ce-ar-mfn
+           (xa-air-ra-mk-mfn "catch_arena_snap"
+             (xa-air-list-to-vec
+               (list (xa-air-ra-mk-vreg 0 "d0" "val") (xa-air-ra-mk-vreg 1 "in_r" "val") (xa-air-ra-mk-vreg 2 "out_r" "val")))
+             (xa-air-list-to-vec
+               (list (xa-air-ra-mk-mblk-hc 0 "entry" nil nil nil
+                       (list (xa-air-ra-mk-minst "h.arena.enter" nil nil nil 16)
+                             (xa-air-ra-mk-minst "l.alloc" nil (list (xa-air-ra-mk-def 0 'any)) nil 257)
+                             (xa-air-ra-mk-minst "h.catch.enter" nil nil nil 65)
+                             (xa-air-ra-mk-minst "h.arena.enter" nil nil nil 16)
+                             (xa-air-ra-mk-minst "jump" nil nil nil 0))
+                       (list 1 4) nil (list (cons 2 4)))
+                     (xa-air-ra-mk-mblk-hc 1 "inner_a" nil nil nil
+                       (list (xa-air-ra-mk-minst "call" nil nil nil 3)
+                             (xa-air-ra-mk-minst "jump" nil nil nil 0))
+                       (list 2 4) nil nil)
+                     (xa-air-ra-mk-mblk-hc 2 "inner_b" nil nil nil
+                       (list (xa-air-ra-mk-minst "h.arena.exit" (list (xa-air-ra-mk-use 0 'any)) (list (xa-air-ra-mk-def 1 'any)) nil 33)
+                             (xa-air-ra-mk-minst "h.catch.exit" nil nil nil 129)
+                             (xa-air-ra-mk-minst "jump" nil nil nil 0))
+                       (list 3) nil nil)
+                     (xa-air-ra-mk-mblk-hc 3 "join_exit" nil nil nil
+                       (list (xa-air-ra-mk-minst "h.arena.exit" (list (xa-air-ra-mk-use 1 'any)) (list (xa-air-ra-mk-def 2 'any)) nil 33)
+                             (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 2 'any)) nil nil 0))
+                       nil nil nil)
+                     (xa-air-ra-mk-mblk-hc 4 "catch_h" t t nil
+                       (list (xa-air-ra-mk-minst "jump" nil nil nil 0))
+                       (list 3) nil nil)))
+             t t nil))
+         (ce-ar-cfg (xa-air-ra-compute-arena-cfg (xa-air-ra-mfn-blks ce-ar-mfn) (xa-air-ra-lin-order ce-ar-mfn)))
+         (ce-ar-x64 (xa-air-ra-allocate ce-ar-mfn tx64))
+         (ce-ar-a64 (xa-air-ra-allocate ce-ar-mfn ta64))
+         (ce-ar-fx64 (xa-air-ra-allocate-fast ce-ar-mfn tx64))
+         (ce-ar-fa64 (xa-air-ra-allocate-fast ce-ar-mfn ta64))
+         (ce-ar-ok (and (equal (get (cdr ce-ar-cfg) 4) (list 1))
+                        (equal (get (cdr ce-ar-cfg) 3) (list 1))
+                        (nth 0 (xa-air-ra-check-result ce-ar-mfn tx64 ce-ar-x64))
+                        (nth 0 (xa-air-ra-check-result ce-ar-mfn ta64 ce-ar-a64))
+                        (nth 0 (xa-air-ra-check-result ce-ar-mfn tx64 ce-ar-fx64))
+                        (nth 0 (xa-air-ra-check-result ce-ar-mfn ta64 ce-ar-fa64))
+                        (xa-air-ra-in-list-p (get (xa-air-ra-res-loc-map ce-ar-x64) 0)
+                          (nth 1 (nth 1 (xa-air-ra-res-scrub-plan ce-ar-x64))))
+                        (xa-air-ra-in-list-p (get (xa-air-ra-res-loc-map ce-ar-a64) 0)
+                          (nth 1 (nth 1 (xa-air-ra-res-scrub-plan ce-ar-a64)))))))
     (list
       (and pc1 pc2 pc3 pc-a64-simd-fp-ok pc-err-tmp pc-err-dup
            (nth 0 b-air-x64) (nth 1 b-air-x64)
            (nth 0 b-air-a64) (nth 1 b-air-a64)
            arena-nested-ok catch-ok raw-sp-ok rpo-ok
-           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok cc-chain-ok fast-ae-ok
+           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok cc-chain-ok fast-ae-ok ce-ar-ok
            (xa-air-ra-spill-homes-test)
            (xa-air-ra-compact-crossing-test tx64) (xa-air-ra-compact-crossing-test ta64)
            (null (nth 0 neg-chk))
@@ -85030,6 +85201,7 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (list 'liv-bm-eq liv-eq-ok)
       (list 'cc-chain cc-chain-ok)
       (list 'fast-ae fast-ae-ok fast-ae-chk-x64 fast-ae-chk-a64)
+      (list 'catch-arena-snap ce-ar-ok)
       (list 'neg-caught (null (nth 0 neg-chk)))
       (list 'stress-x64 b-stress-x64)
       (list 'stress-a64 b-stress-a64))))
@@ -87278,9 +87450,12 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (abn-succs (get abn-edges-m i))
            (succs (xa-air-ra-iset-from-list (xa-append-fast abn-succs (xa-append-fast (car hcase-refs) (car trefs)))))
            (ecs (xa-append-fast (cdr hcase-refs) (cdr trefs)))
+           (ce-targets (if (not (fx= (fxand body-fmask 64) 0))
+                         (xa-air-ra-bridge-catch-enters-insts insts 0 ni bmap nil)
+                         nil))
            (blk-catch (or handler-p (not (fx= (fxand all-fmask 192) 0)) cret-p))
            (blk-sp (or blk-catch (not (fx= (fxand all-fmask 1) 0))))
-           (mblk (xa-air-ra-mk-mblk-h i bname cold-p handler-p params minsts succs ecs)))
+           (mblk (xa-air-ra-mk-mblk-hc i bname cold-p handler-p params minsts succs ecs ce-targets)))
       (xa-be-x64-mir-blocks-loop
         blocks (fx+ i 1) n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs clo-self-vids
         (cons mblk blk-acc)
@@ -87542,13 +87717,13 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
   (let ((nq (if (eq rk 'simd) 2 1)))
     (fx<= (fx+ eidx nq) 1024)))
 
-;; Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM) and gs:[512..]
-;; overflow loads, skipping dead parameters.
+;; Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM), gs:[512..]
+;; overflow loads (skipping dead parameters), and `has-extra-p` so stale gs:[200] is always cleared.
 (def xa-be-x64-entry-param-split (params gidx fidx eidx loc-map vmap live-m target reg-pairs extras)
   (if (null params)
     (if (fx> eidx 1024)
       (error (cat "x64 entry extra-args overflow: max 1024 qwords, got " (str eidx)))
-      (list (reverse reg-pairs) (reverse extras)))
+      (list (reverse reg-pairs) (reverse extras) (fx> eidx 0)))
     (let* ((p (car params))
            (pname (xa-air-v-param-name p))
            (pty (xa-air-v-param-type p))
@@ -87589,9 +87764,10 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
              reg-pairs
              (if (null loc) extras (cons (list eidx rk loc) extras)))))))))
 
-;; Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc.
-(def xa-be-x64-load-extra-params (extras fr st)
-  (if (null extras)
+;; Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc whenever
+;; any overflow slot exists, even if all overflow parameters are dead.
+(def xa-be-x64-load-extra-params (has-extra-p extras fr st)
+  (if (not has-extra-p)
     st
     (->> st
       (xa-be-x64-load-extra-params-loop extras fr)
@@ -87652,11 +87828,12 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (clo-pairs (xa-be-x64-clo-self-pairs clo-self-vids loc-map live-m nil))
          (reg-pairs (xa-append-fast (nth 0 sp) clo-pairs))
          (extras (nth 1 sp))
+         (has-extra-p (nth 2 sp))
          (movs (if (null reg-pairs) nil (xa-air-ra-resolve-parcopy reg-pairs "r11"))))
     (if (and (pairp movs) (eq (car movs) 'err))
       (error (cat "Entry parcopy error: " (nth 1 movs)))
       (let ((st1 (xa-be-x64-emit-parcopy-movs movs fr st)))
-        (xa-be-x64-load-extra-params extras fr st1)))))
+        (xa-be-x64-load-extra-params has-extra-p extras fr st1)))))
 
 ;; Map immediate multipliers 3, 5, and 9 to LEA SIB scale shifts (1, 2, 3) for single-cycle multiply.
 (def xa-be-x64-mul-lea-sc (imm)
@@ -100660,7 +100837,9 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (cg3-ok (eq cg3-st t))
          ;; Raw string .data records (rt_d_w2p_proc_task "/proc/self/task/" is 16 bytes) must end 8-aligned, and static
          ;; closure records self-align: an odd end misaligned the closures the M4b fused path appends ("Not callable").
-         (raw-ok (and (xa-be-x64-raw-str-align-ok-p 24) (xa-be-x64-bclo-align-ok-p)))
+         (lep-st (xa-be-x64-load-extra-params t nil sx-sp-fr (list nil nil cmod0)))
+         (lep-ok (xa-be-x64-ir-has-exact-op-p (nth 0 lep-st) (list 150 200 0)))
+         (raw-ok (and lep-ok (xa-be-x64-raw-str-align-ok-p 24) (xa-be-x64-bclo-align-ok-p)))
          ;; M6 x86-64 AIR JIT: sandbox fuel ticks (prologue + loop header, frameless/framed) and near/far link rewrites
          (jit-res (xa-be-x64-jit-selftest cmod0))
          (jit-ok (eq jit-res t))
@@ -107548,9 +107727,12 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (abn-succs (get abn-edges-m i))
            (succs (xa-air-ra-iset-from-list (xa-append-fast abn-succs (xa-append-fast (car hcase-refs) (car trefs)))))
            (ecs (xa-append-fast (cdr hcase-refs) (cdr trefs)))
+           (ce-targets (if (not (fx= (fxand body-fmask 64) 0))
+                         (xa-air-ra-bridge-catch-enters-insts insts 0 ni bmap nil)
+                         nil))
            (blk-catch (or handler-p (not (fx= (fxand all-fmask 192) 0)) cret-p))
            (blk-sp (or blk-catch (not (fx= (fxand all-fmask 1) 0))))
-           (mblk (xa-air-ra-mk-mblk-h i bname cold-p handler-p params minsts succs ecs)))
+           (mblk (xa-air-ra-mk-mblk-hc i bname cold-p handler-p params minsts succs ecs ce-targets)))
       (xa-be-a64-mir-blocks-loop
         blocks (fx+ i 1) n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs clo-self-vids
         (cons mblk blk-acc)
