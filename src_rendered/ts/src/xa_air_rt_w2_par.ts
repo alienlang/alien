@@ -112,6 +112,12 @@ export function xaAirRtW2pData(): unknown {
       ],
       [
         sym("data"),
+        "rt_d_w2p_msg_id0",
+        "string",
+        "node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n"
+      ],
+      [
+        sym("data"),
         "rt_d_w2p_msg_xfer_big",
         "string",
         "Task value too large to transfer between threads (over 512 MiB)\n"
@@ -4207,12 +4213,35 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
                 sym("let*"),
                 [
                   [
-                    sym("raw_v"),
+                    sym("raw0"),
                     sym("i64"),
                     [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 8n]
                   ],
                   [sym("op"), sym("i64"), [sym("if"), [sym("=="), sym("sub"), 72n], 8n, 11n]],
                   [sym("ep"), sym("ptr"), [sym("i64->ptr"), sym("est")]],
+                  [
+                    sym("raw_v"),
+                    sym("i64"),
+                    [
+                      sym("if"),
+                      [
+                        sym("and"),
+                        [sym("=="), sym("sub"), 72n],
+                        [sym("=="), [sym("load"), sym("i64"), sym("ep"), 24n], 1n],
+                        [sym("=="), [sym("shr"), sym("raw0"), 32n], 0n]
+                      ],
+                      [
+                        sym("or"),
+                        sym("raw0"),
+                        [
+                          sym("shl"),
+                          [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_node_id"]], 0n],
+                          32n
+                        ]
+                      ],
+                      sym("raw0")
+                    ]
+                  ],
                   [sym("m"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 0n]],
                   [sym("u"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 8n]]
                 ],
@@ -5527,10 +5556,25 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
                 [sym("ret"), [sym("call"), "rt_w2p_dec_fail", sym("cst")]]
               ],
               [
-                sym("let"),
+                sym("let*"),
                 [
-                  [sym("raw_v"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]],
-                  [sym("hdr"), sym("i64"), [sym("if"), [sym("=="), sym("op"), 8n], 4168n, 4312n]]
+                  [sym("raw0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]],
+                  [sym("hdr"), sym("i64"), [sym("if"), [sym("=="), sym("op"), 8n], 4168n, 4312n]],
+                  [
+                    sym("raw_v"),
+                    sym("i64"),
+                    [
+                      sym("if"),
+                      [
+                        sym("and"),
+                        [sym("=="), sym("op"), 8n],
+                        [sym("!="), sym("is_rem"), 0n],
+                        [sym("=="), [sym("shr"), sym("raw0"), 32n], 0n]
+                      ],
+                      [sym("or"), sym("raw0"), -4294967296n],
+                      sym("raw0")
+                    ]
+                  ]
                 ],
                 [sym("store"), sym("i64"), sym("cp"), 0n, [sym("+"), sym("cur"), 8n]],
                 [
@@ -16627,7 +16671,7 @@ export function xaAirRtW2pActorRoutines(): unknown {
             ],
             [
               sym("if"),
-              [sym("!="), sym("dst_node"), sym("my_node")],
+              [sym("and"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("!="), sym("dst_node"), 0n]],
               [sym("tailcall"), "rt_w2p_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
             ],
             [
@@ -17287,7 +17331,7 @@ export function xaAirRtW2pActorRoutines(): unknown {
           ],
           [
             sym("if"),
-            [sym("=="), sym("dst_node"), sym("my_node")],
+            [sym("or"), [sym("=="), sym("dst_node"), sym("my_node")], [sym("=="), sym("dst_node"), 0n]],
             [
               sym("let"),
               [[sym("target"), sym("i64"), [sym("call"), "rt_w2p_actor_lookup", sym("dst_local")]]],
@@ -19595,6 +19639,15 @@ export function xaAirRtW2pTcpRoutines(): unknown {
           ],
           [
             sym("if"),
+            [sym("or"), [sym("=="), sym("ni"), 0n], [sym("=="), sym("ni"), 4294967295n]],
+            [
+              sym("progn"),
+              [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_id0"]],
+              [sym("ret"), [null]]
+            ]
+          ],
+          [
+            sym("if"),
             [
               sym("or"),
               [sym("<"), sym("ni"), 0n],
@@ -19793,6 +19846,15 @@ export function xaAirRtW2pTcpRoutines(): unknown {
           [
             [sym("ni"), sym("i64"), [sym("sar"), sym("wn"), 3n]],
             [sym("pi"), sym("i64"), [sym("sar"), sym("wp"), 3n]]
+          ],
+          [
+            sym("if"),
+            [sym("or"), [sym("=="), sym("ni"), 0n], [sym("=="), sym("ni"), 4294967295n]],
+            [
+              sym("progn"),
+              [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_id0"]],
+              [sym("ret"), [null]]
+            ]
           ],
           [
             sym("if"),

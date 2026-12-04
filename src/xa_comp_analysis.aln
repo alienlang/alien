@@ -176,12 +176,21 @@
       (nth 3 cf)
       nil)))
 
-;; Tests whether a function name matches the `--trace` filter; wildcard `*` excludes `xa-std-` helpers.
+;; Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
+;; (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+(def xa-trace-std-helper-p ((fname str)) -> bool
+  (let ((n (len fname)))
+    (or (and (>= n 7) (equal (sub fname 0 7) "xa-std-"))
+        (and (>= n 14) (equal (sub fname 0 14) "xa-json-plain-"))
+        (and (>= n 8) (equal (sub fname 0 8) "xa-kcmp-"))
+        (and (>= n 8) (equal (sub fname 0 8) "xa-pvec-")))))
+
+;; Tests whether a function name matches the `--trace` filter; wildcard `*` excludes internal stdlib helpers.
 (def xa-trace-matches-p (tfn (fname str)) -> bool
   (cond
     ((or (null tfn) (equal (len tfn) 0) (equal (len fname) 0)) nil)
     ((equal tfn "*")
-     (or (< (len fname) 7) (not (equal (sub fname 0 7) "xa-std-"))))
+     (not (xa-trace-std-helper-p fname)))
     (t (equal tfn fname))))
 
 ;; Bounds-safe list indexing helper for reading optional trailing slots of versioned metadata tuples.
@@ -3934,6 +3943,15 @@
         t
         (xa-mac-has-any-adt-p (cdr clauses) stbl)))))
 
+;; Reports whether any parsed `recv-match` clause mentions an ADT variant anywhere inside its pattern.
+(def xa-mac-has-any-adt-recv (pcls stbl)
+  (if (null pcls)
+    nil
+    (let ((cl (car pcls)))
+      (if (and (pairp cl) (pairp (car cl)) (xa-mac-has-any-adt-pat (list (car (car cl))) stbl))
+        t
+        (xa-mac-has-any-adt-recv (cdr pcls) stbl)))))
+
 ;; Structural equality check detecting duplicate unguarded ADT variant patterns in earlier match arms.
 (def xa-mac-adt-pat-in-list-p (p ps)
   (cond
@@ -5091,7 +5109,7 @@
          (hasafter (nth 1 sp))
          (aspec (nth 2 sp))
          (any-g (xa-mac-recv-has-guard-p pcls))
-         (allow-adt (or (not (null (xa-mac-adt-detect-recv pcls stbl))) (xa-mac-has-any-adt-p pcls stbl)))
+         (allow-adt (or (not (null (xa-mac-adt-detect-recv pcls stbl))) (xa-mac-has-any-adt-recv pcls stbl)))
          (g0 (xa-mac-gensym gid))
          (dlsym (car g0))
          (g1 (xa-mac-gensym (cdr g0)))
@@ -5772,7 +5790,7 @@
     "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p" "__xa_plain_vec_p" "__xa_lam_ret"
     "__xa_recv_stash_take" "__xa_recv_stash_put" "__xa_recv_deadline" "__xa_recv_mbox_raw"
     "__xa_uniq" "__xa_while" "__xa_setq" "__xa_str_range_to_sym" "__xa_map_get_str_range"
-    "__xa_mod_priv_meta" "__xa_mod_top" "__xa_contract_fail" "__xa_contract_nonnegative"
+    "__xa_mod_priv_meta" "__xa_mod_meta" "__xa_mod_top" "__xa_contract_fail" "__xa_contract_nonnegative"
     "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"
     "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"))
 
@@ -7756,6 +7774,34 @@
     dst
     (xa-mod-avl-union (cdr ks) (xa-avl-put (car ks) t dst))))
 
+;; Parses `:as <alias>` and `:only (...)` options on a deferred Phase-1 sibling `(import ...)` without validating export membership yet.
+(def xa-mod-parse-deferred-imp-opts (opts tname alias hasonly)
+  (if (null opts)
+    alias
+    (let ((kw (car opts)))
+      (if (null (symbolp kw))
+        (error (cat "Module error: invalid import option in import of " tname))
+        (let ((ks (string-downcase (str kw))))
+          (cond
+            ((equal ks ":as")
+             (cond
+               ((not (null alias))
+                (error (cat "Module error: duplicate :as option in import of " tname)))
+               ((or (null (pairp (cdr opts))) (null (symbolp (nth 1 opts))))
+                (error (cat "Module error: invalid :as option in import of " tname)))
+               (t
+                (let ((al (string-downcase (str (nth 1 opts)))))
+                  (if (null (xa-mod-valid-seg-p al))
+                    (error (cat "Module error: invalid import alias " (str (nth 1 opts))))
+                    (xa-mod-parse-deferred-imp-opts (cdr (cdr opts)) tname al hasonly))))))
+            ((equal ks ":only")
+             (if (or hasonly
+                   (null (pairp (cdr opts)))
+                   (null (xa-proper-list-p (nth 1 opts))))
+               (error (cat "Module error: invalid :only option in import of " tname))
+               (xa-mod-parse-deferred-imp-opts (cdr (cdr opts)) tname alias t)))
+            (t (error (cat "Module error: unknown import option " ks)))))))))
+
 ;; Processes one `(import mod [:as alias] [:only ...])` form, validating module existence and updating
 ;; alias/unqualified maps.
 (def xa-mod-process-import (impform curmod localdefs unqual aliases modmap partial)
@@ -7772,7 +7818,14 @@
         (t
          (let ((mhit (xa-avl-get tname modmap)))
            (if (null mhit)
-             (error (cat "Module error: unknown module " tname))
+             (if (null partial)
+               (error (cat "Module error: unknown module " tname))
+               (let* ((alias (xa-mod-parse-deferred-imp-opts (cdr (cdr impform)) tname nil nil))
+                      (apfx (if (null alias) tname alias))
+                      (aprev (xa-avl-get apfx aliases)))
+                 (if (and (not (null aprev)) (not (equal (car (cdr aprev)) tname)))
+                   (error (cat "Module error: duplicate import alias " apfx))
+                   (cons unqual (xa-avl-put apfx (list tname nil nil t) aliases)))))
              (let* ((mrec (cdr mhit))
                     (expmap (nth 0 mrec))
                     (opts (xa-mod-parse-imp-opts (cdr (cdr impform)) tname expmap nil nil nil))
@@ -7873,6 +7926,8 @@
                       (let* ((rec (cdr ahit))
                              (tm (nth 0 rec)))
                         (cond
+                          ((and (pairp (cdr (cdr (cdr rec)))) (nth 3 rec))
+                           (sym (cat tm (cat "/" mem))))
                           ((null (xa-sb-has-p mem (nth 2 rec)))
                            (error (cat "Module error: symbol " (cat mem (cat " is not exported by module " tm)))))
                           ((null (xa-sb-has-p mem (nth 1 rec)))
@@ -9711,34 +9766,267 @@
             (t (xa-mod-top-decl-defs (cdr forms) modmap stbl defs))))
         (xa-mod-top-decl-defs (cdr forms) modmap stbl defs)))))
 
+;; Checks whether `xs` is a proper list of non-empty strings (for validating `__xa_mod_meta` lists).
+(def xa-mod-valid-str-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((null (pairp xs)) nil)
+    ((and (stringp (car xs)) (> (len (car xs)) 0))
+     (xa-mod-valid-str-list-p (cdr xs)))
+    (t nil)))
+
+;; Checks whether `xs` is a proper list of `(name . arity)` pairs with non-empty string names and non-negative fixnum arities.
+(def xa-mod-valid-typ-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((null (pairp xs)) nil)
+    (t
+     (let ((e (car xs)))
+       (if (and (pairp e) (stringp (car e)) (> (len (car e)) 0)
+                (numberp (cdr e)) (xa-fixnum-fits (cdr e)) (>= (cdr e) 0))
+         (xa-mod-valid-typ-list-p (cdr xs))
+         nil)))))
+
+;; Validates the shape and invariants of an `(__xa_mod_meta name exps typs nullaries macs)` XIF record.
+(def xa-mod-valid-meta-p (m)
+  (and (pairp m)
+    (xa-proper-list-p m)
+    (equal (xa-list-len m) 6)
+    (symbolp (car m))
+    (equal (string-downcase (str (car m))) "__xa_mod_meta")
+    (stringp (nth 1 m))
+    (xa-mod-valid-name-p (string-downcase (nth 1 m)))
+    (xa-mod-valid-str-list-p (nth 2 m))
+    (xa-mod-valid-typ-list-p (nth 3 m))
+    (xa-mod-valid-str-list-p (nth 4 m))
+    (xa-mod-valid-str-list-p (nth 5 m))))
+
+;; Inserts every lowercased string in `xs` into an AVL map bound to `val`.
+(def xa-mod-avl-from-strs (xs val acc)
+  (if (null xs)
+    acc
+    (xa-mod-avl-from-strs (cdr xs) val (xa-avl-put (string-downcase (car xs)) val acc))))
+
+;; Inserts every `(name . arity)` entry in `xs` into a type-arity AVL map.
+(def xa-mod-avl-from-typs (xs acc)
+  (if (null xs)
+    acc
+    (let ((e (car xs)))
+      (xa-mod-avl-from-typs (cdr xs) (xa-avl-put (string-downcase (car e)) (cdr e) acc)))))
+
+;; Extracts sibling `(__xa_mod_meta ...)` records from XIF metadata into an initial `modmap` for cross-unit imports.
+(def xa-mod-ifm-mods (ifm acc)
+  (if (null ifm)
+    acc
+    (let ((m (car ifm)))
+      (if (and (pairp m) (symbolp (car m)) (equal (string-downcase (str (car m))) "__xa_mod_meta"))
+        (if (null (xa-mod-valid-meta-p m))
+          (error "Module error: malformed __xa_mod_meta record")
+          (let* ((mnm (string-downcase (nth 1 m)))
+                 (expmap (xa-mod-avl-from-strs (nth 2 m) t nil))
+                 (typmap (xa-mod-avl-from-typs (nth 3 m) nil))
+                 (adtset (xa-mod-avl-from-strs (nth 4 m) 'nullary nil))
+                 (macset (xa-mod-avl-from-strs (nth 5 m) t nil))
+                 (mrec (list expmap expmap typmap adtset macset)))
+            (xa-mod-ifm-mods (cdr ifm) (xa-avl-put mnm mrec acc))))
+        (xa-mod-ifm-mods (cdr ifm) acc)))))
+
+;; Seeds `mod-exptyps` (module -> exported type-arity AVL map) from pre-seeded sibling module interfaces.
+(def xa-mod-seed-exptyps (ks modmap acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (mrec (cdr (xa-avl-get k modmap)))
+           (expmap (nth 0 mrec))
+           (typmap (nth 2 mrec))
+           (exptyps (xa-mod-filter-exp-types (xa-avl-keys-stk (list typmap) nil) typmap expmap nil)))
+      (xa-mod-seed-exptyps (cdr ks) modmap (xa-avl-put k exptyps acc)))))
+
+;; Collects exported `(name . arity)` pairs from a module's `typmap` and `expmap`.
+(def xa-mod-exported-typ-pairs (ks typmap expmap acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((k (car ks)))
+      (if (not (null (xa-sb-has-p k expmap)))
+        (xa-mod-exported-typ-pairs (cdr ks) typmap expmap (cons (cons k (cdr (xa-avl-get k typmap))) acc))
+        (xa-mod-exported-typ-pairs (cdr ks) typmap expmap acc)))))
+
+;; Collects exported nullary ADT variant names from a module's `adtset` and `expmap`.
+(def xa-mod-exported-nullaries (ks adtset expmap acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((k (car ks)))
+      (if (and (not (null (xa-sb-has-p k expmap))) (xa-mod-is-nullary-adt-p k adtset))
+        (xa-mod-exported-nullaries (cdr ks) adtset expmap (cons k acc))
+        (xa-mod-exported-nullaries (cdr ks) adtset expmap acc)))))
+
+;; Collects exported `defmacro` names from a module's `macset` and `expmap`.
+(def xa-mod-exported-macs (ks expmap acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((k (car ks)))
+      (if (not (null (xa-sb-has-p k expmap)))
+        (xa-mod-exported-macs (cdr ks) expmap (cons k acc))
+        (xa-mod-exported-macs (cdr ks) expmap acc)))))
+
+;; Serializes one module's collected interface `mrec` into an XIF `(__xa_mod_meta ...)` form.
+(def xa-mod-mrec-to-meta (mname mrec)
+  (let* ((expmap (nth 0 mrec))
+         (typmap (nth 2 mrec))
+         (adtset (nth 3 mrec))
+         (macset (nth 4 mrec))
+         (exps (xa-avl-keys-stk (list expmap) nil))
+         (typs (xa-mod-exported-typ-pairs (xa-avl-keys-stk (list typmap) nil) typmap expmap nil))
+         (nullaries (xa-mod-exported-nullaries (xa-avl-keys-stk (list adtset) nil) adtset expmap nil))
+         (macs (xa-mod-exported-macs (xa-avl-keys-stk (list macset) nil) expmap nil)))
+    (list '__xa_mod_meta mname exps typs nullaries macs)))
+
+;; Extracts `(__xa_mod_meta ...)` forms and local module names for all `(module ...)` blocks declared in `forms`.
+(def xa-mod-extract-metas-loop (forms modmap macc nacc)
+  (if (null forms)
+    (cons (reverse macc) (reverse nacc))
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module")
+               (pairp (cdr f)) (symbolp (nth 1 f)))
+        (let* ((mname (string-downcase (str (nth 1 f))))
+               (mhit (xa-avl-get mname modmap)))
+          (if (null mhit)
+            (xa-mod-extract-metas-loop (cdr forms) modmap macc nacc)
+            (xa-mod-extract-metas-loop (cdr forms) modmap
+              (cons (xa-mod-mrec-to-meta mname (cdr mhit)) macc)
+              (cons mname nacc))))
+        (xa-mod-extract-metas-loop (cdr forms) modmap macc nacc)))))
+
+;; Computes `(mod-metas . privmap)` for all `(module ...)` blocks declared in a compilation unit, seeded by sibling `ifm`.
+(def xa-mod-unit-iface (forms ifm)
+  (let* ((outer-types (xa-mod-ifm-types ifm nil))
+         (seed-mods (xa-mod-ifm-mods ifm nil))
+         (global-types (xa-mod-prescan-types forms outer-types))
+         (global-decls (xa-mod-put-tdecls (xa-avl-keys-stk (list global-types) nil) global-types nil))
+         (mod-exptyps (xa-mod-prescan-mod-exptyps forms (xa-mod-seed-exptyps (xa-avl-keys-stk (list seed-mods) nil) seed-mods nil)))
+         (col (xa-mod-collect-loop forms seed-mods nil nil nil global-decls mod-exptyps))
+         (modmap (nth 0 col))
+         (ex (xa-mod-extract-metas-loop forms modmap nil nil))
+         (privmap (xa-mod-build-privmap-loop (cdr ex) modmap nil)))
+    (cons (car ex) privmap)))
+
+;; Rewrites generated `defun`/`def` forms whose names appear in `privmap` to `defun-local` so private module struct/data helpers stay unexported in XAO.
+(def xa-mod-localize-priv-defs (forms privmap acc)
+  (cond
+    ((null privmap) forms)
+    ((null forms) (reverse acc))
+    (t
+     (let* ((f (car forms))
+            (nf (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
+                         (let ((hn (string-downcase (str (car f)))))
+                           (or (equal hn "defun") (equal hn "def"))))
+                  (let ((fn0 (xa-def-hdr-name (nth 1 f))))
+                    (if (and (not (null fn0)) (not (null (xa-sb-has-p (string-downcase (str fn0)) privmap))))
+                      (cons 'defun-local (cdr f))
+                      f))
+                  f)))
+       (xa-mod-localize-priv-defs (cdr forms) privmap (cons nf acc))))))
+
+;; Filters a list of generated `defun` forms to only those not listed as module-private in `privmap`, returning `(pub-defs . pub-name-set)`.
+(def xa-mod-filter-pub-defs (defs privmap dacc nset)
+  (if (null defs)
+    (cons (reverse dacc) nset)
+    (let* ((f (car defs))
+           (fn0 (if (and (pairp f) (pairp (cdr f))) (xa-def-hdr-name (nth 1 f)) nil))
+           (low (if (null fn0) "" (string-downcase (str fn0)))))
+      (if (and (not (null privmap)) (not (null fn0)) (not (null (xa-sb-has-p low privmap))))
+        (xa-mod-filter-pub-defs (cdr defs) privmap dacc nset)
+        (xa-mod-filter-pub-defs (cdr defs) privmap (cons f dacc)
+          (if (null fn0) nset (xa-avl-put low t nset)))))))
+
+;; Checks whether any public generated function name in `ks` has prefix `pfx` (`"<struct>-"`).
+(def xa-mod-any-key-prefix-p (ks pfx plen)
+  (cond
+    ((null ks) nil)
+    ((and (>= (len (car ks)) plen) (equal (sub (car ks) 0 plen) pfx)) t)
+    (t (xa-mod-any-key-prefix-p (cdr ks) pfx plen))))
+
+;; Checks whether any variant constructor, predicate, or field accessor of a `data` meta is publicly exported in `pub-set`.
+(def xa-mod-any-vmeta-pub-p (vmeta pub-set pub-keys)
+  (if (null vmeta)
+    nil
+    (let* ((vname (string-downcase (car (car vmeta))))
+           (vpfx (cat vname "-")))
+      (if (or (not (null (xa-sb-has-p vname pub-set)))
+              (not (null (xa-sb-has-p (cat vname "-p") pub-set)))
+              (xa-mod-any-key-prefix-p pub-keys vpfx (len vpfx)))
+        t
+        (xa-mod-any-vmeta-pub-p (cdr vmeta) pub-set pub-keys)))))
+
+;; Filters XIF1 metas to omit completely private module types unless referenced in an exported function's signature (`sig-types`),
+;; keeping `(__xa_data_base name base)` reservations for private `data` ADTs so whole-program tag-base allocation never collides.
+(def xa-mod-filter-pub-metas (metas privmap pub-set pub-keys sig-types acc)
+  (cond
+    ((null privmap) metas)
+    ((null metas) (reverse acc))
+    (t
+     (let* ((m (car metas))
+            (mh (if (and (pairp m) (symbolp (car m))) (string-downcase (str (car m))) ""))
+            (nm (if (and (pairp m) (pairp (cdr m)) (stringp (nth 1 m))) (string-downcase (nth 1 m)) ""))
+            (in-sig (and (not (null sig-types)) (not (null (xa-sb-has-p nm sig-types)))))
+            (keep
+              (cond
+                ((equal mh "__xa_type_meta")
+                 (or (null (xa-sb-has-p nm privmap)) in-sig))
+                ((equal mh "__xa_struct_meta")
+                 (if (or (null (xa-sb-has-p nm privmap)) in-sig)
+                   t
+                   (let* ((mp (xa-split-mod-prefix nm))
+                          (mk (cat (car mp) (cat "make-" (cdr mp))))
+                          (spfx (cat nm "-")))
+                     (or (not (null (xa-sb-has-p mk pub-set)))
+                         (not (null (xa-sb-has-p (cat nm "-p") pub-set)))
+                         (xa-mod-any-key-prefix-p pub-keys spfx (len spfx))))))
+                ((equal mh "__xa_data_meta")
+                 (if (or (null (xa-sb-has-p nm privmap)) in-sig)
+                   t
+                   (or (not (null (xa-sb-has-p (cat nm "-p") pub-set)))
+                       (and (pairp (cdr (cdr (cdr m)))) (xa-mod-any-vmeta-pub-p (nth 3 m) pub-set pub-keys)))))
+                (t t)))
+            (acc1
+              (cond
+                (keep (cons m acc))
+                ((and (equal mh "__xa_data_meta") (pairp (cdr (cdr m))))
+                 (cons (list '__xa_data_base nm (nth 2 m)) acc))
+                (t acc))))
+       (xa-mod-filter-pub-metas (cdr metas) privmap pub-set pub-keys sig-types acc1)))))
+
 ;; Collects XIF type names for field parsing without treating them as local module members.
 (def xa-mod-ifm-types (ifm acc)
   (if (null ifm)
     acc
     (let* ((m (car ifm))
-           (hn (car m))
-           (nm (string-downcase (nth 1 m)))
-           (arity (cond
-                    ((equal hn '__xa_type_meta) (nth 2 m))
-                    ((and (pairp (cdr (cdr (cdr (cdr m))))) (numberp (nth 4 m))) (nth 4 m))
-                    (t 0))))
-      (xa-mod-ifm-types (cdr ifm) (xa-avl-put nm arity acc)))))
+           (hn (if (and (pairp m) (symbolp (car m))) (car m) nil)))
+      (if (or (null hn) (equal hn '__xa_mod_meta) (equal hn '__xa_data_base))
+        (xa-mod-ifm-types (cdr ifm) acc)
+        (let* ((nm (string-downcase (nth 1 m)))
+               (arity (cond
+                        ((equal hn '__xa_type_meta) (nth 2 m))
+                        ((and (pairp (cdr (cdr (cdr (cdr m))))) (numberp (nth 4 m))) (nth 4 m))
+                        (t 0))))
+          (xa-mod-ifm-types (cdr ifm) (xa-avl-put nm arity acc)))))))
 
-;; Module-system expander with optional sibling type metadata and Phase-1 XIF partial-discovery flag.
+;; Module-system expander with optional sibling type and module metadata and Phase-1 XIF partial-discovery flag.
 (def xa-expand-modules-if-opt (forms ifm partial)
-  (xa-expand-modules-with-types-opt forms (xa-mod-ifm-types ifm nil) partial))
+  (xa-expand-modules-with-mods-opt forms (xa-mod-ifm-types ifm nil) (xa-mod-ifm-mods ifm nil) partial))
 
-;; Module-system expander with optional sibling type metadata for XAO builds.
+;; Module-system expander with optional sibling type and module metadata for XAO builds.
 (def xa-expand-modules-if (forms ifm)
   (xa-expand-modules-if-opt forms ifm nil))
 
-;; Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
-;; collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
-(def xa-expand-modules-with-types-opt (forms outer-types partial)
+;; Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
+;; sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+(def xa-expand-modules-with-mods-opt (forms outer-types seed-mods partial)
   (let* ((global-types (xa-mod-prescan-types forms outer-types))
          (global-decls (xa-mod-put-tdecls (xa-avl-keys-stk (list global-types) nil) global-types nil))
-         (mod-exptyps (xa-mod-prescan-mod-exptyps forms nil))
-         (col (xa-mod-collect-loop forms nil nil nil nil global-decls mod-exptyps))
+         (seed-exptyps (if (null seed-mods) nil (xa-mod-seed-exptyps (xa-avl-keys-stk (list seed-mods) nil) seed-mods nil)))
+         (mod-exptyps (xa-mod-prescan-mod-exptyps forms seed-exptyps))
+         (col (xa-mod-collect-loop forms seed-mods nil nil nil global-decls mod-exptyps))
          (modmap (nth 0 col))
          (toptypes (nth 2 col))
          (topadt (nth 3 col))
@@ -9751,6 +10039,11 @@
       (let ((privmap (xa-mod-build-privmap-loop (xa-avl-keys-stk (list modmap) nil) modmap nil))
             (authcounts (xa-mod-build-authcounts global-decls rws nil)))
         (cons (list '__xa_mod_priv_meta privmap authcounts) rws)))))
+
+;; Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
+;; collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
+(def xa-expand-modules-with-types-opt (forms outer-types partial)
+  (xa-expand-modules-with-mods-opt forms outer-types nil partial))
 
 ;; Flatten modules with the outer type namespace available for field syntax, not member qualification.
 (def xa-expand-modules-with-types (forms outer-types)
@@ -10926,20 +11219,71 @@
     ((pairp (cdr (cdr (cdr (cdr (cdr f)))))) (nth 5 f))
     (t nil)))
 
-;; Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
-;; `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
-(def xa-mac-seed-metas (ms stbl alltp)
+;; Checks whether a qualified name `mod/base` belongs to a sibling module in `seed-mods` that does NOT export `base`.
+(def xa-mac-seed-is-priv-p (nm seed-mods)
+  (if (null seed-mods)
+    nil
+    (let ((sl (xa-mod-last-slash nm 0 -1)))
+      (if (<= sl 0)
+        nil
+        (let ((mhit (xa-avl-get (sub nm 0 sl) seed-mods)))
+          (if (null mhit)
+            nil
+            (null (xa-sb-has-p (sub nm (+ sl 1) (len nm)) (nth 0 (cdr mhit))))))))))
+
+;; Filters a sibling `__xa_data_meta` variant list to exclude module-private variants before registering `__data_var:` pattern heads.
+(def xa-mac-seed-pub-vmeta (vmeta seed-mods acc)
+  (if (null vmeta)
+    (reverse acc)
+    (let* ((ent (car vmeta))
+           (vname (string-downcase (car ent))))
+      (xa-mac-seed-pub-vmeta (cdr vmeta) seed-mods
+        (if (xa-mac-seed-is-priv-p vname seed-mods) acc (cons ent acc))))))
+
+;; Registers a sibling `__xa_data_meta` into `stbl` while omitting module-private variants from pattern matching,
+;; failing closed when a different type already owns the same tag base.
+(def xa-mac-seed-data-meta-vis (f seed-mods stbl)
+  (let* ((tname (string-downcase (nth 1 f)))
+         (base (nth 2 f))
+         (owner (xa-avl-get (cat "__data_base:" (str base)) stbl))
+         (_bchk (if (or (null owner) (equal (cdr owner) tname))
+                  t
+                  (error (cat "Data error: ADT tag base " (cat (str base) (cat " is shared by " (cat (cdr owner) (cat " and " tname))))))))
+         (vmeta (nth 3 f))
+         (ntparams (if (and (pairp (cdr (cdr (cdr (cdr f))))) (numberp (nth 4 f))) (nth 4 f) 0))
+         (tparams (if (pairp (cdr (cdr (cdr (cdr (cdr f)))))) (nth 5 f) nil))
+         (rawvars (if (pairp (cdr (cdr (cdr (cdr (cdr (cdr f))))))) (nth 6 f) nil))
+         (pub-vmeta (if (null seed-mods) vmeta (xa-mac-seed-pub-vmeta vmeta seed-mods nil)))
+         (s0 (xa-avl-put (cat "__data_base:" (str base)) tname
+               (xa-avl-put (cat "__data_type:" tname) (list tname base vmeta ntparams tparams rawvars)
+                 (xa-avl-put (cat "__typ_decl:" tname) (list t ntparams tparams) stbl)))))
+    (xa-mac-data-put-vars pub-vmeta tname base vmeta s0)))
+
+;; Tail-recursive worker for `xa-mac-seed-metas` respecting sibling module export privacy from `seed-mods`.
+(def xa-mac-seed-metas-loop (ms seed-mods stbl alltp)
   (if (null ms)
     (xa-avl-put "__all_tparams" alltp stbl)
     (let ((f (car ms)))
       (cond
         ((and (pairp f) (equal (car f) '__xa_struct_meta))
-         (xa-mac-seed-metas (cdr ms) (xa-mac-seed-struct-meta f stbl) (xa-str-list-to-avl (xa-mac-meta-tparams f) alltp)))
+         (let* ((nm (string-downcase (nth 1 f)))
+                (s1 (if (xa-mac-seed-is-priv-p nm seed-mods)
+                      (xa-avl-put (cat "__typ_decl:" nm)
+                        (list t (if (and (pairp (cdr (cdr (cdr (cdr f))))) (numberp (nth 4 f))) (nth 4 f) 0)
+                          (xa-mac-meta-tparams f))
+                        stbl)
+                      (xa-mac-seed-struct-meta f stbl))))
+           (xa-mac-seed-metas-loop (cdr ms) seed-mods s1 (xa-str-list-to-avl (xa-mac-meta-tparams f) alltp))))
         ((and (pairp f) (equal (car f) '__xa_data_meta))
-         (xa-mac-seed-metas (cdr ms) (xa-mac-seed-data-meta f stbl) (xa-str-list-to-avl (xa-mac-meta-tparams f) alltp)))
+         (xa-mac-seed-metas-loop (cdr ms) seed-mods (xa-mac-seed-data-meta-vis f seed-mods stbl) (xa-str-list-to-avl (xa-mac-meta-tparams f) alltp)))
         ((and (pairp f) (equal (car f) '__xa_data_base))
-         (xa-mac-seed-metas (cdr ms) (xa-avl-put (cat "__data_base_pin:" (string-downcase (nth 1 f))) (nth 2 f) stbl) alltp))
-        (t (xa-mac-seed-metas (cdr ms) stbl alltp))))))
+         (xa-mac-seed-metas-loop (cdr ms) seed-mods (xa-avl-put (cat "__data_base_pin:" (string-downcase (nth 1 f))) (nth 2 f) stbl) alltp))
+        (t (xa-mac-seed-metas-loop (cdr ms) seed-mods stbl alltp))))))
+
+;; Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
+;; `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
+(def xa-mac-seed-metas (ms stbl alltp)
+  (xa-mac-seed-metas-loop ms (xa-mod-ifm-mods ms nil) stbl alltp))
 
 ;; Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 ;; incremental `.xao` builds.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 679 fns, 0 structs | 188 effectful]
+// [Alien pure view (rust) | 690 fns, 0 structs | 193 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2040,7 +2040,13 @@ pub fn xal_decode_xao2(raw: String) -> Val {
         let p18 = al_wrap((p17 + l_ce));
         let p19 = al_wrap((p18 + l_cc));
         let p20 = al_wrap((p19 + l_bt));
-        if ((!((l_tr & 7) == 0)) || (!((l_cr & 7) == 0))) {
+        if (!((flags & -32) == 0)) {
+            panic!("{}", "Malformed XAO7 flags");
+        } else if (l_id == 0) {
+            panic!("{}", "Malformed XAO7 empty obj_id");
+        } else if (al_truthy(is_a64) && (!((l_tb & 3) == 0))) {
+            panic!("{}", "Malformed XAO7 AArch64 .text length (not a multiple of 4)");
+        } else if ((!((l_tr & 7) == 0)) || (!((l_cr & 7) == 0))) {
             panic!("{}", "Malformed XAO7 relocation table length");
         } else if (!(p20 == n)) {
             panic!("{}", "Corrupted XAO7 payload length mismatch");
@@ -2082,6 +2088,22 @@ pub fn xal_decode_xao2(raw: String) -> Val {
     }
 }
 
+/// Decode an XAO7 binary payload, converting decoder errors into `(values nil err)` instead of raising.
+// !caps: !try
+pub fn xal_decode_xao2_safe(raw: String) -> Val {
+    let r = xa_try(
+        (|| {
+            let (o, e) = xal_decode_xao2(raw);
+            cons(o, e)
+        })
+    );
+    if al_eq(al_at(r, 0), sym("ok")) {
+        (head(al_at(r, 1)), tail(al_at(r, 1)))
+    } else {
+        (None, (al_at(r, 1)).to_string())
+    }
+}
+
 /// Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO7 payload.
 // !caps: (!fs-ro !try)
 pub fn xal_load_xao2_file(key: String, path: String) -> Val {
@@ -2089,7 +2111,7 @@ pub fn xal_load_xao2_file(key: String, path: String) -> Val {
     if raw.is_none() {
         (None, concat("Missing or unauthenticated XAO2 cache file: ", path))
     } else {
-        xal_decode_xao2(raw)
+        xal_decode_xao2_safe(raw)
     }
 }
 
@@ -2481,7 +2503,7 @@ pub fn xal_parse_exp_args(s: String, p0: i64, end: i64) -> Val {
                         let n1 = xal_unesc_slice(s, a0, a1);
                         let n2 = xal_unesc_slice(s, b0, b1);
                         let n3 = xal_unesc_slice(s, c0, c1);
-                        if (al_truthy(ok) && (!n1.is_none()) && (!n2.is_none()) && (!n3.is_none())) {
+                        if (al_truthy(ok) && (ar >= 0) && (!n1.is_none()) && (!n2.is_none()) && (!n3.is_none())) {
                             (vec![n1, n2, n3, ar], true)
                         } else {
                             (None, None)
@@ -2650,7 +2672,26 @@ pub fn xal_check_defs_bounds(defs: Vec<XalStrIntPair>, sec_len: i64, disallow_em
     }
 }
 
-/// Validate section sizes, arch/reloc consistency, and def bounds, then build the packed XaoObject.
+/// Verify every parsed XAO1 text/cdata relocation offset lies within the section bounds (preventing 32-bit wraparound).
+pub fn xal_check_rels_bounds(rels: Vec<XalIntStrPair>, sec_len: i64, is_a64: bool, is_cdata: bool, obj_id: String) -> Val {
+    if rels.is_none() {
+        None
+    } else {
+        let r = head(rels);
+        let raw = head(r);
+        let kind = (if (al_truthy(is_a64) && (!al_truthy(is_cdata))) { (raw >> 29) } else { 0 });
+        let off = (if (al_truthy(is_a64) && (!al_truthy(is_cdata))) { (raw & 536870911) } else { raw });
+        let need = (if al_truthy(is_cdata) { 8 } else { (if (al_truthy(is_a64) && (kind == 3)) { 8 } else { 4 }) });
+        let tag = (if al_truthy(is_cdata) { "CDATA_REL64" } else { (if al_truthy(is_a64) { "TEXT_REL_A64" } else { "TEXT_REL32" }) });
+        if ((off < 0) || (al_wrap((off + need)) > sec_len)) {
+            concat("Object ", obj_id, ": ", tag, " offset out of range")
+        } else {
+            xal_check_rels_bounds(tail(rels), sec_len, is_a64, is_cdata, obj_id)
+        }
+    }
+}
+
+/// Validate section sizes, arch/reloc consistency, and def/reloc bounds, then build the packed XaoObject.
 pub fn xal_xao1_finish(st: Vec<Val>, saw_end: bool) -> Val {
     let obj_id = al_at(st, 0);
     let init_sym = al_at(st, 1);
@@ -2666,9 +2707,11 @@ pub fn xal_xao1_finish(st: Vec<Val>, saw_end: bool) -> Val {
     let saw_a64_rel = al_at(st, 24);
     let saw_x64_rel = al_at(st, 25);
     let tdefs = reverse(al_at(st, 4));
+    let trels = reverse(al_at(st, 5));
     let gdefs = reverse(al_at(st, 8));
     let mdefs = reverse(al_at(st, 11));
     let cdefs = reverse(al_at(st, 14));
+    let crels = reverse(al_at(st, 15));
     let exps = reverse(al_at(st, 16));
     let btbl = reverse(al_at(st, 27));
     let ute = al_at(st, 28);
@@ -2698,7 +2741,17 @@ pub fn xal_xao1_finish(st: Vec<Val>, saw_end: bool) -> Val {
                         if al_truthy(e5) {
                             e5
                         } else {
-                            xal_check_btbl_bounds(btbl, cmap, cb.len(), obj_id)
+                            let e6 = xal_check_btbl_bounds(btbl, cmap, cb.len(), obj_id);
+                            if al_truthy(e6) {
+                                e6
+                            } else {
+                                let e7 = xal_check_rels_bounds(trels, tb.len(), is_a64, None, obj_id);
+                                if al_truthy(e7) {
+                                    e7
+                                } else {
+                                    xal_check_rels_bounds(crels, cb.len(), is_a64, true, obj_id)
+                                }
+                            }
                         }
                     }
                 }
@@ -2734,7 +2787,7 @@ pub fn xal_xao1_finish(st: Vec<Val>, saw_end: bool) -> Val {
     } else if al_truthy(def_err) {
         (None, def_err)
     } else {
-        let obj0 = xal_build_obj_full(obj_id, init_sym, None, tb, tdefs, reverse(al_at(st, 5)), gb, gdefs, mb, mdefs, cb, cdefs, reverse(al_at(st, 15)), exps, is_a64, btbl, ute);
+        let obj0 = xal_build_obj_full(obj_id, init_sym, None, tb, tdefs, trels, gb, gdefs, mb, mdefs, cb, cdefs, crels, exps, is_a64, btbl, ute);
         let obj1 = map_put(map_put(map_put(map_put(map_put(map_put(obj0, 16, xal_pack_u64_map(al_at(st, 17))), 17, xal_pack_u64_map(al_at(st, 18))), 18, xal_pack_u64_map(al_at(st, 19))), 19, xal_pack_u64_map(al_at(st, 20))), 20, al_at(st, 21)), 21, al_at(st, 22));
         (obj1, None)
     }
@@ -2764,7 +2817,7 @@ pub fn xal_xao1_line(text: String, l0: i64, l1: i64, lineno: i64, st: Vec<Val>) 
     let r0 = xal_skip_ws_l(text, k1, l1);
     if (tag == "TEXT_REL32") {
         let (off, sym_2, ok) = xal_parse_rel_args(text, r0, l1);
-        if al_truthy(ok) {
+        if (al_truthy(ok) && (off >= 0) && (off <= 268435456)) {
             (map_put(map_put(st, 5, cons(cons(off, sym_2), al_at(st, 5))), 25, true), None, None)
         } else {
             (None, None, concat("Line ", lineno.to_string(), ": malformed TEXT_REL32"))
@@ -2817,7 +2870,7 @@ pub fn xal_xao1_line(text: String, l0: i64, l1: i64, lineno: i64, st: Vec<Val>) 
         }
     } else if (tag == "CDATA_REL64") {
         let (off, sym_2, ok) = xal_parse_rel_args(text, r0, l1);
-        if al_truthy(ok) {
+        if (al_truthy(ok) && (off >= 0) && (off <= 268435456)) {
             (map_put(st, 15, cons(cons(off, sym_2), al_at(st, 15))), None, None)
         } else {
             (None, None, concat("Line ", lineno.to_string(), ": malformed CDATA_REL64"))
@@ -2916,7 +2969,9 @@ pub fn xal_xao1_line(text: String, l0: i64, l1: i64, lineno: i64, st: Vec<Val>) 
     } else if (tag == "END") {
         (st, true, None)
     } else if (tag == "XAO1") {
-        if (r0 >= l1) {
+        if (!(al_at(st, 0)).is_none()) {
+            (None, None, concat("Line ", lineno.to_string(), ": Duplicate XAO1 directive"))
+        } else if (r0 >= l1) {
             (None, None, concat("Line ", lineno.to_string(), ": XAO1 missing obj_id"))
         } else {
             (map_put(st, 0, (&text[r0..l1] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), None, None)
@@ -7802,7 +7857,7 @@ pub fn xal_load_xao2_seq_map(key: String, paths: XalStrList, verified_raws: XalS
     } else {
         let p = head(paths);
         let raw = (if al_truthy(verified_raws) { head(verified_raws) } else { (if al_truthy(raws_map) { raws_map.get(p) } else { None }) });
-        let (obj, err) = (if al_truthy(raw) { xal_decode_xao2(raw) } else { xal_load_xao2_file(key, p) });
+        let (obj, err) = (if al_truthy(raw) { xal_decode_xao2_safe(raw) } else { xal_load_xao2_file(key, p) });
         if al_truthy(err) {
             (None, err)
         } else {
@@ -7961,25 +8016,26 @@ pub fn xal_valid_plan_path_p(p: String, cache_dir: String) -> bool {
     }
 }
 
-/// Decode and validate each object path. Reuse the existence stat to estimate authentication work.
-/// The capped estimate changes only scheduling; the reader still authenticates the bytes it reads.
+/// Decode and validate each object path, reporting a cache miss if any path lies outside cache-dir
+/// (e.g. after moving or copying a cache directory) or is absent/inaccessible. Reuses the stat size
+/// to estimate authentication work; the reader still authenticates the bytes it reads.
 // local
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 fn xal_dec_plan_paths(buf: String, pos: i64, n: i64, rem: i64, cache_dir: String, acc: XalStrList, bytes_left: i64) -> Val {
     if (rem <= 0) {
         if (pos == n) {
             (reverse(acc), true, (bytes_left == 0))
         } else {
-            panic!("{}", "Trailing bytes in _plan_v2.bin");
+            (None, None, None)
         }
     } else if (pos >= n) {
-        panic!("{}", "Truncated _plan_v2.bin");
+        (None, None, None)
     } else {
         let (p, np) = xal_read_str_at(buf, pos);
         if (!(al_truthy(xal_valid_plan_path_p(p, cache_dir)))) {
-            panic!("{}", concat("Unsafe path in _plan_v2.bin: ", p));
+            (None, None, None)
         } else {
-            let st = sys_stat(p);
+            let st = xal_stat_quiet(p);
             if st.is_none() {
                 (None, None, None)
             } else {
@@ -8233,13 +8289,13 @@ pub fn xal_any_imports_p(sums: XalVecList) -> bool {
     }
 }
 
-/// Index '<module>/<fn>' global definitions by module prefix for fast import extern expansion.
+/// Index '<module>/<fn>' global definitions by module prefix (supporting hierarchical modules a/b/fn) for fast import extern expansion.
 pub fn xal_build_mod_sig_map_loop(keys: XalStrList, gmap: XalIntMap, umap: XalIntMap, cmap: XalIntMap, msm: HashMap<String, Vec<XalStrAnyPair>>) -> HashMap<String, Vec<XalStrAnyPair>> {
     if keys.is_none() {
         msm
     } else {
         let k = head(keys);
-        let sl = string_find(k, "/", 0);
+        let sl = xal_xif_last_slash(k, 0, k.len(), -1);
         if (sl <= 0) {
             xal_build_mod_sig_map_loop(tail(keys), gmap, umap, cmap, msm)
         } else {
@@ -8396,7 +8452,34 @@ pub fn xal_xif_unesc_line(s: String, a: i64, b: i64) -> Val {
     }
 }
 
-/// Validate that an unescaped XIF1 'M' payload parses as one __xa_struct_meta, __xa_data_meta, or 5-elem __xa_type_meta form.
+/// Check that xs is a proper list of non-empty strings (for validating __xa_mod_meta export/nullary/macro lists).
+pub fn xal_xif_str_list_p(xs: Val) -> bool {
+    if xs.is_none() {
+        true
+    } else if (pairp(xs) && stringp(head(xs)) && (head(xs).len() > 0)) {
+        xal_xif_str_list_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Check that xs is a proper list of (non-empty-string . non-neg-int) pairs (for validating __xa_mod_meta type lists).
+pub fn xal_xif_typ_list_p(xs: Val) -> bool {
+    if xs.is_none() {
+        true
+    } else if pairp(xs) {
+        let e = head(xs);
+        if (pairp(e) && stringp(head(e)) && (head(e).len() > 0) && numberp(tail(e)) && (tail(e) >= 0)) {
+            xal_xif_typ_list_p(tail(xs))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
 pub fn xal_xif_valid_meta_p(m: String) -> bool {
     let r = try_parse_lisp(m);
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
@@ -8408,31 +8491,106 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                 {
                     let f = head(fs);
                     if pairp(f) {
-                        if symbolp(head(f)) {
-                            {
-                                let h = string_downcase(head(f).to_string());
-                                if ((h == "__xa_struct_meta") || (h == "__xa_data_meta")) {
-                                    true
-                                } else if (h == "__xa_type_meta") {
-                                    (
-                                        pairp(tail(f)) &&
+                        if al_truthy(xal_xif_proper_list_p(f)) {
+                            if symbolp(head(f)) {
+                                {
+                                    let h = string_downcase(head(f).to_string());
+                                    if (h == "__xa_struct_meta") {
+                                        if (xal_list_len(f) >= 4) {
+                                            if stringp(nth(1, f)) {
+                                                if ((nth(1, f)).len() > 0) {
+                                                    if numberp(nth(2, f)) {
+                                                        if (!(f64p(nth(2, f)))) {
+                                                            (if (nth(2, f) >= 0) { xal_xif_proper_list_p(nth(3, f)) } else { None })
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else if (h == "__xa_data_meta") {
+                                        if (xal_list_len(f) >= 4) {
+                                            if stringp(nth(1, f)) {
+                                                if ((nth(1, f)).len() > 0) {
+                                                    if numberp(nth(2, f)) {
+                                                        (if (!(f64p(nth(2, f)))) { xal_xif_proper_list_p(nth(3, f)) } else { None })
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else if (h == "__xa_data_base") {
                                         (
-                                            pairp(tail(tail(f))) &&
+                                            (xal_list_len(f) == 3) &&
                                             (
-                                                pairp(tail(tail(tail(f)))) &&
+                                                stringp(nth(1, f)) &&
                                                 (
-                                                    pairp(tail(tail(tail(tail(f))))) &&
+                                                    ((nth(1, f)).len() > 0) &&
                                                     (
-                                                        tail(tail(tail(tail(tail(f))))).is_none() &&
-                                                        (stringp(nth(1, f)) && (((nth(1, f)).len() > 0) && (numberp(nth(2, f)) && (nth(2, f) >= 0))))
+                                                        numberp(nth(2, f)) &&
+                                                        (
+                                                            (!(f64p(nth(2, f)))) &&
+                                                            (
+                                                                (nth(2, f) >= 1000) &&
+                                                                ((nth(2, f) < 6401000) && (al_mod(al_wrap((nth(2, f) - 1000)), 64) == 0))
+                                                            )
+                                                        )
                                                     )
                                                 )
                                             )
                                         )
-                                    )
-                                } else {
-                                    None
+                                    } else if (h == "__xa_type_meta") {
+                                        (
+                                            (xal_list_len(f) == 5) &&
+                                            (
+                                                stringp(nth(1, f)) &&
+                                                (((nth(1, f)).len() > 0) && (numberp(nth(2, f)) && ((!(f64p(nth(2, f)))) && (nth(2, f) >= 0))))
+                                            )
+                                        )
+                                    } else if (h == "__xa_mod_meta") {
+                                        if (xal_list_len(f) == 6) {
+                                            if stringp(nth(1, f)) {
+                                                if ((nth(1, f)).len() > 0) {
+                                                    if al_truthy(xal_xif_str_list_p(nth(2, f))) {
+                                                        if al_truthy(xal_xif_typ_list_p(nth(3, f))) {
+                                                            (if al_truthy(xal_xif_str_list_p(nth(4, f))) { xal_xif_str_list_p(nth(5, f)) } else { None })
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
                                 }
+                            } else {
+                                None
                             }
                         } else {
                             None
@@ -8472,8 +8630,8 @@ pub fn xal_xif_proper_list_p(xs: Val) -> bool {
     }
 }
 
-/// Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared signature name.
-pub fn xal_xif_valid_stub_p(name: String, stub: String) -> bool {
+/// Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name, with optional expected arity (`< 0` skips arity match).
+pub fn xal_xif_valid_stub_ar_p(name: String, ar: i64, stub: String) -> bool {
     let r = try_parse_lisp(stub);
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
         None
@@ -8493,19 +8651,27 @@ pub fn xal_xif_valid_stub_p(name: String, stub: String) -> bool {
                                     if pairp(tail(f)) {
                                         if pairp(tail(tail(f))) {
                                             if pairp(tail(tail(tail(f)))) {
-                                                {
-                                                    let hdr = nth(1, f);
-                                                    if (symbolp(hdr) && (!hdr.is_none())) {
-                                                        (string_downcase(hdr.to_string()) == string_downcase(name))
-                                                    } else if (pairp(hdr) &&
-                                                        symbolp(head(hdr)) &&
-                                                        (!head(hdr).is_none()) &&
-                                                        pairp(tail(hdr)) &&
-                                                        al_truthy(xal_xif_sym_list_p(tail(hdr)))) {
-                                                        (string_downcase(head(hdr).to_string()) == string_downcase(name))
+                                                if al_truthy(xal_xif_proper_list_p(nth(2, f))) {
+                                                    if ((ar < 0) || (xal_list_len(nth(2, f)) == ar)) {
+                                                        {
+                                                            let hdr = nth(1, f);
+                                                            if (symbolp(hdr) && (!hdr.is_none())) {
+                                                                (string_downcase(hdr.to_string()) == string_downcase(name))
+                                                            } else if (pairp(hdr) &&
+                                                                symbolp(head(hdr)) &&
+                                                                (!head(hdr).is_none()) &&
+                                                                pairp(tail(hdr)) &&
+                                                                al_truthy(xal_xif_sym_list_p(tail(hdr)))) {
+                                                                (string_downcase(head(hdr).to_string()) == string_downcase(name))
+                                                            } else {
+                                                                None
+                                                            }
+                                                        }
                                                     } else {
                                                         None
                                                     }
+                                                } else {
+                                                    None
                                                 }
                                             } else {
                                                 None
@@ -8538,6 +8704,11 @@ pub fn xal_xif_valid_stub_p(name: String, stub: String) -> bool {
     }
 }
 
+/// Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name with proper parameter list.
+pub fn xal_xif_valid_stub_p(name: String, stub: String) -> bool {
+    xal_xif_valid_stub_ar_p(name, -1, stub)
+}
+
 /// S line body "name arity stub": returns (vec name arity stub-text) or nil
 pub fn xal_xif_parse_sig(body: String) -> Val {
     let n = body.len();
@@ -8557,7 +8728,7 @@ pub fn xal_xif_parse_sig(body: String) -> Val {
                 None
             } else {
                 let (ar, ok) = xal_parse_int_slice(body, al_wrap((s1 + 1)), s2);
-                if (al_truthy(ok) && (ar >= 0) && al_truthy(xal_xif_valid_stub_p(nm, stub))) {
+                if (al_truthy(ok) && (ar >= 0) && al_truthy(xal_xif_valid_stub_ar_p(nm, ar, stub))) {
                     vec![nm, ar, stub]
                 } else {
                     None
@@ -8568,35 +8739,39 @@ pub fn xal_xif_parse_sig(body: String) -> Val {
 }
 
 /// Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
-pub fn xal_xif_parse_loop(text: String, pos: i64, n: i64, trigs: XalStrList, metas: XalStrList, sigs: XalVecList) -> Val {
+pub fn xal_xif_parse_loop(text: String, pos: i64, n: i64, seen_t: bool, trigs: XalStrList, metas: XalStrList, sigs: XalVecList) -> Val {
     if (pos >= n) {
         (vec![trigs, reverse(metas), reverse(sigs)], None)
     } else {
         let e = xal_xif_line_end(text, pos, n);
         let nxt = al_wrap((e + 1));
         if (e == pos) {
-            xal_xif_parse_loop(text, nxt, n, trigs, metas, sigs)
+            xal_xif_parse_loop(text, nxt, n, seen_t, trigs, metas, sigs)
         } else {
             let c = al_at(text, pos);
             if ((al_wrap((e - pos)) > 1) && (al_at(text, al_wrap((pos + 1))) == 32)) {
                 if (c == 84) {
-                    let (ts, terr) = xal_xif_split_sp(text, al_wrap((pos + 2)), e, al_wrap((pos + 2)), None);
-                    if al_truthy(terr) {
-                        (None, terr)
+                    if al_truthy(seen_t) {
+                        (None, "Duplicate interface trigger line")
                     } else {
-                        xal_xif_parse_loop(text, nxt, n, ts, metas, sigs)
+                        let (ts, terr) = xal_xif_split_sp(text, al_wrap((pos + 2)), e, al_wrap((pos + 2)), None);
+                        if al_truthy(terr) {
+                            (None, terr)
+                        } else {
+                            xal_xif_parse_loop(text, nxt, n, true, ts, metas, sigs)
+                        }
                     }
                 } else if (c == 77) {
                     let m = xal_xif_unesc_line(text, al_wrap((pos + 2)), e);
                     if (al_truthy(m) && al_truthy(xal_xif_valid_meta_p(m))) {
-                        xal_xif_parse_loop(text, nxt, n, trigs, cons(m, metas), sigs)
+                        xal_xif_parse_loop(text, nxt, n, seen_t, trigs, cons(m, metas), sigs)
                     } else {
                         (None, "Malformed interface metadata line")
                     }
                 } else if (c == 83) {
                     let sg = xal_xif_parse_sig((&text[al_wrap((pos + 2))..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
                     if al_truthy(sg) {
-                        xal_xif_parse_loop(text, nxt, n, trigs, metas, cons(sg, sigs))
+                        xal_xif_parse_loop(text, nxt, n, seen_t, trigs, metas, cons(sg, sigs))
                     } else {
                         (None, "Malformed interface signature line")
                     }
@@ -8604,7 +8779,11 @@ pub fn xal_xif_parse_loop(text: String, pos: i64, n: i64, trigs: XalStrList, met
                     (None, "Unknown interface line")
                 }
             } else if ((c == 84) && (al_wrap((e - pos)) == 1)) {
-                xal_xif_parse_loop(text, nxt, n, None, metas, sigs)
+                if al_truthy(seen_t) {
+                    (None, "Duplicate interface trigger line")
+                } else {
+                    xal_xif_parse_loop(text, nxt, n, true, None, metas, sigs)
+                }
             } else {
                 (None, "Unknown interface line")
             }
@@ -8617,13 +8796,13 @@ pub fn xal_xif_parse(text: String) -> Val {
     if (!(al_truthy(string_eq_at(text, 0, "XIF1\n")))) {
         (None, "Invalid interface header")
     } else {
-        xal_xif_parse_loop(text, 5, text.len(), None, None, None)
+        xal_xif_parse_loop(text, 5, text.len(), None, None, None, None)
     }
 }
 
 /// Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
 pub fn xal_xif_path(cache_dir: String, comp_key: String, h16: String) -> String {
-    xal_path_join(cache_dir, concat("xif_", xal_hash16_multi(vec![comp_key, "xif3", h16]), ".xif"))
+    xal_path_join(cache_dir, concat("xif_", xal_hash16_multi(vec![comp_key, "xif5", h16]), ".xif"))
 }
 
 /// Check whether a byte is a true parse-lisp delimiter (whitespace 9/10/13/32 or syntax delimiters).
@@ -9309,9 +9488,10 @@ pub fn xal_dbase_alloc(h: i64, cnt: i64, taken: XalIdxSet) -> i64 {
     }
 }
 
-/// (name . base) of an XIF1 `__xa_data_meta` metadata text, or nil for any other meta.
+/// (name . base) of an XIF1 `__xa_data_meta` or private `__xa_data_base` metadata text, or nil for any other meta.
 pub fn xal_dbase_meta_nb(m: String) -> Val {
-    if (!(al_truthy(string_eq_at(m, 0, "(__xa_data_meta")))) {
+    if (!(al_truthy(string_eq_at(m, 0, "(__xa_data_meta")) ||
+        al_truthy(string_eq_at(m, 0, "(__xa_data_base")))) {
         None
     } else {
         let r = try_parse_lisp(m);
@@ -9396,39 +9576,58 @@ pub fn xal_xif_pin_for(ictx: Vec<Val>, idx: i64) -> String {
 
 /// Plan one interface re-derivation round. Mode 'pin re-derives every pinned unit from its pins alone (its isolated
 /// phase-1 interface with whole-program ADT tag bases, never sibling metas); mode 'rest re-derives every unit whose
-/// struct/data metas reference a sibling trigger with the sibling metas of `ictx`, plus its pins when pinned. Cached
-/// refined interfaces are keyed by the header key + items, else an 'iface job carries the items. Returns
-/// (values jobs plan), plan a list of (idx . ('hit . text)) / (idx . ('miss . path)).
+/// struct/data metas reference a sibling trigger or that imports sibling modules and publishes an interface, skipping
+/// units whose effective item string is unchanged from `prev-items`. Returns (values jobs plan next-prev-items).
 // !caps: (!fs-ro !try)
-pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val, sums: Val, orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, src_map: Val, jobs: Val, plan: Val) -> Val {
+pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val, sums: Val, orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, src_map: Val, prev_items: Val, jobs: Val, plan: Val) -> Val {
     if paths.is_none() {
-        (reverse(jobs), reverse(plan))
+        (reverse(jobs), reverse(plan), prev_items)
     } else {
         let rec = imap.get(idx);
         let sum_2 = head(sums);
         let pin = al_map_get_or(pins, idx, "");
-        let sib = if ((!(al_eq(mode, sym("pin")))) &&
-                al_truthy(rec) &&
-                al_truthy(xal_xif_sd_needs_refine_p(idx, rec, ictx))) {
+        let has_iface = if al_truthy(rec) {
+            ((!(al_at(rec, 1)).is_none()) || (!(al_at(rec, 2)).is_none()))
+        } else {
+            None
+        };
+        let needs_sib = if (!(al_eq(mode, sym("pin")))) {
+            if al_truthy(rec) {
+                al_or(
+                    xal_xif_sd_needs_refine_p(idx, rec, ictx),
+                    || (if al_truthy(has_iface) { ((al_at(sum_2, 6)).len() > 0) } else { None })
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let sib = if al_truthy(needs_sib) {
             xal_xif_meta_text_for(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx)
         } else {
             ""
         };
         let items = (if al_eq(mode, sym("pin")) { xal_xif_items_with_pins("", pin) } else { (if (sib.len() == 0) { "" } else { xal_xif_items_with_pins(sib, pin) }) });
-        if (items.len() == 0) {
-            xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, jobs, plan)
+        let unchanged = (
+            (!(al_eq(mode, sym("pin")))) &&
+            ((items.len() > 0) && (al_map_get_or(prev_items, idx, "") == items))
+        );
+        if ((items.len() == 0) || al_truthy(unchanged)) {
+            xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, jobs, plan)
         } else {
             let p = head(paths);
             let h16 = head(hashes);
             let cached_src = (if al_truthy(src_map) { src_map.get(idx) } else { None });
             let src = (if al_truthy(cached_src) { cached_src } else { xal_read_matching_source(p, h16) });
+            let nprev = (if al_eq(mode, sym("pin")) { prev_items } else { map_put(prev_items, idx, items) });
             let (hkey, _may) = xal_iface_header_key(src, h16);
-            let xp = xal_xif_path(cache_dir, comp_key, xal_hash16_multi(vec!["xifr1", hkey, items]));
+            let xp = xal_xif_path(cache_dir, comp_key, xal_hash16_multi(vec!["xifr3", hkey, items]));
             let txt = xal_read_authentic(secret, xp);
             if al_truthy(txt) {
-                xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, jobs, cons(cons(idx, cons(sym("hit"), txt)), plan))
+                xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, nprev, jobs, cons(cons(idx, cons(sym("hit"), txt)), plan))
             } else {
-                xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, cons(
+                xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, nprev, cons(
                     vec![
                         sym("iface"),
                         compiler_bin,
@@ -9446,23 +9645,25 @@ pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val,
     }
 }
 
-/// Parse every planned refined interface (authenticating misses just written) into the index->interface map.
+/// Parse every planned refined interface (authenticating misses just written) into the index->interface map,
+/// tracking whether any unit's parsed interface changed.
 // !caps: (!fs-ro !try)
-pub fn xal_xif_refine_load(plan: Val, imap: Val, secret: Val) -> Val {
+pub fn xal_xif_refine_load(plan: Val, imap: Val, secret: Val, changed: Val) -> Val {
     if plan.is_none() {
-        (imap, None)
+        (imap, None, changed)
     } else {
         let idx = head(head(plan));
         let ent = tail(head(plan));
         let txt = (if al_eq(head(ent), sym("hit")) { tail(ent) } else { xal_read_authentic(secret, tail(ent)) });
         if txt.is_none() {
-            (None, concat("Cannot read refined module interface: ", tail(ent)))
+            (None, concat("Cannot read refined module interface: ", tail(ent)), None)
         } else {
             let (rec, perr) = xal_xif_parse(txt);
             if al_truthy(perr) {
-                (None, concat(perr, ": refined interface"))
+                (None, concat(perr, ": refined interface"), None)
             } else {
-                xal_xif_refine_load(tail(plan), map_put(imap, idx, rec), secret)
+                let old = imap.get(idx);
+                xal_xif_refine_load(tail(plan), map_put(imap, idx, rec), secret, (if al_truthy(changed) { changed } else { (!(old == rec)) }))
             }
         }
     }
@@ -9470,36 +9671,56 @@ pub fn xal_xif_refine_load(plan: Val, imap: Val, secret: Val) -> Val {
 
 /// Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_xif_refine_round(mode: Val, pins: Val, imap: Val, ictx: Val, sums: Val, orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, src_map: Val, nw: Val) -> Val {
-    let (jobs, plan) = xal_xif_refine_plan(0, mode, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, None, None);
+pub fn xal_xif_refine_round(mode: Val, pins: Val, imap: Val, ictx: Val, sums: Val, orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, src_map: Val, prev_items: Val, nw: Val) -> Val {
+    let (jobs, plan, nprev) = xal_xif_refine_plan(0, mode, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, None, None);
     if plan.is_none() {
-        (imap, None)
+        (imap, None, None, nprev)
     } else {
         let jerr = xal_run_compile_jobs(jobs, nw);
         if al_truthy(jerr) {
-            (None, jerr)
+            (None, jerr, None, nprev)
         } else {
-            xal_xif_refine_load(plan, imap, secret)
+            let (imap2, lerr, changed) = xal_xif_refine_load(plan, imap, secret, None);
+            (imap2, lerr, changed, nprev)
         }
     }
 }
 
-/// Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
-/// aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
-/// the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity. When some
-/// unit's isolated ADT tag bases are not the whole-program ones, a pins-only round first gives every unit its
-/// whole-program bases, so the sibling refinement round (and every object compile) never sees a colliding base.
+/// Fixed-point sibling-interface refinement loop converging multi-hop cross-unit imports and alias chains; fails closed if max-rounds is reached while still changing.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_xif_refine_fp(round: Val, max_rounds: Val, pins: Val, imap: Val, ictx: Val, sums: Val, orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, src_map: Val, prev_items: Val, nw: Val) -> Val {
+    if (round >= max_rounds) {
+        (None, concat("Link error: XIF1 interface refinement did not converge within ", max_rounds.to_string(), " rounds"))
+    } else {
+        let (imap1, err, changed, nprev) = xal_xif_refine_round(sym("rest"), pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, nw);
+        if al_truthy(err) {
+            (None, err)
+        } else if (!al_truthy(changed)) {
+            (imap1, None)
+        } else {
+            xal_xif_refine_fp(al_wrap((round + 1)), max_rounds, pins, imap1, xal_xif_context(imap1, xal_list_len(paths), HashMap::new()), sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nprev, nw)
+        }
+    }
+}
+
+/// Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields and sibling imports without
+/// sibling `type` aliases, struct names, or module interfaces, while its compile sees them; re-derive such interfaces to
+/// a fixed point with exactly the sibling metas the unit's compile receives so dependents get the same raw-f64/raw-i64
+/// layout, single-field arity, and qualified imported types. When some unit's isolated ADT tag bases are not the
+/// whole-program ones, a pins-only round first gives every unit its whole-program bases, so refinement never collides.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_xif_refine(imap: Val, ictx: Val, sums: Val, orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, src_map: Val, nw: Val) -> Val {
-    let pins = xal_dbase_pins(imap, xal_list_len(paths));
+    let n = xal_list_len(paths);
+    let max_rounds = (if (n < 8) { 12 } else { al_wrap((n + 4)) });
+    let pins = xal_dbase_pins(imap, n);
     if (pins.len() == 0) {
-        xal_xif_refine_round(sym("rest"), pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nw)
+        xal_xif_refine_fp(0, max_rounds, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, HashMap::new(), nw)
     } else {
-        let (imap1, perr) = xal_xif_refine_round(sym("pin"), pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nw);
+        let (imap1, perr, _ch, _np) = xal_xif_refine_round(sym("pin"), pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, HashMap::new(), nw);
         if al_truthy(perr) {
             (None, perr)
         } else {
-            xal_xif_refine_round(sym("rest"), pins, imap1, xal_xif_context(imap1, xal_list_len(paths), HashMap::new()), sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nw)
+            xal_xif_refine_fp(0, max_rounds, pins, imap1, xal_xif_context(imap1, n, HashMap::new()), sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, HashMap::new(), nw)
         }
     }
 }
@@ -9559,29 +9780,36 @@ pub fn xal_xif_meta_name(m: String) -> Val {
     }
 }
 
-/// Check one unit's struct/data metadata entries against previously seen type owners to reject cross-file type collisions.
+/// Check one unit's module and struct/data/type metadata entries against previously seen owners to reject cross-file module or type collisions.
 pub fn xal_xif_dup_metas(ms: XalStrList, idx: i64, paths: XalStrList, seen: XalIntMap) -> (Val, XalIntMap) {
     if ms.is_none() {
         cons(None, seen)
     } else {
-        let nm = xal_xif_meta_name(head(ms));
+        let m = head(ms);
+        let nm = xal_xif_meta_name(m);
         if nm.is_none() {
             xal_xif_dup_metas(tail(ms), idx, paths, seen)
         } else {
-            let prev = seen.get(nm);
+            let is_mod = string_eq_at(m, 0, "(__xa_mod_meta");
+            let key = concat((if al_truthy(is_mod) { "mod:" } else { "typ:" }), nm);
+            let prev = seen.get(key);
             if ((!prev.is_none()) && (!(prev == idx))) {
                 cons(
-                    concat("Link error: duplicate struct/data type ", nm, " defined in both ", nth(prev, paths), " and ", nth(idx, paths)),
+                    concat(if al_truthy(is_mod) {
+                        "Link error: duplicate module "
+                    } else {
+                        "Link error: duplicate struct/data type "
+                    }, nm, " defined in both ", nth(prev, paths), " and ", nth(idx, paths)),
                     seen
                 )
             } else {
-                xal_xif_dup_metas(tail(ms), idx, paths, map_put(seen, nm, idx))
+                xal_xif_dup_metas(tail(ms), idx, paths, map_put(seen, key, idx))
             }
         }
     }
 }
 
-/// Enforce that every struct/data type name across the manifest is defined by at most one module.
+/// Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 pub fn xal_xif_dup_check(i: i64, n: i64, imap: XalIdxVecMap, paths: XalStrList, seen: XalIntMap) -> Val {
     if (i >= n) {
         None
@@ -9604,14 +9832,14 @@ pub fn xal_xif_index_trigs(trigs: XalStrList, idx: i64, tmap: HashMap<String, Xa
     }
 }
 
-/// Index XIF1 typed/unique function signatures by full name and by module prefix.
+/// Index XIF1 typed/unique function signatures by full name and by module prefix (supporting hierarchical modules a/b/fn).
 pub fn xal_xif_index_sigs(sigs: XalVecList, idx: i64, smap: XalVecMap, msmap: HashMap<String, XalStrList>) -> Vec<Val> {
     if sigs.is_none() {
         vec![smap, msmap]
     } else {
         let sg = head(sigs);
         let nm = al_at(sg, 0);
-        let sl = string_find(nm, "/", 0);
+        let sl = xal_xif_last_slash(nm, 0, nm.len(), -1);
         let nms = if (sl > 0) {
             map_put(msmap, (&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), cons(
                 nm,
@@ -9760,10 +9988,12 @@ pub fn xal_xif_meta_items(idxs: XalIntList, imap: XalIdxVecMap, acc: XalStrList)
     }
 }
 
-/// Wrap each raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form.
+/// Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base reservations.
 pub fn xal_xif_meta_items_one(metas: XalStrList, acc: XalStrList) -> XalStrList {
     if metas.is_none() {
         acc
+    } else if al_truthy(string_eq_at(head(metas), 0, "(__xa_data_base")) {
+        xal_xif_meta_items_one(tail(metas), acc)
     } else {
         xal_xif_meta_items_one(tail(metas), cons(concat("(xif-meta ", head(metas), ")\n"), acc))
     }
@@ -9916,18 +10146,15 @@ pub fn xal_xif_mods_for(self_: i64, cbin: String, pbin: String, ibin: String, ic
 /// Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
 pub fn xal_xif_meta_text_for(self_: i64, cbin: String, pbin: String, ibin: String, ictx: Vec<Val>) -> String {
     let mods = al_at(xal_xif_mods_for(self_, cbin, pbin, ibin, ictx), 0);
-    if (xal_list_len(map_keys(mods)) == 0) {
+    let m_items = if (xal_list_len(map_keys(mods)) == 0) {
+        None
+    } else {
+        xal_xif_meta_items(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None)
+    };
+    if m_items.is_none() {
         ""
     } else {
-        bytes_concat(
-            cons(
-                "(",
-                append(
-                    reverse(xal_xif_meta_items(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None)),
-                    vec![")\n"]
-                )
-            )
-        )
+        bytes_concat(cons("(", append(reverse(m_items), vec![")\n"])))
     }
 }
 
@@ -9944,7 +10171,11 @@ pub fn xal_xif_text_for(self_: i64, cbin: String, pbin: String, ibin: String, ic
         let m_items = xal_xif_meta_items(midx, al_at(ictx, 0), None);
         let s_items = xal_xif_sig_items(snames, al_at(ictx, 2), None);
         let u_items = xal_xif_ustd_items(xal_sort_str_list(map_keys(ustd)), None);
-        bytes_concat(cons("(", append(reverse(m_items), append(reverse(s_items), append(reverse(u_items), vec![")\n"])))))
+        if (m_items.is_none() && s_items.is_none() && u_items.is_none()) {
+            ""
+        } else {
+            bytes_concat(cons("(", append(reverse(m_items), append(reverse(s_items), append(reverse(u_items), vec![")\n"])))))
+        }
     }
 }
 
@@ -10596,9 +10827,9 @@ pub fn xal_plan_user_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, 
         let exts = xal_sort_by_car_str(xal_xif_drop_self(exts_raw, xal_xif_self_names(al_at(selfrec, 2), HashMap::new()), None));
         let ext_bytes = concat(xal_format_externs(exts), xal_xif_items_with_pins(xal_xif_text_for(idx, cbin, pbin, ibin, ictx), xal_xif_pin_for(ictx, idx)));
         let key_parts = if (global_decls_h16.len() == 0) {
-            vec![compiler_key, "xif3", obj_id, src_h16, ext_bytes]
+            vec![compiler_key, "xif5", obj_id, src_h16, ext_bytes]
         } else {
-            vec![compiler_key, "xif3", obj_id, src_h16, ext_bytes, global_decls_h16]
+            vec![compiler_key, "xif5", obj_id, src_h16, ext_bytes, global_decls_h16]
         };
         let key16 = xal_hash16_multi(key_parts);
         let raw_stem = xal_strip_ext(xal_path_basename(orig_path));
@@ -11924,7 +12155,7 @@ pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, src_map: Val, rt_x2: Val,
     if std_raw.is_none() {
         (None, concat("Missing or unauthenticated XAO2 cache file: ", std_x2))
     } else {
-        xal_decode_xao2(std_raw)
+        xal_decode_xao2_safe(std_raw)
     }
 } else {
     (None, None)
@@ -12053,7 +12284,7 @@ pub fn xal_run_miss_build(user_paths: Val, fstats: Val, src_map: Val, mkey: Val,
 // !caps: (!io !fs !try)
 pub fn xal_ensure_cached_compiler_snap(cache_dir: Val, comp_key: Val, comp_bytes: Val) -> Val {
     let snap = xal_path_join(cache_dir, concat("_compiler_", comp_key, ".bin"));
-    let st = sys_lstat(snap);
+    let st = xal_lstat_quiet(snap);
     if (al_truthy(st) &&
         ((nth(2, st) & 61440) == 32768) &&
         (head(st) == comp_bytes.len()) &&
@@ -14428,6 +14659,34 @@ pub fn xal_st_cache_entry_checks(td: String) -> Val {
     }
 }
 
+/// Verify an authenticated _plan_v2.bin saved under another cache directory (e.g. after moving a cache dir) misses cleanly
+/// instead of raising an uncaught LispError, while keeping its foreign path untouched.
+// !caps: (!io !fs !try)
+pub fn xal_st_moved_plan_check(td: String) -> Val {
+    let d1 = xal_path_join(td, "plan_src");
+    let d2 = xal_path_join(td, "plan_dst");
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mkey = xal_hash16("moved-plan-manifest");
+    let obj1 = xal_path_join(d1, concat("u_", xal_hash16("u"), ".xao2"));
+    let pl2 = xal_path_join(d2, xal_plan_file_name());
+    sys_mkdir(d1);
+    sys_mkdir(d2);
+    xal_atomic_write_auth(key, "stub", obj1, 384, "obj");
+    xal_save_plan(key, pl2, mkey, true, vec![obj1]);
+    let r = xa_try(
+        (|| {
+            xal_try_load_plan(key, pl2, mkey, d2)
+        })
+    );
+    if (!(al_eq(al_at(r, 0), sym("ok")))) {
+        concat("moved-plan self-test: raised error instead of cache miss: ", (al_at(r, 1)).to_string())
+    } else if (!(al_at(r, 1)).is_none()) {
+        "moved-plan self-test: accepted plan referencing a foreign cache directory"
+    } else {
+        None
+    }
+}
+
 /// Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_st_cache_checks() -> Val {
@@ -14441,7 +14700,8 @@ pub fn xal_st_cache_checks() -> Val {
         } else {
             let e2a = xal_st_cache_dir_checks(td);
             let e2c = (if al_truthy(e2a) { e2a } else { xal_st_cache_entry_checks(td) });
-            let e2b = (if al_truthy(e2c) { e2c } else { xal_st_refused_dir_check(td) });
+            let e2m = (if al_truthy(e2c) { e2c } else { xal_st_moved_plan_check(td) });
+            let e2b = (if al_truthy(e2m) { e2m } else { xal_st_refused_dir_check(td) });
             let e2 = (if al_truthy(e2b) { e2b } else { xal_st_cache_alias_checks(td) });
             xal_rm_temp_dir(td);
             e2
@@ -15418,6 +15678,179 @@ pub fn xal_st_xif_adt_bases(comp: String, qemu: String) -> Val {
     )
 }
 
+/// Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_st_r16_malformed() -> Val {
+    let (_o1, e1) = xal_parse_xao1("XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 -1 foo\nEND\n");
+    let (_o2, e2) = xal_parse_xao1("XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 4294967296 foo\nEND\n");
+    let (_o3, e3) = xal_parse_xao1("XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 -4294967296 foo\nEND\n");
+    let (_o4, e4) = xal_parse_xao1("XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 2 foo\nEND\n");
+    let (_o5, e5) = xal_parse_xao1("XAO1 o1_\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nCDATA_REL64 4294967296 foo\nEND\n");
+    let (_o6, e6) = xal_parse_xao1("XAO1 o1_\nXAO1 o2_\nEND\n");
+    let (_o7, e7) = xal_parse_xao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_ABS64 1 foo\nEND\n");
+    let (_o8, e8) = xal_parse_xao1("XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n");
+    let (_x1, ex1) = xal_decode_xao2_safe(concat("XAO7", xal_zeros(88)));
+    let (_x2, ex2) = xal_decode_xao2_safe(bytes_concat(vec!["XAO7", bytes_u32(32), bytes_u32(3), xal_zeros(80), "o1_"]));
+    let (_x3, ex3) = xal_decode_xao2_safe(bytes_concat(vec!["XAO7", bytes_u32(16), bytes_u32(3), bytes_u32(0), bytes_u32(5), xal_zeros(72), "o1_12345"]));
+    let (_i1, ei1) = xal_xif_parse("XIF1\nM (__xa_struct_meta)\n");
+    let (_i2, ei2) = xal_xif_parse("XIF1\nM (__xa_data_meta)\n");
+    let (_i3, ei3) = xal_xif_parse("XIF1\nM (__xa_mod_meta \"m\" (123) () () ())\n");
+    let (_i4, ei4) = xal_xif_parse("XIF1\nS f 1 (def f (x . y) nil)\n");
+    let (_i5, ei5) = xal_xif_parse("XIF1\nS f 99 (def f (x) nil)\n");
+    let (_i6, ei6) = xal_xif_parse("XIF1\nT a\nT b\n");
+    let (_i7, ei7) = xal_xif_parse("XIF1\nM (__xa_data_base \"m0/s\")\n");
+    let (_i8, ei8) = xal_xif_parse("XIF1\nM (__xa_data_base \"m0/s\" 1001)\n");
+    let (_i9, ei9) = xal_xif_parse("XIF1\nM (__xa_data_base \"\" 1000)\n");
+    let (_fp, efp) = xal_xif_refine_fp(4, 4, HashMap::new(), HashMap::new(), vec![], None, None, None, None, None, "", "", "", "", None, HashMap::new(), 1);
+    if (al_truthy(e1) &&
+        al_truthy(e2) &&
+        al_truthy(e3) &&
+        al_truthy(e4) &&
+        al_truthy(e5) &&
+        al_truthy(e6) &&
+        al_truthy(e7) &&
+        al_truthy(e8) &&
+        al_truthy(ex1) &&
+        al_truthy(ex2) &&
+        al_truthy(ex3) &&
+        al_truthy(ei1) &&
+        al_truthy(ei2) &&
+        al_truthy(ei3) &&
+        al_truthy(ei4) &&
+        al_truthy(ei5) &&
+        al_truthy(ei6) &&
+        al_truthy(ei7) &&
+        al_truthy(ei8) &&
+        al_truthy(ei9) &&
+        al_truthy(efp) &&
+        (string_find(efp, "did not converge", 0) >= 0)) {
+        None
+    } else {
+        "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded"
+    }
+}
+
+/// Build the `m0..m<hops-1>` module-alias chain units followed by `mw` (`(struct W (x T<hops-1>))`) and `main-src`.
+pub fn xal_st_r18_alias_chain_loop(i: i64, hops: i64, main_src: String, acc: XalStrList) -> XalStrList {
+    if (i >= hops) {
+        let last_i = (al_wrap((hops - 1))).to_string();
+        let mw = bytes_concat(vec!["(module mw (export W make-w w-x w-p) (import m", last_i, ") (struct W (x T", last_i, ")))"]);
+        reverse(cons(main_src, cons(mw, acc)))
+    } else {
+        let si = i.to_string();
+        let u = if (i == 0) {
+            "(module m0 (export T0) (type T0 f64))"
+        } else {
+            {
+                let sp = (al_wrap((i - 1))).to_string();
+                bytes_concat(vec!["(module m", si, " (export T", si, ") (import m", sp, ") (type T", si, " T", sp, "))"])
+            }
+        };
+        xal_st_r18_alias_chain_loop(al_wrap((i + 1)), hops, main_src, cons(u, acc))
+    }
+}
+
+/// Construct a multi-unit manifest with a `hops`-long cross-unit module alias chain feeding `(struct W (x T<hops-1>))`.
+pub fn xal_st_r18_alias_chain(hops: i64, main_src: String) -> XalStrList {
+    xal_st_r18_alias_chain_loop(0, hops, main_src, None)
+}
+
+/// Round-16/18 cross-unit XAO/XIF1 self-tests on x86-64 AIR and aarch64-linux: cross-unit module imports (diamond, cyclic,
+/// 3/9/12-hop alias chains, ADT match, defmacro), duplicate module rejection, module privacy + opaque types + colliding
+/// private ADT tag-base allocation, and concrete effect-annotated fn params + funcall/apply eta-wrapping.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_st_r16_xao_checks(comp: String, qemu: String) -> Val {
+    let tgts = vec!["x86_64-linux", "aarch64-linux"];
+    let priv_u0 = "(module m0 (export leak leak2) (data Secret S1 S2) (def leak () -> any (S2)) (def leak2 () -> any (S1))) (import m0) (def get-leak () (leak)) (def get-leak2 () (leak2))";
+    let priv_u0_ar = "(module m0 (export leak leak2) (data Secret (S1 (a i64) (b i64)) (S2 (c i64))) (def leak () -> any (S2 99)) (def leak2 () -> any (S1 1 2))) (import m0) (def get-leak () (leak)) (def get-leak2 () (leak2))";
+    let nire_u1 = "(data Nire Red Green)";
+    let cls_u2 = "(def classify (c) (match c (Red 'red) (Green 'green) (_ 'other))) (def main () (list (classify (get-leak)) (classify (get-leak2)) (green-p (get-leak)) (nire-p (get-leak))))";
+    al_or(
+        xal_st_r16_malformed(),
+        || al_or(
+            xal_st_xif_build_on(comp, "r16 diamond cross-unit module import + raw-f64 struct", vec![
+                "(module base (export Real Pt make-pt pt-x pt-y pt-p) (type Real f64) (struct Pt (x Real) (y Real)))",
+                "(module left (export add-x) (import base) (def add-x ((p Pt) (dx Real)) -> Real (f64+ (pt-x p) dx)))",
+                "(module right (export add-y) (import base) (def add-y ((p Pt) (dy Real)) -> Real (f64+ (pt-y p) dy)))",
+                "(import base) (import left) (import right)\n           (def main () (let ((p (make-pt 1.5 2.5)) (fake (vec '__struct_base/pt 1.5 2.5)))\n             (list (pt-p p) (pt-p fake) (add-x p 10.0) (add-y p 20.0) (match p ((Pt a b) (f64+ a b)) (_ -1.0)))))"
+            ], "(t nil 11.5 22.5 4.0)", None, tgts, qemu),
+            || al_or(
+                xal_st_xif_build_on(comp, "r16 cyclic cross-unit module imports", vec![
+                    "(module m0 (export even-p) (import m1) (def even-p ((n i64)) -> bool (if (= n 0) t (odd-p (- n 1)))))",
+                    "(module m1 (export odd-p) (import m0) (def odd-p ((n i64)) -> bool (if (= n 0) nil (even-p (- n 1)))))",
+                    "(import m0) (def main () (list (even-p 10) (even-p 11)))"
+                ], "(t nil)", None, tgts, qemu),
+                || al_or(
+                    xal_st_xif_build_on(comp, "r16 3-hop module alias chain + 1-field raw-f64 struct", vec![
+                        "(module u0 (export Real) (type Real f64))",
+                        "(module m1 (export MyR) (import u0) (type MyR Real))",
+                        "(module m2 (export Wrap make-wrap wrap-x wrap-p) (import m1) (struct Wrap (x MyR)))",
+                        "(import m2) (def main () (let ((w (make-wrap 3.5)) (fake (vec '__struct_m2/wrap 3.5))) (list (wrap-p w) (wrap-p fake) (wrap-x w))))"
+                    ], "(t nil 3.5)", None, tgts, qemu),
+                    || al_or(
+                        xal_st_xif_build_on(comp, "r18 9-hop module alias chain + 1-field raw-f64 struct", xal_st_r18_alias_chain(9, "(import mw) (def main () (let ((w (make-w 3.5)) (fake (vec '__struct_mw/w 3.5))) (list (w-p w) (w-p fake) (w-x w))))"), "(t nil 3.5)", None, tgts, qemu),
+                        || al_or(
+                            xal_st_xif_build_on(comp, "r18 9-hop module alias chain rejects wrong 2-arg ctor call", xal_st_r18_alias_chain(9, "(import mw) (def main () (make-w 3.5 9.25))"), "expects 1", true, tgts, qemu),
+                            || al_or(
+                                xal_st_xif_build_on(comp, "r18 9-hop module alias chain rejects wrong 2-field struct pattern", xal_st_r18_alias_chain(9, "(import mw) (def main () (match (make-w 3.5) ((W a b) (list a b)) (_ nil)))"), "match: wrong arity for struct", true, tgts, qemu),
+                                || al_or(
+                                    xal_st_xif_build_on(comp, "r18 12-hop module alias chain + 1-field raw-f64 struct", xal_st_r18_alias_chain(12, "(import mw) (def main () (let ((w (make-w 3.5)) (fake (vec '__struct_mw/w 3.5))) (list (w-p w) (w-p fake) (w-x w))))"), "(t nil 3.5)", None, tgts, qemu),
+                                    || al_or(
+                                        xal_st_xif_build_on(comp, "r16 cross-unit imported ADT + defmacro", vec![
+                                            "(module m0 (export Color Red Green Blue add2) (data Color Red Green Blue) (defmacro add2 (x) `(+ ,x 2)))",
+                                            "(import m0 :as c) (def main () (list (c/add2 40) (match (c/Red) (c/Red 1) (c/Green 2) (c/Blue 3))))"
+                                        ], "(42 1)", None, tgts, qemu),
+                                        || al_or(
+                                            xal_st_xif_build_on(comp, "r16 duplicate module across units rejected", vec![
+                                                "(module m (export f) (def f () 1))",
+                                                "(module m (export g) (def g () 2))",
+                                                "(def main () (+ (m/f) (m/g)))"
+                                            ], "duplicate module m", true, tgts, qemu),
+                                            || al_or(
+                                                xal_st_xif_build_on(comp, "r16 module private struct ctor/accessor blocked", vec![
+                                                    "(module m0 (export pub-fn) (struct Secret (x i64)) (def pub-fn () (secret-x (make-secret 42))))",
+                                                    "(def main () (m0/secret-x (m0/make-secret 99)))"
+                                                ], "Unbound variable", true, tgts, qemu),
+                                                || al_or(
+                                                    xal_st_xif_build_on(comp, "r16 module private opaque struct pass-through ok", vec![
+                                                        "(module m0 (export mk-op read-op) (struct Secret (x i64)) (def mk-op ((n i64)) -> Secret (make-secret n)) (def read-op ((s Secret)) -> i64 (secret-x s)))",
+                                                        "(import m0) (def main () (read-op (mk-op 42)))"
+                                                    ], "42", None, tgts, qemu),
+                                                    || al_or(
+                                                        xal_st_xif_build_on(comp, "r16 module private opaque struct external match blocked", vec![
+                                                            "(module m0 (export mk-op read-op) (struct Secret (x i64)) (def mk-op ((n i64)) -> Secret (make-secret n)) (def read-op ((s Secret)) -> i64 (secret-x s)))",
+                                                            "(def main () (match (m0/mk-op 42) ((m0/Secret x) x) (_ -1)))"
+                                                        ], "unknown pattern head", true, tgts, qemu),
+                                                        || al_or(
+                                                            xal_st_xif_build_on(comp, "r18 colliding private module ADT vs public ADT (private first, hash 46197)", vec![priv_u0, nire_u1, cls_u2], "(other other nil nil)", None, tgts, qemu),
+                                                            || al_or(
+                                                                xal_st_xif_build_on(comp, "r18 colliding private module ADT vs public ADT (public first, private pinned)", vec![nire_u1, priv_u0, cls_u2], "(other other nil nil)", None, tgts, qemu),
+                                                                || al_or(
+                                                                    xal_st_xif_build_on(comp, "r18 colliding private module ADT vs public ADT (differing variant arities)", vec![priv_u0_ar, nire_u1, cls_u2], "(other other nil nil)", None, tgts, qemu),
+                                                                    || xal_st_xif_build_on(comp, "r16 concrete effect fn param + alias + funcall/apply", vec![
+                                                                        "(type IoFn (fn (i64) i64 !io))",
+                                                                        "(def run-io ((f IoFn) (x i64)) -> i64 !io (funcall f x))\n           (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))",
+                                                                        "(def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1))",
+                                                                        "(def main () -> (list i64) !io (list (run-io bump-io 41) (funcall apply1 bump-io 41) (apply apply1 bump-io (list 41)) (funcall run-io bump-io 41)))"
+                                                                    ], "(42 42 42 42)", None, tgts, qemu)
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_run_self_test_all(comp: String) -> Val {
@@ -15435,7 +15868,7 @@ pub fn xal_run_self_test_all(comp: String) -> Val {
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
     }
     print(concat((if rerr.is_none() { "[PASS] " } else { "[FAIL] " }), "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers", (if rerr.is_none() { "" } else { concat(": ", rerr) })));
-    let ierr = (if al_truthy(rerr) { rerr } else { (if ((!(comp == "")) && sys_stat(comp).is_none()) { concat("Compiler not found: ", comp) } else { (if ((!(comp == "")) || al_truthy(sys_stat("build/alien-compiler"))) { {
+    let ierr = (if al_truthy(rerr) { rerr } else { (if ((!(comp == "")) && xal_stat_quiet(comp).is_none()) { concat("Compiler not found: ", comp) } else { (if ((!(comp == "")) || al_truthy(xal_stat_quiet("build/alien-compiler"))) { {
         let c = (if (comp == "") { "build/alien-compiler" } else { comp });
         let err = xal_st_xif_resolution(c);
         if al_truthy(err) {
@@ -15446,13 +15879,26 @@ pub fn xal_run_self_test_all(comp: String) -> Val {
             let aerr = xal_st_xif_adt_bases(c, qemu);
             if al_truthy(aerr) {
                 aerr
-            } else if (qemu == "") {
-                print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)");
-                print("[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found");
-                None
             } else {
-                print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)");
-                None
+                let _p2 = if (qemu == "") {
+                    {
+                        print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)");
+                        print("[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found")
+                    }
+                } else {
+                    print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
+                };
+                let r16err = xal_st_r16_xao_checks(c, qemu);
+                if al_truthy(r16err) {
+                    r16err
+                } else if (qemu == "") {
+                    print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR run, aarch64-linux built)");
+                    print("[SKIP] XIF/XAO cross-unit imports/privacy/effects (aarch64-linux run): qemu-aarch64 not found");
+                    None
+                } else {
+                    print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR + aarch64-linux)");
+                    None
+                }
             }
         }
     } } else { {

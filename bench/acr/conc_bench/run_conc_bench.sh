@@ -45,15 +45,14 @@ if [ ! -x "$REPO_ROOT/build/alien" ]; then
 fi
 
 WORK_DIR="$(mktemp -d /tmp/conc_bench_XXXXXX)"
-SERVER_PID=""
-cleanup() {
-  if [ -n "${SERVER_PID:-}" ]; then
+stop_http_server() {
+  if [ -n "$SERVER_PID" ]; then
     kill -TERM "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
   fi
-  rm -rf "$WORK_DIR"
 }
-trap cleanup EXIT
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 # Version strings for metadata
 GO_VER="$(go version | awk '{print $3}')"
@@ -110,7 +109,11 @@ run_actor_bench() {
   for r in $(seq 1 "$RUNS"); do
     local out_f="$WORK_DIR/out_${workload}_${lang}_${r}.txt"
     local err_f="$WORK_DIR/err_${workload}_${lang}_${r}.txt"
-    /usr/bin/time -f "__VMHWM_KB__=%M" "$@" > "$out_f" 2> "$err_f"
+    if ! /usr/bin/time -f "__VMHWM_KB__=%M" "$@" > "$out_f" 2> "$err_f"; then
+      echo "FAIL [$lang/$workload run $r]: benchmark process failed" >&2
+      cat "$out_f" "$err_f" >&2
+      exit 1
+    fi
     local res_line
     res_line="$(grep '^RESULT ' "$out_f" | tail -n1 || true)"
     if [ -z "$res_line" ]; then
@@ -134,9 +137,11 @@ run_actor_bench() {
 }
 
 # Run HTTP/1.1 keep-alive benchmark against one server across RUNS iterations, verifying checksum on every run
-run_http_bench() {
-  local lang="$1"
+# Run each set in a subshell so the EXIT trap owns the server PID on error too.
+run_http_bench() (
+  local lang="$1" SERVER_PID=""
   shift
+  trap stop_http_server EXIT
   local samples="$WORK_DIR/samples_http_ka_${lang}.txt"
   : > "$samples"
 
@@ -166,7 +171,11 @@ run_http_bench() {
     fi
 
     local lg_out="$WORK_DIR/lg_${lang}_${r}.txt"
-    GOMAXPROCS=8 "$WORK_DIR/http_loadgen" "$port" "$HTTP_CLIENTS" "$HTTP_REQS" > "$lg_out"
+    if ! GOMAXPROCS=8 "$WORK_DIR/http_loadgen" "$port" "$HTTP_CLIENTS" "$HTTP_REQS" > "$lg_out"; then
+      echo "FAIL [$lang/http_ka run $r]: load generator failed" >&2
+      cat "$lg_out" >&2
+      exit 1
+    fi
 
     # Capture server VmHWM before shutdown if readable
     local rss_kb=0
@@ -174,9 +183,7 @@ run_http_bench() {
       rss_kb="$(awk '/^VmHWM:/ {print $2; exit}' "/proc/$SERVER_PID/status" 2>/dev/null || echo 0)"
     fi
 
-    kill -TERM "$SERVER_PID" 2>/dev/null || true
-    wait "$SERVER_PID" 2>/dev/null || true
-    SERVER_PID=""
+    stop_http_server
 
     local res_line
     res_line="$(grep '^RESULT ' "$lg_out" | tail -n1 || true)"
@@ -196,7 +203,7 @@ run_http_bench() {
   done
 
   pick_median_line "$samples"
-}
+)
 
 declare -A RES
 LANGS=(alien go erl c rust)
@@ -358,14 +365,14 @@ jesc() {
 echo ""
 echo "================================================================================"
 echo "  5-LANGUAGE CONCURRENCY & HTTP/1.1 BENCHMARK SUMMARY (median of $RUNS, W=$WORKERS)"
-echo "  All checksums verified bit-for-bit identical across all runs!"
+echo "  All checksums matched their expected values on every run (fanout uses separate actor counts)."
 echo "================================================================================"
 echo ""
 echo "| Workload | Metric | Alien ACR | Go ($GO_VER) | Erlang ($ERL_VER) | C (pthreads/epoll) | Rust (std) |"
 echo "| --- | --- | ---: | ---: | ---: | ---: | ---: |"
 
 # Row 1: pingpong
-printf "| \`pingpong\` (%d rounds / 200k hops) | ns/hop (wall ms) |" "$PP_ROUNDS"
+printf "| \`pingpong\` (%d rounds / %d hops) | ns/hop (wall ms) |" "$PP_ROUNDS" "$((PP_ROUNDS * 2))"
 for l in "${LANGS[@]}"; do
   line="${RES[pingpong:$l]}"
   printf " %s (%s ms) |" "$(get_kv "$line" ns_per_hop)" "$(get_kv "$line" elapsed_ms)"
@@ -373,7 +380,7 @@ done
 echo ""
 
 # Row 2: ring
-printf "| \`ring\` (N=%d, M=%d / 100k hops) | ns/hop (wall ms) |" "$RING_N" "$RING_M"
+printf "| \`ring\` (N=%d, M=%d / %d hops) | ns/hop (wall ms) |" "$RING_N" "$RING_M" "$EXP_RING_CHK"
 for l in "${LANGS[@]}"; do
   line="${RES[ring:$l]}"
   printf " %s (%s ms) |" "$(get_kv "$line" ns_per_hop)" "$(get_kv "$line" elapsed_ms)"

@@ -1680,7 +1680,7 @@
          (values (xav-vk-set vk d (xav-vk-get vk s)) rslots (xav-nfx-put nfx d (xav-nfx-p nfx s)))))
       (2
         ;; mov-rm: if from tracked stack slot (via rbp, rsp, or a tracked copy), load rawness/nfx from rslots;
-        ;; misaligned frame loads, frame header words, and uninit counted GC slots are raw (2)!
+        ;; misaligned frame loads, frame header words, uninit counted GC slots, and all unframed stack loads are raw (2)!
         (let* ((dst (nth 1 ins))
                (base (nth 2 ins))
                (off (nth 3 ins))
@@ -1694,10 +1694,9 @@
                        rslots
                        (xav-nfx-put nfx dst (and (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx))))))
             ((numberp be)
-             ;; outside a frame, [rsp+off] (or via a copy) unaligned or overlapping [entry_rsp+0] is raw (R2-03)
-             (let ((ea (fx+ be off)))
-               (values (xav-vk-set vk dst (if (or (not (fx= (fxand ea 7) 0)) (fx> ea -8)) 2 3))
-                       rslots (xav-nfx-clr nfx dst))))
+             ;; Outside a frame, every rsp/rbp/fp-copy load is raw (2): unframed stack slots are not tracked in rslots
+             ;; and may hold saved rbp, the return address, or unframed raw pushes/writes.
+             (values (xav-vk-set vk dst 2) rslots (xav-nfx-clr nfx dst)))
             (t
              (values (xav-vk-set vk dst 3) rslots (xav-nfx-clr nfx dst))))))
       (3
@@ -1876,10 +1875,15 @@
          (values (xav-vk-set vk d (if (not (null be)) 2 3)) rslots (xav-nfx-clr nfx d))))
       (19
        (let ((d (nth 1 ins)))
-         (values (xav-vk-set vk d 3) rslots (xav-nfx-clr nfx d))))
+         (values (xav-vk-set vk d (if (or (fx= d 5) (not framed)) 2 3)) rslots (xav-nfx-clr nfx d))))
       (70
        (let ((dst (nth 1 ins)) (off (nth 2 ins)))
-         (values (xav-vk-set vk dst (if (and (fx>= off 232) (fx<= off 256)) 1 3)) rslots (xav-nfx-clr nfx dst))))
+         (values (xav-vk-set vk dst
+                   (cond
+                     ((not (xav-tc-value-off-p off)) 2)
+                     ((and (fx>= off 232) (fx<= off 256)) 1)
+                     (t 3)))
+                 rslots (xav-nfx-clr nfx dst))))
       (76
        (let ((d (nth 2 ins)) (s (nth 3 ins)))
          (values (xav-vk-set vk d (xav-vk-join1 (xav-vk-get vk d) (xav-vk-get vk s)))
@@ -1893,9 +1897,11 @@
                    2 3)))
          (values (xav-vk-set (xav-vk-set vk 0 k) 2 k) rslots (xav-nfx-clr (xav-nfx-clr nfx 0) 2))))
       (104
-       (values (xav-vk-set (xav-vk-set vk 0 3) 2 3) rslots (xav-nfx-clr (xav-nfx-clr nfx 0) 2)))
+       ;; xgetbv produces raw 64-bit XCR0 feature register halves in rax/rdx -> ALWAYS raw (2)!
+       (values (xav-vk-set (xav-vk-set vk 0 2) 2 2) rslots (xav-nfx-clr (xav-nfx-clr nfx 0) 2)))
       (103
-       (values (xav-vk-set (xav-vk-set (xav-vk-set (xav-vk-set vk 0 3) 1 3) 2 3) 3 3)
+       ;; cpuid produces raw CPU feature bitmasks in rax/rcx/rdx/rbx -> ALWAYS raw (2)!
+       (values (xav-vk-set (xav-vk-set (xav-vk-set (xav-vk-set vk 0 2) 1 2) 2 2) 3 2)
                rslots (fxand nfx 65520)))
       (else
        (values vk rslots nfx)))))
@@ -4278,14 +4284,14 @@
 
 ;; True when an AIR MIR load leaves a word that is never an Alien value in its destination, which must then be raw (2)
 ;; rather than "any" (3), so it can neither enter a GC root nor serve as a header-untag base (R2-03): a frame header or
-;; caller-frame word (the [rbp-8] slot count, saved rbp, return address, anything above, an unaligned frame word, an
-;; rbp-relative load outside a frame or an rsp-relative one unaligned or overlapping [entry_rsp+0]), a frame slot still
-;; marked 'uninit since `sub rsp` reserved it (`rc-frame` nil: outside running-count frames, where 'uninit only ever
-;; means never written; a running-count frame also marks slots left unscanned across a GC call 'uninit, and the
-;; compiler legitimately keeps fixnums there), a loaded heap-object header word (`aux1`: provenance after the load), or
-;; a thread-context word outside xav-tc-value-off-p, the TC base gs:[0] and unaligned offsets included. Covers mov-rm
-;; (2), mov-rgs (70), SIB loads (44) and lock xadd / xchg / cmpxchg (72..74) on the frame. A load through any other raw
-;; base stays "any": the backend addresses heap fields through raw `lea r, [obj + off - tag]` pointers.
+;; caller-frame word (the [rbp-8] slot count, saved rbp, return address, anything above, an unaligned frame word, or any
+;; unframed rbp/rsp/fp-copy stack load), a frame slot still marked 'uninit since `sub rsp` reserved it (`rc-frame` nil:
+;; outside running-count frames, where 'uninit only ever means never written; a running-count frame also marks slots
+;; left unscanned across a GC call 'uninit, and the compiler legitimately keeps fixnums there), a loaded heap-object
+;; header word (`aux1`: provenance after the load), or a thread-context word outside xav-tc-value-off-p, the TC base
+;; gs:[0] and unaligned offsets included. Covers mov-rm (2), mov-rgs (70), SIB loads (44) and lock xadd / xchg / cmpxchg
+;; (72..74) on the frame. A load through any other raw base stays "any": the backend addresses heap fields through raw
+;; `lea r, [obj + off - tag]` pointers.
 (def xav-amir-raw-load-p ((ins list) (rsp i64) (framed bool) (rc-frame bool) (rslots xai-rslots-map) (aux1 i64) (fpm xai-fp-map)) -> bool
   (let ((op (car ins)))
     (cond
@@ -4299,9 +4305,7 @@
            ((and framed (numberp be))
             (let ((roff (fx+ (fx+ be off) 8)))
               (or (not (fx= (fxand roff 7) 0)) (fx> roff -16) (and (not rc-frame) (eq (get rslots roff) 'uninit)))))
-           ((numberp be)
-            (let ((ea (fx+ be off)))
-              (or (not (fx= (fxand ea 7) 0)) (fx> ea -8))))
+           ((numberp be) t)
            (t (xav-amir-hdr-has-p aux1 (nth 1 ins))))))
       ((fx= op 44) (not (null (xav-fp-base-ea (nth 2 ins) rsp framed fpm))))
       ((or (fx= op 72) (fx= op 73) (fx= op 74))
@@ -4426,7 +4430,8 @@
             (values (xav-vk-set vk dst 1) rslots (xav-nfx-clr nfx dst)))
            (t
             (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))))
-      ;; mov-rm (2 dst base off): track AIR GC-slot range [-8*(nslots+1)..-16] + nfx (direct or via tracked copy)
+      ;; mov-rm (2 dst base off): track AIR GC-slot range [-8*(nslots+1)..-16] + nfx (direct or via tracked copy);
+      ;; misaligned frame loads, frame header words, and all unframed stack loads are raw (2), never "any"
       ((2)
        (let* ((dst (nth 1 ins)) (base (nth 2 ins)) (off (nth 3 ins))
               (be (xav-fp-base-ea base rsp framed fpm)))
@@ -4439,9 +4444,7 @@
                       rslots
                       (xav-nfx-put nfx dst (and (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx))))))
            ((numberp be)
-            (let ((ea (fx+ be off)))
-              (values (xav-vk-set vk dst (if (or (not (fx= (fxand ea 7) 0)) (fx> ea -8)) 2 3))
-                      rslots (xav-nfx-clr nfx dst))))
+            (values (xav-vk-set vk dst 2) rslots (xav-nfx-clr nfx dst)))
            (t
             (values (xav-vk-set vk dst 3) rslots (xav-nfx-clr nfx dst))))))
       ;; mov-mr (3 base off src): track AIR GC-slot range [-8*(nslots+1)..-16] + nfx
@@ -4541,17 +4544,27 @@
              (xav-amir-count-store ins st fn-name idx))
             ;; Running-count frames: a read of a GC slot that was never written or was left unscanned across a GC call
             ;; means a live slot was not counted at that safepoint (or uninitialized memory would be read); the
-            ;; read-modify-write xadd/xchg/cmpxchg (72/73/74) read the slot too.
+            ;; read-modify-write xadd/xchg/cmpxchg (72/73/74) and pop (19) read the slot too.
             ((and (xav-flag-p flags 1024) framed (or (fx= mkind 1) (fx= mkind 2) (fx= op 72) (fx= op 73) (fx= op 74))
-                  (or (fx= base 5) (fx= base 4))
-                  (fx> meta-ngc 0) (xav-amir-uninit-gc-read-p rslots rbp-off width meta-ngc))
+                  (let ((be (xav-fp-base-ea base rsp framed fpm)))
+                    (and (numberp be)
+                         (fx> meta-ngc 0)
+                         (xav-amir-uninit-gc-read-p rslots (fx+ (fx+ be disp) 8) width meta-ngc))))
+             (values nil st (cat fn-name "@" (str idx) ": read of a GC slot never written or left unscanned across a GC call")))
+            ((and (xav-flag-p flags 1024) framed (fx= op 19)
+                  (fx> meta-ngc 0) (xav-amir-uninit-gc-read-p rslots (fx+ rsp 8) 8 meta-ngc))
              (values nil st (cat fn-name "@" (str idx) ": read of a GC slot never written or left unscanned across a GC call")))
             ;; Running-count frames: an escaping GC-slot address (a staged-argument array for the next call) must lie
-            ;; inside the counted window, or the callee reads slots the GC does not scan.
-            ((and (xav-flag-p flags 1024) framed (fx= op 14) (fx= (nth 2 ins) 5) (fx> meta-ngc 0)
-                  (fx<= (nth 3 ins) -16) (fx>= (nth 3 ins) (fx* -8 (fx+ meta-ngc 1))) (fx< (nth 3 ins) gc-lo))
-             (values nil st (cat fn-name "@" (str idx) ": address of GC slot [rbp" (str (nth 3 ins))
-                                 "] escapes outside the counted window (nslots=" (str nslots) ")")))
+            ;; inside the counted window (whether addressed via rbp, rsp, or a tracked copy), or the callee reads unscanned slots.
+            ((and (xav-flag-p flags 1024) framed (fx= op 14) (fx> meta-ngc 0)
+                  (let ((be (xav-fp-base-ea (nth 2 ins) rsp framed fpm)))
+                    (and (numberp be)
+                         (let ((loff (fx+ (fx+ be (nth 3 ins)) 8)))
+                           (and (fx<= loff -16) (fx>= loff (fx* -8 (fx+ meta-ngc 1))) (fx< loff gc-lo))))))
+             (let* ((be (xav-fp-base-ea (nth 2 ins) rsp framed fpm))
+                    (loff (fx+ (fx+ be (nth 3 ins)) 8)))
+               (values nil st (cat fn-name "@" (str idx) ": address of GC slot [rbp" (str loff)
+                                   "] escapes outside the counted window (nslots=" (str nslots) ")"))))
             ((and is-sib-wr (or (fx= base 5) (fx= base 4)))
              (values nil st (cat fn-name "@" (str idx) ": forbidden SIB store via " (xav-reg-name base))))
             ((and is-bd (not framed) (fx= base 4) (fx< disp 0))
@@ -4751,15 +4764,23 @@
                                   (nfl (if (fx= r 5) (xav-flag-clr f4 2623) (xav-flag-clr f4 512)))
                                   (nsoffs (if (fx= r 5) (map) soffs1))
                                   (nrslots (if (and framed (has rslots poff)) (del rslots poff) rslots))
-                                  (pop-vk (cond ((eq rtag 'nfx) 1)
-                                                ((eq rtag 'uninit) 3)
-                                                ((not (null rtag)) 2)
-                                                (t 3)))
-                                  (nnfx (xav-nfx-put nfx r (eq rtag 'nfx))))
-                             ;; R2-03: popping a never-written frame slot ('uninit outside running-count frames, see
-                             ;; xav-amir-raw-load-p) yields a raw word, never an Alien value.
+                                  ;; R2-03: popping caller rbp, popping outside a frame (untracked in rslots), or
+                                  ;; popping a never-written/counted-uninit frame slot yields a raw word (2).
+                                  (pop-vk (cond
+                                            ((or (fx= r 5) (not framed)) 2)
+                                            ((fx> poff -16) 2)
+                                            ((eq rtag 'nfx) 1)
+                                            ((eq rtag 'uninit)
+                                             (if (or (not (xav-flag-p f4 1024))
+                                                     (xav-amir-is-gc-slot-p framed has-pushi nhi poff))
+                                               2
+                                               3))
+                                            ((not (null rtag)) 2)
+                                            (t 3)))
+                                  (nnfx (xav-nfx-put nfx r
+                                          (and framed (not (fx= r 5)) (fx<= poff -16) (eq rtag 'nfx)))))
                              (values t (xav-amir-mk-st nrsp nslots nfl am1 b1
-                                         (xav-vk-set vk r (if (and (eq rtag 'uninit) (not (xav-flag-p f4 1024))) 2 pop-vk))
+                                         (xav-vk-set vk r pop-vk)
                                          nrslots nsoffs aux1 nnfx fpm1) nil))))))
                      ;; mov rbp, rsp (1 5 4)
                      ((and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
@@ -5260,16 +5281,35 @@
                          (values nil err-p)
                          (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls has-jtbl-meta jtbl-map seen2 (fx- steps 1)))))))))))))))
 
-;; Check entry stack guard (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
-(def xav-amir-has-guard-p ((insts list)) -> bool
+;; Check entry stack guard covering `min-frame` bytes: fast 3-instruction `gs:[504]` guard for frames <= 4096 B,
+;; or the 7-instruction frame-sized guard (or 4-instruction huge-frame trap) with verified size and skip target.
+(def xav-amir-has-guard-p ((insts list) min-frame) -> bool
   (cond
     ((null insts) nil)
     ((and (pairp (cdr insts)) (pairp (cdr (cdr insts)))
           (equal (car insts) (list 70 11 504))
-          (equal (nth 1 insts) (list 22 4 11))
-          (equal (nth 2 insts) (list 5 "be" "rt_sb_stack_err")))
+          (or (and (<= min-frame 4096)
+                   (equal (nth 1 insts) (list 22 4 11))
+                   (equal (nth 2 insts) (list 5 "be" "rt_sb_stack_err")))
+              (and (equal (nth 1 insts) (list 28 11 11))
+                   (pairp (nth 2 insts)) (equal (car (nth 2 insts)) 5) (equal (nth 1 (nth 2 insts)) "e")
+                   (pairp (cdr (cdr (cdr insts))))
+                   (let ((lok (nth 2 (nth 2 insts)))
+                         (r3 (cdr (cdr (cdr insts)))))
+                     (or (and (equal (car r3) (list 7 "rt_sb_stack_err"))
+                              (pairp (cdr r3))
+                              (equal (nth 1 r3) (list 0 lok)))
+                         (and (pairp (cdr r3)) (pairp (cdr (cdr r3)))
+                              (pairp (cdr (cdr (cdr r3)))) (pairp (cdr (cdr (cdr (cdr r3)))))
+                              (pairp (car r3)) (equal (car (car r3)) 11) (equal (nth 1 (car r3)) 11)
+                              (let ((imm (nth 2 (car r3))))
+                                (and (numberp imm) (not (f64p imm)) (> imm 4096) (>= imm min-frame)))
+                              (equal (nth 1 r3) (list 5 "b" "rt_sb_stack_err"))
+                              (equal (nth 2 r3) (list 22 4 11))
+                              (equal (nth 3 r3) (list 5 "be" "rt_sb_stack_err"))
+                              (equal (nth 4 r3) (list 0 lok))))))))
      t)
-    (t (xav-amir-has-guard-p (cdr insts)))))
+    (t (xav-amir-has-guard-p (cdr insts) min-frame))))
 
 ;; Verify one AIR-lowered x86-64 MIR function entry: (fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls list) (code-lbls xai-str-set))
@@ -5278,13 +5318,17 @@
       (values nil "malformed AIR MIR function entry" 0)
       (let* ((fn-name (str (nth 0 fent)))
              (meta-ngc (nth 1 fent))
+             (tot-bytes (nth 2 fent))
              (noguard-p (nth 3 fent))
              (insts (nth 4 fent))
-             (has-jtbl-meta (fx= flen 6)))
+             (has-jtbl-meta (fx= flen 6))
+             (req-frame (if (and (numberp tot-bytes) (not (f64p tot-bytes)) (> tot-bytes 0))
+                          (+ tot-bytes 16)
+                          0)))
         (cond
           ((or (null insts) (fx< (xav-list-len insts) 1) (not (pairp (car insts))) (not (equal (car (car insts)) 0)))
            (values nil (cat fn-name ": AIR MIR function must start with (0 fn-lbl)") 0))
-          ((and (null noguard-p) (not (xav-amir-has-guard-p insts)))
+          ((and (null noguard-p) (not (xav-amir-has-guard-p insts req-frame)))
            (values nil (cat fn-name ": missing entry stack guard (gs:[504])") 0))
           (t
            (let* ((local-lbls (xav-collect-labels-loop insts (map)))
@@ -6423,6 +6467,78 @@
       (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 20 7) (list 12 4 64)
       (list 4 1 8) (list 73 5 -32 1) (list 4 0 7) (list 3 5 -32 0) (list 3 5 -24 1)
       (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 126. Unframed load of saved rbp [rsp+0] after push rbp (before mov rbp, rsp) must be raw (2)
+    (xav-amir-neg "air-mir-neg-unframed-saved-rbp-launder" "xfn_aneg126" 2 t
+      (list 0 "xfn_aneg126")
+      (list 18 5) (list 2 10 4 0) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -24 10)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 127. Unframed local stack write+load via rsp before prologue must not launder raw bits
+    (xav-amir-neg "air-mir-neg-unframed-stack-launder" "xfn_aneg127" 2 t
+      (list 0 "xfn_aneg127")
+      (list 12 4 16) (list 4 1 12345) (list 3 4 0 1) (list 2 10 4 0) (list 11 4 16)
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -24 10)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 128. Unframed push raw + pop must not launder raw bits into "any"
+    (xav-amir-neg "air-mir-neg-unframed-push-pop-raw" "xfn_aneg128" 2 t
+      (list 0 "xfn_aneg128")
+      (list 4 1 12345) (list 18 1) (list 19 2)
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -24 2)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 129. Running-count frame: pop from a never-written GC slot must fail the uninit GC read guard
+    (xav-amir-neg "air-mir-neg-gcd-pop-uninit" "xfn_aneg129" 4 t
+      (list 0 "xfn_aneg129")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 8)
+      (list 19 2)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 130. Running-count frame: escaping GC-slot address via rsp outside the counted window must be rejected
+    (xav-amir-neg "air-mir-neg-gcd-lea-rsp-outside-window" "xfn_aneg130" 4 t
+      (list 0 "xfn_aneg130")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 4 0 7) (list 3 5 -40 0) (list 14 7 4 8)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 131. xgetbv (op 104) writes raw XCR0 register halves to rax/rdx, never "any"
+    (xav-amir-neg "air-mir-neg-xgetbv-launder" "xfn_aneg131" 2 t
+      (list 0 "xfn_aneg131")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 104) (list 3 5 -24 0)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 132. cpuid (op 103) writes raw feature bitmasks to rax/rcx/rdx/rbx, never "any"
+    (xav-amir-neg "air-mir-neg-cpuid-launder" "xfn_aneg132" 2 t
+      (list 0 "xfn_aneg132")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 0 0) (list 103) (list 3 5 -24 2)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 133. rdtsc (op 68) writes raw timestamp counter halves to rax/rdx, never "any"
+    (xav-amir-neg "air-mir-neg-rdtsc-launder" "xfn_aneg133" 2 t
+      (list 0 "xfn_aneg133")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 68) (list 3 5 -24 0)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 134. pop rbp (op 19, reg 5) restores caller's raw rbp, never "any"
+    (xav-amir-neg "air-mir-neg-pop-rbp-launder" "xfn_aneg134" 2 t
+      (list 0 "xfn_aneg134")
+      (list 18 5) (list 1 5 4) (list 1 4 5) (list 19 5) (list 1 10 5)
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -24 10)
+      (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 135. Every unframed rsp load (including [rsp+8] above the return address) must be raw (2)
+    (xav-amir-neg "air-mir-neg-unframed-caller-arg-launder" "xfn_aneg135" 2 t
+      (list 0 "xfn_aneg135")
+      (list 2 10 4 8)
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -24 10)
+      (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
 
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
@@ -6555,7 +6671,17 @@
     (cons "air-mir-neg-gcd-xchg-read-partial-uninit" "xfn_aneg119@11: read of a GC slot never written or left unscanned")
     (cons "air-mir-neg-count-word-launder" "xfn_aneg120@9: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-uninit-gc-load-launder" "xfn_aneg121@11: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-uninit-gc-xchg-launder" "xfn_aneg122@12: R1 violation: raw/uninit value live in GC-root slot")))
+    (cons "air-mir-neg-uninit-gc-xchg-launder" "xfn_aneg122@12: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-unframed-saved-rbp-launder" "xfn_aneg126@9: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-unframed-stack-launder" "xfn_aneg127@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-unframed-push-pop-raw" "xfn_aneg128@11: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-gcd-pop-uninit" "xfn_aneg129@8: read of a GC slot never written or left unscanned")
+    (cons "air-mir-neg-gcd-lea-rsp-outside-window" "xfn_aneg130@10: address of GC slot [rbp-40] escapes outside the counted window")
+    (cons "air-mir-neg-xgetbv-launder" "xfn_aneg131@9: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-cpuid-launder" "xfn_aneg132@10: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-rdtsc-launder" "xfn_aneg133@9: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-pop-rbp-launder" "xfn_aneg134@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-unframed-caller-arg-launder" "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot")))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
 (def xav-alist-str-get ((xs xai-str-pair-list) (k str))

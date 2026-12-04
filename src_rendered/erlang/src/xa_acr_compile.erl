@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 26 fns, 0 structs | 7 effectful]
 -module(alien_mod).
--export([xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_selftest_frame_guard/0, xa_acr_selftest_all/0]).
+-export([xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_all/0]).
 
 %% Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
 % local
@@ -447,7 +447,6 @@ xa_acr_c_show_selftest(Res) ->
     ).
 
 %% True when the quad right after (label lbl) in normalized .data xs holds exactly v.
-% local
 xa_acr_c_quad_after_p(Xs, Lbl, V) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
         true -> nil;
