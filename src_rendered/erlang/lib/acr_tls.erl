@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 327 fns, 7 structs | 54 effectful]
+% [Alien pure view (erlang) | 327 fns, 8 structs | 54 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
--export_type([field/0, tlsrecord/0, tlsposths/0]).
+-export_type([field/0, tlsrecord/0, tlsposths/0, tlshttpsreapermsg/0]).
 
 %% Represent an unsigned 64-bit word as two independent fixnum lanes.
 -record(word64, {hi, lo}).
@@ -38,6 +38,12 @@
 
 %% Post-handshake reassembly result: complete messages, held fragments, bytes held, full length or -1.
 -type tlsposths() :: {list(string()), list(string()), integer(), integer()}.
+
+%% Empty mailbox marker for an HTTPS worker actor monitored by https-reaper.
+%% -type httpsworkermsg() :: {httpsworkerunused}.
+
+%% Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid).
+-type tlshttpsreapermsg() :: atom() | list(atom() | integer() | pid()).
 
 % module acr_tls
 
@@ -5711,7 +5717,10 @@ https_max_header() ->
 % -spec https_conn_actor(integer(), string(), string(), fun((#{atom() => string()}) -> #{atom() => R}), pid()) -> boolean().
 https_conn_actor(Fd, CertDer, PrivSeed, Handler, Reaper) ->
     acr_https_handle_conn(Fd, CertDer, PrivSeed, Handler),
-    (Reaper ! [closed, self()]),
+    begin
+        Me = self(),
+        (Reaper ! [closed | [Me]])
+    end,
     true.
 
 %% Spawn and monitor one worker per accepted socket, closing the socket of any worker that crashes or is
@@ -5756,7 +5765,7 @@ https_reaper(CertDer, PrivSeed, Handler, Active, Stopping) ->
 acr_https_accept_loop(Lfd, Reaper) ->
     Fd = acr_tcp_accept(Lfd, -1),
     case (not (Fd =:= nil orelse Fd =:= [])) of
-        true -> (Reaper ! [accept, Fd]),
+        true -> (Reaper ! [accept | [Fd]]),
         acr_https_accept_loop(Lfd, Reaper);
         false -> case al_null(acr_tcp_read(Lfd, 0, 0)) of
             true -> (Reaper ! stop),
