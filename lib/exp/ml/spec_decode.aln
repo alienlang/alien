@@ -1,0 +1,497 @@
+;;; lib/exp/ml/spec_decode.aln -- Lossless speculative decoding via decoupled ModelStepper callbacks
+;;; Usage:
+;;;   (import exp.ml.spec_decode :as spec)
+;;;   Compile with: build/alien --lib-dir lib --caps none --file app.aln ...
+
+(module exp.ml.spec_decode
+  (import exp.ml.num :as num)
+  (import exp.ml.sampling :as samp)
+  (export ModelStepper make-modelstepper modelstepper-p
+          modelstepper-vocab-size modelstepper-state
+          modelstepper-step-fn modelstepper-trunc-fn
+          SpecDecodeResult make-specdecoderesult specdecoderesult-p
+          specdecoderesult-tokens specdecoderesult-accepted-count
+          specdecoderesult-drafted-count specdecoderesult-rounds
+          specdecoderesult-finish-reason specdecoderesult-draft-state
+          specdecoderesult-target-state
+          spec-sample-residual spec-decode-generate)
+
+  ;; Decoupled callback handle wrapping a draft or target model's KV state, forward step, and KV truncation.
+  (struct ModelStepper
+    (vocab-size i64)
+    (state any)
+    (step-fn any)
+    (trunc-fn any))
+
+  ;; Result bundle returned by spec-decode-generate with emitted tokens, acceptance counters, and final model states.
+  (struct SpecDecodeResult
+    (tokens (list i64))
+    (accepted-count i64)
+    (drafted-count i64)
+    (rounds i64)
+    (finish-reason sym)
+    (draft-state any)
+    (target-state any))
+
+  ;; ---------------------------------------------------------------------------
+  ;; List, range, stop-condition, and residual sampling helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build integer sequence [start, start + 1, ..., start + count - 1].
+  (def- iota-range-loop ((start i64) (count i64) (acc (list i64))) -> (list i64)
+    (if (fx<= count 0)
+      acc
+      (iota-range-loop start (fx- count 1) (cons (fx+ start (fx- count 1)) acc))))
+
+  ;; Split a non-empty prompt into (prefix-without-last . last-token).
+  (def- split-prompt-last ((xs (list i64)) (acc (list i64))) -> (pair (list i64) i64)
+    (if (null (cdr xs))
+      (cons (reverse acc) (car xs))
+      (split-prompt-last (cdr xs) (cons (car xs) acc))))
+
+  ;; Return t iff integer target appears in integer list xs.
+  (def- int-member-p ((target i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= (car xs) target) t)
+      (t (int-member-p target (cdr xs)))))
+
+  ;; Increment the occurrence count for token tok in seen_counts.
+  (def- seen-inc ((seen (map i64 i64)) (tok i64)) -> (map i64 i64)
+    (put seen tok (fx+ (map-get-or seen tok 0) 1)))
+
+  ;; Return the idx-th element of an f64 list (0-based), assuming 0 <= idx < len(xs).
+  (def- f64-list-nth ((xs (list f64)) (idx i64)) -> f64
+    (if (fx<= idx 0)
+      (car xs)
+      (f64-list-nth (cdr xs) (fx- idx 1))))
+
+  ;; Return t iff haystack contains needle starting at some byte offset >= start.
+  (def- str-contains-at ((hay str) (needle str) (i i64) (limit i64)) -> bool
+    (cond
+      ((fx> i limit) nil)
+      ((string-eq-at hay i needle) t)
+      (t (str-contains-at hay needle (fx+ i 1) limit))))
+
+  ;; Return t iff any non-empty stop string in stops occurs within generated text gen-text.
+  (def- stop-strings-hit-p ((gen-text str) (stops (list str))) -> bool
+    (if (null stops)
+      nil
+      (let* ((st (car stops))
+             (nlen (len st))
+             (hlen (len gen-text)))
+        (if (and (fx> nlen 0)
+                 (fx<= nlen hlen)
+                 (str-contains-at gen-text st 0 (fx- hlen nlen)))
+          t
+          (stop-strings-hit-p gen-text (cdr stops))))))
+
+  ;; Append tok's decoded string to gen-text when stop-strings are active and grammar holds a vocabulary.
+  (def- append-token-text ((gen-text str) (tok i64) (gram (? samp/GrammarState))
+                           (stops (list str))) -> str
+    (if (or (null stops) (null gram))
+      gen-text
+      (let ((vocab (samp/grammarstate-vocab gram)))
+        (if (and (fx>= tok 0) (fx< tok (len vocab)))
+          (cat gen-text (at vocab tok))
+          gen-text))))
+
+  ;; Compute unnormalized residual max(0.0, p[v] - q[v]) and total mass Z = sum(res).
+  (def- residual-diff-loop ((ps (list f64)) (qs (list f64))
+                            (z f64) (acc (list f64))) -> (pair f64 (list f64))
+    (if (or (null ps) (null qs))
+      (cons z (reverse acc))
+      (let* ((d (f64- (car ps) (car qs)))
+             (r (if (f64> d 0.0) d 0.0)))
+        (residual-diff-loop (cdr ps) (cdr qs) (f64+ z r) (cons r acc)))))
+
+  ;; Normalize every entry of xs by positive finite scalar z.
+  (def- div-list-loop ((xs (list f64)) (z f64) (acc (list f64))) -> (list f64)
+    (if (null xs)
+      (reverse acc)
+      (div-list-loop (cdr xs) z (cons (f64/ (car xs) z) acc))))
+
+  ;; Sample from norm(max(0, p - q)) when Z > 1e-12 and finite, else fall back cleanly to sampling from p.
+  (def spec-sample-residual ((p (list f64)) (q (list f64)) (u f64)) -> (pair sym any)
+    (cond
+      ((or (null p) (null q) (not (fx= (len p) (len q))))
+       (cons 'err "spec-decode: residual distribution length mismatch"))
+      (t
+       (let* ((rz (residual-diff-loop p q 0.0 nil))
+              (z (car rz))
+              (res (cdr rz)))
+         (if (and (num/f64-finite-p z) (f64> z 1e-12))
+           (samp/sample-from-probs (div-list-loop res z nil) u)
+           (samp/sample-from-probs p u))))))
+
+  ;; Verify every logit row in rows has exact length vocab-size.
+  (def- check-logit-rows-len ((rows (list (list f64))) (vsize i64)) -> bool
+    (cond
+      ((null rows) t)
+      ((not (fx= (len (car rows)) vsize)) nil)
+      (t (check-logit-rows-len (cdr rows) vsize))))
+
+  ;; Invoke a ModelStepper step callback and validate its ('ok . (next-state . logits-list)) shape.
+  (def- call-stepper-step ((m ModelStepper) (st any)
+                           (toks (list i64)) (pos-ids (list i64))) -> (pair sym any)
+    (let ((res (funcall (modelstepper-step-fn m) st toks pos-ids)))
+      (cond
+        ((not (pairp res)) (cons 'err "spec-decode: step-fn returned non-pair"))
+        ((not (eq (car res) 'ok)) res)
+        ((not (pairp (cdr res))) (cons 'err "spec-decode: step-fn payload must be (state . logits)"))
+        (t
+         (let ((logits-list (cdr (cdr res))))
+           (cond
+             ((not (fx= (len logits-list) (len toks)))
+              (cons 'err "spec-decode: step-fn logits count mismatch"))
+             ((not (check-logit-rows-len logits-list (modelstepper-vocab-size m)))
+              (cons 'err "spec-decode: step-fn logit row vocab_size mismatch"))
+             (t res)))))))
+
+  ;; Invoke a ModelStepper truncation callback to roll back KV length to new-kv-len.
+  (def- call-stepper-trunc ((m ModelStepper) (st any) (new-kv-len i64)) -> (pair sym any)
+    (let ((res (funcall (modelstepper-trunc-fn m) st new-kv-len)))
+      (cond
+        ((not (pairp res)) (cons 'err "spec-decode: trunc-fn returned non-pair"))
+        ((not (eq (car res) 'ok)) res)
+        (t res))))
+
+  ;; Obtain optional grammar mask and updated grammar state for remaining-tokens budget.
+  (def- next-grammar-mask ((gram (? samp/GrammarState)) (rem i64))
+    -> (pair (? samp/GrammarState) (? (list bool)))
+    (if (null gram)
+      (cons nil nil)
+      (let ((gm (samp/grammar-valid-mask gram rem)))
+        (cons (car gm) (cdr gm)))))
+
+  ;; Advance an optional grammar state by tok-id, passing through nil when unconstrained.
+  (def- advance-grammar-opt ((gram (? samp/GrammarState)) (tok-id i64)) -> (pair sym any)
+    (if (null gram)
+      (cons 'ok nil)
+      (samp/grammar-advance gram tok-id)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Step 1: Draft proposal loop (advancing tentative state with Philox tag = 1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Propose up to d-max draft tokens, returning ('ok . (tuple draft-st draft-toks draft-probs)).
+  (def- draft-propose-loop ((draft ModelStepper) (d-st any) (cfg samp/SamplingConfig)
+                            (round i64) (kv-n i64) (j i64) (d-max i64)
+                            (emitted-count i64) (max-new i64)
+                            (x-prev i64) (t-seen (map i64 i64))
+                            (t-gram (? samp/GrammarState)) (t-text str)
+                            (toks-rev (list i64)) (probs-rev (list (list f64))))
+    -> (pair sym any)
+    (if (fx>= j d-max)
+      (cons 'ok (vec d-st (reverse toks-rev) (reverse probs-rev)))
+      (let ((sr (call-stepper-step draft d-st (list x-prev) (list (fx+ kv-n j)))))
+        (if (not (eq (car sr) 'ok))
+          sr
+          (let* ((d-st1 (car (cdr sr)))
+                 (logits (car (cdr (cdr sr))))
+                 (rem (fx- max-new (fx+ emitted-count j)))
+                 (gm (next-grammar-mask t-gram rem))
+                 (t-gram1 (car gm))
+                 (mask (cdr gm))
+                 (pr (samp/sample-probs logits cfg t-seen mask)))
+            (if (not (eq (car pr) 'ok))
+              pr
+              (let* ((q (cdr pr))
+                     (tr (if (f64= (samp/samplingconfig-temperature cfg) 0.0)
+                           (cons 'ok (samp/probs-argmax q))
+                           (samp/sample-from-probs
+                             q
+                             (samp/philox-uniform-4 (samp/samplingconfig-seed cfg) round 1 j)))))
+                (if (not (eq (car tr) 'ok))
+                  tr
+                  (let* ((x-next (cdr tr))
+                         (gr (advance-grammar-opt t-gram1 x-next)))
+                    (if (not (eq (car gr) 'ok))
+                      gr
+                      (let* ((t-gram2 (cdr gr))
+                             (t-seen2 (seen-inc t-seen x-next))
+                             (stops (samp/samplingconfig-stop-strings cfg))
+                             (t-text2 (append-token-text t-text x-next t-gram2 stops))
+                             (toks-rev2 (cons x-next toks-rev))
+                             (probs-rev2 (cons q probs-rev))
+                             (stop-draft (or (int-member-p x-next (samp/samplingconfig-eos-ids cfg))
+                                             (and (not (null t-gram2))
+                                                  (samp/grammar-accept-p t-gram2))
+                                             (stop-strings-hit-p t-text2 stops)
+                                             (fx>= (fx+ j 1) d-max))))
+                        (if stop-draft
+                          (cons 'ok (vec d-st1 (reverse toks-rev2) (reverse probs-rev2)))
+                          (draft-propose-loop draft d-st1 cfg round kv-n (fx+ j 1) d-max
+                                              emitted-count max-new x-next t-seen2
+                                              t-gram2 t-text2 toks-rev2 probs-rev2)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Step 3: Exact rejection sampling verification loop (Philox tag = 2, residual tag = 3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Truncate both draft and target KV caches to new-kv-len, returning ('ok . (pair d-st t-st)).
+  (def- trunc-both ((draft ModelStepper) (d-st any)
+                    (target ModelStepper) (t-st any) (new-kv-len i64)) -> (pair sym any)
+    (let ((dr (call-stepper-trunc draft d-st new-kv-len)))
+      (if (not (eq (car dr) 'ok))
+        dr
+        (let ((tr (call-stepper-trunc target t-st new-kv-len)))
+          (if (not (eq (car tr) 'ok))
+            tr
+            (cons 'ok (cons (cdr dr) (cdr tr))))))))
+
+  ;; Verify drafted tokens x_1..x_d against target logits L_1..L_d, handling mid-draft stop, reject, and all-accept.
+  (def- verify-draft-loop ((draft ModelStepper) (d-st any)
+                           (target ModelStepper) (t-st any)
+                           (cfg samp/SamplingConfig) (round i64) (kv-n i64)
+                           (i i64) (d-toks (list i64)) (d-probs (list (list f64)))
+                           (t-logits (list (list f64)))
+                           (emitted-rev (list i64)) (emitted-count i64) (max-new i64)
+                           (accepted-count i64) (drafted-count i64)
+                           (seen (map i64 i64)) (gram (? samp/GrammarState)) (gen-text str))
+    -> (pair sym any)
+    (if (null d-toks)
+      ;; All d drafted tokens accepted without terminating; proceed to Step 4 bonus token using L_{d+1}.
+      (let* ((l-bonus (car t-logits))
+             (rem (fx- max-new emitted-count))
+             (gm (next-grammar-mask gram rem))
+             (gram1 (car gm))
+             (mask (cdr gm))
+             (pr (samp/sample-probs l-bonus cfg seen mask)))
+        (if (not (eq (car pr) 'ok))
+          pr
+          (let* ((p-bonus (cdr pr))
+                 (br (if (f64= (samp/samplingconfig-temperature cfg) 0.0)
+                       (cons 'ok (samp/probs-argmax p-bonus))
+                       (samp/sample-from-probs
+                         p-bonus
+                         (samp/philox-uniform-4 (samp/samplingconfig-seed cfg) round 4 0)))))
+            (if (not (eq (car br) 'ok))
+              br
+              (let* ((x-bonus (cdr br))
+                     (gr (advance-grammar-opt gram1 x-bonus)))
+                (if (not (eq (car gr) 'ok))
+                  gr
+                  (let* ((gram2 (cdr gr))
+                         (seen2 (seen-inc seen x-bonus))
+                         (stops (samp/samplingconfig-stop-strings cfg))
+                         (gen-text2 (append-token-text gen-text x-bonus gram2 stops))
+                         (emitted-rev2 (cons x-bonus emitted-rev))
+                         (emitted-count2 (fx+ emitted-count 1))
+                         (hit-stop (or (int-member-p x-bonus (samp/samplingconfig-eos-ids cfg))
+                                       (and (not (null gram2)) (samp/grammar-accept-p gram2))
+                                       (stop-strings-hit-p gen-text2 stops)))
+                         (hit-len (fx>= emitted-count2 max-new))
+                         (d-cnt (fx- i 1)))
+                    (if (or hit-stop hit-len)
+                      (let ((tr (call-stepper-trunc target t-st (fx+ kv-n d-cnt))))
+                        (if (not (eq (car tr) 'ok))
+                          tr
+                          (cons 'ok (vec 'done
+                                         (make-specdecoderesult
+                                           (reverse emitted-rev2)
+                                           accepted-count drafted-count (fx+ round 1)
+                                           (if hit-stop 'stop 'length)
+                                           d-st (cdr tr))))))
+                      ;; Sync draft KV on x_d at pos N + d so draft_kv_len == target_kv_len == N + d + 1.
+                      (let* ((x-d (car emitted-rev))
+                             (sync-pos (fx+ kv-n d-cnt))
+                             (sr (call-stepper-step draft d-st (list x-d) (list sync-pos))))
+                        (if (not (eq (car sr) 'ok))
+                          sr
+                          (cons 'ok (vec 'cont
+                                         (car (cdr sr)) t-st
+                                         (fx+ sync-pos 1) x-bonus
+                                         emitted-rev2 emitted-count2
+                                         accepted-count seen2 gram2 gen-text2))))))))))))
+      ;; Verify single drafted token x_i against target logits L_i.
+      (let* ((x-i (car d-toks))
+             (q-i (car d-probs))
+             (l-i (car t-logits))
+             (rem (fx- max-new emitted-count))
+             (gm (next-grammar-mask gram rem))
+             (gram1 (car gm))
+             (mask (cdr gm))
+             (pr (samp/sample-probs l-i cfg seen mask)))
+        (if (not (eq (car pr) 'ok))
+          pr
+          (let* ((p-i (cdr pr))
+                 (temp (samp/samplingconfig-temperature cfg))
+                 (accept-p (if (f64= temp 0.0)
+                             (fx= x-i (samp/probs-argmax p-i))
+                             (let* ((u-i (samp/philox-uniform-4 (samp/samplingconfig-seed cfg) round 2 i))
+                                    (px (f64-list-nth p-i x-i))
+                                    (qx (f64-list-nth q-i x-i))
+                                    (denom (if (f64> qx 1e-30) qx 1e-30))
+                                    (ratio (f64/ px denom))
+                                    (alpha (if (f64< ratio 1.0) ratio 1.0)))
+                               (and (f64> px 0.0) (f64< u-i alpha))))))
+            (if accept-p
+              (let ((gr (advance-grammar-opt gram1 x-i)))
+                (if (not (eq (car gr) 'ok))
+                  gr
+                  (let* ((gram2 (cdr gr))
+                         (seen2 (seen-inc seen x-i))
+                         (stops (samp/samplingconfig-stop-strings cfg))
+                         (gen-text2 (append-token-text gen-text x-i gram2 stops))
+                         (emitted-rev2 (cons x-i emitted-rev))
+                         (emitted-count2 (fx+ emitted-count 1))
+                         (accepted-count2 (fx+ accepted-count 1))
+                         (hit-stop (or (int-member-p x-i (samp/samplingconfig-eos-ids cfg))
+                                       (and (not (null gram2)) (samp/grammar-accept-p gram2))
+                                       (stop-strings-hit-p gen-text2 stops)))
+                         (hit-len (fx>= emitted-count2 max-new)))
+                    (if (or hit-stop hit-len)
+                      (let ((tb (trunc-both draft d-st target t-st (fx+ kv-n i))))
+                        (if (not (eq (car tb) 'ok))
+                          tb
+                          (cons 'ok (vec 'done
+                                         (make-specdecoderesult
+                                           (reverse emitted-rev2)
+                                           accepted-count2 drafted-count (fx+ round 1)
+                                           (if hit-stop 'stop 'length)
+                                           (car (cdr tb)) (cdr (cdr tb)))))))
+                      (verify-draft-loop draft d-st target t-st cfg round kv-n
+                                         (fx+ i 1) (cdr d-toks) (cdr d-probs) (cdr t-logits)
+                                         emitted-rev2 emitted-count2 max-new
+                                         accepted-count2 drafted-count
+                                         seen2 gram2 gen-text2)))))
+              ;; Rejected at index i: sample x'_i from residual (or target fallback) and truncate both to N + i.
+              (let* ((rr (if (f64= temp 0.0)
+                           (cons 'ok (samp/probs-argmax p-i))
+                           (spec-sample-residual
+                             p-i q-i
+                             (samp/philox-uniform-4 (samp/samplingconfig-seed cfg) round 3 i)))))
+                (if (not (eq (car rr) 'ok))
+                  rr
+                  (let* ((x-rep (cdr rr))
+                         (gr (advance-grammar-opt gram1 x-rep)))
+                    (if (not (eq (car gr) 'ok))
+                      gr
+                      (let* ((gram2 (cdr gr))
+                             (seen2 (seen-inc seen x-rep))
+                             (stops (samp/samplingconfig-stop-strings cfg))
+                             (gen-text2 (append-token-text gen-text x-rep gram2 stops))
+                             (emitted-rev2 (cons x-rep emitted-rev))
+                             (emitted-count2 (fx+ emitted-count 1))
+                             (new-kv (fx+ kv-n i))
+                             (tb (trunc-both draft d-st target t-st new-kv)))
+                        (if (not (eq (car tb) 'ok))
+                          tb
+                          (let* ((d-tr (car (cdr tb)))
+                                 (t-tr (cdr (cdr tb)))
+                                 (hit-stop (or (int-member-p x-rep (samp/samplingconfig-eos-ids cfg))
+                                               (and (not (null gram2)) (samp/grammar-accept-p gram2))
+                                               (stop-strings-hit-p gen-text2 stops)))
+                                 (hit-len (fx>= emitted-count2 max-new)))
+                            (if (or hit-stop hit-len)
+                              (cons 'ok (vec 'done
+                                             (make-specdecoderesult
+                                               (reverse emitted-rev2)
+                                               accepted-count drafted-count (fx+ round 1)
+                                               (if hit-stop 'stop 'length)
+                                               d-tr t-tr)))
+                              (cons 'ok (vec 'cont
+                                             d-tr t-tr new-kv x-rep
+                                             emitted-rev2 emitted-count2
+                                             accepted-count seen2 gram2 gen-text2))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Main speculative decoding outer round loop
+  ;; ---------------------------------------------------------------------------
+
+  ;; Execute speculative decoding rounds under the pending-token KV invariant until stop or max-new.
+  (def- spec-round-loop ((draft ModelStepper) (d-st any)
+                        (target ModelStepper) (t-st any)
+                        (cfg samp/SamplingConfig) (k-draft i64) (max-new i64)
+                        (round i64) (kv-n i64) (cur-tok i64)
+                        (emitted-rev (list i64)) (emitted-count i64)
+                        (accepted-count i64) (drafted-count i64)
+                        (seen (map i64 i64)) (gram (? samp/GrammarState)) (gen-text str))
+    -> (pair sym any)
+    (if (fx>= emitted-count max-new)
+      (cons 'ok (make-specdecoderesult (reverse emitted-rev)
+                                       accepted-count drafted-count round
+                                       'length d-st t-st))
+      (let* ((rem (fx- max-new emitted-count))
+             (d-max (if (fx< k-draft rem) k-draft rem))
+             (dr (draft-propose-loop draft d-st cfg round kv-n 0 d-max
+                                     emitted-count max-new cur-tok
+                                     seen gram gen-text nil nil)))
+        (if (not (eq (car dr) 'ok))
+          dr
+          (let* ((dp (cdr dr))
+                 (d-st1 (at dp 0))
+                 (d-toks (at dp 1))
+                 (d-probs (at dp 2))
+                 (d-cnt (len d-toks))
+                 (drafted-count2 (fx+ drafted-count d-cnt))
+                 (verify-toks (cons cur-tok d-toks))
+                 (verify-pos (iota-range-loop kv-n (fx+ d-cnt 1) nil))
+                 (tr (call-stepper-step target t-st verify-toks verify-pos)))
+            (if (not (eq (car tr) 'ok))
+              tr
+              (let* ((t-st1 (car (cdr tr)))
+                     (t-logits (cdr (cdr tr)))
+                     (vr (verify-draft-loop draft d-st1 target t-st1 cfg round kv-n
+                                            1 d-toks d-probs t-logits
+                                            emitted-rev emitted-count max-new
+                                            accepted-count drafted-count2
+                                            seen gram gen-text)))
+                (if (not (eq (car vr) 'ok))
+                  vr
+                  (let ((vp (cdr vr)))
+                    (if (eq (at vp 0) 'done)
+                      (cons 'ok (at vp 1))
+                      (spec-round-loop draft (at vp 1) target (at vp 2)
+                                       cfg k-draft max-new
+                                       (fx+ round 1) (at vp 3) (at vp 4)
+                                       (at vp 5) (at vp 6)
+                                       (at vp 7) drafted-count2
+                                       (at vp 8) (at vp 9) (at vp 10))))))))))))
+
+  ;; Run lossless speculative decoding over decoupled draft/target steppers maintaining exact KV parity.
+  (def spec-decode-generate ((draft ModelStepper) (target ModelStepper)
+                             (prompt-ids (list i64)) (cfg samp/SamplingConfig)
+                             (gram (? samp/GrammarState)) (k-draft i64)
+                             (max-new i64)) -> (pair sym any)
+    (let ((dv (modelstepper-vocab-size draft))
+          (tv (modelstepper-vocab-size target)))
+      (cond
+        ((or (fx< dv 1) (fx< tv 1))
+         (cons 'err "spec-decode: vocab_size must be >= 1"))
+        ((not (fx= dv tv))
+         (cons 'err "spec-decode: draft and target vocab_size mismatch"))
+        ((fx< k-draft 1)
+         (cons 'err "spec-decode: k_draft must be >= 1"))
+        ((null prompt-ids)
+         (cons 'err "spec-decode: prompt_ids must be non-empty"))
+        ((fx< max-new 0)
+         (cons 'err "spec-decode: max_new must be >= 0"))
+        ((and (not (null gram)) (not (fx= (samp/grammarstate-vocab-size gram) dv)))
+         (cons 'err "spec-decode: grammar vocab_size mismatch"))
+        (t
+         (let ((vc (samp/sampling-validate-config cfg)))
+           (if (not (eq (car vc) 'ok))
+             vc
+             (let ((d-st0 (modelstepper-state draft))
+                   (t-st0 (modelstepper-state target)))
+               (if (fx= max-new 0)
+                 (cons 'ok (make-specdecoderesult nil 0 0 0 'length d-st0 t-st0))
+                 (let* ((sp (split-prompt-last prompt-ids nil))
+                        (prefix (car sp))
+                        (last-tok (cdr sp))
+                        (plen (len prefix)))
+                   (if (fx= plen 0)
+                     (spec-round-loop draft d-st0 target t-st0 cfg k-draft max-new
+                                      0 0 last-tok nil 0 0 0 (map) gram "")
+                     (let* ((ppos (iota-range-loop 0 plen nil))
+                            (dr (call-stepper-step draft d-st0 prefix ppos)))
+                       (if (not (eq (car dr) 'ok))
+                         dr
+                         (let ((tr (call-stepper-step target t-st0 prefix ppos)))
+                           (if (not (eq (car tr) 'ok))
+                             tr
+                             (spec-round-loop draft (car (cdr dr)) target (car (cdr tr))
+                                              cfg k-draft max-new
+                                              0 plen last-tok nil 0 0 0 (map) gram ""))))))))))))))))
