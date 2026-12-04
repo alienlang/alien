@@ -1238,7 +1238,7 @@ Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools,
 
 - **Zero stock cost**: Default builds without `--acr` never invoke ACR codegen or runtime code, and [eligible actor-free x86-64 files](ACR.md#1-zero-stock-cost--repository-layout) passed to `--acr` can delegate to stock compilation unless `--no-actor-fastpath` is specified.
 - **Lightweight green actors**: Each ACR actor uses a `64 KB` initial nursery and a `256 KB` guarded stack (`~31.4 KB` resident per actor at 100,000 simultaneously live actors on 4 workers / 5 OS threads), scheduled preemptively by reduction count (`ALIEN_ACR_BUDGET`, default 2000) with zero-syscall context switches (x86-64 `wrgsbase` / AArch64 `x28`), work-stealing with Dekker idle-worker wakeups, and `(stack, TC)` freelist pooling.
-- **Supported I/O and fail-closed rejections**: TCP/UDP/Unix sockets park on the reactor. File and metadata operations, `read-line`, `sys-exec`, and `proc-*` use the dirty I/O pool. `--acr` still rejects `node-listen`, `node-connect`, `xa-jit-call`, `xa-jit-sandbox*`, and `mmap-file`.
+- **Supported I/O and fail-closed rejections**: TCP/UDP/Unix sockets and distributed TCP actor nodes (`node-listen`/`node-connect`) park non-blockingly on the reactor and dirty I/O pool. File and metadata operations, `read-line`, `sys-exec`, and `proc-*` also use the dirty I/O pool (with forced-exit subprocess cancellation). `--acr` rejects only `xa-jit-call`, `xa-jit-sandbox*`, and `mmap-file`.
 - **Next reading**: See the **[Concurrency Guide](concurrency-guide.md)** for full examples, benchmarks, and guidance on when to use (or skip) ACR, and the **[ACR Runtime Reference](ACR.md)** for internal architecture and tuning details.
 
 ---
