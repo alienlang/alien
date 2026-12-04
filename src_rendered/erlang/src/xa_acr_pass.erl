@@ -27,7 +27,10 @@ xa_acr_p_ends_with_p(S, Sfx) ->
         false -> nil
     end.
 
-%% Map a direct call/tailcall to a __acr_rt_* supervision/epoll/tcp hook stub to rt_acr_*, or nil.
+%% Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
+%% Every target takes and returns tagged values; no raw-i64 routine (such as rt_acr_epoll_wait_fd) may
+%% be reachable here, or a user function with that name would pass fixnums as raw fds and leak raw
+%% results into the value world.
 % local
 xa_acr_p_rewrite_link_hook(Nm) ->
     case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_link")) of
@@ -38,34 +41,31 @@ xa_acr_p_rewrite_link_hook(Nm) ->
                 true -> "rt_acr_trap_exit";
                 false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_exit_signal")) of
                     true -> "rt_acr_exit_signal";
-                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_epoll_wait_fd")) of
-                        true -> "rt_acr_epoll_wait_fd";
-                        false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_listen")) of
-                            true -> "rt_acr_tcp_listen";
-                            false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_accept")) of
-                                true -> "rt_acr_tcp_accept";
-                                false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_connect")) of
-                                    true -> "rt_acr_tcp_connect";
-                                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_read")) of
-                                        true -> "rt_acr_tcp_read";
-                                        false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_write")) of
-                                            true -> "rt_acr_tcp_write";
-                                            false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_close")) of
-                                                true -> "rt_acr_tcp_close";
-                                                false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp6_listen")) of
-                                                    true -> "rt_acr_tcp6_listen";
-                                                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp6_connect")) of
-                                                        true -> "rt_acr_tcp6_connect";
-                                                        false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_bind")) of
-                                                            true -> "rt_acr_udp_bind";
-                                                            false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_send_to")) of
-                                                                true -> "rt_acr_udp_send_to";
-                                                                false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_recv_from")) of
-                                                                    true -> "rt_acr_udp_recv_from";
-                                                                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_close")) of
-                                                                        true -> "rt_acr_udp_close";
-                                                                        false -> nil
-                                                                    end
+                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_listen")) of
+                        true -> "rt_acr_tcp_listen";
+                        false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_accept")) of
+                            true -> "rt_acr_tcp_accept";
+                            false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_connect")) of
+                                true -> "rt_acr_tcp_connect";
+                                false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_read")) of
+                                    true -> "rt_acr_tcp_read";
+                                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_write")) of
+                                        true -> "rt_acr_tcp_write";
+                                        false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_close")) of
+                                            true -> "rt_acr_tcp_close";
+                                            false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp6_listen")) of
+                                                true -> "rt_acr_tcp6_listen";
+                                                false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp6_connect")) of
+                                                    true -> "rt_acr_tcp6_connect";
+                                                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_bind")) of
+                                                        true -> "rt_acr_udp_bind";
+                                                        false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_send_to")) of
+                                                            true -> "rt_acr_udp_send_to";
+                                                            false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_recv_from")) of
+                                                                true -> "rt_acr_udp_recv_from";
+                                                                false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_close")) of
+                                                                    true -> "rt_acr_udp_close";
+                                                                    false -> nil
                                                                 end
                                                             end
                                                         end

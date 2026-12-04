@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 70 fns, 0 structs | 31 effectful]
+# [Alien pure view (python) | 71 fns, 0 structs | 31 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -393,6 +393,20 @@ def acr_net__ipv6_literal_p(s: str) -> bool:
             return None
     else:
         return acr_net__ipv6_lit_loop(s, 0, n, 0, None)
+
+# Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n).
+# local
+def acr_net__ipv4_octets(s: str, pos: int, n: int, acc: list[int]) -> list[int]:
+    r = acr_net__ipv4_parse_oct(s, pos, n, 0, 0)
+    if (r is None):
+        return reverse(acc)
+    else:
+        npos = head(r)
+        acc1 = cons(tail(r), acc)
+        if (npos < n):
+            return acr_net__ipv4_octets(s, al_wrap((npos + 1)), n, acc1)
+        else:
+            return reverse(acc1)
 
 # Safely read a file via ACR dirty-pool read-file, returning "" on I/O error.
 # local
@@ -826,10 +840,17 @@ def acr_net__dns_parse_ipv6_groups(s: str, pos: int, n: int, in_tail: bool, head
             else:
                 return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
 
-# Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6.
+# Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
+# replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
+# lowercase form for IPv6. Non-literals are returned unchanged.
 # local
 def acr_net__dns_canonical_ip(ip: str) -> str:
-    if (not al_truthy(acr_net__ipv6_literal_p(ip))):
+    if al_equal(ip, "localhost"):
+        return "127.0.0.1"
+    elif al_truthy(acr_net__ipv4_literal_p(ip)):
+        os = acr_net__ipv4_octets(ip, 0, al_len(ip), None)
+        return (str(nth(0, os)) + "." + str(nth(1, os)) + "." + str(nth(2, os)) + "." + str(nth(3, os)))
+    elif (not al_truthy(acr_net__ipv6_literal_p(ip))):
         return ip
     else:
         n = al_len(ip)
@@ -850,6 +871,7 @@ def acr_net__dns_canonical_ip(ip: str) -> str:
         return acr_net__dns_fmt_ipv6_loop(ws, 0, head(br), tail(br), None)
 
 # Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
+# Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
 # local
 # !caps: !io
 def acr_net__dns_recv_loop(fd: int, txid: int, qtype: int, server_ip: str, server_port: int, deadline_ns: int) -> list[str]:

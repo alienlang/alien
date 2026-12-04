@@ -4721,7 +4721,6 @@ fn xa_acr_dio_abi_routines() -> Val {
                     vec![sym("=="), sym("err"), 5],
                     vec![
                         sym("progn"),
-                        vec![sym("call-void"), "rt_acr_dio_free_buf", sym("buf"), sym("cap")],
                         vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_dio_proc_handle"]],
                         vec![sym("ret"), vec![None]]
                     ]
@@ -4731,7 +4730,6 @@ fn xa_acr_dio_abi_routines() -> Val {
                     vec![sym("=="), sym("err"), 3],
                     vec![
                         sym("progn"),
-                        vec![sym("call-void"), "rt_acr_dio_free_buf", sym("buf"), sym("cap")],
                         vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_dio_rl_toolarge"]],
                         vec![sym("ret"), vec![None]]
                     ]
@@ -4739,22 +4737,12 @@ fn xa_acr_dio_abi_routines() -> Val {
                 vec![
                     sym("if"),
                     vec![sym("=="), sym("err"), 2],
-                    vec![
-                        sym("progn"),
-                        vec![sym("call-void"), "rt_acr_dio_free_buf", sym("buf"), sym("cap")],
-                        vec![sym("call-void"), "rt_sandbox_mem_err"],
-                        vec![sym("ret"), vec![None]]
-                    ]
+                    vec![sym("progn"), vec![sym("call-void"), "rt_sandbox_mem_err"], vec![sym("ret"), vec![None]]]
                 ],
                 vec![
                     sym("if"),
                     vec![sym("!="), sym("err"), 0],
-                    vec![
-                        sym("progn"),
-                        vec![sym("call-void"), "rt_acr_dio_free_buf", sym("buf"), sym("cap")],
-                        vec![sym("call-void"), "rt_w1s_io_err"],
-                        vec![sym("ret"), vec![None]]
-                    ]
+                    vec![sym("progn"), vec![sym("call-void"), "rt_w1s_io_err"], vec![sym("ret"), vec![None]]]
                 ],
                 vec![
                     sym("if"),
@@ -4862,6 +4850,10 @@ fn xa_acr_dio_abi_routines() -> Val {
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 32, 0],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 40, 0],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 48, 0],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 56, 0],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 64, 0],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 72, 0],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 80, 0],
                 vec![sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
                 vec![sym("ret"), vec![sym("call"), "rt_acr_dio_finish_read_line", sym("job")]]
             ]
@@ -5312,6 +5304,10 @@ fn xa_acr_dio_abi_routines() -> Val {
                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 32, sym("sb_rem")],
                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 40, 0],
                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 48, 0],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 56, 0],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 64, 0],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 72, 0],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 80, 0],
                         vec![sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
                         vec![sym("ret"), vec![sym("call"), "rt_acr_dio_finish_read_line", sym("job")]]
                     ]

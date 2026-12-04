@@ -265,6 +265,17 @@
         (t
          (ipv6-lit-loop s 0 n 0 nil)))))
 
+  ;; Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n).
+  (def- ipv4-octets ((s str) (pos i64) (n i64) (acc (list i64))) -> (list i64)
+    (let ((r (ipv4-parse-oct s pos n 0 0)))
+      (if (null r)
+        (reverse acc)
+        (let ((npos (car r))
+              (acc1 (cons (cdr r) acc)))
+          (if (fx< npos n)
+            (ipv4-octets s (fx+ npos 1) n acc1)
+            (reverse acc1))))))
+
   ;; ============================================================================
   ;; 4. Pure-Alien /etc/hosts and /etc/resolv.conf Parsers
   ;; ============================================================================
@@ -634,23 +645,31 @@
                (t
                 (dns-parse-ipv6-groups s (fx+ npos 1) n in-tail head1 tail1)))))))))
 
-  ;; Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6.
+  ;; Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
+  ;; replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
+  ;; lowercase form for IPv6. Non-literals are returned unchanged.
   (def- dns-canonical-ip ((ip str)) -> str
-    (if (not (ipv6-literal-p ip))
-      ip
-      (let* ((n (len ip))
-             (starts-dc (and (fx>= n 2) (fx= (char-code-at ip 0) 58) (fx= (char-code-at ip 1) 58)))
-             (parsed (if starts-dc
-                       (dns-parse-ipv6-groups ip 2 n t nil nil)
-                       (dns-parse-ipv6-groups ip 0 n nil nil nil)))
-             (head (reverse (car parsed)))
-             (tail (reverse (cdr parsed)))
-             (zcnt (fx- 8 (fx+ (len head) (len tail))))
-             (ws (append head (dns-prepend-zeros zcnt tail)))
-             (br (dns-ipv6-best-run ws 0 -1 0 -1 0)))
-        (dns-fmt-ipv6-loop ws 0 (car br) (cdr br) nil))))
+    (cond
+      ((equal ip "localhost") "127.0.0.1")
+      ((ipv4-literal-p ip)
+       (let ((os (ipv4-octets ip 0 (len ip) nil)))
+         (cat (str (nth 0 os)) "." (str (nth 1 os)) "." (str (nth 2 os)) "." (str (nth 3 os)))))
+      ((not (ipv6-literal-p ip)) ip)
+      (t
+       (let* ((n (len ip))
+              (starts-dc (and (fx>= n 2) (fx= (char-code-at ip 0) 58) (fx= (char-code-at ip 1) 58)))
+              (parsed (if starts-dc
+                        (dns-parse-ipv6-groups ip 2 n t nil nil)
+                        (dns-parse-ipv6-groups ip 0 n nil nil nil)))
+              (head (reverse (car parsed)))
+              (tail (reverse (cdr parsed)))
+              (zcnt (fx- 8 (fx+ (len head) (len tail))))
+              (ws (append head (dns-prepend-zeros zcnt tail)))
+              (br (dns-ipv6-best-run ws 0 -1 0 -1 0)))
+         (dns-fmt-ipv6-loop ws 0 (car br) (cdr br) nil)))))
 
   ;; Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
+  ;; Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
   (def- dns-recv-loop ((fd i64) (txid i64) (qtype i64) (server-ip str) (server-port i64) (deadline-ns i64)) -> (list str) !io
     (let* ((now (sys-time-ns))
            (rem-ns (fx- deadline-ns now)))

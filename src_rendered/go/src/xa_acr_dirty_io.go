@@ -5683,7 +5683,6 @@ func xaAcrDioAbiRoutines() any {
 					[]any{alSym("=="), alSym("err"), 5},
 					[]any{
 						alSym("progn"),
-						[]any{alSym("call-void"), "rt_acr_dio_free_buf", alSym("buf"), alSym("cap")},
 						[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_dio_proc_handle"}},
 						[]any{alSym("ret"), []any{nil}},
 					},
@@ -5693,7 +5692,6 @@ func xaAcrDioAbiRoutines() any {
 					[]any{alSym("=="), alSym("err"), 3},
 					[]any{
 						alSym("progn"),
-						[]any{alSym("call-void"), "rt_acr_dio_free_buf", alSym("buf"), alSym("cap")},
 						[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_dio_rl_toolarge"}},
 						[]any{alSym("ret"), []any{nil}},
 					},
@@ -5703,7 +5701,6 @@ func xaAcrDioAbiRoutines() any {
 					[]any{alSym("=="), alSym("err"), 2},
 					[]any{
 						alSym("progn"),
-						[]any{alSym("call-void"), "rt_acr_dio_free_buf", alSym("buf"), alSym("cap")},
 						[]any{alSym("call-void"), "rt_sandbox_mem_err"},
 						[]any{alSym("ret"), []any{nil}},
 					},
@@ -5713,7 +5710,6 @@ func xaAcrDioAbiRoutines() any {
 					[]any{alSym("!="), alSym("err"), 0},
 					[]any{
 						alSym("progn"),
-						[]any{alSym("call-void"), "rt_acr_dio_free_buf", alSym("buf"), alSym("cap")},
 						[]any{alSym("call-void"), "rt_w1s_io_err"},
 						[]any{alSym("ret"), []any{nil}},
 					},
@@ -5839,6 +5835,10 @@ func xaAcrDioAbiRoutines() any {
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 32, 0},
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 40, 0},
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 48, 0},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56, 0},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 64, 0},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 72, 0},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 80, 0},
 				[]any{alSym("call-void"), "rt_acr_dio_submit_and_wait", alSym("act"), alSym("job")},
 				[]any{alSym("ret"), []any{alSym("call"), "rt_acr_dio_finish_read_line", alSym("job")}},
 			},
@@ -6393,6 +6393,10 @@ func xaAcrDioAbiRoutines() any {
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 32, alSym("sb_rem")},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 40, 0},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 48, 0},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56, 0},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 64, 0},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 72, 0},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 80, 0},
 						[]any{alSym("call-void"), "rt_acr_dio_submit_and_wait", alSym("act"), alSym("job")},
 						[]any{alSym("ret"), []any{alSym("call"), "rt_acr_dio_finish_read_line", alSym("job")}},
 					},

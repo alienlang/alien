@@ -1750,6 +1750,8 @@
               (ret acc))))))
 
     ;; Shared post-processing on actor thread for read-line / proc-read-line job results.
+    ;; Every failing job has already released its own buffer and may leave res0..res3 untouched, so only a
+    ;; successful job's buffer is freed here (callers also zero res0..res3 before submitting).
     (routine "rt_acr_dio_finish_read_line" ((job i64)) -> (val)
       (let ((err i64 (load i64 (i64->ptr job) 88))
             (buf i64 (load i64 (i64->ptr job) 56))
@@ -1758,22 +1760,18 @@
             (got i64 (load i64 (i64->ptr job) 80)))
         (if (== err 5)
           (progn
-            (call-void "rt_acr_dio_free_buf" buf cap)
             (call-void "rt_fatal_str" (data "acr_d_dio_proc_handle"))
             (ret (nil))))
         (if (== err 3)
           (progn
-            (call-void "rt_acr_dio_free_buf" buf cap)
             (call-void "rt_fatal_str" (data "acr_d_dio_rl_toolarge"))
             (ret (nil))))
         (if (== err 2)
           (progn
-            (call-void "rt_acr_dio_free_buf" buf cap)
             (call-void "rt_sandbox_mem_err")
             (ret (nil))))
         (if (!= err 0)
           (progn
-            (call-void "rt_acr_dio_free_buf" buf cap)
             (call-void "rt_w1s_io_err")
             (ret (nil))))
         (if (== got 0)
@@ -1806,6 +1804,10 @@
         (store i64 (i64->ptr job) 32 0)
         (store i64 (i64->ptr job) 40 0)
         (store i64 (i64->ptr job) 48 0)
+        (store i64 (i64->ptr job) 56 0)
+        (store i64 (i64->ptr job) 64 0)
+        (store i64 (i64->ptr job) 72 0)
+        (store i64 (i64->ptr job) 80 0)
         (call-void "rt_acr_dio_submit_and_wait" act job)
         (ret (call "rt_acr_dio_finish_read_line" job))))
 
@@ -1967,6 +1969,10 @@
             (store i64 (i64->ptr job) 32 sb_rem)
             (store i64 (i64->ptr job) 40 0)
             (store i64 (i64->ptr job) 48 0)
+            (store i64 (i64->ptr job) 56 0)
+            (store i64 (i64->ptr job) 64 0)
+            (store i64 (i64->ptr job) 72 0)
+            (store i64 (i64->ptr job) 80 0)
             (call-void "rt_acr_dio_submit_and_wait" act job)
             (ret (call "rt_acr_dio_finish_read_line" job))))))
 
