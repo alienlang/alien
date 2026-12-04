@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 457 fns, 0 structs | 170 effectful]
-// effects: sys-exec=58, io=3
+// [Alien pure view (js) | 488 fns, 0 structs | 177 effectful]
+// effects: sys-exec=61, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1518,15 +1518,28 @@ function xacPrintHelp() {
   print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)");
   print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)");
   print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
-  print("  --target <x86-64-linux|aarch64-linux>");
-  print("                            Target OS/arch of the AIR backend (default: x86-64-linux)");
-  print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)");
+  print("  --target <triple>         Target OS/arch (default: x86-64-linux)");
+  print("                            Supported: x86-64-linux (x86_64-linux), aarch64-linux (arm64-linux),");
+  print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),");
+  print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim)");
+  print("  --bin, --out-elf <path>   Output ELF64 path (Linux targets; default: temp file cleaned up after run)");
+  print("  --out-obj <path>          Emit standard relocatable .o file (ELF64 or Mach-O; zero external tools)");
+  print("  --lib                     Library mode (valid with --out-obj; implied on iOS targets)");
+  print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports");
+  print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols");
+  print("  --minos <ver>             Apple LC_BUILD_VERSION minos (major.minor[.patch], Apple targets only)");
+  print("  --sdk-version <ver>       Apple LC_BUILD_VERSION sdk (major.minor[.patch], Apple targets only)");
+  print("  --link-exe <path>         Emit temp .o and link native executable via host cc");
+  print("  --link-shared <path>      Emit temp .o (--lib) and link shared library (.so/.dylib) via host cc");
+  print("  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a) via host ar");
+  print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared");
+  print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared");
   print("  --check-contracts         Enable runtime requires/ensures contract checks");
   print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration");
   print("                            (preserves runtime type/memory safety guards and capability checks)");
   print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any");
-  print("  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try");
-  print("                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)");
+  print("  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi");
+  print("                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi (unknown names are an error)");
   print("  --                        End of options; arguments after -- are rejected (use --args for function arguments)");
   print("  --fast                    Use warm background compile daemon when eligible (x86-64; falls back to cold)");
   print("  --json                    Emit machine-readable single-line JSON output and diagnostics");
@@ -1676,25 +1689,246 @@ function xacTakeAcrWorkers(rest, opts) {
   }
 }
 
+/** Return the canonical target triple selected in opts (defaulting to x86-64-linux). */
+/** @param {XacOpts} opts @returns {string} */
+function xacTargetName(opts) {
+  return al_map_get_or(opts, "target", "x86-64-linux");
+}
+
 /** Check whether the parsed CLI options target aarch64-linux. */
 /** @param {XacOpts} opts @returns {boolean} */
 function xacA64TargetP(opts) {
   return al_equal(opts.get("target"), "aarch64-linux");
 }
 
-/** Consume and normalize the --target flag (x86-64-linux or aarch64-linux). */
+/** Check whether the parsed CLI options target aarch64-apple-darwin. */
+/** @param {XacOpts} opts @returns {boolean} */
+function xacDarwinTargetP(opts) {
+  return al_equal(opts.get("target"), "aarch64-apple-darwin");
+}
+
+/** Check whether the parsed CLI options target iOS or iOS Simulator. */
+/** @param {XacOpts} opts @returns {boolean} */
+function xacIosTargetP(opts) {
+  return (
+    al_equal(opts.get("target"), "aarch64-apple-ios") ||
+    al_equal(opts.get("target"), "aarch64-apple-ios-sim")
+  );
+}
+
+/** Check whether the parsed CLI options target any Apple Silicon platform (Darwin, iOS, or iOS Simulator). */
+/** @param {XacOpts} opts @returns {boolean} */
+function xacAppleTargetP(opts) {
+  return al_or(xacDarwinTargetP(opts), () => xacIosTargetP(opts));
+}
+
+/** Check whether the parsed CLI options explicitly select a non-x86-64-linux target. */
+/** @param {XacOpts} opts @returns {boolean} */
+function xacNonX64TargetP(opts) {
+  const tgt = opts.get("target");
+  return (al_bool((!(tgt === null))) && al_bool((!(al_equal(tgt, "x86-64-linux")))));
+}
+
+/** Check whether any object-emission or host-linking output flag is active. */
+/** @param {XacOpts} opts @returns {boolean} */
+function xacObjModeP(opts) {
+  return (
+    al_bool((!(opts.get("out-obj") === null))) ||
+    (
+      al_bool((!(opts.get("link-exe") === null))) ||
+      (
+        al_bool((!(opts.get("link-shared") === null))) ||
+        al_bool((!(opts.get("link-staticlib") === null)))
+      )
+    )
+  );
+}
+
+/** Check whether library mode is active (explicit --lib, iOS target, or --link-shared/--link-staticlib). */
+/** @param {XacOpts} opts @returns {boolean} */
+function xacEffectiveLibP(opts) {
+  return (
+    (!(opts.get("lib") === null))
+      ? true
+      : al_or(
+        xacIosTargetP(opts),
+        () => (
+          al_bool((!(opts.get("link-shared") === null))) ||
+          al_bool((!(opts.get("link-staticlib") === null)))
+        )
+      )
+  );
+}
+
+/** Normalize a --target triple or accepted alias to its canonical triple, or nil if unsupported. */
+/** @param {string} tgt @returns {unknown} */
+function xacNormalizeTarget(tgt) {
+  if ((al_equal(tgt, "x86-64-linux") || al_equal(tgt, "x86_64-linux"))) {
+    return "x86-64-linux";
+  } else if ((al_equal(tgt, "aarch64-linux") || al_equal(tgt, "arm64-linux"))) {
+    return "aarch64-linux";
+  } else if ((al_equal(tgt, "aarch64-apple-darwin") ||
+    al_equal(tgt, "arm64-apple-darwin") ||
+    al_equal(tgt, "arm64-macos"))) {
+    return "aarch64-apple-darwin";
+  } else if ((al_equal(tgt, "aarch64-apple-ios") || al_equal(tgt, "arm64-ios"))) {
+    return "aarch64-apple-ios";
+  } else if ((al_equal(tgt, "aarch64-apple-ios-sim") || al_equal(tgt, "arm64-ios-sim"))) {
+    return "aarch64-apple-ios-sim";
+  } else {
+    return null;
+  }
+}
+
+/** Consume and normalize the --target flag against all supported canonical triples and aliases. */
 /** @param {XacStrList} rest @param {XacOpts} opts @returns {XacResult<unknown>} */
 function xacTakeTarget(rest, opts) {
   if ((rest === null)) {
-    return cons(null, "missing value for --target (expected x86-64-linux or aarch64-linux)");
+    return cons(
+      null,
+      "missing value for --target (expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, or aarch64-apple-ios-sim)"
+    );
   } else {
     const tgt = head(rest);
-    if ((al_equal(tgt, "x86-64-linux") || al_equal(tgt, "x86_64-linux"))) {
-      return xacParseArgsLoop(tail(rest), mapPut(mapPut(opts, "target", "x86-64-linux"), "target-set", true));
-    } else if ((al_equal(tgt, "aarch64-linux") || al_equal(tgt, "arm64-linux"))) {
-      return xacParseArgsLoop(tail(rest), mapPut(mapPut(opts, "target", "aarch64-linux"), "target-set", true));
+    const canon = xacNormalizeTarget(tgt);
+    if ((canon === null)) {
+      return cons(
+        null,
+        ("invalid --target value: " + tgt + " (expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, or aarch64-apple-ios-sim)")
+      );
     } else {
-      return cons(null, ("invalid --target value: " + tgt + " (expected x86-64-linux or aarch64-linux)"));
+      return xacParseArgsLoop(tail(rest), mapPut(mapPut(opts, "target", canon), "target-set", true));
+    }
+  }
+}
+
+/** Return true if byte cc is an ASCII letter or underscore ([A-Za-z_]). */
+/** @param {bigint} cc @returns {boolean} */
+function xacCIdentHeadP(cc) {
+  return (
+    (al_bool((cc >= 65n)) && al_bool((cc <= 90n))) ||
+    ((al_bool((cc >= 97n)) && al_bool((cc <= 122n))) || al_bool((cc === 95n)))
+  );
+}
+
+/** Return true if byte cc is an ASCII alphanumeric or underscore ([A-Za-z0-9_]). */
+/** @param {bigint} cc @returns {boolean} */
+function xacCIdentBodyP(cc) {
+  return al_or(xacCIdentHeadP(cc), () => (al_bool((cc >= 48n)) && al_bool((cc <= 57n))));
+}
+
+/** Tail-recursively verify all remaining bytes in a C identifier satisfy [A-Za-z0-9_]. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function xacCIdentLoop(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy(xacCIdentBodyP(al_at(s, i)))) {
+    return xacCIdentLoop(s, al_wrap((i + 1n)), n);
+  } else {
+    return null;
+  }
+}
+
+/** Return true iff s matches the strict ASCII C identifier grammar ^[A-Za-z_][A-Za-z0-9_]*$. */
+/** @param {string} s @returns {boolean} */
+function xacCIdentP(s) {
+  const n = al_len(s);
+  return ((n > 0n) ? (al_truthy(xacCIdentHeadP(al_at(s, 0n))) ? xacCIdentLoop(s, 1n, n) : null) : null);
+}
+
+/** Consume and validate --lib-prefix <ident> against ^[A-Za-z_][A-Za-z0-9_]*$. */
+/** @param {XacStrList} rest @param {XacOpts} opts @returns {XacResult<unknown>} */
+function xacTakeLibPrefix(rest, opts) {
+  if ((rest === null)) {
+    return cons(null, "missing value for --lib-prefix");
+  } else {
+    const pfx = head(rest);
+    if (al_truthy(xacCIdentP(pfx))) {
+      return xacParseArgsLoop(tail(rest), mapPut(opts, "lib-prefix", pfx));
+    } else {
+      return cons(null, ("invalid --lib-prefix value: " + pfx + " (must match ^[A-Za-z_][A-Za-z0-9_]*$)"));
+    }
+  }
+}
+
+/** Split a dot-separated Apple version string into raw component strings without empty-segment loss. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} start @param {XacStrList} acc @returns {XacStrList} */
+function xacSplitDotsLoop(s, i, n, start, acc) {
+  if ((i >= n)) {
+    return reverse(cons(al_sub(s, start, n), acc));
+  } else if ((al_at(s, i) === 46n)) {
+    return xacSplitDotsLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons(al_sub(s, start, i), acc));
+  } else {
+    return xacSplitDotsLoop(s, al_wrap((i + 1n)), n, start, acc);
+  }
+}
+
+/** Parse a numeric Apple version component and check that it lies within [0, maxv]. */
+/** @param {string} part @param {bigint} maxv @returns {boolean} */
+function xacAppleVerPartOkP(part, maxv) {
+  const v = xacParseUint(part);
+  return (al_bool((!(v === null))) && (al_bool((v >= 0n)) && al_bool((v <= maxv))));
+}
+
+/** Validate an Apple version string major.minor[.patch] against Mach-O LC_BUILD_VERSION ranges. */
+/** @param {string} s @returns {boolean} */
+function xacValidAppleVerP(s) {
+  if (((al_len(s) === 0n) || al_truthy(xacHasBadPathCtrlP(s)))) {
+    return null;
+  } else {
+    const parts = xacSplitDotsLoop(s, 0n, al_len(s), 0n, null);
+    const cnt = al_len(parts);
+    if ((cnt === 2n)) {
+      return (
+        al_truthy(xacAppleVerPartOkP(nth(0n, parts), 65535n))
+          ? xacAppleVerPartOkP(nth(1n, parts), 255n)
+          : null
+      );
+    } else if ((cnt === 3n)) {
+      return (
+        al_truthy(xacAppleVerPartOkP(nth(0n, parts), 65535n))
+          ? (
+            al_truthy(xacAppleVerPartOkP(nth(1n, parts), 255n))
+              ? xacAppleVerPartOkP(nth(2n, parts), 255n)
+              : null
+          )
+          : null
+      );
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Consume and validate --minos or --sdk-version as major.minor[.patch]. */
+/** @param {string} flag @param {XacStrList} rest @param {XacOpts} opts @param {string} key @returns {XacResult<unknown>} */
+function xacTakeAppleVer(flag, rest, opts, key) {
+  if ((rest === null)) {
+    return cons(null, ("missing value for " + flag + " (expected major.minor[.patch])"));
+  } else {
+    const ver = head(rest);
+    if (al_truthy(xacValidAppleVerP(ver))) {
+      return xacParseArgsLoop(tail(rest), mapPut(opts, key, ver));
+    } else {
+      return cons(null, ("invalid " + flag + " value: " + ver + " (expected numeric major.minor[.patch])"));
+    }
+  }
+}
+
+/** Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values. */
+/** @param {string} flag @param {XacStrList} rest @param {XacOpts} opts @param {string} key @returns {XacResult<unknown>} */
+function xacTakeLinkArg(flag, rest, opts, key) {
+  if ((rest === null)) {
+    return cons(null, ("missing value for " + flag));
+  } else {
+    const val = head(rest);
+    if (((al_len(val) === 0n) || al_truthy(xacHasBadPathCtrlP(val)))) {
+      return cons(null, ("invalid " + flag + " value (empty or contains control characters)"));
+    } else if ((al_at(val, 0n) === 45n)) {
+      return cons(null, ("invalid " + flag + " value: " + val + " (leading '-' is forbidden)"));
+    } else {
+      const prev = al_map_get_or(opts, key, null);
+      return xacParseArgsLoop(tail(rest), mapPut(opts, key, cons(val, prev)));
     }
   }
 }
@@ -1803,7 +2037,7 @@ function xacTakeGitDiff(rest, opts) {
   }
 }
 
-/** Check whether a single capability token is one of the 9 supported static capability names. */
+/** Check whether a single capability token is one of the 10 supported static capability names. */
 /** @param {string} s @returns {boolean} */
 function xacCapsFlagNameOkP(s) {
   return (
@@ -1816,7 +2050,10 @@ function xacCapsFlagNameOkP(s) {
           al_equal(s, "fs") ||
           (
             al_equal(s, "net") ||
-            (al_equal(s, "exec") || (al_equal(s, "actors") || (al_equal(s, "jit") || al_equal(s, "try"))))
+            (
+              al_equal(s, "exec") ||
+              (al_equal(s, "actors") || (al_equal(s, "jit") || (al_equal(s, "try") || al_equal(s, "ffi"))))
+            )
           )
         )
       )
@@ -1870,7 +2107,7 @@ function xacTakeCaps(rest, opts) {
     } else {
       return cons(
         null,
-        ("invalid --caps value: " + head(rest) + " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try)")
+        ("invalid --caps value: " + head(rest) + " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi)")
       );
     }
   }
@@ -1980,6 +2217,28 @@ function xacParseArgsLoop(args, opts) {
       return xacTakeTarget(rest, opts);
     } else if ((al_equal(a, "--bin") || al_equal(a, "--out-elf"))) {
       return xacTakeStr(a, rest, opts, "bin");
+    } else if (al_equal(a, "--out-obj")) {
+      return xacTakeStr(a, rest, opts, "out-obj");
+    } else if (al_equal(a, "--lib")) {
+      return xacParseArgsLoop(rest, mapPut(opts, "lib", true));
+    } else if (al_equal(a, "--lib-prefix")) {
+      return xacTakeLibPrefix(rest, opts);
+    } else if (al_equal(a, "--emit-header")) {
+      return xacTakeStr(a, rest, opts, "emit-header");
+    } else if (al_equal(a, "--minos")) {
+      return xacTakeAppleVer(a, rest, opts, "minos");
+    } else if (al_equal(a, "--sdk-version")) {
+      return xacTakeAppleVer(a, rest, opts, "sdk-version");
+    } else if (al_equal(a, "--link-exe")) {
+      return xacTakeStr(a, rest, opts, "link-exe");
+    } else if (al_equal(a, "--link-shared")) {
+      return xacTakeStr(a, rest, opts, "link-shared");
+    } else if (al_equal(a, "--link-staticlib")) {
+      return xacTakeStr(a, rest, opts, "link-staticlib");
+    } else if (al_equal(a, "--link-lib")) {
+      return xacTakeLinkArg(a, rest, opts, "link-libs-rev");
+    } else if (al_equal(a, "--link-dir")) {
+      return xacTakeLinkArg(a, rest, opts, "link-dirs-rev");
     } else if ((al_equal(a, "--native-compiler") || al_equal(a, "--compiler"))) {
       return xacTakeStr(a, rest, opts, "compiler");
     } else if (al_equal(a, "--xao-cache")) {
@@ -2133,11 +2392,15 @@ function xacAppendRunFlags(baseCmd, opts) {
 function xacCompilerModules() {
   return [
     "xa_ir_asm.aln",
+    "xa_obj_elf.aln",
+    "xa_obj_macho.aln",
     "xa_stdlib.aln",
     "xa_stdlib_embed.aln",
     "xa_air.aln",
     "xa_air_lower.aln",
+    "xa_ffi_abi.aln",
     "xa_air_rt.aln",
+    "xa_air_rt_pal.aln",
     "xa_air_rt_w1_num.aln",
     "xa_air_rt_w1_data.aln",
     "xa_air_rt_w1_sys.aln",
@@ -2945,6 +3208,14 @@ function xacJitHostA64P() {
   return (al_equal(m, "aarch64") || al_equal(m, "arm64"));
 }
 
+/** Report whether the host OS kernel is Darwin (`uname -s` is Darwin). */
+/** @caps !exec @returns {boolean} */
+function xacHostDarwinP() {
+  const ex = sysExec(["uname", "-s"], "");
+  const s = ((nth(0n, ex) === 0n) ? xacTrim(nth(1n, ex)) : "");
+  return al_equal(s, "Darwin");
+}
+
 /**
  * Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
  * `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
@@ -3552,7 +3823,7 @@ function xacBuildSummary(opts, binPath, backend, t0) {
   const t1 = sysTimeNs();
   const sz = xacFileSize(binPath);
   const ms = xacFormatMs((t1 - t0));
-  const desc = (al_truthy(xacA64TargetP(opts)) ? ("target=" + opts.get("target")) : ("backend=" + backend));
+  const desc = (al_truthy(xacNonX64TargetP(opts)) ? ("target=" + opts.get("target")) : ("backend=" + backend));
   return print(("Built " + binPath + " (" + String(sz) + " B, " + desc + ") in " + ms + " ms"));
 }
 
@@ -3563,7 +3834,7 @@ function xacEmitBuildOk(opts, binPath, backend, err, t0) {
     const t1 = sysTimeNs();
     const sz = xacFileSize(binPath);
     const ms = xacFormatMs((t1 - t0));
-    const tgtJson = (al_truthy(xacA64TargetP(opts)) ? (",\"target\":" + xacJsonStr(opts.get("target"))) : "");
+    const tgtJson = (al_truthy(xacNonX64TargetP(opts)) ? (",\"target\":" + xacJsonStr(opts.get("target"))) : "");
     return print(
       bytesConcat(
         [
@@ -3796,21 +4067,24 @@ function xacBuildElf(opts, compiler, binPath, t0, emitOk) {
 
 /**
  * Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
- * (x86-64, without XAO, `--gc-size` or profiling).
+ * (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size` or profiling).
  */
 /** @param {XacOpts} opts @returns {boolean} */
 function xacFastEligibleP(opts) {
   return (
     al_bool((!(opts.get("fast") === null))) &&
     (
-      al_bool((!al_truthy(xacA64TargetP(opts)))) &&
+      al_bool((!al_truthy(xacNonX64TargetP(opts)))) &&
       (
-        al_bool((opts.get("emit-air") === null)) &&
+        al_bool((!al_truthy(xacObjModeP(opts)))) &&
         (
-          al_bool((opts.get("emit-air-l") === null)) &&
+          al_bool((opts.get("emit-air") === null)) &&
           (
-            al_bool((opts.get("xao-cache") === null)) &&
-            (al_bool((opts.get("gc-size") === null)) && al_bool((opts.get("profile") === null)))
+            al_bool((opts.get("emit-air-l") === null)) &&
+            (
+              al_bool((opts.get("xao-cache") === null)) &&
+              (al_bool((opts.get("gc-size") === null)) && al_bool((opts.get("profile") === null)))
+            )
           )
         )
       )
@@ -4013,35 +4287,218 @@ function xacRunBuilt(opts, binPath, tmpBin, usedBackend, t0) {
   }
 }
 
-/** Stage and execute the selected build (ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it. */
+/** Build deterministic compiler argv for --out-obj compilation (and --link-* temp object emission). */
+/** @param {XacOpts} opts @param {string} compiler @param {string} objPath @returns {XacStrList} */
+function xacObjCompileArgv(opts, compiler, objPath) {
+  const r0 = reverse(
+    [
+      compiler,
+      "--call",
+      "xa-compile-air-obj-cli",
+      "--",
+      "--target",
+      xacTargetName(opts),
+      "--out-obj",
+      objPath
+    ]
+  );
+  const r1 = xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts));
+  const r2 = xacPushOptKv(r1, "--lib-prefix", opts.get("lib-prefix"));
+  const r3 = xacPushOptKv(r2, "--emit-header", opts.get("emit-header"));
+  const r4 = xacPushOptKv(r3, "--minos", opts.get("minos"));
+  const r5 = xacPushOptKv(r4, "--sdk-version", opts.get("sdk-version"));
+  const r6 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r5);
+  const r7 = xacPushOptKv(r6, "--caps", opts.get("caps"));
+  const r8 = (al_truthy(opts.get("no-typecheck")) ? cons("--no-typecheck", r7) : (al_truthy(opts.get("strict-types")) ? cons("--strict-types", r7) : r7));
+  const r9 = cons((al_truthy(opts.get("no-shake")) ? "--no-shake" : "--shake"), r8);
+  const r10 = xacPushOptFlag(r9, "--check-contracts", opts.get("check-contracts"));
+  const man = opts.get("manifest");
+  const r11 = (
+    (!(man === null))
+      ? xacPushOptKv(r10, "--aln-manifest", man)
+      : xacPushOptKv(r10, "--file", opts.get("file"))
+  );
+  return reverse(r11);
+}
+
+/** Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l"). */
+/** @param {XacStrList} items @param {string} pfx @param {XacStrList} acc @returns {XacStrList} */
+function xacPrefixLinkArgsLoop(items, pfx, acc) {
+  if ((items === null)) {
+    return acc;
+  } else {
+    return xacPrefixLinkArgsLoop(tail(items), pfx, cons((pfx + head(items)), acc));
+  }
+}
+
+/** Locate a host linking tool (cc or ar) in vetted system/user directories, returning its path or nil. */
+/** @param {string} name @caps (!fs-ro !exec !try) @returns {unknown} */
+function xacFindHostBin(name) {
+  return xacJitFindQemuOne(name);
+}
+
+/** Check that the host linker/archiver required by --link-exe/--link-shared/--link-staticlib exists. */
+/** @param {XacOpts} opts @caps (!fs-ro !exec !try) @returns {XacResult<unknown>} */
+function xacPreflightLinkTool(opts) {
+  if ((!(opts.get("link-staticlib") === null))) {
+    const ar = xacFindHostBin("ar");
+    if ((ar === null)) {
+      return cons(null, "--link-staticlib requires host archiver 'ar' (not found on PATH)");
+    } else {
+      return cons(true, ar);
+    }
+  } else if ((!(opts.get("link-shared") === null))) {
+    const cc = xacFindHostBin("cc");
+    if ((cc === null)) {
+      return cons(null, "--link-shared requires host C compiler 'cc' (not found on PATH)");
+    } else {
+      return cons(true, cc);
+    }
+  } else if ((!(opts.get("link-exe") === null))) {
+    const cc = xacFindHostBin("cc");
+    if ((cc === null)) {
+      return cons(null, "--link-exe requires host C compiler 'cc' (not found on PATH)");
+    } else {
+      return cons(true, cc);
+    }
+  } else {
+    return cons(true, null);
+  }
+}
+
+/** Build host linker argv for --link-exe, --link-shared, or --link-staticlib against a staged .o file. */
+/** @param {XacOpts} opts @param {string} tool @param {string} objPath @param {string} outPath @returns {XacStrList} */
+function xacBuildHostLinkArgv(opts, tool, objPath, outPath) {
+  const dirArgs = xacPrefixLinkArgsLoop(al_map_get_or(opts, "link-dirs-rev", null), "-L", null);
+  const libArgs = xacPrefixLinkArgsLoop(al_map_get_or(opts, "link-libs-rev", null), "-l", null);
+  const apple = xacAppleTargetP(opts);
+  if ((!(opts.get("link-staticlib") === null))) {
+    return [tool, "rcs", outPath, objPath];
+  } else if ((!(opts.get("link-shared") === null))) {
+    const head_2 = (al_truthy(apple) ? [tool, "-dynamiclib", objPath] : [tool, "-shared", objPath, "-pthread"]);
+    return append(head_2, dirArgs, libArgs, ["-o", outPath]);
+  } else {
+    const head_2 = (al_truthy(apple) ? [tool, objPath] : [tool, objPath, "-pthread"]);
+    return append(head_2, dirArgs, libArgs, ["-o", outPath]);
+  }
+}
+
+/** Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib. */
+/** @param {XacOpts} opts @param {string} compiler @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
+function xacDoCompileObj(opts, compiler, t0) {
+  return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), linkTool(xacPreflightLinkTool(opts))(), (() => {
+    const outObj = opts.get("out-obj");
+    const linkExe = opts.get("link-exe");
+    const linkShared = opts.get("link-shared");
+    const linkStatic = opts.get("link-staticlib");
+    const dest = (
+      al_truthy(outObj)
+        ? outObj
+        : (al_truthy(linkExe) ? linkExe : (al_truthy(linkShared) ? linkShared : linkStatic))
+    );
+    const willRun = (al_bool((!(linkExe === null))) && al_bool((!(opts.get("run") === null))));
+    const emitOk = (al_truthy(opts.get("json")) ? al_bool((!al_truthy(willRun))) : true);
+    return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), tmpDir(xacBuildStagingDir(dest))(), (() => {
+      const stagedObj = xacPathJoin(tmpDir, "out.o");
+      const cmd = xacObjCompileArgv(opts, compiler, stagedObj);
+      const ex = sysExec(cmd, "");
+      const rc = nth(0n, ex);
+      const out = nth(1n, ex);
+      const err = nth(2n, ex);
+      if ((!(rc === 0n))) {
+        xacRmTempDir(tmpDir);
+        return xacEmitBuildFail(opts, out, err, rc, "compiler failed", t0);
+      } else if ((!al_truthy(xacRegularFileP(stagedObj)))) {
+        xacRmTempDir(tmpDir);
+        if (al_truthy(opts.get("json"))) {
+          return xacEmitJsonErr("compile", xacPickErrMsg(out, err, "compiler produced no object output"), 1n, t0);
+        } else {
+          xacForwardIo(out, err);
+          return xacErr("compiler produced no object output");
+        }
+      } else if ((!(outObj === null))) {
+        const pubOk = sysRename(stagedObj, outObj);
+        xacRmTempDir(tmpDir);
+        if ((!al_truthy(pubOk))) {
+          return xacErrOpts(opts, "compile", ("could not publish output: " + outObj), 1n, t0);
+        } else {
+          if (al_truthy(emitOk)) {
+            xacEmitBuildOk(opts, outObj, "obj", err, t0);
+          }
+          return 0n;
+        }
+      } else {
+        const stagedLink = xacPathJoin(tmpDir, "out_linked");
+        const lcmd = xacBuildHostLinkArgv(opts, linkTool, stagedObj, stagedLink);
+        const lex = sysExec(lcmd, "");
+        const lrc = nth(0n, lex);
+        const lout = nth(1n, lex);
+        const lerr = nth(2n, lex);
+        const bname = ((!(linkStatic === null)) ? "link-staticlib" : ((!(linkShared === null)) ? "link-shared" : "link-exe"));
+        xacSafeUnlink(stagedObj);
+        if ((!(lrc === 0n))) {
+          xacRmTempDir(tmpDir);
+          return xacEmitBuildFail(opts, lout, lerr, lrc, (bname + " failed"), t0);
+        } else if ((!al_truthy(xacRegularFileP(stagedLink)))) {
+          xacRmTempDir(tmpDir);
+          if (al_truthy(opts.get("json"))) {
+            return xacEmitJsonErr("compile", xacPickErrMsg(lout, lerr, (bname + " produced no output")), 1n, t0);
+          } else {
+            xacForwardIo(lout, lerr);
+            return xacErr((bname + " produced no output"));
+          }
+        } else if ((!(al_truthy(sysRename(stagedLink, dest))))) {
+          xacRmTempDir(tmpDir);
+          return xacErrOpts(opts, "compile", ("could not publish output: " + dest), 1n, t0);
+        } else {
+          xacRmTempDir(tmpDir);
+          if (al_truthy(emitOk)) {
+            xacEmitBuildOk(opts, dest, bname, lerr, t0);
+          }
+          if (al_truthy(willRun)) {
+            return xacRunBuilt(opts, dest, null, bname, t0);
+          } else {
+            return 0n;
+          }
+        }
+      }
+    })());
+  })());
+}
+
+/** Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it. */
 /** @param {XacOpts} opts @param {string} compiler @param {string} selfDir @param {bigint} t0 @caps (!io !fs !net !exec !try) @returns {bigint} */
 function xacDoCompileWith(opts, compiler, selfDir, t0) {
-  const destination = opts.get("bin");
-  const xaoDestination = (al_truthy(opts.get("xao-cache")) ? destination : null);
-  return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (tmpDir((al_truthy(xaoDestination) ? cons(true, null) : xacBuildStagingDir(destination))))(), (() => {
-    const staged = (al_truthy(xaoDestination) ? xaoDestination : xacPathJoin(tmpDir, "out_bin"));
-    const fastStaged = (al_truthy(tmpDir) ? xacPathJoin(tmpDir, "out_fast") : null);
-    const willRun = (
-      (!(opts.get("run") === null))
-        ? true
-        : (al_truthy(opts.get("acr")) ? al_bool((destination === null)) : null)
-    );
-    const emitOk = (al_truthy(opts.get("json")) ? al_bool((!al_truthy(willRun))) : ((al_truthy(opts.get("acr")) && (destination === null)) ? null : true));
-    const res = ((al_truthy(opts.get("acr")) && (opts.get("acr-fastpath") === null)) ? (() => {
-      const bname = (al_truthy(xacA64TargetP(opts)) ? "acr-a64" : "acr");
-      return cons(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname);
-    })() : (al_truthy(opts.get("xao-cache")) ? cons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao") : (al_truthy(xacA64TargetP(opts)) ? cons(xacBuildElfAs(opts, compiler, staged, "aarch64", t0, emitOk), "aarch64") : ((al_truthy(xacFastEligibleP(opts)) && al_truthy(xacTryBuildFast(opts, compiler, fastStaged))) ? cons(xacFinishBuild(opts, fastStaged, "daemon", "", t0, emitOk), "daemon") : cons(xacBuildElf(opts, compiler, staged, t0, emitOk), "x86-64")))));
-    const brc = head(res);
-    const usedBackend = tail(res);
-    const runPath = (al_truthy(destination) ? destination : (al_equal(usedBackend, "daemon") ? fastStaged : staged));
-    const rc = (
-      (brc === 0n)
-        ? xacRunBuilt(opts, runPath, al_bool((destination === null)), usedBackend, t0)
-        : brc
-    );
-    xacRmTempDir(tmpDir);
-    return rc;
-  })());
+  if (al_truthy(xacObjModeP(opts))) {
+    return xacDoCompileObj(opts, compiler, t0);
+  } else {
+    const destination = opts.get("bin");
+    const xaoDestination = (al_truthy(opts.get("xao-cache")) ? destination : null);
+    return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (tmpDir((al_truthy(xaoDestination) ? cons(true, null) : xacBuildStagingDir(destination))))(), (() => {
+      const staged = (al_truthy(xaoDestination) ? xaoDestination : xacPathJoin(tmpDir, "out_bin"));
+      const fastStaged = (al_truthy(tmpDir) ? xacPathJoin(tmpDir, "out_fast") : null);
+      const willRun = (
+        (!(opts.get("run") === null))
+          ? true
+          : (al_truthy(opts.get("acr")) ? al_bool((destination === null)) : null)
+      );
+      const emitOk = (al_truthy(opts.get("json")) ? al_bool((!al_truthy(willRun))) : ((al_truthy(opts.get("acr")) && (destination === null)) ? null : true));
+      const res = ((al_truthy(opts.get("acr")) && (opts.get("acr-fastpath") === null)) ? (() => {
+        const bname = (al_truthy(xacA64TargetP(opts)) ? "acr-a64" : "acr");
+        return cons(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname);
+      })() : (al_truthy(opts.get("xao-cache")) ? cons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao") : (al_truthy(xacA64TargetP(opts)) ? cons(xacBuildElfAs(opts, compiler, staged, "aarch64", t0, emitOk), "aarch64") : ((al_truthy(xacFastEligibleP(opts)) && al_truthy(xacTryBuildFast(opts, compiler, fastStaged))) ? cons(xacFinishBuild(opts, fastStaged, "daemon", "", t0, emitOk), "daemon") : cons(xacBuildElf(opts, compiler, staged, t0, emitOk), "x86-64")))));
+      const brc = head(res);
+      const usedBackend = tail(res);
+      const runPath = (al_truthy(destination) ? destination : (al_equal(usedBackend, "daemon") ? fastStaged : staged));
+      const rc = (
+        (brc === 0n)
+          ? xacRunBuilt(opts, runPath, al_bool((destination === null)), usedBackend, t0)
+          : brc
+      );
+      xacRmTempDir(tmpDir);
+      return rc;
+    })());
+  }
 }
 
 /** Remove the temporary optimized source file and temp directory produced by alien-opt. */
@@ -4142,8 +4599,8 @@ function xacDoLean(opts, selfDir, t0) {
   const fileP = opts.get("file");
   if (al_truthy(opts.get("no-typecheck"))) {
     return xacErrOpts(opts, "lean", "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)", 1n, t0);
-  } else if (al_truthy(xacA64TargetP(opts))) {
-    return xacErrOpts(opts, "lean", "--lean does not support --target aarch64-linux", 1n, t0);
+  } else if (al_truthy(xacNonX64TargetP(opts))) {
+    return xacErrOpts(opts, "lean", ("--lean does not support --target " + opts.get("target")), 1n, t0);
   } else if ((fileP === null)) {
     return xacErrOpts(opts, "lean", "--lean requires --file <path>", 1n, t0);
   } else if ((!al_truthy(xacRegularFileP(fileP)))) {
@@ -4231,8 +4688,8 @@ function xacRunRenderOn(opts, selfDir, srcPath, origPath, t0) {
 /** @param {XacOpts} opts @param {string} selfDir @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
 function xacDoRender(opts, selfDir, t0) {
   const fileP = opts.get("file");
-  if (al_truthy(xacA64TargetP(opts))) {
-    return xacErrOpts(opts, "render", "--render does not support --target aarch64-linux", 1n, t0);
+  if (al_truthy(xacNonX64TargetP(opts))) {
+    return xacErrOpts(opts, "render", ("--render does not support --target " + opts.get("target")), 1n, t0);
   } else if ((fileP === null)) {
     return xacErrOpts(opts, "render", "--render requires --file <path>", 1n, t0);
   } else if ((!al_truthy(xacRegularFileP(fileP)))) {
@@ -4809,6 +5266,59 @@ function xacRunShadowedP(path, fn) {
   }
 }
 
+/** Guard a writable output path against empty strings, control chars, symlinks, input aliasing, and directories. */
+/** @param {XacOpts} opts @param {string} flag @param {unknown} outP @param {string} compiler @caps (!fs-ro !exec !try) @returns {unknown} */
+function xacValidateOutPath(opts, flag, outP, compiler) {
+  if ((outP === null)) {
+    return null;
+  } else if (((al_len(outP) === 0n) || al_truthy(xacHasBadPathCtrlP(outP)))) {
+    return ("invalid " + flag + " path: " + outP);
+  } else {
+    const shit = xacPathSymlinkHit(outP);
+    if ((!(shit === null))) {
+      return ("Security error: refusing symlinked " + flag + " path: " + shit);
+    } else if (al_truthy(xacBuildOutputAliasP(opts, outP, compiler))) {
+      return (flag + " aliases a compiler input");
+    } else if (al_truthy((() => {
+      const st = xacTryStat(outP);
+      return (al_truthy(st) ? nth(3n, st) : null);
+    })())) {
+      return (flag + " path is a directory: " + outP);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Validate all active object/link/header output paths and check for output-to-header aliasing. */
+/** @param {XacOpts} opts @param {string} compiler @caps (!fs-ro !exec !try) @returns {unknown} */
+function xacValidateObjOutputs(opts, compiler) {
+  const outObj = opts.get("out-obj");
+  const linkExe = opts.get("link-exe");
+  const linkShared = opts.get("link-shared");
+  const linkStatic = opts.get("link-staticlib");
+  const hdr = opts.get("emit-header");
+  const primary = (
+    al_truthy(outObj)
+      ? outObj
+      : (al_truthy(linkExe) ? linkExe : (al_truthy(linkShared) ? linkShared : linkStatic))
+  );
+  const e1 = xacValidateOutPath(opts, "--out-obj", outObj, compiler);
+  const e2 = (al_truthy(e1) ? e1 : xacValidateOutPath(opts, "--link-exe", linkExe, compiler));
+  const e3 = (al_truthy(e2) ? e2 : xacValidateOutPath(opts, "--link-shared", linkShared, compiler));
+  const e4 = (al_truthy(e3) ? e3 : xacValidateOutPath(opts, "--link-staticlib", linkStatic, compiler));
+  const e5 = (al_truthy(e4) ? e4 : xacValidateOutPath(opts, "--emit-header", hdr, compiler));
+  if ((!(e5 === null))) {
+    return e5;
+  } else if (((!(hdr === null)) &&
+    (!(primary === null)) &&
+    (al_equal(hdr, primary) || al_truthy(xacOutputAliasP(hdr, primary))))) {
+    return "--emit-header path aliases the primary build output";
+  } else {
+    return null;
+  }
+}
+
 /**
  * Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output
  * aliasing before building.
@@ -4838,7 +5348,10 @@ function xacDoCompile(opts, selfDir, t0) {
       } else {
         return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), (() => {
           const binary = opts.get("bin");
-          if (al_truthy(xacBuildOutputAliasP(opts, binary, compiler))) {
+          const objErr = xacValidateObjOutputs(opts, compiler);
+          if ((!(objErr === null))) {
+            return xacErrOpts(opts, "compile", objErr, 1n, t0);
+          } else if (al_truthy(xacBuildOutputAliasP(opts, binary, compiler))) {
             return xacErrOpts(opts, "compile", "output aliases a compiler input", 1n, t0);
           } else if (al_truthy(fileP)) {
             return xacDoCompileFile(opts, fileP, compiler, selfDir, t0);
@@ -9113,8 +9626,8 @@ function xacDoVerify(opts, selfDir, t0) {
       return xacErrOpts(opts, "verify", "--verify requires --file <path>", 1n, t0);
     } else if ((!al_truthy(xacRegularFileP(fileP)))) {
       return xacErrOpts(opts, "verify", ("input file not found: " + fileP), 1n, t0);
-    } else if (al_truthy(xacA64TargetP(opts))) {
-      return xacErrOpts(opts, "verify", "--verify does not support --target aarch64-linux", 1n, t0);
+    } else if (al_truthy(xacNonX64TargetP(opts))) {
+      return xacErrOpts(opts, "verify", ("--verify does not support --target " + opts.get("target")), 1n, t0);
     } else if ((!(opts.get("xao-cache") === null))) {
       return xacErrOpts(opts, "verify", "--verify does not support --xao-cache", 1n, t0);
     } else if (((!(opts.get("caps") === null)) && (!(al_equal(opts.get("caps"), "none"))))) {
@@ -9351,6 +9864,10 @@ function xacFlagForKey(opts, k) {
     return al_map_get_or(opts, "lean-out-flag", "--lean-out");
   } else if (al_equal(k, "aln-manifest")) {
     return "--aln-manifest";
+  } else if (al_equal(k, "link-libs-rev")) {
+    return "--link-lib";
+  } else if (al_equal(k, "link-dirs-rev")) {
+    return "--link-dir";
   } else {
     return ("--" + k);
   }
@@ -9935,6 +10452,10 @@ function xacAcrConflictErr(opts) {
     } else {
       return null;
     }
+  } else if (al_truthy(xacAppleTargetP(opts))) {
+    return cons("compile", ("--acr is not supported on " + opts.get("target") + " (deferred to Phase 2B)"));
+  } else if ((al_truthy(xacObjModeP(opts)) || al_truthy(opts.get("lib")))) {
+    return cons("compile", "--acr can only be used with ELF compilation (--file or --aln-manifest)");
   } else if ((al_truthy(opts.get("acr-coop")) && al_truthy(opts.get("o2")))) {
     return cons("compile", "--acr-coop cannot be combined with -O2");
   } else if ((!(opts.get("jit-aln") === null))) {
@@ -10027,8 +10548,8 @@ function xacDaemonDroppedFlag(opts, mode) {
     }
   } else if (al_truthy(opts.get("o2"))) {
     return "-O2";
-  } else if (al_truthy(xacA64TargetP(opts))) {
-    return "--target aarch64-linux";
+  } else if (al_truthy(xacNonX64TargetP(opts))) {
+    return ("--target " + opts.get("target"));
   } else if (al_truthy(opts.get("no-shake"))) {
     return "--no-shake";
   } else if ((al_truthy(opts.get("shake")) && (!(al_equal(mode, "compile-daemon"))))) {
@@ -10097,6 +10618,170 @@ function xacNoTypecheckConflictErr(opts) {
   }
 }
 
+/** Count how many mutually exclusive primary build output flags are set in opts. */
+/** @param {XacOpts} opts @returns {bigint} */
+function xacOutputModeCount(opts) {
+  return al_wrap((((!(opts.get("bin") === null)) ? 1n : 0n) + al_wrap((((!(opts.get("out-obj") === null)) ? 1n : 0n) + al_wrap((((!(opts.get("link-exe") === null)) ? 1n : 0n) + al_wrap((((!(opts.get("link-shared") === null)) ? 1n : 0n) + ((!(opts.get("link-staticlib") === null)) ? 1n : 0n)))))))));
+}
+
+/** Return the first active multi-target/object/link flag name in opts, or nil if none is set. */
+/** @param {XacOpts} opts @returns {unknown} */
+function xacFirstMtFlag(opts) {
+  if ((!(opts.get("out-obj") === null))) {
+    return "--out-obj";
+  } else if ((!(opts.get("link-exe") === null))) {
+    return "--link-exe";
+  } else if ((!(opts.get("link-shared") === null))) {
+    return "--link-shared";
+  } else if ((!(opts.get("link-staticlib") === null))) {
+    return "--link-staticlib";
+  } else if (al_truthy(opts.get("lib"))) {
+    return "--lib";
+  } else if ((!(opts.get("lib-prefix") === null))) {
+    return "--lib-prefix";
+  } else if ((!(opts.get("emit-header") === null))) {
+    return "--emit-header";
+  } else if ((!(opts.get("minos") === null))) {
+    return "--minos";
+  } else if ((!(opts.get("sdk-version") === null))) {
+    return "--sdk-version";
+  } else if ((!(opts.get("link-libs-rev") === null))) {
+    return "--link-lib";
+  } else if ((!(opts.get("link-dirs-rev") === null))) {
+    return "--link-dir";
+  } else {
+    return null;
+  }
+}
+
+/** Return the active non-compile mode flag name for conflict diagnostics, or nil. */
+/** @param {XacOpts} opts @returns {unknown} */
+function xacActiveNonCompileFlag(opts) {
+  if (al_truthy(opts.get("emit-air"))) {
+    return "--emit-air";
+  } else if (al_truthy(opts.get("emit-air-l"))) {
+    return "--emit-air-l";
+  } else if (al_truthy(opts.get("lean"))) {
+    return "--lean";
+  } else if ((!(opts.get("render") === null))) {
+    return "--render";
+  } else if (al_truthy(opts.get("fmt"))) {
+    return "--fmt";
+  } else if (al_truthy(opts.get("verify"))) {
+    return "--verify";
+  } else if (al_truthy(opts.get("verify-native"))) {
+    return "--verify-native";
+  } else if (al_truthy(opts.get("expand-macros"))) {
+    return "--expand-macros";
+  } else if ((!(opts.get("jit-aln") === null))) {
+    return "--jit-aln";
+  } else if (al_truthy(opts.get("compile-daemon"))) {
+    return "--compile-daemon";
+  } else if (al_truthy(opts.get("daemon-start"))) {
+    return "--daemon-start";
+  } else if (al_truthy(opts.get("daemon-stop"))) {
+    return "--daemon-stop";
+  } else if (al_truthy(opts.get("daemon-status"))) {
+    return "--daemon-status";
+  } else if ((!(opts.get("eval-fast") === null))) {
+    return "--eval-fast";
+  } else if ((!(opts.get("setup-git-diff") === null))) {
+    return "--setup-git-diff";
+  } else if (al_truthy(opts.get("reader-self-test"))) {
+    return "--reader-self-test";
+  } else {
+    return null;
+  }
+}
+
+/** Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed. */
+/** @param {XacOpts} opts @caps !exec @returns {unknown} */
+function xacMtConflictErr(opts) {
+  const apple = xacAppleTargetP(opts);
+  const ios = xacIosTargetP(opts);
+  const tgt = xacTargetName(opts);
+  const ncFlag = xacActiveNonCompileFlag(opts);
+  const mtFlag = xacFirstMtFlag(opts);
+  if ((al_truthy(apple) && al_truthy(opts.get("safe-jit")))) {
+    return cons("jit", ("--safe-jit is not supported on " + tgt));
+  } else if ((al_truthy(apple) && al_truthy(opts.get("sandbox")))) {
+    return cons("jit", ("--sandbox is not supported on " + tgt));
+  } else if ((al_truthy(apple) && (!(opts.get("jit-aln") === null)))) {
+    return cons("jit", ("--jit-aln is not supported on " + tgt));
+  } else if (((!(ncFlag === null)) && (!(mtFlag === null)))) {
+    return cons("cli", (mtFlag + " cannot be combined with " + ncFlag));
+  } else if ((al_truthy(apple) && (!(opts.get("bin") === null)))) {
+    return cons("compile", ("--out-elf is not supported on " + tgt + " (use --out-obj <path.o>)"));
+  } else if ((al_truthy(ios) && (!(opts.get("link-exe") === null)))) {
+    return cons(
+      "compile",
+      ("--link-exe is not supported on " + tgt + " (iOS targets are library-only; use --out-obj or --link-staticlib)")
+    );
+  } else if ((al_truthy(ios) && (!(opts.get("run") === null)))) {
+    return cons("run", ("--run is not supported on " + tgt + " (iOS targets are library-only)"));
+  } else if ((al_truthy(xacDarwinTargetP(opts)) &&
+    (!(opts.get("run") === null)) &&
+    (!al_truthy(xacHostDarwinP())))) {
+    return cons("run", "--run on aarch64-apple-darwin is not supported on a non-Darwin host");
+  } else if (((!(opts.get("minos") === null)) && (!al_truthy(apple)))) {
+    return cons(
+      "cli",
+      ("--minos is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " + tgt)
+    );
+  } else if (((!(opts.get("sdk-version") === null)) && (!al_truthy(apple)))) {
+    return cons(
+      "cli",
+      ("--sdk-version is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " + tgt)
+    );
+  } else if (((!(opts.get("out-obj") === null)) && (!(opts.get("bin") === null)))) {
+    return cons("cli", "--out-obj cannot be combined with --out-elf/--bin");
+  } else if ((xacOutputModeCount(opts) > 1n)) {
+    return cons(
+      "cli",
+      "--out-elf/--bin, --out-obj, --link-exe, --link-shared, and --link-staticlib are mutually exclusive"
+    );
+  } else if ((al_truthy(opts.get("lib")) && (!(opts.get("bin") === null)))) {
+    return cons(
+      "cli",
+      "--lib cannot be combined with --out-elf (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)"
+    );
+  } else if ((al_truthy(opts.get("lib")) && (!(opts.get("link-exe") === null)))) {
+    return cons(
+      "cli",
+      "--lib cannot be combined with --link-exe (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)"
+    );
+  } else if ((al_truthy(opts.get("lib")) && (!al_truthy(xacObjModeP(opts))))) {
+    return cons("cli", "--lib requires --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>");
+  } else if (((!(opts.get("lib-prefix") === null)) && (!al_truthy(xacEffectiveLibP(opts))))) {
+    return cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)");
+  } else if (((!(opts.get("emit-header") === null)) && (!al_truthy(xacObjModeP(opts))))) {
+    return cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
+  } else if ((((!(opts.get("link-libs-rev") === null)) || (!(opts.get("link-dirs-rev") === null))) &&
+    (opts.get("link-exe") === null) &&
+    (opts.get("link-shared") === null))) {
+    return cons("cli", "--link-lib and --link-dir require --link-exe or --link-shared");
+  } else if (((!(opts.get("run") === null)) &&
+    ((!(opts.get("out-obj") === null)) ||
+      (!(opts.get("link-shared") === null)) ||
+      (!(opts.get("link-staticlib") === null)) ||
+      al_truthy(opts.get("lib"))))) {
+    return cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib");
+  } else if ((((!(opts.get("xao-cache") === null)) || al_truthy(opts.get("auto-xao"))) &&
+    (al_truthy(xacObjModeP(opts)) || al_truthy(apple)))) {
+    return cons(
+      "compile",
+      "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple targets)"
+    );
+  } else if ((al_truthy(apple) &&
+    (ncFlag === null) &&
+    (!al_truthy(xacObjModeP(opts))) &&
+    ((!(opts.get("file") === null)) || (!(opts.get("manifest") === null))))) {
+    return cons("compile", ("--out-elf is not supported on " + tgt + " (use --out-obj <path.o>)"));
+  } else {
+    return null;
+  }
+}
+
 /** Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch. */
 /** @caps (!io !fs !net !exec !try) @returns {bigint} */
 function xaCliMain() {
@@ -10148,7 +10833,7 @@ function xaCliMain() {
         } else {
           return cons((al_truthy(opts0.get("emit-air-l")) ? "emit-air-l" : "emit-air"), ce);
         }
-      })() : null)))))))))))));
+      })() : ((!(xacMtConflictErr(opts0) === null)) ? xacMtConflictErr(opts0) : null))))))))))))));
       if ((!(preErr === null))) {
         return xacErrOpts(opts0, head(preErr), tail(preErr), 1n, t0);
       } else {

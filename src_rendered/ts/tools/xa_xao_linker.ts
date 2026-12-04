@@ -2039,7 +2039,7 @@ export function xalValidateBtblBin(bin: string, pos: bigint, n: bigint, clen: bi
 }
 
 /**
- * Accept only CAP_CHECKED masks built from defined capability bits (0..8 = 511) plus optional verified
+ * Accept only CAP_CHECKED masks built from defined capability bits (0..9 = 1023) plus optional verified
  * effect-poly closure bit 16, which is meaningless without a non-zero capability mask. BigInt-safe range
  * guards run first so a forged 64-bit word can never reach `fxand`.
  */
@@ -2049,8 +2049,8 @@ export function xalCchkMaskValidP(v: unknown): boolean {
     (
       al_bool((v <= 131071n)) &&
       (
-        al_bool(((v & 66047n) === v)) &&
-        (al_bool(((v & 65536n) === 0n)) || al_bool(((v & 511n) > 0n)))
+        al_bool(((v & 66559n) === v)) &&
+        (al_bool(((v & 65536n) === 0n)) || al_bool(((v & 1023n) > 0n)))
       )
     )
   );
@@ -3321,7 +3321,7 @@ export function xalScanLispAtom(s: string, i: bigint, n: bigint, hasUp: boolean)
   }
 }
 
-/** Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn) to its bitmask. */
+/** Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn, ffi) to its bitmask. */
 export function xalCapNameMask(c: string): bigint {
   if (al_equal(c, "io")) {
     return 1n;
@@ -3343,6 +3343,8 @@ export function xalCapNameMask(c: string): bigint {
     return 128n;
   } else if (al_equal(c, "dyn")) {
     return 256n;
+  } else if (al_equal(c, "ffi")) {
+    return 512n;
   } else {
     return 0n;
   }
@@ -3737,7 +3739,9 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
           al_equal(tok, "defstruct") ||
           al_equal(tok, "data") ||
           al_equal(tok, "type") ||
-          al_equal(tok, "defmacro"))) {
+          al_equal(tok, "defmacro") ||
+          al_equal(tok, "extern-c") ||
+          al_equal(tok, "export-c"))) {
           return xalScanLoop(s, e, n, depth, null, 8n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, xalDeclStart(mstTr, tok));
         } else {
           return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstTr);
@@ -3996,7 +4000,7 @@ export function xalPackImportsLoop(keys: XalStrList, selfMods: XalStrSet, acc: X
  * Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
  */
 export function xalSigScannerVer(): string {
-  return "xsg8-scan-v3";
+  return "xsg8-scan-v4";
 }
 
 /** Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries. */
@@ -7925,10 +7929,10 @@ export function xalSigFileNameFor(target: unknown): string {
 
 /**
  * Single source of truth for the .xao2 cache format version; bump whenever cached object metadata changes
- * meaning (CAP_CHECKED bit 16 did), so every pre-existing cached object and plan misses instead of being reused.
+ * meaning (CAP_CHECKED bit 9 !ffi and bit 16 did), so every pre-existing cached object and plan misses instead of being reused.
  */
 export function xalCacheFormatVer(): string {
-  return "private-xao-v8";
+  return "private-xao-v9";
 }
 
 /** Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy). */
@@ -8898,7 +8902,13 @@ export function xalIfaceHeadKwP(tok: string): boolean {
       al_equal(tok, "module") ||
       (
         al_equal(tok, "struct") ||
-        (al_equal(tok, "defstruct") || (al_equal(tok, "data") || al_equal(tok, "type")))
+        (
+          al_equal(tok, "defstruct") ||
+          (
+            al_equal(tok, "data") ||
+            (al_equal(tok, "type") || (al_equal(tok, "extern-c") || al_equal(tok, "export-c")))
+          )
+        )
       )
     )
   );
@@ -9213,7 +9223,9 @@ export function xalIfaceHdrLoop(s: unknown, i: unknown, n: unknown, depth: unkno
           al_equal(tok, "data") ||
           al_equal(tok, "type") ||
           al_equal(tok, "export") ||
-          al_equal(tok, "import"))) {
+          al_equal(tok, "import") ||
+          al_equal(tok, "extern-c") ||
+          al_equal(tok, "export-c"))) {
           return xalIfaceHdrLoop(s, e, n, depth, bdepth, 2n, true, xalXifPushTok(xalXifPushTok(acc, "("), tok));
         } else if (al_equal(tok, "module")) {
           if ((bdepth > 0n)) {
@@ -12731,11 +12743,19 @@ export function xalRunSelfTestSigs(): unknown {
               const sumC2 = xalScanSummary("(def cret ((x i64)) -> (vec i64) (!fs-ro !dyn) x)\n", 50n, 1n, "7777777777777777777777777777777777777777777777777777777777777777");
               const sumC3 = xalScanSummary("(def cnil nil -> (i64 (> result 0)) (!io !try) 1)\n", 49n, 1n, "8888888888888888888888888888888888888888888888888888888888888888");
               const sumCm = xalScanSummary("(module cm (export cpub) (def cpub () !exec 1) (def chid () !net 2))\n", 73n, 1n, "9999999999999999999999999999999999999999999999999999999999999999");
+              const sumFfi1 = xalScanSummary("(def f1 (p) !ffi (ffi-ptr-add p 8))\n", 36n, 1n, "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1");
+              const sumFfi2 = xalScanSummary("(def f2 (p) (!ffi !ffi) (ffi-read-i64 p 0))\n", 44n, 1n, "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2");
+              const sumFfi3 = xalScanSummary("(def f3 (p) (!io !ffi) (ffi-write-i64 p 0 1))\n", 46n, 1n, "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3");
+              const sumExt1 = xalScanSummary("(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n", 52n, 1n, "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4");
+              const sumExt2 = xalScanSummary("(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> i64)\n", 52n, 1n, "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5");
               const cpmC0 = xalUnpackU64Map(al_at(sumC0, 9n));
               const cpmC1 = xalUnpackU64Map(al_at(sumC1, 9n));
               const cpmC2 = xalUnpackU64Map(al_at(sumC2, 9n));
               const cpmC3 = xalUnpackU64Map(al_at(sumC3, 9n));
               const cpmCm = xalUnpackU64Map(al_at(sumCm, 9n));
+              const cpmF1 = xalUnpackU64Map(al_at(sumFfi1, 9n));
+              const cpmF2 = xalUnpackU64Map(al_at(sumFfi2, 9n));
+              const cpmF3 = xalUnpackU64Map(al_at(sumFfi3, 9n));
               const ccache0 = mapPut(new Map(), "c.aln", sumC1);
               const cblob = xalEncSigEntries(["c.aln"], ccache0, [bytesU32(1n), "XSG8"]);
               const ccache1 = xalDecSigEntries(cblob, 8n, al_len(cblob), 1n, new Map());
@@ -12772,8 +12792,20 @@ export function xalRunSelfTestSigs(): unknown {
                 (!(al_equal(cpmC3.get("cnil"), 129n))) ||
                 (!(al_equal(cpmCm.get("cm/cpub"), 16n))) ||
                 cpmCm.has("cm/chid") ||
-                (!(al_equal(al_at(ccache1.get("c.aln"), 9n), al_at(sumC1, 9n)))))) {
-                return "Self-test failed: effect cap cmask scan, hash invalidation, or XSG8 cap round-trip";
+                (!(al_equal(al_at(ccache1.get("c.aln"), 9n), al_at(sumC1, 9n)))) ||
+                (!(al_equal(cpmF1.get("f1"), 512n))) ||
+                (!(al_equal(cpmF2.get("f2"), 512n))) ||
+                (!(al_equal(cpmF3.get("f3"), 513n))) ||
+                al_equal(al_at(sumExt1, 7n), al_at(sumExt2, 7n)) ||
+                (!al_truthy(xalCchkMaskValidP(512n))) ||
+                (!al_truthy(xalCchkMaskValidP(1023n))) ||
+                al_truthy(xalCchkMaskValidP(1024n)) ||
+                (!al_truthy(xalCchkMaskValidP(66048n))) ||
+                (!al_truthy(xalCchkMaskValidP(66559n))) ||
+                al_truthy(xalCchkMaskValidP(66560n)) ||
+                (!(al_truthy(xalUnitMayHaveIfaceP("(extern-c c-h \"hypot\" ((x f64)) -> f64)\n")))) ||
+                (!(al_truthy(xalUnitMayHaveIfaceP("(export-c \"my_fn\" my-fn ((x i64)) -> i64)\n")))))) {
+                return "Self-test failed: effect cap cmask scan, !ffi bit 9, hash invalidation, or XSG8 cap round-trip";
               } else {
                 return null;
               }
@@ -13003,7 +13035,7 @@ export function xalRunSelfTestW8Fixes(): unknown {
   const cchkOk = mapPut(new Map(), "noisy", 65537n);
   const cchkHi = mapPut(new Map(), "noisy", 131073n);
   const cchkHiClo = mapPut(new Map(), "noisy", 196609n);
-  const cchkMid = mapPut(new Map(), "noisy", 513n);
+  const cchkMid = mapPut(new Map(), "noisy", 1025n);
   const cchkBare = mapPut(new Map(), "noisy", 65536n);
   const cchkNeg = mapPut(new Map(), "noisy", -1n);
   const cexpIo = mapPut(new Map(), "noisy", cons(1n, 1n));

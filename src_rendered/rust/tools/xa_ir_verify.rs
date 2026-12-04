@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 390 fns, 0 structs | 49 effectful]
+// [Alien pure view (rust) | 391 fns, 0 structs | 49 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4856,6 +4856,34 @@ pub fn xav_air_parse_dsts(dspec: Val) -> Val {
     }
 }
 
+/// Validate the 2 leading metadata operands `(sym C_NAME) (i nfixed)` for `call.ext` and `call.ext.raw`.
+pub fn xav_air_check_call_ext_args(op: Val, args: Val) -> Val {
+    if (!((op == "call.ext") || (op == "call.ext.raw"))) {
+        None
+    } else if (xav_list_len(args) < 2) {
+        concat(op, " requires at least 2 metadata operands: (sym C_NAME) (i nfixed)")
+    } else {
+        let a0 = nth(0, args);
+        let a1 = nth(1, args);
+        if (!(pairp(a0) &&
+            (xav_air_id(head(a0)) == "sym") &&
+            pairp(tail(a0)) &&
+            tail(tail(a0)).is_none() &&
+            (symbolp(nth(1, a0)) || stringp(nth(1, a0))))) {
+            concat(op, " operand 0 must be (sym C_NAME)")
+        } else if (!(pairp(a1) &&
+            (xav_air_id(head(a1)) == "i") &&
+            pairp(tail(a1)) &&
+            tail(tail(a1)).is_none() &&
+            numberp(nth(1, a1)) &&
+            (nth(1, a1) >= 0))) {
+            concat(op, " operand 1 must be non-negative (i nfixed)")
+        } else {
+            None
+        }
+    }
+}
+
 /// Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err)
 pub fn xav_air_parse_inst(form: Val) -> Val {
     if ((!pairp(form)) || (xav_list_len(form) < 1)) {
@@ -4885,7 +4913,12 @@ pub fn xav_air_parse_inst(form: Val) -> Val {
                             if ok_s.is_none() {
                                 (None, None, err_s)
                             } else {
-                                (true, vec![dsts, op, args, xav_append_fast(cls0, tcls)], None)
+                                let ce_err = xav_air_check_call_ext_args(op, args);
+                                if (!ce_err.is_none()) {
+                                    (None, None, ce_err)
+                                } else {
+                                    (true, vec![dsts, op, args, xav_append_fast(cls0, tcls)], None)
+                                }
                             }
                         }
                     }
@@ -4898,7 +4931,12 @@ pub fn xav_air_parse_inst(form: Val) -> Val {
             if ok_s.is_none() {
                 (None, None, err_s)
             } else {
-                (true, vec![None, hd, args, cls], None)
+                let ce_err = xav_air_check_call_ext_args(hd, args);
+                if (!ce_err.is_none()) {
+                    (None, None, ce_err)
+                } else {
+                    (true, vec![None, hd, args, cls], None)
+                }
             }
         }
     }
@@ -5541,8 +5579,10 @@ pub fn xav_air_inst_is_safepoint_p(ins: Vec<Val>, fn_eff_map: XaiStrSet) -> bool
         } else {
             true
         }
-    } else if ((op == "call.clo") || (op == "h.mv.call")) {
+    } else if ((op == "call.clo") || (op == "h.mv.call") || (op == "call.ext")) {
         true
+    } else if (op == "call.ext.raw") {
+        None
     } else if (op == "call.rt") {
         (!(al_truthy(xav_air_clauses_has_attr_p(cls, "nogc")) &&
             (!(al_truthy(xav_air_clauses_has_attr_p(cls, "safepoint"))))))
@@ -5572,11 +5612,17 @@ pub fn xav_air_inst_is_safepoint_p(ins: Vec<Val>, fn_eff_map: XaiStrSet) -> bool
     }
 }
 
-/// Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `h.mv.call`) subject to Rule P1 call-argument checks.
+/// Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `call.ext`, `call.ext.raw`, `h.mv.call`) subject to Rule P1 call-argument checks.
 pub fn xav_air_is_any_call_p(op: String) -> bool {
     (
         (op == "call") ||
-        ((op == "call.u") || ((op == "call.clo") || ((op == "call.rt") || (op == "h.mv.call"))))
+        (
+            (op == "call.u") ||
+            (
+                (op == "call.clo") ||
+                ((op == "call.rt") || ((op == "call.ext") || ((op == "call.ext.raw") || (op == "h.mv.call"))))
+            )
+        )
     )
 }
 

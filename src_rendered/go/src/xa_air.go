@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 512 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 530 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -732,7 +732,7 @@ func xaAirEffNames(mask any) XaAirStrList {
 	}
 }
 
-// Maps a capability name (io, fs-ro, fs-rw, fs, net, etc.) to its bitmask value.
+// Maps a capability name (io, fs-ro, fs-rw, fs, net, ..., ffi) to its bitmask value.
 func xaAirCapBit(name string) int64 {
 	if alEqual(name, "io") {
 		return 1
@@ -754,17 +754,20 @@ func xaAirCapBit(name string) int64 {
 		return 128
 	} else if alEqual(name, "dyn") {
 		return 256
+	} else if alEqual(name, "ffi") {
+		return 512
 	} else {
 		return 0
 	}
 }
 
-// Decodes a 9-bit capability bitmask into its canonical ordered list of capability names.
+// Decodes a 10-bit capability bitmask (0..1023) into its canonical ordered list of capability names.
 func xaAirCapNames(mask any) XaAirStrList {
-	if ((!numberp(mask)) || (mask < 0) || (mask > 511)) {
+	if ((!numberp(mask)) || (mask < 0) || (mask > 1023)) {
 		return nil
 	} else {
-		c8 := func() any { if (!(alEqual((mask & 256), 0))) { return []any{"dyn"} }; return nil }()
+		c9 := func() any { if (!(alEqual((mask & 512), 0))) { return []any{"ffi"} }; return nil }()
+		c8 := func() any { if (!(alEqual((mask & 256), 0))) { return alCons("dyn", c9) }; return c9 }()
 		c7 := func() any { if (!(alEqual((mask & 128), 0))) { return alCons("try", c8) }; return c8 }()
 		c6 := func() any { if (!(alEqual((mask & 64), 0))) { return alCons("jit", c7) }; return c7 }()
 		c5 := func() any { if (!(alEqual((mask & 32), 0))) { return alCons("actors", c6) }; return c6 }()
@@ -785,14 +788,153 @@ func xaAirCapAllowedP(req any, allowed any) bool {
 	if ((!numberp(req)) ||
 		(!numberp(allowed)) ||
 		(req < 0) ||
-		(req > 511) ||
+		(req > 1023) ||
 		(allowed < 0) ||
-		(allowed > 511)) {
+		(allowed > 1023)) {
 		return nil
 	} else {
 		eff := func() any { if (!(alEqual((allowed & 4), 0))) { return (allowed | 2) }; return allowed }()
 		return alEqual((req & eff), req)
 	}
+}
+
+// Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
+func xaTgtLookup(rawName any) any {
+	if (!stringp(rawName)) {
+		return nil
+	} else {
+		s := stringDowncase(rawName)
+		if (alEqual(s, "x86-64-linux") || alEqual(s, "x86_64-linux") || alEqual(s, "x86-64")) {
+			return []any{
+				"x86-64-linux",
+				"x86-64",
+				"linux",
+				"elf64",
+				"",
+				0,
+				0,
+				[]any{"x86-64-linux", "linux", "x86-64", "portable"},
+			}
+		} else if (alEqual(s, "aarch64-linux") || alEqual(s, "arm64-linux") || alEqual(s, "aarch64")) {
+			return []any{
+				"aarch64-linux",
+				"aarch64",
+				"linux",
+				"elf64",
+				"",
+				0,
+				0,
+				[]any{"aarch64-linux", "linux", "aarch64", "portable"},
+			}
+		} else if (alEqual(s, "aarch64-apple-darwin") ||
+			alEqual(s, "arm64-apple-darwin") ||
+			alEqual(s, "arm64-macos")) {
+			return []any{
+				"aarch64-apple-darwin",
+				"aarch64",
+				"darwin",
+				"macho64",
+				"_",
+				1,
+				0,
+				[]any{"aarch64-apple-darwin", "darwin", "apple", "aarch64", "portable"},
+			}
+		} else if (alEqual(s, "aarch64-apple-ios") || alEqual(s, "arm64-ios")) {
+			return []any{
+				"aarch64-apple-ios",
+				"aarch64",
+				"ios",
+				"macho64",
+				"_",
+				2,
+				80,
+				[]any{"aarch64-apple-ios", "ios", "apple", "aarch64", "portable"},
+			}
+		} else if (alEqual(s, "aarch64-apple-ios-sim") || alEqual(s, "arm64-ios-sim")) {
+			return []any{
+				"aarch64-apple-ios-sim",
+				"aarch64",
+				"ios-sim",
+				"macho64",
+				"_",
+				7,
+				80,
+				[]any{"aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"},
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Return the canonical triple name string of a target descriptor.
+func xaTgtName(td any) any {
+	return nth(0, td)
+}
+
+// Return the ISA string ("x86-64" or "aarch64") of a target descriptor.
+func xaTgtIsa(td any) any {
+	return nth(1, td)
+}
+
+// Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor.
+func xaTgtOs(td any) any {
+	return nth(2, td)
+}
+
+// Return the object format string ("elf64" or "macho64") of a target descriptor.
+func xaTgtObjFmt(td any) any {
+	return nth(3, td)
+}
+
+// Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor.
+func xaTgtSymPfx(td any) any {
+	return nth(4, td)
+}
+
+// Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim).
+func xaTgtMachoPlat(td any) any {
+	return nth(5, td)
+}
+
+// Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS).
+func xaTgtCapsDeny(td any) any {
+	return nth(6, td)
+}
+
+// Return the ordered (impl ...) fallback key chain for this target descriptor.
+func xaTgtImplChain(td any) any {
+	return nth(7, td)
+}
+
+// Return true when target descriptor represents any Apple OS (macOS, iOS, or iOS Simulator).
+func xaTgtAppleP(td any) any {
+	return alEqual(nth(3, td), "macho64")
+}
+
+// Return true when target descriptor represents macOS (aarch64-apple-darwin).
+func xaTgtDarwinP(td any) any {
+	return alEqual(nth(2, td), "darwin")
+}
+
+// Return true when target descriptor represents iOS device or iOS Simulator.
+func xaTgtIosP(td any) any {
+	return (alEqual(nth(2, td), "ios") || alEqual(nth(2, td), "ios-sim"))
+}
+
+// Return true when target descriptor represents Linux (x86-64 or AArch64).
+func xaTgtLinuxP(td any) any {
+	return alEqual(nth(2, td), "linux")
+}
+
+// Return true when target descriptor uses the x86-64 ISA.
+func xaTgtX64P(td any) any {
+	return alEqual(nth(1, td), "x86-64")
+}
+
+// Return true when target descriptor uses the AArch64 ISA.
+func xaTgtA64P(td any) any {
+	return alEqual(nth(1, td), "aarch64")
 }
 
 // Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
@@ -912,6 +1054,22 @@ func xaAirTcSlotInfoLo(name any) any {
 		return []any{200, nil}
 	} else if alEqual(name, "extra-args") {
 		return []any{512, true}
+	} else if alEqual(name, "ffi-cleanup-top") {
+		return []any{70064, nil}
+	} else if alEqual(name, "ffi-depth") {
+		return []any{70040, nil}
+	} else if alEqual(name, "ffi-host-gs") {
+		return []any{70032, nil}
+	} else if alEqual(name, "ffi-last-err") {
+		return []any{70048, nil}
+	} else if alEqual(name, "ffi-saved-fp") {
+		return []any{70056, nil}
+	} else if alEqual(name, "ffi-saved-hl") {
+		return []any{70024, nil}
+	} else if alEqual(name, "ffi-saved-hp") {
+		return []any{70016, nil}
+	} else if alEqual(name, "ffi-tramp-prev") {
+		return []any{70072, nil}
 	} else if alEqual(name, "fmt-depth") {
 		return []any{448, nil}
 	} else if alEqual(name, "gc-bytes-alloc") {
@@ -1537,7 +1695,7 @@ func xaAirOpInfoV(op any) any {
 	}
 }
 
-// Operation metadata table for direct, unboxed, closure, and runtime call instructions.
+// Operation metadata table for direct, unboxed, closure, runtime, and external C call instructions.
 func xaAirOpInfoCall(op any) any {
 	if alEqual(op, "call") {
 		return []any{"both", "op", 1, -1, 127, 17}
@@ -1547,6 +1705,10 @@ func xaAirOpInfoCall(op any) any {
 		return []any{"both", "op", 1, -1, 127, 17}
 	} else if alEqual(op, "call.rt") {
 		return []any{"both", "op", 1, -1, 127, 17}
+	} else if alEqual(op, "call.ext") {
+		return []any{"l", "op", 2, -1, 127, 1041}
+	} else if alEqual(op, "call.ext.raw") {
+		return []any{"l", "op", 2, -1, 35, 1040}
 	} else {
 		return nil
 	}
@@ -1829,17 +1991,17 @@ func xaAirParseEffsLoop(xs any, mask any) any {
 	}
 }
 
-// Folds a list of capability names or integer masks into a validated 9-bit capability bitmask.
+// Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
 func xaAirParseCapsLoop(xs any, mask any) any {
 	if (xs == nil) {
 		return xaAirOk(mask)
 	} else {
 		x := alHead(xs)
 		if numberp(x) {
-			if ((x >= 0) && (x <= 511)) {
+			if ((x >= 0) && (x <= 1023)) {
 				return xaAirParseCapsLoop(alTail(xs), (mask | x))
 			} else {
-				return xaAirErr("air-parse: cap mask out of range 0..511")
+				return xaAirErr("air-parse: cap mask out of range 0..1023")
 			}
 		} else {
 			s := xaAirIdentStr(x)
@@ -2209,6 +2371,8 @@ func xaAirOpTakesSym0P(op any) any {
 	return (alEqual(op, "call") ||
 		alEqual(op, "call.u") ||
 		alEqual(op, "call.rt") ||
+		alEqual(op, "call.ext") ||
+		alEqual(op, "call.ext.raw") ||
 		alEqual(op, "tailcall") ||
 		alEqual(op, "tailcall.u") ||
 		alEqual(op, "tailcall.rt") ||
@@ -4892,12 +5056,14 @@ func xaAirVCallOpP(opstr any) any {
 		alEqual(opstr, "tailcall.u"))
 }
 
-// Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, h.mv.call).
+// Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 func xaAirVAnyCallOpP(opstr any) any {
 	return (alEqual(opstr, "call") ||
 		alEqual(opstr, "call.u") ||
 		alEqual(opstr, "call.clo") ||
 		alEqual(opstr, "call.rt") ||
+		alEqual(opstr, "call.ext") ||
+		alEqual(opstr, "call.ext.raw") ||
 		alEqual(opstr, "h.mv.call"))
 }
 
@@ -4953,6 +5119,10 @@ func xaAirVSafepointOpP(inst any, opstr any, flags any, fnMap any, privP any) an
 		}
 	} else if (alEqual(opstr, "call.clo") || alEqual(opstr, "h.mv.call")) {
 		return true
+	} else if alEqual(opstr, "call.ext") {
+		return true
+	} else if alEqual(opstr, "call.ext.raw") {
+		return nil
 	} else if alEqual(opstr, "call.rt") {
 		if (privP == nil) {
 			return true
@@ -7728,54 +7898,168 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, dataMap any, fnMap 
 			return xaAirVPushErr(e3, fnName, blkName, src, "l.memset size must be i64")
 		}
 	} else if alTruthy(xaAirVAnyCallOpP(opstr)) {
-		mvc := xaAirVCountMvDsts(dsts, 0, 0)
-		e0 := xaAirVCheckMvCounts(
-			alHead(mvc),
-			alTail(mvc),
-			alCat(opstr, " result"),
-			fnName,
-			blkName,
-			src,
-			errs,
-		)
-		xargs := func() any {
-			if alEqual(opstr, "call.rt") {
-				if (alEqual(xaAirVCalleeName(args), "rt_b_funcall") && pairp(args) && pairp(alTail(args))) {
-					return alTail(alTail(args))
+		if (alEqual(opstr, "call.ext") || alEqual(opstr, "call.ext.raw")) {
+			return xaAirVCheckInstTypesCallExtHook(opstr, args, dsts, valtbl, fnName, blkName, src, errs)
+		} else {
+			mvc := xaAirVCountMvDsts(dsts, 0, 0)
+			e0 := xaAirVCheckMvCounts(
+				alHead(mvc),
+				alTail(mvc),
+				alCat(opstr, " result"),
+				fnName,
+				blkName,
+				src,
+				errs,
+			)
+			xargs := func() any {
+				if alEqual(opstr, "call.rt") {
+					if (alEqual(xaAirVCalleeName(args), "rt_b_funcall") && pairp(args) && pairp(alTail(args))) {
+						return alTail(alTail(args))
+					} else {
+						return nil
+					}
+				} else if pairp(args) {
+					return alTail(args)
 				} else {
 					return nil
 				}
-			} else if pairp(args) {
-				return alTail(args)
+			}()
+			exqw := func() any { if (xargs == nil) { return 0 }; return xaAirVExtraQwordsOps(xargs, valtbl, 0, 0, 0) }()
+			e1 := xaAirVCheckExtraArgs(exqw, opstr, fnName, blkName, src, e0)
+			if (alEqual(opstr, "call") || alEqual(opstr, "call.u")) {
+				cname := xaAirVCalleeName(args)
+				callee := func() any { if (cname == nil) { return nil }; return xaSbGetVal(cname, fnMap) }()
+				if (callee == nil) {
+					return e1
+				} else {
+					e2 := xaAirVCheckCallSigArgs(
+						alTail(args),
+						xaAirFnParams(callee),
+						0,
+						cname,
+						valtbl,
+						fnName,
+						blkName,
+						src,
+						opstr,
+						e1,
+					)
+					return xaAirVCheckCallSigRets(dsts, xaAirFnRets(callee), 0, cname, fnName, blkName, src, opstr, e2)
+				}
 			} else {
-				return nil
-			}
-		}()
-		exqw := func() any { if (xargs == nil) { return 0 }; return xaAirVExtraQwordsOps(xargs, valtbl, 0, 0, 0) }()
-		e1 := xaAirVCheckExtraArgs(exqw, opstr, fnName, blkName, src, e0)
-		if (alEqual(opstr, "call") || alEqual(opstr, "call.u")) {
-			cname := xaAirVCalleeName(args)
-			callee := func() any { if (cname == nil) { return nil }; return xaSbGetVal(cname, fnMap) }()
-			if (callee == nil) {
 				return e1
+			}
+		}
+	} else {
+		return errs
+	}
+}
+
+// Validate that every argument of call.ext/call.ext.raw is a raw machine scalar (never val), and variadic tail args are promoted (i64/ptr/f64).
+func xaAirVCheckExtArgs(cargs any, idx any, nfixed any, valtbl any, fnName any, blkName any, src any, opstr any, errs any) any {
+	if (cargs == nil) {
+		return errs
+	} else {
+		a := alHead(cargs)
+		aty := xaAirVOpType(a, valtbl)
+		rawOk := alAnd(
+			(!(aty == nil)),
+			func() any {
+				return alOr(
+					xaAirVTypeIsP(aty, "i64"),
+					func() any {
+						return alOr(
+							xaAirVTypeIsP(aty, "ptr"),
+							func() any {
+								return alOr(xaAirVTypeIsP(aty, "f64"), func() any { return xaAirVTypeIsP(aty, "f32") })
+							},
+						)
+					},
+				)
+			},
+		)
+		e1 := func() any {
+			if alTruthy(rawOk) {
+				return errs
 			} else {
-				e2 := xaAirVCheckCallSigArgs(
-					alTail(args),
-					xaAirFnParams(callee),
-					0,
-					cname,
-					valtbl,
+				return xaAirVPushErr(
+					errs,
 					fnName,
 					blkName,
 					src,
-					opstr,
-					e1,
+					alCat(opstr, " arg must be raw i64/ptr/f64/f32 (never val)"),
 				)
-				return xaAirVCheckCallSigRets(dsts, xaAirFnRets(callee), 0, cname, fnName, blkName, src, opstr, e2)
+			}
+		}()
+		e2 := func() any {
+			if ((nfixed > 0) && (idx >= nfixed) && (!(aty == nil)) && alTruthy(xaAirVTypeIsP(aty, "f32"))) {
+				return xaAirVPushErr(
+					e1,
+					fnName,
+					blkName,
+					src,
+					alCat(opstr, " variadic arg must be promoted (i64/ptr/f64, not f32)"),
+				)
+			} else {
+				return e1
+			}
+		}()
+		return xaAirVCheckExtArgs(
+			alTail(cargs),
+			alWrap((idx + 1)),
+			nfixed,
+			valtbl,
+			fnName,
+			blkName,
+			src,
+			opstr,
+			e2,
+		)
+	}
+}
+
+// Validate call.ext / call.ext.raw metadata (sym name, non-negative i nfixed), raw args, and optional single raw return.
+func xaAirVCheckExtCall(args any, dsts any, valtbl any, fnName any, blkName any, src any, opstr any, errs any) any {
+	a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+	a1 := func() any { if (pairp(args) && pairp(alTail(args))) { return nth(1, args) }; return nil }()
+	e0 := func() any { if ((!(a0 == nil)) && alEq(xaAirVOpTag(a0), alSym("imm-sym"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " arg0 must be (sym C_NAME)")) }()
+	nfOk := ((!(a1 == nil)) &&
+		alEq(xaAirVOpTag(a1), alSym("imm-i")) &&
+		numberp(xaAirVOpArg1(a1)) &&
+		(xaAirVOpArg1(a1) >= 0))
+	nfixed := func() any { if alTruthy(nfOk) { return xaAirVOpArg1(a1) }; return 0 }()
+	e1 := func() any { if alTruthy(nfOk) { return e0 }; return xaAirVPushErr(e0, fnName, blkName, src, alCat(opstr, " arg1 must be non-negative (i nfixed)")) }()
+	e2 := func() any {
+		if (pairp(dsts) && pairp(alTail(dsts))) {
+			return xaAirVPushErr(e1, fnName, blkName, src, alCat(opstr, " supports at most 1 return value"))
+		} else if pairp(dsts) {
+			rty := xaAirVDstType(alHead(dsts))
+			if (alTruthy(xaAirVTypeIsP(rty, "i64")) ||
+				alTruthy(xaAirVTypeIsP(rty, "ptr")) ||
+				alTruthy(xaAirVTypeIsP(rty, "f64")) ||
+				alTruthy(xaAirVTypeIsP(rty, "f32"))) {
+				return e1
+			} else {
+				return xaAirVPushErr(
+					e1,
+					fnName,
+					blkName,
+					src,
+					alCat(opstr, " return must be raw i64/ptr/f64/f32 (never val)"),
+				)
 			}
 		} else {
 			return e1
 		}
+	}()
+	cargs := func() any { if (pairp(args) && pairp(alTail(args))) { return alTail(alTail(args)) }; return nil }()
+	return xaAirVCheckExtArgs(cargs, 0, nfixed, valtbl, fnName, blkName, src, opstr, e2)
+}
+
+// Verifies instruction operand/result types across arithmetic, memory, control, and call operations.
+func xaAirVCheckInstTypesCallExtHook(opstr any, args any, dsts any, valtbl any, fnName any, blkName any, src any, errs any) any {
+	if (alEqual(opstr, "call.ext") || alEqual(opstr, "call.ext.raw")) {
+		return xaAirVCheckExtCall(args, dsts, valtbl, fnName, blkName, src, opstr, errs)
 	} else {
 		return errs
 	}

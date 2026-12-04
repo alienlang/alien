@@ -2352,7 +2352,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
             [[blk, i64], [tab, i64]],
             '->',
             nil,
-            [attrs, noguard],
+            [attrs, noguard, 'no-tc'],
             ['if', ['<=', blk, 2], [ret]],
             [
                 'let',
@@ -2393,10 +2393,22 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                         [ret]
                                     ]
                                 ],
-                                ['if', ['>', eab, 0], ['sys-void', munmap, em, eab]]
+                                [
+                                    'if',
+                                    ['>', eab, 0],
+                                    [
+                                        impl,
+                                        [apple, ['call-void', "rt_pal_munmap_raw", em, eab]],
+                                        [portable, ['sys-void', munmap, em, eab]]
+                                    ]
+                                ]
                             ]
                         ],
-                        ['sys-void', munmap, blk, 4096]
+                        [
+                            impl,
+                            [apple, ['call-void', "rt_pal_munmap_raw", blk, 4096]],
+                            [portable, ['sys-void', munmap, blk, 4096]]
+                        ]
                     ]
                 ]
             ]
@@ -2610,7 +2622,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
             [[tc, i64], [unmap_tab, i64]],
             '->',
             nil,
-            [attrs, noguard],
+            [attrs, noguard, 'no-tc'],
             [
                 'let',
                 [[tab, i64, [load, i64, ['i64->ptr', ['+', tc, 69720]], 0]]],
@@ -2638,7 +2650,11 @@ xa_air_rt_w1s_gc_arena_routines() ->
                             'let',
                             [[bytes, i64, ['and', ['+', ['+', 32, ['*', cap, 24]], 4095], -4096]]],
                             [store, i64, ['i64->ptr', ['+', tc, 69720]], 0, 0],
-                            ['sys-void', munmap, tab, bytes]
+                            [
+                                impl,
+                                [apple, ['call-void', "rt_pal_munmap_raw", tab, bytes]],
+                                [portable, ['sys-void', munmap, tab, bytes]]
+                            ]
                         ]
                     ]
                 ]
@@ -4329,6 +4345,37 @@ xa_air_rt_w1s_gc_arena_routines() ->
                     ['set!', cur_fp, [load, i64, ['i64->ptr', cur_fp], 0]]
                 ]
             ],
+            [
+                'let',
+                [[seg, i64, ['tc-load', 'ffi-saved-fp']]],
+                [
+                    while,
+                    ['and', ['!=', seg, 0], ['==', ['and', seg, 7], 0]],
+                    [
+                        'let',
+                        [[sfp, i64, [load, i64, ['i64->ptr', seg], 8]]],
+                        [
+                            while,
+                            ['and', ['!=', sfp, 0], ['==', ['and', sfp, 7], 0]],
+                            [
+                                'let',
+                                [[nslots, i64, [load, i64, ['i64->ptr', ['-', sfp, 8]], 0]]],
+                                [
+                                    'if',
+                                    ['and', ['>', nslots, 0], ['<', nslots, 65536]],
+                                    [
+                                        'let',
+                                        [[s_beg, i64, ['-', sfp, ['*', ['+', nslots, 1], 8]]], [s_end, i64, ['-', sfp, 8]]],
+                                        ['call-void', "rt_w1s_gc_scan_range_minor", s_beg, s_end, ns, nsz, to_slot]
+                                    ]
+                                ]
+                            ],
+                            ['set!', sfp, [load, i64, ['i64->ptr', sfp], 0]]
+                        ]
+                    ],
+                    ['set!', seg, [load, i64, ['i64->ptr', seg], 0]]
+                ]
+            ],
             ['call-void', "rt_w1s_gc_scan_range_minor", ['+', tc, 232], ['+', tc, 264], ns, nsz, to_slot],
             ['call-void', "rt_w1s_gc_scan_range_minor", ['+', tc, 65480], ['+', tc, 65488], ns, nsz, to_slot],
             ['call-void', "rt_w1s_gc_scan_range_minor", ['+', tc, 69744], ['+', tc, 69800], ns, nsz, to_slot],
@@ -4675,6 +4722,37 @@ xa_air_rt_w1s_gc_arena_routines() ->
                         ]
                     ],
                     ['set!', cur_fp, [load, i64, ['i64->ptr', cur_fp], 0]]
+                ]
+            ],
+            [
+                'let',
+                [[seg, i64, ['tc-load', 'ffi-saved-fp']]],
+                [
+                    while,
+                    ['and', ['!=', seg, 0], ['==', ['and', seg, 7], 0]],
+                    [
+                        'let',
+                        [[sfp, i64, [load, i64, ['i64->ptr', seg], 8]]],
+                        [
+                            while,
+                            ['and', ['!=', sfp, 0], ['==', ['and', sfp, 7], 0]],
+                            [
+                                'let',
+                                [[nslots, i64, [load, i64, ['i64->ptr', ['-', sfp, 8]], 0]]],
+                                [
+                                    'if',
+                                    ['and', ['>', nslots, 0], ['<', nslots, 65536]],
+                                    [
+                                        'let',
+                                        [[s_beg, i64, ['-', sfp, ['*', ['+', nslots, 1], 8]]], [s_end, i64, ['-', sfp, 8]]],
+                                        ['call-void', "rt_w1s_gc_scan_range_2gen", s_beg, s_end, ns, ne, os, oe, to_slot, is_maj]
+                                    ]
+                                ]
+                            ],
+                            ['set!', sfp, [load, i64, ['i64->ptr', sfp], 0]]
+                        ]
+                    ],
+                    ['set!', seg, [load, i64, ['i64->ptr', seg], 0]]
                 ]
             ],
             [
@@ -5546,7 +5624,8 @@ xa_air_rt_w1s_gc_arena_routines() ->
                         [
                             'let*',
                             [
-                                [chunk, i64, ['if', ['u<', sz, 8388608], 8388608, ['and', ['+', sz, 4095], -4096]]],
+                                [need, i64, ['+', sz, 16]],
+                                [chunk, i64, ['if', ['u<', need, 8388608], 8388608, ['and', ['+', need, 4095], -4096]]],
                                 [m, i64, [sys, mmap, 0, chunk, 3, 34, -1, 0]]
                             ],
                             [
@@ -5560,9 +5639,23 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                     [ret, 0]
                                 ]
                             ],
-                            ['set!', p, m],
-                            ['set!', pend, ['+', m, chunk]],
-                            [store, i64, pe_addr, 0, pend]
+                            [
+                                impl,
+                                [static, ['set!', p, m], ['set!', pend, ['+', m, chunk]], [store, i64, pe_addr, 0, pend]],
+                                [
+                                    portable,
+                                    [
+                                        'let',
+                                        [[hp_addr, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
+                                        [store, i64, ['i64->ptr', m], 0, [load, i64, hp_addr, 0]],
+                                        [store, i64, ['i64->ptr', m], 8, chunk],
+                                        [store, i64, hp_addr, 0, m]
+                                    ],
+                                    ['set!', p, ['+', m, 16]],
+                                    ['set!', pend, ['+', m, chunk]],
+                                    [store, i64, pe_addr, 0, pend]
+                                ]
+                            ]
                         ]
                     ],
                     [store, i64, pp_addr, 0, ['+', p, sz]],
@@ -5595,7 +5688,8 @@ xa_air_rt_w1s_gc_arena_routines() ->
                 'let*',
                 [
                     [sz, i64, ['if', ['<=', nbytes, 0], 8, ['and', ['+', nbytes, 7], -8]]],
-                    [chunk, i64, ['if', ['u<', sz, 8388608], 8388608, ['and', ['+', sz, 4095], -4096]]],
+                    [need, i64, ['+', sz, 16]],
+                    [chunk, i64, ['if', ['u<', need, 8388608], 8388608, ['and', ['+', need, 4095], -4096]]],
                     [m, i64, [sys, mmap, 0, chunk, 3, 34, -1, 0]]
                 ],
                 [
@@ -5610,9 +5704,28 @@ xa_air_rt_w1s_gc_arena_routines() ->
                         [ret, 0]
                     ]
                 ],
-                [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_end"]], 0, ['+', m, chunk]],
-                [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_ptr"]], 0, ['+', m, sz]],
-                [ret, m]
+                [
+                    impl,
+                    [
+                        static,
+                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_end"]], 0, ['+', m, chunk]],
+                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_ptr"]], 0, ['+', m, sz]],
+                        [ret, m]
+                    ],
+                    [
+                        portable,
+                        [
+                            'let',
+                            [[hp_addr, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
+                            [store, i64, ['i64->ptr', m], 0, [load, i64, hp_addr, 0]],
+                            [store, i64, ['i64->ptr', m], 8, chunk],
+                            [store, i64, hp_addr, 0, m]
+                        ],
+                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_end"]], 0, ['+', m, chunk]],
+                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_ptr"]], 0, ['+', ['+', m, 16], sz]],
+                        [ret, ['+', m, 16]]
+                    ]
+                ]
             ]
         ],
         [
@@ -6173,6 +6286,33 @@ xa_air_rt_w1s_gc_arena_routines() ->
                     ],
                     ['set!', cur_fp, [load, i64, ['i64->ptr', cur_fp], 0]]
                 ],
+                [
+                    'let',
+                    [[seg, i64, ['tc-load', 'ffi-saved-fp']]],
+                    [
+                        while,
+                        ['and', ['!=', seg, 0], ['==', ['and', seg, 7], 0]],
+                        [
+                            'let',
+                            [[sfp, i64, [load, i64, ['i64->ptr', seg], 8]]],
+                            [
+                                while,
+                                ['and', ['!=', sfp, 0], ['==', ['and', sfp, 7], 0]],
+                                [
+                                    'let',
+                                    [[nslots, i64, [load, i64, ['i64->ptr', ['-', sfp, 8]], 0]]],
+                                    [
+                                        'if',
+                                        ['and', ['>', nslots, 0], ['<', nslots, 65536]],
+                                        ['call-void', "rt_w1s_fwd_range", ['-', sfp, ['*', ['+', nslots, 1], 8]], ['-', sfp, 8]]
+                                    ]
+                                ],
+                                ['set!', sfp, [load, i64, ['i64->ptr', sfp], 0]]
+                            ]
+                        ],
+                        ['set!', seg, [load, i64, ['i64->ptr', seg], 0]]
+                    ]
+                ],
                 ['call-void', "rt_w1s_fwd_range", ['+', tc, 232], ['+', tc, 264]],
                 ['call-void', "rt_w1s_fwd_range", ['+', tc, 65480], ['+', tc, 65488]],
                 ['call-void', "rt_w1s_fwd_range", ['+', tc, 69744], ['+', tc, 69800]],
@@ -6395,13 +6535,16 @@ xa_air_rt_w1s_gc_arena_routines() ->
                     [osz, i64, ['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]],
                     [cur, i64, ['sym-addr', "xa_const_globals_start"]],
                     ['end', i64, ['sym-addr', "xa_const_globals_end"]],
+                    [sr_cur, i64, ['sym-addr', "rt_static_roots_start"]],
+                    [sr_end, i64, ['sym-addr', "rt_static_roots_end"]],
                     [tv_addr, i64, ['sym-addr', "rt_val_t"]],
                     [tv, i64, [load, i64, ['i64->ptr', tv_addr], 0]],
-                    [has_tv, b1, ['and', ['!=', tv, 0], ['!=', tv, 7]]]
+                    [has_tv, b1, ['and', ['!=', tv, 0], ['!=', tv, 7]]],
+                    [bkts0, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]]
                 ],
                 [
                     'if',
-                    ['or', ['u<', cur, 'end'], has_tv],
+                    ['or', ['u<', cur, 'end'], ['u<', sr_cur, sr_end], has_tv, ['!=', bkts0, 0]],
                     [
                         'let',
                         [[lp_i, i64, ['sym-addr', "rt_perm_lock"]], [lkp_i, i64, ['+', tc, 432]]],
@@ -6431,12 +6574,79 @@ xa_air_rt_w1s_gc_arena_routines() ->
                             ['set!', cur, ['+', cur, 8]]
                         ],
                         [
+                            while,
+                            ['u<', sr_cur, sr_end],
+                            [
+                                'let*',
+                                [[sv, i64, [load, i64, ['i64->ptr', sr_cur], 0]], [stg, i64, ['and', sv, 7]]],
+                                [
+                                    'if',
+                                    ['and', ['!=', stg, 0], ['!=', sv, 7]],
+                                    [
+                                        'let',
+                                        [[fsv, i64, [call, "rt_w1s_freeze_val_nolock", sv, 0, ns, nsz, os, osz]]],
+                                        ['if', ['!=', fsv, sv], [store, i64, ['i64->ptr', sr_cur], 0, fsv]]
+                                    ]
+                                ]
+                            ],
+                            ['set!', sr_cur, ['+', sr_cur, 8]]
+                        ],
+                        [
                             'if',
                             has_tv,
                             [
                                 'let',
                                 [[ftv, i64, [call, "rt_w1s_freeze_val_nolock", tv, 0, ns, nsz, os, osz]]],
                                 ['if', ['!=', ftv, tv], [store, i64, ['i64->ptr', tv_addr], 0, ftv]]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['!=', bkts0, 0],
+                            [
+                                'let',
+                                [[bend0, i64, ['+', bkts0, 131072]], [bp0, i64, bkts0]],
+                                [
+                                    while,
+                                    ['u<', bp0, bend0],
+                                    [
+                                        'let',
+                                        [[sc0, i64, [load, i64, ['i64->ptr', bp0], 0]]],
+                                        [
+                                            'if',
+                                            ['!=', sc0, 0],
+                                            [
+                                                'let',
+                                                [[pa0, i64, bp0]],
+                                                [
+                                                    while,
+                                                    ['!=', sc0, 0],
+                                                    [
+                                                        'let',
+                                                        [[snxt0, i64, [load, i64, ['i64->ptr', ['+', sc0, 24]], 0]]],
+                                                        [
+                                                            'if',
+                                                            ['or', ['u<', ['-', sc0, ns], nsz], ['u<', ['-', sc0, os], osz]],
+                                                            [
+                                                                'let*',
+                                                                [
+                                                                    [fv0, i64, [call, "rt_w1s_freeze_val_nolock", ['or', sc0, 5], 0, ns, nsz, os, osz]],
+                                                                    [mv0, i64, ['and', fv0, -8]]
+                                                                ],
+                                                                [store, i64, ['i64->ptr', pa0], 0, mv0],
+                                                                [store, i64, ['i64->ptr', ['+', mv0, 24]], 0, snxt0],
+                                                                ['set!', pa0, ['+', mv0, 24]]
+                                                            ],
+                                                            ['set!', pa0, ['+', sc0, 24]]
+                                                        ],
+                                                        ['set!', sc0, snxt0]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    ['set!', bp0, ['+', bp0, 8]]
+                                ]
                             ]
                         ],
                         [store, i64, ['i64->ptr', lkp_i], 0, ['and', [load, i64, ['i64->ptr', lkp_i], 0], -2]],
@@ -6553,11 +6763,18 @@ xa_air_rt_w1s_gc_arena_routines() ->
             nil,
             [attrs, noguard],
             [
-                'let',
-                [[sa, ptr, [alloca, 32]]],
-                [memset, sa, 0, 32],
-                [store, i64, sa, 0, 1],
-                ['sys-void', rt_sigaction, 13, ['ptr->i64', sa], 0, 8]
+                impl,
+                [apple, [ret]],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[sa, ptr, [alloca, 32]]],
+                        [memset, sa, 0, 32],
+                        [store, i64, sa, 0, 1],
+                        ['sys-void', rt_sigaction, 13, ['ptr->i64', sa], 0, 8]
+                    ]
+                ]
             ]
         ],
         [
@@ -6568,11 +6785,18 @@ xa_air_rt_w1s_gc_arena_routines() ->
             nil,
             [attrs, noguard],
             [
-                'let',
-                [[sa, ptr, [alloca, 32]]],
-                [memset, sa, 0, 32],
-                ['sys-void', rt_sigaction, 13, ['ptr->i64', sa], 0, 8],
-                ['sys-void', rt_sigaction, 25, ['ptr->i64', sa], 0, 8]
+                impl,
+                [apple, [ret]],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[sa, ptr, [alloca, 32]]],
+                        [memset, sa, 0, 32],
+                        ['sys-void', rt_sigaction, 13, ['ptr->i64', sa], 0, 8],
+                        ['sys-void', rt_sigaction, 25, ['ptr->i64', sa], 0, 8]
+                    ]
+                ]
             ]
         ],
         [
@@ -6583,69 +6807,85 @@ xa_air_rt_w1s_gc_arena_routines() ->
             nil,
             [attrs, noguard],
             [
-                'let*',
-                [[rlim, ptr, [alloca, 16]], [rc, i64, [sys, getrlimit, 3, ['ptr->i64', rlim]]]],
-                ['if', ['!=', rc, 0], [ret]],
+                impl,
                 [
-                    'let*',
-                    [
-                        [slim0, i64, [load, i64, rlim, 0]],
-                        [slim, i64, ['if', ['u>', slim0, 1073741824], 1073741824, slim0]],
-                        [envp, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_envp"]], 0]]
-                    ],
-                    [while, ['!=', [load, i64, ['i64->ptr', envp], 0], 0], ['set!', envp, ['+', envp, 8]]],
-                    ['set!', envp, ['+', envp, 8]],
+                    apple,
                     [
                         'let',
-                        [[execfn, i64, 0]],
+                        [[lim, i64, [call, "rt_pal_stack_limit"]]],
+                        [store, i64, ['i64->ptr', ['sym-addr', "rt_main_stk_limit"]], 0, lim],
+                        ['tc-store', 'stack-limit', lim],
+                        [ret]
+                    ]
+                ],
+                [
+                    portable,
+                    [
+                        'let*',
+                        [[rlim, ptr, [alloca, 16]], [rc, i64, [sys, getrlimit, 3, ['ptr->i64', rlim]]]],
+                        ['if', ['!=', rc, 0], [ret]],
                         [
-                            while,
-                            ['==', 1, 1],
+                            'let*',
+                            [
+                                [slim0, i64, [load, i64, rlim, 0]],
+                                [slim, i64, ['if', ['u>', slim0, 1073741824], 1073741824, slim0]],
+                                [envp, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_envp"]], 0]]
+                            ],
+                            [while, ['!=', [load, i64, ['i64->ptr', envp], 0], 0], ['set!', envp, ['+', envp, 8]]],
+                            ['set!', envp, ['+', envp, 8]],
                             [
                                 'let',
-                                [[atype, i64, [load, i64, ['i64->ptr', envp], 0]], [aval, i64, [load, i64, ['i64->ptr', envp], 8]]],
-                                ['set!', envp, ['+', envp, 16]],
-                                ['if', ['==', atype, 31], [progn, ['set!', execfn, aval], [break]]],
-                                ['if', ['==', atype, 0], [break]]
-                            ]
-                        ],
-                        [
-                            'let',
-                            [[top, i64, 0]],
-                            [
-                                'if',
-                                ['!=', execfn, 0],
+                                [[execfn, i64, 0]],
                                 [
-                                    progn,
+                                    while,
+                                    ['==', 1, 1],
                                     [
                                         'let',
-                                        [[p, i64, execfn]],
-                                        [while, ['!=', [zext, i64, [load, i8, ['i64->ptr', p], 0]], 0], ['set!', p, ['+', p, 1]]],
-                                        ['set!', top, ['+', p, 1]]
+                                        [[atype, i64, [load, i64, ['i64->ptr', envp], 0]], [aval, i64, [load, i64, ['i64->ptr', envp], 8]]],
+                                        ['set!', envp, ['+', envp, 16]],
+                                        ['if', ['==', atype, 31], [progn, ['set!', execfn, aval], [break]]],
+                                        ['if', ['==', atype, 0], [break]]
                                     ]
                                 ],
                                 [
-                                    'set!',
-                                    top,
-                                    ['+', [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_argv"]], 0], ['+', [shr, slim, 2], 16384]]
-                                ]
-                            ],
-                            ['set!', top, ['and', ['+', top, 4103], -4096]],
-                            [
-                                'let*',
-                                [
-                                    [bot, i64, ['-', top, slim]],
-                                    [rsv, i64, ['if', ['u<', slim, 1048576], [shr, slim, 2], 262144]],
-                                    [lim, i64, ['+', bot, rsv]],
-                                    [argv0, i64, ['-', [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_argv"]], 0], 8]]
-                                ],
-                                [
-                                    'if',
-                                    ['u<', lim, argv0],
+                                    'let',
+                                    [[top, i64, 0]],
                                     [
-                                        progn,
-                                        [store, i64, ['i64->ptr', ['sym-addr', "rt_main_stk_limit"]], 0, lim],
-                                        ['tc-store', 'stack-limit', lim]
+                                        'if',
+                                        ['!=', execfn, 0],
+                                        [
+                                            progn,
+                                            [
+                                                'let',
+                                                [[p, i64, execfn]],
+                                                [while, ['!=', [zext, i64, [load, i8, ['i64->ptr', p], 0]], 0], ['set!', p, ['+', p, 1]]],
+                                                ['set!', top, ['+', p, 1]]
+                                            ]
+                                        ],
+                                        [
+                                            'set!',
+                                            top,
+                                            ['+', [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_argv"]], 0], ['+', [shr, slim, 2], 16384]]
+                                        ]
+                                    ],
+                                    ['set!', top, ['and', ['+', top, 4103], -4096]],
+                                    [
+                                        'let*',
+                                        [
+                                            [bot, i64, ['-', top, slim]],
+                                            [rsv, i64, ['if', ['u<', slim, 1048576], [shr, slim, 2], 262144]],
+                                            [lim, i64, ['+', bot, rsv]],
+                                            [argv0, i64, ['-', [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_argv"]], 0], 8]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['u<', lim, argv0],
+                                            [
+                                                progn,
+                                                [store, i64, ['i64->ptr', ['sym-addr', "rt_main_stk_limit"]], 0, lim],
+                                                ['tc-store', 'stack-limit', lim]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ]
@@ -6702,20 +6942,39 @@ xa_air_rt_w1s_gc_arena_routines() ->
             [val],
             ['call-void', "rt_w1s_chk_cap", 1],
             [
-                'let*',
+                impl,
                 [
-                    [ts, ptr, [alloca, 16]],
-                    [rc, i64, [sys, clock_gettime, 1, ['ptr->i64', ts]]],
-                    [sec, i64, [load, i64, ts, 0]],
-                    [nsec, i64, [load, i64, ts, 8]],
-                    [tot, i64, ['+', ['*', sec, 1000000000], nsec]]
+                    apple,
+                    [
+                        'let',
+                        [[tot, i64, [call, "rt_pal_clock_ns"]]],
+                        [
+                            'if',
+                            ['and', ['>=', tot, 0], ['==', [sar, [shl, tot, 3], 3], tot]],
+                            [ret, ['fix-word', [shl, tot, 3]]]
+                        ],
+                        [ret, ['call-rt', "rt_u64_to_val", tot]]
+                    ]
                 ],
                 [
-                    'if',
-                    ['and', ['>=', tot, 0], ['==', [sar, [shl, tot, 3], 3], tot]],
-                    [ret, ['fix-word', [shl, tot, 3]]]
-                ],
-                [ret, ['call-rt', "rt_u64_to_val", tot]]
+                    portable,
+                    [
+                        'let*',
+                        [
+                            [ts, ptr, [alloca, 16]],
+                            [rc, i64, [sys, clock_gettime, 1, ['ptr->i64', ts]]],
+                            [sec, i64, [load, i64, ts, 0]],
+                            [nsec, i64, [load, i64, ts, 8]],
+                            [tot, i64, ['+', ['*', sec, 1000000000], nsec]]
+                        ],
+                        [
+                            'if',
+                            ['and', ['>=', tot, 0], ['==', [sar, [shl, tot, 3], 3], tot]],
+                            [ret, ['fix-word', [shl, tot, 3]]]
+                        ],
+                        [ret, ['call-rt', "rt_u64_to_val", tot]]
+                    ]
+                ]
             ]
         ]
     ].
@@ -7140,9 +7399,29 @@ xa_air_rt_w1s_os_io_routines() ->
             [i64],
             [attrs, noguard],
             [
-                'let',
-                [[emp_c, i64, ['+', ['-', ['val->i64', [data, "rt_d_empty"]], 2], 16]]],
-                [tailcall, "rt_w1s_stat_at", fd, emp_c, 4096, 4096, out]
+                impl,
+                [
+                    apple,
+                    [
+                        'let*',
+                        [[ps, ptr, [alloca, 32]], [rc, i64, [call, "rt_pal_fstat", fd, ['ptr->i64', ps]]]],
+                        ['if', ['!=', rc, 0], [ret, rc]],
+                        [store, i64, out, 0, [zext, i64, [load, i32, ps, 0]]],
+                        [store, i64, out, 8, [load, i64, ps, 8]],
+                        [store, i64, out, 16, [load, i64, ps, 16]],
+                        [store, i64, out, 24, 0],
+                        [store, i64, out, 32, 0],
+                        [ret, 0]
+                    ]
+                ],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[emp_c, i64, ['+', ['-', ['val->i64', [data, "rt_d_empty"]], 2], 16]]],
+                        [tailcall, "rt_w1s_stat_at", fd, emp_c, 4096, 4096, out]
+                    ]
+                ]
             ]
         ],
         [
@@ -7153,12 +7432,32 @@ xa_air_rt_w1s_os_io_routines() ->
             [i64],
             [attrs, noguard],
             [
-                'let',
+                impl,
                 [
-                    [stx_fl, i64, ['if', ['!=', nofollow, 0], 2304, 2048]],
-                    [fstat_fl, i64, ['if', ['!=', nofollow, 0], 256, 0]]
+                    apple,
+                    [
+                        'let*',
+                        [[ps, ptr, [alloca, 32]], [rc, i64, [call, "rt_pal_stat", cpath, nofollow, ['ptr->i64', ps]]]],
+                        ['if', ['!=', rc, 0], [ret, rc]],
+                        [store, i64, out, 0, [zext, i64, [load, i32, ps, 0]]],
+                        [store, i64, out, 8, [load, i64, ps, 8]],
+                        [store, i64, out, 16, [load, i64, ps, 16]],
+                        [store, i64, out, 24, 0],
+                        [store, i64, out, 32, 0],
+                        [ret, 0]
+                    ]
                 ],
-                [tailcall, "rt_w1s_stat_at", -100, cpath, stx_fl, fstat_fl, out]
+                [
+                    portable,
+                    [
+                        'let',
+                        [
+                            [stx_fl, i64, ['if', ['!=', nofollow, 0], 2304, 2048]],
+                            [fstat_fl, i64, ['if', ['!=', nofollow, 0], 256, 0]]
+                        ],
+                        [tailcall, "rt_w1s_stat_at", -100, cpath, stx_fl, fstat_fl, out]
+                    ]
+                ]
             ]
         ],
         [

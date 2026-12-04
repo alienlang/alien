@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2125 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2134 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -415,9 +415,9 @@ pub fn xa_cmod_utbl(mod_: Val) -> Val {
     }
 }
 
-/// Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps`.
+/// Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps` and `ffi`.
 pub fn xa_cmod_set_utbl(mod_: Val, utbl: Val) -> Val {
-    xa_cmod_set_extra(mod_, vec![utbl, xa_cmod_fncaps(mod_)])
+    xa_cmod_set_extra(mod_, vec![utbl, xa_cmod_fncaps(mod_), xa_cmod_ffi(mod_)])
 }
 
 /// Extracts the per-function capability table from slot 1 of the module's extra payload.
@@ -430,9 +430,24 @@ pub fn xa_cmod_fncaps(mod_: Val) -> Val {
     }
 }
 
-/// Updates the per-function capability table in the module's extra payload while keeping `utbl`.
+/// Updates the per-function capability table in the module's extra payload while keeping `utbl` and `ffi`.
 pub fn xa_cmod_set_fncaps(mod_: Val, fncaps: Val) -> Val {
-    xa_cmod_set_extra(mod_, vec![xa_cmod_utbl(mod_), fncaps])
+    xa_cmod_set_extra(mod_, vec![xa_cmod_utbl(mod_), fncaps, xa_cmod_ffi(mod_)])
+}
+
+/// Extracts the FFI declarations pair `(externs . exports)` from slot 2 of the module's extra payload.
+pub fn xa_cmod_ffi(mod_: Val) -> Val {
+    let ex = xa_cmod_extra(mod_);
+    if (pairp(ex) && pairp(tail(ex)) && pairp(tail(tail(ex)))) {
+        head(tail(tail(ex)))
+    } else {
+        None
+    }
+}
+
+/// Updates the FFI declarations pair `(externs . exports)` in the module's extra payload while keeping `utbl` and `fncaps`.
+pub fn xa_cmod_set_ffi(mod_: Val, ffi: Val) -> Val {
+    xa_cmod_set_extra(mod_, vec![xa_cmod_utbl(mod_), xa_cmod_fncaps(mod_), ffi])
 }
 
 /// Constructs the 14-slot per-function codegen context tracking stack layout, lexical env, TCO/leaf state, and regs.
@@ -1037,12 +1052,44 @@ pub fn xa_builtin_info_f32(name: Val) -> Val {
     }
 }
 
-/// Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, function/future/format/force).
+/// Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
+pub fn xa_builtin_info_ffi(name: Val) -> Val {
+    if (name == "ffi-null-ptr") {
+        vec![0, "rt_ffi_null_ptr", "rt_clo_ffi_null_ptr"]
+    } else if (name == "ffi-ptr-null?") {
+        vec![1, "rt_ffi_ptr_null_p", "rt_clo_ffi_ptr_null_p"]
+    } else if (name == "ffi-ptr-add") {
+        vec![2, "rt_ffi_ptr_add", "rt_clo_ffi_ptr_add"]
+    } else if (name == "ffi-read-bytes") {
+        vec![2, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes"]
+    } else if (name == "ffi-write-bytes") {
+        vec![3, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes"]
+    } else if (name == "ffi-read-str") {
+        vec![2, "rt_ffi_read_str", "rt_clo_ffi_read_str"]
+    } else if (name == "ffi-read-cstr") {
+        vec![2, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"]
+    } else if (name == "ffi-read-i64") {
+        vec![2, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"]
+    } else if (name == "ffi-write-i64") {
+        vec![3, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"]
+    } else if (name == "ffi-read-f64") {
+        vec![2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
+    } else if (name == "ffi-write-f64") {
+        vec![3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
+    } else {
+        None
+    }
+}
+
+/// Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
 pub fn xa_builtin_info_f(name: Val) -> Val {
     if (name.len() < 2) {
         None
     } else {
         match al_at(name, 1) {
+            102 => {
+                xa_builtin_info_ffi(name)
+            }
             120 => {
                 xa_builtin_info_fx(name)
             }
@@ -2967,20 +3014,26 @@ pub fn xa_typ_struct_all_i64_p(st: Val, mod_: Val) -> Val {
 
 /// Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
 pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
-    if (argc == 1) {
+    if (argc == 0) {
+        if (hname == "ffi-null-ptr") {
+            1
+        } else {
+            0
+        }
+    } else if (argc == 1) {
         if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum")) {
             1
         } else {
             0
         }
     } else if (argc == 2) {
-        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref")) {
+        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64")) {
             1
         } else {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find")) {
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")) {
             1
         } else {
             0
@@ -2993,7 +3046,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
 /// Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 pub fn xa_typ_builtin_ret_bool(hname: Val, argc: Val) -> Val {
     if (argc == 1) {
-        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close")) {
+        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?")) {
             "bool"
         } else {
             0
@@ -3020,7 +3073,7 @@ pub fn xa_typ_builtin_ret_str(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 2) {
-        if al_truthy(xa_str_in(hname, "hmac-sha256", "string-ref")) {
+        if al_truthy(xa_str_in(hname, "hmac-sha256", "string-ref", "ffi-read-str")) {
             "str"
         } else {
             0
@@ -3051,7 +3104,7 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 sr
             } else if (((argc == 1) && al_truthy(xa_str_in(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
                 ((argc == 2) &&
-                    al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot")))) {
+                    al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64")))) {
                 "f64"
             } else if (((argc == 1) && (hname == "f64-vec-from-list")) ||
                 ((argc == 2) && al_truthy(xa_str_in(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
@@ -3070,9 +3123,11 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 3) && (hname == "i32-vec-set"))) {
                 "i32-vec"
             } else if (((argc == 1) && (hname == "u8-vec-from-list")) ||
-                ((argc == 2) && (hname == "u8-vec-make")) ||
+                ((argc == 2) && al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes"))) ||
                 ((argc == 3) && (hname == "u8-vec-set"))) {
                 "u8-vec"
+            } else if ((argc == 2) && (hname == "ffi-read-cstr")) {
+                "opt:str"
             } else if ((argc == 1) && al_truthy(xa_str_in(hname, "string-to-symbol", "slice-to-symbol", "sym"))) {
                 "sym"
             } else if ((argc == 3) && (hname == "slice")) {
@@ -3591,7 +3646,7 @@ pub fn xa_split_ret_refinement_in(rawret: Val, stbl: Val, isstypes: Val) -> Val 
 }
 
 /// Whitelist of valid capability annotation names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`,
-/// `jit`, `try`, `dyn`).
+/// `jit`, `try`, `dyn`, `ffi`).
 pub fn xa_cap_name_valid_p(low: Val) -> Val {
     (
         (low == "io") ||
@@ -3605,7 +3660,10 @@ pub fn xa_cap_name_valid_p(low: Val) -> Val {
                         (low == "net") ||
                         (
                             (low == "exec") ||
-                            ((low == "actors") || ((low == "jit") || ((low == "try") || (low == "dyn"))))
+                            (
+                                (low == "actors") ||
+                                ((low == "jit") || ((low == "try") || ((low == "dyn") || (low == "ffi"))))
+                            )
                         )
                     )
                 )
@@ -4322,7 +4380,7 @@ pub fn xa_mac_top_needs_p(forms: Val) -> Val {
                 (hn == "__xa_mod_priv_meta") ||
                 (hn == "__xa_mod_top")) {
                 true
-            } else if (hn == "export") {
+            } else if ((hn == "export") || (hn == "extern-c") || (hn == "export-c")) {
                 xa_mac_top_needs_p(tail(forms))
             } else if ((hn == "defun") || (hn == "defun-local")) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
@@ -8694,7 +8752,11 @@ pub fn xa_mac_expand_top_counted(forms: Val, stbl: Val, gid: Val, acc: Val, lim:
                 xa_mac_top_next(rem, stbl, gid, xa_mac_expand_defstruct(f, stbl, acc), acc, lim, cnt)
             } else if (hn == "data") {
                 xa_mac_top_next(rem, stbl, gid, xa_mac_expand_data(f, stbl, acc), acc, lim, cnt)
-            } else if ((hn == "export") || (hn == "__xa_mod_priv_meta") || (hn == "__xa_type_meta")) {
+            } else if ((hn == "export") ||
+                (hn == "extern-c") ||
+                (hn == "export-c") ||
+                (hn == "__xa_mod_priv_meta") ||
+                (hn == "__xa_type_meta")) {
                 xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
             } else if (hn == "__xa_mod_top") {
                 let inner = nth(2, f);
@@ -9922,6 +9984,9 @@ pub fn xa_chk_internal_form_b(hd: Val, hn: Val, args: Val, istop: Val, rem: Val,
         xa_check_internal_loop(rem, allow_stash)
     } else if (al_truthy(istop) && (hn == "export")) {
         xa_check_internal_loop(xa_chk_syms_or_exprs(args, None, rem), allow_stash)
+    } else if (al_truthy(istop) && ((hn == "extern-c") || (hn == "export-c"))) {
+        let _dok = xa_chk_decl_loop(xa_chk_push_list(args, None));
+        xa_check_internal_loop(rem, allow_stash)
     } else if (al_truthy(istop) && (hn == "module") && pairp(args) && al_truthy(xa_proper_list_p(args))) {
         xa_check_internal_loop(cons(cons(head(args), None), xa_chk_push_exprs(tail(args), true, rem)), allow_stash)
     } else {
@@ -10802,16 +10867,22 @@ pub fn xa_pure_top_skip_p(hn: Val) -> Val {
         (
             (hn == "export") ||
             (
-                (hn == "defstruct") ||
+                (hn == "extern-c") ||
                 (
-                    (hn == "struct") ||
+                    (hn == "export-c") ||
                     (
-                        (hn == "data") ||
+                        (hn == "defstruct") ||
                         (
-                            (hn == "type") ||
+                            (hn == "struct") ||
                             (
-                                (hn == "__xa_struct_meta") ||
-                                ((hn == "__xa_data_meta") || ((hn == "__xa_type_meta") || (hn == "__xa_mod_priv_meta")))
+                                (hn == "data") ||
+                                (
+                                    (hn == "type") ||
+                                    (
+                                        (hn == "__xa_struct_meta") ||
+                                        ((hn == "__xa_data_meta") || ((hn == "__xa_type_meta") || (hn == "__xa_mod_priv_meta")))
+                                    )
+                                )
                             )
                         )
                     )
@@ -16620,6 +16691,8 @@ pub fn xa_ta_rw_top_loop(forms: Val, sdmap: Val, declstbl: Val, tamap: Val, tlim
             if ((hn == "type") || (hn == "__xa_type_meta")) {
                 xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, acc)
             } else if ((hn == "export") ||
+                (hn == "extern-c") ||
+                (hn == "export-c") ||
                 (hn == "__xa_mod_priv_meta") ||
                 (hn == "__xa_struct_meta") ||
                 (hn == "__xa_data_meta")) {
@@ -17952,6 +18025,9 @@ pub fn xa_fe_scan_form_b(hd: Val, hn: Val, args: Val, istop: Val, rem: Val, flag
     } else if (al_truthy(istop) && (hn == "export")) {
         let f1 = xa_fe_flag_set(flags, 1, (if ((flags & 1) == 0) { xa_nvl_has_vec(args) } else { None }));
         xa_fe_scan_loop(xa_chk_syms_or_exprs(args, None, rem), f1)
+    } else if (al_truthy(istop) && ((hn == "extern-c") || (hn == "export-c"))) {
+        let _dok = xa_chk_decl_loop(xa_chk_push_list(args, None));
+        xa_fe_scan_loop(rem, flags)
     } else if (al_truthy(istop) &&
         ((hn == "defun") || (hn == "defun-local") || (hn == "def") || (hn == "def-"))) {
         xa_fe_scan_defun(hn, args, rem, flags)
@@ -18731,11 +18807,17 @@ pub fn xa_scan_top_loop_pre(forms: Val, mod_: Val) -> Val {
     xa_scan_top_raw(forms, xa_scan_pre_metas(forms, mod_))
 }
 
-/// Walks already-expanded top-level forms to register functions, exports, and top-level expressions in `xa-cmod`.
+/// Walks already-expanded top-level forms to register functions, exports, FFI declarations, and top-level expressions in `xa-cmod`.
 pub fn xa_scan_top_raw(forms: Val, mod_: Val) -> Val {
     if forms.is_none() {
         let v = tail(tail(tail(mod_)));
-        let mod1 = xa_cmod_with_v(mod_, map_put(map_put(map_put(v, 1, reverse(al_at(v, 1))), 4, reverse(al_at(v, 4))), 16, reverse(al_at(v, 16))));
+        let ffi0 = xa_cmod_ffi(mod_);
+        let mod0 = xa_cmod_with_v(mod_, map_put(map_put(map_put(v, 1, reverse(al_at(v, 1))), 4, reverse(al_at(v, 4))), 16, reverse(al_at(v, 16))));
+        let mod1 = if pairp(ffi0) {
+            xa_cmod_set_ffi(mod0, cons(reverse(head(ffi0)), reverse(tail(ffi0))))
+        } else {
+            mod0
+        };
         xa_scan_finish_pending_contracts(mod1)
     } else {
         let f = head(forms);
@@ -18757,6 +18839,10 @@ pub fn xa_scan_top_raw(forms: Val, mod_: Val) -> Val {
             xa_scan_defun(f, true, rem, mod_)
         } else if (pairp(f) && (head(f) == sym("export"))) {
             xa_scan_export(tail(f), rem, mod_)
+        } else if (pairp(f) && (head(f) == sym("extern-c"))) {
+            xa_scan_extern_c(f, rem, mod_)
+        } else if (pairp(f) && (head(f) == sym("export-c"))) {
+            xa_scan_export_c(f, rem, mod_)
         } else if (pairp(f) && (head(f) == sym("defvar"))) {
             xa_scan_defvar(f, rem, mod_)
         } else {
@@ -18765,6 +18851,48 @@ pub fn xa_scan_top_raw(forms: Val, mod_: Val) -> Val {
             xa_scan_top_raw(rem, mod2)
         }
     }
+}
+
+/// Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`.
+pub fn xa_scan_ffi_param_norms(ps: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        xa_scan_ffi_param_norms(tail(ps), cons(xa_ffi_type_to_alien_norm(tail(head(ps))), acc))
+    }
+}
+
+/// Parses and registers a top-level `(extern-c ...)` declaration in `xa-cmod`'s FFI list, `ftypes`, and `stypes`.
+pub fn xa_scan_extern_c(f: Val, rem: Val, mod_: Val) -> Val {
+    let decl = xa_ffi_parse_extern(f);
+    let anm = xa_ffi_ext_alien_name(decl);
+    let ps = xa_ffi_ext_params(decl);
+    let rty = xa_ffi_ext_ret(decl);
+    let ffi0 = xa_cmod_ffi(mod_);
+    let exts0 = (if pairp(ffi0) { head(ffi0) } else { None });
+    let exps0 = (if pairp(ffi0) { tail(ffi0) } else { None });
+    let mod1 = xa_cmod_set_ffi(mod_, cons(cons(decl, exts0), exps0));
+    let pnorms = xa_scan_ffi_param_norms(ps, None);
+    let rnorm = xa_ffi_type_to_alien_norm(rty);
+    let mod2 = xa_scan_record_fntype(anm, pnorms, rnorm, true, mod1);
+    let tt = xa_cmod_typtbl(mod2);
+    let ft = (if tt.is_none() { None } else { head(tt) });
+    let st = (if tt.is_none() { None } else { head(tail(tt)) });
+    let mod3 = xa_cmod_set_typtbl(mod2, vec![ft, xa_sb_put(concat(" ?extern_c:", anm), true, st)]);
+    xa_scan_top_raw(rem, mod3)
+}
+
+/// Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots.
+pub fn xa_scan_export_c(f: Val, rem: Val, mod_: Val) -> Val {
+    let decl = xa_ffi_parse_export(f);
+    let afn = xa_ffi_exp_alien_fn(decl);
+    let ffi0 = xa_cmod_ffi(mod_);
+    let exts0 = (if pairp(ffi0) { head(ffi0) } else { None });
+    let exps0 = (if pairp(ffi0) { tail(ffi0) } else { None });
+    let mod1 = xa_cmod_set_ffi(mod_, cons(exts0, cons(decl, exps0)));
+    let v = tail(tail(tail(mod1)));
+    let mod2 = xa_cmod_with_v(mod1, map_put(v, 16, cons(afn, al_at(v, 16))));
+    xa_scan_top_raw(rem, mod2)
 }
 
 /// Maps each ADT variant's integer discriminant tag under `"datatag:<tag>"` in `stypes` for type inference.
@@ -18982,18 +19110,43 @@ pub fn xa_scan_record_fneff(fname: Val, fneffparams: Val, fneffdecl: Val, mod_: 
     }
 }
 
-/// Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..8 (`no-tc`, `pend`, `strict-tc`).
+/// Records raw parameter and return type annotations under `" ?ffi_raw:<name>"` in `stypes` for exact `export-c` checking.
+pub fn xa_scan_record_ffi_raw_fntype(fname: Val, rawptypes: Val, rawrtype: Val, hasret: Val, mod_: Val) -> Val {
+    let tt = xa_cmod_typtbl(mod_);
+    let ft = (if tt.is_none() { None } else { head(tt) });
+    let st = (if tt.is_none() { None } else { head(tail(tt)) });
+    let nst = xa_sb_put(
+        concat(" ?ffi_raw:", fname),
+        cons(rawptypes, (if al_truthy(hasret) { rawrtype } else { None })),
+        st
+    );
+    xa_cmod_set_typtbl(mod_, vec![ft, nst])
+}
+
+/// Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
 pub fn xa_scan_record_declared_retcnt(fname: Val, hasret: Val, rawret: Val, mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
     let declared = xa_nth_safe(5, cf);
     let pend = xa_nth_safe(7, cf);
     let strict = xa_nth_safe(8, cf);
+    let mt = xa_nth_safe(9, cf);
     if (hasret.is_none() && (!(al_truthy(xa_sb_has_p(fname, declared))))) {
         mod_
     } else {
         let arity = (if al_truthy(hasret) { xa_air_l_ret_count_from_type(rawret) } else { None });
         let updated = xa_sb_put(fname, arity, declared);
-        let ncf = (if (!strict.is_none()) { vec![
+        let ncf = (if (!mt.is_none()) { vec![
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            None,
+            updated,
+            xa_nth_safe(6, cf),
+            pend,
+            strict,
+            mt
+        ] } else { (if (!strict.is_none()) { vec![
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -19020,44 +19173,52 @@ pub fn xa_scan_record_declared_retcnt(fname: Val, hasret: Val, rawret: Val, mod_
             None,
             updated,
             xa_nth_safe(6, cf)
-        ] }) });
+        ] }) }) });
         xa_cmod_set_cflags(mod_, ncf)
     }
 }
 
-/// Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slot 8 (`strict-tc`).
+/// Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`).
 pub fn xa_scan_record_pending_contract(fname: Val, spec: Val, mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
     let pend = xa_nth_safe(7, cf);
     let strict = xa_nth_safe(8, cf);
+    let mt = xa_nth_safe(9, cf);
     if (spec.is_none() && (pend.is_none() || (!(al_truthy(xa_sb_has_p(fname, pend)))))) {
         mod_
     } else {
         let updated = xa_sb_put(fname, spec, pend);
-        xa_cmod_set_cflags(mod_, if (!strict.is_none()) {
-            vec![
-                xa_nth_safe(0, cf),
-                xa_nth_safe(1, cf),
-                xa_nth_safe(2, cf),
-                xa_nth_safe(3, cf),
-                xa_nth_safe(4, cf),
-                xa_nth_safe(5, cf),
-                xa_nth_safe(6, cf),
-                updated,
-                strict
-            ]
-        } else {
-            vec![
-                xa_nth_safe(0, cf),
-                xa_nth_safe(1, cf),
-                xa_nth_safe(2, cf),
-                xa_nth_safe(3, cf),
-                xa_nth_safe(4, cf),
-                xa_nth_safe(5, cf),
-                xa_nth_safe(6, cf),
-                updated
-            ]
-        })
+        xa_cmod_set_cflags(mod_, (if (!mt.is_none()) { vec![
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            updated,
+            strict,
+            mt
+        ] } else { (if (!strict.is_none()) { vec![
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            updated,
+            strict
+        ] } else { vec![
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            updated
+        ] }) }))
     }
 }
 
@@ -19285,7 +19446,12 @@ pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
     let mod0r = xa_scan_record_raw_i64_fn(fname, real_body, rtype, mod0a);
     let mod0g = xa_scan_record_fneff(fname, fneffparams, fneffdecl, xa_scan_record_fntparams(fname, fntparams, mod0r));
     let mod0b = xa_scan_record_raw_fntype(fname, rawptypes, rawret, head(sig), xa_scan_record_rest(fname, nth(2, f), mod0g));
-    let mod0t = xa_scan_record_declared_retcnt(fname, head(sig), rawret, mod0b);
+    let mod0f = if (al_truthy(hastyp) || al_truthy(head(sig))) {
+        xa_scan_record_ffi_raw_fntype(fname, rawptypes, rawret, head(sig), mod0b)
+    } else {
+        mod0b
+    };
+    let mod0t = xa_scan_record_declared_retcnt(fname, head(sig), rawret, mod0f);
     let mod0p = xa_scan_record_pending_contract(fname, (if al_truthy(defer_ens) { vec![reqs, enss, decs, puniq, runiq] } else { None }), mod0t);
     let mod0 = xa_scan_record_fnmeta(fname, cons(tail(pu), head(pu)), runiq, cspec, mod0p);
     let hit = xa_sb_get(fname, xa_cmod_xcmfuns(mod0));
@@ -19810,6 +19976,21 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     None
                 }
             }
+            102 => {
+                if ((nm == "ffi-ptr-add") ||
+                    (nm == "ffi-read-bytes") ||
+                    (nm == "ffi-write-bytes") ||
+                    (nm == "ffi-read-str") ||
+                    (nm == "ffi-read-cstr") ||
+                    (nm == "ffi-read-i64") ||
+                    (nm == "ffi-write-i64") ||
+                    (nm == "ffi-read-f64") ||
+                    (nm == "ffi-write-f64")) {
+                    "ffi"
+                } else {
+                    None
+                }
+            }
             109 => {
                 if (nm == "mmap-file") {
                     "fs-ro"
@@ -19916,12 +20097,11 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
     }
 }
 
-/// A sandbox can never be granted "jit": xa-jit-call / nested xa-jit-sandbox would compile code outside the
-/// sandbox's caps + pure + fuel/memory limits (they are also refused at runtime while sandboxed code runs).
+/// A sandbox can never be granted "jit" or "ffi": both escape sandbox containment.
 pub fn xa_caps_drop_jit(xs: XaCompAnaStrList, acc: XaCompAnaStrList) -> XaCompAnaStrList {
     if xs.is_none() {
         reverse(acc)
-    } else if (head(xs) == "jit") {
+    } else if ((head(xs) == "jit") || (head(xs) == "ffi")) {
         xa_caps_drop_jit(tail(xs), acc)
     } else {
         xa_caps_drop_jit(tail(xs), cons(head(xs), acc))
@@ -20234,16 +20414,40 @@ pub fn xa_cap_check_funs(names: Val, funs: Val, allowed: Val) -> Val {
     }
 }
 
-/// Module-level static `--caps` gate checking `--trace` (`io`), all functions, and top-level forms.
+/// Compute an allowlist of all non-denied capabilities from a target `deny-mask` (10-bit mask 0..1023).
+pub fn xa_caps_from_deny_mask(deny_mask: Val) -> Val {
+    xa_mask_to_caps((1023 & (1023 ^ deny_mask)))
+}
+
+/// Module-level static `--caps`, target-denied capability, and FFI validation gate.
 pub fn xa_check_caps_mod(mod_: Val) -> Val {
+    let _fok = xa_ffi_validate_mod(mod_);
+    let td = xa_cmod_target_desc(mod_);
+    let deny_mask = xa_tgt_caps_deny(td);
+    let out_obj_p = xa_cmod_out_obj_p(mod_);
+    let eff_deny = (if al_truthy(out_obj_p) { deny_mask } else { (deny_mask | 512) });
+    let _tok = if (eff_deny == 0) {
+        true
+    } else {
+        {
+            let tallow = xa_caps_from_deny_mask(eff_deny);
+            let _t1 = xa_cap_check_funs(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), tallow);
+            let _t2 = xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod_)), tallow, "<top-level>");
+            true
+        }
+    };
     let cspec = xa_cmod_caps(mod_);
     if cspec.is_none() {
         mod_
     } else {
         let allowed = tail(cspec);
         let tfn = xa_cmod_trace_fn(mod_);
+        let ffi = xa_cmod_ffi(mod_);
+        let has_exts = (pairp(ffi) && (!head(ffi).is_none()));
         if ((!tfn.is_none()) && (xa_cap_allowed_p("io", allowed)).is_none()) {
             panic!("{}", "Capability error: --trace requires capability io");
+        } else if (al_truthy(has_exts) && (xa_cap_allowed_p("ffi", allowed)).is_none()) {
+            panic!("{}", "Capability error: extern-c requires capability ffi");
         } else {
             let ok1 = xa_cap_check_funs(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), allowed);
             let ok2 = xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod_)), allowed, "<top-level>");
@@ -43881,13 +44085,27 @@ pub fn xa_o2_pre_check_defuns_with(names: Val, funs: Val, globs: Val, cspec: Val
     }
 }
 
+/// Seed -O2 pre-check function table with (extern-c ...) declarations so FFI calls validate arity cleanly.
+pub fn xa_o2_pre_seed_ffi_externs(exts: Val, funs: Val) -> Val {
+    if exts.is_none() {
+        funs
+    } else {
+        let d = head(exts);
+        let anm = xa_ffi_ext_alien_name(d);
+        let ar = xa_ffi_list_len(xa_ffi_ext_params(d));
+        xa_o2_pre_seed_ffi_externs(tail(exts), xa_sb_put(anm, vec![None, ar], funs))
+    }
+}
+
 /// Entry point running `-O1`-equivalent compile-time validation reusing precomputed `mres-tbl`.
 pub fn xa_o2_precheck_mod_with(mod_: Val, mres_tbl: Val) -> Val {
     let gord = xa_cmod_xcmglobord(mod_);
     if (!gord.is_none()) {
         panic!("{}", concat("Pure error: mutable globals are not supported: ", tail(head(gord))));
     } else {
-        let funs = xa_cmod_xcmfuns(mod_);
+        let ffi = xa_cmod_ffi(mod_);
+        let exts = (if pairp(ffi) { head(ffi) } else { None });
+        let funs = xa_o2_pre_seed_ffi_externs(exts, xa_cmod_xcmfuns(mod_));
         let globs = xa_cmod_xcmglobs(mod_);
         let cspec = xa_cmod_caps(mod_);
         let _ok1 = xa_o2_pre_check_defuns_with(xa_cmod_xcmfunord(mod_), funs, globs, cspec, mres_tbl);
@@ -44957,9 +45175,9 @@ pub fn xa_o2_function_single_ret_p(callee: Val, funs: Val, globs: Val, retcnts: 
 }
 
 /// Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
-/// `actors`=32, `jit`=64, `try`=128, `dyn`=256).
+/// `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
 pub fn xa_cap_one_mask(c: Val) -> Val {
-    xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), t(0))
+    xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), t(0))
 }
 
 /// Folds a list of capability names into a combined capability bitmask.
@@ -44978,7 +45196,8 @@ pub fn xa_caps_to_mask(caps: Val) -> Val {
 
 /// Decodes a capability bitmask back into its ordered list of capability name strings.
 pub fn xa_mask_to_caps(mask: Val) -> Val {
-    let c8 = (if (!((mask & 256) == 0)) { vec!["dyn"] } else { None });
+    let c9 = (if (!((mask & 512) == 0)) { vec!["ffi"] } else { None });
+    let c8 = (if (!((mask & 256) == 0)) { cons("dyn", c9) } else { c9 });
     let c7 = (if (!((mask & 128) == 0)) { cons("try", c8) } else { c8 });
     let c6 = (if (!((mask & 64) == 0)) { cons("jit", c7) } else { c7 });
     let c5 = (if (!((mask & 32) == 0)) { cons("actors", c6) } else { c6 });
@@ -45988,7 +46207,16 @@ pub fn xa_fncap_scan_call(hn: Val, args: Val, bnd: Val, rem: Val, funs: Val, st:
                 } else {
                     s1
                 };
-                xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, xa_op_required_cap(hn)), effctx)
+                let rc = al_or(
+                    xa_op_required_cap(hn),
+                    || if ((!(nth(0, effctx)).is_none()) &&
+                            al_truthy(xa_sb_has_p(concat(" ?extern_c:", hn), nth(0, effctx)))) {
+                        "ffi"
+                    } else {
+                        None
+                    }
+                );
+                xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, rc), effctx)
             }
         }
     }

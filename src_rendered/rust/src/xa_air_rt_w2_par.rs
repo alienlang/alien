@@ -351,9 +351,34 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                                                 vec![sym("ret"), 0]
                                             ]
                                         ],
-                                        vec![sym("set!"), sym("p"), sym("m")],
-                                        vec![sym("set!"), sym("pend"), vec![sym("+"), sym("m"), 8388608]],
-                                        vec![sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                        vec![
+                                            sym("impl"),
+                                            vec![
+                                                sym("static"),
+                                                vec![sym("set!"), sym("p"), sym("m")],
+                                                vec![sym("set!"), sym("pend"), vec![sym("+"), sym("m"), 8388608]],
+                                                vec![sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                            ],
+                                            vec![
+                                                sym("portable"),
+                                                vec![
+                                                    sym("let"),
+                                                    vec![vec![sym("hp_addr"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                                                    vec![
+                                                        sym("store"),
+                                                        sym("i64"),
+                                                        vec![sym("i64->ptr"), sym("m")],
+                                                        0,
+                                                        vec![sym("load"), sym("i64"), sym("hp_addr"), 0]
+                                                    ],
+                                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 8, 8388608],
+                                                    vec![sym("store"), sym("i64"), sym("hp_addr"), 0, sym("m")]
+                                                ],
+                                                vec![sym("set!"), sym("p"), vec![sym("+"), sym("m"), 16]],
+                                                vec![sym("set!"), sym("pend"), vec![sym("+"), sym("m"), 8388608]],
+                                                vec![sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                            ]
+                                        ]
                                     ]
                                 ],
                                 vec![sym("store"), sym("i64"), sym("pp_addr"), 0, vec![sym("+"), sym("p"), 32768]],
@@ -507,14 +532,15 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                             vec![
                                 sym("let*"),
                                 vec![
+                                    vec![sym("need"), sym("i64"), vec![sym("+"), sym("sz"), 16]],
                                     vec![
                                         sym("chunk"),
                                         sym("i64"),
                                         vec![
                                             sym("if"),
-                                            vec![sym("u<"), sym("sz"), 8388608],
+                                            vec![sym("u<"), sym("need"), 8388608],
                                             8388608,
-                                            vec![sym("and"), vec![sym("+"), sym("sz"), 4095], -4096]
+                                            vec![sym("and"), vec![sym("+"), sym("need"), 4095], -4096]
                                         ]
                                     ],
                                     vec![sym("m"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("chunk"), 3, 34, -1, 0]]
@@ -535,9 +561,34 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                                         vec![sym("ret"), 0]
                                     ]
                                 ],
-                                vec![sym("set!"), sym("p"), sym("m")],
-                                vec![sym("set!"), sym("pend"), vec![sym("+"), sym("m"), sym("chunk")]],
-                                vec![sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                vec![
+                                    sym("impl"),
+                                    vec![
+                                        sym("static"),
+                                        vec![sym("set!"), sym("p"), sym("m")],
+                                        vec![sym("set!"), sym("pend"), vec![sym("+"), sym("m"), sym("chunk")]],
+                                        vec![sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                    ],
+                                    vec![
+                                        sym("portable"),
+                                        vec![
+                                            sym("let"),
+                                            vec![vec![sym("hp_addr"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                                            vec![
+                                                sym("store"),
+                                                sym("i64"),
+                                                vec![sym("i64->ptr"), sym("m")],
+                                                0,
+                                                vec![sym("load"), sym("i64"), sym("hp_addr"), 0]
+                                            ],
+                                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 8, sym("chunk")],
+                                            vec![sym("store"), sym("i64"), sym("hp_addr"), 0, sym("m")]
+                                        ],
+                                        vec![sym("set!"), sym("p"), vec![sym("+"), sym("m"), 16]],
+                                        vec![sym("set!"), sym("pend"), vec![sym("+"), sym("m"), sym("chunk")]],
+                                        vec![sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                    ]
+                                ]
                             ]
                         ],
                         vec![sym("store"), sym("i64"), sym("pp_addr"), 0, vec![sym("+"), sym("p"), sym("sz")]],
@@ -2796,7 +2847,7 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
             vec![vec![sym("tc"), sym("i64")], vec![sym("unmap_tab"), sym("i64")]],
             sym("->"),
             None,
-            vec![sym("attrs"), sym("noguard")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69704]], 0, 0],
             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69712]], 0, 0],
             vec![
@@ -2833,10 +2884,25 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                                 sym("if"),
                                 vec![sym("=="), vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 8, -1], 1],
                                 vec![
-                                    sym("sys-void"),
-                                    sym("munmap"),
-                                    sym("m"),
-                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 0]
+                                    sym("impl"),
+                                    vec![
+                                        sym("apple"),
+                                        vec![
+                                            sym("call-void"),
+                                            "rt_pal_munmap_raw",
+                                            sym("m"),
+                                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 0]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("portable"),
+                                        vec![
+                                            sym("sys-void"),
+                                            sym("munmap"),
+                                            sym("m"),
+                                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 0]
+                                        ]
+                                    ]
                                 ]
                             ]
                         ],
@@ -2856,7 +2922,11 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                                 ]
                             ],
                             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69648]], 0, 0],
-                            vec![sym("sys-void"), sym("munmap"), sym("tab"), sym("bytes")]
+                            vec![
+                                sym("impl"),
+                                vec![sym("apple"), vec![sym("call-void"), "rt_pal_munmap_raw", sym("tab"), sym("bytes")]],
+                                vec![sym("portable"), vec![sym("sys-void"), sym("munmap"), sym("tab"), sym("bytes")]]
+                            ]
                         ]
                     ]
                 ]

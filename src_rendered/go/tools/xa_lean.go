@@ -776,7 +776,16 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "f64-vec-dot") ||
 			alEqual(s, "f64-vec-sum") ||
 			alEqual(s, "f32-vec-dot") ||
-			alEqual(s, "f32-vec-sum"))
+			alEqual(s, "f32-vec-sum") ||
+			alEqual(s, "ffi-ptr-add") ||
+			alEqual(s, "ffi-read-bytes") ||
+			alEqual(s, "ffi-write-bytes") ||
+			alEqual(s, "ffi-read-str") ||
+			alEqual(s, "ffi-read-cstr") ||
+			alEqual(s, "ffi-read-i64") ||
+			alEqual(s, "ffi-write-i64") ||
+			alEqual(s, "ffi-read-f64") ||
+			alEqual(s, "ffi-write-f64"))
 	}
 }
 
@@ -2218,7 +2227,8 @@ func xalCapNameValidP(low any) any {
 		alEqual(low, "actors") ||
 		alEqual(low, "jit") ||
 		alEqual(low, "try") ||
-		alEqual(low, "dyn"))
+		alEqual(low, "dyn") ||
+		alEqual(low, "ffi"))
 }
 
 // Tests whether a symbol is a valid effect variable (`!e` where `e` is not a builtin cap, `pure`, or unique base).
@@ -3475,6 +3485,17 @@ func xalCollectAllowedOpsLoop(forms any, tmap any, allowed any, effects any, par
 				effects,
 				alCons([]any{alSym("data"), f, darec}, parsed),
 			)
+		} else if (pairp(f) &&
+			alTruthy(xalnTagP(f, alSym("extern-c"))) &&
+			pairp(alTail(f)) &&
+			symbolp(alHead(alTail(f)))) {
+			return xalCollectAllowedOpsLoop(
+				alTail(forms),
+				tmap,
+				allowed,
+				alPut(effects, alHead(alTail(f)), "!ffi"),
+				alCons([]any{alSym("other"), f, nil}, parsed),
+			)
 		} else {
 			return xalCollectAllowedOpsLoop(
 				alTail(forms),
@@ -4626,7 +4647,7 @@ func xalVerifyPurityWithParsed(parsed any, tmap any, fnTmap any, allowed any, ef
 			hd := alHead(f)
 			if alTruthy(xalImpureOpP(hd)) {
 				return alCons(nil, alCat("purity violation at top level: forbidden impure form (", alStr(hd), " ...)"))
-			} else if alEq(hd, alSym("export")) {
+			} else if (alEq(hd, alSym("export")) || alEq(hd, alSym("extern-c")) || alEq(hd, alSym("export-c"))) {
 				return xalVerifyPurityWithParsed(alTail(parsed), tmap, fnTmap, allowed, effects, vmap)
 			} else if (alEq(hd, alSym("law")) || alEq(hd, alSym("bidi-law")) || alEq(hd, alSym("verify-theorem"))) {
 				if alTruthy(xalLawFormValidP(f)) {
@@ -4861,7 +4882,10 @@ func xalCollectParsedLoop(parsed []any, defuns []any, tdecls []any, laws []any, 
 				variantMap,
 				sopMap,
 			)
-		} else if (pairp(f) && alTruthy(xalnTagP(f, alSym("export")))) {
+		} else if (pairp(f) &&
+			(alTruthy(xalnTagP(f, alSym("export"))) ||
+				alTruthy(xalnTagP(f, alSym("extern-c"))) ||
+				alTruthy(xalnTagP(f, alSym("export-c"))))) {
 			return xalCollectParsedLoop(
 				alTail(parsed),
 				defuns,
@@ -17153,7 +17177,11 @@ func xalCollectMatchStkLoop(forms any, tmap any, acc any) any {
 			}
 		} else if ((!(xalParseDefstructFormWith(f, tmap) == nil)) ||
 			(!(xalParseDataForm(f) == nil)) ||
-			(pairp(f) && (alTruthy(xalnTagP(f, alSym("export"))) || alTruthy(xalnTagP(f, alSym("type")))))) {
+			(pairp(f) &&
+				(alTruthy(xalnTagP(f, alSym("export"))) ||
+					alTruthy(xalnTagP(f, alSym("type"))) ||
+					alTruthy(xalnTagP(f, alSym("extern-c"))) ||
+					alTruthy(xalnTagP(f, alSym("export-c")))))) {
 			return xalCollectMatchStkLoop(alTail(forms), tmap, acc)
 		} else if (pairp(f) &&
 			(alTruthy(xalnTagP(f, alSym("law"))) ||
@@ -18144,7 +18172,11 @@ func xalCheckI64vecTopNondefuns(forms any, tmap any, vmap any) any {
 		if ((!(xalParseDefunFormWith(f, tmap) == nil)) ||
 			(!(xalParseDefstructFormWith(f, tmap) == nil)) ||
 			(!(xalParseDataForm(f) == nil)) ||
-			(pairp(f) && (alTruthy(xalnTagP(f, alSym("export"))) || alTruthy(xalnTagP(f, alSym("type")))))) {
+			(pairp(f) &&
+				(alTruthy(xalnTagP(f, alSym("export"))) ||
+					alTruthy(xalnTagP(f, alSym("type"))) ||
+					alTruthy(xalnTagP(f, alSym("extern-c"))) ||
+					alTruthy(xalnTagP(f, alSym("export-c")))))) {
 			return xalCheckI64vecTopNondefuns(alTail(forms), tmap, vmap)
 		} else if (pairp(f) &&
 			(alTruthy(xalnTagP(f, alSym("law"))) ||
@@ -20826,7 +20858,9 @@ func xalThreadExpandTopLoop(forms any, n any, used any, acc any) any {
 				alEqual(hn, "defstruct") ||
 				alEqual(hn, "data") ||
 				alEqual(hn, "type") ||
-				alEqual(hn, "export")) {
+				alEqual(hn, "export") ||
+				alEqual(hn, "extern-c") ||
+				alEqual(hn, "export-c")) {
 				return xalThreadExpandTopLoop(alTail(forms), n, used, alCons(f, acc))
 			} else if ((alEqual(hn, "def") ||
 					alEqual(hn, "defun") ||

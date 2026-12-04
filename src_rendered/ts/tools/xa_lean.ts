@@ -756,7 +756,34 @@ export function xalImpureOpP(sym_2: unknown): unknown {
                                                                                                                                                     al_equal(s, "f64-vec-axpy") ||
                                                                                                                                                     (
                                                                                                                                                       al_equal(s, "f64-vec-dot") ||
-                                                                                                                                                      (al_equal(s, "f64-vec-sum") || (al_equal(s, "f32-vec-dot") || al_equal(s, "f32-vec-sum")))
+                                                                                                                                                      (
+                                                                                                                                                        al_equal(s, "f64-vec-sum") ||
+                                                                                                                                                        (
+                                                                                                                                                          al_equal(s, "f32-vec-dot") ||
+                                                                                                                                                          (
+                                                                                                                                                            al_equal(s, "f32-vec-sum") ||
+                                                                                                                                                            (
+                                                                                                                                                              al_equal(s, "ffi-ptr-add") ||
+                                                                                                                                                              (
+                                                                                                                                                                al_equal(s, "ffi-read-bytes") ||
+                                                                                                                                                                (
+                                                                                                                                                                  al_equal(s, "ffi-write-bytes") ||
+                                                                                                                                                                  (
+                                                                                                                                                                    al_equal(s, "ffi-read-str") ||
+                                                                                                                                                                    (
+                                                                                                                                                                      al_equal(s, "ffi-read-cstr") ||
+                                                                                                                                                                      (
+                                                                                                                                                                        al_equal(s, "ffi-read-i64") ||
+                                                                                                                                                                        (al_equal(s, "ffi-write-i64") || (al_equal(s, "ffi-read-f64") || al_equal(s, "ffi-write-f64")))
+                                                                                                                                                                      )
+                                                                                                                                                                    )
+                                                                                                                                                                  )
+                                                                                                                                                                )
+                                                                                                                                                              )
+                                                                                                                                                            )
+                                                                                                                                                          )
+                                                                                                                                                        )
+                                                                                                                                                      )
                                                                                                                                                     )
                                                                                                                                                   )
                                                                                                                                                 )
@@ -2645,7 +2672,10 @@ export function xalCapNameValidP(low: unknown): unknown {
               al_equal(low, "exec") ||
               (
                 al_equal(low, "actors") ||
-                (al_equal(low, "jit") || (al_equal(low, "try") || al_equal(low, "dyn")))
+                (
+                  al_equal(low, "jit") ||
+                  (al_equal(low, "try") || (al_equal(low, "dyn") || al_equal(low, "ffi")))
+                )
               )
             )
           )
@@ -3850,6 +3880,11 @@ export function xalCollectAllowedOpsLoop(forms: unknown, tmap: unknown, allowed:
       return xalCollectAllowedOpsLoop(tail(forms), tmap, m3, effects, cons([sym("struct"), f, srec], parsed));
     } else if ((!(darec === null))) {
       return xalCollectAllowedOpsLoop(tail(forms), tmap, xalAllowDataVariants(al_at(darec, 1n), allowed), effects, cons([sym("data"), f, darec], parsed));
+    } else if ((pairp(f) &&
+      al_truthy(xalnTagP(f, sym("extern-c"))) &&
+      pairp(tail(f)) &&
+      symbolp(head(tail(f))))) {
+      return xalCollectAllowedOpsLoop(tail(forms), tmap, allowed, mapPut(effects, head(tail(f)), "!ffi"), cons([sym("other"), f, null], parsed));
     } else {
       return xalCollectAllowedOpsLoop(tail(forms), tmap, allowed, effects, cons([sym("other"), f, null], parsed));
     }
@@ -4835,7 +4870,7 @@ export function xalVerifyPurityWithParsed(parsed: unknown, tmap: unknown, fnTmap
       const hd = head(f);
       if (al_truthy(xalImpureOpP(hd))) {
         return cons(null, ("purity violation at top level: forbidden impure form (" + String(hd) + " ...)"));
-      } else if (al_eq(hd, sym("export"))) {
+      } else if ((al_eq(hd, sym("export")) || al_eq(hd, sym("extern-c")) || al_eq(hd, sym("export-c")))) {
         return xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap);
       } else if ((al_eq(hd, sym("law")) || al_eq(hd, sym("bidi-law")) || al_eq(hd, sym("verify-theorem")))) {
         if (al_truthy(xalLawFormValidP(f))) {
@@ -4977,7 +5012,10 @@ export function xalCollectParsedLoop(parsed: readonly unknown[], defuns: readonl
       (xalProperListLen(f) >= 5n) &&
       symbolp(head(tail(f))))) {
       return xalCollectParsedLoop(tail(parsed), defuns, tdecls, cons(f, laws), topOther, defMap, structMap, dataMap, variantMap, sopMap);
-    } else if ((pairp(f) && al_truthy(xalnTagP(f, sym("export"))))) {
+    } else if ((pairp(f) &&
+      (al_truthy(xalnTagP(f, sym("export"))) ||
+        al_truthy(xalnTagP(f, sym("extern-c"))) ||
+        al_truthy(xalnTagP(f, sym("export-c")))))) {
       return xalCollectParsedLoop(tail(parsed), defuns, tdecls, laws, topOther, defMap, structMap, dataMap, variantMap, sopMap);
     } else {
       return xalCollectParsedLoop(tail(parsed), defuns, tdecls, laws, cons(f, topOther), defMap, structMap, dataMap, variantMap, sopMap);
@@ -16885,7 +16923,11 @@ export function xalCollectMatchStkLoop(forms: unknown, tmap: unknown, acc: unkno
       }
     } else if (((!(xalParseDefstructFormWith(f, tmap) === null)) ||
       (!(xalParseDataForm(f) === null)) ||
-      (pairp(f) && (al_truthy(xalnTagP(f, sym("export"))) || al_truthy(xalnTagP(f, sym("type"))))))) {
+      (pairp(f) &&
+        (al_truthy(xalnTagP(f, sym("export"))) ||
+          al_truthy(xalnTagP(f, sym("type"))) ||
+          al_truthy(xalnTagP(f, sym("extern-c"))) ||
+          al_truthy(xalnTagP(f, sym("export-c"))))))) {
       return xalCollectMatchStkLoop(tail(forms), tmap, acc);
     } else if ((pairp(f) &&
       (al_truthy(xalnTagP(f, sym("law"))) ||
@@ -17796,7 +17838,11 @@ export function xalCheckI64vecTopNondefuns(forms: unknown, tmap: unknown, vmap: 
     if (((!(xalParseDefunFormWith(f, tmap) === null)) ||
       (!(xalParseDefstructFormWith(f, tmap) === null)) ||
       (!(xalParseDataForm(f) === null)) ||
-      (pairp(f) && (al_truthy(xalnTagP(f, sym("export"))) || al_truthy(xalnTagP(f, sym("type"))))))) {
+      (pairp(f) &&
+        (al_truthy(xalnTagP(f, sym("export"))) ||
+          al_truthy(xalnTagP(f, sym("type"))) ||
+          al_truthy(xalnTagP(f, sym("extern-c"))) ||
+          al_truthy(xalnTagP(f, sym("export-c"))))))) {
       return xalCheckI64vecTopNondefuns(tail(forms), tmap, vmap);
     } else if ((pairp(f) &&
       (al_truthy(xalnTagP(f, sym("law"))) ||
@@ -20132,7 +20178,9 @@ export function xalThreadExpandTopLoop(forms: unknown, n: unknown, used: unknown
         al_equal(hn, "defstruct") ||
         al_equal(hn, "data") ||
         al_equal(hn, "type") ||
-        al_equal(hn, "export"))) {
+        al_equal(hn, "export") ||
+        al_equal(hn, "extern-c") ||
+        al_equal(hn, "export-c"))) {
         return xalThreadExpandTopLoop(tail(forms), n, used, cons(f, acc));
       } else if (((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||

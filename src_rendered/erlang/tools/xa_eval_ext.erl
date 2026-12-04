@@ -5372,7 +5372,8 @@ xae_cap_name_valid_p(Low) ->
         (Low =:= "actors") orelse
         (Low =:= "jit") orelse
         (Low =:= "try") orelse
-        (Low =:= "dyn")).
+        (Low =:= "dyn") orelse
+        (Low =:= "ffi")).
 
 %% Validates a single !cap or declared !e annotation on a def header, rejecting the removed !pure annotation.
 xae_check_one_cap(Sym, Effset) ->
@@ -8106,6 +8107,26 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
         end;
         export -> xae_check_sym_list(Args, "export"),
         {values, nil, Genv};
+        'extern-c' -> case (not ((is_list(Args) andalso Args =/= []) andalso
+            is_atom(al_car(Args)) andalso
+            al_pairp(al_cdr(Args)) andalso
+            is_list(al_car(al_cdr(Args))))) of
+            true -> xae_raise("FFI error: malformed extern-c form; expected (extern-c alien-name \"c_sym\" ((p ty) ...) -> ret)");
+            false ->
+                Aname = al_car(Args),
+                Csym = al_car(al_cdr(Args)),
+                Msg = ("FFI error: cannot execute extern-c function '" ++ al_str(Aname) ++ "' (\"" ++ Csym ++ "\") in alien-eval interpreter (compile with --out-obj)"),
+                Clo_1 = xae_make_clo_tr(['_ffi_args'], [[error, Msg]], nil, Genv, al_str(Aname), nil, nil, nil, nil, nil, 0),
+                Ng_2 = xae_env_define_global(Aname, Clo_1, Genv),
+                {values, Aname, Ng_2}
+        end;
+        'export-c' -> case (not ((is_list(Args) andalso Args =/= []) andalso
+            is_list(al_car(Args)) andalso
+            al_pairp(al_cdr(Args)) andalso
+            is_atom(al_car(al_cdr(Args))))) of
+            true -> xae_raise("FFI error: malformed export-c form; expected (export-c \"c_sym\" alien-fn ((p ty) ...) -> ret)");
+            false -> {values, nil, Genv}
+        end;
         AlCase_5 when AlCase_5 =:= defstruct; AlCase_5 =:= struct -> xae_eval_defstruct(Args, Genv);
         data -> xae_eval_data(Args, Genv);
         match -> case (not (is_list(Args) andalso Args =/= [])) of
@@ -16845,7 +16866,9 @@ xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
                                             (Hn =:= "defstruct") orelse
                                             (Hn =:= "data") orelse
                                             (Hn =:= "type") orelse
-                                            (Hn =:= "export")) of
+                                            (Hn =:= "export") orelse
+                                            (Hn =:= "extern-c") orelse
+                                            (Hn =:= "export-c")) of
                                             true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc));
                                             false -> case (not al_truthy(xae_mac_uses_any([F], Mmap))) of
                                                 true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc));
@@ -19512,6 +19535,8 @@ xae_smv_top_form(F, Tbl) ->
         (Hn =:= "data") orelse
         (Hn =:= "export") orelse
         (Hn =:= "type") orelse
+        (Hn =:= "extern-c") orelse
+        (Hn =:= "export-c") orelse
         (Hn =:= "defmacro") orelse
         (Hn =:= "__xa_mod_priv_meta") orelse
         (Hn =:= "__xa_type_meta")) of
@@ -20757,6 +20782,11 @@ xae_dispatch_pure_2(Bname, ArgVals, Genv) ->
         'try-parse-lisp' -> xae_b_try_parse_lisp(ArgVals, Genv);
         'xa-std-parse-lisp-try' -> xae_b_xa_std_parse_lisp_try(ArgVals, Genv);
         futurep -> xae_b_futurep(ArgVals, Genv);
+        'ffi-null-ptr' -> xae_arity0(ArgVals, "ffi-null-ptr"),
+        0;
+        'ffi-ptr-null?' -> P = xae_expect_int(xae_arity1(ArgVals, "ffi-ptr-null?"), "ffi-ptr-null?"),
+        (P == 0);
+        AlCase_1 when AlCase_1 =:= 'ffi-ptr-add'; AlCase_1 =:= 'ffi-read-bytes'; AlCase_1 =:= 'ffi-write-bytes'; AlCase_1 =:= 'ffi-read-str'; AlCase_1 =:= 'ffi-read-cstr'; AlCase_1 =:= 'ffi-read-i64'; AlCase_1 =:= 'ffi-write-i64'; AlCase_1 =:= 'ffi-read-f64'; AlCase_1 =:= 'ffi-write-f64' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         _ -> xae_raise(("Unknown builtin: " ++ al_str(Bname)))
     end.
 
@@ -21207,7 +21237,18 @@ xae_make_env_ex(IsChild) ->
             'vec-get-or',
             'pvec-get-or',
             'list-head-or',
-            'try-parse-lisp'
+            'try-parse-lisp',
+            'ffi-null-ptr',
+            'ffi-ptr-null?',
+            'ffi-ptr-add',
+            'ffi-read-bytes',
+            'ffi-write-bytes',
+            'ffi-read-str',
+            'ffi-read-cstr',
+            'ffi-read-i64',
+            'ffi-write-i64',
+            'ffi-read-f64',
+            'ffi-write-f64'
         ]
     ),
     al_vec([
@@ -21281,7 +21322,16 @@ xae_make_pure_env() ->
             'proc-write',
             'proc-read-line',
             'proc-wait',
-            'xa-try'
+            'xa-try',
+            'ffi-ptr-add',
+            'ffi-read-bytes',
+            'ffi-write-bytes',
+            'ffi-read-str',
+            'ffi-read-cstr',
+            'ffi-read-i64',
+            'ffi-write-i64',
+            'ffi-read-f64',
+            'ffi-write-f64'
         ]
     ),
     al_put(xae_genv_with_bindings(Env, Bm), 7, ['pure-env']).

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 859 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 867 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2869,7 +2869,24 @@ func xaAirLScanTopLoop(forms any, fnSigs any, defsRev any, topsRev any, topFnNam
 						return xaAirLScanTopLoop(rem, nsigs, alCons(d, defsRev), topsRev, topFnName)
 					}
 				}
+			} else if alEqual(hn, "extern-c") {
+				d := xaFfiParseExtern(f)
+				anm := xaFfiExtAlienName(d)
+				csym := xaFfiExtCSym(d)
+				ps := xaFfiExtParams(d)
+				rty := xaFfiExtRet(d)
+				if alTruthy(xaSbHasP(anm, fnSigs)) {
+					return xaAirErr(alCat("air-lower: duplicate function ", anm))
+				} else {
+					nsigs := xaSbPut(
+						anm,
+						[]any{xaFfiListLen(ps), 1, 512, nil, nil, nil, alSym("extern-c"), csym, ps, rty},
+						fnSigs,
+					)
+					return xaAirLScanTopLoop(rem, nsigs, defsRev, topsRev, topFnName)
+				}
 			} else if (alEqual(hn, "export") ||
+				alEqual(hn, "export-c") ||
 				alEqual(hn, "module") ||
 				alEqual(hn, "import") ||
 				alEqual(hn, "declare")) {
@@ -3133,6 +3150,24 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{2, 2, "rt_b_f64_eq", nil}
 	} else if alEqual(hn, "format-sexp") {
 		return []any{1, 1, "rt_b_format_sexp", nil}
+	} else if alEqual(hn, "ffi-ptr-add") {
+		return []any{2, 2, "rt_ffi_ptr_add", "ffi"}
+	} else if alEqual(hn, "ffi-read-bytes") {
+		return []any{2, 2, "rt_ffi_read_bytes", "ffi"}
+	} else if alEqual(hn, "ffi-write-bytes") {
+		return []any{3, 3, "rt_ffi_write_bytes", "ffi"}
+	} else if alEqual(hn, "ffi-read-str") {
+		return []any{2, 2, "rt_ffi_read_str", "ffi"}
+	} else if alEqual(hn, "ffi-read-cstr") {
+		return []any{2, 2, "rt_ffi_read_cstr", "ffi"}
+	} else if alEqual(hn, "ffi-read-i64") {
+		return []any{2, 2, "rt_ffi_read_i64", "ffi"}
+	} else if alEqual(hn, "ffi-write-i64") {
+		return []any{3, 3, "rt_ffi_write_i64", "ffi"}
+	} else if alEqual(hn, "ffi-read-f64") {
+		return []any{2, 2, "rt_ffi_read_f64", "ffi"}
+	} else if alEqual(hn, "ffi-write-f64") {
+		return []any{3, 3, "rt_ffi_write_f64", "ffi"}
 	} else if alEqual(hn, "cli-args") {
 		return []any{0, 0, "rt_b_cli_args", "io"}
 	} else if alEqual(hn, "append-file") {
@@ -5382,6 +5417,38 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 			r := xaAirLEmit1Attrs("r", "val", "call.rt", callArgs, attrs, st1)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 		}
+	} else if alEq(tag, alSym("prim-ffi-null-ptr")) {
+		r := xaAirLEmitInt(0, st)
+		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, nth(0, data), nth(1, data), kstk, alTail(r))
+	} else if alEq(tag, alSym("prim-ffi-ptr-null-p")) {
+		rz := xaAirLEmitInt(0, st)
+		rc := xaAirLEmit1(
+			"c",
+			"b1",
+			"h.eq",
+			[]any{[]any{alSym("var"), alHead(vnames)}, []any{alSym("var"), alHead(rz)}},
+			alTail(rz),
+		)
+		rb := xaAirLB1ToVal(alHead(rc), alTail(rc))
+		return xaAirLReturn([]any{alSym("ok"), alHead(rb)}, nth(0, data), nth(1, data), kstk, alTail(rb))
+	} else if alEq(tag, alSym("call-ext")) {
+		csym := nth(0, data)
+		params := nth(1, data)
+		rty := nth(2, data)
+		inTail := nth(3, data)
+		wantMv := nth(4, data)
+		st0 := xaAirLStAddCap(st, 512)
+		mr := xaAirLExtMarshalArgs(vnames, params, nil, 0, st0)
+		rawOps := nth(0, mr)
+		cstrCnt := nth(1, mr)
+		st1 := nth(2, mr)
+		cargs := alCons([]any{alSym("imm-sym"), csym}, alCons([]any{alSym("imm-i"), 0}, rawOps))
+		attrs := []any{[]any{"cap", "ffi"}}
+		cr := xaAirLExtEmitCall(rty, cargs, attrs, st1)
+		rawRet := alHead(cr)
+		st2 := xaAirLExtEmitCleanups(cstrCnt, alTail(cr))
+		ur := xaAirLExtUnmarshalRet(rty, rawRet, st2)
+		return xaAirLReturn([]any{alSym("ok"), alHead(ur)}, inTail, wantMv, kstk, alTail(ur))
 	} else if alEq(tag, alSym("prim-error")) {
 		if (vnames == nil) {
 			rm := xaAirLEmitStrConst("error", st)
@@ -5789,6 +5856,18 @@ func xaAirLPlanBuiltinOpts(fnName any, argc any, args any, env any, fnSigs any, 
 		} else {
 			return xaAirOk([]any{alSym("prim-map"), []any{inTail, wantMv}})
 		}
+	} else if alEqual(fnName, "ffi-null-ptr") {
+		if (!(argc == 0)) {
+			return xaAirLArityErr(fnName, 0, 0, argc)
+		} else {
+			return xaAirOk([]any{alSym("prim-ffi-null-ptr"), []any{inTail, wantMv}})
+		}
+	} else if alEqual(fnName, "ffi-ptr-null?") {
+		if (!(argc == 1)) {
+			return xaAirLArityErr(fnName, 1, 1, argc)
+		} else {
+			return xaAirOk([]any{alSym("prim-ffi-ptr-null-p"), []any{inTail, wantMv}})
+		}
 	} else if (alEqual(fnName, "error") || alEqual(fnName, "__xa_contract_fail")) {
 		return xaAirOk([]any{alSym("prim-error"), nil})
 	} else if (!(xaAirLRtBuiltin(fnName) == nil)) {
@@ -5845,6 +5924,8 @@ func xaAirLPlanCallOpts(fnName any, argc any, args any, env any, fnSigs any, inT
 		fcaps := nth(2, sig)
 		if (!(argc == arity)) {
 			return xaAirLArityErr(fnName, arity, arity, argc)
+		} else if ((xaListLen(sig) > 6) && alEq(nth(6, sig), alSym("extern-c"))) {
+			return xaAirOk([]any{alSym("call-ext"), []any{nth(7, sig), nth(8, sig), nth(9, sig), inTail, wantMv}})
 		} else if (argc > 1030) {
 			return xaAirErr("Too many call arguments (max 1030)")
 		} else {
@@ -12164,6 +12245,257 @@ func xaAirLFixEffects(fns any) any {
 	return xaAirLFixEffectsOpts(fns, nil)
 }
 
+// Marshal one evaluated Alien `val` argument into its raw C-ABI AIR scalar for `call.ext`.
+func xaAirLExtMarshalOne(v any, ty any, st any) any {
+	if alEqual(ty, "i64") {
+		return xaAirLEmit1(
+			"fa",
+			"i64",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_i64"}, []any{alSym("var"), v}},
+			st,
+		)
+	} else if (alEqual(ty, "u64") || alEqual(ty, "c-ptr")) {
+		return xaAirLEmit1(
+			"fa",
+			"i64",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_u64"}, []any{alSym("var"), v}},
+			st,
+		)
+	} else if alEqual(ty, "i32") {
+		return xaAirLEmit1(
+			"fa",
+			"i64",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_i32"}, []any{alSym("var"), v}},
+			st,
+		)
+	} else if alEqual(ty, "u32") {
+		return xaAirLEmit1(
+			"fa",
+			"i64",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_u32"}, []any{alSym("var"), v}},
+			st,
+		)
+	} else if alEqual(ty, "f64") {
+		return xaAirLEmit1(
+			"fa",
+			"f64",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_f64"}, []any{alSym("var"), v}},
+			st,
+		)
+	} else if alEqual(ty, "f32") {
+		return xaAirLEmit1(
+			"fa",
+			"f32",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_f32"}, []any{alSym("var"), v}},
+			st,
+		)
+	} else if alEqual(ty, "bool") {
+		return xaAirLEmit1(
+			"fa",
+			"i64",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_bool"}, []any{alSym("var"), v}},
+			st,
+		)
+	} else if alEqual(ty, "c-str") {
+		return xaAirLEmit1(
+			"fa",
+			"i64",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_cstr_buf"}, []any{alSym("var"), v}},
+			st,
+		)
+	} else {
+		return xaAirLEmit1(
+			"fa",
+			"i64",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_i64"}, []any{alSym("var"), v}},
+			st,
+		)
+	}
+}
+
+// Tail-recursively marshal all evaluated Alien arguments of an `extern-c` call into raw AIR operands, counting `c-str` args.
+func xaAirLExtMarshalArgs(vnames any, params any, acc any, cstrCnt any, st any) any {
+	if ((vnames == nil) || (params == nil)) {
+		return []any{reverse(acc), cstrCnt, st}
+	} else {
+		ty := alTail(alHead(params))
+		r := xaAirLExtMarshalOne(alHead(vnames), ty, st)
+		nc := func() any { if alEqual(ty, "c-str") { return alWrap((cstrCnt + 1)) }; return cstrCnt }()
+		return xaAirLExtMarshalArgs(
+			alTail(vnames),
+			alTail(params),
+			alCons([]any{alSym("var"), alHead(r)}, acc),
+			nc,
+			alTail(r),
+		)
+	}
+}
+
+// Emit the `call.ext` instruction with raw return type matching `rty` (or 0 dsts for `"void"`).
+func xaAirLExtEmitCall(rty any, cargs any, attrs any, st any) any {
+	if alEqual(rty, "void") {
+		return alCons(nil, xaAirLEmitInst(xaAirMkInst(nil, "call.ext", cargs, nil, nil, attrs), st))
+	} else if alEqual(rty, "f64") {
+		return xaAirLEmit1Attrs("er", "f64", "call.ext", cargs, attrs, st)
+	} else if alEqual(rty, "f32") {
+		return xaAirLEmit1Attrs("er", "f32", "call.ext", cargs, attrs, st)
+	} else {
+		return xaAirLEmit1Attrs("er", "i64", "call.ext", cargs, attrs, st)
+	}
+}
+
+// Emit `cnt` calls to `rt_ffi_cleanup_pop_one` to unwind temporary `c-str` argument buffers after `call.ext`.
+func xaAirLExtEmitCleanups(cnt any, st any) any {
+	if (cnt <= 0) {
+		return st
+	} else {
+		return xaAirLExtEmitCleanups(
+			alWrap((cnt - 1)),
+			xaAirLEmit0("call.rt", []any{[]any{alSym("imm-sym"), "rt_ffi_cleanup_pop_one"}}, st),
+		)
+	}
+}
+
+// Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`.
+func xaAirLExtUnmarshalRet(rty any, rawV any, st any) any {
+	if alEqual(rty, "void") {
+		return xaAirLEmitNil(st)
+	} else if alEqual(rty, "i64") {
+		return xaAirLEmit1(
+			"rv",
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_i64_to_val"}, []any{alSym("var"), rawV}},
+			st,
+		)
+	} else if (alEqual(rty, "u64") || alEqual(rty, "c-ptr")) {
+		return xaAirLEmit1(
+			"rv",
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_u64_to_val"}, []any{alSym("var"), rawV}},
+			st,
+		)
+	} else if alEqual(rty, "i32") {
+		r1 := xaAirLEmit1(
+			"s1",
+			"i64",
+			"l.shl",
+			[]any{[]any{alSym("var"), rawV}, []any{alSym("imm-i"), 32}},
+			st,
+		)
+		r2 := xaAirLEmit1(
+			"s2",
+			"i64",
+			"l.sar",
+			[]any{[]any{alSym("var"), alHead(r1)}, []any{alSym("imm-i"), 32}},
+			alTail(r1),
+		)
+		return xaAirLEmit1(
+			"rv",
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_i64_to_val"}, []any{alSym("var"), alHead(r2)}},
+			alTail(r2),
+		)
+	} else if alEqual(rty, "u32") {
+		r1 := xaAirLEmit1(
+			"u1",
+			"i64",
+			"l.and",
+			[]any{[]any{alSym("var"), rawV}, []any{alSym("imm-i"), 4294967295}},
+			st,
+		)
+		return xaAirLEmit1(
+			"rv",
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_u64_to_val"}, []any{alSym("var"), alHead(r1)}},
+			alTail(r1),
+		)
+	} else if alEqual(rty, "f64") {
+		return xaAirLEmit1(
+			"rv",
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_box_f64"}, []any{alSym("var"), rawV}},
+			st,
+		)
+	} else if alEqual(rty, "f32") {
+		r1 := xaAirLEmit1("fd", "f64", "l.cvt.f64.f32", []any{[]any{alSym("var"), rawV}}, st)
+		return xaAirLEmit1(
+			"rv",
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_box_f64"}, []any{alSym("var"), alHead(r1)}},
+			alTail(r1),
+		)
+	} else if alEqual(rty, "bool") {
+		return xaAirLEmit1(
+			"rv",
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_bool_to_val"}, []any{alSym("var"), rawV}},
+			st,
+		)
+	} else {
+		return xaAirLEmitNil(st)
+	}
+}
+
+// Test whether any signature entry in `fn-sigs` represents an `(extern-c ...)` declaration.
+func xaAirLHasExternCSigsLoop(ks any, fnSigs any) any {
+	if (ks == nil) {
+		return nil
+	} else {
+		sig := xaSbGetVal(alHead(ks), fnSigs)
+		if (pairp(sig) && (xaListLen(sig) > 6) && alEq(nth(6, sig), alSym("extern-c"))) {
+			return true
+		} else {
+			return xaAirLHasExternCSigsLoop(alTail(ks), fnSigs)
+		}
+	}
+}
+
+// Return true when `fn-sigs` contains at least one `(extern-c ...)` declaration.
+func xaAirLHasExternCSigsP(fnSigs any) any {
+	if (fnSigs == nil) {
+		return nil
+	} else {
+		return xaAirLHasExternCSigsLoop(mapKeys(fnSigs), fnSigs)
+	}
+}
+
+// Seed `fn-sigs` with `(extern-c ...)` declarations collected on `cmod`.
+func xaAirLCmodAddExterns(exts any, fnSigs any) any {
+	if (exts == nil) {
+		return fnSigs
+	} else {
+		d := alHead(exts)
+		anm := xaFfiExtAlienName(d)
+		csym := xaFfiExtCSym(d)
+		ps := xaFfiExtParams(d)
+		rty := xaFfiExtRet(d)
+		return xaAirLCmodAddExterns(
+			alTail(exts),
+			xaSbPut(
+				anm,
+				[]any{xaFfiListLen(ps), 1, 512, nil, nil, nil, alSym("extern-c"), csym, ps, rty},
+				fnSigs,
+			),
+		)
+	}
+}
+
 // Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
 // pure-closure flag, and external function signatures.
 func xaAirLowerModFormsExt(modName any, forms any, topFnName any, pureCloVerified any, extSigs any) any {
@@ -12204,6 +12536,7 @@ func xaAirLowerModFormsExt(modName any, forms any, topFnName any, pureCloVerifie
 		} else {
 			fnSigs := nth(0, alTail(sr))
 			defs := nth(1, alTail(sr))
+			hasExt := xaAirLHasExternCSigsP(fnSigs)
 			st0 := xaAirLMkSt(fnSigs, map[any]any{}, nil, 0)
 			st0a := xaAirLStSetOpts(st0, pureCloVerified, nil, nil, tfn)
 			lr := xaAirLLowerDefsLoop(defs, st0a, nil)
@@ -12212,8 +12545,9 @@ func xaAirLowerModFormsExt(modName any, forms any, topFnName any, pureCloVerifie
 			} else {
 				fns0 := alHead(alTail(lr))
 				data := alTail(alTail(lr))
-				fns := xaAirLFixEffects(fns0)
-				return xaAirOk(xaAirMkMod(mn, data, fns, []any{"target-independent"}))
+				fns := xaAirLFixEffectsOpts(fns0, hasExt)
+				mattrs := func() any { if alTruthy(hasExt) { return []any{"target-independent", "privileged"} }; return []any{"target-independent"} }()
+				return xaAirOk(xaAirMkMod(mn, data, fns, mattrs))
 			}
 		}
 	}
@@ -16153,6 +16487,12 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 	}()
 	tt := xaCmodTyptbl(cmod)
 	ftypes := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
+	ffi := xaCmodFfi(cmod)
+	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
+	sigsSeed := xaAirLCmodAddExterns(
+		exts,
+		func() any { if (extSigs == nil) { return map[any]any{} }; return extSigs }(),
+	)
 	dr := xaAirLCmodScanDefsLoop(
 		xaCmodXcmfunord(cmod),
 		xaCmodXcmfuns(cmod),
@@ -16160,7 +16500,7 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 		ftypes,
 		xaCmodFncaps(cmod),
 		xaCmodTraceFn(cmod),
-		func() any { if (extSigs == nil) { return map[any]any{} }; return extSigs }(),
+		sigsSeed,
 		nil,
 	)
 	if alTruthy(xaAirErrP(dr)) {
@@ -16221,6 +16561,7 @@ func xaAirLLowerModCmodOpts(cmod any, topFn any, opts any) any {
 	} else {
 		fnSigs := nth(0, alTail(sr))
 		defs := nth(1, alTail(sr))
+		hasExt := xaAirLHasExternCSigsP(fnSigs)
 		st0 := xaAirLMkSt(fnSigs, map[any]any{}, nil, 0)
 		st0a := xaAirLStSetOpts(st0, pureCloVerified, nil, nil, tfn)
 		lr := xaAirLLowerDefsLoop(defs, st0a, nil)
@@ -16229,8 +16570,9 @@ func xaAirLLowerModCmodOpts(cmod any, topFn any, opts any) any {
 		} else {
 			fns0 := alHead(alTail(lr))
 			data := alTail(alTail(lr))
-			fns := xaAirLFixEffects(fns0)
-			return xaAirOk(xaAirMkMod(mn, data, fns, []any{"target-independent"}))
+			fns := xaAirLFixEffectsOpts(fns0, hasExt)
+			mattrs := func() any { if alTruthy(hasExt) { return []any{"target-independent", "privileged"} }; return []any{"target-independent"} }()
+			return xaAirOk(xaAirMkMod(mn, data, fns, mattrs))
 		}
 	}
 }
@@ -16267,7 +16609,8 @@ func xaAirLowerToText(modName any, src any) any {
 		return lr
 	} else {
 		mod := alTail(lr)
-		vr := xaAirVerifyMod(mod)
+		privP := xaAirVHasAttrP(xaAirModAttrs(mod), "privileged")
+		vr := xaAirVerifyModOpts(mod, privP)
 		if (alHead(vr) == nil) {
 			return xaAirErr(xaAirLJoinErrs(nth(1, vr), ""))
 		} else {
@@ -24947,7 +25290,8 @@ func xaAirLowerToLModForms(modName any, forms any, topFnName any) any {
 		return hr
 	} else {
 		hmod := alTail(hr)
-		vr1 := xaAirVerifyMod(hmod)
+		privP := xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged")
+		vr1 := xaAirVerifyModOpts(hmod, privP)
 		if (alHead(vr1) == nil) {
 			return xaAirErr(xaAirLJoinErrs(nth(1, vr1), ""))
 		} else {
@@ -24956,7 +25300,7 @@ func xaAirLowerToLModForms(modName any, forms any, topFnName any) any {
 				return lr
 			} else {
 				lmod := alTail(lr)
-				vr2 := xaAirVerifyMod(lmod)
+				vr2 := xaAirVerifyModOpts(lmod, privP)
 				if (alHead(vr2) == nil) {
 					return xaAirErr(xaAirLJoinErrs(nth(1, vr2), ""))
 				} else {

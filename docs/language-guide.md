@@ -160,7 +160,7 @@ Key rules for `f64` literals:
 - **No `case` float keys**: Using a float literal as a `case` key (alone or inside a key list) is a **compile error** (`Float literal not allowed as a case key ...`; `alien-eval` raises the same message when it reaches the `case`). Because `eq`/`equal` on floats has edge cases (`0.0 = -0.0`, `NaN != NaN`), compare floats with `f64=` in an `if` or `cond`.
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
-  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4347) model bars float-like symbols identically to the runtime.
+  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4354) model bars float-like symbols identically to the runtime.
   - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang and keeps them verbatim in `compact`.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
@@ -193,13 +193,13 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4347) / [`aSymRepr`](../tools/xa_lean.aln#L4333)).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4354) / [`aSymRepr`](../tools/xa_lean.aln#L4340)).
 
 ### One-Reader Parity Across the Toolchain
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L5214) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L5353) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -1014,6 +1014,7 @@ Every function without capability tags is **pure**. Functions performing side ef
 | `!actors` | `actors` | OS-thread or ACR (`--acr`) green actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, plus `lib/acr_supervisor.aln`) |
 | `!jit` | `jit` | Live W^X JIT and sandboxes (`xa-jit-call`, `xa-jit-sandbox`, `xa-jit-sandbox-stats`, `xa-jit-sandbox-isolated`) |
 | `!try` | `try` | Nestable error trapping (`xa-try`; independent of `!jit`; disallowed inside `xa-jit-sandbox*`) |
+| `!ffi` | `ffi` | Foreign C-ABI calls (`extern-c`) and foreign memory builtins (`ffi-*`); requires `--out-obj` and is unconditionally rejected inside sandboxes |
 | `!dyn` | *(fn-level)* | First-class effectful closures and indirect calls (`funcall`/`apply`) whose target effects are not tracked statically by an effect-annotated or effect-polymorphic `(fn (A ...) R !e)` signature |
 
 Higher-order functions that thread a callback's effects cleanly can declare an effect variable `!e` on the header, e.g. `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)`, avoiding `!dyn` completely while tracking the callback's exact capabilities statically across callers and `.xao` modules (`XIF1`). See [Statically Checked, Effect-Annotated & Effect-Polymorphic Function Types](#statically-checked-effect-annotated--effect-polymorphic-function-types).
@@ -1029,6 +1030,23 @@ Higher-order functions that thread a callback's effects cleanly can declare an e
 ```
 
 Capabilities are checked both statically (within modules and across `.xao2` via `CAP_EXPORT`/`CAP_CHECKED`/`EFF_ESCAPE`/`PURE_IND_CALL`, plus pure-worker gates on `pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) and at runtime via the capability bitmask in the thread context (`TC+496`), integrated with module-level `--caps none|all|<comma-list>`. For full security semantics, W^X/seccomp sandboxing, and Lean 4 proofs of capability isolation, see [Verification & Security](verification-and-security.md).
+
+### C-ABI Foreign Interop (`export-c`, `extern-c`, `!ffi`)
+
+When compiling to relocatable object files (`--out-obj`) or libraries (`--lib`), top-level `(export-c ...)` and `(extern-c ...)` forms bridge Alien and C-ABI hosts (C, C++, Rust, Swift):
+
+```lisp
+(extern-c c-hypot "hypot" ((x f64) (y f64)) -> f64)
+
+(def compute ((a i64) (b f64)) -> f64 !ffi
+  (+ (int->f64 a) (c-hypot b 3.0)))
+
+(export-c "alien_compute" compute ((a i64) (b f64)) -> f64)
+```
+
+- Calling an `extern-c` binding or any `ffi-*` foreign-memory builtin (other than pure `ffi-null-ptr` / `ffi-ptr-null?`) requires the `!ffi` capability (bit 9 = `512`).
+- Exporting a pure `def` via `export-c` does not taint the target function with `!ffi`; Lean 4 (`--verify`) and native (`--verify-native`) contract proofs still apply to the pure Alien function.
+- Moving Alien heap values never cross the C boundary; v1 supports a closed scalar/pointer/string subset (`i64`, `u64`, `i32`, `u32`, `f64`, `f32`, `bool`, `c-ptr`, param-only `c-str`, and return-only `void`). See the **[Multi-Target & C-ABI Embedding Guide](MULTI-TARGET.md)** for full marshaling rules, lifecycle exports, and Linux/macOS/iOS workflows.
 
 ---
 
@@ -1104,7 +1122,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L10639); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L10714); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
@@ -1412,7 +1430,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 ### Tail Calls
 
-Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L6813) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
+Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L6988) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
 > Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`. Direct/mutual tail calls between functions with matching `struct`/`data`/`pvec` return types, and all tail calls in unannotated, `-> any`, `-> bool`, or built-in scalar/collection return functions, run in constant stack space.
@@ -1449,6 +1467,6 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1334) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L2907)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1334) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L2974)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

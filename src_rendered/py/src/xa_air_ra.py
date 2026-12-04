@@ -1664,18 +1664,24 @@ def xa_air_ra_bridge_inst(ins, vmap, vrep_m, target):
     def_vids = xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(ins), vmap, None)
     attrs = xa_air_inst_attrs(ins)
     call_p = xa_air_v_any_call_op_p(opstr)
+    ext_call_p = al_equal(opstr, "call.ext")
+    ext_raw_p = al_equal(opstr, "call.ext.raw")
     clo_call_p = (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call"))
     ng_attr = xa_air_v_get_attr(attrs, "nogc")
     aeres = xa_air_v_attr_eff_mask(attrs, 0, None)
     nogc_call_p = (
-        al_equal(opstr, "call.rt") and
-        (
-            al_bool((not (ng_attr is None))) and
+        ext_raw_p
+        if al_truthy(ext_raw_p)
+        else (
+            al_equal(opstr, "call.rt") and
             (
-                al_bool((not (tail(ng_attr) is None))) and
+                al_bool((not (ng_attr is None))) and
                 (
-                    al_bool(al_num_eq((tail(aeres) & 28), 0)) and
-                    al_bool((xa_air_v_has_attr_p(attrs, "safepoint") is None))
+                    al_bool((not (tail(ng_attr) is None))) and
+                    (
+                        al_bool(al_num_eq((tail(aeres) & 28), 0)) and
+                        al_bool((xa_air_v_has_attr_p(attrs, "safepoint") is None))
+                    )
                 )
             )
         )
@@ -1718,10 +1724,10 @@ def xa_air_ra_bridge_inst(ins, vmap, vrep_m, target):
         )
     )
     sys_p = al_equal(opstr, "l.sys")
-    clobbers = (xa_air_ra_tgt_all_caller(target) if (al_truthy(call_p) or
+    clobbers = (append(xa_air_ra_tgt_all_caller(target), xa_air_ra_tgt_root(target)) if al_truthy(ext_call_p) else (xa_air_ra_tgt_all_caller(target) if (al_truthy(call_p) or
         al_truthy(arena_exit_p) or
         al_truthy(safepoint_p) or
-        al_truthy(arena_enter_p)) else (["rax", "rcx", "r11"] if (al_truthy(x64_p) and al_truthy(sys_p)) else (xa_air_ra_tgt_scratch(target) if al_truthy(sys_p) else (["rax", "rdx"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mul_clob_p))) else None))))
+        al_truthy(arena_enter_p)) else (["rax", "rcx", "r11"] if (al_truthy(x64_p) and al_truthy(sys_p)) else (xa_air_ra_tgt_scratch(target) if al_truthy(sys_p) else (["rax", "rdx"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mul_clob_p))) else None)))))
     uses = xa_air_ra_bridge_build_uses_raw(raw_args, 0, vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, 0, 0, None)
     tied0_ok = (
         (

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 294 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 300 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -737,7 +737,9 @@ func xaAirRtDefaultSigs() any {
 	m_10 := xaSbPut("rt_sha256_blocks_shani", nil, m_9)
 	m_11 := xaSbPut("rt_b_xa_try", []any{"val"}, m_10)
 	m_12 := xaSbPut("rt_unwind_return", nil, m_11)
-	return m_12
+	m_13 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_12)
+	m_14 := xaSbPut("xa_init_program", nil, m_13)
+	return m_14
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -2290,26 +2292,167 @@ func xaAirRtFcmpOp(hd any) any {
 	}
 }
 
-// Selects the matching target arm (or portable fallback) from an (impl ...) form.
-func xaAirRtPickImpl(arms any, target any) any {
-	return xaAirRtPickImplLoop(arms, target, nil)
+// Resolves an ISA string, canonical target triple, or target descriptor to its ordered (impl ...) fallback chain.
+// Legacy ISA strings ("x86-64", "aarch64") prepend "static" so zero-libc --out-elf builds emit zero external C calls.
+func xaAirRtTargetChain(target any) any {
+	if (pairp(target) && (xaListLen(target) >= 8)) {
+		return xaTgtImplChain(target)
+	} else if alEqual(target, "x86-64") {
+		return []any{"static", "x86-64-linux", "linux", "x86-64", "portable"}
+	} else if alEqual(target, "aarch64") {
+		return []any{"static", "aarch64-linux", "linux", "aarch64", "portable"}
+	} else if stringp(target) {
+		td := xaTgtLookup(target)
+		if (!(td == nil)) {
+			return xaTgtImplChain(td)
+		} else {
+			return []any{target, "portable"}
+		}
+	} else {
+		return []any{"portable"}
+	}
 }
 
-// Scans (impl ...) target arms, returning an exact target match immediately or the portable fallback.
-func xaAirRtPickImplLoop(arms any, target any, fallback any) any {
+// Reports whether a target string or descriptor belongs to the Apple (Darwin/iOS) target family.
+func xaAirRtTargetAppleP(target any) any {
+	return (!(xaAirRtInListP("apple", xaAirRtTargetChain(target)) == nil))
+}
+
+// Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS.
+func xaAirRtAppleSysPalName(sname any) any {
+	if alEqual(sname, "mmap") {
+		return "rt_pal_sys_mmap"
+	} else if alEqual(sname, "munmap") {
+		return "rt_pal_munmap"
+	} else if alEqual(sname, "mprotect") {
+		return "rt_pal_mprotect"
+	} else if alEqual(sname, "close") {
+		return "rt_pal_close"
+	} else if alEqual(sname, "read") {
+		return "rt_pal_read"
+	} else if alEqual(sname, "write") {
+		return "rt_pal_write"
+	} else if alEqual(sname, "openat") {
+		return "rt_pal_sys_openat"
+	} else if alEqual(sname, "exit_group") {
+		return "rt_pal_exit"
+	} else if alEqual(sname, "sched_yield") {
+		return "rt_pal_sched_yield"
+	} else if alEqual(sname, "gettid") {
+		return "rt_pal_tid"
+	} else if alEqual(sname, "getrandom") {
+		return "rt_pal_sys_getrandom"
+	} else if alEqual(sname, "clock_gettime") {
+		return "rt_pal_sys_clock_gettime"
+	} else if alEqual(sname, "nanosleep") {
+		return "rt_pal_sys_nanosleep"
+	} else if alEqual(sname, "futex") {
+		return "rt_pal_sys_futex"
+	} else if alEqual(sname, "fcntl") {
+		return "rt_pal_sys_fcntl"
+	} else if alEqual(sname, "socket") {
+		return "rt_pal_socket"
+	} else if alEqual(sname, "bind") {
+		return "rt_pal_bind"
+	} else if alEqual(sname, "listen") {
+		return "rt_pal_listen"
+	} else if alEqual(sname, "accept4") {
+		return "rt_pal_sys_accept4"
+	} else if alEqual(sname, "connect") {
+		return "rt_pal_connect"
+	} else if alEqual(sname, "sendto") {
+		return "rt_pal_sendto"
+	} else if alEqual(sname, "recvfrom") {
+		return "rt_pal_recvfrom"
+	} else if alEqual(sname, "setsockopt") {
+		return "rt_pal_setsockopt"
+	} else if alEqual(sname, "shutdown") {
+		return "rt_pal_shutdown"
+	} else if alEqual(sname, "ppoll") {
+		return "rt_pal_sys_ppoll"
+	} else if alEqual(sname, "pipe2") {
+		return "rt_pal_sys_pipe2"
+	} else if alEqual(sname, "mkdirat") {
+		return "rt_pal_sys_mkdirat"
+	} else if alEqual(sname, "unlinkat") {
+		return "rt_pal_sys_unlinkat"
+	} else if alEqual(sname, "renameat") {
+		return "rt_pal_sys_renameat"
+	} else if alEqual(sname, "readlinkat") {
+		return "rt_pal_sys_readlinkat"
+	} else if alEqual(sname, "getcwd") {
+		return "rt_pal_getcwd"
+	} else if alEqual(sname, "fchmod") {
+		return "rt_pal_sys_fchmod"
+	} else if alEqual(sname, "fchmodat") {
+		return "rt_pal_sys_fchmodat"
+	} else if alEqual(sname, "wait4") {
+		return "rt_pal_sys_wait4"
+	} else if alEqual(sname, "kill") {
+		return "rt_pal_sys_kill"
+	} else if alEqual(sname, "dup3") {
+		return "rt_pal_sys_dup3"
+	} else if alEqual(sname, "ioctl") {
+		return "rt_pal_sys_ioctl"
+	} else if alEqual(sname, "rt_sigaction") {
+		return "rt_pal_sys_enosys4"
+	} else if alEqual(sname, "prlimit64") {
+		return "rt_pal_sys_enosys4"
+	} else if alEqual(sname, "getrlimit") {
+		return "rt_pal_sys_enosys2"
+	} else if alEqual(sname, "prctl") {
+		return "rt_pal_sys_enosys5"
+	} else if alEqual(sname, "seccomp") {
+		return "rt_pal_sys_enosys3"
+	} else if alEqual(sname, "close_range") {
+		return "rt_pal_sys_enosys3"
+	} else if alEqual(sname, "clone") {
+		return "rt_pal_sys_enosys5"
+	} else if alEqual(sname, "execve") {
+		return "rt_pal_sys_enosys3"
+	} else if alEqual(sname, "statx") {
+		return "rt_pal_sys_enosys5"
+	} else if alEqual(sname, "newfstatat") {
+		return "rt_pal_sys_enosys4"
+	} else if alEqual(sname, "getdents64") {
+		return "rt_pal_sys_enosys3"
+	} else {
+		return "rt_pal_sys_enosys0"
+	}
+}
+
+// Searches (impl ...) arms for the exact key string and returns its body list or nil.
+func xaAirRtFindImplArm(arms any, key any) any {
 	if (arms == nil) {
-		return fallback
+		return nil
 	} else {
 		a := alHead(arms)
 		k := func() any { if pairp(a) { return xaAirRtKwStr(alHead(a)) }; return nil }()
-		if alEqual(k, target) {
+		if alEqual(k, key) {
 			return alTail(a)
-		} else if alEqual(k, "portable") {
-			return xaAirRtPickImplLoop(alTail(arms), target, alTail(a))
 		} else {
-			return xaAirRtPickImplLoop(alTail(arms), target, fallback)
+			return xaAirRtFindImplArm(alTail(arms), key)
 		}
 	}
+}
+
+// Walks an ordered target-chain list, returning the first matching (impl ...) arm body or nil.
+func xaAirRtPickImplChain(arms any, chain any) any {
+	if (chain == nil) {
+		return nil
+	} else {
+		hit := xaAirRtFindImplArm(arms, alHead(chain))
+		if (!(hit == nil)) {
+			return hit
+		} else {
+			return xaAirRtPickImplChain(arms, alTail(chain))
+		}
+	}
+}
+
+// Selects the highest-priority matching target arm from an (impl ...) form using the target's impl-chain.
+func xaAirRtPickImpl(arms any, target any) any {
+	return xaAirRtPickImplChain(arms, xaAirRtTargetChain(target))
 }
 
 // Snapshots the current SSA operand for each listed slot ID to form branch/jump block arguments.
@@ -3074,9 +3217,43 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 		rty := func() any { if pairp(rets) { return alHead(rets) }; return "val" }()
 		ops := xaAirRtCollectOps(vals, nil)
 		return xaAirRtEmit1("rt_", rty, "call.rt", alCons([]any{alSym("imm-sym"), fnm}, ops), st)
+	} else if alEqual(kind, alSym("call-ext-expr")) {
+		csym := nth(0, extra)
+		nfixed := nth(1, extra)
+		rty := nth(2, extra)
+		ops := xaAirRtCollectOps(vals, nil)
+		return xaAirRtEmit1(
+			"cx_",
+			rty,
+			"call.ext",
+			alCons([]any{alSym("imm-sym"), csym}, alCons([]any{alSym("imm-i"), nfixed}, ops)),
+			st,
+		)
+	} else if alEqual(kind, alSym("call-ext-raw-expr")) {
+		csym := nth(0, extra)
+		nfixed := nth(1, extra)
+		rty := nth(2, extra)
+		ops := xaAirRtCollectOps(vals, nil)
+		return xaAirRtEmit1(
+			"cr_",
+			rty,
+			"call.ext.raw",
+			alCons([]any{alSym("imm-sym"), csym}, alCons([]any{alSym("imm-i"), nfixed}, ops)),
+			st,
+		)
 	} else if alEqual(kind, alSym("sys-expr")) {
 		ops := xaAirRtCollectOps(vals, nil)
-		return xaAirRtEmit1("sy_", "i64", "l.sys", alCons([]any{alSym("imm-sym"), extra}, ops), st)
+		if alTruthy(xaAirRtTargetAppleP(xaAirRtStTarget(st))) {
+			return xaAirRtEmit1(
+				"sy_",
+				"i64",
+				"call",
+				alCons([]any{alSym("imm-sym"), xaAirRtAppleSysPalName(extra)}, ops),
+				st,
+			)
+		} else {
+			return xaAirRtEmit1("sy_", "i64", "l.sys", alCons([]any{alSym("imm-sym"), extra}, ops), st)
+		}
 	} else if alEqual(kind, alSym("vload")) {
 		return xaAirRtEmit1(
 			"vl_",
@@ -3295,7 +3472,36 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 		return xaAirRtBindListSlots(vars, st1)
 	} else if alEqual(kind, alSym("sys-void")) {
 		ops := xaAirRtCollectOps(vals, nil)
-		return alTail(xaAirRtEmit1("sv_", "i64", "l.sys", alCons([]any{alSym("imm-sym"), extra}, ops), st))
+		if alTruthy(xaAirRtTargetAppleP(xaAirRtStTarget(st))) {
+			pnm := xaAirRtAppleSysPalName(extra)
+			h := xaSbGet(pnm, xaAirRtStSigs(st))
+			rets := func() any { if (h == nil) { return nil }; return alTail(h) }()
+			if pairp(rets) {
+				return alTail(xaAirRtEmit1("sv_", alHead(rets), "call", alCons([]any{alSym("imm-sym"), pnm}, ops), st))
+			} else {
+				return xaAirRtEmit0("call", alCons([]any{alSym("imm-sym"), pnm}, ops), st)
+			}
+		} else {
+			return alTail(xaAirRtEmit1("sv_", "i64", "l.sys", alCons([]any{alSym("imm-sym"), extra}, ops), st))
+		}
+	} else if alEqual(kind, alSym("call-ext-void")) {
+		csym := nth(0, extra)
+		nfixed := nth(1, extra)
+		ops := xaAirRtCollectOps(vals, nil)
+		return xaAirRtEmit0(
+			"call.ext",
+			alCons([]any{alSym("imm-sym"), csym}, alCons([]any{alSym("imm-i"), nfixed}, ops)),
+			st,
+		)
+	} else if alEqual(kind, alSym("call-ext-raw-void")) {
+		csym := nth(0, extra)
+		nfixed := nth(1, extra)
+		ops := xaAirRtCollectOps(vals, nil)
+		return xaAirRtEmit0(
+			"call.ext.raw",
+			alCons([]any{alSym("imm-sym"), csym}, alCons([]any{alSym("imm-i"), nfixed}, ops)),
+			st,
+		)
 	} else if alEqual(kind, alSym("call-void")) {
 		fnm := extra
 		h := xaSbGet(fnm, xaAirRtStSigs(st))
@@ -4208,6 +4414,42 @@ func xaAirRtStepExpr(form any, kstk any, st any) any {
 				kstk,
 				st,
 			)
+		} else if alEqual(hd, "call-ext") {
+			return xaAirRtEvalArgs(
+				alSym("call-ext-expr"),
+				[]any{xaAirRtLblStr(nth(1, form)), nth(2, form), "i64"},
+				alTail(alTail(alTail(form))),
+				nil,
+				kstk,
+				st,
+			)
+		} else if alEqual(hd, "call-ext-raw") {
+			return xaAirRtEvalArgs(
+				alSym("call-ext-raw-expr"),
+				[]any{xaAirRtLblStr(nth(1, form)), nth(2, form), "i64"},
+				alTail(alTail(alTail(form))),
+				nil,
+				kstk,
+				st,
+			)
+		} else if alEqual(hd, "call-ext-ty") {
+			return xaAirRtEvalArgs(
+				alSym("call-ext-expr"),
+				[]any{xaAirRtLblStr(nth(2, form)), nth(3, form), xaAirRtParseTy(nth(1, form))},
+				alTail(alTail(alTail(alTail(form)))),
+				nil,
+				kstk,
+				st,
+			)
+		} else if alEqual(hd, "call-ext-raw-ty") {
+			return xaAirRtEvalArgs(
+				alSym("call-ext-raw-expr"),
+				[]any{xaAirRtLblStr(nth(2, form)), nth(3, form), xaAirRtParseTy(nth(1, form))},
+				alTail(alTail(alTail(alTail(form)))),
+				nil,
+				kstk,
+				st,
+			)
 		} else if alEqual(hd, "sys") {
 			return xaAirRtEvalArgs(
 				alSym("sys-expr"),
@@ -4534,6 +4776,24 @@ func xaAirRtStepStmt(form any, kstk any, st any) any {
 				alSym("call-void"),
 				xaAirRtLblStr(nth(1, form)),
 				alTail(alTail(form)),
+				true,
+				kstk,
+				st,
+			)
+		} else if (alEqual(hd, "call-ext") || alEqual(hd, "call-ext-void")) {
+			return xaAirRtEvalArgs(
+				alSym("call-ext-void"),
+				[]any{xaAirRtLblStr(nth(1, form)), nth(2, form)},
+				alTail(alTail(alTail(form))),
+				true,
+				kstk,
+				st,
+			)
+		} else if (alEqual(hd, "call-ext-raw") || alEqual(hd, "call-ext-raw-void")) {
+			return xaAirRtEvalArgs(
+				alSym("call-ext-raw-void"),
+				[]any{xaAirRtLblStr(nth(1, form)), nth(2, form)},
+				alTail(alTail(alTail(form))),
 				true,
 				kstk,
 				st,
@@ -7115,6 +7375,89 @@ func xaAirRtCoreGcRoutines() any {
 										alSym("set!"),
 										alSym("cur_fp"),
 										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur_fp")}, 0},
+									},
+								},
+							},
+							[]any{
+								alSym("let"),
+								[]any{[]any{alSym("seg"), alSym("i64"), []any{alSym("tc-load"), alSym("ffi-saved-fp")}}},
+								[]any{
+									alSym("while"),
+									[]any{
+										alSym("and"),
+										[]any{alSym("!="), alSym("seg"), 0},
+										[]any{alSym("=="), []any{alSym("and"), alSym("seg"), 7}, 0},
+									},
+									[]any{
+										alSym("let"),
+										[]any{
+											[]any{
+												alSym("sfp"),
+												alSym("i64"),
+												[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("seg")}, 8},
+											},
+										},
+										[]any{
+											alSym("while"),
+											[]any{
+												alSym("and"),
+												[]any{alSym("!="), alSym("sfp"), 0},
+												[]any{alSym("=="), []any{alSym("and"), alSym("sfp"), 7}, 0},
+											},
+											[]any{
+												alSym("let"),
+												[]any{
+													[]any{
+														alSym("nslots"),
+														alSym("i64"),
+														[]any{
+															alSym("load"),
+															alSym("i64"),
+															[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("sfp"), 8}},
+															0,
+														},
+													},
+												},
+												[]any{
+													alSym("if"),
+													[]any{
+														alSym("and"),
+														[]any{alSym(">"), alSym("nslots"), 0},
+														[]any{alSym("<"), alSym("nslots"), 65536},
+													},
+													[]any{
+														alSym("let"),
+														[]any{
+															[]any{
+																alSym("s_beg"),
+																alSym("i64"),
+																[]any{alSym("-"), alSym("sfp"), []any{alSym("*"), []any{alSym("+"), alSym("nslots"), 1}, 8}},
+															},
+															[]any{alSym("s_end"), alSym("i64"), []any{alSym("-"), alSym("sfp"), 8}},
+														},
+														[]any{
+															alSym("call-void"),
+															"rt_gc_scan_range",
+															alSym("s_beg"),
+															alSym("s_end"),
+															alSym("from_s"),
+															alSym("from_e"),
+															alSym("to_slot"),
+														},
+													},
+												},
+											},
+											[]any{
+												alSym("set!"),
+												alSym("sfp"),
+												[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sfp")}, 0},
+											},
+										},
+									},
+									[]any{
+										alSym("set!"),
+										alSym("seg"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("seg")}, 0},
 									},
 								},
 							},
@@ -17580,7 +17923,7 @@ func xaAirRtCoreFnLblMap() any {
 	return xaSbPut("rt_gc_entry", []any{"rt_gc_entry", nil, 0}, m0)
 }
 
-// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), and W2 (sb/par).
+// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 func xaAirRtFullMergedForms() any {
 	dataList := []any{
 		xaAirRtCoreData(),
@@ -17589,6 +17932,7 @@ func xaAirRtFullMergedForms() any {
 		xaAirRtW1sData(),
 		xaAirRtW2sData(),
 		xaAirRtW2pData(),
+		xaAirRtPalData(),
 	}
 	routineLists := []any{
 		xaAirRtCoreRoutines(),
@@ -17597,6 +17941,7 @@ func xaAirRtFullMergedForms() any {
 		xaAirRtW1sRoutines(),
 		xaAirRtW2sRoutines(),
 		xaAirRtW2pRoutines(),
+		xaAirRtPalRoutines(),
 	}
 	dlist := xaAirRtFlattenData(dataList, nil)
 	routines := xaAirRtMergeRoutineGroups(routineLists, nil)
@@ -17614,7 +17959,9 @@ func xaAirRtAddTrampLbls(m any) any {
 	__th_7 := xaSbPut("rt_clone_thread", []any{"rt_clone_thread", nil, 4}, __th_6)
 	__th_8 := xaSbPut("rt_jit_invoke_tramp", []any{"rt_jit_invoke_tramp", nil, 7}, __th_7)
 	__th_9 := xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
-	return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_9)
+	__th_10 := xaSbPut("rt_lib_run_init_on_tc", []any{"rt_lib_run_init_on_tc", nil, 1}, __th_9)
+	__th_11 := xaSbPut("xa_init_program", []any{"xa_init_program", nil, 0}, __th_10)
+	return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_11)
 }
 
 // Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -18368,6 +18715,30 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					bcloTbl,
 					func() any { if stringp(nm) { return alCons(nm, acc) }; return acc }(),
 				)
+			} else if (alEqual(hd, "call-ext") ||
+				alEqual(hd, "call-ext-raw") ||
+				alEqual(hd, "call-ext-void") ||
+				alEqual(hd, "call-ext-raw-void")) {
+				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(alTail(alTail(form))), rem), target, bcloTbl, acc)
+			} else if (alEqual(hd, "call-ext-ty") || alEqual(hd, "call-ext-raw-ty")) {
+				return xaAirRtRawScanBody(
+					xaAirRtRawPushList(alTail(alTail(alTail(alTail(form)))), rem),
+					target,
+					bcloTbl,
+					acc,
+				)
+			} else if (alEqual(hd, "sys") || alEqual(hd, "sys-void")) {
+				stk1 := xaAirRtRawPushList(alTail(alTail(form)), rem)
+				if alTruthy(xaAirRtTargetAppleP(target)) {
+					return xaAirRtRawScanBody(
+						stk1,
+						target,
+						bcloTbl,
+						alCons(xaAirRtAppleSysPalName(xaAirRtLblStr(nth(1, form))), acc),
+					)
+				} else {
+					return xaAirRtRawScanBody(stk1, target, bcloTbl, acc)
+				}
 			} else if (alEqual(hd, "sym-addr") || alEqual(hd, "data") || alEqual(hd, "sym")) {
 				nm := xaAirRtLblStr(nth(1, form))
 				return xaAirRtRawScanBody(
@@ -18914,6 +19285,28 @@ func xaAirRtEmitTailGuardX64Onto(acc any) any {
 	)
 }
 
+// Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table.
+func xaAirRtJitSkipKeyP(s any) any {
+	return (stringp(s) &&
+		(((alLen(s) >= 7) && alEqual(alSub(s, 0, 7), "rt_lib_")) ||
+			((alLen(s) >= 7) && alEqual(alSub(s, 0, 7), "rt_pal_")) ||
+			((alLen(s) >= 7) && alEqual(alSub(s, 0, 7), "rt_ffi_")) ||
+			alEqual(s, "rt_init_main_tc")))
+}
+
+// Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
+func xaAirRtJitFilterKeys(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		x := alHead(xs)
+		return xaAirRtJitFilterKeys(
+			alTail(xs),
+			func() any { if alTruthy(xaAirRtJitSkipKeyP(x)) { return acc }; return alCons(x, acc) }(),
+		)
+	}
+}
+
 // Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
 func xaAirRtJitSymsFrom(lmap any) any {
 	bclo := xaAirRtBcloTable()
@@ -19035,7 +19428,10 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_has_avx2_fma",
 		"rt_has_sha_ni",
 	}
-	all := xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))))
+	all := xaAppendFast(
+		xaAirRtJitFilterKeys(mapKeys(lmap), nil),
+		xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))),
+	)
 	return xaAirRtJitSymsDedup(all, map[any]any{}, nil)
 }
 

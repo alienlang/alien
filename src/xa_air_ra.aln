@@ -1150,13 +1150,16 @@
          (def-vids (xa-air-ra-bridge-dst-vids (xa-air-inst-dsts ins) vmap nil))
          (attrs (xa-air-inst-attrs ins))
          (call-p (xa-air-v-any-call-op-p opstr))
+         (ext-call-p (equal opstr "call.ext"))
+         (ext-raw-p (equal opstr "call.ext.raw"))
          (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
          (ng-attr (xa-air-v-get-attr attrs "nogc"))
          (aeres (xa-air-v-attr-eff-mask attrs 0 nil))
-         (nogc-call-p (and (equal opstr "call.rt")
-                           (not (null ng-attr)) (not (null (cdr ng-attr)))
-                           (fx= (fxand (cdr aeres) 28) 0)
-                           (null (xa-air-v-has-attr-p attrs "safepoint"))))
+         (nogc-call-p (or ext-raw-p
+                          (and (equal opstr "call.rt")
+                               (not (null ng-attr)) (not (null (cdr ng-attr)))
+                               (fx= (fxand (cdr aeres) 28) 0)
+                               (null (xa-air-v-has-attr-p attrs "safepoint")))))
          (arena-enter-p (equal opstr "h.arena.enter"))
          (arena-exit-p (equal opstr "h.arena.exit"))
          (catch-enter-p (equal opstr "h.catch.enter"))
@@ -1183,6 +1186,8 @@
          (sys-p (equal opstr "l.sys"))
          (clobbers
            (cond
+             (ext-call-p
+              (append (xa-air-ra-tgt-all-caller target) (xa-air-ra-tgt-root target)))
              ((or call-p arena-exit-p safepoint-p arena-enter-p)
               (xa-air-ra-tgt-all-caller target))
              ((and x64-p sys-p) (list "rax" "rcx" "r11"))

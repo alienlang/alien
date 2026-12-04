@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 859 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 867 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2289,7 +2289,23 @@ def xa_air_l_scan_top_loop(forms, fn_sigs, defs_rev, tops_rev, top_fn_name):
                     else:
                         nsigs = xa_sb_put(fnm, [xa_list_len(nth(1, d)), nth(2, d), nth(3, d), nth(7, d)], fn_sigs)
                         return xa_air_l_scan_top_loop(rem, nsigs, cons(d, defs_rev), tops_rev, top_fn_name)
+            elif al_equal(hn, "extern-c"):
+                d = xa_ffi_parse_extern(f)
+                anm = xa_ffi_ext_alien_name(d)
+                csym = xa_ffi_ext_c_sym(d)
+                ps = xa_ffi_ext_params(d)
+                rty = xa_ffi_ext_ret(d)
+                if al_truthy(xa_sb_has_p(anm, fn_sigs)):
+                    return xa_air_err(("air-lower: duplicate function " + anm))
+                else:
+                    nsigs = xa_sb_put(
+                        anm,
+                        [xa_ffi_list_len(ps), 1, 512, None, None, None, sym("extern-c"), csym, ps, rty],
+                        fn_sigs
+                    )
+                    return xa_air_l_scan_top_loop(rem, nsigs, defs_rev, tops_rev, top_fn_name)
             elif (al_equal(hn, "export") or
+                al_equal(hn, "export-c") or
                 al_equal(hn, "module") or
                 al_equal(hn, "import") or
                 al_equal(hn, "declare")):
@@ -2529,6 +2545,24 @@ def xa_air_l_rt_builtin_lo(hn):
         return [2, 2, "rt_b_f64_eq", None]
     elif al_equal(hn, "format-sexp"):
         return [1, 1, "rt_b_format_sexp", None]
+    elif al_equal(hn, "ffi-ptr-add"):
+        return [2, 2, "rt_ffi_ptr_add", "ffi"]
+    elif al_equal(hn, "ffi-read-bytes"):
+        return [2, 2, "rt_ffi_read_bytes", "ffi"]
+    elif al_equal(hn, "ffi-write-bytes"):
+        return [3, 3, "rt_ffi_write_bytes", "ffi"]
+    elif al_equal(hn, "ffi-read-str"):
+        return [2, 2, "rt_ffi_read_str", "ffi"]
+    elif al_equal(hn, "ffi-read-cstr"):
+        return [2, 2, "rt_ffi_read_cstr", "ffi"]
+    elif al_equal(hn, "ffi-read-i64"):
+        return [2, 2, "rt_ffi_read_i64", "ffi"]
+    elif al_equal(hn, "ffi-write-i64"):
+        return [3, 3, "rt_ffi_write_i64", "ffi"]
+    elif al_equal(hn, "ffi-read-f64"):
+        return [2, 2, "rt_ffi_read_f64", "ffi"]
+    elif al_equal(hn, "ffi-write-f64"):
+        return [3, 3, "rt_ffi_write_f64", "ffi"]
     elif al_equal(hn, "cli-args"):
         return [0, 0, "rt_b_cli_args", "io"]
     elif al_equal(hn, "append-file"):
@@ -3968,6 +4002,32 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         else:
             r = xa_air_l_emit1_attrs("r", "val", "call.rt", call_args, attrs, st1)
             return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+    elif al_eq(tag, sym("prim-ffi-null-ptr")):
+        r = xa_air_l_emit_int(0, st)
+        return xa_air_l_return([sym("ok"), head(r)], nth(0, data), nth(1, data), kstk, tail(r))
+    elif al_eq(tag, sym("prim-ffi-ptr-null-p")):
+        rz = xa_air_l_emit_int(0, st)
+        rc = xa_air_l_emit1("c", "b1", "h.eq", [[sym("var"), head(vnames)], [sym("var"), head(rz)]], tail(rz))
+        rb = xa_air_l_b1_to_val(head(rc), tail(rc))
+        return xa_air_l_return([sym("ok"), head(rb)], nth(0, data), nth(1, data), kstk, tail(rb))
+    elif al_eq(tag, sym("call-ext")):
+        csym = nth(0, data)
+        params = nth(1, data)
+        rty = nth(2, data)
+        in_tail = nth(3, data)
+        want_mv = nth(4, data)
+        st0 = xa_air_l_st_add_cap(st, 512)
+        mr = xa_air_l_ext_marshal_args(vnames, params, None, 0, st0)
+        raw_ops = nth(0, mr)
+        cstr_cnt = nth(1, mr)
+        st1 = nth(2, mr)
+        cargs = cons([sym("imm-sym"), csym], cons([sym("imm-i"), 0], raw_ops))
+        attrs = [["cap", "ffi"]]
+        cr = xa_air_l_ext_emit_call(rty, cargs, attrs, st1)
+        raw_ret = head(cr)
+        st2 = xa_air_l_ext_emit_cleanups(cstr_cnt, tail(cr))
+        ur = xa_air_l_ext_unmarshal_ret(rty, raw_ret, st2)
+        return xa_air_l_return([sym("ok"), head(ur)], in_tail, want_mv, kstk, tail(ur))
     elif al_eq(tag, sym("prim-error")):
         if (vnames is None):
             rm = xa_air_l_emit_str_const("error", st)
@@ -4248,6 +4308,16 @@ def xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_
             return xa_air_err("air-lower: map literal requires even number of args")
         else:
             return xa_air_ok([sym("prim-map"), [in_tail, want_mv]])
+    elif al_equal(fn_name, "ffi-null-ptr"):
+        if (not al_num_eq(argc, 0)):
+            return xa_air_l_arity_err(fn_name, 0, 0, argc)
+        else:
+            return xa_air_ok([sym("prim-ffi-null-ptr"), [in_tail, want_mv]])
+    elif al_equal(fn_name, "ffi-ptr-null?"):
+        if (not al_num_eq(argc, 1)):
+            return xa_air_l_arity_err(fn_name, 1, 1, argc)
+        else:
+            return xa_air_ok([sym("prim-ffi-ptr-null-p"), [in_tail, want_mv]])
     elif (al_equal(fn_name, "error") or al_equal(fn_name, "__xa_contract_fail")):
         return xa_air_ok([sym("prim-error"), None])
     elif (not (xa_air_l_rt_builtin(fn_name) is None)):
@@ -4296,6 +4366,8 @@ def xa_air_l_plan_call_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv,
         fcaps = nth(2, sig)
         if (not al_num_eq(argc, arity)):
             return xa_air_l_arity_err(fn_name, arity, arity, argc)
+        elif ((xa_list_len(sig) > 6) and al_eq(nth(6, sig), sym("extern-c"))):
+            return xa_air_ok([sym("call-ext"), [nth(7, sig), nth(8, sig), nth(9, sig), in_tail, want_mv]])
         elif (argc > 1030):
             return xa_air_err("Too many call arguments (max 1030)")
         else:
@@ -8602,6 +8674,114 @@ def xa_air_l_fix_effects_opts(fns, priv_p):
 def xa_air_l_fix_effects(fns):
     return xa_air_l_fix_effects_opts(fns, None)
 
+# Marshal one evaluated Alien `val` argument into its raw C-ABI AIR scalar for `call.ext`.
+def xa_air_l_ext_marshal_one(v, ty, st):
+    if al_equal(ty, "i64"):
+        return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_i64"], [sym("var"), v]], st)
+    elif (al_equal(ty, "u64") or al_equal(ty, "c-ptr")):
+        return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_u64"], [sym("var"), v]], st)
+    elif al_equal(ty, "i32"):
+        return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_i32"], [sym("var"), v]], st)
+    elif al_equal(ty, "u32"):
+        return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_u32"], [sym("var"), v]], st)
+    elif al_equal(ty, "f64"):
+        return xa_air_l_emit1("fa", "f64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_f64"], [sym("var"), v]], st)
+    elif al_equal(ty, "f32"):
+        return xa_air_l_emit1("fa", "f32", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_f32"], [sym("var"), v]], st)
+    elif al_equal(ty, "bool"):
+        return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_bool"], [sym("var"), v]], st)
+    elif al_equal(ty, "c-str"):
+        return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_cstr_buf"], [sym("var"), v]], st)
+    else:
+        return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_i64"], [sym("var"), v]], st)
+
+# Tail-recursively marshal all evaluated Alien arguments of an `extern-c` call into raw AIR operands, counting `c-str` args.
+def xa_air_l_ext_marshal_args(vnames, params, acc, cstr_cnt, st):
+    if ((vnames is None) or (params is None)):
+        return [reverse(acc), cstr_cnt, st]
+    else:
+        ty = tail(head(params))
+        r = xa_air_l_ext_marshal_one(head(vnames), ty, st)
+        nc = (al_wrap((cstr_cnt + 1)) if al_equal(ty, "c-str") else cstr_cnt)
+        return xa_air_l_ext_marshal_args(tail(vnames), tail(params), cons([sym("var"), head(r)], acc), nc, tail(r))
+
+# Emit the `call.ext` instruction with raw return type matching `rty` (or 0 dsts for `"void"`).
+def xa_air_l_ext_emit_call(rty, cargs, attrs, st):
+    if al_equal(rty, "void"):
+        return cons(None, xa_air_l_emit_inst(xa_air_mk_inst(None, "call.ext", cargs, None, None, attrs), st))
+    elif al_equal(rty, "f64"):
+        return xa_air_l_emit1_attrs("er", "f64", "call.ext", cargs, attrs, st)
+    elif al_equal(rty, "f32"):
+        return xa_air_l_emit1_attrs("er", "f32", "call.ext", cargs, attrs, st)
+    else:
+        return xa_air_l_emit1_attrs("er", "i64", "call.ext", cargs, attrs, st)
+
+# Emit `cnt` calls to `rt_ffi_cleanup_pop_one` to unwind temporary `c-str` argument buffers after `call.ext`.
+def xa_air_l_ext_emit_cleanups(cnt, st):
+    if (cnt <= 0):
+        return st
+    else:
+        return xa_air_l_ext_emit_cleanups(al_wrap((cnt - 1)), xa_air_l_emit_0("call.rt", [[sym("imm-sym"), "rt_ffi_cleanup_pop_one"]], st))
+
+# Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`.
+def xa_air_l_ext_unmarshal_ret(rty, raw_v, st):
+    if al_equal(rty, "void"):
+        return xa_air_l_emit_nil(st)
+    elif al_equal(rty, "i64"):
+        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_i64_to_val"], [sym("var"), raw_v]], st)
+    elif (al_equal(rty, "u64") or al_equal(rty, "c-ptr")):
+        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_u64_to_val"], [sym("var"), raw_v]], st)
+    elif al_equal(rty, "i32"):
+        r1 = xa_air_l_emit1("s1", "i64", "l.shl", [[sym("var"), raw_v], [sym("imm-i"), 32]], st)
+        r2 = xa_air_l_emit1("s2", "i64", "l.sar", [[sym("var"), head(r1)], [sym("imm-i"), 32]], tail(r1))
+        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_i64_to_val"], [sym("var"), head(r2)]], tail(r2))
+    elif al_equal(rty, "u32"):
+        r1 = xa_air_l_emit1("u1", "i64", "l.and", [[sym("var"), raw_v], [sym("imm-i"), 4294967295]], st)
+        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_u64_to_val"], [sym("var"), head(r1)]], tail(r1))
+    elif al_equal(rty, "f64"):
+        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_box_f64"], [sym("var"), raw_v]], st)
+    elif al_equal(rty, "f32"):
+        r1 = xa_air_l_emit1("fd", "f64", "l.cvt.f64.f32", [[sym("var"), raw_v]], st)
+        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_box_f64"], [sym("var"), head(r1)]], tail(r1))
+    elif al_equal(rty, "bool"):
+        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_bool_to_val"], [sym("var"), raw_v]], st)
+    else:
+        return xa_air_l_emit_nil(st)
+
+# Test whether any signature entry in `fn-sigs` represents an `(extern-c ...)` declaration.
+def xa_air_l_has_extern_c_sigs_loop(ks, fn_sigs):
+    if (ks is None):
+        return None
+    else:
+        sig = xa_sb_get_val(head(ks), fn_sigs)
+        if (pairp(sig) and (xa_list_len(sig) > 6) and al_eq(nth(6, sig), sym("extern-c"))):
+            return True
+        else:
+            return xa_air_l_has_extern_c_sigs_loop(tail(ks), fn_sigs)
+
+# Return true when `fn-sigs` contains at least one `(extern-c ...)` declaration.
+def xa_air_l_has_extern_c_sigs_p(fn_sigs):
+    if (fn_sigs is None):
+        return None
+    else:
+        return xa_air_l_has_extern_c_sigs_loop(map_keys(fn_sigs), fn_sigs)
+
+# Seed `fn-sigs` with `(extern-c ...)` declarations collected on `cmod`.
+def xa_air_l_cmod_add_externs(exts, fn_sigs):
+    if (exts is None):
+        return fn_sigs
+    else:
+        d = head(exts)
+        anm = xa_ffi_ext_alien_name(d)
+        csym = xa_ffi_ext_c_sym(d)
+        ps = xa_ffi_ext_params(d)
+        rty = xa_ffi_ext_ret(d)
+        return xa_air_l_cmod_add_externs(tail(exts), xa_sb_put(
+            anm,
+            [xa_ffi_list_len(ps), 1, 512, None, None, None, sym("extern-c"), csym, ps, rty],
+            fn_sigs
+        ))
+
 # Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
 # pure-closure flag, and external function signatures.
 def xa_air_lower_mod_forms_ext(mod_name, forms, top_fn_name, pure_clo_verified, ext_sigs):
@@ -8616,6 +8796,7 @@ def xa_air_lower_mod_forms_ext(mod_name, forms, top_fn_name, pure_clo_verified, 
         else:
             fn_sigs = nth(0, tail(sr))
             defs = nth(1, tail(sr))
+            has_ext = xa_air_l_has_extern_c_sigs_p(fn_sigs)
             st0 = xa_air_l_mk_st(fn_sigs, {}, None, 0)
             st0a = xa_air_l_st_set_opts(st0, pure_clo_verified, None, None, tfn)
             lr = xa_air_l_lower_defs_loop(defs, st0a, None)
@@ -8624,8 +8805,9 @@ def xa_air_lower_mod_forms_ext(mod_name, forms, top_fn_name, pure_clo_verified, 
             else:
                 fns0 = head(tail(lr))
                 data = tail(tail(lr))
-                fns = xa_air_l_fix_effects(fns0)
-                return xa_air_ok(xa_air_mk_mod(mn, data, fns, ["target-independent"]))
+                fns = xa_air_l_fix_effects_opts(fns0, has_ext)
+                mattrs = (["target-independent", "privileged"] if al_truthy(has_ext) else ["target-independent"])
+                return xa_air_ok(xa_air_mk_mod(mn, data, fns, mattrs))
 
 # Internal wrapper forwarding module-form lowering with no external signatures.
 def xa_air_l_lower_mod_forms_opts(mod_name, forms, top_fn_name, pure_clo_verified):
@@ -11581,7 +11763,10 @@ def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
     tfn = ("xa_main" if (top_fn is None) else (top_fn if (stringp(top_fn) and (al_len(top_fn) > 0)) else (lambda ts: (ts if stringp(ts) else "xa_main"))(xa_air_ident_str(top_fn))))
     tt = xa_cmod_typtbl(cmod)
     ftypes = (None if (tt is None) else head(tt))
-    dr = xa_air_l_cmod_scan_defs_loop(xa_cmod_xcmfunord(cmod), xa_cmod_xcmfuns(cmod), cmod, ftypes, xa_cmod_fncaps(cmod), xa_cmod_trace_fn(cmod), ({} if (ext_sigs is None) else ext_sigs), None)
+    ffi = xa_cmod_ffi(cmod)
+    exts = (head(ffi) if pairp(ffi) else None)
+    sigs_seed = xa_air_l_cmod_add_externs(exts, ({} if (ext_sigs is None) else ext_sigs))
+    dr = xa_air_l_cmod_scan_defs_loop(xa_cmod_xcmfunord(cmod), xa_cmod_xcmfuns(cmod), cmod, ftypes, xa_cmod_fncaps(cmod), xa_cmod_trace_fn(cmod), sigs_seed, None)
     if al_truthy(xa_air_err_p(dr)):
         return dr
     else:
@@ -11620,6 +11805,7 @@ def xa_air_l_lower_mod_cmod_opts(cmod, top_fn, opts):
     else:
         fn_sigs = nth(0, tail(sr))
         defs = nth(1, tail(sr))
+        has_ext = xa_air_l_has_extern_c_sigs_p(fn_sigs)
         st0 = xa_air_l_mk_st(fn_sigs, {}, None, 0)
         st0a = xa_air_l_st_set_opts(st0, pure_clo_verified, None, None, tfn)
         lr = xa_air_l_lower_defs_loop(defs, st0a, None)
@@ -11628,8 +11814,9 @@ def xa_air_l_lower_mod_cmod_opts(cmod, top_fn, opts):
         else:
             fns0 = head(tail(lr))
             data = tail(tail(lr))
-            fns = xa_air_l_fix_effects(fns0)
-            return xa_air_ok(xa_air_mk_mod(mn, data, fns, ["target-independent"]))
+            fns = xa_air_l_fix_effects_opts(fns0, has_ext)
+            mattrs = (["target-independent", "privileged"] if al_truthy(has_ext) else ["target-independent"])
+            return xa_air_ok(xa_air_mk_mod(mn, data, fns, mattrs))
 
 # Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag.
 def xa_air_lower_mod_forms_opts(mod_name, forms, top_fn_name, pure_clo_verified):
@@ -11658,7 +11845,8 @@ def xa_air_lower_to_text(mod_name, src):
         return lr
     else:
         mod = tail(lr)
-        vr = xa_air_verify_mod(mod)
+        priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(mod), "privileged")
+        vr = xa_air_verify_mod_opts(mod, priv_p)
         if (head(vr) is None):
             return xa_air_err(xa_air_l_join_errs(nth(1, vr), ""))
         else:
@@ -17630,7 +17818,8 @@ def xa_air_lower_to_l_mod_forms(mod_name, forms, top_fn_name):
         return hr
     else:
         hmod = tail(hr)
-        vr1 = xa_air_verify_mod(hmod)
+        priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod), "privileged")
+        vr1 = xa_air_verify_mod_opts(hmod, priv_p)
         if (head(vr1) is None):
             return xa_air_err(xa_air_l_join_errs(nth(1, vr1), ""))
         else:
@@ -17639,7 +17828,7 @@ def xa_air_lower_to_l_mod_forms(mod_name, forms, top_fn_name):
                 return lr
             else:
                 lmod = tail(lr)
-                vr2 = xa_air_verify_mod(lmod)
+                vr2 = xa_air_verify_mod_opts(lmod, priv_p)
                 if (head(vr2) is None):
                     return xa_air_err(xa_air_l_join_errs(nth(1, vr2), ""))
                 else:

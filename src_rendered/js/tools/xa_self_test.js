@@ -961,15 +961,19 @@ function xatFirstErr(errs) {
   }
 }
 
-/** Return the canonical 29-module concatenation order for assembling `src/xa_compiler_all.aln`. */
+/** Return the canonical 33-module concatenation order for assembling `src/xa_compiler_all.aln`. */
 function xatCompilerModules() {
   return [
     "xa_ir_asm",
+    "xa_obj_elf",
+    "xa_obj_macho",
     "xa_stdlib",
     "xa_stdlib_embed",
     "xa_air",
     "xa_air_lower",
+    "xa_ffi_abi",
     "xa_air_rt",
+    "xa_air_rt_pal",
     "xa_air_rt_w1_num",
     "xa_air_rt_w1_data",
     "xa_air_rt_w1_sys",

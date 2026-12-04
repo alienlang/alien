@@ -1648,7 +1648,7 @@ def xal_validate_btbl_bin(bin: str, pos: int, n: int, clen: int) -> bool:
                 p2 = xal_btbl_field_end(bin, p1, n, clen, 1)
                 return (xal_validate_btbl_bin(bin, p2, n, clen) if (p2 >= 0) else None)
 
-# Accept only CAP_CHECKED masks built from defined capability bits (0..8 = 511) plus optional verified
+# Accept only CAP_CHECKED masks built from defined capability bits (0..9 = 1023) plus optional verified
 # effect-poly closure bit 16, which is meaningless without a non-zero capability mask. BigInt-safe range
 # guards run first so a forged 64-bit word can never reach `fxand`.
 def xal_cchk_mask_valid_p(v) -> bool:
@@ -1657,8 +1657,8 @@ def xal_cchk_mask_valid_p(v) -> bool:
         (
             al_bool((v <= 131071)) and
             (
-                al_bool(al_num_eq((v & 66047), v)) and
-                (al_bool(al_num_eq((v & 65536), 0)) or al_bool(((v & 511) > 0)))
+                al_bool(al_num_eq((v & 66559), v)) and
+                (al_bool(al_num_eq((v & 65536), 0)) or al_bool(((v & 1023) > 0)))
             )
         )
     )
@@ -2761,7 +2761,7 @@ def xal_scan_lisp_atom(s: str, i: int, n: int, has_up: bool):
         else:
             return xal_scan_lisp_atom(s, al_wrap((i + 1)), n, (has_up if al_truthy(has_up) else (al_bool((c >= 65)) and al_bool((c <= 90)))))
 
-# Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn) to its bitmask.
+# Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn, ffi) to its bitmask.
 def xal_cap_name_mask(c: str) -> int:
     if al_equal(c, "io"):
         return 1
@@ -2783,6 +2783,8 @@ def xal_cap_name_mask(c: str) -> int:
         return 128
     elif al_equal(c, "dyn"):
         return 256
+    elif al_equal(c, "ffi"):
+        return 512
     else:
         return 0
 
@@ -3178,7 +3180,9 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
                     al_equal(tok, "defstruct") or
                     al_equal(tok, "data") or
                     al_equal(tok, "type") or
-                    al_equal(tok, "defmacro")):
+                    al_equal(tok, "defmacro") or
+                    al_equal(tok, "extern-c") or
+                    al_equal(tok, "export-c")):
                     return xal_scan_loop(s, e, n, depth, None, 8, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, tok))
                 else:
                     return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
@@ -3398,7 +3402,7 @@ def xal_pack_imports_loop(keys: XalStrList, self_mods: XalStrSet, acc: XalStrLis
 # 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 # Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 def xal_sig_scanner_ver() -> str:
-    return "xsg8-scan-v3"
+    return "xsg8-scan-v4"
 
 # Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 def xal_sig_entry_hash(src_hash16: str) -> str:
@@ -6817,9 +6821,9 @@ def xal_sig_file_name_for(target) -> str:
         return ("_sigs_v8_" + target + ".bin")
 
 # Single source of truth for the .xao2 cache format version; bump whenever cached object metadata changes
-# meaning (CAP_CHECKED bit 16 did), so every pre-existing cached object and plan misses instead of being reused.
+# meaning (CAP_CHECKED bit 9 !ffi and bit 16 did), so every pre-existing cached object and plan misses instead of being reused.
 def xal_cache_format_ver() -> str:
-    return "private-xao-v8"
+    return "private-xao-v9"
 
 # Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy).
 def xal_compiler_cache_key(target: str, comp_bytes: str) -> str:
@@ -7636,7 +7640,13 @@ def xal_iface_head_kw_p(tok: str) -> bool:
             al_equal(tok, "module") or
             (
                 al_equal(tok, "struct") or
-                (al_equal(tok, "defstruct") or (al_equal(tok, "data") or al_equal(tok, "type")))
+                (
+                    al_equal(tok, "defstruct") or
+                    (
+                        al_equal(tok, "data") or
+                        (al_equal(tok, "type") or (al_equal(tok, "extern-c") or al_equal(tok, "export-c")))
+                    )
+                )
             )
         )
     )
@@ -7924,7 +7934,9 @@ def xal_iface_hdr_loop(s, i, n, depth, bdepth, mode, may_if, acc):
                     al_equal(tok, "data") or
                     al_equal(tok, "type") or
                     al_equal(tok, "export") or
-                    al_equal(tok, "import")):
+                    al_equal(tok, "import") or
+                    al_equal(tok, "extern-c") or
+                    al_equal(tok, "export-c")):
                     return xal_iface_hdr_loop(s, e, n, depth, bdepth, 2, True, xal_xif_push_tok(xal_xif_push_tok(acc, "("), tok))
                 elif al_equal(tok, "module"):
                     if (bdepth > 0):
@@ -10876,11 +10888,19 @@ def xal_run_self_test_sigs():
                             sum_c2 = xal_scan_summary("(def cret ((x i64)) -> (vec i64) (!fs-ro !dyn) x)\n", 50, 1, "7777777777777777777777777777777777777777777777777777777777777777")
                             sum_c3 = xal_scan_summary("(def cnil nil -> (i64 (> result 0)) (!io !try) 1)\n", 49, 1, "8888888888888888888888888888888888888888888888888888888888888888")
                             sum_cm = xal_scan_summary("(module cm (export cpub) (def cpub () !exec 1) (def chid () !net 2))\n", 73, 1, "9999999999999999999999999999999999999999999999999999999999999999")
+                            sum_ffi1 = xal_scan_summary("(def f1 (p) !ffi (ffi-ptr-add p 8))\n", 36, 1, "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1")
+                            sum_ffi2 = xal_scan_summary("(def f2 (p) (!ffi !ffi) (ffi-read-i64 p 0))\n", 44, 1, "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2")
+                            sum_ffi3 = xal_scan_summary("(def f3 (p) (!io !ffi) (ffi-write-i64 p 0 1))\n", 46, 1, "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3")
+                            sum_ext1 = xal_scan_summary("(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n", 52, 1, "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4")
+                            sum_ext2 = xal_scan_summary("(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> i64)\n", 52, 1, "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5")
                             cpm_c0 = xal_unpack_u64_map(al_at(sum_c0, 9))
                             cpm_c1 = xal_unpack_u64_map(al_at(sum_c1, 9))
                             cpm_c2 = xal_unpack_u64_map(al_at(sum_c2, 9))
                             cpm_c3 = xal_unpack_u64_map(al_at(sum_c3, 9))
                             cpm_cm = xal_unpack_u64_map(al_at(sum_cm, 9))
+                            cpm_f1 = xal_unpack_u64_map(al_at(sum_ffi1, 9))
+                            cpm_f2 = xal_unpack_u64_map(al_at(sum_ffi2, 9))
+                            cpm_f3 = xal_unpack_u64_map(al_at(sum_ffi3, 9))
                             ccache0 = map_put({}, "c.aln", sum_c1)
                             cblob = xal_enc_sig_entries(["c.aln"], ccache0, [bytes_u32(1), "XSG8"])
                             ccache1 = xal_dec_sig_entries(cblob, 8, al_len(cblob), 1, {})
@@ -10917,8 +10937,20 @@ def xal_run_self_test_sigs():
                                 (not al_equal(cpm_c3.get("cnil"), 129)) or
                                 (not al_equal(cpm_cm.get("cm/cpub"), 16)) or
                                 ("cm/chid" in cpm_cm) or
-                                (not al_equal(al_at(ccache1.get("c.aln"), 9), al_at(sum_c1, 9)))):
-                                return "Self-test failed: effect cap cmask scan, hash invalidation, or XSG8 cap round-trip"
+                                (not al_equal(al_at(ccache1.get("c.aln"), 9), al_at(sum_c1, 9))) or
+                                (not al_equal(cpm_f1.get("f1"), 512)) or
+                                (not al_equal(cpm_f2.get("f2"), 512)) or
+                                (not al_equal(cpm_f3.get("f3"), 513)) or
+                                al_equal(al_at(sum_ext1, 7), al_at(sum_ext2, 7)) or
+                                (not al_truthy(xal_cchk_mask_valid_p(512))) or
+                                (not al_truthy(xal_cchk_mask_valid_p(1023))) or
+                                al_truthy(xal_cchk_mask_valid_p(1024)) or
+                                (not al_truthy(xal_cchk_mask_valid_p(66048))) or
+                                (not al_truthy(xal_cchk_mask_valid_p(66559))) or
+                                al_truthy(xal_cchk_mask_valid_p(66560)) or
+                                (not al_truthy(xal_unit_may_have_iface_p("(extern-c c-h \"hypot\" ((x f64)) -> f64)\n"))) or
+                                (not al_truthy(xal_unit_may_have_iface_p("(export-c \"my_fn\" my-fn ((x i64)) -> i64)\n")))):
+                                return "Self-test failed: effect cap cmask scan, !ffi bit 9, hash invalidation, or XSG8 cap round-trip"
                             else:
                                 return None
 
@@ -11127,7 +11159,7 @@ def xal_run_self_test_w8_fixes():
     cchk_ok = map_put({}, "noisy", 65537)
     cchk_hi = map_put({}, "noisy", 131073)
     cchk_hi_clo = map_put({}, "noisy", 196609)
-    cchk_mid = map_put({}, "noisy", 513)
+    cchk_mid = map_put({}, "noisy", 1025)
     cchk_bare = map_put({}, "noisy", 65536)
     cchk_neg = map_put({}, "noisy", -1)
     cexp_io = map_put({}, "noisy", cons(1, 1))

@@ -504,7 +504,8 @@
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
       (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "module")
-      (equal hn "import") (equal hn "export") (equal hn "setq") (equal hn "defvar")
+      (equal hn "import") (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
+      (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
       (equal hn "map") (equal hn "->>")))
@@ -1037,11 +1038,11 @@
     t
     (xaf-par-let-seq-safe-loop bitems (map) bound)))
 
-;; Distinguish effect capability markers (`!io`, `!fs`, etc.) from linear/unique `!Type` annotations.
+;; Distinguish effect capability markers (`!io`, `!fs`, `!ffi`, etc.) from linear/unique `!Type` annotations.
 (def xaf-cap-sym-p (s)
   (or (equal s "!io") (equal s "!fs") (equal s "!fs-ro") (equal s "!fs-rw")
       (equal s "!net") (equal s "!exec") (equal s "!actors") (equal s "!jit")
-      (equal s "!try") (equal s "!dyn") (equal s "!pure")))
+      (equal s "!try") (equal s "!dyn") (equal s "!ffi") (equal s "!pure")))
 
 ;; Recognize built-in Alien type names and keywords so unresolved external types can be distinguished.
 (def xaf-is-builtin-type-name-p (s)
@@ -2755,6 +2756,7 @@
             (equal hn "defun-local") (equal hn "defmacro") (equal hn "defvar")
             (equal hn "struct") (equal hn "defstruct") (equal hn "data")
             (equal hn "module") (equal hn "import") (equal hn "export")
+            (equal hn "extern-c") (equal hn "export-c")
             (equal hn "quote") (equal hn "quasiquote")
             (equal hn "unquote") (equal hn "unquote-splicing")))))
 
@@ -3830,6 +3832,7 @@
                     (equal hn "defmacro") (equal hn "__xa_vec_lit")
                     (equal hn "struct") (equal hn "defstruct")
                     (equal hn "data") (equal hn "export") (equal hn "import")
+                    (equal hn "extern-c") (equal hn "export-c")
                     (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem")
                     (xaf-is-user-mac-p hn bound)
                     (and (at flags 4)
@@ -4896,6 +4899,7 @@
       (equal hn "defmacro") (equal hn "__xa_vec_lit")
       (equal hn "struct") (equal hn "defstruct")
       (equal hn "data") (equal hn "export") (equal hn "import")
+      (equal hn "extern-c") (equal hn "export-c")
       (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem")
       (equal hn "requires") (equal hn "ensures")
       (equal hn "decreases") (equal hn "invariant")
@@ -7109,6 +7113,9 @@
         all-fold)
       (xaf-st-unchanged "w8-fmt2-generic-type-alias-mod-local-no-fold"
         "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n"
+        all-fold)
+      (xaf-st-unchanged "ffi-extern-c-export-c-cap-preserve"
+        "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n(def my-norm ((x f64) (y f64)) -> f64 !ffi\n  (c-hypot x y))\n(def pure-add ((a i64) (b i64)) -> i64\n  (+ a b))\n(export-c \"exact_add\" pure-add ((a i64) (b i64)) -> i64)\n"
         all-fold))))
 
 ;; Self-test suite covering Wave-T9A typing features: closed unions `(or ...)`, typed actors `(pid M)`,

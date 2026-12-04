@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 294 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 300 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -483,7 +483,9 @@ def xa_air_rt_default_sigs():
     m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9)
     m_11 = xa_sb_put("rt_b_xa_try", ["val"], m_10)
     m_12 = xa_sb_put("rt_unwind_return", None, m_11)
-    return m_12
+    m_13 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_12)
+    m_14 = xa_sb_put("xa_init_program", None, m_13)
+    return m_14
 
 # Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 def xa_air_rt_scan_mod_sigs(forms, sigs):
@@ -1684,23 +1686,155 @@ def xa_air_rt_fcmp_op(hd):
     else:
         return None
 
-# Selects the matching target arm (or portable fallback) from an (impl ...) form.
-def xa_air_rt_pick_impl(arms, target):
-    return xa_air_rt_pick_impl_loop(arms, target, None)
+# Resolves an ISA string, canonical target triple, or target descriptor to its ordered (impl ...) fallback chain.
+# Legacy ISA strings ("x86-64", "aarch64") prepend "static" so zero-libc --out-elf builds emit zero external C calls.
+def xa_air_rt_target_chain(target):
+    if (pairp(target) and (xa_list_len(target) >= 8)):
+        return xa_tgt_impl_chain(target)
+    elif al_equal(target, "x86-64"):
+        return ["static", "x86-64-linux", "linux", "x86-64", "portable"]
+    elif al_equal(target, "aarch64"):
+        return ["static", "aarch64-linux", "linux", "aarch64", "portable"]
+    elif stringp(target):
+        td = xa_tgt_lookup(target)
+        if (not (td is None)):
+            return xa_tgt_impl_chain(td)
+        else:
+            return [target, "portable"]
+    else:
+        return ["portable"]
 
-# Scans (impl ...) target arms, returning an exact target match immediately or the portable fallback.
-def xa_air_rt_pick_impl_loop(arms, target, fallback):
+# Reports whether a target string or descriptor belongs to the Apple (Darwin/iOS) target family.
+def xa_air_rt_target_apple_p(target):
+    return al_bool((not (xa_air_rt_in_list_p("apple", xa_air_rt_target_chain(target)) is None)))
+
+# Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS.
+def xa_air_rt_apple_sys_pal_name(sname):
+    if al_equal(sname, "mmap"):
+        return "rt_pal_sys_mmap"
+    elif al_equal(sname, "munmap"):
+        return "rt_pal_munmap"
+    elif al_equal(sname, "mprotect"):
+        return "rt_pal_mprotect"
+    elif al_equal(sname, "close"):
+        return "rt_pal_close"
+    elif al_equal(sname, "read"):
+        return "rt_pal_read"
+    elif al_equal(sname, "write"):
+        return "rt_pal_write"
+    elif al_equal(sname, "openat"):
+        return "rt_pal_sys_openat"
+    elif al_equal(sname, "exit_group"):
+        return "rt_pal_exit"
+    elif al_equal(sname, "sched_yield"):
+        return "rt_pal_sched_yield"
+    elif al_equal(sname, "gettid"):
+        return "rt_pal_tid"
+    elif al_equal(sname, "getrandom"):
+        return "rt_pal_sys_getrandom"
+    elif al_equal(sname, "clock_gettime"):
+        return "rt_pal_sys_clock_gettime"
+    elif al_equal(sname, "nanosleep"):
+        return "rt_pal_sys_nanosleep"
+    elif al_equal(sname, "futex"):
+        return "rt_pal_sys_futex"
+    elif al_equal(sname, "fcntl"):
+        return "rt_pal_sys_fcntl"
+    elif al_equal(sname, "socket"):
+        return "rt_pal_socket"
+    elif al_equal(sname, "bind"):
+        return "rt_pal_bind"
+    elif al_equal(sname, "listen"):
+        return "rt_pal_listen"
+    elif al_equal(sname, "accept4"):
+        return "rt_pal_sys_accept4"
+    elif al_equal(sname, "connect"):
+        return "rt_pal_connect"
+    elif al_equal(sname, "sendto"):
+        return "rt_pal_sendto"
+    elif al_equal(sname, "recvfrom"):
+        return "rt_pal_recvfrom"
+    elif al_equal(sname, "setsockopt"):
+        return "rt_pal_setsockopt"
+    elif al_equal(sname, "shutdown"):
+        return "rt_pal_shutdown"
+    elif al_equal(sname, "ppoll"):
+        return "rt_pal_sys_ppoll"
+    elif al_equal(sname, "pipe2"):
+        return "rt_pal_sys_pipe2"
+    elif al_equal(sname, "mkdirat"):
+        return "rt_pal_sys_mkdirat"
+    elif al_equal(sname, "unlinkat"):
+        return "rt_pal_sys_unlinkat"
+    elif al_equal(sname, "renameat"):
+        return "rt_pal_sys_renameat"
+    elif al_equal(sname, "readlinkat"):
+        return "rt_pal_sys_readlinkat"
+    elif al_equal(sname, "getcwd"):
+        return "rt_pal_getcwd"
+    elif al_equal(sname, "fchmod"):
+        return "rt_pal_sys_fchmod"
+    elif al_equal(sname, "fchmodat"):
+        return "rt_pal_sys_fchmodat"
+    elif al_equal(sname, "wait4"):
+        return "rt_pal_sys_wait4"
+    elif al_equal(sname, "kill"):
+        return "rt_pal_sys_kill"
+    elif al_equal(sname, "dup3"):
+        return "rt_pal_sys_dup3"
+    elif al_equal(sname, "ioctl"):
+        return "rt_pal_sys_ioctl"
+    elif al_equal(sname, "rt_sigaction"):
+        return "rt_pal_sys_enosys4"
+    elif al_equal(sname, "prlimit64"):
+        return "rt_pal_sys_enosys4"
+    elif al_equal(sname, "getrlimit"):
+        return "rt_pal_sys_enosys2"
+    elif al_equal(sname, "prctl"):
+        return "rt_pal_sys_enosys5"
+    elif al_equal(sname, "seccomp"):
+        return "rt_pal_sys_enosys3"
+    elif al_equal(sname, "close_range"):
+        return "rt_pal_sys_enosys3"
+    elif al_equal(sname, "clone"):
+        return "rt_pal_sys_enosys5"
+    elif al_equal(sname, "execve"):
+        return "rt_pal_sys_enosys3"
+    elif al_equal(sname, "statx"):
+        return "rt_pal_sys_enosys5"
+    elif al_equal(sname, "newfstatat"):
+        return "rt_pal_sys_enosys4"
+    elif al_equal(sname, "getdents64"):
+        return "rt_pal_sys_enosys3"
+    else:
+        return "rt_pal_sys_enosys0"
+
+# Searches (impl ...) arms for the exact key string and returns its body list or nil.
+def xa_air_rt_find_impl_arm(arms, key):
     if (arms is None):
-        return fallback
+        return None
     else:
         a = head(arms)
         k = (xa_air_rt_kw_str(head(a)) if pairp(a) else None)
-        if al_equal(k, target):
+        if al_equal(k, key):
             return tail(a)
-        elif al_equal(k, "portable"):
-            return xa_air_rt_pick_impl_loop(tail(arms), target, tail(a))
         else:
-            return xa_air_rt_pick_impl_loop(tail(arms), target, fallback)
+            return xa_air_rt_find_impl_arm(tail(arms), key)
+
+# Walks an ordered target-chain list, returning the first matching (impl ...) arm body or nil.
+def xa_air_rt_pick_impl_chain(arms, chain):
+    if (chain is None):
+        return None
+    else:
+        hit = xa_air_rt_find_impl_arm(arms, head(chain))
+        if (not (hit is None)):
+            return hit
+        else:
+            return xa_air_rt_pick_impl_chain(arms, tail(chain))
+
+# Selects the highest-priority matching target arm from an (impl ...) form using the target's impl-chain.
+def xa_air_rt_pick_impl(arms, target):
+    return xa_air_rt_pick_impl_chain(arms, xa_air_rt_target_chain(target))
 
 # Snapshots the current SSA operand for each listed slot ID to form branch/jump block arguments.
 def xa_air_rt_sids_ops(sids, svals, acc):
@@ -2254,9 +2388,24 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
         rty = (head(rets) if pairp(rets) else "val")
         ops = xa_air_rt_collect_ops(vals, None)
         return xa_air_rt_emit1("rt_", rty, "call.rt", cons([sym("imm-sym"), fnm], ops), st)
+    elif al_equal(kind, sym("call-ext-expr")):
+        csym = nth(0, extra)
+        nfixed = nth(1, extra)
+        rty = nth(2, extra)
+        ops = xa_air_rt_collect_ops(vals, None)
+        return xa_air_rt_emit1("cx_", rty, "call.ext", cons([sym("imm-sym"), csym], cons([sym("imm-i"), nfixed], ops)), st)
+    elif al_equal(kind, sym("call-ext-raw-expr")):
+        csym = nth(0, extra)
+        nfixed = nth(1, extra)
+        rty = nth(2, extra)
+        ops = xa_air_rt_collect_ops(vals, None)
+        return xa_air_rt_emit1("cr_", rty, "call.ext.raw", cons([sym("imm-sym"), csym], cons([sym("imm-i"), nfixed], ops)), st)
     elif al_equal(kind, sym("sys-expr")):
         ops = xa_air_rt_collect_ops(vals, None)
-        return xa_air_rt_emit1("sy_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st)
+        if al_truthy(xa_air_rt_target_apple_p(xa_air_rt_st_target(st))):
+            return xa_air_rt_emit1("sy_", "i64", "call", cons([sym("imm-sym"), xa_air_rt_apple_sys_pal_name(extra)], ops), st)
+        else:
+            return xa_air_rt_emit1("sy_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st)
     elif al_equal(kind, sym("vload")):
         return xa_air_rt_emit1("vl_", extra, "v.load", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
     elif al_equal(kind, sym("vbin")):
@@ -2360,7 +2509,26 @@ def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
         return xa_air_rt_bind_list_slots(vars, st1)
     elif al_equal(kind, sym("sys-void")):
         ops = xa_air_rt_collect_ops(vals, None)
-        return tail(xa_air_rt_emit1("sv_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st))
+        if al_truthy(xa_air_rt_target_apple_p(xa_air_rt_st_target(st))):
+            pnm = xa_air_rt_apple_sys_pal_name(extra)
+            h = xa_sb_get(pnm, xa_air_rt_st_sigs(st))
+            rets = (None if (h is None) else tail(h))
+            if pairp(rets):
+                return tail(xa_air_rt_emit1("sv_", head(rets), "call", cons([sym("imm-sym"), pnm], ops), st))
+            else:
+                return xa_air_rt_emit0("call", cons([sym("imm-sym"), pnm], ops), st)
+        else:
+            return tail(xa_air_rt_emit1("sv_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st))
+    elif al_equal(kind, sym("call-ext-void")):
+        csym = nth(0, extra)
+        nfixed = nth(1, extra)
+        ops = xa_air_rt_collect_ops(vals, None)
+        return xa_air_rt_emit0("call.ext", cons([sym("imm-sym"), csym], cons([sym("imm-i"), nfixed], ops)), st)
+    elif al_equal(kind, sym("call-ext-raw-void")):
+        csym = nth(0, extra)
+        nfixed = nth(1, extra)
+        ops = xa_air_rt_collect_ops(vals, None)
+        return xa_air_rt_emit0("call.ext.raw", cons([sym("imm-sym"), csym], cons([sym("imm-i"), nfixed], ops)), st)
     elif al_equal(kind, sym("call-void")):
         fnm = extra
         h = xa_sb_get(fnm, xa_air_rt_st_sigs(st))
@@ -2940,6 +3108,14 @@ def xa_air_rt_step_expr(form, kstk, st):
             return xa_air_rt_eval_args(sym("call-clo-expr"), None, tail(form), None, kstk, st)
         elif al_equal(hd, "call-rt"):
             return xa_air_rt_eval_args(sym("call-rt-expr"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
+        elif al_equal(hd, "call-ext"):
+            return xa_air_rt_eval_args(sym("call-ext-expr"), [xa_air_rt_lbl_str(nth(1, form)), nth(2, form), "i64"], tail(tail(tail(form))), None, kstk, st)
+        elif al_equal(hd, "call-ext-raw"):
+            return xa_air_rt_eval_args(sym("call-ext-raw-expr"), [xa_air_rt_lbl_str(nth(1, form)), nth(2, form), "i64"], tail(tail(tail(form))), None, kstk, st)
+        elif al_equal(hd, "call-ext-ty"):
+            return xa_air_rt_eval_args(sym("call-ext-expr"), [xa_air_rt_lbl_str(nth(2, form)), nth(3, form), xa_air_rt_parse_ty(nth(1, form))], tail(tail(tail(tail(form)))), None, kstk, st)
+        elif al_equal(hd, "call-ext-raw-ty"):
+            return xa_air_rt_eval_args(sym("call-ext-raw-expr"), [xa_air_rt_lbl_str(nth(2, form)), nth(3, form), xa_air_rt_parse_ty(nth(1, form))], tail(tail(tail(tail(form)))), None, kstk, st)
         elif al_equal(hd, "sys"):
             return xa_air_rt_eval_args(sym("sys-expr"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
         elif al_equal(hd, "vload"):
@@ -3128,6 +3304,10 @@ def xa_air_rt_step_stmt(form, kstk, st):
             return xa_air_rt_eval_args(sym("ret"), None, tail(form), True, kstk, st)
         elif (al_equal(hd, "call") or al_equal(hd, "call-void")):
             return xa_air_rt_eval_args(sym("call-void"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), True, kstk, st)
+        elif (al_equal(hd, "call-ext") or al_equal(hd, "call-ext-void")):
+            return xa_air_rt_eval_args(sym("call-ext-void"), [xa_air_rt_lbl_str(nth(1, form)), nth(2, form)], tail(tail(tail(form))), True, kstk, st)
+        elif (al_equal(hd, "call-ext-raw") or al_equal(hd, "call-ext-raw-void")):
+            return xa_air_rt_eval_args(sym("call-ext-raw-void"), [xa_air_rt_lbl_str(nth(1, form)), nth(2, form)], tail(tail(tail(form))), True, kstk, st)
         elif al_equal(hd, "call-clo"):
             return xa_air_rt_eval_args(sym("call-clo-void"), None, tail(form), True, kstk, st)
         elif al_equal(hd, "tailcall"):
@@ -5005,6 +5185,54 @@ def xa_air_rt_core_gc_routines():
                                         ]
                                     ],
                                     [sym("set!"), sym("cur_fp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_fp")], 0]]
+                                ]
+                            ],
+                            [
+                                sym("let"),
+                                [[sym("seg"), sym("i64"), [sym("tc-load"), sym("ffi-saved-fp")]]],
+                                [
+                                    sym("while"),
+                                    [sym("and"), [sym("!="), sym("seg"), 0], [sym("=="), [sym("and"), sym("seg"), 7], 0]],
+                                    [
+                                        sym("let"),
+                                        [[sym("sfp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 8]]],
+                                        [
+                                            sym("while"),
+                                            [sym("and"), [sym("!="), sym("sfp"), 0], [sym("=="), [sym("and"), sym("sfp"), 7], 0]],
+                                            [
+                                                sym("let"),
+                                                [
+                                                    [
+                                                        sym("nslots"),
+                                                        sym("i64"),
+                                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("sfp"), 8]], 0]
+                                                    ]
+                                                ],
+                                                [
+                                                    sym("if"),
+                                                    [sym("and"), [sym(">"), sym("nslots"), 0], [sym("<"), sym("nslots"), 65536]],
+                                                    [
+                                                        sym("let"),
+                                                        [
+                                                            [sym("s_beg"), sym("i64"), [sym("-"), sym("sfp"), [sym("*"), [sym("+"), sym("nslots"), 1], 8]]],
+                                                            [sym("s_end"), sym("i64"), [sym("-"), sym("sfp"), 8]]
+                                                        ],
+                                                        [
+                                                            sym("call-void"),
+                                                            "rt_gc_scan_range",
+                                                            sym("s_beg"),
+                                                            sym("s_end"),
+                                                            sym("from_s"),
+                                                            sym("from_e"),
+                                                            sym("to_slot")
+                                                        ]
+                                                    ]
+                                                ]
+                                            ],
+                                            [sym("set!"), sym("sfp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sfp")], 0]]
+                                        ]
+                                    ],
+                                    [sym("set!"), sym("seg"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 0]]
                                 ]
                             ],
                             [
@@ -12661,7 +12889,7 @@ def xa_air_rt_core_fn_lbl_map():
     m0 = xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(xa_air_rt_core_mod("x86-64")), {})
     return xa_sb_put("rt_gc_entry", ["rt_gc_entry", None, 0], m0)
 
-# Assembles and merges all static data and layered routines across core, W1 (num/data/sys), and W2 (sb/par).
+# Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 def xa_air_rt_full_merged_forms():
     data_list = [
         xa_air_rt_core_data(),
@@ -12669,7 +12897,8 @@ def xa_air_rt_full_merged_forms():
         xa_air_rt_w1d_data(),
         xa_air_rt_w1s_data(),
         xa_air_rt_w2s_data(),
-        xa_air_rt_w2p_data()
+        xa_air_rt_w2p_data(),
+        xa_air_rt_pal_data()
     ]
     routine_lists = [
         xa_air_rt_core_routines(),
@@ -12677,7 +12906,8 @@ def xa_air_rt_full_merged_forms():
         xa_air_rt_w1d_routines(),
         xa_air_rt_w1s_routines(),
         xa_air_rt_w2s_routines(),
-        xa_air_rt_w2p_routines()
+        xa_air_rt_w2p_routines(),
+        xa_air_rt_pal_routines()
     ]
     dlist = xa_air_rt_flatten_data(data_list, None)
     routines = xa_air_rt_merge_routine_groups(routine_lists, None)
@@ -12694,7 +12924,9 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_7 = xa_sb_put("rt_clone_thread", ["rt_clone_thread", None, 4], __th_6)
     __th_8 = xa_sb_put("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", None, 7], __th_7)
     __th_9 = xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", None, 1], __th_8)
-    return xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_9)
+    __th_10 = xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", None, 1], __th_9)
+    __th_11 = xa_sb_put("xa_init_program", ["xa_init_program", None, 0], __th_10)
+    return xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_11)
 
 # Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 def xa_air_rt_full_mod(target):
@@ -13383,6 +13615,19 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
                 nm = xa_air_rt_lbl_str(nth(1, form))
                 stk1 = xa_air_rt_raw_push_list(tail(tail(form)), rem)
                 return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, (cons(nm, acc) if stringp(nm) else acc))
+            elif (al_equal(hd, "call-ext") or
+                al_equal(hd, "call-ext-raw") or
+                al_equal(hd, "call-ext-void") or
+                al_equal(hd, "call-ext-raw-void")):
+                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(tail(form))), rem), target, bclo_tbl, acc)
+            elif (al_equal(hd, "call-ext-ty") or al_equal(hd, "call-ext-raw-ty")):
+                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(tail(tail(form)))), rem), target, bclo_tbl, acc)
+            elif (al_equal(hd, "sys") or al_equal(hd, "sys-void")):
+                stk1 = xa_air_rt_raw_push_list(tail(tail(form)), rem)
+                if al_truthy(xa_air_rt_target_apple_p(target)):
+                    return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, cons(xa_air_rt_apple_sys_pal_name(xa_air_rt_lbl_str(nth(1, form))), acc))
+                else:
+                    return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, acc)
             elif (al_equal(hd, "sym-addr") or al_equal(hd, "data") or al_equal(hd, "sym")):
                 nm = xa_air_rt_lbl_str(nth(1, form))
                 return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, (cons(nm, acc) if stringp(nm) else acc))
@@ -13866,6 +14111,30 @@ def xa_air_rt_emit_tail_guard_x64_onto(acc):
         ret()
     )
 
+# Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table.
+def xa_air_rt_jit_skip_key_p(s):
+    return (
+        stringp(s) and
+        (
+            (al_bool((al_len(s) >= 7)) and al_equal(al_sub(s, 0, 7), "rt_lib_")) or
+            (
+                (al_bool((al_len(s) >= 7)) and al_equal(al_sub(s, 0, 7), "rt_pal_")) or
+                (
+                    (al_bool((al_len(s) >= 7)) and al_equal(al_sub(s, 0, 7), "rt_ffi_")) or
+                    al_equal(s, "rt_init_main_tc")
+                )
+            )
+        )
+    )
+
+# Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
+def xa_air_rt_jit_filter_keys(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        x = head(xs)
+        return xa_air_rt_jit_filter_keys(tail(xs), (acc if al_truthy(xa_air_rt_jit_skip_key_p(x)) else cons(x, acc)))
+
 # Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
 def xa_air_rt_jit_syms_from(lmap):
     bclo = xa_air_rt_bclo_table()
@@ -13987,7 +14256,10 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_has_avx2_fma",
         "rt_has_sha_ni"
     ]
-    all = xa_append_fast(map_keys(lmap), xa_append_fast(tramps, xa_append_fast(globals, map_keys(bclo))))
+    all = xa_append_fast(
+        xa_air_rt_jit_filter_keys(map_keys(lmap), None),
+        xa_append_fast(tramps, xa_append_fast(globals, map_keys(bclo)))
+    )
     return xa_air_rt_jit_syms_dedup(all, {}, None)
 
 # Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.

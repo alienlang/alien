@@ -2083,14 +2083,21 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 	defVids := xaAirRaBridgeDstVids(xaAirInstDsts(ins), vmap, nil)
 	attrs := xaAirInstAttrs(ins)
 	callP := xaAirVAnyCallOpP(opstr)
+	extCallP := alEqual(opstr, "call.ext")
+	extRawP := alEqual(opstr, "call.ext.raw")
 	cloCallP := (alEqual(opstr, "call.clo") || alEqual(opstr, "h.mv.call"))
 	ngAttr := xaAirVGetAttr(attrs, "nogc")
 	aeres := xaAirVAttrEffMask(attrs, 0, nil)
-	nogcCallP := (alEqual(opstr, "call.rt") &&
-		(!(ngAttr == nil)) &&
-		(!(alTail(ngAttr) == nil)) &&
-		((alTail(aeres) & 28) == 0) &&
-		(xaAirVHasAttrP(attrs, "safepoint") == nil))
+	nogcCallP := alOr(
+		extRawP,
+		func() any {
+			return (alEqual(opstr, "call.rt") &&
+				(!(ngAttr == nil)) &&
+				(!(alTail(ngAttr) == nil)) &&
+				((alTail(aeres) & 28) == 0) &&
+				(xaAirVHasAttrP(attrs, "safepoint") == nil))
+		},
+	)
 	arenaEnterP := alEqual(opstr, "h.arena.enter")
 	arenaExitP := alEqual(opstr, "h.arena.exit")
 	catchEnterP := alEqual(opstr, "h.catch.enter")
@@ -2132,7 +2139,9 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 		alEqual(opstr, "h.fx.mod"))
 	sysP := alEqual(opstr, "l.sys")
 	clobbers := func() any {
-		if (alTruthy(callP) || alTruthy(arenaExitP) || alTruthy(safepointP) || alTruthy(arenaEnterP)) {
+		if alTruthy(extCallP) {
+			return append(xaAirRaTgtAllCaller(target), xaAirRaTgtRoot(target))
+		} else if (alTruthy(callP) || alTruthy(arenaExitP) || alTruthy(safepointP) || alTruthy(arenaEnterP)) {
 			return xaAirRaTgtAllCaller(target)
 		} else if (alTruthy(x64P) && alTruthy(sysP)) {
 			return []any{"rax", "rcx", "r11"}

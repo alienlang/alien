@@ -447,7 +447,11 @@
           (equal s "f64-vec-mul") (equal s "f64-vec-scale") (equal s "f64-vec-axpy")
           (equal s "f64-vec-dot") (equal s "f64-vec-sum")
           (equal s "f32-vec-dot")
-          (equal s "f32-vec-sum")))))
+          (equal s "f32-vec-sum")
+          (equal s "ffi-ptr-add") (equal s "ffi-read-bytes") (equal s "ffi-write-bytes")
+          (equal s "ffi-read-str") (equal s "ffi-read-cstr")
+          (equal s "ffi-read-i64") (equal s "ffi-write-i64")
+          (equal s "ffi-read-f64") (equal s "ffi-write-f64")))))
 
 ;; Recognizes pure core special forms accepted by the Lean extractor.
 (def xal-pure-special-p (op)
@@ -1209,7 +1213,7 @@
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw")
       (equal low "fs") (equal low "net") (equal low "exec")
       (equal low "actors") (equal low "jit") (equal low "try")
-      (equal low "dyn")))
+      (equal low "dyn") (equal low "ffi")))
 
 ;; Tests whether a symbol is a valid effect variable (`!e` where `e` is not a builtin cap, `pure`, or unique base).
 (def xal-eff-var-sym-p (sym)
@@ -1959,6 +1963,9 @@
         ((not (null darec))
          (xal-collect-allowed-ops-loop (cdr forms) tmap
            (xal-allow-data-variants (at darec 1) allowed) effects (cons (vec 'data f darec) parsed)))
+        ((and (pairp f) (xaln-tag-p f 'extern-c) (pairp (cdr f)) (symbolp (cadr f)))
+         (xal-collect-allowed-ops-loop (cdr forms) tmap allowed
+           (put effects (cadr f) "!ffi") (cons (vec 'other f nil) parsed)))
         (t
          (xal-collect-allowed-ops-loop (cdr forms) tmap allowed effects (cons (vec 'other f nil) parsed)))))))
 
@@ -2697,7 +2704,7 @@
              ((xal-impure-op-p hd)
               (cons nil (cat "purity violation at top level: forbidden impure form ("
                              (str hd) " ...)")))
-             ((eq hd 'export)
+             ((or (eq hd 'export) (eq hd 'extern-c) (eq hd 'export-c))
               (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap))
              ((or (eq hd 'law) (eq hd 'bidi-law) (eq hd 'verify-theorem))
               (if (xal-law-form-valid-p f)
@@ -2825,7 +2832,7 @@
            (symbolp (cadr f)))
          (xal-collect-parsed-loop (cdr parsed) defuns tdecls (cons f laws) top-other
                                   def-map struct-map data-map variant-map sop-map))
-        ((and (pairp f) (xaln-tag-p f 'export))
+        ((and (pairp f) (or (xaln-tag-p f 'export) (xaln-tag-p f 'extern-c) (xaln-tag-p f 'export-c)))
          (xal-collect-parsed-loop (cdr parsed) defuns tdecls laws top-other
                                   def-map struct-map data-map variant-map sop-map))
         (t
@@ -11043,7 +11050,7 @@
              (xal-collect-match-stk-loop (cdr forms) tmap acc1))))
         ((or (not (null (xal-parse-defstruct-form-with f tmap)))
            (not (null (xal-parse-data-form f)))
-           (and (pairp f) (or (xaln-tag-p f 'export) (xaln-tag-p f 'type))))
+           (and (pairp f) (or (xaln-tag-p f 'export) (xaln-tag-p f 'type) (xaln-tag-p f 'extern-c) (xaln-tag-p f 'export-c))))
          (xal-collect-match-stk-loop (cdr forms) tmap acc))
         ((and (pairp f)
            (or (xaln-tag-p f 'law)
@@ -11716,7 +11723,7 @@
         ((or (not (null (xal-parse-defun-form-with f tmap)))
            (not (null (xal-parse-defstruct-form-with f tmap)))
            (not (null (xal-parse-data-form f)))
-           (and (pairp f) (or (xaln-tag-p f 'export) (xaln-tag-p f 'type))))
+           (and (pairp f) (or (xaln-tag-p f 'export) (xaln-tag-p f 'type) (xaln-tag-p f 'extern-c) (xaln-tag-p f 'export-c))))
          (xal-check-i64vec-top-nondefuns (cdr forms) tmap vmap))
         ((and (pairp f)
            (or (xaln-tag-p f 'law)
@@ -13312,7 +13319,7 @@
         ((and (pairp f) (xal-proper-list-p f) (symbolp (car f)))
          (let ((hn (string-downcase (str (car f)))))
            (cond
-             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "export"))
+             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "export") (equal hn "extern-c") (equal hn "export-c"))
               (xal-thread-expand-top-loop (cdr forms) n used (cons f acc)))
              ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
                    (pairp (cdr f)) (pairp (cddr f)) (xal-proper-list-p (nth 2 f)))

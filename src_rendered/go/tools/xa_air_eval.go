@@ -3062,6 +3062,22 @@ func xaireTcSlotInfo(name string) XaaeAnyList {
 		return []any{65536, nil}
 	} else if alEqual(name, "efw") {
 		return []any{66560, nil}
+	} else if alEqual(name, "ffi-saved-hp") {
+		return []any{70016, nil}
+	} else if alEqual(name, "ffi-saved-hl") {
+		return []any{70024, nil}
+	} else if alEqual(name, "ffi-host-gs") {
+		return []any{70032, nil}
+	} else if alEqual(name, "ffi-depth") {
+		return []any{70040, nil}
+	} else if alEqual(name, "ffi-last-err") {
+		return []any{70048, nil}
+	} else if alEqual(name, "ffi-saved-fp") {
+		return []any{70056, nil}
+	} else if alEqual(name, "ffi-cleanup-top") {
+		return []any{70064, nil}
+	} else if alEqual(name, "ffi-tramp-prev") {
+		return []any{70072, nil}
 	} else {
 		return nil
 	}
@@ -3475,7 +3491,7 @@ func xaireTcInit() XaaeMemMap {
 	tc_6 := alPut(tc_5, 200, 0)
 	tc_7 := alPut(tc_6, 208, 0)
 	tc_8 := alPut(tc_7, 216, 0)
-	tc_9 := alPut(tc_8, 496, 511)
+	tc_9 := alPut(tc_8, 496, 1023)
 	tc_10 := alPut(tc_9, 65496, 0)
 	tc_11 := alPut(tc_10, -1, 268500992)
 	tc_12 := alPut(tc_11, -2, 536870912)
@@ -4312,6 +4328,8 @@ func xaireOpTakesSym0P(op string) bool {
 	return (alEqual(op, "call") ||
 		alEqual(op, "call.u") ||
 		alEqual(op, "call.rt") ||
+		alEqual(op, "call.ext") ||
+		alEqual(op, "call.ext.raw") ||
 		alEqual(op, "tailcall") ||
 		alEqual(op, "tailcall.u") ||
 		alEqual(op, "tailcall.rt") ||
@@ -13107,6 +13125,16 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 			} else {
 				return xaireExecCloCall(alHead(vals), alTail(vals), dsts, nil, st)
 			}
+		}
+	case alSym("call.ext"), alSym("call.ext.raw"):
+		if ((xaireListLen(args) < 2) ||
+			(!(alEq(alHead(nth(0, args)), alSym("imm-sym")))) ||
+			(!(alEq(alHead(nth(1, args)), alSym("imm-i")))) ||
+			(nth(1, nth(1, args)) < 0)) {
+			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects (sym C_NAME) (i nfixed) metadata operands")})
+		} else {
+			cname := nth(1, nth(0, args))
+			return alValues(nil, []any{alSym("trap"), "cap", alCat(op, " not supported in alien-air-eval interpreter: ", cname)})
 		}
 	case alSym("call.rt"):
 		if ((xaireListLen(args) < 1) || (nth(1, nth(0, args)) == nil)) {

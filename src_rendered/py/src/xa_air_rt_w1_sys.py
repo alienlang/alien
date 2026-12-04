@@ -3492,7 +3492,7 @@ def xa_air_rt_w1s_gc_arena_routines():
             [[sym("blk"), sym("i64")], [sym("tab"), sym("i64")]],
             sym("->"),
             None,
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
             [sym("if"), [sym("<="), sym("blk"), 2], [sym("ret")]],
             [
                 sym("let"),
@@ -3560,10 +3560,22 @@ def xa_air_rt_w1s_gc_arena_routines():
                                         [sym("ret")]
                                     ]
                                 ],
-                                [sym("if"), [sym(">"), sym("eab"), 0], [sym("sys-void"), sym("munmap"), sym("em"), sym("eab")]]
+                                [
+                                    sym("if"),
+                                    [sym(">"), sym("eab"), 0],
+                                    [
+                                        sym("impl"),
+                                        [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("em"), sym("eab")]],
+                                        [sym("portable"), [sym("sys-void"), sym("munmap"), sym("em"), sym("eab")]]
+                                    ]
+                                ]
                             ]
                         ],
-                        [sym("sys-void"), sym("munmap"), sym("blk"), 4096]
+                        [
+                            sym("impl"),
+                            [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("blk"), 4096]],
+                            [sym("portable"), [sym("sys-void"), sym("munmap"), sym("blk"), 4096]]
+                        ]
                     ]
                 ]
             ]
@@ -3895,7 +3907,7 @@ def xa_air_rt_w1s_gc_arena_routines():
             [[sym("tc"), sym("i64")], [sym("unmap_tab"), sym("i64")]],
             sym("->"),
             None,
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
                 sym("let"),
                 [
@@ -3940,7 +3952,11 @@ def xa_air_rt_w1s_gc_arena_routines():
                                 ]
                             ],
                             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69720]], 0, 0],
-                            [sym("sys-void"), sym("munmap"), sym("tab"), sym("bytes")]
+                            [
+                                sym("impl"),
+                                [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("tab"), sym("bytes")]],
+                                [sym("portable"), [sym("sys-void"), sym("munmap"), sym("tab"), sym("bytes")]]
+                            ]
                         ]
                     ]
                 ]
@@ -6659,6 +6675,54 @@ def xa_air_rt_w1s_gc_arena_routines():
                 ]
             ],
             [
+                sym("let"),
+                [[sym("seg"), sym("i64"), [sym("tc-load"), sym("ffi-saved-fp")]]],
+                [
+                    sym("while"),
+                    [sym("and"), [sym("!="), sym("seg"), 0], [sym("=="), [sym("and"), sym("seg"), 7], 0]],
+                    [
+                        sym("let"),
+                        [[sym("sfp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 8]]],
+                        [
+                            sym("while"),
+                            [sym("and"), [sym("!="), sym("sfp"), 0], [sym("=="), [sym("and"), sym("sfp"), 7], 0]],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("nslots"),
+                                        sym("i64"),
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("sfp"), 8]], 0]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym(">"), sym("nslots"), 0], [sym("<"), sym("nslots"), 65536]],
+                                    [
+                                        sym("let"),
+                                        [
+                                            [sym("s_beg"), sym("i64"), [sym("-"), sym("sfp"), [sym("*"), [sym("+"), sym("nslots"), 1], 8]]],
+                                            [sym("s_end"), sym("i64"), [sym("-"), sym("sfp"), 8]]
+                                        ],
+                                        [
+                                            sym("call-void"),
+                                            "rt_w1s_gc_scan_range_minor",
+                                            sym("s_beg"),
+                                            sym("s_end"),
+                                            sym("ns"),
+                                            sym("nsz"),
+                                            sym("to_slot")
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("set!"), sym("sfp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sfp")], 0]]
+                        ]
+                    ],
+                    [sym("set!"), sym("seg"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 0]]
+                ]
+            ],
+            [
                 sym("call-void"),
                 "rt_w1s_gc_scan_range_minor",
                 [sym("+"), sym("tc"), 232],
@@ -7246,6 +7310,57 @@ def xa_air_rt_w1s_gc_arena_routines():
                         ]
                     ],
                     [sym("set!"), sym("cur_fp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_fp")], 0]]
+                ]
+            ],
+            [
+                sym("let"),
+                [[sym("seg"), sym("i64"), [sym("tc-load"), sym("ffi-saved-fp")]]],
+                [
+                    sym("while"),
+                    [sym("and"), [sym("!="), sym("seg"), 0], [sym("=="), [sym("and"), sym("seg"), 7], 0]],
+                    [
+                        sym("let"),
+                        [[sym("sfp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 8]]],
+                        [
+                            sym("while"),
+                            [sym("and"), [sym("!="), sym("sfp"), 0], [sym("=="), [sym("and"), sym("sfp"), 7], 0]],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("nslots"),
+                                        sym("i64"),
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("sfp"), 8]], 0]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym(">"), sym("nslots"), 0], [sym("<"), sym("nslots"), 65536]],
+                                    [
+                                        sym("let"),
+                                        [
+                                            [sym("s_beg"), sym("i64"), [sym("-"), sym("sfp"), [sym("*"), [sym("+"), sym("nslots"), 1], 8]]],
+                                            [sym("s_end"), sym("i64"), [sym("-"), sym("sfp"), 8]]
+                                        ],
+                                        [
+                                            sym("call-void"),
+                                            "rt_w1s_gc_scan_range_2gen",
+                                            sym("s_beg"),
+                                            sym("s_end"),
+                                            sym("ns"),
+                                            sym("ne"),
+                                            sym("os"),
+                                            sym("oe"),
+                                            sym("to_slot"),
+                                            sym("is_maj")
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("set!"), sym("sfp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sfp")], 0]]
+                        ]
+                    ],
+                    [sym("set!"), sym("seg"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 0]]
                 ]
             ],
             [
@@ -8663,14 +8778,15 @@ def xa_air_rt_w1s_gc_arena_routines():
                         [
                             sym("let*"),
                             [
+                                [sym("need"), sym("i64"), [sym("+"), sym("sz"), 16]],
                                 [
                                     sym("chunk"),
                                     sym("i64"),
                                     [
                                         sym("if"),
-                                        [sym("u<"), sym("sz"), 8388608],
+                                        [sym("u<"), sym("need"), 8388608],
                                         8388608,
-                                        [sym("and"), [sym("+"), sym("sz"), 4095], -4096]
+                                        [sym("and"), [sym("+"), sym("need"), 4095], -4096]
                                     ]
                                 ],
                                 [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("chunk"), 3, 34, -1, 0]]
@@ -8692,9 +8808,34 @@ def xa_air_rt_w1s_gc_arena_routines():
                                     [sym("ret"), 0]
                                 ]
                             ],
-                            [sym("set!"), sym("p"), sym("m")],
-                            [sym("set!"), sym("pend"), [sym("+"), sym("m"), sym("chunk")]],
-                            [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                            [
+                                sym("impl"),
+                                [
+                                    sym("static"),
+                                    [sym("set!"), sym("p"), sym("m")],
+                                    [sym("set!"), sym("pend"), [sym("+"), sym("m"), sym("chunk")]],
+                                    [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                ],
+                                [
+                                    sym("portable"),
+                                    [
+                                        sym("let"),
+                                        [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                                        [
+                                            sym("store"),
+                                            sym("i64"),
+                                            [sym("i64->ptr"), sym("m")],
+                                            0,
+                                            [sym("load"), sym("i64"), sym("hp_addr"), 0]
+                                        ],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("m")], 8, sym("chunk")],
+                                        [sym("store"), sym("i64"), sym("hp_addr"), 0, sym("m")]
+                                    ],
+                                    [sym("set!"), sym("p"), [sym("+"), sym("m"), 16]],
+                                    [sym("set!"), sym("pend"), [sym("+"), sym("m"), sym("chunk")]],
+                                    [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                ]
+                            ]
                         ]
                     ],
                     [sym("store"), sym("i64"), sym("pp_addr"), 0, [sym("+"), sym("p"), sym("sz")]],
@@ -8743,14 +8884,15 @@ def xa_air_rt_w1s_gc_arena_routines():
                         sym("i64"),
                         [sym("if"), [sym("<="), sym("nbytes"), 0], 8, [sym("and"), [sym("+"), sym("nbytes"), 7], -8]]
                     ],
+                    [sym("need"), sym("i64"), [sym("+"), sym("sz"), 16]],
                     [
                         sym("chunk"),
                         sym("i64"),
                         [
                             sym("if"),
-                            [sym("u<"), sym("sz"), 8388608],
+                            [sym("u<"), sym("need"), 8388608],
                             8388608,
-                            [sym("and"), [sym("+"), sym("sz"), 4095], -4096]
+                            [sym("and"), [sym("+"), sym("need"), 4095], -4096]
                         ]
                     ],
                     [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("chunk"), 3, 34, -1, 0]]
@@ -8774,20 +8916,57 @@ def xa_air_rt_w1s_gc_arena_routines():
                     ]
                 ],
                 [
-                    sym("store"),
-                    sym("i64"),
-                    [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_end"]],
-                    0,
-                    [sym("+"), sym("m"), sym("chunk")]
-                ],
-                [
-                    sym("store"),
-                    sym("i64"),
-                    [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_ptr"]],
-                    0,
-                    [sym("+"), sym("m"), sym("sz")]
-                ],
-                [sym("ret"), sym("m")]
+                    sym("impl"),
+                    [
+                        sym("static"),
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_end"]],
+                            0,
+                            [sym("+"), sym("m"), sym("chunk")]
+                        ],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_ptr"]],
+                            0,
+                            [sym("+"), sym("m"), sym("sz")]
+                        ],
+                        [sym("ret"), sym("m")]
+                    ],
+                    [
+                        sym("portable"),
+                        [
+                            sym("let"),
+                            [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("m")],
+                                0,
+                                [sym("load"), sym("i64"), sym("hp_addr"), 0]
+                            ],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("m")], 8, sym("chunk")],
+                            [sym("store"), sym("i64"), sym("hp_addr"), 0, sym("m")]
+                        ],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_end"]],
+                            0,
+                            [sym("+"), sym("m"), sym("chunk")]
+                        ],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_ptr"]],
+                            0,
+                            [sym("+"), [sym("+"), sym("m"), 16], sym("sz")]
+                        ],
+                        [sym("ret"), [sym("+"), sym("m"), 16]]
+                    ]
+                ]
             ]
         ],
         [
@@ -9784,6 +9963,44 @@ def xa_air_rt_w1s_gc_arena_routines():
                     ],
                     [sym("set!"), sym("cur_fp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_fp")], 0]]
                 ],
+                [
+                    sym("let"),
+                    [[sym("seg"), sym("i64"), [sym("tc-load"), sym("ffi-saved-fp")]]],
+                    [
+                        sym("while"),
+                        [sym("and"), [sym("!="), sym("seg"), 0], [sym("=="), [sym("and"), sym("seg"), 7], 0]],
+                        [
+                            sym("let"),
+                            [[sym("sfp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 8]]],
+                            [
+                                sym("while"),
+                                [sym("and"), [sym("!="), sym("sfp"), 0], [sym("=="), [sym("and"), sym("sfp"), 7], 0]],
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("nslots"),
+                                            sym("i64"),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("sfp"), 8]], 0]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("and"), [sym(">"), sym("nslots"), 0], [sym("<"), sym("nslots"), 65536]],
+                                        [
+                                            sym("call-void"),
+                                            "rt_w1s_fwd_range",
+                                            [sym("-"), sym("sfp"), [sym("*"), [sym("+"), sym("nslots"), 1], 8]],
+                                            [sym("-"), sym("sfp"), 8]
+                                        ]
+                                    ]
+                                ],
+                                [sym("set!"), sym("sfp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sfp")], 0]]
+                            ]
+                        ],
+                        [sym("set!"), sym("seg"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 0]]
+                    ]
+                ],
                 [sym("call-void"), "rt_w1s_fwd_range", [sym("+"), sym("tc"), 232], [sym("+"), sym("tc"), 264]],
                 [sym("call-void"), "rt_w1s_fwd_range", [sym("+"), sym("tc"), 65480], [sym("+"), sym("tc"), 65488]],
                 [sym("call-void"), "rt_w1s_fwd_range", [sym("+"), sym("tc"), 69744], [sym("+"), sym("tc"), 69800]],
@@ -10136,13 +10353,26 @@ def xa_air_rt_w1s_gc_arena_routines():
                     ],
                     [sym("cur"), sym("i64"), [sym("sym-addr"), "xa_const_globals_start"]],
                     [sym("end"), sym("i64"), [sym("sym-addr"), "xa_const_globals_end"]],
+                    [sym("sr_cur"), sym("i64"), [sym("sym-addr"), "rt_static_roots_start"]],
+                    [sym("sr_end"), sym("i64"), [sym("sym-addr"), "rt_static_roots_end"]],
                     [sym("tv_addr"), sym("i64"), [sym("sym-addr"), "rt_val_t"]],
                     [sym("tv"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tv_addr")], 0]],
-                    [sym("has_tv"), sym("b1"), [sym("and"), [sym("!="), sym("tv"), 0], [sym("!="), sym("tv"), 7]]]
+                    [sym("has_tv"), sym("b1"), [sym("and"), [sym("!="), sym("tv"), 0], [sym("!="), sym("tv"), 7]]],
+                    [
+                        sym("bkts0"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0]
+                    ]
                 ],
                 [
                     sym("if"),
-                    [sym("or"), [sym("u<"), sym("cur"), sym("end")], sym("has_tv")],
+                    [
+                        sym("or"),
+                        [sym("u<"), sym("cur"), sym("end")],
+                        [sym("u<"), sym("sr_cur"), sym("sr_end")],
+                        sym("has_tv"),
+                        [sym("!="), sym("bkts0"), 0]
+                    ],
                     [
                         sym("let"),
                         [
@@ -10199,6 +10429,46 @@ def xa_air_rt_w1s_gc_arena_routines():
                             [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 8]]
                         ],
                         [
+                            sym("while"),
+                            [sym("u<"), sym("sr_cur"), sym("sr_end")],
+                            [
+                                sym("let*"),
+                                [
+                                    [sym("sv"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sr_cur")], 0]],
+                                    [sym("stg"), sym("i64"), [sym("and"), sym("sv"), 7]]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym("!="), sym("stg"), 0], [sym("!="), sym("sv"), 7]],
+                                    [
+                                        sym("let"),
+                                        [
+                                            [
+                                                sym("fsv"),
+                                                sym("i64"),
+                                                [
+                                                    sym("call"),
+                                                    "rt_w1s_freeze_val_nolock",
+                                                    sym("sv"),
+                                                    0,
+                                                    sym("ns"),
+                                                    sym("nsz"),
+                                                    sym("os"),
+                                                    sym("osz")
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("fsv"), sym("sv")],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sr_cur")], 0, sym("fsv")]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("set!"), sym("sr_cur"), [sym("+"), sym("sr_cur"), 8]]
+                        ],
+                        [
                             sym("if"),
                             sym("has_tv"),
                             [
@@ -10223,6 +10493,81 @@ def xa_air_rt_w1s_gc_arena_routines():
                                     sym("if"),
                                     [sym("!="), sym("ftv"), sym("tv")],
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tv_addr")], 0, sym("ftv")]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("bkts0"), 0],
+                            [
+                                sym("let"),
+                                [
+                                    [sym("bend0"), sym("i64"), [sym("+"), sym("bkts0"), 131072]],
+                                    [sym("bp0"), sym("i64"), sym("bkts0")]
+                                ],
+                                [
+                                    sym("while"),
+                                    [sym("u<"), sym("bp0"), sym("bend0")],
+                                    [
+                                        sym("let"),
+                                        [[sym("sc0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("bp0")], 0]]],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("sc0"), 0],
+                                            [
+                                                sym("let"),
+                                                [[sym("pa0"), sym("i64"), sym("bp0")]],
+                                                [
+                                                    sym("while"),
+                                                    [sym("!="), sym("sc0"), 0],
+                                                    [
+                                                        sym("let"),
+                                                        [
+                                                            [
+                                                                sym("snxt0"),
+                                                                sym("i64"),
+                                                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("sc0"), 24]], 0]
+                                                            ]
+                                                        ],
+                                                        [
+                                                            sym("if"),
+                                                            [
+                                                                sym("or"),
+                                                                [sym("u<"), [sym("-"), sym("sc0"), sym("ns")], sym("nsz")],
+                                                                [sym("u<"), [sym("-"), sym("sc0"), sym("os")], sym("osz")]
+                                                            ],
+                                                            [
+                                                                sym("let*"),
+                                                                [
+                                                                    [
+                                                                        sym("fv0"),
+                                                                        sym("i64"),
+                                                                        [
+                                                                            sym("call"),
+                                                                            "rt_w1s_freeze_val_nolock",
+                                                                            [sym("or"), sym("sc0"), 5],
+                                                                            0,
+                                                                            sym("ns"),
+                                                                            sym("nsz"),
+                                                                            sym("os"),
+                                                                            sym("osz")
+                                                                        ]
+                                                                    ],
+                                                                    [sym("mv0"), sym("i64"), [sym("and"), sym("fv0"), -8]]
+                                                                ],
+                                                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("pa0")], 0, sym("mv0")],
+                                                                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("mv0"), 24]], 0, sym("snxt0")],
+                                                                [sym("set!"), sym("pa0"), [sym("+"), sym("mv0"), 24]]
+                                                            ],
+                                                            [sym("set!"), sym("pa0"), [sym("+"), sym("sc0"), 24]]
+                                                        ],
+                                                        [sym("set!"), sym("sc0"), sym("snxt0")]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    [sym("set!"), sym("bp0"), [sym("+"), sym("bp0"), 8]]
                                 ]
                             ]
                         ],
@@ -10382,11 +10727,18 @@ def xa_air_rt_w1s_gc_arena_routines():
             None,
             [sym("attrs"), sym("noguard")],
             [
-                sym("let"),
-                [[sym("sa"), sym("ptr"), [sym("alloca"), 32]]],
-                [sym("memset"), sym("sa"), 0, 32],
-                [sym("store"), sym("i64"), sym("sa"), 0, 1],
-                [sym("sys-void"), sym("rt_sigaction"), 13, [sym("ptr->i64"), sym("sa")], 0, 8]
+                sym("impl"),
+                [sym("apple"), [sym("ret")]],
+                [
+                    sym("portable"),
+                    [
+                        sym("let"),
+                        [[sym("sa"), sym("ptr"), [sym("alloca"), 32]]],
+                        [sym("memset"), sym("sa"), 0, 32],
+                        [sym("store"), sym("i64"), sym("sa"), 0, 1],
+                        [sym("sys-void"), sym("rt_sigaction"), 13, [sym("ptr->i64"), sym("sa")], 0, 8]
+                    ]
+                ]
             ]
         ],
         [
@@ -10397,11 +10749,18 @@ def xa_air_rt_w1s_gc_arena_routines():
             None,
             [sym("attrs"), sym("noguard")],
             [
-                sym("let"),
-                [[sym("sa"), sym("ptr"), [sym("alloca"), 32]]],
-                [sym("memset"), sym("sa"), 0, 32],
-                [sym("sys-void"), sym("rt_sigaction"), 13, [sym("ptr->i64"), sym("sa")], 0, 8],
-                [sym("sys-void"), sym("rt_sigaction"), 25, [sym("ptr->i64"), sym("sa")], 0, 8]
+                sym("impl"),
+                [sym("apple"), [sym("ret")]],
+                [
+                    sym("portable"),
+                    [
+                        sym("let"),
+                        [[sym("sa"), sym("ptr"), [sym("alloca"), 32]]],
+                        [sym("memset"), sym("sa"), 0, 32],
+                        [sym("sys-void"), sym("rt_sigaction"), 13, [sym("ptr->i64"), sym("sa")], 0, 8],
+                        [sym("sys-void"), sym("rt_sigaction"), 25, [sym("ptr->i64"), sym("sa")], 0, 8]
+                    ]
+                ]
             ]
         ],
         [
@@ -10412,107 +10771,123 @@ def xa_air_rt_w1s_gc_arena_routines():
             None,
             [sym("attrs"), sym("noguard")],
             [
-                sym("let*"),
+                sym("impl"),
                 [
-                    [sym("rlim"), sym("ptr"), [sym("alloca"), 16]],
-                    [sym("rc"), sym("i64"), [sym("sys"), sym("getrlimit"), 3, [sym("ptr->i64"), sym("rlim")]]]
-                ],
-                [sym("if"), [sym("!="), sym("rc"), 0], [sym("ret")]],
-                [
-                    sym("let*"),
-                    [
-                        [sym("slim0"), sym("i64"), [sym("load"), sym("i64"), sym("rlim"), 0]],
-                        [
-                            sym("slim"),
-                            sym("i64"),
-                            [sym("if"), [sym("u>"), sym("slim0"), 1073741824], 1073741824, sym("slim0")]
-                        ],
-                        [
-                            sym("envp"),
-                            sym("i64"),
-                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_envp"]], 0]
-                        ]
-                    ],
-                    [
-                        sym("while"),
-                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("envp")], 0], 0],
-                        [sym("set!"), sym("envp"), [sym("+"), sym("envp"), 8]]
-                    ],
-                    [sym("set!"), sym("envp"), [sym("+"), sym("envp"), 8]],
+                    sym("apple"),
                     [
                         sym("let"),
-                        [[sym("execfn"), sym("i64"), 0]],
+                        [[sym("lim"), sym("i64"), [sym("call"), "rt_pal_stack_limit"]]],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_main_stk_limit"]], 0, sym("lim")],
+                        [sym("tc-store"), sym("stack-limit"), sym("lim")],
+                        [sym("ret")]
+                    ]
+                ],
+                [
+                    sym("portable"),
+                    [
+                        sym("let*"),
                         [
-                            sym("while"),
-                            [sym("=="), 1, 1],
-                            [
-                                sym("let"),
-                                [
-                                    [sym("atype"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("envp")], 0]],
-                                    [sym("aval"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("envp")], 8]]
-                                ],
-                                [sym("set!"), sym("envp"), [sym("+"), sym("envp"), 16]],
-                                [
-                                    sym("if"),
-                                    [sym("=="), sym("atype"), 31],
-                                    [sym("progn"), [sym("set!"), sym("execfn"), sym("aval")], [sym("break")]]
-                                ],
-                                [sym("if"), [sym("=="), sym("atype"), 0], [sym("break")]]
-                            ]
+                            [sym("rlim"), sym("ptr"), [sym("alloca"), 16]],
+                            [sym("rc"), sym("i64"), [sym("sys"), sym("getrlimit"), 3, [sym("ptr->i64"), sym("rlim")]]]
                         ],
+                        [sym("if"), [sym("!="), sym("rc"), 0], [sym("ret")]],
                         [
-                            sym("let"),
-                            [[sym("top"), sym("i64"), 0]],
+                            sym("let*"),
                             [
-                                sym("if"),
-                                [sym("!="), sym("execfn"), 0],
+                                [sym("slim0"), sym("i64"), [sym("load"), sym("i64"), sym("rlim"), 0]],
                                 [
-                                    sym("progn"),
-                                    [
-                                        sym("let"),
-                                        [[sym("p"), sym("i64"), sym("execfn")]],
-                                        [
-                                            sym("while"),
-                                            [sym("!="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("p")], 0]], 0],
-                                            [sym("set!"), sym("p"), [sym("+"), sym("p"), 1]]
-                                        ],
-                                        [sym("set!"), sym("top"), [sym("+"), sym("p"), 1]]
-                                    ]
+                                    sym("slim"),
+                                    sym("i64"),
+                                    [sym("if"), [sym("u>"), sym("slim0"), 1073741824], 1073741824, sym("slim0")]
                                 ],
                                 [
-                                    sym("set!"),
-                                    sym("top"),
-                                    [
-                                        sym("+"),
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argv"]], 0],
-                                        [sym("+"), [sym("shr"), sym("slim"), 2], 16384]
-                                    ]
+                                    sym("envp"),
+                                    sym("i64"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_envp"]], 0]
                                 ]
                             ],
-                            [sym("set!"), sym("top"), [sym("and"), [sym("+"), sym("top"), 4103], -4096]],
                             [
-                                sym("let*"),
+                                sym("while"),
+                                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("envp")], 0], 0],
+                                [sym("set!"), sym("envp"), [sym("+"), sym("envp"), 8]]
+                            ],
+                            [sym("set!"), sym("envp"), [sym("+"), sym("envp"), 8]],
+                            [
+                                sym("let"),
+                                [[sym("execfn"), sym("i64"), 0]],
                                 [
-                                    [sym("bot"), sym("i64"), [sym("-"), sym("top"), sym("slim")]],
+                                    sym("while"),
+                                    [sym("=="), 1, 1],
                                     [
-                                        sym("rsv"),
-                                        sym("i64"),
-                                        [sym("if"), [sym("u<"), sym("slim"), 1048576], [sym("shr"), sym("slim"), 2], 262144]
-                                    ],
-                                    [sym("lim"), sym("i64"), [sym("+"), sym("bot"), sym("rsv")]],
-                                    [
-                                        sym("argv0"),
-                                        sym("i64"),
-                                        [sym("-"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argv"]], 0], 8]
+                                        sym("let"),
+                                        [
+                                            [sym("atype"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("envp")], 0]],
+                                            [sym("aval"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("envp")], 8]]
+                                        ],
+                                        [sym("set!"), sym("envp"), [sym("+"), sym("envp"), 16]],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), sym("atype"), 31],
+                                            [sym("progn"), [sym("set!"), sym("execfn"), sym("aval")], [sym("break")]]
+                                        ],
+                                        [sym("if"), [sym("=="), sym("atype"), 0], [sym("break")]]
                                     ]
                                 ],
                                 [
-                                    sym("if"),
-                                    [sym("u<"), sym("lim"), sym("argv0")],
+                                    sym("let"),
+                                    [[sym("top"), sym("i64"), 0]],
                                     [
-                                        sym("progn"),
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_main_stk_limit"]], 0, sym("lim")],
-                                        [sym("tc-store"), sym("stack-limit"), sym("lim")]
+                                        sym("if"),
+                                        [sym("!="), sym("execfn"), 0],
+                                        [
+                                            sym("progn"),
+                                            [
+                                                sym("let"),
+                                                [[sym("p"), sym("i64"), sym("execfn")]],
+                                                [
+                                                    sym("while"),
+                                                    [sym("!="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("p")], 0]], 0],
+                                                    [sym("set!"), sym("p"), [sym("+"), sym("p"), 1]]
+                                                ],
+                                                [sym("set!"), sym("top"), [sym("+"), sym("p"), 1]]
+                                            ]
+                                        ],
+                                        [
+                                            sym("set!"),
+                                            sym("top"),
+                                            [
+                                                sym("+"),
+                                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argv"]], 0],
+                                                [sym("+"), [sym("shr"), sym("slim"), 2], 16384]
+                                            ]
+                                        ]
+                                    ],
+                                    [sym("set!"), sym("top"), [sym("and"), [sym("+"), sym("top"), 4103], -4096]],
+                                    [
+                                        sym("let*"),
+                                        [
+                                            [sym("bot"), sym("i64"), [sym("-"), sym("top"), sym("slim")]],
+                                            [
+                                                sym("rsv"),
+                                                sym("i64"),
+                                                [sym("if"), [sym("u<"), sym("slim"), 1048576], [sym("shr"), sym("slim"), 2], 262144]
+                                            ],
+                                            [sym("lim"), sym("i64"), [sym("+"), sym("bot"), sym("rsv")]],
+                                            [
+                                                sym("argv0"),
+                                                sym("i64"),
+                                                [sym("-"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argv"]], 0], 8]
+                                            ]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("u<"), sym("lim"), sym("argv0")],
+                                            [
+                                                sym("progn"),
+                                                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_main_stk_limit"]], 0, sym("lim")],
+                                                [sym("tc-store"), sym("stack-limit"), sym("lim")]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ]
@@ -10581,24 +10956,47 @@ def xa_air_rt_w1s_gc_arena_routines():
             [sym("val")],
             [sym("call-void"), "rt_w1s_chk_cap", 1],
             [
-                sym("let*"),
+                sym("impl"),
                 [
-                    [sym("ts"), sym("ptr"), [sym("alloca"), 16]],
-                    [sym("rc"), sym("i64"), [sym("sys"), sym("clock_gettime"), 1, [sym("ptr->i64"), sym("ts")]]],
-                    [sym("sec"), sym("i64"), [sym("load"), sym("i64"), sym("ts"), 0]],
-                    [sym("nsec"), sym("i64"), [sym("load"), sym("i64"), sym("ts"), 8]],
-                    [sym("tot"), sym("i64"), [sym("+"), [sym("*"), sym("sec"), 1000000000], sym("nsec")]]
-                ],
-                [
-                    sym("if"),
+                    sym("apple"),
                     [
-                        sym("and"),
-                        [sym(">="), sym("tot"), 0],
-                        [sym("=="), [sym("sar"), [sym("shl"), sym("tot"), 3], 3], sym("tot")]
-                    ],
-                    [sym("ret"), [sym("fix-word"), [sym("shl"), sym("tot"), 3]]]
+                        sym("let"),
+                        [[sym("tot"), sym("i64"), [sym("call"), "rt_pal_clock_ns"]]],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym(">="), sym("tot"), 0],
+                                [sym("=="), [sym("sar"), [sym("shl"), sym("tot"), 3], 3], sym("tot")]
+                            ],
+                            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("tot"), 3]]]
+                        ],
+                        [sym("ret"), [sym("call-rt"), "rt_u64_to_val", sym("tot")]]
+                    ]
                 ],
-                [sym("ret"), [sym("call-rt"), "rt_u64_to_val", sym("tot")]]
+                [
+                    sym("portable"),
+                    [
+                        sym("let*"),
+                        [
+                            [sym("ts"), sym("ptr"), [sym("alloca"), 16]],
+                            [sym("rc"), sym("i64"), [sym("sys"), sym("clock_gettime"), 1, [sym("ptr->i64"), sym("ts")]]],
+                            [sym("sec"), sym("i64"), [sym("load"), sym("i64"), sym("ts"), 0]],
+                            [sym("nsec"), sym("i64"), [sym("load"), sym("i64"), sym("ts"), 8]],
+                            [sym("tot"), sym("i64"), [sym("+"), [sym("*"), sym("sec"), 1000000000], sym("nsec")]]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym(">="), sym("tot"), 0],
+                                [sym("=="), [sym("sar"), [sym("shl"), sym("tot"), 3], 3], sym("tot")]
+                            ],
+                            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("tot"), 3]]]
+                        ],
+                        [sym("ret"), [sym("call-rt"), "rt_u64_to_val", sym("tot")]]
+                    ]
+                ]
             ]
         ]
     ]
@@ -11195,15 +11593,44 @@ def xa_air_rt_w1s_os_io_routines():
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
-                sym("let"),
+                sym("impl"),
                 [
+                    sym("apple"),
                     [
-                        sym("emp_c"),
-                        sym("i64"),
-                        [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_empty"]], 2], 16]
+                        sym("let*"),
+                        [
+                            [sym("ps"), sym("ptr"), [sym("alloca"), 32]],
+                            [sym("rc"), sym("i64"), [sym("call"), "rt_pal_fstat", sym("fd"), [sym("ptr->i64"), sym("ps")]]]
+                        ],
+                        [sym("if"), [sym("!="), sym("rc"), 0], [sym("ret"), sym("rc")]],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            sym("out"),
+                            0,
+                            [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("ps"), 0]]
+                        ],
+                        [sym("store"), sym("i64"), sym("out"), 8, [sym("load"), sym("i64"), sym("ps"), 8]],
+                        [sym("store"), sym("i64"), sym("out"), 16, [sym("load"), sym("i64"), sym("ps"), 16]],
+                        [sym("store"), sym("i64"), sym("out"), 24, 0],
+                        [sym("store"), sym("i64"), sym("out"), 32, 0],
+                        [sym("ret"), 0]
                     ]
                 ],
-                [sym("tailcall"), "rt_w1s_stat_at", sym("fd"), sym("emp_c"), 4096, 4096, sym("out")]
+                [
+                    sym("portable"),
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("emp_c"),
+                                sym("i64"),
+                                [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_empty"]], 2], 16]
+                            ]
+                        ],
+                        [sym("tailcall"), "rt_w1s_stat_at", sym("fd"), sym("emp_c"), 4096, 4096, sym("out")]
+                    ]
+                ]
             ]
         ],
         [
@@ -11214,12 +11641,45 @@ def xa_air_rt_w1s_os_io_routines():
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
-                sym("let"),
+                sym("impl"),
                 [
-                    [sym("stx_fl"), sym("i64"), [sym("if"), [sym("!="), sym("nofollow"), 0], 2304, 2048]],
-                    [sym("fstat_fl"), sym("i64"), [sym("if"), [sym("!="), sym("nofollow"), 0], 256, 0]]
+                    sym("apple"),
+                    [
+                        sym("let*"),
+                        [
+                            [sym("ps"), sym("ptr"), [sym("alloca"), 32]],
+                            [
+                                sym("rc"),
+                                sym("i64"),
+                                [sym("call"), "rt_pal_stat", sym("cpath"), sym("nofollow"), [sym("ptr->i64"), sym("ps")]]
+                            ]
+                        ],
+                        [sym("if"), [sym("!="), sym("rc"), 0], [sym("ret"), sym("rc")]],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            sym("out"),
+                            0,
+                            [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("ps"), 0]]
+                        ],
+                        [sym("store"), sym("i64"), sym("out"), 8, [sym("load"), sym("i64"), sym("ps"), 8]],
+                        [sym("store"), sym("i64"), sym("out"), 16, [sym("load"), sym("i64"), sym("ps"), 16]],
+                        [sym("store"), sym("i64"), sym("out"), 24, 0],
+                        [sym("store"), sym("i64"), sym("out"), 32, 0],
+                        [sym("ret"), 0]
+                    ]
                 ],
-                [sym("tailcall"), "rt_w1s_stat_at", -100, sym("cpath"), sym("stx_fl"), sym("fstat_fl"), sym("out")]
+                [
+                    sym("portable"),
+                    [
+                        sym("let"),
+                        [
+                            [sym("stx_fl"), sym("i64"), [sym("if"), [sym("!="), sym("nofollow"), 0], 2304, 2048]],
+                            [sym("fstat_fl"), sym("i64"), [sym("if"), [sym("!="), sym("nofollow"), 0], 256, 0]]
+                        ],
+                        [sym("tailcall"), "rt_w1s_stat_at", -100, sym("cpath"), sym("stx_fl"), sym("fstat_fl"), sym("out")]
+                    ]
+                ]
             ]
         ],
         [

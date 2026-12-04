@@ -3721,7 +3721,7 @@ static bool s0_is_valid_eff_param_name(const SymEntry *se) {
     const char *suf = se->name + 1;
     size_t suf_len = se->len - 1;
     static const char *const reserved[] = {
-        "io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "pure",
+        "io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "ffi", "pure",
         "vec", "map", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"
     };
     for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {

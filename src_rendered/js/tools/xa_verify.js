@@ -762,7 +762,10 @@ function xanCapNameValidP(low) {
               al_equal(low, "exec") ||
               (
                 al_equal(low, "actors") ||
-                (al_equal(low, "jit") || (al_equal(low, "try") || al_equal(low, "dyn")))
+                (
+                  al_equal(low, "jit") ||
+                  (al_equal(low, "try") || (al_equal(low, "dyn") || al_equal(low, "ffi")))
+                )
               )
             )
           )
@@ -1145,6 +1148,14 @@ function xanSpecialHeadP(op) {
     {
       return true;
     }
+    case sym("extern-c"):
+    {
+      return true;
+    }
+    case sym("export-c"):
+    {
+      return true;
+    }
     case sym("requires"):
     {
       return true;
@@ -1435,7 +1446,34 @@ function xanImpureOpP(sym_2) {
                                                                                                                                                                             al_equal(s, "f64-vec-axpy") ||
                                                                                                                                                                             (
                                                                                                                                                                               al_equal(s, "f64-vec-dot") ||
-                                                                                                                                                                              (al_equal(s, "f64-vec-sum") || (al_equal(s, "f32-vec-dot") || al_equal(s, "f32-vec-sum")))
+                                                                                                                                                                              (
+                                                                                                                                                                                al_equal(s, "f64-vec-sum") ||
+                                                                                                                                                                                (
+                                                                                                                                                                                  al_equal(s, "f32-vec-dot") ||
+                                                                                                                                                                                  (
+                                                                                                                                                                                    al_equal(s, "f32-vec-sum") ||
+                                                                                                                                                                                    (
+                                                                                                                                                                                      al_equal(s, "ffi-ptr-add") ||
+                                                                                                                                                                                      (
+                                                                                                                                                                                        al_equal(s, "ffi-read-bytes") ||
+                                                                                                                                                                                        (
+                                                                                                                                                                                          al_equal(s, "ffi-write-bytes") ||
+                                                                                                                                                                                          (
+                                                                                                                                                                                            al_equal(s, "ffi-read-str") ||
+                                                                                                                                                                                            (
+                                                                                                                                                                                              al_equal(s, "ffi-read-cstr") ||
+                                                                                                                                                                                              (
+                                                                                                                                                                                                al_equal(s, "ffi-read-i64") ||
+                                                                                                                                                                                                (al_equal(s, "ffi-write-i64") || (al_equal(s, "ffi-read-f64") || al_equal(s, "ffi-write-f64")))
+                                                                                                                                                                                              )
+                                                                                                                                                                                            )
+                                                                                                                                                                                          )
+                                                                                                                                                                                        )
+                                                                                                                                                                                      )
+                                                                                                                                                                                    )
+                                                                                                                                                                                  )
+                                                                                                                                                                                )
+                                                                                                                                                                              )
                                                                                                                                                                             )
                                                                                                                                                                           )
                                                                                                                                                                         )
@@ -4355,7 +4393,9 @@ function xanThreadExpandTopLoop(forms, n, used, acc) {
         al_eq(hd, sym("defstruct")) ||
         al_eq(hd, sym("data")) ||
         al_eq(hd, sym("type")) ||
-        al_eq(hd, sym("export")))) {
+        al_eq(hd, sym("export")) ||
+        al_eq(hd, sym("extern-c")) ||
+        al_eq(hd, sym("export-c")))) {
         return xanThreadExpandTopLoop(tail(forms), n, used, cons(f, acc));
       } else if ((al_truthy(xanDefHeadP(hd)) &&
         pairp(tail(f)) &&
@@ -6716,8 +6756,11 @@ function xanCollectDecls(forms, tmap, normAmap, smap, snames, dmap, vmap, defuns
             return xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, dmap, vmap, defuns, fnmap, cons(nf, laws), effects, allowed, used);
           })());
         }
-      } else if (al_eq(hd, sym("export"))) {
+      } else if ((al_eq(hd, sym("export")) || al_eq(hd, sym("export-c")))) {
         return xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, dmap, vmap, defuns, fnmap, laws, effects, allowed, used);
+      } else if (al_eq(hd, sym("extern-c"))) {
+        const eff1 = ((pairp(tail(f)) && symbolp(head(tail(f)))) ? mapPut(effects, head(tail(f)), "!ffi") : effects);
+        return xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, dmap, vmap, defuns, fnmap, laws, eff1, allowed, used);
       } else {
         return cons(null, ("Unsupported top-level form (" + String(hd) + ") in verified program"));
       }

@@ -979,15 +979,28 @@
     (print "  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
     (print "  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     (print "  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
-    (print "  --target <x86-64-linux|aarch64-linux>")
-    (print "                            Target OS/arch of the AIR backend (default: x86-64-linux)")
-    (print "  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
+    (print "  --target <triple>         Target OS/arch (default: x86-64-linux)")
+    (print "                            Supported: x86-64-linux (x86_64-linux), aarch64-linux (arm64-linux),")
+    (print "                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
+    (print "                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim)")
+    (print "  --bin, --out-elf <path>   Output ELF64 path (Linux targets; default: temp file cleaned up after run)")
+    (print "  --out-obj <path>          Emit standard relocatable .o file (ELF64 or Mach-O; zero external tools)")
+    (print "  --lib                     Library mode (valid with --out-obj; implied on iOS targets)")
+    (print "  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
+    (print "  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
+    (print "  --minos <ver>             Apple LC_BUILD_VERSION minos (major.minor[.patch], Apple targets only)")
+    (print "  --sdk-version <ver>       Apple LC_BUILD_VERSION sdk (major.minor[.patch], Apple targets only)")
+    (print "  --link-exe <path>         Emit temp .o and link native executable via host cc")
+    (print "  --link-shared <path>      Emit temp .o (--lib) and link shared library (.so/.dylib) via host cc")
+    (print "  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a) via host ar")
+    (print "  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared")
+    (print "  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared")
     (print "  --check-contracts         Enable runtime requires/ensures contract checks")
     (print "  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
     (print "                            (preserves runtime type/memory safety guards and capability checks)")
     (print "  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any")
-    (print "  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try")
-    (print "                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)")
+    (print "  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi")
+    (print "                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi (unknown names are an error)")
     (print "  --                        End of options; arguments after -- are rejected (use --args for function arguments)")
     (print "  --fast                    Use warm background compile daemon when eligible (x86-64; falls back to cold)")
     (print "  --json                    Emit machine-readable single-line JSON output and diagnostics")
@@ -1107,22 +1120,155 @@
     (cons nil "missing integer value for --acr-workers (expected 1..64)")
     (xac-set-acr-workers (car rest) (cdr rest) opts)))
 
+;; Return the canonical target triple selected in opts (defaulting to x86-64-linux).
+(def xac-target-name ((opts xac-Opts)) -> str
+  (map-get-or opts "target" "x86-64-linux"))
+
 ;; Check whether the parsed CLI options target aarch64-linux.
 (def xac-a64-target-p ((opts xac-Opts)) -> bool
   (equal (get opts "target") "aarch64-linux"))
 
-;; Consume and normalize the --target flag (x86-64-linux or aarch64-linux).
+;; Check whether the parsed CLI options target aarch64-apple-darwin.
+(def xac-darwin-target-p ((opts xac-Opts)) -> bool
+  (equal (get opts "target") "aarch64-apple-darwin"))
+
+;; Check whether the parsed CLI options target iOS or iOS Simulator.
+(def xac-ios-target-p ((opts xac-Opts)) -> bool
+  (or (equal (get opts "target") "aarch64-apple-ios")
+      (equal (get opts "target") "aarch64-apple-ios-sim")))
+
+;; Check whether the parsed CLI options target any Apple Silicon platform (Darwin, iOS, or iOS Simulator).
+(def xac-apple-target-p ((opts xac-Opts)) -> bool
+  (or (xac-darwin-target-p opts) (xac-ios-target-p opts)))
+
+;; Check whether the parsed CLI options explicitly select a non-x86-64-linux target.
+(def xac-non-x64-target-p ((opts xac-Opts)) -> bool
+  (let ((tgt (get opts "target")))
+    (and (not (null tgt)) (not (equal tgt "x86-64-linux")))))
+
+;; Check whether any object-emission or host-linking output flag is active.
+(def xac-obj-mode-p ((opts xac-Opts)) -> bool
+  (or (not (null (get opts "out-obj")))
+      (not (null (get opts "link-exe")))
+      (not (null (get opts "link-shared")))
+      (not (null (get opts "link-staticlib")))))
+
+;; Check whether library mode is active (explicit --lib, iOS target, or --link-shared/--link-staticlib).
+(def xac-effective-lib-p ((opts xac-Opts)) -> bool
+  (or (not (null (get opts "lib")))
+      (xac-ios-target-p opts)
+      (not (null (get opts "link-shared")))
+      (not (null (get opts "link-staticlib")))))
+
+;; Normalize a --target triple or accepted alias to its canonical triple, or nil if unsupported.
+(def xac-normalize-target ((tgt str)) -> any
+  (cond
+    ((or (equal tgt "x86-64-linux") (equal tgt "x86_64-linux")) "x86-64-linux")
+    ((or (equal tgt "aarch64-linux") (equal tgt "arm64-linux")) "aarch64-linux")
+    ((or (equal tgt "aarch64-apple-darwin")
+         (equal tgt "arm64-apple-darwin")
+         (equal tgt "arm64-macos"))
+     "aarch64-apple-darwin")
+    ((or (equal tgt "aarch64-apple-ios") (equal tgt "arm64-ios")) "aarch64-apple-ios")
+    ((or (equal tgt "aarch64-apple-ios-sim") (equal tgt "arm64-ios-sim")) "aarch64-apple-ios-sim")
+    (t nil)))
+
+;; Consume and normalize the --target flag against all supported canonical triples and aliases.
 (def xac-take-target ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
   (if (null rest)
-    (cons nil "missing value for --target (expected x86-64-linux or aarch64-linux)")
-    (let ((tgt (car rest)))
+    (cons nil "missing value for --target (expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, or aarch64-apple-ios-sim)")
+    (let* ((tgt (car rest))
+           (canon (xac-normalize-target tgt)))
+      (if (null canon)
+        (cons nil (cat "invalid --target value: " tgt
+                       " (expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, or aarch64-apple-ios-sim)"))
+        (xac-parse-args-loop (cdr rest) (put (put opts "target" canon) "target-set" t))))))
+
+;; Return true if byte cc is an ASCII letter or underscore ([A-Za-z_]).
+(def xac-c-ident-head-p ((cc i64)) -> bool
+  (or (and (fx>= cc 65) (fx<= cc 90))
+      (and (fx>= cc 97) (fx<= cc 122))
+      (fx= cc 95)))
+
+;; Return true if byte cc is an ASCII alphanumeric or underscore ([A-Za-z0-9_]).
+(def xac-c-ident-body-p ((cc i64)) -> bool
+  (or (xac-c-ident-head-p cc)
+      (and (fx>= cc 48) (fx<= cc 57))))
+
+;; Tail-recursively verify all remaining bytes in a C identifier satisfy [A-Za-z0-9_].
+(def xac-c-ident-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((xac-c-ident-body-p (at s i)) (xac-c-ident-loop s (fx+ i 1) n))
+    (t nil)))
+
+;; Return true iff s matches the strict ASCII C identifier grammar ^[A-Za-z_][A-Za-z0-9_]*$.
+(def xac-c-ident-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx> n 0)
+         (xac-c-ident-head-p (at s 0))
+         (xac-c-ident-loop s 1 n))))
+
+;; Consume and validate --lib-prefix <ident> against ^[A-Za-z_][A-Za-z0-9_]*$.
+(def xac-take-lib-prefix ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil "missing value for --lib-prefix")
+    (let ((pfx (car rest)))
+      (if (xac-c-ident-p pfx)
+        (xac-parse-args-loop (cdr rest) (put opts "lib-prefix" pfx))
+        (cons nil (cat "invalid --lib-prefix value: " pfx " (must match ^[A-Za-z_][A-Za-z0-9_]*$)"))))))
+
+;; Split a dot-separated Apple version string into raw component strings without empty-segment loss.
+(def xac-split-dots-loop ((s str) (i i64) (n i64) (start i64) (acc xac-StrList)) -> xac-StrList
+  (cond
+    ((fx>= i n) (reverse (cons (sub s start n) acc)))
+    ((fx= (at s i) 46)
+     (xac-split-dots-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc)))
+    (t (xac-split-dots-loop s (fx+ i 1) n start acc))))
+
+;; Parse a numeric Apple version component and check that it lies within [0, maxv].
+(def xac-apple-ver-part-ok-p ((part str) (maxv i64)) -> bool
+  (let ((v (xac-parse-uint part)))
+    (and (not (null v)) (>= v 0) (<= v maxv))))
+
+;; Validate an Apple version string major.minor[.patch] against Mach-O LC_BUILD_VERSION ranges.
+(def xac-valid-apple-ver-p ((s str)) -> bool
+  (if (or (fx= (len s) 0) (xac-has-bad-path-ctrl-p s))
+    nil
+    (let* ((parts (xac-split-dots-loop s 0 (len s) 0 nil))
+           (cnt (len parts)))
       (cond
-        ((or (equal tgt "x86-64-linux") (equal tgt "x86_64-linux"))
-         (xac-parse-args-loop (cdr rest) (put (put opts "target" "x86-64-linux") "target-set" t)))
-        ((or (equal tgt "aarch64-linux") (equal tgt "arm64-linux"))
-         (xac-parse-args-loop (cdr rest) (put (put opts "target" "aarch64-linux") "target-set" t)))
+        ((fx= cnt 2)
+         (and (xac-apple-ver-part-ok-p (nth 0 parts) 65535)
+              (xac-apple-ver-part-ok-p (nth 1 parts) 255)))
+        ((fx= cnt 3)
+         (and (xac-apple-ver-part-ok-p (nth 0 parts) 65535)
+              (xac-apple-ver-part-ok-p (nth 1 parts) 255)
+              (xac-apple-ver-part-ok-p (nth 2 parts) 255)))
+        (t nil)))))
+
+;; Consume and validate --minos or --sdk-version as major.minor[.patch].
+(def xac-take-apple-ver ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil (cat "missing value for " flag " (expected major.minor[.patch])"))
+    (let ((ver (car rest)))
+      (if (xac-valid-apple-ver-p ver)
+        (xac-parse-args-loop (cdr rest) (put opts key ver))
+        (cons nil (cat "invalid " flag " value: " ver " (expected numeric major.minor[.patch])"))))))
+
+;; Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values.
+(def xac-take-link-arg ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil (cat "missing value for " flag))
+    (let ((val (car rest)))
+      (cond
+        ((or (fx= (len val) 0) (xac-has-bad-path-ctrl-p val))
+         (cons nil (cat "invalid " flag " value (empty or contains control characters)")))
+        ((fx= (at val 0) 45)
+         (cons nil (cat "invalid " flag " value: " val " (leading '-' is forbidden)")))
         (t
-         (cons nil (cat "invalid --target value: " tgt " (expected x86-64-linux or aarch64-linux)")))))))
+         (let ((prev (map-get-or opts key nil)))
+           (xac-parse-args-loop (cdr rest) (put opts key (cons val prev)))))))))
 
 ;; Validate a --render target language alias (py, js, ts, rust, go, erl, cpp/c++/cxx, compact/alien).
 (def xac-valid-render-lang-p ((raw str)) -> bool
@@ -1167,11 +1313,11 @@
         (cons nil (cat "invalid --setup-git-diff value: " raw " (expected py, js, ts, rust, go, or erl)"))
         (xac-parse-args-loop (cdr rest) (put opts "setup-git-diff" norm))))))
 
-;; Check whether a single capability token is one of the 9 supported static capability names.
+;; Check whether a single capability token is one of the 10 supported static capability names.
 (def xac-caps-flag-name-ok-p ((s str)) -> bool
   (or (equal s "io") (equal s "fs-ro") (equal s "fs-rw") (equal s "fs")
       (equal s "net") (equal s "exec") (equal s "actors") (equal s "jit")
-      (equal s "try")))
+      (equal s "try") (equal s "ffi")))
 
 ;; Validate each comma-separated capability name in a --caps list.
 (def xac-caps-parts-valid-loop ((s str) (n i64) (start i64) (i i64)) -> bool
@@ -1196,7 +1342,7 @@
       (if (xac-caps-valid-p v)
         (xac-parse-args-loop (cdr rest) (put opts "caps" v))
         (cons nil (cat "invalid --caps value: " (car rest)
-                       " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try)"))))))
+                       " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi)"))))))
 
 ;; Consume the --assemble flag and its optional directory argument (defaulting to '.').
 (def xac-take-assemble ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
@@ -1297,6 +1443,28 @@
          (xac-take-target rest opts))
         ((or (equal a "--bin") (equal a "--out-elf"))
          (xac-take-str a rest opts "bin"))
+        ((equal a "--out-obj")
+         (xac-take-str a rest opts "out-obj"))
+        ((equal a "--lib")
+         (xac-parse-args-loop rest (put opts "lib" t)))
+        ((equal a "--lib-prefix")
+         (xac-take-lib-prefix rest opts))
+        ((equal a "--emit-header")
+         (xac-take-str a rest opts "emit-header"))
+        ((equal a "--minos")
+         (xac-take-apple-ver a rest opts "minos"))
+        ((equal a "--sdk-version")
+         (xac-take-apple-ver a rest opts "sdk-version"))
+        ((equal a "--link-exe")
+         (xac-take-str a rest opts "link-exe"))
+        ((equal a "--link-shared")
+         (xac-take-str a rest opts "link-shared"))
+        ((equal a "--link-staticlib")
+         (xac-take-str a rest opts "link-staticlib"))
+        ((equal a "--link-lib")
+         (xac-take-link-arg a rest opts "link-libs-rev"))
+        ((equal a "--link-dir")
+         (xac-take-link-arg a rest opts "link-dirs-rev"))
         ((or (equal a "--native-compiler") (equal a "--compiler"))
          (xac-take-str a rest opts "compiler"))
         ((equal a "--xao-cache")
@@ -1438,11 +1606,15 @@
 (def xac-compiler-modules () -> xac-StrList
   (list
     "xa_ir_asm.aln"
+    "xa_obj_elf.aln"
+    "xa_obj_macho.aln"
     "xa_stdlib.aln"
     "xa_stdlib_embed.aln"
     "xa_air.aln"
     "xa_air_lower.aln"
+    "xa_ffi_abi.aln"
     "xa_air_rt.aln"
+    "xa_air_rt_pal.aln"
     "xa_air_rt_w1_num.aln"
     "xa_air_rt_w1_data.aln"
     "xa_air_rt_w1_sys.aln"
@@ -2081,6 +2253,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
          (m (if (fx= (nth 0 ex) 0) (xac-trim (nth 1 ex)) "")))
     (or (equal m "aarch64") (equal m "arm64"))))
 
+;; Report whether the host OS kernel is Darwin (`uname -s` is Darwin).
+(def xac-host-darwin-p () -> bool !exec
+  (let* ((ex (sys-exec (list "uname" "-s") ""))
+         (s (if (fx= (nth 0 ex) 0) (xac-trim (nth 1 ex)) "")))
+    (equal s "Darwin")))
+
 ;; Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 ;; `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
 ;; passes `anc_ok`, and entries under $HOME are owned by the current user.
@@ -2489,7 +2667,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
   (let* ((t1 (sys-time-ns))
          (sz (xac-file-size bin-path))
          (ms (xac-format-ms (- t1 t0)))
-         (desc (if (xac-a64-target-p opts)
+         (desc (if (xac-non-x64-target-p opts)
                  (cat "target=" (get opts "target"))
                  (cat "backend=" backend))))
     (print
@@ -2510,7 +2688,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (let* ((t1 (sys-time-ns))
            (sz (xac-file-size bin-path))
            (ms (xac-format-ms (- t1 t0)))
-           (tgt-json (if (xac-a64-target-p opts)
+           (tgt-json (if (xac-non-x64-target-p opts)
                        (cat ",\"target\":" (xac-json-str (get opts "target")))
                        "")))
       (print
@@ -2710,10 +2888,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
   (xac-build-elf-as opts compiler bin-path "x86-64" t0 emit-ok))
 
 ;; Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
-;; (x86-64, without XAO, `--gc-size` or profiling).
+;; (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size` or profiling).
 (def xac-fast-eligible-p ((opts xac-Opts)) -> bool
   (and (not (null (get opts "fast")))
-       (not (xac-a64-target-p opts))
+       (not (xac-non-x64-target-p opts))
+       (not (xac-obj-mode-p opts))
        (null (get opts "emit-air"))
        (null (get opts "emit-air-l"))
        (null (get opts "xao-cache"))
@@ -2842,9 +3021,153 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
               (if tmp-bin (xac-safe-unlink bin-path) nil)
               nrc)))))))
 
-;; Stage and execute the selected build (ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
+;; Build deterministic compiler argv for --out-obj compilation (and --link-* temp object emission).
+(def xac-obj-compile-argv ((opts xac-Opts) (compiler str) (obj-path str)) -> xac-StrList
+  (let* ((r0 (reverse (list compiler "--call" "xa-compile-air-obj-cli" "--" "--target" (xac-target-name opts) "--out-obj" obj-path)))
+         (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
+         (r2 (xac-push-opt-kv r1 "--lib-prefix" (get opts "lib-prefix")))
+         (r3 (xac-push-opt-kv r2 "--emit-header" (get opts "emit-header")))
+         (r4 (xac-push-opt-kv r3 "--minos" (get opts "minos")))
+         (r5 (xac-push-opt-kv r4 "--sdk-version" (get opts "sdk-version")))
+         (r6 (cons (if (get opts "o2") "-O2" "-O1") r5))
+         (r7 (xac-push-opt-kv r6 "--caps" (get opts "caps")))
+         (r8 (cond
+               ((get opts "no-typecheck") (cons "--no-typecheck" r7))
+               ((get opts "strict-types") (cons "--strict-types" r7))
+               (t r7)))
+         (r9 (cons (if (get opts "no-shake") "--no-shake" "--shake") r8))
+         (r10 (xac-push-opt-flag r9 "--check-contracts" (get opts "check-contracts")))
+         (man (get opts "manifest"))
+         (r11 (if (not (null man))
+                (xac-push-opt-kv r10 "--aln-manifest" man)
+                (xac-push-opt-kv r10 "--file" (get opts "file")))))
+    (reverse r11)))
+
+;; Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l").
+(def xac-prefix-link-args-loop ((items xac-StrList) (pfx str) (acc xac-StrList)) -> xac-StrList
+  (if (null items)
+    acc
+    (xac-prefix-link-args-loop (cdr items) pfx (cons (cat pfx (car items)) acc))))
+
+;; Locate a host linking tool (cc or ar) in vetted system/user directories, returning its path or nil.
+(def xac-find-host-bin ((name str)) -> any (!fs-ro !exec !try)
+  (xac-jit-find-qemu-one name))
+
+;; Check that the host linker/archiver required by --link-exe/--link-shared/--link-staticlib exists.
+(def xac-preflight-link-tool ((opts xac-Opts)) -> (xac-Result any) (!fs-ro !exec !try)
+  (cond
+    ((not (null (get opts "link-staticlib")))
+     (let ((ar (xac-find-host-bin "ar")))
+       (if (null ar)
+         (cons nil "--link-staticlib requires host archiver 'ar' (not found on PATH)")
+         (cons t ar))))
+    ((not (null (get opts "link-shared")))
+     (let ((cc (xac-find-host-bin "cc")))
+       (if (null cc)
+         (cons nil "--link-shared requires host C compiler 'cc' (not found on PATH)")
+         (cons t cc))))
+    ((not (null (get opts "link-exe")))
+     (let ((cc (xac-find-host-bin "cc")))
+       (if (null cc)
+         (cons nil "--link-exe requires host C compiler 'cc' (not found on PATH)")
+         (cons t cc))))
+    (t (cons t nil))))
+
+;; Build host linker argv for --link-exe, --link-shared, or --link-staticlib against a staged .o file.
+(def xac-build-host-link-argv ((opts xac-Opts) (tool str) (obj-path str) (out-path str)) -> xac-StrList
+  (let* ((dir-args (xac-prefix-link-args-loop (map-get-or opts "link-dirs-rev" nil) "-L" nil))
+         (lib-args (xac-prefix-link-args-loop (map-get-or opts "link-libs-rev" nil) "-l" nil))
+         (apple (xac-apple-target-p opts)))
+    (cond
+      ((not (null (get opts "link-staticlib")))
+       (list tool "rcs" out-path obj-path))
+      ((not (null (get opts "link-shared")))
+       (let ((head (if apple
+                     (list tool "-dynamiclib" obj-path)
+                     (list tool "-shared" obj-path "-pthread"))))
+         (append head dir-args lib-args (list "-o" out-path))))
+      (t
+       (let ((head (if apple
+                     (list tool obj-path)
+                     (list tool obj-path "-pthread"))))
+         (append head dir-args lib-args (list "-o" out-path)))))))
+
+;; Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
+(def xac-do-compile-obj ((opts xac-Opts) (compiler str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+    ((link-tool (xac-preflight-link-tool opts)))
+    (let* ((out-obj (get opts "out-obj"))
+           (link-exe (get opts "link-exe"))
+           (link-shared (get opts "link-shared"))
+           (link-static (get opts "link-staticlib"))
+           (dest (or out-obj link-exe link-shared link-static))
+           (will-run (and (not (null link-exe)) (not (null (get opts "run")))))
+           (emit-ok (if (get opts "json") (not will-run) t)))
+      (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+        ((tmp-dir (xac-build-staging-dir dest)))
+        (let* ((staged-obj (xac-path-join tmp-dir "out.o"))
+               (cmd (xac-obj-compile-argv opts compiler staged-obj))
+               (ex (sys-exec cmd ""))
+               (rc (nth 0 ex))
+               (out (nth 1 ex))
+               (err (nth 2 ex)))
+          (cond
+            ((not (fx= rc 0))
+             (xac-rm-temp-dir tmp-dir)
+             (xac-emit-build-fail opts out err rc "compiler failed" t0))
+            ((not (xac-regular-file-p staged-obj))
+             (xac-rm-temp-dir tmp-dir)
+             (if (get opts "json")
+               (xac-emit-json-err "compile" (xac-pick-err-msg out err "compiler produced no object output") 1 t0)
+               (progn
+                 (xac-forward-io out err)
+                 (xac-err "compiler produced no object output"))))
+            ((not (null out-obj))
+             (let ((pub-ok (sys-rename staged-obj out-obj)))
+               (xac-rm-temp-dir tmp-dir)
+               (if (not pub-ok)
+                 (xac-err-opts opts "compile" (cat "could not publish output: " out-obj) 1 t0)
+                 (progn
+                   (if emit-ok (xac-emit-build-ok opts out-obj "obj" err t0) nil)
+                   0))))
+            (t
+             (let* ((staged-link (xac-path-join tmp-dir "out_linked"))
+                    (lcmd (xac-build-host-link-argv opts link-tool staged-obj staged-link))
+                    (lex (sys-exec lcmd ""))
+                    (lrc (nth 0 lex))
+                    (lout (nth 1 lex))
+                    (lerr (nth 2 lex))
+                    (bname (cond
+                             ((not (null link-static)) "link-staticlib")
+                             ((not (null link-shared)) "link-shared")
+                             (t "link-exe"))))
+               (xac-safe-unlink staged-obj)
+               (cond
+                 ((not (fx= lrc 0))
+                  (xac-rm-temp-dir tmp-dir)
+                  (xac-emit-build-fail opts lout lerr lrc (cat bname " failed") t0))
+                 ((not (xac-regular-file-p staged-link))
+                  (xac-rm-temp-dir tmp-dir)
+                  (if (get opts "json")
+                    (xac-emit-json-err "compile" (xac-pick-err-msg lout lerr (cat bname " produced no output")) 1 t0)
+                    (progn
+                      (xac-forward-io lout lerr)
+                      (xac-err (cat bname " produced no output")))))
+                 ((not (sys-rename staged-link dest))
+                  (xac-rm-temp-dir tmp-dir)
+                  (xac-err-opts opts "compile" (cat "could not publish output: " dest) 1 t0))
+                 (t
+                  (xac-rm-temp-dir tmp-dir)
+                  (if emit-ok (xac-emit-build-ok opts dest bname lerr t0) nil)
+                  (if will-run
+                    (xac-run-built opts dest nil bname t0)
+                    0)))))))))))
+
+;; Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 (def xac-do-compile-with ((opts xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
-  (let* ((destination (get opts "bin"))
+  (if (xac-obj-mode-p opts)
+    (xac-do-compile-obj opts compiler t0)
+    (let* ((destination (get opts "bin"))
          ;; An explicit XAO destination is published by the linker, including
          ;; its support for creating a missing destination parent.
          (xao-destination (and (get opts "xao-cache") destination)))
@@ -2880,7 +3203,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                    (xac-run-built opts run-path (null destination) used-backend t0)
                    brc)))
         (xac-rm-temp-dir tmp-dir)
-        rc))))
+        rc)))))
 
 ;; Remove the temporary optimized source file and temp directory produced by alien-opt.
 (def xac-cleanup-opt-pair ((opt-pair any)) (!fs !exec !try)
@@ -2961,8 +3284,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (cond
       ((get opts "no-typecheck")
        (xac-err-opts opts "lean" "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)" 1 t0))
-      ((xac-a64-target-p opts)
-       (xac-err-opts opts "lean" "--lean does not support --target aarch64-linux" 1 t0))
+      ((xac-non-x64-target-p opts)
+       (xac-err-opts opts "lean" (cat "--lean does not support --target " (get opts "target")) 1 t0))
       ((null file-p)
        (xac-err-opts opts "lean" "--lean requires --file <path>" 1 t0))
       ((not (xac-regular-file-p file-p))
@@ -3031,8 +3354,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-do-render ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let ((file-p (get opts "file")))
     (cond
-      ((xac-a64-target-p opts)
-       (xac-err-opts opts "render" "--render does not support --target aarch64-linux" 1 t0))
+      ((xac-non-x64-target-p opts)
+       (xac-err-opts opts "render" (cat "--render does not support --target " (get opts "target")) 1 t0))
       ((null file-p)
        (xac-err-opts opts "render" "--render requires --file <path>" 1 t0))
       ((not (xac-regular-file-p file-p))
@@ -3416,6 +3739,43 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
             (let ((acc (xac-run-shadow-scan (at pr 1) (string-downcase fn) (vec nil nil nil nil))))
               (and (at acc 0) (at acc 1) (or (not (at acc 2)) (at acc 3))))))))))
 
+;; Guard a writable output path against empty strings, control chars, symlinks, input aliasing, and directories.
+(def xac-validate-out-path ((opts xac-Opts) (flag str) (out-p any) (compiler str)) -> any (!fs-ro !exec !try)
+  (cond
+    ((null out-p) nil)
+    ((or (fx= (len out-p) 0) (xac-has-bad-path-ctrl-p out-p))
+     (cat "invalid " flag " path: " out-p))
+    (t
+     (let ((shit (xac-path-symlink-hit out-p)))
+       (cond
+         ((not (null shit))
+          (cat "Security error: refusing symlinked " flag " path: " shit))
+         ((xac-build-output-alias-p opts out-p compiler)
+          (cat flag " aliases a compiler input"))
+         ((let ((st (xac-try-stat out-p))) (and st (nth 3 st)))
+          (cat flag " path is a directory: " out-p))
+         (t nil))))))
+
+;; Validate all active object/link/header output paths and check for output-to-header aliasing.
+(def xac-validate-obj-outputs ((opts xac-Opts) (compiler str)) -> any (!fs-ro !exec !try)
+  (let* ((out-obj (get opts "out-obj"))
+         (link-exe (get opts "link-exe"))
+         (link-shared (get opts "link-shared"))
+         (link-static (get opts "link-staticlib"))
+         (hdr (get opts "emit-header"))
+         (primary (or out-obj link-exe link-shared link-static))
+         (e1 (xac-validate-out-path opts "--out-obj" out-obj compiler))
+         (e2 (if e1 e1 (xac-validate-out-path opts "--link-exe" link-exe compiler)))
+         (e3 (if e2 e2 (xac-validate-out-path opts "--link-shared" link-shared compiler)))
+         (e4 (if e3 e3 (xac-validate-out-path opts "--link-staticlib" link-static compiler)))
+         (e5 (if e4 e4 (xac-validate-out-path opts "--emit-header" hdr compiler))))
+    (cond
+      ((not (null e5)) e5)
+      ((and (not (null hdr)) (not (null primary))
+            (or (equal hdr primary) (xac-output-alias-p hdr primary)))
+       "--emit-header path aliases the primary build output")
+      (t nil))))
+
 ;; Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output
 ;; aliasing before building.
 (def xac-do-compile ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
@@ -3447,8 +3807,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                (xac-err-opts opts "cli" lib-err 1 t0)
                (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
                  ((compiler (xac-resolve-compiler opts self-dir)))
-                 (let ((binary (get opts "bin")))
+                 (let ((binary (get opts "bin"))
+                       (obj-err (xac-validate-obj-outputs opts compiler)))
                    (cond
+                     ((not (null obj-err))
+                      (xac-err-opts opts "compile" obj-err 1 t0))
                      ((xac-build-output-alias-p opts binary compiler)
                       (xac-err-opts opts "compile" "output aliases a compiler input" 1 t0))
                      (file-p
@@ -6216,8 +6579,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "verify" "--verify requires --file <path>" 1 t0))
       ((not (xac-regular-file-p file-p))
        (xac-err-opts opts "verify" (cat "input file not found: " file-p) 1 t0))
-      ((xac-a64-target-p opts)
-       (xac-err-opts opts "verify" "--verify does not support --target aarch64-linux" 1 t0))
+      ((xac-non-x64-target-p opts)
+       (xac-err-opts opts "verify" (cat "--verify does not support --target " (get opts "target")) 1 t0))
       ((not (null (get opts "xao-cache")))
        (xac-err-opts opts "verify" "--verify does not support --xao-cache" 1 t0))
       ((and (not (null (get opts "caps"))) (not (equal (get opts "caps") "none")))
@@ -6370,6 +6733,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
   (cond
     ((equal k "lean-out") (map-get-or opts "lean-out-flag" "--lean-out"))
     ((equal k "aln-manifest") "--aln-manifest")
+    ((equal k "link-libs-rev") "--link-lib")
+    ((equal k "link-dirs-rev") "--link-dir")
     (t (cat "--" k))))
 
 ;; Find the first active CLI option key incompatible with --fmt mode.
@@ -6691,6 +7056,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        ((get opts "no-actor-fastpath")
         (cons "cli" "--no-actor-fastpath requires --acr (or --runtime acr)"))
        (t nil)))
+    ((xac-apple-target-p opts)
+     (cons "compile" (cat "--acr is not supported on " (get opts "target") " (deferred to Phase 2B)")))
+    ((or (xac-obj-mode-p opts) (get opts "lib"))
+     (cons "compile" "--acr can only be used with ELF compilation (--file or --aln-manifest)"))
     ((and (get opts "acr-coop") (get opts "o2"))
      (cons "compile" "--acr-coop cannot be combined with -O2"))
     ((not (null (get opts "jit-aln")))
@@ -6748,7 +7117,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       ((not (null (get opts "trace"))) "--trace")
       ((get opts "profile") (if (get opts "profile-json") "--profile-json" "--profile"))
       ((get opts "o2") "-O2")
-      ((xac-a64-target-p opts) "--target aarch64-linux")
+      ((xac-non-x64-target-p opts) (cat "--target " (get opts "target")))
       ((get opts "no-shake") "--no-shake")
       ((and (get opts "shake") (not (equal mode "compile-daemon"))) "--shake")
       (t nil))))
@@ -6791,6 +7160,111 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     ((and (not (null (get opts "assemble"))) (not (xac-has-action-after-assemble opts)))
      (cons "assemble" "--assemble cannot be combined with --no-typecheck"))
     (t nil)))
+
+;; Count how many mutually exclusive primary build output flags are set in opts.
+(def xac-output-mode-count ((opts xac-Opts)) -> i64
+  (fx+ (if (not (null (get opts "bin"))) 1 0)
+       (fx+ (if (not (null (get opts "out-obj"))) 1 0)
+            (fx+ (if (not (null (get opts "link-exe"))) 1 0)
+                 (fx+ (if (not (null (get opts "link-shared"))) 1 0)
+                      (if (not (null (get opts "link-staticlib"))) 1 0))))))
+
+;; Return the first active multi-target/object/link flag name in opts, or nil if none is set.
+(def xac-first-mt-flag ((opts xac-Opts)) -> any
+  (cond
+    ((not (null (get opts "out-obj"))) "--out-obj")
+    ((not (null (get opts "link-exe"))) "--link-exe")
+    ((not (null (get opts "link-shared"))) "--link-shared")
+    ((not (null (get opts "link-staticlib"))) "--link-staticlib")
+    ((get opts "lib") "--lib")
+    ((not (null (get opts "lib-prefix"))) "--lib-prefix")
+    ((not (null (get opts "emit-header"))) "--emit-header")
+    ((not (null (get opts "minos"))) "--minos")
+    ((not (null (get opts "sdk-version"))) "--sdk-version")
+    ((not (null (get opts "link-libs-rev"))) "--link-lib")
+    ((not (null (get opts "link-dirs-rev"))) "--link-dir")
+    (t nil)))
+
+;; Return the active non-compile mode flag name for conflict diagnostics, or nil.
+(def xac-active-non-compile-flag ((opts xac-Opts)) -> any
+  (cond
+    ((get opts "emit-air") "--emit-air")
+    ((get opts "emit-air-l") "--emit-air-l")
+    ((get opts "lean") "--lean")
+    ((not (null (get opts "render"))) "--render")
+    ((get opts "fmt") "--fmt")
+    ((get opts "verify") "--verify")
+    ((get opts "verify-native") "--verify-native")
+    ((get opts "expand-macros") "--expand-macros")
+    ((not (null (get opts "jit-aln"))) "--jit-aln")
+    ((get opts "compile-daemon") "--compile-daemon")
+    ((get opts "daemon-start") "--daemon-start")
+    ((get opts "daemon-stop") "--daemon-stop")
+    ((get opts "daemon-status") "--daemon-status")
+    ((not (null (get opts "eval-fast"))) "--eval-fast")
+    ((not (null (get opts "setup-git-diff"))) "--setup-git-diff")
+    ((get opts "reader-self-test") "--reader-self-test")
+    (t nil)))
+
+;; Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed.
+(def xac-mt-conflict-err ((opts xac-Opts)) -> any !exec
+  (let* ((apple (xac-apple-target-p opts))
+         (ios (xac-ios-target-p opts))
+         (tgt (xac-target-name opts))
+         (nc-flag (xac-active-non-compile-flag opts))
+         (mt-flag (xac-first-mt-flag opts)))
+    (cond
+      ((and apple (get opts "safe-jit"))
+       (cons "jit" (cat "--safe-jit is not supported on " tgt)))
+      ((and apple (get opts "sandbox"))
+       (cons "jit" (cat "--sandbox is not supported on " tgt)))
+      ((and apple (not (null (get opts "jit-aln"))))
+       (cons "jit" (cat "--jit-aln is not supported on " tgt)))
+      ((and (not (null nc-flag)) (not (null mt-flag)))
+       (cons "cli" (cat mt-flag " cannot be combined with " nc-flag)))
+      ((and apple (not (null (get opts "bin"))))
+       (cons "compile" (cat "--out-elf is not supported on " tgt " (use --out-obj <path.o>)")))
+      ((and ios (not (null (get opts "link-exe"))))
+       (cons "compile" (cat "--link-exe is not supported on " tgt " (iOS targets are library-only; use --out-obj or --link-staticlib)")))
+      ((and ios (not (null (get opts "run"))))
+       (cons "run" (cat "--run is not supported on " tgt " (iOS targets are library-only)")))
+      ((and (xac-darwin-target-p opts) (not (null (get opts "run"))) (not (xac-host-darwin-p)))
+       (cons "run" "--run on aarch64-apple-darwin is not supported on a non-Darwin host"))
+      ((and (not (null (get opts "minos"))) (not apple))
+       (cons "cli" (cat "--minos is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " tgt)))
+      ((and (not (null (get opts "sdk-version"))) (not apple))
+       (cons "cli" (cat "--sdk-version is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " tgt)))
+      ((and (not (null (get opts "out-obj"))) (not (null (get opts "bin"))))
+       (cons "cli" "--out-obj cannot be combined with --out-elf/--bin"))
+      ((> (xac-output-mode-count opts) 1)
+       (cons "cli" "--out-elf/--bin, --out-obj, --link-exe, --link-shared, and --link-staticlib are mutually exclusive"))
+      ((and (get opts "lib") (not (null (get opts "bin"))))
+       (cons "cli" "--lib cannot be combined with --out-elf (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)"))
+      ((and (get opts "lib") (not (null (get opts "link-exe"))))
+       (cons "cli" "--lib cannot be combined with --link-exe (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)"))
+      ((and (get opts "lib") (not (xac-obj-mode-p opts)))
+       (cons "cli" "--lib requires --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>"))
+      ((and (not (null (get opts "lib-prefix"))) (not (xac-effective-lib-p opts)))
+       (cons "cli" "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)"))
+      ((and (not (null (get opts "emit-header"))) (not (xac-obj-mode-p opts)))
+       (cons "cli" "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib"))
+      ((and (or (not (null (get opts "link-libs-rev"))) (not (null (get opts "link-dirs-rev"))))
+            (null (get opts "link-exe"))
+            (null (get opts "link-shared")))
+       (cons "cli" "--link-lib and --link-dir require --link-exe or --link-shared"))
+      ((and (not (null (get opts "run")))
+            (or (not (null (get opts "out-obj")))
+                (not (null (get opts "link-shared")))
+                (not (null (get opts "link-staticlib")))
+                (get opts "lib")))
+       (cons "cli" "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib"))
+      ((and (or (not (null (get opts "xao-cache"))) (get opts "auto-xao"))
+            (or (xac-obj-mode-p opts) apple))
+       (cons "compile" "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple targets)"))
+      ((and apple (null nc-flag) (not (xac-obj-mode-p opts))
+            (or (not (null (get opts "file"))) (not (null (get opts "manifest")))))
+       (cons "compile" (cat "--out-elf is not supported on " tgt " (use --out-obj <path.o>)")))
+      (t nil))))
 
 ;; Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch.
 (def xa-cli-main () -> i64 (!io !fs !net !exec !try)
@@ -6843,6 +7317,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                    ((or (get opts0 "emit-air") (get opts0 "emit-air-l"))
                     (let ((ce (xac-emit-air-conflict-err opts0)))
                       (if (null ce) nil (cons (if (get opts0 "emit-air-l") "emit-air-l" "emit-air") ce))))
+                   ((not (null (xac-mt-conflict-err opts0)))
+                    (xac-mt-conflict-err opts0))
                    (t nil))))
            (if (not (null pre-err))
              (xac-err-opts opts0 (car pre-err) (cdr pre-err) 1 t0)
