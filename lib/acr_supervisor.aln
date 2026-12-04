@@ -44,6 +44,13 @@
   (def exit-actor ((p pid) reason) (!actors)
     (__acr_rt_exit_signal p reason))
 
+  ;; Gate the child until its link is installed, even if its body exits immediately.
+  (def- sup-spawn-child (fn args) -> pid (!actors !dyn)
+    (let ((p (spawn (lambda () (recv) (apply fn args)) nil)))
+      (link p)
+      (send p 'start)
+      p))
+
   ;; Spawn and link every child spec (list id fn args), returning list of (list pid id fn args).
   (def- sup-spawn-all (specs acc) (!actors !dyn)
     (if (null specs)
@@ -52,8 +59,7 @@
              (cid (nth 0 sp))
              (cfn (nth 1 sp))
              (cargs (nth 2 sp))
-             (cpid (spawn cfn cargs)))
-        (link cpid)
+             (cpid (sup-spawn-child cfn cargs)))
         (sup-spawn-all (cdr specs) (cons (list cpid cid cfn cargs) acc)))))
 
   ;; Collect (list id pid) pairs for all currently supervised children.
@@ -196,9 +202,8 @@
                   (t
                    (let* ((cfn (nth 2 entry))
                           (cargs (nth 3 entry))
-                          (new-pid (spawn cfn cargs))
+                          (new-pid (sup-spawn-child cfn cargs))
                           (next-children (sup-replace-child children dead-pid new-pid nil)))
-                     (link new-pid)
                      (send parent (list 'child-restarted cid dead-pid new-pid recent-count))
                      (sup-loop parent strategy next-children recent max-restarts max-seconds)))))))))
         (t

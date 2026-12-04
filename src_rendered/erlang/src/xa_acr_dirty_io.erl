@@ -141,16 +141,7 @@ xa_acr_dio_pool_routines() ->
             '->',
             nil,
             [attrs, noguard],
-            [
-                'let',
-                [[i, i64, 0]],
-                [
-                    while,
-                    ['<', i, n],
-                    [store, i8, ['i64->ptr', dst], i, [load, i8, ['i64->ptr', src], i]],
-                    ['set!', i, ['+', i, 1]]
-                ]
-            ]
+            [memcpy, ['i64->ptr', dst], ['i64->ptr', src], n]
         ],
         [
             routine,
@@ -760,8 +751,6 @@ xa_acr_dio_pool_routines() ->
                             'let',
                             [[act, i64, [load, i64, ['i64->ptr', job], 8]]],
                             ['call-void', "rt_acr_dio_exec_job", job],
-                            [store, i64, ['i64->ptr', act], 200, [load, i64, ['i64->ptr', job], 56]],
-                            [store, i64, ['i64->ptr', act], 208, [load, i64, ['i64->ptr', job], 88]],
                             ['call-void', "rt_acr_wake_from_io", act]
                         ]
                     ]
@@ -969,22 +958,16 @@ xa_acr_dio_abi_routines() ->
                     ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                     ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
                     [
+                        'if',
+                        ['!=', [load, i64, ['i64->ptr', job], 88], 0],
+                        [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
+                    ],
+                    [
                         'let',
                         [
-                            [err, i64, [load, i64, ['i64->ptr', job], 88]],
                             [rbuf, i64, [load, i64, ['i64->ptr', job], 56]],
                             [rlen, i64, [load, i64, ['i64->ptr', job], 64]],
                             [rcap, i64, [load, i64, ['i64->ptr', job], 72]]
-                        ],
-                        [
-                            'if',
-                            ['!=', err, 0],
-                            [
-                                progn,
-                                ['call-void', "rt_acr_dio_free_buf", rbuf, rcap],
-                                ['call-void', "rt_w1s_io_err"],
-                                [ret, [nil]]
-                            ]
                         ],
                         [
                             'if',

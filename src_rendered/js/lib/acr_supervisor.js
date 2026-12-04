@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 22 fns, 0 structs | 14 effectful]
-// effects: spawn=4
+// [Alien pure view (js) | 23 fns, 0 structs | 15 effectful]
+// effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -103,6 +103,22 @@ function acr_supervisor__exitActor(p, reason) {
   return acr_supervisor____acr_rt_exit_signal(p, reason);
 }
 
+/** Gate the child until its link is installed, even if its body exits immediately. */
+// local
+/** @caps (!actors !dyn) @returns {Pid} */
+function acr_supervisor__supSpawnChild(fn, args) {
+  const p = spawn(
+    (() => {
+      recv();
+      return fn(...args);
+    }),
+    null
+  );
+  acr_supervisor__link(p);
+  send(p, sym("start"));
+  return p;
+}
+
 /** Spawn and link every child spec (list id fn args), returning list of (list pid id fn args). */
 // local
 /** @caps (!actors !dyn) */
@@ -114,8 +130,7 @@ function acr_supervisor__supSpawnAll(specs, acc) {
     const cid = nth(0n, sp);
     const cfn = nth(1n, sp);
     const cargs = nth(2n, sp);
-    const cpid = spawn(cfn, cargs);
-    acr_supervisor__link(cpid);
+    const cpid = acr_supervisor__supSpawnChild(cfn, cargs);
     return acr_supervisor__supSpawnAll(tail(specs), cons([cpid, cid, cfn, cargs], acc));
   }
 }
@@ -311,9 +326,8 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
       } else {
         const cfn = nth(2n, entry);
         const cargs = nth(3n, entry);
-        const newPid = spawn(cfn, cargs);
+        const newPid = acr_supervisor__supSpawnChild(cfn, cargs);
         const nextChildren = acr_supervisor__supReplaceChild(children, deadPid, newPid, null);
-        acr_supervisor__link(newPid);
         send(parent, [sym("child-restarted"), cid, deadPid, newPid, recentCount]);
         return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds);
       }

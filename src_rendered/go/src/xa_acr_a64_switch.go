@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 47 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -191,25 +191,20 @@ func xaAcrA64TrampExitCode() any {
 	return 124
 }
 
-// Emit forward AArch64 assembler IR for rt_acr_a64_ctx_switch / rt_acr_ctx_switch
-// (x0=out_sp_ptr, x1=in_sp, x2=in_tc). Validates all preconditions before mutating sp or x28,
-// saves AAPCS64+Alien callee-saved GPRs (x19..x27, x29, x30) and FP regs (d8..d15), switches TC
-// in one instruction (`mov x28, x2`, plus `msr tpidr_el0, x28`) with zero syscalls, swaps sp,
-// restores incoming registers, and returns.
+// Emit a syscall-free switch preserving AAPCS64/Alien callee-saves and updating both x28 and TPIDR_EL0.
+// Validate before touching either stack or TC; restore d8..d15 with paired loads.
 func xaAcrA64SwitchIr() any {
 	return []any{
 		[]any{alSym("lbl"), "rt_acr_a64_ctx_switch"},
 		[]any{alSym("lbl"), "rt_acr_ctx_switch"},
 		[]any{alSym("cbz"), 0, "rt_acr_a64_ctx_switch.fail"},
-		[]any{alSym("tst-bm"), 0, 0, 2},
-		[]any{alSym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"},
 		[]any{alSym("cbz"), 1, "rt_acr_a64_ctx_switch.fail"},
-		[]any{alSym("tst-bm"), 1, 0, 3},
-		[]any{alSym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"},
 		[]any{alSym("cbz"), 2, "rt_acr_a64_ctx_switch.fail"},
-		[]any{alSym("tst-bm"), 2, 0, 2},
+		[]any{alSym("orr-r"), 9, 0, 2},
+		[]any{alSym("tst-bm"), 9, 0, 2},
 		[]any{alSym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"},
 		[]any{alSym("mov-rr"), 9, 31},
+		[]any{alSym("orr-r"), 9, 9, 1},
 		[]any{alSym("tst-bm"), 9, 0, 3},
 		[]any{alSym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"},
 		[]any{alSym("stp-pre"), 29, 30, 31, -20},
@@ -217,29 +212,20 @@ func xaAcrA64SwitchIr() any {
 		[]any{alSym("stp-off"), 21, 22, 31, 4},
 		[]any{alSym("stp-off"), 23, 24, 31, 6},
 		[]any{alSym("stp-off"), 25, 26, 31, 8},
-		[]any{alSym("str-x"), 27, 31, 80},
-		[]any{alSym("str-x"), 31, 31, 88},
-		[]any{alSym("str-d"), 8, 31, 96},
-		[]any{alSym("str-d"), 9, 31, 104},
-		[]any{alSym("str-d"), 10, 31, 112},
-		[]any{alSym("str-d"), 11, 31, 120},
-		[]any{alSym("str-d"), 12, 31, 128},
-		[]any{alSym("str-d"), 13, 31, 136},
-		[]any{alSym("str-d"), 14, 31, 144},
-		[]any{alSym("str-d"), 15, 31, 152},
+		[]any{alSym("stp-off"), 27, 31, 31, 10},
+		[]any{alSym("stp-d-off"), 8, 9, 31, 12},
+		[]any{alSym("stp-d-off"), 10, 11, 31, 14},
+		[]any{alSym("stp-d-off"), 12, 13, 31, 16},
+		[]any{alSym("stp-d-off"), 14, 15, 31, 18},
 		[]any{alSym("mov-rr"), 9, 31},
 		[]any{alSym("str-x"), 9, 0, 0},
 		[]any{alSym("mov-rr"), 28, 2},
 		[]any{alSym("msr-tpidr"), 28},
 		[]any{alSym("mov-rr"), 31, 1},
-		[]any{alSym("ldr-d"), 8, 31, 96},
-		[]any{alSym("ldr-d"), 9, 31, 104},
-		[]any{alSym("ldr-d"), 10, 31, 112},
-		[]any{alSym("ldr-d"), 11, 31, 120},
-		[]any{alSym("ldr-d"), 12, 31, 128},
-		[]any{alSym("ldr-d"), 13, 31, 136},
-		[]any{alSym("ldr-d"), 14, 31, 144},
-		[]any{alSym("ldr-d"), 15, 31, 152},
+		[]any{alSym("ldp-d-off"), 8, 9, 31, 12},
+		[]any{alSym("ldp-d-off"), 10, 11, 31, 14},
+		[]any{alSym("ldp-d-off"), 12, 13, 31, 16},
+		[]any{alSym("ldp-d-off"), 14, 15, 31, 18},
 		[]any{alSym("ldr-x"), 27, 31, 80},
 		[]any{alSym("ldp-off"), 25, 26, 31, 8},
 		[]any{alSym("ldp-off"), 23, 24, 31, 6},
@@ -391,8 +377,43 @@ func xaAcrA64DioAsmIr() any {
 	}
 }
 
-// Combine all AArch64 ACR runtime handwritten ASM stubs (context switch, trampoline,
-// runtime init_frame, preemption poll, madvise, and dirty-IO epoll/eventfd2 syscalls).
+// Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
+// local
+func xaAcrA64DescReleaseIr() any {
+	return []any{
+		[]any{alSym("lbl"), "rt_acr_desc_release"},
+		[]any{alSym("add-i"), 9, 0, 208},
+		[]any{alSym("lbl"), "rt_acr_desc_release.retry"},
+		[]any{alSym("ldaxr-x"), 10, 9},
+		[]any{alSym("sub-i"), 10, 10, 1},
+		[]any{alSym("stlxr-x"), 11, 10, 9},
+		[]any{alSym("cbnz"), 11, "rt_acr_desc_release.retry"},
+		[]any{alSym("cbnz"), 10, "rt_acr_desc_release.done"},
+		[]any{alSym("b"), "rt_acr_desc_recycle"},
+		[]any{alSym("lbl"), "rt_acr_desc_release.done"},
+		[]any{alSym("ret")},
+	}
+}
+
+// Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse.
+// local
+func xaAcrA64ClearIr() any {
+	return []any{
+		[]any{alSym("lbl"), "rt_acr_clear_desc"},
+		[]any{alSym("movz"), 1, 14, 0},
+		[]any{alSym("b"), "rt_acr_clear_zero"},
+		[]any{alSym("lbl"), "rt_acr_clear_tc"},
+		[]any{alSym("movz"), 1, 8192, 0},
+		[]any{alSym("lbl"), "rt_acr_clear_zero"},
+		[]any{alSym("stp-off"), 31, 31, 0, 0},
+		[]any{alSym("add-i"), 0, 0, 16},
+		[]any{alSym("subs-i"), 1, 1, 1},
+		[]any{alSym("bcond"), "ne", "rt_acr_clear_zero"},
+		[]any{alSym("ret")},
+	}
+}
+
+// Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
 func xaAcrA64SwitchRuntimeIr() any {
 	return xaAppendFast(
 		xaAcrA64SwitchIr(),
@@ -400,7 +421,13 @@ func xaAcrA64SwitchRuntimeIr() any {
 			xaAcrA64TrampolineIr(),
 			xaAppendFast(
 				xaAcrA64RtInitFrameIr(),
-				xaAppendFast(xaAcrA64PollIr(), xaAppendFast(xaAcrA64MadviseIr(), xaAcrA64DioAsmIr())),
+				xaAppendFast(
+					xaAcrA64PollIr(),
+					xaAppendFast(
+						xaAcrA64DescReleaseIr(),
+						xaAppendFast(xaAcrA64ClearIr(), xaAppendFast(xaAcrA64MadviseIr(), xaAcrA64DioAsmIr())),
+					),
+				),
 			),
 		),
 	)

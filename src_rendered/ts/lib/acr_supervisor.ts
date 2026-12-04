@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 22 fns, 0 structs | 14 effectful]
-// effects: spawn=4
+// [Alien pure view (ts) | 23 fns, 0 structs | 15 effectful]
+// effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -102,6 +102,22 @@ export namespace acr_supervisor {
     return __acr_rt_exit_signal(p, reason);
   }
 
+  /** Gate the child until its link is installed, even if its body exits immediately. */
+  // local
+  /** @caps (!actors !dyn) */
+  function supSpawnChild(fn: unknown, args: unknown): Pid {
+    const p = spawn(
+      (() => {
+        recv();
+        return fn(...args);
+      }),
+      null
+    );
+    link(p);
+    send(p, sym("start"));
+    return p;
+  }
+
   /** Spawn and link every child spec (list id fn args), returning list of (list pid id fn args). */
   // local
   /** @caps (!actors !dyn) */
@@ -113,8 +129,7 @@ export namespace acr_supervisor {
       const cid = nth(0n, sp);
       const cfn = nth(1n, sp);
       const cargs = nth(2n, sp);
-      const cpid = spawn(cfn, cargs);
-      link(cpid);
+      const cpid = supSpawnChild(cfn, cargs);
       return supSpawnAll(tail(specs), cons([cpid, cid, cfn, cargs], acc));
     }
   }
@@ -310,9 +325,8 @@ export namespace acr_supervisor {
         } else {
           const cfn = nth(2n, entry);
           const cargs = nth(3n, entry);
-          const newPid = spawn(cfn, cargs);
+          const newPid = supSpawnChild(cfn, cargs);
           const nextChildren = supReplaceChild(children, deadPid, newPid, null);
-          link(newPid);
           send(parent, [sym("child-restarted"), cid, deadPid, newPid, recentCount]);
           return supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds);
         }

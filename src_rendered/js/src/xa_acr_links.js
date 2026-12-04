@@ -74,6 +74,7 @@ function xaAcrLinksRoutines() {
                   [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 8n, sym("nxt")]
                 ],
                 [sym("call-void"), "rt_w2p_mon_free", sym("cur")],
+                [sym("call-void"), "rt_acr_desc_release", sym("peer")],
                 [sym("ret")]
               ]
             ],
@@ -143,8 +144,7 @@ function xaAcrLinksRoutines() {
                               [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 16n, 0n],
                               [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 128n, 0n],
                               [sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("target")],
-                              [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("w")], 32n, 1n],
-                              [sym("set!"), sym("need_wake"), 1n]
+                              [sym("set!"), sym("need_wake"), [sym("call"), "rt_acr_claim_worker_wake", sym("w")]]
                             ]
                           ],
                           [sym("call-void"), "rt_spin_unlock", sym("w")],
@@ -247,7 +247,7 @@ function xaAcrLinksRoutines() {
           [sym("store"), sym("i64"), [sym("i64->ptr"), sym("enc")], 16n, sym("plen")],
           [
             sym("if"),
-            [sym("<="), [sym("call"), "rt_acr_deliver_msg", sym("dst_act"), sym("enc")], 0n],
+            [sym("<="), [sym("call"), "rt_acr_deliver_msg", sym("dst_act"), sym("enc"), 0n], 0n],
             [sym("call-void"), "rt_w2p_msg_free", sym("enc")]
           ]
         ]
@@ -309,7 +309,15 @@ function xaAcrLinksRoutines() {
             [
               sym("let"),
               [[sym("target"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
-              [sym("if"), [sym("=="), sym("target"), sym("self_act")], [sym("ret"), [sym("true")]]],
+              [
+                sym("if"),
+                [sym("=="), sym("target"), sym("self_act")],
+                [
+                  sym("progn"),
+                  [sym("call-void"), "rt_acr_desc_release", sym("target")],
+                  [sym("ret"), [sym("true")]]
+                ]
+              ],
               [
                 sym("if"),
                 [sym("!="), sym("target"), 0n],
@@ -326,6 +334,7 @@ function xaAcrLinksRoutines() {
                       sym("progn"),
                       [sym("if"), [sym("!="), sym("n1"), 0n], [sym("call-void"), "rt_w2p_mon_free", sym("n1")]],
                       [sym("if"), [sym("!="), sym("n2"), 0n], [sym("call-void"), "rt_w2p_mon_free", sym("n2")]],
+                      [sym("call-void"), "rt_acr_desc_release", sym("target")],
                       [sym("call-void"), "rt_gc_oom"],
                       [sym("ret"), [null]]
                     ]
@@ -360,6 +369,8 @@ function xaAcrLinksRoutines() {
                           [sym("=="), [sym("call"), "rt_acr_otp_link_has_locked", sym("self_act"), sym("target")], 0n],
                           [
                             sym("progn"),
+                            [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("self_act")], 208n, 1n],
+                            [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("target")], 208n, 1n],
                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("n1")], 0n, sym("target")],
                             [
                               sym("store"),
@@ -388,6 +399,7 @@ function xaAcrLinksRoutines() {
                     [sym("call-void"), "rt_spin_unlock", sym("lo_lk")],
                     [sym("if"), [sym("!="), sym("n1"), 0n], [sym("call-void"), "rt_w2p_mon_free", sym("n1")]],
                     [sym("if"), [sym("!="), sym("n2"), 0n], [sym("call-void"), "rt_w2p_mon_free", sym("n2")]],
+                    [sym("call-void"), "rt_acr_desc_release", sym("target")],
                     [sym("if"), [sym("!="), sym("linked"), 0n], [sym("ret"), [sym("true")]]]
                   ]
                 ]
@@ -493,6 +505,11 @@ function xaAcrLinksRoutines() {
                   [sym("call-void"), "rt_spin_unlock", sym("hi_lk")],
                   [sym("call-void"), "rt_spin_unlock", sym("lo_lk")]
                 ]
+              ],
+              [
+                sym("if"),
+                [sym("!="), sym("target"), 0n],
+                [sym("call-void"), "rt_acr_desc_release", sym("target")]
               ]
             ]
           ],
@@ -602,21 +619,14 @@ function xaAcrLinksRoutines() {
           [
             sym("let"),
             [[sym("target"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
-            [
-              sym("if"),
-              [
-                sym("or"),
-                [sym("=="), sym("target"), 0n],
-                [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 88n], 0n]
-              ],
-              [sym("ret"), [sym("true")]]
-            ],
+            [sym("if"), [sym("=="), sym("target"), 0n], [sym("ret"), [sym("true")]]],
             [
               sym("if"),
               [sym("!="), sym("is_kill"), 0n],
               [
                 sym("progn"),
                 [sym("call-void"), "rt_acr_otp_force_exit", sym("target")],
+                [sym("call-void"), "rt_acr_desc_release", sym("target")],
                 [sym("ret"), [sym("true")]]
               ]
             ],
@@ -625,32 +635,7 @@ function xaAcrLinksRoutines() {
               [[sym("trap"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 184n]]],
               [
                 sym("if"),
-                [sym("!="), sym("trap"), 0n],
-                [
-                  sym("let*"),
-                  [
-                    [sym("sender_pid"), sym("val"), [sym("call"), "rt_acr_self"]],
-                    [
-                      sym("exit_sym"),
-                      sym("val"),
-                      [sym("call"), "rt_b_string_to_symbol", [sym("data"), "acr_d_sym_exit"]]
-                    ],
-                    [sym("tail1"), sym("val"), [sym("call"), "rt_b_cons", sym("reason_keep"), [null]]],
-                    [sym("tail2"), sym("val"), [sym("call"), "rt_b_cons", sym("sender_pid"), sym("tail1")]],
-                    [sym("msg_val"), sym("val"), [sym("call"), "rt_b_cons", sym("exit_sym"), sym("tail2")]],
-                    [sym("enc"), sym("i64"), [sym("call"), "rt_wire_encode", sym("msg_val"), 256n]]
-                  ],
-                  [
-                    sym("if"),
-                    [sym("!="), sym("enc"), 0n],
-                    [
-                      sym("if"),
-                      [sym("<="), [sym("call"), "rt_acr_deliver_msg", sym("target"), sym("enc")], 0n],
-                      [sym("call-void"), "rt_w2p_msg_free", sym("enc")]
-                    ]
-                  ],
-                  [sym("ret"), [sym("true")]]
-                ],
+                [sym("=="), sym("trap"), 0n],
                 [
                   sym("progn"),
                   [
@@ -658,9 +643,48 @@ function xaAcrLinksRoutines() {
                     [sym("=="), sym("is_norm"), 0n],
                     [sym("call-void"), "rt_acr_otp_force_exit", sym("target")]
                   ],
+                  [sym("call-void"), "rt_acr_desc_release", sym("target")],
                   [sym("ret"), [sym("true")]]
                 ]
               ]
+            ],
+            [sym("call-void"), "rt_acr_desc_release", sym("target")],
+            [
+              sym("let*"),
+              [
+                [sym("sender_pid"), sym("val"), [sym("call"), "rt_acr_self"]],
+                [
+                  sym("exit_sym"),
+                  sym("val"),
+                  [sym("call"), "rt_b_string_to_symbol", [sym("data"), "acr_d_sym_exit"]]
+                ],
+                [sym("tail1"), sym("val"), [sym("call"), "rt_b_cons", sym("reason_keep"), [null]]],
+                [sym("tail2"), sym("val"), [sym("call"), "rt_b_cons", sym("sender_pid"), sym("tail1")]],
+                [sym("msg_val"), sym("val"), [sym("call"), "rt_b_cons", sym("exit_sym"), sym("tail2")]],
+                [sym("enc"), sym("i64"), [sym("call"), "rt_wire_encode", sym("msg_val"), 256n]]
+              ],
+              [
+                sym("if"),
+                [sym("!="), sym("enc"), 0n],
+                [
+                  sym("let"),
+                  [
+                    [sym("dst"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]],
+                    [sym("delivered"), sym("i64"), 0n]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("!="), sym("dst"), 0n],
+                    [
+                      sym("progn"),
+                      [sym("set!"), sym("delivered"), [sym("call"), "rt_acr_deliver_msg", sym("dst"), sym("enc"), 0n]],
+                      [sym("call-void"), "rt_acr_desc_release", sym("dst")]
+                    ]
+                  ],
+                  [sym("if"), [sym("<="), sym("delivered"), 0n], [sym("call-void"), "rt_w2p_msg_free", sym("enc")]]
+                ]
+              ],
+              [sym("ret"), [sym("true")]]
             ]
           ]
         ]
@@ -744,6 +768,7 @@ function xaAcrLinksRoutines() {
                   ]
                 ]
               ],
+              [sym("call-void"), "rt_acr_desc_release", sym("peer")],
               [sym("set!"), sym("cur"), sym("nxt")]
             ]
           ]

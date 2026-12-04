@@ -356,7 +356,10 @@ def xa_acr_reactor_core_routines():
                             [sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
                             [sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 40]]
                         ],
+                        [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("act")], 208, 1],
+                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("cur")], 56, 1],
                         [sym("call-void"), "rt_acr_wake_from_io", sym("act")],
+                        [sym("call-void"), "rt_acr_desc_release", sym("act")],
                         [sym("set!"), sym("cur"), sym("nxt")]
                     ]
                 ]
@@ -413,7 +416,6 @@ def xa_acr_reactor_core_routines():
                                         sym("progn"),
                                         [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("cur")],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48, -9],
-                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("cur")], 56, 1],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0, sym("wake_head")],
                                         [sym("set!"), sym("wake_head"), sym("cur")]
                                     ]
@@ -502,7 +504,6 @@ def xa_acr_reactor_core_routines():
                                                 [[sym("wfd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16]]],
                                                 [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("cur")],
                                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48, 0],
-                                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 56, 1],
                                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0, sym("wake_head")],
                                                 [sym("set!"), sym("wake_head"), sym("cur")],
                                                 [sym("call-void"), "rt_acr_reactor_rearm_or_del_locked", sym("epfd"), sym("wfd")]
@@ -630,7 +631,6 @@ def xa_acr_reactor_core_routines():
                                                                                 sym("progn"),
                                                                                 [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("c2")],
                                                                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("c2")], 48, sym("rev")],
-                                                                                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("c2")], 56, 1],
                                                                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("c2")], 0, sym("w_ready")],
                                                                                 [sym("set!"), sym("w_ready"), sym("c2")]
                                                                             ]
@@ -3087,7 +3087,8 @@ def xa_acr_reactor_rt_dep_sigs(sigs):
     __th_1 = sigs
     __th_2 = xa_sb_put("rt_acr_current_actor", ["i64"], __th_1)
     __th_3 = xa_sb_put("rt_acr_park_wait_io", None, __th_2)
-    return xa_sb_put("rt_acr_wake_from_io", None, __th_3)
+    __th_4 = xa_sb_put("rt_acr_wake_from_io", None, __th_3)
+    return xa_sb_put("rt_acr_desc_release", None, __th_4)
 
 # Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,
 # ASM root signatures, AArch64 ASM labels, bclo mappings, and privileged AIR verification.

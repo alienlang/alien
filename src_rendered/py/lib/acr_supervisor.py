@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 22 fns, 0 structs | 14 effectful]
-# effects: spawn=4
+# [Alien pure view (python) | 23 fns, 0 structs | 15 effectful]
+# effects: spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -91,6 +91,15 @@ def acr_supervisor__trap_exit(flag):
 def acr_supervisor__exit_actor(p: Pid, reason):
     return acr_supervisor____acr_rt_exit_signal(p, reason)
 
+# Gate the child until its link is installed, even if its body exits immediately.
+# local
+# !caps: (!actors !dyn)
+def acr_supervisor__sup_spawn_child(fn, args) -> Pid:
+    p = spawn((lambda : (recv(), fn(*args))[-1]), None)
+    acr_supervisor__link(p)
+    send(p, sym("start"))
+    return p
+
 # Spawn and link every child spec (list id fn args), returning list of (list pid id fn args).
 # local
 # !caps: (!actors !dyn)
@@ -102,8 +111,7 @@ def acr_supervisor__sup_spawn_all(specs, acc):
         cid = nth(0, sp)
         cfn = nth(1, sp)
         cargs = nth(2, sp)
-        cpid = spawn(cfn, cargs)
-        acr_supervisor__link(cpid)
+        cpid = acr_supervisor__sup_spawn_child(cfn, cargs)
         return acr_supervisor__sup_spawn_all(tail(specs), cons([cpid, cid, cfn, cargs], acc))
 
 # Collect (list id pid) pairs for all currently supervised children.
@@ -276,9 +284,8 @@ def acr_supervisor__sup_loop(parent: Pid, strategy, children, restart_ts, max_re
             else:
                 cfn = nth(2, entry)
                 cargs = nth(3, entry)
-                new_pid = spawn(cfn, cargs)
+                new_pid = acr_supervisor__sup_spawn_child(cfn, cargs)
                 next_children = acr_supervisor__sup_replace_child(children, dead_pid, new_pid, None)
-                acr_supervisor__link(new_pid)
                 send(parent, [sym("child-restarted"), cid, dead_pid, new_pid, recent_count])
                 return acr_supervisor__sup_loop(parent, strategy, next_children, recent, max_restarts, max_seconds)
     else:

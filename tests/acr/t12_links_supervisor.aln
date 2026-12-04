@@ -183,6 +183,28 @@
              ((:after 5000) 'timeout))))
     (assert-ok label (eq r 'ok))))
 
+;; A child that can return before its supervisor's next scheduling checkpoint.
+(def- sup-quick-child () !actors
+  'done)
+
+;; Verify an immediate normal exit is not mistaken for a failed spawn or restarted.
+(def- check-quick-child ((parent pid)) (!io !actors !dyn)
+  (let* ((handle (acr_supervisor/start-supervisor parent (list (list 'quick sup-quick-child nil)) 0))
+         (ready (recv-match
+                  ((list 'sup-ready p _) :when (equal p handle) t)
+                  ((:after 5000) nil)))
+         (done (recv-match
+                 ((list 'child-done 'quick _) 'normal)
+                 ((list 'sup-max-restarts 'quick _ _) 'lost-link)
+                 ((:after 5000) 'timeout))))
+    (assert-ok "quick supervisor ready" ready)
+    (assert-ok "quick child normal exit" (eq done 'normal))
+    (send handle 'stop)
+    (assert-ok "quick supervisor stopped"
+      (recv-match
+        ((list 'sup-stopped p) :when (equal p handle) t)
+        ((:after 5000) nil)))))
+
 ;; Phase 1: verify link, trap-exit, unlink, and cascading kill behavior.
 (def- test-phase1-links ((me pid)) !actors
   (let* ((trapper (spawn trapper-actor (list me)))
@@ -330,6 +352,7 @@
 ;; and sliding restart-intensity windows.
 (def xa-cli-main () (!io !actors !dyn)
   (let ((me (self)))
+    (check-quick-child me)
     (test-phase1-links me)
     (test-phase2-one-for-one me)
     (test-phase3-one-for-all me)

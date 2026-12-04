@@ -349,7 +349,10 @@ function xaAcrReactorCoreRoutines() {
               [sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]],
               [sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 40n]]
             ],
+            [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("act")], 208n, 1n],
+            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("cur")], 56n, 1n],
             [sym("call-void"), "rt_acr_wake_from_io", sym("act")],
+            [sym("call-void"), "rt_acr_desc_release", sym("act")],
             [sym("set!"), sym("cur"), sym("nxt")]
           ]
         ]
@@ -406,7 +409,6 @@ function xaAcrReactorCoreRoutines() {
                     sym("progn"),
                     [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("cur")],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48n, -9n],
-                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("cur")], 56n, 1n],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n, sym("wake_head")],
                     [sym("set!"), sym("wake_head"), sym("cur")]
                   ]
@@ -495,7 +497,6 @@ function xaAcrReactorCoreRoutines() {
                         [[sym("wfd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16n]]],
                         [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("cur")],
                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48n, 0n],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 56n, 1n],
                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n, sym("wake_head")],
                         [sym("set!"), sym("wake_head"), sym("cur")],
                         [sym("call-void"), "rt_acr_reactor_rearm_or_del_locked", sym("epfd"), sym("wfd")]
@@ -623,7 +624,6 @@ function xaAcrReactorCoreRoutines() {
                                         sym("progn"),
                                         [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("c2")],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("c2")], 48n, sym("rev")],
-                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("c2")], 56n, 1n],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("c2")], 0n, sym("w_ready")],
                                         [sym("set!"), sym("w_ready"), sym("c2")]
                                       ]
@@ -3161,7 +3161,8 @@ function xaAcrReactorRtDepSigs(sigs) {
   const __th_1 = sigs;
   const __th_2 = xaSbPut("rt_acr_current_actor", ["i64"], __th_1);
   const __th_3 = xaSbPut("rt_acr_park_wait_io", null, __th_2);
-  return xaSbPut("rt_acr_wake_from_io", null, __th_3);
+  const __th_4 = xaSbPut("rt_acr_wake_from_io", null, __th_3);
+  return xaSbPut("rt_acr_desc_release", null, __th_4);
 }
 
 /**

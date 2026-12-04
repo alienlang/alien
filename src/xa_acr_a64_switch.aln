@@ -8,7 +8,7 @@
 ;;;   - `rt_acr_a64_ctx_init_frame(stack_top=x0, entry_fn=x1, arg0=x2, tc_ptr=x3) -> x0`
 ;;;
 ;;; Audited Alien AArch64 ABI (`src/xa_be_a64.aln`, `src/xa_air_ra.aln`):
-;;;   x28       : pinned Thread Context (TC) pointer (131072-byte TC; single-insn switch `mov x28, x2`, ZERO syscalls!)
+;;;   x28       : pinned Thread Context (TC) pointer, mirrored in TPIDR_EL0 (no syscalls)
 ;;;   x27       : pinned nursery heap pointer (`hp`, initial value `[TC + 16]`)
 ;;;   x26       : pinned nursery heap limit (`hl`, initial value `[TC + 24]`)
 ;;;   x29       : frame pointer (`fp`; 0 = terminal GC root chain)
@@ -153,30 +153,21 @@
 ;; Return the deterministic process exit code (124) if a green context entry function illegally returns.
 (def xa-acr-a64-tramp-exit-code () 124)
 
-;; Emit forward AArch64 assembler IR for rt_acr_a64_ctx_switch / rt_acr_ctx_switch
-;; (x0=out_sp_ptr, x1=in_sp, x2=in_tc). Validates all preconditions before mutating sp or x28,
-;; saves AAPCS64+Alien callee-saved GPRs (x19..x27, x29, x30) and FP regs (d8..d15), switches TC
-;; in one instruction (`mov x28, x2`, plus `msr tpidr_el0, x28`) with zero syscalls, swaps sp,
-;; restores incoming registers, and returns.
+;; Emit a syscall-free switch preserving AAPCS64/Alien callee-saves and updating both x28 and TPIDR_EL0.
+;; Validate before touching either stack or TC; restore d8..d15 with paired loads.
 (def xa-acr-a64-switch-ir ()
   (list
     (list 'lbl "rt_acr_a64_ctx_switch")
     (list 'lbl "rt_acr_ctx_switch")
-    ;; Precondition checks (fail-stop with exit_group(125) before mutating sp or x28):
-    ;; 1. out_sp_ptr (x0) != 0 and 8-byte aligned
+    ;; Reject null pointers and wrong alignment before publishing an outgoing frame.
     (list 'cbz 0 "rt_acr_a64_ctx_switch.fail")
-    (list 'tst-bm 0 0 2)
-    (list 'bcond "ne" "rt_acr_a64_ctx_switch.fail")
-    ;; 2. in_sp (x1) != 0 and 16-byte aligned
     (list 'cbz 1 "rt_acr_a64_ctx_switch.fail")
-    (list 'tst-bm 1 0 3)
-    (list 'bcond "ne" "rt_acr_a64_ctx_switch.fail")
-    ;; 3. in_tc (x2) != 0 and 8-byte aligned
     (list 'cbz 2 "rt_acr_a64_ctx_switch.fail")
-    (list 'tst-bm 2 0 2)
+    (list 'orr-r 9 0 2)
+    (list 'tst-bm 9 0 2)
     (list 'bcond "ne" "rt_acr_a64_ctx_switch.fail")
-    ;; 4. outgoing sp must be 16-byte aligned
     (list 'mov-rr 9 31)
+    (list 'orr-r 9 9 1)
     (list 'tst-bm 9 0 3)
     (list 'bcond "ne" "rt_acr_a64_ctx_switch.fail")
 
@@ -187,38 +178,29 @@
     (list 'stp-off 21 22 31 4)
     (list 'stp-off 23 24 31 6)
     (list 'stp-off 25 26 31 8)
-    (list 'str-x 27 31 80)
-    (list 'str-x 31 31 88)
-    (list 'str-d 8 31 96)
-    (list 'str-d 9 31 104)
-    (list 'str-d 10 31 112)
-    (list 'str-d 11 31 120)
-    (list 'str-d 12 31 128)
-    (list 'str-d 13 31 136)
-    (list 'str-d 14 31 144)
-    (list 'str-d 15 31 152)
+    (list 'stp-off 27 31 31 10)
+    ;; Save and restore only the low 64 bits of v8..v15, as required by AAPCS64.
+    (list 'stp-d-off 8 9 31 12)
+    (list 'stp-d-off 10 11 31 14)
+    (list 'stp-d-off 12 13 31 16)
+    (list 'stp-d-off 14 15 31 18)
 
     ;; Store outgoing saved sp to [out_sp_ptr].
     (list 'mov-rr 9 31)
     (list 'str-x 9 0 0)
 
-    ;; Single-instruction Thread Context switch: mov x28, x2 (ZERO syscalls on AArch64),
-    ;; and mirror into TPIDR_EL0 so stock thread-local invariants stay exact.
+    ;; TC and Linux TLS agree, just as at stock Alien process and thread startup.
     (list 'mov-rr 28 2)
     (list 'msr-tpidr 28)
 
     ;; Switch stack pointer to incoming saved_sp.
     (list 'mov-rr 31 1)
 
-    ;; Restore incoming callee-saved FP and GPR registers, deallocate 160B frame, and return.
-    (list 'ldr-d 8 31 96)
-    (list 'ldr-d 9 31 104)
-    (list 'ldr-d 10 31 112)
-    (list 'ldr-d 11 31 120)
-    (list 'ldr-d 12 31 128)
-    (list 'ldr-d 13 31 136)
-    (list 'ldr-d 14 31 144)
-    (list 'ldr-d 15 31 152)
+    ;; Restore the incoming callee-saves and deallocate the frame.
+    (list 'ldp-d-off 8 9 31 12)
+    (list 'ldp-d-off 10 11 31 14)
+    (list 'ldp-d-off 12 13 31 16)
+    (list 'ldp-d-off 14 15 31 18)
     (list 'ldr-x 27 31 80)
     (list 'ldp-off 25 26 31 8)
     (list 'ldp-off 23 24 31 6)
@@ -389,11 +371,42 @@
     (list 'svc 0)
     (list 'ret)))
 
-;; Combine all AArch64 ACR runtime handwritten ASM stubs (context switch, trampoline,
-;; runtime init_frame, preemption poll, madvise, and dirty-IO epoll/eventfd2 syscalls).
+;; Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
+(def- xa-acr-a64-desc-release-ir ()
+  (list
+    (list 'lbl "rt_acr_desc_release")
+    (list 'add-i 9 0 208)
+    (list 'lbl "rt_acr_desc_release.retry")
+    (list 'ldaxr-x 10 9)
+    (list 'sub-i 10 10 1)
+    (list 'stlxr-x 11 10 9)
+    (list 'cbnz 11 "rt_acr_desc_release.retry")
+    (list 'cbnz 10 "rt_acr_desc_release.done")
+    (list 'b "rt_acr_desc_recycle")
+    (list 'lbl "rt_acr_desc_release.done")
+    (list 'ret)))
+
+;; Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse.
+(def- xa-acr-a64-clear-ir ()
+  (list
+    (list 'lbl "rt_acr_clear_desc")
+    (list 'movz 1 14 0)
+    (list 'b "rt_acr_clear_zero")
+    (list 'lbl "rt_acr_clear_tc")
+    (list 'movz 1 8192 0)
+    (list 'lbl "rt_acr_clear_zero")
+    (list 'stp-off 31 31 0 0)
+    (list 'add-i 0 0 16)
+    (list 'subs-i 1 1 1)
+    (list 'bcond "ne" "rt_acr_clear_zero")
+    (list 'ret)))
+
+;; Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
 (def xa-acr-a64-switch-runtime-ir ()
   (xa-append-fast (xa-acr-a64-switch-ir)
     (xa-append-fast (xa-acr-a64-trampoline-ir)
       (xa-append-fast (xa-acr-a64-rt-init-frame-ir)
         (xa-append-fast (xa-acr-a64-poll-ir)
-          (xa-append-fast (xa-acr-a64-madvise-ir) (xa-acr-a64-dio-asm-ir)))))))
+          (xa-append-fast (xa-acr-a64-desc-release-ir)
+            (xa-append-fast (xa-acr-a64-clear-ir)
+              (xa-append-fast (xa-acr-a64-madvise-ir) (xa-acr-a64-dio-asm-ir)))))))))

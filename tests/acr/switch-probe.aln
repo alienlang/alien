@@ -18,7 +18,7 @@
 ;;; Negative/failure-path modes (argv[1] = "1".."6"):
 ;;;   "1" : null out_sp_ptr             -> rt_acr_ctx_switch fail-stops (exit 125)
 ;;;   "2" : null in_sp                  -> rt_acr_ctx_switch fail-stops (exit 125)
-;;;   "3" : misaligned in_sp (+3)       -> rt_acr_ctx_switch fail-stops (exit 125)
+;;;   "3" : wrong in_sp alignment (+8) -> rt_acr_ctx_switch fail-stops (exit 125)
 ;;;   "4" : kernel/non-canonical in_tc  -> real arch_prctl(-EPERM) fail-stops (exit 125)
 ;;;   "5" : entry_fn returns illegally  -> rt_acr_ctx_trampoline fail-stops (exit 124)
 ;;;   "6" : touch PROT_NONE guard page  -> kernel delivers SIGSEGV
@@ -763,11 +763,11 @@
       (mov-ri 7 82)
       (jmp "probe_fail")
 
-      ;; Negative test 3: misaligned in_sp (+3) -> must fail-stop with exit 125.
+      ;; Negative test 3: in_sp is 0 mod 16, not the required 8 mod 16.
       (label "_start.neg3")
       (lea-rip 7 "probe_sched_sp")
       (mov-rrip 6 "probe_a_sp")
-      (add-ri 6 3)
+      (add-ri 6 8)
       (mov-rrip 2 "probe_tc_a")
       (call "rt_acr_ctx_switch")
       (mov-ri 7 83)
