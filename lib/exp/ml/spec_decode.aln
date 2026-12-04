@@ -96,14 +96,19 @@
           (cat gen-text (at vocab tok))
           gen-text))))
 
-  ;; Compute unnormalized residual max(0.0, p[v] - q[v]) and total mass Z = sum(res).
+  ;; Compute unnormalized residual max(0.0, p[v] - q[v]) and total mass Z = sum(res), validating finite non-negative probs.
   (def- residual-diff-loop ((ps (list f64)) (qs (list f64))
-                            (z f64) (acc (list f64))) -> (pair f64 (list f64))
+                            (z f64) (acc (list f64))) -> (pair sym any)
     (if (or (null ps) (null qs))
-      (cons z (reverse acc))
-      (let* ((d (f64- (car ps) (car qs)))
-             (r (if (f64> d 0.0) d 0.0)))
-        (residual-diff-loop (cdr ps) (cdr qs) (f64+ z r) (cons r acc)))))
+      (cons 'ok (cons z (reverse acc)))
+      (let ((pv (car ps))
+            (qv (car qs)))
+        (if (or (not (num/f64-finite-p pv)) (f64< pv 0.0)
+                (not (num/f64-finite-p qv)) (f64< qv 0.0))
+          (cons 'err "spec-decode: invalid probability in residual distribution")
+          (let* ((d (f64- pv qv))
+                 (r (if (f64> d 0.0) d 0.0)))
+            (residual-diff-loop (cdr ps) (cdr qs) (f64+ z r) (cons r acc)))))))
 
   ;; Normalize every entry of xs by positive finite scalar z.
   (def- div-list-loop ((xs (list f64)) (z f64) (acc (list f64))) -> (list f64)
@@ -117,17 +122,21 @@
       ((or (null p) (null q) (not (fx= (len p) (len q))))
        (cons 'err "spec-decode: residual distribution length mismatch"))
       (t
-       (let* ((rz (residual-diff-loop p q 0.0 nil))
-              (z (car rz))
-              (res (cdr rz)))
-         (if (and (num/f64-finite-p z) (f64> z 1e-12))
-           (samp/sample-from-probs (div-list-loop res z nil) u)
-           (samp/sample-from-probs p u))))))
+       (let ((rr (residual-diff-loop p q 0.0 nil)))
+         (if (not (eq (car rr) 'ok))
+           rr
+           (let* ((rz (cdr rr))
+                  (z (car rz))
+                  (res (cdr rz)))
+             (if (and (num/f64-finite-p z) (f64> z 1e-12))
+               (samp/sample-from-probs (div-list-loop res z nil) u)
+               (samp/sample-from-probs p u))))))))
 
-  ;; Verify every logit row in rows has exact length vocab-size.
+  ;; Verify every logit row in rows is a list of exact length vocab-size.
   (def- check-logit-rows-len ((rows (list (list f64))) (vsize i64)) -> bool
     (cond
       ((null rows) t)
+      ((not (pairp (car rows))) nil)
       ((not (fx= (len (car rows)) vsize)) nil)
       (t (check-logit-rows-len (cdr rows) vsize))))
 
@@ -142,6 +151,8 @@
         (t
          (let ((logits-list (cdr (cdr res))))
            (cond
+             ((and (not (null logits-list)) (not (pairp logits-list)))
+              (cons 'err "spec-decode: step-fn logits must be a list"))
              ((not (fx= (len logits-list) (len toks)))
               (cons 'err "spec-decode: step-fn logits count mismatch"))
              ((not (check-logit-rows-len logits-list (modelstepper-vocab-size m)))
