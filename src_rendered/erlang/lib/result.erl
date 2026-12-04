@@ -169,7 +169,9 @@ list_head_opt(Xs) ->
     end.
 
 %% Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs.
-% -spec from_try(any()) -> result(any(), string()).
+%% The input stays an unconstrained type parameter so any runtime value still reaches the Err path
+%% instead of a parameter type guard, and the Ok payload type b is chosen by the caller's context.
+% -spec from_try(A) -> result(B, string()).
 from_try(R) ->
     case ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_len(R) =:= 2)) of
         true ->
@@ -189,8 +191,8 @@ end};
     end.
 
 %% Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
-%% private reader core so a user try-parse-lisp override cannot hijack it.
-% -spec parse_lisp_result(string()) -> result(any(), string()).
+%% private reader core so a user try-parse-lisp override cannot hijack it. The form payload stays generic.
+% -spec parse_lisp_result(string()) -> result(A, string()).
 parse_lisp_result(Src) ->
     from_try(xa_std_parse_lisp_try(Src)).
 

@@ -212,7 +212,9 @@ pub mod result {
     }
 
     /// Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs.
-    pub fn from_try(r: Val) -> Result<Val, String> {
+    /// The input stays an unconstrained type parameter so any runtime value still reaches the Err path
+    /// instead of a parameter type guard, and the Ok payload type b is chosen by the caller's context.
+    pub fn from_try<A, B>(r: A) -> Result<B, String> {
         if (vecp(r) && (r.len() == 2)) {
             let tag = r[0];
             if al_eq(tag, sym("ok")) {
@@ -229,8 +231,8 @@ pub mod result {
     }
 
     /// Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
-    /// private reader core so a user try-parse-lisp override cannot hijack it.
-    pub fn parse_lisp_result(src: String) -> Result<Val, String> {
+    /// private reader core so a user try-parse-lisp override cannot hijack it. The form payload stays generic.
+    pub fn parse_lisp_result<A>(src: String) -> Result<A, String> {
         from_try(xa_std_parse_lisp_try(src))
     }
 

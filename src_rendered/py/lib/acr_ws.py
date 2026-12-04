@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 97 fns, 17 structs | 37 effectful]
+# [Alien pure view (python) | 97 fns, 16 structs | 37 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -112,20 +112,11 @@ class AcrWs__WsServer:
     sup: Pid[AcrWs__WsSupCmd]
     reaper: Pid[AcrWs__WsReaperMsg]
 
-# Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
-# (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
-type AcrWs__WsSupCmd = list[str | Pid[AcrWs__WsSupNotice]]
+# Control messages accepted by a lib/acr_supervisor.aln supervisor handle.
+type AcrWs__WsSupCmd = sup.Supctl
 
 # Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
-type AcrWs__WsSupNotice = list[str | Pid[AcrWs__WsSupOpaque]]
-
-# Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
-# here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
-@dataclass(frozen=True)
-class AcrWs__WsSupUnmodelled:
-    pass
-
-AcrWs__WsSupOpaque = AcrWs__WsSupUnmodelled
+type AcrWs__WsSupNotice = sup.Supnotice
 
 # Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
 type AcrWs__WsConnReply = AcrWs__WsWriterReply | AcrWs__WsReaderReply
@@ -1821,7 +1812,7 @@ def acr_ws__acr_ws_serve_opts[R](port: int, handler: Callable[[AcrWs__WsConn], R
         poll_ms = acr_ws__wsopts_accept_poll_ms(opts)
         reaper = spawn((lambda : acr_ws__ws_reaper_loop(handler, opts, self(), {})), None)
         specs = [[sym("ws-listener"), acr_ws__ws_accept_loop, [lfd, reaper, poll_ms]]]
-        sup_pid = sup.start_supervisor_opts(sym("one-for-one"), specs, 100, 60)
+        sup_pid: Pid[AcrWs__WsSupCmd] = sup.start_supervisor_opts(sym("one-for-one"), specs, 100, 60)
         _ready = (
             lambda __xar_msg:
                 (

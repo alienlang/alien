@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 97 fns, 17 structs | 37 effectful]
+// [Alien pure view (go) | 97 fns, 16 structs | 37 effectful]
 // effects: spawn=4
 package acr_ws
 
@@ -229,22 +229,11 @@ func makeWsserver(lfd int64, port int64, sup AlPid[WsSupCmd], reaper AlPid[WsRea
 	return WsServer{Lfd: lfd, Port: port, Sup: sup, Reaper: reaper}
 }
 
-// Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
-// (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
-type WsSupCmd = []any /* AlSym | AlPid[WsSupNotice] */
+// Control messages accepted by a lib/acr_supervisor.aln supervisor handle.
+type WsSupCmd = sup.Supctl
 
 // Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
-type WsSupNotice = []any /* AlSym | AlPid[WsSupOpaque] */
-
-// Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
-// here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
-type WsSupOpaque interface {
-	isWsSupOpaque()
-}
-
-type WsSupUnmodelled struct{}
-
-func (WsSupUnmodelled) isWsSupOpaque() {}
+type WsSupNotice = sup.Supnotice
 
 // Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
 type WsConnReply = any /* WsWriterReply | WsReaderReply */
@@ -2565,7 +2554,7 @@ func acrWsServeOpts[R any](port int64, handler func(WsConn) R, opts WsOpts) *WsS
 			nil,
 		)
 		specs := []any{[]any{alSym("ws-listener"), wsAcceptLoop, []any{lfd, reaper, pollMs}}}
-		supPid := sup.startSupervisorOpts(alSym("one-for-one"), specs, 100, 60)
+		var supPid AlPid[WsSupCmd] = sup.startSupervisorOpts(alSym("one-for-one"), specs, 100, 60)
 		_ready := func() any {
 			__xar_msg := alRecvTimeout(5000) // recv-match
 			if __xar_msg == nil {
