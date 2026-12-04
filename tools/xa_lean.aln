@@ -1072,11 +1072,17 @@
     (xal-unwrap-opt-type (cadr ty) t)
     (cons is-opt ty)))
 
-;; Unwraps an explicit `(struct Name)` type wrapper to `Name`, leaving other types unchanged.
-(def xal-unwrap-struct-type (ty)
+;; Unwraps `(struct Name)` to `Name` only when `Name` is a declared struct or ADT in `tenv`.
+(def xal-unwrap-struct-type (ty tenv)
   (if (and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty))
            (equal (xal-unbang-type-str (car ty)) "struct")
-           (pairp (cdr ty)) (null (cddr ty)))
+           (pairp (cdr ty)) (null (cddr ty))
+           (symbolp (cadr ty))
+           (let ((nm (cadr ty))
+                 (smap (xal-tenv-smap tenv))
+                 (dmap (xal-tenv-dmap tenv)))
+             (or (and (not (null smap)) (has smap nm))
+                 (and (not (null dmap)) (has dmap nm)))))
     (cadr ty)
     ty))
 
@@ -1384,7 +1390,8 @@
           (and (fx>= n 1) (xal-type-expr-list-eff-p args tmap epset nil)))
          ((equal s "struct")
           (and (fx= n 1) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t))
-               (xal-type-expr-p-with-eff (car args) tmap epset nil t)))
+               (not (xal-known-type-sym-p (car args)))
+               (not (null tmap)) (has tmap (car args)) (fx= (get tmap (car args)) 0)))
          ((or (equal s "fn") (equal s "function"))
           (and (or (fx= n 2) (fx= n 3))
                (xal-proper-list-p (car args))
@@ -3462,9 +3469,57 @@
       "  | [] => false\n"
       "  | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs\n"
       "end\n"
+      "@[simp] def aIsDataTagStr (s : String) : Bool :=\n"
+      "  match s.toList with\n"
+      "  | '_' :: '_' :: 'd' :: 'a' :: 't' :: 'a' :: '_' :: _ => true\n"
+      "  | _ => false\n"
+      "mutual\n"
+      "@[simp] def aHasDataTagIntCmp : AVal -> AVal -> Bool\n"
+      "  | .err s, .int _ => aIsDataTagStr s\n"
+      "  | .int _, .err s => aIsDataTagStr s\n"
+      "  | .pair a1 a2, .pair b1 b2 => aHasDataTagIntCmp a1 b1 || aHasDataTagIntCmp a2 b2\n"
+      "  | .vec xs, .vec ys => decide (xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n"
+      "  | .rawStruct _ t xs, .vec (.sym t' :: ys) => decide (t = t' ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n"
+      "  | .vec (.sym t' :: xs), .rawStruct _ t ys => decide (t' = t ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n"
+      "  | .rawStruct k1 t1 xs, .rawStruct k2 t2 ys => decide (k1 = k2 ∧ t1 = t2 ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n"
+      "  | .map xs, .map ys => aHasDataTagIntCmpMap xs ys\n"
+      "  | _, _ => false\n"
+      "@[simp] def aHasDataTagIntCmpList : List AVal -> List AVal -> Bool\n"
+      "  | [], [] => false\n"
+      "  | x :: xs, y :: ys => aHasDataTagIntCmp x y || aHasDataTagIntCmpList xs ys\n"
+      "  | _, _ => false\n"
+      "@[simp] def aHasDataTagIntCmpMap : List (AVal × AVal) -> List (AVal × AVal) -> Bool\n"
+      "  | [], _ => false\n"
+      "  | (k, v) :: rest, ys => aPairListAny (fun q => aHasDataTagIntCmp k q.1 || aHasDataTagIntCmp v q.2) ys || aHasDataTagIntCmpMap rest ys\n"
+      "end\n"
       "@[simp] def aEqual (a b : AVal) : AVal :=\n"
-      "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b) else aBool (aValEq a b)\n"
-      "@[simp] def aCaseHit (sc : AVal) (ks : List AVal) : AVal := aBool (ks.any (fun k => aValEq sc k))\n\n"
+      "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b)\n"
+      "  else if aHasDataTagIntCmp a b then aUnmodelled \"equal-data-tag\" (AVal.pair a b)\n"
+      "  else aBool (aValEq a b)\n"
+      "@[simp] def aCaseHit (sc : AVal) : List AVal -> AVal\n"
+      "  | [] => AVal.nil\n"
+      "  | k :: rest =>\n"
+      "    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled \"case-opaque\" (AVal.pair sc k)\n"
+      "    else if aValEq sc k then aTrue\n"
+      "    else aCaseHit sc rest\n"
+      "@[simp] def aPatEq (a b : AVal) : Option Bool :=\n"
+      "  if aHasNaN a || aHasNaN b || aHasDataTagIntCmp a b then none else some (aValEq a b)\n"
+      "@[simp] def aPatAnd : Option Bool -> Option Bool -> Option Bool\n"
+      "  | some false, _ => some false\n"
+      "  | some true, b => b\n"
+      "  | none, some false => some false\n"
+      "  | none, _ => none\n"
+      "@[simp] def aPatOr : Option Bool -> Option Bool -> Option Bool\n"
+      "  | some true, _ => some true\n"
+      "  | some false, b => b\n"
+      "  | none, _ => none\n"
+      "-- Selects a `match` arm from its pattern test: a decided test picks the arm or the fallthrough outright, while\n"
+      "-- an undecidable (none) test yields the kernel-opaque marker u, so BOTH the arm body and the fallthrough stay\n"
+      "-- live under `if aTruth ...` and neither side's free variables can be discarded by the model.\n"
+      "@[simp] def aPatTake : Option Bool -> AVal -> AVal\n"
+      "  | some true, _ => aTrue\n"
+      "  | some false, _ => AVal.nil\n"
+      "  | none, u => u\n\n"
       "@[simp] def aCons (h t : AVal) : AVal := AVal.pair h t\n"
       "@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil\n"
       "@[simp] def aListHeadOr : AVal -> AVal -> AVal | AVal.pair h _, _ => h | AVal.nil, d => d | _, _ => AVal.err \"list-head-or\"\n"
@@ -3569,6 +3624,11 @@
       "  match aVecRaw v i with\n"
       "  | AVal.err _ => aUnmodelled \"vec-ref-err\" (AVal.pair v i)\n"
       "  | x => x\n"
+      "@[simp] def aPatDataTag (sv : AVal) (tag : String) : Option Bool :=\n"
+      "  match aVecRaw sv (AVal.int 0) with\n"
+      "  | AVal.err t => if aIsDataTagStr t then some (decide (t = tag)) else some false\n"
+      "  | AVal.int _ => none\n"
+      "  | _ => some false\n"
       "@[simp] def aVecGetOr (v i d : AVal) : AVal :=\n"
       "  match v, i with\n"
       "  | AVal.err _, _ => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n"
@@ -4105,7 +4165,7 @@
       "aFxSub aFxMul aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit "
       "aFxShrLit aLt aGt aLe aGe aNumEq aFxLt aFxGt aFxLe aFxGe "
       "aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq "
-      "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aEqual aCaseHit aCons "
+      "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aIsDataTagStr aHasDataTagIntCmp aHasDataTagIntCmpList aHasDataTagIntCmpMap aEqual aCaseHit aPatEq aPatAnd aPatOr aPatTake aPatDataTag aCons "
       "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot "
       "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP "
       "aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList "
@@ -4298,30 +4358,36 @@
                   vmap smap acc)))
       (xal-aval-pat-vec-conds (cdr pats) sv (fx+ idx 1) vmap smap acc1))))
 
-;; Disjunctively combines per-alternative Lean boolean predicates for an `(or ...)` match pattern.
+;; Combines a non-empty list of Lean `Option Bool` pattern-condition expressions using `aPatAnd`.
+(def xal-aval-join-pat-conds (conds)
+  (xal-fold-left "aPatAnd" (cdr conds) (car conds)))
+
+;; Disjunctively combines per-alternative Lean `Option Bool` predicates for an `(or ...)` match pattern.
 (def xal-aval-or-conds (alts sv vmap smap acc)
   (if (null alts)
     (reverse acc)
     (let* ((cs (reverse (xal-aval-pat-conds (car alts) sv vmap smap nil)))
-           (cstr (if (null cs) "true" (cat "(" (xal-join cs " && ") ")"))))
+           (cstr (if (null cs) "(some true)" (xal-aval-join-pat-conds cs))))
       (xal-aval-or-conds (cdr alts) sv vmap smap (cons cstr acc)))))
 
-;; Compiles an Alien `match` pattern into Lean `Bool` predicates over the scrutinee (using `aVecRaw` for ADT tags).
+;; Compiles an Alien `match` pattern into Lean `Option Bool` predicates over the scrutinee (`none` means opaque/unmodelled).
 (def xal-aval-pat-conds (pat sv vmap smap acc)
   (cond
-    ((null pat) (cons (cat "decide (" sv " = AVal.nil)") acc))
-    ((eq pat t) (cons (cat "decide (" sv " = aTrue)") acc))
+    ((null pat) (cons (cat "(some (decide (" sv " = AVal.nil)))") acc))
+    ((eq pat t) (cons (cat "(some (decide (" sv " = aTrue)))") acc))
     ((or (numberp pat) (stringp pat))
-     (cons (cat "decide (" sv " = " (xal-emit-datum pat) ")") acc))
+     (cons (cat "(some (decide (" sv " = " (xal-emit-datum pat) ")))") acc))
+    ((vecp pat)
+     (cons (cat "(aPatEq " sv " " (xal-emit-datum pat) ")") acc))
     ((symbolp pat)
      (cond
        ((eq pat '_) acc)
        ((and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2)))
         (let* ((vi (get vmap pat))
                (tag (xal-data-tag (at vi 0) (at vi 1)))
-               (c0 (cat "aTruth (aVecP " sv ")"))
-               (c1 (cat "decide (aVecLen " sv " = AVal.int 1)"))
-               (c2 (cat "decide (aVecRaw " sv " (AVal.int 0) = AVal.err " (xal-lean-str tag) ")")))
+               (c0 (cat "(some (aTruth (aVecP " sv ")))"))
+               (c1 (cat "(some (decide (aVecLen " sv " = AVal.int 1)))"))
+               (c2 (cat "(aPatDataTag " sv " " (xal-lean-str tag) ")")))
           (cons c2 (cons c1 (cons c0 acc)))))
        (t acc)))
     ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat)))
@@ -4329,44 +4395,46 @@
            (args (cdr pat)))
        (cond
          ((and (eq hd 'quote) (fx= (xal-proper-list-len args) 1))
-          (cons (cat "decide (" sv " = " (xal-emit-datum (car args)) ")") acc))
+          (cons (cat "(aPatEq " sv " " (xal-emit-datum (car args)) ")") acc))
+         ((eq hd '__xa_vec_lit)
+          (cons (cat "(aPatEq " sv " " (xal-emit-datum pat) ")") acc))
          ((eq hd 'or)
           (if (null args)
-            (cons "false" acc)
+            (cons "(some false)" acc)
             (let ((aconds (xal-aval-or-conds args sv vmap smap nil)))
-              (cons (cat "(" (xal-join aconds " || ") ")") acc))))
+              (cons (xal-fold-left "aPatOr" (cdr aconds) (car aconds)) acc))))
          ((eq hd 'list)
           (xal-aval-pat-conds (xal-desugar-list-pat args) sv vmap smap acc))
          ((and (eq hd 'cons) (fx= (xal-proper-list-len args) 2))
           (->> acc
-            (cons (cat "aTruth (aPairp " sv ")"))
+            (cons (cat "(some (aTruth (aPairp " sv ")))"))
             (xal-aval-pat-conds (nth 0 args) (cat "(aCar " sv ")") vmap smap)
             (xal-aval-pat-conds (nth 1 args) (cat "(aCdr " sv ")") vmap smap)))
          ((eq hd 'vec)
           (let* ((k (xal-proper-list-len args))
-                 (acc1 (cons (cat "decide (aVecLen " sv " = AVal.int " (str k) ")")
-                         (cons (cat "aTruth (aVecP " sv ")") acc))))
+                 (acc1 (cons (cat "(some (decide (aVecLen " sv " = AVal.int " (str k) ")))")
+                         (cons (cat "(some (aTruth (aVecP " sv ")))") acc))))
             (xal-aval-pat-vec-conds args sv 0 vmap smap acc1)))
          ((and (not (null vmap)) (has vmap hd))
           (let* ((vi (get vmap hd))
                  (k (xal-proper-list-len (at vi 2))))
             (if (not (fx= (xal-proper-list-len args) k))
-              (cons "false" acc)
+              (cons "(some false)" acc)
               (let* ((tag (xal-data-tag (at vi 0) (at vi 1)))
-                     (c0 (cat "aTruth (aVecP " sv ")"))
-                     (c1 (cat "decide (aVecLen " sv " = AVal.int " (str (fx+ k 1)) ")"))
-                     (c2 (cat "decide (aVecRaw " sv " (AVal.int 0) = AVal.err " (xal-lean-str tag) ")")))
+                     (c0 (cat "(some (aTruth (aVecP " sv ")))"))
+                     (c1 (cat "(some (decide (aVecLen " sv " = AVal.int " (str (fx+ k 1)) ")))"))
+                     (c2 (cat "(aPatDataTag " sv " " (xal-lean-str tag) ")")))
                 (xal-aval-pat-vec-conds args sv 1 vmap smap (cons c2 (cons c1 (cons c0 acc))))))))
          ((and (not (null smap)) (has smap hd))
           (let* ((sr (get smap hd))
                  (k (xal-proper-list-len (at sr 1))))
             (if (not (fx= (xal-proper-list-len args) k))
-              (cons "false" acc)
+              (cons "(some false)" acc)
               (let* ((gpred (xal-struct-guard-pred hd sr))
-                     (c0 (cat "(" gpred " " sv ")")))
+                     (c0 (cat "(some (" gpred " " sv "))")))
                 (xal-aval-pat-vec-conds args sv 1 vmap smap (cons c0 acc))))))
-         (t (cons "false" acc)))))
-    (t (cons "false" acc))))
+         (t (cons "(some false)" acc)))))
+    (t (cons "(some false)" acc))))
 
 ;; Accumulates `aVecRef` field bindings for sub-patterns of a vector, struct, or data-variant pattern.
 (def xal-aval-pat-vec-binds (pats sv idx vmap smap bnds bvs)
@@ -4477,6 +4545,44 @@
      (xal-or-pat-flat-alts (cdr pats) (xal-rev-append (xal-or-pat-flat-alts (cdar pats) nil) acc)))
     (t (xal-or-pat-flat-alts (cdr pats) (cons (car pats) acc)))))
 
+;; One masked 32-bit FNV-1a mixing step; the mask keeps every intermediate inside the 61-bit fixnum range.
+(def xal-digest-step (h b p)
+  (fxand (fx* (fxxor h b) p) 4294967295))
+
+;; Folds every byte of `s` into four independent 32-bit lanes (distinct primes) so unrelated emitted text
+;; practically never shares a digest.
+(def xal-digest-bytes (s i n h0 h1 h2 h3)
+  (if (fx>= i n)
+    (vec h0 h1 h2 h3)
+    (let ((b (at s i)))
+      (xal-digest-bytes s (fx+ i 1) n
+        (xal-digest-step h0 b 16777619)
+        (xal-digest-step h1 b 16777639)
+        (xal-digest-step h2 b 16777213)
+        (xal-digest-step h3 b 16777259)))))
+
+;; Digests one match arm's condition, body and fallthrough text into a short decimal tag; the three byte lengths
+;; are carried in the tag so no other fragment triple can re-associate into the same digest input.
+(def xal-arm-digest (cstr bstr rstr)
+  (let* ((h0 (xal-digest-bytes cstr 0 (len cstr) 2166136261 2166136287 2166136243 2166136301))
+         (h1 (xal-digest-bytes bstr 0 (len bstr) (at h0 0) (at h0 1) (at h0 2) (at h0 3)))
+         (h2 (xal-digest-bytes rstr 0 (len rstr) (at h1 0) (at h1 1) (at h1 2) (at h1 3))))
+    (cat (str (len cstr)) "-" (str (len bstr)) "-" (str (len rstr)) "-"
+         (str (at h2 0)) "-" (str (at h2 1)) "-" (str (at h2 2)) "-" (str (at h2 3)))))
+
+;; Builds one Lean `match` arm test: a decided pattern result picks the arm body or the fallthrough outright, while an
+;; undecidable (`none`) result keeps BOTH branches live behind the kernel-opaque `aUnmodelled` marker. Collapsing the
+;; `none` case to the marker alone would discard every free variable of the arm body, guard and fallthrough, letting
+;; the kernel prove unrelated calls equal. `dstr` is the fallthrough text folded into the digest (the emitted `rstr`
+;; may be a thunk call), so arms differing only in body or fallthrough never share one opaque condition.
+(def xal-match-pat-test-as (cstr bstr dstr rstr)
+  (cat "(if aTruth (aPatTake " cstr " (aUnmodelled \"match:" (xal-arm-digest cstr bstr dstr) "\" __xal_m)) then "
+       bstr " else " rstr ")"))
+
+;; Emits an arm test whose fallthrough text is also the digested fallthrough.
+(def xal-match-pat-test (cstr bstr rstr)
+  (xal-match-pat-test-as cstr bstr rstr rstr))
+
 ;; Lowers the alternatives of a guarded `(or ...)` clause (F2): a failed pattern tries the next alternative, but the
 ;; guard runs once, for the first matching alternative, and on failure calls `__xal_ofall` (the clauses after the
 ;; whole `or` clause) exactly like the runtime, instead of retrying the guard on later alternatives.
@@ -4496,8 +4602,9 @@
                        (xal-emit-progn body nf iv2 tenv new-bvs) " else __xal_ofall ())"))))
       (if (null conds)
         arm
-        (cat "(if (" (xal-join conds " && ") ") then " arm " else "
-             (xal-emit-or-guard-alts (cdr alts) guard body nf int-vars tenv bvars) ")")))))
+        (let* ((cstr (xal-aval-join-pat-conds conds))
+               (rstr (xal-emit-or-guard-alts (cdr alts) guard body nf int-vars tenv bvars)))
+          (xal-match-pat-test cstr arm rstr))))))
 
 ;; Distributes nested `(or ...)` patterns inside constructor arguments into flat alternatives (bounded by `cap`).
 (def xal-dist-pat-or (pat cap)
@@ -4597,13 +4704,15 @@
                   (cat "(let __xal_fall := fun (_ : Unit) => " next-str "; "
                        (if (null conds)
                          gbody
-                         (cat "if (" (xal-join conds " && ") ") then " gbody " else __xal_fall ()"))
+                         (let ((cstr (xal-aval-join-pat-conds conds)))
+                           (xal-match-pat-test-as cstr gbody next-str "__xal_fall ()")))
                        ")"))
                 (let ((bstr (xal-aval-wrap-binds-rev rbnds raw-bstr)))
                   (if (null conds)
                     bstr
-                    (cat "(if (" (xal-join conds " && ") ") then " bstr
-                         " else " (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt) ")")))))))))))
+                    (let* ((cstr (xal-aval-join-pat-conds conds))
+                           (rstr (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt)))
+                      (xal-match-pat-test cstr bstr rstr))))))))))))
 
 ;; Translates a `match` form into Lean, propagating `AVal.err` scrutinees before testing pattern arms.
 (def xal-emit-match (scrut clauses nf int-vars tenv bvars)
@@ -4743,7 +4852,13 @@
            ((or (equal s "vec") (equal s "vector")) "aIsVec")
            ((equal s "pvec") "aIsPvec")
            ((equal s "map") "aIsMap")
-           ((equal s "struct") (xal-aval-type-pred-fn (car args) tenv))
+           ((equal s "struct")
+            (let ((nm (if (pairp args) (car args) nil)))
+              (if (and (symbolp nm)
+                       (or (and (not (null smap)) (has smap nm))
+                           (and (not (null dmap)) (has dmap nm))))
+                (xal-aval-type-pred-fn nm tenv)
+                nil)))
            ((and (not (null smap)) (has smap hd))
             (xal-struct-guard-pred hd (get smap hd)))
            ((and (not (null dmap)) (has dmap hd))
@@ -4761,7 +4876,7 @@
          (tps (if (and (not (null tenv)) (fx>= (len tenv) 5)) (at tenv 4) nil))
          (u (xal-unwrap-opt-type ty nil))
          (is-opt (car u))
-         (inner (xal-unwrap-struct-type (cdr u)))
+         (inner (xal-unwrap-struct-type (cdr u) tenv))
          (unm-fn (if is-opt "aGuardOptUnmodelled" "aGuardUnmodelled")))
     (cond
       ((null inner) body-expr)
@@ -4792,7 +4907,7 @@
              (args (cdr inner))
              (s (xal-unbang-type-str (car inner))))
          (cond
-           ((equal s "values") body-expr)
+           ((or (equal s "values") (equal s "struct")) body-expr)
            ((equal s "tuple")
             (let ((n (xal-proper-list-len args)))
               (if is-opt
@@ -8022,7 +8137,11 @@
                                             ((and (eq pat t) (pairp bk) (eq (car bk) 'data)) nil)
                                             (t (xal-pat-top-ctor-covered pat tenv))))
                                         (is-wild-syn (or irref (and (not from-or) (eq pat t) (pairp bk) (eq (car bk) 'data))))
-                                        (prev-all-syn (and (not (null acc)) (xal-match-cov-complete-p bk syn-ctors syn-wild tenv))))
+                                        (prev-all-syn
+                                          (and (not (null acc))
+                                               (or (xal-match-cov-complete-p bk syn-ctors syn-wild tenv)
+                                                   (and (pairp bk) (xaln-tag-p bk 'data)
+                                                        (xal-adt-pats-exhaustive-p (cadr bk) (reverse ung-pats) tenv))))))
                                    (cond
                                      (prev-all-syn
                                       (cons kres (cat "(match " scrut-str " with " (xal-join (reverse acc) " ") ")")))
@@ -8072,9 +8191,16 @@
                                     (t (xal-pat-top-ctor-covered pat tenv))))
                                 (sc2 (if (null cv) seen-ctors (put seen-ctors cv t)))
                                 (syc2 (if (null cv) syn-ctors (put syn-ctors cv t)))
-                                (su2 (if (null cv) seen-ung (cons (cons cv item) seen-ung))))
+                                (su2 (if (null cv) seen-ung (cons (cons cv item) seen-ung)))
+                                (prev-all-syn
+                                  (and (not (null acc))
+                                       (or (xal-match-cov-complete-p bk syn-ctors syn-wild tenv)
+                                           (and (pairp bk) (xaln-tag-p bk 'data)
+                                                (xal-adt-pats-exhaustive-p (cadr bk) (reverse ung-pats) tenv)))))
+                                (dup-ctor (and (not (null cv)) (has syn-ctors cv)))
+                                (acc2 (if (or prev-all-syn dup-ctor) acc (cons arm acc))))
                            (xal-typed-match-clauses-with (cdr clauses) scrut-str orig-scrut sk vt tsigs tenv rk
-                             (cons arm acc) sc2 su2 (or cov-wild is-wild-cov)
+                             acc2 sc2 su2 (or cov-wild is-wild-cov)
                              syc2 (or syn-wild is-wild-cov) (cons pat ung-pats))))))))))))))))
 
 ;; Translates a typed `match` expression into Lean `match`, binding non-symbol or shadowed guarded scrutinees in `__xal_tm`.
@@ -10287,6 +10413,43 @@
       (fx= (xal-proper-list-len pat) 2)
       (or (null (cadr pat)) (eq (cadr pat) t)))))
 
+;; Structural pattern heads the AVal model lowers itself; they are never ADT constructors, so an unknown-head
+;; check must not flag them.
+(def xal-pat-builtin-head-p (hd)
+  (or (eq hd 'quote) (eq hd '__xa_vec_lit) (eq hd 'or) (eq hd 'list) (eq hd 'cons) (eq hd 'vec)))
+
+;; Validates one `match` pattern head against the declared `data` constructor table (existence and field arity),
+;; mirroring the macro expander so a source the Alien compiler refuses cannot be extracted at all.
+(def xal-check-one-adt-pat (pat has-adt vmap smap)
+  (cond
+    ((null vmap) (cons t nil))
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t)) (not (eq pat '_)) (not (eq pat 'else))
+          (has vmap pat) (not (null (at (get vmap pat) 2))))
+     (cons nil (cat "Lean verify error: match variant " (str pat) " expects "
+                    (str (xal-proper-list-len (at (get vmap pat) 2))) " fields, got 0")))
+    ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat)) (has vmap (car pat)))
+     (let ((k (xal-proper-list-len (at (get vmap (car pat)) 2)))
+           (got (xal-proper-list-len (cdr pat))))
+       (if (fx= got k)
+         (cons t nil)
+         (cons nil (cat "Lean verify error: match variant " (str (car pat)) " expects "
+                        (str k) " fields, got " (str got))))))
+    ((and has-adt (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))
+          (not (xal-pat-builtin-head-p (car pat)))
+          (or (null smap) (not (has smap (car pat)))))
+     (cons nil (cat "Lean verify error: unknown match constructor " (str (car pat)))))
+    (t (cons t nil))))
+
+;; Audits every expanded `match` arm, including arms earlier clauses already make unreachable, so a malformed or
+;; wrong-arity constructor pattern fails closed instead of being silently dropped from the emitted Lean match.
+(def xal-check-adt-pat-wf (items has-adt vmap smap)
+  (if (null items)
+    (cons t nil)
+    (let ((r (xal-check-one-adt-pat (at (car items) 0) has-adt vmap smap)))
+      (if (null (car r))
+        r
+        (xal-check-adt-pat-wf (cdr items) has-adt vmap smap)))))
+
 ;; Identifies the parent `data` type name if a pattern matches a declared ADT constructor.
 (def xal-pat-adt-type (pat vmap)
   (cond
@@ -10480,12 +10643,14 @@
                     (er (xal-expand-match-clauses-chk cls nil)))
                (if (null (car er))
                  (cons nil "Lean verify error: malformed match clause")
-                 (xal-let-ok ((exr (xal-match-exhaust-step
-                                     (cdr er) (xal-match-has-adt-p cls vmap)
-                                     nil nil nil nil nil nil nil (map) nil t tenv)))
-                   (let ((stk1 (cons (cadr expr) rem)))
-                     (xal-let-ok ((cr (xal-check-match-dups-clauses cls vmap smap stk1 tenv)))
-                       (xal-check-match-dups-loop cr tenv)))))))
+                 (let ((hadt (xal-match-has-adt-p cls vmap)))
+                   (xal-let-ok ((wfr (xal-check-adt-pat-wf (cdr er) hadt vmap smap))
+                                (exr (xal-match-exhaust-step
+                                       (cdr er) hadt
+                                       nil nil nil nil nil nil nil (map) nil t tenv)))
+                     (let ((stk1 (cons (cadr expr) rem)))
+                       (xal-let-ok ((cr (xal-check-match-dups-clauses cls vmap smap stk1 tenv)))
+                         (xal-check-match-dups-loop cr tenv))))))))
             (t
              (let ((stk1 (if (xal-proper-list-p (cdr expr))
                            (xal-rev-append (cdr expr) rem)
@@ -10560,20 +10725,23 @@
                    (r2 (xal-reg-top-name un (cat "struct updater " sl "." fl) r1 nil)))
         (xal-check-struct-op-names sn (cdr fields) r2)))))
 
-;; Checks that all ADT constructor names and their field names stay collision-free after Lean sanitization.
-(def xal-check-variants-sanitized (tname vs seen-vars)
+;; Checks that all ADT constructor names and their field names stay collision-free after Lean sanitization,
+;; registering each variant name in `seen-top` so collisions with `def` or struct ops fail closed.
+(def xal-check-variants-sanitized (tname vs seen-vars seen-top)
   (if (null vs)
-    (cons t seen-vars)
+    (vec t seen-vars seen-top)
     (let* ((v (car vs))
            (vn (at v 0))
            (lv (xal-lean-variant-ident vn)))
       (if (has seen-vars lv)
         (let ((prev (get seen-vars lv)))
-          (cons nil (cat "Lean identifier collision for data variant '" (str vn)
-                         "' -> '" lv "' (conflicts with '" (str (cdr prev))
-                         "' in " (str (car prev)) ")")))
-        (xal-let-ok ((fr (xal-check-unique-sanitized-syms (at v 1) (map) (cat "variant " (str vn) " field"))))
-          (xal-check-variants-sanitized tname (cdr vs) (put seen-vars lv (cons tname vn))))))))
+          (vec nil (cat "Lean identifier collision for data variant '" (str vn)
+                        "' -> '" lv "' (conflicts with '" (str (cdr prev))
+                        "' in " (str (car prev)) ")") nil))
+        (xal-let-ok-or xal-fail-vec3
+            ((_fr (xal-check-unique-sanitized-syms (at v 1) (map) (cat "variant " (str vn) " field")))
+             (top1 (xal-reg-top-name lv (cat "data variant " (str vn) " of " (str tname)) seen-top nil)))
+          (xal-check-variants-sanitized tname (cdr vs) (put seen-vars lv (cons tname vn)) top1))))))
 
 ;; Audits all struct and data declarations for post-sanitization collisions among types, variants, fields, and struct ops.
 (def xal-check-tdecls-collisions (tdecls seen-types seen-vars seen-top)
@@ -10589,9 +10757,10 @@
         (let ((st1 (put seen-types lt tn))
               (top1 (put seen-top lt (cat "type " (str tn)))))
           (if (eq kind 'data)
-            (xal-let-ok-or xal-fail-vec3
-                ((vr (xal-check-variants-sanitized tn (at rec 1) seen-vars)))
-              (xal-check-tdecls-collisions (cdr tdecls) st1 vr top1))
+            (let ((vr (xal-check-variants-sanitized tn (at rec 1) seen-vars top1)))
+              (if (null (at vr 0))
+                vr
+                (xal-check-tdecls-collisions (cdr tdecls) st1 (at vr 1) (at vr 2))))
             (let ((fields (at rec 1)))
               (xal-let-ok-or xal-fail-vec3
                   ((fr (xal-check-unique-sanitized-syms fields (map) (cat "struct " (str tn) " field"))))
@@ -11855,7 +12024,9 @@
           (and (fx>= n 1) (xal-mod-type-expr-list-p args env nil)))
          ((equal s "struct")
           (and (fx= n 1) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t))
-               (xal-mod-type-expr-p-with (car args) env nil t)))
+               (not (xal-known-type-sym-p (car args)))
+               (let ((ar (xal-mod-type-arity-sym (car args) env)))
+                 (and (not (null ar)) (fx= ar 0)))))
          ((or (equal s "fn") (equal s "function"))
           (and (or (fx= n 2) (fx= n 3))
                (xal-proper-list-p (car args))
@@ -12909,19 +13080,21 @@
     (t (cons t e))))
 
 ;; Explicit-stack rewriter applying `xal-mnorm-match-form` to every `match`/`recv-match` in an expression tree;
-;; quoted data is left untouched. Returns `(t . expr)` or `(nil . err)`.
+;; quoted data and `case` clause key datum lists are left untouched. Returns `(t . expr)` or `(nil . err)`.
 (def xal-mnorm-eval (e kstk)
   (cond
     ((or (not (pairp e)) (not (xal-proper-list-p e))
          (eq (car e) 'quote) (eq (car e) '__xa_vec_lit) (eq (car e) 'quasiquote))
      (xal-mnorm-cont (cons t e) kstk))
+    ((and (eq (car e) 'case) (pairp (cdr e)))
+     (xal-mnorm-eval (cadr e) (cons (vec (list (car e)) (cddr e) t) kstk)))
     (t
      (let ((r (if (or (eq (car e) 'match) (eq (car e) 'recv-match)) (xal-mnorm-match-form e) (cons t e))))
        (if (null (car r))
          r
-         (xal-mnorm-eval (car (cdr r)) (cons (vec nil (cdr (cdr r))) kstk)))))))
+         (xal-mnorm-eval (car (cdr r)) (cons (vec nil (cdr (cdr r)) nil) kstk)))))))
 
-;; Continuation step of `xal-mnorm-eval` rebuilding normalized lists bottom-up.
+;; Continuation step of `xal-mnorm-eval` rebuilding normalized lists bottom-up while keeping `case` key datums verbatim.
 (def xal-mnorm-cont (res kstk)
   (cond
     ((null (car res)) res)
@@ -12929,10 +13102,21 @@
     (t
      (let* ((fr (car kstk))
             (done (cons (cdr res) (at fr 0)))
-            (todo (at fr 1)))
-       (if (null todo)
-         (xal-mnorm-cont (cons t (reverse done)) (cdr kstk))
-         (xal-mnorm-eval (car todo) (cons (vec done (cdr todo)) (cdr kstk))))))))
+            (todo (at fr 1))
+            (is-case (at fr 2)))
+       (cond
+         ((null todo)
+          (xal-mnorm-cont (cons t (reverse done)) (cdr kstk)))
+         (is-case
+          (let ((cl (car todo))
+                (rem (cdr todo)))
+            (if (and (pairp cl) (xal-proper-list-p cl) (pairp (cdr cl)))
+              (xal-mnorm-eval (cadr cl)
+                (cons (vec (list (car cl)) (cddr cl) nil)
+                  (cons (vec done rem t) (cdr kstk))))
+              (xal-mnorm-cont (cons t cl) (cons (vec done rem t) (cdr kstk))))))
+         (t
+          (xal-mnorm-eval (car todo) (cons (vec done (cdr todo) nil) (cdr kstk)))))))))
 ;; Packs a 4-slot failure vector `(vec nil msg 0 0)` for arena-wrapped translation steps.
 (def xal-fail-vec4 (msg) (vec nil msg 0 0))
 
@@ -16089,6 +16273,182 @@
              (cat "rc=" (str rc) " has_specs=" (if has-specs "t" "nil") " extract_rejected=" (if ex-rej "t" "nil")
                   " err=" err " out=" out))))))))
 
+;; Positive Alien source for the Wave-8 soundness and codegen suite covering all 7 fixes.
+(def xal-st-w8-pos-src ()
+  (cat
+    "(struct RPtW8 (x i64) (y i64))\n"
+    "(def raw-q-direct (p) (match p ('#(__struct_rptw8 1 2) 'hit) (_ 'miss)))\n"
+    "(def raw-q-nested (p) (match (list p) ('(#(__struct_rptw8 1 2)) 'hit) (_ 'miss)))\n"
+    "(def raw-vl-match (p) (match p (#(__struct_rptw8 1 2) 'hit) (_ 'miss)))\n"
+    "(def veclit-match (x) (match x (#(1 2) 'hit) (_ 'miss)))\n"
+    "(def struct-wrap-ok ((p (struct RPtW8))) -> i64 (rptw8-x p))\n"
+    "(def case-mnorm-ok (x) (case x ((match y (else 1)) 'hit) (else 'miss)))\n"
+    "(def case-mnorm-body (x z) (case x ((match y (else 1)) (match z (else 'body-hit))) (else 'miss)))\n"
+    "(data W8Opt (W8None) (W8Some (v i64)))\n"
+    "(data W8Alt (W8AltNone))\n"
+    "(data W8Col (W8Red) (W8Green) (W8Blue))\n"
+    "(def w8-exhaustive-wild ((x W8Opt)) -> i64\n"
+    "  (ensures (= result 1))\n"
+    "  (match x ((W8None) 1) ((W8Some v) 1) (_ 999)))\n"
+    "(def w8-col-wild ((c W8Col)) -> i64\n"
+    "  (ensures (and (>= result 1) (<= result 3)))\n"
+    "  (match c ((W8Red) 1) ((W8Green) 2) ((W8Blue) 3) (_ 999)))\n"
+    "(def w8-dup-ctor ((x W8Opt)) -> i64\n"
+    "  (ensures (or (= result 1) (= result 3)))\n"
+    "  (match x ((W8None) 1) ((W8None) 2) ((W8Some v) 3)))\n"
+    "(def w8-guarded-fall ((x W8Opt)) -> i64\n"
+    "  (ensures (and (>= result 1) (<= result 3)))\n"
+    "  (match x ((W8None) 1) ((W8Some v) :when (> v 0) 2) (_ 3)))\n"
+    "(def w8-param-fall (x y) (match x ((W8None) 1) (_ y)))\n"
+    "(def w8-guard-param-fall (x y) (match x ((W8Some v) :when (> v 0) v) (_ y)))\n"
+    "(law true-w8-raw-quote () (raw-q-direct (make-rptw8 1 2)) 'hit)\n"
+    "(law true-w8-raw-nested () (raw-q-nested (make-rptw8 1 2)) 'hit)\n"
+    "(law true-w8-raw-veclit () (raw-vl-match (make-rptw8 1 2)) 'hit)\n"
+    "(law true-w8-veclit () (veclit-match (vec 1 2)) 'hit)\n"
+    "(law true-w8-struct-wrap () (struct-wrap-ok (make-rptw8 7 8)) 7)\n"
+    "(law true-w8-case-hit () (case-mnorm-ok '(else 1)) 'hit)\n"
+    "(law true-w8-case-miss () (case-mnorm-ok '(_ 1)) 'miss)\n"
+    "(law true-w8-case-body () (case-mnorm-body '(else 1) 42) 'body-hit)\n"
+    "(law true-w8-adt-eq-same () (equal (W8None) (W8None)) t)\n"
+    "(law true-w8-adt-eq-diff-arity () (equal (W8None) (W8Some 1)) nil)\n"
+    "(law true-w8-adt-eq-diff-tag () (equal (W8None) (W8AltNone)) nil)\n"
+    "(law true-w8-adt-eq-nonint () (equal (W8None) (vec 'not-an-int)) nil)\n"
+    "(law true-w8-adt-match-some () (match (W8Some 7) ((W8None) 0) ((W8Some v) v) (_ -1)) 7)\n"
+    "(law true-w8-adt-match-diff () (match (W8AltNone) ((W8None) 1) (_ 0)) 0)\n"
+    "(law true-w8-adt-match-sym () (match (vec 'not-an-int) ((W8None) 1) (_ 0)) 0)\n"
+    "(law true-w8-param-hit () (w8-param-fall (W8None) 9) 1)\n"
+    "(law true-w8-param-fall () (w8-param-fall (W8Some 3) 9) 9)\n"
+    "(law true-w8-guard-param-hit () (w8-guard-param-fall (W8Some 3) 9) 3)\n"
+    "(law true-w8-guard-param-fall () (w8-guard-param-fall (W8Some 0) 9) 9)\n"
+    "(law true-w8-guard-param-miss () (w8-guard-param-fall (W8None) 9) 9)\n"))
+
+;; Extraction-time negative cases for Wave-8 fixes (non-struct `(struct T)` and `data` variant collisions).
+(def xal-st-w8-extract-negs ()
+  (list
+    "(def f ((x (struct i64))) -> i64 1)"
+    "(def g (x) -> (struct i64) x)"
+    "(def h (x) ((lambda ((y (struct i64))) 1) x))"
+    "(def h (x) (let (((y (struct str)) x)) 1))"
+    "(def h ((x (? (struct i64)))) -> i64 1)"
+    "(def h ((x (struct UndeclaredStruct))) -> i64 1)"
+    "(type MyI i64) (def h ((x (struct MyI))) -> i64 1)"
+    "(data D (foo (x i64))) (def foo (x) (+ x 1))"
+    "(def foo (x) (+ x 1)) (data D (foo (x i64)))"
+    "(data D (foo-bar (x i64))) (def foo_bar (x) (+ x 1))"
+    "(struct Pt (x i64)) (data D (make-pt (x i64)))"
+    "(data D (pt-x (x i64))) (struct Pt (x i64))"
+    "(data W8Opt (W8None) (W8Some (v i64))) (def e1 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((NotACtor q) 3)))"
+    "(data W8Opt (W8None) (W8Some (v i64))) (def e3 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((W8Some a b c) 3)))"))
+
+;; Wave-8 bogus laws that live Lean 4.36.0 must refute (rawStruct quote, `#(...)` pat, `case` mnorm, ADT tag forgery,
+;; and opaque-pattern arms that must never collapse away the arm body, guard or fallthrough free variables).
+(def xal-st-w8-kernel-negs ()
+  (list
+    "(struct RPt (x i64) (y i64)) (def f (p) (match p ('#(__struct_rpt 1 2) 'hit) (_ 'miss))) (law bogus-w8-1a () (f (make-rpt 1 2)) 'miss)"
+    "(struct RPt (x i64) (y i64)) (def g (p) (match (list p) ('(#(__struct_rpt 1 2)) 'hit) (_ 'miss))) (law bogus-w8-1b () (g (make-rpt 1 2)) 'miss)"
+    "(def h (x) (match x (#(1 2) 'hit) (_ 'miss))) (law bogus-w8-3a () (h (vec 1 2)) 'miss)"
+    "(def f (x) (case x ((match y (else 1)) 'hit) (else 'miss))) (law bogus-w8-4a () (f '(else 1)) 'miss)"
+    "(def f (x) (case x ((match y (else 1)) 'hit) (else 'miss))) (law bogus-w8-4b () (f '(_ 1)) 'hit)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5a () (equal (MyNone) (vec 5301224)) nil)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5b () (equal (MyNone) (vec 5301224)) t)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5c () (equal (vec 5301224) (MyNone)) nil)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5d () (equal (list (MyNone)) (list (vec 5301224))) nil)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5e () (equal (MySome 1) (vec 5301224 1)) nil)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5f () (match (vec 5301224) ((MyNone) 1) (_ 0)) 0)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5g () (match (vec 5301224) ((MyNone) 1) (_ 0)) 1)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5h () (match (vec 5301224) (MyNone 1) (_ 0)) 0)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5i () (match (vec 5301224 7) ((MySome v) v) (_ 0)) 0)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5j () (match (MyNone) ('#(5301224) 'hit) (_ 'miss)) 'miss)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5k () (match (MyNone) (#(5301224) 'hit) (_ 'miss)) 'miss)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5l () (case (MyNone) ((#(5301224)) 'hit) (else 'miss)) 'miss)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (match x ((MyNone) 1) (_ 0))) (def g (x) (match x ((MyNone) 1) (_ 7))) (law bogus-w8-5m () (f (vec 5301224)) (g (vec 5301224)))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (match x ((MySome v) v) (_ 0))) (def g (x) (match x ((MySome v) v) (_ 7))) (law bogus-w8-5n () (f (vec 5301224 3)) (g (vec 5301224 3)))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (case x ((#(5301224)) 'hit) (else 'a))) (def g (x) (case x ((#(5301224)) 'hit) (else 'b))) (law bogus-w8-5o () (f (MyNone)) (g (MyNone)))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (match x ('#(5301224) 'hit) (_ 'a))) (def g (x) (match x ('#(5301224) 'hit) (_ 'b))) (law bogus-w8-5p () (f (MyNone)) (g (MyNone)))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (law bogus-w8-6a () (f (vec 0) 10) (f (vec 0) 20))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (law bogus-w8-6b (y1 y2) (f (vec 0) y1) (f (vec 0) y2))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MySome v) :when (> v 0) v) (_ y))) (law bogus-w8-6c (y1 y2) (f (vec 0 5) y1) (f (vec 0 5) y2))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ('#(5301224) 'hit) (_ y))) (law bogus-w8-6d (y1 y2) (f (MyNone) y1) (f (MyNone) y2))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((or (MyNone) (MySome 1)) :when (> y 0) 1) (_ y))) (law bogus-w8-6e (y1 y2) (f (vec 0) y1) (f (vec 0) y2))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (def g (x y) (match x ((MyNone) 7) (_ y))) (law bogus-w8-6f (y) (f (vec 0) y) (g (vec 0) y))"))
+
+;; Writes one Lean file per Wave-8 kernel-refutation negative into `tmp-dir` for parallel verification.
+(def xal-st-w8-prep-negs (srcs tmp-dir idx use-pre jobs keys) !fs
+  (if (null srcs)
+    (cons (reverse jobs) (reverse keys))
+    (let ((pr (xal-parse-lisp (car srcs))))
+      (if (null (car pr))
+        (xal-st-w8-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
+        (bind (ok code _dc _lc) (xal-translate-program-opts (cdr pr) (cat "W8Neg" (str idx)) use-pre)
+          (if (null ok)
+            (xal-st-w8-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
+            (let* ((key (cat "w8_neg_" (str idx)))
+                   (path (cat tmp-dir "/" key ".lean")))
+              (progn
+                (write-file path code)
+                (xal-st-w8-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre
+                  (cons (list key path) jobs) (cons (cons key path) keys))))))))))
+
+;; Prepares the Wave-8 Lean 4 soundness and codegen suite (positive file, extraction rejections, and kernel negatives).
+(def xal-st-prep-w8 (lean-bin tmp-dir use-pre) !fs
+  (if (null lean-bin)
+    (vec 'skip)
+    (let* ((ex-rej (xal-st-all-rejected-p (xal-st-w8-extract-negs)))
+           (pres (xal-parse-lisp (xal-st-w8-pos-src))))
+      (if (null (car pres))
+        (vec 'done nil (cdr pres))
+        (bind (ok lean-code dcnt _lcnt) (xal-translate-program-opts (cdr pres) "W8AuditTest" use-pre)
+          (if (null ok)
+            (vec 'done nil (cat "W8 positive suite failed to extract: " lean-code))
+            (let* ((ppath (cat tmp-dir "/w8_audit.lean"))
+                   (has-specs (and (xal-str-contains-p lean-code "theorem w8_exhaustive_wild_spec")
+                                   (xal-str-contains-p lean-code "theorem w8_col_wild_spec")
+                                   (xal-str-contains-p lean-code "theorem w8_dup_ctor_spec")
+                                   (xal-str-contains-p lean-code "theorem w8_guarded_fall_spec")
+                                   (xal-str-contains-p lean-code "theorem law_true_w8_raw_quote")
+                                   (xal-str-contains-p lean-code "theorem law_true_w8_veclit")
+                                   (xal-str-contains-p lean-code "theorem law_true_w8_case_hit")
+                                   (xal-str-contains-p lean-code "theorem law_true_w8_param_fall")
+                                   (xal-str-contains-p lean-code "theorem law_true_w8_guard_param_fall")))
+                   (no-sorry-src (not (xal-str-contains-p lean-code "sorry")))
+                   (nr (progn
+                         (write-file ppath lean-code)
+                         (xal-st-w8-prep-negs (xal-st-w8-kernel-negs) tmp-dir 0 use-pre nil nil))))
+              (vec 'run (cons (list "w8_audit" ppath) (car nr))
+                   (vec ppath dcnt no-sorry-src has-specs ex-rej (cdr nr))))))))))
+
+;; Checks live Lean 4.36.0 kernel results for the Wave-8 suite (0 sorry, 0 warnings, all negatives rejected/refuted).
+(def xal-st-finish-w8 (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
+  (let ((tag (at prep 0)))
+    (cond
+      ((eq tag 'skip) (xal-st-skip "w8-soundness-and-codegen-lean4"))
+      ((eq tag 'done) (xal-st-report "w8-soundness-and-codegen-lean4" (at prep 1) (at prep 2)))
+      (t
+       (let* ((st (at prep 2))
+              (ppath (at st 0))
+              (dcnt (at st 1))
+              (no-sorry-src (at st 2))
+              (has-specs (at st 3))
+              (ex-rej (at st 4))
+              (nkeys (at st 5))
+              (rx (xal-st-get-lean-res lean-bin tmp-dir res-map "w8_audit" ppath use-pre))
+              (rc (nth 0 rx))
+              (out (nth 1 rx))
+              (err (nth 2 rx))
+              (no-sorry-ax (xal-st-no-sorry-ax-p out err))
+              (no-warn (xal-st-no-warn-p out err))
+              (kern-ok (xal-st-ta-negs-refuted-p lean-bin tmp-dir res-map nkeys use-pre))
+              (pass (and (fx= rc 0) no-sorry-src no-sorry-ax no-warn has-specs ex-rej kern-ok)))
+         (xal-st-report "w8-soundness-and-codegen-lean4" pass
+           (if pass
+             (cat "exit=0 sorry=0 warnings=0 defuns=" (str dcnt)
+                  " extract_rejected=" (str (xal-proper-list-len (xal-st-w8-extract-negs)))
+                  " kernel_refuted=" (str (xal-proper-list-len nkeys)))
+             (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil")
+                  " has_specs=" (if has-specs "t" "nil") " extract_rejected=" (if ex-rej "t" "nil")
+                  " kernel_refuted=" (if kern-ok "t" "nil")
+                  " err=" err " out=" out))))))))
+
 ;; Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 (def xal-run-self-test-serial (lean-bin tmp-dir) (!io !fs !exec)
   (let* ((pre-ok (if (null lean-bin) t (xal-st-build-prelude lean-bin tmp-dir 4)))
@@ -16112,8 +16472,9 @@
              (k15 (xal-st-finish-wave2 lean-bin tmp-dir (xal-st-prep-wave2 lean-bin tmp-dir use-pre) nil use-pre))
              (k16 (xal-st-finish-types-audit lean-bin tmp-dir (xal-st-prep-types-audit lean-bin tmp-dir use-pre) nil use-pre))
              (k17 (xal-st-finish-t7-types lean-bin tmp-dir (xal-st-prep-t7-types lean-bin tmp-dir use-pre) nil use-pre))
-             (k18 (xal-st-finish-r6 lean-bin tmp-dir (xal-st-prep-r6 lean-bin tmp-dir use-pre) nil use-pre)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18)))))
+             (k18 (xal-st-finish-r6 lean-bin tmp-dir (xal-st-prep-r6 lean-bin tmp-dir use-pre) nil use-pre))
+             (k19 (xal-st-finish-w8 lean-bin tmp-dir (xal-st-prep-w8 lean-bin tmp-dir use-pre) nil use-pre)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19)))))
 
 ;; Precompiles AlienPrelude.olean once, prepares all Lean self-test files, verifies them concurrently via bounded-thread workers, and reports in order.
 (def xal-run-self-test-parallel (lean-bin tmp-dir njobs) (!io !fs !exec !actors !try)
@@ -16136,8 +16497,9 @@
              (p16 (xal-st-prep-types-audit lean-bin tmp-dir t))
              (p17 (xal-st-prep-t7-types lean-bin tmp-dir t))
              (p18 (xal-st-prep-r6 lean-bin tmp-dir t))
+             (p19 (xal-st-prep-w8 lean-bin tmp-dir t))
              ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (all-jobs (xal-st-collect-jobs (list p8 p15 p9 p12 p3 p4 p7 p16 p17 p6 p2 p5 p13 p18) nil))
+             (all-jobs (xal-st-collect-jobs (list p8 p15 p9 p12 p3 p4 p7 p16 p17 p19 p6 p2 p5 p13 p18) nil))
              (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs wthreads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
              (k3 (xal-st-finish-typed lean-bin tmp-dir p3 res-map t))
@@ -16155,8 +16517,9 @@
              (k15 (xal-st-finish-wave2 lean-bin tmp-dir p15 res-map t))
              (k16 (xal-st-finish-types-audit lean-bin tmp-dir p16 res-map t))
              (k17 (xal-st-finish-t7-types lean-bin tmp-dir p17 res-map t))
-             (k18 (xal-st-finish-r6 lean-bin tmp-dir p18 res-map t)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18)))))
+             (k18 (xal-st-finish-r6 lean-bin tmp-dir p18 res-map t))
+             (k19 (xal-st-finish-w8 lean-bin tmp-dir p19 res-map t)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19)))))
 
 ;; Resolves Lean, selects serial or parallel self-test execution, and prints the summary banner with elapsed time.
 (def xal-run-self-test-in ((opts (map str any)) (tmp-dir str)) -> i64 (!io !fs !exec !actors !try)
@@ -16168,8 +16531,8 @@
                    (xal-run-self-test-parallel lean-bin tmp-dir njobs)))
          (ms (xal-format-ms (- (sys-time-ns) t0))))
     (progn
-      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 14 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
-                  (if (null lean-bin) " (14 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
+      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 15 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
+                  (if (null lean-bin) " (15 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
       (if all-ok 0 1))))
 
 ;; Creates a private `0700` temp directory via `mktemp -d`, runs the self-test under `xa-try`, and cleans up unconditionally.

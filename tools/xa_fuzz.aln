@@ -1128,12 +1128,14 @@
                    (has-fhelp (xaf-contains lsrc "def f_help"))
                    (case-lem
                      (if has-case
-                       (cat "\nprivate theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n"
+                       (cat "\n-- Mirrors the hardened `aCaseHit` fold: a NaN or data-tag/int comparison against the key is\n"
+                            "-- kernel-opaque, and only a decided comparison collapses to a boolean hit.\n"
+                            "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n"
                             "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n"
-                            "      match sc with\n"
-                            "      | .int k => FuzzCheck.aBool (decide (k = y))\n"
-                            "      | _ => FuzzCheck.AVal.nil := by\n"
-                            "  cases sc <;> simp [FuzzCheck.aCaseHit, FuzzCheck.aValEq, FuzzCheck.aBool]\n")
+                            "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n"
+                            "         FuzzCheck.aUnmodelled \"case-opaque\" (FuzzCheck.AVal.pair sc (FuzzCheck.AVal.int y))\n"
+                            "       else FuzzCheck.aBool (FuzzCheck.aValEq sc (FuzzCheck.AVal.int y))) := by\n"
+                            "  simp [FuzzCheck.aCaseHit, FuzzCheck.aBool]\n")
                        ""))
                    (simp-args
                      (if has-fhelp
@@ -1151,6 +1153,7 @@
                    (rhs (if has-typed lint (cat ".int " lint)))
                    (thm (cat case-lem
                              "\n-- Differential fuzz oracle\n"
+                             "set_option linter.unusedSimpArgs false in\n"
                              "theorem oracle_match : " lhs " = " rhs " := " tactic "\n"
                              "#print axioms oracle_match\n"))
                    (full-lean (cat lsrc thm)))
