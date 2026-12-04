@@ -1562,11 +1562,11 @@
             (xat-std-def-names (cdr forms) acc)))
         (xat-std-def-names (cdr forms) acc)))))
 
-;; Return the first element of one name list absent from another for set-parity checks.
-(def xat-first-missing (xs ys)
+;; Find the first name absent from the indexed side of the embedded-stdlib parity check.
+(def- xat-first-missing ((xs (list str)) (ys (map str bool))) -> (? str)
   (cond
     ((null xs) nil)
-    ((null (member (car xs) ys)) (car xs))
+    ((not (has ys (car xs))) (car xs))
     (t (xat-first-missing (cdr xs) ys))))
 
 ;; Verify `src/xa_stdlib.aln` and the decoded chunks in `src/xa_stdlib_embed.aln` define the exact same `xa-std-*` set.
@@ -1582,8 +1582,8 @@
                     (bytes-find-byte raw 0 96) (bytes-find-byte raw 0 36) nil))
              (en (xat-std-def-names (xa-std-parse-lisp dec) nil))
              (sn (xat-std-def-names src-forms nil))
-             (m1 (xat-first-missing en sn))
-             (m2 (xat-first-missing sn en)))
+             (m1 (xat-first-missing en (xat-map-put-list (map) sn)))
+             (m2 (if (null m1) (xat-first-missing sn (xat-map-put-list (map) en)) nil)))
         (cond
           (m1
            (cat "Phase 0 embedded-stdlib parity: " m1 " is in xa_stdlib_embed.aln but missing from xa_stdlib.aln"))
@@ -1853,10 +1853,12 @@
                       (entries (sys-readdir tools-dir)))
                  (bind (sib-map fcnt)
                    (xat-scan-siblings-loop tools-dir entries (map) 0)
-                   (let ((dups (xat-find-collisions-loop names sib-map nil))
-                         (w12-sc (xat-phase0-wave12-selfcheck))
-                         (t7-sc (xat-phase0-t7-selfcheck))
-                         (ms (xat-ms-since t0)))
+                   (let* ((dups (xat-find-collisions-loop names sib-map nil))
+                          (w12-sc (xat-phase0-wave12-selfcheck))
+                          (t7-sc (xat-phase0-t7-selfcheck))
+                          (obj-err (if (or dups w12-sc t7-sc) nil (xat-objdump-selfcheck)))
+                          (embed-err (if (or dups w12-sc t7-sc obj-err) nil (xat-check-std-embed-parity dir)))
+                          (ms (xat-ms-since t0)))
                      (cond
                        ((not (null dups))
                         (cat "Phase 0 tools/src name collision: " (car dups)))
@@ -1864,10 +1866,9 @@
                         (cat "Phase 0 Wave 1+2 auditor self-check: " w12-sc))
                        ((not (null t7-sc))
                         (cat "Phase 0 Wave T7 auditor self-check: " t7-sc))
-                       ((not (null (xat-objdump-selfcheck)))
-                        (cat "Phase 0 objdump sanity self-check: " (xat-objdump-selfcheck)))
-                       ((not (null (xat-check-std-embed-parity dir)))
-                        (xat-check-std-embed-parity dir))
+                       (obj-err
+                        (cat "Phase 0 objdump sanity self-check: " obj-err))
+                       (embed-err embed-err)
                        ((fx< fcnt 8)
                         (cat "Phase 0 tools scan found only " (str fcnt)
                              " tools/*.aln files (expected >= 8) in " tools-dir))

@@ -3715,14 +3715,21 @@
     (reverse acc)
     (xao-canon-args-loop (cdr args) uf (cons (xao-find (car args) uf) acc))))
 
-;; Canonicalize an e-node's child IDs for hash-cons lookup.
+;; Canonicalize common unary and binary nodes in one root pass; retain the original key if nothing changes.
 (def xao-canon-enode (enode (uf xao-int-map))
-  (if (eq (car enode) 'leaf)
+  (if (or (eq (car enode) 'leaf) (fx= (len uf) 0))
     enode
     (let ((args (car (cddr enode))))
-      (if (or (fx= (len uf) 0) (xao-canon-args-same-p args uf))
-        enode
-        (list 'app (cadr enode) (xao-canon-args-loop args uf nil))))))
+      (cond
+        ((null args) enode)
+        ((null (cdr args))
+         (let* ((a (car args)) (r (xao-find a uf)))
+           (if (fx= a r) enode (list 'app (cadr enode) (list r)))))
+        ((null (cddr args))
+         (let* ((a (car args)) (b (cadr args)) (ra (xao-find a uf)) (rb (xao-find b uf)))
+           (if (and (fx= a ra) (fx= b rb)) enode (list 'app (cadr enode) (list ra rb)))))
+        ((xao-canon-args-same-p args uf) enode)
+        (t (list 'app (cadr enode) (xao-canon-args-loop args uf nil)))))))
 
 ;; Reconstruct argument expressions, total AST size, and combined purity from child node IDs.
 (def xao-build-expr-args ((cids xao-int-list) (rawtbl xao-raw-table) (acc-exprs (list any)) (acc-sz i64) all-pure) -> (values (list any) i64 any)
@@ -4042,10 +4049,12 @@
       ((eq tag 'pvar) (xao-ematch-pvar (cdr pat) cid env))
       ((eq tag 'plit) (xao-ematch-plit (cdr pat) cid env eg))
       ((eq tag 'papp)
-       (let* ((op (nth 1 pat))
-              (pargs (nth 2 pat))
+       (let* ((op (cadr pat))
+              (pargs (car (cddr pat)))
               (nids (get-or (xao-eg-classes eg) cid nil)))
-         (xao-ematch-app-nids op pargs (xao-proper-list-len pargs) nids env eg nil)))
+         (if (null nids)
+           nil
+           (xao-ematch-app-nids op pargs (xao-proper-list-len pargs) nids env eg nil))))
       (t nil))))
 
 ;; Look up existing canonical e-class IDs for every argument of a candidate RHS pattern.
@@ -4622,10 +4631,12 @@
   (cond
     ((not (null cur-args))
      (let* ((rc (xao-find (car cur-args) uf))
-            (cost (at costs (fx* rc 2))))
-       (if (fx< cost 0)
+            (cost (at costs (fx* rc 2)))
+            (sum (fx+ cur-acc cost)))
+       ;; Every addend is nonnegative; a negative sum means the fixnum range was exceeded.
+       (if (or (fx< cost 0) (fx< sum 0))
          (xao-cost-relax-all all-ckeys ckeys nids cid 0 nil -1 cls costs uf rawtbl red chg lim)
-         (xao-cost-relax-all all-ckeys ckeys nids cid cur-nid (cdr cur-args) (fx+ cur-acc cost)
+         (xao-cost-relax-all all-ckeys ckeys nids cid cur-nid (cdr cur-args) sum
                              cls costs uf rawtbl red chg lim))))
     ((fx>= cur-acc 0)
      (let* ((slot (fx* cid 2))
@@ -4658,10 +4669,11 @@
   (cond
     ((not (null cur-args))
      (let* ((rc (xao-find (car cur-args) uf))
-            (entry (get costs rc)))
-       (if (null entry)
+            (entry (get costs rc))
+            (sum (if (null entry) -1 (fx+ cur-acc (car entry)))))
+       (if (fx< sum 0)
          (xao-cost-relax-sparse all-ckeys ckeys nids cid 0 nil -1 cls costs uf rawtbl red chg lim)
-         (xao-cost-relax-sparse all-ckeys ckeys nids cid cur-nid (cdr cur-args) (fx+ cur-acc (car entry))
+         (xao-cost-relax-sparse all-ckeys ckeys nids cid cur-nid (cdr cur-args) sum
                                 cls costs uf rawtbl red chg lim))))
     ((fx>= cur-acc 0)
      (let ((cur (get costs cid)))
@@ -4815,20 +4827,21 @@
       (xao-lift-arg-steps op rev-prefix suffix (cdr steps)
                           (cons (list nfrom nto srule sdir) acc)))))
 
-;; Recursively explain and lift argument-by-argument differences across a congruence proof edge.
-(def xao-expand-cong-args (op a-rem b-rem rev-prefix adj rawtbl depth acc)
+;; Lift only changed arguments, carrying a reversed output list so each lifted step is appended once.
+(def xao-expand-cong-args (op a-rem b-rem rev-prefix adj rawtbl depth rev-steps)
   (if (or (null a-rem) (null b-rem))
-    acc
+    (reverse rev-steps)
     (let* ((ai (car a-rem))
            (bi (car b-rem))
            (tail-a (cdr a-rem))
            (tail-b (cdr b-rem))
            (sub (xao-explain-nodes ai bi adj rawtbl (fx- depth 1)))
-           (suffix (xao-exprs-of-nids tail-a rawtbl nil))
-           (lifted (if (null sub) nil (xao-lift-arg-steps op rev-prefix suffix sub nil)))
-           (nacc (if (null lifted) acc (xao-append-fast acc lifted)))
+           (next (if (null sub)
+                   rev-steps
+                   (xao-rev-append (xao-lift-arg-steps op rev-prefix (xao-exprs-of-nids tail-a rawtbl nil) sub nil)
+                                   rev-steps)))
            (bexpr (xao-nd-expr (get rawtbl bi))))
-      (xao-expand-cong-args op tail-a tail-b (cons bexpr rev-prefix) adj rawtbl depth nacc))))
+      (xao-expand-cong-args op tail-a tail-b (cons bexpr rev-prefix) adj rawtbl depth next))))
 
 ;; Expand one proof-forest edge into concrete rewrite steps (direct rule/fold or congruence expansion).
 (def xao-expand-one-edge (fwd-p edge adj rawtbl depth)
@@ -4851,14 +4864,13 @@
           (xao-expand-cong-args (nth 1 e1) (nth 2 e1) (nth 2 e2) nil adj rawtbl depth nil)
           nil)))))
 
-;; Flatten a BFS path of proof edges into a linear sequence of concrete rewrite steps.
-(def xao-expand-path (path adj rawtbl depth acc)
+;; Flatten proof edges in order without re-copying the accumulated prefix on each edge.
+(def xao-expand-path (path adj rawtbl depth rev-steps)
   (if (null path)
-    acc
+    (reverse rev-steps)
     (let* ((rec (car path))
-           (sub (xao-expand-one-edge (car rec) (cdr rec) adj rawtbl depth))
-           (nacc (if (null sub) acc (xao-append-fast acc sub))))
-      (xao-expand-path (cdr path) adj rawtbl depth nacc))))
+           (sub (xao-expand-one-edge (car rec) (cdr rec) adj rawtbl depth)))
+      (xao-expand-path (cdr path) adj rawtbl depth (xao-rev-append sub rev-steps)))))
 
 ;; Generate an equational rewrite step sequence between two e-node IDs up to a recursion depth cap.
 (def xao-explain-nodes (u v adj rawtbl depth)
@@ -5015,6 +5027,30 @@
     (cons (car args) (cdr oargs))
     oargs))
 
+;; Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
+;; The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
+(def- xao-cost10-member ((nids xao-int-list) (raw xao-raw-table) (red xao-int-set) (best i64)) -> i64
+  (if (null nids)
+    best
+    (let ((nid (car nids)))
+      (if (or (and (fx>= best 0) (fx>= nid best)) (has red nid))
+        (xao-cost10-member (cdr nids) raw red best)
+        (let ((enode (xao-nd-enode (get raw nid))))
+          (xao-cost10-member (cdr nids) raw red
+            (if (or (eq (car enode) 'leaf)
+                    (and (null (car (cddr enode)))
+                         (or (eq (cadr enode) 'fxshl) (eq (cadr enode) 'fxshr))))
+              nid
+              best)))))))
+
+;; Resolve the known lower bound without a whole-graph table; otherwise use normal cycle-safe extraction.
+(def- xao-extract-root ((root-nid i64) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values i64 vec)
+  (let* ((cid (xao-find root-nid (xao-eg-uf eg)))
+         (best (xao-cost10-member (get (xao-eg-classes eg) cid) (xao-eg-raw eg) (xao-eg-reduced eg) -1)))
+    (if (fx>= best 0)
+      (values best eg)
+      (xao-extract-best cid (xao-compute-costs eg) eg (map) impure-fns shadow))))
+
 ;; Run proof-carrying e-graph saturation on a single expression (with opaque subforms already optimized)
 ;; Returns (values opt-expr steps verified-p changed-p)
 (def xao-egraph-optimize-single (expr laws max-iters node-cap impure-fns shadow int-vars)
@@ -5042,21 +5078,18 @@
                       ;; Every union records a proof edge. Singleton classes have no alternative to extract.
                       (if (null (xao-eg-pedges eg2))
                         nil
-                        (let* ((costs (xao-compute-costs eg2))
-                               (root-cid (xao-find root-nid (xao-eg-uf eg2))))
-                          (bind (best-nid eg3)
-                            (xao-extract-best root-cid costs eg2 (map) impure-fns shadow)
-                            (let ((nd (get (xao-eg-raw eg3) best-nid)))
-                              (if (null nd)
-                                nil
-                                (let ((cand (xao-nd-expr nd)))
-                                  (if (or (equal cand expr) (xao-lambda-moved-p expr cand) (xao-vec-tag-created-p expr cand))
-                                    nil
-                                    (let* ((steps (xao-explain root-nid best-nid eg3))
-                                           (ok (if (null steps)
-                                                 (equal expr cand)
-                                                 (xao-verify-chain-loop-k expr cand steps (at law-idx 4) impure-fns shadow int-vars k))))
-                                      (if ok (vec cand steps) 0))))))))))))))
+                        (bind (best-nid eg3) (xao-extract-root root-nid eg2 impure-fns shadow)
+                          (let ((nd (get (xao-eg-raw eg3) best-nid)))
+                            (if (null nd)
+                              nil
+                              (let ((cand (xao-nd-expr nd)))
+                                (if (or (equal cand expr) (xao-lambda-moved-p expr cand) (xao-vec-tag-created-p expr cand))
+                                  nil
+                                  (let* ((steps (xao-explain root-nid best-nid eg3))
+                                         (ok (if (null steps)
+                                               (equal expr cand)
+                                               (xao-verify-chain-loop-k expr cand steps (at law-idx 4) impure-fns shadow int-vars k))))
+                                    (if ok (vec cand steps) 0)))))))))))))
           (cond
             ((null ares) (values expr nil t nil))
             ((vecp ares) (values (at ares 0) (at ares 1) t t))
@@ -7530,6 +7563,17 @@
            "(def f ((x int)) (list (quasiquote (a (unquote (fx+ x 0)) (fx+ 1 2))) (fx+ x 0)))"
            '((def f ((x int)) (list (quasiquote (a (unquote (fx+ x 0)) (fx+ 1 2))) x))) laws))))
 
+;; Reject overflowing aggregate costs in both extraction tables, even if a later addition would wrap back positive.
+(def- xao-st-extraction-cost-overflow () -> bool
+  (let* ((max-cost 1152921504606846975)
+         (args '(0 0))
+         ((slots !i64-vec) (i64-vec-make 4 -1))
+         ((slots !i64-vec) (put slots 0 max-cost))
+         ((sparse xao-uniq-sparse-costs) (put (map) 0 (cons max-cost 0)))
+         (d (xao-cost-relax-all nil nil nil 1 1 args 10 (map) slots (map) (map) (map) nil 1))
+         (s (xao-cost-relax-sparse nil nil nil 1 1 args 10 (map) sparse (map) (map) (map) nil 1)))
+    (and (fx= (xao-cost-best-nid d 1) -1) (not (has s 1)))))
+
 ;; Self-test verifying Lean 4 certificate emission, strict evalLet, hygiene, zero sorry/axiom, and uncertifiable cond revert.
 (def xao-st-test-emit-lean-proof (laws) !io
   (let* ((src
@@ -7575,7 +7619,8 @@
                                        (fx= (at sv-c 2) 0)
                                        (fx= rcnt-nc 1)))
                    (pass (and (fx= rcnt 5) (fx= vcnt 5)
-                              has-imp has-ns has-man has-calc has-dead has-app has-slet has-hy has-ax no-sorry cond-reverted)))
+                              has-imp has-ns has-man has-calc has-dead has-app has-slet has-hy has-ax no-sorry cond-reverted
+                              (xao-st-extraction-cost-overflow))))
               (xao-st-report "emit-lean-proof-cert" pass
                 (if pass
                   (cat "emitted AlienOptCert (5/5 defuns + strict evalLet + param hygiene + cond revert + manifest, 0 sorry, "

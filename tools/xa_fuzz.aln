@@ -1055,9 +1055,10 @@
     (cat "(" s ")")
     s))
 
-;; Scan forward from an offset to the next LF byte or end of string.
+;; Scan to the next LF byte without calling a predicate for each byte; preserve the end-of-input sentinel.
 (def xaf-find-nl ((s str) (i i64) (n i64)) -> i64
-  (xaf-scan-left-while s i n (lambda ((c i64)) -> bool (not (fx= c 10)))))
+  (let ((hit (bytes-find-byte s i 10)))
+    (if (or (fx< hit 0) (fx>= hit n)) n hit)))
 
 ;; Whitelist standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound) for oracle proofs.
 (def xaf-allowed-axiom-p ((ax str)) -> bool
@@ -1185,6 +1186,43 @@
                            (cat case-id " lean oracle axiom/warning check failed: " (cdr ax-chk))
                            nil))))))))))))))
 
+;; Scan a numeric field in a live IR verification summary without copying a substring.
+(def- xaf-ir-summary-digits ((out str) (pos i64) (end i64)) -> i64
+  (if (fx< pos end)
+    (let ((c (byte out pos)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (xaf-ir-summary-digits out (fx+ pos 1) end)
+        pos))
+    pos))
+
+;; Require one structured PASS line, not a mention inside other output or a mixed PASS/FAIL log.
+(def- xaf-ir-pass-summary-p ((out str) (pos i64) (n i64) (seen bool)) -> bool
+  (if (fx>= pos n)
+    seen
+    (let ((end (xaf-find-nl out pos n)))
+      (cond
+        ((string-eq-at out pos "IR-VERIFY FAIL") nil)
+        ((string-eq-at out pos "IR-VERIFY PASS (")
+         (let* ((start (fx+ pos 16))
+                (after (xaf-ir-summary-digits out start end)))
+           (and (not seen) (fx> after start) (fx< (fx+ after 6) end)
+                (string-eq-at out after " ms): ")
+                (xaf-ir-pass-summary-p out (fx+ end 1) n t))))
+        (t (xaf-ir-pass-summary-p out (fx+ end 1) n seen))))))
+
+;; Check statement boundaries, duplicate summaries, and malformed durations in the IR result parser.
+(def- xaf-ir-summary-self-test () -> bool
+  (let* ((pass "IR-VERIFY PASS (10 ms): verified")
+         (mixed (cat pass "\nIR-VERIFY FAIL (12 ms): failed\n"))
+         (duplicate (cat pass "\n" pass "\n"))
+         (mention (cat "warning: expected " pass))
+         (malformed "IR-VERIFY PASS ( ms): verified"))
+    (and (xaf-ir-pass-summary-p pass 0 (len pass) nil)
+         (not (xaf-ir-pass-summary-p mixed 0 (len mixed) nil))
+         (not (xaf-ir-pass-summary-p duplicate 0 (len duplicate) nil))
+         (not (xaf-ir-pass-summary-p mention 0 (len mention) nil))
+         (not (xaf-ir-pass-summary-p malformed 0 (len malformed) nil)))))
+
 ;; Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker.
 (def xaf-verify-ir-case ((cfg xafz-cfg) (case-id str) (lp str)) -> (? str) !exec
   (if (not (get cfg "ir-verify"))
@@ -1204,8 +1242,8 @@
          (cat case-id " alien-ir-verify FAILED rc=" (str rc)
               " out=" (xaf-trunc out 320)
               " err=" (xaf-trunc err 320)))
-        ((not (xaf-contains out "IR-VERIFY PASS"))
-         (cat case-id " alien-ir-verify missing IR-VERIFY PASS marker"
+        ((not (xaf-ir-pass-summary-p out 0 (len out) nil))
+         (cat case-id " alien-ir-verify missing or invalid IR-VERIFY PASS summary"
               " out=" (xaf-trunc out 320)
               " err=" (xaf-trunc err 320)))
         (t nil)))))
@@ -2060,6 +2098,17 @@
               (values e-jb lean-c1 ir-c1 air-c1 0 0)
               (values nil lean-c1 ir-c1 air-c1 t2-n je-n))))))))
 
+;; Dispatch cases that also run AIR evaluation (and possibly Lean) ahead of cheaper cases.
+;; Case indices stay in seed order for result accounting; each group keeps its original order.
+(def- xaf-prioritize-cases ((jobs xafz-job-list) (heavy xafz-job-list) (light xafz-job-list)) -> xafz-job-list
+  (if (null jobs)
+    (append (reverse heavy) (reverse light))
+    (let* ((job (car jobs))
+           (mode (nth 3 job)))
+      (if (or (fx= mode 0) (fx= mode 1))
+        (xaf-prioritize-cases (cdr jobs) (cons job heavy) light)
+        (xaf-prioritize-cases (cdr jobs) heavy (cons job light))))))
+
 ;; Run curated, random, and JIT-batch fuzz suites across a bounded !actors worker pool with deterministic failure reporting.
 (def xaf-run-parallel ((cfg xafz-cfg) (td str) (self-test bool) (count i64) (jit-n i64) (jobs i64)) -> (values (? str) i64 i64 i64 i64 i64) (!actors !fs !exec !try)
   (let ((want-lean (get-or cfg "lean-oracle" nil))
@@ -2071,11 +2120,11 @@
         (values nil 0 0 0 0))
       (bind ((rnd-jobs xafz-job-list) (idx2 i64) (seed-after i64) (lean-c1 i64) (ir-c1 i64) (air-c1 i64))
         (xaf-build-fuzz-jobs 0 count idx1 seed0 want-lean want-ir lean-c0 ir-c0 air-c0 nil)
-        (let* ((case-jobs (append cur-jobs rnd-jobs))
+        (let* ((case-jobs (xaf-prioritize-cases (append cur-jobs rnd-jobs) nil nil))
                (all-jobs (if (fx> jit-n 0)
                            (cons (list 'jit idx2 jit-n seed-after) case-jobs)
                            case-jobs))
-               (tot-jobs (xaf-list-len all-jobs)))
+               (tot-jobs (if (fx> jit-n 0) (fx+ idx2 1) idx2)))
           (if (fx<= tot-jobs 0)
             (values nil lean-c1 ir-c1 air-c1 0 0)
             (let* ((nw (xaf-min2 jobs tot-jobs))
@@ -2353,6 +2402,8 @@
                (progn (print (cat "alien-fuzz: AIR evaluator not executable: " air-eval-bin)) 1))
               ((and (eq ir-mode 'on) (not ir-avail))
                (progn (print (cat "alien-fuzz: --ir-verify enabled but verifier not executable: " ir-ver)) 1))
+              ((and self-test (not (xaf-ir-summary-self-test)))
+               (progn (print "alien-fuzz: IR summary parser self-test failed") 1))
               (t
                (let* ((lean-skip (and self-test (not exp-lean-oracle)
                                       (or (null lean-bin) (not lean-tool-ok))))

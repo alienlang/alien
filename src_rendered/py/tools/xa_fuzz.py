@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 122 fns, 0 structs | 32 effectful]
+# [Alien pure view (python) | 126 fns, 0 structs | 32 effectful]
 # effects: sys-exec=8, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1125,9 +1125,13 @@ def xaf_format_lean_int(s: str) -> str:
     else:
         return s
 
-# Scan forward from an offset to the next LF byte or end of string.
+# Scan to the next LF byte without calling a predicate for each byte; preserve the end-of-input sentinel.
 def xaf_find_nl(s: str, i: int, n: int) -> int:
-    return xaf_scan_left_while(s, i, n, (lambda c: al_bool((not al_num_eq(c, 10)))))
+    hit = bytes_find_byte(s, i, 10)
+    if ((hit < 0) or (hit >= n)):
+        return n
+    else:
+        return hit
 
 # Whitelist standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound) for oracle proofs.
 def xaf_allowed_axiom_p(ax: str) -> bool:
@@ -1245,6 +1249,73 @@ def xaf_verify_lean_oracle(cfg: XafzCfg, td: str, case_id: str, lp: str, native_
                     else:
                         return None
 
+# Scan a numeric field in a live IR verification summary without copying a substring.
+# local
+def xaf_ir_summary_digits(out: str, pos: int, end: int) -> int:
+    if (pos < end):
+        c = al_at(out, pos)
+        if ((c >= 48) and (c <= 57)):
+            return xaf_ir_summary_digits(out, al_wrap((pos + 1)), end)
+        else:
+            return pos
+    else:
+        return pos
+
+# Require one structured PASS line, not a mention inside other output or a mixed PASS/FAIL log.
+# local
+def xaf_ir_pass_summary_p(out: str, pos: int, n: int, seen: bool) -> bool:
+    if (pos >= n):
+        return seen
+    else:
+        end = xaf_find_nl(out, pos, n)
+        if al_truthy(string_eq_at(out, pos, "IR-VERIFY FAIL")):
+            return None
+        elif al_truthy(string_eq_at(out, pos, "IR-VERIFY PASS (")):
+            start = al_wrap((pos + 16))
+            after = xaf_ir_summary_digits(out, start, end)
+            return (
+                (
+                    (
+                        (
+                            xaf_ir_pass_summary_p(out, al_wrap((end + 1)), n, True)
+                            if al_truthy(string_eq_at(out, after, " ms): "))
+                            else None
+                        )
+                        if (al_wrap((after + 6)) < end)
+                        else None
+                    )
+                    if (after > start)
+                    else None
+                )
+                if (not al_truthy(seen))
+                else None
+            )
+        else:
+            return xaf_ir_pass_summary_p(out, al_wrap((end + 1)), n, seen)
+
+# Check statement boundaries, duplicate summaries, and malformed durations in the IR result parser.
+# local
+def xaf_ir_summary_self_test() -> bool:
+    pass_ = "IR-VERIFY PASS (10 ms): verified"
+    mixed = (pass_ + "\nIR-VERIFY FAIL (12 ms): failed\n")
+    duplicate = (pass_ + "\n" + pass_ + "\n")
+    mention = ("warning: expected " + pass_)
+    malformed = "IR-VERIFY PASS ( ms): verified"
+    return (
+        (
+            al_bool((not al_truthy(xaf_ir_pass_summary_p(mixed, 0, al_len(mixed), None)))) and
+            (
+                al_bool((not al_truthy(xaf_ir_pass_summary_p(duplicate, 0, al_len(duplicate), None)))) and
+                (
+                    al_bool((not al_truthy(xaf_ir_pass_summary_p(mention, 0, al_len(mention), None)))) and
+                    al_bool((not al_truthy(xaf_ir_pass_summary_p(malformed, 0, al_len(malformed), None))))
+                )
+            )
+        )
+        if al_truthy(xaf_ir_pass_summary_p(pass_, 0, al_len(pass_), None))
+        else None
+    )
+
 # Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker.
 # !caps: !exec
 def xaf_verify_ir_case(cfg: XafzCfg, case_id: str, lp: str) -> str | None:
@@ -1261,8 +1332,8 @@ def xaf_verify_ir_case(cfg: XafzCfg, case_id: str, lp: str) -> str | None:
             return (case_id + " alien-ir-verify SIGNAL CRASH rc=" + str(rc) + " out=" + xaf_trunc(out, 320) + " err=" + xaf_trunc(err, 320))
         elif (not al_num_eq(rc, 0)):
             return (case_id + " alien-ir-verify FAILED rc=" + str(rc) + " out=" + xaf_trunc(out, 320) + " err=" + xaf_trunc(err, 320))
-        elif (not al_truthy(xaf_contains(out, "IR-VERIFY PASS"))):
-            return (case_id + " alien-ir-verify missing IR-VERIFY PASS marker" + " out=" + xaf_trunc(out, 320) + " err=" + xaf_trunc(err, 320))
+        elif (not al_truthy(xaf_ir_pass_summary_p(out, 0, al_len(out), None))):
+            return (case_id + " alien-ir-verify missing or invalid IR-VERIFY PASS summary" + " out=" + xaf_trunc(out, 320) + " err=" + xaf_trunc(err, 320))
         else:
             return None
 
@@ -2226,6 +2297,20 @@ def xaf_run_serial(cfg: XafzCfg, td: str, self_test: bool, count: int, jit_n: in
             else:
                 return (None, lean_c1, ir_c1, air_c1, t2_n, je_n)
 
+# Dispatch cases that also run AIR evaluation (and possibly Lean) ahead of cheaper cases.
+# Case indices stay in seed order for result accounting; each group keeps its original order.
+# local
+def xaf_prioritize_cases(jobs: XafzJobList, heavy: XafzJobList, light: XafzJobList) -> XafzJobList:
+    if (jobs is None):
+        return append(reverse(heavy), reverse(light))
+    else:
+        job = head(jobs)
+        mode = nth(3, job)
+        if (al_num_eq(mode, 0) or al_num_eq(mode, 1)):
+            return xaf_prioritize_cases(tail(jobs), cons(job, heavy), light)
+        else:
+            return xaf_prioritize_cases(tail(jobs), heavy, cons(job, light))
+
 # Run curated, random, and JIT-batch fuzz suites across a bounded !actors worker pool with deterministic failure reporting.
 # !caps: (!actors !fs !exec !try)
 def xaf_run_parallel(cfg: XafzCfg, td: str, self_test: bool, count: int, jit_n: int, jobs: int) -> tuple[str | None, int, int, int, int, int]:
@@ -2238,9 +2323,9 @@ def xaf_run_parallel(cfg: XafzCfg, td: str, self_test: bool, count: int, jit_n: 
     else (None, 0, 0, 0, 0)
 )
     rnd_jobs, idx2, seed_after, lean_c1, ir_c1, air_c1 = xaf_build_fuzz_jobs(0, count, idx1, seed0, want_lean, want_ir, lean_c0, ir_c0, air_c0, None)
-    case_jobs = append(cur_jobs, rnd_jobs)
+    case_jobs = xaf_prioritize_cases(append(cur_jobs, rnd_jobs), None, None)
     all_jobs = (cons([sym("jit"), idx2, jit_n, seed_after], case_jobs) if (jit_n > 0) else case_jobs)
-    tot_jobs = xaf_list_len(all_jobs)
+    tot_jobs = (al_wrap((idx2 + 1)) if (jit_n > 0) else idx2)
     if (tot_jobs <= 0):
         return (None, lean_c1, ir_c1, air_c1, 0, 0)
     else:
@@ -2579,6 +2664,9 @@ def xa_cli_main() -> int:
                 return 1
             elif (al_eq(ir_mode, sym("on")) and (not al_truthy(ir_avail))):
                 print(("alien-fuzz: --ir-verify enabled but verifier not executable: " + ir_ver))
+                return 1
+            elif (al_truthy(self_test) and (not al_truthy(xaf_ir_summary_self_test()))):
+                print("alien-fuzz: IR summary parser self-test failed")
                 return 1
             else:
                 lean_skip = (

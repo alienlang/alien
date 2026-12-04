@@ -2237,11 +2237,12 @@ def xat_std_def_names(forms, acc):
         else:
             return xat_std_def_names(tail(forms), acc)
 
-# Return the first element of one name list absent from another for set-parity checks.
-def xat_first_missing(xs, ys):
+# Find the first name absent from the indexed side of the embedded-stdlib parity check.
+# local
+def xat_first_missing(xs: list[str], ys: dict[str, bool]) -> str | None:
     if (xs is None):
         return None
-    elif (member(head(xs), ys) is None):
+    elif (not (head(xs) in ys)):
         return head(xs)
     else:
         return xat_first_missing(tail(xs), ys)
@@ -2260,8 +2261,8 @@ def xat_check_std_embed_parity(dir):
         dec = xat_decode_emb(raw, 0, al_len(raw), bytes_find_byte(raw, 0, 96), bytes_find_byte(raw, 0, 36), None)
         en = xat_std_def_names(xa_std_parse_lisp(dec), None)
         sn = xat_std_def_names(src_forms, None)
-        m1 = xat_first_missing(en, sn)
-        m2 = xat_first_missing(sn, en)
+        m1 = xat_first_missing(en, xat_map_put_list({}, sn))
+        m2 = (xat_first_missing(sn, xat_map_put_list({}, en)) if (m1 is None) else None)
         if al_truthy(m1):
             return ("Phase 0 embedded-stdlib parity: " + m1 + " is in xa_stdlib_embed.aln but missing from xa_stdlib.aln")
         elif al_truthy(m2):
@@ -2495,6 +2496,16 @@ def xat_run_phase0(cfg):
                     dups = xat_find_collisions_loop(names, sib_map, None)
                     w12_sc = xat_phase0_wave12_selfcheck()
                     t7_sc = xat_phase0_t7_selfcheck()
+                    obj_err = (
+                        None
+                        if (al_truthy(dups) or al_truthy(w12_sc) or al_truthy(t7_sc))
+                        else xat_objdump_selfcheck()
+                    )
+                    embed_err = (
+                        None
+                        if (al_truthy(dups) or al_truthy(w12_sc) or al_truthy(t7_sc) or al_truthy(obj_err))
+                        else xat_check_std_embed_parity(dir)
+                    )
                     ms = xat_ms_since(t0)
                     if (not (dups is None)):
                         return ("Phase 0 tools/src name collision: " + head(dups))
@@ -2502,10 +2513,10 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 Wave 1+2 auditor self-check: " + w12_sc)
                     elif (not (t7_sc is None)):
                         return ("Phase 0 Wave T7 auditor self-check: " + t7_sc)
-                    elif (not (xat_objdump_selfcheck() is None)):
-                        return ("Phase 0 objdump sanity self-check: " + xat_objdump_selfcheck())
-                    elif (not (xat_check_std_embed_parity(dir) is None)):
-                        return xat_check_std_embed_parity(dir)
+                    elif al_truthy(obj_err):
+                        return ("Phase 0 objdump sanity self-check: " + obj_err)
+                    elif al_truthy(embed_err):
+                        return embed_err
                     elif (fcnt < 8):
                         return ("Phase 0 tools scan found only " + str(fcnt) + " tools/*.aln files (expected >= 8) in " + tools_dir)
                     else:
@@ -9381,7 +9392,7 @@ def xat_sec_toolchain_a1(comp, td):
     lp = xat_path_join(td, "a1.aln")
     bp = xat_path_join(td, "a1_elf")
     _m = sys_mkdir(evil)
-    _p = xat_sec_toolchain_planted(xat_path_join(evil, "true"), "#!/bin/sh\n: > planted_marker\nexit 7\n")
+    _p_2 = xat_sec_toolchain_planted(xat_path_join(evil, "true"), "#!/bin/sh\n: > planted_marker\nexit 7\n")
     _w = write_file(
         lp,
         string_join(
@@ -9448,7 +9459,7 @@ def xat_sec_toolchain_a3(cli_bin, td):
     d = xat_path_join(td, "a3")
     _m1 = sys_mkdir(d)
     _m2 = sys_mkdir(xat_path_join(d, "rel"))
-    _p = xat_sec_toolchain_planted(xat_path_join(xat_path_join(d, "rel"), "alien-render"), "#!/bin/sh\nexit 0\n")
+    _p_2 = xat_sec_toolchain_planted(xat_path_join(xat_path_join(d, "rel"), "alien-render"), "#!/bin/sh\nexit 0\n")
     script = "cli=$(readlink -f \"$1\") && cd \"$2\" && \"$cli\" --setup-git-diff py --dry-run --json --render-bin rel/alien-render"
     res = sys_exec(["/bin/sh", "-c", script, "_", cli_bin, d], "")
     out = head(tail(res))
@@ -9577,7 +9588,7 @@ def xat_sec_toolchain_a7(cli_bin, td):
     d = xat_path_join(td, "a7")
     _m = sys_mkdir(d)
     _w = write_file(xat_path_join(d, "h.aln"), "(def d () 7)\n")
-    _p = xat_sec_toolchain_planted(xat_path_join(d, "alien-compiler"), "#!/bin/sh\n: > \"${0%/*}/pwned_symlink_compiler\"\nexit 1\n")
+    _p_2 = xat_sec_toolchain_planted(xat_path_join(d, "alien-compiler"), "#!/bin/sh\n: > \"${0%/*}/pwned_symlink_compiler\"\nexit 1\n")
     script = "cli=$(readlink -f \"$1\") && ln -s \"$cli\" \"$2/alien\" && PATH=/usr/bin:/bin \"$2/alien\" --file \"$2/h.aln\" --run d"
     r1 = sys_exec(["/bin/sh", "-c", script, "_", cli_bin, d], "")
     m1 = xat_stat_exists(xat_path_join(d, "pwned_symlink_compiler"))
@@ -18309,7 +18320,7 @@ def xat_rg_finish_specs(specs, res_map, qemu, npass, errs):
             dmodes = xat_rg_display_modes(modes, qemu)
             res = xat_rg_collect_case_modes(name, dmodes, res_map, None, None)
             e = head(res)
-            _p = xat_rg_print_lines(tail(res))
+            _p_2 = xat_rg_print_lines(tail(res))
             if (e is None):
                 return xat_rg_finish_specs(tail(specs), res_map, qemu, al_wrap((npass + 1)), errs)
             else:

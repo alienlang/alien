@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 122 fns, 0 structs | 32 effectful]
+// [Alien pure view (ts) | 126 fns, 0 structs | 32 effectful]
 // effects: sys-exec=8, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1305,11 +1305,14 @@ export function xafFormatLeanInt(s: string): string {
   }
 }
 
-/** Scan forward from an offset to the next LF byte or end of string. */
+/** Scan to the next LF byte without calling a predicate for each byte; preserve the end-of-input sentinel. */
 export function xafFindNl(s: string, i: bigint, n: bigint): bigint {
-  return xafScanLeftWhile(s, i, n, ((c: bigint): boolean => {
-    return al_bool((!(c === 10n)));
-  }));
+  const hit = bytesFindByte(s, i, 10n);
+  if (((hit < 0n) || (hit >= n))) {
+    return n;
+  } else {
+    return hit;
+  }
 }
 
 /** Whitelist standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound) for oracle proofs. */
@@ -1445,6 +1448,80 @@ export function xafVerifyLeanOracle(cfg: XafzCfg, td: string, caseId: string, lp
   }
 }
 
+/** Scan a numeric field in a live IR verification summary without copying a substring. */
+// local
+function xafIrSummaryDigits(out: string, pos: bigint, end: bigint): bigint {
+  if ((pos < end)) {
+    const c = al_at(out, pos);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xafIrSummaryDigits(out, al_wrap((pos + 1n)), end);
+    } else {
+      return pos;
+    }
+  } else {
+    return pos;
+  }
+}
+
+/** Require one structured PASS line, not a mention inside other output or a mixed PASS/FAIL log. */
+// local
+function xafIrPassSummaryP(out: string, pos: bigint, n: bigint, seen: boolean): boolean {
+  if ((pos >= n)) {
+    return seen;
+  } else {
+    const end = xafFindNl(out, pos, n);
+    if (al_truthy(stringEqAt(out, pos, "IR-VERIFY FAIL"))) {
+      return null;
+    } else if (al_truthy(stringEqAt(out, pos, "IR-VERIFY PASS ("))) {
+      const start = al_wrap((pos + 16n));
+      const after = xafIrSummaryDigits(out, start, end);
+      return (
+        (!al_truthy(seen))
+          ? (
+            (after > start)
+              ? (
+                (al_wrap((after + 6n)) < end)
+                  ? (
+                    al_truthy(stringEqAt(out, after, " ms): "))
+                      ? xafIrPassSummaryP(out, al_wrap((end + 1n)), n, true)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    } else {
+      return xafIrPassSummaryP(out, al_wrap((end + 1n)), n, seen);
+    }
+  }
+}
+
+/** Check statement boundaries, duplicate summaries, and malformed durations in the IR result parser. */
+// local
+function xafIrSummarySelfTest(): boolean {
+  const pass = "IR-VERIFY PASS (10 ms): verified";
+  const mixed = (pass + "\nIR-VERIFY FAIL (12 ms): failed\n");
+  const duplicate = (pass + "\n" + pass + "\n");
+  const mention = ("warning: expected " + pass);
+  const malformed = "IR-VERIFY PASS ( ms): verified";
+  return (
+    al_truthy(xafIrPassSummaryP(pass, 0n, al_len(pass), null))
+      ? (
+        al_bool((!(al_truthy(xafIrPassSummaryP(mixed, 0n, al_len(mixed), null))))) &&
+        (
+          al_bool((!(al_truthy(xafIrPassSummaryP(duplicate, 0n, al_len(duplicate), null))))) &&
+          (
+            al_bool((!(al_truthy(xafIrPassSummaryP(mention, 0n, al_len(mention), null))))) &&
+            al_bool((!(al_truthy(xafIrPassSummaryP(malformed, 0n, al_len(malformed), null)))))
+          )
+        )
+      )
+      : null
+  );
+}
+
 /** Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker. */
 /** @caps !exec */
 export function xafVerifyIrCase(cfg: XafzCfg, caseId: string, lp: string): string | null {
@@ -1461,8 +1538,8 @@ export function xafVerifyIrCase(cfg: XafzCfg, caseId: string, lp: string): strin
       return (caseId + " alien-ir-verify SIGNAL CRASH rc=" + String(rc) + " out=" + xafTrunc(out, 320n) + " err=" + xafTrunc(err, 320n));
     } else if ((!(rc === 0n))) {
       return (caseId + " alien-ir-verify FAILED rc=" + String(rc) + " out=" + xafTrunc(out, 320n) + " err=" + xafTrunc(err, 320n));
-    } else if ((!(al_truthy(xafContains(out, "IR-VERIFY PASS"))))) {
-      return (caseId + " alien-ir-verify missing IR-VERIFY PASS marker" + " out=" + xafTrunc(out, 320n) + " err=" + xafTrunc(err, 320n));
+    } else if ((!(al_truthy(xafIrPassSummaryP(out, 0n, al_len(out), null))))) {
+      return (caseId + " alien-ir-verify missing or invalid IR-VERIFY PASS summary" + " out=" + xafTrunc(out, 320n) + " err=" + xafTrunc(err, 320n));
     } else {
       return null;
     }
@@ -2581,6 +2658,25 @@ export function xafRunSerial(cfg: XafzCfg, td: string, selfTest: boolean, count:
   }
 }
 
+/**
+ * Dispatch cases that also run AIR evaluation (and possibly Lean) ahead of cheaper cases.
+ * Case indices stay in seed order for result accounting; each group keeps its original order.
+ */
+// local
+function xafPrioritizeCases(jobs: XafzJobList, heavy: XafzJobList, light: XafzJobList): XafzJobList {
+  if ((jobs === null)) {
+    return append(reverse(heavy), reverse(light));
+  } else {
+    const job = head(jobs);
+    const mode = nth(3n, job);
+    if (((mode === 0n) || (mode === 1n))) {
+      return xafPrioritizeCases(tail(jobs), cons(job, heavy), light);
+    } else {
+      return xafPrioritizeCases(tail(jobs), heavy, cons(job, light));
+    }
+  }
+}
+
 /** Run curated, random, and JIT-batch fuzz suites across a bounded !actors worker pool with deterministic failure reporting. */
 /** @caps (!actors !fs !exec !try) */
 export function xafRunParallel(cfg: XafzCfg, td: string, selfTest: boolean, count: bigint, jitN: bigint, jobs: bigint): [string | null, bigint, bigint, bigint, bigint, bigint] {
@@ -2593,9 +2689,9 @@ export function xafRunParallel(cfg: XafzCfg, td: string, selfTest: boolean, coun
     : [null, 0n, 0n, 0n, 0n]
 );
   const [rndJobs, idx2, seedAfter, leanC1, irC1, airC1]: [XafzJobList, bigint, bigint, bigint, bigint, bigint] = xafBuildFuzzJobs(0n, count, idx1, seed0, wantLean, wantIr, leanC0, irC0, airC0, null);
-  const caseJobs = append(curJobs, rndJobs);
+  const caseJobs = xafPrioritizeCases(append(curJobs, rndJobs), null, null);
   const allJobs = ((jitN > 0n) ? cons([sym("jit"), idx2, jitN, seedAfter], caseJobs) : caseJobs);
-  const totJobs = xafListLen(allJobs);
+  const totJobs = ((jitN > 0n) ? al_wrap((idx2 + 1n)) : idx2);
   if ((totJobs <= 0n)) {
     return [null, leanC1, irC1, airC1, 0n, 0n];
   } else {
@@ -2973,6 +3069,9 @@ export function xaCliMain(): bigint {
         return 1n;
       } else if ((al_eq(irMode, sym("on")) && (!al_truthy(irAvail)))) {
         print(("alien-fuzz: --ir-verify enabled but verifier not executable: " + irVer));
+        return 1n;
+      } else if ((al_truthy(selfTest) && (!al_truthy(xafIrSummarySelfTest())))) {
+        print("alien-fuzz: IR summary parser self-test failed");
         return 1n;
       } else {
         const leanSkip = (

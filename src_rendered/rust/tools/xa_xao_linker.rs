@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 669 fns, 0 structs | 186 effectful]
+// [Alien pure view (rust) | 670 fns, 0 structs | 187 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -932,11 +932,12 @@ pub fn xal_collect_plan_raws(res_map: Val, i: Val, n: Val, acc: Val) -> Val {
     }
 }
 
-/// Authenticate all plan .xao2 files in parallel across workers when workers > 1 and >= 16 objects, else sequentially.
+/// Authenticate every plan object. Only dispatch actors when count and byte volume justify copying results.
+// local
 // !caps: (!fs-ro !actors !try)
-pub fn xal_read_plan_objects_par(key: Val, paths: Val, workers: Val) -> Val {
+fn xal_read_plan_objects_par(key: String, paths: XalStrList, workers: i64, parallel_work: bool) -> Val {
     let n = xal_list_len(paths);
-    if ((workers <= 1) || (n < 16)) {
+    if ((!al_truthy(parallel_work)) || (workers <= 1) || (n < 16)) {
         xal_read_plan_objects(key, paths, None)
     } else {
         let jobs = xal_mk_idx_path_jobs(paths, 0, None);
@@ -6897,7 +6898,7 @@ pub fn xal_hash_seq_fstats_srcs(paths: XalStrList, idx: i64, acc: XalVecList, sr
             if src.is_none() {
                 (None, None, concat("Cannot read source file: ", p))
             } else {
-                let ntot = al_wrap((tot_sz + sz));
+                let ntot = al_wrap((tot_sz + src.len()));
                 let nsmap = (if ((!src_map.is_none()) && (ntot <= 4194304)) { map_put(src_map, idx, src) } else { None });
                 xal_hash_seq_fstats_srcs(tail(paths), al_wrap((idx + 1)), cons(vec![idx, p, sz, mt, xal_hash16(src)], acc), nsmap, ntot)
             }
@@ -6912,11 +6913,29 @@ pub fn xal_hash_seq_fstats(paths: XalStrList, idx: i64, acc: XalVecList) -> Val 
     (fstats, err)
 }
 
-/// Content-hash all manifest source files (retaining an in-memory src-map for <= 4 MiB sequential manifests).
+/// Estimate source work without reading bytes; an inconclusive stat keeps the existing parallel path.
+// local
+// !caps: (!fs-ro !try)
+fn xal_source_work_at_least_p(paths: XalStrList, remaining: i64) -> bool {
+    if paths.is_none() {
+        None
+    } else {
+        let st = xal_stat_quiet(head(paths));
+        if (st.is_none() || (head(st) >= remaining)) {
+            true
+        } else {
+            xal_source_work_at_least_p(tail(paths), al_wrap((remaining - head(st))))
+        }
+    }
+}
+
+/// Keep low-volume sources in RAM to avoid reading and hashing them again after a plan miss.
 // !caps: (!fs-ro !actors !try)
 pub fn xal_hash_all_sources_with_srcs(paths: XalStrList, workers: i64) -> Val {
     let n = xal_list_len(paths);
-    if ((workers <= 1) || (n < 16)) {
+    if ((workers <= 1) ||
+        (n < 16) ||
+        ((n <= 64) && (!(al_truthy(xal_source_work_at_least_p(paths, 1048576)))))) {
         xal_hash_seq_fstats_srcs(paths, 0, None, HashMap::new(), 0)
     } else {
         let nw = xal_min2(workers, n);
@@ -7775,12 +7794,14 @@ pub fn xal_valid_plan_path_p(p: String, cache_dir: String) -> bool {
     }
 }
 
-/// Decode and path-validate all .xao2 paths from an XPL2 plan blob, reporting a miss if any file is absent.
+/// Decode and validate each object path. Reuse the existence stat to estimate authentication work.
+/// The capped estimate changes only scheduling; the reader still authenticates the bytes it reads.
+// local
 // !caps: !fs-ro
-pub fn xal_dec_plan_paths(buf: String, pos: i64, n: i64, rem: i64, cache_dir: String, acc: XalStrList) -> Val {
+fn xal_dec_plan_paths(buf: String, pos: i64, n: i64, rem: i64, cache_dir: String, acc: XalStrList, bytes_left: i64) -> Val {
     if (rem <= 0) {
         if (pos == n) {
-            (reverse(acc), true)
+            (reverse(acc), true, (bytes_left == 0))
         } else {
             panic!("{}", "Trailing bytes in _plan_v2.bin");
         }
@@ -7790,10 +7811,15 @@ pub fn xal_dec_plan_paths(buf: String, pos: i64, n: i64, rem: i64, cache_dir: St
         let (p, np) = xal_read_str_at(buf, pos);
         if (!(al_truthy(xal_valid_plan_path_p(p, cache_dir)))) {
             panic!("{}", concat("Unsafe path in _plan_v2.bin: ", p));
-        } else if sys_stat(p).is_none() {
-            (None, None)
         } else {
-            xal_dec_plan_paths(buf, np, n, al_wrap((rem - 1)), cache_dir, cons(p, acc))
+            let st = sys_stat(p);
+            if st.is_none() {
+                (None, None, None)
+            } else {
+                let size = head(st);
+                let left = (if (size >= bytes_left) { 0 } else { al_wrap((bytes_left - size)) });
+                xal_dec_plan_paths(buf, np, n, al_wrap((rem - 1)), cache_dir, cons(p, acc), left)
+            }
         }
     }
 }
@@ -7817,11 +7843,11 @@ pub fn xal_try_load_plan_par(key: Val, plan_path: Val, mkey: Val, cache_dir: Val
             if ((cnt < 0) || (cnt > 1000000)) {
                 panic!("{}", "Invalid _plan_v2.bin entry count");
             } else {
-                let (paths, ok) = xal_dec_plan_paths(buf, 76, buf.len(), cnt, cache_dir, None);
+                let (paths, ok, parallel_work) = xal_dec_plan_paths(buf, 76, buf.len(), cnt, cache_dir, None, 4194304);
                 if (!al_truthy(ok)) {
                     (None, None, None, None)
                 } else {
-                    let (raws, authentic) = xal_read_plan_objects_par(key, paths, workers);
+                    let (raws, authentic) = xal_read_plan_objects_par(key, paths, workers, parallel_work);
                     if al_truthy(authentic) {
                         (true, inc_std, paths, raws)
                     } else {
@@ -7852,7 +7878,7 @@ pub fn xal_try_load_plan(key: String, plan_path: String, mkey: String, cache_dir
             if ((cnt < 0) || (cnt > 1000000)) {
                 panic!("{}", "Invalid _plan_v2.bin entry count");
             } else {
-                let (paths, ok) = xal_dec_plan_paths(buf, 76, buf.len(), cnt, cache_dir, None);
+                let (paths, ok, _parallel_work) = xal_dec_plan_paths(buf, 76, buf.len(), cnt, cache_dir, None, 0);
                 if (!al_truthy(ok)) {
                     (None, None, None, None)
                 } else {
@@ -9955,13 +9981,21 @@ pub fn xal_may_have_defmacro_loop(s: String, i: i64, n: i64, prev_delim: bool) -
     }
 }
 
-/// Fast prescan deciding whether a source unit may declare a defmacro requiring cross-file macro expansion.
-pub fn xal_may_have_defmacro_p(s: Val) -> bool {
-    if s.is_none() {
-        None
+/// Rule out ordinary macro-free units with native byte search before the exact lexical scan.
+/// A vertical bar keeps the slow path: escapes can spell defmacro without that byte substring.
+// local
+fn xal_may_have_defmacro_p(s: Option<String>) -> bool {
+    if al_truthy(s) {
+        if ((bytes_find_byte(s, 0, 124) >= 0) || (string_find(string_downcase(s), "defmacro", 0) >= 0)) {
+            {
+                let n = s.len();
+                xal_may_have_defmacro_loop(s, xal_skip_shebang(s, n), n, true)
+            }
+        } else {
+            None
+        }
     } else {
-        let n = s.len();
-        xal_may_have_defmacro_loop(s, xal_skip_shebang(s, n), n, true)
+        None
     }
 }
 
@@ -14992,39 +15026,45 @@ pub fn xal_st_xif_resolution(comp: String) -> Val {
                                             || al_or(
                                                 xal_st_xif_build(comp, "reserved pvec len via defmacro", vec!["(defmacro xa-pvec-len (x) 999)", "(def main () (xa-pvec-len (pvec-empty)))"], "reserved name", true),
                                                 || al_or(
-                                                    xal_st_xif_build(comp, "module field and macro prelude", vec![
-                                                        "(type Real f64)",
-                                                        "(module gm (export Wrap make-wrap wrap-x) (struct Wrap (x Real)))",
-                                                        "(defmacro real-value () 3.5) (def main () (gm/wrap-x (gm/make-wrap (real-value))))"
-                                                    ], "3.5", None),
+                                                    xal_st_xif_build(comp, "cross-unit macro with mixed-case head", vec!["(DeFmAcRo inc1 (x) `(+ ,x 1))", "(def main () (inc1 41))"], "42", None),
                                                     || al_or(
-                                                        xal_st_xif_build(comp, "module field with outer type and sibling import", vec![
-                                                            "(type Real f64)",
-                                                            "(module a (export wrap-real) (def wrap-real () 99))\n         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x Real)) (def call-a () (wrap-real)))",
-                                                            "(def main () (list (b/wrap-x (b/make-wrap 2.5)) (b/call-a)))"
-                                                        ], "(2.5 99)", None),
+                                                        xal_st_xif_build(comp, "cross-unit macro with escaped head", vec!["(|def\\macro| inc1 (x) `(+ ,x 1))", "(def main () (inc1 41))"], "42", None),
                                                         || al_or(
-                                                            xal_st_xif_build(comp, "genuine 2-field module import collision still rejected", vec![
-                                                                "(module a (export wrap-real) (def wrap-real () 99))\n         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x real)) (def call-a () (wrap-real)))",
-                                                                "(def main () (list (b/wrap-x (b/make-wrap 2.5 1)) (b/call-a)))"
-                                                            ], "conflicts with local definition in b", true),
+                                                            xal_st_xif_build(comp, "module field and macro prelude", vec![
+                                                                "(type Real f64)",
+                                                                "(module gm (export Wrap make-wrap wrap-x) (struct Wrap (x Real)))",
+                                                                "(defmacro real-value () 3.5) (def main () (gm/wrap-x (gm/make-wrap (real-value))))"
+                                                            ], "3.5", None),
                                                             || al_or(
-                                                                xal_st_xif_build(comp, "cross-unit effect-poly direct effectful fn arg", vec![
-                                                                    "(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))",
-                                                                    "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))",
-                                                                    "(def main () -> i64 !io (mh/apply1 mio/bump-io 41))"
-                                                                ], "42", None),
+                                                                xal_st_xif_build(comp, "module field with outer type and sibling import", vec![
+                                                                    "(type Real f64)",
+                                                                    "(module a (export wrap-real) (def wrap-real () 99))\n         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x Real)) (def call-a () (wrap-real)))",
+                                                                    "(def main () (list (b/wrap-x (b/make-wrap 2.5)) (b/call-a)))"
+                                                                ], "(2.5 99)", None),
                                                                 || al_or(
-                                                                    xal_st_xif_build(comp, "cross-unit effect-poly missing caller cap rejected", vec![
-                                                                        "(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))",
-                                                                        "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))",
-                                                                        "(def main () -> i64 (mh/apply1 mio/bump-io 41))"
-                                                                    ], "requires !io", true),
-                                                                    || xal_st_xif_build(comp, "untyped cross-unit multiple values", vec![
-                                                                        "(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))\n         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))",
-                                                                        "(def fwd () (two)) (def spin-b (n) (spin-a n))",
-                                                                        "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))"
-                                                                    ], "((1 2) (1 2) (5 6 7) done)", None)
+                                                                    xal_st_xif_build(comp, "genuine 2-field module import collision still rejected", vec![
+                                                                        "(module a (export wrap-real) (def wrap-real () 99))\n         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x real)) (def call-a () (wrap-real)))",
+                                                                        "(def main () (list (b/wrap-x (b/make-wrap 2.5 1)) (b/call-a)))"
+                                                                    ], "conflicts with local definition in b", true),
+                                                                    || al_or(
+                                                                        xal_st_xif_build(comp, "cross-unit effect-poly direct effectful fn arg", vec![
+                                                                            "(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))",
+                                                                            "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))",
+                                                                            "(def main () -> i64 !io (mh/apply1 mio/bump-io 41))"
+                                                                        ], "42", None),
+                                                                        || al_or(
+                                                                            xal_st_xif_build(comp, "cross-unit effect-poly missing caller cap rejected", vec![
+                                                                                "(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))",
+                                                                                "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))",
+                                                                                "(def main () -> i64 (mh/apply1 mio/bump-io 41))"
+                                                                            ], "requires !io", true),
+                                                                            || xal_st_xif_build(comp, "untyped cross-unit multiple values", vec![
+                                                                                "(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))\n         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))",
+                                                                                "(def fwd () (two)) (def spin-b (n) (spin-a n))",
+                                                                                "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))"
+                                                                            ], "((1 2) (1 2) (5 6 7) done)", None)
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -15114,7 +15154,7 @@ pub fn xal_run_self_test_all(comp: String) -> Val {
         if al_truthy(err) {
             err
         } else {
-            let _p = print("[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)");
+            let _p_2 = print("[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)");
             let qemu = xal_st_find_qemu();
             let aerr = xal_st_xif_adt_bases(c, qemu);
             if al_truthy(aerr) {

@@ -832,7 +832,14 @@ func xrtRecordStep(st XrtState, label string, combined string, rc int64, durStr 
 	_sv := xrtSaveLog(logSave, combined, rc)
 	st1 := xrtEmitLine(st, alCat(">>> ", label))
 	st2 := xrtEmitOutput(st1, combined)
-	skips := tk.skipScan(combined)
+	skips := func() any {
+		if ((stringFind(combined, "[SKIP]", 0) >= 0) ||
+			(stringFind(combined, "elf_vs_gas=SKIPPED(", 0) >= 0)) {
+			return tk.skipScan(combined)
+		} else {
+			return nil
+		}
+	}()
 	nsk := alLen(skips)
 	durSfx := func() any { if (alLen(durStr) > 0) { return alCat(" (", durStr, ")") }; return "" }()
 	if (!(rc == 0)) {
@@ -1923,17 +1930,30 @@ func xrtJobsToShSpecs(jobs []XrtJob, acc any) any {
 	}
 }
 
-// Replay submission-ordered exp.sh/run-parallel results #(id rc out err ms) against original jobs into state.
+// Replay ordered subprocess results; missing or mismatched records must never turn into a passing wave.
 // !caps: (!io !fs !try)
 func xrtRecordShResults(st XrtState, jobs []XrtJob, results any) XrtState {
-	if ((jobs == nil) || (results == nil)) {
-		return st
+	if (jobs == nil) {
+		if (results == nil) {
+			return st
+		} else {
+			return xrtRecordStep(st, "unexpected extra wave result", "", 1, "", "")
+		}
 	} else {
 		j := alHead(jobs)
+		label := alAt(j, 1)
 		r := alHead(results)
-		comb := xrtCombineOutput(alAt(r, 2), alAt(r, 3))
-		secStr := alCat(alStr(alDiv(alAt(r, 4), 1000)), "s")
-		st2 := xrtRecordStep(st, alAt(j, 1), comb, alAt(r, 1), secStr, alAt(j, 2))
+		st2 := func() any {
+			if (results == nil) {
+				return xrtRecordStep(st, label, "[FAIL] wave job produced no result\n", 1, "", alAt(j, 2))
+			} else if (!(alEqual(alAt(r, 0), label))) {
+				return xrtRecordStep(st, label, "[FAIL] wave result does not match its job\n", 1, "", alAt(j, 2))
+			} else {
+				comb := xrtCombineOutput(alAt(r, 2), alAt(r, 3))
+				secStr := alCat(alStr(alDiv(alAt(r, 4), 1000)), "s")
+				return xrtRecordStep(st, label, comb, alAt(r, 1), secStr, alAt(j, 2))
+			}
+		}()
 		return xrtRecordShResults(st2, alTail(jobs), alTail(results))
 	}
 }
@@ -3386,8 +3406,18 @@ func xrtCmdSummarySelftest(cfg any) any {
 			"case7 cap16 broken",
 			f36,
 		)
+		probeJobs := []any{xrtCmdJob("expected", "", nil, nil, nil, nil)}
+		probeResults := []any{[]any{"wrong", 0, "", "", 0}}
+		probeState := xrtNewState(true)
+		f38 := xrtStCheck(
+			((alHead(xrtSummary(xrtRecordShResults(probeState, probeJobs, nil))) == 1) &&
+				(alHead(xrtSummary(xrtRecordShResults(probeState, probeJobs, probeResults))) == 1) &&
+				(alHead(xrtSummary(xrtRecordShResults(probeState, nil, probeResults))) == 1)),
+			"case8 missing, mismatched, or extra results must fail",
+			f37,
+		)
 		sh.rmRf(tdir)
-		if (f37 == 0) {
+		if (f38 == 0) {
 			print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)")
 			return 0
 		} else {

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 671 fns, 0 structs | 69 effectful]
+# [Alien pure view (python) | 674 fns, 0 structs | 69 effectful]
 # effects: sys-exec=26
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5334,13 +5334,31 @@ def xao_canon_args_loop(args: XaoIntList, uf: XaoIntMap, acc: XaoIntList) -> Xao
     else:
         return xao_canon_args_loop(tail(args), uf, cons(xao_find(head(args), uf), acc))
 
-# Canonicalize an e-node's child IDs for hash-cons lookup.
+# Canonicalize common unary and binary nodes in one root pass; retain the original key if nothing changes.
 def xao_canon_enode(enode, uf: XaoIntMap):
-    if al_eq(head(enode), sym("leaf")):
+    if (al_eq(head(enode), sym("leaf")) or al_num_eq(al_len(uf), 0)):
         return enode
     else:
         args = head(tail(tail(enode)))
-        if (al_num_eq(al_len(uf), 0) or al_truthy(xao_canon_args_same_p(args, uf))):
+        if (args is None):
+            return enode
+        elif (tail(args) is None):
+            a = head(args)
+            r = xao_find(a, uf)
+            if al_num_eq(a, r):
+                return enode
+            else:
+                return [sym("app"), head(tail(enode)), [r]]
+        elif (tail(tail(args)) is None):
+            a = head(args)
+            b = head(tail(args))
+            ra = xao_find(a, uf)
+            rb = xao_find(b, uf)
+            if (al_num_eq(a, ra) and al_num_eq(b, rb)):
+                return enode
+            else:
+                return [sym("app"), head(tail(enode)), [ra, rb]]
+        elif al_truthy(xao_canon_args_same_p(args, uf)):
             return enode
         else:
             return [sym("app"), head(tail(enode)), xao_canon_args_loop(args, uf, None)]
@@ -5738,10 +5756,13 @@ def xao_ematch_pat(pat, cid: int, env: XaoSymIntMap, eg: list[Any]) -> list[XaoS
     elif al_eq(tag, sym("plit")):
         return xao_ematch_plit(tail(pat), cid, env, eg)
     elif al_eq(tag, sym("papp")):
-        op = nth(1, pat)
-        pargs = nth(2, pat)
+        op = head(tail(pat))
+        pargs = head(tail(tail(pat)))
         nids = al_map_get_or(xao_eg_classes(eg), cid, None)
-        return xao_ematch_app_nids(op, pargs, xao_proper_list_len(pargs), nids, env, eg, None)
+        if (nids is None):
+            return None
+        else:
+            return xao_ematch_app_nids(op, pargs, xao_proper_list_len(pargs), nids, env, eg, None)
     else:
         return None
 
@@ -6453,10 +6474,11 @@ def xao_cost_relax_all(all_ckeys: XaoIntList, ckeys: XaoIntList, nids: XaoIntLis
     if (not (cur_args is None)):
         rc = xao_find(head(cur_args), uf)
         cost = al_at(costs, al_wrap((rc * 2)))
-        if (cost < 0):
+        sum_2 = al_wrap((cur_acc + cost))
+        if ((cost < 0) or (sum_2 < 0)):
             return xao_cost_relax_all(all_ckeys, ckeys, nids, cid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
         else:
-            return xao_cost_relax_all(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), al_wrap((cur_acc + cost)), cls, costs, uf, rawtbl, red, chg, lim)
+            return xao_cost_relax_all(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), sum_2, cls, costs, uf, rawtbl, red, chg, lim)
     elif (cur_acc >= 0):
         slot = al_wrap((cid * 2))
         cur = al_at(costs, slot)
@@ -6490,10 +6512,11 @@ def xao_cost_relax_sparse(all_ckeys: XaoIntList, ckeys: XaoIntList, nids: XaoInt
     if (not (cur_args is None)):
         rc = xao_find(head(cur_args), uf)
         entry = costs.get(rc)
-        if (entry is None):
+        sum_2 = (-1 if (entry is None) else al_wrap((cur_acc + head(entry))))
+        if (sum_2 < 0):
             return xao_cost_relax_sparse(all_ckeys, ckeys, nids, cid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
         else:
-            return xao_cost_relax_sparse(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), al_wrap((cur_acc + head(entry))), cls, costs, uf, rawtbl, red, chg, lim)
+            return xao_cost_relax_sparse(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), sum_2, cls, costs, uf, rawtbl, red, chg, lim)
     elif (cur_acc >= 0):
         cur = costs.get(cid)
         if ((cur is None) or
@@ -6668,21 +6691,23 @@ def xao_lift_arg_steps(op, rev_prefix, suffix, steps, acc):
         nto = cons(op, xao_rev_append(rev_prefix, cons(sto, suffix)))
         return xao_lift_arg_steps(op, rev_prefix, suffix, tail(steps), cons([nfrom, nto, srule, sdir], acc))
 
-# Recursively explain and lift argument-by-argument differences across a congruence proof edge.
-def xao_expand_cong_args(op, a_rem, b_rem, rev_prefix, adj, rawtbl, depth, acc):
+# Lift only changed arguments, carrying a reversed output list so each lifted step is appended once.
+def xao_expand_cong_args(op, a_rem, b_rem, rev_prefix, adj, rawtbl, depth, rev_steps):
     if ((a_rem is None) or (b_rem is None)):
-        return acc
+        return reverse(rev_steps)
     else:
         ai = head(a_rem)
         bi = head(b_rem)
         tail_a = tail(a_rem)
         tail_b = tail(b_rem)
         sub = xao_explain_nodes(ai, bi, adj, rawtbl, al_wrap((depth - 1)))
-        suffix = xao_exprs_of_nids(tail_a, rawtbl, None)
-        lifted = (None if (sub is None) else xao_lift_arg_steps(op, rev_prefix, suffix, sub, None))
-        nacc = (acc if (lifted is None) else xao_append_fast(acc, lifted))
+        next = (
+            rev_steps
+            if (sub is None)
+            else xao_rev_append(xao_lift_arg_steps(op, rev_prefix, xao_exprs_of_nids(tail_a, rawtbl, None), sub, None), rev_steps)
+        )
         bexpr = xao_nd_expr(rawtbl.get(bi))
-        return xao_expand_cong_args(op, tail_a, tail_b, cons(bexpr, rev_prefix), adj, rawtbl, depth, nacc)
+        return xao_expand_cong_args(op, tail_a, tail_b, cons(bexpr, rev_prefix), adj, rawtbl, depth, next)
 
 # Expand one proof-forest edge into concrete rewrite steps (direct rule/fold or congruence expansion).
 def xao_expand_one_edge(fwd_p, edge, adj, rawtbl, depth):
@@ -6710,15 +6735,14 @@ def xao_expand_one_edge(fwd_p, edge, adj, rawtbl, depth):
         else:
             return None
 
-# Flatten a BFS path of proof edges into a linear sequence of concrete rewrite steps.
-def xao_expand_path(path, adj, rawtbl, depth, acc):
+# Flatten proof edges in order without re-copying the accumulated prefix on each edge.
+def xao_expand_path(path, adj, rawtbl, depth, rev_steps):
     if (path is None):
-        return acc
+        return reverse(rev_steps)
     else:
         rec = head(path)
         sub = xao_expand_one_edge(head(rec), tail(rec), adj, rawtbl, depth)
-        nacc = (acc if (sub is None) else xao_append_fast(acc, sub))
-        return xao_expand_path(tail(path), adj, rawtbl, depth, nacc)
+        return xao_expand_path(tail(path), adj, rawtbl, depth, xao_rev_append(sub, rev_steps))
 
 # Generate an equational rewrite step sequence between two e-node IDs up to a recursion depth cap.
 def xao_explain_nodes(u, v, adj, rawtbl, depth):
@@ -6903,6 +6927,36 @@ def xao_keep_vec_tag(hd, args, oargs):
     else:
         return oargs
 
+# Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
+# The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
+# local
+def xao_cost10_member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, best: int) -> int:
+    if (nids is None):
+        return best
+    else:
+        nid = head(nids)
+        if (((best >= 0) and (nid >= best)) or (nid in red)):
+            return xao_cost10_member(tail(nids), raw, red, best)
+        else:
+            enode = xao_nd_enode(raw.get(nid))
+            return xao_cost10_member(tail(nids), raw, red, (
+                nid
+                if (al_eq(head(enode), sym("leaf")) or
+                    ((head(tail(tail(enode))) is None) and
+                        (al_eq(head(tail(enode)), sym("fxshl")) or al_eq(head(tail(enode)), sym("fxshr")))))
+                else best
+            ))
+
+# Resolve the known lower bound without a whole-graph table; otherwise use normal cycle-safe extraction.
+# local
+def xao_extract_root(root_nid: int, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[int, list[Any]]:
+    cid = xao_find(root_nid, xao_eg_uf(eg))
+    best = xao_cost10_member(xao_eg_classes(eg).get(cid), xao_eg_raw(eg), xao_eg_reduced(eg), -1)
+    if (best >= 0):
+        return (best, eg)
+    else:
+        return xao_extract_best(cid, xao_compute_costs(eg), eg, {}, impure_fns, shadow)
+
 # Run proof-carrying e-graph saturation on a single expression (with opaque subforms already optimized)
 # Returns (values opt-expr steps verified-p changed-p)
 def xao_egraph_optimize_single(expr, laws, max_iters, node_cap, impure_fns, shadow, int_vars):
@@ -6932,41 +6986,35 @@ def xao_egraph_optimize_single_k(expr, laws, max_iters, node_cap, impure_fns, sh
                                 None
                                 if (xao_eg_pedges(eg2) is None)
                                 else (
-                                    lambda costs:
+                                    lambda best_nid, eg3:
                                         (
-                                            lambda root_cid:
+                                            lambda nd:
                                                 (
-                                                    lambda best_nid, eg3:
-                                                        (
-                                                            lambda nd:
-                                                                (
-                                                                    None
-                                                                    if (nd is None)
-                                                                    else (
-                                                                        lambda cand:
-                                                                            (
-                                                                                None
-                                                                                if (al_equal(cand, expr) or
-                                                                                    al_truthy(xao_lambda_moved_p(expr, cand)) or
-                                                                                    al_truthy(xao_vec_tag_created_p(expr, cand)))
-                                                                                else (
-                                                                                    lambda steps:
-                                                                                        (
-                                                                                            lambda ok:
-                                                                                                ([cand, steps] if al_truthy(ok) else 0)
-                                                                                        )((
-                                                                                                al_equal(expr, cand)
-                                                                                                if (steps is None)
-                                                                                                else xao_verify_chain_loop_k(expr, cand, steps, al_at(law_idx, 4), impure_fns, shadow, int_vars, k)
-                                                                                            ))
-                                                                                )(xao_explain(root_nid, best_nid, eg3))
-                                                                            )
-                                                                    )(xao_nd_expr(nd))
-                                                                )
-                                                        )(xao_eg_raw(eg3).get(best_nid))
-                                                )(*(xao_extract_best(root_cid, costs, eg2, {}, impure_fns, shadow)))
-                                        )(xao_find(root_nid, xao_eg_uf(eg2)))
-                                )(xao_compute_costs(eg2))
+                                                    None
+                                                    if (nd is None)
+                                                    else (
+                                                        lambda cand:
+                                                            (
+                                                                None
+                                                                if (al_equal(cand, expr) or
+                                                                    al_truthy(xao_lambda_moved_p(expr, cand)) or
+                                                                    al_truthy(xao_vec_tag_created_p(expr, cand)))
+                                                                else (
+                                                                    lambda steps:
+                                                                        (
+                                                                            lambda ok:
+                                                                                ([cand, steps] if al_truthy(ok) else 0)
+                                                                        )((
+                                                                                al_equal(expr, cand)
+                                                                                if (steps is None)
+                                                                                else xao_verify_chain_loop_k(expr, cand, steps, al_at(law_idx, 4), impure_fns, shadow, int_vars, k)
+                                                                            ))
+                                                                )(xao_explain(root_nid, best_nid, eg3))
+                                                            )
+                                                    )(xao_nd_expr(nd))
+                                                )
+                                        )(xao_eg_raw(eg3).get(best_nid))
+                                )(*(xao_extract_root(root_nid, eg2, impure_fns, shadow)))
                             )
                     )(*(xao_sat_loop(eg1, root_nid, law_idx, 0, max_iters, node_cap, impure_fns, shadow, int_vars, (None if (k is None) else cons(root_nid, k)))))
             )(*(xao_add_expr(expr, xao_eg_empty(), impure_fns, shadow)))
@@ -10235,6 +10283,18 @@ def xao_st_test_macro_guard_and_laws(laws):
         else None
     )
 
+# Reject overflowing aggregate costs in both extraction tables, even if a later addition would wrap back positive.
+# local
+def xao_st_extraction_cost_overflow() -> bool:
+    max_cost = 1152921504606846975
+    args = [0, 0]
+    slots: list[int] = ([-1] * 4)  # !unique
+    slots_2: list[int] = map_put(slots, 0, max_cost)  # !unique
+    sparse: XaoUniqSparseCosts = map_put({}, 0, cons(max_cost, 0))
+    d = xao_cost_relax_all(None, None, None, 1, 1, args, 10, {}, slots_2, {}, {}, {}, None, 1)
+    s = xao_cost_relax_sparse(None, None, None, 1, 1, args, 10, {}, sparse, {}, {}, {}, None, 1)
+    return (al_bool(al_num_eq(xao_cost_best_nid(d, 1), -1)) and al_bool((not (1 in s))))
+
 # Self-test verifying Lean 4 certificate emission, strict evalLet, hygiene, zero sorry/axiom, and uncertifiable cond revert.
 # !caps: !io
 def xao_st_test_emit_lean_proof(laws):
@@ -10292,7 +10352,15 @@ def xao_st_test_emit_lean_proof(laws):
                                     (
                                         (
                                             (
-                                                ((cond_reverted if al_truthy(no_sorry) else None) if al_truthy(has_ax) else None)
+                                                (
+                                                    (
+                                                        (xao_st_extraction_cost_overflow() if al_truthy(cond_reverted) else None)
+                                                        if al_truthy(no_sorry)
+                                                        else None
+                                                    )
+                                                    if al_truthy(has_ax)
+                                                    else None
+                                                )
                                                 if al_truthy(has_hy)
                                                 else None
                                             )

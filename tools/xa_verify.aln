@@ -6205,9 +6205,32 @@
     (reverse acc)
     (xan-s-collect-tids-loop (fx+ i 1) n (cons i acc))))
 
+;; Find an exact opposing coefficient vector in a short hypothesis prefix. A miss still goes to full search.
+(def- xan-s-quick-opposite ((hyps (list any)) (idx i64) (cs (list any)) (threshold any)) -> (? i64)
+  (cond
+    ((or (null hyps) (fx> idx 32)) nil)
+    ((and (> (caar hyps) threshold) (equal (cdar hyps) cs)) idx)
+    (t (xan-s-quick-opposite (cdr hyps) (fx+ idx 1) cs threshold))))
+
+;; Build a plain CG certificate for a constant contradiction or two exact opposing inequalities.
+;; Bank indices are in input order; the unmodified kernel replays all arithmetic and checks the conclusion.
+(def- xan-s-quick-cg ((hyps (list any))) -> any
+  (if (null hyps)
+    nil
+    (let ((h (car hyps)))
+      (cond
+        ((null (cdr h)) (if (> (car h) 0) (list 'cg nil 0) nil))
+        ((null (cdr hyps)) nil)
+        (t
+         (let ((idx (xan-s-quick-opposite (cdr hyps) 1 (xan-lin-neg-coeffs (cdr h) nil) (- 0 (car h)))))
+           (if (null idx)
+             nil
+             (list 'cg (list (list 'comb (list (cons 0 1) (cons idx 1)))) (xan-proper-list-len hyps)))))))))
+
 ;; Attempt a pure LIA refutation using precomputed nonlinear metadata and return the certificate only if the kernel checker verifies it.
 (def xan-s-prove-lia-only-ex (hyps-le hyps-teq all-tids terms nl-info)
-  (let ((cert (xan-s-refute-lia-ex hyps-le hyps-teq all-tids terms nil nl-info 0)))
+  (let ((cert (or (xan-s-quick-cg hyps-le)
+                  (xan-s-refute-lia-ex hyps-le hyps-teq all-tids terms nil nl-info 0))))
     (if (and (not (null cert)) (xan-k-check-refutation hyps-le hyps-teq nil terms cert 0))
       cert
       nil)))
@@ -6397,10 +6420,14 @@
                           (t
                            (cons 'kernel-err "Internal kernel rejection on NO-LIA certificate")))))))))))))))
 
-;; Run the EUF+LIA+NL refutation prover inside a scratch arena so temporary solver structures are reclaimed immediately after proof generation.
+;; Run the refutation prover in a scratch arena, avoiding graph construction for a direct CG contradiction.
 (def xan-prove-refutation (hyps-le hyps-teq hyps-tne next-id terms)
   (with-arena
-    (xan-prove-refutation-core hyps-le hyps-teq hyps-tne next-id terms)))
+    (let ((cert (xan-s-quick-cg hyps-le)))
+      (cond
+        ((null cert) (xan-prove-refutation-core hyps-le hyps-teq hyps-tne next-id terms))
+        ((xan-k-check-refutation hyps-le hyps-teq hyps-tne terms cert 0) (cons 'ok cert))
+        (t (cons 'kernel-err "Internal kernel rejection on direct CG certificate"))))))
 
 ;;; ============================================================================
 ;;; Section 5: Symbolic VC Generator (Contracts, Safety, Termination & Laws)
@@ -11109,6 +11136,21 @@
         (xan-st-all-rejected (cdr srcs) (fx+ idx 1))
         (cons nil (cat "case #" (str idx) " unexpectedly PASSED: " (car srcs)))))))
 
+;; Assert that the direct CG candidate shares the kernel's exact arithmetic and indexing.
+(def- xan-st-direct-cg () -> bool
+  (let* ((big 1152921504606846976)
+         (h1 (cons big (list (cons 0 1) (cons 1 -2))))
+         (h2 (cons (- 1 big) (list (cons 0 -1) (cons 1 2))))
+         (zero-sum (cons (- 0 big) (cdr h2)))
+         (hyps (list h1 (xan-lin-const 0) h2))
+         (cert (xan-s-quick-cg hyps)))
+    (and (not (null cert))
+         (xan-k-check-refutation hyps nil nil (map) cert 0)
+         (null (xan-s-quick-cg (list h1 zero-sum)))
+         (not (xan-k-check-refutation (list h1 (xan-lin-const 0) zero-sum) nil nil (map) cert 0))
+         (xan-k-check-refutation (list (xan-lin-const big)) nil nil (map)
+           (xan-s-quick-cg (list (xan-lin-const big))) 0))))
+
 ;; Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
 (def- xan-st-solver-keys () -> bool
   (let* ((vmax (xan-fx-max))
@@ -11125,7 +11167,8 @@
          (equal (xan-s-cs-opposite-key (xan-s-cs-key nonunit)) (list (cons 0 -1152921504606846976)))
          (equal (xan-s-cs-opposite-key (xan-s-cs-key mixed)) (list (cons 0 1) (cons 1 -1)))
          (eq (car first) 1)
-         (xan-k-check-refutation hyps nil nil (map) (list 'cg nil (car first)) 0))))
+         (xan-k-check-refutation hyps nil nil (map) (list 'cg nil (car first)) 0)
+         (xan-st-direct-cg))))
 
 ;; Test 1: Independent Kernel Forgery Rejection (direct attacks on xan-k-check-*)
 (def xan-st-kernel-forgeries () !io

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 671 fns, 0 structs | 69 effectful]
+// [Alien pure view (ts) | 674 fns, 0 structs | 69 effectful]
 // effects: sys-exec=26
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -6442,13 +6442,33 @@ export function xaoCanonArgsLoop(args: XaoIntList, uf: XaoIntMap, acc: XaoIntLis
   }
 }
 
-/** Canonicalize an e-node's child IDs for hash-cons lookup. */
+/** Canonicalize common unary and binary nodes in one root pass; retain the original key if nothing changes. */
 export function xaoCanonEnode(enode: unknown, uf: XaoIntMap): unknown {
-  if (al_eq(head(enode), sym("leaf"))) {
+  if ((al_eq(head(enode), sym("leaf")) || (al_len(uf) === 0n))) {
     return enode;
   } else {
     const args = head(tail(tail(enode)));
-    if (((al_len(uf) === 0n) || al_truthy(xaoCanonArgsSameP(args, uf)))) {
+    if ((args === null)) {
+      return enode;
+    } else if ((tail(args) === null)) {
+      const a = head(args);
+      const r = xaoFind(a, uf);
+      if ((a === r)) {
+        return enode;
+      } else {
+        return [sym("app"), head(tail(enode)), [r]];
+      }
+    } else if ((tail(tail(args)) === null)) {
+      const a = head(args);
+      const b = head(tail(args));
+      const ra = xaoFind(a, uf);
+      const rb = xaoFind(b, uf);
+      if (((a === ra) && (b === rb))) {
+        return enode;
+      } else {
+        return [sym("app"), head(tail(enode)), [ra, rb]];
+      }
+    } else if (al_truthy(xaoCanonArgsSameP(args, uf))) {
       return enode;
     } else {
       return [sym("app"), head(tail(enode)), xaoCanonArgsLoop(args, uf, null)];
@@ -6954,10 +6974,14 @@ export function xaoEmatchPat(pat: unknown, cid: bigint, env: XaoSymIntMap, eg: r
   } else if (al_eq(tag, sym("plit"))) {
     return xaoEmatchPlit(tail(pat), cid, env, eg);
   } else if (al_eq(tag, sym("papp"))) {
-    const op = nth(1n, pat);
-    const pargs = nth(2n, pat);
+    const op = head(tail(pat));
+    const pargs = head(tail(tail(pat)));
     const nids = al_map_get_or(xaoEgClasses(eg), cid, null);
-    return xaoEmatchAppNids(op, pargs, xaoProperListLen(pargs), nids, env, eg, null);
+    if ((nids === null)) {
+      return null;
+    } else {
+      return xaoEmatchAppNids(op, pargs, xaoProperListLen(pargs), nids, env, eg, null);
+    }
   } else {
     return null;
   }
@@ -7841,10 +7865,11 @@ export function xaoCostRelaxAll(allCkeys: XaoIntList, ckeys: XaoIntList, nids: X
   if ((!(curArgs === null))) {
     const rc = xaoFind(head(curArgs), uf);
     const cost = al_at(costs, al_wrap((rc * 2n)));
-    if ((cost < 0n)) {
+    const sum_2 = al_wrap((curAcc + cost));
+    if (((cost < 0n) || (sum_2 < 0n))) {
       return xaoCostRelaxAll(allCkeys, ckeys, nids, cid, 0n, null, -1n, cls, costs, uf, rawtbl, red, chg, lim);
     } else {
-      return xaoCostRelaxAll(allCkeys, ckeys, nids, cid, curNid, tail(curArgs), al_wrap((curAcc + cost)), cls, costs, uf, rawtbl, red, chg, lim);
+      return xaoCostRelaxAll(allCkeys, ckeys, nids, cid, curNid, tail(curArgs), sum_2, cls, costs, uf, rawtbl, red, chg, lim);
     }
   } else if ((curAcc >= 0n)) {
     const slot = al_wrap((cid * 2n));
@@ -7881,10 +7906,11 @@ export function xaoCostRelaxSparse(allCkeys: XaoIntList, ckeys: XaoIntList, nids
   if ((!(curArgs === null))) {
     const rc = xaoFind(head(curArgs), uf);
     const entry = costs.get(rc);
-    if ((entry === null)) {
+    const sum_2 = ((entry === null) ? -1n : al_wrap((curAcc + head(entry))));
+    if ((sum_2 < 0n)) {
       return xaoCostRelaxSparse(allCkeys, ckeys, nids, cid, 0n, null, -1n, cls, costs, uf, rawtbl, red, chg, lim);
     } else {
-      return xaoCostRelaxSparse(allCkeys, ckeys, nids, cid, curNid, tail(curArgs), al_wrap((curAcc + head(entry))), cls, costs, uf, rawtbl, red, chg, lim);
+      return xaoCostRelaxSparse(allCkeys, ckeys, nids, cid, curNid, tail(curArgs), sum_2, cls, costs, uf, rawtbl, red, chg, lim);
     }
   } else if ((curAcc >= 0n)) {
     const cur = costs.get(cid);
@@ -8096,21 +8122,23 @@ export function xaoLiftArgSteps(op: unknown, revPrefix: unknown, suffix: unknown
   }
 }
 
-/** Recursively explain and lift argument-by-argument differences across a congruence proof edge. */
-export function xaoExpandCongArgs(op: unknown, aRem: unknown, bRem: unknown, revPrefix: unknown, adj: unknown, rawtbl: unknown, depth: unknown, acc: unknown): unknown {
+/** Lift only changed arguments, carrying a reversed output list so each lifted step is appended once. */
+export function xaoExpandCongArgs(op: unknown, aRem: unknown, bRem: unknown, revPrefix: unknown, adj: unknown, rawtbl: unknown, depth: unknown, revSteps: unknown): unknown {
   if (((aRem === null) || (bRem === null))) {
-    return acc;
+    return reverse(revSteps);
   } else {
     const ai = head(aRem);
     const bi = head(bRem);
     const tailA = tail(aRem);
     const tailB = tail(bRem);
     const sub = xaoExplainNodes(ai, bi, adj, rawtbl, al_wrap((depth - 1n)));
-    const suffix = xaoExprsOfNids(tailA, rawtbl, null);
-    const lifted = ((sub === null) ? null : xaoLiftArgSteps(op, revPrefix, suffix, sub, null));
-    const nacc = ((lifted === null) ? acc : xaoAppendFast(acc, lifted));
+    const next = (
+      (sub === null)
+        ? revSteps
+        : xaoRevAppend(xaoLiftArgSteps(op, revPrefix, xaoExprsOfNids(tailA, rawtbl, null), sub, null), revSteps)
+    );
     const bexpr = xaoNdExpr(rawtbl.get(bi));
-    return xaoExpandCongArgs(op, tailA, tailB, cons(bexpr, revPrefix), adj, rawtbl, depth, nacc);
+    return xaoExpandCongArgs(op, tailA, tailB, cons(bexpr, revPrefix), adj, rawtbl, depth, next);
   }
 }
 
@@ -8144,15 +8172,14 @@ export function xaoExpandOneEdge(fwdP: unknown, edge: unknown, adj: unknown, raw
   }
 }
 
-/** Flatten a BFS path of proof edges into a linear sequence of concrete rewrite steps. */
-export function xaoExpandPath(path: unknown, adj: unknown, rawtbl: unknown, depth: unknown, acc: unknown): unknown {
+/** Flatten proof edges in order without re-copying the accumulated prefix on each edge. */
+export function xaoExpandPath(path: unknown, adj: unknown, rawtbl: unknown, depth: unknown, revSteps: unknown): unknown {
   if ((path === null)) {
-    return acc;
+    return reverse(revSteps);
   } else {
     const rec = head(path);
     const sub = xaoExpandOneEdge(head(rec), tail(rec), adj, rawtbl, depth);
-    const nacc = ((sub === null) ? acc : xaoAppendFast(acc, sub));
-    return xaoExpandPath(tail(path), adj, rawtbl, depth, nacc);
+    return xaoExpandPath(tail(path), adj, rawtbl, depth, xaoRevAppend(sub, revSteps));
   }
 }
 
@@ -8381,6 +8408,43 @@ export function xaoKeepVecTag(hd: unknown, args: unknown, oargs: unknown): unkno
 }
 
 /**
+ * Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
+ * The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
+ */
+// local
+function xaoCost10Member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, best: bigint): bigint {
+  if ((nids === null)) {
+    return best;
+  } else {
+    const nid = head(nids);
+    if ((((best >= 0n) && (nid >= best)) || red.has(nid))) {
+      return xaoCost10Member(tail(nids), raw, red, best);
+    } else {
+      const enode = xaoNdEnode(raw.get(nid));
+      return xaoCost10Member(tail(nids), raw, red, (
+        (al_eq(head(enode), sym("leaf")) ||
+          ((head(tail(tail(enode))) === null) &&
+            (al_eq(head(tail(enode)), sym("fxshl")) || al_eq(head(tail(enode)), sym("fxshr")))))
+          ? nid
+          : best
+      ));
+    }
+  }
+}
+
+/** Resolve the known lower bound without a whole-graph table; otherwise use normal cycle-safe extraction. */
+// local
+function xaoExtractRoot(rootNid: bigint, eg: readonly unknown[], impureFns: unknown, shadow: XaoShadowSet): [bigint, readonly unknown[]] {
+  const cid = xaoFind(rootNid, xaoEgUf(eg));
+  const best = xaoCost10Member(xaoEgClasses(eg).get(cid), xaoEgRaw(eg), xaoEgReduced(eg), -1n);
+  if ((best >= 0n)) {
+    return [best, eg];
+  } else {
+    return xaoExtractBest(cid, xaoComputeCosts(eg), eg, new Map(), impureFns, shadow);
+  }
+}
+
+/**
  * Run proof-carrying e-graph saturation on a single expression (with opaque subforms already optimized)
  * Returns (values opt-expr steps verified-p changed-p)
  */
@@ -8409,9 +8473,7 @@ export function xaoEgraphOptimizeSingleK(expr: unknown, laws: unknown, maxIters:
         if ((xaoEgPedges(eg2) === null)) {
           return null;
         } else {
-          const costs = xaoComputeCosts(eg2);
-          const rootCid = xaoFind(rootNid, xaoEgUf(eg2));
-          const [bestNid, eg3] = xaoExtractBest(rootCid, costs, eg2, new Map(), impureFns, shadow);
+          const [bestNid, eg3] = xaoExtractRoot(rootNid, eg2, impureFns, shadow);
           const nd = xaoEgRaw(eg3).get(bestNid);
           if ((nd === null)) {
             return null;
@@ -12210,6 +12272,19 @@ export function xaoStTestMacroGuardAndLaws(laws: unknown): unknown {
   );
 }
 
+/** Reject overflowing aggregate costs in both extraction tables, even if a later addition would wrap back positive. */
+// local
+function xaoStExtractionCostOverflow(): boolean {
+  const maxCost = 1152921504606846975n;
+  const args = [0n, 0n];
+  const slots: bigint[] = new Array(al_idx(4n)).fill(-1n); // !unique
+  const slots_2: bigint[] = mapPut(slots, 0n, maxCost); // !unique
+  const sparse: XaoUniqSparseCosts = mapPut(new Map(), 0n, cons(maxCost, 0n));
+  const d = xaoCostRelaxAll(null, null, null, 1n, 1n, args, 10n, new Map(), slots_2, new Map(), new Map(), new Map(), null, 1n);
+  const s = xaoCostRelaxSparse(null, null, null, 1n, 1n, args, 10n, new Map(), sparse, new Map(), new Map(), new Map(), null, 1n);
+  return (al_bool((xaoCostBestNid(d, 1n) === -1n)) && al_bool((!s.has(1n))));
+}
+
 /** Self-test verifying Lean 4 certificate emission, strict evalLet, hygiene, zero sorry/axiom, and uncertifiable cond revert. */
 /** @caps !io */
 export function xaoStTestEmitLeanProof(laws: unknown): unknown {
@@ -12277,7 +12352,11 @@ export function xaoStTestEmitLeanProof(laws: unknown): unknown {
                                       al_truthy(hasSlet)
                                         ? (
                                           al_truthy(hasHy)
-                                            ? (al_truthy(hasAx) ? (al_truthy(noSorry) ? condReverted : null) : null)
+                                            ? (
+                                              al_truthy(hasAx)
+                                                ? (al_truthy(noSorry) ? (al_truthy(condReverted) ? xaoStExtractionCostOverflow() : null) : null)
+                                                : null
+                                            )
                                             : null
                                         )
                                         : null
