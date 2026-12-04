@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Variable-divisor floor adjustment must handle exact divisibility, all signs, and fixnum limits.
+
+;; Keep both operands dynamic so lowering cannot use its constant-divisor path.
+(def sol-p6-divmod ((a i64) (b i64)) -> list
+  (list (fx/ a b) (fxmod a b)))
+
+;; Generic integer arithmetic provides a reference when the quotient fits a fixnum.
+(def sol-p6-divmod-agrees ((a i64) (b i64)) -> bool
+  (equal (sol-p6-divmod a b) (list (/ a b) (mod a b))))
+
+;; Check a signed interval while skipping the independently tested zero trap.
+(def sol-p6-divmod-row ((a i64) (b i64)) -> bool
+  (cond
+    ((fx> b 17) t)
+    ((fx= b 0) (sol-p6-divmod-row a 1))
+    ((sol-p6-divmod-agrees a b) (sol-p6-divmod-row a (fx+ b 1)))
+    (t nil)))
+
+;; Exercise remainders from every sign combination, including zero and opposite signs.
+(def sol-p6-divmod-grid ((a i64)) -> bool
+  (cond
+    ((fx> a 70) t)
+    ((sol-p6-divmod-row a -17) (sol-p6-divmod-grid (fx+ a 1)))
+    (t nil)))
+
+;; On the minimum fixnum divided by -1, division wraps but the remainder is still zero.
+(def main () -> list
+  (list (sol-p6-divmod-grid -70)
+        (sol-p6-divmod -1152921504606846976 -1)
+        (sol-p6-divmod -1152921504606846976 1152921504606846975)
+        (sol-p6-divmod 1152921504606846975 -1152921504606846976)
+        (sol-p6-divmod 0 -1152921504606846976)))

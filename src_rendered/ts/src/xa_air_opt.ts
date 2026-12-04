@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 506 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 509 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7867,7 +7867,14 @@ export function xaAirOptGvnInEdge(state: unknown, bname: unknown): unknown {
       if ((nkey === null)) {
         return av1;
       } else {
-        return xaAirOptPmapPut(av1, ("?" + nkey), [head(def), nth(1n, def), nth(2n, def), (al_eq(truth, sym("true")) ? sym("false") : sym("true"))]);
+        const ndef = (al_vec_ref(av, 0n)).get(nkey);
+        const origin = ((ndef === null) ? def : ndef);
+        return xaAirOptPmapPut(av1, ("?" + nkey), [
+          head(origin),
+          nth(1n, origin),
+          nth(2n, origin),
+          (al_eq(truth, sym("true")) ? sym("false") : sym("true"))
+        ]);
       }
     }
   }
@@ -10374,24 +10381,15 @@ export function xaAirOptLFdCountWant(blocks: unknown, b: unknown, nb: unknown, w
   }
 }
 
-/** Counts SSA var uses inside a single block (instructions and terminator). */
-export function xaAirOptLFdBlkUses(blk: unknown): unknown {
+/** Counts only candidate join definitions used by an arm; unrelated SSA values need no counts. */
+export function xaAirOptLFdBlkUses(blk: unknown, want: unknown): unknown {
   const insts = xaAirBlkInsts(blk);
-  const u1 = xaAirOptLFdBlkInstUses(insts, 0n, al_len(insts), new Map());
+  const u1 = xaAirOptLFdCountWantInsts(insts, 0n, al_len(insts), want, new Map());
   const term = xaAirBlkTerm(blk);
   if ((term === null)) {
     return u1;
   } else {
-    return xaAirOptLFdUseOps(xaAirTermArgs(term), null, u1);
-  }
-}
-
-/** Helper accumulating SSA var uses across a block's instructions. */
-export function xaAirOptLFdBlkInstUses(insts: unknown, i: unknown, n: unknown, um: unknown): unknown {
-  if ((i >= n)) {
-    return um;
-  } else {
-    return xaAirOptLFdBlkInstUses(insts, al_wrap((i + 1n)), n, xaAirOptLFdUseOps(xaAirInstArgs(al_vec_ref(insts, i)), null, um));
+    return xaAirOptLFdUseOps(xaAirTermArgs(term), want, u1);
   }
 }
 
@@ -10651,7 +10649,12 @@ export function xaAirOptLFdFuseFrom(p: unknown, c1: unknown, h1: unknown, c1b: u
               (!(al_truthy(xaAirOptLFdAllVarsP(tail(j1a))) && al_truthy(xaAirOptLFdAllVarsP(tail(j1b))))))))) {
           return [blksM, deadM, fused];
         } else {
-          const sp = xaAirOptLFdSplitJ1(j1i, 0n, al_len(j1i), c2, um, xaAirOptLFdBlkUses(bh2), xaAirOptLFdBlkUses(bc2), null, null);
+          const ni = al_len(j1i);
+          const sp = (
+            (ni === 0n)
+              ? cons(null, null)
+              : xaAirOptLFdSplitJ1(j1i, 0n, ni, c2, um, xaAirOptLFdBlkUses(bh2, um), xaAirOptLFdBlkUses(bc2, um), null, null)
+          );
           if ((sp === null)) {
             return [blksM, deadM, fused];
           } else {
@@ -10763,7 +10766,7 @@ export function xaAirOptLFuseDiamondsCore(blocks: unknown, blkidx: unknown, hasH
     if ((tail(wr) === null)) {
       return cons(blocks, null);
     } else {
-      const um = xaAirOptLFdCountWant(blocks, 0n, nb, want, new Map());
+      const um = ((al_len(want) === 0n) ? new Map() : xaAirOptLFdCountWant(blocks, 0n, nb, want, new Map()));
       const lr = xaAirOptLFdLoop(blocks, 0n, nb, blkidx, ic, um, eqM, new Map(), new Map(), null);
       if ((tail(lr) === null)) {
         return cons(blocks, null);
@@ -11211,6 +11214,182 @@ export function xaAirOptStDceVectorP(): unknown {
   );
 }
 
+/** Check every current shortcut member against the authoritative effects/flags, not the optimized path itself. */
+export function xaAirOptStShortcutsP(ops: unknown): unknown {
+  if ((ops === null)) {
+    return true;
+  } else {
+    const op = head(ops);
+    const info = xaAirOpInfo(op);
+    const pure = xaAirOptDcePureFastP(op);
+    return (
+      (!(info === null))
+        ? (
+          al_truthy(xaAirOptGvnNonbarrierFastP(op))
+            ? (
+              (!(al_truthy(xaAirOptGvnBarrierP(op, [sym("test-metadata")]))))
+                ? (
+                  ((!al_truthy(pure)) ||
+                    ((nth(4n, info) === 0n) && (nth(5n, info) === 0n) && (!al_truthy(xaAirOptProtectedOpP(op)))))
+                    ? xaAirOptStShortcutsP(tail(ops))
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Ensure shortcut opcodes keep their metadata contracts, including purity for the DCE subset. */
+export function xaAirOptStOpShortcutsP(): unknown {
+  return xaAirOptStShortcutsP([
+    "h.const",
+    "h.car",
+    "h.cdr",
+    "h.eq",
+    "h.fx.add",
+    "h.fx.sub",
+    "h.fx.mul",
+    "h.fx.and",
+    "h.fx.or",
+    "h.fx.xor",
+    "h.fx.shl",
+    "h.fx.shr",
+    "h.fx.eq",
+    "h.fx.lt",
+    "h.fx.gt",
+    "h.fx.le",
+    "h.fx.ge",
+    "h.is",
+    "h.null?",
+    "h.refine",
+    "h.str.len",
+    "h.str.byte",
+    "h.vec.len",
+    "h.vec.ref",
+    "l.add",
+    "l.and",
+    "l.add.ovf",
+    "l.eq",
+    "l.fix.word",
+    "l.fadd",
+    "l.fsub",
+    "l.fmul",
+    "l.fdiv",
+    "l.fsqrt",
+    "l.fma",
+    "l.fcmp",
+    "l.gt",
+    "l.ge",
+    "l.load",
+    "l.loadx",
+    "l.load.imm",
+    "l.lt",
+    "l.le",
+    "l.mul",
+    "l.mul.ovf",
+    "l.ne",
+    "l.neg",
+    "l.not",
+    "l.or",
+    "l.sub",
+    "l.sub.ovf",
+    "l.shl",
+    "l.shr",
+    "l.sar",
+    "l.select",
+    "l.sext",
+    "l.tag",
+    "l.tc.load",
+    "l.ult",
+    "l.ule",
+    "l.ugt",
+    "l.uge",
+    "l.val.bits",
+    "l.xor",
+    "l.zext"
+  ]);
+}
+
+/** Exercise GVN's own branch fold, not the later jump threader, on both edges and at their merge. */
+export function xaAirOptStGvnPrecomputedComplementP(): unknown {
+  const lt = "h.fxcmp.lt:vi:x:0";
+  const ge = "h.fxcmp.ge:vi:x:0";
+  const av = xaAirOptPmapAdd(xaAirOptPmapAdd(xaAirOptPmapEmpty(), lt, ["lt", "b1", null]), ge, ["ge", "b1", null]);
+  const state = cons(av, [lt, "taken", "untaken"]);
+  const tests = new Map([["lt", lt], ["ge", ge]]);
+  const term = xaAirMkTerm(
+    "br",
+    [
+      [sym("var"), "ge"],
+      [sym("blk-ref"), "yes", [[sym("var"), "x"]]],
+      [sym("blk-ref"), "no", [[sym("var"), "y"]]]
+    ],
+    null,
+    null
+  );
+  const yes = xaAirOptGvnInEdge(state, "untaken");
+  const no = xaAirOptGvnInEdge(state, "taken");
+  const jyes = xaAirOptGvnTerm(term, yes, tests);
+  const jno = xaAirOptGvnTerm(term, no, tests);
+  return (
+    al_equal(xaAirTermOp(jyes), "jump") &&
+    (
+      al_equal(xaAirTermArgs(jyes), [[sym("blk-ref"), "yes", [[sym("var"), "x"]]]]) &&
+      (
+        al_equal(xaAirTermOp(jno), "jump") &&
+        (
+          al_equal(xaAirTermArgs(jno), [[sym("blk-ref"), "no", [[sym("var"), "y"]]]]) &&
+          al_eq(term, xaAirOptGvnTerm(term, xaAirOptPmapInter(yes, no), tests))
+        )
+      )
+    )
+  );
+}
+
+/** Verify that two successive fusions keep all three joins' edge values in SSA order. */
+export function xaAirOptStFdChainP(): unknown {
+  const src = ("(air-module fd_chain\n" + "  (func f ((test b1) (x i64) (y i64)) -> (i64)\n" + "    (block entry ((test b1) (x i64) (y i64)) (br test h1 c1))\n" + "    (block h1 () (jump j1 x))\n" + "    (block c1 () (jump j1 y))\n" + "    (block j1 ((a i64)) (br test h2 c2))\n" + "    (block h2 () (= (xh i64) (l.add a x)) (jump j2 xh))\n" + "    (block c2 () (= (yc i64) (l.sub a x)) (jump j2 yc))\n" + "    (block j2 ((b i64)) (br test h3 c3))\n" + "    (block h3 () (= (rh i64) (l.add a b)) (jump j3 rh))\n" + "    (block c3 () (= (rc i64) (l.sub a b)) (jump j3 rc))\n" + "    (block j3 ((r i64)) (= (s i64) (l.add a b)) (= (v i64) (l.add s r)) (ret v))))");
+  const pr = xaAirParseStr(src);
+  const m = (al_truthy(xaAirErrP(pr)) ? null : tail(pr));
+  const fn = ((m === null) ? null : xaAirOptStFindFn(m, "f"));
+  return (
+    al_truthy(fn)
+      ? (
+        al_truthy(head(xaAirVerifyMod(m)))
+          ? (() => {
+            const idx = xaAirFnBlkidx(fn);
+            const fd = xaAirOptLFuseDiamondsCore(xaAirFnBlocks(fn), idx, null, null);
+            const p = xaAirOptPruneUnreachableCore(head(fd), idx);
+            const f = xaAirOptRebuildFn(fn, nth(0n, p));
+            const j = xaAirFnBlkidx(f).get("j3");
+            return (
+              al_truthy(tail(fd))
+                ? (
+                  (al_len(xaAirFnBlocks(f)) === 4n)
+                    ? (
+                      (!(j === null))
+                        ? (
+                          al_equal(xaAirBlkParams(al_vec_ref(xaAirFnBlocks(f), j)), [["a", "i64", null], ["b", "i64", null], ["r", "i64", null]])
+                            ? head(xaAirVerifyMod(xaAirMkMod("fd_chain", null, [f], null)))
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
 /**
  * End-to-end optimizer self-test suite verifying AIR-H (facts, check elision, catch isolation, subkinds, cfold,
  * inlining/caps), AIR-L (strength reduction, div/rem, tag0, f64 box forwarding, jump threading, coalescing), and H->L.
@@ -11311,6 +11490,9 @@ export function xaAirOptSelftest(): unknown {
   const fnEffUnpriv = (al_truthy(xaAirErrP(effO)) ? null : xaAirOptStFindFn(tail(effO), "f"));
   const checks = [
     xaAirOptStCheck(xaAirOptStDceVectorP(), "dce-vector-reuse"),
+    xaAirOptStCheck(xaAirOptStOpShortcutsP(), "op-shortcuts-match-metadata"),
+    xaAirOptStCheck(xaAirOptStGvnPrecomputedComplementP(), "h-gvn-precomputed-complement"),
+    xaAirOptStCheck(xaAirOptStFdChainP(), "l-fuse-diamond-chain"),
     xaAirOptStCheck(al_bool((!(head(hver) === null))), "h-verify"),
     xaAirOptStCheck((al_bool((!(fnHf === null))) && al_bool((xaAirOptStCountOp(fnHf, "h.check") === 0n))), "h-check-elided"),
     xaAirOptStCheck((al_bool((!(fnHf === null))) && al_bool((al_len(xaAirFnBlocks(fnHf)) === 3n))), "h-dead-blk-pruned"),
