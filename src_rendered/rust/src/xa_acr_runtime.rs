@@ -1115,7 +1115,11 @@ fn xa_acr_rt_sched_routines() -> Val {
                             vec![sym("call-void"), "rt_spin_unlock", sym("mlk")],
                             vec![
                                 sym("if"),
-                                vec![sym("!="), sym("need_wake"), 0],
+                                vec![
+                                    sym("and"),
+                                    vec![sym("!="), sym("need_wake"), 0],
+                                    vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 176], 0]
+                                ],
                                 vec![sym("sys-void"), sym("futex"), vec![sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
                             ],
                             vec![
@@ -2082,7 +2086,11 @@ fn xa_acr_rt_sched_routines() -> Val {
                             vec![sym("call-void"), "rt_spin_unlock", sym("mlk")],
                             vec![
                                 sym("if"),
-                                vec![sym("!="), sym("need_wake"), 0],
+                                vec![
+                                    sym("and"),
+                                    vec![sym("!="), sym("need_wake"), 0],
+                                    vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 176], 0]
+                                ],
                                 vec![sym("sys-void"), sym("futex"), vec![sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
                             ],
                             vec![
@@ -4001,7 +4009,11 @@ fn xa_acr_rt_abi_routines() -> Val {
                                                 ],
                                                 vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 32, 1],
                                                 vec![sym("call-void"), "rt_spin_unlock", sym("w")],
-                                                vec![sym("sys-void"), sym("futex"), vec![sym("+"), sym("w"), 32], 129, 1, 0, 0, 0],
+                                                vec![
+                                                    sym("if"),
+                                                    vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 176], 0],
+                                                    vec![sym("sys-void"), sym("futex"), vec![sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
+                                                ],
                                                 vec![
                                                     sym("if"),
                                                     vec![sym("!="), sym("wake_peer"), 0],

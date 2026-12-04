@@ -779,7 +779,11 @@ xa_acr_rt_sched_routines() ->
                                 ]
                             ],
                             ['call-void', "rt_spin_unlock", mlk],
-                            ['if', ['!=', need_wake, 0], ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0]],
+                            [
+                                'if',
+                                ['and', ['!=', need_wake, 0], ['!=', ['load-acq', i64, ['i64->ptr', w], 176], 0]],
+                                ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0]
+                            ],
                             ['if', ['!=', wake_peer, 0], ['call-void', "rt_acr_wake_sleeping_peer", w]],
                             [ret, 1]
                         ]
@@ -1433,7 +1437,11 @@ xa_acr_rt_sched_routines() ->
                                 ]
                             ],
                             ['call-void', "rt_spin_unlock", mlk],
-                            ['if', ['!=', need_wake, 0], ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0]],
+                            [
+                                'if',
+                                ['and', ['!=', need_wake, 0], ['!=', ['load-acq', i64, ['i64->ptr', w], 176], 0]],
+                                ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0]
+                            ],
                             ['if', ['!=', wake_peer, 0], ['call-void', "rt_acr_wake_sleeping_peer", w]]
                         ]
                     ]
@@ -2507,7 +2515,11 @@ xa_acr_rt_abi_routines() ->
                                                 ],
                                                 [xadd, i64, ['i64->ptr', w], 32, 1],
                                                 ['call-void', "rt_spin_unlock", w],
-                                                ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0],
+                                                [
+                                                    'if',
+                                                    ['!=', ['load-acq', i64, ['i64->ptr', w], 176], 0],
+                                                    ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0]
+                                                ],
                                                 ['if', ['!=', wake_peer, 0], ['call-void', "rt_acr_wake_sleeping_peer", w]]
                                             ],
                                             [ret, pid_val]

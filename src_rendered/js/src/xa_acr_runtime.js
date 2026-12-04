@@ -1028,7 +1028,11 @@ function xaAcrRtSchedRoutines() {
               [sym("call-void"), "rt_spin_unlock", sym("mlk")],
               [
                 sym("if"),
-                [sym("!="), sym("need_wake"), 0n],
+                [
+                  sym("and"),
+                  [sym("!="), sym("need_wake"), 0n],
+                  [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 176n], 0n]
+                ],
                 [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32n], 129n, 1n, 0n, 0n, 0n]
               ],
               [
@@ -1887,7 +1891,11 @@ function xaAcrRtSchedRoutines() {
               [sym("call-void"), "rt_spin_unlock", sym("mlk")],
               [
                 sym("if"),
-                [sym("!="), sym("need_wake"), 0n],
+                [
+                  sym("and"),
+                  [sym("!="), sym("need_wake"), 0n],
+                  [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 176n], 0n]
+                ],
                 [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32n], 129n, 1n, 0n, 0n, 0n]
               ],
               [
@@ -3583,7 +3591,11 @@ function xaAcrRtAbiRoutines() {
                         ],
                         [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("w")], 32n, 1n],
                         [sym("call-void"), "rt_spin_unlock", sym("w")],
-                        [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32n], 129n, 1n, 0n, 0n, 0n],
+                        [
+                          sym("if"),
+                          [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 176n], 0n],
+                          [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32n], 129n, 1n, 0n, 0n, 0n]
+                        ],
                         [
                           sym("if"),
                           [sym("!="), sym("wake_peer"), 0n],
